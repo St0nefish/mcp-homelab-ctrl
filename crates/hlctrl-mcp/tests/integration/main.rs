@@ -22,7 +22,7 @@
 //! The harness:
 //! 1. Seeds a minimal compose project into the node helper's `itest` projects
 //!    root (`/srv/hlctrl-compose-itest`) over SSH and starts it.
-//! 2. Starts the `hlctrl-mcp` binary pointed at a temp `HL_DATA_REPO` whose
+//! 2. Starts the `hlctrl-mcp` binary pointed at a temp `HL_STATE_REPO` whose
 //!    `inventory/nodes.yaml` names the VM as the only node.
 //! 3. Drives the MCP HTTP API (`initialize` + `tools/call`) over loopback.
 //! 4. Asserts effects via SSH.

@@ -699,7 +699,7 @@ async fn main() -> Result<()> {
                     _ => None,
                 };
 
-                let git = GitRepo::new(&cfg.data_root);
+                let git = GitRepo::new(&cfg.state_root);
 
                 let params = ChangelogAddParams {
                     summary,

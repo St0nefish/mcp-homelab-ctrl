@@ -28,7 +28,7 @@
 //! # Secret delivery
 //! Every secret this binary consumes accepts a `_FILE` variant naming a file to
 //! read the value from — `HOMELAB_MCP_TOKEN_FILE`,
-//! `HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN_FILE`, `HL_DATA_WEBHOOK_SECRET_FILE`,
+//! `HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN_FILE`, `HL_STATE_WEBHOOK_SECRET_FILE`,
 //! and `<VAR>_FILE` for every `HOMELAB_MCP_OAUTH_*` variable (see
 //! [`load_oauth_config`]).  Docker Compose `secrets:` mount files under `/run/secrets/` rather than setting
 //! environment variables, so without this the secrets would have to travel as
@@ -162,8 +162,8 @@ impl ToolOutput {
 /// The struct itself must be `Clone` because rmcp clones the service struct
 /// for each request.
 ///
-/// `data_guard` serialises the webhook `git pull` against tool handlers that
-/// read files from `data_root` (inventory, changelog).  Read-side tools
+/// `state_guard` serialises the webhook `git pull` against tool handlers that
+/// read files from `state_root` (inventory, changelog).  Read-side tools
 /// acquire the read lock; the webhook handler acquires the write lock.
 #[derive(Clone)]
 struct HomelabServer {
@@ -175,8 +175,8 @@ struct HomelabServer {
     /// real SSH pool. `HomelabServer::new` still wires up the real
     /// `OpenSshRunner` for production.
     runner: Arc<dyn SshRunner>,
-    /// Protects concurrent access to the `data_root` working tree.
-    data_guard: Arc<tokio::sync::RwLock<()>>,
+    /// Protects concurrent access to the `state_root` working tree.
+    state_guard: Arc<tokio::sync::RwLock<()>>,
     /// Compose scheduler for single-target MCP write ops.
     scheduler: Arc<Scheduler>,
     /// Per-operation approval policy. Decides, for every tool, whether it
@@ -254,7 +254,7 @@ impl HomelabServer {
         Ok(Self {
             cfg: Arc::new(cfg),
             runner: Arc::new(runner),
-            data_guard: Arc::new(tokio::sync::RwLock::new(())),
+            state_guard: Arc::new(tokio::sync::RwLock::new(())),
             scheduler,
             policy,
             resolver,
@@ -386,12 +386,12 @@ impl HomelabServer {
         let Some(reason) = reason.as_deref().filter(|r| !r.trim().is_empty()) else {
             return json!({"logged": false, "reason": "no reason"});
         };
-        let _guard = self.data_guard.write().await;
+        let _guard = self.state_guard.write().await;
         let inv = match Inventory::load(&self.cfg.inventory_path()) {
             Ok(i) => i,
             Err(e) => return json!({"logged": false, "error": e.to_string()}),
         };
-        let git = GitRepo::new(&self.cfg.data_root);
+        let git = GitRepo::new(&self.cfg.state_root);
         let params = ChangelogAddParams {
             summary: reason.to_string(),
             nodes: vec![node.to_string()],
@@ -1395,7 +1395,7 @@ impl HomelabServer {
         description = "Discover which node a service runs on and return its container state."
     )]
     async fn homelab_which(&self, Parameters(p): Parameters<WhichParams>) -> Json<ToolOutput> {
-        let _guard = self.data_guard.read().await;
+        let _guard = self.state_guard.read().await;
         let inv = match Inventory::load(&self.cfg.inventory_path()) {
             Ok(i) => i,
             Err(e) => return Json(ToolOutput::err(&e)),
@@ -1414,7 +1414,7 @@ impl HomelabServer {
         description = "Query container status across nodes. Returns running/stopped containers per node."
     )]
     async fn homelab_status(&self, Parameters(p): Parameters<StatusParams>) -> Json<ToolOutput> {
-        let _guard = self.data_guard.read().await;
+        let _guard = self.state_guard.read().await;
         let inv = match Inventory::load(&self.cfg.inventory_path()) {
             Ok(i) => i,
             Err(e) => return Json(ToolOutput::err(&e)),
@@ -1442,7 +1442,7 @@ impl HomelabServer {
         description = "List nodes from the inventory with their SSH, Docker, and role metadata."
     )]
     async fn homelab_nodes(&self, Parameters(p): Parameters<NodesParams>) -> Json<ToolOutput> {
-        let _guard = self.data_guard.read().await;
+        let _guard = self.state_guard.read().await;
         let inv = match Inventory::load(&self.cfg.inventory_path()) {
             Ok(i) => i,
             Err(e) => return Json(ToolOutput::err(&e)),
@@ -1476,7 +1476,7 @@ impl HomelabServer {
     async fn homelab_check(&self, Parameters(p): Parameters<CheckParams>) -> Json<ToolOutput> {
         let targets =
             {
-                let _guard = self.data_guard.read().await;
+                let _guard = self.state_guard.read().await;
                 let inv = match Inventory::load(&self.cfg.inventory_path()) {
                     Ok(i) => i,
                     Err(e) => return Json(ToolOutput::err(&e)),
@@ -1576,7 +1576,7 @@ impl HomelabServer {
             }));
         }
 
-        let _guard = self.data_guard.read().await;
+        let _guard = self.state_guard.read().await;
         let inv = match Inventory::load(&self.cfg.inventory_path()) {
             Ok(i) => i,
             Err(e) => return Json(ToolOutput::err(&e)),
@@ -1676,7 +1676,7 @@ impl HomelabServer {
         node: Option<&str>,
     ) -> Result<(DatasetName, ZfsManager, String), HlError> {
         let inv = {
-            let _guard = self.data_guard.read().await;
+            let _guard = self.state_guard.read().await;
             Inventory::load(&self.cfg.inventory_path())?
         };
         resolve::resolve_destroy_target(&inv, &self.runner, &self.cfg.deploy_user, dataset, node)
@@ -1798,7 +1798,7 @@ impl HomelabServer {
         description = "Fetch recent log lines from a service's container through the node helper."
     )]
     async fn homelab_logs(&self, Parameters(p): Parameters<LogsParams>) -> Json<ToolOutput> {
-        let _guard = self.data_guard.read().await;
+        let _guard = self.state_guard.read().await;
         let inv = match Inventory::load(&self.cfg.inventory_path()) {
             Ok(i) => i,
             Err(e) => return Json(ToolOutput::err(&e)),
@@ -1834,7 +1834,7 @@ impl HomelabServer {
         if let Err(e) = self.enforce_policy("file.list", Some(&p.service), None) {
             return Json(ToolOutput::err(&e));
         }
-        let _guard = self.data_guard.read().await;
+        let _guard = self.state_guard.read().await;
         let inv = match Inventory::load(&self.cfg.inventory_path()) {
             Ok(i) => i,
             Err(e) => return Json(ToolOutput::err(&e)),
@@ -1888,7 +1888,7 @@ impl HomelabServer {
                 Err(e) => return Json(ToolOutput::err(&e)),
             };
 
-        let _guard = self.data_guard.read().await;
+        let _guard = self.state_guard.read().await;
         let inv = match Inventory::load(&self.cfg.inventory_path()) {
             Ok(i) => i,
             Err(e) => return Json(ToolOutput::err(&e)),
@@ -1987,7 +1987,7 @@ impl HomelabServer {
             };
 
         let inv = {
-            let _guard = self.data_guard.read().await;
+            let _guard = self.state_guard.read().await;
             match Inventory::load(&self.cfg.inventory_path()) {
                 Ok(i) => i,
                 Err(e) => return Json(ToolOutput::err(&e)),
@@ -2068,7 +2068,7 @@ impl HomelabServer {
             };
 
         let inv = {
-            let _guard = self.data_guard.read().await;
+            let _guard = self.state_guard.read().await;
             match Inventory::load(&self.cfg.inventory_path()) {
                 Ok(i) => i,
                 Err(e) => return Json(ToolOutput::err(&e)),
@@ -2178,7 +2178,7 @@ impl HomelabServer {
         }
 
         let inv = {
-            let _guard = self.data_guard.read().await;
+            let _guard = self.state_guard.read().await;
             match Inventory::load(&self.cfg.inventory_path()) {
                 Ok(i) => i,
                 Err(e) => return Json(ToolOutput::err(&e)),
@@ -2238,7 +2238,7 @@ impl HomelabServer {
         if let Err(e) = self.enforce_policy("secret.list", Some(&p.service), None) {
             return Json(ToolOutput::err(&e));
         }
-        let _guard = self.data_guard.read().await;
+        let _guard = self.state_guard.read().await;
         let inv = match Inventory::load(&self.cfg.inventory_path()) {
             Ok(i) => i,
             Err(e) => return Json(ToolOutput::err(&e)),
@@ -2303,7 +2303,7 @@ impl HomelabServer {
         };
 
         let inv = {
-            let _guard = self.data_guard.read().await;
+            let _guard = self.state_guard.read().await;
             match Inventory::load(&self.cfg.inventory_path()) {
                 Ok(i) => i,
                 Err(e) => return Json(ToolOutput::err(&e)),
@@ -2346,7 +2346,7 @@ impl HomelabServer {
     /// Load the inventory under the data guard, which is released on return so
     /// no node round trip runs while it is held.
     async fn load_inventory(&self) -> Result<Inventory, HlError> {
-        let _guard = self.data_guard.read().await;
+        let _guard = self.state_guard.read().await;
         Inventory::load(&self.cfg.inventory_path())
     }
 
@@ -2934,7 +2934,7 @@ impl HomelabServer {
         &self,
         Parameters(p): Parameters<ChangelogListParams>,
     ) -> Json<ToolOutput> {
-        let _guard = self.data_guard.read().await;
+        let _guard = self.state_guard.read().await;
         let filter = ChangelogFilter {
             node: p.node,
             tag: p.tag,
@@ -2959,7 +2959,7 @@ impl HomelabServer {
         &self,
         Parameters(p): Parameters<ChangelogShowParams>,
     ) -> Json<ToolOutput> {
-        let _guard = self.data_guard.read().await;
+        let _guard = self.state_guard.read().await;
         match changelog_show(&self.cfg, &p.file) {
             Ok(content) => Json(ToolOutput::ok(json!({ "content": content }))),
             Err(e) => Json(ToolOutput::err(&e)),
@@ -3048,7 +3048,7 @@ impl HomelabServer {
         // ---- Step 2: resolve compose target (read guard, released before SSH) ----
         let target =
             {
-                let _guard = self.data_guard.read().await;
+                let _guard = self.state_guard.read().await;
                 let inv = match Inventory::load(&self.cfg.inventory_path()) {
                     Ok(i) => i,
                     Err(e) => return Json(ToolOutput::err(&e)),
@@ -3111,7 +3111,7 @@ impl HomelabServer {
                     }
                 };
 
-                // data_guard read lock is dropped here (end of block).
+                // state_guard read lock is dropped here (end of block).
                 SchedulerTarget::new(
                     &m.node,
                     &m.project,
@@ -3223,7 +3223,7 @@ impl HomelabServer {
         let op_str = op_str(&p.operation);
         let changelog_result: Value = if let Some(ref reason) = p.reason {
             if !reason.trim().is_empty() {
-                let _guard = self.data_guard.write().await;
+                let _guard = self.state_guard.write().await;
                 let inv = match Inventory::load(&self.cfg.inventory_path()) {
                     Ok(i) => i,
                     Err(e) => {
@@ -3237,7 +3237,7 @@ impl HomelabServer {
                         )));
                     }
                 };
-                let git = GitRepo::new(&self.cfg.data_root);
+                let git = GitRepo::new(&self.cfg.state_root);
                 let cl_params = ChangelogAddParams {
                     summary: reason.clone(),
                     nodes: vec![target_node.clone()],
@@ -3291,12 +3291,12 @@ impl HomelabServer {
         // WRITE guard: the landing path no longer mutates the local checkout
         // (the commit is built out of tree), but the guard still serialises its
         // `git fetch` against the webhook's `git pull` on the same repository.
-        let _guard = self.data_guard.write().await;
+        let _guard = self.state_guard.write().await;
         let inv = match Inventory::load(&self.cfg.inventory_path()) {
             Ok(i) => i,
             Err(e) => return Json(ToolOutput::err(&e)),
         };
-        let git = GitRepo::new(&self.cfg.data_root);
+        let git = GitRepo::new(&self.cfg.state_root);
         let params = ChangelogAddParams {
             summary: p.summary,
             nodes: p.nodes,
@@ -3780,7 +3780,7 @@ async fn main() -> anyhow::Result<()> {
     // State for the unauthenticated /healthz route. Built before `cfg` and
     // `resolver` move into `HomelabServer` below.
     let health_state = Arc::new(health::HealthState::new(
-        cfg.data_root.clone(),
+        cfg.state_root.clone(),
         resolver.is_some(),
         health::normalize_sha(std::env::var("HLCTRL_MCP_GIT_SHA").ok()),
     ));
@@ -3805,23 +3805,23 @@ async fn main() -> anyhow::Result<()> {
     // Build shared server state.
     let server = HomelabServer::new(cfg, scheduler, policy, resolver, self_identity)?;
 
-    // Webhook config: read env vars BEFORE cloning the server's data_guard.
-    let webhook_secret = secret_from_env("HL_DATA_WEBHOOK_SECRET")?;
+    // Webhook config: read env vars BEFORE cloning the server's state_guard.
+    let webhook_secret = secret_from_env("HL_STATE_WEBHOOK_SECRET")?;
     if webhook_secret.is_none() {
         warn!(
-            "HL_DATA_WEBHOOK_SECRET is not set — the /webhook/gitea route is mounted but \
+            "HL_STATE_WEBHOOK_SECRET is not set — the /webhook/gitea route is mounted but \
              will return 503 on every request. Set this variable (or \
-             HL_DATA_WEBHOOK_SECRET_FILE) to enable push-triggered git pull."
+             HL_STATE_WEBHOOK_SECRET_FILE) to enable push-triggered git pull."
         );
     }
     let webhook_branch =
-        std::env::var("HL_DATA_WEBHOOK_BRANCH").unwrap_or_else(|_| "master".to_string());
+        std::env::var("HL_STATE_WEBHOOK_BRANCH").unwrap_or_else(|_| "master".to_string());
 
     let webhook_state = webhook::WebhookState::new(
         webhook_secret.map(|s| s.into_bytes()),
-        server.cfg.data_root.clone(),
+        server.cfg.state_root.clone(),
         webhook_branch,
-        Arc::clone(&server.data_guard),
+        Arc::clone(&server.state_guard),
     );
 
     // Count registered tools for logging.
@@ -4250,15 +4250,15 @@ mod tests {
             .map(|v| v.to_str().expect("ASCII challenge").to_string())
     }
 
-    fn unauthenticated_routes(data_root: &std::path::Path) -> Router {
+    fn unauthenticated_routes(state_root: &std::path::Path) -> Router {
         let health_state = Arc::new(health::HealthState::new(
-            data_root.to_path_buf(),
+            state_root.to_path_buf(),
             true,
             Some("abc1234".to_string()),
         ));
         let webhook_state = webhook::WebhookState::new(
             None,
-            data_root.to_path_buf(),
+            state_root.to_path_buf(),
             "master".to_string(),
             Arc::new(tokio::sync::RwLock::new(())),
         );
@@ -4357,7 +4357,7 @@ mod tests {
                 "status": "ok",
                 "version": env!("CARGO_PKG_VERSION"),
                 "sha": "abc1234",
-                "checks": {"data_repo": "ok", "secret_backend": "configured"},
+                "checks": {"state_repo": "ok", "secret_backend": "configured"},
             })
         );
 
@@ -5479,9 +5479,9 @@ mod tests {
     /// scheduler.
     fn test_server(dir: &std::path::Path, runner: Arc<dyn SshRunner>) -> HomelabServer {
         HomelabServer {
-            cfg: Arc::new(Config::with_data_root(dir)),
+            cfg: Arc::new(Config::with_state_root(dir)),
             runner,
-            data_guard: Arc::new(tokio::sync::RwLock::new(())),
+            state_guard: Arc::new(tokio::sync::RwLock::new(())),
             scheduler: Arc::new(Scheduler::new(SchedulerConfig::default())),
             policy: Arc::new(policy::PolicyConfig::defaults()),
             // No secret backend in unit tests: `homelab_secret_set` is the
@@ -6292,7 +6292,7 @@ mod tests {
         p.reason = Some("decommission the old app".to_string());
         let Json(out) = server.homelab_dataset_destroy(Parameters(p)).await;
         assert!(out.0.get("error").is_none(), "{:?}", out.0);
-        // The test data root is not a git checkout, so the entry cannot land;
+        // The test state root is not a git checkout, so the entry cannot land;
         // what matters is that it was attempted and that the destroy stands.
         assert!(out.0["changelog"].get("logged").is_some(), "{:?}", out.0);
         assert_eq!(out.0["steps"][2]["step"], "verified_gone");
@@ -6570,7 +6570,7 @@ mod tests {
     struct FileNode {
         fx: RuntimeFixture,
         helper: FakeHelper,
-        /// The server's data root: the inventory, and any stub program.
+        /// The server's state root: the inventory, and any stub program.
         data: tempfile::TempDir,
         server: HomelabServer,
     }

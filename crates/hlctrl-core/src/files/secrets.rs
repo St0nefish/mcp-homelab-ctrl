@@ -1228,7 +1228,7 @@ mod env_file_tests {
     async fn secret_set_env_name_without_key_issues_no_ssh() {
         let mock = crate::ssh::MockSshRunner::new(vec![]);
         let inv = Inventory::from_str("nodes: {}\n").expect("inventory");
-        let cfg = Config::with_data_root(std::path::Path::new("/nonexistent"));
+        let cfg = Config::with_state_root(std::path::Path::new("/nonexistent"));
         let op_ref = OpRef::parse("op://vault/item/field").unwrap();
         let resolver = OpResolver::new("token".to_string())
             .with_program(std::path::Path::new("/nonexistent/op"));

@@ -1,6 +1,6 @@
 # rumdl configuration for homelab-ctrl.
 #
-# Kept deliberately in lockstep with homelab-admin/.rumdl.toml: hlctrl writes
+# Kept deliberately in lockstep with homelab-state/.rumdl.toml: hlctrl writes
 # changelog entries into that repo and normalises them on the write path using
 # the same rule set, encoded in Rust at
 # crates/hlctrl-core/src/changelog/mdfix.rs (see DISABLED_RULES there). If the
@@ -8,7 +8,7 @@
 #
 # Note MD072 (frontmatter keys sorted alphabetically) is off by rumdl default
 # and must stay off: changelog entries use a fixed `date, summary, nodes, tags,
-# issues` key order matching hl-changelog.sh, which alphabetical sorting would
+# issues` key order matching the schema in homelab-state, which alphabetical sorting would
 # break across the whole corpus.
 
 [global]

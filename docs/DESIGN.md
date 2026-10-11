@@ -4,8 +4,8 @@
 **Scope:** the `hlctrl` CLI, the MCP server, and the node helper `hlctrl-priv` —
 the homelab control plane. `hlctrl-deploy` is archived and out of scope (see
 `archive/hlctrl-deploy/ARCHIVED.md`).
-**Supersedes:** the shell-based `homelab-admin` repo (`hl` scripts + skills),
-slated for retirement once this lands (§11).
+**Supersedes:** the shell-based `homelab-admin` repo (`hl` scripts + skills);
+the changelog and inventory live in `homelab-state` (§11).
 **Related (separate) project:** the `devbox` dev host — a container on charlie
 that is *where* Claude Code runs and a *consumer* of this control plane. Out of
 scope here; tracked in `infra-tracker#144`.
@@ -262,7 +262,7 @@ What the container holds (the standing credentials of §6.5):
   token** (`HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN`, `read_items` on the
   `homelab` vault — §6.5) used to resolve `op://` references for
   `homelab_secret_set`, and a **webhook HMAC secret**
-  (`HL_DATA_WEBHOOK_SECRET`) that authenticates incoming Gitea push
+  (`HL_STATE_WEBHOOK_SECRET`) that authenticates incoming Gitea push
   notifications;
 - **policy:** the per-op `require_reason` table has built-in defaults
   (`crates/hlctrl-mcp/src/policy.rs`) but is operator-configurable via a
@@ -274,14 +274,14 @@ What the container holds (the standing credentials of §6.5):
 
 No NFS mounts, no docker contexts, no socket bind — just SSH out as `hlctrl`.
 
-The container's local clone of the data repo (`data_root`: inventory +
+The container's local clone of the state repo (`state_root`: inventory +
 changelog) is kept current by a Gitea push-webhook: `POST /webhook/gitea`
 verifies the `X-Gitea-Signature` HMAC, then runs `git pull --ff-only` under
 the lock that guards reads. That pull is the **only** thing that writes to the
 local clone's working tree: changelog landing (§7) builds its commit out of
 tree and never touches HEAD, the index, or a checked-out file. The route is mounted
 unconditionally but fails closed — every request 503s until
-`HL_DATA_WEBHOOK_SECRET` is set. Delivery UUIDs are deduplicated in memory for
+`HL_STATE_WEBHOOK_SECRET` is set. Delivery UUIDs are deduplicated in memory for
 5 minutes so a retried delivery doesn't double-pull, and the pull itself is
 bounded by a 30s timeout so a stalled fetch can't wedge the read side.
 
@@ -650,7 +650,7 @@ node it meant to reach.
 
 ## 7. Changelog subsystem
 
-- Carried over from `homelab-admin`'s model: **file-per-entry**, YAML
+- Entries live in `homelab-state/changes/` (§11): **file-per-entry**, YAML
   frontmatter (`date`, `summary`, optional `nodes`/`tags`/`issues`), optional
   body. No monolithic `CHANGELOG.md`.
 - `changelog_add` validates and normalises the entry before writing (logic lives
@@ -667,7 +667,7 @@ node it meant to reach.
     cannot be inferred. This runs before any git operation, so an invalid entry
     never reaches the remote hook.
   - **Markdown body formatting** — **auto-fixed** rather than rejected, using
-    `rumdl` as a library with the same rule set the data repo lints with
+    `rumdl` as a library with the same rule set the state repo lints with
     (standard flavor, `MD013` disabled, mirrored in `.rumdl.toml`). Formatting
     is mechanically recoverable, so a malformed body simply cannot be written.
 
@@ -692,7 +692,7 @@ node it meant to reach.
   file-per-entry and purely additive, so concurrent writers never conflict on
   content. The commit is assembled from git objects and a scratch index and
   pushed straight to the branch; **the local checkout is never touched** — not
-  HEAD, not `.git/index`, not a working-tree file. `data_root` is routinely a
+  HEAD, not `.git/index`, not a working-tree file. `state_root` is routinely a
   clone with the operator's own work in progress in it, so the landing path
   treats it as read-only. The sequence is: `fetch origin <base>`; resolve the
   tip; list `changes/` **in that tip** to choose a filename (with a
@@ -779,18 +779,17 @@ Scoped to `homelab-ctrl`. (Dev-host/transport decisions live in the `devbox` doc
 
 ---
 
-## 11. Retirement of `homelab-admin`
+## 11. The state repo (`homelab-state`)
 
-`homelab-admin` (shell `hl`, skills, `changes/`, `inventory/nodes.yaml`) is the
-predecessor. Migration plan (TBD, own doc):
+`homelab-state` is the backing store for the MCP server and is not used
+directly. It is the only repo the server holds a clone of (`HL_STATE_REPO`), and
+holds everything the server tracks:
 
-- **Inventory** (`nodes.yaml`) → consumed by `hlctrl-core` (move or read in place).
-- **Changelog** (`changes/`) → owned by the `changelog_*` tools; history
-  preserved.
-- **Durable conventions** (TLS, ZFS, deploy patterns) → already belong in the
-  **knowledge-base**; ensure captured there, not duplicated.
-- **Skills** (n8n, pfsense, discovery, changelog) → re-expressed as MCP tools or
-  retired.
-- Decide cutover point and whether `homelab-admin` is archived or deleted.
+- **`inventory/nodes.yaml`** — read by `hlctrl-core` (`Config::inventory_path`).
+- **`changes/`** — the changelog, written and read only through the
+  `changelog_*` tools (§7); nothing else writes entries.
+
+The server does not clone or read `homelab-admin`. Durable conventions (TLS,
+ZFS, deploy patterns) belong in the **knowledge-base**, not in this repo.
 
 <!-- verify-merge-a: inert doc comment for concurrent-PR verification test -->

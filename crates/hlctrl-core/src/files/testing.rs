@@ -69,7 +69,7 @@ pub fn matched() -> ServiceMatch {
 }
 
 pub fn cfg() -> Config {
-    Config::with_data_root("/nonexistent")
+    Config::with_state_root("/nonexistent")
 }
 
 /// Resolve `selector` of `myapp` against a [`fixture`].

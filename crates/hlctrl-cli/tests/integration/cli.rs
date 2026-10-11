@@ -14,7 +14,7 @@
 //!    `<temp>/inventory/nodes.yaml`  — a one-node inventory pointing at the VM.
 //!
 //! 2. The subprocess gets env vars:
-//!    - `HL_DATA_REPO`          → the temp dir  (Config::data_root)
+//!    - `HL_STATE_REPO`          → the temp dir  (Config::state_root)
 //!    - `SSH_IDENTITY_FILE`     → VM_GUEST_SSH_KEY
 //!    - `SSH_PORT`              → VM_GUEST_PORT
 //!    - `HL_SSH_USER`           → the helper account (`VM_HELPER_USER`, default `hlctrl`)
@@ -68,12 +68,12 @@ fn hl_bin() -> String {
     env!("CARGO_BIN_EXE_hlctrl").to_string()
 }
 
-/// Build a temporary data-root directory that contains `inventory/nodes.yaml`
+/// Build a temporary state-root directory that contains `inventory/nodes.yaml`
 /// pointing at the test VM.
 ///
-/// Returns the local path used as `HL_DATA_REPO`; `tag` makes it unique per
+/// Returns the local path used as `HL_STATE_REPO`; `tag` makes it unique per
 /// test. The caller is responsible for removing it when done.
-fn make_data_root(tag: &str) -> PathBuf {
+fn make_state_root(tag: &str) -> PathBuf {
     let vm = vm::vm_node();
 
     // Unique temp dir per test to avoid cross-test interference.
@@ -114,20 +114,20 @@ fn make_data_root(tag: &str) -> PathBuf {
 }
 
 /// Build a `std::process::Command` for `hlctrl` pre-configured with the env vars
-/// that point it at the test VM through the given temp data-root.
+/// that point it at the test VM through the given temp state-root.
 ///
 /// Sets:
-///   - `HL_DATA_REPO`      → the temp data root
+///   - `HL_STATE_REPO`      → the temp state root
 ///   - `SSH_IDENTITY_FILE` → `vm.ssh_key_path`
 ///   - `SSH_PORT`          → `vm.port`
 ///   - `HL_SSH_USER`       → the helper account
 ///
 /// `SSH_STRICT_HOST_CHECKING` is intentionally NOT set so the default
 /// (false → `StrictHostKeyChecking=accept-new`) applies (DESIGN §9).
-fn hl_cmd(data_root: &PathBuf) -> Command {
+fn hl_cmd(state_root: &PathBuf) -> Command {
     let vm = vm::vm_node();
     let mut cmd = Command::new(hl_bin());
-    cmd.env("HL_DATA_REPO", data_root)
+    cmd.env("HL_STATE_REPO", state_root)
         .env("SSH_IDENTITY_FILE", vm.ssh_key_path.to_str().unwrap())
         .env("SSH_PORT", vm.port.to_string())
         .env("HL_SSH_USER", helper_user());
@@ -147,7 +147,7 @@ fn hl_cmd(data_root: &PathBuf) -> Command {
 fn test_cli_compose_up_node_brings_up_projects() {
     let vm = vm::vm_node();
 
-    let data_root = make_data_root(&unique_project("cli-up"));
+    let state_root = make_state_root(&unique_project("cli-up"));
     let only_mine = format!("{TEST_NODE_NAME}/cli-up-*");
 
     // Seed two compose projects on the VM.
@@ -168,7 +168,7 @@ fn test_cli_compose_up_node_brings_up_projects() {
     );
 
     // Run `hlctrl compose up --node hlctrl-vm --no-tui`.
-    let output = hl_cmd(&data_root)
+    let output = hl_cmd(&state_root)
         .args([
             "compose",
             "up",
@@ -213,7 +213,7 @@ fn test_cli_compose_up_node_brings_up_projects() {
     );
 
     // Clean up: run `hlctrl compose down --node hlctrl-vm --no-tui`.
-    let down_output = hl_cmd(&data_root)
+    let down_output = hl_cmd(&state_root)
         .args([
             "compose",
             "down",
@@ -238,7 +238,7 @@ fn test_cli_compose_up_node_brings_up_projects() {
     // ProjectDir RAII will also call `docker compose down` on Drop, but that is
     // idempotent — the explicit down above is the assertion-bearing call.
 
-    let _ = fs::remove_dir_all(&data_root);
+    let _ = fs::remove_dir_all(&state_root);
 }
 
 // ---------------------------------------------------------------------------
@@ -253,7 +253,7 @@ fn test_cli_compose_up_node_brings_up_projects() {
 fn test_cli_compose_down_node_stops_projects() {
     let vm = vm::vm_node();
 
-    let data_root = make_data_root(&unique_project("cli-down"));
+    let state_root = make_state_root(&unique_project("cli-down"));
     let only_mine = format!("{TEST_NODE_NAME}/cli-down-*");
 
     let proj = unique_project("cli-down-p");
@@ -265,7 +265,7 @@ fn test_cli_compose_down_node_stops_projects() {
     );
 
     // Bring the project up first via `hlctrl compose up --no-tui`.
-    let up_output = hl_cmd(&data_root)
+    let up_output = hl_cmd(&state_root)
         .args([
             "compose",
             "up",
@@ -296,7 +296,7 @@ fn test_cli_compose_down_node_stops_projects() {
     );
 
     // Now run `hlctrl compose down --node hlctrl-vm --no-tui`.
-    let down_output = hl_cmd(&data_root)
+    let down_output = hl_cmd(&state_root)
         .args([
             "compose",
             "down",
@@ -332,7 +332,7 @@ fn test_cli_compose_down_node_stops_projects() {
         after.stdout
     );
 
-    let _ = fs::remove_dir_all(&data_root);
+    let _ = fs::remove_dir_all(&state_root);
 }
 
 // ---------------------------------------------------------------------------
@@ -348,7 +348,7 @@ fn test_cli_compose_down_node_stops_projects() {
 fn test_cli_exit_code_nonzero_on_failure() {
     let vm = vm::vm_node();
 
-    let data_root = make_data_root(&unique_project("cli-fail"));
+    let state_root = make_state_root(&unique_project("cli-fail"));
     let only_mine = format!("{TEST_NODE_NAME}/cli-fail-*");
 
     // A compose file referencing a nonexistent image tag — docker pull will fail.
@@ -356,7 +356,7 @@ fn test_cli_exit_code_nonzero_on_failure() {
     let proj = unique_project("cli-fail-p");
     let _dir = ProjectDir::new(vm, TEST_DOCKER_ROOT, &proj, &bad_yaml);
 
-    let output = hl_cmd(&data_root)
+    let output = hl_cmd(&state_root)
         .args([
             "compose",
             "up",
@@ -377,7 +377,7 @@ fn test_cli_exit_code_nonzero_on_failure() {
         "expected hlctrl compose up to exit non-zero for bad image, but exit was 0.\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
 
-    let _ = fs::remove_dir_all(&data_root);
+    let _ = fs::remove_dir_all(&state_root);
 }
 
 // ---------------------------------------------------------------------------
@@ -398,7 +398,7 @@ fn test_cli_exit_code_nonzero_on_failure() {
 fn test_cli_json_output_shape() {
     let vm = vm::vm_node();
 
-    let data_root = make_data_root(&unique_project("cli-json"));
+    let state_root = make_state_root(&unique_project("cli-json"));
     let only_mine = format!("{TEST_NODE_NAME}/cli-json-*");
 
     let proj = unique_project("cli-json-p");
@@ -409,7 +409,7 @@ fn test_cli_json_output_shape() {
         crate::common::compose::COMPOSE_SINGLE,
     );
 
-    let output = hl_cmd(&data_root)
+    let output = hl_cmd(&state_root)
         .args([
             "compose",
             "up",
@@ -483,7 +483,7 @@ fn test_cli_json_output_shape() {
     );
 
     // Clean up containers.
-    let _ = hl_cmd(&data_root)
+    let _ = hl_cmd(&state_root)
         .args([
             "compose",
             "down",
@@ -495,5 +495,5 @@ fn test_cli_json_output_shape() {
         ])
         .output();
 
-    let _ = fs::remove_dir_all(&data_root);
+    let _ = fs::remove_dir_all(&state_root);
 }

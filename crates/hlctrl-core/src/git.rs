@@ -1,4 +1,4 @@
-//! Local git operations on the data-repo working tree.
+//! Local git operations on the state-repo working tree.
 //!
 //! All operations shell out to the system `git` binary via `tokio::process::Command`
 //! using `git -C <dir> ...` so the struct can be constructed for any directory

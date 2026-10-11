@@ -548,7 +548,7 @@ nodes:
     }
 
     fn test_cfg() -> Config {
-        Config::with_data_root("/data/homelab-admin")
+        Config::with_state_root("/data/homelab-state")
     }
 
     /// One `docker.ps` row. Empty strings are absent labels.
