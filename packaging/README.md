@@ -15,6 +15,7 @@ command of its own. The design is in `docs/decisions/node-privileged-helper.md`.
 | `sshd/50-hlctrl.conf` | The `Match User hlctrl` block: `ForceCommand /usr/local/libexec/hlctrl-priv relay`, TCP and stream-local forwarding, tunnels, X11 and agent forwarding off, `PermitOpen none`, `PermitListen none`, no TTY, no user rc. Nothing outside the block changes, so other users keep their forwarding. The Nix module and the Ansible role substitute the binary path. |
 | `ansible/hlctrl-priv/` | The Ubuntu role. Variables: `ansible/hlctrl-priv/README.md`. |
 | `ansible/deploy.yml`, `ansible/inventory/`, `ansible/ansible.cfg` | The deployment of the role to the owner's Ubuntu nodes (charlie, alpha): inventory, settings in `inventory/group_vars/hlctrl_nodes.yml`, and a playbook that reads the private values from 1Password at run time. |
+| `ansible/update-binary.yml`, `ansible/update-binary.sh` | Binary-only update of the helper on those nodes (see Updating the helper binary). |
 | `nodes/<node>/policy.toml` | Each node's policy: its root, `fs` rules and redaction. `[bind]` carries no grants; `hlctrl policy audit` fills it. |
 | `nodes/hlctrl_key.pub` | The controller's public key, installed for `hlctrl` on every node. |
 | `../flake.nix` | `packages.x86_64-linux.hlctrl-priv` (built from source with the toolchain in `rust-toolchain.toml`) and `nixosModules.hlctrl-priv`. |
@@ -114,7 +115,8 @@ https://git.example.org/api/packages/stonefish/generic/hlctrl-priv/<version>/hlc
 `ansible/deploy.yml` applies the role to the `hlctrl_nodes` group of `ansible/inventory/`.
 The settings are in `ansible/inventory/group_vars/hlctrl_nodes.yml`:
 
-- `hlctrl_priv_version` (default `0.3.0`; override with `-e hlctrl_priv_version=X.Y.Z`). The
+- `hlctrl_priv_version`: the pinned release `deploy.yml` installs (currently `0.3.4`;
+  override with `-e hlctrl_priv_version=X.Y.Z`). `update-binary.sh` overrides it. The
   checksum is read from the release's published `.sha256` file at run time.
 - `hlctrl_priv_uid`: 950, the uid and gid of `hlctrl`, equal to `peer_uid` in each policy. The
   playbook refuses to run on a node where another account holds 950.
@@ -134,6 +136,53 @@ ansible-playbook -i packaging/ansible/inventory packaging/ansible/deploy.yml --a
 ```
 
 `--limit charlie` deploys one node.
+
+### Updating the helper binary
+
+`ansible/update-binary.sh` replaces the binary on charlie and alpha and touches nothing else
+(no policy, sshd, unit or key changes). It runs `ansible/update-binary.yml`, which reads the
+same 1Password registry token as `deploy.yml`, so the `op` CLI must be signed in. From the
+repository root:
+
+```bash
+packaging/ansible/update-binary.sh --check --diff   # preview
+packaging/ansible/update-binary.sh                  # roll the latest published release
+packaging/ansible/update-binary.sh --version 0.3.6 --limit charlie
+```
+
+The version is the highest `X.Y.Z` published as generic package `hlctrl-priv`, or
+`--version`. It is passed as `-e hlctrl_priv_version=`, so it overrides the pin in
+`group_vars/hlctrl_nodes.yml`, which only `deploy.yml` uses. On each node the play downloads
+the release next to the installed binary (checksum from the published `.sha256` file), runs
+it with `--version` and `check-policy /etc/hlctrl/policy.toml` against the node's installed
+policy, copies the current binary to `hlctrl-priv.prev` in the same directory, and renames
+the new file over the old one. A node already at the version is skipped. The play prints
+each node's version before and after. The relay is the same binary, so the checks run
+before the rename: a binary that does not run or rejects the policy never replaces the
+working one.
+
+The helper is one process per connection, so the new binary serves the next connection;
+nothing is restarted.
+
+Afterwards the script runs `hlctrl privileges --check --all-nodes` (or prints it when
+`hlctrl` is not on PATH), which shows each helper's version against the controller's.
+
+**Rollback.** Re-run with the previous release (`--version X.Y.Z`), or on the node as root
+`mv -f /usr/local/libexec/hlctrl-priv.prev /usr/local/libexec/hlctrl-priv`. If the
+controller is locked out, log in over ssh as the admin user (`stonefish`, not `hlctrl`)
+and do the latter.
+
+**delta** (NixOS) is not covered: it updates with `nix flake update homelab-ctrl` in
+`nix-config` and a rebuild.
+
+**Ship order.** When deploying a new server release, roll the helpers with
+`update-binary.sh`, then check `hlctrl privileges --check --all-nodes`; it lists the ops whose
+schemas differ from the controller's, marking the ones the controller refuses (§4.6 of
+`docs/decisions/node-privileged-helper.md`), and the helper version beside the controller's.
+A running controller does not need a reconnect to pick up an updated helper: a call it
+would refuse re-fetches `meta.hello` first (at most once per ten seconds per node). A lock
+session already open keeps the hello it opened with, as its connection keeps the old helper
+process; the next session picks up the new one.
 
 ## Binary
 
