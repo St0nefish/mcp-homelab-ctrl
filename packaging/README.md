@@ -148,6 +148,7 @@ repository root:
 packaging/ansible/update-binary.sh --check --diff   # preview
 packaging/ansible/update-binary.sh                  # roll the latest published release
 packaging/ansible/update-binary.sh --version 0.3.6 --limit charlie
+packaging/ansible/update-binary.sh --no-become-pass   # nodes with passwordless sudo
 ```
 
 The version is the highest `X.Y.Z` published as generic package `hlctrl-priv`, or

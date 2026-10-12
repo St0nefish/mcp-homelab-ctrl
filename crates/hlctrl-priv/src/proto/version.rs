@@ -71,13 +71,27 @@ pub struct OpSchemaMismatch {
     pub refused: bool,
 }
 
+impl OpSchemaMismatch {
+    /// Which of the op's schemas differ, as text: `params`, `result` or
+    /// `params and result`.
+    pub fn schema_parts(&self) -> &'static str {
+        schema_parts(self.params, self.result)
+    }
+}
+
+/// Which schemas differ, as text: `params`, `result` or `params and result`.
+/// Shared by [`OpSchemaMismatch`] and the client's refusal error.
+pub fn schema_parts(params: bool, result: bool) -> &'static str {
+    match (params, result) {
+        (true, true) => "params and result",
+        (true, false) => "params",
+        _ => "result",
+    }
+}
+
 impl std::fmt::Display for OpSchemaMismatch {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let parts = match (self.params, self.result) {
-            (true, true) => "params, result",
-            (true, false) => "params",
-            _ => "result",
-        };
+        let parts = self.schema_parts();
         let verdict = if self.refused { "refused" } else { "warned" };
         write!(f, "{} ({parts}; {verdict})", self.op.as_str())
     }
