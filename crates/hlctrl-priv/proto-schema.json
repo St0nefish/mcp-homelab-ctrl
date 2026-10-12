@@ -3633,6 +3633,25 @@
           "helper_version": {
             "type": "string"
           },
+          "op_digests": {
+            "additionalProperties": {
+              "properties": {
+                "params": {
+                  "type": "string"
+                },
+                "result": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "params",
+                "result"
+              ],
+              "type": "object"
+            },
+            "default": {},
+            "type": "object"
+          },
           "ops": {
             "items": {
               "type": "string"

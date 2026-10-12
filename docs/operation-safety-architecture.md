@@ -962,7 +962,8 @@ state under `/proc/fs/nfsd/clients`, every process's `ns/mnt`, `cwd`, `root` and
 
 **What the helper requires of a node**, and how `hlctrl privileges --check`
 verifies it (`meta.hello`: reachability, helper and protocol version, platform,
-features, policy digest, ops the controller uses that the helper lacks), is in
+features, policy digest, ops the controller uses that the helper lacks, ops whose
+params or result schema digests differ from the controller's), is in
 `docs/filesystem-privileges.md`.
 
 ---

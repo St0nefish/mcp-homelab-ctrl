@@ -34,6 +34,7 @@ use std::sync::{Arc, Mutex};
 use hlctrl_priv::ops::{Runtime, RuntimePolicySource, register_all};
 use hlctrl_priv::policy::schema::{FsSection, RootEntry};
 use hlctrl_priv::proto::HelperError;
+use hlctrl_priv::proto::digest::OpDigest;
 use hlctrl_priv::proto::method::Method;
 use hlctrl_priv::proto::ops::{
     Features, LockSessionParams, LockSessionResult, MetaPolicyGet, NoParams, Op, Platform,
@@ -92,6 +93,8 @@ struct Inner {
     session_error: Mutex<Option<HelperError>>,
     /// The digest `meta.hello` reports: the canned policy's.
     policy_digest: Mutex<Option<String>>,
+    /// What `meta.hello` reports as `op_digests`, when not this build's own.
+    op_digests: Mutex<Option<BTreeMap<String, OpDigest>>>,
     /// One transport per host, so the hello and policy caches live as long
     /// as the fake, as they live as long as a pooled session.
     transports: Mutex<HashMap<String, Arc<dyn PrivTransport>>>,
@@ -183,6 +186,20 @@ impl FakeHelper {
         self
     }
 
+    /// Report `digests` as `meta.hello`'s `op_digests`, standing in for a
+    /// helper of another build (an empty map: one that reports none).
+    ///
+    /// Every connection opened after the call is served with them, as a
+    /// replaced helper binary serves every connection after the swap. A
+    /// host's cached hello does not change with it: a client sees the new
+    /// digests only when it fetches `meta.hello` again — the first call on
+    /// that host, every [`PrivClient::policy`], or the re-fetch before a
+    /// refusal (see [`crate::priv_client::HelloCell`]).
+    pub fn with_op_digests(&self, digests: BTreeMap<String, OpDigest>) -> &Self {
+        *self.inner.op_digests.lock().unwrap() = Some(digests);
+        self
+    }
+
     /// Refuse every `lock.session` with `e` (e.g. `locked`).
     pub fn fail_sessions(&self, e: HelperError) -> &Self {
         *self.inner.session_error.lock().unwrap() = Some(e);
@@ -271,7 +288,8 @@ impl FakeHelper {
             }),
         };
         let features = *self.inner.features.lock().unwrap();
-        Server::new(
+        let op_digests = self.inner.op_digests.lock().unwrap().clone();
+        let server = Server::new(
             policy,
             Box::new(StaticHost {
                 platform: Platform::Debian,
@@ -283,7 +301,11 @@ impl FakeHelper {
             rec: rec.clone(),
             runtime: rt,
         }))
-        .with_log(Box::new(Log(rec)))
+        .with_log(Box::new(Log(rec)));
+        match op_digests {
+            Some(d) => server.with_op_digests(d),
+            None => server,
+        }
     }
 }
 
@@ -540,6 +562,7 @@ mod tests {
     use crate::fs::guard::{Operation, Target};
     use crate::fs::path::NormPath;
     use hlctrl_priv::proto::ErrorKind;
+    use hlctrl_priv::proto::docker_ops::DockerImageLs;
     use hlctrl_priv::proto::fs_ops::{PathStat, PathStatParams};
 
     #[tokio::test]
@@ -615,6 +638,200 @@ mod tests {
         assert_eq!(p.digest(), "sha256:two");
         assert_eq!(p.policy().redact().len(), 1);
         assert_eq!(h.calls_of(Method::MetaPolicyGet).len(), 2);
+    }
+
+    fn hellos(h: &FakeHelper) -> usize {
+        h.logged().iter().filter(|c| c.op == "meta.hello").count()
+    }
+
+    /// This build's digests with `op`'s params digest replaced.
+    fn digests_with_other_params(op: Method) -> BTreeMap<String, OpDigest> {
+        let mut d = hlctrl_priv::proto::digest::op_digests().clone();
+        d.get_mut(op.as_str()).unwrap().params = "0".repeat(64);
+        d
+    }
+
+    /// A helper serving `docker.image_ls`, reporting `digests`.
+    fn image_ls_helper(digests: BTreeMap<String, OpDigest>) -> FakeHelper {
+        let h = FakeHelper::new();
+        h.on::<DockerImageLs, _>(|_| Ok(vec![]));
+        h.with_op_digests(digests);
+        h
+    }
+
+    /// A refused op re-fetches `meta.hello` once before refusing, so a node
+    /// whose helper binary was replaced recovers on the next call, over the
+    /// same pooled session; a refusal that stands costs exactly one re-fetch.
+    #[tokio::test]
+    async fn a_stale_refusal_recovers_once_the_helper_is_fixed() {
+        let h = image_ls_helper(digests_with_other_params(Method::DockerImageLs));
+        let c = h
+            .client("charlie")
+            .with_hello_refresh_interval(std::time::Duration::ZERO);
+        let err = c.call::<DockerImageLs>(&NoParams {}).await.unwrap_err();
+        assert!(
+            matches!(err, crate::HlError::HelperSchemaMismatch { .. }),
+            "{err:?}"
+        );
+        assert_eq!(hellos(&h), 2, "the first hello and one re-fetch");
+        assert!(h.calls_of(Method::DockerImageLs).is_empty(), "nothing sent");
+
+        // The binary is replaced; the pooled session (the cache) is not.
+        h.with_op_digests(hlctrl_priv::proto::digest::op_digests().clone());
+        c.call::<DockerImageLs>(&NoParams {}).await.unwrap();
+        assert_eq!(hellos(&h), 3, "one re-fetch found it fixed");
+        assert_eq!(h.calls_of(Method::DockerImageLs).len(), 1);
+
+        // Matching digests: no hello at all.
+        c.call::<DockerImageLs>(&NoParams {}).await.unwrap();
+        h.client("charlie")
+            .call::<DockerImageLs>(&NoParams {})
+            .await
+            .unwrap();
+        assert_eq!(hellos(&h), 3, "a cleared op re-fetches nothing");
+    }
+
+    /// Open a session on `c` holding one project lock.
+    async fn open_session(c: &PrivClient) -> crate::priv_client::PrivSession {
+        use hlctrl_priv::proto::ops::{Holder, HolderTool, LockKey, LockKind, LockMode};
+        let key = LockKey {
+            kind: LockKind::Project,
+            name: "web".into(),
+            mode: LockMode::Ex,
+        };
+        let holder = Holder {
+            tool: HolderTool::Cli,
+            op: "test".into(),
+            reason: None,
+        };
+        c.session(vec![key], 0, holder).await.unwrap()
+    }
+
+    /// A session is bound to the hello current when it opened: its
+    /// connection is served by the helper process started for it, so a
+    /// refused op stays refused for the session's life — re-fetching no
+    /// hello and opening no connection — and the session stays usable for
+    /// other ops. A session opened after the helper is fixed is cleared.
+    #[tokio::test]
+    async fn a_session_is_bound_to_the_hello_it_opened_with() {
+        use hlctrl_priv::proto::docker_ops::{DfResult, DockerDf};
+        let h = image_ls_helper(digests_with_other_params(Method::DockerImageLs));
+        h.on::<DockerDf, _>(|_| Ok(DfResult::default()));
+        let c = h
+            .client("charlie")
+            .with_hello_refresh_interval(std::time::Duration::ZERO);
+        let mut s = open_session(&c).await;
+        let before = h.logged().len();
+        let refused = |e: crate::HlError| {
+            assert!(
+                matches!(
+                    e,
+                    crate::HlError::HelperSchemaMismatch {
+                        op: Method::DockerImageLs,
+                        ..
+                    }
+                ),
+                "{e:?}"
+            );
+        };
+        refused(s.call::<DockerImageLs>(&NoParams {}).await.unwrap_err());
+
+        // The binary is replaced under the open session.
+        h.with_op_digests(hlctrl_priv::proto::digest::op_digests().clone());
+        refused(s.call::<DockerImageLs>(&NoParams {}).await.unwrap_err());
+        assert_eq!(
+            h.logged().len(),
+            before,
+            "no hello re-fetch, no request on any connection"
+        );
+        assert!(h.calls_of(Method::DockerImageLs).is_empty(), "nothing sent");
+        s.call::<DockerDf>(&NoParams {}).await.unwrap();
+        assert!(h.calls_of(Method::DockerDf)[0].in_session);
+        drop(s);
+
+        let mut s = open_session(&c).await;
+        s.call::<DockerImageLs>(&NoParams {}).await.unwrap();
+        assert!(h.calls_of(Method::DockerImageLs)[0].in_session);
+    }
+
+    /// A session opened while the pooled hello refuses an op (here not
+    /// `lock.session` itself) re-fetches `meta.hello` before it opens its
+    /// own connection, and is bound to the fresh hello.
+    #[tokio::test]
+    async fn a_session_open_revalidates_a_stale_hello_first() {
+        let h = image_ls_helper(digests_with_other_params(Method::DockerImageLs));
+        let c = h
+            .client("charlie")
+            .with_hello_refresh_interval(std::time::Duration::ZERO);
+        c.call::<DockerImageLs>(&NoParams {}).await.unwrap_err();
+        assert_eq!(hellos(&h), 2);
+        h.with_op_digests(hlctrl_priv::proto::digest::op_digests().clone());
+
+        let n = h.logged().len();
+        let mut s = open_session(&c).await;
+        let ops: Vec<String> = h.logged()[n..].iter().map(|l| l.op.clone()).collect();
+        assert_eq!(ops, ["meta.hello", "lock.session"], "fetched, then opened");
+        s.call::<DockerImageLs>(&NoParams {}).await.unwrap();
+        assert_eq!(hellos(&h), 3, "the session's call fetched nothing");
+
+        // A pooled hello that refuses nothing is not re-fetched.
+        drop(s);
+        open_session(&c).await;
+        assert_eq!(hellos(&h), 3);
+    }
+
+    /// A hello without digests checks nothing, so a call re-fetches it (once)
+    /// and is checked as soon as the helper reports digests.
+    #[tokio::test]
+    async fn a_hello_without_digests_is_revalidated() {
+        let h = image_ls_helper(BTreeMap::new());
+        let c = h
+            .client("charlie")
+            .with_hello_refresh_interval(std::time::Duration::ZERO);
+        c.call::<DockerImageLs>(&NoParams {}).await.unwrap();
+        assert_eq!(hellos(&h), 2, "the first hello and one re-fetch");
+        h.with_op_digests(digests_with_other_params(Method::DockerImageLs));
+        let err = c.call::<DockerImageLs>(&NoParams {}).await.unwrap_err();
+        assert!(
+            matches!(err, crate::HlError::HelperSchemaMismatch { .. }),
+            "{err:?}"
+        );
+        assert_eq!(hellos(&h), 3);
+        assert_eq!(h.calls_of(Method::DockerImageLs).len(), 1);
+    }
+
+    /// Within the refresh interval, a refused call is refused against the
+    /// cached hello without fetching it again.
+    #[tokio::test]
+    async fn refusals_within_the_interval_fetch_nothing() {
+        let h = image_ls_helper(digests_with_other_params(Method::DockerImageLs));
+        let c = h.client("charlie");
+        for _ in 0..3 {
+            let err = c.call::<DockerImageLs>(&NoParams {}).await.unwrap_err();
+            assert!(
+                matches!(err, crate::HlError::HelperSchemaMismatch { .. }),
+                "{err:?}"
+            );
+        }
+        assert_eq!(hellos(&h), 1);
+    }
+
+    /// `policy()` replaces the cached hello with the one it fetched, so an
+    /// op refused against the old helper is cleared without a re-fetch.
+    #[tokio::test]
+    async fn policy_replaces_the_cached_hello() {
+        let h = image_ls_helper(digests_with_other_params(Method::DockerImageLs));
+        h.with_policy(policy(
+            &[("docker", "/fast/docker", true)],
+            FsSection::default(),
+        ));
+        let c = h.client("charlie");
+        c.call::<DockerImageLs>(&NoParams {}).await.unwrap_err();
+        h.with_op_digests(hlctrl_priv::proto::digest::op_digests().clone());
+        c.policy().await.unwrap();
+        let n = hellos(&h);
+        c.call::<DockerImageLs>(&NoParams {}).await.unwrap();
+        assert_eq!(hellos(&h), n, "the policy's hello cleared it");
     }
 
     /// A root run names a valid non-root peer; everyone else names itself.

@@ -338,6 +338,16 @@ fn hello_reports_everything() {
     assert!(ops.contains(&"file.write"));
     assert!(!ops.contains(&"lock.session"), "no opener, no sessions");
     assert!(!ops.contains(&"zfs.pools"));
+    // One digest pair per served op, this build's own.
+    let digests = r["op_digests"].as_object().unwrap();
+    let mut served: Vec<&str> = digests.keys().map(String::as_str).collect();
+    served.sort_unstable();
+    let mut listed = ops.clone();
+    listed.sort_unstable();
+    assert_eq!(served, listed);
+    let own = hlctrl_priv::proto::digest::op_digest(hlctrl_priv::proto::Method::FileWrite).unwrap();
+    assert_eq!(digests["file.write"]["params"], own.params.as_str());
+    assert_eq!(digests["file.write"]["result"], own.result.as_str());
 }
 
 #[test]

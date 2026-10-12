@@ -3,6 +3,7 @@
 //! test process, so the helper sees the test's own uid.
 
 use std::any::Any;
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::sync::Arc;
@@ -11,8 +12,9 @@ use std::time::Duration;
 
 use hlctrl_core::HlError;
 use hlctrl_core::priv_client::{
-    ChannelEnd, ConnectFn, HelperConn, PrivClient, PrivTransport, StreamBuffers,
+    ChannelEnd, ConnectFn, HelloInfo, HelperConn, PrivClient, PrivTransport, StreamBuffers,
 };
+use hlctrl_priv::proto::digest::{OpDigest, op_digests};
 use hlctrl_priv::proto::frame::limits;
 use hlctrl_priv::proto::method::Method;
 use hlctrl_priv::proto::ops::{
@@ -20,7 +22,7 @@ use hlctrl_priv::proto::ops::{
     LockSessionResult, MetaHello, MetaPolicyGet, NoParams, Op, Platform,
 };
 use hlctrl_priv::proto::stream::{STREAM_ERR, STREAM_OUT, StreamIn};
-use hlctrl_priv::proto::version::{BUILD_VERSION, VersionSkew};
+use hlctrl_priv::proto::version::{BUILD_VERSION, PROTOCOL_RANGE, VersionSkew};
 use hlctrl_priv::proto::{self, ErrorKind, HelperError};
 use hlctrl_priv::server::{
     CallContext, Dispatcher, NoLog, Server, SessionGuard, SessionOpener, StaticHost, StaticPolicy,
@@ -119,7 +121,11 @@ fn own_uid() -> u32 {
     peer_cred(&a).unwrap().uid
 }
 
-fn make_server(peer_uid: u32, dropped: Arc<AtomicBool>) -> Server {
+fn make_server(
+    peer_uid: u32,
+    dropped: Arc<AtomicBool>,
+    digests: Option<BTreeMap<String, OpDigest>>,
+) -> Server {
     let mut d = Dispatcher::new();
     d.register::<Echo, _>(|ctx, p| {
         let bytes = ctx.read_input(&p.content)?;
@@ -138,7 +144,7 @@ fn make_server(peer_uid: u32, dropped: Arc<AtomicBool>) -> Server {
             });
         Ok(json!({ "calls": calls }))
     });
-    Server::new(
+    let server = Server::new(
         Box::new(StaticPolicy {
             peer_uid,
             digest: "sha256:abc".into(),
@@ -150,7 +156,11 @@ fn make_server(peer_uid: u32, dropped: Arc<AtomicBool>) -> Server {
         d,
     )
     .with_sessions(Box::new(Opener(dropped)))
-    .with_log(Box::new(NoLog))
+    .with_log(Box::new(NoLog));
+    match digests {
+        Some(d) => server.with_op_digests(d),
+        None => server,
+    }
 }
 
 fn tokio_stream(c: StdUnixStream) -> std::io::Result<tokio::net::UnixStream> {
@@ -174,13 +184,19 @@ impl InProcess {
 /// server. Clients built on the same transport share its hello cache, as
 /// clients of one pooled session do.
 fn in_process(peer_uid: u32) -> InProcess {
+    in_process_with(peer_uid, None)
+}
+
+/// As [`in_process`], with the helper's `meta.hello` reporting `digests` as
+/// its `op_digests` (`None`: this build's own).
+fn in_process_with(peer_uid: u32, digests: Option<BTreeMap<String, OpDigest>>) -> InProcess {
     let conns = Arc::new(AtomicUsize::new(0));
     let dropped = Arc::new(AtomicBool::new(false));
     let (c2, d2) = (conns.clone(), dropped.clone());
     let transport: Arc<dyn PrivTransport> = Arc::new(ConnectFn::new(move || {
         c2.fetch_add(1, Ordering::SeqCst);
         let (client, srv) = StdUnixStream::pair()?;
-        let server = make_server(peer_uid, d2.clone());
+        let server = make_server(peer_uid, d2.clone(), digests.clone());
         std::thread::spawn(move || {
             let write = srv.try_clone().unwrap();
             server.serve(srv, write);
@@ -194,15 +210,46 @@ fn in_process(peer_uid: u32) -> InProcess {
     }
 }
 
-/// A client talking to a scripted peer: `script` gets the server end.
+/// A client talking to a scripted peer: `script` gets the server end of
+/// every connection. The session's hello cache is filled with a hello of
+/// this build, so the script sees only the calls the test makes.
 fn scripted(script: impl Fn(StdUnixStream) + Send + Sync + Clone + 'static) -> PrivClient {
-    let transport: Arc<dyn PrivTransport> = Arc::new(ConnectFn::new(move || {
+    let transport = scripted_transport(script);
+    let cell = futures::FutureExt::now_or_never(transport.hello_cache())
+        .expect("ConnectFn's cache is ready")
+        .unwrap();
+    cell.set(Arc::new(HelloInfo::new(own_hello())));
+    PrivClient::new("node1", transport)
+}
+
+/// A client talking to a scripted peer that also answers `meta.hello`.
+fn scripted_hello(script: impl Fn(StdUnixStream) + Send + Sync + Clone + 'static) -> PrivClient {
+    PrivClient::new("node1", scripted_transport(script))
+}
+
+fn scripted_transport(
+    script: impl Fn(StdUnixStream) + Send + Sync + Clone + 'static,
+) -> Arc<dyn PrivTransport> {
+    Arc::new(ConnectFn::new(move || {
         let (client, srv) = StdUnixStream::pair()?;
         let script = script.clone();
         std::thread::spawn(move || script(srv));
         tokio_stream(client)
-    }));
-    PrivClient::new("node1", transport)
+    }))
+}
+
+/// The hello a helper of this very build serving the whole catalogue gives.
+fn own_hello() -> hlctrl_priv::proto::ops::HelloResult {
+    hlctrl_priv::proto::ops::HelloResult {
+        protocol: PROTOCOL_RANGE,
+        helper_version: BUILD_VERSION.into(),
+        platform: Platform::Debian,
+        ops: Method::ALL.iter().map(|m| m.as_str().to_string()).collect(),
+        features: Features::default(),
+        policy_digest: "sha256:00".into(),
+        peer_uid: 991,
+        op_digests: op_digests().clone(),
+    }
 }
 
 fn read_request_line(s: &mut StdUnixStream) -> Value {
@@ -272,7 +319,7 @@ async fn hello_round_trips_and_is_cached_per_session() {
 
 #[tokio::test]
 async fn version_skew_warns_and_proceeds() {
-    let client = scripted(|mut s| {
+    let client = scripted_hello(|mut s| {
         let req = read_request_line(&mut s);
         send_json(
             &mut s,
@@ -285,9 +332,11 @@ async fn version_skew_warns_and_proceeds() {
     });
     let info = client.hello().await.expect("skew never refuses");
     assert_eq!(info.hello.platform, Platform::Nixos);
-    // The protocol is out of range and every catalogue op but `meta.hello`
-    // is missing; the build difference (99.0.0) is not itself a skew.
-    assert_eq!(info.skew.len(), 2, "{:?}", info.skew);
+    // The protocol is out of range, every catalogue op but `meta.hello` is
+    // missing and there are no digests; the build difference (99.0.0) is not
+    // itself a skew.
+    assert_eq!(info.skew.len(), 3, "{:?}", info.skew);
+    assert_eq!(info.skew[2], VersionSkew::NoDigests);
     assert!(matches!(
         info.skew[0],
         VersionSkew::Protocol { client: 2, .. }
@@ -301,11 +350,13 @@ async fn version_skew_warns_and_proceeds() {
     }
 }
 
-/// The same protocol and every op from a different build: no skew at all.
+/// The same protocol, every op and the same schemas from a different build:
+/// no skew at all.
 #[tokio::test]
 async fn a_build_difference_alone_is_not_skew() {
     let ops: Vec<&str> = Method::ALL.iter().map(|m| m.as_str()).collect();
-    let client = scripted(move |mut s| {
+    let digests = serde_json::to_value(op_digests()).unwrap();
+    let client = scripted_hello(move |mut s| {
         let req = read_request_line(&mut s);
         send_json(
             &mut s,
@@ -313,7 +364,7 @@ async fn a_build_difference_alone_is_not_skew() {
             "protocol": {"min": 2, "max": 2}, "helper_version": "99.0.0",
             "platform": "debian", "ops": ops,
             "features": {"zfs": true, "btrfs": false, "docker": true, "nfsd_unlock": false},
-            "policy_digest": "sha256:00", "peer_uid": 991}}),
+            "policy_digest": "sha256:00", "peer_uid": 991, "op_digests": digests}}),
         );
     });
     let info = client.hello().await.expect("hello");
@@ -477,7 +528,7 @@ async fn unauthorized_reaches_a_client_that_wrote_first() {
     let dropped = Arc::new(AtomicBool::new(false));
     let transport: Arc<dyn PrivTransport> = Arc::new(ConnectFn::new(move || {
         let (client, srv) = StdUnixStream::pair()?;
-        let server = make_server(me + 1, dropped.clone());
+        let server = make_server(me + 1, dropped.clone(), None);
         std::thread::spawn(move || {
             // Serve only once the client's request is waiting unread.
             std::thread::sleep(std::time::Duration::from_millis(100));
@@ -790,7 +841,9 @@ async fn session_reuses_one_connection_and_ends_on_drop() {
     assert!(matches!(err, HlError::Denied { .. }), "{err:?}");
     let r = session.call::<Count>(&NoParams {}).await.unwrap();
     assert_eq!(r["calls"], 4);
-    assert_eq!(ip.conns.load(Ordering::SeqCst), 1);
+    // One connection for the hello (once per pooled session), one for the
+    // whole session.
+    assert_eq!(ip.conns.load(Ordering::SeqCst), 2);
 
     drop(session);
     for _ in 0..100 {
@@ -958,4 +1011,124 @@ async fn a_null_id_error_on_the_nth_call_breaks_the_session() {
         Some(ErrorKind::Protocol),
         "the session is closed: {err:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// schema digests (§4.6)
+// ---------------------------------------------------------------------------
+
+/// This build's digests with `op`'s params digest replaced: a helper whose
+/// `op` takes params this client does not send the same way.
+fn digests_with_other_params(op: Method) -> BTreeMap<String, OpDigest> {
+    let mut d = op_digests().clone();
+    d.get_mut(op.as_str()).unwrap().params = "0".repeat(64);
+    d
+}
+
+/// A differing params digest refuses that op, typed and before anything is
+/// sent; an op whose digests match is unaffected, in or out of a session.
+#[tokio::test]
+async fn an_op_with_differing_params_is_refused_before_sending() {
+    let ip = in_process_with(own_uid(), Some(digests_with_other_params(Method::PathStat)));
+    let client = ip.client();
+    let err = client.call::<Count>(&NoParams {}).await.unwrap_err();
+    match &err {
+        HlError::HelperSchemaMismatch {
+            node,
+            op,
+            helper_version,
+            client_version,
+            params,
+            result,
+        } => {
+            assert_eq!(node, "node1");
+            assert_eq!(*op, Method::PathStat);
+            assert_eq!(helper_version, BUILD_VERSION);
+            assert_eq!(client_version, BUILD_VERSION);
+            assert!(*params);
+            assert!(!*result);
+        }
+        other => panic!("expected HelperSchemaMismatch, got {other:?}"),
+    }
+    assert_eq!(
+        hlctrl_core::error::envelope(&err)["error"],
+        "helper_schema_mismatch"
+    );
+    assert_eq!(
+        ip.conns.load(Ordering::SeqCst),
+        1,
+        "only the hello connected; the refused call sent nothing"
+    );
+    let info = client.hello().await.unwrap();
+    assert_eq!(
+        info.refusal(Method::PathStat).map(|m| m.op),
+        Some(Method::PathStat)
+    );
+    assert!(info.refusal(Method::FileWrite).is_none());
+
+    // An op whose digests match still works.
+    let mut input: &[u8] = b"hello";
+    let mut sink = StreamBuffers::default();
+    let r = client
+        .call_streaming::<Echo>(
+            &EchoParams {
+                content: StreamIn::for_bytes(b"hello"),
+            },
+            Some(&mut input),
+            &mut sink,
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.len, 5);
+
+    // Inside a session too: refused without breaking it.
+    let mut session = client.session(vec![key()], 0, holder()).await.unwrap();
+    let err = session.call::<Count>(&NoParams {}).await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            HlError::HelperSchemaMismatch {
+                op: Method::PathStat,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    let mut input: &[u8] = b"abc";
+    let r = session
+        .call_streaming::<Echo>(
+            &EchoParams {
+                content: StreamIn::for_bytes(b"abc"),
+            },
+            Some(&mut input),
+            &mut sink,
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.len, 3, "the session is still usable");
+}
+
+/// A helper whose hello carries no digests: a `NoDigests` warning, and calls
+/// proceed unchecked.
+#[tokio::test]
+async fn a_hello_without_digests_warns_and_calls_proceed() {
+    let ip = in_process_with(own_uid(), Some(BTreeMap::new()));
+    let client = ip.client();
+    let info = client.hello().await.unwrap();
+    assert!(info.hello.op_digests.is_empty());
+    assert!(
+        info.skew.contains(&VersionSkew::NoDigests),
+        "{:?}",
+        info.skew
+    );
+    assert!(
+        !info
+            .skew
+            .iter()
+            .any(|s| matches!(s, VersionSkew::SchemaMismatch { .. })),
+        "{:?}",
+        info.skew
+    );
+    let r = client.call::<Count>(&NoParams {}).await.unwrap();
+    assert_eq!(r["calls"], Value::Null, "outside a session");
 }

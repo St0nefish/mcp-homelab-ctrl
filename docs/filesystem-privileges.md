@@ -264,7 +264,7 @@ Table output, one line per node:
 
 ```text
 <node> (<host>): helper <version>[ (client <version>)], protocol <min>-<max>, <n> ops, policy sha256:<hex>
-  warning: <incompatibility: protocol out of range, or the ops the helper does not serve>
+  warning: <incompatibility: protocol out of range, the ops the helper does not serve, no op schema digests, or the ops whose schemas differ>
 <node> (<host>): <error code>: <message>
 <node> (<host>): skipped: helper: false
 ```
@@ -274,7 +274,13 @@ difference is informational, not a warning.
 
 `--json` prints `{user, nodes: [...]}`: for an answering node `{node, host, status: "ok",
 helper_version, client_version, protocol: {min, max}, ops: <count>, policy_digest,
-warnings: [...]}`, where `warnings` holds only the incompatibilities; for one that did not,
+op_digests: <bool>, schema_mismatch: [{op, params, result, refused}], refused_ops: [...],
+warnings: [...]}`, where `warnings` holds only the incompatibilities, `op_digests` is whether
+the helper's `meta.hello` reports op schema digests, `schema_mismatch` lists the ops whose
+params and/or result schema digests differ from this client's, and `refused_ops` names those
+the client refuses to call on that node (every call to one fails with
+`helper_schema_mismatch` before anything is sent; §4.6 of
+`docs/decisions/node-privileged-helper.md`); for one that did not,
 `{node, host, status: <error code>, message}`; for a node marked `helper: false` `{node,
 host, status: "skipped", reason: "helper: false"}`.
 
@@ -290,8 +296,11 @@ reports the policy digest. It does not verify: the sshd block's keywords, the
 `authorized_keys` options, the kernel version or sysctl (other than through the helper's
 startup refusals), program availability or the `meta.hello` feature flags (not printed), or
 the `/root/.docker/config.json` credentials. It compares the helper's `ops` with the
-client's catalogue and warns, by name, about any op the helper does not list; whether a
-listed op succeeds on the node is not checked. The Ansible role asserts the sshd keywords with
+client's catalogue and warns, by name, about any op the helper does not list, and compares
+each op's params and result schema digests with the client's and warns, by name, about each
+op that differs, marking the ones the client refuses (`nfsd.clients (params; refused)`); a
+refused op does not affect the exit status. Whether a listed op succeeds on the node is not
+checked. The Ansible role asserts the sshd keywords with
 `sshd -T` at install time.
 
 `hlctrl policy audit` drafts the `[bind]` section of a node's policy from what its projects

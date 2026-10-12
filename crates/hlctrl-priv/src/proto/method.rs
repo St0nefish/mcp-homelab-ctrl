@@ -106,6 +106,78 @@ methods! {
     ComposePs => "compose.ps",
 }
 
+impl Method {
+    /// Whether the op can change the node: write, remove, rename, create,
+    /// snapshot, destroy, run a command or a compose verb (§11). A read-only
+    /// op only reports. `lock.session` is read-only here: the locks it takes
+    /// live only as long as its connection, and nothing on the node outlives
+    /// it.
+    ///
+    /// The match is exhaustive, with no wildcard arm, so a new op cannot be
+    /// added without deciding which it is.
+    pub const fn is_mutating(self) -> bool {
+        match self {
+            Method::MetaHello
+            | Method::MetaPolicyGet
+            | Method::LockSession
+            | Method::LockStatus
+            | Method::PathResolve
+            | Method::PathStat
+            | Method::DirList
+            | Method::FileRead
+            | Method::SecretEnvKeys
+            | Method::ZfsPools
+            | Method::ZfsList
+            | Method::ZfsSnapshots
+            | Method::ZfsHolds
+            | Method::ZfsGet
+            | Method::ZfsResolvePath
+            | Method::ZfsDestroyKeys
+            | Method::BtrfsFilesystems
+            | Method::BtrfsUsage
+            | Method::BtrfsSubvolumes
+            | Method::BtrfsSubvolumeShow
+            | Method::ProcMounts
+            | Method::ProcMountHolders
+            | Method::NfsdClients
+            | Method::DockerPs
+            | Method::DockerContainerInspect
+            | Method::DockerImageInspect
+            | Method::DockerLogs
+            | Method::DockerImageLs
+            | Method::DockerDf
+            | Method::ComposeDiscover
+            | Method::ComposeLocate
+            | Method::ComposeConfig
+            | Method::ComposePs => false,
+            Method::DirCreate
+            | Method::DirRemove
+            | Method::FileWrite
+            | Method::FileAttrs
+            | Method::FileRemove
+            | Method::FileRename
+            | Method::SecretSet
+            | Method::SecretEnvSet
+            | Method::ZfsSnapshot
+            | Method::ZfsCreate
+            | Method::ZfsSet
+            | Method::ZfsInherit
+            | Method::ZfsShare
+            | Method::ZfsRollback
+            | Method::ZfsDestroySnapshot
+            | Method::ZfsRelease
+            | Method::ZfsUnshare
+            | Method::ZfsUnmount
+            | Method::ZfsDestroy
+            | Method::BtrfsSnapshot
+            | Method::NfsdUnlockFilesystem
+            | Method::DockerExec
+            | Method::DockerImagePrune
+            | Method::ComposeRun => true,
+        }
+    }
+}
+
 impl fmt::Display for Method {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
@@ -143,6 +215,39 @@ mod tests {
             "",
         ] {
             assert_eq!(Method::from_wire(near), None, "{near:?}");
+        }
+    }
+
+    /// Spot checks of the read-only / mutating split, one per family.
+    #[test]
+    fn mutating_ops_are_classified() {
+        for m in [
+            Method::MetaHello,
+            Method::LockSession,
+            Method::PathStat,
+            Method::FileRead,
+            Method::ZfsList,
+            Method::ZfsDestroyKeys,
+            Method::BtrfsUsage,
+            Method::NfsdClients,
+            Method::DockerPs,
+            Method::ComposeConfig,
+        ] {
+            assert!(!m.is_mutating(), "{m} is read-only");
+        }
+        for m in [
+            Method::FileWrite,
+            Method::FileAttrs,
+            Method::SecretSet,
+            Method::ZfsSnapshot,
+            Method::ZfsDestroy,
+            Method::BtrfsSnapshot,
+            Method::NfsdUnlockFilesystem,
+            Method::DockerExec,
+            Method::DockerImagePrune,
+            Method::ComposeRun,
+        ] {
+            assert!(m.is_mutating(), "{m} mutates");
         }
     }
 

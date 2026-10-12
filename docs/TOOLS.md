@@ -178,6 +178,13 @@ ten tools in Conventions). Tier is `base` for reads, `write` for the rest.
     not currently raised by any tool handler.
   - `unsupported_operation` (+`node`, `op`) — the node's privileged helper
     (`hlctrl-priv`) does not serve the operation `op`.
+  - `helper_schema_mismatch` (+`node`, `op`, `helper_version`,
+    `client_version`, `params`, `result`) — the server refused to call helper
+    op `op` on `node` because the helper's schema digests for it (reported in
+    its `meta.hello`) differ from the server's own: `params` is true when the
+    params schema differs, `result` when the result schema does. Nothing was
+    sent to the node. Other ops on that node are unaffected. Resolved by
+    running a helper and a server built from the same schema for that op.
   - `helper` (+`node`, `kind`, `code`, `data`) — any other failure reported by
     the node's privileged helper, or of the connection to it, kept whole:
     `kind` and `code` are the helper's error class and JSON-RPC code, `data`
@@ -1815,6 +1822,40 @@ Operations are keyed `<category>.<action>`. Defaults:
 - **Unknown keys are ignored, not parse errors** — `PolicyConfig` denies no
   unknown fields, so a policy file carrying keys this version does not read
   loads normally.
+
+### CLI state clone
+
+The `hlctrl-mcp` server never clones or pulls: its `HL_STATE_REPO` clone is
+operator-made and kept current by the push webhook. The standalone `hlctrl` CLI
+owns its own `homelab-state` clone, so inventory and changelog data change only
+through the tools.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `HL_STATE_REPO` | `$XDG_DATA_HOME/hlctrl/homelab-state`, else `~/.local/share/hlctrl/homelab-state` | Path of the clone. |
+| `HL_STATE_URL` | `ssh://git@git.example.org:222/stonefish/homelab-state.git` | Remote cloned when the path is missing (empty means the default). Anything `git clone` accepts, including a local path. |
+| `HL_STATE_SYNC` | `auto` when `HL_STATE_REPO` is unset, else `off` | `auto` or `off`, case-insensitive; empty means unset; any other value is a configuration error. `off` disables syncing everywhere; `auto` enables it even for an explicit `HL_STATE_REPO`. |
+
+- **Every command** other than `hlctrl state` syncs before loading the
+  inventory. A missing clone is created with `git clone --branch
+  <changelog branch>` (`HL_CHANGELOG_BRANCH`, default `master`); an existing
+  one is fast-forwarded with `git pull --ff-only`. A directory that exists, is
+  non-empty and is not a git clone is a configuration error.
+- **Freshness window.** A pull is skipped while `.git/FETCH_HEAD` is newer than
+  60 seconds, so back-to-back commands make no network calls. A fresh clone has
+  no `FETCH_HEAD`, so the next command pulls once.
+- **Offline behaviour is warn-only.** When the pull fails and a clone exists,
+  the command prints `warning: state repo not refreshed, using the local clone:
+  <reason>` on stderr and carries on with the local data. When no clone exists
+  and the clone fails, the command fails.
+- **`hlctrl state sync`** forces a pull regardless of the window and fails on
+  any error, including an unreachable remote. With `--output json` it prints
+  `{"status": "<outcome>"}`, where the outcome is `disabled` (syncing is off;
+  nothing touched), `cloned`, `updated`, `fresh` or `stale` (`stale` also
+  carries `reason`; `state sync` itself never reports `fresh` or `stale`).
+- **`hlctrl state path`** prints the resolved clone path and touches nothing.
+- Git runs with `GIT_TERMINAL_PROMPT=0`; authentication is the user's own
+  git/ssh configuration.
 
 ### Self identity
 

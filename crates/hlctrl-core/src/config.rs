@@ -520,6 +520,69 @@ mod tests {
     }
 
     #[test]
+    fn from_getter_state_url_defaults_and_overrides() {
+        let unset = HashMap::from([("HL_STATE_REPO", "/d")]);
+        let cfg = Config::from_getter(map_getter(unset)).expect("should succeed");
+        assert_eq!(cfg.state_url, DEFAULT_STATE_URL);
+
+        // An empty value is absent, as for the other path/URL variables.
+        let empty = HashMap::from([("HL_STATE_REPO", "/d"), ("HL_STATE_URL", "")]);
+        let cfg = Config::from_getter(map_getter(empty)).expect("should succeed");
+        assert_eq!(cfg.state_url, DEFAULT_STATE_URL);
+
+        let set = HashMap::from([("HL_STATE_REPO", "/d"), ("HL_STATE_URL", "/srv/origin.git")]);
+        let cfg = Config::from_getter(map_getter(set)).expect("should succeed");
+        assert_eq!(cfg.state_url, "/srv/origin.git");
+    }
+
+    #[test]
+    fn from_getter_state_sync_unset_follows_whether_the_path_is_explicit() {
+        let managed = HashMap::from([("HOME", "/h")]);
+        let cfg = Config::from_getter(map_getter(managed)).expect("should succeed");
+        assert!(cfg.state_sync);
+
+        let explicit = HashMap::from([("HL_STATE_REPO", "/d")]);
+        let cfg = Config::from_getter(map_getter(explicit)).expect("should succeed");
+        assert!(!cfg.state_sync);
+
+        // An empty HL_STATE_SYNC is the same as unset.
+        let empty_managed = HashMap::from([("HOME", "/h"), ("HL_STATE_SYNC", "")]);
+        let cfg = Config::from_getter(map_getter(empty_managed)).expect("should succeed");
+        assert!(cfg.state_sync);
+        let empty_explicit = HashMap::from([("HL_STATE_REPO", "/d"), ("HL_STATE_SYNC", "")]);
+        let cfg = Config::from_getter(map_getter(empty_explicit)).expect("should succeed");
+        assert!(!cfg.state_sync);
+    }
+
+    #[test]
+    fn from_getter_state_sync_off_wins_on_the_managed_path() {
+        let map = HashMap::from([("HOME", "/h"), ("HL_STATE_SYNC", "off")]);
+        let cfg = Config::from_getter(map_getter(map)).expect("should succeed");
+        assert!(!cfg.state_sync);
+    }
+
+    #[test]
+    fn from_getter_state_sync_auto_is_case_insensitive_and_needs_no_explicit_path() {
+        for v in ["auto", "AUTO", "Auto"] {
+            let map = HashMap::from([("HOME", "/h"), ("HL_STATE_SYNC", v)]);
+            let cfg = Config::from_getter(map_getter(map)).expect("should succeed");
+            assert!(cfg.state_sync, "{v}");
+        }
+    }
+
+    #[test]
+    fn from_getter_bad_state_sync_names_the_value() {
+        for v in ["on", "true", "0", " off"] {
+            let map = HashMap::from([("HOME", "/h"), ("HL_STATE_SYNC", v)]);
+            let err = Config::from_getter(map_getter(map)).expect_err("should fail");
+            assert!(
+                matches!(&err, HlError::Config(m) if m.contains("HL_STATE_SYNC") && m.contains(v.to_ascii_lowercase().as_str())),
+                "{v}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
     fn from_getter_bad_state_sync_returns_err() {
         let map = HashMap::from([("HL_STATE_REPO", "/d"), ("HL_STATE_SYNC", "maybe")]);
         let err = Config::from_getter(map_getter(map)).expect_err("should fail");

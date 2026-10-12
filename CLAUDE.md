@@ -27,11 +27,15 @@ shell-based `homelab-admin` repo.
   Compose surface: `hlctrl compose <up|down|pull|restart|stop|rebuild|rm|rmi|check>`,
   with single-service / `--node` / `--all-nodes` targeting and
   TUI (default) / `--json` (NDJSON) / `--no-tui` rendering. `hlctrl privileges
-  --check [--node X | --all-nodes]` calls `meta.hello` on each node's helper.
+  --check [--node X | --all-nodes]` calls `meta.hello` on each node's helper and
+  lists the ops whose request schema differs from this build's (per-op schema
+  digests; `PrivClient` refuses those ops until the helper is updated with
+  `packaging/ansible/update-binary.sh`).
   The CLI owns a `homelab-state` clone (`HL_STATE_REPO`, default under
-  `$XDG_DATA_HOME/hlctrl/`; `HL_STATE_URL`, `HL_STATE_SYNC=off`): it clones/pulls
-  before each command (`hlctrl_core::state`); `hlctrl state sync|path` for
-  scripts. Never edit that clone by hand; the server's clone is operator-made.
+  `$XDG_DATA_HOME/hlctrl/`; `HL_STATE_URL`; `HL_STATE_SYNC=auto|off`, unset =
+  sync only when `HL_STATE_REPO` is unset): it clones/pulls before each command
+  (`hlctrl_core::state`); `hlctrl state sync|path` for scripts. Never edit that
+  clone by hand; the server's clone is operator-made.
 - `crates/hlctrl-mcp` (bin `hlctrl-mcp`) — MCP server exposing homelab ops
   (inventory, discovery, deploys, changelog) to agents. See `docs/TOOLS.md`
   for the tool inventory (naming, auth tiers, error model).

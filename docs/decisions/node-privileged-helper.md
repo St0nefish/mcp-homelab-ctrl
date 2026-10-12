@@ -467,9 +467,11 @@ Every error carries `error.data.kind`. Each kind maps to exactly one `HlError` i
 client, at one conversion boundary, as `From<SshError>` does
 (`crates/hlctrl-core/src/error.rs`, `impl From<SshError> for HlError`).
 
-Two `HlError` variants are added:
+Three `HlError` variants carry helper failures:
 
 - `UnsupportedOperation { node, op }`;
+- `HelperSchemaMismatch { node, op, helper_version, client_version, params, result }` — raised
+  by the client, never sent by the helper: the op is refused because its schemas differ (§4.6);
 - `Helper { node, #[source] error: HelperError }`.
 
 `HelperError` holds the whole `{code, kind, message, data}`, so no kind is ever flattened to
@@ -530,7 +532,8 @@ context, source }`, §12.2). It never re-stringifies it.
 ```json
 {"protocol":{"min":2,"max":2},"helper_version":"X.Y.Z","platform":"debian|nixos",
  "ops":["meta.hello", "..."],"features":{"zfs":true,"btrfs":false,"docker":true,
- "nfsd_unlock":true},"policy_digest":"sha256:<hex of the policy file bytes>","peer_uid":991}
+ "nfsd_unlock":true},"policy_digest":"sha256:<hex of the policy file bytes>","peer_uid":991,
+ "op_digests":{"meta.hello":{"params":"<hex>","result":"<hex>"},"...":{}}}
 ```
 
 - The protocol is one integer, currently `2` (`PROTOCOL` in `hlctrl_priv::proto::version`).
@@ -559,20 +562,80 @@ context, source }`, §12.2). It never re-stringifies it.
   The schema is the serde shape only: a newtype's validation (the `try_from` it decodes
   through) is not in it, so tightening one is not detected.
 - `helper_version` is the workspace version the helper was built from.
-- Compatibility is whether the helper supports what the client needs, not whether both are
-  the same build. **The client warns, and proceeds,** on a real incompatibility only:
-  - its protocol is outside `[min, max]`;
-  - `ops` lacks ops of the client's own catalogue (`Method::ALL`); the warning names them.
-    A helper built with the full op set serves the whole catalogue; an op the helper lists
-    that the client does not know is not an incompatibility.
+- **`op_digests`** maps every op in `ops` to two digests: SHA-256 (lowercase hex) of the
+  canonical JSON (object keys sorted, no whitespace) of that op's `params` schema and, separately,
+  of its `result` schema, as `proto-schema.json` holds them. Each build embeds the snapshot it was
+  compiled with (`hlctrl_priv::proto::digest`), and the snapshot test keeps that file equal to
+  the build's types, so equal digests mean both sides decode the op identically. The field is
+  optional on the wire (`#[serde(default)]`): a hello without it reads as an empty map.
+  Nothing about compatibility is maintained by hand beyond `PROTOCOL`; it is derived from the
+  schemas.
+- Compatibility is whether the helper decodes what the client sends and sends what the
+  client decodes, not whether both are the same build. `skew` (`hlctrl_priv::proto::version`)
+  compares the hello with the client's own catalogue and digests and reports, per
+  `VersionSkew` variant:
+  - `Protocol` — the client's protocol is outside `[min, max]`. Warned about.
+  - `MissingOps` — `ops` lacks ops of the client's catalogue (`Method::ALL`), named. Warned
+    about; a call to one fails with the helper's typed `unsupported_operation` (`-32601`). An
+    op the helper lists that the client does not know is not an incompatibility.
+  - `NoDigests` — the hello carries no `op_digests`. Warned about; no op's schemas can be
+    compared, and calls proceed unchecked.
+  - `SchemaMismatch` — ops both sides serve whose digests differ, each an `OpSchemaMismatch
+    { op, params, result, refused }`. Only those ops are affected; an op whose digests match is
+    called as usual. An op is **refused** when:
+    - its params digest differs (the helper may reject or misread what the client sends); or
+    - only its result digest differs and the op is mutating (`Method::is_mutating`: an op
+      that can change the node), since a result the client may fail to decode would arrive
+      after the helper changed the node; or
+    - only its result digest differs, the op is read-only, and the client's decoder of that
+      result rejects unknown members anywhere in it (`additionalProperties: false` in the
+      client's result schema, `digest::result_is_strict`), since then even an additive change
+      fails to decode.
+
+    A result-only difference on a read-only op with a tolerant decoder is warned about. A
+    served op the helper reports no digest for, while it reports digests for others, counts
+    as differing in both. `meta.hello` is never refused. `Method::is_mutating` is an
+    exhaustive match over the catalogue, so a new op cannot be added without classifying it;
+    `lock.session` is read-only there, since its locks end with its connection.
+- **A refused op is refused by the client, before anything is sent.** `PrivClient::call`,
+  `call_streaming` and `session` check the op against the pooled session's cached hello
+  first, and every call inside a `PrivSession` against the hello that session is bound to
+  (below). A refused op fails with
+  `HlError::HelperSchemaMismatch { node, op, helper_version, client_version, params, result }`
+  (MCP code `helper_schema_mismatch`). The session stays usable after a refusal.
+- **The cached hello is replaced, not only filled** (`HelloCell`), so a helper binary
+  replaced under a live pooled session is picked up without a reconnect:
+  - every `PrivClient::policy` fetches `meta.hello` and stores it;
+  - a call the cached hello would refuse, or one checked against a hello without digests,
+    re-fetches `meta.hello` once, stores it and is checked against it. The re-fetch is
+    skipped when another caller stored a hello since the one checked (that one is used), or
+    when the cached hello is younger than the refresh interval (`HELLO_REFRESH_INTERVAL`,
+    ten seconds; `PrivClient::with_hello_refresh_interval`). So a refused call costs at most
+    one extra `meta.hello`, and a call whose op the cached hello clears costs none.
+    Concurrent re-fetches on one session are serialised into one.
+  - `PrivClient::policy` leaves the cached hello in place when the one it fetched is equal
+    to it, so its fetch time keeps rate-limiting re-fetches.
+
+  An incompatibility is logged as a warning when a hello that differs from the cached one is
+  stored, not on every re-fetch.
+- **A session is bound to the hello current when it opens.** Its connection is served by the
+  helper process started for that connection (§3.5), so a binary replaced mid-session does not
+  serve it, and a hello fetched later may describe a binary the session never reaches.
+  `PrivClient::session` takes the cached hello, revalidates it as above when it refuses any op
+  or carries no digests (not only when it refuses `lock.session`), checks `lock.session`
+  against it, and only then opens the session's connection; the `PrivSession` keeps that
+  hello for its life. Every call inside it is checked against that hello alone: no
+  `meta.hello` re-fetch, no second channel (which a session holding a channel permit could
+  not always get under `max_channels_per_host`). An op refused inside a session stays refused
+  for that session's life; a session opened after the helper is fixed is checked against the
+  fixed helper's hello.
 - **A `helper_version` different from the client's is informational.** It is logged at
   debug, never as a warning; `hlctrl privileges --check` shows both versions and does not
   warn about it.
-- **The client fails** only on a typed `unsupported_operation` (`-32601`) from a real call.
-  It does not refuse a call because the op is missing from `ops`.
-- The client caches `hello` per node for the life of the pooled session. It calls `hello`
-  only for `hlctrl privileges --check` (§12.4) and for incompatibility warnings; ordinary
-  ops do not depend on it.
+- The client caches `hello` per node for the life of the pooled session and fetches it
+  before the first call that needs the check (`PrivClient::policy` fills the cache from the
+  `meta.hello` it makes anyway). Every incompatibility is logged as a warning when the hello
+  is fetched.
 
 ## 5. Node policy
 
@@ -1926,7 +1989,7 @@ error code is in the summary and the JSON), else 2 when anything is ungrantable,
 
 | op | params | result | locks | stream | ctrl caller | argv | safety |
 |---|---|---|---|---|---|---|---|
-| `meta.hello` | none | §4.6 | - | - | `PrivClient::hello` (`crates/hlctrl-core/src/priv_client.rs`), called by `check_nodes` (`crates/hlctrl-cli/src/privileges.rs`) for `hlctrl privileges` (`Cmd::Privileges`, `crates/hlctrl-cli/src/main.rs`) | native | Read-only |
+| `meta.hello` | none | §4.6 | - | - | `PrivClient::hello` (`crates/hlctrl-core/src/priv_client.rs`), cached per pooled session and checked before every other call (§4.6), and called by `check_nodes` (`crates/hlctrl-cli/src/privileges.rs`) for `hlctrl privileges` (`Cmd::Privileges`, `crates/hlctrl-cli/src/main.rs`) | native | Read-only |
 | `meta.policy_get` | none | `{digest, roots: {name: {path, projects}}, fs: {allow_paths, block_paths, allow_datasets, block_datasets, redact}, bind, exec_into_privileged, peer_uid}` | - | - | `PrivClient::policy` (`crates/hlctrl-core/src/priv_client.rs`), which feeds `build_guard` (`crates/hlctrl-core/src/node_policy.rs`), `check_path` (`crates/hlctrl-core/src/files/target.rs`) and `build_storage_report` (`crates/hlctrl-core/src/fs/report.rs`) | native | Read-only. The controller redacts block lists before an agent sees them (§5.5) |
 
 ### 11.3 `lock.*`
@@ -2377,7 +2440,9 @@ node with a helper and prints:
 - `helper_version`, and the client's version beside it when they differ (informational);
 - `protocol`, the `ops` count and `policy_digest`;
 - a warning per incompatibility (§4.6): the client's protocol outside the helper's range,
-  and the ops of the client's catalogue missing from `ops`, by name.
+  the ops of the client's catalogue missing from `ops` by name, a hello without
+  `op_digests`, and the ops whose schema digests differ, each with which schemas differ and
+  whether the client refuses it (`nfsd.clients (params; refused)`).
 
 A node marked `helper: false` in the inventory carries no helper: it is not contacted and
 is reported `skipped: helper: false`. A missing `docker_root` does not skip a node.

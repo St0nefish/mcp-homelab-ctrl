@@ -238,6 +238,24 @@ pub enum HlError {
     /// `docs/decisions/node-privileged-helper.md`).
     #[error("unsupported_operation: {node}: {op}")]
     UnsupportedOperation { node: String, op: String },
+    /// The client refused to call `op` on `node`'s helper because their
+    /// schemas for it differ (§4.6): the helper's `meta.hello` reported a
+    /// params digest (`params`), or a result digest this client cannot
+    /// tolerate (`result`), other than this build's. Nothing was sent.
+    #[error(
+        "helper_schema_mismatch: {node}: {}: the helper (hlctrl-priv {helper_version}) \
+         and this client ({client_version}) differ on its {} schema; refused before sending",
+        .op.as_str(),
+        schema_parts(*.params, *.result)
+    )]
+    HelperSchemaMismatch {
+        node: String,
+        op: hlctrl_priv::proto::Method,
+        helper_version: String,
+        client_version: String,
+        params: bool,
+        result: bool,
+    },
     /// Any other helper failure without a dedicated variant, kept whole:
     /// code, kind, message and data (see
     /// [`crate::priv_client::map_helper_error`]).
@@ -305,6 +323,15 @@ impl HlError {
             message: message.into(),
             outcome_unknown: false,
         }
+    }
+}
+
+/// Which of an op's schemas differ, as text.
+fn schema_parts(params: bool, result: bool) -> &'static str {
+    match (params, result) {
+        (true, true) => "params and result",
+        (true, false) => "params",
+        _ => "result",
     }
 }
 
@@ -727,6 +754,23 @@ pub fn envelope(e: &HlError) -> Value {
             "op": op,
             "message": format!("the helper on {node} does not serve {op}"),
         }),
+        HlError::HelperSchemaMismatch {
+            node,
+            op,
+            helper_version,
+            client_version,
+            params,
+            result,
+        } => json!({
+            "error": "helper_schema_mismatch",
+            "node": node,
+            "op": op.as_str(),
+            "helper_version": helper_version,
+            "client_version": client_version,
+            "params": params,
+            "result": result,
+            "message": e.to_string(),
+        }),
         // The helper's own kind, code and data travel intact; only the
         // message is text.
         HlError::Helper { node, error } => json!({
@@ -910,6 +954,35 @@ mod tests {
             "{text}"
         );
         assert_eq!(envelope(&unknown)["data"]["reason"], "keys_grew");
+    }
+
+    #[test]
+    fn helper_schema_mismatch_keeps_op_and_versions() {
+        let e = HlError::HelperSchemaMismatch {
+            node: "charlie".into(),
+            op: hlctrl_priv::proto::Method::NfsdClients,
+            helper_version: "0.3.4".into(),
+            client_version: "0.3.8".into(),
+            params: true,
+            result: false,
+        };
+        let text = e.to_string();
+        assert!(
+            text.starts_with("helper_schema_mismatch: charlie: nfsd.clients:"),
+            "{text}"
+        );
+        assert!(
+            text.contains("0.3.4") && text.contains("params schema"),
+            "{text}"
+        );
+        let body = envelope(&e);
+        assert_eq!(body["error"], "helper_schema_mismatch");
+        assert_eq!(body["node"], "charlie");
+        assert_eq!(body["op"], "nfsd.clients");
+        assert_eq!(body["helper_version"], "0.3.4");
+        assert_eq!(body["client_version"], "0.3.8");
+        assert_eq!(body["params"], true);
+        assert_eq!(body["result"], false);
     }
 
     #[test]

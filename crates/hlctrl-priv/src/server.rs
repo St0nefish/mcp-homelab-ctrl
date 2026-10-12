@@ -31,6 +31,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Map, Value};
 
 use crate::exec::Programs;
+use crate::proto::digest::{OpDigest, op_digest};
 use crate::proto::error::{ErrorKind, HelperError};
 use crate::proto::frame::{FrameError, FrameReadError, FrameReader, limits};
 use crate::proto::method::Method;
@@ -970,6 +971,8 @@ pub struct Server {
     log: Box<dyn CallLog>,
     idle_timeout: Duration,
     request_deadline: Duration,
+    /// What `meta.hello` reports as `op_digests`, when not this build's own.
+    op_digests: Option<BTreeMap<String, OpDigest>>,
 }
 
 impl Server {
@@ -986,6 +989,7 @@ impl Server {
             log: Box::new(StderrLog),
             idle_timeout: limits::SESSION_IDLE,
             request_deadline: limits::REQUEST_DEADLINE,
+            op_digests: None,
         }
     }
 
@@ -1018,6 +1022,26 @@ impl Server {
         self
     }
 
+    /// Report `digests` as `meta.hello`'s `op_digests` in place of this
+    /// build's own (an empty map reports none), so a test can stand in for a
+    /// helper of another build.
+    #[must_use]
+    pub fn with_op_digests(mut self, digests: BTreeMap<String, OpDigest>) -> Self {
+        self.op_digests = Some(digests);
+        self
+    }
+
+    /// The `op_digests` `meta.hello` reports: this build's digest of every op
+    /// in `ops`, or the map [`with_op_digests`](Self::with_op_digests) set.
+    fn op_digests(&self, ops: &[Method]) -> BTreeMap<String, OpDigest> {
+        if let Some(d) = &self.op_digests {
+            return d.clone();
+        }
+        ops.iter()
+            .filter_map(|m| op_digest(*m).map(|d| (m.as_str().to_string(), d.clone())))
+            .collect()
+    }
+
     /// Every op this helper serves, as `meta.hello` lists it.
     pub fn ops(&self) -> Vec<Method> {
         let mut ops: Vec<Method> = self.dispatcher.methods().collect();
@@ -1031,14 +1055,16 @@ impl Server {
     }
 
     fn hello(&self, policy: &dyn PeerPolicy) -> HelloResult {
+        let ops = self.ops();
         HelloResult {
             protocol: PROTOCOL_RANGE,
             helper_version: BUILD_VERSION.to_string(),
             platform: self.host.platform(),
-            ops: self.ops().iter().map(|m| m.as_str().to_string()).collect(),
+            ops: ops.iter().map(|m| m.as_str().to_string()).collect(),
             features: self.host.features(),
             policy_digest: policy.digest().to_string(),
             peer_uid: policy.peer_uid(),
+            op_digests: self.op_digests(&ops),
         }
     }
 
