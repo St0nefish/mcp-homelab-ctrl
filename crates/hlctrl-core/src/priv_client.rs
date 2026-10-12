@@ -34,7 +34,7 @@
 //! `UnixStream::pair()`, without SSH.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -51,7 +51,7 @@ use hlctrl_priv::proto::stream::{
     STREAM_ERR, STREAM_IN, STREAM_OUT, StreamEvent, data_notifications, decode_stream_event,
     end_notification,
 };
-use hlctrl_priv::proto::version::{BUILD_VERSION, PROTOCOL, VersionSkew, skew};
+use hlctrl_priv::proto::version::{BUILD_VERSION, OpSchemaMismatch, PROTOCOL, VersionSkew, skew};
 use hlctrl_priv::proto::wire::{Request, RequestId, ServerMessage, decode_server_message};
 use hlctrl_priv::proto::{ErrorKind, HelperError, Method, Op, RELAY_EXIT_UNAVAILABLE};
 
@@ -191,13 +191,126 @@ fn is_closed_by_peer(e: &std::io::Error) -> bool {
 pub struct HelloInfo {
     pub hello: HelloResult,
     /// The real incompatibilities: protocol out of range, catalogue ops
-    /// missing. A build-version difference alone is not one. Logged as
-    /// warnings when fetched; never a refusal (§4.6).
+    /// missing, no schema digests, ops whose schemas differ. A build-version
+    /// difference alone is not one. Logged as warnings when fetched; an op of
+    /// a schema mismatch marked `refused` is refused by every call (§4.6).
     pub skew: Vec<VersionSkew>,
 }
 
+impl HelloInfo {
+    /// `hello` and its skew against this build.
+    pub fn new(hello: HelloResult) -> Self {
+        let skew = skew(PROTOCOL, Method::ALL, &hello);
+        Self { hello, skew }
+    }
+
+    /// Why `op` is refused on this helper, if it is.
+    pub fn refusal(&self, op: Method) -> Option<&OpSchemaMismatch> {
+        self.skew
+            .iter()
+            .flat_map(VersionSkew::refused_ops)
+            .find(|o| o.op == op)
+    }
+
+    /// Whether a call of `op` checked against this hello should first
+    /// re-fetch `meta.hello`: the op is refused, or the helper reported no
+    /// digests, so this hello may describe a helper binary that has since
+    /// been replaced. `meta.hello` itself never needs it.
+    fn may_be_stale_for(&self, op: Method) -> bool {
+        op != Method::MetaHello
+            && (self.refusal(op).is_some() || self.skew.contains(&VersionSkew::NoDigests))
+    }
+
+    /// Whether a session bound to this hello should first re-fetch
+    /// `meta.hello`: it refuses any op, or the helper reported no digests.
+    /// A session is checked against the hello it opened with for its whole
+    /// life, so it is revalidated for every op, not only `lock.session`.
+    fn may_be_stale(&self) -> bool {
+        self.skew.contains(&VersionSkew::NoDigests)
+            || self
+                .skew
+                .iter()
+                .flat_map(VersionSkew::refused_ops)
+                .next()
+                .is_some()
+    }
+
+    /// `Ok` unless `op` is refused on `node`'s helper; then the typed
+    /// refusal, before anything is sent.
+    ///
+    /// # Errors
+    ///
+    /// [`HlError::HelperSchemaMismatch`].
+    pub fn check(&self, node: &str, op: Method) -> Result<(), HlError> {
+        match self.refusal(op) {
+            None => Ok(()),
+            Some(m) => Err(HlError::HelperSchemaMismatch {
+                node: node.to_string(),
+                op,
+                helper_version: self.hello.helper_version.clone(),
+                client_version: BUILD_VERSION.to_string(),
+                params: m.params,
+                result: m.result,
+            }),
+        }
+    }
+}
+
 /// Where a node's [`HelloInfo`] is cached: one per pooled session (§4.6).
-pub type HelloCell = tokio::sync::OnceCell<Arc<HelloInfo>>;
+///
+/// The cached hello is replaced, not only filled: every
+/// [`PrivClient::policy`] stores the hello it fetched, and a call the cached
+/// hello would refuse (or one checked against a hello without digests)
+/// re-fetches it first, at most once per call and at most once per
+/// [`PrivClient::with_hello_refresh_interval`] per cell. So a helper binary
+/// replaced under a live pooled session is picked up without a reconnect.
+/// A [`PrivSession`] does not read the cell after it opens: it is bound to
+/// the hello it was opened with.
+#[derive(Debug, Default)]
+pub struct HelloCell {
+    slot: std::sync::Mutex<Option<HelloSlot>>,
+    /// Held while fetching, so concurrent callers share one fetch.
+    fetching: tokio::sync::Mutex<()>,
+}
+
+#[derive(Debug, Clone)]
+struct HelloSlot {
+    info: Arc<HelloInfo>,
+    fetched: Instant,
+}
+
+impl HelloCell {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The cached hello, if any.
+    pub fn get(&self) -> Option<Arc<HelloInfo>> {
+        self.slot().map(|s| s.info)
+    }
+
+    /// Cache `info`, replacing any hello cached before, as fetched now.
+    pub fn set(&self, info: Arc<HelloInfo>) {
+        *self
+            .slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(HelloSlot {
+            info,
+            fetched: Instant::now(),
+        });
+    }
+
+    fn slot(&self) -> Option<HelloSlot> {
+        self.slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
+/// The least time between two re-fetches of a cached hello prompted by a
+/// refused call or a hello without digests (see [`HelloCell`]).
+pub const HELLO_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Where a node's [`NodePolicy`] is cached: one per pooled session (§5.5).
 ///
@@ -807,6 +920,7 @@ pub struct PrivClient {
     node: String,
     transport: Arc<dyn PrivTransport>,
     call_timeout: Option<Duration>,
+    hello_refresh_interval: Duration,
 }
 
 impl PrivClient {
@@ -817,6 +931,7 @@ impl PrivClient {
             node: node.into(),
             transport,
             call_timeout: None,
+            hello_refresh_interval: HELLO_REFRESH_INTERVAL,
         }
     }
 
@@ -844,17 +959,95 @@ impl PrivClient {
         self
     }
 
+    /// The least time between two re-fetches of the cached hello prompted by
+    /// a refused call or a hello without digests (default
+    /// [`HELLO_REFRESH_INTERVAL`]; see [`HelloCell`]).
+    #[must_use]
+    pub fn with_hello_refresh_interval(mut self, interval: Duration) -> Self {
+        self.hello_refresh_interval = interval;
+        self
+    }
+
     pub fn node(&self) -> &str {
         &self.node
     }
 
-    /// One call, on its own connection.
+    /// One call, on its own connection. Refused before anything is sent when
+    /// the helper's schemas for the op differ from this build's (§4.6; the
+    /// helper's `meta.hello` is fetched first, cached per pooled session, and
+    /// re-fetched once before a refusal, see [`HelloCell`]).
     ///
     /// # Errors
     ///
-    /// The helper's error mapped by [`map_helper_error`], or a transport
-    /// failure.
+    /// [`HlError::HelperSchemaMismatch`] for a refused op; the helper's error
+    /// mapped by [`map_helper_error`], or a transport failure.
     pub async fn call<O: Op>(&self, params: &O::Params) -> Result<O::Result, HlError> {
+        self.check_op(O::METHOD).await?;
+        self.call_unchecked::<O>(params).await
+    }
+
+    /// Refuse `op` when this node's helper has differing schemas for it.
+    /// `meta.hello` is never refused: it is how the client learns this.
+    async fn check_op(&self, op: Method) -> Result<(), HlError> {
+        if op == Method::MetaHello {
+            return Ok(());
+        }
+        self.checked_hello(op).await.map(drop)
+    }
+
+    /// The hello `op` is checked against, revalidated when it may be stale
+    /// for `op`; the typed refusal when it refuses `op`.
+    async fn checked_hello(&self, op: Method) -> Result<Arc<HelloInfo>, HlError> {
+        let seen = self.hello().await?;
+        let stale = seen.may_be_stale_for(op);
+        let hello = self.revalidate(seen, op, stale).await?;
+        hello.check(&self.node, op)?;
+        Ok(hello)
+    }
+
+    /// `seen` (the hello `op` was about to be checked against), or a fresher
+    /// one when `stale` (`seen` may describe a replaced helper binary): the
+    /// hello another caller stored since `seen`, else a re-fetched one unless
+    /// the cached hello is younger than the refresh interval. At most one
+    /// fetch; a hello that is not stale costs none. A failed re-fetch falls
+    /// back to `seen` when `seen` does not refuse `op`.
+    async fn revalidate(
+        &self,
+        seen: Arc<HelloInfo>,
+        op: Method,
+        stale: bool,
+    ) -> Result<Arc<HelloInfo>, HlError> {
+        if !stale {
+            return Ok(seen);
+        }
+        let cell = self.transport.hello_cache().await?;
+        // Read the slot before queueing on the fetch lock: within the
+        // interval, or after another caller stored a newer hello, there is
+        // nothing to fetch and nothing to wait for.
+        let fresh = |s: &HelloSlot| {
+            !Arc::ptr_eq(&s.info, &seen) || s.fetched.elapsed() < self.hello_refresh_interval
+        };
+        if let Some(s) = cell.slot().filter(fresh) {
+            return Ok(s.info);
+        }
+        let _fetching = cell.fetching.lock().await;
+        if let Some(s) = cell.slot().filter(fresh) {
+            return Ok(s.info);
+        }
+        match self.fetch_hello(&cell).await {
+            // A hello without digests refuses nothing, so a failed re-fetch
+            // (a busy channel cap, a timeout) must not fail a call that
+            // proceeds unchecked.
+            Err(e) if seen.refusal(op).is_none() => {
+                tracing::debug!(node = %self.node, "meta.hello re-fetch failed, using the cached hello: {e}");
+                Ok(seen)
+            }
+            r => r,
+        }
+    }
+
+    /// [`call`](Self::call) without the schema check.
+    async fn call_unchecked<O: Op>(&self, params: &O::Params) -> Result<O::Result, HlError> {
         with_timeout(&self.node, self.call_timeout, async {
             let (mut r, mut w) = open(&self.transport, &self.node).await?;
             let v = exchange(
@@ -885,6 +1078,7 @@ impl PrivClient {
         input: Option<StreamInput<'_>>,
         sink: &mut dyn StreamSink,
     ) -> Result<O::Result, HlError> {
+        self.check_op(O::METHOD).await?;
         let (mut r, mut w) = open(&self.transport, &self.node).await?;
         let v = exchange(
             &mut r,
@@ -902,6 +1096,12 @@ impl PrivClient {
     /// Open a session holding `keys` (§4.2, §9.4). Its locks are released
     /// when the [`PrivSession`] is dropped.
     ///
+    /// The session is bound to the hello current when it opens (§4.6): the
+    /// cached hello, revalidated first when it refuses any op or carries no
+    /// digests, and fetched or revalidated before the session's own
+    /// connection is opened, so it describes the binary that connection is
+    /// served by as closely as the client can know.
+    ///
     /// # Errors
     ///
     /// As [`call`](Self::call); `locked` when the keys were not acquired
@@ -912,6 +1112,10 @@ impl PrivClient {
         wait_ms: u32,
         holder: Holder,
     ) -> Result<PrivSession, HlError> {
+        let seen = self.hello().await?;
+        let stale = seen.may_be_stale();
+        let hello = self.revalidate(seen, Method::LockSession, stale).await?;
+        hello.check(&self.node, Method::LockSession)?;
         let params = LockSessionParams {
             keys,
             wait_ms,
@@ -939,42 +1143,62 @@ impl PrivClient {
                 held,
                 broken: false,
                 call_timeout: self.call_timeout,
+                hello,
             })
         })
         .await
     }
 
     /// The helper's `meta.hello` and its incompatibilities with this client,
-    /// fetched once per pooled session and cached there (§4.6) — every client
-    /// of the same session shares it, and a reconnected session fetches anew.
-    /// An incompatibility (protocol out of range, catalogue ops missing) is
-    /// logged as a warning when fetched; a build-version difference alone is
-    /// logged at debug. Neither refuses anything.
+    /// cached per pooled session (§4.6) — every client of the same session
+    /// shares it, and a reconnected session fetches anew. The cache is
+    /// replaced by every [`policy`](Self::policy) and by the re-fetch before
+    /// a refusal ([`HelloCell`]); this returns the cached hello as it is.
+    /// An incompatibility is logged as a warning when a hello that differs
+    /// from the cached one is stored; a build-version difference alone is
+    /// logged at debug. The ops a schema mismatch refuses are refused by
+    /// [`call`](Self::call) and its siblings, never by this.
     ///
     /// # Errors
     ///
     /// As [`call`](Self::call).
     pub async fn hello(&self) -> Result<Arc<HelloInfo>, HlError> {
         let cell = self.transport.hello_cache().await?;
-        let info = cell
-            .get_or_try_init(|| async {
-                let hello = self.call::<MetaHello>(&NoParams {}).await?;
-                let skew = skew(PROTOCOL, Method::ALL, &hello);
-                for s in &skew {
-                    tracing::warn!(node = %self.node, "hlctrl-priv incompatibility: {s}");
-                }
-                if hello.helper_version != BUILD_VERSION {
-                    tracing::debug!(
-                        node = %self.node,
-                        helper = %hello.helper_version,
-                        client = BUILD_VERSION,
-                        "hlctrl-priv build differs from this client"
-                    );
-                }
-                Ok::<_, HlError>(Arc::new(HelloInfo { hello, skew }))
-            })
-            .await?;
-        Ok(info.clone())
+        if let Some(info) = cell.get() {
+            return Ok(info);
+        }
+        let _fetching = cell.fetching.lock().await;
+        if let Some(info) = cell.get() {
+            return Ok(info);
+        }
+        self.fetch_hello(&cell).await
+    }
+
+    /// Fetch `meta.hello` and store it in `cell`.
+    async fn fetch_hello(&self, cell: &HelloCell) -> Result<Arc<HelloInfo>, HlError> {
+        let hello = self.call_unchecked::<MetaHello>(&NoParams {}).await?;
+        Ok(self.store_hello(cell, hello))
+    }
+
+    /// Store `hello`'s [`HelloInfo`] in `cell`, replacing the cached one;
+    /// its incompatibilities are logged when it differs from that one.
+    fn store_hello(&self, cell: &HelloCell, hello: HelloResult) -> Arc<HelloInfo> {
+        let info = Arc::new(HelloInfo::new(hello));
+        if cell.get().is_none_or(|old| *old != *info) {
+            for s in &info.skew {
+                tracing::warn!(node = %self.node, "hlctrl-priv incompatibility: {s}");
+            }
+            if info.hello.helper_version != BUILD_VERSION {
+                tracing::debug!(
+                    node = %self.node,
+                    helper = %info.hello.helper_version,
+                    client = BUILD_VERSION,
+                    "hlctrl-priv build differs from this client"
+                );
+            }
+        }
+        cell.set(info.clone());
+        info
     }
 
     /// The node's policy (`meta.policy_get`), validated and compiled into the
@@ -994,7 +1218,16 @@ impl PrivClient {
     /// not validate on the controller.
     pub async fn policy(&self) -> Result<Arc<NodePolicy>, HlError> {
         let cell = self.transport.policy_cache().await?;
-        let current = self.call::<MetaHello>(&NoParams {}).await?.policy_digest;
+        let hello = self.call_unchecked::<MetaHello>(&NoParams {}).await?;
+        let current = hello.policy_digest.clone();
+        // The hello just fetched replaces the session's cached one, so the
+        // schema check of the calls that follow uses the helper as it is now.
+        // An unchanged hello is left as cached: nothing to recompute, and its
+        // fetch time keeps rate-limiting re-fetches.
+        let hellos = self.transport.hello_cache().await?;
+        if hellos.get().is_none_or(|old| old.hello != hello) {
+            self.store_hello(&hellos, hello);
+        }
         if let Some(cached) = cell.get()
             && cached.digest() == current
         {
@@ -1024,6 +1257,11 @@ pub struct PrivSession {
     held: LockSessionResult,
     broken: bool,
     call_timeout: Option<Duration>,
+    /// The hello every call inside the session is checked against: the one
+    /// current when it opened (§4.6). The session's connection is served by
+    /// the helper process started for it, so a hello fetched later may
+    /// describe a binary the session never reaches; it is never replaced.
+    hello: Arc<HelloInfo>,
 }
 
 impl PrivSession {
@@ -1036,7 +1274,9 @@ impl PrivSession {
     ///
     /// # Errors
     ///
-    /// As [`PrivClient::call`]. After a transport or protocol failure the
+    /// As [`PrivClient::call`], except that an op is refused against the
+    /// hello the session opened with, never a re-fetched one; the refusal
+    /// leaves the session usable. After a transport or protocol failure the
     /// session is unusable, and every later call fails with `protocol`.
     pub async fn call<O: Op>(&mut self, params: &O::Params) -> Result<O::Result, HlError> {
         let timeout = self.call_timeout;
@@ -1070,6 +1310,9 @@ impl PrivSession {
                 "the session's connection is closed",
             ));
         }
+        // Checked against the session's own hello only: no re-fetch, which
+        // would open a second channel and could describe another binary.
+        self.hello.check(&self.node, O::METHOD)?;
         let id = self.next_id;
         self.next_id += 1;
         // Marked broken until the exchange completes, so a call abandoned by

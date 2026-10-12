@@ -1,0 +1,144 @@
+---
+# Replace the hlctrl-priv binary on the Ubuntu nodes and nothing else: no policy, sshd,
+# unit or key changes, no handlers. Normally run through update-binary.sh, which resolves
+# the version; by hand, from the repository root:
+#   ansible-playbook -i packaging/ansible/inventory packaging/ansible/update-binary.yml \
+#     -e hlctrl_priv_version=X.Y.Z --ask-become-pass --check --diff
+# Needs the 1Password CLI (`op`) signed in on the controller.
+#
+# The helper is one process per connection (socket Accept=yes), so the renamed binary
+# serves the next connection; nothing is restarted. The relay is the same binary, so a
+# broken one would lock the controller out: the new file is run (--version, check-policy
+# against the node's installed policy) before it replaces the old one.
+- name: Update the hlctrl-priv node helper binary
+  hosts: hlctrl_nodes
+  become: true
+  # One node at a time: a bad binary stops the run before it reaches the next node.
+  # Each node is its own batch, so the pre_tasks run once per node.
+  serial: 1
+  strategy: linear
+  # hlctrl_priv_url and hlctrl_priv_binary_path are role defaults, and this play has no
+  # role: without this they are undefined here.
+  vars_files:
+    - hlctrl-priv/defaults/main.yml
+  vars:
+    hlctrl_update_new_path: "{{ hlctrl_priv_binary_path }}.new"
+    hlctrl_update_prev_path: "{{ hlctrl_priv_binary_path }}.prev"
+  pre_tasks:
+    # Read on the controller (lookups run there), from the same reference deploy.yml
+    # uses. With serial: 1 every node is its own batch, so `op read` runs once per node.
+    - name: Read the registry token from 1Password
+      ansible.builtin.set_fact:
+        hlctrl_priv_registry_token: "{{ lookup('ansible.builtin.pipe', 'op read ' ~ (hlctrl_deploy_op_registry_token | quote)) }}"
+      no_log: true
+
+    # hlctrl_priv_sha256 is a lookup of the release's .sha256 file, evaluated anew on
+    # every use. Pinned here once per node, so the check below and the download verify
+    # against the same value.
+    - name: Read the release's published checksum
+      ansible.builtin.set_fact:
+        hlctrl_update_sha256: "{{ hlctrl_priv_sha256 }}"
+
+    - name: Require a release version and its published checksum
+      ansible.builtin.assert:
+        that:
+          - hlctrl_priv_version is match('^[0-9]+\.[0-9]+\.[0-9]+$')
+          - hlctrl_update_sha256 is match('^[0-9a-f]{64}$')
+        fail_msg: >-
+          hlctrl_priv_version must be X.Y.Z, and the .sha256 of release
+          {{ hlctrl_priv_version }} must be published.
+
+  tasks:
+    - name: Read the installed version
+      ansible.builtin.command: "{{ hlctrl_priv_binary_path }} --version"
+      register: hlctrl_update_before
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Work out the installed version
+      ansible.builtin.set_fact:
+        # `hlctrl-priv X.Y.Z`; empty when the binary is missing or does not run.
+        hlctrl_update_installed: "{{ (hlctrl_update_before.stdout | trim).split() | last | default('') if hlctrl_update_before.rc == 0 else '' }}"
+
+    - name: Replace the binary
+      when: hlctrl_update_installed != hlctrl_priv_version
+      block:
+        - name: Download the release next to the installed binary
+          ansible.builtin.get_url:
+            url: "{{ hlctrl_priv_url }}"
+            dest: "{{ hlctrl_update_new_path }}"
+            checksum: "sha256:{{ hlctrl_update_sha256 }}"
+            headers: "{{ {'Authorization': 'token ' ~ hlctrl_priv_registry_token} }}"
+            owner: root
+            group: root
+            mode: "0755"
+          # The Authorization header carries the registry token.
+          no_log: true
+
+        # These run the new file, so they cannot run in check mode (it was not placed).
+        - name: Run the downloaded binary
+          ansible.builtin.command: "{{ hlctrl_update_new_path }} --version"
+          register: hlctrl_update_new
+          changed_when: false
+          check_mode: false
+          when: not ansible_check_mode
+
+        - name: Require the downloaded binary to be the requested version
+          ansible.builtin.assert:
+            that:
+              - (hlctrl_update_new.stdout | trim).split() | last == hlctrl_priv_version
+            fail_msg: >-
+              {{ hlctrl_update_new_path }} reports {{ hlctrl_update_new.stdout | trim }},
+              not {{ hlctrl_priv_version }}.
+          when: not ansible_check_mode
+
+        # The helper's own startup validation of the installed policy, host checks
+        # included: the same gate the role puts on a new policy.
+        - name: Validate the installed policy with the downloaded binary
+          ansible.builtin.command: "{{ hlctrl_update_new_path }} check-policy /etc/hlctrl/policy.toml"
+          changed_when: false
+          check_mode: false
+          when: not ansible_check_mode
+
+        - name: Keep the previous binary as hlctrl-priv.prev
+          ansible.builtin.copy:
+            src: "{{ hlctrl_priv_binary_path }}"
+            remote_src: true
+            dest: "{{ hlctrl_update_prev_path }}"
+            owner: root
+            group: root
+            mode: "0755"
+          when: hlctrl_update_installed != ''
+
+        # rename(2) within one directory: a connection gets the old binary or the new one.
+        - name: Move the new binary into place
+          ansible.builtin.command: mv -f -- "{{ hlctrl_update_new_path }}" "{{ hlctrl_priv_binary_path }}"
+          changed_when: true
+      rescue:
+        - name: Fail
+          ansible.builtin.fail:
+            msg: >-
+              The update to {{ hlctrl_priv_version }} failed on {{ inventory_hostname }}
+              before or during the swap; the downloaded file is removed. If
+              {{ hlctrl_priv_binary_path }} is missing or broken, restore
+              {{ hlctrl_update_prev_path }} over it as the admin user.
+      always:
+        - name: Remove the downloaded file
+          ansible.builtin.file:
+            path: "{{ hlctrl_update_new_path }}"
+            state: absent
+
+    - name: Read the version now installed
+      ansible.builtin.command: "{{ hlctrl_priv_binary_path }} --version"
+      register: hlctrl_update_after
+      changed_when: false
+      check_mode: false
+
+    - name: Report the version change
+      ansible.builtin.debug:
+        msg: >-
+          {{ inventory_hostname }}: {{ hlctrl_update_installed | default('none', true) }}
+          -> {{ (hlctrl_update_after.stdout | trim).split() | last }}
+          {{ '(unchanged)' if hlctrl_update_installed == hlctrl_priv_version else
+             ('(check mode: would update to ' ~ hlctrl_priv_version ~ ')' if ansible_check_mode else '(updated)') }}

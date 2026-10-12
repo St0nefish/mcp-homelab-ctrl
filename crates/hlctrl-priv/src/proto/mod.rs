@@ -11,12 +11,15 @@
 //! - [`stream`] — `stream.data` / `stream.end` and input-stream checking.
 //! - [`error`] — the error kinds and codes of §4.5, and [`HelperError`].
 //! - [`version`] — the protocol number and skew detection (§4.6).
+//! - [`digest`] — the per-op params and result schema digests skew
+//!   detection compares (§4.6).
 //! - [`zfs_ops`] — the `zfs.*`, `proc.*` and `nfsd.*` ops.
 //! - [`docker_ops`] — the `docker.*` and `compose.*` ops.
 //! - `schema` (tests only) — the protocol schema snapshot and its
 //!   breaking-change check (§4.6).
 
 pub mod btrfs_ops;
+pub mod digest;
 pub mod docker_ops;
 pub mod error;
 pub mod frame;

@@ -423,6 +423,7 @@ fn unaskable(node: &str, pool: &str, e: HlError) -> HlError {
         | HlError::Ssh(_)
         | HlError::Unreadable { .. }
         | HlError::UnsupportedOperation { .. }
+        | HlError::HelperSchemaMismatch { .. }
         | HlError::Helper { .. }
         | HlError::Busy { .. }
         | HlError::NodePolicy { .. }

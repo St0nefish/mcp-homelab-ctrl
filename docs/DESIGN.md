@@ -193,7 +193,8 @@ On every managed node:
 - **Errors keep their structure.** A helper error arrives as `HlError::Helper`
   carrying `{code, kind, message, data}`, or as a typed variant (`Denied`,
   `NotFound`, `Locked`, `StaleRead`, `ValidationFailed`, `Schema`,
-  `InvalidInput`, `UnsupportedOperation`, `NodePolicy`). It is stringified only
+  `InvalidInput`, `UnsupportedOperation`, `NodePolicy`); a call the client
+  refuses on a schema mismatch is `HelperSchemaMismatch`. It is stringified only
   at the CLI renderer and the MCP error envelope.
 - **Unreachable vs. helper unavailable.** A failure to reach the node or open a
   channel is an SSH error and classifies `unreachable` (a caller may skip the
@@ -204,11 +205,27 @@ On every managed node:
   the request was sent and before the final response is `unreachable` with
   `outcome_unknown`. `helper_unavailable` is never `unreachable`.
 - **Version skew.** `meta.hello` returns the protocol range, helper version,
-  platform, features, op list and policy digest. The client warns and proceeds on
-  a real incompatibility only (its protocol outside the helper's range, or ops of
-  its catalogue missing from the helper's list); a different helper build version
-  alone is informational. It fails only on a typed `unsupported_operation` from a
-  real call. `hlctrl privileges --check` calls `meta.hello` on each enabled node
+  platform, features, op list, policy digest and, per op, digests of its params
+  and result schemas (from the `proto-schema.json` each build embeds; nothing is
+  maintained by hand). The client compares them with its own against a hello
+  cached per pooled session, before each call. An op whose params digest
+  differs, or whose result digest differs and which is mutating or whose result
+  the client decodes strictly, is refused before anything is sent, as
+  `helper_schema_mismatch`; ops whose digests match are unaffected. Before
+  refusing (and before calling against a hello without digests) the client
+  re-fetches `meta.hello` once, at most once per ten seconds per session, so an
+  updated helper binary is picked up without a reconnect. A lock session
+  (`PrivSession`) is bound to the hello current when it opens — revalidated
+  before its connection is opened when it refuses any op — and checks every
+  call against that hello alone, since its connection stays served by the
+  helper process it started with. Every other
+  incompatibility (protocol outside the helper's range, catalogue ops missing
+  from the helper's list, a hello without digests, a result-only difference on
+  a read-only op with a tolerant decoder) is a warning, and the call
+  proceeds; a missing op then fails with the helper's typed
+  `unsupported_operation`. A different helper build version alone is
+  informational. Spec: §4.6 of `docs/decisions/node-privileged-helper.md`.
+  `hlctrl privileges --check` calls `meta.hello` on each enabled node
   with a helper (a node marked `helper: false` in the inventory, such as the
   firewall, is reported skipped, not contacted) and fails the check on an
   unreachable node or an unavailable helper.

@@ -13,18 +13,22 @@
 //! `docker_root` does not skip a node.
 //!
 //! A real incompatibility between this client and a helper (the client's
-//! protocol outside the helper's range, or ops of this client's catalogue the
-//! helper does not serve) is a warning, never a failure: the client still
-//! talks to it. A different build version alone is not a warning: both
-//! versions are shown (`helper 0.3.0 (client 0.3.1)`). A node that cannot
-//! be reached (`unreachable`) or that has no helper listening
-//! (`helper_unavailable`) fails the check.
+//! protocol outside the helper's range, ops of this client's catalogue the
+//! helper does not serve, a helper that reports no op schema digests, or ops
+//! whose params or result schema digests differ from this build's) is a
+//! warning line, never a failure of the check. An op whose schemas differ in
+//! a way the client refuses is named with `refused` in its warning and listed
+//! in the JSON's `refused_ops`: every call to it on that node fails with
+//! `helper_schema_mismatch` before anything is sent. A different build
+//! version alone is not a warning: both versions are shown (`helper 0.3.0
+//! (client 0.3.1)`). A node that cannot be reached (`unreachable`) or that
+//! has no helper listening (`helper_unavailable`) fails the check.
 
 use hlctrl_core::HlError;
 use hlctrl_core::error::envelope;
 use hlctrl_core::inventory::{Inventory, NodeEntry};
 use hlctrl_core::priv_client::HelloInfo;
-use hlctrl_core::priv_client::proto::version::BUILD_VERSION;
+use hlctrl_core::priv_client::proto::version::{BUILD_VERSION, VersionSkew};
 use hlctrl_core::ssh::SshRunner;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -63,8 +67,9 @@ impl NodeReport {
     }
 
     /// The real incompatibilities between this client and the node's helper
-    /// (protocol out of range, catalogue ops missing), as display text. A
-    /// build-version difference alone is not one.
+    /// (protocol out of range, catalogue ops missing, no schema digests,
+    /// differing op schemas), as display text. A build-version difference
+    /// alone is not one.
     pub fn warnings(&self) -> Vec<String> {
         match &self.result {
             NodeCheck::Answered(info) => info.skew.iter().map(ToString::to_string).collect(),
@@ -146,6 +151,14 @@ pub fn privileges_json(user: &str, reports: &[NodeReport]) -> Value {
                 "protocol":{ "min": info.hello.protocol.min, "max": info.hello.protocol.max },
                 "ops": info.hello.ops.len(),
                 "policy_digest": info.hello.policy_digest,
+                "op_digests": !info.hello.op_digests.is_empty(),
+                "schema_mismatch": schema_mismatch_json(info),
+                "refused_ops": info
+                    .skew
+                    .iter()
+                    .flat_map(VersionSkew::refused_ops)
+                    .map(|m| m.op.as_str())
+                    .collect::<Vec<_>>(),
                 "warnings": r.warnings(),
             }),
             NodeCheck::Failed(e) => {
@@ -166,6 +179,23 @@ pub fn privileges_json(user: &str, reports: &[NodeReport]) -> Value {
         })
         .collect();
     json!({ "user": user, "nodes": nodes })
+}
+
+/// Every op whose schemas differ between this client and the helper, with
+/// which schemas differ and whether the client refuses it.
+fn schema_mismatch_json(info: &HelloInfo) -> Vec<Value> {
+    info.skew
+        .iter()
+        .flat_map(VersionSkew::mismatched_ops)
+        .map(|m| {
+            json!({
+                "op": m.op.as_str(),
+                "params": m.params,
+                "result": m.result,
+                "refused": m.refused,
+            })
+        })
+        .collect()
 }
 
 /// The helper's version, followed by this client's when they differ: the
@@ -410,14 +440,27 @@ mod tests {
 
     // -- versioning (§4.6) --------------------------------------------------
 
+    use hlctrl_core::priv_client::proto::digest::op_digest;
     use hlctrl_core::priv_client::proto::method::Method;
     use hlctrl_core::priv_client::proto::ops::{Features, HelloResult, Platform, ProtocolRange};
-    use hlctrl_core::priv_client::proto::version::{PROTOCOL, skew};
+    use hlctrl_core::priv_client::proto::version::PROTOCOL;
 
     /// A report for a helper of `version` speaking `[min, max]` and serving
-    /// `ops`, with its skew computed as the client computes it.
+    /// `ops` with this build's schemas, with its skew computed as the client
+    /// computes it.
     fn answered(version: &str, min: u32, max: u32, ops: &[Method]) -> Vec<NodeReport> {
-        let hello = HelloResult {
+        answered_with(version, min, max, ops, |_| {})
+    }
+
+    /// As [`answered`], with `edit` applied to the hello first.
+    fn answered_with(
+        version: &str,
+        min: u32,
+        max: u32,
+        ops: &[Method],
+        edit: impl FnOnce(&mut HelloResult),
+    ) -> Vec<NodeReport> {
+        let mut hello = HelloResult {
             protocol: ProtocolRange { min, max },
             helper_version: version.into(),
             platform: Platform::Debian,
@@ -425,12 +468,16 @@ mod tests {
             features: Features::default(),
             policy_digest: "sha256:00".into(),
             peer_uid: 950,
+            op_digests: ops
+                .iter()
+                .map(|m| (m.as_str().to_string(), op_digest(*m).unwrap().clone()))
+                .collect(),
         };
-        let skew = skew(PROTOCOL, Method::ALL, &hello);
+        edit(&mut hello);
         vec![NodeReport {
             node: "charlie".into(),
             host: "charlie-host".into(),
-            result: NodeCheck::Answered(Arc::new(HelloInfo { hello, skew })),
+            result: NodeCheck::Answered(Arc::new(HelloInfo::new(hello))),
         }]
     }
 
@@ -499,5 +546,44 @@ mod tests {
         let w = reports[0].warnings();
         assert_eq!(w.len(), 1, "{w:?}");
         assert!(w[0].contains("outside the helper's range"), "{w:?}");
+    }
+
+    /// An op whose params schema differs is a warning naming it as refused,
+    /// and is listed in `refused_ops`; the other ops are unaffected.
+    #[test]
+    fn a_params_schema_mismatch_is_reported_as_refused() {
+        let reports = answered_with("0.3.4", PROTOCOL, PROTOCOL, Method::ALL, |h| {
+            h.op_digests.get_mut("nfsd.clients").unwrap().params = "0".repeat(64);
+        });
+        assert_eq!(
+            reports[0].warnings(),
+            ["op schemas differ from the helper's: nfsd.clients (params; refused)"]
+        );
+        assert!(check_passed(&reports));
+        let table = render_table(&reports);
+        assert!(table.contains("nfsd.clients (params; refused)"), "{table}");
+        let value = privileges_json("hlctrl", &reports);
+        let node = &value["nodes"][0];
+        assert_eq!(node["refused_ops"], json!(["nfsd.clients"]));
+        assert_eq!(
+            node["schema_mismatch"],
+            json!([{"op": "nfsd.clients", "params": true, "result": false, "refused": true}])
+        );
+        assert_eq!(node["op_digests"], true);
+    }
+
+    /// A helper that reports no digests: one warning, nothing refused.
+    #[test]
+    fn a_helper_without_digests_is_a_warning() {
+        let reports = answered_with("0.3.4", PROTOCOL, PROTOCOL, Method::ALL, |h| {
+            h.op_digests.clear();
+        });
+        let w = reports[0].warnings();
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].contains("no op schema digests"), "{w:?}");
+        let value = privileges_json("hlctrl", &reports);
+        assert_eq!(value["nodes"][0]["op_digests"], false);
+        assert_eq!(value["nodes"][0]["refused_ops"], json!([]));
+        assert_eq!(value["nodes"][0]["schema_mismatch"], json!([]));
     }
 }

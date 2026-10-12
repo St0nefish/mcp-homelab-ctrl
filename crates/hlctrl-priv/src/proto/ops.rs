@@ -7,7 +7,9 @@
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use std::collections::BTreeMap;
 
+use super::digest::OpDigest;
 use super::error::HelperError;
 use super::method::Method;
 
@@ -130,6 +132,11 @@ pub struct HelloResult {
     /// `sha256:<hex of the policy file bytes>`.
     pub policy_digest: String,
     pub peer_uid: u32,
+    /// The params and result schema digests of every op in `ops`
+    /// ([`super::digest`]), by wire name. Empty from a helper that does not
+    /// report them.
+    #[serde(default)]
+    pub op_digests: BTreeMap<String, OpDigest>,
 }
 
 impl HelloResult {
@@ -351,5 +358,6 @@ mod tests {
         assert!(h.has_op(Method::MetaHello));
         assert!(!h.has_op(Method::ZfsPools));
         assert_eq!(h.platform, Platform::Nixos);
+        assert!(h.op_digests.is_empty(), "absent digests read as none");
     }
 }
