@@ -3,9 +3,11 @@
 # nodes with update-binary.yml, then show the controller's view of every helper.
 #
 #   packaging/ansible/update-binary.sh [--version X.Y.Z] [--check] [--diff] [--limit HOSTS]
+#                                      [--no-become-pass]
 #
 # Needs the 1Password CLI (`op`) signed in, as deploy.yml does. The version, when not
 # given, is the highest X.Y.Z of the generic package hlctrl-priv in the Gitea registry.
+# --no-become-pass skips the sudo password prompt, for nodes with passwordless sudo.
 set -euo pipefail
 shopt -s inherit_errexit
 
@@ -15,11 +17,12 @@ owner=stonefish
 op_token=op://vault/registry-user/registry-pull-token
 
 usage() {
-  sed -n '2,8p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  sed -n '2,10p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
 version=
 play_args=()
+become_args=(--ask-become-pass)
 while [ $# -gt 0 ]; do
   case "$1" in
     --version)
@@ -42,6 +45,10 @@ while [ $# -gt 0 ]; do
       play_args+=(--limit "$2")
       shift 2
       ;;
+    --no-become-pass)
+      become_args=()
+      shift
+      ;;
     -h | --help)
       usage
       exit 0
@@ -60,7 +67,8 @@ latest_version() {
   local token page body versions=""
   token=$(op read "${op_token}")
   for ((page = 1; page <= 20; page++)); do
-    body=$(curl -fsS -H "Authorization: token ${token}" \
+    # The header goes in on stdin (`-K -`) so the token never appears in argv.
+    body=$(printf 'header = "Authorization: token %s"\n' "${token}" | curl -fsS -K - \
       "${registry}/api/v1/packages/${owner}?type=generic&q=hlctrl-priv&limit=50&page=${page}")
     [ "$(jq length <<<"${body}")" -gt 0 ] || break
     versions+=$(jq -r '.[] | select(.name == "hlctrl-priv") | .version' <<<"${body}")$'\n'
@@ -84,7 +92,7 @@ fi
 
 # The playbook reads the checksum from the release's published .sha256 file.
 ansible-playbook -i "${here}/inventory" "${here}/update-binary.yml" \
-  -e "hlctrl_priv_version=${version}" --ask-become-pass "${play_args[@]}"
+  -e "hlctrl_priv_version=${version}" "${become_args[@]}" "${play_args[@]}"
 
 if [[ " ${play_args[*]} " == *" --check "* ]]; then
   echo "check mode: nothing changed"

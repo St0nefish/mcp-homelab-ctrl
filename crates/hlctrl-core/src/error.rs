@@ -246,7 +246,7 @@ pub enum HlError {
         "helper_schema_mismatch: {node}: {}: the helper (hlctrl-priv {helper_version}) \
          and this client ({client_version}) differ on its {} schema; refused before sending",
         .op.as_str(),
-        schema_parts(*.params, *.result)
+        hlctrl_priv::proto::version::schema_parts(*.params, *.result)
     )]
     HelperSchemaMismatch {
         node: String,
@@ -323,15 +323,6 @@ impl HlError {
             message: message.into(),
             outcome_unknown: false,
         }
-    }
-}
-
-/// Which of an op's schemas differ, as text.
-fn schema_parts(params: bool, result: bool) -> &'static str {
-    match (params, result) {
-        (true, true) => "params and result",
-        (true, false) => "params",
-        _ => "result",
     }
 }
 

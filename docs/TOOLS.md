@@ -1823,40 +1823,6 @@ Operations are keyed `<category>.<action>`. Defaults:
   unknown fields, so a policy file carrying keys this version does not read
   loads normally.
 
-### CLI state clone
-
-The `hlctrl-mcp` server never clones or pulls: its `HL_STATE_REPO` clone is
-operator-made and kept current by the push webhook. The standalone `hlctrl` CLI
-owns its own `homelab-state` clone, so inventory and changelog data change only
-through the tools.
-
-| Variable | Default | Meaning |
-| --- | --- | --- |
-| `HL_STATE_REPO` | `$XDG_DATA_HOME/hlctrl/homelab-state`, else `~/.local/share/hlctrl/homelab-state` | Path of the clone. |
-| `HL_STATE_URL` | `ssh://git@git.example.org:222/stonefish/homelab-state.git` | Remote cloned when the path is missing (empty means the default). Anything `git clone` accepts, including a local path. |
-| `HL_STATE_SYNC` | `auto` when `HL_STATE_REPO` is unset, else `off` | `auto` or `off`, case-insensitive; empty means unset; any other value is a configuration error. `off` disables syncing everywhere; `auto` enables it even for an explicit `HL_STATE_REPO`. |
-
-- **Every command** other than `hlctrl state` syncs before loading the
-  inventory. A missing clone is created with `git clone --branch
-  <changelog branch>` (`HL_CHANGELOG_BRANCH`, default `master`); an existing
-  one is fast-forwarded with `git pull --ff-only`. A directory that exists, is
-  non-empty and is not a git clone is a configuration error.
-- **Freshness window.** A pull is skipped while `.git/FETCH_HEAD` is newer than
-  60 seconds, so back-to-back commands make no network calls. A fresh clone has
-  no `FETCH_HEAD`, so the next command pulls once.
-- **Offline behaviour is warn-only.** When the pull fails and a clone exists,
-  the command prints `warning: state repo not refreshed, using the local clone:
-  <reason>` on stderr and carries on with the local data. When no clone exists
-  and the clone fails, the command fails.
-- **`hlctrl state sync`** forces a pull regardless of the window and fails on
-  any error, including an unreachable remote. With `--output json` it prints
-  `{"status": "<outcome>"}`, where the outcome is `disabled` (syncing is off;
-  nothing touched), `cloned`, `updated`, `fresh` or `stale` (`stale` also
-  carries `reason`; `state sync` itself never reports `fresh` or `stale`).
-- **`hlctrl state path`** prints the resolved clone path and touches nothing.
-- Git runs with `GIT_TERMINAL_PROMPT=0`; authentication is the user's own
-  git/ssh configuration.
-
 ### Self identity
 
 Environment variables read once at startup (`crates/hlctrl-mcp/src/main.rs`,
