@@ -1,0 +1,277 @@
+//! Who is calling: the [`Principal`] each MCP request carries, and the HTTP
+//! middleware that establishes it on the two MCP routes.
+//!
+//! * **`/mcp`** (and every other path the MCP fallback serves) sits behind the
+//!   operator auth layer. [`reject_grant_tokens`] runs first and refuses any
+//!   request presenting a grant token, whatever else it carries; the auth layer
+//!   then admits the static token or an OAuth access token; and
+//!   [`operator_principal`] turns what it admitted into
+//!   [`Principal::Operator`].
+//! * **`/mcp/grant`** sits outside that layer. [`grant_principal`] admits only a
+//!   grant token, verified against the grant store on every request, and
+//!   inserts [`Principal::Grant`]. A static token or an OAuth access token is
+//!   refused there.
+//!
+//! The principal travels in the HTTP request's extensions. rmcp hands a tool
+//! the request's [`Parts`] through its `RequestContext`, and
+//! [`from_context`] reads the principal back out of them. The server's
+//! `call_tool` then runs the tool inside [`scope`], so the handler, which
+//! resolves the call's target, reads the same principal through [`current`]
+//! when it authorizes that target.
+
+use std::sync::Arc;
+
+use hlctrl_core::discovery::NameMatch;
+
+use axum::extract::{Request, State};
+use axum::http::request::Parts;
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use oauth_resource_server::Credential;
+use rmcp::RoleServer;
+use rmcp::service::RequestContext;
+use tracing::{error, warn};
+
+use crate::HOMELAB_TOKEN_HEADER;
+use crate::grants::{Grant, GrantError, GrantStore, TOKEN_PREFIX};
+
+/// Path of the grant-token MCP endpoint.
+pub const GRANT_PATH: &str = "/mcp/grant";
+
+/// The OAuth scope that admits an operator to the administration tools
+/// (grants, the audit log). Only an OAuth access token carries scopes, so
+/// the static token and the unauthenticated mode never hold it.
+pub const ADMIN_SCOPE: &str = "hlctrl:admin";
+
+/// How an operator principal authenticated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OperatorCredential {
+    /// An OAuth access token.
+    OAuth,
+    /// The static `HOMELAB_MCP_TOKEN`.
+    StaticToken,
+    /// No credential: the server runs with no auth configured (loopback only).
+    Unauthenticated,
+}
+
+/// The caller of one MCP request.
+#[derive(Debug, Clone)]
+pub enum Principal {
+    /// The operator, on `/mcp`. `sub` and `scopes` come from an OAuth access
+    /// token; the static token and the unauthenticated mode carry no subject
+    /// and no scope.
+    Operator {
+        credential: OperatorCredential,
+        sub: Option<String>,
+        scopes: Vec<String>,
+    },
+    /// A grant, on `/mcp/grant`: active (neither expired nor revoked) when the
+    /// request arrived.
+    Grant(Arc<Grant>),
+}
+
+impl Principal {
+    /// How this caller's service names are matched: a grant gets exact
+    /// names only, so a name it was not granted can never fuzzily resolve to
+    /// one it was.
+    pub fn name_match(&self) -> NameMatch {
+        match self {
+            Principal::Operator { .. } => NameMatch::Fuzzy,
+            Principal::Grant(_) => NameMatch::Exact,
+        }
+    }
+
+    /// Whether this caller may use the administration tools: an operator
+    /// whose OAuth access token carries [`ADMIN_SCOPE`].
+    pub fn is_admin(&self) -> bool {
+        match self {
+            Principal::Operator { scopes, .. } => scopes.iter().any(|s| s == ADMIN_SCOPE),
+            Principal::Grant(_) => false,
+        }
+    }
+
+    /// The name the audit log and grant records carry for this caller: an
+    /// operator's OAuth subject (`oauth:<sub>`, or `oauth` with none),
+    /// `static-token`, `unauthenticated`; a grant's label.
+    pub fn audit_name(&self) -> String {
+        match self {
+            Principal::Operator {
+                credential: OperatorCredential::OAuth,
+                sub,
+                ..
+            } => match sub {
+                Some(sub) => format!("oauth:{sub}"),
+                None => "oauth".to_string(),
+            },
+            Principal::Operator {
+                credential: OperatorCredential::StaticToken,
+                ..
+            } => "static-token".to_string(),
+            Principal::Operator {
+                credential: OperatorCredential::Unauthenticated,
+                ..
+            } => "unauthenticated".to_string(),
+            Principal::Grant(g) => g.label.as_str().to_string(),
+        }
+    }
+}
+
+/// The principal of the HTTP request a tool call arrived on. `None` only when
+/// the call did not come through either MCP route (no route inserts nothing).
+pub fn from_context(ctx: &RequestContext<RoleServer>) -> Option<&Principal> {
+    ctx.extensions.get::<Parts>()?.extensions.get::<Principal>()
+}
+
+tokio::task_local! {
+    /// The principal of the tool call being served, set by
+    /// `HomelabServer::call_tool` around the tool's own future.
+    static CURRENT: Principal;
+}
+
+/// Run `fut` as `principal`'s call: [`current`] returns it inside.
+pub async fn scope<F: std::future::Future>(principal: Principal, fut: F) -> F::Output {
+    CURRENT.scope(principal, fut).await
+}
+
+/// The principal of the tool call being served; `None` outside [`scope`].
+pub fn current() -> Option<Principal> {
+    CURRENT.try_with(Principal::clone).ok()
+}
+
+/// Every credential candidate a request presents: the token of each
+/// `Authorization: Bearer` value and each `X-Homelab-Token` value. Values that
+/// are not visible ASCII, and `Authorization` values under another scheme, are
+/// no candidate. A candidate is taken exactly as sent; nothing is trimmed.
+fn candidates(headers: &HeaderMap) -> impl Iterator<Item = &str> {
+    let bearer = headers
+        .get_all(header::AUTHORIZATION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .filter_map(|v| {
+            let (scheme, token) = v.split_once(' ')?;
+            scheme.eq_ignore_ascii_case("bearer").then_some(token)
+        });
+    let raw = headers
+        .get_all(HOMELAB_TOKEN_HEADER)
+        .iter()
+        .filter_map(|v| v.to_str().ok());
+    bearer.chain(raw)
+}
+
+fn is_grant_token(candidate: &str) -> bool {
+    candidate.starts_with(TOKEN_PREFIX)
+}
+
+/// A 401 for the grant-token checks. The challenge names no resource
+/// metadata: no OAuth flow can produce a grant token.
+fn unauthorized() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        [(
+            header::WWW_AUTHENTICATE,
+            HeaderValue::from_static("Bearer error=\"invalid_token\""),
+        )],
+    )
+        .into_response()
+}
+
+/// Refuse, with 401, any request presenting a grant token. Applied outside the
+/// operator auth layer, so a grant token is refused on the operator route even
+/// alongside a valid operator credential and in the unauthenticated mode.
+pub async fn reject_grant_tokens(req: Request, next: Next) -> Response {
+    if candidates(req.headers()).any(is_grant_token) {
+        warn!("grant token presented on the operator MCP route; refused");
+        return unauthorized();
+    }
+    next.run(req).await
+}
+
+/// Insert [`Principal::Operator`] from what the operator auth layer admitted.
+/// Applied inside that layer. `unauthenticated` is whether the layer is the
+/// no-auth pass-through; only then may a request arrive with no credential.
+/// Anything else that arrives without one is a wiring fault and is refused
+/// with 500 rather than served as anonymous.
+pub async fn operator_principal(
+    State(unauthenticated): State<bool>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    let principal = match req.extensions().get::<Credential>() {
+        Some(Credential::OAuth(token)) => Principal::Operator {
+            credential: OperatorCredential::OAuth,
+            sub: token.subject.clone(),
+            scopes: token.scopes.clone(),
+        },
+        Some(Credential::StaticToken) => Principal::Operator {
+            credential: OperatorCredential::StaticToken,
+            sub: None,
+            scopes: Vec::new(),
+        },
+        None if unauthenticated => Principal::Operator {
+            credential: OperatorCredential::Unauthenticated,
+            sub: None,
+            scopes: Vec::new(),
+        },
+        other => {
+            error!(
+                credential = ?other,
+                "operator MCP request reached the service with no credential this server \
+                 understands; refused"
+            );
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+    req.extensions_mut().insert(principal);
+    next.run(req).await
+}
+
+/// Admit a request on [`GRANT_PATH`] only with an active grant token, and
+/// insert its [`Principal::Grant`].
+///
+/// The request must present at least one grant token, and every grant token
+/// it presents must be the same one. Other candidates (a static token, an
+/// OAuth access token, a proxy's own credential) are not credentials on this
+/// route and are ignored, so they neither admit nor refuse. A malformed,
+/// unknown, expired or revoked token is 401; the reason goes to the log only.
+/// A store failure is 500: it says nothing about the token.
+pub async fn grant_principal(
+    State(grants): State<GrantStore>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    let token = {
+        let mut tokens = candidates(req.headers()).filter(|c| is_grant_token(c));
+        let Some(token) = tokens.next() else {
+            return unauthorized();
+        };
+        if tokens.any(|other| other != token) {
+            warn!("two different grant tokens presented on the grant MCP route; refused");
+            return unauthorized();
+        }
+        token.to_string()
+    };
+    match grants.verify(&token).await {
+        Ok(grant) => {
+            req.extensions_mut()
+                .insert(Principal::Grant(Arc::new(grant)));
+            next.run(req).await
+        }
+        Err(
+            e @ (GrantError::TokenMalformed
+            | GrantError::TokenUnknown
+            | GrantError::Revoked { .. }
+            | GrantError::Expired { .. }),
+        ) => {
+            warn!(error = %e, "grant token refused");
+            unauthorized()
+        }
+        Err(e) => {
+            error!(
+                error = &e as &(dyn std::error::Error + 'static),
+                "grant token could not be verified"
+            );
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}

@@ -18,10 +18,24 @@
 //!   a clear error.  It does **not** hard-fail — local dev use is permitted
 //!   without a credential — but a non-loopback `MCP_BIND` is refused.
 //!
+//! Those credentials are the operator's, on `/mcp`. A grant token (`hlg_…`)
+//! is refused there and admitted only on `/mcp/grant`, which is mounted when
+//! `HOMELAB_MCP_STATE_DIR` is set and accepts nothing else. Each request's
+//! caller is a [`principal::Principal`] in its extensions. A grant principal
+//! is held to its spec by the server's `list_tools` and `call_tool`, and by
+//! [`HomelabServer::authorize`], which every tool calls on its resolved
+//! target before acting.
+//!
+//! The administration tools (grants, the audit log; `admin.rs`) are served
+//! only to an operator whose OAuth token carries `hlctrl:admin`, and every
+//! tool call is written to the audit log (`audit.rs`) when the state
+//! directory is configured.
+//!
 //! # Approval
 //! Write tools are approved client-side, via the per-tool
 //! `_meta["anthropic/requiresUserInteraction"]` flag the client honours —
-//! there is no server-side gate. `require_reason` is a separate,
+//! there is no server-side gate. The flag is a tool's default; a grant's
+//! `approval` map sets or clears it in the list served to that grant. `require_reason` is a separate,
 //! server-enforced mechanism (see `policy.rs`): certain operations must carry
 //! a non-empty `reason` before they run at all.
 //!
@@ -50,8 +64,14 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tracing::{error, info, warn};
 
+mod admin;
+mod audit;
+mod grants;
 mod health;
+mod ops;
 mod policy;
+mod principal;
+mod store;
 mod webhook;
 
 use rmcp::{
@@ -59,7 +79,7 @@ use rmcp::{
     handler::server::wrapper::Parameters,
     schemars,
     schemars::{JsonSchema, Schema, SchemaGenerator},
-    tool, tool_router,
+    tool, tool_handler, tool_router,
     transport::{
         StreamableHttpServerConfig, StreamableHttpService,
         streamable_http_server::session::local::LocalSessionManager,
@@ -73,7 +93,7 @@ use hlctrl_core::{
     },
     compose_read::ComposeTarget,
     config::Config,
-    discovery,
+    discovery::{self, StatusScope},
     files::{
         apply::{
             FileEdit, HolderTool, Precondition, prepare_edit, read_fresh, set_attrs, write_file,
@@ -84,8 +104,11 @@ use hlctrl_core::{
         list::list_dir,
         read::read_file,
         redact,
-        secrets::{EnvKey, SecretWrite, secret_list, secret_set, validate_secret_set_target},
-        target::{FileSelector, resolve_dir, resolve_file},
+        secrets::{
+            EnvKey, SecretWrite, check_secret_name, list_secrets, secret_set_matched,
+            validate_secret_set_target,
+        },
+        target::{FileSelector, resolve_dir_matched, resolve_file_matched},
         validate::{kind_for, validate_local},
     },
     fs::{
@@ -98,7 +121,8 @@ use hlctrl_core::{
     },
     git::GitRepo,
     inventory::Inventory,
-    logs::logs,
+    logs::{LogsQuery, logs_of, resolve_logs_container},
+    op_target::OpTarget,
     priv_client::proto::ops::Holder,
     resolver::{OpRef, op_cli::OpResolver, transform::SecretTransform},
     ssh::{OpenSshRunner, SshRunner},
@@ -107,8 +131,12 @@ use hlctrl_core::{
 
 use hlctrl_core::files::remove as file_remove;
 use hlctrl_core::files::target::ResolvedFile;
+use hlctrl_core::types::ServiceMatch;
+
 use hlctrl_core::fs::zfs_mutate;
 use hlctrl_core::node_ops;
+use hlctrl_core::priv_client::proto::zfs_ops::Dataset;
+use principal::Principal;
 
 use hlctrl_compose::{
     checker::check_targets,
@@ -196,6 +224,10 @@ struct HomelabServer {
     ///
     /// `None` when unconfigured, which disables the guard.
     self_identity: Option<SelfIdentity>,
+    /// The state database under `HOMELAB_MCP_STATE_DIR` (grants, audit,
+    /// sandboxes). `None` when the variable is unset, which disables every
+    /// feature that needs it.
+    store: Option<Arc<store::Store>>,
 }
 
 /// The compose project (and the inventory node it runs on) that hosts this
@@ -247,6 +279,7 @@ impl HomelabServer {
         policy: Arc<policy::PolicyConfig>,
         resolver: Option<Arc<OpResolver>>,
         self_identity: Option<SelfIdentity>,
+        store: Option<Arc<store::Store>>,
     ) -> anyhow::Result<Self> {
         let pool =
             SessionPool::new(cfg.ssh_opts()).context("cannot set up the SSH session pool")?;
@@ -259,6 +292,7 @@ impl HomelabServer {
             policy,
             resolver,
             self_identity,
+            store,
         })
     }
 
@@ -409,8 +443,114 @@ impl HomelabServer {
         }
     }
 
+    /// The principal of the tool call being served, which `call_tool` scopes
+    /// around every tool. Outside that scope there is no caller, and the
+    /// call is refused; the unit tests, which call handlers directly, are
+    /// the operator.
+    fn caller() -> Result<Principal, HlError> {
+        match principal::current() {
+            Some(p) => Ok(p),
+            #[cfg(test)]
+            None => Ok(Principal::Operator {
+                credential: principal::OperatorCredential::Unauthenticated,
+                sub: None,
+                scopes: Vec::new(),
+            }),
+            #[cfg(not(test))]
+            None => Err(HlError::denied(
+                "the call carries no principal; refused before anything was resolved",
+            )),
+        }
+    }
+
+    /// The single grant check: whether `principal` may perform `op` on the
+    /// resolved `target`. An operator always may. A grant may when one of
+    /// its rules lists `op` and covers `target`
+    /// ([`grants::GrantSpec::allows`]); otherwise the call fails with
+    /// [`HlError::ForbiddenByGrant`]. Every tool calls this after resolving
+    /// its target and before acting on it.
+    ///
+    /// Every decision, either way and for every principal, is noted for the
+    /// call's audit row ([`audit::note`]).
+    fn authorize(&self, principal: &Principal, op: &str, target: &OpTarget) -> Result<(), HlError> {
+        let allowed = permits(principal, op, target);
+        audit::note(op, json!(target), allowed);
+        match principal {
+            Principal::Operator { .. } => Ok(()),
+            Principal::Grant(_) if allowed => Ok(()),
+            Principal::Grant(g) => {
+                warn!(grant = %g.id, op, %target, "refused by grant");
+                Err(HlError::ForbiddenByGrant {
+                    op: op.to_string(),
+                    target: target.clone(),
+                })
+            }
+        }
+    }
+
+    /// [`authorize`](Self::authorize) for the call being served.
+    fn authorize_caller(&self, op: &str, target: &OpTarget) -> Result<(), HlError> {
+        self.authorize(&Self::caller()?, op, target)
+    }
+
+    /// Discover `service` (on `node`) the way `principal` may name it
+    /// ([`Principal::name_match`]) and resolve it to one compose project
+    /// location ([`discovery::resolve_target`]). The inventory is loaded
+    /// under the data guard, which is released before any node is asked.
+    async fn resolve_service(
+        &self,
+        principal: &Principal,
+        service: &str,
+        node: Option<&str>,
+    ) -> Result<(Inventory, ServiceMatch), HlError> {
+        let inv = self.load_inventory().await?;
+        let found = discovery::which_with(
+            self.runner.as_ref(),
+            &inv,
+            &self.cfg,
+            service,
+            node,
+            principal.name_match(),
+        )
+        .await?;
+        let matched = discovery::resolve_target(found.matches, node)?;
+        Ok((inv, matched))
+    }
+
+    /// Resolve `selector` under `service` for the path guard's `guard_op`,
+    /// then authorize `op` on the resolved path and apply the
+    /// `require_reason` policy of the resolved project. Nothing on the node
+    /// has changed when this returns.
+    #[allow(clippy::too_many_arguments)]
+    async fn file_target(
+        &self,
+        principal: &Principal,
+        op: &str,
+        service: &str,
+        node: Option<&str>,
+        selector: &FileSelector,
+        guard_op: Operation,
+        reason: Option<&str>,
+    ) -> Result<(Inventory, ResolvedFile), HlError> {
+        let (inv, matched) = self.resolve_service(principal, service, node).await?;
+        let resolved = resolve_file_matched(
+            self.runner.as_ref(),
+            &inv,
+            &self.cfg,
+            matched,
+            selector,
+            guard_op,
+        )
+        .await?;
+        self.authorize(principal, op, &path_target(&resolved))?;
+        self.enforce_policy(op, Some(resolved.project.as_str()), reason)?;
+        Ok((inv, resolved))
+    }
+
     /// Apply the configured `require_reason` policy for `op` before a call
-    /// proceeds.
+    /// proceeds. `project` is the RESOLVED compose project (never the
+    /// caller's string), so a per-project override applies however the
+    /// caller named the service.
     ///
     /// Approval (whether a human is prompted before this write runs) is
     /// enforced client-side and has no representation here — this only
@@ -490,6 +630,65 @@ fn node_body<T: serde::Serialize>(node: &str, result: &T, changelog: Option<Valu
         body["changelog"] = changelog;
     }
     body
+}
+
+/// Whether `principal` may perform `op` on `target`: the decision of
+/// [`HomelabServer::authorize`], without its error, for a list tool that
+/// drops the items a grant may not see.
+fn permits(principal: &Principal, op: &str, target: &OpTarget) -> bool {
+    match principal {
+        Principal::Operator { .. } => true,
+        Principal::Grant(g) => g.spec.allows(op, target),
+    }
+}
+
+/// Whether `principal` may perform `op` on anything on `node`: a list tool
+/// asks no node a grant has no rule for.
+fn permits_node(principal: &Principal, op: &str, node: &str) -> bool {
+    match principal {
+        Principal::Operator { .. } => true,
+        Principal::Grant(g) => g.spec.touches_node(op, node),
+    }
+}
+
+/// The grant target of a resolved file or directory.
+fn path_target(resolved: &ResolvedFile) -> OpTarget {
+    OpTarget::Path {
+        node: resolved.node.clone(),
+        project: resolved.project.as_str().to_string(),
+        path: resolved.path.clone(),
+    }
+}
+
+/// The grant target of a resolved compose project location.
+fn project_target(m: &ServiceMatch) -> OpTarget {
+    OpTarget::Project {
+        node: m.node.clone(),
+        project: m.project.clone(),
+    }
+}
+
+/// The grant target of one discovered container.
+fn container_target(m: &ServiceMatch) -> OpTarget {
+    OpTarget::Container {
+        node: m.node.clone(),
+        project: m.project.clone(),
+        container: m.container.clone(),
+    }
+}
+
+fn node_target(node: &str) -> OpTarget {
+    OpTarget::Node {
+        node: node.to_string(),
+    }
+}
+
+/// The grant target of a dataset its node listed.
+fn dataset_target(node: &str, dataset: &DatasetName) -> OpTarget {
+    OpTarget::Dataset {
+        node: node.to_string(),
+        dataset: dataset.to_string(),
+    }
 }
 
 /// Routes a destroy's step narration to the server log under this crate's
@@ -1182,10 +1381,13 @@ struct LockStatusParams {
 /// There is no server-side approval gate, so this is the only thing keeping a
 /// human in the loop on the operations that carry it. See
 /// `docs/decisions/service-account-secrets-and-client-approval.md` §3.
+///
+/// This is a tool's default. A grant's `approval` map can set or clear it in
+/// the tool list served to that grant ([`advertise_approval`]).
 fn requires_user_interaction() -> rmcp::model::Meta {
     let mut meta = serde_json::Map::new();
     meta.insert(
-        "anthropic/requiresUserInteraction".to_string(),
+        REQUIRES_USER_INTERACTION.to_string(),
         serde_json::Value::Bool(true),
     );
     rmcp::model::Meta(meta)
@@ -1388,23 +1590,41 @@ fn build_check_targets(
 // Tool implementations
 // ---------------------------------------------------------------------------
 
-#[tool_router(server_handler)]
+#[tool_router]
 impl HomelabServer {
     #[tool(
         name = "homelab_which",
         description = "Discover which node a service runs on and return its container state."
     )]
     async fn homelab_which(&self, Parameters(p): Parameters<WhichParams>) -> Json<ToolOutput> {
+        let principal = match Self::caller() {
+            Ok(p) => p,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
         let _guard = self.state_guard.read().await;
         let inv = match Inventory::load(&self.cfg.inventory_path()) {
             Ok(i) => i,
             Err(e) => return Json(ToolOutput::err(&e)),
         };
         let runner: &dyn SshRunner = self.runner.as_ref();
-        match discovery::which(runner, &inv, &self.cfg, &p.service, p.node.as_deref()).await {
-            Ok(v) => Json(ToolOutput::ok(
-                serde_json::to_value(v).unwrap_or_else(|_| json!({})),
-            )),
+        match discovery::which_with(
+            runner,
+            &inv,
+            &self.cfg,
+            &p.service,
+            p.node.as_deref(),
+            principal.name_match(),
+        )
+        .await
+        {
+            Ok(mut v) => {
+                // A grant sees only the containers it may look at.
+                v.matches
+                    .retain(|m| permits(&principal, "service.which", &container_target(m)));
+                Json(ToolOutput::ok(
+                    serde_json::to_value(v).unwrap_or_else(|_| json!({})),
+                ))
+            }
             Err(e) => Json(ToolOutput::err(&e)),
         }
     }
@@ -1414,19 +1634,42 @@ impl HomelabServer {
         description = "Query container status across nodes. Returns running/stopped containers per node."
     )]
     async fn homelab_status(&self, Parameters(p): Parameters<StatusParams>) -> Json<ToolOutput> {
+        const OP: &str = "service.status";
+        let principal = match Self::caller() {
+            Ok(p) => p,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
         let _guard = self.state_guard.read().await;
         let inv = match Inventory::load(&self.cfg.inventory_path()) {
             Ok(i) => i,
             Err(e) => return Json(ToolOutput::err(&e)),
         };
         let runner: &dyn SshRunner = self.runner.as_ref();
-        let result = discovery::status(
+        // A grant asks only the nodes it has a rule on, matches names
+        // exactly, and sees only the containers it may look at.
+        let principal = &principal;
+        let result = discovery::status_with(
             runner,
             &inv,
             &self.cfg,
             p.node.as_deref(),
             p.match_name.as_deref(),
             p.all,
+            StatusScope {
+                mode: principal.name_match(),
+                node: &|node| permits_node(principal, OP, node),
+                container: &|node, row| {
+                    permits(
+                        principal,
+                        OP,
+                        &OpTarget::Container {
+                            node: node.to_string(),
+                            project: discovery::resolved_project(row),
+                            container: row.name.clone(),
+                        },
+                    )
+                },
+            },
         )
         .await;
         match result {
@@ -1442,6 +1685,10 @@ impl HomelabServer {
         description = "List nodes from the inventory with their SSH, Docker, and role metadata."
     )]
     async fn homelab_nodes(&self, Parameters(p): Parameters<NodesParams>) -> Json<ToolOutput> {
+        let principal = match Self::caller() {
+            Ok(p) => p,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
         let _guard = self.state_guard.read().await;
         let inv = match Inventory::load(&self.cfg.inventory_path()) {
             Ok(i) => i,
@@ -1451,6 +1698,10 @@ impl HomelabServer {
         if let Some(ref name) = p.node {
             result.nodes.retain(|n| &n.name == name);
         }
+        // A grant sees only the nodes it has a `node.list` rule on.
+        result
+            .nodes
+            .retain(|n| permits(&principal, "node.list", &node_target(&n.name)));
         Json(ToolOutput::ok(
             serde_json::to_value(result).unwrap_or_else(|_| json!({})),
         ))
@@ -1474,38 +1725,60 @@ impl HomelabServer {
                        or pulled."
     )]
     async fn homelab_check(&self, Parameters(p): Parameters<CheckParams>) -> Json<ToolOutput> {
-        let targets =
-            {
-                let _guard = self.state_guard.read().await;
-                let inv = match Inventory::load(&self.cfg.inventory_path()) {
-                    Ok(i) => i,
-                    Err(e) => return Json(ToolOutput::err(&e)),
-                };
-                let runner: &dyn SshRunner = self.runner.as_ref();
-                let which_result =
-                    match discovery::which(runner, &inv, &self.cfg, &p.service, p.node.as_deref())
-                        .await
-                    {
-                        Ok(r) => r,
-                        Err(e) => return Json(ToolOutput::err(&e)),
-                    };
-
-                if which_result.matches.is_empty() {
-                    return Json(ToolOutput::err(&HlError::NotFound {
-                        data: Default::default(),
-                        message: format!("service '{}' not found on any node", p.service),
-                    }));
-                }
-
-                // Unlike the write path this does NOT reject an ambiguous match:
-                // checking every node a service runs on is a sensible read, and
-                // each result carries its own `node`/`key` so the caller can tell
-                // them apart.
-                match build_check_targets(&which_result.matches, &inv, &self.cfg.deploy_user) {
-                    Ok(t) => t,
-                    Err(e) => return Json(ToolOutput::err(&e)),
-                }
+        const OP: &str = "compose.check";
+        let principal = match Self::caller() {
+            Ok(p) => p,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+        let targets = {
+            let _guard = self.state_guard.read().await;
+            let inv = match Inventory::load(&self.cfg.inventory_path()) {
+                Ok(i) => i,
+                Err(e) => return Json(ToolOutput::err(&e)),
             };
+            let runner: &dyn SshRunner = self.runner.as_ref();
+            let mut which_result = match discovery::which_with(
+                runner,
+                &inv,
+                &self.cfg,
+                &p.service,
+                p.node.as_deref(),
+                principal.name_match(),
+            )
+            .await
+            {
+                Ok(r) => r,
+                Err(e) => return Json(ToolOutput::err(&e)),
+            };
+
+            if which_result.matches.is_empty() {
+                return Json(ToolOutput::err(&HlError::NotFound {
+                    data: Default::default(),
+                    message: format!("service '{}' not found on any node", p.service),
+                }));
+            }
+
+            // A grant checks only the projects it may; when it may check
+            // none of those found, the first is the refusal's target.
+            let first = project_target(&which_result.matches[0]);
+            which_result
+                .matches
+                .retain(|m| permits(&principal, OP, &project_target(m)));
+            if which_result.matches.is_empty()
+                && let Err(e) = self.authorize(&principal, OP, &first)
+            {
+                return Json(ToolOutput::err(&e));
+            }
+
+            // Unlike the write path this does NOT reject an ambiguous match:
+            // checking every node a service runs on is a sensible read, and
+            // each result carries its own `node`/`key` so the caller can tell
+            // them apart.
+            match build_check_targets(&which_result.matches, &inv, &self.cfg.deploy_user) {
+                Ok(t) => t,
+                Err(e) => return Json(ToolOutput::err(&e)),
+            }
+        };
 
         let results = check_targets(Arc::clone(&self.runner), targets, p.registry).await;
 
@@ -1603,6 +1876,20 @@ impl HomelabServer {
                 }
             }
         };
+        // A rule covering the node lists everything on it. A grant whose
+        // `dataset.list` rules on this node are dataset rules only gets the
+        // listing filtered per dataset below; with no rule on the node at
+        // all the call is refused here, before the node is asked.
+        let principal = match Self::caller() {
+            Ok(p) => p,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+        let node_wide = permits(&principal, "dataset.list", &node_target(&target_node));
+        if (node_wide || !permits_node(&principal, "dataset.list", &target_node))
+            && let Err(e) = self.authorize(&principal, "dataset.list", &node_target(&target_node))
+        {
+            return Json(ToolOutput::err(&e));
+        }
 
         let mut volume = match report::build_storage_report(
             Arc::clone(&self.runner),
@@ -1661,16 +1948,98 @@ impl HomelabServer {
             }
         }
 
+        if !node_wide {
+            match &mut volume.result {
+                // Only the datasets a rule covers, and only the pools that
+                // still have one. The guard's hidden counts are left as they
+                // were; what the grant does not cover is not counted.
+                report::NodeVolumesResult::Zfs { pools, .. } => {
+                    for pool in pools.iter_mut() {
+                        pool.datasets.retain(|d| {
+                            permits(
+                                &principal,
+                                "dataset.list",
+                                &OpTarget::Dataset {
+                                    node: target_node.clone(),
+                                    dataset: d.name.clone(),
+                                },
+                            )
+                        });
+                    }
+                    pools.retain(|pool| !pool.datasets.is_empty());
+                }
+                // A dataset rule names a ZFS dataset; a btrfs node's listing
+                // needs a rule covering the node.
+                report::NodeVolumesResult::Btrfs { .. } => {
+                    if let Err(e) =
+                        self.authorize(&principal, "dataset.list", &node_target(&target_node))
+                    {
+                        return Json(ToolOutput::err(&e));
+                    }
+                }
+                report::NodeVolumesResult::Error { .. } => {
+                    unreachable!("handled above before the grant filter is reached")
+                }
+            }
+        }
+
         Json(ToolOutput::ok(
             serde_json::to_value(&volume).unwrap_or_else(|_| json!({})),
         ))
     }
 
-    /// Validate a destroy target and build its manager, through the one
+    /// Validate a dataset op's target and build its manager, through the one
     /// resolution the CLI shares ([`resolve::resolve_destroy_target`]): the
     /// inventory is loaded under the data guard, which is released before the
-    /// pool resolution so no SSH round trip runs while it is held.
-    async fn destroy_target(
+    /// pool resolution so no SSH round trip runs while it is held. The
+    /// dataset is then resolved against the datasets its node lists
+    /// ([`resolve::lookup_dataset`]; a missing one is `not_found`), the
+    /// listed dataset is authorized for `op` ([`Self::authorize`]), and the
+    /// listed name and the manager are returned only when the caller may use
+    /// them.
+    async fn dataset_op_target(
+        &self,
+        op: &str,
+        dataset: &str,
+        node: Option<&str>,
+    ) -> Result<(DatasetName, ZfsManager, String), HlError> {
+        let (name, mgr, node) = self.dataset_node(dataset, node).await?;
+        let listed = resolve::lookup_dataset(&mgr, &node, &name).await?;
+        self.authorize_caller(op, &dataset_target(&node, &listed))?;
+        Ok((listed, mgr, node))
+    }
+
+    /// [`Self::dataset_op_target`] for a dataset that does not exist yet:
+    /// its parent is resolved against the datasets the node lists, and the
+    /// name the create would give it (the listed parent and `new`'s last
+    /// component) is what is authorized.
+    async fn dataset_create_target(
+        &self,
+        op: &str,
+        new: &DatasetName,
+        node: Option<&str>,
+    ) -> Result<(ZfsManager, String), HlError> {
+        let Some(parent) = new.parent() else {
+            return Err(HlError::InvalidInput {
+                message: format!("{new} is a pool's root dataset; it cannot be created"),
+            });
+        };
+        let (parent, mgr, node) = self.dataset_node(&parent.to_string(), node).await?;
+        let parent = resolve::lookup_dataset(&mgr, &node, &parent).await?;
+        let leaf = new
+            .components()
+            .last()
+            .expect("a dataset name has components");
+        let would_be =
+            DatasetName::parse(&format!("{parent}/{leaf}")).map_err(|e| HlError::InvalidInput {
+                message: e.to_string(),
+            })?;
+        self.authorize_caller(op, &dataset_target(&node, &would_be))?;
+        Ok((mgr, node))
+    }
+
+    /// The node hosting `dataset` (by its pool) and that node's manager.
+    async fn dataset_node(
         &self,
         dataset: &str,
         node: Option<&str>,
@@ -1702,7 +2071,10 @@ impl HomelabServer {
         &self,
         Parameters(p): Parameters<DatasetDestroyPreflightParams>,
     ) -> Json<ToolOutput> {
-        let (name, mgr, node) = match self.destroy_target(&p.dataset, p.node.as_deref()).await {
+        let (name, mgr, node) = match self
+            .dataset_op_target("dataset.destroy_preflight", &p.dataset, p.node.as_deref())
+            .await
+        {
             Ok(t) => t,
             Err(e) => return Json(ToolOutput::err(&e)),
         };
@@ -1742,7 +2114,10 @@ impl HomelabServer {
         if let Err(e) = self.enforce_policy("dataset.destroy", None, p.reason.as_deref()) {
             return Json(ToolOutput::err(&e));
         }
-        let (name, mgr, node) = match self.destroy_target(&p.dataset, p.node.as_deref()).await {
+        let (name, mgr, node) = match self
+            .dataset_op_target("dataset.destroy", &p.dataset, p.node.as_deref())
+            .await
+        {
             Ok(t) => t,
             Err(e) => return Json(ToolOutput::err(&e)),
         };
@@ -1798,23 +2173,37 @@ impl HomelabServer {
         description = "Fetch recent log lines from a service's container through the node helper."
     )]
     async fn homelab_logs(&self, Parameters(p): Parameters<LogsParams>) -> Json<ToolOutput> {
-        let _guard = self.state_guard.read().await;
-        let inv = match Inventory::load(&self.cfg.inventory_path()) {
+        let principal = match Self::caller() {
+            Ok(p) => p,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+        // The caller's values first: a bad `since` costs no round trip.
+        let query = match LogsQuery::parse(&self.cfg, p.tail, p.since.as_deref()) {
+            Ok(q) => q,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+        let inv = match self.load_inventory().await {
             Ok(i) => i,
             Err(e) => return Json(ToolOutput::err(&e)),
         };
         let runner: &dyn SshRunner = self.runner.as_ref();
-        match logs(
+        let container = match resolve_logs_container(
             runner,
             &inv,
             &self.cfg,
             &p.service,
             p.node.as_deref(),
-            p.tail,
-            p.since.as_deref(),
+            principal.name_match(),
         )
         .await
         {
+            Ok(m) => m,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+        if let Err(e) = self.authorize(&principal, "logs.read", &container_target(&container)) {
+            return Json(ToolOutput::err(&e));
+        }
+        match logs_of(runner, &inv, &self.cfg, container, query).await {
             Ok(v) => Json(ToolOutput::ok(
                 serde_json::to_value(v).unwrap_or_else(|_| json!({})),
             )),
@@ -1831,28 +2220,27 @@ impl HomelabServer {
         &self,
         Parameters(p): Parameters<FileListParams>,
     ) -> Json<ToolOutput> {
-        if let Err(e) = self.enforce_policy("file.list", Some(&p.service), None) {
-            return Json(ToolOutput::err(&e));
-        }
-        let _guard = self.state_guard.read().await;
-        let inv = match Inventory::load(&self.cfg.inventory_path()) {
-            Ok(i) => i,
+        let principal = match Self::caller() {
+            Ok(p) => p,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+        let selector = FileSelector::Relative(p.path.as_deref().unwrap_or(".").to_string());
+        let (_, resolved) = match self
+            .file_target(
+                &principal,
+                "file.list",
+                &p.service,
+                p.node.as_deref(),
+                &selector,
+                Operation::Enumerate,
+                None,
+            )
+            .await
+        {
+            Ok(t) => t,
             Err(e) => return Json(ToolOutput::err(&e)),
         };
         let runner: &dyn SshRunner = self.runner.as_ref();
-        let resolved = match resolve_dir(
-            runner,
-            &inv,
-            &self.cfg,
-            &p.service,
-            p.node.as_deref(),
-            p.path.as_deref(),
-        )
-        .await
-        {
-            Ok(r) => r,
-            Err(e) => return Json(ToolOutput::err(&e)),
-        };
         match list_dir(runner, &resolved, p.depth).await {
             Ok(v) => Json(ToolOutput::ok(
                 serde_json::to_value(v).unwrap_or_else(|_| json!({})),
@@ -1875,9 +2263,10 @@ impl HomelabServer {
         &self,
         Parameters(p): Parameters<FileReadParams>,
     ) -> Json<ToolOutput> {
-        if let Err(e) = self.enforce_policy("file.read", Some(&p.service), None) {
-            return Json(ToolOutput::err(&e));
-        }
+        let principal = match Self::caller() {
+            Ok(p) => p,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
         let selector = match file_selector(p.path, p.target) {
             Ok(s) => s,
             Err(e) => return Json(ToolOutput::err(&e)),
@@ -1888,26 +2277,22 @@ impl HomelabServer {
                 Err(e) => return Json(ToolOutput::err(&e)),
             };
 
-        let _guard = self.state_guard.read().await;
-        let inv = match Inventory::load(&self.cfg.inventory_path()) {
-            Ok(i) => i,
+        let (_, resolved) = match self
+            .file_target(
+                &principal,
+                "file.read",
+                &p.service,
+                p.node.as_deref(),
+                &selector,
+                Operation::Read,
+                None,
+            )
+            .await
+        {
+            Ok(t) => t,
             Err(e) => return Json(ToolOutput::err(&e)),
         };
         let runner: &dyn SshRunner = self.runner.as_ref();
-        let resolved = match resolve_file(
-            runner,
-            &inv,
-            &self.cfg,
-            &p.service,
-            p.node.as_deref(),
-            &selector,
-            Operation::Read,
-        )
-        .await
-        {
-            Ok(r) => r,
-            Err(e) => return Json(ToolOutput::err(&e)),
-        };
         let mut result = match read_file(runner, &resolved).await {
             Ok(r) => r,
             Err(e) => return Json(ToolOutput::err(&e)),
@@ -1969,9 +2354,10 @@ impl HomelabServer {
         &self,
         Parameters(p): Parameters<FileEditParams>,
     ) -> Json<ToolOutput> {
-        if let Err(e) = self.enforce_policy("file.edit", Some(&p.service), p.reason.as_deref()) {
-            return Json(ToolOutput::err(&e));
-        }
+        let principal = match Self::caller() {
+            Ok(p) => p,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
         let selector = match file_selector(p.path, p.target) {
             Ok(s) => s,
             Err(e) => return Json(ToolOutput::err(&e)),
@@ -1986,28 +2372,22 @@ impl HomelabServer {
                 Err(e) => return Json(ToolOutput::err(&e)),
             };
 
-        let inv = {
-            let _guard = self.state_guard.read().await;
-            match Inventory::load(&self.cfg.inventory_path()) {
-                Ok(i) => i,
-                Err(e) => return Json(ToolOutput::err(&e)),
-            }
-        };
-        let runner: &dyn SshRunner = self.runner.as_ref();
-        let resolved = match resolve_file(
-            runner,
-            &inv,
-            &self.cfg,
-            &p.service,
-            p.node.as_deref(),
-            &selector,
-            Operation::Mutate,
-        )
-        .await
+        let (inv, resolved) = match self
+            .file_target(
+                &principal,
+                "file.edit",
+                &p.service,
+                p.node.as_deref(),
+                &selector,
+                Operation::Mutate,
+                p.reason.as_deref(),
+            )
+            .await
         {
-            Ok(r) => r,
+            Ok(t) => t,
             Err(e) => return Json(ToolOutput::err(&e)),
         };
+        let runner: &dyn SshRunner = self.runner.as_ref();
 
         // The node entry carries the guard and the backend kind the
         // pre-write snapshot needs; it is the same node the target resolved
@@ -2058,37 +2438,32 @@ impl HomelabServer {
         &self,
         Parameters(p): Parameters<FileWriteParams>,
     ) -> Json<ToolOutput> {
-        if let Err(e) = self.enforce_policy("file.write", Some(&p.service), p.reason.as_deref()) {
-            return Json(ToolOutput::err(&e));
-        }
+        let principal = match Self::caller() {
+            Ok(p) => p,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
         let attrs =
             match AttrRequest::parse(p.owner.as_deref(), p.group.as_deref(), p.mode.as_deref()) {
                 Ok(a) => a,
                 Err(e) => return Json(ToolOutput::err(&e)),
             };
 
-        let inv = {
-            let _guard = self.state_guard.read().await;
-            match Inventory::load(&self.cfg.inventory_path()) {
-                Ok(i) => i,
-                Err(e) => return Json(ToolOutput::err(&e)),
-            }
-        };
-        let runner: &dyn SshRunner = self.runner.as_ref();
-        let resolved = match resolve_file(
-            runner,
-            &inv,
-            &self.cfg,
-            &p.service,
-            p.node.as_deref(),
-            &FileSelector::Relative(p.path.clone()),
-            Operation::Mutate,
-        )
-        .await
+        let (inv, resolved) = match self
+            .file_target(
+                &principal,
+                "file.write",
+                &p.service,
+                p.node.as_deref(),
+                &FileSelector::Relative(p.path.clone()),
+                Operation::Mutate,
+                p.reason.as_deref(),
+            )
+            .await
         {
-            Ok(r) => r,
+            Ok(t) => t,
             Err(e) => return Json(ToolOutput::err(&e)),
         };
+        let runner: &dyn SshRunner = self.runner.as_ref();
 
         // A whole-file write of a redacted file would have to carry every
         // secret the agent was never shown; refuse it outright.
@@ -2163,9 +2538,10 @@ impl HomelabServer {
         &self,
         Parameters(p): Parameters<FileAttrsParams>,
     ) -> Json<ToolOutput> {
-        if let Err(e) = self.enforce_policy("file.attrs", Some(&p.service), p.reason.as_deref()) {
-            return Json(ToolOutput::err(&e));
-        }
+        let principal = match Self::caller() {
+            Ok(p) => p,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
         let attrs =
             match AttrRequest::parse(p.owner.as_deref(), p.group.as_deref(), p.mode.as_deref()) {
                 Ok(a) => a,
@@ -2177,28 +2553,22 @@ impl HomelabServer {
             }));
         }
 
-        let inv = {
-            let _guard = self.state_guard.read().await;
-            match Inventory::load(&self.cfg.inventory_path()) {
-                Ok(i) => i,
-                Err(e) => return Json(ToolOutput::err(&e)),
-            }
-        };
-        let runner: &dyn SshRunner = self.runner.as_ref();
-        let resolved = match resolve_file(
-            runner,
-            &inv,
-            &self.cfg,
-            &p.service,
-            p.node.as_deref(),
-            &FileSelector::Relative(p.path.clone()),
-            Operation::Mutate,
-        )
-        .await
+        let (_, resolved) = match self
+            .file_target(
+                &principal,
+                "file.attrs",
+                &p.service,
+                p.node.as_deref(),
+                &FileSelector::Relative(p.path.clone()),
+                Operation::Mutate,
+                p.reason.as_deref(),
+            )
+            .await
         {
-            Ok(r) => r,
+            Ok(t) => t,
             Err(e) => return Json(ToolOutput::err(&e)),
         };
+        let runner: &dyn SshRunner = self.runner.as_ref();
         if !resolved.exists {
             return Json(ToolOutput::err(&HlError::NotFound {
                 data: Default::default(),
@@ -2235,16 +2605,34 @@ impl HomelabServer {
         &self,
         Parameters(p): Parameters<SecretListParams>,
     ) -> Json<ToolOutput> {
-        if let Err(e) = self.enforce_policy("secret.list", Some(&p.service), None) {
-            return Json(ToolOutput::err(&e));
-        }
-        let _guard = self.state_guard.read().await;
-        let inv = match Inventory::load(&self.cfg.inventory_path()) {
-            Ok(i) => i,
+        const OP: &str = "secret.list";
+        let principal = match Self::caller() {
+            Ok(p) => p,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+        let (inv, matched) = match self
+            .resolve_service(&principal, &p.service, p.node.as_deref())
+            .await
+        {
+            Ok(t) => t,
             Err(e) => return Json(ToolOutput::err(&e)),
         };
         let runner: &dyn SshRunner = self.runner.as_ref();
-        match secret_list(runner, &inv, &self.cfg, &p.service, p.node.as_deref()).await {
+        let resolved = match resolve_dir_matched(runner, &inv, &self.cfg, matched, None).await {
+            Ok(r) => r,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+        let project = OpTarget::Project {
+            node: resolved.node.clone(),
+            project: resolved.project.as_str().to_string(),
+        };
+        if let Err(e) = self
+            .authorize(&principal, OP, &project)
+            .and_then(|()| self.enforce_policy(OP, Some(resolved.project.as_str()), None))
+        {
+            return Json(ToolOutput::err(&e));
+        }
+        match list_secrets(runner, resolved).await {
             Ok(v) => Json(ToolOutput::ok(
                 serde_json::to_value(v).unwrap_or_else(|_| json!({})),
             )),
@@ -2270,9 +2658,11 @@ impl HomelabServer {
         &self,
         Parameters(p): Parameters<SecretSetParams>,
     ) -> Json<ToolOutput> {
-        if let Err(e) = self.enforce_policy("secret.set", Some(&p.service), p.reason.as_deref()) {
-            return Json(ToolOutput::err(&e));
-        }
+        const OP: &str = "secret.set";
+        let principal = match Self::caller() {
+            Ok(p) => p,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
         let op_ref = match OpRef::parse(&p.op_ref) {
             Ok(r) => r,
             Err(e) => return Json(ToolOutput::err(&e)),
@@ -2290,7 +2680,9 @@ impl HomelabServer {
             Ok(k) => k,
             Err(e) => return Json(ToolOutput::err(&e)),
         };
-        if let Err(e) = validate_secret_set_target(&p.name, key.as_ref()) {
+        if let Err(e) = validate_secret_set_target(&p.name, key.as_ref())
+            .and_then(|()| check_secret_name(&p.name))
+        {
             return Json(ToolOutput::err(&e));
         }
         // Check the backend is configured before anything else touches a
@@ -2302,13 +2694,21 @@ impl HomelabServer {
             }));
         };
 
-        let inv = {
-            let _guard = self.state_guard.read().await;
-            match Inventory::load(&self.cfg.inventory_path()) {
-                Ok(i) => i,
-                Err(e) => return Json(ToolOutput::err(&e)),
-            }
+        let (inv, matched) = match self
+            .resolve_service(&principal, &p.service, p.node.as_deref())
+            .await
+        {
+            Ok(t) => t,
+            Err(e) => return Json(ToolOutput::err(&e)),
         };
+        // `secret.set` is not grantable, so a grant never gets here through
+        // `call_tool`; the check stands regardless.
+        if let Err(e) = self
+            .authorize(&principal, OP, &project_target(&matched))
+            .and_then(|()| self.enforce_policy(OP, Some(&matched.project), p.reason.as_deref()))
+        {
+            return Json(ToolOutput::err(&e));
+        }
         let runner: &dyn SshRunner = self.runner.as_ref();
         let req = SecretWrite {
             name: &p.name,
@@ -2320,11 +2720,10 @@ impl HomelabServer {
             group: attrs.group.as_ref(),
             holder: write_holder(HolderTool::Mcp, "secret.set", p.reason.as_deref()),
         };
-        let written =
-            match secret_set(runner, &inv, &self.cfg, &p.service, p.node.as_deref(), req).await {
-                Ok(r) => r,
-                Err(e) => return Json(ToolOutput::err(&e)),
-            };
+        let written = match secret_set_matched(runner, &inv, &self.cfg, matched, req).await {
+            Ok(r) => r,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
 
         // The changelog records that a secret (or one env-file key) was set,
         // never which reference it came from or what it contained.
@@ -2350,26 +2749,29 @@ impl HomelabServer {
         Inventory::load(&self.cfg.inventory_path())
     }
 
-    /// Resolve `rel` under `service`'s directory for a mutation: the inventory
-    /// and the target, cleared by the path guard as [`Operation::Mutate`].
+    /// Resolve `rel` under `service`'s directory for the mutation `op`: the
+    /// inventory and the target, cleared by the path guard as
+    /// [`Operation::Mutate`], authorized for `op`, and past the
+    /// `require_reason` policy of the resolved project
+    /// ([`Self::file_target`]).
     async fn mutation_target(
         &self,
+        op: &str,
         service: &str,
         node: Option<&str>,
         rel: &str,
+        reason: Option<&str>,
     ) -> Result<(Inventory, ResolvedFile), HlError> {
-        let inv = self.load_inventory().await?;
-        let resolved = resolve_file(
-            self.runner.as_ref(),
-            &inv,
-            &self.cfg,
+        self.file_target(
+            &Self::caller()?,
+            op,
             service,
             node,
             &FileSelector::Relative(rel.to_string()),
             Operation::Mutate,
+            reason,
         )
-        .await?;
-        Ok((inv, resolved))
+        .await
     }
 
     #[tool(
@@ -2386,15 +2788,18 @@ impl HomelabServer {
         &self,
         Parameters(p): Parameters<FileRemoveParams>,
     ) -> Json<ToolOutput> {
-        if let Err(e) = self.enforce_policy("file.remove", Some(&p.service), p.reason.as_deref()) {
-            return Json(ToolOutput::err(&e));
-        }
         let expect = match file_remove::remove_expectation(p.read_sha256.as_deref()) {
             Ok(x) => x,
             Err(e) => return Json(ToolOutput::err(&e)),
         };
         let (inv, resolved) = match self
-            .mutation_target(&p.service, p.node.as_deref(), &p.path)
+            .mutation_target(
+                "file.remove",
+                &p.service,
+                p.node.as_deref(),
+                &p.path,
+                p.reason.as_deref(),
+            )
             .await
         {
             Ok(t) => t,
@@ -2437,11 +2842,14 @@ impl HomelabServer {
         &self,
         Parameters(p): Parameters<DirRemoveParams>,
     ) -> Json<ToolOutput> {
-        if let Err(e) = self.enforce_policy("dir.remove", Some(&p.service), p.reason.as_deref()) {
-            return Json(ToolOutput::err(&e));
-        }
         let (inv, resolved) = match self
-            .mutation_target(&p.service, p.node.as_deref(), &p.path)
+            .mutation_target(
+                "dir.remove",
+                &p.service,
+                p.node.as_deref(),
+                &p.path,
+                p.reason.as_deref(),
+            )
             .await
         {
             Ok(t) => t,
@@ -2485,20 +2893,20 @@ impl HomelabServer {
         &self,
         Parameters(p): Parameters<FileRenameParams>,
     ) -> Json<ToolOutput> {
-        if let Err(e) = self.enforce_policy("file.rename", Some(&p.service), p.reason.as_deref()) {
-            return Json(ToolOutput::err(&e));
-        }
+        const OP: &str = "file.rename";
+        let reason = p.reason.as_deref();
         let (inv, from) = match self
-            .mutation_target(&p.service, p.node.as_deref(), &p.from)
+            .mutation_target(OP, &p.service, p.node.as_deref(), &p.from, reason)
             .await
         {
             Ok(t) => t,
             Err(e) => return Json(ToolOutput::err(&e)),
         };
         // The destination resolves on the node `from` resolved to, so the two
-        // sides cannot name different nodes or projects.
+        // sides cannot name different nodes or projects; a grant must cover
+        // both.
         let to = match self
-            .mutation_target(&p.service, Some(&from.node), &p.to)
+            .mutation_target(OP, &p.service, Some(&from.node), &p.to, reason)
             .await
         {
             Ok((_, to)) => to,
@@ -2558,7 +2966,10 @@ impl HomelabServer {
             Err(e) => return Json(ToolOutput::err(&e)),
         };
         let name = req.dataset.to_string();
-        let (_, mgr, node) = match self.destroy_target(&name, p.node.as_deref()).await {
+        let (mgr, node) = match self
+            .dataset_create_target("dataset.create", req.dataset.name(), p.node.as_deref())
+            .await
+        {
             Ok(t) => t,
             Err(e) => return Json(ToolOutput::err(&e)),
         };
@@ -2600,13 +3011,14 @@ impl HomelabServer {
             Ok(x) => x,
             Err(e) => return Json(ToolOutput::err(&e)),
         };
-        let (_, mgr, node) = match self
-            .destroy_target(&dataset.to_string(), p.node.as_deref())
+        let (listed, mgr, node) = match self
+            .dataset_op_target("dataset.set", &dataset.to_string(), p.node.as_deref())
             .await
         {
             Ok(t) => t,
             Err(e) => return Json(ToolOutput::err(&e)),
         };
+        let dataset = Dataset::from(listed);
         let out = match mgr.set_property(&dataset, prop, value).await {
             Ok(o) => o,
             Err(e) => return Json(ToolOutput::err(&e)),
@@ -2641,13 +3053,14 @@ impl HomelabServer {
             Ok(x) => x,
             Err(e) => return Json(ToolOutput::err(&e)),
         };
-        let (_, mgr, node) = match self
-            .destroy_target(&dataset.to_string(), p.node.as_deref())
+        let (listed, mgr, node) = match self
+            .dataset_op_target("dataset.inherit", &dataset.to_string(), p.node.as_deref())
             .await
         {
             Ok(t) => t,
             Err(e) => return Json(ToolOutput::err(&e)),
         };
+        let dataset = Dataset::from(listed);
         let out = match mgr.inherit_property(&dataset, prop).await {
             Ok(o) => o,
             Err(e) => return Json(ToolOutput::err(&e)),
@@ -2677,13 +3090,14 @@ impl HomelabServer {
             Ok(d) => d,
             Err(e) => return Json(ToolOutput::err(&e)),
         };
-        let (_, mgr, node) = match self
-            .destroy_target(&dataset.to_string(), p.node.as_deref())
+        let (listed, mgr, node) = match self
+            .dataset_op_target("dataset.share", &dataset.to_string(), p.node.as_deref())
             .await
         {
             Ok(t) => t,
             Err(e) => return Json(ToolOutput::err(&e)),
         };
+        let dataset = Dataset::from(listed);
         let out = match mgr.share_dataset(&dataset).await {
             Ok(o) => o,
             Err(e) => return Json(ToolOutput::err(&e)),
@@ -2725,7 +3139,11 @@ impl HomelabServer {
             Err(e) => return Json(ToolOutput::err(&e)),
         };
         let (_, mgr, node) = match self
-            .destroy_target(&snapshot.dataset().to_string(), p.node.as_deref())
+            .dataset_op_target(
+                "dataset.rollback",
+                &snapshot.dataset().to_string(),
+                p.node.as_deref(),
+            )
             .await
         {
             Ok(t) => t,
@@ -2769,7 +3187,11 @@ impl HomelabServer {
             Err(e) => return Json(ToolOutput::err(&e)),
         };
         let (_, mgr, node) = match self
-            .destroy_target(&snapshot.dataset().to_string(), p.node.as_deref())
+            .dataset_op_target(
+                "snapshot.destroy",
+                &snapshot.dataset().to_string(),
+                p.node.as_deref(),
+            )
             .await
         {
             Ok(t) => t,
@@ -2804,7 +3226,11 @@ impl HomelabServer {
         &self,
         Parameters(p): Parameters<DockerNodeParams>,
     ) -> Json<ToolOutput> {
-        if let Err(e) = self.enforce_policy("docker.image_ls", None, None) {
+        const OP: &str = "docker.image_ls";
+        if let Err(e) = self
+            .authorize_caller(OP, &node_target(&p.node))
+            .and_then(|()| self.enforce_policy(OP, None, None))
+        {
             return Json(ToolOutput::err(&e));
         }
         let inv = match self.load_inventory().await {
@@ -2829,7 +3255,11 @@ impl HomelabServer {
         &self,
         Parameters(p): Parameters<DockerNodeParams>,
     ) -> Json<ToolOutput> {
-        if let Err(e) = self.enforce_policy("docker.df", None, None) {
+        const OP: &str = "docker.df";
+        if let Err(e) = self
+            .authorize_caller(OP, &node_target(&p.node))
+            .and_then(|()| self.enforce_policy(OP, None, None))
+        {
             return Json(ToolOutput::err(&e));
         }
         let inv = match self.load_inventory().await {
@@ -2856,7 +3286,11 @@ impl HomelabServer {
         &self,
         Parameters(p): Parameters<DockerImagePruneParams>,
     ) -> Json<ToolOutput> {
-        if let Err(e) = self.enforce_policy("docker.image_prune", None, p.reason.as_deref()) {
+        const OP: &str = "docker.image_prune";
+        if let Err(e) = self
+            .authorize_caller(OP, &node_target(&p.node))
+            .and_then(|()| self.enforce_policy(OP, None, p.reason.as_deref()))
+        {
             return Json(ToolOutput::err(&e));
         }
         let mode = match node_ops::prune_mode(p.unused_older_than_hours) {
@@ -2901,7 +3335,11 @@ impl HomelabServer {
         &self,
         Parameters(p): Parameters<LockStatusParams>,
     ) -> Json<ToolOutput> {
-        if let Err(e) = self.enforce_policy("lock.status", None, None) {
+        const OP: &str = "lock.status";
+        if let Err(e) = self
+            .authorize_caller(OP, &node_target(&p.node))
+            .and_then(|()| self.enforce_policy(OP, None, None))
+        {
             return Json(ToolOutput::err(&e));
         }
         let filter = match node_ops::lock_filter(&p.projects, &p.datasets) {
@@ -2934,6 +3372,9 @@ impl HomelabServer {
         &self,
         Parameters(p): Parameters<ChangelogListParams>,
     ) -> Json<ToolOutput> {
+        if let Err(e) = self.authorize_caller("changelog.list", &OpTarget::Global) {
+            return Json(ToolOutput::err(&e));
+        }
         let _guard = self.state_guard.read().await;
         let filter = ChangelogFilter {
             node: p.node,
@@ -2959,6 +3400,9 @@ impl HomelabServer {
         &self,
         Parameters(p): Parameters<ChangelogShowParams>,
     ) -> Json<ToolOutput> {
+        if let Err(e) = self.authorize_caller("changelog.show", &OpTarget::Global) {
+            return Json(ToolOutput::err(&e));
+        }
         let _guard = self.state_guard.read().await;
         match changelog_show(&self.cfg, &p.file) {
             Ok(content) => Json(ToolOutput::ok(json!({ "content": content }))),
@@ -3013,23 +3457,13 @@ impl HomelabServer {
 
     /// Shared body for both compose tools.
     async fn run_compose(&self, p: ComposeParams) -> Json<ToolOutput> {
-        // ---- Step 1: reason ----
-        //
-        // Routed through the policy engine like every other tool, so a
-        // per-project override actually applies here. This is the tool that
-        // override exists for: a compose write followed by `up` can mount any
-        // host path, which is why TOOLS.md documents raising this project's
-        // reason requirement. Gating it on the hardcoded table instead would
-        // make that documented mitigation a no-op.
-        if let Err(e) = self.enforce_policy(
-            compose_op_key(&p.operation),
-            Some(&p.service),
-            p.reason.as_deref(),
-        ) {
-            return Json(ToolOutput::err(&e));
-        }
+        let op = compose_op_key(&p.operation);
+        let principal = match Self::caller() {
+            Ok(p) => p,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
 
-        // ---- Step 1b: the services, as the helper's own newtype ----
+        // ---- Step 1: the services, as the helper's own newtype ----
         //
         // Before discovery: a bad name costs no round trip. The helper then
         // resolves each against the project's compose config.
@@ -3046,86 +3480,107 @@ impl HomelabServer {
         }
 
         // ---- Step 2: resolve compose target (read guard, released before SSH) ----
-        let target =
+        let target = {
+            let _guard = self.state_guard.read().await;
+            let inv = match Inventory::load(&self.cfg.inventory_path()) {
+                Ok(i) => i,
+                Err(e) => return Json(ToolOutput::err(&e)),
+            };
+            let runner: &dyn SshRunner = self.runner.as_ref();
+            let which_result = match discovery::which_with(
+                runner,
+                &inv,
+                &self.cfg,
+                &p.service,
+                p.node.as_deref(),
+                principal.name_match(),
+            )
+            .await
             {
-                let _guard = self.state_guard.read().await;
-                let inv = match Inventory::load(&self.cfg.inventory_path()) {
-                    Ok(i) => i,
-                    Err(e) => return Json(ToolOutput::err(&e)),
-                };
-                let runner: &dyn SshRunner = self.runner.as_ref();
-                let which_result =
-                    match discovery::which(runner, &inv, &self.cfg, &p.service, p.node.as_deref())
-                        .await
-                    {
-                        Ok(r) => r,
-                        Err(e) => return Json(ToolOutput::err(&e)),
-                    };
+                Ok(r) => r,
+                Err(e) => return Json(ToolOutput::err(&e)),
+            };
 
-                if which_result.matches.is_empty() {
-                    return Json(ToolOutput::err(&HlError::NotFound {
-                        data: Default::default(),
-                        message: format!("service '{}' not found on any node", p.service),
-                    }));
-                }
-                // Refuse before resolving: every match is checked, so an
-                // ambiguous result that includes this server's own project
-                // cannot be disambiguated into it. Compares the discovered
-                // compose project label, so a service-name alias is covered.
-                if let Some(id) = &self.self_identity
-                    && which_result.matches.iter().any(|m| id.matches(m))
-                {
-                    return Json(ToolOutput::err(&HlError::SelfTarget {
-                        message: format!(
-                            "'{}' resolves to this server's own compose project \
+            if which_result.matches.is_empty() {
+                return Json(ToolOutput::err(&HlError::NotFound {
+                    data: Default::default(),
+                    message: format!("service '{}' not found on any node", p.service),
+                }));
+            }
+            // Refuse before resolving: every match is checked, so an
+            // ambiguous result that includes this server's own project
+            // cannot be disambiguated into it. Compares the discovered
+            // compose project label, so a service-name alias is covered.
+            if let Some(id) = &self.self_identity
+                && which_result.matches.iter().any(|m| id.matches(m))
+            {
+                return Json(ToolOutput::err(&HlError::SelfTarget {
+                    message: format!(
+                        "'{}' resolves to this server's own compose project \
                                  '{}' on {}: recreating or stopping it would kill the \
                                  process running the operation. Redeploy through a \
                                  published release (release.yml, Watchtower), or run \
                                  `hlctrl compose` from a workstation",
-                            p.service, id.project, id.node
-                        ),
+                        p.service, id.project, id.node
+                    ),
+                }));
+            }
+            // Resolve to exactly one location.  This must NOT index
+            // `matches[0]`: `which` returns one match per container, and
+            // `docker ps` orders most-recently-started first, so indexing
+            // would aim a write at whichever container last restarted.
+            // `resolve_target` collapses a project's containers into one
+            // target and rejects genuinely distinct locations — including
+            // when `node` is given, which the previous cross-node-only
+            // check skipped entirely.
+            let m = match discovery::resolve_target(which_result.matches.clone(), p.node.as_deref())
+            {
+                Ok(m) => m,
+                Err(e) => return Json(ToolOutput::err(&e)),
+            };
+            let m = &m;
+
+            // ---- Step 3: the grant, then the reason ----
+            //
+            // Both on the RESOLVED project. The reason goes through the
+            // policy engine like every other tool, so a per-project
+            // override applies here, however the caller spelled the
+            // service. This is the tool that override exists for: a
+            // compose write followed by `up` can mount any host path,
+            // which is why TOOLS.md documents raising this project's
+            // reason requirement. Keying it on the caller's string would
+            // let a fuzzy alias of the project slip past it.
+            if let Err(e) = self
+                .authorize(&principal, op, &project_target(m))
+                .and_then(|()| self.enforce_policy(op, Some(&m.project), p.reason.as_deref()))
+            {
+                return Json(ToolOutput::err(&e));
+            }
+
+            let node_entry = match inv.get(&m.node) {
+                Some(e) => e.clone(),
+                None => {
+                    return Json(ToolOutput::err(&HlError::UnknownNode {
+                        node: m.node.clone(),
                     }));
                 }
-                // Resolve to exactly one location.  This must NOT index
-                // `matches[0]`: `which` returns one match per container, and
-                // `docker ps` orders most-recently-started first, so indexing
-                // would aim a write at whichever container last restarted.
-                // `resolve_target` collapses a project's containers into one
-                // target and rejects genuinely distinct locations — including
-                // when `node` is given, which the previous cross-node-only
-                // check skipped entirely.
-                let m = match discovery::resolve_target(
-                    which_result.matches.clone(),
-                    p.node.as_deref(),
-                ) {
-                    Ok(m) => m,
-                    Err(e) => return Json(ToolOutput::err(&e)),
-                };
-                let m = &m;
-                let node_entry = match inv.get(&m.node) {
-                    Some(e) => e.clone(),
-                    None => {
-                        return Json(ToolOutput::err(&HlError::UnknownNode {
-                            node: m.node.clone(),
-                        }));
-                    }
-                };
-
-                // state_guard read lock is dropped here (end of block).
-                SchedulerTarget::new(
-                    &m.node,
-                    &m.project,
-                    &node_entry.ssh_host,
-                    &self.cfg.deploy_user,
-                    &m.compose_path,
-                )
-                .with_services(p.services.clone())
             };
+
+            // state_guard read lock is dropped here (end of block).
+            SchedulerTarget::new(
+                &m.node,
+                &m.project,
+                &node_entry.ssh_host,
+                &self.cfg.deploy_user,
+                &m.compose_path,
+            )
+            .with_services(p.services.clone())
+        };
 
         let target_node = target.node.clone();
         let target_key = target.key.clone();
 
-        // ---- Step 3: run the compose operation ----
+        // ---- Step 4: run the compose operation ----
         let cmd = operation_to_cmd(&p.operation);
         let graph = single_target_graph(&target_key);
         let (tx, _rx) = tokio::sync::mpsc::channel::<hlctrl_compose::event::RunEvent>(256);
@@ -3214,7 +3669,7 @@ impl HomelabServer {
             })));
         }
 
-        // ---- Step 4: synchronous changelog (non-fatal on failure) ----
+        // ---- Step 5: synchronous changelog (non-fatal on failure) ----
         //
         // changelog_add builds its commit out of tree and pushes it, so it no
         // longer mutates the local checkout.  The write guard is kept because
@@ -3284,7 +3739,10 @@ impl HomelabServer {
         // same as every other tool — though by default `changelog.add`
         // requires no `reason` (its `summary` field already serves that
         // purpose).
-        if let Err(e) = self.enforce_policy("changelog.add", None, None) {
+        if let Err(e) = self
+            .authorize_caller("changelog.add", &OpTarget::Global)
+            .and_then(|()| self.enforce_policy("changelog.add", None, None))
+        {
             return Json(ToolOutput::err(&e));
         }
 
@@ -3312,6 +3770,251 @@ impl HomelabServer {
             )),
             Err(e) => Json(ToolOutput::err(&e)),
         }
+    }
+
+    // ---- administration (operator with hlctrl:admin only; see admin.rs) ----
+
+    #[tool(
+        name = "homelab_grant_create",
+        description = "Mint a scoped, expiring grant and return its token (hlg_…) once. The \
+                       spec lists allow rules (ops × one exact target: project, container, \
+                       path, node or global) and an optional per-tool approval map. Every \
+                       node, project and container it names must exist now. Requires an \
+                       operator OAuth token with scope hlctrl:admin.",
+        meta = requires_user_interaction()
+    )]
+    async fn homelab_grant_create(
+        &self,
+        Parameters(p): Parameters<admin::GrantCreateParams>,
+    ) -> Json<ToolOutput> {
+        Json(ToolOutput(self.grant_create(p).await))
+    }
+
+    #[tool(
+        name = "homelab_grant_list",
+        description = "List grants, newest first: active ones, or all with include_inactive. \
+                       Never returns token material. Requires scope hlctrl:admin."
+    )]
+    async fn homelab_grant_list(
+        &self,
+        Parameters(p): Parameters<admin::GrantListParams>,
+    ) -> Json<ToolOutput> {
+        Json(ToolOutput(self.grant_list(p).await))
+    }
+
+    #[tool(
+        name = "homelab_grant_show",
+        description = "Show one grant by id, whatever its status. Never returns token \
+                       material. Requires scope hlctrl:admin."
+    )]
+    async fn homelab_grant_show(
+        &self,
+        Parameters(p): Parameters<admin::GrantShowParams>,
+    ) -> Json<ToolOutput> {
+        Json(ToolOutput(self.grant_show(p).await))
+    }
+
+    #[tool(
+        name = "homelab_grant_revoke",
+        description = "Revoke a grant; its token stops working on the next request. Revoking \
+                       a revoked grant changes nothing. Requires scope hlctrl:admin.",
+        meta = requires_user_interaction()
+    )]
+    async fn homelab_grant_revoke(
+        &self,
+        Parameters(p): Parameters<admin::GrantRevokeParams>,
+    ) -> Json<ToolOutput> {
+        Json(ToolOutput(self.grant_revoke(p).await))
+    }
+
+    #[tool(
+        name = "homelab_grant_extend",
+        description = "Move an active grant's expiry later by by_minutes (the new expiry at \
+                       most 7 days from now). Requires scope hlctrl:admin.",
+        meta = requires_user_interaction()
+    )]
+    async fn homelab_grant_extend(
+        &self,
+        Parameters(p): Parameters<admin::GrantExtendParams>,
+    ) -> Json<ToolOutput> {
+        Json(ToolOutput(self.grant_extend(p).await))
+    }
+
+    #[tool(
+        name = "homelab_grant_update",
+        description = "Replace the whole spec (allow rules and approval map) of an active grant \
+                       in place; its id, token and expiry are unchanged and the new spec applies \
+                       from the grant's next request. Pass expected_spec_hash, the spec_hash \
+                       homelab_grant_show returned: a grant whose spec has changed since is \
+                       refused (spec_changed). The spec is validated and checked as for \
+                       homelab_grant_create. Requires scope hlctrl:admin.",
+        meta = requires_user_interaction()
+    )]
+    async fn homelab_grant_update(
+        &self,
+        Parameters(p): Parameters<admin::GrantUpdateParams>,
+    ) -> Json<ToolOutput> {
+        Json(ToolOutput(self.grant_update(p).await))
+    }
+
+    #[tool(
+        name = "homelab_audit_list",
+        description = "Read the audit log, newest first: one row per tool call (principal, \
+                       tool, op, resolved target, allow/deny, reason) and per forge request \
+                       a sandbox sidecar reported. Filters: principal, tool, since; paged by \
+                       before_id. Requires scope hlctrl:admin."
+    )]
+    async fn homelab_audit_list(
+        &self,
+        Parameters(p): Parameters<admin::AuditListParams>,
+    ) -> Json<ToolOutput> {
+        Json(ToolOutput(self.audit_list(p).await))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The MCP handler: the one place a call reaches a tool
+// ---------------------------------------------------------------------------
+
+/// The `_meta` key of the client-side approval flag.
+const REQUIRES_USER_INTERACTION: &str = "anthropic/requiresUserInteraction";
+
+/// Set or clear `tool`'s approval flag for `principal`: a grant's
+/// `approval` override when its spec sets one for the tool, otherwise the
+/// tool's compiled-in default, which an operator always gets.
+fn advertise_approval(tool: &mut rmcp::model::Tool, principal: &Principal) {
+    let Principal::Grant(g) = principal else {
+        return;
+    };
+    match g.spec.approval(&tool.name) {
+        None => {}
+        Some(grants::Approval::Required) => {
+            tool.meta
+                .get_or_insert_with(|| rmcp::model::Meta(serde_json::Map::new()))
+                .0
+                .insert(REQUIRES_USER_INTERACTION.to_string(), Value::Bool(true));
+        }
+        Some(grants::Approval::NotRequired) => {
+            if let Some(meta) = &mut tool.meta {
+                meta.0.remove(REQUIRES_USER_INTERACTION);
+                if meta.0.is_empty() {
+                    tool.meta = None;
+                }
+            }
+        }
+    }
+}
+
+impl HomelabServer {
+    /// Whether `principal` sees `tool` in its tool list and may call it,
+    /// and if not, why. An administration tool needs the state directory
+    /// and an operator holding [`principal::ADMIN_SCOPE`]. Otherwise an
+    /// operator sees every tool, and a grant the tools whose ops one of its
+    /// allow rules lists ([`ops::grant_sees`]).
+    fn tool_visibility(&self, principal: &Principal, tool: &str) -> Result<(), &'static str> {
+        if ops::for_tool(tool).is_some_and(|e| e.admin) {
+            return if self.store.is_none() {
+                Err("the state directory is not configured")
+            } else if !principal.is_admin() {
+                Err("needs an operator holding scope hlctrl:admin")
+            } else {
+                Ok(())
+            };
+        }
+        match principal {
+            Principal::Operator { .. } => Ok(()),
+            Principal::Grant(g) if ops::grant_sees(tool, &g.spec) => Ok(()),
+            Principal::Grant(_) => Err("no allow rule of the grant lists an op of this tool"),
+        }
+    }
+
+    /// The tool list `principal` is served: the tools it may call
+    /// ([`Self::tool_visibility`]), each with the approval flag advertised
+    /// to it ([`advertise_approval`]).
+    fn tools_for(&self, principal: &Principal) -> Vec<rmcp::model::Tool> {
+        Self::tool_router()
+            .list_all()
+            .into_iter()
+            .filter(|t| self.tool_visibility(principal, &t.name).is_ok())
+            .map(|mut t| {
+                advertise_approval(&mut t, principal);
+                t
+            })
+            .collect()
+    }
+}
+
+/// `tools/list` and `tools/call` are written out rather than generated so
+/// that both go through the caller's [`Principal`]: the list is filtered to
+/// what the caller may call and carries the approval flags advertised to it,
+/// and a call is refused before its tool runs when the caller may not call it
+/// at all. The tool itself then resolves its target and asks
+/// [`HomelabServer::authorize`] before acting, with the principal scoped
+/// around it ([`principal::scope`]). Whether a call is let through never
+/// depends on the approval flags, which only the client acts on.
+///
+/// Every call, let through or refused, leaves one audit row when the state
+/// directory is configured ([`audit`]).
+#[tool_handler]
+impl rmcp::ServerHandler for HomelabServer {
+    async fn call_tool(
+        &self,
+        request: rmcp::model::CallToolRequestParams,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
+        let Some(principal) = principal::from_context(&context).cloned() else {
+            error!(
+                tool = %request.name,
+                "tool call carries no principal; refused"
+            );
+            return Err(rmcp::ErrorData::internal_error(
+                "the request carries no caller",
+                None,
+            ));
+        };
+        let audit = self.audit_log();
+        // A tool the caller does not see does not exist for it: the same
+        // answer as an unknown tool name, given before anything resolves.
+        if let Err(why) = self.tool_visibility(&principal, &request.name) {
+            if let Some(audit) = &audit {
+                audit
+                    .record(audit::AuditRecord::refused(&principal, &request.name, why))
+                    .await;
+            }
+            return Err(rmcp::ErrorData::invalid_params("tool not found", None));
+        }
+        let tool = request.name.to_string();
+        let call = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
+        let (result, notes) = audit::collect(principal::scope(
+            principal.clone(),
+            Self::tool_router().call(call),
+        ))
+        .await;
+        if let Some(audit) = &audit {
+            audit
+                .record(audit::AuditRecord::for_call(&principal, &tool, &notes))
+                .await;
+        }
+        result
+    }
+
+    async fn list_tools(
+        &self,
+        _request: Option<rmcp::model::PaginatedRequestParams>,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<rmcp::model::ListToolsResult, rmcp::ErrorData> {
+        let Some(principal) = principal::from_context(&context) else {
+            error!("tool list request carries no principal; refused");
+            return Err(rmcp::ErrorData::internal_error(
+                "the request carries no caller",
+                None,
+            ));
+        };
+        Ok(rmcp::model::ListToolsResult {
+            tools: self.tools_for(principal),
+            meta: None,
+            next_cursor: None,
+        })
     }
 }
 
@@ -3579,16 +4282,55 @@ fn build_auth_layer(
         .context("failed to build the MCP auth layer")
 }
 
-/// Guard every route (and the fallback) of `inner` with `auth`.
+/// Guard every route (and the fallback) of `inner` with `auth`, as the
+/// operator's: a grant token is refused before the auth layer runs
+/// ([`principal::reject_grant_tokens`]), and what the layer admits becomes a
+/// [`principal::Principal::Operator`] in the request's extensions
+/// ([`principal::operator_principal`]).
 ///
 /// `Router::layer`, not `route_layer`: the MCP service is mounted as the
-/// router's fallback, which `route_layer` would leave unguarded.
+/// router's fallback, which `route_layer` would leave unguarded. The last
+/// layer added runs first.
 fn apply_auth_layer(inner: Router, auth: AuthLayer) -> Router {
-    inner.layer(axum::middleware::from_fn_with_state(auth, require_auth))
+    let unauthenticated = auth.allows_unauthenticated();
+    inner
+        .layer(axum::middleware::from_fn_with_state(
+            unauthenticated,
+            principal::operator_principal,
+        ))
+        .layer(axum::middleware::from_fn_with_state(auth, require_auth))
+        .layer(axum::middleware::from_fn(principal::reject_grant_tokens))
+}
+
+/// Mount `service` (every method) at [`principal::GRANT_PATH`], and the
+/// sidecar's forge-request log at [`audit::FORGE_LOG_PATH`] (POST, body at
+/// most [`audit::FORGE_LOG_MAX_BODY`]), both admitting only active grant
+/// tokens ([`principal::grant_principal`]). The routes authenticate
+/// themselves, so they are merged outside the operator auth layer.
+fn grant_router(
+    service: axum::routing::MethodRouter,
+    grants: grants::GrantStore,
+    audit: audit::AuditLog,
+) -> Router {
+    Router::new()
+        .route(principal::GRANT_PATH, service)
+        .route(
+            audit::FORGE_LOG_PATH,
+            axum::routing::post(audit::ingest_forge_log)
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    audit::FORGE_LOG_MAX_BODY,
+                ))
+                .with_state(audit),
+        )
+        .layer(axum::middleware::from_fn_with_state(
+            grants,
+            principal::grant_principal,
+        ))
 }
 
 /// Assemble the served app: `protected` behind `auth`, and `unauthenticated`
-/// (the `/healthz` probe, the HMAC-authenticated `/webhook/gitea`) plus the
+/// (the `/healthz` probe, the HMAC-authenticated `/webhook/gitea`, the
+/// grant-token `/mcp/grant`, each authenticating itself or nothing) plus the
 /// RFC 9728 protected-resource metadata merged OUTSIDE it — a client
 /// discovers the authorization server from that metadata, so it must be
 /// reachable without a token.
@@ -3641,6 +4383,9 @@ fn secret_from_env(var: &str) -> anyhow::Result<Option<String>> {
 // ---------------------------------------------------------------------------
 // Entry point
 // ---------------------------------------------------------------------------
+
+/// Directory holding the server's state database ([`store`]).
+const STATE_DIR_VAR: &str = "HOMELAB_MCP_STATE_DIR";
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -3802,8 +4547,44 @@ async fn main() -> anyhow::Result<()> {
         ),
     }
 
+    // Persistent server state (grants, audit, sandboxes). A configured
+    // directory that cannot be opened or migrated aborts startup; an unset one
+    // leaves those features off.
+    let store = match std::env::var_os(STATE_DIR_VAR).filter(|v| !v.is_empty()) {
+        Some(dir) => {
+            let dir = std::path::PathBuf::from(dir);
+            let store = store::Store::open(&dir)
+                .await
+                .with_context(|| format!("failed to open {STATE_DIR_VAR}={}", dir.display()))?;
+            let schema_version = store
+                .schema_version()
+                .await
+                .context("failed to read the state database's schema version")?;
+            info!(
+                path = %store.path().display(),
+                schema_version,
+                "state database opened"
+            );
+            Some(Arc::new(store))
+        }
+        None => {
+            warn!(
+                "{STATE_DIR_VAR} is not set — grants, the audit log and sandboxes are \
+                 disabled. Set it to a writable, persistent directory to enable them."
+            );
+            None
+        }
+    };
+
+    let grant_state = store.as_ref().map(|s| {
+        (
+            grants::GrantStore::new(Arc::clone(s)),
+            audit::AuditLog::new(Arc::clone(s)),
+        )
+    });
+
     // Build shared server state.
-    let server = HomelabServer::new(cfg, scheduler, policy, resolver, self_identity)?;
+    let server = HomelabServer::new(cfg, scheduler, policy, resolver, self_identity, store)?;
 
     // Webhook config: read env vars BEFORE cloning the server's state_guard.
     let webhook_secret = secret_from_env("HL_STATE_WEBHOOK_SECRET")?;
@@ -3831,6 +4612,19 @@ async fn main() -> anyhow::Result<()> {
     // We use disable_allowed_hosts because we run behind a proxy/network and
     // want to accept connections from any Host header value; the bearer token
     // provides the actual auth gate.
+    //
+    // The grant route gets a service of its own with its own session manager,
+    // so a session opened with one kind of credential can never be continued
+    // on the other route.
+    let grant_route = grant_state.map(|(grants, audit)| {
+        let server = server.clone();
+        let service = StreamableHttpService::new(
+            move || Ok(server.clone()),
+            Arc::new(LocalSessionManager::default()),
+            StreamableHttpServerConfig::default().disable_allowed_hosts(),
+        );
+        grant_router(axum::routing::any_service(service), grants, audit)
+    });
     let session_manager = Arc::new(LocalSessionManager::default());
     let http_service = StreamableHttpService::new(
         move || Ok(server.clone()),
@@ -3846,7 +4640,23 @@ async fn main() -> anyhow::Result<()> {
     // via HMAC-SHA256 signature instead.
     // /healthz is the liveness probe for Docker and Traefik, which carry no
     // credential, so it must be reachable *without* a token.
-    let unauthenticated = health::router(health_state).merge(webhook_router(webhook_state));
+    // /mcp/grant authenticates grant tokens itself; it exists only with a
+    // state directory, where grants live.
+    let mut unauthenticated = health::router(health_state).merge(webhook_router(webhook_state));
+    match grant_route {
+        Some(route) => {
+            unauthenticated = unauthenticated.merge(route);
+            info!(
+                path = principal::GRANT_PATH,
+                forge_log = audit::FORGE_LOG_PATH,
+                "grant-token MCP route and sidecar forge log mounted"
+            );
+        }
+        None => info!(
+            path = principal::GRANT_PATH,
+            "grant-token MCP route not mounted: {STATE_DIR_VAR} is not set"
+        ),
+    }
     let app = assemble_router(
         Router::new().fallback_service(http_service),
         unauthenticated,
@@ -4773,6 +5583,379 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
+    // Principals: the operator route and the grant route
+    //
+    // The stand-in MCP service answers with a description of the principal
+    // the middleware inserted, so each case asserts both admission and who
+    // the request was admitted as.
+    // -----------------------------------------------------------------------
+
+    fn describe_principal(p: Option<&principal::Principal>) -> String {
+        use principal::{OperatorCredential, Principal};
+        match p {
+            None => "none".to_string(),
+            Some(Principal::Grant(g)) => format!("grant:{}:{}", g.id, g.label.as_str()),
+            Some(Principal::Operator {
+                credential,
+                sub,
+                scopes,
+            }) => {
+                let kind = match credential {
+                    OperatorCredential::OAuth => "oauth",
+                    OperatorCredential::StaticToken => "static",
+                    OperatorCredential::Unauthenticated => "unauthenticated",
+                };
+                format!(
+                    "operator:{kind}:{}:{}",
+                    sub.as_deref().unwrap_or("-"),
+                    scopes.join(" ")
+                )
+            }
+        }
+    }
+
+    async fn echo_principal(req: axum::extract::Request) -> String {
+        describe_principal(req.extensions().get::<principal::Principal>())
+    }
+
+    /// A grant store whose clock the test moves.
+    struct GrantFixture {
+        _dir: tempfile::TempDir,
+        store: Arc<store::Store>,
+        grants: grants::GrantStore,
+        now: Arc<std::sync::Mutex<chrono::DateTime<chrono::Utc>>>,
+    }
+
+    impl GrantFixture {
+        async fn new() -> Self {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let store = Arc::new(store::Store::open(dir.path()).await.expect("open store"));
+            let now = Arc::new(std::sync::Mutex::new(chrono::Utc::now()));
+            let clock = Arc::clone(&now);
+            let grants = grants::GrantStore::with_clock(
+                Arc::clone(&store),
+                Arc::new(move || *clock.lock().expect("clock")),
+            );
+            Self {
+                _dir: dir,
+                store,
+                grants,
+                now,
+            }
+        }
+
+        fn audit(&self) -> audit::AuditLog {
+            audit::AuditLog::new(Arc::clone(&self.store))
+        }
+
+        /// The grant route over this fixture's store.
+        fn grant_router(&self, service: axum::routing::MethodRouter) -> Router {
+            grant_router(service, self.grants.clone(), self.audit())
+        }
+
+        fn advance(&self, by: chrono::Duration) {
+            *self.now.lock().expect("clock") += by;
+        }
+
+        async fn mint(&self, label: &str, ttl: chrono::Duration) -> grants::MintedGrant {
+            let spec: grants::GrantSpec = serde_json::from_value(json!({
+                "allow": [{"ops": ["logs.read"],
+                           "target": {"kind": "container", "node": "charlie", "container": "app"}}]
+            }))
+            .expect("spec");
+            self.mint_spec(label, spec, ttl).await
+        }
+
+        async fn mint_spec(
+            &self,
+            label: &str,
+            spec: grants::GrantSpec,
+            ttl: chrono::Duration,
+        ) -> grants::MintedGrant {
+            let expires_at = *self.now.lock().expect("clock") + ttl;
+            self.grants
+                .create(grants::NewGrant {
+                    label: grants::GrantLabel::parse(label).expect("label"),
+                    spec,
+                    expires_at,
+                    created_by: "operator".into(),
+                })
+                .await
+                .expect("mint")
+        }
+    }
+
+    /// The app `main` serves with a state directory: the operator fallback
+    /// behind `auth`, the grant route beside it.
+    fn app_with_grant_route(
+        state_root: &std::path::Path,
+        f: &GrantFixture,
+        auth: AuthLayer,
+    ) -> Router {
+        assemble_router(
+            Router::new().fallback(echo_principal),
+            unauthenticated_routes(state_root)
+                .merge(f.grant_router(axum::routing::any(echo_principal))),
+            auth,
+        )
+    }
+
+    // A grant token is never an operator credential: refused on the operator
+    // route from either header, alongside a valid static token, and even in
+    // the unauthenticated mode where no credential at all is admitted.
+    #[tokio::test]
+    async fn grant_token_is_refused_on_the_operator_route() {
+        let f = GrantFixture::new().await;
+        let minted = f.mint("agent", chrono::Duration::hours(1)).await;
+        let hlg = minted.token.expose().to_string();
+        let hlg_bearer = format!("Bearer {hlg}");
+        let static_bearer = format!("Bearer {TOKEN}");
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(dir.path().join(".git")).expect("mkdir .git");
+
+        let server = serve(app_with_grant_route(
+            dir.path(),
+            &f,
+            test_auth(Some(TOKEN), None),
+        ))
+        .await;
+        for headers in [
+            &[("Authorization", hlg_bearer.as_str())][..],
+            &[("X-Homelab-Token", hlg.as_str())][..],
+            &[
+                ("Authorization", hlg_bearer.as_str()),
+                ("X-Homelab-Token", TOKEN),
+            ][..],
+            &[
+                ("Authorization", static_bearer.as_str()),
+                ("X-Homelab-Token", hlg.as_str()),
+            ][..],
+        ] {
+            let resp = get(&server, "/mcp", headers).await;
+            assert_eq!(
+                resp.status(),
+                reqwest::StatusCode::UNAUTHORIZED,
+                "headers: {headers:?}"
+            );
+        }
+        // The static token alone is the operator, with no subject or scope.
+        let resp = get(&server, "/mcp", &[("Authorization", &static_bearer)]).await;
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(resp.text().await.unwrap(), "operator:static:-:");
+
+        // With nothing configured every request is admitted — except one
+        // carrying a grant token.
+        let open = serve(app_with_grant_route(dir.path(), &f, test_auth(None, None))).await;
+        let resp = get(&open, "/mcp", &[]).await;
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(resp.text().await.unwrap(), "operator:unauthenticated:-:");
+        let resp = get(&open, "/mcp", &[("Authorization", &hlg_bearer)]).await;
+        assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+    }
+
+    // An OAuth caller on the operator route becomes an operator principal
+    // carrying the token's subject and scopes.
+    #[tokio::test]
+    async fn oauth_caller_is_an_operator_with_its_subject_and_scopes() {
+        let jwks = oauth_testing::spawn_jwks_server("200 OK", oauth_testing::jwks_body()).await;
+        let auth = test_auth(Some(TOKEN), Some(oauth_testing::resolved_config(&jwks.url)));
+        let server = serve(apply_auth_layer(
+            Router::new().fallback(echo_principal),
+            auth,
+        ))
+        .await;
+
+        let bearer = format!("Bearer {}", oauth_testing::valid_token());
+        let resp = get(&server, "/mcp", &[("Authorization", &bearer)]).await;
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            resp.text().await.unwrap(),
+            "operator:oauth:user-1:mcp:read mcp:write"
+        );
+    }
+
+    // The grant route admits an active grant token, from either header, and
+    // nothing else: not the static token, not an OAuth access token, not a
+    // revoked or expired grant. /healthz and the operator route are
+    // unaffected by it.
+    #[tokio::test]
+    async fn grant_route_admits_only_active_grant_tokens() {
+        let f = GrantFixture::new().await;
+        let minted = f.mint("agent one", chrono::Duration::minutes(10)).await;
+        let other = f.mint("agent two", chrono::Duration::hours(1)).await;
+        let hlg = minted.token.expose().to_string();
+        let hlg_bearer = format!("Bearer {hlg}");
+        let expected = format!("grant:{}:agent one", minted.grant.id);
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(dir.path().join(".git")).expect("mkdir .git");
+        // OAuth on, with an unreachable JWKS: an OAuth token must be refused
+        // on the grant route without any key lookup.
+        let oauth = oauth_testing::resolved_config("http://127.0.0.1:1/jwks");
+        let server = serve(app_with_grant_route(
+            dir.path(),
+            &f,
+            test_auth(Some(TOKEN), Some(oauth)),
+        ))
+        .await;
+        let path = principal::GRANT_PATH;
+
+        // Admitted, as the grant, from either header and alongside a foreign
+        // credential on the other header.
+        let static_bearer = format!("Bearer {TOKEN}");
+        for headers in [
+            &[("Authorization", hlg_bearer.as_str())][..],
+            &[("X-Homelab-Token", hlg.as_str())][..],
+            &[
+                ("Authorization", static_bearer.as_str()),
+                ("X-Homelab-Token", hlg.as_str()),
+            ][..],
+        ] {
+            let resp = get(&server, path, headers).await;
+            assert_eq!(
+                resp.status(),
+                reqwest::StatusCode::OK,
+                "headers: {headers:?}"
+            );
+            assert_eq!(resp.text().await.unwrap(), expected);
+        }
+        let resp = reqwest::Client::new()
+            .post(format!("{}{path}", server.base))
+            .header("Authorization", &hlg_bearer)
+            .body("{}")
+            .send()
+            .await
+            .expect("POST");
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+
+        // Refused: no credential, operator credentials, a malformed or
+        // unknown grant token, two different grant tokens.
+        let jwt = format!("Bearer {}", oauth_testing::valid_token());
+        let unknown = format!("Bearer hlg_{}", "0".repeat(64));
+        let truncated = format!("Bearer {}", &hlg[..hlg.len() - 1]);
+        let other_hlg = other.token.expose().to_string();
+        for headers in [
+            &[][..],
+            &[("Authorization", static_bearer.as_str())][..],
+            &[("X-Homelab-Token", TOKEN)][..],
+            &[("Authorization", jwt.as_str())][..],
+            &[("Authorization", unknown.as_str())][..],
+            &[("Authorization", truncated.as_str())][..],
+            &[
+                ("Authorization", hlg_bearer.as_str()),
+                ("X-Homelab-Token", other_hlg.as_str()),
+            ][..],
+        ] {
+            let resp = get(&server, path, headers).await;
+            assert_eq!(
+                resp.status(),
+                reqwest::StatusCode::UNAUTHORIZED,
+                "headers: {headers:?}"
+            );
+        }
+
+        // The operator route still takes the operator's token, and /healthz
+        // stays open.
+        let resp = get(&server, "/mcp", &[("Authorization", &static_bearer)]).await;
+        assert_eq!(resp.text().await.unwrap(), "operator:static:-:");
+        assert_eq!(
+            get(&server, "/healthz", &[]).await.status(),
+            reqwest::StatusCode::OK
+        );
+
+        // Revocation and expiry take effect on the next request.
+        f.grants
+            .revoke(&other.grant.id, "operator", None)
+            .await
+            .expect("revoke");
+        let resp = get(&server, path, &[("X-Homelab-Token", other_hlg.as_str())]).await;
+        assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        f.advance(chrono::Duration::minutes(10));
+        let resp = get(&server, path, &[("Authorization", hlg_bearer.as_str())]).await;
+        assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            get(&server, "/healthz", &[]).await.status(),
+            reqwest::StatusCode::OK
+        );
+    }
+
+    /// An MCP server whose single tool is named after the caller, as read
+    /// through [`principal::from_context`].
+    #[derive(Clone)]
+    struct WhoAmI;
+
+    impl rmcp::ServerHandler for WhoAmI {
+        async fn list_tools(
+            &self,
+            _request: Option<rmcp::model::PaginatedRequestParams>,
+            context: rmcp::service::RequestContext<rmcp::RoleServer>,
+        ) -> Result<rmcp::model::ListToolsResult, rmcp::ErrorData> {
+            let who =
+                describe_principal(principal::from_context(&context)).replace([':', ' '], "_");
+            Ok(rmcp::model::ListToolsResult::with_all_items(vec![
+                rmcp::model::Tool::new(who, "who is calling", Arc::new(serde_json::Map::new())),
+            ]))
+        }
+    }
+
+    // The principal reaches a handler through rmcp's request context, on both
+    // routes, through the real streamable HTTP service.
+    #[tokio::test]
+    async fn principal_reaches_the_mcp_request_context() {
+        let f = GrantFixture::new().await;
+        let minted = f.mint("ctx", chrono::Duration::hours(1)).await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(dir.path().join(".git")).expect("mkdir .git");
+        let mcp = || {
+            StreamableHttpService::new(
+                || Ok(WhoAmI),
+                Arc::new(LocalSessionManager::default()),
+                StreamableHttpServerConfig::default()
+                    .disable_allowed_hosts()
+                    .with_stateful_mode(false)
+                    .with_json_response(true),
+            )
+        };
+        let app = assemble_router(
+            Router::new().fallback_service(mcp()),
+            unauthenticated_routes(dir.path())
+                .merge(f.grant_router(axum::routing::any_service(mcp()))),
+            test_auth(Some(TOKEN), None),
+        );
+        let server = serve(app).await;
+
+        let list_tools = |path: &'static str, token: String| {
+            let base = server.base.clone();
+            async move {
+                let resp = reqwest::Client::new()
+                    .post(format!("{base}{path}"))
+                    .header("Authorization", format!("Bearer {token}"))
+                    .header("Accept", "application/json, text/event-stream")
+                    .header("Content-Type", "application/json")
+                    .body(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
+                    .send()
+                    .await
+                    .expect("POST tools/list");
+                assert_eq!(resp.status(), reqwest::StatusCode::OK, "{path}");
+                let body: Value = resp.json().await.expect("JSON-RPC response");
+                body["result"]["tools"][0]["name"]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("no tool in {body}"))
+                    .to_string()
+            }
+        };
+
+        assert_eq!(
+            list_tools("/mcp", TOKEN.to_string()).await,
+            "operator_static_-_"
+        );
+        assert_eq!(
+            list_tools(principal::GRANT_PATH, minted.token.expose().to_string()).await,
+            format!("grant_{}_ctx", minted.grant.id)
+        );
+    }
+
+    // -----------------------------------------------------------------------
     // HOMELAB_MCP_OAUTH_* loading
     // -----------------------------------------------------------------------
 
@@ -5489,6 +6672,7 @@ mod tests {
             // covering it assert.
             resolver: None,
             self_identity: None,
+            store: None,
         }
     }
 
@@ -6070,24 +7254,41 @@ mod tests {
         let mounted = Arc::new(AtomicBool::new(true));
         let destroyed = Arc::new(AtomicBool::new(false));
         let gone = destroyed.clone();
-        h.on::<ZfsList, _>(move |_| {
-            if gone.load(SeqCst) {
-                return Err(HelperError::new(
-                    ErrorKind::NotFound,
-                    "dataset pool/app does not exist",
-                ));
+        // `pool` and `pool/app`: the rows at or beneath the listed root.
+        h.on::<ZfsList, _>(move |p| {
+            let root = p.root.to_string();
+            let mut rows = Vec::new();
+            if root == "pool" {
+                rows.push(DatasetRow {
+                    name: "pool".into(),
+                    kind: Some(DatasetType::Filesystem),
+                    used: Some(1),
+                    refer: Some(1),
+                    mountpoint: Some("/pool".into()),
+                    mounted: Some(true),
+                    sharenfs: Some("off".into()),
+                    ..DatasetRow::default()
+                });
             }
-            Ok(ZfsListResult {
-                rows: vec![DatasetRow {
+            if (root == "pool" || root == "pool/app") && !gone.load(SeqCst) {
+                rows.push(DatasetRow {
                     name: "pool/app".into(),
                     kind: Some(DatasetType::Filesystem),
+                    used: Some(1),
+                    refer: Some(1),
                     mountpoint: Some("/pool/app".into()),
                     mounted: Some(true),
                     sharenfs: Some("off".into()),
                     ..DatasetRow::default()
-                }],
-                hidden: 0,
-            })
+                });
+            }
+            if rows.is_empty() {
+                return Err(HelperError::new(
+                    ErrorKind::NotFound,
+                    format!("dataset {root} does not exist"),
+                ));
+            }
+            Ok(ZfsListResult { rows, hidden: 0 })
         });
         h.on::<ZfsSnapshots, _>(|_| {
             Ok(ZfsSnapshotsResult {
@@ -7094,6 +8295,11 @@ mod tests {
             "homelab_dir_remove",
             "homelab_dataset_set",
             "homelab_dataset_inherit",
+            // Minting, revoking, extending or widening a credential.
+            "homelab_grant_create",
+            "homelab_grant_revoke",
+            "homelab_grant_extend",
+            "homelab_grant_update",
         ]
         .iter()
         .map(|s| s.to_string())
@@ -9035,6 +10241,1499 @@ nodes:
                 nodes,
                 [("charlie".to_string(), true), ("alpha".to_string(), false)]
             );
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Grant enforcement: the tool list, the call gate, the per-call check on
+    // the resolved target, exact names, and the policy keyed on the resolved
+    // project.
+    // -----------------------------------------------------------------------
+
+    mod grant_enforcement {
+        use super::*;
+        use hlctrl_core::priv_client::proto::docker_ops::{ContainerRow, DockerPs, PsFilter};
+        use hlctrl_priv::proto::method::Method;
+
+        /// A grant principal with `spec` (JSON), as `/mcp/grant` would insert.
+        fn grant(spec: Value) -> Principal {
+            let now = chrono::Utc::now();
+            Principal::Grant(Arc::new(grants::Grant {
+                id: grants::GrantId::parse("grt_00000000000000aa").unwrap(),
+                label: grants::GrantLabel::parse("test").unwrap(),
+                spec: serde_json::from_value(spec).expect("spec"),
+                spec_hash: String::new(),
+                created_at: now,
+                created_by: "operator".into(),
+                expires_at: now + chrono::Duration::hours(1),
+                revoked: None,
+            }))
+        }
+
+        /// May restart (only) project `jellyfin` on nodeA.
+        fn restart_jellyfin() -> Value {
+            json!({"allow": [{"ops": ["compose.restart"],
+                "target": {"kind": "project", "node": "nodeA", "project": "jellyfin"}}]})
+        }
+
+        /// A one-node server whose helper lists `rows` for every exact
+        /// filter that names one of them (project label, service label,
+        /// container name) and all of them for `all`, and whose
+        /// `compose.run` exits 0.
+        fn server_with(rows: Vec<ContainerRow>) -> (tempfile::TempDir, HomelabServer, FakeHelper) {
+            let dir = tempfile::tempdir().expect("tempdir");
+            write_inventory(
+                dir.path(),
+                &format!("nodes:\n{}", zfs_node_yaml("nodeA", "nodea-host")),
+            );
+            let h = compose_helper(vec![]);
+            h.on::<DockerPs, _>(move |p| {
+                Ok(rows
+                    .iter()
+                    .filter(|r| match &p.filter {
+                        PsFilter::All => true,
+                        PsFilter::Project(n) => r.project.as_deref() == Some(n.as_str()),
+                        PsFilter::Service(n) => r.service.as_deref() == Some(n.as_str()),
+                        PsFilter::Name(n) => r.name == n.as_str(),
+                    })
+                    .cloned()
+                    .collect())
+            });
+            let server = test_server(dir.path(), Arc::new(h.clone()));
+            (dir, server, h)
+        }
+
+        fn restart(service: &str) -> Parameters<ComposeLifecycleParams> {
+            Parameters(ComposeLifecycleParams {
+                service: service.to_string(),
+                node: None,
+                operation: ComposeLifecycleOperation::Restart,
+                services: vec![],
+                reason: None,
+            })
+        }
+
+        fn asked_for_every_container(h: &FakeHelper) -> bool {
+            h.calls_of(Method::DockerPs)
+                .iter()
+                .any(|c| c.params["filter"] == json!("all"))
+        }
+
+        /// The grant's own project: allowed, and the helper runs it.
+        #[tokio::test]
+        async fn an_allowed_call_runs() {
+            let (_d, server, h) = server_with(vec![compose_row("jellyfin", "jellyfin")]);
+            let Json(out) = principal::scope(
+                grant(restart_jellyfin()),
+                server.homelab_compose(restart("jellyfin")),
+            )
+            .await;
+            assert_eq!(out.0["ok"], true, "{}", out.0);
+            let runs = h.calls_of(Method::ComposeRun);
+            assert_eq!(runs.len(), 1);
+            assert_eq!(runs[0].params["project"], "jellyfin");
+        }
+
+        /// `jellyfin2` is another project, whatever its name shares with
+        /// `jellyfin`: refused with the op and the resolved target, and
+        /// nothing runs.
+        #[tokio::test]
+        async fn a_denied_call_is_forbidden_by_grant_and_runs_nothing() {
+            let (_d, server, h) = server_with(vec![compose_row("jellyfin2", "jellyfin2")]);
+            let Json(out) = principal::scope(
+                grant(restart_jellyfin()),
+                server.homelab_compose(restart("jellyfin2")),
+            )
+            .await;
+            assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
+            assert_eq!(out.0["op"], "compose.restart");
+            assert_eq!(
+                out.0["target"],
+                json!({"kind": "project", "node": "nodeA", "project": "jellyfin2"})
+            );
+            assert!(
+                h.calls_of(Method::ComposeRun).is_empty(),
+                "{:?}",
+                h.methods()
+            );
+        }
+
+        /// The right project with an op the grant does not list.
+        #[tokio::test]
+        async fn an_op_outside_the_grant_is_forbidden() {
+            let (_d, server, h) = server_with(vec![compose_row("jellyfin", "jellyfin")]);
+            let mut p = restart("jellyfin");
+            p.0.operation = ComposeLifecycleOperation::Up;
+            p.0.reason = Some("deploy".into());
+            let Json(out) =
+                principal::scope(grant(restart_jellyfin()), server.homelab_compose(p)).await;
+            assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
+            assert_eq!(out.0["op"], "compose.up");
+            assert!(h.calls_of(Method::ComposeRun).is_empty());
+        }
+
+        /// A substring of the granted project resolves for the operator and
+        /// never for the grant, which is never even offered the fuzzy
+        /// listing.
+        #[tokio::test]
+        async fn a_fuzzy_name_does_not_resolve_for_a_grant() {
+            let (_d, server, h) = server_with(vec![compose_row("jellyfin", "jellyfin")]);
+            let Json(out) = principal::scope(
+                grant(restart_jellyfin()),
+                server.homelab_compose(restart("jelly")),
+            )
+            .await;
+            assert_eq!(out.0["error"], "not_found", "{}", out.0);
+            assert!(h.calls_of(Method::ComposeRun).is_empty());
+            assert!(!asked_for_every_container(&h), "{:?}", h.methods());
+
+            // The operator keeps the fuzzy fallback.
+            let Json(out) = server.homelab_compose(restart("jelly")).await;
+            assert_eq!(out.0["ok"], true, "{}", out.0);
+            assert!(asked_for_every_container(&h));
+        }
+
+        /// A list tool shows a grant only what it may see: `which` and
+        /// `status` drop the containers of projects it has no rule for.
+        #[tokio::test]
+        async fn list_tools_filter_per_item() {
+            let rows = vec![
+                compose_row("jellyfin", "jellyfin"),
+                compose_row("jellyfin2", "jellyfin2"),
+            ];
+            let (_d, server, _h) = server_with(rows);
+            let spec = json!({"allow": [{"ops": ["service.status", "service.which"],
+                "target": {"kind": "project", "node": "nodeA", "project": "jellyfin"}}]});
+
+            let Json(out) = principal::scope(
+                grant(spec.clone()),
+                server.homelab_status(Parameters(StatusParams {
+                    node: None,
+                    match_name: None,
+                    all: true,
+                })),
+            )
+            .await;
+            let names: Vec<&str> = out.0["nodes"][0]["containers"]
+                .as_array()
+                .expect("containers")
+                .iter()
+                .map(|c| c["name"].as_str().unwrap())
+                .collect();
+            assert_eq!(names, ["jellyfin-jellyfin"], "{}", out.0);
+
+            // The operator sees both.
+            let Json(out) = server
+                .homelab_status(Parameters(StatusParams {
+                    node: None,
+                    match_name: None,
+                    all: true,
+                }))
+                .await;
+            assert_eq!(out.0["nodes"][0]["containers"].as_array().unwrap().len(), 2);
+
+            // `which` by the other project's exact name: found, then dropped.
+            let Json(out) = principal::scope(
+                grant(spec),
+                server.homelab_which(Parameters(WhichParams {
+                    service: "jellyfin2".into(),
+                    node: None,
+                })),
+            )
+            .await;
+            assert_eq!(out.0["matches"], json!([]), "{}", out.0);
+        }
+
+        /// A grant with no `node.list` rule on a node does not see it.
+        #[tokio::test]
+        async fn nodes_are_filtered_for_a_grant() {
+            let (_d, server, _h) = server_with(vec![]);
+            let params = || {
+                Parameters(NodesParams {
+                    node: None,
+                    enabled_only: false,
+                })
+            };
+            let seen = |spec: Value| {
+                let server = server.clone();
+                async move {
+                    let Json(out) =
+                        principal::scope(grant(spec), server.homelab_nodes(params())).await;
+                    out.0["nodes"].as_array().expect("nodes").len()
+                }
+            };
+            assert_eq!(
+                seen(json!({"allow": [{"ops": ["node.list"],
+                    "target": {"kind": "node", "node": "nodeA"}}]}))
+                .await,
+                1
+            );
+            assert_eq!(
+                seen(json!({"allow": [{"ops": ["node.list"],
+                    "target": {"kind": "node", "node": "nodeB"}}]}))
+                .await,
+                0
+            );
+        }
+
+        /// A node-scoped tool is checked against the named node before the
+        /// helper is asked.
+        #[tokio::test]
+        async fn a_node_tool_outside_the_grant_asks_nothing() {
+            let (_d, server, h) = server_with(vec![]);
+            let spec = json!({"allow": [{"ops": ["docker.df"],
+                "target": {"kind": "node", "node": "nodeB"}}]});
+            let Json(out) = principal::scope(
+                grant(spec),
+                server.homelab_docker_df(Parameters(DockerNodeParams {
+                    node: "nodeA".into(),
+                })),
+            )
+            .await;
+            assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
+            assert_eq!(out.0["target"], json!({"kind": "node", "node": "nodeA"}));
+            assert!(h.calls().is_empty(), "{:?}", h.methods());
+        }
+
+        /// §6: the `require_reason` override of project `jellyfin` holds
+        /// however the operator names a service of it — a substring that only
+        /// the fuzzy fallback resolves, or another service of the project.
+        #[tokio::test]
+        async fn a_project_policy_override_applies_to_the_resolved_project() {
+            let rows = vec![
+                compose_row("jellyfin", "jellyfin"),
+                compose_row("jellyfin", "web"),
+            ];
+            let (_d, mut server, h) = server_with(rows);
+            server.policy = Arc::new(
+                policy::PolicyConfig::from_yaml(
+                    "projects:\n  jellyfin:\n    ops:\n      compose.restart:\n        \
+                     require_reason: true\n",
+                )
+                .unwrap(),
+            );
+            for name in ["jelly", "web", "jellyfin"] {
+                let Json(out) = server.homelab_compose(restart(name)).await;
+                assert_eq!(out.0["error"], "reason_required", "{name}: {}", out.0);
+            }
+            assert!(h.calls_of(Method::ComposeRun).is_empty());
+
+            let mut p = restart("web");
+            p.0.reason = Some("routine".into());
+            let Json(out) = server.homelab_compose(p).await;
+            assert_eq!(out.0["ok"], true, "{}", out.0);
+        }
+
+        /// The same holds for a file tool: the override is looked up under
+        /// the project the helper located, not the caller's service string.
+        #[tokio::test]
+        async fn a_file_tool_policy_override_applies_to_the_resolved_project() {
+            let Some(mut n) = FileNode::new(
+                |app| std::fs::write(app.join("a.yml"), "a: 1\n").unwrap(),
+                "",
+            ) else {
+                return;
+            };
+            n.server.policy = Arc::new(
+                policy::PolicyConfig::from_yaml(
+                    "projects:\n  myapp:\n    ops:\n      file.read:\n        \
+                     require_reason: true\n",
+                )
+                .unwrap(),
+            );
+            // `file.read` takes no reason, so a project that requires one
+            // refuses every read; before, the override was looked up under
+            // whatever the caller typed.
+            let mut p = file_read_params("a.yml");
+            p.service = "myap".into();
+            let Json(out) = n.server.homelab_file_read(Parameters(p)).await;
+            assert_eq!(out.0["error"], "reason_required", "{}", out.0);
+        }
+
+        /// A path grant is matched component by component on the path the
+        /// helper resolved: `conf` covers `conf/a.yml`, never `conf2/a.yml`.
+        #[tokio::test]
+        async fn a_path_grant_covers_its_directory_and_not_a_sibling_prefix() {
+            let Some(n) = FileNode::new(
+                |app| {
+                    for d in ["conf", "conf2"] {
+                        std::fs::create_dir(app.join(d)).unwrap();
+                        std::fs::write(app.join(d).join("a.yml"), "a: 1\n").unwrap();
+                    }
+                },
+                "",
+            ) else {
+                return;
+            };
+            let conf = n.app("conf").display().to_string();
+            let spec = json!({"allow": [{"ops": ["file.read"],
+                "target": {"kind": "path", "node": "charlie", "path": conf}}]});
+
+            let Json(out) = principal::scope(
+                grant(spec.clone()),
+                n.server
+                    .homelab_file_read(Parameters(file_read_params("conf/a.yml"))),
+            )
+            .await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
+
+            let reads_before = n.helper.calls_of(Method::FileRead).len();
+            let Json(out) = principal::scope(
+                grant(spec),
+                n.server
+                    .homelab_file_read(Parameters(file_read_params("conf2/a.yml"))),
+            )
+            .await;
+            assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
+            assert_eq!(out.0["target"]["kind"], "path");
+            assert_eq!(
+                out.0["target"]["path"],
+                n.app("conf2/a.yml").display().to_string()
+            );
+            assert_eq!(n.helper.calls_of(Method::FileRead).len(), reads_before);
+        }
+
+        // ---- through the MCP service ----------------------------------------
+
+        /// POST one JSON-RPC request to `path` with a bearer `token`.
+        async fn rpc(base: &str, path: &str, token: &str, body: Value) -> Value {
+            let resp = reqwest::Client::new()
+                .post(format!("{base}{path}"))
+                .header("Authorization", format!("Bearer {token}"))
+                .header("Accept", "application/json, text/event-stream")
+                .header("Content-Type", "application/json")
+                .body(body.to_string())
+                .send()
+                .await
+                .expect("POST");
+            assert_eq!(resp.status(), reqwest::StatusCode::OK, "{path}");
+            resp.json().await.expect("JSON-RPC response")
+        }
+
+        fn tool_names(listed: &Value) -> Vec<String> {
+            listed["result"]["tools"]
+                .as_array()
+                .unwrap_or_else(|| panic!("no tools in {listed}"))
+                .iter()
+                .map(|t| t["name"].as_str().unwrap().to_string())
+                .collect()
+        }
+
+        fn call(name: &str, arguments: Value) -> Value {
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                   "params": {"name": name, "arguments": arguments}})
+        }
+
+        /// The tool's own JSON body from a `tools/call` answer.
+        fn tool_body(answer: &Value) -> Value {
+            let result = &answer["result"];
+            if let Some(v) = result.get("structuredContent") {
+                return v.clone();
+            }
+            let text = result["content"][0]["text"]
+                .as_str()
+                .unwrap_or_else(|| panic!("no tool body in {answer}"));
+            serde_json::from_str(text).expect("tool body is JSON")
+        }
+
+        /// Through the real streamable HTTP service: an operator lists every
+        /// tool; a grant lists only the tools of its ops, cannot call any
+        /// other, and is refused a target outside its rules with nothing run.
+        /// The served app over `server` (given `f`'s store, so calls are
+        /// audited): `/mcp` behind `auth`, the grant route beside it. The
+        /// returned directory must outlive the server.
+        async fn mcp_app(
+            mut server: HomelabServer,
+            f: &GrantFixture,
+            auth: AuthLayer,
+        ) -> (tempfile::TempDir, TestServer) {
+            server.store = Some(Arc::clone(&f.store));
+            let mcp = || {
+                let server = server.clone();
+                StreamableHttpService::new(
+                    move || Ok(server.clone()),
+                    Arc::new(LocalSessionManager::default()),
+                    StreamableHttpServerConfig::default()
+                        .disable_allowed_hosts()
+                        .with_stateful_mode(false)
+                        .with_json_response(true),
+                )
+            };
+            let probe_dir = tempfile::tempdir().expect("tempdir");
+            std::fs::create_dir(probe_dir.path().join(".git")).expect("mkdir .git");
+            let app = assemble_router(
+                Router::new().fallback_service(mcp()),
+                unauthenticated_routes(probe_dir.path())
+                    .merge(f.grant_router(axum::routing::any_service(mcp()))),
+                auth,
+            );
+            (probe_dir, serve(app).await)
+        }
+
+        fn admin_tool_count() -> usize {
+            ops::TOOL_OPS.iter().filter(|e| e.admin).count()
+        }
+
+        #[tokio::test]
+        async fn the_mcp_service_filters_tools_and_gates_calls_per_principal() {
+            let (_d, server, h) = server_with(vec![
+                compose_row("jellyfin", "jellyfin"),
+                compose_row("jellyfin2", "jellyfin2"),
+            ]);
+            let f = GrantFixture::new().await;
+            let minted = f
+                .mint_spec(
+                    "compose",
+                    serde_json::from_value(restart_jellyfin()).unwrap(),
+                    chrono::Duration::hours(1),
+                )
+                .await;
+            let token = minted.token.expose().to_string();
+            let (_probe, srv) = mcp_app(server, &f, test_auth(Some(TOKEN), None)).await;
+            let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
+            let grant_path = principal::GRANT_PATH;
+
+            // The static token is an operator without hlctrl:admin: every
+            // tool except the administration tools.
+            let all = tool_names(&rpc(&srv.base, "/mcp", TOKEN, list.clone()).await);
+            assert_eq!(
+                all.len(),
+                HomelabServer::tool_router().list_all().len() - admin_tool_count()
+            );
+            assert!(!all.iter().any(|t| t.starts_with("homelab_grant_")));
+            assert_eq!(
+                tool_names(&rpc(&srv.base, grant_path, &token, list).await),
+                ["homelab_compose"]
+            );
+
+            // A tool the grant does not see is not there for it.
+            let answer = rpc(
+                &srv.base,
+                grant_path,
+                &token,
+                call("homelab_compose_down", json!({"service": "jellyfin"})),
+            )
+            .await;
+            assert!(answer.get("error").is_some(), "{answer}");
+
+            // Another project: refused with op and target, nothing run.
+            let answer = rpc(
+                &srv.base,
+                grant_path,
+                &token,
+                call(
+                    "homelab_compose",
+                    json!({"service": "jellyfin2", "operation": "restart"}),
+                ),
+            )
+            .await;
+            let body = tool_body(&answer);
+            assert_eq!(body["error"], "forbidden_by_grant", "{answer}");
+            assert_eq!(body["target"]["project"], "jellyfin2");
+            assert!(h.calls_of(Method::ComposeRun).is_empty());
+
+            // Its own project runs.
+            let answer = rpc(
+                &srv.base,
+                grant_path,
+                &token,
+                call(
+                    "homelab_compose",
+                    json!({"service": "jellyfin", "operation": "restart"}),
+                ),
+            )
+            .await;
+            assert_eq!(tool_body(&answer)["ok"], true, "{answer}");
+            assert_eq!(h.calls_of(Method::ComposeRun).len(), 1);
+
+            // The operator is not limited by any grant.
+            let answer = rpc(
+                &srv.base,
+                "/mcp",
+                TOKEN,
+                call(
+                    "homelab_compose",
+                    json!({"service": "jellyfin2", "operation": "restart"}),
+                ),
+            )
+            .await;
+            assert_eq!(tool_body(&answer)["ok"], true, "{answer}");
+
+            // One audit row per call, newest first, for both principals.
+            let rows = f
+                .audit()
+                .list(audit::AuditQuery {
+                    limit: 10,
+                    ..Default::default()
+                })
+                .await
+                .expect("audit list")
+                .entries;
+            let rows: Vec<Value> = rows
+                .iter()
+                .map(|r| serde_json::to_value(r).unwrap())
+                .collect();
+            assert_eq!(rows.len(), 4, "{rows:#?}");
+            let jellyfin2 = json!({"kind": "project", "node": "nodeA", "project": "jellyfin2"});
+            assert_eq!(rows[0]["principal"], "static-token");
+            assert_eq!(rows[0]["principal_kind"], "operator");
+            assert_eq!(rows[0]["decision"], "allow");
+            assert_eq!(rows[0]["target"], jellyfin2);
+            assert_eq!(rows[1]["principal"], "compose");
+            assert_eq!(rows[1]["grant_id"], json!(minted.grant.id));
+            assert_eq!(rows[1]["decision"], "allow");
+            assert_eq!(rows[1]["op"], "compose.restart");
+            assert_eq!(rows[1]["target"]["project"], "jellyfin");
+            assert_eq!(rows[2]["decision"], "deny");
+            assert_eq!(rows[2]["reason"], "forbidden_by_grant");
+            assert_eq!(rows[2]["target"], jellyfin2);
+            assert_eq!(rows[3]["tool"], "homelab_compose_down");
+            assert_eq!(rows[3]["decision"], "deny");
+            assert_eq!(rows[3]["op"], "compose.down");
+            assert!(rows[3]["target"].is_null());
+        }
+
+        fn flagged(listed: &Value, tool: &str) -> bool {
+            let t = listed["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["name"] == tool)
+                .unwrap_or_else(|| panic!("{tool} not listed in {listed}"));
+            t["_meta"]["anthropic/requiresUserInteraction"] == json!(true)
+        }
+
+        /// An OAuth access token carrying `scopes`, for the test OAuth
+        /// configuration.
+        fn oauth_token(sub: &str, scopes: &str) -> String {
+            oauth_testing::mint(
+                oauth_testing::KEY_A_PEM,
+                oauth_testing::KID_A,
+                &json!({
+                    "iss": oauth_testing::ISSUER,
+                    "aud": oauth_testing::AUDIENCE,
+                    "azp": oauth_testing::AUDIENCE,
+                    "sub": sub,
+                    "exp": oauth_testing::now() + 3600,
+                    "scope": scopes,
+                }),
+            )
+        }
+
+        /// A grant's `approval` map sets or clears the flag in the list
+        /// served to that grant only; the operator keeps every default. The
+        /// administration tools are listed only to an operator holding
+        /// `hlctrl:admin`, with their own defaults.
+        #[tokio::test]
+        async fn approval_overrides_and_admin_scope_shape_the_tool_list() {
+            let (_d, server, _h) = server_with(vec![compose_row("jellyfin", "jellyfin")]);
+            let f = GrantFixture::new().await;
+            let spec: grants::GrantSpec = serde_json::from_value(json!({
+                "allow": [{"ops": ["compose.restart", "compose.down", "logs.read"],
+                    "target": {"kind": "project", "node": "nodeA", "project": "jellyfin"}}],
+                "approval": {"homelab_compose_down": "not_required",
+                             "homelab_compose": "not_required",
+                             "homelab_logs": "required"}
+            }))
+            .unwrap();
+            let minted = f
+                .mint_spec("devbox", spec, chrono::Duration::hours(1))
+                .await;
+            let jwks = oauth_testing::spawn_jwks_server("200 OK", oauth_testing::jwks_body()).await;
+            let auth = test_auth(Some(TOKEN), Some(oauth_testing::resolved_config(&jwks.url)));
+            let (_probe, srv) = mcp_app(server, &f, auth).await;
+            let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
+
+            let granted = rpc(
+                &srv.base,
+                principal::GRANT_PATH,
+                minted.token.expose(),
+                list.clone(),
+            )
+            .await;
+            let mut names = tool_names(&granted);
+            names.sort();
+            assert_eq!(
+                names,
+                ["homelab_compose", "homelab_compose_down", "homelab_logs"]
+            );
+            assert!(!flagged(&granted, "homelab_compose_down"));
+            assert!(!flagged(&granted, "homelab_compose"));
+            assert!(flagged(&granted, "homelab_logs"));
+
+            // The operator's list keeps the compiled-in defaults.
+            let operator = rpc(&srv.base, "/mcp", TOKEN, list.clone()).await;
+            assert!(flagged(&operator, "homelab_compose_down"));
+            assert!(!flagged(&operator, "homelab_compose"));
+            assert!(!flagged(&operator, "homelab_logs"));
+            assert!(!tool_names(&operator).contains(&"homelab_grant_create".to_string()));
+
+            // An OAuth operator without the admin scope sees no admin tool;
+            // with it, all of them, with their defaults.
+            let plain = oauth_token("user-1", "mcp:read mcp:write");
+            let listed = rpc(&srv.base, "/mcp", &plain, list.clone()).await;
+            assert!(!tool_names(&listed).contains(&"homelab_audit_list".to_string()));
+            let admin = oauth_token("admin-1", "mcp:read hlctrl:admin");
+            let listed = rpc(&srv.base, "/mcp", &admin, list).await;
+            assert_eq!(
+                tool_names(&listed).len(),
+                HomelabServer::tool_router().list_all().len()
+            );
+            assert!(flagged(&listed, "homelab_grant_create"));
+            assert!(flagged(&listed, "homelab_grant_revoke"));
+            assert!(flagged(&listed, "homelab_grant_extend"));
+            assert!(!flagged(&listed, "homelab_grant_list"));
+            assert!(!flagged(&listed, "homelab_audit_list"));
+
+            // Calling an admin tool without the scope: not there, and
+            // audited as refused.
+            let answer = rpc(
+                &srv.base,
+                "/mcp",
+                &plain,
+                call("homelab_audit_list", json!({})),
+            )
+            .await;
+            assert!(answer.get("error").is_some(), "{answer}");
+            let answer = rpc(
+                &srv.base,
+                "/mcp",
+                &admin,
+                call("homelab_audit_list", json!({"principal": "oauth:user-1"})),
+            )
+            .await;
+            let body = tool_body(&answer);
+            let entries = body["entries"].as_array().expect("entries");
+            assert_eq!(entries.len(), 1, "{body}");
+            assert_eq!(entries[0]["tool"], "homelab_audit_list");
+            assert_eq!(entries[0]["decision"], "deny");
+            assert_eq!(
+                entries[0]["reason"],
+                "needs an operator holding scope hlctrl:admin"
+            );
+        }
+
+        fn admin() -> Principal {
+            Principal::Operator {
+                credential: principal::OperatorCredential::OAuth,
+                sub: Some("admin-1".into()),
+                scopes: vec!["mcp:read".into(), principal::ADMIN_SCOPE.into()],
+            }
+        }
+
+        async fn as_admin<F: std::future::Future>(fut: F) -> F::Output {
+            principal::scope(admin(), fut).await
+        }
+
+        fn create(spec: Value, ttl_minutes: u32) -> admin::GrantCreateParams {
+            admin::GrantCreateParams {
+                label: "devbox".into(),
+                spec: spec.as_object().expect("spec object").clone(),
+                ttl_minutes,
+            }
+        }
+
+        /// The grant lifecycle through the admin tools: a spec naming what
+        /// does not exist is refused; the token is returned by create only;
+        /// list and show carry the spec (approval included) and status;
+        /// extend and revoke move the grant along.
+        #[tokio::test]
+        async fn admin_tools_manage_grants() {
+            let (_d, mut server, _h) = server_with(vec![compose_row("jellyfin", "jellyfin")]);
+            let f = GrantFixture::new().await;
+            server.store = Some(Arc::clone(&f.store));
+
+            // Not an admin: refused, whatever the call.
+            let out = server.grant_list(admin::GrantListParams {
+                include_inactive: true,
+            });
+            assert_eq!(out.await["error"], "denied");
+            let out = principal::scope(
+                grant(restart_jellyfin()),
+                server.audit_list(serde_json::from_value(json!({})).unwrap()),
+            )
+            .await;
+            assert_eq!(out["error"], "denied");
+
+            // What is named must exist now.
+            let project = |node: &str, project: &str| {
+                json!({"allow": [{"ops": ["compose.restart"],
+                    "target": {"kind": "project", "node": node, "project": project}}]})
+            };
+            let out = as_admin(server.grant_create(create(project("nodeZ", "jellyfin"), 60))).await;
+            assert_eq!(out["error"], "unknown_node", "{out}");
+            let out = as_admin(server.grant_create(create(project("nodeA", "jelly"), 60))).await;
+            assert_eq!(out["error"], "not_found", "{out}");
+            let ghost = json!({"allow": [{"ops": ["logs.read"],
+                "target": {"kind": "container", "node": "nodeA", "container": "ghost"}}]});
+            let out = as_admin(server.grant_create(create(ghost, 60))).await;
+            assert_eq!(out["error"], "not_found", "{out}");
+            // Invalid specs and lifetimes.
+            for (spec, ttl) in [
+                (project("nodeA", "jelly*"), 60),
+                (project("nodeA", "jellyfin"), 0),
+                (project("nodeA", "jellyfin"), admin::MAX_TTL_MINUTES + 1),
+                (
+                    json!({"allow": project("nodeA", "jellyfin")["allow"],
+                           "approval": {"homelab_compose_down": "not_required"}}),
+                    60,
+                ),
+            ] {
+                let out = as_admin(server.grant_create(create(spec.clone(), ttl))).await;
+                assert_eq!(out["error"], "invalid_input", "{spec} {ttl}: {out}");
+            }
+            assert!(f.grants.list(true).await.unwrap().is_empty());
+
+            // Created: the token, once.
+            let spec = json!({
+                "allow": [
+                    {"ops": ["compose.restart"],
+                     "target": {"kind": "project", "node": "nodeA", "project": "jellyfin"}},
+                    {"ops": ["logs.read"],
+                     "target": {"kind": "container", "node": "nodeA",
+                                "container": "jellyfin-jellyfin"}},
+                    {"ops": ["file.read"],
+                     "target": {"kind": "path", "node": "nodeA", "project": "jellyfin",
+                                "path": "/tank/docker/jellyfin"}},
+                    {"ops": ["dataset.list"], "target": {"kind": "node", "node": "nodeA"}},
+                    {"ops": ["changelog.list"], "target": {"kind": "global"}}
+                ],
+                "approval": {"homelab_compose": "not_required"}
+            });
+            let out = as_admin(server.grant_create(create(spec.clone(), 60))).await;
+            let token = out["token"].as_str().expect("token").to_string();
+            assert!(token.starts_with("hlg_"), "{out}");
+            assert_eq!(out["endpoint"], principal::GRANT_PATH);
+            assert_eq!(out["grant"]["status"], "active");
+            assert_eq!(out["grant"]["created_by"], "oauth:admin-1");
+            assert_eq!(out["grant"]["spec"], spec);
+            let id = out["grant"]["id"].as_str().unwrap().to_string();
+            let verified = f.grants.verify(&token).await.expect("token verifies");
+            assert_eq!(verified.id.as_str(), id);
+
+            let hex = &token["hlg_".len()..];
+            let listed = as_admin(server.grant_list(admin::GrantListParams {
+                include_inactive: false,
+            }))
+            .await;
+            assert_eq!(listed["grants"].as_array().unwrap().len(), 1);
+            assert_eq!(
+                listed["grants"][0]["spec"]["approval"],
+                json!({"homelab_compose": "not_required"})
+            );
+            let shown =
+                as_admin(server.grant_show(admin::GrantShowParams { id: id.clone() })).await;
+            assert_eq!(shown["grant"]["label"], "devbox");
+            for out in [&listed, &shown] {
+                assert!(!out.to_string().contains(hex), "token material in {out}");
+            }
+
+            // Extend, then revoke; a revoked grant cannot be extended.
+            let before = verified.expires_at;
+            let out = as_admin(server.grant_extend(admin::GrantExtendParams {
+                id: id.clone(),
+                by_minutes: 30,
+            }))
+            .await;
+            let after: chrono::DateTime<chrono::Utc> =
+                serde_json::from_value(out["grant"]["expires_at"].clone()).expect("{out}");
+            assert_eq!(after - before, chrono::Duration::minutes(30));
+            let out = as_admin(server.grant_extend(admin::GrantExtendParams {
+                id: id.clone(),
+                by_minutes: admin::MAX_TTL_MINUTES,
+            }))
+            .await;
+            assert_eq!(out["error"], "invalid_input", "{out}");
+
+            let out = as_admin(server.grant_revoke(admin::GrantRevokeParams {
+                id: id.clone(),
+                reason: Some("done".into()),
+            }))
+            .await;
+            assert_eq!(out["grant"]["status"], "revoked", "{out}");
+            assert_eq!(out["grant"]["revoked"]["by"], "oauth:admin-1");
+            assert!(f.grants.verify(&token).await.is_err());
+            let out = as_admin(server.grant_extend(admin::GrantExtendParams {
+                id: id.clone(),
+                by_minutes: 30,
+            }))
+            .await;
+            assert_eq!(out["error"], "grant_inactive", "{out}");
+            assert_eq!(out["status"], "revoked");
+            let out = as_admin(server.grant_show(admin::GrantShowParams {
+                id: "grt_0000000000000000".into(),
+            }))
+            .await;
+            assert_eq!(out["error"], "not_found");
+            let listed = as_admin(server.grant_list(admin::GrantListParams {
+                include_inactive: false,
+            }))
+            .await;
+            assert_eq!(listed["grants"], json!([]));
+
+            // Audit list arguments are validated.
+            for bad in [
+                json!({"limit": 0}),
+                json!({"limit": 501}),
+                json!({"since": "yesterday"}),
+            ] {
+                let out =
+                    as_admin(server.audit_list(serde_json::from_value(bad.clone()).unwrap())).await;
+                assert_eq!(out["error"], "invalid_input", "{bad}: {out}");
+            }
+
+            // Without a state directory the tools say so.
+            server.store = None;
+            let out = as_admin(server.grant_list(admin::GrantListParams {
+                include_inactive: false,
+            }))
+            .await;
+            assert_eq!(out["error"], "state_unavailable");
+        }
+
+        /// `POST /sandbox-agent/log` takes a sidecar's forge lines under its
+        /// grant token only, validates the whole batch, and stores one audit
+        /// row per line.
+        #[tokio::test]
+        async fn the_sidecar_forge_log_is_audited_under_its_grant() {
+            let f = GrantFixture::new().await;
+            let minted = f.mint("sandbox one", chrono::Duration::hours(1)).await;
+            let dir = tempfile::tempdir().expect("tempdir");
+            std::fs::create_dir(dir.path().join(".git")).expect("mkdir .git");
+            let srv = serve(app_with_grant_route(
+                dir.path(),
+                &f,
+                test_auth(Some(TOKEN), None),
+            ))
+            .await;
+            let post = |token: String, body: String| {
+                let url = format!("{}{}", srv.base, audit::FORGE_LOG_PATH);
+                async move {
+                    reqwest::Client::new()
+                        .post(url)
+                        .header("Authorization", format!("Bearer {token}"))
+                        .header("Content-Type", "application/json")
+                        .body(body)
+                        .send()
+                        .await
+                        .expect("POST")
+                }
+            };
+            let hlg = minted.token.expose().to_string();
+            let batch = json!({"lines": [
+                {"method": "GET", "host": "git.example.org",
+                 "path": "/api/v1/repos/o/r", "decision": "allow"},
+                {"method": "POST", "host": "git.example.org",
+                 "path": "/api/v1/repos/o/other/issues", "decision": "deny",
+                 "reason": "repo not in spec"}
+            ]});
+
+            let resp = post(hlg.clone(), batch.to_string()).await;
+            assert_eq!(resp.status(), reqwest::StatusCode::OK);
+            assert_eq!(resp.json::<Value>().await.unwrap(), json!({"accepted": 2}));
+
+            // Not a grant token: refused before the body is read.
+            let resp = post(TOKEN.to_string(), batch.to_string()).await;
+            assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+            // A bad line fails the whole batch.
+            let bad = json!({"lines": [
+                {"method": "GET", "host": "h", "path": "/ok", "decision": "allow"},
+                {"method": "GET", "host": "h", "path": "no-slash", "decision": "allow"}
+            ]});
+            let resp = post(hlg.clone(), bad.to_string()).await;
+            assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
+            let resp = post(hlg.clone(), "not json".into()).await;
+            assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
+            let resp = post(hlg.clone(), "x".repeat(audit::FORGE_LOG_MAX_BODY + 1)).await;
+            assert_eq!(resp.status(), reqwest::StatusCode::PAYLOAD_TOO_LARGE);
+
+            let rows = f
+                .audit()
+                .list(audit::AuditQuery {
+                    principal: Some(minted.grant.id.to_string()),
+                    limit: 10,
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .entries;
+            assert_eq!(rows.len(), 2);
+            let newest = serde_json::to_value(&rows[0]).unwrap();
+            assert_eq!(newest["tool"], audit::FORGE_LOG_TOOL);
+            assert_eq!(newest["decision"], "deny");
+            assert_eq!(newest["reason"], "repo not in spec");
+            assert_eq!(newest["principal"], "sandbox one");
+            assert_eq!(
+                newest["target"],
+                json!({"kind": "forge_request", "method": "POST", "host": "git.example.org",
+                       "path": "/api/v1/repos/o/other/issues"})
+            );
+        }
+
+        // ---- dataset-scoped grants --------------------------------------------
+
+        /// The datasets `devbox_node`'s helper lists.
+        const DEVBOX_DATASETS: &[&str] = &[
+            "scratch",
+            "scratch/test",
+            "scratch/test/devbox-a",
+            "scratch/test/devbox-a/data",
+            "scratch/test/devbox-a2",
+        ];
+
+        /// A ZFS node `charlie` with pool `scratch`, listing `DEVBOX_DATASETS`
+        /// (the rows at or beneath the listed root), whose `zfs.set`,
+        /// `zfs.create` and `zfs.destroy_snapshot` succeed.
+        fn devbox_node() -> (tempfile::TempDir, HomelabServer, FakeHelper) {
+            use hlctrl_priv::proto::zfs_ops::{
+                DatasetRow, DatasetType, Pool, PoolsResult, PropChangeResult, PropValue, SetProp,
+                ZfsCreate, ZfsCreateResult, ZfsDestroySnapshot, ZfsList, ZfsListResult, ZfsPools,
+                ZfsSet,
+            };
+            let h = FakeHelper::new();
+            h.with_policy(node_policy("/scratch/docker", &["scratch/*"], &[]));
+            h.on::<ZfsPools, _>(|_| {
+                Ok(PoolsResult {
+                    pools: vec![Pool {
+                        name: "scratch".into(),
+                        size: 100,
+                        alloc: 50,
+                        free: 50,
+                        capacity: 50,
+                        health: "ONLINE".into(),
+                        fragmentation: Some(3),
+                    }],
+                    hidden: 0,
+                })
+            });
+            h.on::<ZfsList, _>(|p| {
+                let root = p.root.to_string();
+                let rows: Vec<DatasetRow> = DEVBOX_DATASETS
+                    .iter()
+                    .filter(|n| **n == root || n.starts_with(&format!("{root}/")))
+                    .map(|n| DatasetRow {
+                        name: n.to_string(),
+                        kind: Some(DatasetType::Filesystem),
+                        used: Some(1),
+                        refer: Some(1),
+                        mountpoint: Some(format!("/{n}")),
+                        mounted: Some(true),
+                        ..DatasetRow::default()
+                    })
+                    .collect();
+                if rows.is_empty() {
+                    return Err(HelperError::new(ErrorKind::NotFound, "no such dataset"));
+                }
+                Ok(ZfsListResult { rows, hidden: 0 })
+            });
+            h.on::<ZfsSet, _>(|_| {
+                let v = |value: &str| PropValue {
+                    value: value.into(),
+                    source: "local".into(),
+                };
+                Ok(PropChangeResult {
+                    prop: SetProp::parse("atime").unwrap(),
+                    before: v("on"),
+                    after: v("off"),
+                })
+            });
+            h.on::<ZfsCreate, _>(|p| {
+                Ok(ZfsCreateResult {
+                    dataset: p.dataset.clone(),
+                    mountpoint: None,
+                    after: None,
+                    warnings: vec![],
+                })
+            });
+            h.on::<ZfsDestroySnapshot, _>(|_| Ok(Default::default()));
+            let (dir, server) = destroy_server_on(Arc::new(h.clone()), None);
+            (dir, server, h)
+        }
+
+        /// `ops` on the datasets at and beneath `scratch/test/devbox-a` of charlie.
+        fn devbox_a(ops: &[&str]) -> Value {
+            json!({"allow": [{"ops": ops,
+                "target": {"kind": "dataset", "node": "charlie", "prefix": "scratch/test/devbox-a"}}]})
+        }
+
+        fn set_atime(dataset: &str) -> Parameters<DatasetSetParams> {
+            Parameters(DatasetSetParams {
+                dataset: dataset.into(),
+                node: None,
+                prop: "atime".into(),
+                value: "off".into(),
+                reason: None,
+            })
+        }
+
+        fn dataset_json(dataset: &str) -> Value {
+            json!({"kind": "dataset", "node": "charlie", "dataset": dataset})
+        }
+
+        /// Nothing that changes the node was asked, and no lock was taken.
+        fn only_reads(h: &FakeHelper) -> bool {
+            h.methods().iter().all(|m| !m.is_mutating()) && h.sessions().is_empty()
+        }
+
+        /// A dataset rule covers its dataset and its descendants, never a
+        /// sibling sharing its prefix (`devbox-a2`) or its parent; a name the
+        /// node does not list is `not_found`. A node rule covers them all.
+        #[tokio::test]
+        async fn a_dataset_rule_covers_its_dataset_and_descendants_only() {
+            let (_d, server, h) = devbox_node();
+            for ok in ["scratch/test/devbox-a", "scratch/test/devbox-a/data"] {
+                let Json(out) = principal::scope(
+                    grant(devbox_a(&["dataset.set"])),
+                    server.homelab_dataset_set(set_atime(ok)),
+                )
+                .await;
+                assert!(out.0.get("error").is_none(), "{ok}: {}", out.0);
+            }
+            assert_eq!(h.calls_of(Method::ZfsSet).len(), 2);
+            for outside in ["scratch/test/devbox-a2", "scratch/test", "scratch"] {
+                let Json(out) = principal::scope(
+                    grant(devbox_a(&["dataset.set"])),
+                    server.homelab_dataset_set(set_atime(outside)),
+                )
+                .await;
+                assert_eq!(out.0["error"], "forbidden_by_grant", "{outside}: {}", out.0);
+                assert_eq!(out.0["op"], "dataset.set");
+                assert_eq!(out.0["target"], dataset_json(outside));
+            }
+            let Json(out) = principal::scope(
+                grant(devbox_a(&["dataset.set"])),
+                server.homelab_dataset_set(set_atime("scratch/test/devbox-a/nope")),
+            )
+            .await;
+            assert_eq!(out.0["error"], "not_found", "{}", out.0);
+            assert_eq!(h.calls_of(Method::ZfsSet).len(), 2, "{:?}", h.methods());
+
+            // A node rule covers every dataset on the node.
+            let node_wide = json!({"allow": [{"ops": ["dataset.set"],
+                "target": {"kind": "node", "node": "charlie"}}]});
+            let Json(out) = principal::scope(
+                grant(node_wide),
+                server.homelab_dataset_set(set_atime("scratch/test/devbox-a2")),
+            )
+            .await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
+        }
+
+        /// A destroy outside the prefix is refused after the dataset was
+        /// resolved, with no lock taken and nothing but reads sent.
+        #[tokio::test]
+        async fn a_destroy_outside_the_prefix_runs_no_helper_change() {
+            let (_d, server, h) = devbox_node();
+            let destroy = |dataset: &str| {
+                Parameters(DatasetDestroyParams {
+                    dataset: dataset.into(),
+                    node: None,
+                    release_holds: vec![],
+                    reason: None,
+                })
+            };
+            for (dataset, error) in [
+                ("scratch/test/devbox-a2", "forbidden_by_grant"),
+                ("scratch/test", "forbidden_by_grant"),
+                ("scratch/test/devbox-a/gone", "not_found"),
+            ] {
+                let Json(out) = principal::scope(
+                    grant(devbox_a(&["dataset.destroy", "dataset.destroy_preflight"])),
+                    server.homelab_dataset_destroy(destroy(dataset)),
+                )
+                .await;
+                assert_eq!(out.0["error"], error, "{dataset}: {}", out.0);
+            }
+            assert!(h.methods().contains(&Method::ZfsList));
+            assert!(only_reads(&h), "{:?}", h.methods());
+            assert!(h.calls_of(Method::ZfsDestroy).is_empty());
+
+            let Json(out) = principal::scope(
+                grant(devbox_a(&["dataset.destroy_preflight"])),
+                server.homelab_dataset_destroy_preflight(Parameters(
+                    DatasetDestroyPreflightParams {
+                        dataset: "scratch/test/devbox-a2".into(),
+                        node: None,
+                    },
+                )),
+            )
+            .await;
+            assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
+        }
+
+        /// A create is authorized on the name it would create, under a
+        /// parent the node lists.
+        #[tokio::test]
+        async fn a_create_is_scoped_by_the_name_it_would_create() {
+            let (_d, server, h) = devbox_node();
+            let create = |dataset: &str| {
+                Parameters(DatasetCreateParams {
+                    dataset: dataset.into(),
+                    node: None,
+                    mountpoint: None,
+                    owner: None,
+                    group: None,
+                    mode: None,
+                    props: Default::default(),
+                    reason: None,
+                })
+            };
+            let Json(out) = principal::scope(
+                grant(devbox_a(&["dataset.create"])),
+                server.homelab_dataset_create(create("scratch/test/devbox-a/new")),
+            )
+            .await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
+            assert_eq!(h.calls_of(Method::ZfsCreate).len(), 1);
+
+            let Json(out) = principal::scope(
+                grant(devbox_a(&["dataset.create"])),
+                server.homelab_dataset_create(create("scratch/test/devbox-b")),
+            )
+            .await;
+            assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
+            assert_eq!(out.0["target"], dataset_json("scratch/test/devbox-b"));
+            // The parent must exist; a pool root cannot be created.
+            let Json(out) = principal::scope(
+                grant(devbox_a(&["dataset.create"])),
+                server.homelab_dataset_create(create("scratch/test/devbox-a/missing/x")),
+            )
+            .await;
+            assert_eq!(out.0["error"], "not_found", "{}", out.0);
+            let Json(out) = server.homelab_dataset_create(create("scratch")).await;
+            assert_eq!(out.0["error"], "invalid_input", "{}", out.0);
+            assert_eq!(h.calls_of(Method::ZfsCreate).len(), 1);
+        }
+
+        /// A snapshot op is scoped by the snapshot's dataset.
+        #[tokio::test]
+        async fn a_snapshot_destroy_is_scoped_by_its_dataset() {
+            let (_d, server, h) = devbox_node();
+            let destroy = |snapshot: &str| {
+                Parameters(SnapshotDestroyParams {
+                    snapshot: snapshot.into(),
+                    node: None,
+                    reason: None,
+                })
+            };
+            let Json(out) = principal::scope(
+                grant(devbox_a(&["snapshot.destroy"])),
+                server.homelab_snapshot_destroy(destroy("scratch/test/devbox-a/data@pre-x")),
+            )
+            .await;
+            assert_eq!(out.0["destroyed"], true, "{}", out.0);
+            let Json(out) = principal::scope(
+                grant(devbox_a(&["snapshot.destroy"])),
+                server.homelab_snapshot_destroy(destroy("scratch/test/devbox-a2@pre-x")),
+            )
+            .await;
+            assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
+            assert_eq!(out.0["target"], dataset_json("scratch/test/devbox-a2"));
+            assert_eq!(h.calls_of(Method::ZfsDestroySnapshot).len(), 1);
+        }
+
+        /// `homelab_dataset_list` shows a dataset rule only the datasets it
+        /// covers; a node rule sees everything; a grant with no rule on the
+        /// node is refused before the node is asked.
+        #[tokio::test]
+        async fn dataset_list_filters_per_dataset_for_a_dataset_rule() {
+            let (_d, server, h) = devbox_node();
+            let list = || {
+                Parameters(DatasetListParams {
+                    node: Some("charlie".into()),
+                    pool: None,
+                    depth: Some(5),
+                })
+            };
+            let names = |out: &Value| -> Vec<String> {
+                out["pools"]
+                    .as_array()
+                    .unwrap_or_else(|| panic!("{out}"))
+                    .iter()
+                    .flat_map(|p| p["datasets"].as_array().unwrap().clone())
+                    .map(|d| d["name"].as_str().unwrap().to_string())
+                    .collect()
+            };
+            let Json(out) = principal::scope(
+                grant(devbox_a(&["dataset.list"])),
+                server.homelab_dataset_list(list()),
+            )
+            .await;
+            assert_eq!(
+                names(&out.0),
+                ["scratch/test/devbox-a", "scratch/test/devbox-a/data"],
+                "{}",
+                out.0
+            );
+
+            let node_wide = json!({"allow": [{"ops": ["dataset.list"],
+                "target": {"kind": "node", "node": "charlie"}}]});
+            let Json(out) =
+                principal::scope(grant(node_wide), server.homelab_dataset_list(list())).await;
+            assert!(
+                names(&out.0).contains(&"scratch/test/devbox-a2".to_string()),
+                "{}",
+                out.0
+            );
+
+            // A rule on another node only: refused, nothing asked.
+            let asked = h.calls().len();
+            let elsewhere = json!({"allow": [{"ops": ["dataset.list"],
+                "target": {"kind": "dataset", "node": "nodeB", "prefix": "scratch/test"}}]});
+            let Json(out) =
+                principal::scope(grant(elsewhere), server.homelab_dataset_list(list())).await;
+            assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
+            assert_eq!(out.0["target"], json!({"kind": "node", "node": "charlie"}));
+            assert_eq!(h.calls().len(), asked);
+        }
+
+        /// A dataset rule's prefix must name a dataset the node lists, exactly.
+        #[tokio::test]
+        async fn grant_create_checks_a_dataset_prefix_exists() {
+            let (_d, mut server, _h) = devbox_node();
+            let f = GrantFixture::new().await;
+            server.store = Some(Arc::clone(&f.store));
+            let rule = |node: &str, prefix: &str| {
+                json!({"allow": [{"ops": ["dataset.destroy"],
+                    "target": {"kind": "dataset", "node": node, "prefix": prefix}}]})
+            };
+            for (spec, error) in [
+                (rule("charlie", "scratch/test/devbox"), "not_found"),
+                (rule("charlie", "scratch/test/nope"), "not_found"),
+                (rule("nodeZ", "scratch/test/devbox-a"), "unknown_node"),
+                (rule("charlie", "scratch/test/*"), "invalid_input"),
+                (rule("charlie", "scratch/test/devbox-a/"), "invalid_input"),
+            ] {
+                let out = as_admin(server.grant_create(create(spec.clone(), 60))).await;
+                assert_eq!(out["error"], error, "{spec}: {out}");
+            }
+            assert!(f.grants.list(true).await.unwrap().is_empty());
+            let out =
+                as_admin(server.grant_create(create(rule("charlie", "scratch/test/devbox-a"), 60)))
+                    .await;
+            assert_eq!(out["grant"]["status"], "active", "{out}");
+            assert_eq!(
+                out["grant"]["spec"]["allow"][0]["target"],
+                json!({"kind": "dataset", "node": "charlie", "prefix": "scratch/test/devbox-a"})
+            );
+        }
+
+        // ---- homelab_grant_update -----------------------------------------------
+
+        fn update(id: &str, spec: Value, hash: &str) -> admin::GrantUpdateParams {
+            admin::GrantUpdateParams {
+                id: id.into(),
+                spec: spec.as_object().expect("spec object").clone(),
+                expected_spec_hash: hash.into(),
+            }
+        }
+
+        /// A spec that fails validation or names what does not exist, a bad
+        /// hash, an inactive grant and a non-admin caller each leave the
+        /// stored spec as it was.
+        #[tokio::test]
+        async fn grant_update_refusals_leave_the_spec_intact() {
+            let (_d, mut server, _h) = server_with(vec![compose_row("jellyfin", "jellyfin")]);
+            let f = GrantFixture::new().await;
+            server.store = Some(Arc::clone(&f.store));
+            let out = as_admin(server.grant_create(create(restart_jellyfin(), 60))).await;
+            let id = out["grant"]["id"].as_str().expect("id").to_string();
+            let hash = out["grant"]["spec_hash"]
+                .as_str()
+                .expect("hash")
+                .to_string();
+            let original = out["grant"]["spec"].clone();
+
+            let project = |p: &str| {
+                json!({"allow": [{"ops": ["compose.restart"],
+                    "target": {"kind": "project", "node": "nodeA", "project": p}}]})
+            };
+            let widened = json!({"allow": [{"ops": ["compose.restart", "compose.down"],
+                "target": {"kind": "project", "node": "nodeA", "project": "jellyfin"}}]});
+            for (params, error) in [
+                (update(&id, project("jelly*"), &hash), "invalid_input"),
+                (update(&id, json!({"allow": []}), &hash), "invalid_input"),
+                (
+                    update(
+                        &id,
+                        json!({"allow": [{"ops": ["secret.set"], "target": {"kind": "global"}}]}),
+                        &hash,
+                    ),
+                    "invalid_input",
+                ),
+                (
+                    update(
+                        &id,
+                        json!({"allow": widened["allow"],
+                               "approval": {"homelab_logs": "required"}}),
+                        &hash,
+                    ),
+                    "invalid_input",
+                ),
+                (update(&id, project("ghost"), &hash), "not_found"),
+                (update(&id, widened.clone(), "abc"), "invalid_input"),
+                (
+                    update(&id, widened.clone(), &"0".repeat(64)),
+                    "spec_changed",
+                ),
+                (
+                    update("grt_0000000000000000", widened.clone(), &hash),
+                    "not_found",
+                ),
+            ] {
+                let out = as_admin(server.grant_update(params)).await;
+                assert_eq!(out["error"], error, "{out}");
+                if error == "spec_changed" {
+                    assert_eq!(out["current_spec_hash"], json!(hash));
+                }
+            }
+            // Not an admin.
+            let out = server
+                .grant_update(update(&id, widened.clone(), &hash))
+                .await;
+            assert_eq!(out["error"], "denied", "{out}");
+            let out = principal::scope(
+                grant(restart_jellyfin()),
+                server.grant_update(update(&id, widened.clone(), &hash)),
+            )
+            .await;
+            assert_eq!(out["error"], "denied", "{out}");
+
+            let shown =
+                as_admin(server.grant_show(admin::GrantShowParams { id: id.clone() })).await;
+            assert_eq!(shown["grant"]["spec"], original);
+            assert_eq!(shown["grant"]["spec_hash"], json!(hash));
+
+            // Revoked: inactive.
+            as_admin(server.grant_revoke(admin::GrantRevokeParams {
+                id: id.clone(),
+                reason: None,
+            }))
+            .await;
+            let out = as_admin(server.grant_update(update(&id, widened, &hash))).await;
+            assert_eq!(out["error"], "grant_inactive", "{out}");
+            assert_eq!(out["status"], "revoked");
+        }
+
+        /// Through the MCP service: an update widens what the same grant
+        /// token sees and may call, from its next request; the hash it was
+        /// made against is then stale; the audit row carries both specs; an
+        /// operator without `hlctrl:admin` neither sees nor can call the tool.
+        #[tokio::test]
+        async fn grant_update_widens_the_same_token_on_its_next_request() {
+            let (_d, server, _h) = server_with(vec![compose_row("jellyfin", "jellyfin")]);
+            let f = GrantFixture::new().await;
+            let minted = f
+                .mint_spec(
+                    "devbox",
+                    serde_json::from_value(restart_jellyfin()).unwrap(),
+                    chrono::Duration::hours(1),
+                )
+                .await;
+            let token = minted.token.expose().to_string();
+            let jwks = oauth_testing::spawn_jwks_server("200 OK", oauth_testing::jwks_body()).await;
+            let auth = test_auth(Some(TOKEN), Some(oauth_testing::resolved_config(&jwks.url)));
+            let (_probe, srv) = mcp_app(server, &f, auth).await;
+            let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
+            let admin_token = oauth_token("admin-1", "mcp:read hlctrl:admin");
+            let plain = oauth_token("user-1", "mcp:read mcp:write");
+            let grant_path = principal::GRANT_PATH;
+
+            assert_eq!(
+                tool_names(&rpc(&srv.base, grant_path, &token, list.clone()).await),
+                ["homelab_compose"]
+            );
+            let admin_list = rpc(&srv.base, "/mcp", &admin_token, list.clone()).await;
+            assert!(flagged(&admin_list, "homelab_grant_update"));
+            let plain_list = tool_names(&rpc(&srv.base, "/mcp", &plain, list.clone()).await);
+            assert!(!plain_list.contains(&"homelab_grant_update".to_string()));
+
+            let shown = tool_body(
+                &rpc(
+                    &srv.base,
+                    "/mcp",
+                    &admin_token,
+                    call("homelab_grant_show", json!({"id": minted.grant.id})),
+                )
+                .await,
+            );
+            let hash = shown["grant"]["spec_hash"]
+                .as_str()
+                .expect("hash")
+                .to_string();
+            let widened = json!({"allow": [{"ops": ["compose.restart", "logs.read"],
+                "target": {"kind": "project", "node": "nodeA", "project": "jellyfin"}}]});
+            let args = json!({"id": minted.grant.id, "spec": widened,
+                              "expected_spec_hash": hash});
+
+            // Without the scope: not there.
+            let answer = rpc(
+                &srv.base,
+                "/mcp",
+                &plain,
+                call("homelab_grant_update", args.clone()),
+            )
+            .await;
+            assert!(answer.get("error").is_some(), "{answer}");
+
+            let updated = tool_body(
+                &rpc(
+                    &srv.base,
+                    "/mcp",
+                    &admin_token,
+                    call("homelab_grant_update", args.clone()),
+                )
+                .await,
+            );
+            assert_eq!(updated["grant"]["spec"], widened, "{updated}");
+            assert_eq!(updated["grant"]["id"], json!(minted.grant.id));
+            assert_ne!(updated["grant"]["spec_hash"], json!(hash));
+
+            // The same token, its next request: the new tool is there.
+            let mut names = tool_names(&rpc(&srv.base, grant_path, &token, list).await);
+            names.sort();
+            assert_eq!(names, ["homelab_compose", "homelab_logs"]);
+
+            // The hash it was made against is stale now.
+            let stale = tool_body(
+                &rpc(
+                    &srv.base,
+                    "/mcp",
+                    &admin_token,
+                    call("homelab_grant_update", args),
+                )
+                .await,
+            );
+            assert_eq!(stale["error"], "spec_changed", "{stale}");
+
+            let rows = f
+                .audit()
+                .list(audit::AuditQuery {
+                    tool: Some("homelab_grant_update".into()),
+                    limit: 10,
+                    ..Default::default()
+                })
+                .await
+                .expect("audit list")
+                .entries;
+            let rows: Vec<Value> = rows
+                .iter()
+                .map(|r| serde_json::to_value(r).unwrap())
+                .collect();
+            let applied: Vec<&Value> = rows
+                .iter()
+                .filter(|r| r["decision"] == "allow" && r["target"].get("after").is_some())
+                .collect();
+            assert_eq!(applied.len(), 1, "{rows:#?}");
+            let row = applied[0];
+            assert_eq!(row["op"], "grant.update");
+            assert_eq!(row["principal"], "oauth:admin-1");
+            assert_eq!(row["target"]["id"], json!(minted.grant.id));
+            assert_eq!(row["target"]["before"]["spec"], restart_jellyfin());
+            assert_eq!(row["target"]["before"]["spec_hash"], json!(hash));
+            assert_eq!(row["target"]["after"]["spec"], widened);
+            // The refused call without the scope is audited as a denial.
+            assert!(rows.iter().any(|r| r["decision"] == "deny"), "{rows:#?}");
         }
     }
 }

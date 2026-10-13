@@ -18,6 +18,10 @@
 #                               references for homelab_secret_set (unset → that tool
 #                               reports secret_backend_unavailable; every other tool works)
 #   HOMELAB_MCP_OP_TIMEOUT_SECS Bound on one `op read` (default: 15)
+#   HOMELAB_MCP_STATE_DIR       Writable directory for the server's SQLite state (grants, audit
+#                               log, sandboxes); created 0700 if absent. Unset → grants, audit
+#                               and sandboxes are disabled; every other tool works. The image
+#                               declares /var/lib/hlctrl-mcp as a VOLUME for it (see below)
 #   HL_STATE_WEBHOOK_SECRET     HMAC-SHA256 secret for Gitea push webhook (unset → webhook returns 503)
 #   HL_STATE_WEBHOOK_BRANCH     Branch that triggers git pull (default: master)
 #   HOMELAB_MCP_OAUTH_ISSUER            OAuth issuer, byte-exact as in the provider's discovery document
@@ -226,6 +230,14 @@ RUN mkdir -p /root/.ssh && chmod 700 /root/.ssh
 # ControlMaster sockets live under /tmp, not here, so this path carries
 # known_hosts (and the mounted key) only.  See DESIGN.md §6.6.
 VOLUME ["/root/.ssh"]
+
+# Server state (SQLite: grants, audit log, sandboxes) for HOMELAB_MCP_STATE_DIR.
+# The variable is not set here: the features stay off until a deployment sets
+# HOMELAB_MCP_STATE_DIR=/var/lib/hlctrl-mcp and bind-mounts a host path or a
+# named volume on it. As with /root/.ssh, an anonymous volume does not survive
+# `docker rm -v`, `compose down -v` or a prune, and losing it loses every grant.
+RUN mkdir -p /var/lib/hlctrl-mcp && chmod 700 /var/lib/hlctrl-mcp
+VOLUME ["/var/lib/hlctrl-mcp"]
 
 COPY --from=builder /usr/local/bin/hlctrl-mcp /usr/local/bin/hlctrl-mcp
 
