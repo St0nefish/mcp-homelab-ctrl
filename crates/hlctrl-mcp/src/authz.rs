@@ -27,10 +27,18 @@
 //!    name alone (the node it names, the dataset or pool name, the mountpoint,
 //!    the properties) and refused when no rule could cover it. Discovery for a
 //!    grant asks only the nodes its rules name for the op.
-//! 2. **Before authorization**, every failure that would tell whether
-//!    something exists — not found, unknown node, ambiguous, denied by the
-//!    node's path guard — becomes the same refusal ([`HomelabServer::conceal`]).
-//! 3. **The refusal** is one shape for out-of-scope and nonexistent alike:
+//! 2. **A name acts on everything it denotes.** An action tool resolves the
+//!    caller's name exactly as for an operator (exact matching only), and
+//!    every match must be in scope ([`HomelabServer::require_in_scope`]):
+//!    a project's name denotes all of its containers, so a grant covering
+//!    one of them is refused that name rather than handed the one it covers.
+//!    Only then is the name resolved to one target, and an ambiguity, whose
+//!    candidates are then all in scope, reaches the grant as it reaches an
+//!    operator. A list tool instead filters per item ([`ListGate`]).
+//! 3. **Before authorization**, every other failure that would tell whether
+//!    something exists — not found, unknown node, denied by the node's path
+//!    guard — becomes the same refusal ([`HomelabServer::conceal`]).
+//! 4. **The refusal** is one shape for out-of-scope and nonexistent alike:
 //!    `forbidden_by_grant` with the op and no target
 //!    ([`HlError::ForbiddenByGrant`]). The audit log keeps the real reason
 //!    and what was named or resolved.
@@ -47,6 +55,7 @@ use hlctrl_core::HlError;
 use hlctrl_core::changelog::{
     ChangelogAddParams, ChangelogFilter, changelog_add, changelog_list, changelog_show,
 };
+use hlctrl_core::compose_read;
 use hlctrl_core::discovery::{self, StatusScope};
 use hlctrl_core::files::apply::{
     FileEdit, Precondition, PreparedEdit, WriteOutcome, prepare_edit, read_fresh, set_attrs,
@@ -134,11 +143,40 @@ impl<T> std::ops::Deref for Authorized<T> {
 /// it resolves to must be covered.
 pub(crate) trait Subject {
     fn targets(&self) -> Vec<OpTarget>;
+
+    /// What the audit row records for the decision, when one value says
+    /// more than the targets do; `None` notes each target.
+    fn audit(&self) -> Option<Value> {
+        None
+    }
 }
 
 /// A compose project location, as discovery resolved it.
 #[derive(Debug, Clone)]
 pub(crate) struct Project(pub ServiceMatch);
+
+/// A compose call's subject: the project location discovery resolved, the
+/// compose services the call names (none: the whole project), and what it
+/// was authorized on.
+#[derive(Debug, Clone)]
+pub(crate) struct Compose {
+    pub project: ServiceMatch,
+    pub services: Vec<String>,
+    pub scope: ComposeScope,
+}
+
+/// What a compose call is authorized on.
+#[derive(Debug, Clone)]
+pub(crate) enum ComposeScope {
+    /// The project (a project or node rule, or an operator).
+    Project,
+    /// The containers of the named services and of `dependencies`, the
+    /// services an `up` or `start` brings up with them (container rules).
+    Containers {
+        dependencies: Vec<String>,
+        containers: Vec<ServiceMatch>,
+    },
+}
 
 /// One container, as discovery resolved it.
 #[derive(Debug, Clone)]
@@ -235,6 +273,41 @@ impl Subject for Project {
 impl Subject for Container {
     fn targets(&self) -> Vec<OpTarget> {
         vec![container_of(&self.0)]
+    }
+}
+
+impl Subject for Compose {
+    fn targets(&self) -> Vec<OpTarget> {
+        match &self.scope {
+            ComposeScope::Project => vec![project_of(&self.project)],
+            ComposeScope::Containers { containers, .. } => {
+                containers.iter().map(container_of).collect()
+            }
+        }
+    }
+
+    /// The project, with the services named and, when container rules
+    /// decided, the dependencies and every container acted on. A call on
+    /// the whole project is the project target alone.
+    fn audit(&self) -> Option<Value> {
+        let mut v = json!(project_of(&self.project));
+        if !self.services.is_empty() {
+            v["services"] = json!(self.services);
+        }
+        if let ComposeScope::Containers {
+            dependencies,
+            containers,
+        } = &self.scope
+        {
+            v["dependencies"] = json!(dependencies);
+            v["containers"] = json!(
+                containers
+                    .iter()
+                    .map(|c| c.container.as_str())
+                    .collect::<Vec<_>>()
+            );
+        }
+        Some(v)
     }
 }
 
@@ -403,10 +476,22 @@ impl HomelabServer {
             if let Principal::Grant(g) = principal {
                 warn!(grant = %g.id, op, target = %out, "refused by grant");
             }
-            return Err(self.refuse(op, json!(out), "out of scope"));
+            let concerned = match subject.audit() {
+                Some(mut v) => {
+                    v["out_of_scope"] = json!(out);
+                    v
+                }
+                None => json!(out),
+            };
+            return Err(self.refuse(op, concerned, "out of scope"));
         }
-        for t in &targets {
-            audit::note_allowed(op, json!(t));
+        match subject.audit() {
+            Some(v) => audit::note_allowed(op, v),
+            None => {
+                for t in &targets {
+                    audit::note_allowed(op, json!(t));
+                }
+            }
         }
         Ok(Authorized { op, subject })
     }
@@ -425,7 +510,8 @@ impl HomelabServer {
 
     /// A failure before authorization, as the caller may see it: for a
     /// grant, one that would tell whether something exists (not found,
-    /// unknown node, ambiguous, denied by the path guard) is the uniform
+    /// unknown node, ambiguous, denied by the path guard; but see
+    /// [`Self::resolved`] for an ambiguity) is the uniform
     /// refusal; anything else, and everything for an operator, is returned
     /// as it is.
     pub(crate) fn conceal<T>(
@@ -506,16 +592,15 @@ impl HomelabServer {
     /// Discover `service` (on `node`) the way `principal` may: a grant names
     /// a node one of its rules lists `op` on, or the call is refused before
     /// anything is asked; it is matched exactly and asked of those nodes
-    /// only. The matches `relevant` accepts, then those it rejects (kept
-    /// only for the audit row of a refusal).
+    /// only. Every match comes back: what a grant may act on is decided on
+    /// all of them ([`Self::require_in_scope`]), never on a subset.
     async fn discover(
         &self,
         principal: &Principal,
         op: &'static str,
         service: &str,
         node: Option<&str>,
-        relevant: impl Fn(&ServiceMatch) -> bool,
-    ) -> Result<(Inventory, Vec<ServiceMatch>, Vec<ServiceMatch>), HlError> {
+    ) -> Result<(Inventory, Vec<ServiceMatch>), HlError> {
         let named = json!({"kind": "service", "service": service, "node": node});
         let scope: Option<BTreeSet<String>> = match principal {
             Principal::Operator { .. } => None,
@@ -544,65 +629,181 @@ impl HomelabServer {
         )
         .await;
         let found = self.conceal(principal, op, &named, found)?;
-        let (kept, dropped) = found.matches.into_iter().partition(|m| relevant(m));
-        Ok((inv, kept, dropped))
+        Ok((inv, found.matches))
     }
 
-    /// The refusal of a grant's call none of whose matches it may act on:
-    /// the audit row names what was found (`dropped`, as `target_of` makes
-    /// it), or what the call named when nothing was.
-    fn none_in_scope(
+    /// A grant's call acts on the whole set its name denotes, never on a
+    /// part of it: it is refused, uniformly, unless something matched and
+    /// `in_scope` holds for every match. The audit row of a refusal names
+    /// the matches out of scope (as `target_of` makes them), or what the
+    /// call named when nothing matched. An operator always passes.
+    fn require_in_scope(
         &self,
+        principal: &Principal,
         op: &str,
-        named: Value,
-        dropped: &[ServiceMatch],
+        named: &Value,
+        matches: &[ServiceMatch],
+        in_scope: impl Fn(&ServiceMatch) -> bool,
         target_of: impl Fn(&ServiceMatch) -> OpTarget,
-    ) -> HlError {
-        let found: Vec<OpTarget> = dropped.iter().map(target_of).collect();
-        match found.as_slice() {
-            [] => self.refuse(op, named, "nothing in scope matches"),
-            [one] => self.refuse(op, json!(one), "out of scope"),
-            many => self.refuse(op, json!(many), "out of scope"),
+    ) -> Result<(), HlError> {
+        if let Principal::Operator { .. } = principal {
+            return Ok(());
+        }
+        if matches.is_empty() {
+            return Err(self.refuse(op, named.clone(), "nothing matches"));
+        }
+        let mut out: Vec<OpTarget> = Vec::new();
+        for t in matches.iter().filter(|m| !in_scope(m)).map(target_of) {
+            if !out.contains(&t) {
+                out.push(t);
+            }
+        }
+        let why = if matches.iter().any(&in_scope) {
+            "out of scope (some matches are in scope)"
+        } else {
+            "out of scope"
+        };
+        match out.as_slice() {
+            [] => Ok(()),
+            [one] => Err(self.refuse(op, json!(one), why)),
+            many => Err(self.refuse(op, json!(many), why)),
+        }
+    }
+
+    /// The operator's resolution of matches every one of which is in the
+    /// grant's scope ([`Self::require_in_scope`]): its ambiguity names only
+    /// in-scope candidates, so it reaches a grant as it reaches an operator;
+    /// any other failure that would tell whether something exists is
+    /// concealed as ever.
+    fn resolved<T>(
+        &self,
+        principal: &Principal,
+        op: &str,
+        named: &Value,
+        r: Result<T, HlError>,
+    ) -> Result<T, HlError> {
+        match r {
+            Err(e @ HlError::Ambiguous { .. }) => Err(e),
+            r => self.conceal(principal, op, named, r),
         }
     }
 
     /// Resolve `service` to one compose project location and authorize `op`
-    /// on it. With `compose_guard`, a match that is this server's own project
-    /// refuses the call (`self_target`), and no match at all names the
-    /// service in its `not_found`.
+    /// on it: every match must be in a project a rule listing `op` covers.
     pub(crate) async fn project_target(
         &self,
         principal: &Principal,
         op: &'static str,
         service: &str,
         node: Option<&str>,
-        compose_guard: bool,
     ) -> Result<(Inventory, Authorized<Project>), HlError> {
         let named = json!({"kind": "service", "service": service, "node": node});
-        let (inv, matches, dropped) = self
-            .discover(principal, op, service, node, |m| {
-                permits(principal, op, &project_of(m))
-            })
-            .await?;
-        if matches.is_empty() {
-            return Err(match principal {
-                Principal::Grant(_) => self.none_in_scope(op, named, &dropped, project_of),
-                Principal::Operator { .. } if compose_guard => HlError::NotFound {
-                    data: Default::default(),
-                    message: format!("service '{service}' not found on any node"),
-                },
-                Principal::Operator { .. } => HlError::NotFound {
-                    data: Default::default(),
-                    message: "no matching service found".to_string(),
-                },
+        let (inv, matches) = self.discover(principal, op, service, node).await?;
+        self.require_in_scope(
+            principal,
+            op,
+            &named,
+            &matches,
+            |m| permits(principal, op, &project_of(m)),
+            project_of,
+        )?;
+        let m = self.resolved(
+            principal,
+            op,
+            &named,
+            discovery::resolve_target(matches, node),
+        )?;
+        Ok((inv, self.authorize(principal, op, Project(m))?))
+    }
+
+    /// Resolve `service` to the one container `op` acts on (its logs) and
+    /// authorize it. Every container the name matches must be covered, so a
+    /// project's name reaches a grant only when it covers every container
+    /// of the project; it then resolves as for an operator.
+    pub(crate) async fn container_target(
+        &self,
+        principal: &Principal,
+        op: &'static str,
+        service: &str,
+        node: Option<&str>,
+    ) -> Result<(Inventory, Authorized<Container>), HlError> {
+        let named = json!({"kind": "service", "service": service, "node": node});
+        let (inv, matches) = self.discover(principal, op, service, node).await?;
+        self.require_in_scope(
+            principal,
+            op,
+            &named,
+            &matches,
+            |m| permits(principal, op, &container_of(m)),
+            container_of,
+        )?;
+        let m = self.resolved(
+            principal,
+            op,
+            &named,
+            discovery::resolve_container(matches, node, service),
+        )?;
+        Ok((inv, self.authorize(principal, op, Container(m))?))
+    }
+
+    /// Resolve `service` to one compose project location for a compose
+    /// call of `op` on `services` of it (none: the whole project), and
+    /// authorize it:
+    ///
+    /// - a project rule listing `op` covers the project: the whole project,
+    ///   or any of its services;
+    /// - otherwise, for a lifecycle op ([`crate::ops::container_scopable`])
+    ///   naming services, container rules listing `op` must cover every
+    ///   container of every named service and, for `up`/`start`, of every
+    ///   service they depend on ([`Self::compose_containers`]);
+    /// - nothing else: the whole project needs a project rule.
+    ///
+    /// The name itself must denote only what the grant may reach: every
+    /// match is a container of a project a project rule covers, a container
+    /// a container rule covers, or (when the name is the project's own) a
+    /// container of a project holding a covered container. A match that is
+    /// this server's own project refuses the call (`self_target`), whoever
+    /// calls.
+    pub(crate) async fn compose_target(
+        &self,
+        principal: &Principal,
+        op: &'static str,
+        service: &str,
+        node: Option<&str>,
+        services: &[String],
+    ) -> Result<(Inventory, Authorized<Compose>), HlError> {
+        let named = json!({"kind": "service", "service": service, "node": node,
+                           "services": services});
+        let (inv, matches) = self.discover(principal, op, service, node).await?;
+        if matches.is_empty() && matches!(principal, Principal::Operator { .. }) {
+            return Err(HlError::NotFound {
+                data: Default::default(),
+                message: format!("service '{service}' not found on any node"),
             });
         }
+        let by_container = crate::ops::container_scopable(op) && !services.is_empty();
+        let covered = |m: &ServiceMatch| permits(principal, op, &container_of(m));
+        self.require_in_scope(
+            principal,
+            op,
+            &named,
+            &matches,
+            |m| {
+                permits(principal, op, &project_of(m))
+                    || (by_container
+                        && (covered(m)
+                            || (m.project == service
+                                && matches.iter().any(|x| {
+                                    x.node == m.node && x.project == m.project && covered(x)
+                                }))))
+            },
+            project_of,
+        )?;
         // Refuse before resolving: every match is checked, so an ambiguous
         // result that includes this server's own project cannot be
         // disambiguated into it. Compares the discovered compose project
         // label, so a service-name alias is covered.
-        if compose_guard
-            && let Some(id) = &self.self_identity
+        if let Some(id) = &self.self_identity
             && matches.iter().any(|m| id.matches(m))
         {
             return Err(HlError::SelfTarget {
@@ -615,48 +816,104 @@ impl HomelabServer {
                 ),
             });
         }
-        let m = self.conceal(
+        let m = self.resolved(
             principal,
             op,
             &named,
             discovery::resolve_target(matches, node),
         )?;
-        Ok((inv, self.authorize(principal, op, Project(m))?))
+        let scope = if permits(principal, op, &project_of(&m)) {
+            ComposeScope::Project
+        } else if by_container {
+            self.compose_containers(op, &inv, &m, services).await?
+        } else {
+            return Err(self.refuse(
+                op,
+                json!(project_of(&m)),
+                "out of scope (the whole project needs a project rule)",
+            ));
+        };
+        let subject = Compose {
+            project: m,
+            services: services.to_vec(),
+            scope,
+        };
+        Ok((inv, self.authorize(principal, op, subject)?))
     }
 
-    /// Resolve `service` to the one container `op` acts on (its logs) and
-    /// authorize it.
-    pub(crate) async fn container_target(
+    /// The containers a compose call of `op` on `services` of project `m`
+    /// acts on: those of each named service and, for `up` and `start`
+    /// (which bring a service's dependencies up with it), of every service
+    /// they depend on, transitively, as the project's compose file declares
+    /// ([`compose_read::ServiceGraph`]). A service with no container, or a
+    /// dependency graph that cannot be read, refuses the call: what it would
+    /// act on is not known, so it is not authorized.
+    async fn compose_containers(
         &self,
-        principal: &Principal,
         op: &'static str,
-        service: &str,
-        node: Option<&str>,
-    ) -> Result<(Inventory, Authorized<Container>), HlError> {
-        let named = json!({"kind": "service", "service": service, "node": node});
-        let (inv, matches, dropped) = self
-            .discover(principal, op, service, node, |m| {
-                permits(principal, op, &container_of(m))
-            })
-            .await?;
-        if matches.is_empty() && matches!(principal, Principal::Grant(_)) {
-            return Err(self.none_in_scope(op, named, &dropped, container_of));
+        inv: &Inventory,
+        m: &ServiceMatch,
+        services: &[String],
+    ) -> Result<ComposeScope, HlError> {
+        let concerned = || {
+            json!({"kind": "project", "node": m.node, "project": m.project,
+                                  "services": services})
+        };
+        let runner = self.runner.as_ref();
+        let acting: BTreeSet<String> = if matches!(op, "compose.up" | "compose.start") {
+            let graph = compose_read::service_graph_matched(runner, inv, &self.cfg, m.clone())
+                .await
+                .and_then(|g| g.closure(services.iter().map(String::as_str)));
+            self.fail_closed(op, concerned(), graph)?
+        } else {
+            services.iter().cloned().collect()
+        };
+        let all = discovery::project_containers(runner, inv, &self.cfg, &m.node, &m.project).await;
+        let all = self.fail_closed(op, concerned(), all)?;
+        let mut containers = Vec::new();
+        for svc in &acting {
+            let of: Vec<ServiceMatch> = all.iter().filter(|c| &c.service == svc).cloned().collect();
+            if of.is_empty() {
+                return Err(self.refuse(
+                    op,
+                    concerned(),
+                    format!("service {svc} has no container to authorize"),
+                ));
+            }
+            containers.extend(of);
         }
-        let m = self.conceal(
-            principal,
-            op,
-            &named,
-            discovery::resolve_container(matches, node, service),
-        )?;
-        Ok((inv, self.authorize(principal, op, Container(m))?))
+        let dependencies = acting
+            .into_iter()
+            .filter(|s| !services.contains(s))
+            .collect();
+        Ok(ComposeScope::Containers {
+            dependencies,
+            containers,
+        })
+    }
+
+    /// A step a grant's authorization depends on: a node that could not be
+    /// reached keeps its error; any other failure refuses the call, since
+    /// what it would act on is not known.
+    fn fail_closed<T>(
+        &self,
+        op: &str,
+        concerned: Value,
+        r: Result<T, HlError>,
+    ) -> Result<T, HlError> {
+        match r {
+            Ok(v) => Ok(v),
+            Err(e @ (HlError::Unreachable { .. } | HlError::Busy { .. })) => Err(e),
+            Err(e) => Err(self.refuse(op, concerned, format!("{}: {e}", code_of(&e)))),
+        }
     }
 
     /// Resolve `selector` under `service` for the path guard's `guard_op`,
     /// then authorize `op` on the resolved path and apply the
-    /// `require_reason` policy of the resolved project. A grant's matches
-    /// are first narrowed to projects whose paths one of its rules could
-    /// cover, so no other project's directory is resolved. Nothing on the
-    /// node has changed when this returns.
+    /// `require_reason` policy of the resolved project. Every match of a
+    /// grant's call must first be in a project whose paths one of its rules
+    /// could cover, so no other project's directory is resolved. Nothing on
+    /// the node has changed when this returns.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn file_target(
         &self,
@@ -706,16 +963,19 @@ impl HomelabServer {
         };
         let named = json!({"kind": "service", "service": service, "node": node,
                            "selector": selector});
-        let (inv, matches, dropped) = self
-            .discover(principal, op, service, node, |m| match principal {
+        let (inv, matches) = self.discover(principal, op, service, node).await?;
+        self.require_in_scope(
+            principal,
+            op,
+            &named,
+            &matches,
+            |m| match principal {
                 Principal::Operator { .. } => true,
                 Principal::Grant(g) => g.spec.may_reach_project_paths(op, &m.node, &m.project),
-            })
-            .await?;
-        if matches.is_empty() && matches!(principal, Principal::Grant(_)) {
-            return Err(self.none_in_scope(op, named, &dropped, project_of));
-        }
-        let matched = self.conceal(
+            },
+            project_of,
+        )?;
+        let matched = self.resolved(
             principal,
             op,
             &named,
@@ -1025,17 +1285,30 @@ fn grant_create_check(
 impl HomelabServer {
     // ---- compose -----------------------------------------------------------
 
-    /// Run `cmd` on the authorized project (only on `services` of it, when
-    /// any are named): the project's one result, keyed as the scheduler
-    /// keys it, with the node it ran on.
+    /// Run the authorized op on the authorized project, on exactly the
+    /// services it was authorized for (none: the whole project): the
+    /// project's one result, keyed as the scheduler keys it, with the node
+    /// it ran on.
     pub(crate) async fn compose_run(
         &self,
         inv: &Inventory,
-        auth: &Authorized<Project>,
-        services: Vec<String>,
-        cmd: hlctrl_compose::model::ComposeCmd,
+        auth: &Authorized<Compose>,
     ) -> Result<ComposeRun, HlError> {
-        let m = &auth.0;
+        use hlctrl_compose::model::ComposeCmd;
+        let cmd = match auth.op() {
+            "compose.up" => ComposeCmd::Up,
+            "compose.start" => ComposeCmd::Start,
+            "compose.stop" => ComposeCmd::Stop,
+            "compose.restart" => ComposeCmd::Restart,
+            "compose.down" => ComposeCmd::Down,
+            other => {
+                return Err(HlError::denied(format!(
+                    "internal: an authorization for {other} cannot run a compose operation"
+                )));
+            }
+        };
+        let m = &auth.project;
+        let services = auth.services.clone();
         let entry = node_entry(inv, &m.node)?;
         let target = hlctrl_compose::model::ComposeTarget::new(
             &m.node,

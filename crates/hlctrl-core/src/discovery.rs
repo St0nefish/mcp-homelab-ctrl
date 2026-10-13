@@ -314,6 +314,38 @@ pub async fn which_scoped(
     })
 }
 
+/// Every container of compose project `project` on `node`, stopped ones
+/// included, by its project label (`docker.ps`'s exact project filter): one
+/// match each, whose `service` is its compose service. A node with docker
+/// absent has none.
+pub async fn project_containers(
+    runner: &dyn SshRunner,
+    inv: &Inventory,
+    cfg: &Config,
+    node: &str,
+    project: &str,
+) -> Result<Vec<ServiceMatch>> {
+    let entry = inv.get(node).ok_or_else(|| HlError::UnknownNode {
+        node: node.to_string(),
+    })?;
+    let name = ProjectName::parse(project).map_err(|e| HlError::InvalidInput {
+        message: format!("project '{project}': {e}"),
+    })?;
+    let rows = ps_on_node(
+        runner,
+        &entry.ssh_host,
+        &cfg.deploy_user,
+        PsFilter::Project(name),
+        true,
+    )
+    .await?;
+    Ok(rows
+        .iter()
+        .filter(|row| row.project.as_deref() == Some(project))
+        .map(|row| service_match(row, node, entry.docker_root.as_deref(), project))
+        .collect())
+}
+
 // ---------------------------------------------------------------------------
 // status
 // ---------------------------------------------------------------------------
@@ -689,6 +721,57 @@ nodes:
 
     fn empty() -> FakeHelper {
         ps_helper(|_| Vec::new())
+    }
+
+    /// A project's containers, by its label, each with its compose service;
+    /// a node outside the inventory is `unknown_node`.
+    #[tokio::test]
+    async fn project_containers_lists_every_service_of_the_project() {
+        let a = ps_helper(|f| {
+            if is_project(f, "authelia") {
+                vec![
+                    row(
+                        "authelia",
+                        "a",
+                        "/d/authelia/c.yaml",
+                        "authelia",
+                        "authelia",
+                        &[],
+                    ),
+                    row(
+                        "authelia-whoami",
+                        "w",
+                        "/d/authelia/c.yaml",
+                        "authelia",
+                        "whoami",
+                        &[],
+                    ),
+                ]
+            } else {
+                vec![]
+            }
+        });
+        let runner = Nodes::new().up("nodea.host", a.clone());
+        let found = project_containers(&runner, &test_inv(), &test_cfg(), "nodeA", "authelia")
+            .await
+            .unwrap();
+        let pairs: Vec<(&str, &str)> = found
+            .iter()
+            .map(|m| (m.service.as_str(), m.container.as_str()))
+            .collect();
+        assert_eq!(
+            pairs,
+            [("authelia", "authelia"), ("whoami", "authelia-whoami")]
+        );
+        assert!(
+            found
+                .iter()
+                .all(|m| m.project == "authelia" && m.node == "nodeA")
+        );
+        let err = project_containers(&runner, &test_inv(), &test_cfg(), "nodeZ", "authelia")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, HlError::UnknownNode { .. }), "{err:?}");
     }
 
     // -----------------------------------------------------------------------

@@ -82,13 +82,13 @@ const SPEC_SHAPE: &str = r#"A grant spec is JSON:
 
 Each allow rule pairs op keys with exactly one target:
 - {"kind": "project", "node": N, "project": P}: the compose project, its containers and the paths inside its directory
-- {"kind": "container", "node": N, "container": C}: that container
+- {"kind": "container", "node": N, "container": C}: that container only, never its project or a sibling container
 - {"kind": "path", "node": N, "path": "/abs/path", "project": P (optional)}: paths at or beneath it
 - {"kind": "dataset", "node": N, "prefix": "pool/a/b"}: that ZFS dataset and its descendants
 - {"kind": "node", "node": N}: everything on the node
 - {"kind": "global"}: what is tied to no node (changelog, infra issues, the grant's own status report)
 
-A rule covers an op only when its target kind can hold what the op's tool resolves to: a project rule covers project, container and path tools; a node rule every tool except global ones. Names are exact (no wildcards) and must exist when the grant is created. `approval` (optional) maps a tool the grant can call to "required" or "not_required", overriding whether the client asks the user before each call. Secret writes, grant and audit administration are never grantable."#;
+A rule covers an op only when its target kind can hold what the op's tool resolves to: a project rule covers project, container and path tools; a node rule every tool except global ones. A call's name must denote only what the grant covers: a project's name matches all of its containers, so under container rules `homelab_logs` names the container itself. `homelab_compose` (up/start/stop/restart) takes a project rule (the whole project or any of its services) or container rules (only calls naming those containers' services in `services`; for up/start, the containers of every service they depend on must be covered too); `compose.down` takes a project rule only. Names are exact (no wildcards) and must exist when the grant is created. `approval` (optional) maps a tool the grant can call to "required" or "not_required", overriding whether the client asks the user before each call. Secret writes, grant and audit administration are never grantable."#;
 
 impl HomelabServer {
     /// Whether `principal` is served the prompts: an operator, on a server

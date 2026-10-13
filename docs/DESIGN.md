@@ -619,9 +619,24 @@ server's hand-written `tools/list` and `tools/call` (`ServerHandler` for
   only through the functions of `authz.rs` that take the `Authorized<T>`
   witness `authorize` returns (its constructor is private to that module).
   Resolution is read-only, so a refusal changed nothing.
+- A name acts on everything it denotes. An action tool resolves a grant's
+  service name exactly as an operator's and requires every match to be in
+  scope (`HomelabServer::require_in_scope`); the matches are never narrowed
+  to those the grant covers, so a project's name, which matches all of the
+  project's containers, does not reach one of them through a `container`
+  rule. With every match in scope the name resolves as for an operator,
+  an ambiguity included. A `project` rule covers the project, every
+  container and service of it, and the paths in its directory; a
+  `container` rule covers that container only. `homelab_compose`'s
+  lifecycle ops may be granted on either: a `project` rule allows the whole
+  project, `container` rules only a call naming `services` whose containers
+  they cover, with, for `up` and `start`, the containers of every service
+  the named ones depend on (read from the project's compose file,
+  `compose_read::ServiceGraph`; a file it cannot follow refuses the call).
+  `homelab_compose_down` needs a `project` rule.
 - Every refusal of a grant, and every failure before authorization that
-  would tell whether something exists (not found, unknown node, ambiguous,
-  refused by the path guard: `HomelabServer::conceal`), is the same
+  would tell whether something exists (not found, unknown node, refused by
+  the path guard: `HomelabServer::conceal`), is the same
   `forbidden_by_grant` carrying only the op: an out-of-scope target and a
   nonexistent one are indistinguishable. The audit row keeps the real reason
   and the resolved (or named) target. An operator's calls keep their errors. A path is matched
@@ -798,7 +813,11 @@ operator stays in the loop through §6.2. See
   grantable op can be scoped to the narrowest thing it acts on: the dataset
   and snapshot ops by a `dataset` rule (a dataset and its descendants, e.g.
   `scratch/test/devbox-a`), the file ops by a `path` rule, the compose ops by a
-  `project` rule; a `node` rule is the explicit way to grant them node-wide.
+  `project` rule, the compose lifecycle ops and `logs.read` down to single
+  containers by `container` rules; a `node` rule is the explicit way to
+  grant them node-wide. Under `container` rules, `up`/`start` are checked
+  against the named services and the dependencies the compose file
+  declares; `restart` and `stop` against the named services alone.
   A grant
   is held to the approval flag of §6.2 only as far as its own client honours
   it, and only where its `approval` map leaves the flag set: the operator who

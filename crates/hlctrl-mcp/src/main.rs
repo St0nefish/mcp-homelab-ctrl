@@ -134,7 +134,7 @@ use principal::Principal;
 
 use hlctrl_compose::{
     deps::ProjectGraph,
-    model::{ComposeCmd, ComposeTarget as SchedulerTarget},
+    model::ComposeTarget as SchedulerTarget,
     scheduler::{Scheduler, SchedulerConfig},
 };
 
@@ -1350,7 +1350,9 @@ struct ComposeLifecycleParams {
     /// Limit the operation to these services of the service's compose project
     /// (optional; default every service of the project). Each is resolved
     /// against the project's own compose config on the node; a name it does
-    /// not have is `not_found`. At most 64; no wildcards.
+    /// not have is `not_found`. At most 64; no wildcards. A grant scoped to
+    /// containers rather than the project must name the services of its
+    /// containers here.
     #[serde(default)]
     services: Vec<String>,
     /// Human-readable reason for the operation.  Required for `up`
@@ -1384,17 +1386,6 @@ fn compose_op_key(op: &ComposeOperation) -> &'static str {
         ComposeOperation::Start => "compose.start",
         ComposeOperation::Stop => "compose.stop",
         ComposeOperation::Restart => "compose.restart",
-    }
-}
-
-/// Map a `ComposeOperation` to the scheduler's `ComposeCmd`.
-fn operation_to_cmd(op: &ComposeOperation) -> ComposeCmd {
-    match op {
-        ComposeOperation::Up => ComposeCmd::Up,
-        ComposeOperation::Down => ComposeCmd::Down,
-        ComposeOperation::Start => ComposeCmd::Start,
-        ComposeOperation::Stop => ComposeCmd::Stop,
-        ComposeOperation::Restart => ComposeCmd::Restart,
     }
 }
 
@@ -2162,7 +2153,7 @@ impl HomelabServer {
             // The project is authorized before its directory is resolved:
             // nothing of a project outside the grant is looked at.
             let (inv, project) = self
-                .project_target(&principal, OP, &p.service, p.node.as_deref(), false)
+                .project_target(&principal, OP, &p.service, p.node.as_deref())
                 .await?;
             self.enforce_policy(OP, Some(&project.0.project), None)?;
             self.list_secrets_of(&inv, project).await
@@ -2228,7 +2219,7 @@ impl HomelabServer {
         // `secret.set` is not grantable, so a grant never gets here through
         // `call_tool`; the check stands regardless.
         let (inv, project) = match self
-            .project_target(&principal, OP, &p.service, p.node.as_deref(), false)
+            .project_target(&principal, OP, &p.service, p.node.as_deref())
             .await
             .and_then(|(inv, project)| {
                 self.enforce_policy(OP, Some(&project.0.project), p.reason.as_deref())?;
@@ -2900,11 +2891,14 @@ impl HomelabServer {
 
         // ---- Step 2: resolve the project and authorize it ----
         //
-        // `project_target` refuses a match that is this server's own
+        // `compose_target` refuses a match that is this server's own
         // project before resolving, so an ambiguous result that includes it
         // cannot be disambiguated into it, and resolves to exactly one
         // location (never `matches[0]`: `which` returns one match per
-        // container, most recently started first).
+        // container, most recently started first). It authorizes the
+        // project, or for a grant with container rules the containers the
+        // named services (and their dependencies, for up/start) act on; the
+        // run takes its services from that authorization.
         //
         // ---- Step 3: the reason ----
         //
@@ -2916,9 +2910,9 @@ impl HomelabServer {
         // would let a fuzzy alias of the project slip past it.
         let resolved = async {
             let (inv, auth) = self
-                .project_target(&principal, op, &p.service, p.node.as_deref(), true)
+                .compose_target(&principal, op, &p.service, p.node.as_deref(), &p.services)
                 .await?;
-            self.enforce_policy(op, Some(&auth.0.project), p.reason.as_deref())?;
+            self.enforce_policy(op, Some(&auth.project.project), p.reason.as_deref())?;
             Ok::<_, HlError>((inv, auth))
         }
         .await;
@@ -2928,8 +2922,7 @@ impl HomelabServer {
         };
 
         // ---- Step 4: run the compose operation ----
-        let cmd = operation_to_cmd(&p.operation);
-        let run = match self.compose_run(&inv, &auth, p.services.clone(), cmd).await {
+        let run = match self.compose_run(&inv, &auth).await {
             Ok(r) => r,
             Err(e) => return Json(ToolOutput::err(&e)),
         };
@@ -10306,6 +10299,463 @@ nodes:
             assert!(out.0.get("error").is_none(), "{}", out.0);
             assert_eq!(n.helper.calls_of(Method::DockerPs).len(), 2);
             assert!(n.app("conf/b.yml").exists());
+        }
+
+        // ---- project rules and container rules ----------------------------
+
+        /// The compose file of project `authelia`: `authelia` depends on
+        /// `redis`; `whoami` stands alone.
+        const AUTHELIA_COMPOSE: &str = "services:\n  authelia:\n    image: authelia\n    \
+             depends_on:\n      - redis\n  redis:\n    image: redis\n  whoami:\n    \
+             image: whoami\n";
+
+        /// Project `authelia` on node `alpha`, as it was found live: its
+        /// containers `authelia` (service `authelia`), `authelia-session-redis`
+        /// (service `redis`) and `authelia-whoami` (service `whoami`), with
+        /// `compose_dir/authelia/compose.yaml`; and project `auth` (services
+        /// `a` and `b`, neither named `auth`).
+        fn authelia_rows(compose_dir: &str) -> Vec<ContainerRow> {
+            let row = |project: &str, name: &str, service: &str| ContainerRow {
+                id: "0".repeat(64),
+                name: name.into(),
+                state: "running".into(),
+                status: "Up 1 day".into(),
+                image: "img:latest".into(),
+                project: Some(project.into()),
+                service: Some(service.into()),
+                working_dir: Some(format!("{compose_dir}/{project}")),
+                config_files: Some(vec![format!("{compose_dir}/{project}/compose.yaml")]),
+                ports: vec![],
+            };
+            vec![
+                row("authelia", "authelia", "authelia"),
+                row("authelia", "authelia-session-redis", "redis"),
+                row("authelia", "authelia-whoami", "whoami"),
+                row("auth", "auth-a", "a"),
+                row("auth", "auth-b", "b"),
+            ]
+        }
+
+        /// A server whose one node `alpha` lists [`authelia_rows`] through
+        /// `h` (its `docker_root` is `docker_root`), answers `docker.logs`
+        /// with the name of the container asked for, and whose
+        /// `compose.run` exits 0.
+        fn authelia_server(
+            h: FakeHelper,
+            docker_root: &str,
+        ) -> (tempfile::TempDir, HomelabServer, FakeHelper) {
+            use hlctrl_core::priv_client::proto::docker_ops::{ComposeRun, DockerLogs, ExitResult};
+            let dir = tempfile::tempdir().expect("tempdir");
+            write_inventory(
+                dir.path(),
+                &format!(
+                    "nodes:\n  alpha:\n    ssh_host: alpha-host\n    ssh_user: admin\n    \
+                     docker_root: {docker_root}\n    zfs: false\n    enabled: true\n"
+                ),
+            );
+            let rows = authelia_rows(docker_root);
+            h.on::<DockerPs, _>(move |p| {
+                Ok(rows
+                    .iter()
+                    .filter(|r| match &p.filter {
+                        PsFilter::All => true,
+                        PsFilter::Project(n) => r.project.as_deref() == Some(n.as_str()),
+                        PsFilter::Service(n) => r.service.as_deref() == Some(n.as_str()),
+                        PsFilter::Name(n) => r.name == n.as_str(),
+                    })
+                    .cloned()
+                    .collect())
+            });
+            h.on_ctx::<DockerLogs, _>(|ctx, p| {
+                ctx.write_output(
+                    hlctrl_priv::proto::stream::STREAM_OUT,
+                    format!("log of {}\n", p.container).as_bytes(),
+                )?;
+                Ok(Default::default())
+            });
+            h.on::<ComposeRun, _>(|_| Ok(ExitResult { exit_code: 0 }));
+            let server = test_server(dir.path(), Arc::new(h.clone()));
+            (dir, server, h)
+        }
+
+        /// [`authelia_server`] over a plain fake: nothing reads a file.
+        fn authelia() -> (tempfile::TempDir, HomelabServer, FakeHelper) {
+            authelia_server(FakeHelper::new(), "/srv/docker")
+        }
+
+        /// [`authelia_server`] over a helper runtime serving
+        /// [`AUTHELIA_COMPOSE`] as project `authelia`'s compose file, for a
+        /// call that reads its dependencies. `None` where the runtime cannot
+        /// run, as [`RuntimeFixture::new`].
+        fn authelia_with_compose_file()
+        -> Option<(RuntimeFixture, tempfile::TempDir, HomelabServer, FakeHelper)> {
+            let fx = RuntimeFixture::new(
+                |t| {
+                    for p in ["authelia", "auth"] {
+                        let dir = t.join("apps").join(p);
+                        std::fs::create_dir_all(&dir).unwrap();
+                        std::fs::write(dir.join("compose.yaml"), AUTHELIA_COMPOSE).unwrap();
+                    }
+                },
+                "[roots.apps]\npath = \"{root}/apps\"\nprojects = true\n\n\
+                 [fs]\nallow_paths = [\"{root}/apps/**\"]\n",
+            )?;
+            let root = fx.path().join("apps").display().to_string();
+            let (dir, server, h) = authelia_server(fx.helper(), &root);
+            Some((fx, dir, server, h))
+        }
+
+        fn container_rule(ops: &[&str], containers: &[&str]) -> Value {
+            json!({"allow": containers.iter().map(|c| json!({"ops": ops,
+                "target": {"kind": "container", "node": "alpha", "container": c}}))
+                .collect::<Vec<_>>()})
+        }
+
+        fn project_rule(ops: &[&str], project: &str) -> Value {
+            json!({"allow": [{"ops": ops,
+                "target": {"kind": "project", "node": "alpha", "project": project}}]})
+        }
+
+        fn logs(service: &str) -> Parameters<LogsParams> {
+            Parameters(LogsParams {
+                service: service.into(),
+                node: None,
+                tail: 10,
+                since: None,
+            })
+        }
+
+        fn lifecycle(
+            op: ComposeLifecycleOperation,
+            service: &str,
+            services: &[&str],
+        ) -> Parameters<ComposeLifecycleParams> {
+            Parameters(ComposeLifecycleParams {
+                service: service.into(),
+                node: None,
+                operation: op,
+                services: services.iter().map(|s| s.to_string()).collect(),
+                reason: Some("test".into()),
+            })
+        }
+
+        /// The containers `docker.logs` was asked for, in order.
+        fn logs_asked(h: &FakeHelper) -> Vec<String> {
+            h.calls_of(Method::DockerLogs)
+                .iter()
+                .map(|c| c.params["container"].as_str().unwrap().to_string())
+                .collect()
+        }
+
+        /// The `services` of every `compose.run`, in order.
+        fn runs(h: &FakeHelper) -> Vec<Value> {
+            h.calls_of(Method::ComposeRun)
+                .iter()
+                .map(|c| json!([c.params["project"], c.params["verb"], c.params["services"]]))
+                .collect()
+        }
+
+        /// The live report: a grant whose container rule covers only
+        /// `authelia-whoami` asked for the logs of `authelia`, the project's
+        /// name, and was given whoami's. The name denotes all three of the
+        /// project's containers, two of them out of scope: refused as for a
+        /// name that does not exist, and no log is read. Naming the covered
+        /// container itself is allowed.
+        #[tokio::test]
+        async fn a_container_rule_never_reaches_its_project_by_the_projects_name() {
+            let (_d, server, h) = authelia();
+            let me = grant(container_rule(
+                &["service.which", "logs.read"],
+                &["authelia-whoami"],
+            ));
+
+            let (Json(out), notes) = audit::collect(principal::scope(
+                me.clone(),
+                server.homelab_logs(logs("authelia")),
+            ))
+            .await;
+            assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
+            assert_eq!(out.0["op"], "logs.read");
+            assert!(out.0.get("target").is_none(), "{}", out.0);
+            assert!(logs_asked(&h).is_empty(), "{:?}", h.methods());
+            let row = audit::AuditRecord::for_call(&me, "homelab_logs", &notes);
+            assert_eq!(row.decision, audit::AuditDecision::Deny);
+            assert_eq!(
+                row.reason.as_deref(),
+                Some("forbidden_by_grant: out of scope (some matches are in scope)")
+            );
+            let out_of_scope: Vec<&str> = row
+                .target
+                .as_ref()
+                .unwrap()
+                .as_array()
+                .expect("the matches out of scope")
+                .iter()
+                .map(|t| t["container"].as_str().unwrap())
+                .collect();
+            assert_eq!(out_of_scope, ["authelia", "authelia-session-redis"]);
+
+            // A name that matches nothing: the same answer.
+            let Json(missing) =
+                principal::scope(me.clone(), server.homelab_logs(logs("nothing-here"))).await;
+            assert_eq!(missing.0, out.0);
+
+            // Its own container, by its name.
+            let Json(out) =
+                principal::scope(me.clone(), server.homelab_logs(logs("authelia-whoami"))).await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
+            assert_eq!(
+                out.0["lines"],
+                json!(["log of authelia-whoami"]),
+                "{}",
+                out.0
+            );
+            assert_eq!(logs_asked(&h), ["authelia-whoami"]);
+
+            // `which` is a list: it still shows the grant the one container
+            // of the project it may see.
+            let Json(out) = principal::scope(
+                me,
+                server.homelab_which(Parameters(WhichParams {
+                    service: "authelia".into(),
+                    node: None,
+                })),
+            )
+            .await;
+            let shown: Vec<&str> = out.0["matches"]
+                .as_array()
+                .expect("matches")
+                .iter()
+                .map(|m| m["container"].as_str().unwrap())
+                .collect();
+            assert_eq!(shown, ["authelia-whoami"], "{}", out.0);
+        }
+
+        /// A project rule covers every container of the project, so the
+        /// project's name resolves for the grant exactly as for an operator
+        /// (to the container whose service shares it), and each container's
+        /// own name reaches that container.
+        #[tokio::test]
+        async fn a_project_rule_resolves_names_as_an_operator_does() {
+            let (_d, server, h) = authelia();
+            let me = grant(project_rule(&["logs.read"], "authelia"));
+            let Json(operator) = server.homelab_logs(logs("authelia")).await;
+            let Json(granted) =
+                principal::scope(me.clone(), server.homelab_logs(logs("authelia"))).await;
+            assert_eq!(granted.0, operator.0);
+            assert_eq!(
+                granted.0["lines"],
+                json!(["log of authelia"]),
+                "{}",
+                granted.0
+            );
+            for c in ["authelia", "authelia-session-redis", "authelia-whoami"] {
+                let Json(out) = principal::scope(me.clone(), server.homelab_logs(logs(c))).await;
+                assert_eq!(
+                    out.0["lines"],
+                    json!([format!("log of {c}")]),
+                    "{c}: {}",
+                    out.0
+                );
+            }
+            assert_eq!(logs_asked(&h).len(), 5);
+        }
+
+        /// A name that is ambiguous for an operator is ambiguous for a grant
+        /// covering every match, with the same candidates (all in scope);
+        /// for a grant covering only some of them it is the uniform refusal,
+        /// which names none.
+        #[tokio::test]
+        async fn an_ambiguity_reaches_a_grant_only_when_every_candidate_is_in_scope() {
+            let (_d, server, h) = authelia();
+            let Json(operator) = server.homelab_logs(logs("auth")).await;
+            assert_eq!(operator.0["error"], "ambiguous", "{}", operator.0);
+            let Json(granted) = principal::scope(
+                grant(project_rule(&["logs.read"], "auth")),
+                server.homelab_logs(logs("auth")),
+            )
+            .await;
+            assert_eq!(granted.0, operator.0);
+            let Json(partial) = principal::scope(
+                grant(container_rule(&["logs.read"], &["auth-a"])),
+                server.homelab_logs(logs("auth")),
+            )
+            .await;
+            assert_eq!(partial.0["error"], "forbidden_by_grant", "{}", partial.0);
+            assert!(!partial.0.to_string().contains("auth-b"), "{}", partial.0);
+            assert!(logs_asked(&h).is_empty());
+        }
+
+        /// A container rule lets a lifecycle call act on its container's
+        /// service, named in `services`, and on nothing else: not the whole
+        /// project, not another service, not a mix. The run names exactly
+        /// the authorized services, and the audit row lists them with the
+        /// containers they resolved to.
+        #[tokio::test]
+        async fn a_container_rule_restarts_only_its_own_service() {
+            use ComposeLifecycleOperation::{Restart, Stop};
+            let (_d, server, h) = authelia();
+            let me = grant(container_rule(&["compose.restart"], &["authelia"]));
+            let call = |op, services: &'static [&'static str]| {
+                let server = server.clone();
+                let me = me.clone();
+                async move {
+                    let Json(out) = principal::scope(
+                        me,
+                        server.homelab_compose(lifecycle(op, "authelia", services)),
+                    )
+                    .await;
+                    out.0
+                }
+            };
+
+            let (out, notes) = audit::collect(call(Restart, &["authelia"])).await;
+            assert_eq!(out["ok"], true, "{out}");
+            assert_eq!(runs(&h), [json!(["authelia", "restart", ["authelia"]])]);
+            let row = audit::AuditRecord::for_call(&me, "homelab_compose", &notes);
+            assert_eq!(row.decision, audit::AuditDecision::Allow);
+            assert_eq!(
+                row.target,
+                Some(
+                    json!({"kind": "project", "node": "alpha", "project": "authelia",
+                            "services": ["authelia"], "dependencies": [],
+                            "containers": ["authelia"]})
+                )
+            );
+
+            let refused = call(Restart, &[]).await;
+            assert_eq!(refused["error"], "forbidden_by_grant", "{refused}");
+            let refusals: [(ComposeLifecycleOperation, &'static [&'static str]); 4] = [
+                (Restart, &["redis"]),
+                (Restart, &["authelia", "redis"]),
+                (Restart, &["nothing"]),
+                (Stop, &["authelia"]),
+            ];
+            for (op, services) in refusals {
+                let out = call(op, services).await;
+                assert_eq!(out["error"], "forbidden_by_grant", "{services:?}: {out}");
+                assert!(out.get("target").is_none(), "{out}");
+            }
+            assert_eq!(runs(&h).len(), 1, "{:?}", runs(&h));
+
+            // The project's own name locates it; a sibling container's name
+            // does not, since that container is out of scope.
+            let Json(out) = principal::scope(
+                me.clone(),
+                server.homelab_compose(lifecycle(Restart, "authelia-whoami", &["authelia"])),
+            )
+            .await;
+            assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
+            // A project that does not exist: the same answer.
+            let Json(missing) = principal::scope(
+                me.clone(),
+                server.homelab_compose(lifecycle(Restart, "nothing-here", &["authelia"])),
+            )
+            .await;
+            assert_eq!(missing.0, out.0);
+
+            // `down` is project-wide: no container rule ever grants it.
+            let Json(out) = principal::scope(
+                grant(container_rule(&["compose.restart"], &["authelia"])),
+                server.homelab_compose_down(Parameters(ComposeDownParams {
+                    service: "authelia".into(),
+                    node: None,
+                    reason: Some("test".into()),
+                })),
+            )
+            .await;
+            assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
+            assert_eq!(runs(&h).len(), 1);
+        }
+
+        /// A project rule covers the whole project and any of its services.
+        #[tokio::test]
+        async fn a_project_rule_restarts_the_project_or_any_service() {
+            let (_d, server, h) = authelia();
+            let me = grant(project_rule(&["compose.restart"], "authelia"));
+            let calls: [&'static [&'static str]; 3] = [&[], &["whoami"], &["authelia", "redis"]];
+            for services in calls {
+                let Json(out) = principal::scope(
+                    me.clone(),
+                    server.homelab_compose(lifecycle(
+                        ComposeLifecycleOperation::Restart,
+                        "authelia",
+                        services,
+                    )),
+                )
+                .await;
+                assert_eq!(out.0["ok"], true, "{services:?}: {}", out.0);
+            }
+            assert_eq!(runs(&h).len(), 3);
+        }
+
+        /// `up` and `start` bring a service's dependencies up with it, so a
+        /// container rule must cover the dependencies' containers too:
+        /// `authelia` depends on `redis`. `whoami` depends on nothing.
+        #[tokio::test]
+        async fn up_and_start_need_the_dependencies_covered_too() {
+            use ComposeLifecycleOperation::{Restart, Start, Up};
+            let Some((_fx, _d, server, h)) = authelia_with_compose_file() else {
+                return;
+            };
+            let call = |spec: Value, op, services: &'static [&'static str]| {
+                let server = server.clone();
+                async move {
+                    let Json(out) = principal::scope(
+                        grant(spec),
+                        server.homelab_compose(lifecycle(op, "authelia", services)),
+                    )
+                    .await;
+                    out.0
+                }
+            };
+            let only_authelia = container_rule(
+                &["compose.up", "compose.start", "compose.restart"],
+                &["authelia"],
+            );
+            for op in [Up, Start] {
+                let out = call(only_authelia.clone(), op, &["authelia"]).await;
+                assert_eq!(out["error"], "forbidden_by_grant", "{out}");
+            }
+            assert!(runs(&h).is_empty(), "{:?}", runs(&h));
+            // `restart` acts on the named service only.
+            let out = call(only_authelia, Restart, &["authelia"]).await;
+            assert_eq!(out["ok"], true, "{out}");
+
+            let with_redis =
+                container_rule(&["compose.start"], &["authelia", "authelia-session-redis"]);
+            let me = grant(with_redis.clone());
+            let (Json(out), notes) = audit::collect(principal::scope(
+                me.clone(),
+                server.homelab_compose(lifecycle(Start, "authelia", &["authelia"])),
+            ))
+            .await;
+            assert_eq!(out.0["ok"], true, "{}", out.0);
+            let row = audit::AuditRecord::for_call(&me, "homelab_compose", &notes);
+            let target = row.target.expect("target");
+            assert_eq!(target["services"], json!(["authelia"]), "{target}");
+            assert_eq!(target["dependencies"], json!(["redis"]), "{target}");
+            assert_eq!(
+                target["containers"],
+                json!(["authelia", "authelia-session-redis"]),
+                "{target}"
+            );
+
+            let out = call(
+                container_rule(&["compose.up"], &["authelia-whoami"]),
+                Up,
+                &["whoami"],
+            )
+            .await;
+            assert_eq!(out["ok"], true, "{out}");
+            assert_eq!(
+                runs(&h),
+                [
+                    json!(["authelia", "restart", ["authelia"]]),
+                    json!(["authelia", "start", ["authelia"]]),
+                    json!(["authelia", "up", ["whoami"]]),
+                ]
+            );
         }
 
         // ---- through the MCP service ----------------------------------------

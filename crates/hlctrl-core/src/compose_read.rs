@@ -1,7 +1,10 @@
 //! compose_read — read a service's compose file through the node's helper.
 //!
 //! Refuses to read `.env` files (secrets live there).  Supports whole-file,
-//! line-range, and YAML-block extraction via [`ComposeTarget`].
+//! line-range, and YAML-block extraction via [`ComposeTarget`]. A project's
+//! service dependency graph ([`ServiceGraph`]) is read from the same file.
+
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::config::Config;
 use crate::discovery::{resolve_target, which};
@@ -93,6 +96,183 @@ pub(crate) async fn compose_read_matched(
         target: label,
         content,
     })
+}
+
+// ---------------------------------------------------------------------------
+// Service dependencies
+// ---------------------------------------------------------------------------
+
+/// The services of a compose file and, for each, the services compose brings
+/// up with it: `docker compose up <service>` (and `start`) also acts on the
+/// service's dependencies, transitively.
+///
+/// A dependency is every service a service names in `depends_on` (list or
+/// mapping form, whatever its `condition` or `required`), in `links`
+/// (`svc` or `svc:alias`), in `volumes_from` (`svc` or `svc:ro|rw`; a
+/// `container:` entry names no service), or as `service:<svc>` in
+/// `network_mode`, `ipc` or `pid`. YAML merge keys (`<<`) are applied first.
+///
+/// What this reader cannot follow is refused rather than guessed at: a
+/// top-level `include`, or a service that `extends` another. Every refusal
+/// is [`HlError::Compose`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ServiceGraph {
+    deps: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl ServiceGraph {
+    /// Parse a compose file's text.
+    pub fn parse(content: &str) -> Result<Self> {
+        let mut doc: serde_yaml_ng::Value = serde_yaml_ng::from_str(content)
+            .map_err(|e| HlError::Compose(format!("compose parse: {e}")))?;
+        doc.apply_merge()
+            .map_err(|e| HlError::Compose(format!("compose merge keys: {e}")))?;
+        if doc.get("include").is_some() {
+            return Err(HlError::Compose(
+                "the compose file uses `include`; its services' dependencies are not read".into(),
+            ));
+        }
+        let mut deps = BTreeMap::new();
+        let services = match doc.get("services") {
+            None | Some(serde_yaml_ng::Value::Null) => return Ok(Self { deps }),
+            Some(serde_yaml_ng::Value::Mapping(m)) => m,
+            Some(_) => return Err(HlError::Compose("`services` is not a mapping".into())),
+        };
+        for (name, def) in services {
+            let name = name
+                .as_str()
+                .ok_or_else(|| HlError::Compose("a service name is not a string".into()))?;
+            deps.insert(name.to_string(), service_deps(name, def)?);
+        }
+        Ok(Self { deps })
+    }
+
+    /// Whether the file defines `service`.
+    pub fn has(&self, service: &str) -> bool {
+        self.deps.contains_key(service)
+    }
+
+    /// `services` and every service they depend on, transitively. A
+    /// dependency the file does not define is included by name; a service of
+    /// `services` the file does not define is an error.
+    pub fn closure<'a>(
+        &self,
+        services: impl IntoIterator<Item = &'a str>,
+    ) -> Result<BTreeSet<String>> {
+        let mut seen = BTreeSet::new();
+        let mut todo = Vec::new();
+        for s in services {
+            if !self.has(s) {
+                return Err(HlError::Compose(format!(
+                    "service '{s}' is not defined in the compose file"
+                )));
+            }
+            todo.push(s.to_string());
+        }
+        while let Some(s) = todo.pop() {
+            if !seen.insert(s.clone()) {
+                continue;
+            }
+            if let Some(next) = self.deps.get(&s) {
+                todo.extend(next.iter().filter(|d| !seen.contains(*d)).cloned());
+            }
+        }
+        Ok(seen)
+    }
+}
+
+/// The services `def` (the definition of `name`) depends on.
+fn service_deps(name: &str, def: &serde_yaml_ng::Value) -> Result<BTreeSet<String>> {
+    use serde_yaml_ng::Value;
+    let bad = |key: &str| HlError::Compose(format!("service '{name}': `{key}` is malformed"));
+    let mut out = BTreeSet::new();
+    let def = match def {
+        Value::Null => return Ok(out),
+        Value::Mapping(m) => m,
+        _ => {
+            return Err(HlError::Compose(format!(
+                "service '{name}' is not a mapping"
+            )));
+        }
+    };
+    if def.get("extends").is_some() {
+        return Err(HlError::Compose(format!(
+            "service '{name}' uses `extends`; its dependencies are not read"
+        )));
+    }
+    let strings = |key: &str| -> Result<Vec<String>> {
+        match def.get(key) {
+            None | Some(Value::Null) => Ok(Vec::new()),
+            Some(Value::Sequence(seq)) => seq
+                .iter()
+                .map(|v| v.as_str().map(str::to_string).ok_or_else(|| bad(key)))
+                .collect(),
+            Some(_) => Err(bad(key)),
+        }
+    };
+    match def.get("depends_on") {
+        None | Some(Value::Null) => {}
+        Some(Value::Sequence(_)) => out.extend(strings("depends_on")?),
+        Some(Value::Mapping(m)) => {
+            for k in m.keys() {
+                out.insert(k.as_str().ok_or_else(|| bad("depends_on"))?.to_string());
+            }
+        }
+        Some(_) => return Err(bad("depends_on")),
+    }
+    for link in strings("links")? {
+        out.insert(link.split(':').next().unwrap_or_default().to_string());
+    }
+    for from in strings("volumes_from")? {
+        if !from.starts_with("container:") {
+            out.insert(from.split(':').next().unwrap_or_default().to_string());
+        }
+    }
+    for key in ["network_mode", "ipc", "pid"] {
+        match def.get(key) {
+            None | Some(Value::Null) => {}
+            Some(Value::String(v)) => {
+                if let Some(svc) = v.strip_prefix("service:") {
+                    out.insert(svc.to_string());
+                }
+            }
+            Some(_) => return Err(bad(key)),
+        }
+    }
+    out.remove("");
+    Ok(out)
+}
+
+/// The [`ServiceGraph`] of the compose project `m` belongs to, from its
+/// compose file, located and read through the helper like every file read
+/// (containment, the guard, the redaction). A project with more than one
+/// compose file is refused ([`HlError::Compose`]): its services are spread
+/// across files this reader does not merge.
+pub async fn service_graph_matched(
+    runner: &dyn SshRunner,
+    inv: &Inventory,
+    cfg: &Config,
+    m: ServiceMatch,
+) -> Result<ServiceGraph> {
+    let resolved = resolve_matched(
+        runner,
+        inv,
+        cfg,
+        m,
+        &FileSelector::Compose,
+        Operation::Read,
+        false,
+    )
+    .await?;
+    if resolved.compose_files.len() != 1 {
+        return Err(HlError::Compose(format!(
+            "project {} has {} compose files; its services' dependencies are not read",
+            resolved.project,
+            resolved.compose_files.len()
+        )));
+    }
+    let full = read_served(runner, &resolved).await?;
+    ServiceGraph::parse(&full.content)
 }
 
 // ---------------------------------------------------------------------------
@@ -372,6 +552,105 @@ volumes:
             .await
             .unwrap_err();
         assert!(matches!(err, HlError::NotFound { .. }), "{err:?}");
+    }
+
+    // ── Service dependencies ──────────────────────────────────────────────────
+
+    const DEPS_YAML: &str = r#"x-common: &common
+  depends_on:
+    - cache
+services:
+  web:
+    image: nginx
+    depends_on:
+      db:
+        condition: service_healthy
+      auth:
+        condition: service_started
+        required: false
+  auth:
+    <<: *common
+    image: auth
+  cache:
+    image: redis
+  db:
+    image: postgres
+    links:
+      - logger:log
+    volumes_from:
+      - backup:ro
+      - container:outside
+    network_mode: service:netns
+  logger:
+  backup:
+    image: b
+  netns:
+    image: n
+    ipc: host
+  lone:
+    image: l
+"#;
+
+    fn set(names: &[&str]) -> BTreeSet<String> {
+        names.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn closure_follows_every_kind_of_dependency_transitively() {
+        let g = ServiceGraph::parse(DEPS_YAML).unwrap();
+        assert_eq!(
+            g.closure(["web"]).unwrap(),
+            set(&["web", "db", "auth", "cache", "logger", "backup", "netns"])
+        );
+        assert_eq!(g.closure(["auth"]).unwrap(), set(&["auth", "cache"]));
+        assert_eq!(
+            g.closure(["lone", "cache"]).unwrap(),
+            set(&["lone", "cache"])
+        );
+        let err = g.closure(["nope"]).unwrap_err();
+        assert!(matches!(err, HlError::Compose(_)), "{err:?}");
+    }
+
+    #[test]
+    fn a_dependency_the_file_does_not_define_is_kept_by_name() {
+        let g = ServiceGraph::parse("services:\n  a:\n    depends_on: [ghost]\n").unwrap();
+        assert_eq!(g.closure(["a"]).unwrap(), set(&["a", "ghost"]));
+    }
+
+    #[test]
+    fn what_the_reader_cannot_follow_is_refused() {
+        for yaml in [
+            "include:\n  - other.yaml\nservices:\n  a:\n    image: x\n",
+            "services:\n  a:\n    extends:\n      service: b\n  b:\n    image: x\n",
+            "services:\n  a:\n    depends_on: 3\n",
+            "services:\n  a:\n    links: [1]\n",
+            "services: [a]\n",
+            "services:\n  a: [x]\n",
+            "services:\n  a:\n    network_mode: [service:b]\n",
+            ": : :",
+        ] {
+            let err = ServiceGraph::parse(yaml).unwrap_err();
+            assert!(matches!(err, HlError::Compose(_)), "{yaml}: {err:?}");
+        }
+    }
+
+    /// Read through the helper: the project's one compose file.
+    #[tokio::test]
+    async fn the_graph_is_read_from_the_projects_compose_file() {
+        let Some(fx) = fixture(DEPS_YAML, "") else {
+            return;
+        };
+        let root = format!("{}/apps", fx.path().display());
+        let inv = crate::files::testing::inventory(&root, None);
+        let g = service_graph_matched(
+            &fx.helper(),
+            &inv,
+            &crate::files::testing::cfg(),
+            crate::files::testing::matched(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(g.closure(["auth"]).unwrap(), set(&["auth", "cache"]));
     }
 
     // ── Unit tests for the path guard itself ──────────────────────────────────
