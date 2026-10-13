@@ -1,0 +1,258 @@
+//! MCP prompts that walk an operator through a sandbox grant's life:
+//! `sandbox_plan` (work out the minimal grant spec, and review one),
+//! `sandbox_launch` (mint the grant and hand its token to the devbox
+//! manager) and `sandbox_manage` (inspect, change and end grants).
+//!
+//! The prompts are served only to operator principals, and only when the
+//! state directory is configured; a grant principal, or a server without
+//! one, lists none and is told "prompt not found" for each
+//! ([`HomelabServer::prompts_visible`], applied by the server's
+//! `list_prompts` and `get_prompt`).
+//!
+//! `sandbox_plan` with a `spec` parses it as a [`GrantSpec`] — a spec that
+//! does not validate is the prompt's error — and embeds
+//! [`grants::describe`]'s rendering of it, so the summary the operator
+//! reviews is the server's reading of the spec and never the model's.
+
+use rmcp::handler::server::wrapper::Parameters;
+use rmcp::model::{GetPromptResult, PromptMessage, PromptMessageRole};
+use rmcp::{ErrorData, prompt, prompt_router, schemars};
+use serde::Deserialize;
+
+use crate::admin::MAX_TTL_MINUTES;
+use crate::grants::{self, GrantSpec};
+use crate::ops::{self, TargetKind};
+use crate::principal::{self, Principal};
+use crate::{HomelabServer, sessions};
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SandboxPlanArgs {
+    /// What the sandboxed agent is meant to do, in a sentence or two.
+    pub goal: String,
+    /// Optional: a grant spec as JSON text (`{"allow": [...], "approval":
+    /// {...}}`). Given, the server validates it and renders what it allows.
+    #[serde(default)]
+    pub spec: Option<String>,
+}
+
+fn user(text: String) -> GetPromptResult {
+    GetPromptResult::new(vec![PromptMessage::new_text(PromptMessageRole::User, text)])
+}
+
+fn kind_name(kind: TargetKind) -> &'static str {
+    match kind {
+        TargetKind::Project => "project",
+        TargetKind::Container => "container",
+        TargetKind::Path => "path",
+        TargetKind::Dataset => "dataset",
+        TargetKind::Node => "node",
+        TargetKind::Global => "global",
+    }
+}
+
+/// One line per grantable tool: its ops and the kind of target it resolves
+/// to. Read from `ops::TOOL_OPS`, so the prompt names only ops that exist.
+fn grantable_ops() -> String {
+    ops::TOOL_OPS
+        .iter()
+        .filter(|e| e.grantable)
+        .map(|e| {
+            format!(
+                "- `{}`: {} (resolves to: {})",
+                e.tool,
+                e.ops
+                    .iter()
+                    .map(|o| format!("`{o}`"))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                kind_name(e.target)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+const SPEC_SHAPE: &str = r#"A grant spec is JSON:
+
+    {"allow": [{"ops": ["compose.restart", "logs.read"],
+                "target": {"kind": "project", "node": "charlie", "project": "jellyfin"}}],
+     "approval": {"homelab_compose": "not_required"}}
+
+Each allow rule pairs op keys with exactly one target:
+- {"kind": "project", "node": N, "project": P}: the compose project, its containers and the paths inside its directory
+- {"kind": "container", "node": N, "container": C}: that container
+- {"kind": "path", "node": N, "path": "/abs/path", "project": P (optional)}: paths at or beneath it
+- {"kind": "dataset", "node": N, "prefix": "pool/a/b"}: that ZFS dataset and its descendants
+- {"kind": "node", "node": N}: everything on the node
+- {"kind": "global"}: what is tied to no node (changelog, infra issues, the grant's own status report)
+
+A rule covers an op only when its target kind can hold what the op's tool resolves to: a project rule covers project, container and path tools; a node rule every tool except global ones. Names are exact (no wildcards) and must exist when the grant is created. `approval` (optional) maps a tool the grant can call to "required" or "not_required", overriding whether the client asks the user before each call. Secret writes, grant and audit administration are never grantable."#;
+
+impl HomelabServer {
+    /// Whether `principal` is served the prompts: an operator, on a server
+    /// with a state directory (where grants live).
+    pub(crate) fn prompts_visible(&self, principal: &Principal) -> bool {
+        self.store.is_some() && matches!(principal, Principal::Operator { .. })
+    }
+}
+
+#[prompt_router(vis = "pub(crate)")]
+impl HomelabServer {
+    /// Work out the minimal grant spec for a sandboxed agent, or review one.
+    #[prompt(
+        name = "sandbox_plan",
+        description = "Plan the minimal grant for a sandboxed agent. Without `spec`: look around \
+                       with the read tools and propose a spec. With `spec`: the server validates \
+                       it and renders, from the spec itself, what it allows."
+    )]
+    async fn sandbox_plan(
+        &self,
+        Parameters(args): Parameters<SandboxPlanArgs>,
+    ) -> Result<GetPromptResult, ErrorData> {
+        let goal = args.goal;
+        match args.spec {
+            None => Ok(user(format!(
+                "Plan a scoped grant for a sandboxed agent whose goal is:\n\n> {goal}\n\n\
+                 1. Look around first with the read tools (`homelab_nodes`, `homelab_which`, \
+                 `homelab_status`, `homelab_dataset_list`, `homelab_file_list`) to find the exact \
+                 node, project, container, path and dataset names the goal touches. Do not guess \
+                 a name; every name in a spec must exist exactly.\n\
+                 2. Propose the smallest spec that lets the agent do the goal: the fewest ops, \
+                 each on the narrowest target (a container or path before a project, a project \
+                 before a node, a node rule only when nothing narrower works). Leave out every \
+                 write the goal does not need.\n\
+                 3. Decide the lifetime: `ttl_minutes` (1 to {MAX_TTL_MINUTES}) for a bounded \
+                 task, or `no_expiry: true` for a long-lived devbox that is revoked by hand. \
+                 Say which and why.\n\
+                 4. Decide `approval` overrides only where the default is wrong for this agent, \
+                 and say why for each.\n\
+                 5. Show the spec as JSON, then get this prompt again with the spec as its \
+                 `spec` argument: the server validates it and renders what it allows, and that \
+                 rendering, not your own summary, is what the operator reviews.\n\n\
+                 {SPEC_SHAPE}\n\nGrantable tools and their ops:\n{}",
+                grantable_ops()
+            ))),
+            Some(text) => {
+                let spec: GrantSpec = serde_json::from_str(&text).map_err(|e| {
+                    ErrorData::invalid_params(format!("spec is not a valid grant spec: {e}"), None)
+                })?;
+                let canonical = serde_json::to_string_pretty(&spec).map_err(|e| {
+                    ErrorData::internal_error(format!("cannot render the spec: {e}"), None)
+                })?;
+                Ok(user(format!(
+                    "Review this grant spec for a sandboxed agent whose goal is:\n\n> {goal}\n\n\
+                     The spec is valid. What it allows, rendered by the server from the spec \
+                     itself (show this to the operator verbatim; do not paraphrase it):\n\n{}\n\n\
+                     The spec as the server read it:\n\n```json\n{canonical}\n```\n\n\
+                     Check each line against the goal: anything the goal does not need should be \
+                     removed, and anything that grants nothing should be fixed or dropped. Names \
+                     are checked against the homelab only when the grant is created. When the \
+                     operator approves it, continue with the `sandbox_launch` prompt.",
+                    grants::describe(&spec)
+                )))
+            }
+        }
+    }
+
+    /// Mint the grant and hand its token to the devbox manager.
+    #[prompt(
+        name = "sandbox_launch",
+        description = "Mint the planned grant with homelab_grant_create and hand its token to \
+                       the devbox manager without exposing it."
+    )]
+    async fn sandbox_launch(&self) -> Result<GetPromptResult, ErrorData> {
+        Ok(user(format!(
+            "Launch a sandboxed agent on an approved grant spec (from the `sandbox_plan` \
+             prompt).\n\n\
+             1. Call `homelab_grant_create` with a `label` naming the devbox, the approved \
+             `spec`, and either `ttl_minutes` (1 to {MAX_TTL_MINUTES}) or `no_expiry: true`. The \
+             answer carries the grant's `id` and its `token`. The token is shown only in that \
+             answer and cannot be retrieved again.\n\
+             2. Hand the token to the devbox manager on standard input: `devbox create \
+             <box-spec.yaml> --grant-token -`, as the agent-sandbox docs describe the command \
+             (check `devbox create --help` for its current flags). Feed the token to the \
+             command's stdin (a heredoc or here-string); never echo or print it, never write it \
+             to a file, never pass it as a command-line argument, and never repeat it in your \
+             reply. The box's sidecar presents it to `{}`.\n\
+             3. Confirm with `homelab_grant_show` (status `active`) and, once the agent has \
+             started, `homelab_audit_list` with `principal` set to the grant's label or id.\n\
+             4. Tell the operator the grant id, label and expiry. Not the token.",
+            principal::GRANT_PATH
+        )))
+    }
+
+    /// Inspect, change and end grants.
+    #[prompt(
+        name = "sandbox_manage",
+        description = "Inspect, change and end sandbox grants: list, show, extend, update, \
+                       revoke, the audit log and the agents' status reports."
+    )]
+    async fn sandbox_manage(&self) -> Result<GetPromptResult, ErrorData> {
+        Ok(user(format!(
+            "Manage sandbox grants with the administration tools.\n\n\
+             - `homelab_grant_list` lists active grants (`include_inactive: true` adds expired \
+             and revoked ones), each with its latest status report from the agent.\n\
+             - `homelab_grant_show` shows one grant: spec, `spec_hash`, expiry, revocation and \
+             its recent status reports.\n\
+             - `homelab_grant_extend` moves an active grant's expiry later (`by_minutes`; at \
+             most {MAX_TTL_MINUTES} minutes from now). A grant with no expiry cannot be \
+             extended.\n\
+             - `homelab_grant_update` replaces an active grant's whole spec. Pass the \
+             `spec_hash` from `homelab_grant_show` as `expected_spec_hash`; the update is \
+             refused with `spec_changed` if the spec moved since. Review a new spec with the \
+             `sandbox_plan` prompt first. The change applies to the grant's next request, and \
+             each live MCP session of the grant (up to {} recorded) is sent \
+             `notifications/tools/list_changed` so the agent re-lists its tools.\n\
+             - `homelab_grant_revoke` ends a grant (optional `reason`). Its live sessions are \
+             notified, and every later request with its token is refused. Destroying a devbox \
+             does not revoke its grant; revoke it here.\n\
+             - `homelab_audit_list` reads the audit log: filter by `principal` (a grant's label \
+             or id), `tool` or `since`, page with `before_id`.\n\n\
+             Never ask for or show a grant's token: no tool returns it after \
+             `homelab_grant_create`.",
+            sessions::MAX_SESSIONS_PER_GRANT
+        )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_router_holds_the_three_prompts() {
+        let mut names: Vec<String> = HomelabServer::prompt_router()
+            .list_all()
+            .into_iter()
+            .map(|p| p.name)
+            .collect();
+        names.sort();
+        assert_eq!(names, ["sandbox_launch", "sandbox_manage", "sandbox_plan"]);
+    }
+
+    #[test]
+    fn sandbox_plan_takes_goal_and_an_optional_spec() {
+        let plan = HomelabServer::prompt_router()
+            .list_all()
+            .into_iter()
+            .find(|p| p.name == "sandbox_plan")
+            .expect("sandbox_plan");
+        let args: Vec<(String, Option<bool>)> = plan
+            .arguments
+            .expect("arguments")
+            .into_iter()
+            .map(|a| (a.name, a.required))
+            .collect();
+        assert!(args.contains(&("goal".into(), Some(true))), "{args:?}");
+        assert!(args.contains(&("spec".into(), Some(false))), "{args:?}");
+    }
+
+    #[test]
+    fn grantable_ops_lists_no_ungrantable_tool() {
+        let listed = grantable_ops();
+        assert!(listed.contains("`homelab_compose`"), "{listed}");
+        assert!(!listed.contains("homelab_secret_set"), "{listed}");
+        assert!(!listed.contains("homelab_grant_"), "{listed}");
+    }
+}

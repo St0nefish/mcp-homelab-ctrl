@@ -1306,6 +1306,120 @@ impl RawGrant {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Plain-language rendering
+// ---------------------------------------------------------------------------
+
+/// What `spec` lets a grant do, in plain language: one line per op of each
+/// allow rule, naming the op, the tool that performs it and the target the
+/// rule covers, then one line per approval override. Rendered from the
+/// spec alone, so the operator reviews what the server will enforce rather
+/// than a model's paraphrase of it.
+///
+/// An op that no tool performs, or whose tool resolves to a kind of target
+/// the rule's target never covers ([`Target::covers`]), is said to grant
+/// nothing.
+pub fn describe(spec: &GrantSpec) -> String {
+    let mut lines = Vec::new();
+    for (i, rule) in spec.rules().iter().enumerate() {
+        let target = describe_target(&rule.target);
+        for op in &rule.ops {
+            let line = match crate::ops::for_op(op.as_str()) {
+                None => format!(
+                    "Rule {n}: may `{op}` on {target}; no tool performs this op, so it grants \
+                     nothing.",
+                    n = i + 1
+                ),
+                Some(e) if !rule_kind_covers(&rule.target, e.target) => format!(
+                    "Rule {n}: may `{op}` (tool `{tool}`) on {target}; `{tool}` acts on {kind}, \
+                     which this rule's target never covers, so it grants nothing.",
+                    n = i + 1,
+                    tool = e.tool,
+                    kind = describe_kind(e.target),
+                ),
+                Some(e) => format!(
+                    "Rule {n}: may `{op}` (tool `{tool}`) on {target}.",
+                    n = i + 1,
+                    tool = e.tool,
+                ),
+            };
+            lines.push(line);
+        }
+    }
+    for (tool, approval) in &spec.approval {
+        lines.push(match approval {
+            Approval::Required => format!(
+                "Approval: `{tool}` is listed to this grant as needing the user's approval, so \
+                 the client asks before every call, whatever the tool's default."
+            ),
+            Approval::NotRequired => format!(
+                "Approval: `{tool}` is listed to this grant without the approval flag, so the \
+                 client runs it without asking, whatever the tool's default."
+            ),
+        });
+    }
+    lines.join("\n")
+}
+
+fn describe_target(target: &Target) -> String {
+    match target {
+        Target::Project { node, project } => format!(
+            "compose project `{project}` on node `{node}`, its containers and the paths inside \
+             its directory"
+        ),
+        Target::Container { node, container } => {
+            format!("container `{container}` on node `{node}`")
+        }
+        Target::Path {
+            node,
+            project: Some(project),
+            path,
+        } => format!(
+            "paths at or beneath `{path}` on node `{node}`, within compose project `{project}`"
+        ),
+        Target::Path {
+            node,
+            project: None,
+            path,
+        } => format!("paths at or beneath `{path}` on node `{node}`"),
+        Target::Dataset { node, prefix } => {
+            format!("ZFS dataset `{prefix}` on node `{node}` and its descendants")
+        }
+        Target::Node { node } => {
+            format!("everything on node `{node}`, every dataset included")
+        }
+        Target::Global {} => {
+            "what is tied to no node (changelog, infra issues, its own status report)".to_string()
+        }
+    }
+}
+
+fn describe_kind(kind: crate::ops::TargetKind) -> &'static str {
+    use crate::ops::TargetKind as K;
+    match kind {
+        K::Project => "a compose project",
+        K::Container => "a container",
+        K::Path => "a path",
+        K::Dataset => "a ZFS dataset",
+        K::Node => "a node",
+        K::Global => "nothing node-side",
+    }
+}
+
+/// Whether a rule with `target` can cover anything a tool of `kind`
+/// resolves to: the kind-level view of [`Target::covers`].
+fn rule_kind_covers(target: &Target, kind: crate::ops::TargetKind) -> bool {
+    use crate::ops::TargetKind as K;
+    match target {
+        Target::Global {} => kind == K::Global,
+        Target::Node { .. } => kind != K::Global,
+        Target::Project { .. } => matches!(kind, K::Project | K::Container | K::Path),
+        Target::Container { .. } => kind == K::Container,
+        Target::Path { .. } => kind == K::Path,
+        Target::Dataset { .. } => kind == K::Dataset,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2191,5 +2305,106 @@ mod tests {
                 .await,
             Err(GrantError::NotFound { .. })
         ));
+    }
+
+    // ---- describe ------------------------------------------------------------
+
+    fn described(spec: serde_json::Value) -> String {
+        describe(&serde_json::from_value(spec).expect("spec"))
+    }
+
+    #[test]
+    fn describe_a_project_rule() {
+        assert_eq!(
+            described(json!({"allow": [{"ops": ["compose.restart", "logs.read"],
+                "target": {"kind": "project", "node": "charlie", "project": "jellyfin"}}]})),
+            "Rule 1: may `compose.restart` (tool `homelab_compose`) on compose project \
+             `jellyfin` on node `charlie`, its containers and the paths inside its directory.\n\
+             Rule 1: may `logs.read` (tool `homelab_logs`) on compose project `jellyfin` on \
+             node `charlie`, its containers and the paths inside its directory."
+        );
+    }
+
+    #[test]
+    fn describe_a_container_rule() {
+        assert_eq!(
+            described(json!({"allow": [{"ops": ["logs.read", "compose.restart"],
+                "target": {"kind": "container", "node": "charlie", "container": "app"}}]})),
+            "Rule 1: may `logs.read` (tool `homelab_logs`) on container `app` on node \
+             `charlie`.\n\
+             Rule 1: may `compose.restart` (tool `homelab_compose`) on container `app` on \
+             node `charlie`; `homelab_compose` acts on a compose project, which this rule's \
+             target never covers, so it grants nothing."
+        );
+    }
+
+    #[test]
+    fn describe_path_rules() {
+        assert_eq!(
+            described(json!({"allow": [
+                {"ops": ["file.read"],
+                 "target": {"kind": "path", "node": "charlie", "path": "/srv/app/conf"}},
+                {"ops": ["file.edit"],
+                 "target": {"kind": "path", "node": "charlie", "project": "app",
+                            "path": "/srv/app/conf"}}]})),
+            "Rule 1: may `file.read` (tool `homelab_file_read`) on paths at or beneath \
+             `/srv/app/conf` on node `charlie`.\n\
+             Rule 2: may `file.edit` (tool `homelab_file_edit`) on paths at or beneath \
+             `/srv/app/conf` on node `charlie`, within compose project `app`."
+        );
+    }
+
+    #[test]
+    fn describe_a_dataset_rule() {
+        assert_eq!(
+            described(json!({"allow": [{"ops": ["dataset.destroy"],
+                "target": {"kind": "dataset", "node": "charlie", "prefix": "scratch/test/a"}}]})),
+            "Rule 1: may `dataset.destroy` (tool `homelab_dataset_destroy`) on ZFS dataset \
+             `scratch/test/a` on node `charlie` and its descendants."
+        );
+    }
+
+    #[test]
+    fn describe_a_node_rule() {
+        assert_eq!(
+            described(json!({"allow": [{"ops": ["docker.df", "changelog.list"],
+                "target": {"kind": "node", "node": "charlie"}}]})),
+            "Rule 1: may `docker.df` (tool `homelab_docker_df`) on everything on node \
+             `charlie`, every dataset included.\n\
+             Rule 1: may `changelog.list` (tool `homelab_changelog_list`) on everything on \
+             node `charlie`, every dataset included; `homelab_changelog_list` acts on nothing \
+             node-side, which this rule's target never covers, so it grants nothing."
+        );
+    }
+
+    #[test]
+    fn describe_a_global_rule_and_an_op_no_tool_performs() {
+        assert_eq!(
+            described(json!({"allow": [{"ops": ["issue.infra_file", "made.up"],
+                "target": {"kind": "global"}}]})),
+            "Rule 1: may `issue.infra_file` (tool `homelab_infra_issue_file`) on what is tied \
+             to no node (changelog, infra issues, its own status report).\n\
+             Rule 1: may `made.up` on what is tied to no node (changelog, infra issues, its \
+             own status report); no tool performs this op, so it grants nothing."
+        );
+    }
+
+    #[test]
+    fn describe_approval_overrides() {
+        assert_eq!(
+            described(json!({
+                "allow": [{"ops": ["compose.down", "logs.read"],
+                    "target": {"kind": "project", "node": "charlie", "project": "app"}}],
+                "approval": {"homelab_compose_down": "not_required",
+                             "homelab_logs": "required"}})),
+            "Rule 1: may `compose.down` (tool `homelab_compose_down`) on compose project `app` \
+             on node `charlie`, its containers and the paths inside its directory.\n\
+             Rule 1: may `logs.read` (tool `homelab_logs`) on compose project `app` on node \
+             `charlie`, its containers and the paths inside its directory.\n\
+             Approval: `homelab_compose_down` is listed to this grant without the approval \
+             flag, so the client runs it without asking, whatever the tool's default.\n\
+             Approval: `homelab_logs` is listed to this grant as needing the user's approval, \
+             so the client asks before every call, whatever the tool's default."
+        );
     }
 }

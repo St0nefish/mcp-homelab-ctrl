@@ -230,6 +230,11 @@ pub fn for_tool(tool: &str) -> Option<&'static ToolOps> {
     TOOL_OPS.iter().find(|e| e.tool == tool)
 }
 
+/// The table entry of the tool performing `op`, if any tool does.
+pub fn for_op(op: &str) -> Option<&'static ToolOps> {
+    TOOL_OPS.iter().find(|e| e.ops.contains(&op))
+}
+
 /// Whether a grant with `spec` sees `tool` in its tool list and may call it:
 /// the tool has an entry, is grantable, and some allow rule lists one of its
 /// ops. Which target a call may act on is decided per call, once the target

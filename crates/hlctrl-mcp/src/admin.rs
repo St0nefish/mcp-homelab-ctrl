@@ -11,6 +11,10 @@
 //!
 //! No tool returns token material except `homelab_grant_create`, which
 //! returns the new grant's token exactly once.
+//!
+//! Once `homelab_grant_update` or `homelab_grant_revoke` has committed, the
+//! grant's live MCP sessions are sent `notifications/tools/list_changed`
+//! (`sessions.rs`); the answer says how many took it (`sessions_notified`).
 
 use std::sync::Arc;
 
@@ -486,7 +490,11 @@ impl HomelabServer {
                 .await
                 .map_err(|e| grant_err_json(&e))?;
             audit::note("grant.revoke", json!({"kind": "grant", "id": g.id}), true);
-            Ok(json!({ "grant": grant_json(&g, Utc::now()) }))
+            let notified = self.sessions.notify_and_forget(&g.id).await;
+            Ok(json!({
+                "grant": grant_json(&g, Utc::now()),
+                "sessions_notified": notified.sent,
+            }))
         }
         .await;
         result.unwrap_or_else(|e| e)
@@ -556,7 +564,11 @@ impl HomelabServer {
                        "after": {"spec": after.spec, "spec_hash": after.spec_hash}}),
                 true,
             );
-            Ok(json!({ "grant": grant_json(after, Utc::now()) }))
+            let notified = self.sessions.notify_tools_changed(&after.id).await;
+            Ok(json!({
+                "grant": grant_json(after, Utc::now()),
+                "sessions_notified": notified.sent,
+            }))
         }
         .await;
         result.unwrap_or_else(|e| e)
