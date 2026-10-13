@@ -618,6 +618,9 @@ Write a file in full, creating it if needed.
   parent's permission bits without execute (a `0755` directory gives `0644`).
 - A path under the project's `secrets/` is refused: secrets are written with
   `homelab_secret_set`.
+- A grant that gives `owner`, `group` or `mode` must also be allowed
+  `file.attrs` on the path; otherwise the call is `forbidden_by_grant`. The
+  same holds for `homelab_file_edit`.
 - A compose file of the project is validated with `docker compose config`
   on the node before the lock is taken and again under it.
 - A redacted file (existing or not) is refused as `denied`: use
@@ -2075,6 +2078,8 @@ Return one property to its inherited value (`zfs inherit`, never `-r`).
 - A `dredge:*` property is `denied` (`rule: reserved_property`).
 - Carries `_meta["anthropic/requiresUserInteraction"]: true`, as
   `homelab_dataset_set`. Tier: write. Policy key `dataset.inherit`.
+- A grant may inherit only the properties it may set (see
+  `homelab_dataset_set`); any other is `forbidden_by_grant`.
 - **Returns:** as `homelab_dataset_set`.
 
 ### `homelab_dataset_share`
@@ -2624,6 +2629,10 @@ aborts startup):
   is refused whole with `429`, a `Retry-After` header and `{"error": "rate_limited",
   "message", "retry_after"}` (both the seconds to the next minute), and
   stores nothing.
+- **Row size.** A row's `tool` and `reason` keep at most 1024 characters
+  (cut with a trailing `…`), and a `target` over 8 KiB is stored as
+  `{"truncated": true, "prefix"}` holding its first 1024 characters, so what
+  a refused call named before validation cannot make a row arbitrarily large.
 
 **Operation keys.** Every tool performs one or more `category.action`
 operations, the keys of the per-operation policy and of grant specs, and
