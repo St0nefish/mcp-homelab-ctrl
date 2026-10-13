@@ -575,6 +575,26 @@ checks, as one compare-and-swap on the SHA-256 of the stored spec that the
 caller read (`spec_hash`); the grant's next request is held to the new spec,
 since every request reads the grant from the store.
 
+**Telling live agents.** The server advertises `tools.listChanged`. A grant
+principal's `tools/list` and `tools/call` record its MCP session under the
+grant (`sessions.rs`: grant id to session peers, at most 16 per grant, dead
+peers dropped); operator sessions are never recorded. After
+`homelab_grant_update` or `homelab_grant_revoke` commits, that grant's
+recorded sessions, and only those, are sent
+`notifications/tools/list_changed`, so an agent re-lists its tools rather than
+calling ones it no longer sees; a revocation then forgets them. The
+notification is a courtesy to the client: enforcement never depends on it,
+since every request is checked against the grant as stored.
+
+**Prompts.** Three MCP prompts (`prompts.rs`), `sandbox_plan`,
+`sandbox_launch` and `sandbox_manage`, guide an operator through planning,
+minting and managing a sandbox grant. They are served only to an operator
+principal and only with a state directory; `prompts/list` and `prompts/get`
+are hand-written against the principal, like the tool handlers. A spec handed
+to `sandbox_plan` is parsed and validated by the server and rendered to plain
+language by `grants::describe`, so what the operator reviews is the server's
+reading of the spec, not the model's.
+
 **Grant enforcement.** An operator principal is unrestricted apart from the
 administration tools above (and `homelab_report_status`, which concerns a
 calling grant and so is a grant's only). A grant is enforced at one choke point, the

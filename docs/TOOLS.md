@@ -18,7 +18,8 @@ override it, §Routes and principals). Tier is `base` for reads, `write` for
 the rest, and `admin` for the administration tools. The two infra-issue tools
 are listed only when a Gitea repository is configured (§Configuration,
 *Infrastructure issues*); `homelab_report_status` only to a grant, and only
-with a state directory (§Grant status report).
+with a state directory (§Grant status report). The server also serves three
+prompts to operators (§Prompts).
 
 | Tier | Tools |
 | --- | --- |
@@ -1478,8 +1479,11 @@ in the order shown, the approval map sorted by tool, no whitespace);
   characters, no control character).
 - **Behavior:** the token stops working on its next request. Revoking a
   revoked grant changes nothing and returns it with its first revocation
-  record.
-- **Returns:** `{ "grant": <grant> }`.
+  record. After the revocation is stored, each live MCP session of the grant
+  is sent `notifications/tools/list_changed` and then forgotten (§Routes and
+  principals, *Tool-list change notifications*).
+- **Returns:** `{ "grant": <grant>, "sessions_notified": <int> }`:
+  how many of the grant's sessions took the notification.
 - **Errors:** `invalid_input`, `not_found`.
 - Carries `_meta["anthropic/requiresUserInteraction"]: true`.
 
@@ -1512,7 +1516,12 @@ in the order shown, the approval map sorted by tool, no whitespace);
   grant being unrevoked and its expiry, if it has one, being in the future
   (the update never changes the expiry, nor gives one): of two updates
   made against the same spec, one applies and the other is `spec_changed`.
-- **Returns:** `{ "grant": <grant> }`, with the new spec and `spec_hash`.
+  After the write, each live MCP session of the grant is sent
+  `notifications/tools/list_changed` (§Routes and principals, *Tool-list
+  change notifications*).
+- **Returns:** `{ "grant": <grant>, "sessions_notified": <int> }`, with the
+  new spec and `spec_hash`; `sessions_notified` is how many of the grant's
+  sessions took the notification.
 - **Errors:** `invalid_input` (malformed id or hash, the spec as for
   create), `unknown_node`, `not_found` (the grant, or a name in the spec),
   `unreachable` and the other helper errors of the lookup, `grant_inactive`
@@ -1532,6 +1541,58 @@ in the order shown, the approval map sorted by tool, no whitespace);
   principals, *Audit log*.
 - **Errors:** `invalid_input` (`since` not RFC 3339, `limit` out of range),
   `state_store_failed`.
+
+---
+
+## Prompts — operators only
+
+Three MCP prompts walk an operator through a sandbox grant
+(`crates/hlctrl-mcp/src/prompts.rs`). `prompts/list` returns them to an
+operator principal on `/mcp` when `HOMELAB_MCP_STATE_DIR` is set; to a grant
+principal, or on a server without a state directory, it returns none, and
+`prompts/get` of any prompt is JSON-RPC `invalid_params` "prompt not found".
+A prompt returns one user message of instructions; it calls no tool itself.
+Prompt arguments are strings.
+
+### `sandbox_plan`
+
+- **Args:** `goal` (required: what the sandboxed agent is to do), `spec`
+  (optional: a grant spec as JSON text, as `homelab_grant_create` takes it).
+- **Without `spec`:** instructs the model to find the exact names the goal
+  touches with the read tools, propose the smallest spec (fewest ops,
+  narrowest targets), choose `ttl_minutes` or `no_expiry`, set `approval`
+  overrides only where needed, and get this prompt again with the spec. The
+  message carries the spec's shape and the grantable tools with their
+  operation keys and target kinds, read from `TOOL_OPS`.
+- **With `spec`:** the server parses it as a grant spec, with the same
+  validation as `homelab_grant_create` (names are not looked up). A spec that
+  does not parse or validate is the prompt's error (`invalid_params`, "spec is
+  not a valid grant spec: …"). Otherwise the message embeds the spec as the
+  server read it and a plain-language rendering of it made by the server
+  (`grants::describe`), one sentence per operation of each rule naming the
+  tool that performs it and the target the rule covers, and one per approval
+  override. An operation that no tool performs, or whose tool resolves to a
+  kind of target the rule's target never covers (a `compose.restart` on a
+  `container` rule), is rendered as granting nothing.
+
+### `sandbox_launch`
+
+- **Args:** none.
+- **Message:** call `homelab_grant_create` with the approved spec; pass the
+  returned token to the devbox manager on standard input (`devbox create
+  <box-spec.yaml> --grant-token -`, as the agent-sandbox docs describe it),
+  never echoing it, writing it to a file, putting it in an argument or
+  repeating it; confirm with `homelab_grant_show` and `homelab_audit_list`;
+  report the grant's id, label and expiry, not its token.
+
+### `sandbox_manage`
+
+- **Args:** none.
+- **Message:** how to use `homelab_grant_list`, `_show`, `_extend`,
+  `_update` (with `expected_spec_hash`, reviewed through `sandbox_plan`),
+  `_revoke` and `homelab_audit_list`, and the grants' status reports; that an
+  update or a revocation notifies the grant's live sessions; that destroying
+  a devbox does not revoke its grant.
 
 ---
 
@@ -2237,8 +2298,9 @@ The grant route (§Routes and principals) reads grants from it, the admin
 tools (§Administration tools) manage them, `homelab_report_status` stores
 grants' reports in it, and every tool call and sidecar forge request is
 recorded in its audit log. Without it the admin tools and
-`homelab_report_status` are not listed, `/mcp/grant` and the sidecar
-endpoints beneath it are not mounted, and no call is audited.
+`homelab_report_status` are not listed, no prompt is listed (§Prompts),
+`/mcp/grant` and the sidecar endpoints beneath it are not mounted, and no
+call is audited.
 
 ### Routes and principals
 
@@ -2393,6 +2455,22 @@ defaults. Overrides are per tool, not per operation (`homelab_compose` covers
 `up`, `start`, `stop` and `restart` alike), and are validated when the grant
 is created (§Administration tools, `homelab_grant_create`). The flag is
 honoured by the client; whether a call is let through never depends on it.
+
+**Tool-list change notifications.** The server's `initialize` answer
+advertises `capabilities.tools.listChanged: true` (and `prompts`, §Prompts).
+Each `tools/list` and `tools/call` a grant principal makes on `/mcp/grant`
+records that request's MCP session (`Mcp-Session-Id`) under the grant
+(`crates/hlctrl-mcp/src/sessions.rs`); a request without a session id is not
+recorded, and operator sessions never are. Once `homelab_grant_update` or
+`homelab_grant_revoke` has written its change, every recorded session of that
+grant, and no other, is sent `notifications/tools/list_changed` on the
+session's standalone stream (the `GET` of the streamable HTTP transport). A
+revocation then forgets the grant's sessions; the token's next
+request is 401 as for any revoked grant. A session whose transport has
+closed, or that does not take the notification within 2 seconds, is dropped
+from the record. At most 16 sessions are recorded per grant: recording
+another drops the oldest. Extending a grant's expiry changes nothing the grant
+sees and sends nothing.
 
 **Audit log.** With `HOMELAB_MCP_STATE_DIR` set, every `tools/call`, for
 every principal, leaves one row, written by `call_tool` after the tool ran
