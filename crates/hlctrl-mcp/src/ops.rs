@@ -24,7 +24,12 @@
 //!
 //! A call may resolve to a second kind besides its tool's own
 //! ([`ToolOps::also`]): `homelab_dataset_create` resolves to the dataset it
-//! would create and, when the call names a mountpoint, to that mountpoint.
+//! would create and, when the call names a mountpoint, to that mountpoint
+//! (both are authorized). `homelab_compose` resolves to a compose project,
+//! or, when the call names `services` and no project rule covers the
+//! project, to the containers of those services (and for `up`/`start` of
+//! their dependencies), each authorized on its own: so a container rule may
+//! list its ops, and covers only calls naming its container's service.
 //! A rule may list a tool's op only if its target can cover one of the
 //! tool's kinds ([`crate::grants::GrantSpec::new`] refuses anything else).
 //!
@@ -59,7 +64,8 @@ pub struct ToolOps {
     /// What a call resolves to.
     pub target: TargetKind,
     /// A further kind a call may also resolve to, each authorized on its own
-    /// (a dataset create's mountpoint).
+    /// (a dataset create's mountpoint; the containers of the services a
+    /// compose lifecycle call names).
     pub also: Option<TargetKind>,
     /// Whether a grant may carry these ops. `false` reserves the tool to
     /// operator principals.
@@ -167,17 +173,22 @@ pub const TOOL_OPS: &[ToolOps] = &[
     entry("homelab_nodes", &["node.list"], Node, true),
     entry("homelab_check", &["compose.check"], Project, true),
     entry("homelab_logs", &["logs.read"], Container, true),
-    // Compose.
-    entry(
-        "homelab_compose",
-        &[
-            "compose.up",
-            "compose.start",
-            "compose.stop",
-            "compose.restart",
-        ],
-        Project,
-        true,
+    // Compose. A lifecycle call naming `services` acts on their containers
+    // (and, for `up`/`start`, their dependencies' containers); `down` acts
+    // on the whole project only.
+    also(
+        entry(
+            "homelab_compose",
+            &[
+                "compose.up",
+                "compose.start",
+                "compose.stop",
+                "compose.restart",
+            ],
+            Project,
+            true,
+        ),
+        Container,
     ),
     entry("homelab_compose_down", &["compose.down"], Project, true),
     // Files.
@@ -267,6 +278,14 @@ pub fn for_tool(tool: &str) -> Option<&'static ToolOps> {
 /// The table entry of the tool performing `op`, if any tool does.
 pub fn for_op(op: &str) -> Option<&'static ToolOps> {
     TOOL_OPS.iter().find(|e| e.ops.contains(&op))
+}
+
+/// Whether a call performing `op` on a compose project may instead be
+/// authorized on the containers it acts on: the ops of `homelab_compose`,
+/// whose calls can name `services`. Never `compose.down`.
+pub fn container_scopable(op: &str) -> bool {
+    for_op(op)
+        .is_some_and(|e| e.target == TargetKind::Project && e.also == Some(TargetKind::Container))
 }
 
 /// Whether a grant with `spec` sees `tool` in its tool list and may call it:
@@ -376,6 +395,36 @@ mod tests {
         assert!(!for_tool("homelab_secret_set").unwrap().grantable);
         assert!(!for_tool("homelab_secret_set").unwrap().admin);
         assert!(for_tool("homelab_nope").is_none());
+    }
+
+    /// The compose lifecycle ops may be granted on a container rule; `down`
+    /// only on a project (or node) rule.
+    #[test]
+    fn compose_lifecycle_ops_are_container_scopable_and_down_is_not() {
+        for op in [
+            "compose.up",
+            "compose.start",
+            "compose.stop",
+            "compose.restart",
+        ] {
+            assert!(container_scopable(op), "{op}");
+        }
+        for op in ["compose.down", "logs.read", "secret.list", "file.read"] {
+            assert!(!container_scopable(op), "{op}");
+        }
+        let on_container = |ops: serde_json::Value| {
+            serde_json::from_value::<crate::grants::GrantSpec>(serde_json::json!({
+                "allow": [{"ops": ops,
+                           "target": {"kind": "container", "node": "alpha",
+                                      "container": "authelia"}}]
+            }))
+        };
+        let spec = on_container(serde_json::json!(["compose.restart", "compose.up"]))
+            .expect("compose lifecycle ops on a container rule");
+        assert!(grant_sees("homelab_compose", &spec));
+        assert!(!grant_sees("homelab_compose_down", &spec));
+        let err = on_container(serde_json::json!(["compose.down"])).unwrap_err();
+        assert!(err.to_string().contains("compose.down"), "{err}");
     }
 
     /// Every dataset and snapshot op resolves to a dataset, so a `dataset`

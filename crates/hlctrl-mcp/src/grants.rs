@@ -782,7 +782,7 @@ impl Target {
     /// |-------------|---------------------------------------------------------------|
     /// | `node`      | every target on that node, every dataset included             |
     /// | `project`   | the project, its containers, and paths inside its directory  |
-    /// | `container` | that container                                                |
+    /// | `container` | that container only: never its project, a sibling container or a path |
     /// | `path`      | paths at or beneath it on that node (and in its project, if set); without a project, also mountpoints at or beneath it |
     /// | `dataset`   | that dataset and its descendants on that node                 |
     /// | `global`    | the global target only                                        |
@@ -1498,6 +1498,23 @@ pub fn describe(spec: &GrantSpec) -> String {
                 {
                     format!(
                         "Rule {n}: may `{op}` (tool `{tool}`) with a mountpoint among the {target}.",
+                        tool = e.tool,
+                    )
+                }
+                Some(e)
+                    if matches!(rule.target, Target::Container { .. })
+                        && crate::ops::container_scopable(op.as_str()) =>
+                {
+                    let dependencies = if matches!(op.as_str(), "compose.up" | "compose.start") {
+                        ", and only when every container of the dependencies those services \
+                         bring up is covered too"
+                    } else {
+                        ""
+                    };
+                    format!(
+                        "Rule {n}: may `{op}` (tool `{tool}`) on {target}: only a call naming, in \
+                         `services`, the compose services of containers such rules cover, never \
+                         the whole compose project{dependencies}.",
                         tool = e.tool,
                     )
                 }
@@ -2564,6 +2581,23 @@ mod tests {
         );
     }
 
+    /// A compose lifecycle op on a container rule says that it covers only
+    /// calls naming the container's service, and for `up` its dependencies.
+    #[test]
+    fn describe_compose_ops_on_a_container_rule() {
+        assert_eq!(
+            described(json!({"allow": [{"ops": ["compose.restart", "compose.up"],
+                "target": {"kind": "container", "node": "alpha", "container": "authelia"}}]})),
+            "Rule 1: may `compose.restart` (tool `homelab_compose`) on container `authelia` on \
+             node `alpha`: only a call naming, in `services`, the compose services of \
+             containers such rules cover, never the whole compose project.\n\
+             Rule 1: may `compose.up` (tool `homelab_compose`) on container `authelia` on node \
+             `alpha`: only a call naming, in `services`, the compose services of containers \
+             such rules cover, never the whole compose project, and only when every container \
+             of the dependencies those services bring up is covered too."
+        );
+    }
+
     #[test]
     fn describe_path_rules() {
         assert_eq!(
@@ -2633,7 +2667,11 @@ mod tests {
         assert!(e.contains("\"made.up\", which no tool performs"), "{e}");
         for (op, target) in [
             (
-                "compose.restart",
+                "compose.down",
+                json!({"kind": "container", "node": "charlie", "container": "app"}),
+            ),
+            (
+                "secret.list",
                 json!({"kind": "container", "node": "charlie", "container": "app"}),
             ),
             ("changelog.list", json!({"kind": "node", "node": "charlie"})),
