@@ -72,7 +72,7 @@ use hlctrl_core::logs::{LogsQuery, logs_of};
 use hlctrl_core::node_ops;
 use hlctrl_core::op_target::OpTarget;
 use hlctrl_core::priv_client::proto::ops::Holder;
-use hlctrl_core::priv_client::proto::zfs_ops::{Dataset, SetProp, SnapshotName};
+use hlctrl_core::priv_client::proto::zfs_ops::{Dataset, SetProp, SnapshotName, ZfsDepthN};
 use hlctrl_core::ssh::SshRunner;
 use hlctrl_core::types::ServiceMatch;
 use serde_json::{Value, json};
@@ -195,6 +195,35 @@ fn dataset_of(node: &str, dataset: &str) -> OpTarget {
         node: node.to_string(),
         dataset: dataset.to_string(),
     }
+}
+
+/// Number of `/`-separated components of a dataset name.
+fn dataset_components(name: &str) -> u32 {
+    u32::try_from(name.split('/').count()).unwrap_or(u32::MAX)
+}
+
+/// The `zfs list` depth, counted from the pool, that reaches `depth` levels
+/// below every one of `prefixes` (a grant's dataset rules on the node):
+/// `depth` itself when there are none (an operator, or a node rule). Never
+/// more than the helper's exact-depth maximum unless `depth` already is.
+fn grant_list_depth(prefixes: &[grants::DatasetPrefix], depth: u32) -> u32 {
+    let deepest = prefixes
+        .iter()
+        .map(|p| dataset_components(p.as_str()) - 1)
+        .max()
+        .unwrap_or(0);
+    deepest.saturating_add(depth).min(ZfsDepthN::MAX).max(depth)
+}
+
+/// How many levels `dataset` is below the nearest-to-the-pool of the
+/// `prefixes` covering it; `None` when none covers it.
+fn depth_below_prefix(prefixes: &[grants::DatasetPrefix], dataset: &str) -> Option<u32> {
+    let own = dataset_components(dataset);
+    prefixes
+        .iter()
+        .filter(|p| p.covers(dataset))
+        .map(|p| own - dataset_components(p.as_str()))
+        .min()
 }
 
 impl Subject for Project {
@@ -639,8 +668,44 @@ impl HomelabServer {
         guard_op: Operation,
         reason: Option<&str>,
     ) -> Result<(Inventory, Authorized<ResolvedFile>), HlError> {
+        let (inv, mut resolved) = self
+            .file_targets(
+                principal,
+                op,
+                service,
+                node,
+                std::slice::from_ref(selector),
+                guard_op,
+                reason,
+            )
+            .await?;
+        let auth = resolved.pop().expect("one target per selector");
+        Ok((inv, auth))
+    }
+
+    /// [`Self::file_target`] for several paths of one service: the service
+    /// is discovered and resolved to a project once, and every selector is
+    /// resolved under that one match and authorized for `op` on its own (an
+    /// audit note each); the `require_reason` policy of the project is then
+    /// applied once. Any refusal refuses the whole call. The targets come
+    /// back in the order of `selectors`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn file_targets(
+        &self,
+        principal: &Principal,
+        op: &'static str,
+        service: &str,
+        node: Option<&str>,
+        selectors: &[FileSelector],
+        guard_op: Operation,
+        reason: Option<&str>,
+    ) -> Result<(Inventory, Vec<Authorized<ResolvedFile>>), HlError> {
+        let selector = match selectors {
+            [one] => format!("{one:?}"),
+            many => format!("{many:?}"),
+        };
         let named = json!({"kind": "service", "service": service, "node": node,
-                           "selector": format!("{selector:?}")});
+                           "selector": selector});
         let (inv, matches, dropped) = self
             .discover(principal, op, service, node, |m| match principal {
                 Principal::Operator { .. } => true,
@@ -656,19 +721,24 @@ impl HomelabServer {
             &named,
             discovery::resolve_target(matches, node),
         )?;
-        let resolved = resolve_file_matched(
-            self.runner.as_ref(),
-            &inv,
-            &self.cfg,
-            matched,
-            selector,
-            guard_op,
-        )
-        .await;
-        let resolved = self.conceal(principal, op, &named, resolved)?;
-        let auth = self.authorize(principal, op, resolved)?;
-        self.enforce_policy(op, Some(auth.project.as_str()), reason)?;
-        Ok((inv, auth))
+        let mut targets = Vec::with_capacity(selectors.len());
+        for selector in selectors {
+            let resolved = resolve_file_matched(
+                self.runner.as_ref(),
+                &inv,
+                &self.cfg,
+                matched.clone(),
+                selector,
+                guard_op,
+            )
+            .await;
+            let resolved = self.conceal(principal, op, &named, resolved)?;
+            targets.push(self.authorize(principal, op, resolved)?);
+        }
+        if let Some(first) = targets.first() {
+            self.enforce_policy(op, Some(first.project.as_str()), reason)?;
+        }
+        Ok((inv, targets))
     }
 
     /// A write that also gives owner, group or mode (`attrs`) changes
@@ -1463,7 +1533,8 @@ impl HomelabServer {
     /// A rule covering the node shows everything on it; a grant with only
     /// dataset rules there sees only the datasets they cover, grouped by
     /// pool with the pool's name alone: no pool sizes, health or hidden
-    /// counts.
+    /// counts. For such a grant `depth` counts from each covered prefix
+    /// (the prefix is level 0), not from the pool.
     pub(crate) async fn dataset_listing(
         &self,
         gate: &ListGate,
@@ -1519,13 +1590,27 @@ impl HomelabServer {
             None => true,
             Some(g) => g.spec.covers_node(op, &target_node),
         };
+        // A grant with only dataset rules on the node counts `depth` from
+        // each covered prefix, so the pool is listed deep enough to reach
+        // them; the filter below keeps what is within `depth` of one.
+        let prefixes: Vec<grants::DatasetPrefix> = match gate.grant() {
+            Some(g) if !node_wide => g
+                .spec
+                .dataset_prefixes(op, &target_node)
+                .into_iter()
+                .filter(|p| pool.is_none_or(|pool| p.pool() == pool))
+                .cloned()
+                .collect(),
+            _ => Vec::new(),
+        };
+        let list_depth = grant_list_depth(&prefixes, depth);
 
         let report = report::build_storage_report(
             std::sync::Arc::clone(&self.runner),
             &inv,
             &self.cfg,
             Some(&target_node),
-            depth,
+            list_depth,
         )
         .await;
         let mut volume = self
@@ -1585,7 +1670,10 @@ impl HomelabServer {
                         let datasets: Vec<&report::ZfsDatasetReport> = p
                             .datasets
                             .iter()
-                            .filter(|d| gate.keep(&dataset_of(&target_node, &d.name)))
+                            .filter(|d| match depth_below_prefix(&prefixes, &d.name) {
+                                Some(below) if below > depth => false,
+                                _ => gate.keep(&dataset_of(&target_node, &d.name)),
+                            })
                             .collect();
                         (!datasets.is_empty())
                             .then(|| json!({"name": p.name, "datasets": datasets}))

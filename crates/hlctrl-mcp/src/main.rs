@@ -2407,22 +2407,31 @@ impl HomelabServer {
         Parameters(p): Parameters<FileRenameParams>,
     ) -> Json<ToolOutput> {
         const OP: &str = "file.rename";
-        let reason = p.reason.as_deref();
-        let (inv, from) = match self
-            .mutation_target(OP, &p.service, p.node.as_deref(), &p.from, reason)
+        // The service is resolved once and both sides resolve under that one
+        // match, so they cannot name different nodes or projects; a grant
+        // must cover both.
+        let targets = async {
+            self.file_targets(
+                &Self::caller()?,
+                OP,
+                &p.service,
+                p.node.as_deref(),
+                &[
+                    FileSelector::Relative(p.from.clone()),
+                    FileSelector::Relative(p.to.clone()),
+                ],
+                Operation::Mutate,
+                p.reason.as_deref(),
+            )
             .await
-        {
-            Ok(t) => t,
-            Err(e) => return Json(ToolOutput::err(&e)),
-        };
-        // The destination resolves on the node `from` resolved to, so the two
-        // sides cannot name different nodes or projects; a grant must cover
-        // both.
-        let to = match self
-            .mutation_target(OP, &p.service, Some(&from.node), &p.to, reason)
-            .await
-        {
-            Ok((_, to)) => to,
+        }
+        .await;
+        let (inv, from, to) = match targets {
+            Ok((inv, mut sides)) => {
+                let to = sides.pop().expect("a target per side");
+                let from = sides.pop().expect("a target per side");
+                (inv, from, to)
+            }
             Err(e) => return Json(ToolOutput::err(&e)),
         };
         let holder = write_holder(HolderTool::Mcp, "file.rename", p.reason.as_deref());
@@ -8363,6 +8372,8 @@ nodes:
             );
             assert_eq!(n.helper.sessions().len(), 1);
             assert_eq!(n.helper.sessions()[0].params.holder.op, "file.rename");
+            // The service is discovered once for both sides.
+            assert_eq!(n.helper.calls_of(Method::DockerPs).len(), 1);
 
             std::fs::write(n.app("conf/c.yml"), "c\n").unwrap();
             let Json(out) = n
@@ -10244,6 +10255,59 @@ nodes:
             assert_eq!(n.helper.calls_of(Method::FileRead).len(), reads_before);
         }
 
+        /// A grant's rename resolves the service once and must cover both
+        /// sides: a destination outside its path rule is the one refusal,
+        /// and nothing is locked or moved.
+        #[tokio::test]
+        async fn a_grant_rename_needs_both_sides_and_resolves_once() {
+            let Some(n) = FileNode::writable(
+                |app| {
+                    for d in ["conf", "conf2"] {
+                        std::fs::create_dir(app.join(d)).unwrap();
+                    }
+                    std::fs::write(app.join("conf/a.yml"), "a: 1\n").unwrap();
+                },
+                "",
+            ) else {
+                return;
+            };
+            let conf = n.app("conf").display().to_string();
+            let spec = json!({"allow": [{"ops": ["file.rename"],
+                "target": {"kind": "path", "node": "charlie", "path": conf}}]});
+            let mv = |from: &str, to: &str| {
+                Parameters(FileRenameParams {
+                    service: "myapp".into(),
+                    node: Some("charlie".into()),
+                    from: from.into(),
+                    to: to.into(),
+                    reason: None,
+                })
+            };
+
+            let Json(out) = principal::scope(
+                grant(spec.clone()),
+                n.server
+                    .homelab_file_rename(mv("conf/a.yml", "conf2/a.yml")),
+            )
+            .await;
+            assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
+            assert!(out.0.get("target").is_none(), "{}", out.0);
+            assert_eq!(n.helper.calls_of(Method::DockerPs).len(), 1);
+            assert!(n.helper.calls_of(Method::FileRename).is_empty());
+            assert!(n.helper.sessions().is_empty());
+            assert!(n.app("conf/a.yml").exists());
+            assert!(!n.app("conf2/a.yml").exists());
+
+            let Json(out) = principal::scope(
+                grant(spec),
+                n.server.homelab_file_rename(mv("conf/a.yml", "conf/b.yml")),
+            )
+            .await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
+            assert_eq!(n.helper.calls_of(Method::DockerPs).len(), 2);
+            assert!(n.app("conf/b.yml").exists());
+        }
+
         // ---- through the MCP service ----------------------------------------
 
         /// POST one JSON-RPC request to `path` with a bearer `token`.
@@ -11990,17 +12054,19 @@ nodes:
             "scratch/test",
             "scratch/test/devbox-a",
             "scratch/test/devbox-a/data",
+            "scratch/test/devbox-a/data/cache",
             "scratch/test/devbox-a2",
         ];
 
         /// A ZFS node `charlie` with pool `scratch`, listing `DEVBOX_DATASETS`
-        /// (the rows at or beneath the listed root), whose `zfs.set`,
+        /// (the rows at or beneath the listed root, to the requested
+        /// depth), whose `zfs.set`,
         /// `zfs.create` and `zfs.destroy_snapshot` succeed.
         fn devbox_node() -> (tempfile::TempDir, HomelabServer, FakeHelper) {
             use hlctrl_priv::proto::zfs_ops::{
-                DatasetRow, DatasetType, Pool, PoolsResult, PropChangeResult, PropValue, SetProp,
-                ZfsCreate, ZfsCreateResult, ZfsDestroySnapshot, ZfsList, ZfsListResult, ZfsPools,
-                ZfsSet,
+                DatasetRow, DatasetType, ListDepth, Pool, PoolsResult, PropChangeResult, PropValue,
+                SetProp, ZfsCreate, ZfsCreateResult, ZfsDestroySnapshot, ZfsList, ZfsListResult,
+                ZfsPools, ZfsSet,
             };
             let h = FakeHelper::new();
             h.with_policy(node_policy("/scratch/docker", &["scratch/*"], &[]));
@@ -12020,9 +12086,15 @@ nodes:
             });
             h.on::<ZfsList, _>(|p| {
                 let root = p.root.to_string();
+                let max_below = match p.depth {
+                    ListDepth::Exact(d) => d.get() as usize,
+                    ListDepth::Recursive => usize::MAX,
+                };
+                let below = |n: &str| n.split('/').count() - root.split('/').count();
                 let rows: Vec<DatasetRow> = DEVBOX_DATASETS
                     .iter()
                     .filter(|n| **n == root || n.starts_with(&format!("{root}/")))
+                    .filter(|n| below(n) <= max_below)
                     .map(|n| DatasetRow {
                         name: n.to_string(),
                         kind: Some(DatasetType::Filesystem),
@@ -12287,7 +12359,11 @@ nodes:
             .await;
             assert_eq!(
                 names(&out.0),
-                ["scratch/test/devbox-a", "scratch/test/devbox-a/data"],
+                [
+                    "scratch/test/devbox-a",
+                    "scratch/test/devbox-a/data",
+                    "scratch/test/devbox-a/data/cache"
+                ],
                 "{}",
                 out.0
             );
@@ -12311,6 +12387,92 @@ nodes:
             assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
             assert!(out.0.get("target").is_none(), "{}", out.0);
             assert_eq!(h.calls().len(), asked);
+        }
+
+        /// For a grant with only dataset rules on the node, `depth` counts
+        /// from the covered prefix: the default shows the prefix and its
+        /// direct children, a deeper request more, and a sibling sharing the
+        /// prefix's spelling never appears; the pool carries its name alone.
+        #[tokio::test]
+        async fn dataset_list_depth_counts_from_a_grants_prefix() {
+            let (_d, server, h) = devbox_node();
+            let list = |depth: Option<u32>| {
+                Parameters(DatasetListParams {
+                    node: Some("charlie".into()),
+                    pool: None,
+                    depth,
+                })
+            };
+            let names = |out: &Value| -> Vec<String> {
+                out["pools"]
+                    .as_array()
+                    .unwrap_or_else(|| panic!("{out}"))
+                    .iter()
+                    .flat_map(|p| p["datasets"].as_array().unwrap().clone())
+                    .map(|d| d["name"].as_str().unwrap().to_string())
+                    .collect()
+            };
+            let call = |depth| {
+                principal::scope(
+                    grant(devbox_a(&["dataset.list"])),
+                    server.homelab_dataset_list(list(depth)),
+                )
+            };
+
+            let Json(out) = call(None).await;
+            assert_eq!(
+                names(&out.0),
+                ["scratch/test/devbox-a", "scratch/test/devbox-a/data"],
+                "{}",
+                out.0
+            );
+            let pool = &out.0["pools"][0];
+            assert_eq!(
+                pool.as_object()
+                    .unwrap()
+                    .keys()
+                    .map(String::as_str)
+                    .collect::<std::collections::BTreeSet<_>>(),
+                std::collections::BTreeSet::from(["datasets", "name"]),
+                "{}",
+                out.0
+            );
+            assert!(out.0.get("hidden_pools").is_none(), "{}", out.0);
+
+            let Json(out) = call(Some(0)).await;
+            assert_eq!(names(&out.0), ["scratch/test/devbox-a"], "{}", out.0);
+
+            let Json(out) = call(Some(2)).await;
+            assert_eq!(
+                names(&out.0),
+                [
+                    "scratch/test/devbox-a",
+                    "scratch/test/devbox-a/data",
+                    "scratch/test/devbox-a/data/cache"
+                ],
+                "{}",
+                out.0
+            );
+
+            // The pool was listed deep enough to reach the prefix's level
+            // plus the requested depth.
+            let depths: Vec<_> = h
+                .calls_of(Method::ZfsList)
+                .iter()
+                .map(|c| c.params["depth"].clone())
+                .collect();
+            assert_eq!(
+                depths,
+                [
+                    json!({"exact": 3}),
+                    json!({"exact": 2}),
+                    json!({"exact": 4})
+                ]
+            );
+
+            // An operator's depth still counts from the pool.
+            let Json(out) = server.homelab_dataset_list(list(None)).await;
+            assert_eq!(names(&out.0), ["scratch/test"], "{}", out.0);
         }
 
         /// A dataset rule's prefix must name a dataset the node lists, exactly.

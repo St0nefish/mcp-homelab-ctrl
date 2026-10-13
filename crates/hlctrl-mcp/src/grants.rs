@@ -728,6 +728,16 @@ impl GrantSpec {
             .collect()
     }
 
+    /// The prefixes of the dataset rules listing `op` on `node`.
+    pub fn dataset_prefixes(&self, op: &str, node: &str) -> Vec<&DatasetPrefix> {
+        self.rules_for(op)
+            .filter_map(|r| match &r.target {
+                Target::Dataset { node: n, prefix } if n.as_str() == node => Some(prefix),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Whether some rule listing `op` covers the whole of `node` (a node
     /// rule), rather than only some of what is on it.
     pub fn covers_node(&self, op: &str, node: &str) -> bool {
