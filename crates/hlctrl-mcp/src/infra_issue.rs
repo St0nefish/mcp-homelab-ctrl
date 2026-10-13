@@ -932,17 +932,19 @@ impl GiteaClient {
         if let Some(body) = body {
             req = req.json(body);
         }
+        // The causes are kept without their URL: it names the configured
+        // instance, which the envelope would otherwise hand to the caller.
         let resp = req.send().await.map_err(|source| GiteaError::Unreachable {
             method: method.clone(),
             path: path.to_string(),
-            source,
+            source: source.without_url(),
         })?;
         let status = resp.status();
         if status.is_success() {
             return resp.json().await.map_err(|source| GiteaError::Response {
                 method,
                 path: path.to_string(),
-                source,
+                source: source.without_url(),
             });
         }
         match status {

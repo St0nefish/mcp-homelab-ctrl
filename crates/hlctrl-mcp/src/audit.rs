@@ -518,7 +518,36 @@ pub struct RateLimited {
 const INSERT: &str = "INSERT INTO audit (at, principal_kind, principal, grant_id, tool, op, \
                       target, decision, reason) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)";
 
+/// Most characters of a caller-supplied text (a tool name, a refusal's reason)
+/// one row keeps.
+const MAX_TEXT_CHARS: usize = 1024;
+/// Most bytes of a row's `target` JSON; a longer one is stored as a
+/// `truncated` stub carrying its first [`MAX_TEXT_CHARS`] characters.
+const MAX_TARGET_BYTES: usize = 8 * 1024;
+
+/// `s` cut to [`MAX_TEXT_CHARS`] characters. A refused call records what the
+/// caller named before any validation, so a row's size is otherwise the
+/// caller's to choose; the count of rows is capped, the size of each is not.
+fn clipped(s: &str) -> std::borrow::Cow<'_, str> {
+    match s.char_indices().nth(MAX_TEXT_CHARS) {
+        Some((end, _)) => std::borrow::Cow::Owned(format!("{}…", &s[..end])),
+        None => std::borrow::Cow::Borrowed(s),
+    }
+}
+
+/// The `target` column: the JSON text, or when it is over
+/// [`MAX_TARGET_BYTES`] a valid stub holding its beginning.
+fn target_text(target: &Value) -> String {
+    let text = target.to_string();
+    if text.len() <= MAX_TARGET_BYTES {
+        return text;
+    }
+    json!({"truncated": true, "prefix": clipped(&text)}).to_string()
+}
+
 fn insert(tx: &rusqlite::Connection, r: &AuditRecord) -> rusqlite::Result<()> {
+    let tool = clipped(&r.tool);
+    let reason = r.reason.as_deref().map(clipped);
     tx.execute(
         INSERT,
         params![
@@ -526,11 +555,11 @@ fn insert(tx: &rusqlite::Connection, r: &AuditRecord) -> rusqlite::Result<()> {
             r.principal_kind.as_str(),
             r.principal,
             r.grant_id,
-            r.tool,
+            &*tool,
             r.op,
-            r.target.as_ref().map(Value::to_string),
+            r.target.as_ref().map(target_text),
             r.decision.as_str(),
-            r.reason,
+            reason.as_deref(),
         ],
     )?;
     Ok(())
@@ -1057,6 +1086,24 @@ mod tests {
     use super::*;
     use crate::grants::{Grant, GrantId, GrantLabel};
     use crate::principal::OperatorCredential;
+
+    /// What a refused call named is cut before it is stored: the text to
+    /// 1024 characters, an oversized target to a stub that is still JSON.
+    #[test]
+    fn a_rows_caller_supplied_text_is_bounded() {
+        assert_eq!(clipped("short"), "short");
+        let long = "é".repeat(MAX_TEXT_CHARS + 50);
+        let cut = clipped(&long);
+        assert_eq!(cut.chars().count(), MAX_TEXT_CHARS + 1);
+        assert!(cut.ends_with('…'));
+
+        let small = json!({"kind": "service", "service": "jellyfin"});
+        assert_eq!(target_text(&small), small.to_string());
+        let big = json!({"kind": "service", "service": "x".repeat(MAX_TARGET_BYTES)});
+        let stub: Value = serde_json::from_str(&target_text(&big)).expect("still JSON");
+        assert_eq!(stub["truncated"], true);
+        assert!(stub["prefix"].as_str().unwrap().chars().count() <= MAX_TEXT_CHARS + 1);
+    }
 
     fn grant() -> Principal {
         let now = Utc::now();

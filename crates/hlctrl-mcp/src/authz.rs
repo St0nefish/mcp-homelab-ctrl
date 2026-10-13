@@ -671,6 +671,23 @@ impl HomelabServer {
         Ok((inv, auth))
     }
 
+    /// A write that also gives owner, group or mode (`attrs`) changes
+    /// attributes too, so the same path must be covered for `file.attrs`: a
+    /// grant listing only `file.edit` or `file.write` cannot chown or chmod
+    /// through them.
+    pub(crate) fn authorize_attrs(
+        &self,
+        principal: &Principal,
+        written: &Authorized<ResolvedFile>,
+        attrs: &AttrRequest,
+    ) -> Result<(), HlError> {
+        if attrs.is_empty() {
+            return Ok(());
+        }
+        self.authorize(principal, "file.attrs", ResolvedFile::clone(written))
+            .map(|_| ())
+    }
+
     // ---- datasets ----------------------------------------------------------
 
     /// The node `pool` is on. An operator's (`candidates` `None`) is resolved
@@ -696,16 +713,21 @@ impl HomelabServer {
             };
         };
         let mut hits = Vec::new();
+        // A candidate that could not be asked keeps its error: a node of the
+        // grant's own that is down is `unreachable`, not "the pool is not
+        // here".
+        let mut unreachable = None;
         for n in candidates {
-            if resolve::resolve_pool_on_node(inv, &self.runner, user, Some(n), pool)
-                .await
-                .is_ok()
-            {
-                hits.push(n.clone());
+            match resolve::resolve_pool_on_node(inv, &self.runner, user, Some(n), pool).await {
+                Ok(_) => hits.push(n.clone()),
+                Err(e @ HlError::Unreachable { .. }) => unreachable = Some(e),
+                Err(_) => {}
             }
         }
         match hits.len() {
-            0 => Err(self.refuse(op, named.clone(), "pool on none of the grant's nodes")),
+            0 => Err(unreachable.unwrap_or_else(|| {
+                self.refuse(op, named.clone(), "pool on none of the grant's nodes")
+            })),
             1 => Ok(hits.remove(0)),
             _ => Err(HlError::InvalidInput {
                 message: format!(
@@ -1398,8 +1420,9 @@ impl HomelabServer {
         let named = json!({"kind": "service", "service": service, "node": node});
         let scope = self.list_scope(gate, node, &named)?;
         let targets = {
-            let _guard = self.state_guard.read().await;
-            let inv = Inventory::load(&self.cfg.inventory_path())?;
+            // The inventory is read under the data guard, which is released
+            // before any node is asked.
+            let inv = self.load_inventory().await?;
             let found = discovery::which_scoped(
                 self.runner.as_ref(),
                 &inv,

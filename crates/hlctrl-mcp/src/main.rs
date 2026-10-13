@@ -1961,6 +1961,9 @@ impl HomelabServer {
             Ok(t) => t,
             Err(e) => return Json(ToolOutput::err(&e)),
         };
+        if let Err(e) = self.authorize_attrs(&principal, &resolved, &attrs) {
+            return Json(ToolOutput::err(&e));
+        }
         // A redacted file is edited as it was read — masked — and secrets
         // cannot be touched by an edit; see `apply_edits_redacted`.
         let prepared = match self.prepare_edit_of(&resolved, &p.read_sha256, &edit).await {
@@ -2022,6 +2025,9 @@ impl HomelabServer {
             Ok(t) => t,
             Err(e) => return Json(ToolOutput::err(&e)),
         };
+        if let Err(e) = self.authorize_attrs(&principal, &resolved, &attrs) {
+            return Json(ToolOutput::err(&e));
+        }
         // A whole-file write of a redacted file would have to carry every
         // secret the agent was never shown; refuse it outright.
         if resolved.redaction.is_some() {
@@ -2552,6 +2558,15 @@ impl HomelabServer {
             let dataset = zfs_mutate::parse_dataset(&p.dataset)?;
             let prop = zfs_mutate::parse_prop(&p.prop)?;
             let principal = Self::caller()?;
+            // Returning a property to its inherited value changes it as much
+            // as setting it does, so a grant is held to the same properties.
+            if matches!(principal, Principal::Grant(_)) && !authz::grant_may_set(&prop) {
+                return Err(self.refuse(
+                    OP,
+                    json!({"kind": "dataset", "dataset": dataset.to_string(), "prop": p.prop}),
+                    format!("property {} is not settable by a grant", prop.as_str()),
+                ));
+            }
             let auth = self
                 .dataset_target(&principal, OP, &dataset.to_string(), p.node.as_deref())
                 .await?;
