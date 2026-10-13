@@ -33,10 +33,28 @@ controller and a node.
 
 **Client-side approval prompts are not a boundary the server can rely on in
 general.** The server cannot observe whether one occurred, and a prompt
-displays the agent's arguments rather than resolved consequences. Ten tools are
-a deliberate exception (§6): for them the client prompt is the **only** thing
+displays the agent's arguments rather than resolved consequences. Thirteen
+tools are a deliberate exception (§6): for them the client prompt is the **only** thing
 keeping a human in the loop. Every other control in this document is enforced
 server-side (controller or helper) and assumes no prompt occurred.
+
+**Grant principals narrow the caller, not the operation set.** A grant token
+(`/mcp/grant`, DESIGN.md §6.1) restricts a caller to the operations and
+resolved targets its spec lists. The check runs on the controller, after a
+tool resolved its arguments and before it acts; a grant name is matched
+exactly, a path component-wise after the helper resolved it and the path
+guard cleared it, and a dataset component-wise (descendants included) after
+the node's helper listed it under exactly that name. The dataset, snapshot
+and file operations, the destructive ones included, can each be granted on a
+single dataset (and its descendants) or path rather than a whole node; a node
+rule grants one on everything on the node, and only explicitly. The helper
+knows nothing of grants: every control below still applies to a grant's
+calls unchanged, and a grant can do no more on a target than the same
+operation could for the operator. Grants are minted, revoked and updated
+only by an operator holding the OAuth scope `hlctrl:admin`, every
+tool call (operator or grant) leaves an audit row with its resolved target and
+decision, and a grant's spec can switch the §6 approval flag off or on per tool
+for that grant.
 
 **Not defended against:**
 
@@ -336,7 +354,7 @@ cannot shorten a TTL.
 Approval is **client-enforced**, not a server-side gate. The MCP client keeps
 the operator in the loop by honouring
 `_meta["anthropic/requiresUserInteraction"]: true` on the tools whose effect
-warrants it. The set is exactly ten tools, pinned by the test
+warrants it. By default the set is exactly fourteen tools, pinned by the test
 `only_the_destructive_tools_require_user_interaction`
 (`crates/hlctrl-mcp/src/main.rs`), which asserts the flag on the generated tool
 list:
@@ -353,6 +371,20 @@ list:
 | `homelab_dir_remove` | removes a directory |
 | `homelab_dataset_set` | changes dataset properties |
 | `homelab_dataset_inherit` | changes dataset properties |
+| `homelab_grant_create` | mints a credential |
+| `homelab_grant_revoke` | ends a credential |
+| `homelab_grant_extend` | prolongs a credential |
+| `homelab_grant_update` | changes what a credential allows |
+
+**Per-grant overrides.** The operator's tool list always carries these
+defaults. The list served to a grant applies the grant spec's `approval` map:
+`required` adds the flag to a tool, `not_required` removes it (DESIGN.md §6.2,
+TOOLS.md *Routes and principals*). The operator chooses the map when minting
+the grant (`homelab_grant_create`, itself flagged) or replaces the spec
+(`homelab_grant_update`, flagged too); its keys must be tools the
+grant can call. A grant whose map removes the flag from a destructive tool
+runs that tool with no human in the loop, bounded only by its spec and the
+server- and helper-side controls of this document.
 
 `homelab_compose` does not accept `down`; the verb has its own tool so it can
 carry the flag on its own. In Claude Code v2.1.199+ the flag prompts on every
@@ -1002,10 +1034,13 @@ unless marked unverified.
 | Pre-operation snapshots | Done for the file tools and `homelab_secret_set` (`files::snapshot::capture_pre_write`): fail-closed, `Ok(None)` only when there is nothing to snapshot. Not taken for dataset operations, `homelab_compose` or `homelab_compose_down`. No `RecoveryProof` type exists. `fs-dredge` lives in a separate repo. |
 | Operation catalogue | Helper side: done, a closed enum with typed params and results. Tools are hand-written over the catalogue (§4.4); there is no generated surface and no `OpClass`/`DataFlow` type: the classes in §4.1 are documentation. `homelab_compose` resolves `service` through discovery and takes `operation` as an enum. |
 | Attribute validation | Done. Owner, group and mode are validated types (`Account`, `ModeBits`); setuid is refused on every kind, setgid and sticky on non-directories; numeric ids and names are accepted. |
-| Approval | Client-enforced only: ten tools carry `requiresUserInteraction` (§6), pinned by a test. The server holds no approval credential. `require_reason` is server-enforced (`policy.rs`). `PlanHash` binding and atomic consumption are not implemented. |
+| Approval | Client-enforced only: fourteen tools carry `requiresUserInteraction` by default (§6), pinned by a test; a grant's `approval` map overrides it per tool in the list served to that grant (`advertise_approval`, tested through the MCP service). The server holds no approval credential. `require_reason` is server-enforced (`policy.rs`). `PlanHash` binding and atomic consumption are not implemented. |
 | Dataset destroy | Done for ZFS: preflight (eleven blocker kinds), re-verification under a destroy-set lock session, `-R` never emitted, no pre-operation snapshot. Helper behaviour covered by the VM suite (`integration/`); **unverified against live nodes**: NFS state keeps a superblock busy for `zfs unmount`; what `unlock_filesystem` releases on other kernels; `mount_covered` false-positive behaviour on a real host mount table; that OpenZFS's "not currently mounted" stderr wording is the line the tolerance matches. |
 | Node-helper mutations | Done. `homelab_file_remove`, `_dir_remove`, `_file_rename`, `homelab_dataset_create`, `_set`, `_inherit`, `_share`, `_rollback`, `homelab_snapshot_destroy`, `homelab_docker_image_prune`, plus read-only `homelab_docker_image_ls`, `_docker_df`, `_lock_status`. Dataset properties are limited to the helper's settable set; `dredge:` is reserved. |
 | Hold-based pinning | Partial. `zfs.holds` is read and `zfs.release` is issued by the dataset destroy for a hold the caller named. Nothing places a hold. |
+| Grant principals | Done (enforcement and administration). `/mcp/grant` admits only active grant tokens. `tools/list` and `tools/call` (hand-written `ServerHandler` for `HomelabServer`) hide and refuse the tools a grant has no operation for; every tool authorizes its RESOLVED target (`hlctrl_core::op_target::OpTarget`) through `HomelabServer::authorize` before acting, failing `HlError::ForbiddenByGrant`; grant names resolve exactly (`discovery::NameMatch::Exact`); list tools filter per item. Dataset and snapshot tools resolve the dataset against the node's own listing (`fs::resolve::lookup_dataset`) before authorizing it, so a `dataset` rule (component-wise prefix, descendants included) scopes every dataset op, destroy included; `homelab_dataset_list` filters per dataset. `homelab_grant_create`, `_list`, `_show`, `_revoke`, `_extend`, `_update` (`crates/hlctrl-mcp/src/admin.rs`) are served only to an operator with OAuth scope `hlctrl:admin`; create checks every node, project, container and dataset of the spec exists and returns the token once; update replaces an active grant's whole spec after the same checks, compare-and-swap on the stored spec's SHA-256 in one conditional `UPDATE`, audited with the spec before and after. Covered by unit tests and the in-process MCP service; no VM test exercises a grant against a real node. |
+| Audit log | Done. One row per `tools/call` for every principal, written by `call_tool` from the decisions `authorize` noted (`crates/hlctrl-mcp/src/audit.rs`); one per sidecar forge-request line (`POST /sandbox-agent/log`). Read with `homelab_audit_list`. A failed write is logged with a running count and does not fail the call. Requires `HOMELAB_MCP_STATE_DIR`; without it nothing is audited. |
+| Policy keyed on the resolved project | Done. `require_reason` per-project overrides are looked up under the project discovery or the helper resolved, never the caller's `service` string, in every tool including `run_compose`. |
 | Self-target refusal | Done. `run_compose` returns `HlError::SelfTarget` for the configured self project on the self node, before any helper call. Inert until `HLCTRL_MCP_SELF_PROJECT` and `HLCTRL_MCP_SELF_NODE` are set; the `hlctrl` CLI is not guarded. |
 | Program paths on live nodes | **Unverified** on charlie, alpha, delta and bravo: the compiled-in candidate paths and the docker compose plugin location for root. The VM suite verifies them on an Ubuntu guest only. |
 | Archived deploy tool | `archive/hlctrl-deploy` is not a workspace member; nothing in this contract depends on it. |

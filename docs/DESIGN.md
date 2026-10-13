@@ -483,9 +483,11 @@ Full spec for both surfaces in [`TOOLS.md`](TOOLS.md).
 
 ### 6.1 Base auth (whole server)
 
-Every route is authed **except three deliberate exceptions**: `GET /healthz`
-(an unauthenticated liveness probe — TOOLS.md's Configuration section),
-`POST /webhook/gitea` (authenticates by HMAC signature instead — §3.1), and,
+Every route is behind the operator auth layer **except five deliberate
+exceptions**: `GET /healthz` (an unauthenticated liveness probe — TOOLS.md's
+Configuration section), `POST /webhook/gitea` (authenticates by HMAC signature
+instead — §3.1), `/mcp/grant` and `POST /sandbox-agent/log` (authenticate
+grant tokens themselves — below), and,
 only when OAuth is configured, the RFC 9728
 `/.well-known/oauth-protected-resource` metadata routes, plus a second path
 derived from `HOMELAB_MCP_OAUTH_RESOURCE`'s path, e.g. `.../mcp` (a client fetches
@@ -494,7 +496,8 @@ credential). Everything else is gated: connect, all reads (§5.2), and every
 write (§5.3). The credential is an OAuth access token issued by the identity provider (Authelia) and
 sent as `Authorization: Bearer` (or, transitionally, the static token); the
 write surface additionally carries the client-enforced approval prompt of §6.2
-for ten of its tools. Never per-call, never in the transcript.
+for ten of its tools, and three administration tools carry it too. Never
+per-call, never in the transcript.
 
 **OAuth 2.1 is the primary mechanism; the static token is transitional.**
 When the `HOMELAB_MCP_OAUTH_*` variables are configured (see TOOLS.md's
@@ -510,6 +513,72 @@ OAuth requests are refused (401) until the keys have loaded. Design rationale
 and the provider-specific behaviour (which value the provider puts in `aud`,
 issuer byte-exactness, Authelia's client requirements) live in [`mcp-oauth-design.md`](mcp-oauth-design.md).
 
+**Principals and the grant route.** Every MCP request carries a principal
+(`crates/hlctrl-mcp/src/principal.rs`). On `/mcp` it is the **operator**: an
+OAuth caller with the token's `sub` and scopes, or a static-token (or, with no
+auth configured, unauthenticated) caller with no subject and no scope. A grant
+token (`hlg_…`, minted and stored by `grants.rs` in the state database) is
+refused on `/mcp` and admitted only on `/mcp/grant`, which is mounted when
+`HOMELAB_MCP_STATE_DIR` is set, verifies the token against that database on
+every request (expiry and revocation included), and admits nothing else. Its
+principal is the **grant**. The two routes run separate MCP services with
+separate session managers. Every tool maps to operation keys and a target kind
+(`ops.rs`, `TOOL_OPS`), the vocabulary grant specs are written in.
+
+**Administration and `hlctrl:admin`.** Grants are minted, listed, shown,
+revoked, extended and updated, and the audit log read, by the administration
+tools (`homelab_grant_create`, `_list`, `_show`, `_revoke`, `_extend`,
+`_update`, `homelab_audit_list`; `admin.rs`). They exist only with
+`HOMELAB_MCP_STATE_DIR` and only for an operator whose OAuth access token
+carries the scope `hlctrl:admin`; that is the server's one per-tool scope. The
+static token and the unauthenticated mode carry no scope and so can never
+administer grants. No administration op is grantable. `homelab_grant_create`
+checks that every node, project, container and dataset a spec names exists at
+that moment (inventory and the node's helper, exact names), and is the only
+place a token is ever returned. `homelab_grant_update` replaces an active
+grant's whole spec in place (same id, token and expiry), after the same
+checks, as one compare-and-swap on the SHA-256 of the stored spec that the
+caller read (`spec_hash`); the grant's next request is held to the new spec,
+since every request reads the grant from the store.
+
+**Grant enforcement.** An operator principal is unrestricted apart from the
+administration tools above. A grant is enforced at one choke point, the
+server's hand-written `tools/list` and `tools/call` (`ServerHandler` for
+`HomelabServer`):
+
+- `tools/list` shows a grant only the grantable tools whose operation keys one
+  of its allow rules lists, and `tools/call` refuses any other tool as unknown
+  before it runs. The list is built per request, and a grant's `approval` map
+  sets or clears each listed tool's approval flag (§6.2).
+- `tools/call` runs the tool with the principal in scope. Each tool resolves
+  its arguments first, then calls `HomelabServer::authorize(principal, op,
+  target)` on what resolution produced (an `OpTarget`, `hlctrl-core`
+  `op_target.rs`: project, container, path, dataset, node or global), then
+  acts. A refusal is `forbidden_by_grant` carrying the op and the resolved
+  target; resolution is read-only, so nothing has changed. A path is matched
+  against a rule component-wise, after the helper resolved it, containment and
+  the path guard cleared it. A dataset is resolved against the datasets its
+  node lists (`fs::resolve::lookup_dataset`; for a create, the parent) and
+  matched against a `dataset` rule's prefix component-wise, descendants
+  included; a `node` rule covers every dataset on its node.
+- A grant's names are matched exactly (`discovery::NameMatch::Exact`): a
+  substring never resolves to a project it was not granted. List tools drop,
+  per item, what the grant may not see.
+
+The `require_reason` policy is keyed on the resolved compose project for every
+principal, so a caller's alias for a service cannot slip a per-project
+override. Route, header, coverage and table detail: TOOLS.md, Configuration,
+*Routes and principals*.
+
+**Audit.** With the state directory set, `tools/call` writes one audit row per
+call for every principal (`audit.rs`): the principal (operator name, or grant
+id and label), the tool, the op keys and resolved target taken from the
+`authorize` decisions the tool made, allow or deny, and the reason for a
+denial. A sandbox's sidecar posts its forge-request log to `POST
+/sandbox-agent/log` with its grant token, one row per request. A failed audit
+write is logged with a running count and never fails the call, which has
+already happened.
+
 **Break-glass.** The `hlctrl` CLI reaches nodes through the helper and never
 touches the MCP server, so it works when OAuth, the identity provider or
 `hlctrl-mcp` itself is down. It needs only the `hlctrl` key and the node helper.
@@ -518,11 +587,17 @@ touches the MCP server, so it works when OAuth, the identity provider or
 write tool.
 
 - A leaked OAuth access token grants full control-plane write until it expires
-  or is revoked.
+  or is revoked. A leaked grant token, on `/mcp/grant`, grants what its spec
+  allows until its grant expires or is revoked.
 - `requiresUserInteraction` (§6.2) is a vendor `_meta` flag honoured by Claude
   Code; curl and custom clients ignore it.
-- There is no per-tool scope enforcement, by decision: every client is issued a
-  write-capable token, so the scopes would gate nothing.
+- Per-tool OAuth scope enforcement exists only for the administration tools
+  (`hlctrl:admin`); every other tool is open to any operator token, since every
+  client is issued a write-capable token. Per-tool restriction of the other
+  tools exists only for grant principals, through their spec.
+- A leaked `hlctrl:admin` token can mint grants, and widen the spec of any
+  active one in place, and those grants outlive it until they expire (at most
+  7 days, extendable) or are revoked.
 - Mitigations: a single operator, tailnet-only reachability, short-lived
   access tokens (lifetime configured on the identity provider's client; not verified
   here), and central revocation at the identity provider.
@@ -535,7 +610,17 @@ Mutating tools carry no server-side approval gate. Instead, exactly ten tools
 `homelab_file_remove`, `homelab_dir_remove`, `homelab_dataset_set` and
 `homelab_dataset_inherit` — set
 `_meta["anthropic/requiresUserInteraction"]: true` in the `tools/list`
-response (`crates/hlctrl-mcp/src/main.rs`, `requires_user_interaction()`).
+response (`crates/hlctrl-mcp/src/main.rs`, `requires_user_interaction()`), as
+do the administration tools `homelab_grant_create`, `homelab_grant_revoke`,
+`homelab_grant_extend` and `homelab_grant_update`.
+
+These are defaults, and the operator always gets them. A grant's spec may
+carry an `approval` map, tool name to `required` or `not_required`, which the
+list served to that grant applies (`advertise_approval`): a devbox grant can
+run `homelab_compose_down` without a prompt, or be prompted for
+`homelab_logs`. Keys must be tools the grant can call; the override is per
+tool, not per operation. Like the flag itself it is advertised, not
+enforced: whether a call is let through never depends on it.
 `require_reason` (`policy.rs`, TOOLS.md §Configuration) is unaffected and
 stays server-enforced: it is a separate mechanism that a call fails before
 anything runs, independent of whether the tool is approval-flagged.
@@ -622,6 +707,23 @@ operator stays in the loop through §6.2. See
     a client version, that does not honour the approval flag.
 - There is no read-only docker-socket-proxy: write verbs (restart/deploy) are
   required, and the helper exposes no docker passthrough.
+- A **grant principal** (§6.1) is bounded by its spec, checked on the server
+  against resolved targets; the node helper knows nothing of grants and
+  enforces only the node policy. A grant's reach is therefore at most what the
+  operator could do with the same ops on the same targets: a grant carrying
+  `file.write` and `compose.up` on a project can start a privileged container
+  from it (§6.3). Destructive ops (`dataset.destroy`, `dataset.rollback`,
+  `snapshot.destroy`, `file.remove`, `dir.remove`) are grantable; only
+  `secret.set` and the grant, sandbox and audit categories are not. Every
+  grantable op can be scoped to the narrowest thing it acts on: the dataset
+  and snapshot ops by a `dataset` rule (a dataset and its descendants, e.g.
+  `scratch/test/devbox-a`), the file ops by a `path` rule, the compose ops by a
+  `project` rule; a `node` rule is the explicit way to grant them node-wide.
+  A grant
+  is held to the approval flag of §6.2 only as far as its own client honours
+  it, and only where its `approval` map leaves the flag set: the operator who
+  mints a grant decides which of its tools prompt. Whether a name exists outside the grant is observable to it (`not_found`
+  versus `forbidden_by_grant`).
 
 ### 6.6 SSH host-key trust
 
@@ -777,7 +879,8 @@ Scoped to `homelab-ctrl`. (Dev-host/transport decisions live in the `devbox` doc
 | Compose dispatch | One `compose.run` helper call per target; no docker contexts or bind mounts. |
 | Compose concurrency | Two-level semaphores (global + per-node), always acquired global-then-node. |
 | Compose dep ordering | Forward graph for `up`/`restart`, reverse for `down`, no gating for `pull`/`rm`/`rmi`. |
-| Approval mechanism | Client-enforced, via per-tool `_meta["anthropic/requiresUserInteraction"]` on the ten tools of §6.2. A server-enforced single-use credential is reserved for if an exec-shaped tool is introduced. |
+| Approval mechanism | Client-enforced, via per-tool `_meta["anthropic/requiresUserInteraction"]` on the tools of §6.2, overridable per tool in a grant's spec. A server-enforced single-use credential is reserved for if an exec-shaped tool is introduced. |
+| Grant administration | Operator OAuth token with scope `hlctrl:admin` only; the static token can never mint a grant. Audit row per tool call, written at the one `call_tool` choke point. |
 | Read hardening | Fixed verbs, no passthrough; no docker-socket proxy. |
 | MCP write surface | `homelab_compose` with a bounded `operation` enum, `down` split into its own tool (Claude Code's permission rules match tool names only). |
 | `require_reason` policy | Per-op, config-file-overridable, 4-level precedence (`policy.rs`). |
