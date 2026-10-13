@@ -1,5 +1,6 @@
-//! Scoped grants: a list of operations × targets with an expiry, carried by an
-//! opaque bearer token.
+//! Scoped grants: a list of operations × targets, with an expiry or none,
+//! carried by an opaque bearer token. A grant without an expiry lasts until it
+//! is revoked.
 //!
 //! A [`GrantSpec`] is a list of [`AllowRule`]s. Each rule pairs one or more
 //! [`OpKey`]s (the `category.action` namespace of `policy.rs`) with exactly one
@@ -20,8 +21,9 @@
 //! A token is `hlg_` followed by 32 random bytes in lowercase hex. Only its
 //! SHA-256 is stored; the token itself exists once, in the [`MintedGrant`]
 //! returned by [`GrantStore::create`]. [`GrantStore::verify`] checks expiry and
-//! revocation, and reads the spec, on every call. [`Grant`], as returned by
-//! list and show, carries no token material.
+//! revocation, and reads the spec, on every call; [`GrantStore::lookup`] finds
+//! a token's grant whatever its status, for the sidecar's liveness answer.
+//! [`Grant`], as returned by list and show, carries no token material.
 //!
 //! [`GrantStore::update`] replaces an active grant's whole spec in place,
 //! compare-and-swap on [`Grant::spec_hash`], the SHA-256 of the stored spec
@@ -54,7 +56,8 @@ const MAX_PATH_LEN: usize = 4096;
 const MAX_LABEL_LEN: usize = 128;
 
 /// Op keys that no grant may carry: secret writes and the administration of
-/// grants, sandboxes and the audit log stay with the operator.
+/// grants and the audit log stay with the operator. The `sandbox` category is
+/// reserved the same way, so no grant can ever carry a sandbox lifecycle op.
 const UNGRANTABLE_OPS: &[&str] = &["secret.set"];
 const UNGRANTABLE_CATEGORIES: &[&str] = &["grant", "sandbox", "audit"];
 
@@ -801,17 +804,19 @@ pub struct Grant {
     pub spec_hash: String,
     pub created_at: DateTime<Utc>,
     pub created_by: String,
-    pub expires_at: DateTime<Utc>,
+    /// When the grant stops working; `None` (serialized as `null`) for a
+    /// grant that lasts until it is revoked.
+    pub expires_at: Option<DateTime<Utc>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub revoked: Option<Revocation>,
 }
 
 impl Grant {
-    /// Revocation wins over expiry.
+    /// Revocation wins over expiry; a grant without an expiry never expires.
     pub fn status(&self, now: DateTime<Utc>) -> GrantStatus {
         if self.revoked.is_some() {
             GrantStatus::Revoked
-        } else if now >= self.expires_at {
+        } else if self.expires_at.is_some_and(|at| now >= at) {
             GrantStatus::Expired
         } else {
             GrantStatus::Active
@@ -875,7 +880,8 @@ pub struct MintedGrant {
 pub struct NewGrant {
     pub label: GrantLabel,
     pub spec: GrantSpec,
-    pub expires_at: DateTime<Utc>,
+    /// `None`: the grant lasts until it is revoked.
+    pub expires_at: Option<DateTime<Utc>>,
     /// The principal creating the grant (an OAuth `sub`).
     pub created_by: String,
 }
@@ -891,6 +897,8 @@ pub enum GrantError {
     Revoked { id: GrantId },
     #[error("grant {id} has expired")]
     Expired { id: GrantId },
+    #[error("grant {id} has no expiry to extend; it lasts until it is revoked")]
+    NoExpiry { id: GrantId },
     #[error(
         "grant {id}'s spec is not the one expected: its spec_hash is now {current}; read it \
          again and resubmit against that"
@@ -963,14 +971,16 @@ impl GrantStore {
         (self.clock)()
     }
 
-    /// Mint a grant. Its expiry must be in the future; it is stored to the
-    /// second. The returned token is the only copy.
+    /// Mint a grant. An expiry, when it has one, must be in the future; it
+    /// is stored to the second. The returned token is the only copy.
     pub async fn create(&self, new: NewGrant) -> Result<MintedGrant, GrantError> {
         let now = truncate(self.now());
-        let expires_at = truncate(new.expires_at);
-        if expires_at <= now {
+        let expires_at = new.expires_at.map(truncate);
+        if let Some(at) = expires_at
+            && at <= now
+        {
             return Err(GrantError::ExpiryNotLater {
-                expires_at,
+                expires_at: at,
                 not_after: now,
             });
         }
@@ -1000,7 +1010,7 @@ impl GrantStore {
                         spec_json,
                         row.created_at.timestamp(),
                         row.created_by,
-                        row.expires_at.timestamp(),
+                        row.expires_at.map(|t| t.timestamp()),
                     ],
                 )?;
                 Ok::<_, GrantError>(())
@@ -1078,7 +1088,9 @@ impl GrantStore {
     }
 
     /// Move an active grant's expiry later. A revoked or expired grant cannot
-    /// be extended, and the new expiry must be after the current one.
+    /// be extended, a grant without an expiry has none to move
+    /// ([`GrantError::NoExpiry`]), and the new expiry must be after the
+    /// current one.
     pub async fn extend(
         &self,
         id: &GrantId,
@@ -1090,18 +1102,17 @@ impl GrantStore {
             GrantStatus::Revoked => return Err(GrantError::Revoked { id: id.clone() }),
             GrantStatus::Expired => return Err(GrantError::Expired { id: id.clone() }),
         }
+        let Some(current) = grant.expires_at else {
+            return Err(GrantError::NoExpiry { id: id.clone() });
+        };
         let expires_at = truncate(expires_at);
-        if expires_at <= grant.expires_at {
+        if expires_at <= current {
             return Err(GrantError::ExpiryNotLater {
                 expires_at,
-                not_after: grant.expires_at,
+                not_after: current,
             });
         }
-        let (key, old, new) = (
-            id.clone(),
-            grant.expires_at.timestamp(),
-            expires_at.timestamp(),
-        );
+        let (key, old, new) = (id.clone(), current.timestamp(), expires_at.timestamp());
         // Conditional on the row being unchanged since it was read, so a
         // concurrent revoke is never overwritten into an extension.
         let changed = self
@@ -1119,10 +1130,13 @@ impl GrantStore {
             return match updated.status(self.now()) {
                 GrantStatus::Revoked => Err(GrantError::Revoked { id: id.clone() }),
                 GrantStatus::Expired => Err(GrantError::Expired { id: id.clone() }),
-                GrantStatus::Active => Err(GrantError::ExpiryNotLater {
-                    expires_at,
-                    not_after: updated.expires_at,
-                }),
+                GrantStatus::Active => match updated.expires_at {
+                    Some(not_after) => Err(GrantError::ExpiryNotLater {
+                        expires_at,
+                        not_after,
+                    }),
+                    None => Err(GrantError::NoExpiry { id: id.clone() }),
+                },
             };
         }
         Ok(updated)
@@ -1167,7 +1181,7 @@ impl GrantStore {
                 Ok::<_, GrantError>(c.execute(
                     "UPDATE grants SET spec = ?2 \
                      WHERE id = ?1 AND sha256_hex(spec) = ?3 \
-                       AND revoked_at IS NULL AND expires_at > ?4",
+                       AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?4)",
                     params![key.as_str(), text, want, now],
                 )?)
             })
@@ -1184,13 +1198,15 @@ impl GrantStore {
         Ok(GrantUpdate { before, after })
     }
 
-    /// Resolve a presented token to its grant, checking revocation and expiry
-    /// now. Only an active grant is returned.
-    pub async fn verify(&self, presented: &str) -> Result<Grant, GrantError> {
+    /// Resolve a presented token to its grant, whatever the grant's status:
+    /// a malformed token is [`GrantError::TokenMalformed`], one no grant has
+    /// [`GrantError::TokenUnknown`]. Judging the status is the caller's
+    /// ([`Grant::status`] at [`Self::now_utc`]); [`Self::verify`] is this
+    /// with the status check.
+    pub async fn lookup(&self, presented: &str) -> Result<Grant, GrantError> {
         let token = GrantToken::parse(presented)?;
         let hash = token.sha256_hex();
-        let grant = self
-            .store
+        self.store
             .call(move |c| {
                 let raw = c
                     .query_row(
@@ -1202,7 +1218,18 @@ impl GrantStore {
                 raw.map(RawGrant::into_grant).transpose()
             })
             .await?
-            .ok_or(GrantError::TokenUnknown)?;
+            .ok_or(GrantError::TokenUnknown)
+    }
+
+    /// The instant grant statuses are judged at: the store's clock.
+    pub fn now_utc(&self) -> DateTime<Utc> {
+        self.now()
+    }
+
+    /// Resolve a presented token to its grant, checking revocation and expiry
+    /// now. Only an active grant is returned.
+    pub async fn verify(&self, presented: &str) -> Result<Grant, GrantError> {
+        let grant = self.lookup(presented).await?;
         match grant.status(self.now()) {
             GrantStatus::Active => Ok(grant),
             GrantStatus::Revoked => Err(GrantError::Revoked { id: grant.id }),
@@ -1222,7 +1249,7 @@ struct RawGrant {
     spec: String,
     created_at: i64,
     created_by: String,
-    expires_at: i64,
+    expires_at: Option<i64>,
     revoked_at: Option<i64>,
     revoked_by: Option<String>,
     revoke_reason: Option<String>,
@@ -1257,7 +1284,7 @@ impl RawGrant {
         let spec: GrantSpec =
             serde_json::from_str(&self.spec).map_err(|e| corrupt(CorruptGrant::Spec(e)))?;
         let created_at = time(self.created_at).map_err(corrupt)?;
-        let expires_at = time(self.expires_at).map_err(corrupt)?;
+        let expires_at = self.expires_at.map(time).transpose().map_err(corrupt)?;
         let revoked = match self.revoked_at {
             Some(at) => Some(Revocation {
                 at: time(at).map_err(corrupt)?,
@@ -1327,7 +1354,7 @@ mod tests {
                 .create(NewGrant {
                     label: GrantLabel::parse("sandbox jellyfin-fix").unwrap(),
                     spec: sample_spec(),
-                    expires_at: self.now() + ttl,
+                    expires_at: Some(self.now() + ttl),
                     created_by: "operator".into(),
                 })
                 .await
@@ -1454,7 +1481,7 @@ mod tests {
             .create(NewGrant {
                 label: GrantLabel::parse("x").unwrap(),
                 spec: sample_spec(),
-                expires_at: f.now(),
+                expires_at: Some(f.now()),
                 created_by: "operator".into(),
             })
             .await
@@ -1503,13 +1530,13 @@ mod tests {
 
         // Not later than the current expiry.
         assert!(matches!(
-            f.grants.extend(id, minted.grant.expires_at).await,
+            f.grants.extend(id, minted.grant.expires_at.unwrap()).await,
             Err(GrantError::ExpiryNotLater { .. })
         ));
 
-        let later = minted.grant.expires_at + Duration::hours(1);
+        let later = minted.grant.expires_at.unwrap() + Duration::hours(1);
         let extended = f.grants.extend(id, later).await.unwrap();
-        assert_eq!(extended.expires_at, later);
+        assert_eq!(extended.expires_at, Some(later));
 
         // Past the original expiry, the token still verifies.
         f.advance(Duration::minutes(30));
@@ -1533,6 +1560,86 @@ mod tests {
                 .extend(&other.grant.id, f.now() + Duration::hours(5))
                 .await,
             Err(GrantError::Revoked { .. })
+        ));
+    }
+
+    /// A grant created without an expiry verifies however far the clock
+    /// moves, is listed as active, cannot be extended, can be updated, and
+    /// ends only when revoked.
+    #[tokio::test]
+    async fn a_grant_without_expiry_lasts_until_revoked() {
+        let f = Fixture::new().await;
+        let minted = f
+            .grants
+            .create(NewGrant {
+                label: GrantLabel::parse("long-lived").unwrap(),
+                spec: sample_spec(),
+                expires_at: None,
+                created_by: "operator".into(),
+            })
+            .await
+            .unwrap();
+        let id = &minted.grant.id;
+        let token = minted.token.expose();
+        assert_eq!(minted.grant.expires_at, None);
+        let wire = serde_json::to_value(&minted.grant).unwrap();
+        assert_eq!(wire["expires_at"], serde_json::Value::Null);
+        assert_eq!(f.grants.show(id).await.unwrap().expires_at, None);
+
+        f.advance(Duration::days(365 * 200));
+        let verified = f.grants.verify(token).await.unwrap();
+        assert_eq!(verified.status(f.now()), GrantStatus::Active);
+        assert_eq!(f.grants.list(false).await.unwrap().len(), 1);
+
+        assert!(matches!(
+            f.grants.extend(id, f.now() + Duration::hours(1)).await,
+            Err(GrantError::NoExpiry { id: got }) if &got == id
+        ));
+        let updated = f
+            .grants
+            .update(id, widened_spec(), &hash_of(&minted.grant))
+            .await
+            .unwrap();
+        assert_eq!(updated.after.expires_at, None);
+
+        f.grants.revoke(id, "operator", None).await.unwrap();
+        assert!(matches!(
+            f.grants.verify(token).await,
+            Err(GrantError::Revoked { .. })
+        ));
+        assert!(f.grants.list(false).await.unwrap().is_empty());
+    }
+
+    /// `lookup` finds the grant whatever its status; `verify` is it plus the
+    /// status check.
+    #[tokio::test]
+    async fn lookup_returns_inactive_grants_too() {
+        let f = Fixture::new().await;
+        let expiring = f.mint(Duration::minutes(5)).await;
+        let revoked = f.mint(Duration::hours(1)).await;
+        f.grants
+            .revoke(&revoked.grant.id, "operator", None)
+            .await
+            .unwrap();
+        f.advance(Duration::minutes(5));
+        for (m, status) in [
+            (&expiring, GrantStatus::Expired),
+            (&revoked, GrantStatus::Revoked),
+        ] {
+            let g = f.grants.lookup(m.token.expose()).await.unwrap();
+            assert_eq!(g.id, m.grant.id);
+            assert_eq!(g.status(f.grants.now_utc()), status);
+            assert!(f.grants.verify(m.token.expose()).await.is_err());
+        }
+        assert!(matches!(
+            f.grants.lookup("hlg_nope").await,
+            Err(GrantError::TokenMalformed)
+        ));
+        assert!(matches!(
+            f.grants
+                .lookup(&format!("{TOKEN_PREFIX}{}", "0".repeat(64)))
+                .await,
+            Err(GrantError::TokenUnknown)
         ));
     }
 
@@ -1682,7 +1789,7 @@ mod tests {
             .create(NewGrant {
                 label: GrantLabel::parse("approval").unwrap(),
                 spec: spec.clone(),
-                expires_at: f.now() + Duration::hours(1),
+                expires_at: Some(f.now() + Duration::hours(1)),
                 created_by: "operator".into(),
             })
             .await

@@ -14,9 +14,9 @@
 //! startup, so a log alert on that message is the way to notice a broken
 //! audit log.
 //!
-//! `POST /sandbox-agent/log` ([`ingest_forge_log`]), on the grant route,
-//! takes a sidecar's forge-request log lines and stores one row per line
-//! under the presenting grant.
+//! `POST /mcp/grant/sandbox-agent/log` ([`ingest_forge_log`]), beneath the
+//! grant route, takes a sidecar's forge-request log lines and stores one row
+//! per line under the presenting grant.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -35,8 +35,10 @@ use tracing::error;
 use crate::principal::Principal;
 use crate::store::{Store, StoreError};
 
-/// Path of the sidecar's forge-request log endpoint.
-pub const FORGE_LOG_PATH: &str = "/sandbox-agent/log";
+/// Path of the sidecar's forge-request log endpoint: `sandbox-agent/log`
+/// beneath the grant route ([`crate::principal::GRANT_PATH`]), where the
+/// agent-sandbox sidecar joins it onto its controller URL.
+pub const FORGE_LOG_PATH: &str = "/mcp/grant/sandbox-agent/log";
 /// Largest forge-log request body accepted, in bytes.
 pub const FORGE_LOG_MAX_BODY: usize = 64 * 1024;
 /// Most lines one forge-log request may carry.
@@ -443,10 +445,10 @@ impl RawEntry {
 }
 
 // ---------------------------------------------------------------------------
-// POST /sandbox-agent/log
+// POST /mcp/grant/sandbox-agent/log
 // ---------------------------------------------------------------------------
 
-/// The body of `POST /sandbox-agent/log`.
+/// The body of `POST /mcp/grant/sandbox-agent/log`.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ForgeLogBatch {
@@ -550,7 +552,7 @@ fn invalid(message: String) -> Response {
         .into_response()
 }
 
-/// `POST /sandbox-agent/log`: store a sidecar's forge-request log lines,
+/// `POST /mcp/grant/sandbox-agent/log`: store a sidecar's forge-request log lines,
 /// one audit row each, under the grant that presented the request. The
 /// grant middleware has admitted the request and inserted its principal.
 /// The whole batch is validated before anything is written, and written in
@@ -609,7 +611,7 @@ mod tests {
             spec_hash: String::new(),
             created_at: now,
             created_by: "oauth:op".into(),
-            expires_at: now + chrono::Duration::hours(1),
+            expires_at: Some(now + chrono::Duration::hours(1)),
             revoked: None,
         }))
     }

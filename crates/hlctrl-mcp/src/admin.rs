@@ -1,5 +1,7 @@
-//! The administration tools: grants (`homelab_grant_*`) and the audit log
-//! (`homelab_audit_list`).
+//! The administration tools: grants (`homelab_grant_*`; list and show carry
+//! the status reports grants made, `grant_report.rs`) and the audit log
+//! (`homelab_audit_list`). A grant has an expiry or none; one without lasts
+//! until it is revoked, and `homelab_grant_extend` refuses it (`no_expiry`).
 //!
 //! Each is served only to an operator principal holding
 //! [`ADMIN_SCOPE`](crate::principal::ADMIN_SCOPE), and only when the state
@@ -26,8 +28,10 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::audit::{self, AuditLog, AuditQuery};
+use crate::grant_report::{REPORTS_SHOWN, report_err_json};
 use crate::grants::{
-    Grant, GrantError, GrantId, GrantLabel, GrantSpec, GrantStore, NewGrant, SpecHash, Target,
+    Grant, GrantError, GrantId, GrantLabel, GrantSpec, GrantStatus, GrantStore, NewGrant, SpecHash,
+    Target,
 };
 use crate::principal::{self, ADMIN_SCOPE, Principal};
 use crate::{HomelabServer, err_json};
@@ -54,8 +58,14 @@ pub struct GrantCreateParams {
     /// "charlie", "prefix": "scratch/test/devbox-a"}`: that dataset and its
     /// descendants), node, global. Every name is exact and must exist now.
     pub spec: serde_json::Map<String, Value>,
-    /// Lifetime in minutes, 1 to 10080 (7 days).
-    pub ttl_minutes: u32,
+    /// Lifetime in minutes, 1 to 10080 (7 days). Give exactly one of
+    /// `ttl_minutes` and `no_expiry: true`.
+    #[serde(default)]
+    pub ttl_minutes: Option<u32>,
+    /// `true`: the grant has no expiry and lasts until it is revoked. Give
+    /// exactly one of `ttl_minutes` and `no_expiry: true`.
+    #[serde(default)]
+    pub no_expiry: bool,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -105,7 +115,8 @@ pub struct GrantExtendParams {
     /// Grant id (`grt_` + 16 hex digits).
     pub id: String,
     /// Minutes to add to the current expiry, at least 1. The new expiry may
-    /// be at most 10080 minutes (7 days) from now.
+    /// be at most 10080 minutes (7 days) from now. A grant without an expiry
+    /// cannot be extended (`no_expiry`).
     pub by_minutes: u32,
 }
 
@@ -180,6 +191,11 @@ fn grant_err_json(e: &GrantError) -> Value {
             "status": "expired",
             "message": e.to_string(),
         }),
+        GrantError::NoExpiry { id } => json!({
+            "error": "no_expiry",
+            "id": id,
+            "message": e.to_string(),
+        }),
         GrantError::SpecChanged { id, current } => json!({
             "error": "spec_changed",
             "id": id,
@@ -193,10 +209,11 @@ fn grant_err_json(e: &GrantError) -> Value {
     }
 }
 
-fn state_unavailable() -> Value {
+pub(crate) fn state_unavailable() -> Value {
     json!({
         "error": "state_unavailable",
-        "message": "HOMELAB_MCP_STATE_DIR is not set; grants and the audit log are disabled",
+        "message": "HOMELAB_MCP_STATE_DIR is not set; grants, grant reports and the audit log \
+                    are disabled",
     })
 }
 
@@ -219,6 +236,22 @@ fn ttl(minutes: u32, what: &str) -> Result<Duration, Value> {
         )));
     }
     Ok(Duration::minutes(i64::from(minutes)))
+}
+
+/// The lifetime `homelab_grant_create` was asked for: `Some` for
+/// `ttl_minutes`, `None` for `no_expiry: true`. Exactly one must be given;
+/// neither or both is refused rather than defaulted.
+fn lifetime(ttl_minutes: Option<u32>, no_expiry: bool) -> Result<Option<Duration>, Value> {
+    match (ttl_minutes, no_expiry) {
+        (Some(m), false) => ttl(m, "ttl_minutes").map(Some),
+        (None, true) => Ok(None),
+        (Some(_), true) => Err(invalid_input(
+            "give either ttl_minutes or no_expiry: true, not both",
+        )),
+        (None, false) => Err(invalid_input(
+            "give ttl_minutes, or no_expiry: true for a grant that lasts until it is revoked",
+        )),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -356,7 +389,7 @@ impl HomelabServer {
             let label = GrantLabel::parse(&p.label).map_err(|e| invalid_input(e.to_string()))?;
             let spec: GrantSpec = serde_json::from_value(Value::Object(p.spec))
                 .map_err(|e| invalid_input(format!("spec: {e}")))?;
-            let lifetime = ttl(p.ttl_minutes, "ttl_minutes")?;
+            let lifetime = lifetime(p.ttl_minutes, p.no_expiry)?;
             self.verify_grant_targets(&spec)
                 .await
                 .map_err(|e| err_json(&e))?;
@@ -364,7 +397,7 @@ impl HomelabServer {
                 .create(NewGrant {
                     label,
                     spec,
-                    expires_at: Utc::now() + lifetime,
+                    expires_at: lifetime.map(|l| Utc::now() + l),
                     created_by: caller.audit_name(),
                 })
                 .await
@@ -395,10 +428,22 @@ impl HomelabServer {
                 .list(p.include_inactive)
                 .await
                 .map_err(|e| grant_err_json(&e))?;
+            let mut latest = self
+                .report_log()
+                .ok_or_else(state_unavailable)?
+                .latest()
+                .await
+                .map_err(|e| report_err_json(&e))?;
             let now = Utc::now();
-            Ok(json!({
-                "grants": list.iter().map(|g| grant_json(g, now)).collect::<Vec<_>>(),
-            }))
+            let shown: Vec<Value> = list
+                .iter()
+                .map(|g| {
+                    let mut v = grant_json(g, now);
+                    v["latest_report"] = json!(latest.remove(g.id.as_str()));
+                    v
+                })
+                .collect();
+            Ok(json!({ "grants": shown }))
         }
         .await;
         result.unwrap_or_else(|e| e)
@@ -410,7 +455,15 @@ impl HomelabServer {
             let grants = self.grant_store()?;
             let id = parse_id(&p.id)?;
             let g = grants.show(&id).await.map_err(|e| grant_err_json(&e))?;
-            Ok(json!({ "grant": grant_json(&g, Utc::now()) }))
+            let reports = self
+                .report_log()
+                .ok_or_else(state_unavailable)?
+                .recent(&id, REPORTS_SHOWN)
+                .await
+                .map_err(|e| report_err_json(&e))?;
+            let mut v = grant_json(&g, Utc::now());
+            v["reports"] = json!(reports);
+            Ok(json!({ "grant": v }))
         }
         .await;
         result.unwrap_or_else(|e| e)
@@ -446,7 +499,18 @@ impl HomelabServer {
             let id = parse_id(&p.id)?;
             let by = ttl(p.by_minutes, "by_minutes")?;
             let current = grants.show(&id).await.map_err(|e| grant_err_json(&e))?;
-            let expires_at = current.expires_at + by;
+            let inactive = match current.status(Utc::now()) {
+                GrantStatus::Active => None,
+                GrantStatus::Revoked => Some(GrantError::Revoked { id: id.clone() }),
+                GrantStatus::Expired => Some(GrantError::Expired { id: id.clone() }),
+            };
+            if let Some(e) = inactive {
+                return Err(grant_err_json(&e));
+            }
+            let Some(current_expiry) = current.expires_at else {
+                return Err(grant_err_json(&GrantError::NoExpiry { id }));
+            };
+            let expires_at = current_expiry + by;
             let ceiling = Utc::now() + Duration::minutes(i64::from(MAX_TTL_MINUTES));
             if expires_at > ceiling {
                 return Err(invalid_input(format!(

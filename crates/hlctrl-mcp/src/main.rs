@@ -66,9 +66,11 @@ use tracing::{error, info, warn};
 
 mod admin;
 mod audit;
+mod grant_report;
 mod grants;
 mod health;
 mod infra_issue;
+mod liveness;
 mod ops;
 mod policy;
 mod principal;
@@ -225,8 +227,8 @@ struct HomelabServer {
     ///
     /// `None` when unconfigured, which disables the guard.
     self_identity: Option<SelfIdentity>,
-    /// The state database under `HOMELAB_MCP_STATE_DIR` (grants, audit,
-    /// sandboxes). `None` when the variable is unset, which disables every
+    /// The state database under `HOMELAB_MCP_STATE_DIR` (grants, grant
+    /// reports, audit). `None` when the variable is unset, which disables every
     /// feature that needs it.
     store: Option<Arc<store::Store>>,
     /// The Gitea instance, token and repository of the infra-issue tools
@@ -3810,15 +3812,34 @@ impl HomelabServer {
         Json(ToolOutput(self.infra_issue_search(p).await))
     }
 
+    // ---- the calling grant's own status (grant principals only; see grant_report.rs) ----
+
+    #[tool(
+        name = "homelab_report_status",
+        description = "Tell the operator how the task this grant was issued for stands: \
+                       status done, blocked or question, a message (1-2000 characters) and \
+                       an optional http(s) link (e.g. the pull request). Recorded against \
+                       the calling grant itself; the operator reads it with \
+                       homelab_grant_list / homelab_grant_show."
+    )]
+    async fn homelab_report_status(
+        &self,
+        Parameters(p): Parameters<grant_report::ReportStatusParams>,
+    ) -> Json<ToolOutput> {
+        Json(ToolOutput(self.report_status(p).await))
+    }
+
     // ---- administration (operator with hlctrl:admin only; see admin.rs) ----
 
     #[tool(
         name = "homelab_grant_create",
-        description = "Mint a scoped, expiring grant and return its token (hlg_…) once. The \
-                       spec lists allow rules (ops × one exact target: project, container, \
-                       path, node or global) and an optional per-tool approval map. Every \
-                       node, project and container it names must exist now. Requires an \
-                       operator OAuth token with scope hlctrl:admin.",
+        description = "Mint a scoped grant and return its token (hlg_…) once. The spec lists \
+                       allow rules (ops × one exact target: project, container, path, \
+                       dataset, node or global) and an optional per-tool approval map. Every \
+                       node, project, container and dataset it names must exist now. Give \
+                       exactly one of ttl_minutes (1-10080) or no_expiry: true (the grant \
+                       then lasts until it is revoked). Requires an operator OAuth token \
+                       with scope hlctrl:admin.",
         meta = requires_user_interaction()
     )]
     async fn homelab_grant_create(
@@ -3830,8 +3851,9 @@ impl HomelabServer {
 
     #[tool(
         name = "homelab_grant_list",
-        description = "List grants, newest first: active ones, or all with include_inactive. \
-                       Never returns token material. Requires scope hlctrl:admin."
+        description = "List grants, newest first: active ones, or all with include_inactive, \
+                       each with its latest status report. Never returns token material. \
+                       Requires scope hlctrl:admin."
     )]
     async fn homelab_grant_list(
         &self,
@@ -3842,8 +3864,8 @@ impl HomelabServer {
 
     #[tool(
         name = "homelab_grant_show",
-        description = "Show one grant by id, whatever its status. Never returns token \
-                       material. Requires scope hlctrl:admin."
+        description = "Show one grant by id, whatever its status, with its last 20 status \
+                       reports. Never returns token material. Requires scope hlctrl:admin."
     )]
     async fn homelab_grant_show(
         &self,
@@ -3868,7 +3890,8 @@ impl HomelabServer {
     #[tool(
         name = "homelab_grant_extend",
         description = "Move an active grant's expiry later by by_minutes (the new expiry at \
-                       most 7 days from now). Requires scope hlctrl:admin.",
+                       most 7 days from now). A grant without an expiry has none to move \
+                       (no_expiry). Requires scope hlctrl:admin.",
         meta = requires_user_interaction()
     )]
     async fn homelab_grant_extend(
@@ -3945,25 +3968,31 @@ fn advertise_approval(tool: &mut rmcp::model::Tool, principal: &Principal) {
 
 impl HomelabServer {
     /// Whether `principal` sees `tool` in its tool list and may call it,
-    /// and if not, why. An administration tool needs the state directory
-    /// and an operator holding [`principal::ADMIN_SCOPE`]; an infra-issue
-    /// tool, the Gitea configuration. Otherwise an operator sees every tool,
-    /// and a grant the tools whose ops one of its allow rules lists
-    /// ([`ops::grant_sees`]).
+    /// and if not, why. A tool that needs the state database needs the
+    /// state directory; an administration tool, an operator holding
+    /// [`principal::ADMIN_SCOPE`]; an infra-issue tool, the Gitea
+    /// configuration; a grant-only tool, a grant. Otherwise an operator sees
+    /// every tool, and a grant the tools whose ops one of its allow rules
+    /// lists ([`ops::grant_sees`]).
     fn tool_visibility(&self, principal: &Principal, tool: &str) -> Result<(), &'static str> {
-        if ops::for_tool(tool).is_some_and(|e| e.infra_issue) && self.infra_issues.is_none() {
+        let entry = ops::for_tool(tool);
+        if entry.is_some_and(|e| e.infra_issue) && self.infra_issues.is_none() {
             return Err("infra issues are not configured");
         }
-        if ops::for_tool(tool).is_some_and(|e| e.admin) {
-            return if self.store.is_none() {
-                Err("the state directory is not configured")
-            } else if !principal.is_admin() {
-                Err("needs an operator holding scope hlctrl:admin")
-            } else {
+        if entry.is_some_and(|e| e.needs_store) && self.store.is_none() {
+            return Err("the state directory is not configured");
+        }
+        if entry.is_some_and(|e| e.admin) {
+            return if principal.is_admin() {
                 Ok(())
+            } else {
+                Err("needs an operator holding scope hlctrl:admin")
             };
         }
         match principal {
+            Principal::Operator { .. } if entry.is_some_and(|e| e.grant_only) => {
+                Err("only a grant principal can call this tool")
+            }
             Principal::Operator { .. } => Ok(()),
             Principal::Grant(g) if ops::grant_sees(tool, &g.spec) => Ok(()),
             Principal::Grant(_) => Err("no allow rule of the grant lists an op of this tool"),
@@ -4347,13 +4376,23 @@ fn apply_auth_layer(inner: Router, auth: AuthLayer) -> Router {
 /// Mount `service` (every method) at [`principal::GRANT_PATH`], and the
 /// sidecar's forge-request log at [`audit::FORGE_LOG_PATH`] (POST, body at
 /// most [`audit::FORGE_LOG_MAX_BODY`]), both admitting only active grant
-/// tokens ([`principal::grant_principal`]). The routes authenticate
-/// themselves, so they are merged outside the operator auth layer.
+/// tokens ([`principal::grant_principal`]); and the sidecar's liveness poll
+/// at [`liveness::LIVENESS_PATH`] (GET), beside that middleware rather than
+/// behind it, since it must answer for a revoked or expired grant too. Each
+/// is an exact path, so the MCP route at [`principal::GRANT_PATH`] never
+/// takes the endpoints beneath it. The routes authenticate themselves, so
+/// they are merged outside the operator auth layer.
 fn grant_router(
     service: axum::routing::MethodRouter,
     grants: grants::GrantStore,
     audit: audit::AuditLog,
 ) -> Router {
+    let liveness = Router::new()
+        .route(
+            liveness::LIVENESS_PATH,
+            axum::routing::get(liveness::liveness),
+        )
+        .with_state(grants.clone());
     Router::new()
         .route(principal::GRANT_PATH, service)
         .route(
@@ -4368,6 +4407,7 @@ fn grant_router(
             grants,
             principal::grant_principal,
         ))
+        .merge(liveness)
 }
 
 /// Assemble the served app: `protected` behind `auth`, and `unauthenticated`
@@ -4589,7 +4629,7 @@ async fn main() -> anyhow::Result<()> {
         ),
     }
 
-    // Persistent server state (grants, audit, sandboxes). A configured
+    // Persistent server state (grants, grant reports, audit). A configured
     // directory that cannot be opened or migrated aborts startup; an unset one
     // leaves those features off.
     let store = match std::env::var_os(STATE_DIR_VAR).filter(|v| !v.is_empty()) {
@@ -4611,7 +4651,7 @@ async fn main() -> anyhow::Result<()> {
         }
         None => {
             warn!(
-                "{STATE_DIR_VAR} is not set — grants, the audit log and sandboxes are \
+                "{STATE_DIR_VAR} is not set — grants, grant reports and the audit log are \
                  disabled. Set it to a writable, persistent directory to enable them."
             );
             None
@@ -4726,7 +4766,8 @@ async fn main() -> anyhow::Result<()> {
             info!(
                 path = principal::GRANT_PATH,
                 forge_log = audit::FORGE_LOG_PATH,
-                "grant-token MCP route and sidecar forge log mounted"
+                liveness = liveness::LIVENESS_PATH,
+                "grant-token MCP route and sidecar endpoints mounted"
             );
         }
         None => info!(
@@ -5750,6 +5791,16 @@ mod tests {
             ttl: chrono::Duration,
         ) -> grants::MintedGrant {
             let expires_at = *self.now.lock().expect("clock") + ttl;
+            self.mint_with_expiry(label, spec, Some(expires_at)).await
+        }
+
+        /// A grant expiring at `expires_at`, or never.
+        async fn mint_with_expiry(
+            &self,
+            label: &str,
+            spec: grants::GrantSpec,
+            expires_at: Option<chrono::DateTime<chrono::Utc>>,
+        ) -> grants::MintedGrant {
             self.grants
                 .create(grants::NewGrant {
                     label: grants::GrantLabel::parse(label).expect("label"),
@@ -10343,7 +10394,7 @@ nodes:
                 spec_hash: String::new(),
                 created_at: now,
                 created_by: "operator".into(),
-                expires_at: now + chrono::Duration::hours(1),
+                expires_at: Some(now + chrono::Duration::hours(1)),
                 revoked: None,
             }))
         }
@@ -10758,6 +10809,11 @@ nodes:
             ops::TOOL_OPS.iter().filter(|e| e.infra_issue).count()
         }
 
+        /// The grant-only tools, never listed to an operator.
+        fn grant_only_tool_count() -> usize {
+            ops::TOOL_OPS.iter().filter(|e| e.grant_only).count()
+        }
+
         #[tokio::test]
         async fn the_mcp_service_filters_tools_and_gates_calls_per_principal() {
             let (_d, server, h) = server_with(vec![
@@ -10778,16 +10834,19 @@ nodes:
             let grant_path = principal::GRANT_PATH;
 
             // The static token is an operator without hlctrl:admin: every
-            // tool except the administration tools (and the infra-issue
-            // tools, with no Gitea repository configured).
+            // tool except the administration tools, the grant-only tools
+            // (and the infra-issue tools, with no Gitea repository
+            // configured).
             let all = tool_names(&rpc(&srv.base, "/mcp", TOKEN, list.clone()).await);
             assert_eq!(
                 all.len(),
                 HomelabServer::tool_router().list_all().len()
                     - admin_tool_count()
+                    - grant_only_tool_count()
                     - infra_tool_count()
             );
             assert!(!all.iter().any(|t| t.starts_with("homelab_grant_")));
+            assert!(!all.iter().any(|t| t == "homelab_report_status"));
             assert_eq!(
                 tool_names(&rpc(&srv.base, grant_path, &token, list).await),
                 ["homelab_compose"]
@@ -10964,7 +11023,9 @@ nodes:
             let listed = rpc(&srv.base, "/mcp", &admin, list).await;
             assert_eq!(
                 tool_names(&listed).len(),
-                HomelabServer::tool_router().list_all().len() - infra_tool_count()
+                HomelabServer::tool_router().list_all().len()
+                    - infra_tool_count()
+                    - grant_only_tool_count()
             );
             assert!(flagged(&listed, "homelab_grant_create"));
             assert!(flagged(&listed, "homelab_grant_revoke"));
@@ -11013,10 +11074,19 @@ nodes:
         }
 
         fn create(spec: Value, ttl_minutes: u32) -> admin::GrantCreateParams {
+            create_with(spec, Some(ttl_minutes), false)
+        }
+
+        fn create_with(
+            spec: Value,
+            ttl_minutes: Option<u32>,
+            no_expiry: bool,
+        ) -> admin::GrantCreateParams {
             admin::GrantCreateParams {
                 label: "devbox".into(),
                 spec: spec.as_object().expect("spec object").clone(),
                 ttl_minutes,
+                no_expiry,
             }
         }
 
@@ -11257,7 +11327,7 @@ nodes:
             }
 
             // Extend, then revoke; a revoked grant cannot be extended.
-            let before = verified.expires_at;
+            let before = verified.expires_at.expect("an expiring grant");
             let out = as_admin(server.grant_extend(admin::GrantExtendParams {
                 id: id.clone(),
                 by_minutes: 30,
@@ -11396,6 +11466,549 @@ nodes:
                 json!({"kind": "forge_request", "method": "POST", "host": "git.example.org",
                        "path": "/api/v1/repos/o/other/issues"})
             );
+
+            // The old path, outside the grant route, is no endpoint: the
+            // grant routes alone answer 404 there and store nothing.
+            let alone = serve(f.grant_router(axum::routing::any(echo_principal))).await;
+            let resp = reqwest::Client::new()
+                .post(format!("{}/sandbox-agent/log", alone.base))
+                .header("Authorization", format!("Bearer {hlg}"))
+                .body(batch.to_string())
+                .send()
+                .await
+                .expect("POST");
+            assert_eq!(resp.status(), reqwest::StatusCode::NOT_FOUND);
+            let after = f
+                .audit()
+                .list(audit::AuditQuery {
+                    limit: 10,
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .entries;
+            assert_eq!(after.len(), 2);
+        }
+
+        /// The sidecar endpoints sit where the agent-sandbox sidecar looks
+        /// for them: `sandbox-agent/{liveness,log}` joined onto its
+        /// controller URL, the grant route (`devbox_spec::sidecar`'s
+        /// `LIVENESS_PATH`, `LOG_PATH` and `controller_endpoint`).
+        #[test]
+        fn sidecar_endpoints_follow_the_agent_sandbox_contract() {
+            let grant = format!("{}/", principal::GRANT_PATH);
+            assert_eq!(
+                liveness::LIVENESS_PATH.strip_prefix(grant.as_str()),
+                Some("sandbox-agent/liveness")
+            );
+            assert_eq!(
+                audit::FORGE_LOG_PATH.strip_prefix(grant.as_str()),
+                Some("sandbox-agent/log")
+            );
+        }
+
+        /// `GET /mcp/grant/sandbox-agent/liveness` answers for an active, a
+        /// never-expiring, a revoked and an expired grant, refuses anything
+        /// but one known grant token, says 503 when the store fails, never
+        /// caches, and audits nothing.
+        #[tokio::test]
+        async fn the_sidecar_liveness_poll_answers_for_every_grant_state() {
+            let f = GrantFixture::new().await;
+            let spec = || -> grants::GrantSpec {
+                serde_json::from_value(json!({
+                    "allow": [{"ops": ["logs.read"], "target": {"kind": "global"}}]
+                }))
+                .unwrap()
+            };
+            let expiring = f.mint("expiring", chrono::Duration::minutes(10)).await;
+            let forever = f.mint_with_expiry("forever", spec(), None).await;
+            let revoked = f.mint("revoked", chrono::Duration::hours(1)).await;
+            f.grants
+                .revoke(&revoked.grant.id, "operator", Some("done"))
+                .await
+                .unwrap();
+            let dir = tempfile::tempdir().expect("tempdir");
+            std::fs::create_dir(dir.path().join(".git")).expect("mkdir .git");
+            let srv = serve(app_with_grant_route(
+                dir.path(),
+                &f,
+                test_auth(Some(TOKEN), None),
+            ))
+            .await;
+            let path = liveness::LIVENESS_PATH;
+            let poll = |headers: Vec<(&'static str, String)>| {
+                let url = format!("{}{path}", srv.base);
+                async move {
+                    let mut req = reqwest::Client::new().get(url);
+                    for (k, v) in headers {
+                        req = req.header(k, v);
+                    }
+                    let resp = req.send().await.expect("GET");
+                    assert_eq!(
+                        resp.headers()
+                            .get("cache-control")
+                            .and_then(|v| v.to_str().ok()),
+                        Some("no-store")
+                    );
+                    let status = resp.status();
+                    let body: Value = if status == reqwest::StatusCode::OK {
+                        resp.json().await.expect("JSON")
+                    } else {
+                        Value::Null
+                    };
+                    (status, body)
+                }
+            };
+            let bearer = |m: &grants::MintedGrant| {
+                vec![("Authorization", format!("Bearer {}", m.token.expose()))]
+            };
+
+            let (status, body) = poll(bearer(&expiring)).await;
+            assert_eq!(status, reqwest::StatusCode::OK);
+            assert_eq!(body["live"], true);
+            assert_eq!(body["expires_at"], json!(expiring.grant.expires_at));
+            assert!(body["expires_at"].is_string());
+            assert!(body.get("reason").is_none(), "{body}");
+            // From the other header too.
+            let (status, body) = poll(vec![(
+                "X-Homelab-Token",
+                forever.token.expose().to_string(),
+            )])
+            .await;
+            assert_eq!(status, reqwest::StatusCode::OK);
+            assert_eq!(body, json!({"live": true, "expires_at": null}));
+
+            let (status, body) = poll(bearer(&revoked)).await;
+            assert_eq!(status, reqwest::StatusCode::OK);
+            assert_eq!(body["live"], false);
+            assert_eq!(body["reason"], "revoked");
+            assert!(body["expires_at"].is_string());
+
+            f.advance(chrono::Duration::minutes(10));
+            let (_, body) = poll(bearer(&expiring)).await;
+            assert_eq!(body["live"], false);
+            assert_eq!(body["reason"], "expired");
+            f.advance(chrono::Duration::days(365 * 100));
+            let (_, body) = poll(bearer(&forever)).await;
+            assert_eq!(body["live"], true);
+
+            // Not exactly one known grant token: 401.
+            let unknown = format!("Bearer hlg_{}", "0".repeat(64));
+            let malformed = format!("Bearer {}", &forever.token.expose()[..20]);
+            for headers in [
+                vec![],
+                vec![("Authorization", format!("Bearer {TOKEN}"))],
+                vec![("Authorization", unknown)],
+                vec![("Authorization", malformed)],
+                vec![
+                    (
+                        "Authorization",
+                        format!("Bearer {}", forever.token.expose()),
+                    ),
+                    ("X-Homelab-Token", expiring.token.expose().to_string()),
+                ],
+            ] {
+                let (status, _) = poll(headers.clone()).await;
+                assert_eq!(status, reqwest::StatusCode::UNAUTHORIZED, "{headers:?}");
+            }
+            // GET only.
+            let resp = reqwest::Client::new()
+                .post(format!("{}{path}", srv.base))
+                .header(
+                    "Authorization",
+                    format!("Bearer {}", forever.token.expose()),
+                )
+                .send()
+                .await
+                .expect("POST");
+            assert_eq!(resp.status(), reqwest::StatusCode::METHOD_NOT_ALLOWED);
+
+            // Polls are not audited.
+            let rows = f
+                .audit()
+                .list(audit::AuditQuery {
+                    limit: 10,
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .entries;
+            assert!(rows.is_empty(), "{rows:?}");
+
+            // A failing store is 503, so the sidecar keeps its last answer.
+            f.store
+                .call(|c| {
+                    c.execute_batch(
+                        "DROP TABLE grant_reports; DROP TABLE audit; DROP TABLE grants;",
+                    )?;
+                    Ok::<_, store::StoreError>(())
+                })
+                .await
+                .unwrap();
+            let (status, _) = poll(bearer(&forever)).await;
+            assert_eq!(status, reqwest::StatusCode::SERVICE_UNAVAILABLE);
+        }
+
+        // ---- homelab_report_status ------------------------------------------
+
+        /// May report its status and restart jellyfin.
+        fn reporting_spec() -> Value {
+            json!({"allow": [
+                {"ops": ["report.status"], "target": {"kind": "global"}},
+                {"ops": ["compose.restart"],
+                 "target": {"kind": "project", "node": "nodeA", "project": "jellyfin"}}
+            ]})
+        }
+
+        fn report(
+            status: &str,
+            message: &str,
+            link: Option<&str>,
+        ) -> grant_report::ReportStatusParams {
+            serde_json::from_value(json!({"status": status, "message": message, "link": link}))
+                .expect("report params")
+        }
+
+        /// Through the MCP service: a grant whose spec lists `report.status`
+        /// sees and calls `homelab_report_status`, recorded against its own
+        /// grant and audited; a grant without it and every operator do not
+        /// see it, and an operator calling it is told there is no such tool.
+        #[tokio::test]
+        async fn report_status_is_a_grant_only_tool_on_the_callers_own_grant() {
+            let (_d, server, _h) = server_with(vec![compose_row("jellyfin", "jellyfin")]);
+            let f = GrantFixture::new().await;
+            let reporter = f
+                .mint_spec(
+                    "reporter",
+                    serde_json::from_value(reporting_spec()).unwrap(),
+                    chrono::Duration::hours(1),
+                )
+                .await;
+            let silent = f
+                .mint_spec(
+                    "silent",
+                    serde_json::from_value(restart_jellyfin()).unwrap(),
+                    chrono::Duration::hours(1),
+                )
+                .await;
+            let (_probe, srv) = mcp_app(server, &f, test_auth(Some(TOKEN), None)).await;
+            let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
+            let grant_path = principal::GRANT_PATH;
+
+            let mut names = tool_names(
+                &rpc(&srv.base, grant_path, reporter.token.expose(), list.clone()).await,
+            );
+            names.sort();
+            assert_eq!(names, ["homelab_compose", "homelab_report_status"]);
+            let reporter_list =
+                rpc(&srv.base, grant_path, reporter.token.expose(), list.clone()).await;
+            assert!(!flagged(&reporter_list, "homelab_report_status"));
+            assert_eq!(
+                tool_names(&rpc(&srv.base, grant_path, silent.token.expose(), list.clone()).await),
+                ["homelab_compose"]
+            );
+            assert!(
+                !tool_names(&rpc(&srv.base, "/mcp", TOKEN, list).await)
+                    .contains(&"homelab_report_status".to_string())
+            );
+
+            let args = json!({"status": "done", "message": "PR opened",
+                              "link": "https://git.example.org/o/r/pulls/7"});
+            let answer = rpc(
+                &srv.base,
+                grant_path,
+                reporter.token.expose(),
+                call("homelab_report_status", args.clone()),
+            )
+            .await;
+            let body = tool_body(&answer);
+            assert_eq!(body["reported"], true, "{answer}");
+            assert_eq!(body["grant_id"], json!(reporter.grant.id));
+            assert_eq!(body["report"]["status"], "done");
+            assert_eq!(
+                body["report"]["link"],
+                "https://git.example.org/o/r/pulls/7"
+            );
+
+            // No such tool for the grant without the op, nor the operator.
+            for (path, token) in [
+                (grant_path, silent.token.expose().to_string()),
+                ("/mcp", TOKEN.to_string()),
+            ] {
+                let answer = rpc(
+                    &srv.base,
+                    path,
+                    &token,
+                    call("homelab_report_status", args.clone()),
+                )
+                .await;
+                assert!(answer.get("error").is_some(), "{path}: {answer}");
+            }
+
+            // Only the reporter's own grant carries the report.
+            let log = grant_report::ReportLog::new(Arc::clone(&f.store));
+            assert_eq!(log.recent(&reporter.grant.id, 50).await.unwrap().len(), 1);
+            assert!(log.recent(&silent.grant.id, 50).await.unwrap().is_empty());
+
+            let rows = f
+                .audit()
+                .list(audit::AuditQuery {
+                    tool: Some("homelab_report_status".into()),
+                    limit: 10,
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .entries;
+            let rows: Vec<Value> = rows
+                .iter()
+                .map(|r| serde_json::to_value(r).unwrap())
+                .collect();
+            assert_eq!(rows.len(), 3, "{rows:#?}");
+            let allowed = rows
+                .iter()
+                .find(|r| r["decision"] == "allow")
+                .expect("allow");
+            assert_eq!(allowed["op"], "report.status");
+            assert_eq!(allowed["target"], json!({"kind": "global"}));
+            assert_eq!(allowed["grant_id"], json!(reporter.grant.id));
+            assert!(rows.iter().any(|r| r["principal"] == "static-token"
+                && r["reason"] == "only a grant principal can call this tool"));
+        }
+
+        /// The handler itself: an operator is `not_a_grant`; without a state
+        /// directory the tool is hidden and says so; arguments are validated
+        /// before anything is stored; a grant whose spec lacks the op is
+        /// `forbidden_by_grant`.
+        #[tokio::test]
+        async fn report_status_validates_and_refuses_before_storing() {
+            let (_d, mut server, _h) = server_with(vec![compose_row("jellyfin", "jellyfin")]);
+            let f = GrantFixture::new().await;
+            let minted = f
+                .mint_spec(
+                    "reporter",
+                    serde_json::from_value(reporting_spec()).unwrap(),
+                    chrono::Duration::hours(1),
+                )
+                .await;
+            let me = Principal::Grant(Arc::new(minted.grant.clone()));
+            let log = grant_report::ReportLog::new(Arc::clone(&f.store));
+
+            // Hidden and unavailable without a state directory.
+            assert!(
+                server
+                    .tool_visibility(&me, "homelab_report_status")
+                    .is_err()
+            );
+            assert!(
+                !server
+                    .tools_for(&me)
+                    .iter()
+                    .any(|t| t.name == "homelab_report_status")
+            );
+            let out =
+                principal::scope(me.clone(), server.report_status(report("done", "x", None))).await;
+            assert_eq!(out["error"], "state_unavailable", "{out}");
+
+            server.store = Some(Arc::clone(&f.store));
+            assert!(server.tool_visibility(&me, "homelab_report_status").is_ok());
+            // Unit tests run handlers as the operator.
+            let out = server.report_status(report("done", "x", None)).await;
+            assert_eq!(out["error"], "not_a_grant", "{out}");
+
+            for p in [
+                report("done", "", None),
+                report(
+                    "done",
+                    &"x".repeat(grant_report::MAX_MESSAGE_CHARS + 1),
+                    None,
+                ),
+                report("blocked", "tab\there", None),
+                report("question", "ok", Some("ftp://host/x")),
+                report("question", "ok", Some("https://user:pw@host/x")),
+                report("question", "ok", Some("https://host/a b")),
+            ] {
+                let out = principal::scope(me.clone(), server.report_status(p)).await;
+                assert_eq!(out["error"], "invalid_input", "{out}");
+            }
+            assert!(
+                serde_json::from_value::<grant_report::ReportStatusParams>(
+                    json!({"status": "finished", "message": "x"})
+                )
+                .is_err()
+            );
+            assert!(
+                serde_json::from_value::<grant_report::ReportStatusParams>(
+                    json!({"status": "done", "message": "x", "grant": "grt_00000000000000aa"})
+                )
+                .is_err()
+            );
+            assert!(log.recent(&minted.grant.id, 10).await.unwrap().is_empty());
+
+            let out = principal::scope(
+                me.clone(),
+                server.report_status(report("question", "which branch?\nmain or dev", None)),
+            )
+            .await;
+            assert_eq!(out["reported"], true, "{out}");
+            assert_eq!(out["report"]["link"], Value::Null);
+
+            let other = f
+                .mint_spec(
+                    "other",
+                    serde_json::from_value(restart_jellyfin()).unwrap(),
+                    chrono::Duration::hours(1),
+                )
+                .await;
+            let out = principal::scope(
+                Principal::Grant(Arc::new(other.grant.clone())),
+                server.report_status(report("done", "x", None)),
+            )
+            .await;
+            assert_eq!(out["error"], "forbidden_by_grant", "{out}");
+            assert!(log.recent(&other.grant.id, 10).await.unwrap().is_empty());
+        }
+
+        /// At most `REPORTS_KEPT_PER_GRANT` reports are kept per grant, the
+        /// newest; the list shows each grant's latest, show its last 20.
+        #[tokio::test]
+        async fn reports_are_bounded_and_shown_by_list_and_show() {
+            let (_d, mut server, _h) = server_with(vec![compose_row("jellyfin", "jellyfin")]);
+            let f = GrantFixture::new().await;
+            server.store = Some(Arc::clone(&f.store));
+            let spec = || serde_json::from_value(reporting_spec()).unwrap();
+            let busy = f
+                .mint_spec("busy", spec(), chrono::Duration::hours(1))
+                .await;
+            let quiet = f
+                .mint_spec("quiet", spec(), chrono::Duration::hours(1))
+                .await;
+            let idle = f
+                .mint_spec("idle", spec(), chrono::Duration::hours(1))
+                .await;
+            let log = grant_report::ReportLog::new(Arc::clone(&f.store));
+            let kept = grant_report::REPORTS_KEPT_PER_GRANT;
+            for i in 0..kept + 5 {
+                log.add(
+                    &busy.grant.id,
+                    grant_report::ReportStatus::Blocked,
+                    grant_report::ReportMessage::parse(&format!("step {i}")).unwrap(),
+                    None,
+                )
+                .await
+                .unwrap();
+            }
+            log.add(
+                &quiet.grant.id,
+                grant_report::ReportStatus::Done,
+                grant_report::ReportMessage::parse("finished").unwrap(),
+                Some(grant_report::ReportLink::parse("https://h/pr/1").unwrap()),
+            )
+            .await
+            .unwrap();
+
+            let all = log.recent(&busy.grant.id, kept + 100).await.unwrap();
+            assert_eq!(all.len(), kept as usize);
+            assert_eq!(all[0].message, format!("step {}", kept + 4));
+            assert_eq!(all.last().unwrap().message, "step 5");
+            assert_eq!(log.recent(&quiet.grant.id, 10).await.unwrap().len(), 1);
+
+            let listed = as_admin(server.grant_list(admin::GrantListParams {
+                include_inactive: false,
+            }))
+            .await;
+            let by_label = |label: &str| -> Value {
+                listed["grants"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|g| g["label"] == label)
+                    .unwrap_or_else(|| panic!("{label} in {listed}"))
+                    .clone()
+            };
+            assert_eq!(
+                by_label("busy")["latest_report"]["message"],
+                format!("step {}", kept + 4)
+            );
+            assert_eq!(by_label("quiet")["latest_report"]["status"], "done");
+            assert_eq!(by_label("quiet")["latest_report"]["link"], "https://h/pr/1");
+            assert_eq!(by_label("idle")["latest_report"], Value::Null);
+
+            let shown = as_admin(server.grant_show(admin::GrantShowParams {
+                id: busy.grant.id.to_string(),
+            }))
+            .await;
+            let reports = shown["grant"]["reports"].as_array().expect("reports");
+            assert_eq!(reports.len(), grant_report::REPORTS_SHOWN as usize);
+            assert_eq!(reports[0]["message"], format!("step {}", kept + 4));
+            let shown = as_admin(server.grant_show(admin::GrantShowParams {
+                id: idle.grant.id.to_string(),
+            }))
+            .await;
+            assert_eq!(shown["grant"]["reports"], json!([]));
+        }
+
+        /// A grant created with `no_expiry` lasts until it is revoked:
+        /// listed with a null expiry, verified however far the clock moves,
+        /// refused by extend; neither or both of `ttl_minutes` and
+        /// `no_expiry` is refused before anything is stored.
+        #[tokio::test]
+        async fn admin_tools_create_grants_without_expiry() {
+            let (_d, mut server, _h) = server_with(vec![compose_row("jellyfin", "jellyfin")]);
+            let f = GrantFixture::new().await;
+            server.store = Some(Arc::clone(&f.store));
+
+            for (ttl, no_expiry) in [(None, false), (Some(60), true)] {
+                let out =
+                    as_admin(server.grant_create(create_with(restart_jellyfin(), ttl, no_expiry)))
+                        .await;
+                assert_eq!(out["error"], "invalid_input", "{ttl:?} {no_expiry}: {out}");
+            }
+            assert!(
+                serde_json::from_value::<admin::GrantCreateParams>(json!({
+                    "label": "x", "spec": restart_jellyfin(), "ttl_minutes": 60,
+                    "expires_at": "never"
+                }))
+                .is_err()
+            );
+            assert!(f.grants.list(true).await.unwrap().is_empty());
+
+            let out =
+                as_admin(server.grant_create(create_with(restart_jellyfin(), None, true))).await;
+            let token = out["token"].as_str().expect("token").to_string();
+            assert_eq!(out["grant"]["expires_at"], Value::Null, "{out}");
+            assert_eq!(out["grant"]["status"], "active");
+            let id = out["grant"]["id"].as_str().unwrap().to_string();
+
+            f.advance(chrono::Duration::days(365 * 100));
+            f.grants.verify(&token).await.expect("still verifies");
+            let listed = as_admin(server.grant_list(admin::GrantListParams {
+                include_inactive: false,
+            }))
+            .await;
+            assert_eq!(listed["grants"][0]["expires_at"], Value::Null);
+
+            let out = as_admin(server.grant_extend(admin::GrantExtendParams {
+                id: id.clone(),
+                by_minutes: 30,
+            }))
+            .await;
+            assert_eq!(out["error"], "no_expiry", "{out}");
+            assert_eq!(out["id"], id);
+
+            let out = as_admin(server.grant_revoke(admin::GrantRevokeParams {
+                id: id.clone(),
+                reason: None,
+            }))
+            .await;
+            assert_eq!(out["grant"]["status"], "revoked", "{out}");
+            assert!(f.grants.verify(&token).await.is_err());
+            let out = as_admin(server.grant_extend(admin::GrantExtendParams {
+                id: id.clone(),
+                by_minutes: 30,
+            }))
+            .await;
+            assert_eq!(out["error"], "grant_inactive", "{out}");
         }
 
         // ---- dataset-scoped grants --------------------------------------------

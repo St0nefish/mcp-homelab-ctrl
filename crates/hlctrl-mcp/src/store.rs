@@ -1,10 +1,16 @@
 //! The server's persistent state: one SQLite database under
-//! `HOMELAB_MCP_STATE_DIR`, holding grants, the audit log and sandboxes.
+//! `HOMELAB_MCP_STATE_DIR`, holding grants, the status reports grants make
+//! and the audit log.
 //!
 //! The database is opened once at startup and its schema brought up to date
 //! by [`MIGRATIONS`], tracked in `PRAGMA user_version`. A database whose
 //! version is newer than this build knows is refused rather than used: an
 //! older server must not read or write tables whose meaning it does not know.
+//!
+//! Migrations run with foreign-key enforcement off, so that one may rebuild a
+//! table other tables reference (SQLite's create-copy-drop-rename procedure);
+//! each checks every foreign key (`PRAGMA foreign_key_check`) before it
+//! commits, and the connection's setting is restored afterwards.
 //!
 //! Every database call runs on the blocking pool ([`Store::call`]); the
 //! connection is never touched from an async task directly.
@@ -62,6 +68,41 @@ const MIGRATIONS: &[&str] = &[
         updated_at INTEGER NOT NULL
     ) STRICT;
     "#,
+    // 2: a grant's expiry becomes optional (`grants` rebuilt, rows kept);
+    // grant status reports; the unused `sandboxes` table dropped.
+    r#"
+    DROP TABLE sandboxes;
+
+    CREATE TABLE grants_v2 (
+        id            TEXT    PRIMARY KEY,
+        label         TEXT    NOT NULL,
+        token_sha256  TEXT    NOT NULL UNIQUE,
+        spec          TEXT    NOT NULL,
+        created_at    INTEGER NOT NULL,
+        created_by    TEXT    NOT NULL,
+        expires_at    INTEGER,
+        revoked_at    INTEGER,
+        revoked_by    TEXT,
+        revoke_reason TEXT
+    ) STRICT;
+    INSERT INTO grants_v2 (id, label, token_sha256, spec, created_at, created_by,
+                           expires_at, revoked_at, revoked_by, revoke_reason)
+        SELECT id, label, token_sha256, spec, created_at, created_by,
+               expires_at, revoked_at, revoked_by, revoke_reason
+        FROM grants;
+    DROP TABLE grants;
+    ALTER TABLE grants_v2 RENAME TO grants;
+
+    CREATE TABLE grant_reports (
+        id       INTEGER PRIMARY KEY AUTOINCREMENT,
+        grant_id TEXT    NOT NULL REFERENCES grants(id),
+        at       INTEGER NOT NULL,
+        status   TEXT    NOT NULL CHECK (status IN ('done', 'blocked', 'question')),
+        message  TEXT    NOT NULL,
+        link     TEXT
+    ) STRICT;
+    CREATE INDEX grant_reports_grant ON grant_reports(grant_id, at);
+    "#,
 ];
 
 /// The schema version this build migrates to.
@@ -92,6 +133,15 @@ pub enum StoreError {
         version: u32,
         #[source]
         source: rusqlite::Error,
+    },
+    #[error(
+        "state database migration to version {version} would leave {violations} row(s) \
+         referencing a missing row (first in table {table}); nothing was changed"
+    )]
+    MigrationForeignKeys {
+        version: u32,
+        table: String,
+        violations: usize,
     },
     #[error("state database query failed")]
     Sqlite(#[from] rusqlite::Error),
@@ -212,6 +262,10 @@ fn user_version(conn: &Connection) -> rusqlite::Result<u32> {
 
 /// Apply every migration past the database's `user_version`, each in its own
 /// transaction together with the version bump. Returns the resulting version.
+///
+/// Foreign-key enforcement is off while they run (it cannot change inside a
+/// transaction, so it is switched around them) and restored to what it was;
+/// each migration commits only when `PRAGMA foreign_key_check` finds nothing.
 fn migrate(conn: &mut Connection) -> Result<u32, StoreError> {
     let found = user_version(conn)?;
     if found > SCHEMA_VERSION {
@@ -220,17 +274,45 @@ fn migrate(conn: &mut Connection) -> Result<u32, StoreError> {
             supported: SCHEMA_VERSION,
         });
     }
+    if found == SCHEMA_VERSION {
+        return Ok(SCHEMA_VERSION);
+    }
+    let enforced: bool = conn.query_row("PRAGMA foreign_keys", [], |r| r.get(0))?;
+    conn.pragma_update(None, "foreign_keys", false)?;
+    let applied = apply_migrations(conn, found);
+    let restored = conn.pragma_update(None, "foreign_keys", enforced);
+    applied?;
+    restored?;
+    Ok(SCHEMA_VERSION)
+}
+
+/// The migrations past `found`, in order; see [`migrate`].
+fn apply_migrations(conn: &mut Connection, found: u32) -> Result<(), StoreError> {
     for (i, sql) in MIGRATIONS.iter().enumerate().skip(found as usize) {
         let version = i as u32 + 1;
-        let step = |conn: &mut Connection| -> rusqlite::Result<()> {
-            let tx = conn.transaction()?;
-            tx.execute_batch(sql)?;
-            tx.pragma_update(None, "user_version", version)?;
-            tx.commit()
+        let migration = |source| StoreError::Migration { version, source };
+        let tx = conn.transaction().map_err(migration)?;
+        tx.execute_batch(sql).map_err(migration)?;
+        let dangling: Vec<String> = {
+            let mut stmt = tx.prepare("PRAGMA foreign_key_check").map_err(migration)?;
+            stmt.query_map([], |r| r.get(0))
+                .map_err(migration)?
+                .collect::<rusqlite::Result<_>>()
+                .map_err(migration)?
         };
-        step(conn).map_err(|source| StoreError::Migration { version, source })?;
+        if let Some(table) = dangling.first() {
+            // Dropping the transaction rolls the migration back.
+            return Err(StoreError::MigrationForeignKeys {
+                version,
+                table: table.clone(),
+                violations: dangling.len(),
+            });
+        }
+        tx.pragma_update(None, "user_version", version)
+            .map_err(migration)?;
+        tx.commit().map_err(migration)?;
     }
-    Ok(SCHEMA_VERSION)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -263,9 +345,155 @@ mod tests {
             .call(|c| Ok::<_, StoreError>(tables(c)))
             .await
             .unwrap();
-        for t in ["audit", "grants", "sandboxes"] {
+        for t in ["audit", "grant_reports", "grants"] {
             assert!(names.iter().any(|n| n == t), "missing table {t}: {names:?}");
         }
+        assert!(!names.iter().any(|n| n == "sandboxes"), "{names:?}");
+        assert!(!names.iter().any(|n| n == "grants_v2"), "{names:?}");
+    }
+
+    /// A database written at schema version 1 keeps every grant and audit
+    /// row through the migration to the current version; `expires_at` may
+    /// then be null, the audit table still refers to `grants`, and foreign
+    /// keys are enforced again on the reopened store.
+    #[tokio::test]
+    async fn a_version_1_database_migrates_with_its_rows() {
+        let tmp = tempfile::tempdir().unwrap();
+        {
+            let conn = Connection::open(tmp.path().join(DB_FILE)).unwrap();
+            conn.pragma_update(None, "foreign_keys", true).unwrap();
+            conn.execute_batch(MIGRATIONS[0]).unwrap();
+            conn.pragma_update(None, "user_version", 1).unwrap();
+            conn.execute_batch(
+                "INSERT INTO grants (id, label, token_sha256, spec, created_at, created_by, \
+                   expires_at, revoked_at, revoked_by, revoke_reason) VALUES \
+                   ('grt_00000000000000aa', 'one', 'h1', '{}', 10, 'oauth:op', 100, \
+                    NULL, NULL, NULL), \
+                   ('grt_00000000000000bb', 'two', 'h2', '{}', 20, 'oauth:op', 200, \
+                    50, 'oauth:op', 'done'); \
+                 INSERT INTO audit (at, principal_kind, principal, grant_id, tool, op, \
+                   target, decision, reason) VALUES \
+                   (30, 'grant', 'one', 'grt_00000000000000aa', 'homelab_logs', \
+                    'logs.read', NULL, 'allow', NULL); \
+                 INSERT INTO sandboxes (name, node, grant_id, state, spec, created_at, \
+                   expires_at, updated_at) VALUES \
+                   ('box', 'charlie', 'grt_00000000000000aa', 'running', '{}', 1, 2, 3);",
+            )
+            .unwrap();
+        }
+
+        let store = Store::open(tmp.path()).await.unwrap();
+        assert_eq!(store.schema_version().await.unwrap(), SCHEMA_VERSION);
+        let (grants, audit, names, fk_on, audit_sql) = store
+            .call(|c| {
+                let grants: Vec<(String, Option<i64>, Option<String>)> = c
+                    .prepare("SELECT id, expires_at, revoke_reason FROM grants ORDER BY id")?
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                    .collect::<rusqlite::Result<_>>()?;
+                let audit: Vec<(String, String)> = c
+                    .prepare("SELECT grant_id, tool FROM audit")?
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<rusqlite::Result<_>>()?;
+                let fk_on: bool = c.query_row("PRAGMA foreign_keys", [], |r| r.get(0))?;
+                let audit_sql: String = c.query_row(
+                    "SELECT sql FROM sqlite_master WHERE name = 'audit'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                Ok::<_, StoreError>((grants, audit, tables(c), fk_on, audit_sql))
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            grants,
+            [
+                ("grt_00000000000000aa".to_string(), Some(100), None),
+                (
+                    "grt_00000000000000bb".to_string(),
+                    Some(200),
+                    Some("done".to_string())
+                ),
+            ]
+        );
+        assert_eq!(
+            audit,
+            [(
+                "grt_00000000000000aa".to_string(),
+                "homelab_logs".to_string()
+            )]
+        );
+        assert!(!names.iter().any(|n| n == "sandboxes"), "{names:?}");
+        assert!(names.iter().any(|n| n == "grant_reports"), "{names:?}");
+        assert!(fk_on, "foreign keys are enforced again after the migration");
+        assert!(audit_sql.contains("REFERENCES grants(id)"), "{audit_sql}");
+
+        store
+            .call(|c| {
+                // A grant may now have no expiry.
+                c.execute(
+                    "INSERT INTO grants (id, label, token_sha256, spec, created_at, \
+                     created_by, expires_at) VALUES ('grt_00000000000000cc', 'three', 'h3', \
+                     '{}', 0, 'op', NULL)",
+                    [],
+                )?;
+                // The token hash is still unique, and references still hold.
+                assert!(
+                    c.execute(
+                        "INSERT INTO grants (id, label, token_sha256, spec, created_at, \
+                         created_by) VALUES ('grt_00000000000000dd', 'x', 'h3', '{}', 0, 'op')",
+                        [],
+                    )
+                    .is_err()
+                );
+                for sql in [
+                    "INSERT INTO audit (at, principal_kind, principal, grant_id, tool, \
+                     decision) VALUES (0, 'grant', 'x', 'grt_ffffffffffffffff', 't', 'allow')",
+                    "INSERT INTO grant_reports (grant_id, at, status, message) \
+                     VALUES ('grt_ffffffffffffffff', 0, 'done', 'm')",
+                    "INSERT INTO grant_reports (grant_id, at, status, message) \
+                     VALUES ('grt_00000000000000cc', 0, 'finished', 'm')",
+                ] {
+                    assert!(c.execute(sql, []).is_err(), "{sql}");
+                }
+                c.execute(
+                    "INSERT INTO grant_reports (grant_id, at, status, message) \
+                     VALUES ('grt_00000000000000cc', 0, 'done', 'm')",
+                    [],
+                )?;
+                Ok::<_, StoreError>(())
+            })
+            .await
+            .unwrap();
+    }
+
+    /// A migration that would leave a dangling reference is rolled back.
+    #[test]
+    fn a_migration_leaving_a_dangling_reference_is_rolled_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut conn = Connection::open(tmp.path().join(DB_FILE)).unwrap();
+        conn.execute_batch(MIGRATIONS[0]).unwrap();
+        conn.pragma_update(None, "user_version", 1).unwrap();
+        // Written with enforcement off, as a damaged database could be.
+        conn.pragma_update(None, "foreign_keys", false).unwrap();
+        conn.execute(
+            "INSERT INTO audit (at, principal_kind, principal, grant_id, tool, decision) \
+             VALUES (0, 'grant', 'x', 'grt_ffffffffffffffff', 't', 'allow')",
+            [],
+        )
+        .unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        let err = migrate(&mut conn).unwrap_err();
+        assert!(
+            matches!(&err, StoreError::MigrationForeignKeys { version: 2, table, violations: 1 }
+                if table == "audit"),
+            "{err:?}"
+        );
+        assert_eq!(user_version(&conn).unwrap(), 1);
+        assert!(tables(&conn).iter().any(|n| n == "sandboxes"));
+        let fk_on: bool = conn
+            .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
+            .unwrap();
+        assert!(fk_on);
     }
 
     #[tokio::test]

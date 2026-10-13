@@ -16,15 +16,17 @@
 //! | `path`      | a file or directory on a node, within a compose project    |
 //! | `dataset`   | a ZFS dataset on a node, as the node's helper listed it    |
 //! | `node`      | an inventory node                                          |
-//! | `global`    | nothing node-side (the changelog, infrastructure issues)   |
+//! | `global`    | nothing node-side (changelog, infra issues, own report)    |
 //!
 //! A list tool (`homelab_which`, `homelab_status`, `homelab_nodes`,
 //! `homelab_dataset_list`) has the kind of the items it lists.
 //!
 //! An ungrantable op is reserved to operator principals: secret writes, and
 //! (as `grants.rs` also refuses whole categories) the administration of
-//! grants, sandboxes and the audit log. An administration tool is further
-//! reserved to an operator holding the `hlctrl:admin` scope. [`TOOL_OPS`] is the one place a tool
+//! grants and the audit log. An administration tool is further reserved to an
+//! operator holding the `hlctrl:admin` scope. The other way round, a
+//! grant-only tool (`homelab_report_status`, about the calling grant itself)
+//! is served to grant principals only. [`TOOL_OPS`] is the one place a tool
 //! is assigned its ops; the tests hold it to the registered tool list and to
 //! the op-key rules of `grants.rs`.
 
@@ -58,6 +60,12 @@ pub struct ToolOps {
     /// An infrastructure-issue tool: served only when the Gitea instance,
     /// token and repository are configured (`infra_issue.rs`).
     pub infra_issue: bool,
+    /// Served to grant principals only: the tool acts on the caller's own
+    /// grant, so an operator has nothing to call it on. Always grantable.
+    pub grant_only: bool,
+    /// Served only when the state directory is configured: the tool reads or
+    /// writes the state database.
+    pub needs_store: bool,
 }
 
 const fn entry(
@@ -73,6 +81,8 @@ const fn entry(
         grantable,
         admin: false,
         infra_issue: false,
+        grant_only: false,
+        needs_store: false,
     }
 }
 
@@ -84,6 +94,8 @@ const fn admin(tool: &'static str, ops: &'static [&'static str]) -> ToolOps {
         grantable: false,
         admin: true,
         infra_issue: false,
+        grant_only: false,
+        needs_store: true,
     }
 }
 
@@ -95,6 +107,22 @@ const fn infra(tool: &'static str, ops: &'static [&'static str]) -> ToolOps {
         grantable: true,
         admin: false,
         infra_issue: true,
+        grant_only: false,
+        needs_store: false,
+    }
+}
+
+/// A tool about the calling grant itself, stored in the state database.
+const fn own_grant(tool: &'static str, ops: &'static [&'static str]) -> ToolOps {
+    ToolOps {
+        tool,
+        ops,
+        target: TargetKind::Global,
+        grantable: true,
+        admin: false,
+        infra_issue: false,
+        grant_only: true,
+        needs_store: true,
     }
 }
 
@@ -185,6 +213,8 @@ pub const TOOL_OPS: &[ToolOps] = &[
     // Infrastructure issues in the configured Gitea repository.
     infra("homelab_infra_issue_file", &["issue.infra_file"]),
     infra("homelab_infra_issue_search", &["issue.infra_search"]),
+    // The calling grant's own status report: grant principals only.
+    own_grant("homelab_report_status", &[crate::grant_report::REPORT_OP]),
     // Administration: operator principals with the admin scope only.
     admin("homelab_grant_create", &["grant.create"]),
     admin("homelab_grant_list", &["grant.list"]),
@@ -367,5 +397,31 @@ mod tests {
         .unwrap();
         assert!(grant_sees("homelab_infra_issue_file", &spec));
         assert!(!grant_sees("homelab_infra_issue_search", &spec));
+    }
+
+    /// A grant-only tool is grantable, global, stored, and no admin tool;
+    /// every admin tool needs the store too.
+    #[test]
+    fn grant_only_and_store_flags_are_consistent() {
+        let grant_only: Vec<&str> = TOOL_OPS
+            .iter()
+            .filter(|e| e.grant_only)
+            .map(|e| e.tool)
+            .collect();
+        assert_eq!(grant_only, ["homelab_report_status"]);
+        for e in TOOL_OPS {
+            if e.grant_only {
+                assert!(e.grantable && !e.admin && e.needs_store, "{}", e.tool);
+                assert_eq!(e.target, TargetKind::Global, "{}", e.tool);
+            }
+            if e.admin {
+                assert!(e.needs_store, "{}", e.tool);
+            }
+        }
+        let spec: crate::grants::GrantSpec = serde_json::from_value(serde_json::json!({
+            "allow": [{"ops": ["report.status"], "target": {"kind": "global"}}]
+        }))
+        .unwrap();
+        assert!(grant_sees("homelab_report_status", &spec));
     }
 }

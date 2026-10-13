@@ -10,7 +10,10 @@
 //! * **`/mcp/grant`** sits outside that layer. [`grant_principal`] admits only a
 //!   grant token, verified against the grant store on every request, and
 //!   inserts [`Principal::Grant`]. A static token or an OAuth access token is
-//!   refused there.
+//!   refused there. The sidecar's forge log beneath it
+//!   (`audit::FORGE_LOG_PATH`) is admitted the same way; its liveness poll
+//!   (`liveness::LIVENESS_PATH`) applies the same token rule
+//!   ([`presented_grant_token`]) but answers for an inactive grant too.
 //!
 //! The principal travels in the HTTP request's extensions. rmcp hands a tool
 //! the request's [`Parts`] through its `RequestContext`, and
@@ -143,7 +146,7 @@ pub fn current() -> Option<Principal> {
 /// `Authorization: Bearer` value and each `X-Homelab-Token` value. Values that
 /// are not visible ASCII, and `Authorization` values under another scheme, are
 /// no candidate. A candidate is taken exactly as sent; nothing is trimmed.
-fn candidates(headers: &HeaderMap) -> impl Iterator<Item = &str> {
+pub(crate) fn candidates(headers: &HeaderMap) -> impl Iterator<Item = &str> {
     let bearer = headers
         .get_all(header::AUTHORIZATION)
         .iter()
@@ -159,13 +162,35 @@ fn candidates(headers: &HeaderMap) -> impl Iterator<Item = &str> {
     bearer.chain(raw)
 }
 
-fn is_grant_token(candidate: &str) -> bool {
+pub(crate) fn is_grant_token(candidate: &str) -> bool {
     candidate.starts_with(TOKEN_PREFIX)
+}
+
+/// Why a request presents no single grant token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NoGrantToken {
+    /// No candidate is a grant token.
+    Missing,
+    /// Two candidates are different grant tokens.
+    Conflicting,
+}
+
+/// The one grant token a request presents: at least one candidate is a grant
+/// token, and every grant token among them is the same one. Other candidates
+/// are ignored. Both grant-token endpoints apply this rule
+/// ([`grant_principal`], `liveness::liveness`).
+pub(crate) fn presented_grant_token(headers: &HeaderMap) -> Result<&str, NoGrantToken> {
+    let mut tokens = candidates(headers).filter(|c| is_grant_token(c));
+    let token = tokens.next().ok_or(NoGrantToken::Missing)?;
+    if tokens.any(|other| other != token) {
+        return Err(NoGrantToken::Conflicting);
+    }
+    Ok(token)
 }
 
 /// A 401 for the grant-token checks. The challenge names no resource
 /// metadata: no OAuth flow can produce a grant token.
-fn unauthorized() -> Response {
+pub(crate) fn unauthorized() -> Response {
     (
         StatusCode::UNAUTHORIZED,
         [(
@@ -240,16 +265,13 @@ pub async fn grant_principal(
     mut req: Request,
     next: Next,
 ) -> Response {
-    let token = {
-        let mut tokens = candidates(req.headers()).filter(|c| is_grant_token(c));
-        let Some(token) = tokens.next() else {
-            return unauthorized();
-        };
-        if tokens.any(|other| other != token) {
+    let token = match presented_grant_token(req.headers()) {
+        Ok(token) => token.to_string(),
+        Err(NoGrantToken::Missing) => return unauthorized(),
+        Err(NoGrantToken::Conflicting) => {
             warn!("two different grant tokens presented on the grant MCP route; refused");
             return unauthorized();
         }
-        token.to_string()
     };
     match grants.verify(&token).await {
         Ok(grant) => {
