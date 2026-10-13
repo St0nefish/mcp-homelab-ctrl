@@ -14,13 +14,13 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
-use hlctrl_core::op_target::OpTarget;
 use rmcp::schemars;
 use rusqlite::{Row, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::admin::{chain, invalid_input, state_unavailable};
+use crate::authz::{Authorized, Global};
 use crate::grants::GrantId;
 use crate::principal::Principal;
 use crate::store::{Store, StoreError};
@@ -142,6 +142,9 @@ pub enum ReportError {
     Store(#[from] StoreError),
     #[error("stored report {id} cannot be read: {what}")]
     Corrupt { id: i64, what: &'static str },
+    /// The witness passed authorizes another op.
+    #[error("internal: the authorization passed is not one for {REPORT_OP}")]
+    NotAuthorized,
 }
 
 impl From<rusqlite::Error> for ReportError {
@@ -209,11 +212,14 @@ impl ReportLog {
     /// [`REPORTS_KEPT_PER_GRANT`], in one transaction.
     pub async fn add(
         &self,
+        auth: &Authorized<Global>,
         grant: &GrantId,
         status: ReportStatus,
         message: ReportMessage,
         link: Option<ReportLink>,
     ) -> Result<GrantReport, ReportError> {
+        auth.require(REPORT_OP)
+            .map_err(|_| ReportError::NotAuthorized)?;
         let at = Utc::now();
         let at = DateTime::from_timestamp(at.timestamp(), 0).unwrap_or(at);
         let key = grant.as_str().to_string();
@@ -321,38 +327,33 @@ impl HomelabServer {
         self.store.as_ref().map(|s| ReportLog::new(Arc::clone(s)))
     }
 
-    pub(crate) async fn report_status(&self, p: ReportStatusParams) -> Value {
-        let result: Result<Value, Value> = async {
-            let caller = Self::caller().map_err(|e| err_json(&e))?;
-            let Principal::Grant(grant) = &caller else {
-                return Err(json!({
-                    "error": "not_a_grant",
-                    "message": "homelab_report_status reports on the caller's own grant; \
-                                only a grant token on /mcp/grant can call it",
-                }));
-            };
-            let log = self.report_log().ok_or_else(state_unavailable)?;
-            let message = ReportMessage::parse(&p.message).map_err(invalid_input)?;
-            let link = p
-                .link
-                .as_deref()
-                .map(ReportLink::parse)
-                .transpose()
-                .map_err(invalid_input)?;
-            self.authorize(&caller, REPORT_OP, &OpTarget::Global)
-                .map_err(|e| err_json(&e))?;
-            let report = log
-                .add(&grant.id, p.status, message, link)
-                .await
-                .map_err(|e| report_err_json(&e))?;
-            Ok(json!({
-                "reported": true,
-                "grant_id": grant.id,
-                "report": report,
-            }))
-        }
-        .await;
-        result.unwrap_or_else(|e| e)
+    pub(crate) async fn report_status(&self, p: ReportStatusParams) -> Result<Value, Value> {
+        let caller = Self::caller().map_err(|e| err_json(&e))?;
+        let Principal::Grant(grant) = &caller else {
+            return Err(json!({
+                "error": "not_a_grant",
+                "message": "homelab_report_status reports on the caller's own grant; \
+                            only a grant token on /mcp/grant can call it",
+            }));
+        };
+        let auth = self.global(&caller, REPORT_OP).map_err(|e| err_json(&e))?;
+        let log = self.report_log().ok_or_else(state_unavailable)?;
+        let message = ReportMessage::parse(&p.message).map_err(invalid_input)?;
+        let link = p
+            .link
+            .as_deref()
+            .map(ReportLink::parse)
+            .transpose()
+            .map_err(invalid_input)?;
+        let report = log
+            .add(&auth, &grant.id, p.status, message, link)
+            .await
+            .map_err(|e| report_err_json(&e))?;
+        Ok(json!({
+            "reported": true,
+            "grant_id": grant.id,
+            "report": report,
+        }))
     }
 }
 

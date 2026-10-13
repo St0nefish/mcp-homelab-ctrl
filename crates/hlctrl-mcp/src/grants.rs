@@ -86,6 +86,19 @@ pub enum InvalidGrant {
     NoRules,
     #[error("allow rule {index} lists no ops")]
     NoOps { index: usize },
+    #[error("allow rule {index} lists op {op:?}, which no tool performs")]
+    UnknownOp { index: usize, op: String },
+    #[error(
+        "allow rule {index} lists op {op:?}, but tool {tool} acts on {acts_on}, which a \
+         {rule_kind} target never covers"
+    )]
+    OpTargetMismatch {
+        index: usize,
+        op: String,
+        tool: &'static str,
+        acts_on: &'static str,
+        rule_kind: &'static str,
+    },
     #[error("approval names {tool:?}, which is not a tool")]
     UnknownTool { tool: String },
     #[error("approval names {tool:?}, which this grant cannot call")]
@@ -361,6 +374,11 @@ impl DatasetPrefix {
         &self.0
     }
 
+    /// The pool: the first component.
+    pub fn pool(&self) -> &str {
+        self.0.split('/').next().unwrap_or(&self.0)
+    }
+
     /// Whether `dataset` is this dataset or one of its descendants, comparing
     /// whole components: `scratch/test/devbox-a` covers `scratch/test/devbox-a`
     /// and `scratch/test/devbox-a/data`, never `scratch/test/devbox-a2`.
@@ -579,12 +597,22 @@ impl TryFrom<RawSpec> for GrantSpec {
 }
 
 impl GrantSpec {
+    /// A spec of `allow` rules. Every op of every rule must be performed by
+    /// some tool of `ops::TOOL_OPS` ([`InvalidGrant::UnknownOp`]), and the
+    /// rule's target must be able to cover what that tool acts on
+    /// ([`InvalidGrant::OpTargetMismatch`]): a rule that could never let
+    /// anything through is refused rather than stored.
     pub fn new(allow: Vec<AllowRule>) -> Result<Self, InvalidGrant> {
         if allow.is_empty() {
             return Err(InvalidGrant::NoRules);
         }
         if let Some(index) = allow.iter().position(|r| r.ops.is_empty()) {
             return Err(InvalidGrant::NoOps { index });
+        }
+        for (index, rule) in allow.iter().enumerate() {
+            for op in &rule.ops {
+                check_rule_op(index, &rule.target, op.as_str())?;
+            }
         }
         Ok(Self {
             allow,
@@ -628,19 +656,95 @@ impl GrantSpec {
             .any(|r| r.ops.iter().any(|o| o.as_str() == op))
     }
 
-    /// Whether some rule lists `op` for a target on `node` (a global rule
-    /// is on no node).
-    pub fn touches_node(&self, op: &str, node: &str) -> bool {
-        self.rules_for(op).any(|r| r.target.node() == Some(node))
-    }
-
     /// Whether some rule allows `op` on the resolved `target`; see
     /// [`Target::covers`].
     pub fn allows(&self, op: &str, target: &OpTarget) -> bool {
         self.rules_for(op).any(|r| r.target.covers(target))
     }
 
-    fn rules_for<'a>(&'a self, op: &'a str) -> impl Iterator<Item = &'a AllowRule> + 'a {
+    // ---- name-level pre-checks: what a call could reach, before any node
+    // is asked. Each answers from the spec alone; a call none of them admits
+    // is refused without resolving anything.
+
+    /// The nodes some rule lists `op` on.
+    pub fn nodes_for(&self, op: &str) -> std::collections::BTreeSet<&str> {
+        self.rules_for(op).filter_map(|r| r.target.node()).collect()
+    }
+
+    /// Whether some rule listing `op` could cover a path inside compose
+    /// project `project` on `node`: a node rule, that project's rule, or a
+    /// path rule on the node not tied to another project.
+    pub fn may_reach_project_paths(&self, op: &str, node: &str, project: &str) -> bool {
+        self.rules_for(op).any(|r| match &r.target {
+            Target::Node { node: n } => n.as_str() == node,
+            Target::Project {
+                node: n,
+                project: p,
+            } => n.as_str() == node && p.as_str() == project,
+            Target::Path {
+                node: n,
+                project: p,
+                ..
+            } => n.as_str() == node && p.as_ref().is_none_or(|p| p.as_str() == project),
+            _ => false,
+        })
+    }
+
+    /// The nodes on which some rule listing `op` covers `dataset` by name:
+    /// a node rule, or a dataset rule whose prefix covers it. Only `node`,
+    /// when given.
+    pub fn dataset_nodes(
+        &self,
+        op: &str,
+        node: Option<&str>,
+        dataset: &str,
+    ) -> std::collections::BTreeSet<&str> {
+        self.rules_for(op)
+            .filter_map(|r| match &r.target {
+                Target::Node { node: n } => Some(n.as_str()),
+                Target::Dataset { node: n, prefix } if prefix.covers(dataset) => Some(n.as_str()),
+                _ => None,
+            })
+            .filter(|n| node.is_none_or(|want| want == *n))
+            .collect()
+    }
+
+    /// The nodes on which some rule listing `op` could cover a dataset of
+    /// pool `pool`: a node rule, or a dataset rule whose prefix is in that
+    /// pool. Only `node`, when given.
+    pub fn pool_nodes(
+        &self,
+        op: &str,
+        node: Option<&str>,
+        pool: &str,
+    ) -> std::collections::BTreeSet<&str> {
+        self.rules_for(op)
+            .filter_map(|r| match &r.target {
+                Target::Node { node: n } => Some(n.as_str()),
+                Target::Dataset { node: n, prefix } if prefix.pool() == pool => Some(n.as_str()),
+                _ => None,
+            })
+            .filter(|n| node.is_none_or(|want| want == *n))
+            .collect()
+    }
+
+    /// Whether some rule listing `op` covers the whole of `node` (a node
+    /// rule), rather than only some of what is on it.
+    pub fn covers_node(&self, op: &str, node: &str) -> bool {
+        self.allows(
+            op,
+            &OpTarget::Node {
+                node: node.to_string(),
+            },
+        )
+    }
+
+    /// Every node any rule names, whatever its ops.
+    pub fn named_nodes(&self) -> std::collections::BTreeSet<&str> {
+        self.allow.iter().filter_map(|r| r.target.node()).collect()
+    }
+
+    fn rules_for<'s>(&'s self, op: &str) -> impl Iterator<Item = &'s AllowRule> {
         self.allow
             .iter()
             .filter(move |r| r.ops.iter().any(|o| o.as_str() == op))
@@ -669,7 +773,7 @@ impl Target {
     /// | `node`      | every target on that node, every dataset included             |
     /// | `project`   | the project, its containers, and paths inside its directory  |
     /// | `container` | that container                                                |
-    /// | `path`      | paths at or beneath it on that node (and in its project, if set) |
+    /// | `path`      | paths at or beneath it on that node (and in its project, if set); without a project, also mountpoints at or beneath it |
     /// | `dataset`   | that dataset and its descendants on that node                 |
     /// | `global`    | the global target only                                        |
     pub fn covers(&self, target: &OpTarget) -> bool {
@@ -718,6 +822,17 @@ impl Target {
                     && project.as_ref().is_none_or(|want| want.as_str() == p)
                     && path.covers(resolved)
             }
+            (
+                Target::Path {
+                    node,
+                    project: None,
+                    path,
+                },
+                OpTarget::Mountpoint {
+                    node: n,
+                    path: mountpoint,
+                },
+            ) => node.as_str() == n && path.covers(mountpoint),
             (
                 Target::Dataset { node, prefix },
                 OpTarget::Dataset {
@@ -865,6 +980,22 @@ impl SpecHash {
 pub struct GrantUpdate {
     pub before: Grant,
     pub after: Grant,
+}
+
+/// The result of [`GrantStore::list`]: the grants that read back, and the
+/// stored rows that did not.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct GrantListing {
+    pub grants: Vec<Grant>,
+    pub corrupt: Vec<CorruptRow>,
+}
+
+/// A stored grant row that does not read back as a grant: its id (empty when
+/// even that cannot be read) and why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CorruptRow {
+    pub id: String,
+    pub error: String,
 }
 
 /// The result of [`GrantStore::create`]: the grant and its token, which is
@@ -1020,27 +1151,51 @@ impl GrantStore {
     }
 
     /// Every grant, newest first; inactive (expired or revoked) ones only when
-    /// `include_inactive`.
-    pub async fn list(&self, include_inactive: bool) -> Result<Vec<Grant>, GrantError> {
+    /// `include_inactive`. A stored row that no longer reads back as a grant
+    /// does not hide the others: it is listed in
+    /// [`GrantListing::corrupt`] by its id (whatever its status, which cannot
+    /// be told), and every readable grant is still returned.
+    pub async fn list(&self, include_inactive: bool) -> Result<GrantListing, GrantError> {
         let now = self.now();
-        let all = self
+        let (all, corrupt) = self
             .store
             .call(|c| {
                 let mut stmt = c.prepare(&format!(
                     "SELECT {GRANT_COLUMNS} FROM grants ORDER BY created_at DESC, id"
                 ))?;
-                let rows = stmt.query_map([], RawGrant::from_row)?;
-                let mut out = Vec::new();
+                // A row whose columns do not even have their stored types is
+                // as corrupt as one whose values do not parse; only its id
+                // (column 0) is needed to report it.
+                let rows = stmt.query_map([], |r| {
+                    Ok(RawGrant::from_row(r).map_err(|e| (r.get::<_, String>(0).ok(), e)))
+                })?;
+                let (mut out, mut corrupt) = (Vec::new(), Vec::new());
                 for r in rows {
-                    out.push(r?.into_grant()?);
+                    match r? {
+                        Ok(raw) => match raw.into_grant() {
+                            Ok(g) => out.push(g),
+                            Err(GrantError::Corrupt { id, source }) => corrupt.push(CorruptRow {
+                                id,
+                                error: source.to_string(),
+                            }),
+                            Err(e) => return Err(e),
+                        },
+                        Err((id, e)) => corrupt.push(CorruptRow {
+                            id: id.unwrap_or_default(),
+                            error: e.to_string(),
+                        }),
+                    }
                 }
-                Ok::<_, GrantError>(out)
+                Ok::<_, GrantError>((out, corrupt))
             })
             .await?;
-        Ok(all
-            .into_iter()
-            .filter(|g| include_inactive || g.status(now) == GrantStatus::Active)
-            .collect())
+        Ok(GrantListing {
+            grants: all
+                .into_iter()
+                .filter(|g| include_inactive || g.status(now) == GrantStatus::Active)
+                .collect(),
+            corrupt,
+        })
     }
 
     /// One grant, whatever its status.
@@ -1316,32 +1471,32 @@ impl RawGrant {
 /// spec alone, so the operator reviews what the server will enforce rather
 /// than a model's paraphrase of it.
 ///
-/// An op that no tool performs, or whose tool resolves to a kind of target
-/// the rule's target never covers ([`Target::covers`]), is said to grant
-/// nothing.
+/// A validated spec holds no op that no tool performs and no op on a target
+/// that never covers its tool's kinds ([`GrantSpec::new`] refuses both), so
+/// every line names a tool. A path rule listing `dataset.create` covers the
+/// mountpoints a create may set, and says so.
 pub fn describe(spec: &GrantSpec) -> String {
     let mut lines = Vec::new();
     for (i, rule) in spec.rules().iter().enumerate() {
         let target = describe_target(&rule.target);
         for op in &rule.ops {
+            let n = i + 1;
             let line = match crate::ops::for_op(op.as_str()) {
-                None => format!(
-                    "Rule {n}: may `{op}` on {target}; no tool performs this op, so it grants \
-                     nothing.",
-                    n = i + 1
-                ),
-                Some(e) if !rule_kind_covers(&rule.target, e.target) => format!(
-                    "Rule {n}: may `{op}` (tool `{tool}`) on {target}; `{tool}` acts on {kind}, \
-                     which this rule's target never covers, so it grants nothing.",
-                    n = i + 1,
-                    tool = e.tool,
-                    kind = describe_kind(e.target),
-                ),
+                Some(e)
+                    if matches!(rule.target, Target::Path { .. })
+                        && e.also == Some(crate::ops::TargetKind::Mountpoint) =>
+                {
+                    format!(
+                        "Rule {n}: may `{op}` (tool `{tool}`) with a mountpoint among the {target}.",
+                        tool = e.tool,
+                    )
+                }
                 Some(e) => format!(
                     "Rule {n}: may `{op}` (tool `{tool}`) on {target}.",
-                    n = i + 1,
-                    tool = e.tool,
+                    tool = e.tool
                 ),
+                // Unreachable for a validated spec; said rather than hidden.
+                None => format!("Rule {n}: `{op}` is performed by no tool."),
             };
             lines.push(line);
         }
@@ -1401,13 +1556,25 @@ fn describe_kind(kind: crate::ops::TargetKind) -> &'static str {
         K::Container => "a container",
         K::Path => "a path",
         K::Dataset => "a ZFS dataset",
+        K::Mountpoint => "a mountpoint",
         K::Node => "a node",
         K::Global => "nothing node-side",
     }
 }
 
-/// Whether a rule with `target` can cover anything a tool of `kind`
-/// resolves to: the kind-level view of [`Target::covers`].
+fn rule_kind_name(target: &Target) -> &'static str {
+    match target {
+        Target::Project { .. } => "project",
+        Target::Container { .. } => "container",
+        Target::Path { .. } => "path",
+        Target::Dataset { .. } => "dataset",
+        Target::Node { .. } => "node",
+        Target::Global {} => "global",
+    }
+}
+
+/// Whether a rule with `target` can cover anything of `kind`: the
+/// kind-level view of [`Target::covers`].
 fn rule_kind_covers(target: &Target, kind: crate::ops::TargetKind) -> bool {
     use crate::ops::TargetKind as K;
     match target {
@@ -1415,8 +1582,33 @@ fn rule_kind_covers(target: &Target, kind: crate::ops::TargetKind) -> bool {
         Target::Node { .. } => kind != K::Global,
         Target::Project { .. } => matches!(kind, K::Project | K::Container | K::Path),
         Target::Container { .. } => kind == K::Container,
-        Target::Path { .. } => kind == K::Path,
+        Target::Path { project, .. } => {
+            kind == K::Path || (kind == K::Mountpoint && project.is_none())
+        }
         Target::Dataset { .. } => kind == K::Dataset,
+    }
+}
+
+/// The check [`GrantSpec::new`] applies to each op of rule `index`: some
+/// tool performs `op`, and `target` can cover one of the kinds that tool
+/// resolves to.
+fn check_rule_op(index: usize, target: &Target, op: &str) -> Result<(), InvalidGrant> {
+    let Some(e) = crate::ops::for_op(op) else {
+        return Err(InvalidGrant::UnknownOp {
+            index,
+            op: op.to_string(),
+        });
+    };
+    if e.kinds().any(|k| rule_kind_covers(target, k)) {
+        Ok(())
+    } else {
+        Err(InvalidGrant::OpTargetMismatch {
+            index,
+            op: op.to_string(),
+            tool: e.tool,
+            acts_on: describe_kind(e.target),
+            rule_kind: rule_kind_name(target),
+        })
     }
 }
 
@@ -1531,7 +1723,7 @@ mod tests {
         assert!(stored[0].contains(&minted.token.sha256_hex()));
 
         // Nothing returned by list or show carries the token or its hash.
-        let listed = serde_json::to_string(&f.grants.list(true).await.unwrap()).unwrap();
+        let listed = serde_json::to_string(&f.grants.list(true).await.unwrap().grants).unwrap();
         let shown = serde_json::to_string(&f.grants.show(&minted.grant.id).await.unwrap()).unwrap();
         for out in [listed, shown] {
             assert!(!out.contains(hex_part));
@@ -1583,8 +1775,8 @@ mod tests {
             f.grants.verify(token).await,
             Err(GrantError::Expired { id }) if id == minted.grant.id
         ));
-        assert!(f.grants.list(false).await.unwrap().is_empty());
-        assert_eq!(f.grants.list(true).await.unwrap().len(), 1);
+        assert!(f.grants.list(false).await.unwrap().grants.is_empty());
+        assert_eq!(f.grants.list(true).await.unwrap().grants.len(), 1);
     }
 
     #[tokio::test]
@@ -1703,7 +1895,7 @@ mod tests {
         f.advance(Duration::days(365 * 200));
         let verified = f.grants.verify(token).await.unwrap();
         assert_eq!(verified.status(f.now()), GrantStatus::Active);
-        assert_eq!(f.grants.list(false).await.unwrap().len(), 1);
+        assert_eq!(f.grants.list(false).await.unwrap().grants.len(), 1);
 
         assert!(matches!(
             f.grants.extend(id, f.now() + Duration::hours(1)).await,
@@ -1721,7 +1913,7 @@ mod tests {
             f.grants.verify(token).await,
             Err(GrantError::Revoked { .. })
         ));
-        assert!(f.grants.list(false).await.unwrap().is_empty());
+        assert!(f.grants.list(false).await.unwrap().grants.is_empty());
     }
 
     /// `lookup` finds the grant whatever its status; `verify` is it plus the
@@ -1910,7 +2102,7 @@ mod tests {
             .unwrap();
         let shown = f.grants.show(&minted.grant.id).await.unwrap();
         assert_eq!(shown.spec, spec);
-        let listed = serde_json::to_value(f.grants.list(false).await.unwrap()).unwrap();
+        let listed = serde_json::to_value(f.grants.list(false).await.unwrap().grants).unwrap();
         assert_eq!(
             listed[0]["spec"]["approval"],
             json!({"homelab_compose": "not_required"})
@@ -2025,9 +2217,9 @@ mod tests {
         let spec = sample_spec();
         assert!(spec.has_op("logs.read"));
         assert!(!spec.has_op("compose.up"));
-        assert!(spec.touches_node("dataset.list", "charlie"));
-        assert!(!spec.touches_node("dataset.list", "charlie2"));
-        assert!(!spec.touches_node("changelog.list", "charlie"));
+        assert!(spec.nodes_for("dataset.list").contains("charlie"));
+        assert!(!spec.nodes_for("dataset.list").contains("charlie2"));
+        assert!(!spec.nodes_for("changelog.list").contains("charlie"));
     }
 
     #[tokio::test]
@@ -2052,6 +2244,34 @@ mod tests {
             f.grants.verify(minted.token.expose()).await,
             Err(GrantError::Corrupt { .. })
         ));
+    }
+
+    /// A row that does not read back as a grant is named in the listing,
+    /// never a reason to hide the grants that do.
+    #[tokio::test]
+    async fn a_corrupt_row_is_listed_by_id_beside_the_valid_ones() {
+        let f = Fixture::new().await;
+        let good = f.mint(Duration::hours(1)).await;
+        let bad = f.mint(Duration::hours(1)).await;
+        let id = bad.grant.id.clone();
+        f.store
+            .call(move |c| {
+                c.execute(
+                    "UPDATE grants SET spec = ?2 WHERE id = ?1",
+                    params![id.as_str(), "not json"],
+                )?;
+                Ok::<_, GrantError>(())
+            })
+            .await
+            .unwrap();
+        let listing = f.grants.list(true).await.unwrap();
+        assert_eq!(
+            listing.grants.iter().map(|g| &g.id).collect::<Vec<_>>(),
+            [&good.grant.id]
+        );
+        assert_eq!(listing.corrupt.len(), 1);
+        assert_eq!(listing.corrupt[0].id, bad.grant.id.as_str());
+        assert!(!listing.corrupt[0].error.is_empty());
     }
 
     // ---- dataset rules ------------------------------------------------------
@@ -2139,8 +2359,8 @@ mod tests {
         ));
         // A node rule covers every dataset on its node.
         assert!(spec.allows("dataset.list", &dataset("charlie", "scratch/anything")));
-        assert!(spec.touches_node("dataset.destroy", "charlie"));
-        assert!(!spec.touches_node("dataset.destroy", "other"));
+        assert!(spec.nodes_for("dataset.destroy").contains("charlie"));
+        assert!(!spec.nodes_for("dataset.destroy").contains("other"));
     }
 
     // ---- update -------------------------------------------------------------
@@ -2328,13 +2548,9 @@ mod tests {
     #[test]
     fn describe_a_container_rule() {
         assert_eq!(
-            described(json!({"allow": [{"ops": ["logs.read", "compose.restart"],
+            described(json!({"allow": [{"ops": ["logs.read"],
                 "target": {"kind": "container", "node": "charlie", "container": "app"}}]})),
-            "Rule 1: may `logs.read` (tool `homelab_logs`) on container `app` on node \
-             `charlie`.\n\
-             Rule 1: may `compose.restart` (tool `homelab_compose`) on container `app` on \
-             node `charlie`; `homelab_compose` acts on a compose project, which this rule's \
-             target never covers, so it grants nothing."
+            "Rule 1: may `logs.read` (tool `homelab_logs`) on container `app` on node `charlie`."
         );
     }
 
@@ -2365,30 +2581,82 @@ mod tests {
     }
 
     #[test]
-    fn describe_a_node_rule() {
+    fn describe_a_mountpoint_rule() {
         assert_eq!(
-            described(json!({"allow": [{"ops": ["docker.df", "changelog.list"],
-                "target": {"kind": "node", "node": "charlie"}}]})),
-            "Rule 1: may `docker.df` (tool `homelab_docker_df`) on everything on node \
-             `charlie`, every dataset included.\n\
-             Rule 1: may `changelog.list` (tool `homelab_changelog_list`) on everything on \
-             node `charlie`, every dataset included; `homelab_changelog_list` acts on nothing \
-             node-side, which this rule's target never covers, so it grants nothing."
+            described(json!({"allow": [{"ops": ["dataset.create"],
+                "target": {"kind": "path", "node": "charlie", "path": "/srv/devbox"}}]})),
+            "Rule 1: may `dataset.create` (tool `homelab_dataset_create`) with a mountpoint \
+             among the paths at or beneath `/srv/devbox` on node `charlie`."
         );
     }
 
     #[test]
-    fn describe_a_global_rule_and_an_op_no_tool_performs() {
+    fn describe_a_node_rule() {
         assert_eq!(
-            described(json!({"allow": [{"ops": ["issue.infra_file", "made.up"],
-                "target": {"kind": "global"}}]})),
-            "Rule 1: may `issue.infra_file` (tool `homelab_infra_issue_file`) on what is tied \
-             to no node (changelog, infra issues, its own status report).\n\
-             Rule 1: may `made.up` on what is tied to no node (changelog, infra issues, its \
-             own status report); no tool performs this op, so it grants nothing."
+            described(json!({"allow": [{"ops": ["docker.df"],
+                "target": {"kind": "node", "node": "charlie"}}]})),
+            "Rule 1: may `docker.df` (tool `homelab_docker_df`) on everything on node \
+             `charlie`, every dataset included."
         );
     }
 
+    #[test]
+    fn describe_a_global_rule() {
+        assert_eq!(
+            described(json!({"allow": [{"ops": ["issue.infra_file"],
+                "target": {"kind": "global"}}]})),
+            "Rule 1: may `issue.infra_file` (tool `homelab_infra_issue_file`) on what is tied \
+             to no node (changelog, infra issues, its own status report)."
+        );
+    }
+
+    /// A rule must be able to let something through: an op no tool performs,
+    /// or one whose tool acts on what the rule's target kind never covers, is
+    /// refused when the spec is read, never stored to grant nothing.
+    #[test]
+    fn a_rule_that_could_grant_nothing_is_refused() {
+        let parse = |v: serde_json::Value| serde_json::from_value::<GrantSpec>(v);
+        let e = parse(json!({"allow": [{"ops": ["issue.infra_file", "made.up"],
+            "target": {"kind": "global"}}]}))
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("\"made.up\", which no tool performs"), "{e}");
+        for (op, target) in [
+            (
+                "compose.restart",
+                json!({"kind": "container", "node": "charlie", "container": "app"}),
+            ),
+            ("changelog.list", json!({"kind": "node", "node": "charlie"})),
+            ("logs.read", json!({"kind": "global"})),
+            (
+                "dataset.destroy",
+                json!({"kind": "path", "node": "charlie", "path": "/srv"}),
+            ),
+            (
+                "dataset.create",
+                json!({"kind": "path", "node": "charlie", "project": "app", "path": "/srv"}),
+            ),
+        ] {
+            let e = parse(json!({"allow": [{"ops": [op], "target": target}]}))
+                .expect_err(op)
+                .to_string();
+            assert!(e.contains("never covers"), "{op}: {e}");
+        }
+        // The same checks through the constructor, typed.
+        let rule = |op: &str| AllowRule {
+            ops: vec![OpKey::parse(op).unwrap()],
+            target: Target::Global {},
+        };
+        assert!(matches!(
+            GrantSpec::new(vec![rule("made.up")]),
+            Err(InvalidGrant::UnknownOp { index: 0, .. })
+        ));
+        assert!(matches!(
+            GrantSpec::new(vec![rule("logs.read")]),
+            Err(InvalidGrant::OpTargetMismatch { index: 0, .. })
+        ));
+        assert!(GrantSpec::new(vec![rule("changelog.list")]).is_ok());
+    }
     #[test]
     fn describe_approval_overrides() {
         assert_eq!(

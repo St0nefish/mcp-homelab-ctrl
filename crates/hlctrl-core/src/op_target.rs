@@ -6,7 +6,8 @@
 //! something this codebase enumerated itself. An [`OpTarget`] is that result,
 //! in the one shape an authorization decision is made against: the MCP
 //! server's grant check compares it, never the caller's string, with what a
-//! grant allows, and [`crate::HlError::ForbiddenByGrant`] carries it back.
+//! grant allows, and records it in the audit log. It never travels back to a
+//! refused grant: [`crate::HlError::ForbiddenByGrant`] carries no target.
 
 use std::fmt;
 
@@ -36,6 +37,10 @@ pub enum OpTarget {
     /// snapshot op, the snapshot's dataset; for a create, the parent the
     /// helper listed joined with the new name's last component).
     Dataset { node: String, dataset: String },
+    /// A path on a node that a dataset create would mount the new dataset
+    /// at: the caller's absolute mountpoint, in the normal form the helper
+    /// accepts. Belongs to no compose project.
+    Mountpoint { node: String, path: String },
     /// An inventory node as a whole.
     Node { node: String },
     /// Nothing node-side (the changelog).
@@ -50,6 +55,7 @@ impl OpTarget {
             | OpTarget::Container { node, .. }
             | OpTarget::Path { node, .. }
             | OpTarget::Dataset { node, .. }
+            | OpTarget::Mountpoint { node, .. }
             | OpTarget::Node { node } => Some(node),
             OpTarget::Global => None,
         }
@@ -71,6 +77,7 @@ impl fmt::Display for OpTarget {
                 path,
             } => write!(f, "path {path} (project {project}) on {node}"),
             OpTarget::Dataset { node, dataset } => write!(f, "dataset {dataset} on {node}"),
+            OpTarget::Mountpoint { node, path } => write!(f, "mountpoint {path} on {node}"),
             OpTarget::Node { node } => write!(f, "node {node}"),
             OpTarget::Global => f.write_str("the global scope"),
         }
@@ -118,5 +125,14 @@ mod tests {
             Some("charlie")
         );
         assert_eq!(OpTarget::Global.node(), None);
+        let mp = OpTarget::Mountpoint {
+            node: "charlie".into(),
+            path: "/srv/data".into(),
+        };
+        assert_eq!(mp.node(), Some("charlie"));
+        assert_eq!(
+            serde_json::to_value(&mp).unwrap(),
+            serde_json::json!({"kind": "mountpoint", "node": "charlie", "path": "/srv/data"})
+        );
     }
 }

@@ -28,7 +28,6 @@ use std::fmt;
 use std::time::Duration;
 
 use hlctrl_core::HlError;
-use hlctrl_core::op_target::OpTarget;
 use reqwest::header::{HeaderValue, InvalidHeaderValue};
 use reqwest::{Method, StatusCode};
 use rmcp::schemars;
@@ -37,6 +36,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::admin::chain;
+use crate::authz::{Authorized, Global};
+use crate::principal::Principal;
 use crate::{HomelabServer, err_json};
 
 /// The Gitea instance's base URL (`https://git.example.org`).
@@ -45,6 +46,10 @@ pub const URL_VAR: &str = "HOMELAB_MCP_GITEA_URL";
 pub const TOKEN_VAR: &str = "HOMELAB_MCP_GITEA_TOKEN";
 /// The repository infrastructure issues are filed in, `owner/name`.
 pub const REPO_VAR: &str = "HOMELAB_MCP_INFRA_ISSUE_REPO";
+/// Further repositories a back-link may name, besides [`REPO_VAR`]'s:
+/// `owner/name` entries separated by commas or whitespace. Unset or blank:
+/// none.
+pub const BACKLINK_REPOS_VAR: &str = "HOMELAB_MCP_INFRA_ISSUE_BACKLINK_REPOS";
 
 /// The op key of `homelab_infra_issue_file`.
 pub const FILE_OP: &str = "issue.infra_file";
@@ -333,6 +338,8 @@ pub enum ConfigError {
     Url { value: String, why: String },
     #[error("{REPO_VAR}: {0}")]
     Repo(#[source] InvalidValue),
+    #[error("{BACKLINK_REPOS_VAR}: {0}")]
+    BacklinkRepos(#[source] InvalidValue),
     #[error("{TOKEN_VAR} is not a valid HTTP header value")]
     Token(#[source] InvalidHeaderValue),
     #[error("cannot build the Gitea HTTP client")]
@@ -401,12 +408,55 @@ impl InfraIssues {
         let base = parse_base_url(&url)?;
         let repo = RepoSlug::parse(&repo).map_err(ConfigError::Repo)?;
         let client = GiteaClient::new(&base, &token)?;
-        Ok(Setup::Enabled(Self { client, base, repo }))
+        Ok(Setup::Enabled(Self {
+            client,
+            base,
+            repo,
+            backlink_repos: Vec::new(),
+        }))
+    }
+
+    /// Set the repositories besides the infra-issue repository a back-link
+    /// may name, from [`BACKLINK_REPOS_VAR`]'s value: `owner/name` entries
+    /// separated by commas or whitespace (a configured value, so the
+    /// whitespace is a separator, never part of a name). Unset or blank:
+    /// none. An entry that is not a repository slug is an error.
+    pub fn with_backlink_repos(mut self, value: Option<String>) -> Result<Self, ConfigError> {
+        self.backlink_repos = value
+            .as_deref()
+            .unwrap_or_default()
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .filter(|s| !s.is_empty())
+            .map(|s| RepoSlug::parse(s).map_err(ConfigError::BacklinkRepos))
+            .collect::<Result<_, _>>()?;
+        Ok(self)
     }
 
     /// The repository issues are filed in.
     pub fn repo(&self) -> &RepoSlug {
         &self.repo
+    }
+
+    /// The repositories a back-link may name: the infra-issue repository
+    /// and those of [`BACKLINK_REPOS_VAR`].
+    pub fn backlink_repos(&self) -> impl Iterator<Item = &RepoSlug> {
+        std::iter::once(&self.repo).chain(&self.backlink_repos)
+    }
+
+    /// A back-link's repository must be one [`Self::backlink_repos`] names;
+    /// any other is refused before anything is asked of the instance, with
+    /// the same answer whichever it is and whether or not it exists.
+    fn backlink_in_scope(&self, b: Backlink) -> Result<Backlink, InvalidValue> {
+        if self.backlink_repos().any(|r| *r == b.repo) {
+            Ok(b)
+        } else {
+            Err(invalid(
+                "backlink repo",
+                &b.repo.to_string(),
+                "not a repository back-links may name (the infra-issue repository, or one \
+                 listed in HOMELAB_MCP_INFRA_ISSUE_BACKLINK_REPOS)",
+            ))
+        }
     }
 
     /// The web URL of a back-link.
@@ -426,7 +476,7 @@ impl InfraIssues {
     /// `<base>/<owner>/<repo>/(issues|pulls)/<n>`, or `kind` and `number`
     /// with an optional `repo` (default: the infra-issue repository).
     pub fn parse_backlink(&self, p: &BacklinkParams) -> Result<Backlink, InvalidValue> {
-        match (&p.url, p.kind, p.number) {
+        let b = match (&p.url, p.kind, p.number) {
             (Some(url), None, None) if p.repo.is_none() => self.parse_backlink_url(url),
             (None, Some(kind), Some(number)) => {
                 if number == 0 {
@@ -447,7 +497,8 @@ impl InfraIssues {
                 "",
                 "give either url alone, or kind and number (and optionally repo)",
             )),
-        }
+        };
+        self.backlink_in_scope(b?)
     }
 
     fn parse_backlink_url(&self, url: &str) -> Result<Backlink, InvalidValue> {
@@ -626,7 +677,12 @@ impl InfraIssues {
     }
 
     /// File an issue, deduplicating first unless `allow_duplicate`.
-    pub async fn file(&self, issue: NewIssue) -> Result<FileOutcome, FileError> {
+    pub async fn file(
+        &self,
+        auth: &Authorized<Global>,
+        issue: NewIssue,
+    ) -> Result<FileOutcome, FileError> {
+        auth.require(FILE_OP).map_err(FileError::NotAuthorized)?;
         let mut wanted: Vec<(String, &'static str)> = Vec::new();
         if let Some(node) = &issue.node {
             wanted.push((format!("node:{node}"), NODE_LABEL_COLOR));
@@ -690,10 +746,12 @@ impl InfraIssues {
     /// Search the repository's issues.
     pub async fn search(
         &self,
+        auth: &Authorized<Global>,
         query: &SearchQuery,
         state: StateFilter,
         limit: u32,
-    ) -> Result<Vec<IssueSummary>, GiteaError> {
+    ) -> Result<Vec<IssueSummary>, FileError> {
+        auth.require(SEARCH_OP).map_err(FileError::NotAuthorized)?;
         Ok(self
             .list_issues(&query.0, state, limit)
             .await?
@@ -711,6 +769,9 @@ pub struct InfraIssues {
     /// The instance's web base URL, without a trailing `/`.
     base: String,
     repo: RepoSlug,
+    /// The repositories besides `repo` a back-link may name
+    /// ([`BACKLINK_REPOS_VAR`]).
+    backlink_repos: Vec<RepoSlug>,
 }
 
 /// A validated issue to file.
@@ -803,15 +864,18 @@ impl GiteaError {
     }
 }
 
-/// Why [`InfraIssues::file`] failed: a Gitea request, or a check of the
-/// back-link that Gitea answered (it does not exist, or is of the other
-/// kind). Each keeps its own type up to the envelope ([`file_err_json`]).
+/// Why [`InfraIssues::file`] or [`InfraIssues::search`] failed: a Gitea
+/// request, a check of the back-link that Gitea answered (it does not exist,
+/// or is of the other kind), or a witness for another op. Each keeps its own type up to the envelope ([`file_err_json`]).
 #[derive(Debug, thiserror::Error)]
 pub enum FileError {
     #[error(transparent)]
     Gitea(#[from] GiteaError),
     #[error(transparent)]
     Backlink(HlError),
+    /// The witness passed authorizes another op.
+    #[error(transparent)]
+    NotAuthorized(HlError),
 }
 
 /// A minimal Gitea API client: one base, one token, no redirects (the token
@@ -1062,7 +1126,7 @@ pub fn gitea_err_json(e: &GiteaError) -> Value {
 fn file_err_json(e: &FileError) -> Value {
     match e {
         FileError::Gitea(g) => gitea_err_json(g),
-        FileError::Backlink(h) => err_json(h),
+        FileError::Backlink(h) | FileError::NotAuthorized(h) => err_json(h),
     }
 }
 
@@ -1091,45 +1155,44 @@ impl HomelabServer {
         self.infra_issues.as_deref().ok_or_else(unavailable)
     }
 
-    pub(crate) async fn infra_issue_file(&self, p: InfraIssueFileParams) -> Value {
-        let result: Result<Value, Value> = async {
-            let caller = Self::caller().map_err(|e| err_json(&e))?;
-            let infra = self.infra()?;
-            let title = IssueTitle::parse(&p.title).map_err(invalid_input)?;
-            let body = IssueBody::parse(&p.body).map_err(invalid_input)?;
-            let service = p
-                .service
-                .as_deref()
-                .map(ServiceName::parse)
-                .transpose()
-                .map_err(invalid_input)?;
-            let backlink = p
-                .backlink
-                .as_ref()
-                .map(|b| infra.parse_backlink(b))
-                .transpose()
-                .map_err(invalid_input)?;
-            if let Some(node) = &p.node {
-                label_value("node", node, MAX_LABEL_CHARS - "node:".len())
-                    .map_err(invalid_input)?;
-            }
-            // Nothing leaves the server before the grant check.
-            self.authorize(&caller, FILE_OP, &OpTarget::Global)
-                .and_then(|()| self.enforce_policy(FILE_OP, None, None))
-                .map_err(|e| err_json(&e))?;
-            let node = match &p.node {
-                Some(n) => {
-                    let inv = self.load_inventory().await.map_err(|e| err_json(&e))?;
-                    let (name, _) = inv
-                        .all_nodes()
-                        .find(|(name, _)| *name == n.as_str())
-                        .ok_or_else(|| err_json(&HlError::UnknownNode { node: n.clone() }))?;
-                    Some(name.to_string())
-                }
-                None => None,
-            };
-            let outcome = infra
-                .file(NewIssue {
+    pub(crate) async fn infra_issue_file(&self, p: InfraIssueFileParams) -> Result<Value, Value> {
+        let caller = Self::caller().map_err(|e| err_json(&e))?;
+        // Nothing is validated, and nothing leaves the server, before the
+        // grant check.
+        let auth = self
+            .global(&caller, FILE_OP)
+            .and_then(|a| self.enforce_policy(FILE_OP, None, None).map(|()| a))
+            .map_err(|e| err_json(&e))?;
+        let infra = self.infra()?;
+        let title = IssueTitle::parse(&p.title).map_err(invalid_input)?;
+        let body = IssueBody::parse(&p.body).map_err(invalid_input)?;
+        let service = p
+            .service
+            .as_deref()
+            .map(ServiceName::parse)
+            .transpose()
+            .map_err(invalid_input)?;
+        let backlink = p
+            .backlink
+            .as_ref()
+            .map(|b| infra.parse_backlink(b))
+            .transpose()
+            .map_err(invalid_input)?;
+        if let Some(node) = &p.node {
+            label_value("node", node, MAX_LABEL_CHARS - "node:".len()).map_err(invalid_input)?;
+        }
+        let node = match &p.node {
+            Some(n) => Some(
+                self.issue_node(&caller, n)
+                    .await
+                    .map_err(|e| err_json(&e))?,
+            ),
+            None => None,
+        };
+        let outcome = infra
+            .file(
+                &auth,
+                NewIssue {
                     title,
                     body,
                     node,
@@ -1137,55 +1200,75 @@ impl HomelabServer {
                     backlink,
                     allow_duplicate: p.allow_duplicate,
                     filed_by: caller.audit_name(),
-                })
-                .await
-                .map_err(|e| file_err_json(&e))?;
-            Ok(match outcome {
-                FileOutcome::Created {
-                    issue,
-                    labels_created,
-                } => json!({
-                    "created": true,
-                    "repo": infra.repo().to_string(),
-                    "issue": issue,
-                    "labels_created": labels_created,
-                }),
-                FileOutcome::Duplicate(issue) => json!({
-                    "created": false,
-                    "repo": infra.repo().to_string(),
-                    "duplicate_of": issue,
-                }),
-            })
-        }
-        .await;
-        result.unwrap_or_else(|e| e)
+                },
+            )
+            .await
+            .map_err(|e| file_err_json(&e))?;
+        Ok(match outcome {
+            FileOutcome::Created {
+                issue,
+                labels_created,
+            } => json!({
+                "created": true,
+                "repo": infra.repo().to_string(),
+                "issue": issue,
+                "labels_created": labels_created,
+            }),
+            FileOutcome::Duplicate(issue) => json!({
+                "created": false,
+                "repo": infra.repo().to_string(),
+                "duplicate_of": issue,
+            }),
+        })
     }
 
-    pub(crate) async fn infra_issue_search(&self, p: InfraIssueSearchParams) -> Value {
-        let result: Result<Value, Value> = async {
-            let caller = Self::caller().map_err(|e| err_json(&e))?;
-            let infra = self.infra()?;
-            let query = SearchQuery::parse(&p.query).map_err(invalid_input)?;
-            let limit = p.limit.unwrap_or(DEFAULT_SEARCH_LIMIT);
-            if limit == 0 || limit > MAX_SEARCH_LIMIT {
-                return Err(err_json(&HlError::InvalidInput {
-                    message: format!("limit must be 1 to {MAX_SEARCH_LIMIT}, got {limit}"),
-                }));
-            }
-            self.authorize(&caller, SEARCH_OP, &OpTarget::Global)
-                .and_then(|()| self.enforce_policy(SEARCH_OP, None, None))
-                .map_err(|e| err_json(&e))?;
-            let issues = infra
-                .search(&query, p.state, limit)
-                .await
-                .map_err(|e| gitea_err_json(&e))?;
-            Ok(json!({
-                "repo": infra.repo().to_string(),
-                "issues": issues,
-            }))
+    /// The inventory's name of the node an issue is labelled with. A grant
+    /// may label only a node one of its rules names, decided on the name
+    /// before the inventory is read; any other, known or not, is the
+    /// uniform refusal.
+    async fn issue_node(&self, caller: &Principal, node: &str) -> Result<String, HlError> {
+        let named = json!({"kind": "node", "node": node});
+        if let Principal::Grant(g) = caller
+            && !g.spec.named_nodes().contains(node)
+        {
+            return Err(self.refuse(FILE_OP, named, "the node label names no node of the grant"));
         }
-        .await;
-        result.unwrap_or_else(|e| e)
+        let inv = self.load_inventory().await?;
+        let found = inv
+            .all_nodes()
+            .find(|(name, _)| *name == node)
+            .map(|(name, _)| name.to_string())
+            .ok_or_else(|| HlError::UnknownNode {
+                node: node.to_string(),
+            });
+        self.conceal(caller, FILE_OP, &named, found)
+    }
+
+    pub(crate) async fn infra_issue_search(
+        &self,
+        p: InfraIssueSearchParams,
+    ) -> Result<Value, Value> {
+        let caller = Self::caller().map_err(|e| err_json(&e))?;
+        let auth = self
+            .global(&caller, SEARCH_OP)
+            .and_then(|a| self.enforce_policy(SEARCH_OP, None, None).map(|()| a))
+            .map_err(|e| err_json(&e))?;
+        let infra = self.infra()?;
+        let query = SearchQuery::parse(&p.query).map_err(invalid_input)?;
+        let limit = p.limit.unwrap_or(DEFAULT_SEARCH_LIMIT);
+        if limit == 0 || limit > MAX_SEARCH_LIMIT {
+            return Err(err_json(&HlError::InvalidInput {
+                message: format!("limit must be 1 to {MAX_SEARCH_LIMIT}, got {limit}"),
+            }));
+        }
+        let issues = infra
+            .search(&auth, &query, p.state, limit)
+            .await
+            .map_err(|e| file_err_json(&e))?;
+        Ok(json!({
+            "repo": infra.repo().to_string(),
+            "issues": issues,
+        }))
     }
 }
 
@@ -1514,6 +1597,14 @@ mod tests {
     use super::fake::{FakeGitea, REPO};
     use super::*;
 
+    fn may_file() -> Authorized<Global> {
+        Authorized::for_test(FILE_OP, Global)
+    }
+
+    fn may_search() -> Authorized<Global> {
+        Authorized::for_test(SEARCH_OP, Global)
+    }
+
     fn new_issue(title: &str) -> NewIssue {
         NewIssue {
             title: IssueTitle::parse(title).unwrap(),
@@ -1609,7 +1700,9 @@ mod tests {
 
     #[test]
     fn backlinks_resolve_only_within_the_instance() {
-        let i = enabled("https://git.example.org");
+        let i = enabled("https://git.example.org")
+            .with_backlink_repos(Some("stonefish/homelab-ctrl, stonefish/other\n".into()))
+            .unwrap();
         let url = |u: &str| BacklinkParams {
             url: Some(u.into()),
             kind: None,
@@ -1661,6 +1754,65 @@ mod tests {
         assert!(i.parse_backlink(&half).is_err());
     }
 
+    /// A back-link names the infra-issue repository or one configured in
+    /// `HOMELAB_MCP_INFRA_ISSUE_BACKLINK_REPOS`; any other repository is
+    /// refused while parsing, before anything is asked of the instance, with
+    /// one answer whatever the repository.
+    #[test]
+    fn backlinks_name_only_configured_repositories() {
+        let none = enabled("https://git.example.org");
+        let some = enabled("https://git.example.org")
+            .with_backlink_repos(Some("stonefish/homelab-ctrl".into()))
+            .unwrap();
+        let by_repo = |repo: &str| BacklinkParams {
+            url: None,
+            kind: Some(BacklinkKind::Pull),
+            repo: Some(repo.into()),
+            number: Some(1),
+        };
+        let by_url = |repo: &str| BacklinkParams {
+            url: Some(format!("https://git.example.org/{repo}/pulls/1")),
+            kind: None,
+            repo: None,
+            number: None,
+        };
+        // The infra-issue repository itself is always allowed.
+        assert!(none.parse_backlink(&by_repo(REPO)).is_ok());
+        assert!(none.parse_backlink(&by_url(REPO)).is_ok());
+        // A configured one only where configured.
+        for p in [
+            by_repo("stonefish/homelab-ctrl"),
+            by_url("stonefish/homelab-ctrl"),
+        ] {
+            assert!(some.parse_backlink(&p).is_ok());
+            let e = none.parse_backlink(&p).unwrap_err();
+            assert_eq!(e.kind, "backlink repo");
+        }
+        // Any other: the same refusal, whether or not it exists.
+        let why = |p: BacklinkParams| some.parse_backlink(&p).unwrap_err().why;
+        assert_eq!(
+            why(by_repo("stonefish/secret")),
+            why(by_repo("nobody/nothing"))
+        );
+        assert_eq!(
+            why(by_url("stonefish/secret")),
+            why(by_repo("stonefish/secret"))
+        );
+        // An entry that is not a repository is a configuration error.
+        assert!(matches!(
+            enabled("https://git.example.org").with_backlink_repos(Some("a/b, nope".into())),
+            Err(ConfigError::BacklinkRepos(_))
+        ));
+        assert_eq!(
+            enabled("https://git.example.org")
+                .with_backlink_repos(Some(" ".into()))
+                .unwrap()
+                .backlink_repos()
+                .count(),
+            1
+        );
+    }
+
     #[tokio::test]
     async fn filing_creates_missing_labels_and_reuses_existing_ones() {
         let g = FakeGitea::start().await;
@@ -1669,7 +1821,8 @@ mod tests {
         let mut issue = new_issue("Disk full");
         issue.node = Some("charlie".into());
         issue.service = Some(ServiceName::parse("jellyfin").unwrap());
-        let (summary, created_labels) = created(infra.file(issue).await.expect("file"));
+        let (summary, created_labels) =
+            created(infra.file(&may_file(), issue).await.expect("file"));
         assert_eq!(summary.number, 1);
         assert_eq!(summary.state, "open");
         assert_eq!(summary.labels, ["node:charlie", "service:jellyfin"]);
@@ -1698,7 +1851,7 @@ mod tests {
 
         let mut issue = new_issue("disk full");
         issue.node = Some("charlie".into());
-        match infra.file(issue).await.expect("file") {
+        match infra.file(&may_file(), issue).await.expect("file") {
             FileOutcome::Duplicate(d) => {
                 assert_eq!(d.number, 1);
                 assert_eq!(d.labels, ["node:charlie"]);
@@ -1710,14 +1863,15 @@ mod tests {
         // Other labels: not a duplicate.
         let mut issue = new_issue("disk full");
         issue.node = Some("alpha".into());
-        let (summary, _) = created(infra.file(issue).await.expect("file"));
+        let (summary, _) = created(infra.file(&may_file(), issue).await.expect("file"));
         assert_eq!(summary.number, 2);
 
         // allow_duplicate files anyway.
         let mut issue = new_issue("disk full");
         issue.node = Some("charlie".into());
         issue.allow_duplicate = true;
-        let (summary, created_labels) = created(infra.file(issue).await.expect("file"));
+        let (summary, created_labels) =
+            created(infra.file(&may_file(), issue).await.expect("file"));
         assert_eq!(summary.number, 3);
         assert!(created_labels.is_empty());
     }
@@ -1730,7 +1884,10 @@ mod tests {
             .lock()
             .unwrap()
             .seed("stonefish/homelab-ctrl", "fix", &[], true);
-        let infra = g.infra();
+        let infra = g
+            .infra()
+            .with_backlink_repos(Some("stonefish/homelab-ctrl".into()))
+            .unwrap();
         let link = |kind, number| {
             infra
                 .parse_backlink(&BacklinkParams {
@@ -1744,7 +1901,7 @@ mod tests {
 
         let mut issue = new_issue("follow-up");
         issue.backlink = Some(link(BacklinkKind::Pull, pr));
-        let (summary, _) = created(infra.file(issue).await.expect("file"));
+        let (summary, _) = created(infra.file(&may_file(), issue).await.expect("file"));
         assert_eq!(summary.title, "follow-up");
         {
             let s = g.state.lock().unwrap();
@@ -1760,7 +1917,7 @@ mod tests {
 
         let mut issue = new_issue("follow-up 2");
         issue.backlink = Some(link(BacklinkKind::Issue, pr));
-        match infra.file(issue).await {
+        match infra.file(&may_file(), issue).await {
             Err(FileError::Backlink(HlError::InvalidInput { message })) => {
                 assert!(message.contains("is a pull request"), "{message}")
             }
@@ -1770,7 +1927,11 @@ mod tests {
 
         let mut issue = new_issue("follow-up 3");
         issue.backlink = Some(link(BacklinkKind::Pull, 99));
-        let e = infra.file(issue).await.err().expect("missing backlink");
+        let e = infra
+            .file(&may_file(), issue)
+            .await
+            .err()
+            .expect("missing backlink");
         assert_eq!(file_err_json(&e)["error"], "not_found");
         // Only the first filing created an issue.
         let issues = g
@@ -1796,18 +1957,30 @@ mod tests {
         }
         let infra = g.infra();
         let q = SearchQuery::parse("disk full").unwrap();
-        let open = infra.search(&q, StateFilter::Open, 20).await.unwrap();
+        let open = infra
+            .search(&may_search(), &q, StateFilter::Open, 20)
+            .await
+            .unwrap();
         assert_eq!(
             open.iter().map(|i| i.number).collect::<Vec<_>>(),
             [1],
             "{open:?}"
         );
         assert_eq!(open[0].labels, ["node:charlie"]);
-        let all = infra.search(&q, StateFilter::All, 20).await.unwrap();
+        let all = infra
+            .search(&may_search(), &q, StateFilter::All, 20)
+            .await
+            .unwrap();
         assert_eq!(all.len(), 2);
-        let closed = infra.search(&q, StateFilter::Closed, 20).await.unwrap();
+        let closed = infra
+            .search(&may_search(), &q, StateFilter::Closed, 20)
+            .await
+            .unwrap();
         assert_eq!(closed[0].state, "closed");
-        let limited = infra.search(&q, StateFilter::All, 1).await.unwrap();
+        let limited = infra
+            .search(&may_search(), &q, StateFilter::All, 1)
+            .await
+            .unwrap();
         assert_eq!(limited.len(), 1);
     }
 
@@ -1816,7 +1989,14 @@ mod tests {
         let g = FakeGitea::start().await;
         let infra = g.infra_with_token("wrong");
         let q = SearchQuery::parse("disk").unwrap();
-        let e = infra.search(&q, StateFilter::Open, 5).await.unwrap_err();
+        let e = match infra
+            .search(&may_search(), &q, StateFilter::Open, 5)
+            .await
+            .unwrap_err()
+        {
+            FileError::Gitea(g) => g,
+            other => panic!("{other:?}"),
+        };
         assert!(
             matches!(&e, GiteaError::Unauthorized { status: 401, method, path }
                 if *method == Method::GET && path == "/repos/infra/issues/issues"),
@@ -1828,7 +2008,11 @@ mod tests {
         assert_eq!(body["status"], 401);
         assert!(!body.to_string().contains("wrong"), "{body}");
 
-        let e = infra.file(new_issue("x")).await.err().expect("refused");
+        let e = infra
+            .file(&may_file(), new_issue("x"))
+            .await
+            .err()
+            .expect("refused");
         assert!(matches!(
             e,
             FileError::Gitea(GiteaError::Unauthorized { .. })
@@ -1843,7 +2027,14 @@ mod tests {
         drop(listener);
         let infra = enabled(&base);
         let q = SearchQuery::parse("disk").unwrap();
-        let e = infra.search(&q, StateFilter::Open, 5).await.unwrap_err();
+        let e = match infra
+            .search(&may_search(), &q, StateFilter::Open, 5)
+            .await
+            .unwrap_err()
+        {
+            FileError::Gitea(g) => g,
+            other => panic!("{other:?}"),
+        };
         assert!(matches!(e, GiteaError::Unreachable { .. }), "{e:?}");
         assert!(std::error::Error::source(&e).is_some());
         assert_eq!(gitea_err_json(&e)["kind"], "unreachable");

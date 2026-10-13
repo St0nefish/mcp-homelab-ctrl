@@ -48,6 +48,7 @@ fn kind_name(kind: TargetKind) -> &'static str {
         TargetKind::Dataset => "dataset",
         TargetKind::Node => "node",
         TargetKind::Global => "global",
+        TargetKind::Mountpoint => "mountpoint",
     }
 }
 
@@ -66,7 +67,7 @@ fn grantable_ops() -> String {
                     .map(|o| format!("`{o}`"))
                     .collect::<Vec<_>>()
                     .join(", "),
-                kind_name(e.target)
+                e.kinds().map(kind_name).collect::<Vec<_>>().join(" and ")
             )
         })
         .collect::<Vec<_>>()

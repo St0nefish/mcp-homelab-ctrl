@@ -281,9 +281,15 @@ impl HomelabServer {
             .ok_or_else(state_unavailable)
     }
 
-    /// The audit log; `None` without a state directory.
+    /// The audit log; `None` without a state directory. The configured log
+    /// (its limits and the per-grant rate windows every call shares) when it
+    /// is over this server's store; one with the default limits otherwise.
     pub(crate) fn audit_log(&self) -> Option<AuditLog> {
-        self.store.as_ref().map(|s| AuditLog::new(Arc::clone(s)))
+        let store = self.store.as_ref()?;
+        match &self.audit {
+            Some(log) if log.uses(store) => Some(log.clone()),
+            _ => Some(AuditLog::new(Arc::clone(store))),
+        }
     }
 
     /// Check that everything `spec` names exists now: each node in the
@@ -386,232 +392,208 @@ impl HomelabServer {
         }
     }
 
-    pub(crate) async fn grant_create(&self, p: GrantCreateParams) -> Value {
-        let result: Result<Value, Value> = async {
-            let caller = Self::admin_caller()?;
-            let grants = self.grant_store()?;
-            let label = GrantLabel::parse(&p.label).map_err(|e| invalid_input(e.to_string()))?;
-            let spec: GrantSpec = serde_json::from_value(Value::Object(p.spec))
-                .map_err(|e| invalid_input(format!("spec: {e}")))?;
-            let lifetime = lifetime(p.ttl_minutes, p.no_expiry)?;
-            self.verify_grant_targets(&spec)
-                .await
-                .map_err(|e| err_json(&e))?;
-            let minted = grants
-                .create(NewGrant {
-                    label,
-                    spec,
-                    expires_at: lifetime.map(|l| Utc::now() + l),
-                    created_by: caller.audit_name(),
-                })
-                .await
-                .map_err(|e| grant_err_json(&e))?;
-            let g = &minted.grant;
-            audit::note(
-                "grant.create",
-                json!({"kind": "grant", "id": g.id, "label": g.label,
+    pub(crate) async fn grant_create(&self, p: GrantCreateParams) -> Result<Value, Value> {
+        let caller = Self::admin_caller()?;
+        let grants = self.grant_store()?;
+        let label = GrantLabel::parse(&p.label).map_err(|e| invalid_input(e.to_string()))?;
+        let spec: GrantSpec = serde_json::from_value(Value::Object(p.spec))
+            .map_err(|e| invalid_input(format!("spec: {e}")))?;
+        let lifetime = lifetime(p.ttl_minutes, p.no_expiry)?;
+        self.verify_grant_targets(&spec)
+            .await
+            .map_err(|e| err_json(&e))?;
+        let minted = grants
+            .create(NewGrant {
+                label,
+                spec,
+                expires_at: lifetime.map(|l| Utc::now() + l),
+                created_by: caller.audit_name(),
+            })
+            .await
+            .map_err(|e| grant_err_json(&e))?;
+        let g = &minted.grant;
+        audit::note_allowed(
+            "grant.create",
+            json!({"kind": "grant", "id": g.id, "label": g.label,
                        "spec": g.spec, "expires_at": g.expires_at}),
-                true,
-            );
-            Ok(json!({
-                "grant": grant_json(g, Utc::now()),
-                "token": minted.token.expose(),
-                "endpoint": principal::GRANT_PATH,
-                "note": "the token is shown only in this response; it cannot be retrieved again",
-            }))
-        }
-        .await;
-        result.unwrap_or_else(|e| e)
+        );
+        Ok(json!({
+            "grant": grant_json(g, Utc::now()),
+            "token": minted.token.expose(),
+            "endpoint": principal::GRANT_PATH,
+            "note": "the token is shown only in this response; it cannot be retrieved again",
+        }))
     }
 
-    pub(crate) async fn grant_list(&self, p: GrantListParams) -> Value {
-        let result: Result<Value, Value> = async {
-            Self::admin_caller()?;
-            let grants = self.grant_store()?;
-            let list = grants
-                .list(p.include_inactive)
-                .await
-                .map_err(|e| grant_err_json(&e))?;
-            let mut latest = self
-                .report_log()
-                .ok_or_else(state_unavailable)?
-                .latest()
-                .await
-                .map_err(|e| report_err_json(&e))?;
-            let now = Utc::now();
-            let shown: Vec<Value> = list
-                .iter()
-                .map(|g| {
-                    let mut v = grant_json(g, now);
-                    v["latest_report"] = json!(latest.remove(g.id.as_str()));
-                    v
-                })
-                .collect();
-            Ok(json!({ "grants": shown }))
+    pub(crate) async fn grant_list(&self, p: GrantListParams) -> Result<Value, Value> {
+        Self::admin_caller()?;
+        let grants = self.grant_store()?;
+        let listing = grants
+            .list(p.include_inactive)
+            .await
+            .map_err(|e| grant_err_json(&e))?;
+        // A row that no longer reads as a grant is named, never a reason
+        // to hide the rest.
+        for c in &listing.corrupt {
+            tracing::warn!(grant = %c.id, error = %c.error, "grant row is corrupt");
         }
-        .await;
-        result.unwrap_or_else(|e| e)
+        let corrupt: Vec<&str> = listing.corrupt.iter().map(|c| c.id.as_str()).collect();
+        let mut latest = self
+            .report_log()
+            .ok_or_else(state_unavailable)?
+            .latest()
+            .await
+            .map_err(|e| report_err_json(&e))?;
+        let now = Utc::now();
+        let shown: Vec<Value> = listing
+            .grants
+            .iter()
+            .map(|g| {
+                let mut v = grant_json(g, now);
+                v["latest_report"] = json!(latest.remove(g.id.as_str()));
+                v
+            })
+            .collect();
+        Ok(json!({ "grants": shown, "corrupt": corrupt }))
     }
 
-    pub(crate) async fn grant_show(&self, p: GrantShowParams) -> Value {
-        let result: Result<Value, Value> = async {
-            Self::admin_caller()?;
-            let grants = self.grant_store()?;
-            let id = parse_id(&p.id)?;
-            let g = grants.show(&id).await.map_err(|e| grant_err_json(&e))?;
-            let reports = self
-                .report_log()
-                .ok_or_else(state_unavailable)?
-                .recent(&id, REPORTS_SHOWN)
-                .await
-                .map_err(|e| report_err_json(&e))?;
-            let mut v = grant_json(&g, Utc::now());
-            v["reports"] = json!(reports);
-            Ok(json!({ "grant": v }))
-        }
-        .await;
-        result.unwrap_or_else(|e| e)
+    pub(crate) async fn grant_show(&self, p: GrantShowParams) -> Result<Value, Value> {
+        Self::admin_caller()?;
+        let grants = self.grant_store()?;
+        let id = parse_id(&p.id)?;
+        let g = grants.show(&id).await.map_err(|e| grant_err_json(&e))?;
+        let reports = self
+            .report_log()
+            .ok_or_else(state_unavailable)?
+            .recent(&id, REPORTS_SHOWN)
+            .await
+            .map_err(|e| report_err_json(&e))?;
+        let mut v = grant_json(&g, Utc::now());
+        v["reports"] = json!(reports);
+        Ok(json!({ "grant": v }))
     }
 
-    pub(crate) async fn grant_revoke(&self, p: GrantRevokeParams) -> Value {
-        let result: Result<Value, Value> = async {
-            let caller = Self::admin_caller()?;
-            let grants = self.grant_store()?;
-            let id = parse_id(&p.id)?;
-            if let Some(r) = &p.reason
-                && (r.chars().count() > MAX_REASON_CHARS || r.chars().any(char::is_control))
-            {
-                return Err(invalid_input(
-                    "reason must be at most 512 characters with no control character",
-                ));
-            }
-            let g = grants
-                .revoke(&id, &caller.audit_name(), p.reason.as_deref())
-                .await
-                .map_err(|e| grant_err_json(&e))?;
-            audit::note("grant.revoke", json!({"kind": "grant", "id": g.id}), true);
-            let notified = self.sessions.notify_and_forget(&g.id).await;
-            Ok(json!({
-                "grant": grant_json(&g, Utc::now()),
-                "sessions_notified": notified.sent,
-            }))
+    pub(crate) async fn grant_revoke(&self, p: GrantRevokeParams) -> Result<Value, Value> {
+        let caller = Self::admin_caller()?;
+        let grants = self.grant_store()?;
+        let id = parse_id(&p.id)?;
+        if let Some(r) = &p.reason
+            && (r.chars().count() > MAX_REASON_CHARS || r.chars().any(char::is_control))
+        {
+            return Err(invalid_input(
+                "reason must be at most 512 characters with no control character",
+            ));
         }
-        .await;
-        result.unwrap_or_else(|e| e)
+        let g = grants
+            .revoke(&id, &caller.audit_name(), p.reason.as_deref())
+            .await
+            .map_err(|e| grant_err_json(&e))?;
+        audit::note_allowed("grant.revoke", json!({"kind": "grant", "id": g.id}));
+        let notified = self.sessions.notify_and_forget(&g.id).await;
+        Ok(json!({
+            "grant": grant_json(&g, Utc::now()),
+            "sessions_notified": notified.sent,
+        }))
     }
 
-    pub(crate) async fn grant_extend(&self, p: GrantExtendParams) -> Value {
-        let result: Result<Value, Value> = async {
-            Self::admin_caller()?;
-            let grants = self.grant_store()?;
-            let id = parse_id(&p.id)?;
-            let by = ttl(p.by_minutes, "by_minutes")?;
-            let current = grants.show(&id).await.map_err(|e| grant_err_json(&e))?;
-            let inactive = match current.status(Utc::now()) {
-                GrantStatus::Active => None,
-                GrantStatus::Revoked => Some(GrantError::Revoked { id: id.clone() }),
-                GrantStatus::Expired => Some(GrantError::Expired { id: id.clone() }),
-            };
-            if let Some(e) = inactive {
-                return Err(grant_err_json(&e));
-            }
-            let Some(current_expiry) = current.expires_at else {
-                return Err(grant_err_json(&GrantError::NoExpiry { id }));
-            };
-            let expires_at = current_expiry + by;
-            let ceiling = Utc::now() + Duration::minutes(i64::from(MAX_TTL_MINUTES));
-            if expires_at > ceiling {
-                return Err(invalid_input(format!(
-                    "the new expiry {expires_at} is more than {MAX_TTL_MINUTES} minutes from now"
-                )));
-            }
-            let g = grants
-                .extend(&id, expires_at)
-                .await
-                .map_err(|e| grant_err_json(&e))?;
-            audit::note(
-                "grant.extend",
-                json!({"kind": "grant", "id": g.id, "expires_at": g.expires_at}),
-                true,
-            );
-            Ok(json!({ "grant": grant_json(&g, Utc::now()) }))
+    pub(crate) async fn grant_extend(&self, p: GrantExtendParams) -> Result<Value, Value> {
+        Self::admin_caller()?;
+        let grants = self.grant_store()?;
+        let id = parse_id(&p.id)?;
+        let by = ttl(p.by_minutes, "by_minutes")?;
+        let current = grants.show(&id).await.map_err(|e| grant_err_json(&e))?;
+        let inactive = match current.status(Utc::now()) {
+            GrantStatus::Active => None,
+            GrantStatus::Revoked => Some(GrantError::Revoked { id: id.clone() }),
+            GrantStatus::Expired => Some(GrantError::Expired { id: id.clone() }),
+        };
+        if let Some(e) = inactive {
+            return Err(grant_err_json(&e));
         }
-        .await;
-        result.unwrap_or_else(|e| e)
+        let Some(current_expiry) = current.expires_at else {
+            return Err(grant_err_json(&GrantError::NoExpiry { id }));
+        };
+        let expires_at = current_expiry + by;
+        let ceiling = Utc::now() + Duration::minutes(i64::from(MAX_TTL_MINUTES));
+        if expires_at > ceiling {
+            return Err(invalid_input(format!(
+                "the new expiry {expires_at} is more than {MAX_TTL_MINUTES} minutes from now"
+            )));
+        }
+        let g = grants
+            .extend(&id, expires_at)
+            .await
+            .map_err(|e| grant_err_json(&e))?;
+        audit::note_allowed(
+            "grant.extend",
+            json!({"kind": "grant", "id": g.id, "expires_at": g.expires_at}),
+        );
+        Ok(json!({ "grant": grant_json(&g, Utc::now()) }))
     }
 
-    pub(crate) async fn grant_update(&self, p: GrantUpdateParams) -> Value {
-        let result: Result<Value, Value> = async {
-            Self::admin_caller()?;
-            let grants = self.grant_store()?;
-            let id = parse_id(&p.id)?;
-            let expected = SpecHash::parse(&p.expected_spec_hash)
-                .map_err(|e| invalid_input(format!("expected_spec_hash: {e}")))?;
-            let spec: GrantSpec = serde_json::from_value(Value::Object(p.spec))
-                .map_err(|e| invalid_input(format!("spec: {e}")))?;
-            self.verify_grant_targets(&spec)
-                .await
-                .map_err(|e| err_json(&e))?;
-            let changed = grants
-                .update(&id, spec, &expected)
-                .await
-                .map_err(|e| grant_err_json(&e))?;
-            let (before, after) = (&changed.before, &changed.after);
-            audit::note(
-                "grant.update",
-                json!({"kind": "grant", "id": after.id,
+    pub(crate) async fn grant_update(&self, p: GrantUpdateParams) -> Result<Value, Value> {
+        Self::admin_caller()?;
+        let grants = self.grant_store()?;
+        let id = parse_id(&p.id)?;
+        let expected = SpecHash::parse(&p.expected_spec_hash)
+            .map_err(|e| invalid_input(format!("expected_spec_hash: {e}")))?;
+        let spec: GrantSpec = serde_json::from_value(Value::Object(p.spec))
+            .map_err(|e| invalid_input(format!("spec: {e}")))?;
+        self.verify_grant_targets(&spec)
+            .await
+            .map_err(|e| err_json(&e))?;
+        let changed = grants
+            .update(&id, spec, &expected)
+            .await
+            .map_err(|e| grant_err_json(&e))?;
+        let (before, after) = (&changed.before, &changed.after);
+        audit::note_allowed(
+            "grant.update",
+            json!({"kind": "grant", "id": after.id,
                        "before": {"spec": before.spec, "spec_hash": before.spec_hash},
                        "after": {"spec": after.spec, "spec_hash": after.spec_hash}}),
-                true,
-            );
-            let notified = self.sessions.notify_tools_changed(&after.id).await;
-            Ok(json!({
-                "grant": grant_json(after, Utc::now()),
-                "sessions_notified": notified.sent,
-            }))
-        }
-        .await;
-        result.unwrap_or_else(|e| e)
+        );
+        let notified = self.sessions.notify_tools_changed(&after.id).await;
+        Ok(json!({
+            "grant": grant_json(after, Utc::now()),
+            "sessions_notified": notified.sent,
+        }))
     }
 
-    pub(crate) async fn audit_list(&self, p: AuditListParams) -> Value {
-        let result: Result<Value, Value> = async {
-            Self::admin_caller()?;
-            let log = self.audit_log().ok_or_else(state_unavailable)?;
-            let since = match &p.since {
-                Some(s) => Some(
-                    DateTime::parse_from_rfc3339(s)
-                        .map_err(|e| invalid_input(format!("since {s:?}: {e}")))?
-                        .with_timezone(&Utc),
-                ),
-                None => None,
-            };
-            let limit = p.limit.unwrap_or(audit::DEFAULT_PAGE);
-            if limit == 0 || limit > audit::MAX_PAGE {
-                return Err(invalid_input(format!(
-                    "limit must be 1 to {}, got {limit}",
-                    audit::MAX_PAGE
-                )));
-            }
-            let page = log
-                .list(AuditQuery {
-                    principal: p.principal,
-                    tool: p.tool,
-                    since,
-                    before_id: p.before_id,
-                    limit,
-                })
-                .await
-                .map_err(|e| {
-                    json!({
-                        "error": "state_store_failed",
-                        "message": chain(&e),
-                    })
-                })?;
-            Ok(serde_json::to_value(page).unwrap_or_else(|_| json!({})))
+    pub(crate) async fn audit_list(&self, p: AuditListParams) -> Result<Value, Value> {
+        Self::admin_caller()?;
+        let log = self.audit_log().ok_or_else(state_unavailable)?;
+        let since = match &p.since {
+            Some(s) => Some(
+                DateTime::parse_from_rfc3339(s)
+                    .map_err(|e| invalid_input(format!("since {s:?}: {e}")))?
+                    .with_timezone(&Utc),
+            ),
+            None => None,
+        };
+        let limit = p.limit.unwrap_or(audit::DEFAULT_PAGE);
+        if limit == 0 || limit > audit::MAX_PAGE {
+            return Err(invalid_input(format!(
+                "limit must be 1 to {}, got {limit}",
+                audit::MAX_PAGE
+            )));
         }
-        .await;
-        result.unwrap_or_else(|e| e)
+        let page = log
+            .list(AuditQuery {
+                principal: p.principal,
+                tool: p.tool,
+                since,
+                before_id: p.before_id,
+                limit,
+            })
+            .await
+            .map_err(|e| {
+                json!({
+                    "error": "state_store_failed",
+                    "message": chain(&e),
+                })
+            })?;
+        Ok(serde_json::to_value(page).unwrap_or_else(|_| json!({})))
     }
 }
 

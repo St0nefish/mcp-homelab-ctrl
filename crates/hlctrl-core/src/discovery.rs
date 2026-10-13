@@ -186,6 +186,23 @@ pub async fn which_with(
     node: Option<&str>,
     mode: NameMatch,
 ) -> Result<WhichResult> {
+    which_scoped(runner, inv, cfg, service, node, mode, &|_| true).await
+}
+
+/// [`which_with`] asking only the nodes `scope` admits (by inventory name):
+/// a node it refuses is never contacted, as if it were not in the inventory's
+/// helper nodes. `node`, when given, is still looked up in the inventory
+/// first, so a caller that must not learn whether a node exists checks it
+/// against its own scope before calling.
+pub async fn which_scoped(
+    runner: &dyn SshRunner,
+    inv: &Inventory,
+    cfg: &Config,
+    service: &str,
+    node: Option<&str>,
+    mode: NameMatch,
+    scope: &(dyn Fn(&str) -> bool + Sync),
+) -> Result<WhichResult> {
     // CE-4: reject service names that start with '-' or contain characters
     // outside [A-Za-z0-9._-] before they reach any node.
     validate_identifier("service", service).map_err(HlError::from)?;
@@ -193,7 +210,7 @@ pub async fn which_with(
     // Determine target nodes: the enabled nodes with a helper. A node marked
     // `helper: false` (a firewall) has no containers and no helper, so it is
     // never contacted. A missing `docker_root` does not exclude a node.
-    let targets: Vec<(&str, _)> = match node {
+    let mut targets: Vec<(&str, _)> = match node {
         Some(name) => match inv.get(name) {
             Some(entry) if entry.enabled && entry.has_helper() => vec![(name, entry)],
             Some(_) => vec![], // disabled or helper-less — treat as empty
@@ -205,6 +222,7 @@ pub async fn which_with(
         },
         None => inv.helper_nodes().collect(),
     };
+    targets.retain(|(name, _)| scope(name));
 
     let user = cfg.deploy_user.as_str();
 
@@ -1079,6 +1097,37 @@ nodes:
             Err(HlError::Unreachable { node, .. }) => assert!(node.contains("nodeb"), "{node}"),
             other => panic!("expected HlError::Unreachable; got: {other:?}"),
         }
+    }
+
+    /// A node outside the scope is never contacted: the unreachable nodeB
+    /// that fails the unscoped search is not asked, and nodeA answers.
+    #[tokio::test]
+    async fn which_scoped_never_contacts_a_node_outside_the_scope() {
+        let a = ps_helper(|f| {
+            if is_project(f, "traefik") {
+                traefik_rows("traefik/")
+            } else {
+                vec![]
+            }
+        });
+        let runner = Nodes::new().up("nodea.host", a).down(
+            "nodeb.host",
+            "simulated connection failure",
+            "simulated ssh cause",
+        );
+        let found = which_scoped(
+            &runner,
+            &test_inv(),
+            &test_cfg(),
+            "traefik",
+            None,
+            NameMatch::Exact,
+            &|n| n == "nodeA",
+        )
+        .await
+        .expect("nodeB is never asked");
+        assert!(!found.matches.is_empty());
+        assert!(found.matches.iter().all(|m| m.node == "nodeA"));
     }
 
     /// A node whose helper reports docker absent has no containers: an empty

@@ -15,11 +15,18 @@
 //! | `container` | a container on a node                                      |
 //! | `path`      | a file or directory on a node, within a compose project    |
 //! | `dataset`   | a ZFS dataset on a node, as the node's helper listed it    |
+//! | `mountpoint`| a path a dataset create would mount the new dataset at     |
 //! | `node`      | an inventory node                                          |
 //! | `global`    | nothing node-side (changelog, infra issues, own report)    |
 //!
 //! A list tool (`homelab_which`, `homelab_status`, `homelab_nodes`,
 //! `homelab_dataset_list`) has the kind of the items it lists.
+//!
+//! A call may resolve to a second kind besides its tool's own
+//! ([`ToolOps::also`]): `homelab_dataset_create` resolves to the dataset it
+//! would create and, when the call names a mountpoint, to that mountpoint.
+//! A rule may list a tool's op only if its target can cover one of the
+//! tool's kinds ([`crate::grants::GrantSpec::new`] refuses anything else).
 //!
 //! An ungrantable op is reserved to operator principals: secret writes, and
 //! (as `grants.rs` also refuses whole categories) the administration of
@@ -37,6 +44,7 @@ pub enum TargetKind {
     Container,
     Path,
     Dataset,
+    Mountpoint,
     Node,
     Global,
 }
@@ -50,6 +58,9 @@ pub struct ToolOps {
     pub ops: &'static [&'static str],
     /// What a call resolves to.
     pub target: TargetKind,
+    /// A further kind a call may also resolve to, each authorized on its own
+    /// (a dataset create's mountpoint).
+    pub also: Option<TargetKind>,
     /// Whether a grant may carry these ops. `false` reserves the tool to
     /// operator principals.
     pub grantable: bool,
@@ -78,6 +89,7 @@ const fn entry(
         tool,
         ops,
         target,
+        also: None,
         grantable,
         admin: false,
         infra_issue: false,
@@ -91,6 +103,7 @@ const fn admin(tool: &'static str, ops: &'static [&'static str]) -> ToolOps {
         tool,
         ops,
         target: TargetKind::Global,
+        also: None,
         grantable: false,
         admin: true,
         infra_issue: false,
@@ -104,6 +117,7 @@ const fn infra(tool: &'static str, ops: &'static [&'static str]) -> ToolOps {
         tool,
         ops,
         target: TargetKind::Global,
+        also: None,
         grantable: true,
         admin: false,
         infra_issue: true,
@@ -118,6 +132,7 @@ const fn own_grant(tool: &'static str, ops: &'static [&'static str]) -> ToolOps 
         tool,
         ops,
         target: TargetKind::Global,
+        also: None,
         grantable: true,
         admin: false,
         infra_issue: false,
@@ -126,7 +141,23 @@ const fn own_grant(tool: &'static str, ops: &'static [&'static str]) -> ToolOps 
     }
 }
 
-use TargetKind::{Container, Dataset, Global, Node, Path, Project};
+/// `e`, whose calls may also resolve to `kind`.
+const fn also(e: ToolOps, kind: TargetKind) -> ToolOps {
+    ToolOps {
+        also: Some(kind),
+        ..e
+    }
+}
+
+impl ToolOps {
+    /// Every kind a call of this tool may resolve to: its own, then
+    /// [`Self::also`].
+    pub fn kinds(&self) -> impl Iterator<Item = TargetKind> {
+        std::iter::once(self.target).chain(self.also)
+    }
+}
+
+use TargetKind::{Container, Dataset, Global, Mountpoint, Node, Path, Project};
 
 /// Every registered tool, exactly once.
 pub const TOOL_OPS: &[ToolOps] = &[
@@ -175,7 +206,10 @@ pub const TOOL_OPS: &[ToolOps] = &[
         Dataset,
         true,
     ),
-    entry("homelab_dataset_create", &["dataset.create"], Dataset, true),
+    also(
+        entry("homelab_dataset_create", &["dataset.create"], Dataset, true),
+        Mountpoint,
+    ),
     entry("homelab_dataset_set", &["dataset.set"], Dataset, true),
     entry(
         "homelab_dataset_inherit",

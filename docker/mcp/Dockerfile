@@ -22,12 +22,26 @@
 #                               log, sandboxes); created 0700 if absent. Unset → grants, audit
 #                               and sandboxes are disabled; every other tool works. The image
 #                               declares /var/lib/hlctrl-mcp as a VOLUME for it (see below)
-#   HOMELAB_MCP_GITEA_URL       Gitea base URL for the infra-issue tools (e.g. https://gitea.example.org)
+#   HOMELAB_MCP_AUDIT_RETENTION_DAYS
+#                               Days an audit row is kept (default: 90)
+#   HOMELAB_MCP_AUDIT_MAX_ROWS  Audit rows kept at most, oldest pruned first (default: 1000000)
+#   HOMELAB_MCP_AUDIT_MAX_DENIALS_PER_MINUTE
+#                               Refused calls of one grant audited one by one per minute; the
+#                               rest are counted into one summary row (default: 60)
+#   HOMELAB_MCP_FORGE_LOG_MAX_LINES_PER_MINUTE
+#                               Forge-log lines one grant's sidecar may post per minute; past
+#                               that the endpoint answers 429 (default: 600). Each of these four
+#                               must be a positive integer; anything else fails startup
+#   HOMELAB_MCP_GITEA_URL      Gitea base URL for the infra-issue tools (e.g. https://gitea.example.org)
 #   HOMELAB_MCP_GITEA_TOKEN     Gitea API token for the infra-issue tools (issues and labels)
 #   HOMELAB_MCP_INFRA_ISSUE_REPO
 #                               owner/name of the repository infra issues are filed in. All
 #                               three set → homelab_infra_issue_file/_search are listed; any
 #                               unset → they are hidden; an invalid value fails startup
+#   HOMELAB_MCP_INFRA_ISSUE_BACKLINK_REPOS
+#                               Further owner/name repositories an infra issue's backlink may
+#                               name, comma- or space-separated (default: none besides the
+#                               infra-issue repository); an invalid entry fails startup
 #   HL_STATE_WEBHOOK_SECRET     HMAC-SHA256 secret for Gitea push webhook (unset → webhook returns 503)
 #   HL_STATE_WEBHOOK_BRANCH     Branch that triggers git pull (default: master)
 #   HOMELAB_MCP_OAUTH_ISSUER            OAuth issuer, byte-exact as in the provider's discovery document

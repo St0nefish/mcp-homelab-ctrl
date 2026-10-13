@@ -16,9 +16,10 @@
 //! connection is never touched from an async task directly.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use rusqlite::Connection;
+use tracing::warn;
 
 /// File name of the database inside the state directory.
 pub const DB_FILE: &str = "hlctrl-mcp.sqlite3";
@@ -147,8 +148,6 @@ pub enum StoreError {
     Sqlite(#[from] rusqlite::Error),
     #[error("state database task failed")]
     Join(#[from] tokio::task::JoinError),
-    #[error("state database connection is poisoned by an earlier panic")]
-    Poisoned,
 }
 
 /// Handle to the state database. Cheap to clone.
@@ -175,19 +174,7 @@ impl Store {
     fn open_blocking(dir: &Path) -> Result<Self, StoreError> {
         create_state_dir(dir)?;
         let path = dir.join(DB_FILE);
-        let open_err = |source| StoreError::Open {
-            path: path.clone(),
-            source,
-        };
-        let mut conn = Connection::open(&path).map_err(open_err)?;
-        conn.busy_timeout(std::time::Duration::from_secs(5))
-            .map_err(open_err)?;
-        conn.pragma_update(None, "foreign_keys", true)
-            .map_err(open_err)?;
-        register_functions(&conn).map_err(open_err)?;
-        // `journal_mode` answers with the mode it set, so it is a query.
-        conn.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))
-            .map_err(open_err)?;
+        let mut conn = connect(&path)?;
         migrate(&mut conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -201,19 +188,97 @@ impl Store {
     }
 
     /// Run `f` against the connection on the blocking pool.
+    ///
+    /// A panic inside an earlier `f` does not take the store down with it
+    /// (it reaches that caller as [`StoreError::Join`]): the next call
+    /// recovers the connection ([`lock_usable`]) instead of refusing every
+    /// later request.
     pub async fn call<T, E, F>(&self, f: F) -> Result<T, E>
     where
         F: FnOnce(&mut Connection) -> Result<T, E> + Send + 'static,
         T: Send + 'static,
         E: From<StoreError> + Send + 'static,
     {
-        let conn = Arc::clone(&self.conn);
+        let (conn, path) = (Arc::clone(&self.conn), self.path.clone());
         tokio::task::spawn_blocking(move || {
-            let mut guard = conn.lock().map_err(|_| StoreError::Poisoned)?;
+            let mut guard = lock_usable(&conn, &path)?;
             f(&mut guard)
         })
         .await
         .map_err(StoreError::from)?
+    }
+}
+
+/// Open the database file with this server's connection settings: a busy
+/// timeout, foreign keys enforced, the SQL functions registered and WAL
+/// journaling. The schema is [`migrate`]d separately.
+fn connect(path: &Path) -> Result<Connection, StoreError> {
+    let open_err = |source| StoreError::Open {
+        path: path.to_path_buf(),
+        source,
+    };
+    let conn = Connection::open(path).map_err(open_err)?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))
+        .map_err(open_err)?;
+    conn.pragma_update(None, "foreign_keys", true)
+        .map_err(open_err)?;
+    register_functions(&conn).map_err(open_err)?;
+    // `journal_mode` answers with the mode it set, so it is a query.
+    conn.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))
+        .map_err(open_err)?;
+    Ok(conn)
+}
+
+/// Lock the connection. A lock poisoned by a panic in an earlier call is
+/// taken anyway, after the connection is made usable again: a transaction
+/// the panic left open is rolled back (rusqlite's `Transaction` rolls back
+/// on drop, so this is a second line), and a connection that then fails a
+/// trivial query, or is still inside a transaction, is replaced by a fresh
+/// one ([`connect`]). The poison is then cleared, so the recovery happens
+/// once.
+fn lock_usable<'a>(
+    conn: &'a Mutex<Connection>,
+    path: &Path,
+) -> Result<MutexGuard<'a, Connection>, StoreError> {
+    let poisoned = match conn.lock() {
+        Ok(guard) => return Ok(guard),
+        Err(poisoned) => poisoned,
+    };
+    let mut guard = poisoned.into_inner();
+    warn!(
+        path = %path.display(),
+        "state database lock poisoned by an earlier panic; recovering the connection"
+    );
+    if !guard.is_autocommit() {
+        let _ = guard.execute_batch("ROLLBACK");
+    }
+    let usable = guard.is_autocommit()
+        && guard
+            .query_row("SELECT 1", [], |r| r.get::<_, i64>(0))
+            .is_ok();
+    if !usable {
+        *guard = connect(path)?;
+    }
+    conn.clear_poison();
+    Ok(guard)
+}
+
+impl Store {
+    /// A panic inside `f`, run under the connection lock as [`Self::call`]
+    /// runs it: for the poison-recovery tests.
+    #[cfg(test)]
+    pub(crate) async fn panic_inside(&self, begin_transaction: bool) {
+        let conn = Arc::clone(&self.conn);
+        let joined = tokio::task::spawn_blocking(move || {
+            let guard = conn.lock().unwrap_or_else(|p| p.into_inner());
+            if begin_transaction {
+                guard.execute_batch("BEGIN").expect("begin");
+            }
+            panic!("forced panic under the state database lock");
+        })
+        .await;
+        assert!(joined.is_err(), "the closure panicked");
+        assert!(self.conn.is_poisoned());
     }
 
     /// The database's current `user_version`.
@@ -541,6 +606,55 @@ mod tests {
         let mut conn = Connection::open(tmp.path().join(DB_FILE)).unwrap();
         assert_eq!(migrate(&mut conn).unwrap(), SCHEMA_VERSION);
         assert_eq!(migrate(&mut conn).unwrap(), SCHEMA_VERSION);
+    }
+
+    async fn count_grants(store: &Store) -> i64 {
+        store
+            .call(|c| {
+                Ok::<_, StoreError>(c.query_row("SELECT count(*) FROM grants", [], |r| r.get(0))?)
+            })
+            .await
+            .unwrap()
+    }
+
+    /// A panic inside a store call, with or without a transaction open,
+    /// does not refuse the calls after it: the connection is recovered, the
+    /// half-done transaction is gone, and writes work again.
+    #[tokio::test]
+    async fn a_panic_under_the_lock_does_not_poison_later_calls() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path()).await.unwrap();
+        for begin_transaction in [false, true] {
+            store.panic_inside(begin_transaction).await;
+            assert_eq!(count_grants(&store).await, 0, "tx={begin_transaction}");
+            assert!(!store.conn.is_poisoned());
+            store
+                .call(|c| {
+                    assert!(c.is_autocommit(), "no transaction left open");
+                    Ok::<_, StoreError>(())
+                })
+                .await
+                .unwrap();
+        }
+        // A panic inside `call` itself is the caller's error, not the next
+        // caller's.
+        let err = store
+            .call(|_c| -> Result<(), StoreError> { panic!("inside call") })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, StoreError::Join(_)), "{err:?}");
+        store
+            .call(|c| {
+                c.execute(
+                    "INSERT INTO grants (id, label, token_sha256, spec, created_at, \
+                     created_by) VALUES ('g', 'l', 'h', '{}', 0, 'op')",
+                    [],
+                )?;
+                Ok::<_, StoreError>(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(count_grants(&store).await, 1);
     }
 
     #[tokio::test]

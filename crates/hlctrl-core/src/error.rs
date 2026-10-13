@@ -154,14 +154,14 @@ pub enum HlError {
     /// operation, so the server refuses instead of attempting it.
     #[error("self_target: {message}")]
     SelfTarget { message: String },
-    /// The caller is a grant, and none of its allow rules covers `op` on the
-    /// resolved `target`. Raised after the target was resolved and before
-    /// anything acted on it: nothing was changed.
-    #[error("forbidden_by_grant: the grant does not allow {op} on {target}")]
-    ForbiddenByGrant {
-        op: String,
-        target: crate::op_target::OpTarget,
-    },
+    /// The caller is a grant, and `op` on what the call named is not covered
+    /// by any of its allow rules — or what the call named does not exist. The
+    /// two are deliberately one answer: the error carries no target, so a
+    /// grant cannot learn from it whether something outside its scope
+    /// exists, where, or what it resolved to. Nothing was changed. The audit
+    /// log records the real reason and target.
+    #[error("forbidden_by_grant: the grant does not allow {op} on what the call named")]
+    ForbiddenByGrant { op: String },
     /// A write was submitted against content the caller had not read, or had
     /// read before someone else changed it. `expected`/`actual` are the
     /// caller-supplied and current content hashes.
@@ -716,11 +716,10 @@ pub fn envelope(e: &HlError) -> Value {
             "error": "self_target",
             "message": message,
         }),
-        HlError::ForbiddenByGrant { op, target } => json!({
+        HlError::ForbiddenByGrant { op } => json!({
             "error": "forbidden_by_grant",
             "op": op,
-            "target": target,
-            "message": format!("the grant does not allow {op} on {target}"),
+            "message": format!("the grant does not allow {op} on what the call named"),
         }),
         // Both hashes travel: an agent that re-reads needs to know the value it
         // presented was stale, not malformed, and an operator diagnosing a
@@ -962,34 +961,32 @@ mod tests {
     }
 
     #[test]
-    fn forbidden_by_grant_carries_op_and_resolved_target() {
+    fn forbidden_by_grant_carries_the_op_and_no_target() {
         let e = HlError::ForbiddenByGrant {
             op: "compose.restart".into(),
-            target: crate::op_target::OpTarget::Project {
-                node: "charlie".into(),
-                project: "jellyfin2".into(),
-            },
         };
         let text = e.to_string();
         assert!(text.starts_with("forbidden_by_grant: "), "{text}");
-        assert!(
-            text.contains("compose.restart") && text.contains("project jellyfin2 on charlie"),
-            "{text}"
-        );
+        assert!(text.contains("compose.restart"), "{text}");
         let body = envelope(&e);
         assert_eq!(body["error"], "forbidden_by_grant");
         assert_eq!(body["op"], "compose.restart");
-        assert_eq!(
-            body["target"],
-            json!({"kind": "project", "node": "charlie", "project": "jellyfin2"})
-        );
+        // The shape is the whole answer: nothing about any target.
+        let mut keys: Vec<&str> = body
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["error", "message", "op"]);
         assert!(
             body["message"]
                 .as_str()
                 .unwrap()
                 .contains("compose.restart")
         );
-        // Context never rewrites it: the op and target are the whole answer.
+        // Context never rewrites it: the op is the whole answer.
         assert!(matches!(
             with_context("ctx", e),
             HlError::ForbiddenByGrant { .. }
