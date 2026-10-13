@@ -1,19 +1,21 @@
 //! logs — tail a service's container logs through the node's helper.
 //!
-//! Resolves the service to a single node+container via [`crate::discovery`],
-//! then calls the helper op `docker.logs` (§11.9 of
-//! `docs/decisions/node-privileged-helper.md`), which streams the container's
-//! stdout and stderr back as streams 1 and 2.
+//! Resolves the service to a single node+container via [`crate::discovery`]
+//! ([`resolve_logs_container`]), then calls the helper op `docker.logs`
+//! (§11.9 of `docs/decisions/node-privileged-helper.md`), which streams the
+//! container's stdout and stderr back as streams 1 and 2 ([`logs_of`]). The
+//! two steps are separate so a caller can authorize the resolved container
+//! before its logs are read; [`logs`] runs both.
 
 use hlctrl_priv::proto::docker_ops::{ContainerRef, DockerLogs, LogTail, LogsParams, Since};
 
 use crate::config::Config;
-use crate::discovery::{resolve_container, which};
+use crate::discovery::{NameMatch, resolve_container, which_with};
 use crate::error::{HlError, Result};
 use crate::inventory::Inventory;
 use crate::ssh::SshRunner;
 use crate::stream_lines::LineSink;
-use crate::types::LogsResult;
+use crate::types::{LogsResult, ServiceMatch};
 
 // ---------------------------------------------------------------------------
 // logs
@@ -52,26 +54,67 @@ pub async fn logs(
     since: Option<&str>,
 ) -> Result<LogsResult> {
     // Validate the caller's values before any node is asked.
-    let since = since
-        .map(Since::parse)
-        .transpose()
-        .map_err(|e| HlError::InvalidInput {
-            message: e.to_string(),
+    let query = LogsQuery::parse(cfg, tail, since)?;
+    let m = resolve_logs_container(runner, inv, cfg, service, node, NameMatch::Fuzzy).await?;
+    logs_of(runner, inv, cfg, m, query).await
+}
+
+/// The caller's `tail` and `since`, validated: what [`logs_of`] asks for.
+#[derive(Debug, Clone)]
+pub struct LogsQuery {
+    tail: LogTail,
+    since: Option<Since>,
+}
+
+impl LogsQuery {
+    /// `since` in the helper's grammar; `tail` capped at `cfg.log_tail_max`
+    /// (and at the helper's own bound).
+    ///
+    /// # Errors
+    ///
+    /// [`HlError::InvalidInput`] for a `since` outside that grammar.
+    pub fn parse(cfg: &Config, tail: u32, since: Option<&str>) -> Result<Self> {
+        let since = since
+            .map(Since::parse)
+            .transpose()
+            .map_err(|e| HlError::InvalidInput {
+                message: e.to_string(),
+            })?;
+        let tail = LogTail::parse(tail.clamp(1, cfg.log_tail_max.max(1))).map_err(|e| {
+            HlError::InvalidInput {
+                message: e.to_string(),
+            }
         })?;
-    // Cap tail at the configured maximum (and at the helper's own bound).
-    let tail = LogTail::parse(tail.clamp(1, cfg.log_tail_max.max(1))).map_err(|e| {
-        HlError::InvalidInput {
-            message: e.to_string(),
-        }
-    })?;
+        Ok(Self { tail, since })
+    }
+}
 
-    // Discover and resolve to a single container.  Logs are per container,
-    // not per project, so a multi-service project must not collapse to an
-    // arbitrary member — `resolve_container` prefers the service sharing the
-    // queried name and otherwise reports the choice as ambiguous.
-    let w = which(runner, inv, cfg, service, node).await?;
-    let m = resolve_container(w.matches, node, service)?;
+/// Resolve `service` to the one container whose logs [`logs_of`] reads.
+///
+/// Logs are per container, not per project, so a multi-service project must
+/// not collapse to an arbitrary member — [`resolve_container`] prefers the
+/// service sharing the queried name and otherwise reports the choice as
+/// ambiguous. Read-only: only `docker.ps` is asked.
+pub async fn resolve_logs_container(
+    runner: &dyn SshRunner,
+    inv: &Inventory,
+    cfg: &Config,
+    service: &str,
+    node: Option<&str>,
+    mode: NameMatch,
+) -> Result<ServiceMatch> {
+    let w = which_with(runner, inv, cfg, service, node, mode).await?;
+    resolve_container(w.matches, node, service)
+}
 
+/// Read the logs of the container `m` (from [`resolve_logs_container`]).
+pub async fn logs_of(
+    runner: &dyn SshRunner,
+    inv: &Inventory,
+    cfg: &Config,
+    m: ServiceMatch,
+    query: LogsQuery,
+) -> Result<LogsResult> {
     let entry = inv.get(&m.node).ok_or_else(|| HlError::NotFound {
         data: Default::default(),
         message: format!("node '{}' not found in inventory", m.node),
@@ -82,8 +125,8 @@ pub async fn logs(
 
     let params = LogsParams {
         container,
-        tail,
-        since,
+        tail: query.tail,
+        since: query.since,
         follow: false,
     };
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -386,6 +429,31 @@ nodes:
             h.calls_of(Method::DockerLogs)[0].params["container"],
             "myapp"
         );
+    }
+
+    /// Resolution asks only `docker.ps`; the logs are read by the second step
+    /// alone, so a caller can refuse the resolved container in between.
+    #[tokio::test]
+    async fn resolution_reads_no_logs() {
+        let h = helper(
+            "jellyfin",
+            vec![row("jellyfin", "jellyfin", "jellyfin")],
+            vec![(STREAM_OUT, b"x\n")],
+        );
+        let runner = Nodes::new().up("nodea.host", h.clone());
+        let (inv, cfg) = (inv(INV_ONE_NODE), test_cfg());
+        let query = LogsQuery::parse(&cfg, 10, None).unwrap();
+        let m = resolve_logs_container(&runner, &inv, &cfg, "jellyfin", None, NameMatch::Exact)
+            .await
+            .unwrap();
+        assert_eq!(
+            (m.node.as_str(), m.container.as_str()),
+            ("nodeA", "jellyfin")
+        );
+        assert!(h.calls_of(Method::DockerLogs).is_empty());
+        let out = logs_of(&runner, &inv, &cfg, m, query).await.unwrap();
+        assert_eq!(out.lines, ["x"]);
+        assert_eq!(h.calls_of(Method::DockerLogs).len(), 1);
     }
 
     #[tokio::test]

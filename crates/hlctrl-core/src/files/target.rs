@@ -167,6 +167,40 @@ pub async fn resolve_file(
     resolve_matched(runner, inv, cfg, matched, selector, op, false).await
 }
 
+/// [`resolve_file`] from an already discovered service: `matched` is what
+/// [`resolve_target`] chose, by whatever matching the caller asked
+/// discovery for. Never the secret area.
+pub async fn resolve_file_matched(
+    runner: &dyn SshRunner,
+    inv: &Inventory,
+    cfg: &Config,
+    matched: ServiceMatch,
+    selector: &FileSelector,
+    op: Operation,
+) -> Result<ResolvedFile> {
+    resolve_matched(runner, inv, cfg, matched, selector, op, false).await
+}
+
+/// [`resolve_dir`] from an already discovered service; see
+/// [`resolve_file_matched`].
+pub async fn resolve_dir_matched(
+    runner: &dyn SshRunner,
+    inv: &Inventory,
+    cfg: &Config,
+    matched: ServiceMatch,
+    rel: Option<&str>,
+) -> Result<ResolvedFile> {
+    resolve_file_matched(
+        runner,
+        inv,
+        cfg,
+        matched,
+        &dir_selector(rel),
+        Operation::Enumerate,
+    )
+    .await
+}
+
 /// The body of [`resolve_file`], from the discovered container on.
 ///
 /// `in_secret_area` selects which of the two path checks clears the resolved

@@ -334,8 +334,8 @@ pub async fn resolve_pool_on_node(
 /// - a variant that carries a message has the node prepended to it;
 /// - an I/O error is kept whole as the `source` of a [`OnNode`];
 /// - a variant whose own fields already name the node it ran on (`Ssh`,
-///   `Unreadable`, `UnknownNode`), and `ReasonRequired`, are returned as they
-///   are.
+///   `Unreadable`, `UnknownNode`, `ForbiddenByGrant`), and `ReasonRequired`,
+///   are returned as they are.
 fn unaskable(node: &str, pool: &str, e: HlError) -> HlError {
     let at = |message: String| format!("node {node:?}: {message}");
     match e {
@@ -419,6 +419,7 @@ fn unaskable(node: &str, pool: &str, e: HlError) -> HlError {
             },
         )),
         other @ (HlError::ReasonRequired
+        | HlError::ForbiddenByGrant { .. }
         | HlError::UnknownNode { .. }
         | HlError::Ssh(_)
         | HlError::Unreadable { .. }
@@ -477,6 +478,42 @@ pub async fn resolve_destroy_target(
         .ok_or_else(|| HlError::UnknownNode { node: node.clone() })?;
     let mgr = zfs_manager_for(entry, runner, user).await?;
     Ok((name, mgr, node))
+}
+
+// ---------------------------------------------------------------------------
+// lookup_dataset
+// ---------------------------------------------------------------------------
+
+/// Resolve `name` against the datasets `mgr`'s node lists: the node's helper
+/// is asked for `name` itself (`zfs.list`, depth 0), and only a row whose name
+/// is exactly `name` (in its normalised, canonical spelling) resolves it. A
+/// caller then authorizes and acts on a name the node listed, never on a
+/// string it was only handed.
+///
+/// A dataset the node policy hides from listings is not found, like one that
+/// does not exist; a volume is not a dataset here.
+///
+/// # Errors
+/// - [`HlError::NotFound`] when the node lists no such dataset; the message
+///   names `node`.
+/// - The listing's own failure, classified as every [`crate::fs::error::FsError`]
+///   is (an unreachable node stays [`HlError::Unreachable`]).
+pub async fn lookup_dataset(
+    mgr: &ZfsManager,
+    node: &str,
+    name: &DatasetName,
+) -> Result<DatasetName, HlError> {
+    let wanted = name.to_string();
+    let listed = mgr.list_datasets(&wanted, 0).await?;
+    if listed.entries.iter().any(|d| d.name == wanted) {
+        // The listed row is byte for byte the canonical spelling of `name`,
+        // which `list_datasets` has already parsed.
+        Ok(name.clone())
+    } else {
+        Err(HlError::not_found(format!(
+            "dataset {wanted:?} not found on node {node}"
+        )))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1080,5 +1117,58 @@ mod tests {
             matches!(may("tank/other"), Err(FsError::Denied(_))),
             "the manager is guarded by the node's policy, not left open"
         );
+    }
+
+    // ---- lookup_dataset ----
+
+    /// Only an exact listed name resolves: a sibling sharing a prefix, a
+    /// parent's row or a missing dataset is `not_found`.
+    #[tokio::test]
+    async fn a_dataset_resolves_only_to_a_row_listed_under_its_exact_name() {
+        use hlctrl_priv::proto::zfs_ops::{DatasetRow, DatasetType, ZfsList, ZfsListResult};
+
+        let h = node(&["tank"]);
+        let listed = ["tank", "tank/app", "tank/app2", "tank/app/db"];
+        h.on::<ZfsList, _>(move |p| {
+            let root = p.root.to_string();
+            let rows: Vec<DatasetRow> = listed
+                .iter()
+                .filter(|n| **n == root || n.starts_with(&format!("{root}/")))
+                .map(|n| DatasetRow {
+                    name: n.to_string(),
+                    kind: Some(DatasetType::Filesystem),
+                    used: Some(1),
+                    refer: Some(1),
+                    ..DatasetRow::default()
+                })
+                .collect();
+            if rows.is_empty() {
+                return Err(HelperError::new(ErrorKind::NotFound, "no such dataset"));
+            }
+            Ok(ZfsListResult { rows, hidden: 0 })
+        });
+        let runner = hosts(&[("charlie-host", &h)]);
+        let (_, mgr, node) = resolve_destroy_target(&charlie(), &runner, "deployer", "tank", None)
+            .await
+            .unwrap();
+        let name = |s: &str| DatasetName::parse(s).unwrap();
+
+        let got = lookup_dataset(&mgr, &node, &name("tank/app"))
+            .await
+            .unwrap();
+        assert_eq!(got.to_string(), "tank/app");
+        assert_eq!(
+            h.calls_of(Method::ZfsList).last().unwrap().params["depth"],
+            serde_json::json!({"exact": 0})
+        );
+        for missing in ["tank/ap", "tank/gone", "tank/app/db/x"] {
+            let err = lookup_dataset(&mgr, &node, &name(missing))
+                .await
+                .expect_err(missing);
+            assert!(
+                matches!(err, HlError::NotFound { .. }),
+                "{missing}: {err:?}"
+            );
+        }
     }
 }

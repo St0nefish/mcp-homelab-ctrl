@@ -373,6 +373,13 @@ pub fn validate_secret_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Whether `name` is a secret name both here and in the helper's form of it:
+/// what [`secret_set`] checks before any node is asked, for a caller that
+/// resolves the target itself before [`secret_set_matched`].
+pub fn check_secret_name(name: &str) -> Result<()> {
+    secret_name(name).map(|_| ())
+}
+
 /// [`validate_secret_name`], then the helper's own form of it.
 fn secret_name(name: &str) -> Result<SecretName> {
     validate_secret_name(name)?;
@@ -399,8 +406,10 @@ pub async fn secret_list(
     list_secrets(runner, resolved).await
 }
 
-/// [`secret_list`] for a resolved service directory.
-pub(crate) async fn list_secrets(
+/// [`secret_list`] for a resolved service directory
+/// ([`crate::files::target::resolve_dir_matched`]): the action half, so a
+/// caller can authorize the resolved project before its secrets are listed.
+pub async fn list_secrets(
     runner: &dyn SshRunner,
     resolved: ResolvedFile,
 ) -> Result<SecretListResult> {
@@ -556,8 +565,10 @@ pub struct SecretWrite<'a> {
     pub holder: Holder,
 }
 
-/// [`secret_set`] from the discovered container on.
-pub(crate) async fn secret_set_matched(
+/// [`secret_set`] from the discovered container on: `matched` is what
+/// [`resolve_target`] chose, so a caller can authorize the resolved project
+/// before anything is resolved from 1Password or written.
+pub async fn secret_set_matched(
     runner: &dyn SshRunner,
     inv: &Inventory,
     cfg: &Config,
