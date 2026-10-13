@@ -12,15 +12,17 @@ no tool runs a shell command on a node.
 
 ## Tool index
 
-40 tools. `*` marks `_meta["anthropic/requiresUserInteraction"]: true` by
+42 tools. `*` marks `_meta["anthropic/requiresUserInteraction"]: true` by
 default (the fourteen tools in Conventions; a grant's `approval` map can
 override it, §Routes and principals). Tier is `base` for reads, `write` for
-the rest, and `admin` for the administration tools.
+the rest, and `admin` for the administration tools. The two infra-issue tools
+are listed only when a Gitea repository is configured (§Configuration,
+*Infrastructure issues*).
 
 | Tier | Tools |
 | --- | --- |
-| base | `homelab_which`, `homelab_status`, `homelab_nodes`, `homelab_logs`, `homelab_check`, `homelab_dataset_list`, `homelab_dataset_destroy_preflight`, `homelab_file_list`, `homelab_file_read`, `homelab_secret_list`, `homelab_docker_image_ls`, `homelab_docker_df`, `homelab_lock_status`, `homelab_changelog_list`, `homelab_changelog_show` |
-| write | `homelab_compose`, `homelab_compose_down`\*, `homelab_file_edit`, `homelab_file_write`, `homelab_file_attrs`, `homelab_file_remove`\*, `homelab_dir_remove`\*, `homelab_file_rename`, `homelab_secret_set`\*, `homelab_dataset_create`, `homelab_dataset_set`\*, `homelab_dataset_inherit`\*, `homelab_dataset_share`, `homelab_dataset_rollback`\*, `homelab_snapshot_destroy`\*, `homelab_dataset_destroy`\*, `homelab_docker_image_prune`\*, `homelab_changelog_add` |
+| base | `homelab_which`, `homelab_status`, `homelab_nodes`, `homelab_logs`, `homelab_check`, `homelab_dataset_list`, `homelab_dataset_destroy_preflight`, `homelab_file_list`, `homelab_file_read`, `homelab_secret_list`, `homelab_docker_image_ls`, `homelab_docker_df`, `homelab_lock_status`, `homelab_changelog_list`, `homelab_changelog_show`, `homelab_infra_issue_search` |
+| write | `homelab_compose`, `homelab_compose_down`\*, `homelab_file_edit`, `homelab_file_write`, `homelab_file_attrs`, `homelab_file_remove`\*, `homelab_dir_remove`\*, `homelab_file_rename`, `homelab_secret_set`\*, `homelab_dataset_create`, `homelab_dataset_set`\*, `homelab_dataset_inherit`\*, `homelab_dataset_share`, `homelab_dataset_rollback`\*, `homelab_snapshot_destroy`\*, `homelab_dataset_destroy`\*, `homelab_docker_image_prune`\*, `homelab_changelog_add`, `homelab_infra_issue_file` |
 | admin | `homelab_grant_create`\*, `homelab_grant_list`, `homelab_grant_show`, `homelab_grant_revoke`\*, `homelab_grant_extend`\*, `homelab_grant_update`\*, `homelab_audit_list` |
 
 ---
@@ -51,7 +53,12 @@ the rest, and `admin` for the administration tools.
     `homelab_changelog_add` is write-tier too — it is a **git** write rather
     than an infra mutation, mutating a shared checkout and pushing — but
     carries no approval flag; its entries are append-only, git-tracked and
-    revertible.
+    revertible. `homelab_infra_issue_file` is write-tier too — a write to
+    an external service (it files an issue and may create labels in the
+    configured Gitea repository) — and carries no approval flag by default:
+    an issue is closed or edited rather than gated. A grant's `approval` map
+    can add the flag for that grant (`"homelab_infra_issue_file":
+    "required"`).
   - **admin** — the grant and audit tools (§Administration tools). Listed
     and callable only on `/mcp` by an operator whose OAuth access token
     carries the scope `hlctrl:admin`, and only when `HOMELAB_MCP_STATE_DIR`
@@ -214,8 +221,18 @@ the rest, and `admin` for the administration tools.
     `homelab_secret_set` — missing scheme, wrong segment count, `..`, a
     control byte, a glob character, or a query string, or an `owner`, `group`
     or `mode` outside the forms in the File tools section).
-  - `gitea` — reserved for Gitea API failures; defined in the error type but
-    not currently raised by any tool handler.
+  - `gitea` (+`kind`, `status`) — a Gitea API request of an infra-issue tool
+    failed. `kind` is `unreachable` (no answer: connection, TLS or timeout;
+    `message` carries the cause chain), `unauthorized` (401/403: the token is
+    wrong or lacks a scope), `not_found` (404: the configured repository, or
+    a page of it, does not exist for this token), `status` (any other
+    non-success; `message` carries Gitea's own message) or `response` (a
+    success whose body did not parse). `status` is the HTTP status when Gitea
+    answered. `message` names the API request (`GET
+    /repos/<owner>/<repo>/issues`), never the token.
+  - `infra_issues_unavailable` — an infra-issue tool ran without the Gitea
+    repository configured. (The tools are not listed then, so this is
+    reached only by a call that bypassed the list.)
   - `unsupported_operation` (+`node`, `op`) — the node's privileged helper
     (`hlctrl-priv`) does not serve the operation `op`.
   - `helper_schema_mismatch` (+`node`, `op`, `helper_version`,
@@ -1256,6 +1273,76 @@ is supplied (see their sections above).
 
 ---
 
+## Infrastructure-issue tools — tier: base (search) / write (file)
+
+File and find infrastructure issues in one configured Gitea repository
+(`HOMELAB_MCP_INFRA_ISSUE_REPO`, e.g. `stonefish/homelab-admin`;
+`crates/hlctrl-mcp/src/infra_issue.rs`). Listed only when the instance URL,
+token and repository are all configured (§Configuration, *Infrastructure
+issues*), to an operator and to a grant carrying the tool's operation key
+(`issue.infra_file`, `issue.infra_search`, target `global`). Each call is
+authorized, against the global target, before anything is sent to Gitea,
+and audited like every other call. An issue, as both tools return it:
+
+```json
+{ "number": 12, "title": "Disk full on charlie",
+  "url": "https://gitea.example.org/stonefish/homelab-admin/issues/12",
+  "state": "open", "labels": ["node:charlie", "service:jellyfin"] }
+```
+
+### `homelab_infra_issue_file`
+
+- **Args:** `title` (string, 1-200 characters, no control character, no
+  leading or trailing whitespace), `body` (string, Markdown, 1 byte to
+  32 KiB, no control character other than newline, carriage return and tab),
+  `node` (string, optional — an inventory node, exact name), `service`
+  (string, optional — 1-42 of `[A-Za-z0-9_.-]`, starting with a letter or
+  digit), `backlink` (object, optional), `allow_duplicate` (bool, default
+  false). Every value is validated before anything else happens; a bad one
+  is `invalid_input`, never altered.
+- **`backlink`:** the pull request or issue this one came from, in the
+  configured Gitea instance only. Either `{"url":
+  "<base>/<owner>/<repo>/issues/<n>"}` (or `.../pulls/<n>`), matched exactly
+  against the configured base URL with no query, fragment or extra path; or
+  `{"kind": "issue" | "pull", "number": <n>, "repo": "<owner>/<name>"?}`
+  (`repo` defaults to the infra-issue repository). Not both. It is fetched
+  before anything is created: one that does not exist (or the token cannot
+  read) is `not_found`, one of the other kind `invalid_input`. The URL
+  written into the issue is built from the parsed repository, kind and
+  number, never copied from the argument.
+- **Labels:** `node` labels the issue `node:<node>` and `service` labels it
+  `service:<service>`. Each is matched by exact name against the repository's
+  labels and created when missing; the response lists those it created.
+- **Deduplication:** unless `allow_duplicate`, the repository's open issues
+  are searched with the title as keywords first (at most 50 candidates), and
+  one whose title equals the requested one ignoring case and whitespace
+  runs, and which carries every requested label, is returned instead of
+  filing. Nothing is created then, not even a label. This relies on Gitea's
+  keyword search returning the issue; it is a guard against repeats, not a
+  uniqueness constraint.
+- **Body:** the caller's body, then a footer: ``Filed by `<principal>` via
+  hlctrl-mcp.`` (the audit name: `oauth:<sub>`, `static-token`, or the
+  grant's label) and, with a back-link, `Originating pull request: <url>`
+  (or `issue`).
+- **Returns:** filed — `{ "created": true, "repo": "<owner>/<name>",
+  "issue": <issue>, "labels_created": ["service:jellyfin"] }`; a duplicate —
+  `{ "created": false, "repo", "duplicate_of": <issue> }`.
+- **Errors:** `invalid_input`, `unknown_node`, `not_found` (the back-link),
+  `forbidden_by_grant` (`op` `issue.infra_file`, `target` `{"kind":
+  "global"}`), `gitea`, `infra_issues_unavailable`.
+
+### `homelab_infra_issue_search`
+
+- **Args:** `query` (string, 1-256 characters, not blank, no control
+  character — Gitea's keyword issue search, never a pattern), `state`
+  (`open` default, `closed` or `all`), `limit` (int, 1 to 50, default 20).
+- **Returns:** `{ "repo": "<owner>/<name>", "issues": [<issue>, …] }`, in
+  Gitea's order, pull requests excluded.
+- **Errors:** `invalid_input`, `forbidden_by_grant` (`op`
+  `issue.infra_search`), `gitea`, `infra_issues_unavailable`.
+
+---
+
 ## Administration tools — tier: admin
 
 Grants and the audit log (`crates/hlctrl-mcp/src/admin.rs`). Each is listed
@@ -2045,6 +2132,34 @@ Environment variables read once at startup
 - **`HOMELAB_MCP_OP_TIMEOUT_SECS`** (default `15`) — wall-clock bound on one
   `op read` subprocess; a slower response is `secret_backend_timeout`.
 
+### Infrastructure issues
+
+Environment variables read once at startup (`crates/hlctrl-mcp/src/main.rs`,
+`main()`; `crates/hlctrl-mcp/src/infra_issue.rs`) that enable the
+infra-issue tools:
+
+- **`HOMELAB_MCP_GITEA_URL`** — the Gitea instance's base URL
+  (`https://gitea.example.org`): `http` or `https`, a host, no credentials,
+  query or fragment; a trailing `/` is dropped. Back-links must be pages of
+  this URL.
+- **`HOMELAB_MCP_GITEA_TOKEN`** (or `_FILE`) — the API token, sent as
+  `Authorization: token <token>`. Its account needs to read the
+  repositories back-links name and to write issues and labels in the
+  infra-issue repository. Every request goes to the issues and labels API,
+  so the Gitea token scope `write:issue` should be the one it needs
+  (unverified against a live instance; the tests use an in-process fake).
+- **`HOMELAB_MCP_INFRA_ISSUE_REPO`** — `owner/name` of the repository issues
+  are filed in.
+
+All three set: the tools are listed. None set: they are listed to no one,
+and startup says so at `info`. Some but not all: the same, and startup logs
+a warning naming what is missing. A value that is set but invalid (a URL
+outside the form above, a repository part outside 1-100 of `[A-Za-z0-9_.-]`
+or starting with `.` or `-`, a token that is not a valid HTTP header value)
+aborts startup. Surrounding whitespace is trimmed and a blank value counts
+as unset. The client follows no redirect, so the token is sent to the
+configured host only; a request times out after 20 s (5 s to connect).
+
 ### State directory
 
 - **`HOMELAB_MCP_STATE_DIR`** — a writable, persistent directory for the
@@ -2158,7 +2273,7 @@ held to its spec at one choke point, the server's `tools/list` and
   | `container` | that container |
   | `path` | paths at or beneath it on that node (and in its `project`, when set), compared whole component by whole component: `/srv/jellyfin` covers `/srv/jellyfin/config.xml`, never `/srv/jellyfin2` |
   | `dataset` | the dataset `prefix` names on that node and its descendants, compared whole component by whole component: `scratch/test/devbox-a` covers `scratch/test/devbox-a` and `scratch/test/devbox-a/data`, never `scratch/test/devbox-a2` or `scratch/test` |
-  | `global` | the global target (the changelog) only |
+  | `global` | the global target (the changelog, infrastructure issues) only |
 
   The dataset tools (`homelab_dataset_*`, `homelab_snapshot_destroy`)
   resolve to a dataset, so a `dataset` rule scopes every one of them,
@@ -2261,6 +2376,7 @@ registered tool has no entry or an entry names no tool.
 | `homelab_docker_image_ls`, `_df`, `_image_prune` | `docker.image_ls`, `docker.df`, `docker.image_prune` | node | yes |
 | `homelab_lock_status` | `lock.status` | node | yes |
 | `homelab_changelog_list`, `_show`, `_add` | `changelog.list`, `changelog.show`, `changelog.add` | global | yes |
+| `homelab_infra_issue_file`, `_search` | `issue.infra_file`, `issue.infra_search` | global | yes |
 | `homelab_grant_create`, `_list`, `_show`, `_revoke`, `_extend`, `_update` | `grant.create`, `grant.list`, `grant.show`, `grant.revoke`, `grant.extend`, `grant.update` | global | **no** (admin) |
 | `homelab_audit_list` | `audit.list` | global | **no** (admin) |
 

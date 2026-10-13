@@ -278,9 +278,12 @@ What the container holds (the standing credentials of §6.5):
 - **server-side secrets:** the base-auth token, a **1Password service-account
   token** (`HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN`, `read_items` on the
   `homelab` vault — §6.5) used to resolve `op://` references for
-  `homelab_secret_set`, and a **webhook HMAC secret**
+  `homelab_secret_set`, a **webhook HMAC secret**
   (`HL_STATE_WEBHOOK_SECRET`) that authenticates incoming Gitea push
-  notifications;
+  notifications, and, when the infra-issue tools are enabled, a **Gitea API
+  token** (`HOMELAB_MCP_GITEA_TOKEN`) that files issues and labels in one
+  configured repository (`HOMELAB_MCP_INFRA_ISSUE_REPO` on
+  `HOMELAB_MCP_GITEA_URL`; TOOLS.md §Configuration);
 - **policy:** the per-op `require_reason` table has built-in defaults
   (`crates/hlctrl-mcp/src/policy.rs`) but is operator-configurable via a
   policy file (`HOMELAB_MCP_POLICY_FILE`), with global and per-project
@@ -433,6 +436,9 @@ Gated only by base server auth (§6.1). No approval prompt.
 - `homelab_docker_image_ls` / `homelab_docker_df` — image and disk-usage reads.
 - `homelab_lock_status` — who holds the helper's locks on a node.
 - `homelab_changelog_list` / `homelab_changelog_show` — read the changelog.
+- `homelab_infra_issue_search` — keyword search of the configured
+  infrastructure-issue repository on Gitea (listed only when it is
+  configured).
 
 ### 5.3 MCP write surface
 
@@ -468,6 +474,12 @@ prompt (§6.2):
 - `homelab_changelog_add` — a git write (direct push to the changelog branch)
   rather than an infra mutation. No approval flag: entries are append-only,
   git-tracked and revertible, so a bad one is corrected rather than gated.
+- `homelab_infra_issue_file` — files an issue (and creates missing
+  `node:`/`service:` labels) in the configured Gitea repository, after
+  returning an open duplicate instead when one exists. A write to an external
+  service, not to a node; no approval flag by default, for the same reason as
+  the changelog (an issue is edited or closed rather than gated), and a
+  grant's `approval` map can require one.
 
 `homelab_compose_down`, `homelab_secret_set`, `homelab_dataset_destroy`,
 `homelab_dataset_rollback`, `homelab_snapshot_destroy`, `homelab_docker_image_prune`,
