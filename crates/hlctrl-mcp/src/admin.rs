@@ -152,7 +152,7 @@ pub struct AuditListParams {
 // Error envelopes
 // ---------------------------------------------------------------------------
 
-fn invalid_input(message: impl Into<String>) -> Value {
+pub(crate) fn invalid_input(message: impl Into<String>) -> Value {
     err_json(&HlError::InvalidInput {
         message: message.into(),
     })

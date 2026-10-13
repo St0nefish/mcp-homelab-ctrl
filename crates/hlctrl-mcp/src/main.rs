@@ -35,8 +35,8 @@
 //! Write tools are approved client-side, via the per-tool
 //! `_meta["anthropic/requiresUserInteraction"]` flag the client honours —
 //! there is no server-side gate. The flag is a tool's default; a grant's
-//! `approval` map sets or clears it in the list served to that grant. `require_reason` is a separate,
-//! server-enforced mechanism (see `policy.rs`): certain operations must carry
+//! `approval` map sets or clears it in the list served to that grant.
+//! `require_reason` is a separate, server-enforced mechanism (see `policy.rs`): certain operations must carry
 //! a non-empty `reason` before they run at all.
 //!
 //! # Secret delivery
@@ -113,7 +113,7 @@ use hlctrl_core::{
             EnvKey, SecretWrite, check_secret_name, list_secrets, secret_set_matched,
             validate_secret_set_target,
         },
-        target::{FileSelector, resolve_dir_matched, resolve_file_matched},
+        target::{FileSelector, dir_selector, resolve_dir_matched, resolve_file_matched},
         validate::{kind_for, validate_local},
     },
     fs::{
@@ -2240,7 +2240,7 @@ impl HomelabServer {
             Ok(p) => p,
             Err(e) => return Json(ToolOutput::err(&e)),
         };
-        let selector = FileSelector::Relative(p.path.as_deref().unwrap_or(".").to_string());
+        let selector = dir_selector(p.path.as_deref());
         let (_, resolved) = match self
             .file_target(
                 &principal,

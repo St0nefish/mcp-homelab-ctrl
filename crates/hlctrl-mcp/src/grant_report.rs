@@ -14,14 +14,13 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
-use hlctrl_core::HlError;
 use hlctrl_core::op_target::OpTarget;
 use rmcp::schemars;
 use rusqlite::{Row, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::admin::{chain, state_unavailable};
+use crate::admin::{chain, invalid_input, state_unavailable};
 use crate::grants::GrantId;
 use crate::principal::Principal;
 use crate::store::{Store, StoreError};
@@ -305,10 +304,6 @@ pub struct ReportStatusParams {
     /// issue), at most 2048 bytes, no user name or password.
     #[serde(default)]
     pub link: Option<String>,
-}
-
-fn invalid_input(message: String) -> Value {
-    err_json(&HlError::InvalidInput { message })
 }
 
 /// The envelope of a report store failure; the edge where a

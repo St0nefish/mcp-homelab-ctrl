@@ -351,7 +351,7 @@ pub async fn resolve_dir(
 
 /// The selector [`resolve_dir`] resolves: "." is the service directory
 /// itself, through exactly the same path as any other relative request.
-pub(crate) fn dir_selector(rel: Option<&str>) -> FileSelector {
+pub fn dir_selector(rel: Option<&str>) -> FileSelector {
     FileSelector::Relative(rel.unwrap_or(".").to_string())
 }
 
