@@ -131,16 +131,16 @@ prompts to operators (§Prompts).
     (`homelab_compose` / `homelab_compose_down` only). Refused before any
     `compose.run` is sent; `message` names the supported path (a published release, or the
     `hlctrl` CLI from a workstation).
-  - `forbidden_by_grant` (+`op`, `target`) — the caller is a grant (on
-    `/mcp/grant`) and none of its allow rules lists `op` for `target`, the
-    target the call's arguments RESOLVED to: `{"kind": "project", "node",
-    "project"}`, `{"kind": "container", "node", "project", "container"}`,
-    `{"kind": "path", "node", "project", "path"}`, `{"kind": "dataset",
-    "node", "dataset"}`, `{"kind": "node", "node"}` or `{"kind": "global"}`,
-    every name as resolution produced it (the inventory node, the compose
-    project label, the helper's resolved path, the dataset the node listed).
-    Raised after resolution and before anything acted on the target; nothing
-    changed. See §Routes and principals.
+  - `forbidden_by_grant` (+`op`) — the caller is a grant (on `/mcp/grant`)
+    and may not perform `op` on what the call named. The envelope is exactly
+    `{"error": "forbidden_by_grant", "op", "message": "the grant does not
+    allow <op> on what the call named"}`, the same whether the target is
+    outside the grant's rules or does not exist at all (an unknown service,
+    node, pool, dataset or path, an ambiguous name, a path the node's guard
+    refuses): it never carries the target, nor anything else telling the
+    grant what exists. Nothing changed. The audit log row keeps the real
+    reason and what the call named or resolved to. See §Routes and
+    principals. An operator never gets this error.
   - `grant_inactive` (+`id`, `status`: `revoked` | `expired`) — an admin
     tool was asked to change a grant that is no longer active
     (`homelab_grant_extend`, `homelab_grant_update`).
@@ -1293,7 +1293,8 @@ token and repository are all configured (§Configuration, *Infrastructure
 issues*), to an operator and to a grant carrying the tool's operation key
 (`issue.infra_file`, `issue.infra_search`, target `global`). Each call is
 authorized, against the global target, before anything is sent to Gitea,
-and audited like every other call. An issue, as both tools return it:
+and audited like every other call: the authorization comes first, before
+any argument is validated. An issue, as both tools return it:
 
 ```json
 { "number": 12, "title": "Disk full on charlie",
@@ -1306,18 +1307,23 @@ and audited like every other call. An issue, as both tools return it:
 - **Args:** `title` (string, 1-200 characters, no control character, no
   leading or trailing whitespace), `body` (string, Markdown, 1 byte to
   32 KiB, no control character other than newline, carriage return and tab),
-  `node` (string, optional — an inventory node, exact name), `service`
+  `node` (string, optional — an inventory node, exact name; for a grant, a
+  node one of its rules names, any other being `forbidden_by_grant`), `service`
   (string, optional — 1-42 of `[A-Za-z0-9_.-]`, starting with a letter or
   digit), `backlink` (object, optional), `allow_duplicate` (bool, default
-  false). Every value is validated before anything else happens; a bad one
-  is `invalid_input`, never altered.
+  false). Every value is validated before anything is sent; a bad one is
+  `invalid_input`, never altered.
 - **`backlink`:** the pull request or issue this one came from, in the
-  configured Gitea instance only. Either `{"url":
+  configured Gitea instance and in the infra-issue repository or one listed
+  in `HOMELAB_MCP_INFRA_ISSUE_BACKLINK_REPOS` only. Either `{"url":
   "<base>/<owner>/<repo>/issues/<n>"}` (or `.../pulls/<n>`), matched exactly
   against the configured base URL with no query, fragment or extra path; or
   `{"kind": "issue" | "pull", "number": <n>, "repo": "<owner>/<name>"?}`
-  (`repo` defaults to the infra-issue repository). Not both. It is fetched
-  before anything is created: one that does not exist (or the token cannot
+  (`repo` defaults to the infra-issue repository). Not both. Any other
+  repository is `invalid_input` while the arguments are parsed, before
+  anything is asked of Gitea, with the same message whichever repository it
+  is and whether or not it exists. An allowed one is fetched before
+  anything is created: one that does not exist (or the token cannot
   read) is `not_found`, one of the other kind `invalid_input`. The URL
   written into the issue is built from the parsed repository, kind and
   number, never copied from the argument.
@@ -1338,9 +1344,9 @@ and audited like every other call. An issue, as both tools return it:
 - **Returns:** filed — `{ "created": true, "repo": "<owner>/<name>",
   "issue": <issue>, "labels_created": ["service:jellyfin"] }`; a duplicate —
   `{ "created": false, "repo", "duplicate_of": <issue> }`.
-- **Errors:** `invalid_input`, `unknown_node`, `not_found` (the back-link),
-  `forbidden_by_grant` (`op` `issue.infra_file`, `target` `{"kind":
-  "global"}`), `gitea`, `infra_issues_unavailable`.
+- **Errors:** `invalid_input`, `unknown_node` (an operator's `node`),
+  `not_found` (the back-link), `forbidden_by_grant` (`op`
+  `issue.infra_file`), `gitea`, `infra_issues_unavailable`.
 
 ### `homelab_infra_issue_search`
 
@@ -1373,16 +1379,17 @@ gets "tool not found" calling it. Not flagged
   caller's own grant, the one its token belongs to. Unknown arguments are
   refused; every value is validated before anything is stored and kept
   exactly as given.
-- **Behavior:** checks `report.status` against the global target, then
-  stores the report against the calling grant, to the second. A grant keeps
+- **Behavior:** checks `report.status` against the global target before
+  anything else (an invalid argument from a grant that may not report is
+  `forbidden_by_grant`), then validates the arguments and stores the report against the calling grant, to the second. A grant keeps
   its newest 200 reports; storing another removes the oldest in the same
   transaction. The operator reads them with `homelab_grant_list` (each
   grant's latest) and `homelab_grant_show` (the last 20).
 - **Returns:** `{ "reported": true, "grant_id": "grt_…", "report": <report> }`,
   a report being `{ "id": 7, "at": "2026-10-13T12:00:00Z", "status": "done",
   "message": "…", "link": "https://…" | null }`.
-- **Errors:** `invalid_input`, `forbidden_by_grant` (`op` `report.status`,
-  `target` `{"kind": "global"}`), `not_a_grant`, `state_unavailable`,
+- **Errors:** `invalid_input`, `forbidden_by_grant` (`op` `report.status`),
+  `not_a_grant`, `state_unavailable`,
   `state_store_failed`.
 
 ---
@@ -1434,6 +1441,14 @@ in the order shown, the approval map sorted by tool, no whitespace);
   relative, no empty, `.` or `..` component, no leading or trailing `/`, no
   component starting with `-`), `{"kind": "node", "node"}` or `{"kind":
   "global"}`. Names are exact; `*`, `?` and `[` are refused, never expanded.
+  Every op must be one some tool performs, and the rule's target kind must
+  be able to cover what that tool acts on (the *target* column of
+  *Operation keys*: a `project` op on a `project` or `node` rule, a
+  `container` op also on a `container` rule, a `path` op also on a `path`
+  rule, a `dataset` op on a `dataset` or `node` rule, `dataset.create` also
+  on a `path` rule without `project`, for its mountpoint; a `global` op on a
+  `global` rule); a rule that could never let anything through is refused,
+  naming the rule, the op and the tool.
   `approval` is optional; every key must be a tool the grant can call (a tool
   the spec's ops do not reach, an ungrantable tool and an unknown name are
   each refused).
@@ -1458,10 +1473,12 @@ in the order shown, the approval map sorted by tool, no whitespace);
 ### `homelab_grant_list`
 
 - **Args:** `include_inactive` (bool, default false).
-- **Returns:** `{ "grants": [<grant>, …] }`, newest first: active grants, or
-  every grant with `include_inactive`. Each grant also carries
-  `latest_report`: its newest status report (§Grant status report), or
-  `null`.
+- **Returns:** `{ "grants": [<grant>, …], "corrupt": ["grt_…", …] }`,
+  newest first: active grants, or every grant with `include_inactive`. Each
+  grant also carries `latest_report`: its newest status report (§Grant status
+  report), or `null`. `corrupt` names the stored grants that no longer read
+  back as a grant (each logged at `warn` with why); they are not listed, and
+  never keep the others from being listed.
 - **Errors:** `state_store_failed`.
 
 ### `homelab_grant_show`
@@ -2020,6 +2037,12 @@ Create a ZFS dataset (`zfs create`, never `-p`: the parent must exist).
   project the mountpoint lies in, if any. If a step after the create
   fails, the helper destroys the dataset again (never `-r`) and says so in the
   error (`data.undo = "failed"` when that fails too).
+- A grant may name a `mountpoint` only at or beneath a `path` rule (no
+  `project`) listing `dataset.create` on the node, or under a `node` rule, and
+  set only `compression`, `recordsize`, `atime`, `relatime`, `quota`,
+  `refquota`, `xattr` and `acltype`; anything else is `forbidden_by_grant`,
+  checked before the node is asked (§Routes and principals, *Grant
+  enforcement*).
 - Tier: write; no approval flag. Policy key `dataset.create`.
 - **Returns:** `{ "node", "dataset", "mountpoint"?, "after": <the mountpoint
   root's stat: kind, size, mtime_ns, uid, gid, owner?, group?, mode, nlink,
@@ -2038,6 +2061,8 @@ Set one property (`zfs set`).
   property (`reservation`, `quota`) can starve other datasets, and a user
   property (`com.sun:auto-snapshot`) can switch off other tooling. Tier:
   write. Policy key `dataset.set`.
+- A grant may set only the properties it may set on a create (above);
+  any other is `forbidden_by_grant`.
 - **Returns:** `{ "node", "prop", "before": { "value", "source" }, "after": {
   "value", "source" }, "changelog" }`. `source` is `local`, `default`,
   `inherited from <ds>`, `received`, `temporary` or `-`.
@@ -2277,6 +2302,11 @@ aborts startup. Surrounding whitespace is trimmed and a blank value counts
 as unset. The client follows no redirect, so the token is sent to the
 configured host only; a request times out after 20 s (5 s to connect).
 
+- **`HOMELAB_MCP_INFRA_ISSUE_BACKLINK_REPOS`** (optional) — further
+  repositories, `owner/name` separated by commas or whitespace, that an
+  issue's `backlink` may name besides the infra-issue repository. Unset or
+  blank: none. An entry that is not a repository aborts startup.
+
 ### State directory
 
 - **`HOMELAB_MCP_STATE_DIR`** — a writable, persistent directory for the
@@ -2301,6 +2331,20 @@ recorded in its audit log. Without it the admin tools and
 `homelab_report_status` are not listed, no prompt is listed (§Prompts),
 `/mcp/grant` and the sidecar endpoints beneath it are not mounted, and no
 call is audited.
+
+The audit log's bounds (§Routes and principals, *Audit log*), each a
+positive integer, unset or blank for the default, anything else aborting
+startup:
+
+- **`HOMELAB_MCP_AUDIT_RETENTION_DAYS`** — days a row is kept (default 90).
+- **`HOMELAB_MCP_AUDIT_MAX_ROWS`** — rows kept at most, the oldest deleted
+  first (default 1000000).
+- **`HOMELAB_MCP_AUDIT_MAX_DENIALS_PER_MINUTE`** — refused tool calls of one
+  grant stored one by one per minute (default 60); the rest are counted
+  into one `audit/suppressed` row.
+- **`HOMELAB_MCP_FORGE_LOG_MAX_LINES_PER_MINUTE`** — forge-log lines one
+  grant's sidecar may send per minute (default 600); past that,
+  `POST /mcp/grant/sandbox-agent/log` answers 429.
 
 ### Routes and principals
 
@@ -2367,9 +2411,11 @@ URL, which is this server's `/mcp/grant`.
   character, kept only on a `deny`. Unknown fields are refused. The whole
   batch is validated before anything is stored and stored in one
   transaction: 200 `{"accepted": <n>}`; 400 `{"error": "invalid_input",
-  "message"}` stores nothing; 500 (state database) stores nothing, so the
-  sidecar may resend. Each line becomes one audit row under the presenting
-  grant (*Audit log* below).
+  "message"}` stores nothing; 429 `{"error": "rate_limited", "message",
+  "retry_after"}` with `Retry-After` when the batch would take the grant past
+  its lines for the minute (*Audit log* below) stores nothing; 500 (state
+  database) stores nothing, so the sidecar may resend. Each line becomes one
+  audit row under the presenting grant (*Audit log* below).
 
 Each admitted request carries its **principal**:
 
@@ -2387,10 +2433,11 @@ require (§Administration tools).
 
 **Grant enforcement.** An operator principal sees and calls every tool except
 the administration tools, which need `hlctrl:admin`, and
-`homelab_report_status`, which only a grant can call. A grant principal is
-held to its spec at one choke point, the server's `tools/list` and
-`tools/call` handlers (`ServerHandler` for `HomelabServer` in
-`crates/hlctrl-mcp/src/main.rs`):
+`homelab_report_status`, which only a grant can call. A grant's spec is a
+whitelist: what no rule names is neither allowed nor discoverable. It is
+enforced at the tool list (`tools/list`, `tools/call` in `ServerHandler` for
+`HomelabServer`, `crates/hlctrl-mcp/src/main.rs`) and in every tool's own
+authorization (`crates/hlctrl-mcp/src/authz.rs`):
 
 - **The tool list.** `tools/list` returns only the tools that are grantable
   and have at least one operation key some allow rule of the grant lists
@@ -2398,16 +2445,30 @@ held to its spec at one choke point, the server's `tools/list` and
   (JSON-RPC `invalid_params`, "tool not found") before anything resolves. The
   same answer is given to an operator calling an administration tool without
   `hlctrl:admin`.
-- **The resolved target.** A tool resolves its arguments first (discovery,
+- **By name first.** Before any node is asked, the call is checked against
+  the names it gives: a node, a dataset or pool, a service is looked up only
+  on the nodes some rule listing the operation names, a mountpoint must lie
+  under a path rule (below). A call no rule could cover is refused there,
+  and no helper is asked anything.
+- **Then the resolved target.** The tool resolves its arguments (discovery,
   the file target resolution with its containment and path-guard checks, the
   dataset's pool and then the dataset itself among those its node lists, the
-  node), then checks the operation it is about to perform against the target
-  that resolution produced, and only then acts. A refusal is
-  `forbidden_by_grant` (+`op`, `target`); nothing on the node changed.
-  Resolution itself is read-only (`docker.ps`, `compose.locate`,
-  `path.resolve`, `zfs.pools`, `zfs.list`). `homelab_compose` checks the key of the
-  operation requested (`compose.restart` covers no `up`); `homelab_file_rename`
-  checks both sides.
+  node), checks the operation it is about to perform against the target that
+  resolution produced, and only then acts. Resolution itself is read-only
+  (`docker.ps`, `compose.locate`, `path.resolve`, `zfs.pools`, `zfs.list`).
+  `homelab_compose` checks the key of the operation requested
+  (`compose.restart` covers no `up`); `homelab_file_rename` checks both
+  sides.
+- **One refusal.** Every refusal of a grant, by name or after resolution, and
+  every failure before authorization that would tell whether something
+  exists (not found, unknown node, ambiguous, refused by the node's path
+  guard), is the same `forbidden_by_grant` (+`op`) with no target
+  (§Errors). An out-of-scope target and a nonexistent one cannot be told
+  apart. Once a call is authorized, the action's own errors reach the grant
+  as they are. Every action of a grantable tool takes the authorization's
+  witness (`authz::Authorized`), which only the authorization makes; a test
+  calls every grantable tool as a grant that may not act and checks it gets
+  the one refusal and the node's helper is asked nothing.
 - **Which rule covers which target.** A rule covers a target when it lists
   the operation and its target covers the resolved one, every name compared
   exactly:
@@ -2426,21 +2487,44 @@ held to its spec at one choke point, the server's `tools/list` and
   destructive ones included; a `node` rule grants them on every dataset of
   the node, and is the only way to. A create is checked against the name it
   would create, a snapshot op against the snapshot's dataset.
+- **A rule must be able to grant something.** A spec is refused when a rule
+  lists an operation no tool performs, or one whose tool acts on what the
+  rule's target kind never covers (`compose.restart` on a `container`,
+  `logs.read` on `global`, `dataset.destroy` on a `path`): `invalid_input`
+  from `homelab_grant_create` / `homelab_grant_update`.
+- **A grant's dataset create.** Besides the dataset it would create,
+  `homelab_dataset_create` by a grant is checked, by name and before any
+  node is asked, on:
+  - `mountpoint`: absent, or at or beneath the path of a `path` rule with no
+    `project` listing `dataset.create` on that node (or covered by a `node`
+    rule), compared whole component by whole component;
+  - `props`: only `compression`, `recordsize`, `atime`, `relatime`, `quota`,
+    `refquota`, `xattr` and `acltype`. A reservation, a user property, or
+    anything else is refused, whatever the rest of the call.
+
+  The same property list limits `homelab_dataset_set` for a grant. An
+  operator is limited by neither.
 - **Exact names.** A grant's `service` (and `homelab_status`'s `match`) is
   matched exactly: a project label, a service label or a container name, never
   the substring fallback an operator gets (§Target resolution). A name that
-  matches nothing exactly is `not_found`.
+  matches nothing exactly is `forbidden_by_grant`, as for anything outside
+  the grant's rules.
 - **List tools filter per item.** `homelab_which` and `homelab_status` drop
-  the containers the grant may not see (`homelab_status` asks only the nodes
-  the grant has a `service.status` rule on), `homelab_nodes` the nodes, and
-  `homelab_check` the projects; `homelab_check` with nothing left is
-  `forbidden_by_grant` for the first project found. `homelab_dataset_list`
-  lists everything to a rule covering the node; to a grant whose
-  `dataset.list` rules on the node are `dataset` rules it lists only the
-  datasets they cover (within the requested `depth`), and only the pools
-  holding one, with the guard's `hidden_*` counts unchanged (a dataset the
-  grant does not cover is dropped, not counted); a btrfs node, or a node with
-  no rule, is `forbidden_by_grant` with the node as target.
+  the containers the grant may not see, `homelab_nodes` the nodes, and
+  `homelab_check` the projects; each asks only the nodes the grant has a rule
+  for the operation on, and a `node` argument naming any other node is
+  `forbidden_by_grant`. `homelab_check` with nothing left is
+  `forbidden_by_grant`. `homelab_dataset_list` lists everything to a rule
+  covering the node. To a grant whose `dataset.list` rules on the node are
+  `dataset` rules it lists only the datasets they cover (within the
+  requested `depth`), grouped by pool under the pool's name alone:
+  `{"node", "backend", "status": "zfs", "pools": [{"name", "datasets"}]}`,
+  without pool sizes, health, capacity or the guard's `hidden_*` counts. A
+  btrfs node, or a node or pool no rule could cover, is
+  `forbidden_by_grant`.
+- **Infrastructure issues.** A grant may label an issue (`node`) only with a
+  node one of its rules names; any other, in the inventory or not, is
+  `forbidden_by_grant`.
 
 The `require_reason` policy (§Per-operation policy) applies to every
 principal, keyed on the resolved project.
@@ -2487,15 +2571,22 @@ A liveness poll leaves none. A row:
   "op": "compose.restart" | null,
   "target": { "kind": "project", "node": "charlie", "project": "jellyfin" } | null,
   "decision": "allow" | "deny",
-  "reason": "forbidden_by_grant" | null }
+  "reason": "forbidden_by_grant: out of scope" | "allow (3 filtered)" | null }
 ```
 
 - `at` is whole seconds. `op` and `target` come from the authorization
-  decisions the tool took: the first refused one makes the row a `deny` with
-  `reason` `forbidden_by_grant`; otherwise the row is an `allow` of the
-  operations decided (comma-separated) on the last target decided. A call
-  that decided nothing (a list tool, or one that failed before its target
-  resolved) carries the tool's operation keys and no target.
+  decisions the tool took: the first refused one makes the row a `deny`
+  whose `reason` is `forbidden_by_grant:` followed by the real reason (out
+  of scope; no rule lists the op on that node; `not_found: …`,
+  `unknown_node: …` and the like for a failure concealed from the grant),
+  and whose `target` is what the call resolved to, or what it named when
+  nothing resolved; otherwise the row is an `allow` of the operations
+  decided (comma-separated) on the last target decided. A list call's row
+  has the target `{"kind": "list", "shown", "filtered", "filtered_kinds"}`
+  (the kinds of the items dropped) and, when anything was dropped, the
+  reason `allow (<n> filtered)`. A call that decided nothing (one that failed
+  before its target resolved) carries the tool's operation keys and no
+  target.
   `homelab_grant_create`, `_revoke`, `_extend` and `_update` record the
   grant they changed as `target` (`{"kind": "grant", "id", …}`; create's
   includes the label, the spec with its `approval` map, and the expiry;
@@ -2512,6 +2603,27 @@ A row that cannot be written does not fail the call it records. It is
 logged at `error` (`audit log write failed`, with `failures_total`, the count
 of rows lost since startup); alert on that message. Read the log with
 `homelab_audit_list`.
+
+The log is bounded (`AuditLimits` in `crates/hlctrl-mcp/src/audit.rs`; each
+variable a positive integer, unset or blank for the default, anything else
+aborts startup):
+
+- **Retention.** Rows older than `HOMELAB_MCP_AUDIT_RETENTION_DAYS` (default
+  90) days, then the oldest rows beyond the newest
+  `HOMELAB_MCP_AUDIT_MAX_ROWS` (default 1000000), are deleted every hour and
+  by any write whose row ids cross a multiple of 1000. A failed prune is
+  logged at `error` (`audit log prune failed`) and retried by the next.
+- **Refusals.** At most `HOMELAB_MCP_AUDIT_MAX_DENIALS_PER_MINUTE` (default
+  60) refused tool calls of one grant are stored one by one per minute; the
+  rest are counted into one row once the minute is over: `tool`
+  `audit/suppressed`, `decision` `deny`, `target` `{"kind": "suppressed",
+  "minute", "count"}`.
+- **Forge log.** A grant's sidecar may send at most
+  `HOMELAB_MCP_FORGE_LOG_MAX_LINES_PER_MINUTE` (default 600) lines per
+  minute to `POST /mcp/grant/sandbox-agent/log`. A batch that does not fit
+  is refused whole with `429`, a `Retry-After` header and `{"error": "rate_limited",
+  "message", "retry_after"}` (both the seconds to the next minute), and
+  stores nothing.
 
 **Operation keys.** Every tool performs one or more `category.action`
 operations, the keys of the per-operation policy and of grant specs, and
@@ -2534,7 +2646,8 @@ registered tool has no entry or an entry names no tool.
 | `homelab_secret_set` | `secret.set` | project | **no** |
 | `homelab_dataset_list` | `dataset.list` | dataset | yes |
 | `homelab_dataset_destroy_preflight` | `dataset.destroy_preflight` | dataset | yes |
-| `homelab_dataset_destroy`, `_create`, `_set`, `_inherit`, `_share`, `_rollback` | `dataset.destroy`, `dataset.create`, `dataset.set`, `dataset.inherit`, `dataset.share`, `dataset.rollback` | dataset | yes |
+| `homelab_dataset_destroy`, `_set`, `_inherit`, `_share`, `_rollback` | `dataset.destroy`, `dataset.set`, `dataset.inherit`, `dataset.share`, `dataset.rollback` | dataset | yes |
+| `homelab_dataset_create` | `dataset.create` | dataset, and the mountpoint as a path | yes |
 | `homelab_snapshot_destroy` | `snapshot.destroy` | dataset | yes |
 | `homelab_docker_image_ls`, `_df`, `_image_prune` | `docker.image_ls`, `docker.df`, `docker.image_prune` | node | yes |
 | `homelab_lock_status` | `lock.status` | node | yes |

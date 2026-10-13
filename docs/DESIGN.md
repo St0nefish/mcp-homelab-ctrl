@@ -283,7 +283,8 @@ What the container holds (the standing credentials of §6.5):
   notifications, and, when the infra-issue tools are enabled, a **Gitea API
   token** (`HOMELAB_MCP_GITEA_TOKEN`) that files issues and labels in one
   configured repository (`HOMELAB_MCP_INFRA_ISSUE_REPO` on
-  `HOMELAB_MCP_GITEA_URL`; TOOLS.md §Configuration);
+  `HOMELAB_MCP_GITEA_URL`) and reads back-links only in that repository and
+  those of `HOMELAB_MCP_INFRA_ISSUE_BACKLINK_REPOS` (TOOLS.md §Configuration);
 - **policy:** the per-op `require_reason` table has built-in defaults
   (`crates/hlctrl-mcp/src/policy.rs`) but is operator-configurable via a
   policy file (`HOMELAB_MCP_POLICY_FILE`), with global and per-project
@@ -597,20 +598,33 @@ reading of the spec, not the model's.
 
 **Grant enforcement.** An operator principal is unrestricted apart from the
 administration tools above (and `homelab_report_status`, which concerns a
-calling grant and so is a grant's only). A grant is enforced at one choke point, the
+calling grant and so is a grant's only). A grant's spec is a whitelist: what
+no rule names is neither allowed nor discoverable. It is enforced at the
 server's hand-written `tools/list` and `tools/call` (`ServerHandler` for
-`HomelabServer`):
+`HomelabServer`) and in each tool's authorization (`authz.rs`):
 
 - `tools/list` shows a grant only the grantable tools whose operation keys one
   of its allow rules lists, and `tools/call` refuses any other tool as unknown
   before it runs. The list is built per request, and a grant's `approval` map
   sets or clears each listed tool's approval flag (§6.2).
-- `tools/call` runs the tool with the principal in scope. Each tool resolves
-  its arguments first, then calls `HomelabServer::authorize(principal, op,
-  target)` on what resolution produced (an `OpTarget`, `hlctrl-core`
-  `op_target.rs`: project, container, path, dataset, node or global), then
-  acts. A refusal is `forbidden_by_grant` carrying the op and the resolved
-  target; resolution is read-only, so nothing has changed. A path is matched
+- `tools/call` runs the tool with the principal in scope. Each tool first
+  checks the names the call gives against the spec alone (a node, dataset
+  or pool must be one some rule listing the op could cover, a mountpoint
+  must lie under a path rule, a create may set only the grant-settable
+  properties) and refuses there without asking any node; discovery then asks
+  only the nodes the grant has a rule for the op on. It resolves its
+  arguments, then calls `HomelabServer::authorize(principal, op, subject)`
+  on what resolution produced (an `OpTarget`, `hlctrl-core` `op_target.rs`:
+  project, container, path, dataset, mountpoint, node or global), and acts
+  only through the functions of `authz.rs` that take the `Authorized<T>`
+  witness `authorize` returns (its constructor is private to that module).
+  Resolution is read-only, so a refusal changed nothing.
+- Every refusal of a grant, and every failure before authorization that
+  would tell whether something exists (not found, unknown node, ambiguous,
+  refused by the path guard: `HomelabServer::conceal`), is the same
+  `forbidden_by_grant` carrying only the op: an out-of-scope target and a
+  nonexistent one are indistinguishable. The audit row keeps the real reason
+  and the resolved (or named) target. An operator's calls keep their errors. A path is matched
   against a rule component-wise, after the helper resolved it, containment and
   the path guard cleared it. A dataset is resolved against the datasets its
   node lists (`fs::resolve::lookup_dataset`; for a create, the parent) and
@@ -618,7 +632,9 @@ server's hand-written `tools/list` and `tools/call` (`ServerHandler` for
   included; a `node` rule covers every dataset on its node.
 - A grant's names are matched exactly (`discovery::NameMatch::Exact`): a
   substring never resolves to a project it was not granted. List tools drop,
-  per item, what the grant may not see.
+  per item, what the grant may not see, through a `ListGate` that notes the
+  counts for the audit row; a dataset listing for dataset rules alone
+  carries no pool aggregates or hidden counts.
 
 The `require_reason` policy is keyed on the resolved compose project for every
 principal, so a caller's alias for a service cannot slip a per-project
@@ -628,10 +644,15 @@ override. Route, header, coverage and table detail: TOOLS.md, Configuration,
 **Audit.** With the state directory set, `tools/call` writes one audit row per
 call for every principal (`audit.rs`): the principal (operator name, or grant
 id and label), the tool, the op keys and resolved target taken from the
-`authorize` decisions the tool made, allow or deny, and the reason for a
-denial. A sandbox's sidecar posts its forge-request log to `POST
+`authorize` decisions the tool made, allow or deny, and the real reason for a
+denial; a list call's row carries how many items were shown and filtered. A
+sandbox's sidecar posts its forge-request log to `POST
 /mcp/grant/sandbox-agent/log` with its grant token, one row per request; its
-liveness polls are not audited. A failed audit
+liveness polls are not audited. The log is bounded: rows past a retention
+age and a row cap are pruned hourly and as writes cross a stride, a
+grant's refused calls past a per-minute cap are counted into one summary
+row, and a grant's forge-log lines past a per-minute allowance are refused
+with 429 (`AuditLimits`; variables in TOOLS.md, *Audit log*). A failed audit
 write is logged with a running count and never fails the call, which has
 already happened.
 
@@ -781,8 +802,11 @@ operator stays in the loop through §6.2. See
   A grant
   is held to the approval flag of §6.2 only as far as its own client honours
   it, and only where its `approval` map leaves the flag set: the operator who
-  mints a grant decides which of its tools prompt. Whether a name exists outside the grant is observable to it (`not_found`
-  versus `forbidden_by_grant`).
+  mints a grant decides which of its tools prompt. Whether a name exists
+  outside the grant is not observable to it: both are the same
+  `forbidden_by_grant`. What remains observable is timing (a name-level
+  refusal asks no node; a resolution does) and, once a call is authorized,
+  the action's own errors on the in-scope target.
 
 ### 6.6 SSH host-key trust
 
