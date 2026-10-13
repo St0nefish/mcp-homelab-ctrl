@@ -43,7 +43,7 @@
 //! Every secret this binary consumes accepts a `_FILE` variant naming a file to
 //! read the value from — `HOMELAB_MCP_TOKEN_FILE`,
 //! `HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN_FILE`, `HL_STATE_WEBHOOK_SECRET_FILE`,
-//! and `<VAR>_FILE` for every `HOMELAB_MCP_OAUTH_*` variable (see
+//! `HOMELAB_MCP_GITEA_TOKEN_FILE`, and `<VAR>_FILE` for every `HOMELAB_MCP_OAUTH_*` variable (see
 //! [`load_oauth_config`]).  Docker Compose `secrets:` mount files under `/run/secrets/` rather than setting
 //! environment variables, so without this the secrets would have to travel as
 //! plaintext env or an `env_file` on the share.  See [`secret_from_env`] and
@@ -68,6 +68,7 @@ mod admin;
 mod audit;
 mod grants;
 mod health;
+mod infra_issue;
 mod ops;
 mod policy;
 mod principal;
@@ -228,6 +229,10 @@ struct HomelabServer {
     /// sandboxes). `None` when the variable is unset, which disables every
     /// feature that needs it.
     store: Option<Arc<store::Store>>,
+    /// The Gitea instance, token and repository of the infra-issue tools
+    /// (`infra_issue.rs`). `None` when any of them is unconfigured, which
+    /// hides those tools from every caller.
+    infra_issues: Option<Arc<infra_issue::InfraIssues>>,
 }
 
 /// The compose project (and the inventory node it runs on) that hosts this
@@ -280,6 +285,7 @@ impl HomelabServer {
         resolver: Option<Arc<OpResolver>>,
         self_identity: Option<SelfIdentity>,
         store: Option<Arc<store::Store>>,
+        infra_issues: Option<Arc<infra_issue::InfraIssues>>,
     ) -> anyhow::Result<Self> {
         let pool =
             SessionPool::new(cfg.ssh_opts()).context("cannot set up the SSH session pool")?;
@@ -293,6 +299,7 @@ impl HomelabServer {
             resolver,
             self_identity,
             store,
+            infra_issues,
         })
     }
 
@@ -3772,6 +3779,37 @@ impl HomelabServer {
         }
     }
 
+    // ---- infrastructure issues (configured Gitea repository; see infra_issue.rs) ----
+
+    #[tool(
+        name = "homelab_infra_issue_file",
+        description = "File an infrastructure issue in the configured Gitea repository. Labels \
+                       node:<node> (an inventory node) and service:<service> are matched or \
+                       created; backlink names the originating pull request or issue in the \
+                       same Gitea instance (url, or kind + number [+ repo]) and must exist. \
+                       An open issue with the same title (case and spacing ignored) and \
+                       labels is returned as duplicate_of instead, unless allow_duplicate."
+    )]
+    async fn homelab_infra_issue_file(
+        &self,
+        Parameters(p): Parameters<infra_issue::InfraIssueFileParams>,
+    ) -> Json<ToolOutput> {
+        Json(ToolOutput(self.infra_issue_file(p).await))
+    }
+
+    #[tool(
+        name = "homelab_infra_issue_search",
+        description = "Search the issues of the configured infrastructure-issue repository by \
+                       keywords (pull requests excluded); state open (default), closed or all; \
+                       limit 1-50 (default 20). Use before filing to find duplicates."
+    )]
+    async fn homelab_infra_issue_search(
+        &self,
+        Parameters(p): Parameters<infra_issue::InfraIssueSearchParams>,
+    ) -> Json<ToolOutput> {
+        Json(ToolOutput(self.infra_issue_search(p).await))
+    }
+
     // ---- administration (operator with hlctrl:admin only; see admin.rs) ----
 
     #[tool(
@@ -3908,10 +3946,14 @@ fn advertise_approval(tool: &mut rmcp::model::Tool, principal: &Principal) {
 impl HomelabServer {
     /// Whether `principal` sees `tool` in its tool list and may call it,
     /// and if not, why. An administration tool needs the state directory
-    /// and an operator holding [`principal::ADMIN_SCOPE`]. Otherwise an
-    /// operator sees every tool, and a grant the tools whose ops one of its
-    /// allow rules lists ([`ops::grant_sees`]).
+    /// and an operator holding [`principal::ADMIN_SCOPE`]; an infra-issue
+    /// tool, the Gitea configuration. Otherwise an operator sees every tool,
+    /// and a grant the tools whose ops one of its allow rules lists
+    /// ([`ops::grant_sees`]).
     fn tool_visibility(&self, principal: &Principal, tool: &str) -> Result<(), &'static str> {
+        if ops::for_tool(tool).is_some_and(|e| e.infra_issue) && self.infra_issues.is_none() {
+            return Err("infra issues are not configured");
+        }
         if ops::for_tool(tool).is_some_and(|e| e.admin) {
             return if self.store.is_none() {
                 Err("the state directory is not configured")
@@ -4583,8 +4625,43 @@ async fn main() -> anyhow::Result<()> {
         )
     });
 
+    // Infrastructure issues: a Gitea instance, token and repository. All
+    // three or the tools are hidden; a value that is set but invalid aborts
+    // startup.
+    let infra_issues = match infra_issue::InfraIssues::from_parts(
+        std::env::var(infra_issue::URL_VAR).ok(),
+        std::env::var(infra_issue::REPO_VAR).ok(),
+        secret_from_env(infra_issue::TOKEN_VAR)?,
+    )
+    .context("invalid infra-issue configuration")?
+    {
+        infra_issue::Setup::Enabled(infra) => {
+            info!(repo = %infra.repo(), "infra-issue tools enabled");
+            Some(Arc::new(infra))
+        }
+        infra_issue::Setup::Disabled { missing } if missing.len() == 3 => {
+            info!("infra-issue tools disabled: no Gitea repository is configured");
+            None
+        }
+        infra_issue::Setup::Disabled { missing } => {
+            warn!(
+                missing = ?missing,
+                "infra-issue tools disabled: their configuration is incomplete"
+            );
+            None
+        }
+    };
+
     // Build shared server state.
-    let server = HomelabServer::new(cfg, scheduler, policy, resolver, self_identity, store)?;
+    let server = HomelabServer::new(
+        cfg,
+        scheduler,
+        policy,
+        resolver,
+        self_identity,
+        store,
+        infra_issues,
+    )?;
 
     // Webhook config: read env vars BEFORE cloning the server's state_guard.
     let webhook_secret = secret_from_env("HL_STATE_WEBHOOK_SECRET")?;
@@ -6673,6 +6750,7 @@ mod tests {
             resolver: None,
             self_identity: None,
             store: None,
+            infra_issues: None,
         }
     }
 
@@ -10674,6 +10752,12 @@ nodes:
             ops::TOOL_OPS.iter().filter(|e| e.admin).count()
         }
 
+        /// The infra-issue tools, hidden by the test servers, which configure
+        /// no Gitea repository.
+        fn infra_tool_count() -> usize {
+            ops::TOOL_OPS.iter().filter(|e| e.infra_issue).count()
+        }
+
         #[tokio::test]
         async fn the_mcp_service_filters_tools_and_gates_calls_per_principal() {
             let (_d, server, h) = server_with(vec![
@@ -10694,11 +10778,14 @@ nodes:
             let grant_path = principal::GRANT_PATH;
 
             // The static token is an operator without hlctrl:admin: every
-            // tool except the administration tools.
+            // tool except the administration tools (and the infra-issue
+            // tools, with no Gitea repository configured).
             let all = tool_names(&rpc(&srv.base, "/mcp", TOKEN, list.clone()).await);
             assert_eq!(
                 all.len(),
-                HomelabServer::tool_router().list_all().len() - admin_tool_count()
+                HomelabServer::tool_router().list_all().len()
+                    - admin_tool_count()
+                    - infra_tool_count()
             );
             assert!(!all.iter().any(|t| t.starts_with("homelab_grant_")));
             assert_eq!(
@@ -10877,7 +10964,7 @@ nodes:
             let listed = rpc(&srv.base, "/mcp", &admin, list).await;
             assert_eq!(
                 tool_names(&listed).len(),
-                HomelabServer::tool_router().list_all().len()
+                HomelabServer::tool_router().list_all().len() - infra_tool_count()
             );
             assert!(flagged(&listed, "homelab_grant_create"));
             assert!(flagged(&listed, "homelab_grant_revoke"));
@@ -10931,6 +11018,147 @@ nodes:
                 spec: spec.as_object().expect("spec object").clone(),
                 ttl_minutes,
             }
+        }
+
+        fn infra_search(query: &str) -> infra_issue::InfraIssueSearchParams {
+            infra_issue::InfraIssueSearchParams {
+                query: query.into(),
+                state: infra_issue::StateFilter::Open,
+                limit: None,
+            }
+        }
+
+        fn infra_file(title: &str, node: Option<&str>) -> infra_issue::InfraIssueFileParams {
+            infra_issue::InfraIssueFileParams {
+                title: title.into(),
+                body: "The pool is at 95%.".into(),
+                node: node.map(str::to_string),
+                service: Some("jellyfin".into()),
+                backlink: None,
+                allow_duplicate: false,
+            }
+        }
+
+        /// The infra-issue tools exist only with the Gitea repository
+        /// configured; a grant sees and may call only the one its op names,
+        /// with no approval flag by default; a refused or invalid call sends
+        /// nothing to Gitea; and an admin may grant the ops.
+        #[tokio::test]
+        async fn infra_issue_tools_follow_configuration_and_grants() {
+            let (_d, mut server, _h) = server_with(vec![]);
+            let operator = Principal::Operator {
+                credential: principal::OperatorCredential::StaticToken,
+                sub: None,
+                scopes: Vec::new(),
+            };
+            let file_only = json!({"allow": [{"ops": ["issue.infra_file"],
+                "target": {"kind": "global"}}]});
+            let infra_tools = |server: &HomelabServer, p: &Principal| -> Vec<rmcp::model::Tool> {
+                server
+                    .tools_for(p)
+                    .into_iter()
+                    .filter(|t| t.name.starts_with("homelab_infra_issue_"))
+                    .collect()
+            };
+
+            // Unconfigured: hidden from everyone, and a direct call says so.
+            assert!(infra_tools(&server, &operator).is_empty());
+            assert!(server.tools_for(&grant(file_only.clone())).is_empty());
+            let out = server.infra_issue_search(infra_search("disk")).await;
+            assert_eq!(out["error"], "infra_issues_unavailable", "{out}");
+
+            // Configured.
+            let g = infra_issue::fake::FakeGitea::start().await;
+            server.infra_issues = Some(Arc::new(g.infra()));
+            assert_eq!(infra_tools(&server, &operator).len(), 2);
+            let seen = server.tools_for(&grant(file_only.clone()));
+            assert_eq!(
+                seen.iter().map(|t| t.name.as_ref()).collect::<Vec<_>>(),
+                ["homelab_infra_issue_file"]
+            );
+            assert!(
+                seen[0]
+                    .meta
+                    .as_ref()
+                    .is_none_or(|m| !m.0.contains_key(REQUIRES_USER_INTERACTION)),
+                "{:?}",
+                seen[0].meta
+            );
+
+            // The op the grant does not list: refused before Gitea is asked.
+            let out = principal::scope(
+                grant(file_only.clone()),
+                server.infra_issue_search(infra_search("disk")),
+            )
+            .await;
+            assert_eq!(out["error"], "forbidden_by_grant", "{out}");
+            assert_eq!(out["op"], "issue.infra_search");
+            assert_eq!(out["target"], json!({"kind": "global"}));
+            // A node that is not in the inventory, or a wildcard service.
+            let out = principal::scope(
+                grant(file_only.clone()),
+                server.infra_issue_file(infra_file("Disk full", Some("nodeZ"))),
+            )
+            .await;
+            assert_eq!(out["error"], "unknown_node", "{out}");
+            let mut bad = infra_file("Disk full", Some("nodeA"));
+            bad.service = Some("jelly*".into());
+            let out =
+                principal::scope(grant(file_only.clone()), server.infra_issue_file(bad)).await;
+            assert_eq!(out["error"], "invalid_input", "{out}");
+            assert!(g.state.lock().unwrap().requests.is_empty());
+
+            // Filed, labelled, and attributed to the grant.
+            let out = principal::scope(
+                grant(file_only.clone()),
+                server.infra_issue_file(infra_file("Disk full", Some("nodeA"))),
+            )
+            .await;
+            assert_eq!(out["created"], true, "{out}");
+            assert_eq!(out["repo"], infra_issue::fake::REPO);
+            assert_eq!(out["issue"]["number"], 1);
+            assert_eq!(
+                out["issue"]["labels"],
+                json!(["node:nodeA", "service:jellyfin"])
+            );
+            assert_eq!(
+                out["labels_created"],
+                json!(["node:nodeA", "service:jellyfin"])
+            );
+            assert!(
+                g.state.lock().unwrap().issues[0]
+                    .body
+                    .contains("Filed by `test`")
+            );
+
+            // Filing it again finds it; the operator's search too.
+            let out = principal::scope(
+                grant(file_only.clone()),
+                server.infra_issue_file(infra_file("disk  full", Some("nodeA"))),
+            )
+            .await;
+            assert_eq!(out["created"], false, "{out}");
+            assert_eq!(out["duplicate_of"]["number"], 1);
+            let out = server.infra_issue_search(infra_search("disk")).await;
+            assert_eq!(out["issues"][0]["title"], "Disk full", "{out}");
+            let mut p = infra_search("disk");
+            p.limit = Some(infra_issue::MAX_SEARCH_LIMIT + 1);
+            assert_eq!(server.infra_issue_search(p).await["error"], "invalid_input");
+
+            // A rejected Gitea token: the typed `gitea` envelope.
+            server.infra_issues = Some(Arc::new(g.infra_with_token("wrong")));
+            let out = server.infra_issue_search(infra_search("disk")).await;
+            assert_eq!(out["error"], "gitea", "{out}");
+            assert_eq!(out["kind"], "unauthorized");
+            assert_eq!(out["status"], 401);
+
+            // The ops are grantable through homelab_grant_create.
+            let f = GrantFixture::new().await;
+            server.store = Some(Arc::clone(&f.store));
+            let both = json!({"allow": [{"ops": ["issue.infra_file", "issue.infra_search"],
+                "target": {"kind": "global"}}]});
+            let out = as_admin(server.grant_create(create(both, 60))).await;
+            assert!(out["token"].is_string(), "{out}");
         }
 
         /// The grant lifecycle through the admin tools: a spec naming what

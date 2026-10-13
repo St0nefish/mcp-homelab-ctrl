@@ -22,6 +22,12 @@
 #                               log, sandboxes); created 0700 if absent. Unset → grants, audit
 #                               and sandboxes are disabled; every other tool works. The image
 #                               declares /var/lib/hlctrl-mcp as a VOLUME for it (see below)
+#   HOMELAB_MCP_GITEA_URL       Gitea base URL for the infra-issue tools (e.g. https://gitea.example.org)
+#   HOMELAB_MCP_GITEA_TOKEN     Gitea API token for the infra-issue tools (issues and labels)
+#   HOMELAB_MCP_INFRA_ISSUE_REPO
+#                               owner/name of the repository infra issues are filed in. All
+#                               three set → homelab_infra_issue_file/_search are listed; any
+#                               unset → they are hidden; an invalid value fails startup
 #   HL_STATE_WEBHOOK_SECRET     HMAC-SHA256 secret for Gitea push webhook (unset → webhook returns 503)
 #   HL_STATE_WEBHOOK_BRANCH     Branch that triggers git pull (default: master)
 #   HOMELAB_MCP_OAUTH_ISSUER            OAuth issuer, byte-exact as in the provider's discovery document
@@ -36,7 +42,7 @@
 #                               GET /healthz route (the "unknown" default reports as null)
 #
 # File-based configuration: each of HOMELAB_MCP_TOKEN, HL_STATE_WEBHOOK_SECRET,
-# HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN and every HOMELAB_MCP_OAUTH_* variable
+# HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN, HOMELAB_MCP_GITEA_TOKEN and every HOMELAB_MCP_OAUTH_* variable
 # also accepts a `_FILE` variant naming a file to read the value from. Docker
 # Compose `secrets:` mount files under /run/secrets/
 # rather than setting env vars, so the _FILE form is what a compose deployment

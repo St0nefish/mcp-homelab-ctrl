@@ -16,7 +16,7 @@
 //! | `path`      | a file or directory on a node, within a compose project    |
 //! | `dataset`   | a ZFS dataset on a node, as the node's helper listed it    |
 //! | `node`      | an inventory node                                          |
-//! | `global`    | nothing node-side (the changelog)                          |
+//! | `global`    | nothing node-side (the changelog, infrastructure issues)   |
 //!
 //! A list tool (`homelab_which`, `homelab_status`, `homelab_nodes`,
 //! `homelab_dataset_list`) has the kind of the items it lists.
@@ -55,6 +55,9 @@ pub struct ToolOps {
     /// operator holding [`crate::principal::ADMIN_SCOPE`], and only when the
     /// state directory is configured. Never grantable.
     pub admin: bool,
+    /// An infrastructure-issue tool: served only when the Gitea instance,
+    /// token and repository are configured (`infra_issue.rs`).
+    pub infra_issue: bool,
 }
 
 const fn entry(
@@ -69,6 +72,7 @@ const fn entry(
         target,
         grantable,
         admin: false,
+        infra_issue: false,
     }
 }
 
@@ -79,6 +83,18 @@ const fn admin(tool: &'static str, ops: &'static [&'static str]) -> ToolOps {
         target: TargetKind::Global,
         grantable: false,
         admin: true,
+        infra_issue: false,
+    }
+}
+
+const fn infra(tool: &'static str, ops: &'static [&'static str]) -> ToolOps {
+    ToolOps {
+        tool,
+        ops,
+        target: TargetKind::Global,
+        grantable: true,
+        admin: false,
+        infra_issue: true,
     }
 }
 
@@ -166,6 +182,9 @@ pub const TOOL_OPS: &[ToolOps] = &[
     entry("homelab_changelog_list", &["changelog.list"], Global, true),
     entry("homelab_changelog_show", &["changelog.show"], Global, true),
     entry("homelab_changelog_add", &["changelog.add"], Global, true),
+    // Infrastructure issues in the configured Gitea repository.
+    infra("homelab_infra_issue_file", &["issue.infra_file"]),
+    infra("homelab_infra_issue_search", &["issue.infra_search"]),
     // Administration: operator principals with the admin scope only.
     admin("homelab_grant_create", &["grant.create"]),
     admin("homelab_grant_list", &["grant.list"]),
@@ -328,5 +347,25 @@ mod tests {
         }))
         .unwrap();
         assert!(!grant_sees("homelab_grant_list", &spec));
+    }
+
+    /// The infra-issue tools are exactly the `issue.*` ops, global and
+    /// grantable, and a grant sees each by its own op only.
+    #[test]
+    fn infra_issue_tools_are_global_and_grantable() {
+        for e in TOOL_OPS {
+            let issue_ops = e.ops.iter().any(|op| op.starts_with("issue."));
+            assert_eq!(e.infra_issue, issue_ops, "{}", e.tool);
+            if e.infra_issue {
+                assert!(e.grantable && !e.admin, "{}", e.tool);
+                assert_eq!(e.target, TargetKind::Global, "{}", e.tool);
+            }
+        }
+        let spec: crate::grants::GrantSpec = serde_json::from_value(serde_json::json!({
+            "allow": [{"ops": ["issue.infra_file"], "target": {"kind": "global"}}]
+        }))
+        .unwrap();
+        assert!(grant_sees("homelab_infra_issue_file", &spec));
+        assert!(!grant_sees("homelab_infra_issue_search", &spec));
     }
 }

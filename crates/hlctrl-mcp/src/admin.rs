@@ -144,7 +144,7 @@ fn invalid_input(message: impl Into<String>) -> Value {
 }
 
 /// `message` followed by each `source` in the chain.
-fn chain(e: &(dyn std::error::Error + 'static)) -> String {
+pub(crate) fn chain(e: &(dyn std::error::Error + 'static)) -> String {
     let mut out = e.to_string();
     let mut cur = e.source();
     while let Some(s) = cur {
