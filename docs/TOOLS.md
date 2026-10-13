@@ -2502,7 +2502,10 @@ authorization (`crates/hlctrl-mcp/src/authz.rs`):
   parse — or that names a service with no container, is
   `forbidden_by_grant`. An empty `services` (the whole project) is never
   allowed by `container` rules, whatever they cover. `stop` and `restart`
-  act on the named services only. Here the name locates the project: in
+  act on the named services only: with a plain `depends_on`, Compose 5.5.1
+  leaves the dependents of the named service running and unrestarted. A
+  dependent that declares `depends_on: {restart: true}` on the named service
+  is not covered by this check. Here the name locates the project: in
   scope per match is its project covered, its container covered, or (when
   the name is the project's own) a container of the project covered.
   `homelab_compose_down` acts on the whole project and needs a `project` or
