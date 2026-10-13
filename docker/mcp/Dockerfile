@@ -18,6 +18,30 @@
 #                               references for homelab_secret_set (unset → that tool
 #                               reports secret_backend_unavailable; every other tool works)
 #   HOMELAB_MCP_OP_TIMEOUT_SECS Bound on one `op read` (default: 15)
+#   HOMELAB_MCP_STATE_DIR       Writable directory for the server's SQLite state (grants, audit
+#                               log, sandboxes); created 0700 if absent. Unset → grants, audit
+#                               and sandboxes are disabled; every other tool works. The image
+#                               declares /var/lib/hlctrl-mcp as a VOLUME for it (see below)
+#   HOMELAB_MCP_AUDIT_RETENTION_DAYS
+#                               Days an audit row is kept (default: 90)
+#   HOMELAB_MCP_AUDIT_MAX_ROWS  Audit rows kept at most, oldest pruned first (default: 1000000)
+#   HOMELAB_MCP_AUDIT_MAX_DENIALS_PER_MINUTE
+#                               Refused calls of one grant audited one by one per minute; the
+#                               rest are counted into one summary row (default: 60)
+#   HOMELAB_MCP_FORGE_LOG_MAX_LINES_PER_MINUTE
+#                               Forge-log lines one grant's sidecar may post per minute; past
+#                               that the endpoint answers 429 (default: 600). Each of these four
+#                               must be a positive integer; anything else fails startup
+#   HOMELAB_MCP_GITEA_URL      Gitea base URL for the infra-issue tools (e.g. https://gitea.example.org)
+#   HOMELAB_MCP_GITEA_TOKEN     Gitea API token for the infra-issue tools (issues and labels)
+#   HOMELAB_MCP_INFRA_ISSUE_REPO
+#                               owner/name of the repository infra issues are filed in. All
+#                               three set → homelab_infra_issue_file/_search are listed; any
+#                               unset → they are hidden; an invalid value fails startup
+#   HOMELAB_MCP_INFRA_ISSUE_BACKLINK_REPOS
+#                               Further owner/name repositories an infra issue's backlink may
+#                               name, comma- or space-separated (default: none besides the
+#                               infra-issue repository); an invalid entry fails startup
 #   HL_STATE_WEBHOOK_SECRET     HMAC-SHA256 secret for Gitea push webhook (unset → webhook returns 503)
 #   HL_STATE_WEBHOOK_BRANCH     Branch that triggers git pull (default: master)
 #   HOMELAB_MCP_OAUTH_ISSUER            OAuth issuer, byte-exact as in the provider's discovery document
@@ -32,7 +56,7 @@
 #                               GET /healthz route (the "unknown" default reports as null)
 #
 # File-based configuration: each of HOMELAB_MCP_TOKEN, HL_STATE_WEBHOOK_SECRET,
-# HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN and every HOMELAB_MCP_OAUTH_* variable
+# HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN, HOMELAB_MCP_GITEA_TOKEN and every HOMELAB_MCP_OAUTH_* variable
 # also accepts a `_FILE` variant naming a file to read the value from. Docker
 # Compose `secrets:` mount files under /run/secrets/
 # rather than setting env vars, so the _FILE form is what a compose deployment
@@ -226,6 +250,14 @@ RUN mkdir -p /root/.ssh && chmod 700 /root/.ssh
 # ControlMaster sockets live under /tmp, not here, so this path carries
 # known_hosts (and the mounted key) only.  See DESIGN.md §6.6.
 VOLUME ["/root/.ssh"]
+
+# Server state (SQLite: grants, audit log, sandboxes) for HOMELAB_MCP_STATE_DIR.
+# The variable is not set here: the features stay off until a deployment sets
+# HOMELAB_MCP_STATE_DIR=/var/lib/hlctrl-mcp and bind-mounts a host path or a
+# named volume on it. As with /root/.ssh, an anonymous volume does not survive
+# `docker rm -v`, `compose down -v` or a prune, and losing it loses every grant.
+RUN mkdir -p /var/lib/hlctrl-mcp && chmod 700 /var/lib/hlctrl-mcp
+VOLUME ["/var/lib/hlctrl-mcp"]
 
 COPY --from=builder /usr/local/bin/hlctrl-mcp /usr/local/bin/hlctrl-mcp
 

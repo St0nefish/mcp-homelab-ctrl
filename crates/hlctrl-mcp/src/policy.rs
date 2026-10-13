@@ -46,7 +46,10 @@
 //! # Operation key scheme
 //!
 //! Keys are `"<category>.<action>"`, matching the tool-name suffix after the
-//! `homelab_` prefix, category-first for readability:
+//! `homelab_` prefix, category-first for readability. The full set of keys,
+//! every tool's assignment and the target kind each resolves to are in
+//! `ops.rs` (`TOOL_OPS`); a key this module has no default for falls back to
+//! the global default. The keys with built-in defaults:
 //!
 //! - `compose.{up,down,start,stop,restart}` — `homelab_compose` with that
 //!   `operation`.
@@ -82,8 +85,12 @@
 //! `hlctrl-mcp`-own-project case) actually stick without having to restate it
 //! per op.
 //!
-//! `project` is `None` when the call isn't associated with a project (most
-//! calls); only steps 3-4 apply in that case. An unknown op key simply misses
+//! `project` is the compose project the call's service RESOLVED to (the
+//! `com.docker.compose.project` label discovery reported, or the project the
+//! node's helper located), never the caller's own string: a fuzzy or aliased
+//! service name resolving to a project is held to that project's overrides.
+//! It is `None` when the call isn't associated with a project (most calls);
+//! only steps 3-4 apply in that case. An unknown op key simply misses
 //! every map lookup and falls through to the global default — it never
 //! panics.
 //!
@@ -233,6 +240,12 @@ const BUILTIN_OPS: &[(&str, bool)] = &[
     ("snapshot.destroy", false),
     ("docker.image_prune", false),
 ];
+
+/// The op keys [`BUILTIN_OPS`] sets a default for.
+#[cfg(test)]
+pub(crate) fn builtin_op_keys() -> impl Iterator<Item = &'static str> {
+    BUILTIN_OPS.iter().map(|(key, _)| *key)
+}
 
 fn builtin_ops() -> HashMap<String, OpOverride> {
     BUILTIN_OPS

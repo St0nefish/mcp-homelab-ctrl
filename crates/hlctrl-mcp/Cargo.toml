@@ -32,6 +32,15 @@ chrono        = { workspace = true }
 # HOMELAB_MCP_OAUTH_* variables (with `_FILE` support). The default
 # `rustls-tls` feature (webpki roots) is kept for the JWKS/discovery fetches.
 oauth-resource-server = { version = "0.4", features = ["axum", "env"] }
+# Server state under HOMELAB_MCP_STATE_DIR (grants, grant reports, audit).
+# `bundled` compiles SQLite in, so the runtime image needs no libsqlite.
+# `functions`: the `sha256_hex` SQL function the grant spec update matches on.
+rusqlite     = { version = "0.40", features = ["bundled", "functions"] }
+# Gitea API client (infra issues); rustls only, like the rest of the workspace.
+reqwest      = { workspace = true }
+# Grant tokens and ids.
+getrandom    = { workspace = true, features = ["std"] }
+thiserror    = { workspace = true }
 
 [[test]]
 name = "integration"

@@ -5,7 +5,8 @@
 //! with a fixed template that renders every field through `{{json …}}`, so no
 //! container name or label value can forge a column, and returns typed rows.
 //! The fuzzy fallback (a substring of an image or a container name) stays on
-//! the controller.
+//! the controller, and a caller that must not get it (a grant principal)
+//! asks with [`NameMatch::Exact`].
 
 use futures::future::join_all;
 
@@ -68,7 +69,7 @@ fn resolved_service(row: &ContainerRow) -> String {
 /// The fallback covers containers that were not started by compose and so
 /// carry no project label; for those, project and service collapse to the
 /// same name rather than reporting an empty project.
-fn resolved_project(row: &ContainerRow) -> String {
+pub fn resolved_project(row: &ContainerRow) -> String {
     row.project.clone().unwrap_or_else(|| resolved_service(row))
 }
 
@@ -146,7 +147,20 @@ fn exact_filters(service: &str) -> Vec<PsFilter> {
 // which
 // ---------------------------------------------------------------------------
 
-/// Discover where a service runs.
+/// How a caller's name is matched against what the nodes report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NameMatch {
+    /// Exact project label, service label or container name first; failing
+    /// all three, a substring of an image or a container name. For a status
+    /// filter, a substring of the container name.
+    Fuzzy,
+    /// Exact project label, service label or container name only; for a
+    /// status filter, the whole container name. A name that matches nothing
+    /// exactly matches nothing.
+    Exact,
+}
+
+/// Discover where a service runs, with [`NameMatch::Fuzzy`] matching.
 ///
 /// Fans out across all target nodes, tries three exact filter strategies in
 /// order, then falls back to fuzzy substring matching on image/container name.
@@ -159,6 +173,36 @@ pub async fn which(
     service: &str,
     node: Option<&str>,
 ) -> Result<WhichResult> {
+    which_with(runner, inv, cfg, service, node, NameMatch::Fuzzy).await
+}
+
+/// [`which`] with the matching mode chosen by the caller. With
+/// [`NameMatch::Exact`] the substring fallback is never tried.
+pub async fn which_with(
+    runner: &dyn SshRunner,
+    inv: &Inventory,
+    cfg: &Config,
+    service: &str,
+    node: Option<&str>,
+    mode: NameMatch,
+) -> Result<WhichResult> {
+    which_scoped(runner, inv, cfg, service, node, mode, &|_| true).await
+}
+
+/// [`which_with`] asking only the nodes `scope` admits (by inventory name):
+/// a node it refuses is never contacted, as if it were not in the inventory's
+/// helper nodes. `node`, when given, is still looked up in the inventory
+/// first, so a caller that must not learn whether a node exists checks it
+/// against its own scope before calling.
+pub async fn which_scoped(
+    runner: &dyn SshRunner,
+    inv: &Inventory,
+    cfg: &Config,
+    service: &str,
+    node: Option<&str>,
+    mode: NameMatch,
+    scope: &(dyn Fn(&str) -> bool + Sync),
+) -> Result<WhichResult> {
     // CE-4: reject service names that start with '-' or contain characters
     // outside [A-Za-z0-9._-] before they reach any node.
     validate_identifier("service", service).map_err(HlError::from)?;
@@ -166,7 +210,7 @@ pub async fn which(
     // Determine target nodes: the enabled nodes with a helper. A node marked
     // `helper: false` (a firewall) has no containers and no helper, so it is
     // never contacted. A missing `docker_root` does not exclude a node.
-    let targets: Vec<(&str, _)> = match node {
+    let mut targets: Vec<(&str, _)> = match node {
         Some(name) => match inv.get(name) {
             Some(entry) if entry.enabled && entry.has_helper() => vec![(name, entry)],
             Some(_) => vec![], // disabled or helper-less — treat as empty
@@ -178,6 +222,7 @@ pub async fn which(
         },
         None => inv.helper_nodes().collect(),
     };
+    targets.retain(|(name, _)| scope(name));
 
     let user = cfg.deploy_user.as_str();
 
@@ -220,6 +265,13 @@ pub async fn which(
                 matches,
             });
         }
+    }
+
+    if mode == NameMatch::Exact {
+        return Ok(WhichResult {
+            query: service.to_string(),
+            matches: Vec::new(),
+        });
     }
 
     // Fuzzy fallback: every container, substring match on image or name.
@@ -283,9 +335,53 @@ pub async fn status(
     match_name: Option<&str>,
     include_all: bool,
 ) -> Result<StatusResult> {
-    let user = cfg.deploy_user.as_str();
+    status_with(
+        runner,
+        inv,
+        cfg,
+        node,
+        match_name,
+        include_all,
+        StatusScope {
+            mode: NameMatch::Fuzzy,
+            node: &|_| true,
+            container: &|_, _| true,
+        },
+    )
+    .await
+}
 
-    let targets: Vec<(&str, _)> = match node {
+/// Which nodes and containers a [`status_with`] call reports, and how
+/// `match_name` is matched.
+pub struct StatusScope<'a> {
+    /// [`NameMatch::Fuzzy`]: `match_name` is a substring of the container
+    /// name. [`NameMatch::Exact`]: it is the whole name.
+    pub mode: NameMatch,
+    /// Whether a node (by inventory name) is asked at all. A node it refuses
+    /// is never contacted and has no entry.
+    pub node: &'a (dyn Fn(&str) -> bool + Sync),
+    /// Whether a container row of a node (by inventory name) is reported.
+    pub container: &'a (dyn Fn(&str, &ContainerRow) -> bool + Sync),
+}
+
+/// [`status`] restricted to a [`StatusScope`].
+pub async fn status_with(
+    runner: &dyn SshRunner,
+    inv: &Inventory,
+    cfg: &Config,
+    node: Option<&str>,
+    match_name: Option<&str>,
+    include_all: bool,
+    scope: StatusScope<'_>,
+) -> Result<StatusResult> {
+    let user = cfg.deploy_user.as_str();
+    let name_matches = |name: &str| match (match_name, scope.mode) {
+        (None, _) => true,
+        (Some(m), NameMatch::Fuzzy) => name.contains(m),
+        (Some(m), NameMatch::Exact) => name == m,
+    };
+
+    let mut targets: Vec<(&str, _)> = match node {
         // CD-7: mirror which() — unknown/disabled node is an explicit error,
         // not a silent empty result that the operator reads as "success".
         Some(name) => match inv.get(name) {
@@ -299,7 +395,10 @@ pub async fn status(
         },
         None => inv.helper_nodes().collect(),
     };
+    targets.retain(|(name, _)| (scope.node)(name));
 
+    let name_matches = &name_matches;
+    let keep = scope.container;
     let futs: Vec<_> = targets
         .iter()
         .map(|(node_name, entry)| {
@@ -309,7 +408,7 @@ pub async fn status(
                     Ok(rows) => {
                         let containers: Vec<ContainerInfo> = rows
                             .into_iter()
-                            .filter(|row| match_name.is_none_or(|m| row.name.contains(m)))
+                            .filter(|row| name_matches(&row.name) && keep(node_name, row))
                             .map(|row| ContainerInfo {
                                 name: row.name,
                                 image: row.image,
@@ -633,6 +732,127 @@ nodes:
         assert_eq!(call.params["include_stopped"], true);
     }
 
+    /// A name that only a substring matches: found fuzzily, never exactly,
+    /// and the exact mode never lists every container to look.
+    #[tokio::test]
+    async fn which_exact_never_falls_back_to_substrings() {
+        let mk = || {
+            ps_helper(|f| match f {
+                PsFilter::All => vec![row(
+                    "jellyfin",
+                    "jellyfin/jellyfin:10.9.6",
+                    "/data/docker/jellyfin/compose.yaml",
+                    "jellyfin",
+                    "jellyfin",
+                    &[],
+                )],
+                _ => vec![],
+            })
+        };
+        let (a, b) = (mk(), mk());
+        let runner = Nodes::new()
+            .up("nodea.host", a.clone())
+            .up("nodeb.host", b.clone());
+
+        let fuzzy = which(&runner, &test_inv(), &test_cfg(), "jelly", Some("nodeA"))
+            .await
+            .unwrap();
+        assert_eq!(fuzzy.matches.len(), 1);
+
+        let a = mk();
+        let runner = Nodes::new().up("nodea.host", a.clone()).up("nodeb.host", b);
+        let exact = which_with(
+            &runner,
+            &test_inv(),
+            &test_cfg(),
+            "jelly",
+            Some("nodeA"),
+            NameMatch::Exact,
+        )
+        .await
+        .unwrap();
+        assert!(exact.matches.is_empty(), "{:?}", exact.matches);
+        assert!(
+            a.calls_of(Method::DockerPs)
+                .iter()
+                .all(|c| c.params["filter"] != serde_json::json!("all")),
+            "{:?}",
+            a.calls_of(Method::DockerPs)
+        );
+    }
+
+    /// The status filter is a substring fuzzily and the whole name exactly;
+    /// the scope drops nodes before they are asked and rows before they are
+    /// reported.
+    #[tokio::test]
+    async fn status_with_scope_and_exact_names() {
+        let rows = || {
+            vec![
+                row("jellyfin", "img", "", "jellyfin", "jellyfin", &[]),
+                row("jellyfin2", "img", "", "jellyfin2", "jellyfin2", &[]),
+            ]
+        };
+        let a = ps_helper(move |_| rows());
+        let b = empty();
+        let runner = Nodes::new()
+            .up("nodea.host", a.clone())
+            .up("nodeb.host", b.clone());
+        let names = |r: &StatusResult| -> Vec<String> {
+            r.nodes
+                .iter()
+                .flat_map(|n| n.containers.iter().flatten().map(|c| c.name.clone()))
+                .collect()
+        };
+
+        let fuzzy = status(
+            &runner,
+            &test_inv(),
+            &test_cfg(),
+            None,
+            Some("jellyfin"),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(names(&fuzzy), ["jellyfin", "jellyfin2"]);
+
+        let exact = status_with(
+            &runner,
+            &test_inv(),
+            &test_cfg(),
+            None,
+            Some("jellyfin"),
+            true,
+            StatusScope {
+                mode: NameMatch::Exact,
+                node: &|n| n == "nodeA",
+                container: &|_, row| row.project.as_deref() != Some("other"),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(names(&exact), ["jellyfin"]);
+        assert_eq!(exact.nodes.len(), 1, "nodeB is out of scope");
+        assert_eq!(b.calls_of(Method::DockerPs).len(), 1, "only the fuzzy call");
+
+        let scoped = status_with(
+            &runner,
+            &test_inv(),
+            &test_cfg(),
+            Some("nodeA"),
+            None,
+            true,
+            StatusScope {
+                mode: NameMatch::Exact,
+                node: &|_| true,
+                container: &|_, row| row.name == "jellyfin2",
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(names(&scoped), ["jellyfin2"]);
+    }
+
     /// A query no project name can be (uppercase) skips the project strategy
     /// and is still found by the service label.
     #[tokio::test]
@@ -877,6 +1097,37 @@ nodes:
             Err(HlError::Unreachable { node, .. }) => assert!(node.contains("nodeb"), "{node}"),
             other => panic!("expected HlError::Unreachable; got: {other:?}"),
         }
+    }
+
+    /// A node outside the scope is never contacted: the unreachable nodeB
+    /// that fails the unscoped search is not asked, and nodeA answers.
+    #[tokio::test]
+    async fn which_scoped_never_contacts_a_node_outside_the_scope() {
+        let a = ps_helper(|f| {
+            if is_project(f, "traefik") {
+                traefik_rows("traefik/")
+            } else {
+                vec![]
+            }
+        });
+        let runner = Nodes::new().up("nodea.host", a).down(
+            "nodeb.host",
+            "simulated connection failure",
+            "simulated ssh cause",
+        );
+        let found = which_scoped(
+            &runner,
+            &test_inv(),
+            &test_cfg(),
+            "traefik",
+            None,
+            NameMatch::Exact,
+            &|n| n == "nodeA",
+        )
+        .await
+        .expect("nodeB is never asked");
+        assert!(!found.matches.is_empty());
+        assert!(found.matches.iter().all(|m| m.node == "nodeA"));
     }
 
     /// A node whose helper reports docker absent has no containers: an empty

@@ -55,8 +55,20 @@ Break-glass and the accepted residual risk are in `DESIGN.md` §6.1.
 - **Discovery:** RFC 9728 protected-resource metadata at
   `/.well-known/oauth-protected-resource` and a second path derived from the
   path of `HOMELAB_MCP_OAUTH_RESOURCE` (`/.well-known/oauth-protected-resource/mcp`
-  for a resource ending in `/mcp`). Every `401` and `403` carries
-  `WWW-Authenticate` with a `resource_metadata` parameter.
+  for a resource ending in `/mcp`). Every `401` and `403` from the auth layer
+  carries `WWW-Authenticate` with a `resource_metadata` parameter; a grant
+  token refused on `/mcp` gets `Bearer error="invalid_token"` without one.
+- **Principal.** An accepted OAuth token becomes an operator principal carrying
+  its `sub` and its scopes (the union of the `SCOPE_CLAIMS` claims) in the
+  request's extensions, where an MCP tool call can read them. A static-token
+  caller is an operator principal with no subject and no scope, so it satisfies
+  no per-tool scope requirement (the one there is, `hlctrl:admin`, is §6).
+  OAuth applies to `/mcp` only: `/mcp/grant` and the sandbox-sidecar
+  endpoints beneath it (`/mcp/grant/sandbox-agent/liveness`,
+  `/mcp/grant/sandbox-agent/log`)
+  admit grant tokens and nothing else, refuse an OAuth token with a 401 that
+  names no `resource_metadata`, and are not described by the RFC 9728 metadata
+  (`DESIGN.md` §6.1, TOOLS.md *Routes and principals*).
 - **Configuration:** `issuer`, `jwks_uri`, `audience`, `resource`, and scopes,
   from `HOMELAB_MCP_OAUTH_*` (each also accepting `_FILE`), read at startup;
   changes need a restart.
@@ -131,5 +143,36 @@ pre-registered client avoids this.
 - **Traefik forward-auth** (#52): whether any forward-auth layer remains in front
   of the server once it validates tokens itself.
 
-Decided: hlctrl-mcp does not enforce per-tool scopes. Every client is issued a
-write-capable token, and any valid token is full access (`DESIGN.md` §6.1).
+## 6. Per-tool restriction and `hlctrl:admin`
+
+Per-tool restriction is by principal, with one OAuth scope. An operator token
+(any valid OAuth access token, or the static token) is full access to every
+tool on `/mcp` except the administration tools (`homelab_grant_create`,
+`_list`, `_show`, `_revoke`, `_extend`, `_update`, `homelab_audit_list`) and
+`homelab_report_status`, which only a grant can call: every client
+is issued a write-capable token, so tool scopes on the other tools would gate
+nothing. A grant token on `/mcp/grant` is restricted to the tools whose
+operations its spec lists and, per call, to the resolved targets its rules
+cover (`DESIGN.md` §6.1, TOOLS.md *Routes and principals*).
+
+The administration tools are listed and callable only by an operator whose
+OAuth access token carries the scope **`hlctrl:admin`** (in a `SCOPE_CLAIMS`
+claim, `scp` for Authelia). The static token carries no scope, so it can never
+mint, revoke or read grants or the audit log. The scope is checked by the
+server per tool, on top of the required scope; it is not itself a required
+scope, so a token without it is an ordinary operator token.
+
+**Required configuration** for anyone who administers grants:
+
+- The Authelia client (`mcp-hl-ctrl`) must list `hlctrl:admin` in its
+  `scopes`, so Authelia will issue it.
+- The administering client must request it: add `hlctrl:admin` to the
+  `scopes` of its `oauth` block (§3), e.g. `"openid offline_access mcp:read
+  mcp:write hlctrl:admin"`. A client that does not request it never sees the
+  administration tools.
+- Add it to `HOMELAB_MCP_OAUTH_SCOPES_SUPPORTED` so the RFC 9728 metadata
+  advertises it.
+
+Whether the deployed Authelia client already lists the scope is not recorded
+here; until it does, no token can carry it and the administration tools are
+unreachable.

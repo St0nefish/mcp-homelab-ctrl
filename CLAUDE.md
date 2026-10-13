@@ -38,7 +38,12 @@ shell-based `homelab-admin` repo.
   clone by hand; the server's clone is operator-made.
 - `crates/hlctrl-mcp` (bin `hlctrl-mcp`) — MCP server exposing homelab ops
   (inventory, discovery, deploys, changelog) to agents. See `docs/TOOLS.md`
-  for the tool inventory (naming, auth tiers, error model).
+  for the tool inventory (naming, auth tiers, error model). Besides operator
+  sessions (OAuth), it serves scoped grant tokens (`hlg_`, route `/mcp/grant`,
+  state in `HOMELAB_MCP_STATE_DIR`): a whitelist of ops × targets, enforced at
+  one choke point (`authz`, `ops`, `grants`), with per-grant approval flags and
+  an audit log. A new grantable tool needs an `ops::TOOL_OPS` entry and an
+  `Authorized` witness from `HomelabServer::authorize` before it acts.
 - `archive/hlctrl-deploy` — archived: the former deploy/lifecycle tooling. Not a
   workspace member; not built, tested or released. See
   `archive/hlctrl-deploy/ARCHIVED.md`.

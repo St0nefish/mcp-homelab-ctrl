@@ -1,0 +1,1744 @@
+//! Authorization of tool calls: the one place a grant's scope is decided, and
+//! the only path from a tool handler to what a grantable tool does.
+//!
+//! # The witness
+//!
+//! [`Authorized<T>`] is proof that an op was authorized for the call being
+//! served on a resolved subject `T` (a project, a container, a file, a
+//! dataset, a node, the global scope). Its constructor is private to this
+//! module and reached only through [`HomelabServer::authorize`], which notes
+//! the decision for the audit log and refuses a grant whose rules do not
+//! cover every target the subject resolves to ([`Subject::targets`]). An
+//! operator is always authorized.
+//!
+//! Every action a grantable tool performs on a node, in the state database
+//! or at the Gitea instance takes the witness as a parameter: the wrappers
+//! here around `hlctrl_core`'s node operations, and the mcp-side actions
+//! themselves (`InfraIssues::file`, `ReportLog::add`). A handler holding no
+//! witness has no way to reach them. A list tool reaches its items through a
+//! [`ListGate`] instead, whose wrappers filter every item through the gate.
+//!
+//! # What a grant learns
+//!
+//! A grant is a whitelist: what no rule names is neither allowed nor
+//! discoverable. So
+//!
+//! 1. **Before any node is asked**, a call is checked against the spec by
+//!    name alone (the node it names, the dataset or pool name, the mountpoint,
+//!    the properties) and refused when no rule could cover it. Discovery for a
+//!    grant asks only the nodes its rules name for the op.
+//! 2. **Before authorization**, every failure that would tell whether
+//!    something exists — not found, unknown node, ambiguous, denied by the
+//!    node's path guard — becomes the same refusal ([`HomelabServer::conceal`]).
+//! 3. **The refusal** is one shape for out-of-scope and nonexistent alike:
+//!    `forbidden_by_grant` with the op and no target
+//!    ([`HlError::ForbiddenByGrant`]). The audit log keeps the real reason
+//!    and what was named or resolved.
+//!
+//! Once the witness exists the target is in scope, and the action's own
+//! errors reach the grant as they are. An operator's calls behave exactly as
+//! without grants: every check here passes, and every error is the original.
+
+use std::collections::BTreeSet;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use hlctrl_core::HlError;
+use hlctrl_core::changelog::{
+    ChangelogAddParams, ChangelogFilter, changelog_add, changelog_list, changelog_show,
+};
+use hlctrl_core::discovery::{self, StatusScope};
+use hlctrl_core::files::apply::{
+    FileEdit, Precondition, PreparedEdit, WriteOutcome, prepare_edit, read_fresh, set_attrs,
+    write_file,
+};
+use hlctrl_core::files::attrs::AttrRequest;
+use hlctrl_core::files::list::list_dir;
+use hlctrl_core::files::read::read_file;
+use hlctrl_core::files::remove as file_remove;
+use hlctrl_core::files::secrets::{SecretWrite, list_secrets, secret_set_matched};
+use hlctrl_core::files::target::{
+    FileSelector, ResolvedFile, resolve_dir_matched, resolve_file_matched,
+};
+use hlctrl_core::fs::destroy::DestroyOptions;
+use hlctrl_core::fs::guard::Operation;
+use hlctrl_core::fs::path::DatasetName;
+use hlctrl_core::fs::zfs::ZfsManager;
+use hlctrl_core::fs::zfs_mutate::CreateRequest;
+use hlctrl_core::fs::{report, resolve};
+use hlctrl_core::git::GitRepo;
+use hlctrl_core::inventory::Inventory;
+use hlctrl_core::logs::{LogsQuery, logs_of};
+use hlctrl_core::node_ops;
+use hlctrl_core::op_target::OpTarget;
+use hlctrl_core::priv_client::proto::ops::Holder;
+use hlctrl_core::priv_client::proto::zfs_ops::{Dataset, SetProp, SnapshotName, ZfsDepthN};
+use hlctrl_core::ssh::SshRunner;
+use hlctrl_core::types::ServiceMatch;
+use serde_json::{Value, json};
+use tracing::warn;
+
+use crate::HomelabServer;
+use crate::principal::Principal;
+use crate::{audit, grants};
+
+// ---------------------------------------------------------------------------
+// The witness
+// ---------------------------------------------------------------------------
+
+/// Proof that `op` was authorized, for the call being served, on the
+/// resolved subject it carries. Only [`HomelabServer::authorize`] makes one.
+/// Reading the subject is free ([`std::ops::Deref`]); acting on it goes
+/// through the functions of this module that take the witness.
+#[derive(Debug)]
+pub(crate) struct Authorized<T> {
+    op: &'static str,
+    subject: T,
+}
+
+impl<T> Authorized<T> {
+    /// The op this witness authorizes.
+    pub(crate) fn op(&self) -> &'static str {
+        self.op
+    }
+
+    /// Fail unless this witness authorizes `op`: an action takes only the
+    /// witness of its own op.
+    pub(crate) fn require(&self, op: &str) -> Result<(), HlError> {
+        if self.op == op {
+            Ok(())
+        } else {
+            Err(HlError::denied(format!(
+                "internal: an authorization for {} cannot be used for {op}",
+                self.op
+            )))
+        }
+    }
+
+    /// A witness for a unit test of an action below the server, which has
+    /// no principal to authorize.
+    #[cfg(test)]
+    pub(crate) fn for_test(op: &'static str, subject: T) -> Self {
+        Self { op, subject }
+    }
+}
+
+impl<T> std::ops::Deref for Authorized<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.subject
+    }
+}
+
+/// Something a call resolved to, which an op is authorized on: every target
+/// it resolves to must be covered.
+pub(crate) trait Subject {
+    fn targets(&self) -> Vec<OpTarget>;
+}
+
+/// A compose project location, as discovery resolved it.
+#[derive(Debug, Clone)]
+pub(crate) struct Project(pub ServiceMatch);
+
+/// One container, as discovery resolved it.
+#[derive(Debug, Clone)]
+pub(crate) struct Container(pub ServiceMatch);
+
+/// An inventory node, by the name the call gave.
+#[derive(Debug, Clone)]
+pub(crate) struct Node(pub String);
+
+/// The global scope: nothing node-side.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Global;
+
+/// A dataset its node listed, with that node's manager.
+pub(crate) struct ZfsDataset {
+    pub name: DatasetName,
+    pub mgr: ZfsManager,
+    pub node: String,
+}
+
+/// A snapshot whose dataset its node listed.
+pub(crate) struct ZfsSnapshot {
+    pub snapshot: SnapshotName,
+    pub mgr: ZfsManager,
+    pub node: String,
+}
+
+/// A dataset a create would make (its listed parent and the new last
+/// component), the request, and the node's manager.
+pub(crate) struct NewZfsDataset {
+    pub would_be: DatasetName,
+    pub req: CreateRequest,
+    pub mgr: ZfsManager,
+    pub node: String,
+}
+
+fn project_of(m: &ServiceMatch) -> OpTarget {
+    OpTarget::Project {
+        node: m.node.clone(),
+        project: m.project.clone(),
+    }
+}
+
+fn container_of(m: &ServiceMatch) -> OpTarget {
+    OpTarget::Container {
+        node: m.node.clone(),
+        project: m.project.clone(),
+        container: m.container.clone(),
+    }
+}
+
+fn dataset_of(node: &str, dataset: &str) -> OpTarget {
+    OpTarget::Dataset {
+        node: node.to_string(),
+        dataset: dataset.to_string(),
+    }
+}
+
+/// Number of `/`-separated components of a dataset name.
+fn dataset_components(name: &str) -> u32 {
+    u32::try_from(name.split('/').count()).unwrap_or(u32::MAX)
+}
+
+/// The `zfs list` depth, counted from the pool, that reaches `depth` levels
+/// below every one of `prefixes` (a grant's dataset rules on the node):
+/// `depth` itself when there are none (an operator, or a node rule). Never
+/// more than the helper's exact-depth maximum unless `depth` already is.
+fn grant_list_depth(prefixes: &[grants::DatasetPrefix], depth: u32) -> u32 {
+    let deepest = prefixes
+        .iter()
+        .map(|p| dataset_components(p.as_str()) - 1)
+        .max()
+        .unwrap_or(0);
+    deepest.saturating_add(depth).min(ZfsDepthN::MAX).max(depth)
+}
+
+/// How many levels `dataset` is below the nearest-to-the-pool of the
+/// `prefixes` covering it; `None` when none covers it.
+fn depth_below_prefix(prefixes: &[grants::DatasetPrefix], dataset: &str) -> Option<u32> {
+    let own = dataset_components(dataset);
+    prefixes
+        .iter()
+        .filter(|p| p.covers(dataset))
+        .map(|p| own - dataset_components(p.as_str()))
+        .min()
+}
+
+impl Subject for Project {
+    fn targets(&self) -> Vec<OpTarget> {
+        vec![project_of(&self.0)]
+    }
+}
+
+impl Subject for Container {
+    fn targets(&self) -> Vec<OpTarget> {
+        vec![container_of(&self.0)]
+    }
+}
+
+impl Subject for ResolvedFile {
+    fn targets(&self) -> Vec<OpTarget> {
+        vec![OpTarget::Path {
+            node: self.node.clone(),
+            project: self.project.as_str().to_string(),
+            path: self.path.clone(),
+        }]
+    }
+}
+
+impl Subject for Node {
+    fn targets(&self) -> Vec<OpTarget> {
+        vec![OpTarget::Node {
+            node: self.0.clone(),
+        }]
+    }
+}
+
+impl Subject for Global {
+    fn targets(&self) -> Vec<OpTarget> {
+        vec![OpTarget::Global]
+    }
+}
+
+impl Subject for ZfsDataset {
+    fn targets(&self) -> Vec<OpTarget> {
+        vec![dataset_of(&self.node, &self.name.to_string())]
+    }
+}
+
+impl Subject for ZfsSnapshot {
+    fn targets(&self) -> Vec<OpTarget> {
+        vec![dataset_of(&self.node, &self.snapshot.dataset().to_string())]
+    }
+}
+
+impl Subject for NewZfsDataset {
+    fn targets(&self) -> Vec<OpTarget> {
+        let mut t = vec![dataset_of(&self.node, &self.would_be.to_string())];
+        if let Some(mp) = &self.req.params().mountpoint {
+            t.push(OpTarget::Mountpoint {
+                node: self.node.clone(),
+                path: mp.as_str().to_string(),
+            });
+        }
+        t
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The list gate
+// ---------------------------------------------------------------------------
+
+/// The per-item decision of one list call. Every item a list tool returns
+/// passes [`ListGate::keep`]; when the gate is dropped, the counts are noted
+/// for the call's audit row (`allow (<n> filtered)`). Only
+/// [`HomelabServer::list_gate`] makes one, and the list wrappers take it.
+pub(crate) struct ListGate {
+    principal: Principal,
+    op: &'static str,
+    shown: AtomicUsize,
+    filtered: AtomicUsize,
+    filtered_kinds: Mutex<BTreeSet<&'static str>>,
+}
+
+fn kind_name(t: &OpTarget) -> &'static str {
+    match t {
+        OpTarget::Project { .. } => "project",
+        OpTarget::Container { .. } => "container",
+        OpTarget::Path { .. } => "path",
+        OpTarget::Dataset { .. } => "dataset",
+        OpTarget::Mountpoint { .. } => "mountpoint",
+        OpTarget::Node { .. } => "node",
+        OpTarget::Global => "global",
+    }
+}
+
+impl ListGate {
+    /// Whether the item resolving to `target` is shown; counted either way.
+    pub(crate) fn keep(&self, target: &OpTarget) -> bool {
+        let kept = permits(&self.principal, self.op, target);
+        if kept {
+            self.shown.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.filtered.fetch_add(1, Ordering::Relaxed);
+            self.filtered_kinds
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(kind_name(target));
+        }
+        kept
+    }
+
+    pub(crate) fn principal(&self) -> &Principal {
+        &self.principal
+    }
+
+    fn grant(&self) -> Option<&grants::Grant> {
+        match &self.principal {
+            Principal::Grant(g) => Some(g),
+            Principal::Operator { .. } => None,
+        }
+    }
+}
+
+impl Drop for ListGate {
+    fn drop(&mut self) {
+        let kinds: Vec<&str> = self
+            .filtered_kinds
+            .get_mut()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .copied()
+            .collect();
+        let (shown, filtered) = (*self.shown.get_mut(), *self.filtered.get_mut());
+        audit::note_listed(
+            self.op,
+            json!({"kind": "list", "shown": shown, "filtered": filtered,
+                   "filtered_kinds": kinds}),
+            shown,
+            filtered,
+        );
+    }
+}
+
+/// Whether `principal` may perform `op` on `target`: an operator always, a
+/// grant when one of its rules covers it.
+pub(crate) fn permits(principal: &Principal, op: &str, target: &OpTarget) -> bool {
+    match principal {
+        Principal::Operator { .. } => true,
+        Principal::Grant(g) => g.spec.allows(op, target),
+    }
+}
+
+/// The error code of an [`HlError`], for the audit reason of a concealed
+/// failure.
+fn code_of(e: &HlError) -> String {
+    hlctrl_core::error::envelope(e)["error"]
+        .as_str()
+        .unwrap_or("error")
+        .to_string()
+}
+
+// ---------------------------------------------------------------------------
+// Deciding
+// ---------------------------------------------------------------------------
+
+impl HomelabServer {
+    /// The single grant check: authorize `op` on every target `subject`
+    /// resolves to. An operator always passes. A grant passes when, for each
+    /// target, one of its rules lists `op` and covers it
+    /// ([`grants::GrantSpec::allows`]); otherwise the call fails with the
+    /// uniform [`HlError::ForbiddenByGrant`]. Every decision is noted for
+    /// the call's audit row, with the resolved target.
+    pub(crate) fn authorize<T: Subject>(
+        &self,
+        principal: &Principal,
+        op: &'static str,
+        subject: T,
+    ) -> Result<Authorized<T>, HlError> {
+        let targets = subject.targets();
+        if let Some(out) = targets.iter().find(|t| !permits(principal, op, t)) {
+            if let Principal::Grant(g) = principal {
+                warn!(grant = %g.id, op, target = %out, "refused by grant");
+            }
+            return Err(self.refuse(op, json!(out), "out of scope"));
+        }
+        for t in &targets {
+            audit::note_allowed(op, json!(t));
+        }
+        Ok(Authorized { op, subject })
+    }
+
+    /// The uniform refusal: note the real reason and what the call named or
+    /// resolved to, and answer `forbidden_by_grant` with nothing more.
+    pub(crate) fn refuse(
+        &self,
+        op: &str,
+        concerned: Value,
+        why: impl std::fmt::Display,
+    ) -> HlError {
+        audit::note_denied(op, concerned, format!("forbidden_by_grant: {why}"));
+        HlError::ForbiddenByGrant { op: op.to_string() }
+    }
+
+    /// A failure before authorization, as the caller may see it: for a
+    /// grant, one that would tell whether something exists (not found,
+    /// unknown node, ambiguous, denied by the path guard) is the uniform
+    /// refusal; anything else, and everything for an operator, is returned
+    /// as it is.
+    pub(crate) fn conceal<T>(
+        &self,
+        principal: &Principal,
+        op: &str,
+        named: &Value,
+        r: Result<T, HlError>,
+    ) -> Result<T, HlError> {
+        match principal {
+            Principal::Grant(_) => self.conceal_from_grant(op, named, r),
+            Principal::Operator { .. } => r,
+        }
+    }
+
+    /// [`Self::conceal`] for a call known to be a grant's.
+    fn conceal_from_grant<T>(
+        &self,
+        op: &str,
+        named: &Value,
+        r: Result<T, HlError>,
+    ) -> Result<T, HlError> {
+        match r {
+            Err(
+                e @ (HlError::NotFound { .. }
+                | HlError::UnknownNode { .. }
+                | HlError::Ambiguous { .. }
+                | HlError::Denied { .. }),
+            ) => Err(self.refuse(op, named.clone(), format!("{}: {e}", code_of(&e)))),
+            r => r,
+        }
+    }
+
+    /// The gate a list tool filters its items through. A grant none of whose
+    /// rules lists `op` is refused outright.
+    pub(crate) fn list_gate(
+        &self,
+        principal: &Principal,
+        op: &'static str,
+        named: Value,
+    ) -> Result<ListGate, HlError> {
+        if let Principal::Grant(g) = principal
+            && !g.spec.has_op(op)
+        {
+            return Err(self.refuse(op, named, "no rule lists the op"));
+        }
+        Ok(ListGate {
+            principal: principal.clone(),
+            op,
+            shown: AtomicUsize::new(0),
+            filtered: AtomicUsize::new(0),
+            filtered_kinds: Mutex::new(BTreeSet::new()),
+        })
+    }
+
+    /// The global scope, for `op`.
+    pub(crate) fn global(
+        &self,
+        principal: &Principal,
+        op: &'static str,
+    ) -> Result<Authorized<Global>, HlError> {
+        self.authorize(principal, op, Global)
+    }
+
+    /// Inventory node `node`, by the name the call gave: decided on the name
+    /// alone, before anything is asked.
+    pub(crate) fn node_target(
+        &self,
+        principal: &Principal,
+        op: &'static str,
+        node: &str,
+    ) -> Result<Authorized<Node>, HlError> {
+        self.authorize(principal, op, Node(node.to_string()))
+    }
+
+    // ---- services ----------------------------------------------------------
+
+    /// Discover `service` (on `node`) the way `principal` may: a grant names
+    /// a node one of its rules lists `op` on, or the call is refused before
+    /// anything is asked; it is matched exactly and asked of those nodes
+    /// only. The matches `relevant` accepts, then those it rejects (kept
+    /// only for the audit row of a refusal).
+    async fn discover(
+        &self,
+        principal: &Principal,
+        op: &'static str,
+        service: &str,
+        node: Option<&str>,
+        relevant: impl Fn(&ServiceMatch) -> bool,
+    ) -> Result<(Inventory, Vec<ServiceMatch>, Vec<ServiceMatch>), HlError> {
+        let named = json!({"kind": "service", "service": service, "node": node});
+        let scope: Option<BTreeSet<String>> = match principal {
+            Principal::Operator { .. } => None,
+            Principal::Grant(g) => {
+                let nodes: BTreeSet<String> = g
+                    .spec
+                    .nodes_for(op)
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect();
+                if node.is_some_and(|n| !nodes.contains(n)) || nodes.is_empty() {
+                    return Err(self.refuse(op, named, "no rule lists the op on that node"));
+                }
+                Some(nodes)
+            }
+        };
+        let inv = self.load_inventory().await?;
+        let found = discovery::which_scoped(
+            self.runner.as_ref(),
+            &inv,
+            &self.cfg,
+            service,
+            node,
+            principal.name_match(),
+            &|n| scope.as_ref().is_none_or(|s| s.contains(n)),
+        )
+        .await;
+        let found = self.conceal(principal, op, &named, found)?;
+        let (kept, dropped) = found.matches.into_iter().partition(|m| relevant(m));
+        Ok((inv, kept, dropped))
+    }
+
+    /// The refusal of a grant's call none of whose matches it may act on:
+    /// the audit row names what was found (`dropped`, as `target_of` makes
+    /// it), or what the call named when nothing was.
+    fn none_in_scope(
+        &self,
+        op: &str,
+        named: Value,
+        dropped: &[ServiceMatch],
+        target_of: impl Fn(&ServiceMatch) -> OpTarget,
+    ) -> HlError {
+        let found: Vec<OpTarget> = dropped.iter().map(target_of).collect();
+        match found.as_slice() {
+            [] => self.refuse(op, named, "nothing in scope matches"),
+            [one] => self.refuse(op, json!(one), "out of scope"),
+            many => self.refuse(op, json!(many), "out of scope"),
+        }
+    }
+
+    /// Resolve `service` to one compose project location and authorize `op`
+    /// on it. With `compose_guard`, a match that is this server's own project
+    /// refuses the call (`self_target`), and no match at all names the
+    /// service in its `not_found`.
+    pub(crate) async fn project_target(
+        &self,
+        principal: &Principal,
+        op: &'static str,
+        service: &str,
+        node: Option<&str>,
+        compose_guard: bool,
+    ) -> Result<(Inventory, Authorized<Project>), HlError> {
+        let named = json!({"kind": "service", "service": service, "node": node});
+        let (inv, matches, dropped) = self
+            .discover(principal, op, service, node, |m| {
+                permits(principal, op, &project_of(m))
+            })
+            .await?;
+        if matches.is_empty() {
+            return Err(match principal {
+                Principal::Grant(_) => self.none_in_scope(op, named, &dropped, project_of),
+                Principal::Operator { .. } if compose_guard => HlError::NotFound {
+                    data: Default::default(),
+                    message: format!("service '{service}' not found on any node"),
+                },
+                Principal::Operator { .. } => HlError::NotFound {
+                    data: Default::default(),
+                    message: "no matching service found".to_string(),
+                },
+            });
+        }
+        // Refuse before resolving: every match is checked, so an ambiguous
+        // result that includes this server's own project cannot be
+        // disambiguated into it. Compares the discovered compose project
+        // label, so a service-name alias is covered.
+        if compose_guard
+            && let Some(id) = &self.self_identity
+            && matches.iter().any(|m| id.matches(m))
+        {
+            return Err(HlError::SelfTarget {
+                message: format!(
+                    "'{service}' resolves to this server's own compose project '{}' on {}: \
+                     recreating or stopping it would kill the process running the operation. \
+                     Redeploy through a published release (release.yml, Watchtower), or run \
+                     `hlctrl compose` from a workstation",
+                    id.project, id.node
+                ),
+            });
+        }
+        let m = self.conceal(
+            principal,
+            op,
+            &named,
+            discovery::resolve_target(matches, node),
+        )?;
+        Ok((inv, self.authorize(principal, op, Project(m))?))
+    }
+
+    /// Resolve `service` to the one container `op` acts on (its logs) and
+    /// authorize it.
+    pub(crate) async fn container_target(
+        &self,
+        principal: &Principal,
+        op: &'static str,
+        service: &str,
+        node: Option<&str>,
+    ) -> Result<(Inventory, Authorized<Container>), HlError> {
+        let named = json!({"kind": "service", "service": service, "node": node});
+        let (inv, matches, dropped) = self
+            .discover(principal, op, service, node, |m| {
+                permits(principal, op, &container_of(m))
+            })
+            .await?;
+        if matches.is_empty() && matches!(principal, Principal::Grant(_)) {
+            return Err(self.none_in_scope(op, named, &dropped, container_of));
+        }
+        let m = self.conceal(
+            principal,
+            op,
+            &named,
+            discovery::resolve_container(matches, node, service),
+        )?;
+        Ok((inv, self.authorize(principal, op, Container(m))?))
+    }
+
+    /// Resolve `selector` under `service` for the path guard's `guard_op`,
+    /// then authorize `op` on the resolved path and apply the
+    /// `require_reason` policy of the resolved project. A grant's matches
+    /// are first narrowed to projects whose paths one of its rules could
+    /// cover, so no other project's directory is resolved. Nothing on the
+    /// node has changed when this returns.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn file_target(
+        &self,
+        principal: &Principal,
+        op: &'static str,
+        service: &str,
+        node: Option<&str>,
+        selector: &FileSelector,
+        guard_op: Operation,
+        reason: Option<&str>,
+    ) -> Result<(Inventory, Authorized<ResolvedFile>), HlError> {
+        let (inv, mut resolved) = self
+            .file_targets(
+                principal,
+                op,
+                service,
+                node,
+                std::slice::from_ref(selector),
+                guard_op,
+                reason,
+            )
+            .await?;
+        let auth = resolved.pop().expect("one target per selector");
+        Ok((inv, auth))
+    }
+
+    /// [`Self::file_target`] for several paths of one service: the service
+    /// is discovered and resolved to a project once, and every selector is
+    /// resolved under that one match and authorized for `op` on its own (an
+    /// audit note each); the `require_reason` policy of the project is then
+    /// applied once. Any refusal refuses the whole call. The targets come
+    /// back in the order of `selectors`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn file_targets(
+        &self,
+        principal: &Principal,
+        op: &'static str,
+        service: &str,
+        node: Option<&str>,
+        selectors: &[FileSelector],
+        guard_op: Operation,
+        reason: Option<&str>,
+    ) -> Result<(Inventory, Vec<Authorized<ResolvedFile>>), HlError> {
+        let selector = match selectors {
+            [one] => format!("{one:?}"),
+            many => format!("{many:?}"),
+        };
+        let named = json!({"kind": "service", "service": service, "node": node,
+                           "selector": selector});
+        let (inv, matches, dropped) = self
+            .discover(principal, op, service, node, |m| match principal {
+                Principal::Operator { .. } => true,
+                Principal::Grant(g) => g.spec.may_reach_project_paths(op, &m.node, &m.project),
+            })
+            .await?;
+        if matches.is_empty() && matches!(principal, Principal::Grant(_)) {
+            return Err(self.none_in_scope(op, named, &dropped, project_of));
+        }
+        let matched = self.conceal(
+            principal,
+            op,
+            &named,
+            discovery::resolve_target(matches, node),
+        )?;
+        let mut targets = Vec::with_capacity(selectors.len());
+        for selector in selectors {
+            let resolved = resolve_file_matched(
+                self.runner.as_ref(),
+                &inv,
+                &self.cfg,
+                matched.clone(),
+                selector,
+                guard_op,
+            )
+            .await;
+            let resolved = self.conceal(principal, op, &named, resolved)?;
+            targets.push(self.authorize(principal, op, resolved)?);
+        }
+        if let Some(first) = targets.first() {
+            self.enforce_policy(op, Some(first.project.as_str()), reason)?;
+        }
+        Ok((inv, targets))
+    }
+
+    /// A write that also gives owner, group or mode (`attrs`) changes
+    /// attributes too, so the same path must be covered for `file.attrs`: a
+    /// grant listing only `file.edit` or `file.write` cannot chown or chmod
+    /// through them.
+    pub(crate) fn authorize_attrs(
+        &self,
+        principal: &Principal,
+        written: &Authorized<ResolvedFile>,
+        attrs: &AttrRequest,
+    ) -> Result<(), HlError> {
+        if attrs.is_empty() {
+            return Ok(());
+        }
+        self.authorize(principal, "file.attrs", ResolvedFile::clone(written))
+            .map(|_| ())
+    }
+
+    // ---- datasets ----------------------------------------------------------
+
+    /// The node `pool` is on. An operator's (`candidates` `None`) is resolved
+    /// as before ([`resolve::resolve_pool_on_node`]: the named node, or every
+    /// ZFS node asked). A grant's is one of `candidates` (nodes its rules
+    /// could cover the call on, from the spec alone): the named node, or the
+    /// candidates asked one by one.
+    async fn zfs_node(
+        &self,
+        op: &str,
+        inv: &Inventory,
+        node: Option<&str>,
+        pool: &str,
+        candidates: Option<&BTreeSet<String>>,
+        named: &Value,
+    ) -> Result<String, HlError> {
+        let user = &self.cfg.deploy_user;
+        let Some(candidates) = candidates.filter(|_| node.is_none()) else {
+            let r = resolve::resolve_pool_on_node(inv, &self.runner, user, node, pool).await;
+            return match candidates {
+                None => r,
+                Some(_) => self.conceal_from_grant(op, named, r),
+            };
+        };
+        let mut hits = Vec::new();
+        // A candidate that could not be asked keeps its error: a node of the
+        // grant's own that is down is `unreachable`, not "the pool is not
+        // here".
+        let mut unreachable = None;
+        for n in candidates {
+            match resolve::resolve_pool_on_node(inv, &self.runner, user, Some(n), pool).await {
+                Ok(_) => hits.push(n.clone()),
+                Err(e @ HlError::Unreachable { .. }) => unreachable = Some(e),
+                Err(_) => {}
+            }
+        }
+        match hits.len() {
+            0 => Err(unreachable.unwrap_or_else(|| {
+                self.refuse(op, named.clone(), "pool on none of the grant's nodes")
+            })),
+            1 => Ok(hits.remove(0)),
+            _ => Err(HlError::InvalidInput {
+                message: format!(
+                    "pool {pool:?} is on more than one node this grant covers ({}); name the node",
+                    hits.join(", ")
+                ),
+            }),
+        }
+    }
+
+    /// The name-level pre-check of a dataset op: the nodes on which a rule
+    /// listing `op` could cover `dataset`; refused, before any node is
+    /// asked, when there are none. `None` for an operator.
+    fn dataset_candidates(
+        &self,
+        principal: &Principal,
+        op: &str,
+        node: Option<&str>,
+        dataset: &str,
+        named: &Value,
+    ) -> Result<Option<BTreeSet<String>>, HlError> {
+        let Principal::Grant(g) = principal else {
+            return Ok(None);
+        };
+        let nodes: BTreeSet<String> = g
+            .spec
+            .dataset_nodes(op, node, dataset)
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        if nodes.is_empty() {
+            return Err(self.refuse(op, named.clone(), "no rule covers the dataset name"));
+        }
+        Ok(Some(nodes))
+    }
+
+    /// Resolve `dataset` (on `node`) against the datasets its node lists
+    /// ([`resolve::lookup_dataset`]) and authorize `op` on the listed one.
+    pub(crate) async fn dataset_target(
+        &self,
+        principal: &Principal,
+        op: &'static str,
+        dataset: &str,
+        node: Option<&str>,
+    ) -> Result<Authorized<ZfsDataset>, HlError> {
+        let (name, mgr, node) = self.zfs_lookup(principal, op, dataset, node).await?;
+        self.authorize(principal, op, ZfsDataset { name, mgr, node })
+    }
+
+    /// [`Self::dataset_target`] for a snapshot: its dataset is resolved and
+    /// authorized.
+    pub(crate) async fn snapshot_target(
+        &self,
+        principal: &Principal,
+        op: &'static str,
+        snapshot: SnapshotName,
+        node: Option<&str>,
+    ) -> Result<Authorized<ZfsSnapshot>, HlError> {
+        let dataset = snapshot.dataset().to_string();
+        let (_, mgr, node) = self.zfs_lookup(principal, op, &dataset, node).await?;
+        self.authorize(
+            principal,
+            op,
+            ZfsSnapshot {
+                snapshot,
+                mgr,
+                node,
+            },
+        )
+    }
+
+    /// Pre-check `dataset` by name, find its node, and look it up there.
+    async fn zfs_lookup(
+        &self,
+        principal: &Principal,
+        op: &str,
+        dataset: &str,
+        node: Option<&str>,
+    ) -> Result<(DatasetName, ZfsManager, String), HlError> {
+        let named = json!({"kind": "dataset", "dataset": dataset, "node": node});
+        resolve::reject_wildcard("dataset", dataset)?;
+        let name = DatasetName::parse(dataset).map_err(|e| HlError::InvalidInput {
+            message: e.to_string(),
+        })?;
+        let candidates = self.dataset_candidates(principal, op, node, &name.to_string(), &named)?;
+        self.zfs_lookup_with(principal, op, &name, node, candidates, &named)
+            .await
+    }
+
+    /// The dataset a create would make: checked by name (the new dataset, a
+    /// mountpoint, the properties; see [`grant_create_check`]) before
+    /// anything is asked, then its parent resolved against the datasets the
+    /// node lists, and the name the create would give it (the listed parent
+    /// and the new last component) authorized together with the mountpoint.
+    pub(crate) async fn dataset_create_target(
+        &self,
+        principal: &Principal,
+        op: &'static str,
+        req: CreateRequest,
+        node: Option<&str>,
+    ) -> Result<Authorized<NewZfsDataset>, HlError> {
+        let new = req.dataset.name().clone();
+        let named = json!({"kind": "dataset", "dataset": new.to_string(), "node": node,
+                           "mountpoint": req.params().mountpoint.as_ref().map(|m| m.as_str())});
+        let Some(parent) = new.parent() else {
+            return Err(HlError::InvalidInput {
+                message: format!("{new} is a pool's root dataset; it cannot be created"),
+            });
+        };
+        let mut candidates =
+            self.dataset_candidates(principal, op, node, &new.to_string(), &named)?;
+        if let (Principal::Grant(g), Some(nodes)) = (principal, candidates.as_mut()) {
+            grant_create_check(&g.spec, op, &req, nodes)
+                .map_err(|why| self.refuse(op, named.clone(), why))?;
+        }
+        let (parent, mgr, node) = self
+            .zfs_lookup_with(principal, op, &parent, node, candidates, &named)
+            .await?;
+        let leaf = new
+            .components()
+            .last()
+            .expect("a dataset name has components");
+        let would_be =
+            DatasetName::parse(&format!("{parent}/{leaf}")).map_err(|e| HlError::InvalidInput {
+                message: e.to_string(),
+            })?;
+        self.authorize(
+            principal,
+            op,
+            NewZfsDataset {
+                would_be,
+                req,
+                mgr,
+                node,
+            },
+        )
+    }
+
+    /// [`Self::zfs_lookup`] with the candidates already computed.
+    async fn zfs_lookup_with(
+        &self,
+        principal: &Principal,
+        op: &str,
+        name: &DatasetName,
+        node: Option<&str>,
+        candidates: Option<BTreeSet<String>>,
+        named: &Value,
+    ) -> Result<(DatasetName, ZfsManager, String), HlError> {
+        let inv = self.load_inventory().await?;
+        let found = self
+            .zfs_node(op, &inv, node, name.pool(), candidates.as_ref(), named)
+            .await?;
+        let entry = inv.get(&found).ok_or_else(|| HlError::UnknownNode {
+            node: found.clone(),
+        });
+        let entry = self.conceal(principal, op, named, entry)?;
+        let mgr = resolve::zfs_manager_for(entry, &self.runner, &self.cfg.deploy_user).await?;
+        let listed = resolve::lookup_dataset(&mgr, &found, name).await;
+        let listed = self.conceal(principal, op, named, listed)?;
+        Ok((listed, mgr, found))
+    }
+}
+
+/// The properties a grant may set, on a create or with `homelab_dataset_set`:
+/// those that change only how the dataset itself stores data or what it may
+/// take. Never a reservation (space taken from everything else in the pool),
+/// a user property (which other tooling acts on), or anything that places or
+/// shares the dataset (`mountpoint` is its own argument, checked against the
+/// grant's rules; `sharenfs`/`sharesmb` are not settable at all).
+pub(crate) const GRANT_SETTABLE_PROPS: &[&str] = &[
+    "compression",
+    "recordsize",
+    "atime",
+    "relatime",
+    "quota",
+    "refquota",
+    "xattr",
+    "acltype",
+];
+
+/// Whether a grant may set `prop` ([`GRANT_SETTABLE_PROPS`]).
+pub(crate) fn grant_may_set(prop: &SetProp) -> bool {
+    matches!(prop, SetProp::Native(_)) && GRANT_SETTABLE_PROPS.contains(&prop.as_str())
+}
+
+/// What a grant's create must also satisfy, by name, before anything is
+/// asked: every property is one a grant may set, and a mountpoint, when the
+/// call names one, is covered on the candidate node by a rule listing `op`
+/// (a node rule, or a path rule not tied to a project). `nodes` is narrowed
+/// to the candidates that cover the mountpoint.
+fn grant_create_check(
+    spec: &grants::GrantSpec,
+    op: &str,
+    req: &CreateRequest,
+    nodes: &mut BTreeSet<String>,
+) -> Result<(), String> {
+    let params = req.params();
+    if let Some(p) = params.props.keys().find(|p| !grant_may_set(p)) {
+        return Err(format!(
+            "property {} is not settable by a grant",
+            p.as_str()
+        ));
+    }
+    if let Some(mp) = &params.mountpoint {
+        nodes.retain(|n| {
+            spec.allows(
+                op,
+                &OpTarget::Mountpoint {
+                    node: n.clone(),
+                    path: mp.as_str().to_string(),
+                },
+            )
+        });
+        if nodes.is_empty() {
+            return Err(format!("no rule covers mountpoint {}", mp.as_str()));
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Acting: every grantable tool's action, behind its witness
+// ---------------------------------------------------------------------------
+
+impl HomelabServer {
+    // ---- compose -----------------------------------------------------------
+
+    /// Run `cmd` on the authorized project (only on `services` of it, when
+    /// any are named): the project's one result, keyed as the scheduler
+    /// keys it, with the node it ran on.
+    pub(crate) async fn compose_run(
+        &self,
+        inv: &Inventory,
+        auth: &Authorized<Project>,
+        services: Vec<String>,
+        cmd: hlctrl_compose::model::ComposeCmd,
+    ) -> Result<ComposeRun, HlError> {
+        let m = &auth.0;
+        let entry = node_entry(inv, &m.node)?;
+        let target = hlctrl_compose::model::ComposeTarget::new(
+            &m.node,
+            &m.project,
+            &entry.ssh_host,
+            &self.cfg.deploy_user,
+            &m.compose_path,
+        )
+        .with_services(services);
+        let (node, key) = (target.node.clone(), target.key.clone());
+        let graph = crate::single_target_graph(&key);
+        let (tx, _rx) = tokio::sync::mpsc::channel::<hlctrl_compose::event::RunEvent>(256);
+        let results = self
+            .scheduler
+            .run(
+                std::sync::Arc::clone(&self.runner),
+                vec![target],
+                cmd,
+                &graph,
+                tx,
+            )
+            .await;
+        Ok(ComposeRun { node, key, results })
+    }
+
+    // ---- logs --------------------------------------------------------------
+
+    pub(crate) async fn read_logs(
+        &self,
+        inv: &Inventory,
+        auth: Authorized<Container>,
+        query: LogsQuery,
+    ) -> Result<hlctrl_core::types::LogsResult, HlError> {
+        auth.require("logs.read")?;
+        logs_of(self.runner.as_ref(), inv, &self.cfg, auth.subject.0, query).await
+    }
+
+    // ---- files -------------------------------------------------------------
+
+    pub(crate) async fn list_dir_of(
+        &self,
+        auth: &Authorized<ResolvedFile>,
+        depth: Option<u32>,
+    ) -> Result<hlctrl_core::files::model::ListResult, HlError> {
+        auth.require("file.list")?;
+        list_dir(self.runner.as_ref(), auth, depth).await
+    }
+
+    pub(crate) async fn read_file_of(
+        &self,
+        auth: &Authorized<ResolvedFile>,
+    ) -> Result<hlctrl_core::files::model::ReadResult, HlError> {
+        auth.require("file.read")?;
+        read_file(self.runner.as_ref(), auth).await
+    }
+
+    pub(crate) async fn prepare_edit_of(
+        &self,
+        auth: &Authorized<ResolvedFile>,
+        read_sha256: &str,
+        edit: &FileEdit,
+    ) -> Result<PreparedEdit, HlError> {
+        auth.require("file.edit")?;
+        prepare_edit(self.runner.as_ref(), auth, read_sha256, edit).await
+    }
+
+    pub(crate) async fn read_fresh_of(
+        &self,
+        auth: &Authorized<ResolvedFile>,
+        read_sha256: &str,
+    ) -> Result<String, HlError> {
+        auth.require("file.write")?;
+        read_fresh(self.runner.as_ref(), auth, read_sha256).await
+    }
+
+    /// Write the authorized file (`file.edit` or `file.write`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn write_file_of(
+        &self,
+        inv: &Inventory,
+        auth: &Authorized<ResolvedFile>,
+        expect: Precondition<'_>,
+        after: &str,
+        attrs: &AttrRequest,
+        holder: Holder,
+    ) -> Result<WriteOutcome, HlError> {
+        if auth.op() != "file.edit" {
+            auth.require("file.write")?;
+        }
+        let entry = node_entry(inv, &auth.node)?;
+        write_file(
+            self.runner.as_ref(),
+            entry,
+            auth,
+            expect,
+            after,
+            attrs,
+            holder,
+        )
+        .await
+    }
+
+    pub(crate) async fn set_attrs_of(
+        &self,
+        auth: &Authorized<ResolvedFile>,
+        attrs: &AttrRequest,
+    ) -> Result<hlctrl_core::files::attrs::Attrs, HlError> {
+        auth.require("file.attrs")?;
+        set_attrs(self.runner.as_ref(), auth, attrs).await
+    }
+
+    pub(crate) async fn remove_file_of(
+        &self,
+        inv: &Inventory,
+        auth: &Authorized<ResolvedFile>,
+        expect: hlctrl_core::priv_client::proto::types::RemoveExpect,
+        holder: Holder,
+    ) -> Result<file_remove::Change, HlError> {
+        auth.require("file.remove")?;
+        let entry = node_entry(inv, &auth.node)?;
+        file_remove::remove_file(self.runner.as_ref(), entry, auth, expect, holder).await
+    }
+
+    pub(crate) async fn remove_dir_of(
+        &self,
+        inv: &Inventory,
+        auth: &Authorized<ResolvedFile>,
+        holder: Holder,
+    ) -> Result<file_remove::Change, HlError> {
+        auth.require("dir.remove")?;
+        let entry = node_entry(inv, &auth.node)?;
+        file_remove::remove_dir(self.runner.as_ref(), entry, auth, holder).await
+    }
+
+    pub(crate) async fn rename_file_of(
+        &self,
+        inv: &Inventory,
+        from: &Authorized<ResolvedFile>,
+        to: &Authorized<ResolvedFile>,
+        holder: Holder,
+    ) -> Result<file_remove::Change, HlError> {
+        from.require("file.rename")?;
+        to.require("file.rename")?;
+        let entry = node_entry(inv, &from.node)?;
+        file_remove::rename_file(self.runner.as_ref(), entry, from, to, holder).await
+    }
+
+    // ---- secrets -----------------------------------------------------------
+
+    pub(crate) async fn list_secrets_of(
+        &self,
+        inv: &Inventory,
+        auth: Authorized<Project>,
+    ) -> Result<hlctrl_core::files::model::SecretListResult, HlError> {
+        auth.require("secret.list")?;
+        let runner: &dyn SshRunner = self.runner.as_ref();
+        let dir = resolve_dir_matched(runner, inv, &self.cfg, auth.subject.0, None).await?;
+        list_secrets(runner, dir).await
+    }
+
+    pub(crate) async fn secret_set_of(
+        &self,
+        inv: &Inventory,
+        auth: Authorized<Project>,
+        req: SecretWrite<'_>,
+    ) -> Result<hlctrl_core::files::secrets::SecretWritten, HlError> {
+        auth.require("secret.set")?;
+        secret_set_matched(self.runner.as_ref(), inv, &self.cfg, auth.subject.0, req).await
+    }
+
+    // ---- datasets ----------------------------------------------------------
+
+    pub(crate) async fn dataset_preflight_of(
+        &self,
+        auth: &Authorized<ZfsDataset>,
+    ) -> Result<hlctrl_core::fs::destroy::DestroyPreflight, HlError> {
+        auth.require("dataset.destroy_preflight")?;
+        Ok(auth.mgr.dataset_destroy_preflight(&auth.name).await?)
+    }
+
+    pub(crate) async fn dataset_destroy_of(
+        &self,
+        auth: Authorized<ZfsDataset>,
+        opts: &DestroyOptions,
+        holder: Holder,
+        observer: std::sync::Arc<dyn hlctrl_core::fs::observer::FsObserver>,
+    ) -> Result<
+        Result<hlctrl_core::fs::destroy::DestroyOutcome, hlctrl_core::fs::destroy::DestroyError>,
+        HlError,
+    > {
+        auth.require("dataset.destroy")?;
+        let ZfsDataset { name, mgr, .. } = auth.subject;
+        let mgr = mgr.with_observer(observer).with_lock_holder(holder);
+        Ok(mgr.destroy_dataset(&name, opts).await)
+    }
+
+    pub(crate) async fn dataset_create_of(
+        &self,
+        auth: &Authorized<NewZfsDataset>,
+    ) -> Result<hlctrl_core::priv_client::proto::zfs_ops::ZfsCreateResult, HlError> {
+        auth.require("dataset.create")?;
+        auth.mgr.create_dataset(&auth.req).await
+    }
+
+    pub(crate) async fn dataset_set_of(
+        &self,
+        auth: &Authorized<ZfsDataset>,
+        prop: SetProp,
+        value: String,
+    ) -> Result<hlctrl_core::priv_client::proto::zfs_ops::PropChangeResult, HlError> {
+        auth.require("dataset.set")?;
+        auth.mgr
+            .set_property(&Dataset::from(auth.name.clone()), prop, value)
+            .await
+    }
+
+    pub(crate) async fn dataset_inherit_of(
+        &self,
+        auth: &Authorized<ZfsDataset>,
+        prop: SetProp,
+    ) -> Result<hlctrl_core::priv_client::proto::zfs_ops::PropChangeResult, HlError> {
+        auth.require("dataset.inherit")?;
+        auth.mgr
+            .inherit_property(&Dataset::from(auth.name.clone()), prop)
+            .await
+    }
+
+    pub(crate) async fn dataset_share_of(
+        &self,
+        auth: &Authorized<ZfsDataset>,
+    ) -> Result<hlctrl_core::priv_client::proto::zfs_ops::ZfsShareResult, HlError> {
+        auth.require("dataset.share")?;
+        auth.mgr
+            .share_dataset(&Dataset::from(auth.name.clone()))
+            .await
+    }
+
+    pub(crate) async fn dataset_rollback_of(
+        &self,
+        auth: &Authorized<ZfsSnapshot>,
+        destroy_later: bool,
+    ) -> Result<hlctrl_core::priv_client::proto::zfs_ops::ZfsRollbackResult, HlError> {
+        auth.require("dataset.rollback")?;
+        auth.mgr.rollback_to(&auth.snapshot, destroy_later).await
+    }
+
+    pub(crate) async fn snapshot_destroy_of(
+        &self,
+        auth: &Authorized<ZfsSnapshot>,
+    ) -> Result<(), HlError> {
+        auth.require("snapshot.destroy")?;
+        auth.mgr.destroy_snapshot(&auth.snapshot).await.map(|_| ())
+    }
+
+    // ---- node operations ---------------------------------------------------
+
+    pub(crate) async fn docker_image_ls_on(
+        &self,
+        auth: &Authorized<Node>,
+    ) -> Result<Vec<hlctrl_core::priv_client::proto::docker_ops::ImageRow>, HlError> {
+        auth.require("docker.image_ls")?;
+        let inv = self.load_inventory().await?;
+        node_ops::docker_image_ls(self.runner.as_ref(), &inv, &self.cfg.deploy_user, &auth.0).await
+    }
+
+    pub(crate) async fn docker_df_on(
+        &self,
+        auth: &Authorized<Node>,
+    ) -> Result<hlctrl_core::priv_client::proto::docker_ops::DfResult, HlError> {
+        auth.require("docker.df")?;
+        let inv = self.load_inventory().await?;
+        node_ops::docker_df(self.runner.as_ref(), &inv, &self.cfg.deploy_user, &auth.0).await
+    }
+
+    pub(crate) async fn docker_image_prune_on(
+        &self,
+        auth: &Authorized<Node>,
+        mode: hlctrl_core::priv_client::proto::docker_ops::PruneMode,
+    ) -> Result<hlctrl_core::priv_client::proto::docker_ops::ImagePruneResult, HlError> {
+        auth.require("docker.image_prune")?;
+        let inv = self.load_inventory().await?;
+        node_ops::docker_image_prune(
+            self.runner.as_ref(),
+            &inv,
+            &self.cfg.deploy_user,
+            &auth.0,
+            mode,
+        )
+        .await
+    }
+
+    pub(crate) async fn lock_status_on(
+        &self,
+        auth: &Authorized<Node>,
+        filter: Option<Vec<hlctrl_core::priv_client::proto::ops::LockRef>>,
+    ) -> Result<Vec<node_ops::HeldLock>, HlError> {
+        auth.require("lock.status")?;
+        let inv = self.load_inventory().await?;
+        node_ops::lock_status(
+            self.runner.as_ref(),
+            &inv,
+            &self.cfg.deploy_user,
+            &auth.0,
+            filter,
+        )
+        .await
+    }
+
+    // ---- the changelog -----------------------------------------------------
+
+    pub(crate) async fn changelog_list_of(
+        &self,
+        auth: &Authorized<Global>,
+        filter: &ChangelogFilter,
+    ) -> Result<hlctrl_core::types::ChangelogListResult, HlError> {
+        auth.require("changelog.list")?;
+        let _guard = self.state_guard.read().await;
+        changelog_list(&self.cfg, filter)
+    }
+
+    pub(crate) async fn changelog_show_of(
+        &self,
+        auth: &Authorized<Global>,
+        file: &str,
+    ) -> Result<String, HlError> {
+        auth.require("changelog.show")?;
+        let _guard = self.state_guard.read().await;
+        changelog_show(&self.cfg, file)
+    }
+
+    pub(crate) async fn changelog_add_of(
+        &self,
+        auth: &Authorized<Global>,
+        params: ChangelogAddParams,
+    ) -> Result<hlctrl_core::types::ChangelogAddResult, HlError> {
+        auth.require("changelog.add")?;
+        // WRITE guard: the landing path does not mutate the local checkout
+        // (the commit is built out of tree), but the guard still serialises
+        // its `git fetch` against the webhook's `git pull`.
+        let _guard = self.state_guard.write().await;
+        let inv = Inventory::load(&self.cfg.inventory_path())?;
+        let git = GitRepo::new(&self.cfg.state_root);
+        changelog_add(&self.cfg, &inv, &git, params).await
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Listing: every list tool's items, through its gate
+// ---------------------------------------------------------------------------
+
+impl HomelabServer {
+    /// `homelab_which`: the containers matching `service` that the gate
+    /// keeps. A grant names a node it has a `service.which` rule on, or is
+    /// refused; it is asked of those nodes only.
+    pub(crate) async fn which_listed(
+        &self,
+        gate: &ListGate,
+        service: &str,
+        node: Option<&str>,
+    ) -> Result<hlctrl_core::types::WhichResult, HlError> {
+        let principal = gate.principal();
+        let named = json!({"kind": "service", "service": service, "node": node});
+        let scope = self.list_scope(gate, node, &named)?;
+        let inv = self.load_inventory().await?;
+        let found = discovery::which_scoped(
+            self.runner.as_ref(),
+            &inv,
+            &self.cfg,
+            service,
+            node,
+            principal.name_match(),
+            &|n| scope.as_ref().is_none_or(|s| s.contains(n)),
+        )
+        .await;
+        let mut found = self.conceal(principal, gate.op, &named, found)?;
+        found.matches.retain(|m| gate.keep(&container_of(m)));
+        Ok(found)
+    }
+
+    /// `homelab_status`, with the containers the gate keeps.
+    pub(crate) async fn status_listed(
+        &self,
+        gate: &ListGate,
+        node: Option<&str>,
+        match_name: Option<&str>,
+        all: bool,
+    ) -> Result<hlctrl_core::types::StatusResult, HlError> {
+        let principal = gate.principal();
+        let named = json!({"kind": "status", "node": node, "match": match_name});
+        let scope = self.list_scope(gate, node, &named)?;
+        let inv = self.load_inventory().await?;
+        let op = gate.op;
+        let result = discovery::status_with(
+            self.runner.as_ref(),
+            &inv,
+            &self.cfg,
+            node,
+            match_name,
+            all,
+            StatusScope {
+                mode: principal.name_match(),
+                node: &|n| scope.as_ref().is_none_or(|s| s.contains(n)),
+                container: &|n, row| {
+                    gate.keep(&OpTarget::Container {
+                        node: n.to_string(),
+                        project: discovery::resolved_project(row),
+                        container: row.name.clone(),
+                    })
+                },
+            },
+        )
+        .await;
+        self.conceal(principal, op, &named, result)
+    }
+
+    /// `homelab_nodes`: the inventory's nodes the gate keeps.
+    pub(crate) async fn nodes_listed(
+        &self,
+        gate: &ListGate,
+        node: Option<&str>,
+        enabled_only: bool,
+    ) -> Result<hlctrl_core::types::NodesResult, HlError> {
+        // A grant naming a node no rule names is refused, the same whether
+        // the inventory has it or not.
+        self.list_scope(gate, node, &json!({"kind": "node", "node": node}))?;
+        let _guard = self.state_guard.read().await;
+        let inv = Inventory::load(&self.cfg.inventory_path())?;
+        let mut result = inv.as_nodes_result(enabled_only);
+        if let Some(name) = node {
+            result.nodes.retain(|n| n.name == name);
+        }
+        result.nodes.retain(|n| {
+            gate.keep(&OpTarget::Node {
+                node: n.name.clone(),
+            })
+        });
+        Ok(result)
+    }
+
+    /// `homelab_check`: the compose projects of `service` the gate keeps,
+    /// checked. A grant that keeps none is refused like any call outside its
+    /// scope; an operator with no match is `not_found`.
+    pub(crate) async fn check_listed(
+        &self,
+        gate: &ListGate,
+        service: &str,
+        node: Option<&str>,
+        registry: bool,
+    ) -> Result<Vec<Result<hlctrl_compose::checker::ProjectCheck, HlError>>, HlError> {
+        let principal = gate.principal();
+        let op = gate.op;
+        let named = json!({"kind": "service", "service": service, "node": node});
+        let scope = self.list_scope(gate, node, &named)?;
+        let targets = {
+            // The inventory is read under the data guard, which is released
+            // before any node is asked.
+            let inv = self.load_inventory().await?;
+            let found = discovery::which_scoped(
+                self.runner.as_ref(),
+                &inv,
+                &self.cfg,
+                service,
+                node,
+                principal.name_match(),
+                &|n| scope.as_ref().is_none_or(|s| s.contains(n)),
+            )
+            .await;
+            let mut found = self.conceal(principal, op, &named, found)?;
+            found.matches.retain(|m| gate.keep(&project_of(m)));
+            if found.matches.is_empty() {
+                return Err(match principal {
+                    Principal::Grant(_) => self.refuse(op, named, "no project in scope matches"),
+                    Principal::Operator { .. } => HlError::NotFound {
+                        data: Default::default(),
+                        message: format!("service '{service}' not found on any node"),
+                    },
+                });
+            }
+            // Unlike the write path this does NOT reject an ambiguous match:
+            // checking every node a service runs on is a sensible read, and
+            // each result carries its own `node`/`key`.
+            crate::build_check_targets(&found.matches, &inv, &self.cfg.deploy_user)?
+        };
+        Ok(hlctrl_compose::checker::check_targets(
+            std::sync::Arc::clone(&self.runner),
+            targets,
+            registry,
+        )
+        .await)
+    }
+
+    /// `homelab_dataset_list` on `node` (or the node `pool` is on). A grant's
+    /// call is checked by name first: a node one of its `dataset.list` rules
+    /// names, or a pool one of them could cover; then the node is listed.
+    /// A rule covering the node shows everything on it; a grant with only
+    /// dataset rules there sees only the datasets they cover, grouped by
+    /// pool with the pool's name alone: no pool sizes, health or hidden
+    /// counts. For such a grant `depth` counts from each covered prefix
+    /// (the prefix is level 0), not from the pool.
+    pub(crate) async fn dataset_listing(
+        &self,
+        gate: &ListGate,
+        node: Option<&str>,
+        pool: Option<&str>,
+        depth: u32,
+    ) -> Result<Value, HlError> {
+        let principal = gate.principal();
+        let op = gate.op;
+        let named = json!({"kind": "dataset_list", "node": node, "pool": pool});
+        let candidates: BTreeSet<String> = match gate.grant() {
+            None => BTreeSet::new(),
+            Some(g) => {
+                let nodes: BTreeSet<String> = match (node, pool) {
+                    (_, Some(pool)) => g.spec.pool_nodes(op, node, pool),
+                    (Some(n), None) => g
+                        .spec
+                        .nodes_for(op)
+                        .into_iter()
+                        .filter(|x| *x == n)
+                        .collect(),
+                    (None, None) => BTreeSet::new(),
+                }
+                .into_iter()
+                .map(str::to_string)
+                .collect();
+                if nodes.is_empty() {
+                    return Err(self.refuse(op, named, "no rule could cover the node or pool"));
+                }
+                nodes
+            }
+        };
+        let inv = self.load_inventory().await?;
+        let target_node = match (node, pool) {
+            (Some(n), _) => n.to_string(),
+            (None, Some(pool)) => match principal {
+                Principal::Operator { .. } => {
+                    resolve::resolve_node_for_pool(&inv, &self.runner, &self.cfg.deploy_user, pool)
+                        .await?
+                }
+                Principal::Grant(_) => {
+                    self.zfs_node(op, &inv, None, pool, Some(&candidates), &named)
+                        .await?
+                }
+            },
+            (None, None) => {
+                return Err(HlError::InvalidInput {
+                    message: "at least one of node, pool must be supplied".to_string(),
+                });
+            }
+        };
+        let node_wide = match gate.grant() {
+            None => true,
+            Some(g) => g.spec.covers_node(op, &target_node),
+        };
+        // A grant with only dataset rules on the node counts `depth` from
+        // each covered prefix, so the pool is listed deep enough to reach
+        // them; the filter below keeps what is within `depth` of one.
+        let prefixes: Vec<grants::DatasetPrefix> = match gate.grant() {
+            Some(g) if !node_wide => g
+                .spec
+                .dataset_prefixes(op, &target_node)
+                .into_iter()
+                .filter(|p| pool.is_none_or(|pool| p.pool() == pool))
+                .cloned()
+                .collect(),
+            _ => Vec::new(),
+        };
+        let list_depth = grant_list_depth(&prefixes, depth);
+
+        let report = report::build_storage_report(
+            std::sync::Arc::clone(&self.runner),
+            &inv,
+            &self.cfg,
+            Some(&target_node),
+            list_depth,
+        )
+        .await;
+        let mut volume = self
+            .conceal(principal, op, &named, report)?
+            .volumes
+            .into_iter()
+            .next()
+            .expect("build_storage_report with Some(node) returns exactly one volume on success");
+
+        // A per-node failure is carried per node by the report builder; with
+        // a single targeted node it is this call's error.
+        if let report::NodeVolumesResult::Error { message } = &volume.result {
+            return Err(HlError::Fs(message.clone()));
+        }
+
+        if let Some(pool) = pool {
+            match &mut volume.result {
+                // `hidden_pools` is left exactly as the report computed it:
+                // narrowing to one pool must not rewrite the count of what
+                // the guard hid from the node's full listing.
+                report::NodeVolumesResult::Zfs { pools, .. } => {
+                    let Some(idx) = pools.iter().position(|pr| pr.name == pool) else {
+                        let missing = Err(HlError::NotFound {
+                            data: Default::default(),
+                            message: format!("node {target_node:?} has no pool named {pool:?}"),
+                        });
+                        return self.conceal(principal, op, &named, missing);
+                    };
+                    let matched = pools.swap_remove(idx);
+                    *pools = vec![matched];
+                }
+                report::NodeVolumesResult::Btrfs { .. } => {
+                    return Err(HlError::InvalidInput {
+                        message: format!(
+                            "node {target_node:?} is btrfs-backed; pool has no meaning there \
+                             (btrfs has no pool concept) — omit pool"
+                        ),
+                    });
+                }
+                report::NodeVolumesResult::Error { .. } => {
+                    unreachable!("handled above before the pool-filter match is reached")
+                }
+            }
+        }
+
+        if node_wide {
+            gate.keep(&OpTarget::Node {
+                node: target_node.clone(),
+            });
+            return Ok(serde_json::to_value(&volume).unwrap_or_else(|_| json!({})));
+        }
+        match &volume.result {
+            report::NodeVolumesResult::Zfs { pools, .. } => {
+                let pools: Vec<Value> = pools
+                    .iter()
+                    .filter_map(|p| {
+                        let datasets: Vec<&report::ZfsDatasetReport> = p
+                            .datasets
+                            .iter()
+                            .filter(|d| match depth_below_prefix(&prefixes, &d.name) {
+                                Some(below) if below > depth => false,
+                                _ => gate.keep(&dataset_of(&target_node, &d.name)),
+                            })
+                            .collect();
+                        (!datasets.is_empty())
+                            .then(|| json!({"name": p.name, "datasets": datasets}))
+                    })
+                    .collect();
+                Ok(json!({
+                    "node": volume.node,
+                    "backend": volume.backend,
+                    "status": "zfs",
+                    "pools": pools,
+                }))
+            }
+            // A dataset rule names a ZFS dataset; a btrfs node's listing
+            // needs a rule covering the node.
+            report::NodeVolumesResult::Btrfs { .. } => Err(self.refuse(
+                op,
+                json!({"kind": "node", "node": target_node}),
+                "a btrfs listing needs a node rule",
+            )),
+            report::NodeVolumesResult::Error { .. } => {
+                unreachable!("handled above before the grant filter is reached")
+            }
+        }
+    }
+
+    /// The nodes a grant's list call may ask: those its rules list the op
+    /// on; a `node` outside them refuses the call before anything is asked.
+    /// `None` (every node) for an operator.
+    fn list_scope(
+        &self,
+        gate: &ListGate,
+        node: Option<&str>,
+        named: &Value,
+    ) -> Result<Option<BTreeSet<String>>, HlError> {
+        let Some(g) = gate.grant() else {
+            return Ok(None);
+        };
+        let nodes: BTreeSet<String> = g
+            .spec
+            .nodes_for(gate.op)
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        if node.is_some_and(|n| !nodes.contains(n)) {
+            return Err(self.refuse(gate.op, named.clone(), "no rule lists the op on that node"));
+        }
+        Ok(Some(nodes))
+    }
+}
+
+/// What [`HomelabServer::compose_run`] ran: the node, the scheduler key and
+/// the results.
+pub(crate) struct ComposeRun {
+    pub node: String,
+    pub key: String,
+    pub results: Vec<hlctrl_compose::event::ComposeResult>,
+}
+
+/// The inventory entry of `node`, which the call resolved to: a miss means
+/// the inventory changed under the call.
+fn node_entry<'a>(
+    inv: &'a Inventory,
+    node: &str,
+) -> Result<&'a hlctrl_core::inventory::NodeEntry, HlError> {
+    inv.get(node).ok_or_else(|| HlError::UnknownNode {
+        node: node.to_string(),
+    })
+}

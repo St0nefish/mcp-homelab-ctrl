@@ -1,0 +1,2688 @@
+//! Scoped grants: a list of operations × targets, with an expiry or none,
+//! carried by an opaque bearer token. A grant without an expiry lasts until it
+//! is revoked.
+//!
+//! A [`GrantSpec`] is a list of [`AllowRule`]s. Each rule pairs one or more
+//! [`OpKey`]s (the `category.action` namespace of `policy.rs`) with exactly one
+//! [`Target`]. Every name in a spec is exact: wildcard characters are rejected,
+//! never expanded, and every value is parsed into a validated newtype when the
+//! spec is deserialized, so an invalid spec fails as a whole.
+//!
+//! A call is authorized against what its arguments resolved to, never against
+//! the caller's strings: [`GrantSpec::allows`] takes an op key and an
+//! [`OpTarget`] and asks whether any rule lists the op and its target
+//! [covers](Target::covers) the resolved one.
+//!
+//! A spec may also carry an `approval` map, tool name to [`Approval`], that
+//! overrides whether `tools/list` advertises the tool to this grant with
+//! `_meta["anthropic/requiresUserInteraction"]`. Every key must be a tool of
+//! `ops::TOOL_OPS` the grant can call; anything else fails the whole spec.
+//!
+//! A token is `hlg_` followed by 32 random bytes in lowercase hex. Only its
+//! SHA-256 is stored; the token itself exists once, in the [`MintedGrant`]
+//! returned by [`GrantStore::create`]. [`GrantStore::verify`] checks expiry and
+//! revocation, and reads the spec, on every call; [`GrantStore::lookup`] finds
+//! a token's grant whatever its status, for the sidecar's liveness answer.
+//! [`Grant`], as returned by list and show, carries no token material.
+//!
+//! [`GrantStore::update`] replaces an active grant's whole spec in place,
+//! compare-and-swap on [`Grant::spec_hash`], the SHA-256 of the stored spec
+//! JSON ([`spec_sha256`]).
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::Arc;
+
+use chrono::{DateTime, Utc};
+use hlctrl_core::op_target::OpTarget;
+use hlctrl_core::priv_client::proto::zfs_ops::Dataset;
+use rusqlite::{OptionalExtension, Row, params};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::store::{Store, StoreError};
+
+/// Prefix of every grant token.
+pub const TOKEN_PREFIX: &str = "hlg_";
+/// Random bytes in a grant token.
+const TOKEN_BYTES: usize = 32;
+/// Prefix of every grant id.
+const ID_PREFIX: &str = "grt_";
+/// Random bytes in a grant id.
+const ID_BYTES: usize = 8;
+/// Upper bound on any name or path in a spec.
+const MAX_NAME_LEN: usize = 255;
+const MAX_PATH_LEN: usize = 4096;
+const MAX_LABEL_LEN: usize = 128;
+
+/// Op keys that no grant may carry: secret writes and the administration of
+/// grants and the audit log stay with the operator. The `sandbox` category is
+/// reserved the same way, so no grant can ever carry a sandbox lifecycle op.
+const UNGRANTABLE_OPS: &[&str] = &["secret.set"];
+const UNGRANTABLE_CATEGORIES: &[&str] = &["grant", "sandbox", "audit"];
+
+// ---------------------------------------------------------------------------
+// Validation errors
+// ---------------------------------------------------------------------------
+
+/// Why a value in a grant spec (or a grant argument) was rejected.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum InvalidGrant {
+    #[error("{kind} {value:?} contains the wildcard character {ch:?}; names must be exact")]
+    Wildcard {
+        kind: &'static str,
+        value: String,
+        ch: char,
+    },
+    #[error("{kind} {value:?} is invalid: {why}")]
+    Malformed {
+        kind: &'static str,
+        value: String,
+        why: &'static str,
+    },
+    #[error("op {op:?} cannot be granted")]
+    Ungrantable { op: String },
+    #[error("a grant spec needs at least one allow rule")]
+    NoRules,
+    #[error("allow rule {index} lists no ops")]
+    NoOps { index: usize },
+    #[error("allow rule {index} lists op {op:?}, which no tool performs")]
+    UnknownOp { index: usize, op: String },
+    #[error(
+        "allow rule {index} lists op {op:?}, but tool {tool} acts on {acts_on}, which a \
+         {rule_kind} target never covers"
+    )]
+    OpTargetMismatch {
+        index: usize,
+        op: String,
+        tool: &'static str,
+        acts_on: &'static str,
+        rule_kind: &'static str,
+    },
+    #[error("approval names {tool:?}, which is not a tool")]
+    UnknownTool { tool: String },
+    #[error("approval names {tool:?}, which this grant cannot call")]
+    ApprovalForHiddenTool { tool: String },
+}
+
+fn malformed(kind: &'static str, value: &str, why: &'static str) -> InvalidGrant {
+    InvalidGrant::Malformed {
+        kind,
+        value: value.to_string(),
+        why,
+    }
+}
+
+fn reject_wildcards(kind: &'static str, value: &str) -> Result<(), InvalidGrant> {
+    match value.chars().find(|c| matches!(c, '*' | '?' | '[')) {
+        Some(ch) => Err(InvalidGrant::Wildcard {
+            kind,
+            value: value.to_string(),
+            ch,
+        }),
+        None => Ok(()),
+    }
+}
+
+/// The rules shared by node, project and container names: non-empty, bounded,
+/// no wildcard, no `/`, no whitespace or control character, no leading `-`.
+fn validate_name(kind: &'static str, value: &str) -> Result<(), InvalidGrant> {
+    reject_wildcards(kind, value)?;
+    if value.is_empty() {
+        return Err(malformed(kind, value, "empty"));
+    }
+    if value.len() > MAX_NAME_LEN {
+        return Err(malformed(kind, value, "too long"));
+    }
+    if value.starts_with('-') {
+        return Err(malformed(kind, value, "starts with '-'"));
+    }
+    if value
+        .chars()
+        .any(|c| c == '/' || c.is_whitespace() || c.is_control())
+    {
+        return Err(malformed(
+            kind,
+            value,
+            "contains '/', whitespace or a control character",
+        ));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Validated newtypes
+// ---------------------------------------------------------------------------
+
+macro_rules! name_newtype {
+    ($(#[$doc:meta])* $name:ident, $kind:literal) => {
+        $(#[$doc])*
+        #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+        #[serde(try_from = "String", into = "String")]
+        pub struct $name(String);
+
+        impl $name {
+            pub fn parse(value: &str) -> Result<Self, InvalidGrant> {
+                validate_name($kind, value)?;
+                Ok(Self(value.to_string()))
+            }
+
+            pub fn as_str(&self) -> &str {
+                &self.0
+            }
+        }
+
+        impl TryFrom<String> for $name {
+            type Error = InvalidGrant;
+            fn try_from(value: String) -> Result<Self, InvalidGrant> {
+                validate_name($kind, &value)?;
+                Ok(Self(value))
+            }
+        }
+
+        impl From<$name> for String {
+            fn from(v: $name) -> String {
+                v.0
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(&self.0)
+            }
+        }
+    };
+}
+
+name_newtype!(
+    /// An inventory node name, exactly as the inventory spells it.
+    NodeName,
+    "node"
+);
+name_newtype!(
+    /// A compose project name.
+    ProjectName,
+    "project"
+);
+name_newtype!(
+    /// A container name.
+    ContainerName,
+    "container"
+);
+
+/// An operation key, `category.action` (e.g. `compose.restart`), each part
+/// `[a-z0-9_]+`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct OpKey(String);
+
+impl OpKey {
+    pub fn parse(value: &str) -> Result<Self, InvalidGrant> {
+        reject_wildcards("op", value)?;
+        let Some((category, action)) = value.split_once('.') else {
+            return Err(malformed("op", value, "expected category.action"));
+        };
+        let part_ok = |p: &str| {
+            !p.is_empty()
+                && p.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        };
+        if !part_ok(category) || !part_ok(action) {
+            return Err(malformed(
+                "op",
+                value,
+                "expected category.action, each [a-z0-9_]+",
+            ));
+        }
+        if UNGRANTABLE_OPS.contains(&value) || UNGRANTABLE_CATEGORIES.contains(&category) {
+            return Err(InvalidGrant::Ungrantable {
+                op: value.to_string(),
+            });
+        }
+        Ok(Self(value.to_string()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn category(&self) -> &str {
+        self.0.split_once('.').map_or(&self.0, |(c, _)| c)
+    }
+}
+
+impl TryFrom<String> for OpKey {
+    type Error = InvalidGrant;
+    fn try_from(value: String) -> Result<Self, InvalidGrant> {
+        Self::parse(&value)
+    }
+}
+
+impl From<OpKey> for String {
+    fn from(v: OpKey) -> String {
+        v.0
+    }
+}
+
+impl fmt::Display for OpKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// An absolute path in normal form: starts with `/`, no empty, `.` or `..`
+/// component, no trailing `/`, not `/` itself, no wildcard or control
+/// character. Matching is component-wise ([`GrantPath::covers`]).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct GrantPath(String);
+
+impl GrantPath {
+    pub fn parse(value: &str) -> Result<Self, InvalidGrant> {
+        const KIND: &str = "path";
+        reject_wildcards(KIND, value)?;
+        if value.len() > MAX_PATH_LEN {
+            return Err(malformed(KIND, value, "too long"));
+        }
+        if value.chars().any(char::is_control) {
+            return Err(malformed(KIND, value, "contains a control character"));
+        }
+        let Some(rest) = value.strip_prefix('/') else {
+            return Err(malformed(KIND, value, "not absolute"));
+        };
+        if rest.is_empty() {
+            return Err(malformed(
+                KIND,
+                value,
+                "the root directory cannot be granted",
+            ));
+        }
+        if rest
+            .split('/')
+            .any(|c| c.is_empty() || c == "." || c == "..")
+        {
+            return Err(malformed(
+                KIND,
+                value,
+                "not in normal form (empty, '.' or '..' component, or trailing '/')",
+            ));
+        }
+        Ok(Self(value.to_string()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Whether `path` is this path or lies beneath it, comparing whole
+    /// components: `/srv/app` covers `/srv/app` and `/srv/app/x`, never
+    /// `/srv/app2`.
+    pub fn covers(&self, path: &str) -> bool {
+        match path.strip_prefix(self.0.as_str()) {
+            Some("") => true,
+            Some(rest) => rest.starts_with('/'),
+            None => false,
+        }
+    }
+}
+
+impl TryFrom<String> for GrantPath {
+    type Error = InvalidGrant;
+    fn try_from(value: String) -> Result<Self, InvalidGrant> {
+        Self::parse(&value)
+    }
+}
+
+impl From<GrantPath> for String {
+    fn from(v: GrantPath) -> String {
+        v.0
+    }
+}
+
+impl fmt::Display for GrantPath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// A ZFS dataset name a `dataset` rule is scoped to, in the canonical
+/// spelling the node helper accepts (`hlctrl_priv`'s `Dataset`): relative,
+/// `/`-separated, no empty, `.` or `..` component, no leading or trailing
+/// `/`, each component in the ZFS character set and not starting with `-`.
+/// No wildcard character. Matching is component-wise and takes in
+/// descendants ([`DatasetPrefix::covers`]).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct DatasetPrefix(String);
+
+impl DatasetPrefix {
+    pub fn parse(value: &str) -> Result<Self, InvalidGrant> {
+        const KIND: &str = "dataset prefix";
+        reject_wildcards(KIND, value)?;
+        Dataset::parse(value).map_err(|_| {
+            malformed(
+                KIND,
+                value,
+                "not a canonical ZFS dataset name (relative, no empty, '.' or '..' component, \
+                 no leading or trailing '/', no component starting with '-')",
+            )
+        })?;
+        Ok(Self(value.to_string()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// The pool: the first component.
+    pub fn pool(&self) -> &str {
+        self.0.split('/').next().unwrap_or(&self.0)
+    }
+
+    /// Whether `dataset` is this dataset or one of its descendants, comparing
+    /// whole components: `scratch/test/devbox-a` covers `scratch/test/devbox-a`
+    /// and `scratch/test/devbox-a/data`, never `scratch/test/devbox-a2`.
+    pub fn covers(&self, dataset: &str) -> bool {
+        match dataset.strip_prefix(self.0.as_str()) {
+            Some("") => true,
+            Some(rest) => rest.starts_with('/'),
+            None => false,
+        }
+    }
+}
+
+impl TryFrom<String> for DatasetPrefix {
+    type Error = InvalidGrant;
+    fn try_from(value: String) -> Result<Self, InvalidGrant> {
+        Self::parse(&value)
+    }
+}
+
+impl From<DatasetPrefix> for String {
+    fn from(v: DatasetPrefix) -> String {
+        v.0
+    }
+}
+
+impl fmt::Display for DatasetPrefix {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// A human-readable grant label: 1 to 128 characters, no control character,
+/// no leading or trailing whitespace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct GrantLabel(String);
+
+impl GrantLabel {
+    pub fn parse(value: &str) -> Result<Self, InvalidGrant> {
+        const KIND: &str = "label";
+        if value.is_empty() {
+            return Err(malformed(KIND, value, "empty"));
+        }
+        if value.chars().count() > MAX_LABEL_LEN {
+            return Err(malformed(KIND, value, "too long"));
+        }
+        if value.chars().any(char::is_control) {
+            return Err(malformed(KIND, value, "contains a control character"));
+        }
+        if value.trim() != value {
+            return Err(malformed(KIND, value, "has leading or trailing whitespace"));
+        }
+        Ok(Self(value.to_string()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for GrantLabel {
+    type Error = InvalidGrant;
+    fn try_from(value: String) -> Result<Self, InvalidGrant> {
+        Self::parse(&value)
+    }
+}
+
+impl From<GrantLabel> for String {
+    fn from(v: GrantLabel) -> String {
+        v.0
+    }
+}
+
+/// A grant id, `grt_` + 16 lowercase hex characters.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct GrantId(String);
+
+impl GrantId {
+    pub fn parse(value: &str) -> Result<Self, InvalidGrant> {
+        let ok = value
+            .strip_prefix(ID_PREFIX)
+            .is_some_and(|h| h.len() == ID_BYTES * 2 && is_lower_hex(h));
+        if !ok {
+            return Err(malformed(
+                "grant id",
+                value,
+                "expected grt_ + 16 hex digits",
+            ));
+        }
+        Ok(Self(value.to_string()))
+    }
+
+    fn generate() -> Result<Self, GrantError> {
+        Ok(Self(format!("{ID_PREFIX}{}", random_hex::<ID_BYTES>()?)))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for GrantId {
+    type Error = InvalidGrant;
+    fn try_from(value: String) -> Result<Self, InvalidGrant> {
+        Self::parse(&value)
+    }
+}
+
+impl From<GrantId> for String {
+    fn from(v: GrantId) -> String {
+        v.0
+    }
+}
+
+impl fmt::Display for GrantId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+fn is_lower_hex(s: &str) -> bool {
+    s.bytes()
+        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn random_hex<const N: usize>() -> Result<String, GrantError> {
+    let mut bytes = [0u8; N];
+    getrandom::fill(&mut bytes).map_err(GrantError::Random)?;
+    Ok(hex::encode(bytes))
+}
+
+// ---------------------------------------------------------------------------
+// Spec
+// ---------------------------------------------------------------------------
+
+/// What an allow rule applies to. Exactly one kind per rule.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Target {
+    /// A compose project on a node.
+    Project {
+        node: NodeName,
+        project: ProjectName,
+    },
+    /// A container on a node.
+    Container {
+        node: NodeName,
+        container: ContainerName,
+    },
+    /// A path on a node (and everything beneath it), optionally within one
+    /// compose project.
+    Path {
+        node: NodeName,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<ProjectName>,
+        path: GrantPath,
+    },
+    /// A ZFS dataset on a node and its descendants.
+    Dataset {
+        node: NodeName,
+        prefix: DatasetPrefix,
+    },
+    /// An inventory node.
+    Node { node: NodeName },
+    /// Not tied to any node (changelog reads, infra issues). A struct variant
+    /// rather than a unit one so that `deny_unknown_fields` applies to it and
+    /// a stray field (`{"kind": "global", "node": ...}`) is refused.
+    Global {},
+}
+
+/// One allow rule: these ops on this target.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AllowRule {
+    pub ops: Vec<OpKey>,
+    pub target: Target,
+}
+
+/// Whether a tool is advertised to a grant as needing the user's approval
+/// (`_meta["anthropic/requiresUserInteraction"]`). The flag is honoured by
+/// the client; the server only advertises it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Approval {
+    /// Advertise the flag, whatever the tool's default.
+    Required,
+    /// Advertise no flag, whatever the tool's default.
+    NotRequired,
+}
+
+/// A grant's permissions. Construct through [`GrantSpec::new`] (and
+/// [`GrantSpec::with_approval`]) or by deserializing, all of which validate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "RawSpec")]
+pub struct GrantSpec {
+    allow: Vec<AllowRule>,
+    /// Per-tool approval overrides; keys are tools this grant can call.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    approval: BTreeMap<String, Approval>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSpec {
+    allow: Vec<AllowRule>,
+    #[serde(default)]
+    approval: BTreeMap<String, Approval>,
+}
+
+impl TryFrom<RawSpec> for GrantSpec {
+    type Error = InvalidGrant;
+    fn try_from(raw: RawSpec) -> Result<Self, InvalidGrant> {
+        Self::new(raw.allow)?.with_approval(raw.approval)
+    }
+}
+
+impl GrantSpec {
+    /// A spec of `allow` rules. Every op of every rule must be performed by
+    /// some tool of `ops::TOOL_OPS` ([`InvalidGrant::UnknownOp`]), and the
+    /// rule's target must be able to cover what that tool acts on
+    /// ([`InvalidGrant::OpTargetMismatch`]): a rule that could never let
+    /// anything through is refused rather than stored.
+    pub fn new(allow: Vec<AllowRule>) -> Result<Self, InvalidGrant> {
+        if allow.is_empty() {
+            return Err(InvalidGrant::NoRules);
+        }
+        if let Some(index) = allow.iter().position(|r| r.ops.is_empty()) {
+            return Err(InvalidGrant::NoOps { index });
+        }
+        for (index, rule) in allow.iter().enumerate() {
+            for op in &rule.ops {
+                check_rule_op(index, &rule.target, op.as_str())?;
+            }
+        }
+        Ok(Self {
+            allow,
+            approval: BTreeMap::new(),
+        })
+    }
+
+    /// Set the per-tool approval overrides. Every key must name a tool of
+    /// `ops::TOOL_OPS` that this spec lets the grant call
+    /// ([`crate::ops::grant_sees`]); the first that does not fails the whole
+    /// spec.
+    pub fn with_approval(
+        mut self,
+        approval: BTreeMap<String, Approval>,
+    ) -> Result<Self, InvalidGrant> {
+        for tool in approval.keys() {
+            if crate::ops::for_tool(tool).is_none() {
+                return Err(InvalidGrant::UnknownTool { tool: tool.clone() });
+            }
+            if !crate::ops::grant_sees(tool, &self) {
+                return Err(InvalidGrant::ApprovalForHiddenTool { tool: tool.clone() });
+            }
+        }
+        self.approval = approval;
+        Ok(self)
+    }
+
+    pub fn rules(&self) -> &[AllowRule] {
+        &self.allow
+    }
+
+    /// The approval override for `tool`, if the spec sets one.
+    pub fn approval(&self, tool: &str) -> Option<Approval> {
+        self.approval.get(tool).copied()
+    }
+
+    /// Whether some rule lists `op`, whatever its target.
+    pub fn has_op(&self, op: &str) -> bool {
+        self.allow
+            .iter()
+            .any(|r| r.ops.iter().any(|o| o.as_str() == op))
+    }
+
+    /// Whether some rule allows `op` on the resolved `target`; see
+    /// [`Target::covers`].
+    pub fn allows(&self, op: &str, target: &OpTarget) -> bool {
+        self.rules_for(op).any(|r| r.target.covers(target))
+    }
+
+    // ---- name-level pre-checks: what a call could reach, before any node
+    // is asked. Each answers from the spec alone; a call none of them admits
+    // is refused without resolving anything.
+
+    /// The nodes some rule lists `op` on.
+    pub fn nodes_for(&self, op: &str) -> std::collections::BTreeSet<&str> {
+        self.rules_for(op).filter_map(|r| r.target.node()).collect()
+    }
+
+    /// Whether some rule listing `op` could cover a path inside compose
+    /// project `project` on `node`: a node rule, that project's rule, or a
+    /// path rule on the node not tied to another project.
+    pub fn may_reach_project_paths(&self, op: &str, node: &str, project: &str) -> bool {
+        self.rules_for(op).any(|r| match &r.target {
+            Target::Node { node: n } => n.as_str() == node,
+            Target::Project {
+                node: n,
+                project: p,
+            } => n.as_str() == node && p.as_str() == project,
+            Target::Path {
+                node: n,
+                project: p,
+                ..
+            } => n.as_str() == node && p.as_ref().is_none_or(|p| p.as_str() == project),
+            _ => false,
+        })
+    }
+
+    /// The nodes on which some rule listing `op` covers `dataset` by name:
+    /// a node rule, or a dataset rule whose prefix covers it. Only `node`,
+    /// when given.
+    pub fn dataset_nodes(
+        &self,
+        op: &str,
+        node: Option<&str>,
+        dataset: &str,
+    ) -> std::collections::BTreeSet<&str> {
+        self.rules_for(op)
+            .filter_map(|r| match &r.target {
+                Target::Node { node: n } => Some(n.as_str()),
+                Target::Dataset { node: n, prefix } if prefix.covers(dataset) => Some(n.as_str()),
+                _ => None,
+            })
+            .filter(|n| node.is_none_or(|want| want == *n))
+            .collect()
+    }
+
+    /// The nodes on which some rule listing `op` could cover a dataset of
+    /// pool `pool`: a node rule, or a dataset rule whose prefix is in that
+    /// pool. Only `node`, when given.
+    pub fn pool_nodes(
+        &self,
+        op: &str,
+        node: Option<&str>,
+        pool: &str,
+    ) -> std::collections::BTreeSet<&str> {
+        self.rules_for(op)
+            .filter_map(|r| match &r.target {
+                Target::Node { node: n } => Some(n.as_str()),
+                Target::Dataset { node: n, prefix } if prefix.pool() == pool => Some(n.as_str()),
+                _ => None,
+            })
+            .filter(|n| node.is_none_or(|want| want == *n))
+            .collect()
+    }
+
+    /// The prefixes of the dataset rules listing `op` on `node`.
+    pub fn dataset_prefixes(&self, op: &str, node: &str) -> Vec<&DatasetPrefix> {
+        self.rules_for(op)
+            .filter_map(|r| match &r.target {
+                Target::Dataset { node: n, prefix } if n.as_str() == node => Some(prefix),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Whether some rule listing `op` covers the whole of `node` (a node
+    /// rule), rather than only some of what is on it.
+    pub fn covers_node(&self, op: &str, node: &str) -> bool {
+        self.allows(
+            op,
+            &OpTarget::Node {
+                node: node.to_string(),
+            },
+        )
+    }
+
+    /// Every node any rule names, whatever its ops.
+    pub fn named_nodes(&self) -> std::collections::BTreeSet<&str> {
+        self.allow.iter().filter_map(|r| r.target.node()).collect()
+    }
+
+    fn rules_for<'s>(&'s self, op: &str) -> impl Iterator<Item = &'s AllowRule> {
+        self.allow
+            .iter()
+            .filter(move |r| r.ops.iter().any(|o| o.as_str() == op))
+    }
+}
+
+impl Target {
+    /// The node this rule's target is on; `None` for [`Target::Global`].
+    pub fn node(&self) -> Option<&str> {
+        match self {
+            Target::Project { node, .. }
+            | Target::Container { node, .. }
+            | Target::Path { node, .. }
+            | Target::Dataset { node, .. }
+            | Target::Node { node } => Some(node.as_str()),
+            Target::Global {} => None,
+        }
+    }
+
+    /// Whether this rule target covers a resolved target. Every comparison
+    /// is exact (a path or a dataset, component-wise), against the names
+    /// resolution produced:
+    ///
+    /// | rule        | covers                                                        |
+    /// |-------------|---------------------------------------------------------------|
+    /// | `node`      | every target on that node, every dataset included             |
+    /// | `project`   | the project, its containers, and paths inside its directory  |
+    /// | `container` | that container                                                |
+    /// | `path`      | paths at or beneath it on that node (and in its project, if set); without a project, also mountpoints at or beneath it |
+    /// | `dataset`   | that dataset and its descendants on that node                 |
+    /// | `global`    | the global target only                                        |
+    pub fn covers(&self, target: &OpTarget) -> bool {
+        match (self, target) {
+            (Target::Global {}, OpTarget::Global) => true,
+            (Target::Global {}, _) | (_, OpTarget::Global) => false,
+            (Target::Node { node }, t) => t.node() == Some(node.as_str()),
+            (
+                Target::Project { node, project },
+                OpTarget::Project {
+                    node: n,
+                    project: p,
+                }
+                | OpTarget::Container {
+                    node: n,
+                    project: p,
+                    ..
+                }
+                | OpTarget::Path {
+                    node: n,
+                    project: p,
+                    ..
+                },
+            ) => node.as_str() == n && project.as_str() == p,
+            (
+                Target::Container { node, container },
+                OpTarget::Container {
+                    node: n,
+                    container: c,
+                    ..
+                },
+            ) => node.as_str() == n && container.as_str() == c,
+            (
+                Target::Path {
+                    node,
+                    project,
+                    path,
+                },
+                OpTarget::Path {
+                    node: n,
+                    project: p,
+                    path: resolved,
+                },
+            ) => {
+                node.as_str() == n
+                    && project.as_ref().is_none_or(|want| want.as_str() == p)
+                    && path.covers(resolved)
+            }
+            (
+                Target::Path {
+                    node,
+                    project: None,
+                    path,
+                },
+                OpTarget::Mountpoint {
+                    node: n,
+                    path: mountpoint,
+                },
+            ) => node.as_str() == n && path.covers(mountpoint),
+            (
+                Target::Dataset { node, prefix },
+                OpTarget::Dataset {
+                    node: n,
+                    dataset: d,
+                },
+            ) => node.as_str() == n && prefix.covers(d),
+            _ => false,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tokens and grants
+// ---------------------------------------------------------------------------
+
+/// A grant's bearer token. Its `Debug` is redacted; the value is reachable
+/// only through [`GrantToken::expose`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct GrantToken(String);
+
+impl GrantToken {
+    fn generate() -> Result<Self, GrantError> {
+        Ok(Self(format!(
+            "{TOKEN_PREFIX}{}",
+            random_hex::<TOKEN_BYTES>()?
+        )))
+    }
+
+    /// Accept a presented token only in the exact minted shape.
+    pub fn parse(value: &str) -> Result<Self, GrantError> {
+        let ok = value
+            .strip_prefix(TOKEN_PREFIX)
+            .is_some_and(|h| h.len() == TOKEN_BYTES * 2 && is_lower_hex(h));
+        if ok {
+            Ok(Self(value.to_string()))
+        } else {
+            Err(GrantError::TokenMalformed)
+        }
+    }
+
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+
+    /// Lowercase hex SHA-256 of the token: the only form that is stored.
+    pub fn sha256_hex(&self) -> String {
+        hex::encode(Sha256::digest(self.0.as_bytes()))
+    }
+}
+
+impl fmt::Debug for GrantToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("GrantToken(<redacted>)")
+    }
+}
+
+/// A revocation record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Revocation {
+    pub at: DateTime<Utc>,
+    pub by: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// A grant's state at a given instant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GrantStatus {
+    Active,
+    Expired,
+    Revoked,
+}
+
+/// A stored grant, without token material.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Grant {
+    pub id: GrantId,
+    pub label: GrantLabel,
+    pub spec: GrantSpec,
+    /// [`spec_sha256`] of the spec as stored: what
+    /// [`GrantStore::update`] expects back.
+    pub spec_hash: String,
+    pub created_at: DateTime<Utc>,
+    pub created_by: String,
+    /// When the grant stops working; `None` (serialized as `null`) for a
+    /// grant that lasts until it is revoked.
+    pub expires_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revoked: Option<Revocation>,
+}
+
+impl Grant {
+    /// Revocation wins over expiry; a grant without an expiry never expires.
+    pub fn status(&self, now: DateTime<Utc>) -> GrantStatus {
+        if self.revoked.is_some() {
+            GrantStatus::Revoked
+        } else if self.expires_at.is_some_and(|at| now >= at) {
+            GrantStatus::Expired
+        } else {
+            GrantStatus::Active
+        }
+    }
+}
+
+/// Lowercase hex SHA-256 of a spec's canonical JSON: the text this module
+/// stores, `serde_json` of the validated [`GrantSpec`] (fields in declaration
+/// order, the approval map sorted by tool, no whitespace). The state
+/// database's `sha256_hex` SQL function computes the same value from the
+/// stored column ([`crate::store`]).
+pub fn spec_sha256(spec_json: &str) -> String {
+    hex::encode(Sha256::digest(spec_json.as_bytes()))
+}
+
+/// The canonical JSON text of `spec`, as it is stored and hashed.
+fn spec_text(spec: &GrantSpec) -> String {
+    serde_json::to_string(spec).expect("a GrantSpec always serializes")
+}
+
+/// A spec hash as a caller supplies it: 64 lowercase hex digits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpecHash(String);
+
+impl SpecHash {
+    pub fn parse(value: &str) -> Result<Self, InvalidGrant> {
+        if value.len() == 64 && is_lower_hex(value) {
+            Ok(Self(value.to_string()))
+        } else {
+            Err(malformed(
+                "spec hash",
+                value,
+                "expected 64 lowercase hex digits (a grant's spec_hash)",
+            ))
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// The result of [`GrantStore::update`]: the grant as it was and as it is.
+#[derive(Debug, Clone)]
+pub struct GrantUpdate {
+    pub before: Grant,
+    pub after: Grant,
+}
+
+/// The result of [`GrantStore::list`]: the grants that read back, and the
+/// stored rows that did not.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct GrantListing {
+    pub grants: Vec<Grant>,
+    pub corrupt: Vec<CorruptRow>,
+}
+
+/// A stored grant row that does not read back as a grant: its id (empty when
+/// even that cannot be read) and why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CorruptRow {
+    pub id: String,
+    pub error: String,
+}
+
+/// The result of [`GrantStore::create`]: the grant and its token, which is
+/// never retrievable again.
+#[derive(Debug)]
+pub struct MintedGrant {
+    pub grant: Grant,
+    pub token: GrantToken,
+}
+
+/// Arguments to [`GrantStore::create`].
+#[derive(Debug, Clone)]
+pub struct NewGrant {
+    pub label: GrantLabel,
+    pub spec: GrantSpec,
+    /// `None`: the grant lasts until it is revoked.
+    pub expires_at: Option<DateTime<Utc>>,
+    /// The principal creating the grant (an OAuth `sub`).
+    pub created_by: String,
+}
+
+/// A grant operation's failure.
+#[derive(Debug, thiserror::Error)]
+pub enum GrantError {
+    #[error(transparent)]
+    Invalid(#[from] InvalidGrant),
+    #[error("grant {id} not found")]
+    NotFound { id: GrantId },
+    #[error("grant {id} is revoked")]
+    Revoked { id: GrantId },
+    #[error("grant {id} has expired")]
+    Expired { id: GrantId },
+    #[error("grant {id} has no expiry to extend; it lasts until it is revoked")]
+    NoExpiry { id: GrantId },
+    #[error(
+        "grant {id}'s spec is not the one expected: its spec_hash is now {current}; read it \
+         again and resubmit against that"
+    )]
+    SpecChanged { id: GrantId, current: String },
+    #[error("expiry {expires_at} is not after {not_after}")]
+    ExpiryNotLater {
+        expires_at: DateTime<Utc>,
+        not_after: DateTime<Utc>,
+    },
+    #[error("grant token is malformed")]
+    TokenMalformed,
+    #[error("grant token is not known")]
+    TokenUnknown,
+    #[error("stored grant {id} cannot be read")]
+    Corrupt {
+        id: String,
+        #[source]
+        source: CorruptGrant,
+    },
+    #[error("cannot draw random bytes")]
+    Random(#[source] getrandom::Error),
+    #[error(transparent)]
+    Store(#[from] StoreError),
+}
+
+/// Why a stored grant row could not be turned back into a [`Grant`].
+#[derive(Debug, thiserror::Error)]
+pub enum CorruptGrant {
+    #[error("invalid spec")]
+    Spec(#[source] serde_json::Error),
+    #[error("invalid field")]
+    Field(#[source] InvalidGrant),
+    #[error("timestamp {0} out of range")]
+    Timestamp(i64),
+}
+
+impl From<rusqlite::Error> for GrantError {
+    fn from(e: rusqlite::Error) -> Self {
+        GrantError::Store(StoreError::Sqlite(e))
+    }
+}
+
+type Clock = Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>;
+
+/// Grant operations over the state [`Store`].
+#[derive(Clone)]
+pub struct GrantStore {
+    store: Arc<Store>,
+    clock: Clock,
+}
+
+const GRANT_COLUMNS: &str = "id, label, spec, created_at, created_by, expires_at, \
+                             revoked_at, revoked_by, revoke_reason";
+
+impl GrantStore {
+    pub fn new(store: Arc<Store>) -> Self {
+        Self {
+            store,
+            clock: Arc::new(Utc::now),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_clock(store: Arc<Store>, clock: Clock) -> Self {
+        Self { store, clock }
+    }
+
+    fn now(&self) -> DateTime<Utc> {
+        (self.clock)()
+    }
+
+    /// Mint a grant. An expiry, when it has one, must be in the future; it
+    /// is stored to the second. The returned token is the only copy.
+    pub async fn create(&self, new: NewGrant) -> Result<MintedGrant, GrantError> {
+        let now = truncate(self.now());
+        let expires_at = new.expires_at.map(truncate);
+        if let Some(at) = expires_at
+            && at <= now
+        {
+            return Err(GrantError::ExpiryNotLater {
+                expires_at: at,
+                not_after: now,
+            });
+        }
+        let token = GrantToken::generate()?;
+        let spec_json = spec_text(&new.spec);
+        let grant = Grant {
+            id: GrantId::generate()?,
+            label: new.label,
+            spec_hash: spec_sha256(&spec_json),
+            spec: new.spec,
+            created_at: now,
+            created_by: new.created_by,
+            expires_at,
+            revoked: None,
+        };
+        let hash = token.sha256_hex();
+        let row = grant.clone();
+        self.store
+            .call(move |c| {
+                c.execute(
+                    "INSERT INTO grants (id, label, token_sha256, spec, created_at, created_by, \
+                     expires_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![
+                        row.id.as_str(),
+                        row.label.as_str(),
+                        hash,
+                        spec_json,
+                        row.created_at.timestamp(),
+                        row.created_by,
+                        row.expires_at.map(|t| t.timestamp()),
+                    ],
+                )?;
+                Ok::<_, GrantError>(())
+            })
+            .await?;
+        Ok(MintedGrant { grant, token })
+    }
+
+    /// Every grant, newest first; inactive (expired or revoked) ones only when
+    /// `include_inactive`. A stored row that no longer reads back as a grant
+    /// does not hide the others: it is listed in
+    /// [`GrantListing::corrupt`] by its id (whatever its status, which cannot
+    /// be told), and every readable grant is still returned.
+    pub async fn list(&self, include_inactive: bool) -> Result<GrantListing, GrantError> {
+        let now = self.now();
+        let (all, corrupt) = self
+            .store
+            .call(|c| {
+                let mut stmt = c.prepare(&format!(
+                    "SELECT {GRANT_COLUMNS} FROM grants ORDER BY created_at DESC, id"
+                ))?;
+                // A row whose columns do not even have their stored types is
+                // as corrupt as one whose values do not parse; only its id
+                // (column 0) is needed to report it.
+                let rows = stmt.query_map([], |r| {
+                    Ok(RawGrant::from_row(r).map_err(|e| (r.get::<_, String>(0).ok(), e)))
+                })?;
+                let (mut out, mut corrupt) = (Vec::new(), Vec::new());
+                for r in rows {
+                    match r? {
+                        Ok(raw) => match raw.into_grant() {
+                            Ok(g) => out.push(g),
+                            Err(GrantError::Corrupt { id, source }) => corrupt.push(CorruptRow {
+                                id,
+                                error: source.to_string(),
+                            }),
+                            Err(e) => return Err(e),
+                        },
+                        Err((id, e)) => corrupt.push(CorruptRow {
+                            id: id.unwrap_or_default(),
+                            error: e.to_string(),
+                        }),
+                    }
+                }
+                Ok::<_, GrantError>((out, corrupt))
+            })
+            .await?;
+        Ok(GrantListing {
+            grants: all
+                .into_iter()
+                .filter(|g| include_inactive || g.status(now) == GrantStatus::Active)
+                .collect(),
+            corrupt,
+        })
+    }
+
+    /// One grant, whatever its status.
+    pub async fn show(&self, id: &GrantId) -> Result<Grant, GrantError> {
+        let key = id.clone();
+        let found = self
+            .store
+            .call(move |c| {
+                let raw = c
+                    .query_row(
+                        &format!("SELECT {GRANT_COLUMNS} FROM grants WHERE id = ?1"),
+                        [key.as_str()],
+                        RawGrant::from_row,
+                    )
+                    .optional()?;
+                raw.map(RawGrant::into_grant).transpose()
+            })
+            .await?;
+        found.ok_or_else(|| GrantError::NotFound { id: id.clone() })
+    }
+
+    /// Revoke a grant. Revoking an already revoked grant changes nothing and
+    /// returns it as it is, so a retried revocation succeeds.
+    pub async fn revoke(
+        &self,
+        id: &GrantId,
+        by: &str,
+        reason: Option<&str>,
+    ) -> Result<Grant, GrantError> {
+        let now = truncate(self.now()).timestamp();
+        let (key, by, reason) = (id.clone(), by.to_string(), reason.map(str::to_string));
+        // Matching no row is either an unknown id or an earlier revocation;
+        // the read below tells them apart.
+        self.store
+            .call(move |c| {
+                c.execute(
+                    "UPDATE grants SET revoked_at = ?2, revoked_by = ?3, revoke_reason = ?4 \
+                     WHERE id = ?1 AND revoked_at IS NULL",
+                    params![key.as_str(), now, by, reason],
+                )?;
+                Ok::<_, GrantError>(())
+            })
+            .await?;
+        self.show(id).await
+    }
+
+    /// Move an active grant's expiry later. A revoked or expired grant cannot
+    /// be extended, a grant without an expiry has none to move
+    /// ([`GrantError::NoExpiry`]), and the new expiry must be after the
+    /// current one.
+    pub async fn extend(
+        &self,
+        id: &GrantId,
+        expires_at: DateTime<Utc>,
+    ) -> Result<Grant, GrantError> {
+        let grant = self.show(id).await?;
+        match grant.status(self.now()) {
+            GrantStatus::Active => {}
+            GrantStatus::Revoked => return Err(GrantError::Revoked { id: id.clone() }),
+            GrantStatus::Expired => return Err(GrantError::Expired { id: id.clone() }),
+        }
+        let Some(current) = grant.expires_at else {
+            return Err(GrantError::NoExpiry { id: id.clone() });
+        };
+        let expires_at = truncate(expires_at);
+        if expires_at <= current {
+            return Err(GrantError::ExpiryNotLater {
+                expires_at,
+                not_after: current,
+            });
+        }
+        let (key, old, new) = (id.clone(), current.timestamp(), expires_at.timestamp());
+        // Conditional on the row being unchanged since it was read, so a
+        // concurrent revoke is never overwritten into an extension.
+        let changed = self
+            .store
+            .call(move |c| {
+                Ok::<_, GrantError>(c.execute(
+                    "UPDATE grants SET expires_at = ?3 \
+                     WHERE id = ?1 AND expires_at = ?2 AND revoked_at IS NULL",
+                    params![key.as_str(), old, new],
+                )?)
+            })
+            .await?;
+        let updated = self.show(id).await?;
+        if changed == 0 {
+            return match updated.status(self.now()) {
+                GrantStatus::Revoked => Err(GrantError::Revoked { id: id.clone() }),
+                GrantStatus::Expired => Err(GrantError::Expired { id: id.clone() }),
+                GrantStatus::Active => match updated.expires_at {
+                    Some(not_after) => Err(GrantError::ExpiryNotLater {
+                        expires_at,
+                        not_after,
+                    }),
+                    None => Err(GrantError::NoExpiry { id: id.clone() }),
+                },
+            };
+        }
+        Ok(updated)
+    }
+
+    /// Replace the whole spec of an active grant, keeping its id, token,
+    /// label and expiry. The caller names the spec it is replacing by its
+    /// hash (`expected`, a [`Grant::spec_hash`]); the replacement is one
+    /// conditional `UPDATE`, matched on the stored spec's hash, on the grant
+    /// being unrevoked and on it being unexpired, so of two updates against
+    /// the same spec only one applies and the other fails with
+    /// [`GrantError::SpecChanged`]. The new spec takes effect on the grant's
+    /// next request ([`Self::verify`] reads the store every time).
+    pub async fn update(
+        &self,
+        id: &GrantId,
+        spec: GrantSpec,
+        expected: &SpecHash,
+    ) -> Result<GrantUpdate, GrantError> {
+        let before = self.show(id).await?;
+        let inactive = |g: &Grant, now| match g.status(now) {
+            GrantStatus::Active => None,
+            GrantStatus::Revoked => Some(GrantError::Revoked { id: id.clone() }),
+            GrantStatus::Expired => Some(GrantError::Expired { id: id.clone() }),
+        };
+        if let Some(e) = inactive(&before, self.now()) {
+            return Err(e);
+        }
+        // `before` is the spec replaced below only if it is the expected one:
+        // the update matches on the expected hash, never on this read.
+        if before.spec_hash != expected.as_str() {
+            return Err(GrantError::SpecChanged {
+                id: id.clone(),
+                current: before.spec_hash,
+            });
+        }
+        let now = truncate(self.now()).timestamp();
+        let (key, text, want) = (id.clone(), spec_text(&spec), expected.as_str().to_string());
+        let changed = self
+            .store
+            .call(move |c| {
+                Ok::<_, GrantError>(c.execute(
+                    "UPDATE grants SET spec = ?2 \
+                     WHERE id = ?1 AND sha256_hex(spec) = ?3 \
+                       AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?4)",
+                    params![key.as_str(), text, want, now],
+                )?)
+            })
+            .await?;
+        let after = self.show(id).await?;
+        if changed == 0 {
+            return Err(
+                inactive(&after, self.now()).unwrap_or_else(|| GrantError::SpecChanged {
+                    id: id.clone(),
+                    current: after.spec_hash.clone(),
+                }),
+            );
+        }
+        Ok(GrantUpdate { before, after })
+    }
+
+    /// Resolve a presented token to its grant, whatever the grant's status:
+    /// a malformed token is [`GrantError::TokenMalformed`], one no grant has
+    /// [`GrantError::TokenUnknown`]. Judging the status is the caller's
+    /// ([`Grant::status`] at [`Self::now_utc`]); [`Self::verify`] is this
+    /// with the status check.
+    pub async fn lookup(&self, presented: &str) -> Result<Grant, GrantError> {
+        let token = GrantToken::parse(presented)?;
+        let hash = token.sha256_hex();
+        self.store
+            .call(move |c| {
+                let raw = c
+                    .query_row(
+                        &format!("SELECT {GRANT_COLUMNS} FROM grants WHERE token_sha256 = ?1"),
+                        [hash],
+                        RawGrant::from_row,
+                    )
+                    .optional()?;
+                raw.map(RawGrant::into_grant).transpose()
+            })
+            .await?
+            .ok_or(GrantError::TokenUnknown)
+    }
+
+    /// The instant grant statuses are judged at: the store's clock.
+    pub fn now_utc(&self) -> DateTime<Utc> {
+        self.now()
+    }
+
+    /// Resolve a presented token to its grant, checking revocation and expiry
+    /// now. Only an active grant is returned.
+    pub async fn verify(&self, presented: &str) -> Result<Grant, GrantError> {
+        let grant = self.lookup(presented).await?;
+        match grant.status(self.now()) {
+            GrantStatus::Active => Ok(grant),
+            GrantStatus::Revoked => Err(GrantError::Revoked { id: grant.id }),
+            GrantStatus::Expired => Err(GrantError::Expired { id: grant.id }),
+        }
+    }
+}
+
+fn truncate(t: DateTime<Utc>) -> DateTime<Utc> {
+    DateTime::from_timestamp(t.timestamp(), 0).expect("a whole-second timestamp of a valid time")
+}
+
+/// A `grants` row as stored, before validation.
+struct RawGrant {
+    id: String,
+    label: String,
+    spec: String,
+    created_at: i64,
+    created_by: String,
+    expires_at: Option<i64>,
+    revoked_at: Option<i64>,
+    revoked_by: Option<String>,
+    revoke_reason: Option<String>,
+}
+
+impl RawGrant {
+    fn from_row(r: &Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: r.get(0)?,
+            label: r.get(1)?,
+            spec: r.get(2)?,
+            created_at: r.get(3)?,
+            created_by: r.get(4)?,
+            expires_at: r.get(5)?,
+            revoked_at: r.get(6)?,
+            revoked_by: r.get(7)?,
+            revoke_reason: r.get(8)?,
+        })
+    }
+
+    /// Re-validate the row; a row that no longer parses is an error, never a
+    /// grant.
+    fn into_grant(self) -> Result<Grant, GrantError> {
+        let corrupt = |source| GrantError::Corrupt {
+            id: self.id.clone(),
+            source,
+        };
+        let time =
+            |secs: i64| DateTime::from_timestamp(secs, 0).ok_or(CorruptGrant::Timestamp(secs));
+        let id = GrantId::parse(&self.id).map_err(|e| corrupt(CorruptGrant::Field(e)))?;
+        let label = GrantLabel::parse(&self.label).map_err(|e| corrupt(CorruptGrant::Field(e)))?;
+        let spec: GrantSpec =
+            serde_json::from_str(&self.spec).map_err(|e| corrupt(CorruptGrant::Spec(e)))?;
+        let created_at = time(self.created_at).map_err(corrupt)?;
+        let expires_at = self.expires_at.map(time).transpose().map_err(corrupt)?;
+        let revoked = match self.revoked_at {
+            Some(at) => Some(Revocation {
+                at: time(at).map_err(corrupt)?,
+                by: self.revoked_by.clone().unwrap_or_default(),
+                reason: self.revoke_reason.clone(),
+            }),
+            None => None,
+        };
+        Ok(Grant {
+            id,
+            label,
+            spec,
+            spec_hash: spec_sha256(&self.spec),
+            created_at,
+            created_by: self.created_by.clone(),
+            expires_at,
+            revoked,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Plain-language rendering
+// ---------------------------------------------------------------------------
+
+/// What `spec` lets a grant do, in plain language: one line per op of each
+/// allow rule, naming the op, the tool that performs it and the target the
+/// rule covers, then one line per approval override. Rendered from the
+/// spec alone, so the operator reviews what the server will enforce rather
+/// than a model's paraphrase of it.
+///
+/// A validated spec holds no op that no tool performs and no op on a target
+/// that never covers its tool's kinds ([`GrantSpec::new`] refuses both), so
+/// every line names a tool. A path rule listing `dataset.create` covers the
+/// mountpoints a create may set, and says so.
+pub fn describe(spec: &GrantSpec) -> String {
+    let mut lines = Vec::new();
+    for (i, rule) in spec.rules().iter().enumerate() {
+        let target = describe_target(&rule.target);
+        for op in &rule.ops {
+            let n = i + 1;
+            let line = match crate::ops::for_op(op.as_str()) {
+                Some(e)
+                    if matches!(rule.target, Target::Path { .. })
+                        && e.also == Some(crate::ops::TargetKind::Mountpoint) =>
+                {
+                    format!(
+                        "Rule {n}: may `{op}` (tool `{tool}`) with a mountpoint among the {target}.",
+                        tool = e.tool,
+                    )
+                }
+                Some(e) => format!(
+                    "Rule {n}: may `{op}` (tool `{tool}`) on {target}.",
+                    tool = e.tool
+                ),
+                // Unreachable for a validated spec; said rather than hidden.
+                None => format!("Rule {n}: `{op}` is performed by no tool."),
+            };
+            lines.push(line);
+        }
+    }
+    for (tool, approval) in &spec.approval {
+        lines.push(match approval {
+            Approval::Required => format!(
+                "Approval: `{tool}` is listed to this grant as needing the user's approval, so \
+                 the client asks before every call, whatever the tool's default."
+            ),
+            Approval::NotRequired => format!(
+                "Approval: `{tool}` is listed to this grant without the approval flag, so the \
+                 client runs it without asking, whatever the tool's default."
+            ),
+        });
+    }
+    lines.join("\n")
+}
+
+fn describe_target(target: &Target) -> String {
+    match target {
+        Target::Project { node, project } => format!(
+            "compose project `{project}` on node `{node}`, its containers and the paths inside \
+             its directory"
+        ),
+        Target::Container { node, container } => {
+            format!("container `{container}` on node `{node}`")
+        }
+        Target::Path {
+            node,
+            project: Some(project),
+            path,
+        } => format!(
+            "paths at or beneath `{path}` on node `{node}`, within compose project `{project}`"
+        ),
+        Target::Path {
+            node,
+            project: None,
+            path,
+        } => format!("paths at or beneath `{path}` on node `{node}`"),
+        Target::Dataset { node, prefix } => {
+            format!("ZFS dataset `{prefix}` on node `{node}` and its descendants")
+        }
+        Target::Node { node } => {
+            format!("everything on node `{node}`, every dataset included")
+        }
+        Target::Global {} => {
+            "what is tied to no node (changelog, infra issues, its own status report)".to_string()
+        }
+    }
+}
+
+fn describe_kind(kind: crate::ops::TargetKind) -> &'static str {
+    use crate::ops::TargetKind as K;
+    match kind {
+        K::Project => "a compose project",
+        K::Container => "a container",
+        K::Path => "a path",
+        K::Dataset => "a ZFS dataset",
+        K::Mountpoint => "a mountpoint",
+        K::Node => "a node",
+        K::Global => "nothing node-side",
+    }
+}
+
+fn rule_kind_name(target: &Target) -> &'static str {
+    match target {
+        Target::Project { .. } => "project",
+        Target::Container { .. } => "container",
+        Target::Path { .. } => "path",
+        Target::Dataset { .. } => "dataset",
+        Target::Node { .. } => "node",
+        Target::Global {} => "global",
+    }
+}
+
+/// Whether a rule with `target` can cover anything of `kind`: the
+/// kind-level view of [`Target::covers`].
+fn rule_kind_covers(target: &Target, kind: crate::ops::TargetKind) -> bool {
+    use crate::ops::TargetKind as K;
+    match target {
+        Target::Global {} => kind == K::Global,
+        Target::Node { .. } => kind != K::Global,
+        Target::Project { .. } => matches!(kind, K::Project | K::Container | K::Path),
+        Target::Container { .. } => kind == K::Container,
+        Target::Path { project, .. } => {
+            kind == K::Path || (kind == K::Mountpoint && project.is_none())
+        }
+        Target::Dataset { .. } => kind == K::Dataset,
+    }
+}
+
+/// The check [`GrantSpec::new`] applies to each op of rule `index`: some
+/// tool performs `op`, and `target` can cover one of the kinds that tool
+/// resolves to.
+fn check_rule_op(index: usize, target: &Target, op: &str) -> Result<(), InvalidGrant> {
+    let Some(e) = crate::ops::for_op(op) else {
+        return Err(InvalidGrant::UnknownOp {
+            index,
+            op: op.to_string(),
+        });
+    };
+    if e.kinds().any(|k| rule_kind_covers(target, k)) {
+        Ok(())
+    } else {
+        Err(InvalidGrant::OpTargetMismatch {
+            index,
+            op: op.to_string(),
+            tool: e.tool,
+            acts_on: describe_kind(e.target),
+            rule_kind: rule_kind_name(target),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    use chrono::Duration;
+    use serde_json::json;
+
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        store: Arc<Store>,
+        grants: GrantStore,
+        now: Arc<Mutex<DateTime<Utc>>>,
+    }
+
+    impl Fixture {
+        async fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Arc::new(Store::open(dir.path()).await.unwrap());
+            let now = Arc::new(Mutex::new(
+                DateTime::from_timestamp(1_800_000_000, 0).unwrap(),
+            ));
+            let clock_now = Arc::clone(&now);
+            let grants = GrantStore::with_clock(
+                Arc::clone(&store),
+                Arc::new(move || *clock_now.lock().unwrap()),
+            );
+            Self {
+                _dir: dir,
+                store,
+                grants,
+                now,
+            }
+        }
+
+        fn now(&self) -> DateTime<Utc> {
+            *self.now.lock().unwrap()
+        }
+
+        fn advance(&self, by: Duration) {
+            *self.now.lock().unwrap() += by;
+        }
+
+        async fn mint(&self, ttl: Duration) -> MintedGrant {
+            self.grants
+                .create(NewGrant {
+                    label: GrantLabel::parse("sandbox jellyfin-fix").unwrap(),
+                    spec: sample_spec(),
+                    expires_at: Some(self.now() + ttl),
+                    created_by: "operator".into(),
+                })
+                .await
+                .unwrap()
+        }
+    }
+
+    fn sample_spec() -> GrantSpec {
+        serde_json::from_value(json!({
+            "allow": [
+                {"ops": ["compose.restart", "file.read"],
+                 "target": {"kind": "project", "node": "charlie", "project": "jellyfin"}},
+                {"ops": ["file.edit"],
+                 "target": {"kind": "path", "node": "charlie", "path": "/tank/docker/jellyfin"}},
+                {"ops": ["logs.read"],
+                 "target": {"kind": "container", "node": "charlie", "container": "jellyfin"}},
+                {"ops": ["dataset.list"], "target": {"kind": "node", "node": "charlie"}},
+                {"ops": ["changelog.list"], "target": {"kind": "global"}}
+            ]
+        }))
+        .unwrap()
+    }
+
+    fn spec_err(v: serde_json::Value) -> String {
+        serde_json::from_value::<GrantSpec>(v)
+            .unwrap_err()
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn only_the_token_hash_is_stored() {
+        let f = Fixture::new().await;
+        let minted = f.mint(Duration::hours(1)).await;
+        let token = minted.token.expose().to_string();
+
+        assert!(token.starts_with(TOKEN_PREFIX));
+        assert_eq!(token.len(), TOKEN_PREFIX.len() + 64);
+        assert!(!format!("{:?}", minted.token).contains(&token));
+
+        let stored: Vec<String> = f
+            .store
+            .call(|c| {
+                let mut stmt = c.prepare("SELECT * FROM grants")?;
+                let n = stmt.column_count();
+                let rows = stmt.query_map([], |r| {
+                    let mut cols = Vec::new();
+                    for i in 0..n {
+                        let v: rusqlite::types::Value = r.get(i)?;
+                        cols.push(format!("{v:?}"));
+                    }
+                    Ok(cols.join("|"))
+                })?;
+                Ok::<_, GrantError>(rows.collect::<Result<_, _>>()?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(stored.len(), 1);
+        let hex_part = &token[TOKEN_PREFIX.len()..];
+        assert!(!stored[0].contains(hex_part), "token stored: {}", stored[0]);
+        assert!(stored[0].contains(&minted.token.sha256_hex()));
+
+        // Nothing returned by list or show carries the token or its hash.
+        let listed = serde_json::to_string(&f.grants.list(true).await.unwrap().grants).unwrap();
+        let shown = serde_json::to_string(&f.grants.show(&minted.grant.id).await.unwrap()).unwrap();
+        for out in [listed, shown] {
+            assert!(!out.contains(hex_part));
+            assert!(!out.contains(&minted.token.sha256_hex()));
+        }
+
+        let verified = f.grants.verify(&token).await.unwrap();
+        assert_eq!(verified, minted.grant);
+        assert_eq!(verified.spec, sample_spec());
+    }
+
+    #[tokio::test]
+    async fn unknown_and_malformed_tokens_are_rejected() {
+        let f = Fixture::new().await;
+        let minted = f.mint(Duration::hours(1)).await;
+        let other = format!("{TOKEN_PREFIX}{}", "0".repeat(64));
+        assert!(matches!(
+            f.grants.verify(&other).await,
+            Err(GrantError::TokenUnknown)
+        ));
+        let token = minted.token.expose();
+        for bad in [
+            "",
+            "hlg_",
+            &token[..token.len() - 1],
+            &token.to_uppercase(),
+            &format!("{token} "),
+            &token.replacen("hlg_", "hlx_", 1),
+        ] {
+            assert!(
+                matches!(f.grants.verify(bad).await, Err(GrantError::TokenMalformed)),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn expiry_is_checked_on_every_verify() {
+        let f = Fixture::new().await;
+        let minted = f.mint(Duration::minutes(10)).await;
+        let token = minted.token.expose();
+        f.grants.verify(token).await.unwrap();
+
+        f.advance(Duration::minutes(10) - Duration::seconds(1));
+        f.grants.verify(token).await.unwrap();
+
+        f.advance(Duration::seconds(1));
+        assert!(matches!(
+            f.grants.verify(token).await,
+            Err(GrantError::Expired { id }) if id == minted.grant.id
+        ));
+        assert!(f.grants.list(false).await.unwrap().grants.is_empty());
+        assert_eq!(f.grants.list(true).await.unwrap().grants.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn create_refuses_a_past_expiry() {
+        let f = Fixture::new().await;
+        let err = f
+            .grants
+            .create(NewGrant {
+                label: GrantLabel::parse("x").unwrap(),
+                spec: sample_spec(),
+                expires_at: Some(f.now()),
+                created_by: "operator".into(),
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, GrantError::ExpiryNotLater { .. }), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn revocation_is_checked_and_idempotent() {
+        let f = Fixture::new().await;
+        let minted = f.mint(Duration::hours(1)).await;
+        let id = &minted.grant.id;
+
+        let revoked = f
+            .grants
+            .revoke(id, "operator", Some("task done"))
+            .await
+            .unwrap();
+        let rec = revoked.revoked.clone().unwrap();
+        assert_eq!(rec.by, "operator");
+        assert_eq!(rec.reason.as_deref(), Some("task done"));
+        assert_eq!(revoked.status(f.now()), GrantStatus::Revoked);
+        assert!(matches!(
+            f.grants.verify(minted.token.expose()).await,
+            Err(GrantError::Revoked { .. })
+        ));
+
+        // A second revoke keeps the first record.
+        f.advance(Duration::minutes(1));
+        let again = f.grants.revoke(id, "someone", None).await.unwrap();
+        assert_eq!(again.revoked, Some(rec));
+
+        let missing = GrantId::parse("grt_0000000000000000").unwrap();
+        assert!(matches!(
+            f.grants.revoke(&missing, "operator", None).await,
+            Err(GrantError::NotFound { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn extend_moves_expiry_of_active_grants_only() {
+        let f = Fixture::new().await;
+        let minted = f.mint(Duration::minutes(10)).await;
+        let id = &minted.grant.id;
+        let token = minted.token.expose();
+
+        // Not later than the current expiry.
+        assert!(matches!(
+            f.grants.extend(id, minted.grant.expires_at.unwrap()).await,
+            Err(GrantError::ExpiryNotLater { .. })
+        ));
+
+        let later = minted.grant.expires_at.unwrap() + Duration::hours(1);
+        let extended = f.grants.extend(id, later).await.unwrap();
+        assert_eq!(extended.expires_at, Some(later));
+
+        // Past the original expiry, the token still verifies.
+        f.advance(Duration::minutes(30));
+        f.grants.verify(token).await.unwrap();
+
+        // An expired grant cannot be revived.
+        f.advance(Duration::hours(1));
+        assert!(matches!(
+            f.grants.extend(id, later + Duration::hours(1)).await,
+            Err(GrantError::Expired { .. })
+        ));
+
+        // Nor can a revoked one.
+        let other = f.mint(Duration::hours(1)).await;
+        f.grants
+            .revoke(&other.grant.id, "operator", None)
+            .await
+            .unwrap();
+        assert!(matches!(
+            f.grants
+                .extend(&other.grant.id, f.now() + Duration::hours(5))
+                .await,
+            Err(GrantError::Revoked { .. })
+        ));
+    }
+
+    /// A grant created without an expiry verifies however far the clock
+    /// moves, is listed as active, cannot be extended, can be updated, and
+    /// ends only when revoked.
+    #[tokio::test]
+    async fn a_grant_without_expiry_lasts_until_revoked() {
+        let f = Fixture::new().await;
+        let minted = f
+            .grants
+            .create(NewGrant {
+                label: GrantLabel::parse("long-lived").unwrap(),
+                spec: sample_spec(),
+                expires_at: None,
+                created_by: "operator".into(),
+            })
+            .await
+            .unwrap();
+        let id = &minted.grant.id;
+        let token = minted.token.expose();
+        assert_eq!(minted.grant.expires_at, None);
+        let wire = serde_json::to_value(&minted.grant).unwrap();
+        assert_eq!(wire["expires_at"], serde_json::Value::Null);
+        assert_eq!(f.grants.show(id).await.unwrap().expires_at, None);
+
+        f.advance(Duration::days(365 * 200));
+        let verified = f.grants.verify(token).await.unwrap();
+        assert_eq!(verified.status(f.now()), GrantStatus::Active);
+        assert_eq!(f.grants.list(false).await.unwrap().grants.len(), 1);
+
+        assert!(matches!(
+            f.grants.extend(id, f.now() + Duration::hours(1)).await,
+            Err(GrantError::NoExpiry { id: got }) if &got == id
+        ));
+        let updated = f
+            .grants
+            .update(id, widened_spec(), &hash_of(&minted.grant))
+            .await
+            .unwrap();
+        assert_eq!(updated.after.expires_at, None);
+
+        f.grants.revoke(id, "operator", None).await.unwrap();
+        assert!(matches!(
+            f.grants.verify(token).await,
+            Err(GrantError::Revoked { .. })
+        ));
+        assert!(f.grants.list(false).await.unwrap().grants.is_empty());
+    }
+
+    /// `lookup` finds the grant whatever its status; `verify` is it plus the
+    /// status check.
+    #[tokio::test]
+    async fn lookup_returns_inactive_grants_too() {
+        let f = Fixture::new().await;
+        let expiring = f.mint(Duration::minutes(5)).await;
+        let revoked = f.mint(Duration::hours(1)).await;
+        f.grants
+            .revoke(&revoked.grant.id, "operator", None)
+            .await
+            .unwrap();
+        f.advance(Duration::minutes(5));
+        for (m, status) in [
+            (&expiring, GrantStatus::Expired),
+            (&revoked, GrantStatus::Revoked),
+        ] {
+            let g = f.grants.lookup(m.token.expose()).await.unwrap();
+            assert_eq!(g.id, m.grant.id);
+            assert_eq!(g.status(f.grants.now_utc()), status);
+            assert!(f.grants.verify(m.token.expose()).await.is_err());
+        }
+        assert!(matches!(
+            f.grants.lookup("hlg_nope").await,
+            Err(GrantError::TokenMalformed)
+        ));
+        assert!(matches!(
+            f.grants
+                .lookup(&format!("{TOKEN_PREFIX}{}", "0".repeat(64)))
+                .await,
+            Err(GrantError::TokenUnknown)
+        ));
+    }
+
+    #[test]
+    fn wildcards_are_rejected_everywhere() {
+        for ch in ['*', '?', '['] {
+            let w = format!("jelly{ch}");
+            for v in [
+                json!({"allow": [{"ops": [format!("compose.{ch}")],
+                    "target": {"kind": "global"}}]}),
+                json!({"allow": [{"ops": ["compose.up"],
+                    "target": {"kind": "node", "node": w}}]}),
+                json!({"allow": [{"ops": ["compose.up"],
+                    "target": {"kind": "project", "node": "charlie", "project": w}}]}),
+                json!({"allow": [{"ops": ["logs.read"],
+                    "target": {"kind": "container", "node": "charlie", "container": w}}]}),
+                json!({"allow": [{"ops": ["file.read"],
+                    "target": {"kind": "path", "node": "charlie", "path": format!("/srv/{w}")}}]}),
+                json!({"allow": [{"ops": ["file.read"],
+                    "target": {"kind": "path", "node": "charlie", "project": w, "path": "/srv"}}]}),
+            ] {
+                let err = spec_err(v.clone());
+                assert!(err.contains("wildcard"), "{v}: {err}");
+            }
+        }
+        assert!(matches!(
+            NodeName::parse("at*las"),
+            Err(InvalidGrant::Wildcard { ch: '*', .. })
+        ));
+    }
+
+    #[test]
+    fn invalid_specs_fail_closed() {
+        // Each rule carries exactly one target; extra keys are refused.
+        for v in [
+            json!({"allow": []}),
+            json!({"allow": [{"ops": [], "target": {"kind": "global"}}]}),
+            json!({"allow": [{"ops": ["compose.up"]}]}),
+            json!({"allow": [{"ops": ["compose.up"], "target": {"kind": "global", "node": "charlie"}}]}),
+            json!({"allow": [{"ops": ["compose.up"],
+                "target": {"kind": "node", "node": "charlie", "project": "x"}}]}),
+            json!({"allow": [{"ops": ["compose.up"], "target": {"kind": "everything"}}]}),
+            json!({"allow": [{"ops": ["compose.up"], "target": {"kind": "global"}, "extra": 1}]}),
+            json!({"allow": [{"ops": ["compose.up"], "target": {"kind": "global"}}], "deny": []}),
+            json!({"allow": [{"ops": ["secret.set"], "target": {"kind": "global"}}]}),
+            json!({"allow": [{"ops": ["grant.create"], "target": {"kind": "global"}}]}),
+            json!({"allow": [{"ops": ["sandbox.destroy"], "target": {"kind": "global"}}]}),
+            json!({"allow": [{"ops": ["Compose.up"], "target": {"kind": "global"}}]}),
+            json!({"allow": [{"ops": ["compose"], "target": {"kind": "global"}}]}),
+            json!({"allow": [{"ops": ["compose.up"], "target": {"kind": "node", "node": ""}}]}),
+            json!({"allow": [{"ops": ["compose.up"], "target": {"kind": "node", "node": "charlie "}}]}),
+            json!({"allow": [{"ops": ["compose.up"], "target": {"kind": "node", "node": "-charlie"}}]}),
+            json!({"allow": [{"ops": ["compose.up"],
+                "target": {"kind": "project", "node": "charlie", "project": "a/b"}}]}),
+        ] {
+            assert!(
+                serde_json::from_value::<GrantSpec>(v.clone()).is_err(),
+                "{v}"
+            );
+        }
+        for p in [
+            "relative",
+            "/",
+            "/srv/",
+            "/srv//x",
+            "/srv/./x",
+            "/srv/../etc",
+            "/srv/a\nb",
+        ] {
+            assert!(GrantPath::parse(p).is_err(), "{p:?}");
+        }
+        assert!(GrantLabel::parse(" padded").is_err());
+        assert!(GrantLabel::parse("").is_err());
+        assert!(GrantId::parse("grt_xyz").is_err());
+    }
+
+    #[test]
+    fn spec_roundtrips_through_json() {
+        let spec = sample_spec();
+        let text = serde_json::to_string(&spec).unwrap();
+        assert_eq!(serde_json::from_str::<GrantSpec>(&text).unwrap(), spec);
+        // No approval map: none is written, so the stored form is unchanged.
+        assert!(!text.contains("approval"), "{text}");
+
+        let with: GrantSpec = serde_json::from_value(json!({
+            "allow": sample_spec().rules(),
+            "approval": {"homelab_compose": "not_required", "homelab_logs": "required"}
+        }))
+        .unwrap();
+        assert_eq!(
+            with.approval("homelab_compose"),
+            Some(Approval::NotRequired)
+        );
+        assert_eq!(with.approval("homelab_logs"), Some(Approval::Required));
+        assert_eq!(with.approval("homelab_file_read"), None);
+        let text = serde_json::to_string(&with).unwrap();
+        assert_eq!(serde_json::from_str::<GrantSpec>(&text).unwrap(), with);
+    }
+
+    #[test]
+    fn approval_keys_must_be_tools_the_grant_can_call() {
+        let rules = sample_spec().rules().to_vec();
+        let with = |approval: serde_json::Value| {
+            serde_json::from_value::<GrantSpec>(json!({"allow": rules, "approval": approval}))
+        };
+        with(json!({})).unwrap();
+        for (approval, why) in [
+            (json!({"homelab_nope": "required"}), "not a tool"),
+            // A real tool, but no rule of the spec lists its op.
+            (json!({"homelab_compose_down": "required"}), "cannot call"),
+            // Never grantable, whatever the rules say.
+            (json!({"homelab_secret_set": "not_required"}), "cannot call"),
+            (
+                json!({"homelab_grant_create": "not_required"}),
+                "cannot call",
+            ),
+            (json!({"homelab_compose": "maybe"}), "unknown variant"),
+            (json!({"homelab_compose": true}), "invalid type"),
+        ] {
+            let err = with(approval.clone()).unwrap_err().to_string();
+            assert!(err.contains(why), "{approval}: {err}");
+        }
+        assert!(matches!(
+            GrantSpec::new(rules.clone())
+                .unwrap()
+                .with_approval([("homelab_nope".to_string(), Approval::Required)].into()),
+            Err(InvalidGrant::UnknownTool { .. })
+        ));
+        assert!(matches!(
+            GrantSpec::new(rules)
+                .unwrap()
+                .with_approval([("homelab_compose_down".to_string(), Approval::Required)].into()),
+            Err(InvalidGrant::ApprovalForHiddenTool { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn approval_is_stored_and_shown_with_the_grant() {
+        let f = Fixture::new().await;
+        let spec: GrantSpec = serde_json::from_value(json!({
+            "allow": sample_spec().rules(),
+            "approval": {"homelab_compose": "not_required"}
+        }))
+        .unwrap();
+        let minted = f
+            .grants
+            .create(NewGrant {
+                label: GrantLabel::parse("approval").unwrap(),
+                spec: spec.clone(),
+                expires_at: Some(f.now() + Duration::hours(1)),
+                created_by: "operator".into(),
+            })
+            .await
+            .unwrap();
+        let shown = f.grants.show(&minted.grant.id).await.unwrap();
+        assert_eq!(shown.spec, spec);
+        let listed = serde_json::to_value(f.grants.list(false).await.unwrap().grants).unwrap();
+        assert_eq!(
+            listed[0]["spec"]["approval"],
+            json!({"homelab_compose": "not_required"})
+        );
+        assert_eq!(
+            f.grants.verify(minted.token.expose()).await.unwrap().spec,
+            spec
+        );
+    }
+
+    #[test]
+    fn paths_match_component_wise() {
+        let p = GrantPath::parse("/tank/docker/jellyfin").unwrap();
+        assert!(p.covers("/tank/docker/jellyfin"));
+        assert!(p.covers("/tank/docker/jellyfin/config.xml"));
+        assert!(!p.covers("/tank/docker/jellyfin2"));
+        assert!(!p.covers("/tank/docker/jellyfin2/x"));
+        assert!(!p.covers("/tank/docker"));
+    }
+
+    fn project(node: &str, project: &str) -> OpTarget {
+        OpTarget::Project {
+            node: node.into(),
+            project: project.into(),
+        }
+    }
+
+    fn path(node: &str, project: &str, p: &str) -> OpTarget {
+        OpTarget::Path {
+            node: node.into(),
+            project: project.into(),
+            path: p.into(),
+        }
+    }
+
+    fn container(node: &str, project: &str, c: &str) -> OpTarget {
+        OpTarget::Container {
+            node: node.into(),
+            project: project.into(),
+            container: c.into(),
+        }
+    }
+
+    #[test]
+    fn allows_checks_op_and_resolved_target_exactly() {
+        let spec = sample_spec();
+        // The project rule: its project, its containers, paths inside it.
+        assert!(spec.allows("compose.restart", &project("charlie", "jellyfin")));
+        assert!(!spec.allows("compose.restart", &project("charlie", "jellyfin2")));
+        assert!(!spec.allows("compose.restart", &project("other", "jellyfin")));
+        assert!(!spec.allows("compose.up", &project("charlie", "jellyfin")));
+        assert!(spec.allows(
+            "file.read",
+            &path("charlie", "jellyfin", "/tank/docker/jellyfin/config.xml")
+        ));
+        assert!(!spec.allows(
+            "file.read",
+            &path("charlie", "jellyfin2", "/tank/docker/jellyfin2/config.xml")
+        ));
+        // The path rule: component-wise.
+        assert!(spec.allows(
+            "file.edit",
+            &path("charlie", "jellyfin", "/tank/docker/jellyfin/config.xml")
+        ));
+        assert!(!spec.allows(
+            "file.edit",
+            &path("charlie", "jellyfin2", "/tank/docker/jellyfin2/config.xml")
+        ));
+        // The container rule: that container, not its siblings or project.
+        assert!(spec.allows("logs.read", &container("charlie", "jellyfin", "jellyfin")));
+        assert!(!spec.allows("logs.read", &container("charlie", "jellyfin", "jellyfin-db")));
+        assert!(!spec.allows("logs.read", &project("charlie", "jellyfin")));
+        // The node rule: anything on the node, nothing elsewhere.
+        assert!(spec.allows(
+            "dataset.list",
+            &OpTarget::Node {
+                node: "charlie".into()
+            }
+        ));
+        assert!(!spec.allows(
+            "dataset.list",
+            &OpTarget::Node {
+                node: "charlie2".into()
+            }
+        ));
+        // The global rule covers only the global target, and nothing else
+        // covers it.
+        assert!(spec.allows("changelog.list", &OpTarget::Global));
+        assert!(!spec.allows("changelog.list", &project("charlie", "jellyfin")));
+        assert!(!spec.allows("dataset.list", &OpTarget::Global));
+    }
+
+    #[test]
+    fn a_path_rule_with_a_project_needs_that_project() {
+        let spec: GrantSpec = serde_json::from_value(json!({"allow": [
+            {"ops": ["file.read"], "target": {"kind": "path", "node": "charlie",
+             "project": "jellyfin", "path": "/tank/docker/jellyfin"}}
+        ]}))
+        .unwrap();
+        assert!(spec.allows(
+            "file.read",
+            &path("charlie", "jellyfin", "/tank/docker/jellyfin/a")
+        ));
+        assert!(!spec.allows(
+            "file.read",
+            &path("charlie", "other", "/tank/docker/jellyfin/a")
+        ));
+    }
+
+    #[test]
+    fn op_and_node_queries() {
+        let spec = sample_spec();
+        assert!(spec.has_op("logs.read"));
+        assert!(!spec.has_op("compose.up"));
+        assert!(spec.nodes_for("dataset.list").contains("charlie"));
+        assert!(!spec.nodes_for("dataset.list").contains("charlie2"));
+        assert!(!spec.nodes_for("changelog.list").contains("charlie"));
+    }
+
+    #[tokio::test]
+    async fn a_corrupt_row_is_an_error_not_a_grant() {
+        let f = Fixture::new().await;
+        let minted = f.mint(Duration::hours(1)).await;
+        let id = minted.grant.id.clone();
+        f.store
+            .call(move |c| {
+                c.execute(
+                    "UPDATE grants SET spec = ?2 WHERE id = ?1",
+                    params![
+                        id.as_str(),
+                        r#"{"allow":[{"ops":["*"],"target":{"kind":"global"}}]}"#
+                    ],
+                )?;
+                Ok::<_, GrantError>(())
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            f.grants.verify(minted.token.expose()).await,
+            Err(GrantError::Corrupt { .. })
+        ));
+    }
+
+    /// A row that does not read back as a grant is named in the listing,
+    /// never a reason to hide the grants that do.
+    #[tokio::test]
+    async fn a_corrupt_row_is_listed_by_id_beside_the_valid_ones() {
+        let f = Fixture::new().await;
+        let good = f.mint(Duration::hours(1)).await;
+        let bad = f.mint(Duration::hours(1)).await;
+        let id = bad.grant.id.clone();
+        f.store
+            .call(move |c| {
+                c.execute(
+                    "UPDATE grants SET spec = ?2 WHERE id = ?1",
+                    params![id.as_str(), "not json"],
+                )?;
+                Ok::<_, GrantError>(())
+            })
+            .await
+            .unwrap();
+        let listing = f.grants.list(true).await.unwrap();
+        assert_eq!(
+            listing.grants.iter().map(|g| &g.id).collect::<Vec<_>>(),
+            [&good.grant.id]
+        );
+        assert_eq!(listing.corrupt.len(), 1);
+        assert_eq!(listing.corrupt[0].id, bad.grant.id.as_str());
+        assert!(!listing.corrupt[0].error.is_empty());
+    }
+
+    // ---- dataset rules ------------------------------------------------------
+
+    fn dataset(node: &str, d: &str) -> OpTarget {
+        OpTarget::Dataset {
+            node: node.into(),
+            dataset: d.into(),
+        }
+    }
+
+    #[test]
+    fn a_dataset_prefix_matches_whole_components_and_descendants() {
+        let p = DatasetPrefix::parse("scratch/test/devbox-a").unwrap();
+        assert!(p.covers("scratch/test/devbox-a"));
+        assert!(p.covers("scratch/test/devbox-a/data"));
+        assert!(p.covers("scratch/test/devbox-a/data/deeper"));
+        assert!(!p.covers("scratch/test/devbox-a2"));
+        assert!(!p.covers("scratch/test/devbox-a2/data"));
+        assert!(!p.covers("scratch/test"));
+        assert!(!p.covers("scratch/test/devbox"));
+    }
+
+    #[test]
+    fn a_dataset_prefix_must_be_an_exact_canonical_name() {
+        DatasetPrefix::parse("scratch").unwrap();
+        DatasetPrefix::parse("scratch/db:primary").unwrap();
+        for ch in ['*', '?', '['] {
+            assert!(matches!(
+                DatasetPrefix::parse(&format!("scratch/test/devbox{ch}")),
+                Err(InvalidGrant::Wildcard { .. })
+            ));
+        }
+        for bad in [
+            "",
+            "/scratch/test",
+            "scratch/test/",
+            "scratch//test",
+            "scratch/./test",
+            "scratch/../etc",
+            "scratch/-r",
+            "scratch/a@snap",
+            "scratch/a\nb",
+        ] {
+            assert!(DatasetPrefix::parse(bad).is_err(), "{bad:?}");
+        }
+        assert!(
+            serde_json::from_value::<GrantSpec>(json!({"allow": [{"ops": ["dataset.destroy"],
+                "target": {"kind": "dataset", "node": "charlie", "prefix": "scratch/*"}}]}))
+            .unwrap_err()
+            .to_string()
+            .contains("wildcard")
+        );
+        // A dataset rule takes exactly its two fields.
+        assert!(
+            serde_json::from_value::<GrantSpec>(json!({"allow": [{"ops": ["dataset.destroy"],
+                "target": {"kind": "dataset", "node": "charlie", "prefix": "scratch/a",
+                           "path": "/x"}}]}))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn a_dataset_rule_covers_datasets_on_its_node_only_and_a_node_rule_covers_all() {
+        let spec: GrantSpec = serde_json::from_value(json!({"allow": [
+            {"ops": ["dataset.destroy", "snapshot.destroy"],
+             "target": {"kind": "dataset", "node": "charlie", "prefix": "scratch/test/devbox-a"}},
+            {"ops": ["dataset.list"], "target": {"kind": "node", "node": "charlie"}}
+        ]}))
+        .unwrap();
+        assert!(spec.allows("dataset.destroy", &dataset("charlie", "scratch/test/devbox-a")));
+        assert!(spec.allows(
+            "snapshot.destroy",
+            &dataset("charlie", "scratch/test/devbox-a/data")
+        ));
+        assert!(!spec.allows("dataset.destroy", &dataset("charlie", "scratch/test/devbox-a2")));
+        assert!(!spec.allows("dataset.destroy", &dataset("other", "scratch/test/devbox-a")));
+        assert!(!spec.allows("dataset.set", &dataset("charlie", "scratch/test/devbox-a")));
+        // A dataset rule covers no node-wide target.
+        assert!(!spec.allows(
+            "dataset.destroy",
+            &OpTarget::Node {
+                node: "charlie".into()
+            }
+        ));
+        // A node rule covers every dataset on its node.
+        assert!(spec.allows("dataset.list", &dataset("charlie", "scratch/anything")));
+        assert!(spec.nodes_for("dataset.destroy").contains("charlie"));
+        assert!(!spec.nodes_for("dataset.destroy").contains("other"));
+    }
+
+    // ---- update -------------------------------------------------------------
+
+    fn widened_spec() -> GrantSpec {
+        serde_json::from_value(json!({
+            "allow": [
+                {"ops": ["compose.restart", "compose.up", "file.read"],
+                 "target": {"kind": "project", "node": "charlie", "project": "jellyfin"}}
+            ],
+            "approval": {"homelab_compose": "required"}
+        }))
+        .unwrap()
+    }
+
+    fn hash_of(g: &Grant) -> SpecHash {
+        SpecHash::parse(&g.spec_hash).unwrap()
+    }
+
+    #[tokio::test]
+    async fn spec_hash_is_the_sha256_of_the_stored_spec() {
+        let f = Fixture::new().await;
+        let minted = f.mint(Duration::hours(1)).await;
+        assert_eq!(
+            minted.grant.spec_hash,
+            spec_sha256(&serde_json::to_string(&sample_spec()).unwrap())
+        );
+        let shown = f.grants.show(&minted.grant.id).await.unwrap();
+        assert_eq!(shown.spec_hash, minted.grant.spec_hash);
+        let wire = serde_json::to_value(&shown).unwrap();
+        assert_eq!(wire["spec_hash"], json!(minted.grant.spec_hash));
+        for bad in ["", "abc", &"A".repeat(64), &"0".repeat(63)] {
+            assert!(SpecHash::parse(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    /// An update replaces the whole spec in place: same id, same token, the
+    /// new spec on the next verify.
+    #[tokio::test]
+    async fn update_takes_effect_on_the_next_verify_with_the_same_token() {
+        let f = Fixture::new().await;
+        let minted = f.mint(Duration::hours(1)).await;
+        let token = minted.token.expose();
+        let project = OpTarget::Project {
+            node: "charlie".into(),
+            project: "jellyfin".into(),
+        };
+        let before = f.grants.verify(token).await.unwrap();
+        assert!(!before.spec.allows("compose.up", &project));
+
+        let changed = f
+            .grants
+            .update(&minted.grant.id, widened_spec(), &hash_of(&minted.grant))
+            .await
+            .unwrap();
+        assert_eq!(changed.before.spec, sample_spec());
+        assert_eq!(changed.after.spec, widened_spec());
+        assert_ne!(changed.after.spec_hash, changed.before.spec_hash);
+        assert_eq!(changed.after.id, minted.grant.id);
+        assert_eq!(changed.after.expires_at, minted.grant.expires_at);
+        assert_eq!(changed.after.label, minted.grant.label);
+
+        let after = f.grants.verify(token).await.unwrap();
+        assert!(after.spec.allows("compose.up", &project));
+        assert_eq!(
+            after.spec.approval("homelab_compose"),
+            Some(Approval::Required)
+        );
+        // The old rules are gone, not merged.
+        assert!(!after.spec.has_op("logs.read"));
+    }
+
+    #[tokio::test]
+    async fn update_against_a_stale_hash_changes_nothing() {
+        let f = Fixture::new().await;
+        let minted = f.mint(Duration::hours(1)).await;
+        let stale = SpecHash::parse(&"0".repeat(64)).unwrap();
+        let err = f
+            .grants
+            .update(&minted.grant.id, widened_spec(), &stale)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, GrantError::SpecChanged { current, .. }
+                if *current == minted.grant.spec_hash),
+            "{err:?}"
+        );
+        assert_eq!(
+            f.grants.show(&minted.grant.id).await.unwrap().spec,
+            sample_spec()
+        );
+
+        // Once updated, the original hash is stale too.
+        f.grants
+            .update(&minted.grant.id, widened_spec(), &hash_of(&minted.grant))
+            .await
+            .unwrap();
+        assert!(matches!(
+            f.grants
+                .update(&minted.grant.id, sample_spec(), &hash_of(&minted.grant))
+                .await,
+            Err(GrantError::SpecChanged { .. })
+        ));
+    }
+
+    /// Two updates against the same spec: exactly one applies.
+    #[tokio::test]
+    async fn of_two_concurrent_updates_only_one_wins() {
+        let f = Fixture::new().await;
+        let minted = f.mint(Duration::hours(1)).await;
+        let expected = hash_of(&minted.grant);
+        let narrowed: GrantSpec = serde_json::from_value(json!({"allow": [
+            {"ops": ["logs.read"],
+             "target": {"kind": "container", "node": "charlie", "container": "jellyfin"}}
+        ]}))
+        .unwrap();
+        let (a, b) = tokio::join!(
+            f.grants.update(&minted.grant.id, widened_spec(), &expected),
+            f.grants
+                .update(&minted.grant.id, narrowed.clone(), &expected),
+        );
+        let wins = [a.is_ok(), b.is_ok()];
+        assert_eq!(wins.iter().filter(|w| **w).count(), 1, "{a:?} {b:?}");
+        let loser = if a.is_ok() { b } else { a };
+        assert!(
+            matches!(loser, Err(GrantError::SpecChanged { .. })),
+            "{loser:?}"
+        );
+        let stored = f.grants.show(&minted.grant.id).await.unwrap().spec;
+        assert!(stored == widened_spec() || stored == narrowed);
+    }
+
+    #[tokio::test]
+    async fn an_inactive_grant_cannot_be_updated() {
+        let f = Fixture::new().await;
+        let revoked = f.mint(Duration::hours(1)).await;
+        f.grants
+            .revoke(&revoked.grant.id, "operator", None)
+            .await
+            .unwrap();
+        assert!(matches!(
+            f.grants
+                .update(&revoked.grant.id, widened_spec(), &hash_of(&revoked.grant))
+                .await,
+            Err(GrantError::Revoked { .. })
+        ));
+        let expired = f.mint(Duration::minutes(5)).await;
+        f.advance(Duration::minutes(5));
+        assert!(matches!(
+            f.grants
+                .update(&expired.grant.id, widened_spec(), &hash_of(&expired.grant))
+                .await,
+            Err(GrantError::Expired { .. })
+        ));
+        for g in [&revoked.grant, &expired.grant] {
+            assert_eq!(f.grants.show(&g.id).await.unwrap().spec, sample_spec());
+        }
+        let missing = GrantId::parse("grt_0000000000000000").unwrap();
+        assert!(matches!(
+            f.grants
+                .update(&missing, widened_spec(), &hash_of(&revoked.grant))
+                .await,
+            Err(GrantError::NotFound { .. })
+        ));
+    }
+
+    // ---- describe ------------------------------------------------------------
+
+    fn described(spec: serde_json::Value) -> String {
+        describe(&serde_json::from_value(spec).expect("spec"))
+    }
+
+    #[test]
+    fn describe_a_project_rule() {
+        assert_eq!(
+            described(json!({"allow": [{"ops": ["compose.restart", "logs.read"],
+                "target": {"kind": "project", "node": "charlie", "project": "jellyfin"}}]})),
+            "Rule 1: may `compose.restart` (tool `homelab_compose`) on compose project \
+             `jellyfin` on node `charlie`, its containers and the paths inside its directory.\n\
+             Rule 1: may `logs.read` (tool `homelab_logs`) on compose project `jellyfin` on \
+             node `charlie`, its containers and the paths inside its directory."
+        );
+    }
+
+    #[test]
+    fn describe_a_container_rule() {
+        assert_eq!(
+            described(json!({"allow": [{"ops": ["logs.read"],
+                "target": {"kind": "container", "node": "charlie", "container": "app"}}]})),
+            "Rule 1: may `logs.read` (tool `homelab_logs`) on container `app` on node `charlie`."
+        );
+    }
+
+    #[test]
+    fn describe_path_rules() {
+        assert_eq!(
+            described(json!({"allow": [
+                {"ops": ["file.read"],
+                 "target": {"kind": "path", "node": "charlie", "path": "/srv/app/conf"}},
+                {"ops": ["file.edit"],
+                 "target": {"kind": "path", "node": "charlie", "project": "app",
+                            "path": "/srv/app/conf"}}]})),
+            "Rule 1: may `file.read` (tool `homelab_file_read`) on paths at or beneath \
+             `/srv/app/conf` on node `charlie`.\n\
+             Rule 2: may `file.edit` (tool `homelab_file_edit`) on paths at or beneath \
+             `/srv/app/conf` on node `charlie`, within compose project `app`."
+        );
+    }
+
+    #[test]
+    fn describe_a_dataset_rule() {
+        assert_eq!(
+            described(json!({"allow": [{"ops": ["dataset.destroy"],
+                "target": {"kind": "dataset", "node": "charlie", "prefix": "scratch/test/a"}}]})),
+            "Rule 1: may `dataset.destroy` (tool `homelab_dataset_destroy`) on ZFS dataset \
+             `scratch/test/a` on node `charlie` and its descendants."
+        );
+    }
+
+    #[test]
+    fn describe_a_mountpoint_rule() {
+        assert_eq!(
+            described(json!({"allow": [{"ops": ["dataset.create"],
+                "target": {"kind": "path", "node": "charlie", "path": "/srv/devbox"}}]})),
+            "Rule 1: may `dataset.create` (tool `homelab_dataset_create`) with a mountpoint \
+             among the paths at or beneath `/srv/devbox` on node `charlie`."
+        );
+    }
+
+    #[test]
+    fn describe_a_node_rule() {
+        assert_eq!(
+            described(json!({"allow": [{"ops": ["docker.df"],
+                "target": {"kind": "node", "node": "charlie"}}]})),
+            "Rule 1: may `docker.df` (tool `homelab_docker_df`) on everything on node \
+             `charlie`, every dataset included."
+        );
+    }
+
+    #[test]
+    fn describe_a_global_rule() {
+        assert_eq!(
+            described(json!({"allow": [{"ops": ["issue.infra_file"],
+                "target": {"kind": "global"}}]})),
+            "Rule 1: may `issue.infra_file` (tool `homelab_infra_issue_file`) on what is tied \
+             to no node (changelog, infra issues, its own status report)."
+        );
+    }
+
+    /// A rule must be able to let something through: an op no tool performs,
+    /// or one whose tool acts on what the rule's target kind never covers, is
+    /// refused when the spec is read, never stored to grant nothing.
+    #[test]
+    fn a_rule_that_could_grant_nothing_is_refused() {
+        let parse = |v: serde_json::Value| serde_json::from_value::<GrantSpec>(v);
+        let e = parse(json!({"allow": [{"ops": ["issue.infra_file", "made.up"],
+            "target": {"kind": "global"}}]}))
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("\"made.up\", which no tool performs"), "{e}");
+        for (op, target) in [
+            (
+                "compose.restart",
+                json!({"kind": "container", "node": "charlie", "container": "app"}),
+            ),
+            ("changelog.list", json!({"kind": "node", "node": "charlie"})),
+            ("logs.read", json!({"kind": "global"})),
+            (
+                "dataset.destroy",
+                json!({"kind": "path", "node": "charlie", "path": "/srv"}),
+            ),
+            (
+                "dataset.create",
+                json!({"kind": "path", "node": "charlie", "project": "app", "path": "/srv"}),
+            ),
+        ] {
+            let e = parse(json!({"allow": [{"ops": [op], "target": target}]}))
+                .expect_err(op)
+                .to_string();
+            assert!(e.contains("never covers"), "{op}: {e}");
+        }
+        // The same checks through the constructor, typed.
+        let rule = |op: &str| AllowRule {
+            ops: vec![OpKey::parse(op).unwrap()],
+            target: Target::Global {},
+        };
+        assert!(matches!(
+            GrantSpec::new(vec![rule("made.up")]),
+            Err(InvalidGrant::UnknownOp { index: 0, .. })
+        ));
+        assert!(matches!(
+            GrantSpec::new(vec![rule("logs.read")]),
+            Err(InvalidGrant::OpTargetMismatch { index: 0, .. })
+        ));
+        assert!(GrantSpec::new(vec![rule("changelog.list")]).is_ok());
+    }
+    #[test]
+    fn describe_approval_overrides() {
+        assert_eq!(
+            described(json!({
+                "allow": [{"ops": ["compose.down", "logs.read"],
+                    "target": {"kind": "project", "node": "charlie", "project": "app"}}],
+                "approval": {"homelab_compose_down": "not_required",
+                             "homelab_logs": "required"}})),
+            "Rule 1: may `compose.down` (tool `homelab_compose_down`) on compose project `app` \
+             on node `charlie`, its containers and the paths inside its directory.\n\
+             Rule 1: may `logs.read` (tool `homelab_logs`) on compose project `app` on node \
+             `charlie`, its containers and the paths inside its directory.\n\
+             Approval: `homelab_compose_down` is listed to this grant without the approval \
+             flag, so the client runs it without asking, whatever the tool's default.\n\
+             Approval: `homelab_logs` is listed to this grant as needing the user's approval, \
+             so the client asks before every call, whatever the tool's default."
+        );
+    }
+}

@@ -25,6 +25,7 @@ pub mod files;
 pub mod fs;
 pub mod logs;
 pub mod node_ops;
+pub mod op_target;
 pub mod resolver;
 
 pub use error::{HlError, Result, SshError};
