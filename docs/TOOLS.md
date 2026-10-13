@@ -919,8 +919,10 @@ same `fs::report::build_storage_report` builder `hlctrl storage` uses, and — i
     wildcard (`*`, `?`, `[`) is rejected before any SSH call is made, never
     expanded.
   - `depth` (int, optional, default `1`) — `zfs list -d <depth>` recursion
-    depth. Ignored on a btrfs-backed node, which has no depth-limited
-    subvolume listing.
+    depth, counted from each pool root. For a grant whose rules on the node
+    are `dataset` rules it counts from each covered prefix instead
+    (§Grant enforcement). Ignored on a btrfs-backed node, which has no
+    depth-limited subvolume listing.
   - At least one of `node`/`pool` is required (`invalid_input` if both are
     omitted).
 - **Backend dispatch:** the target node's backend is read from inventory
@@ -2319,11 +2321,9 @@ configured host only; a request times out after 20 s (5 s to connect).
   `main()`). The server keeps one SQLite database there, `hlctrl-mcp.sqlite3`
   (`crates/hlctrl-mcp/src/store.rs`), with tables for grants, the status
   reports grants make, and the audit log. The directory is created mode 0700
-  when absent; the schema is migrated on open (tracked in `PRAGMA
-  user_version`; existing rows are kept, and a migration that would leave a
-  row referencing a missing one is rolled back and aborts startup), and a
-  database whose schema is newer than the running build, or a directory that
-  cannot be opened, aborts startup. Unset or empty means grants, grant
+  when absent; the schema (version 1, tracked in `PRAGMA user_version`) is
+  created on first open, and a database whose schema is newer than the
+  running build, or a directory that cannot be opened, aborts startup. Unset or empty means grants, grant
   reports and the audit log are disabled and startup logs a warning; every
   other tool works normally. The image declares `/var/lib/hlctrl-mcp` as a
   volume for it; the deployment sets the variable and mounts persistent
@@ -2463,7 +2463,8 @@ authorization (`crates/hlctrl-mcp/src/authz.rs`):
   (`docker.ps`, `compose.locate`, `path.resolve`, `zfs.pools`, `zfs.list`).
   `homelab_compose` checks the key of the operation requested
   (`compose.restart` covers no `up`); `homelab_file_rename` checks both
-  sides.
+  sides. A write tool's automatic changelog entry is part of that tool's
+  authorization and needs no separate `changelog.add` rule.
 - **One refusal.** Every refusal of a grant, by name or after resolution, and
   every failure before authorization that would tell whether something
   exists (not found, unknown node, ambiguous, refused by the node's path
@@ -2521,8 +2522,13 @@ authorization (`crates/hlctrl-mcp/src/authz.rs`):
   `forbidden_by_grant`. `homelab_check` with nothing left is
   `forbidden_by_grant`. `homelab_dataset_list` lists everything to a rule
   covering the node. To a grant whose `dataset.list` rules on the node are
-  `dataset` rules it lists only the datasets they cover (within the
-  requested `depth`), grouped by pool under the pool's name alone:
+  `dataset` rules it lists only the datasets they cover, with `depth`
+  counted from each covered prefix rather than from the pool: the prefix
+  is level 0, so the default `1` shows the prefix and its direct children
+  (a dataset covered by several prefixes counts from the one nearest the
+  pool). The pool is listed as deep as the deepest prefix plus `depth`, at
+  most 16 levels unless `depth` itself asks for more. They are grouped by
+  pool under the pool's name alone:
   `{"node", "backend", "status": "zfs", "pools": [{"name", "datasets"}]}`,
   without pool sizes, health, capacity or the guard's `hidden_*` counts. A
   btrfs node, or a node or pool no rule could cover, is
