@@ -1648,7 +1648,10 @@ helper locates the project's compose files and runs `docker compose`).
     `[A-Za-z0-9._-]` or starting with `-`, is `invalid_input` — and the helper
     resolves it against the project's own compose config: a name the project
     does not have is `not_found` (`data.target` the name) and nothing runs. The
-    response echoes `services` when given.
+    response echoes `services` when given. A grant whose rules cover the
+    project's containers rather than the project must name its services
+    here (§Grant principals, *Compose: a project or its services*); for it a
+    service with no container is `forbidden_by_grant`.
   - `reason` (string, optional unless `require_reason` is set for the op —
     `up` requires one by default) — when present, auto-writes a changelog
     entry (below).
@@ -2465,10 +2468,50 @@ authorization (`crates/hlctrl-mcp/src/authz.rs`):
   (`compose.restart` covers no `up`); `homelab_file_rename` checks both
   sides. A write tool's automatic changelog entry is part of that tool's
   authorization and needs no separate `changelog.add` rule.
+- **A name acts on everything it denotes.** An action tool (every tool but
+  the list tools below) resolves a grant's `service` exactly as an
+  operator's, with the same exact-match rules (§Target resolution), and
+  then requires **every** match to be in scope for the operation; one match
+  outside it refuses the call. The matches are never narrowed to the ones
+  the grant covers: a project's name matches all of the project's
+  containers, so with a `container` rule on `authelia-whoami`,
+  `homelab_logs` of `authelia` (the project) is `forbidden_by_grant`, never
+  the logs of `authelia-whoami`; `authelia-whoami` itself is allowed. With
+  every match in scope the name resolves as for an operator: to one
+  target, or `ambiguous` with the operator's `candidates`, all of them in
+  scope. In scope means, per match: `homelab_logs` — its container is
+  covered; `homelab_secret_list` — its project is covered; the file tools —
+  a rule listing the operation could cover a path in its project (a `node`
+  rule, its `project` rule, or a `path` rule on its node not tied to another
+  project); `homelab_compose` — below.
+- **Compose: a project or its services.** `homelab_compose`
+  (`up`/`start`/`stop`/`restart`) may be granted on a `project` rule or on
+  `container` rules. A `project` rule (or a `node` rule) covering the
+  resolved project allows the whole project and any of its `services`.
+  Otherwise the call must name `services`, and the containers it would act
+  on must each be covered by a `container` rule listing the operation: the
+  containers of every named service (by their `com.docker.compose.service`
+  label, stopped ones included) and, for `up` and `start`, which bring a
+  service's dependencies up with it, of every service the named ones
+  depend on, transitively. Dependencies are read from the project's
+  compose file (`depends_on` in list or mapping form, `links`,
+  `volumes_from` other than `container:`, and `service:<name>` in
+  `network_mode`, `ipc` or `pid`, after YAML merge keys). A call whose
+  dependencies cannot be read that way — more than one compose file, a
+  top-level `include`, a service using `extends`, a file that does not
+  parse — or that names a service with no container, is
+  `forbidden_by_grant`. An empty `services` (the whole project) is never
+  allowed by `container` rules, whatever they cover. `stop` and `restart`
+  act on the named services only. Here the name locates the project: in
+  scope per match is its project covered, its container covered, or (when
+  the name is the project's own) a container of the project covered.
+  `homelab_compose_down` acts on the whole project and needs a `project` or
+  `node` rule; no `container` rule grants it.
 - **One refusal.** Every refusal of a grant, by name or after resolution, and
   every failure before authorization that would tell whether something
-  exists (not found, unknown node, ambiguous, refused by the node's path
-  guard), is the same `forbidden_by_grant` (+`op`) with no target
+  exists (not found, unknown node, refused by the node's path guard, and an
+  ambiguity among matches not all in scope, which is refused before it is
+  resolved), is the same `forbidden_by_grant` (+`op`) with no target
   (§Errors). An out-of-scope target and a nonexistent one cannot be told
   apart. Once a call is authorized, the action's own errors reach the grant
   as they are. Every action of a grantable tool takes the authorization's
@@ -2482,11 +2525,22 @@ authorization (`crates/hlctrl-mcp/src/authz.rs`):
   | rule target | covers |
   | --- | --- |
   | `node` | every target on that node, every dataset on it included |
-  | `project` | that project, its containers, and paths inside its directory |
-  | `container` | that container |
-  | `path` | paths at or beneath it on that node (and in its `project`, when set), compared whole component by whole component: `/srv/jellyfin` covers `/srv/jellyfin/config.xml`, never `/srv/jellyfin2` |
-  | `dataset` | the dataset `prefix` names on that node and its descendants, compared whole component by whole component: `scratch/test/devbox-a` covers `scratch/test/devbox-a` and `scratch/test/devbox-a/data`, never `scratch/test/devbox-a2` or `scratch/test` |
-  | `global` | the global target (the changelog, infrastructure issues) only |
+  | `project` | that project, every one of its containers and compose services, and paths inside its directory |
+  | `container` | that container only: never its project, another container of the project, or a path |
+
+  Which rule kinds each tool's operations may be listed on, and what they
+  allow:
+
+  | tool | `project` rule | `container` rule |
+  | --- | --- | --- |
+  | `homelab_logs`, `homelab_which`, `homelab_status` | every container of the project | that container |
+  | `homelab_compose` | the whole project, or any of its `services` | only calls naming, in `services`, services whose containers (and for `up`/`start` their dependencies' containers) such rules cover |
+  | `homelab_compose_down` | the whole project | never (refused when the grant is created) |
+  | `homelab_check`, `homelab_secret_list` | the project | never |
+  | file tools | paths inside the project's directory | never |
+  | `path` | paths at or beneath it on that node (and in its `project`, when set), compared whole component by whole component: `/srv/jellyfin` covers `/srv/jellyfin/config.xml`, never `/srv/jellyfin2` |  |
+  | `dataset` | the dataset `prefix` names on that node and its descendants, compared whole component by whole component: `scratch/test/devbox-a` covers `scratch/test/devbox-a` and `scratch/test/devbox-a/data`, never `scratch/test/devbox-a2` or `scratch/test` |  |
+  | `global` | the global target (the changelog, infrastructure issues) only |  |
 
   The dataset tools (`homelab_dataset_*`, `homelab_snapshot_destroy`)
   resolve to a dataset, so a `dataset` rule scopes every one of them,
@@ -2495,7 +2549,7 @@ authorization (`crates/hlctrl-mcp/src/authz.rs`):
   would create, a snapshot op against the snapshot's dataset.
 - **A rule must be able to grant something.** A spec is refused when a rule
   lists an operation no tool performs, or one whose tool acts on what the
-  rule's target kind never covers (`compose.restart` on a `container`,
+  rule's target kind never covers (`compose.down` on a `container`,
   `logs.read` on `global`, `dataset.destroy` on a `path`): `invalid_input`
   from `homelab_grant_create` / `homelab_grant_update`.
 - **A grant's dataset create.** Besides the dataset it would create,
@@ -2515,7 +2569,9 @@ authorization (`crates/hlctrl-mcp/src/authz.rs`):
   the substring fallback an operator gets (§Target resolution). A name that
   matches nothing exactly is `forbidden_by_grant`, as for anything outside
   the grant's rules.
-- **List tools filter per item.** `homelab_which` and `homelab_status` drop
+- **List tools filter per item.** Unlike an action tool, a list tool shows
+  a grant the part of what it names that the grant may see; it acts on
+  nothing. `homelab_which` and `homelab_status` drop
   the containers the grant may not see, `homelab_nodes` the nodes, and
   `homelab_check` the projects; each asks only the nodes the grant has a rule
   for the operation on, and a `node` argument naming any other node is
@@ -2592,7 +2648,14 @@ A liveness poll leaves none. A row:
   `unknown_node: …` and the like for a failure concealed from the grant),
   and whose `target` is what the call resolved to, or what it named when
   nothing resolved; otherwise the row is an `allow` of the operations
-  decided (comma-separated) on the last target decided. A list call's row
+  decided (comma-separated) on the last target decided. A refusal because
+  some of a name's matches are out of scope has the reason `out of scope
+  (some matches are in scope)` and lists the out-of-scope targets. A
+  `homelab_compose` call naming `services` has the project target with
+  `services` added and, when `container` rules decided it, `dependencies`
+  (the services `up`/`start` brings up with them) and `containers` (every
+  container authorized): `{"kind": "project", "node", "project",
+  "services", "dependencies", "containers"}`. A list call's row
   has the target `{"kind": "list", "shown", "filtered", "filtered_kinds"}`
   (the kinds of the items dropped) and, when anything was dropped, the
   reason `allow (<n> filtered)`. A call that decided nothing (one that failed
