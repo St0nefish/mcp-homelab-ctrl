@@ -12,17 +12,18 @@ no tool runs a shell command on a node.
 
 ## Tool index
 
-42 tools. `*` marks `_meta["anthropic/requiresUserInteraction"]: true` by
+43 tools. `*` marks `_meta["anthropic/requiresUserInteraction"]: true` by
 default (the fourteen tools in Conventions; a grant's `approval` map can
 override it, §Routes and principals). Tier is `base` for reads, `write` for
 the rest, and `admin` for the administration tools. The two infra-issue tools
 are listed only when a Gitea repository is configured (§Configuration,
-*Infrastructure issues*).
+*Infrastructure issues*); `homelab_report_status` only to a grant, and only
+with a state directory (§Grant status report).
 
 | Tier | Tools |
 | --- | --- |
 | base | `homelab_which`, `homelab_status`, `homelab_nodes`, `homelab_logs`, `homelab_check`, `homelab_dataset_list`, `homelab_dataset_destroy_preflight`, `homelab_file_list`, `homelab_file_read`, `homelab_secret_list`, `homelab_docker_image_ls`, `homelab_docker_df`, `homelab_lock_status`, `homelab_changelog_list`, `homelab_changelog_show`, `homelab_infra_issue_search` |
-| write | `homelab_compose`, `homelab_compose_down`\*, `homelab_file_edit`, `homelab_file_write`, `homelab_file_attrs`, `homelab_file_remove`\*, `homelab_dir_remove`\*, `homelab_file_rename`, `homelab_secret_set`\*, `homelab_dataset_create`, `homelab_dataset_set`\*, `homelab_dataset_inherit`\*, `homelab_dataset_share`, `homelab_dataset_rollback`\*, `homelab_snapshot_destroy`\*, `homelab_dataset_destroy`\*, `homelab_docker_image_prune`\*, `homelab_changelog_add`, `homelab_infra_issue_file` |
+| write | `homelab_compose`, `homelab_compose_down`\*, `homelab_file_edit`, `homelab_file_write`, `homelab_file_attrs`, `homelab_file_remove`\*, `homelab_dir_remove`\*, `homelab_file_rename`, `homelab_secret_set`\*, `homelab_dataset_create`, `homelab_dataset_set`\*, `homelab_dataset_inherit`\*, `homelab_dataset_share`, `homelab_dataset_rollback`\*, `homelab_snapshot_destroy`\*, `homelab_dataset_destroy`\*, `homelab_docker_image_prune`\*, `homelab_changelog_add`, `homelab_infra_issue_file`, `homelab_report_status` |
 | admin | `homelab_grant_create`\*, `homelab_grant_list`, `homelab_grant_show`, `homelab_grant_revoke`\*, `homelab_grant_extend`\*, `homelab_grant_update`\*, `homelab_audit_list` |
 
 ---
@@ -58,7 +59,9 @@ are listed only when a Gitea repository is configured (§Configuration,
     configured Gitea repository) — and carries no approval flag by default:
     an issue is closed or edited rather than gated. A grant's `approval` map
     can add the flag for that grant (`"homelab_infra_issue_file":
-    "required"`).
+    "required"`). `homelab_report_status` is write-tier too — it stores a
+    status report in the server's state database — carries no approval
+    flag, and is served to grant principals only (§Grant status report).
   - **admin** — the grant and audit tools (§Administration tools). Listed
     and callable only on `/mcp` by an operator whose OAuth access token
     carries the scope `hlctrl:admin`, and only when `HOMELAB_MCP_STATE_DIR`
@@ -140,15 +143,22 @@ are listed only when a Gitea repository is configured (§Configuration,
   - `grant_inactive` (+`id`, `status`: `revoked` | `expired`) — an admin
     tool was asked to change a grant that is no longer active
     (`homelab_grant_extend`, `homelab_grant_update`).
+  - `no_expiry` (+`id`) — `homelab_grant_extend` was asked to extend a grant
+    created without an expiry; it lasts until it is revoked, so there is
+    nothing to extend. Nothing changed.
+  - `not_a_grant` — `homelab_report_status` was reached by a caller that is
+    not a grant principal. (The tool is not listed to an operator, so this is
+    reached only by a call that bypassed the list.)
   - `spec_changed` (+`id`, `current_spec_hash`) — `homelab_grant_update`
     named a spec (`expected_spec_hash`) that is no longer the grant's;
     nothing changed. Read the grant again and resubmit against
     `current_spec_hash`.
-  - `state_unavailable` — an admin tool ran without `HOMELAB_MCP_STATE_DIR`.
-    (The tools are not listed then, so this is reached only by a call that
-    bypassed the list.)
-  - `state_store_failed` — the state database failed, or a stored grant or
-    audit row no longer parses; `message` carries the whole cause chain.
+  - `state_unavailable` — an admin tool or `homelab_report_status` ran
+    without `HOMELAB_MCP_STATE_DIR`. (The tools are not listed then, so this
+    is reached only by a call that bypassed the list.)
+  - `state_store_failed` — the state database failed, or a stored grant,
+    report or audit row no longer parses; `message` carries the whole cause
+    chain.
   - `git` — a git command outside the retryable changelog push path failed to
     spawn or exited non-zero.
   - `config` — malformed or incomplete node/compose configuration (e.g. a node
@@ -1343,6 +1353,39 @@ and audited like every other call. An issue, as both tools return it:
 
 ---
 
+## Grant status report — tier: write (grant only)
+
+How an agent holding a grant tells the operator where its task stands
+(`crates/hlctrl-mcp/src/grant_report.rs`). Listed and callable only on
+`/mcp/grant`, by a grant whose spec lists `report.status` (target `global`),
+and only with `HOMELAB_MCP_STATE_DIR` set. An operator never sees it, and
+gets "tool not found" calling it. Not flagged
+`requiresUserInteraction`.
+
+### `homelab_report_status`
+
+- **Args:** `status` (`done` | `blocked` | `question`), `message` (string,
+  1-2000 characters, no control character other than a newline), `link`
+  (string, optional — an absolute `http` or `https` URL with a host, at most
+  2048 bytes, no user name or password, no whitespace or control
+  character). There is no grant argument: the report is always about the
+  caller's own grant, the one its token belongs to. Unknown arguments are
+  refused; every value is validated before anything is stored and kept
+  exactly as given.
+- **Behavior:** checks `report.status` against the global target, then
+  stores the report against the calling grant, to the second. A grant keeps
+  its newest 200 reports; storing another removes the oldest in the same
+  transaction. The operator reads them with `homelab_grant_list` (each
+  grant's latest) and `homelab_grant_show` (the last 20).
+- **Returns:** `{ "reported": true, "grant_id": "grt_…", "report": <report> }`,
+  a report being `{ "id": 7, "at": "2026-10-13T12:00:00Z", "status": "done",
+  "message": "…", "link": "https://…" | null }`.
+- **Errors:** `invalid_input`, `forbidden_by_grant` (`op` `report.status`,
+  `target` `{"kind": "global"}`), `not_a_grant`, `state_unavailable`,
+  `state_store_failed`.
+
+---
+
 ## Administration tools — tier: admin
 
 Grants and the audit log (`crates/hlctrl-mcp/src/admin.rs`). Each is listed
@@ -1357,14 +1400,16 @@ once. A grant, as every tool shows it:
   "spec": { "allow": [ … ], "approval": { "homelab_compose": "not_required" } },
   "spec_hash": "<64 hex>",
   "created_at": "2026-10-13T12:00:00Z", "created_by": "oauth:<sub>",
-  "expires_at": "2026-10-13T16:00:00Z",
+  "expires_at": "2026-10-13T16:00:00Z" | null,
   "revoked": { "at": "…", "by": "oauth:<sub>", "reason": "…" },
   "status": "active" }
 ```
 
-`revoked` is present only on a revoked grant; `approval` only when the spec
-sets one; `status` is `active`, `expired` or `revoked` (revocation wins) at
-the time of the call. `created_by` and `revoked.by` are the operator's
+`expires_at` is `null` for a grant created with `no_expiry`, which lasts until
+it is revoked. `revoked` is present only on a revoked grant; `approval` only
+when the spec sets one; `status` is `active`, `expired` or `revoked`
+(revocation wins) at the time of the call; a grant without an expiry is never
+`expired`. `created_by` and `revoked.by` are the operator's
 principal name (`oauth:<sub>`). `spec_hash` is the lowercase hex SHA-256 of
 the spec's canonical JSON, the server's own serialization as stored (fields
 in the order shown, the approval map sorted by tool, no whitespace);
@@ -1373,8 +1418,10 @@ in the order shown, the approval map sorted by tool, no whitespace);
 ### `homelab_grant_create`
 
 - **Args:** `label` (string, 1-128 characters, no control character, no
-  leading or trailing whitespace), `spec` (object, the grant spec),
-  `ttl_minutes` (int, 1 to 10080).
+  leading or trailing whitespace), `spec` (object, the grant spec), and
+  exactly one of `ttl_minutes` (int, 1 to 10080) and `no_expiry` (`true`: the
+  grant has no expiry and lasts until it is revoked). Neither, or both, is
+  `invalid_input`; nothing defaults.
 - **Spec:** `{"allow": [{"ops": [<op key>, …], "target": <target>}, …],
   "approval": {<tool>: "required" | "not_required"}}`. At least one rule,
   each with at least one op; unknown fields anywhere are refused. Op keys are
@@ -1396,10 +1443,11 @@ in the order shown, the approval map sorted by tool, no whitespace);
   dataset its node (an enabled ZFS node with a helper) lists under exactly
   that name. A path is not checked; it is matched against what each call
   resolves. Then the grant is stored with only the SHA-256 of its token,
-  expiring `ttl_minutes` from now (to the second).
+  expiring `ttl_minutes` from now (to the second), or with no expiry.
 - **Returns:** `{ "grant": <grant>, "token": "hlg_<64 hex>", "endpoint":
   "/mcp/grant", "note": "…" }`. The token is not retrievable again.
-- **Errors:** `invalid_input` (label, spec, approval map or `ttl_minutes`; a
+- **Errors:** `invalid_input` (label, spec, approval map, `ttl_minutes`, or
+  not exactly one of `ttl_minutes` and `no_expiry`; a
   dataset rule on a node that is not ZFS), `unknown_node`, `not_found` (a
   project, container or dataset that does not exist, or a disabled or
   helper-less node), `unreachable` and the other helper errors of the lookup,
@@ -1410,13 +1458,19 @@ in the order shown, the approval map sorted by tool, no whitespace);
 
 - **Args:** `include_inactive` (bool, default false).
 - **Returns:** `{ "grants": [<grant>, …] }`, newest first: active grants, or
-  every grant with `include_inactive`.
+  every grant with `include_inactive`. Each grant also carries
+  `latest_report`: its newest status report (§Grant status report), or
+  `null`.
+- **Errors:** `state_store_failed`.
 
 ### `homelab_grant_show`
 
 - **Args:** `id` (string, `grt_` + 16 hex digits).
-- **Returns:** `{ "grant": <grant> }`, whatever its status.
-- **Errors:** `invalid_input` (malformed id), `not_found`.
+- **Returns:** `{ "grant": <grant> }`, whatever its status. The grant also
+  carries `reports`: its last 20 status reports, newest first (`[]` when it
+  made none).
+- **Errors:** `invalid_input` (malformed id), `not_found`,
+  `state_store_failed`.
 
 ### `homelab_grant_revoke`
 
@@ -1434,11 +1488,12 @@ in the order shown, the approval map sorted by tool, no whitespace);
 - **Args:** `id` (string), `by_minutes` (int, 1 to 10080).
 - **Behavior:** moves an active grant's expiry `by_minutes` later. The new
   expiry may be at most 10080 minutes (7 days) from now. A concurrent revoke
-  is never overwritten.
+  is never overwritten. A grant without an expiry is refused (`no_expiry`):
+  there is no expiry to move, and no tool gives such a grant one.
 - **Returns:** `{ "grant": <grant> }`.
 - **Errors:** `invalid_input` (malformed id, `by_minutes` out of range, the
   new expiry too far out), `not_found`, `grant_inactive` (revoked or
-  expired).
+  expired), `no_expiry`.
 - Carries `_meta["anthropic/requiresUserInteraction"]: true`.
 
 ### `homelab_grant_update`
@@ -1454,7 +1509,8 @@ in the order shown, the approval map sorted by tool, no whitespace);
   name in it looked up exactly as `homelab_grant_create` does, before
   anything is stored; a refusal leaves the old spec in force. The
   replacement is one conditional write matched on the stored spec's hash, the
-  grant being unrevoked and its expiry being in the future: of two updates
+  grant being unrevoked and its expiry, if it has one, being in the future
+  (the update never changes the expiry, nor gives one): of two updates
   made against the same spec, one applies and the other is `spec_changed`.
 - **Returns:** `{ "grant": <grant> }`, with the new spec and `spec_hash`.
 - **Errors:** `invalid_input` (malformed id or hash, the spec as for
@@ -2165,20 +2221,24 @@ configured host only; a request times out after 20 s (5 s to connect).
 - **`HOMELAB_MCP_STATE_DIR`** — a writable, persistent directory for the
   server's own state, read once at startup (`crates/hlctrl-mcp/src/main.rs`,
   `main()`). The server keeps one SQLite database there, `hlctrl-mcp.sqlite3`
-  (`crates/hlctrl-mcp/src/store.rs`), with tables for grants, the audit log and
-  sandboxes. The directory is created mode 0700 when absent; the schema is
-  migrated on open (tracked in `PRAGMA user_version`), and a database whose
-  schema is newer than the running build, or a directory that cannot be opened,
-  aborts startup. Unset or empty means grants, the audit log and sandboxes are
-  disabled and startup logs a warning; every other tool works normally. The
-  image declares `/var/lib/hlctrl-mcp` as a volume for it; the deployment sets
-  the variable and mounts persistent storage there.
+  (`crates/hlctrl-mcp/src/store.rs`), with tables for grants, the status
+  reports grants make, and the audit log. The directory is created mode 0700
+  when absent; the schema is migrated on open (tracked in `PRAGMA
+  user_version`; existing rows are kept, and a migration that would leave a
+  row referencing a missing one is rolled back and aborts startup), and a
+  database whose schema is newer than the running build, or a directory that
+  cannot be opened, aborts startup. Unset or empty means grants, grant
+  reports and the audit log are disabled and startup logs a warning; every
+  other tool works normally. The image declares `/var/lib/hlctrl-mcp` as a
+  volume for it; the deployment sets the variable and mounts persistent
+  storage there.
 
 The grant route (§Routes and principals) reads grants from it, the admin
-tools (§Administration tools) manage them, and every tool call and sidecar
-forge request is recorded in its audit log. Without it the admin tools are
-not listed, `/mcp/grant` and `/sandbox-agent/log` are not mounted, and no call
-is audited.
+tools (§Administration tools) manage them, `homelab_report_status` stores
+grants' reports in it, and every tool call and sidecar forge request is
+recorded in its audit log. Without it the admin tools and
+`homelab_report_status` are not listed, `/mcp/grant` and the sidecar
+endpoints beneath it are not mounted, and no call is audited.
 
 ### Routes and principals
 
@@ -2193,8 +2253,10 @@ a session opened on one cannot be continued on the other
   even alongside a valid operator credential and even when no auth is
   configured.
 - **`/mcp/grant`** — grant tokens only. Mounted only when
-  `HOMELAB_MCP_STATE_DIR` is set; without it the path is served as an operator
-  path like any other, so a grant token is refused there. A
+  `HOMELAB_MCP_STATE_DIR` is set, together with the two sidecar endpoints
+  beneath it (below); without it each path is served as an operator path like
+  any other, so a grant token is refused there. Each of the three is an exact
+  path: the MCP route never takes the endpoints beneath it. A
   request must present at least one grant token, as `Authorization: Bearer` or
   `X-Homelab-Token`, and every grant token it presents must be the same one.
   Other credentials on the request (the static token, an OAuth access token, a
@@ -2203,9 +2265,30 @@ a session opened on one cannot be continued on the other
   that is neither expired nor revoked at that moment; anything else is 401 with
   `WWW-Authenticate: Bearer error="invalid_token"`, and the reason is logged,
   never returned. A state-database failure during the lookup is 500.
-- **`POST /sandbox-agent/log`** — a sandbox sidecar's forge-request log,
-  admitted exactly as `/mcp/grant` is (same grant-token check, same
-  mounting). Body (JSON, at most 64 KiB, else 413):
+The two sidecar endpoints are where an agent-sandbox sidecar looks for them:
+`sandbox-agent/liveness` and `sandbox-agent/log` joined onto its controller
+URL, which is this server's `/mcp/grant`.
+- **`GET /mcp/grant/sandbox-agent/liveness`** — whether the presented grant
+  is live; the sidecar polls it and stops injecting forge credentials once
+  the answer is `live: false`. The token rule is `/mcp/grant`'s (at least one
+  grant token, every one the same, other credentials ignored), but the grant
+  is looked up whatever its status, so a revoked or expired grant gets an
+  answer rather than a 401 (`crates/hlctrl-mcp/src/liveness.rs`):
+
+  | the token's grant | answer |
+  | --- | --- |
+  | active | 200 `{"live": true, "expires_at": "<RFC 3339>" \| null}` |
+  | revoked | 200 `{"live": false, "expires_at": …, "reason": "revoked"}` |
+  | expired | 200 `{"live": false, "expires_at": …, "reason": "expired"}` |
+  | no grant token, two different ones, a malformed or unknown one | 401, `WWW-Authenticate: Bearer error="invalid_token"` |
+  | state-database failure | 503 (the sidecar keeps its last answer) |
+
+  `expires_at` is `null` for a grant without an expiry. Every answer carries
+  `Cache-Control: no-store`. Only `GET` is served (405 otherwise). A poll is
+  not audited; it is logged at `debug`.
+- **`POST /mcp/grant/sandbox-agent/log`** — a sandbox sidecar's
+  forge-request log, admitted exactly as `/mcp/grant` is (same grant-token
+  check, same mounting). Body (JSON, at most 64 KiB, else 413):
 
   ```json
   {"lines": [{"method": "GET", "host": "git.example.org",
@@ -2233,7 +2316,7 @@ Each admitted request carries its **principal**:
 | operator, OAuth | `/mcp` | the token's `sub` | the token's scopes (`SCOPE_CLAIMS`) |
 | operator, static token | `/mcp` | none | none |
 | operator, unauthenticated (no auth configured, loopback only) | `/mcp` | none | none |
-| grant | `/mcp/grant` | — | — (the grant's id, label, spec and expiry instead) |
+| grant | `/mcp/grant` (and the forge log beneath it) | — | — (the grant's id, label, spec and expiry, if any, instead) |
 
 A static-token or unauthenticated operator holds no scope, so it satisfies no
 per-tool scope requirement; only an OAuth access token carrying a scope does.
@@ -2241,7 +2324,8 @@ The one per-tool scope is `hlctrl:admin`, which the administration tools
 require (§Administration tools).
 
 **Grant enforcement.** An operator principal sees and calls every tool except
-the administration tools, which need `hlctrl:admin`. A grant principal is
+the administration tools, which need `hlctrl:admin`, and
+`homelab_report_status`, which only a grant can call. A grant principal is
 held to its spec at one choke point, the server's `tools/list` and
 `tools/call` handlers (`ServerHandler` for `HomelabServer` in
 `crates/hlctrl-mcp/src/main.rs`):
@@ -2313,7 +2397,8 @@ honoured by the client; whether a call is let through never depends on it.
 **Audit log.** With `HOMELAB_MCP_STATE_DIR` set, every `tools/call`, for
 every principal, leaves one row, written by `call_tool` after the tool ran
 (or was refused before running), and every line of `POST
-/sandbox-agent/log` leaves one (`crates/hlctrl-mcp/src/audit.rs`). A row:
+/mcp/grant/sandbox-agent/log` leaves one (`crates/hlctrl-mcp/src/audit.rs`).
+A liveness poll leaves none. A row:
 
 ```json
 { "id": 42, "at": "2026-10-13T12:00:00Z",
@@ -2377,6 +2462,7 @@ registered tool has no entry or an entry names no tool.
 | `homelab_lock_status` | `lock.status` | node | yes |
 | `homelab_changelog_list`, `_show`, `_add` | `changelog.list`, `changelog.show`, `changelog.add` | global | yes |
 | `homelab_infra_issue_file`, `_search` | `issue.infra_file`, `issue.infra_search` | global | yes |
+| `homelab_report_status` | `report.status` | global | yes (grant only) |
 | `homelab_grant_create`, `_list`, `_show`, `_revoke`, `_extend`, `_update` | `grant.create`, `grant.list`, `grant.show`, `grant.revoke`, `grant.extend`, `grant.update` | global | **no** (admin) |
 | `homelab_audit_list` | `audit.list` | global | **no** (admin) |
 
@@ -2408,7 +2494,7 @@ rule applies to the `_FILE` form of `HOMELAB_MCP_TOKEN`,
 | `HOMELAB_MCP_OAUTH_JWKS_URI` | no | Where to fetch the signing keys (JWKS). When unset, discovered from the issuer. |
 | `HOMELAB_MCP_OAUTH_AUDIENCE` | yes (or `AUDIENCES`) | The value each token's `aud` claim must contain: whatever the identity provider actually stamps into `aud`. For the deployed Authelia client `mcp-hl-ctrl` that is the resource URL (`https://hl-ctrl.alpha.example.org/mcp`, the same value as `RESOURCE`), set through the client's `audience` list with `requested_audience_mode: implicit`. Providers that put the OAuth client ID in `aud` and ignore RFC 8707 resource indicators (e.g. Authentik, Keycloak) need `AUDIENCE` set to the client ID and a dedicated client per server, so one server's tokens are not valid at another. `aud` may be a string or an array; a match on any element is accepted. |
 | `HOMELAB_MCP_OAUTH_RESOURCE` | yes | This resource server's canonical identifier, published verbatim as `resource` in the RFC 9728 metadata and used to derive the metadata URL advertised in `WWW-Authenticate`. |
-| `HOMELAB_MCP_OAUTH_REQUIRED_SCOPE` | no | The scope every token must carry; gates every route behind the operator auth layer (all routes except `/healthz`, `/webhook/gitea`, `/mcp/grant`, `/sandbox-agent/log` and the RFC 9728 metadata). A valid token missing it is rejected (403, `insufficient_scope`). A required scope is always in force: when neither this nor `REQUIRED_SCOPES` is set the server uses `mcp:read`. Does **not** provide per-tool granularity, by decision (see the auth model in DESIGN.md). |
+| `HOMELAB_MCP_OAUTH_REQUIRED_SCOPE` | no | The scope every token must carry; gates every route behind the operator auth layer (all routes except `/healthz`, `/webhook/gitea`, `/mcp/grant`, `/mcp/grant/sandbox-agent/liveness`, `/mcp/grant/sandbox-agent/log` and the RFC 9728 metadata). A valid token missing it is rejected (403, `insufficient_scope`). A required scope is always in force: when neither this nor `REQUIRED_SCOPES` is set the server uses `mcp:read`. Does **not** provide per-tool granularity, by decision (see the auth model in DESIGN.md). |
 | `HOMELAB_MCP_OAUTH_SCOPES_SUPPORTED` | no | Whitespace-separated. Declarative only: advertised in the metadata document's `scopes_supported` and the 401 challenge. Defaults to the required scope. If set without the required scope the server still starts but logs a warning, and clients requesting exactly the advertised scopes get 403 `insufficient_scope`. |
 | `HOMELAB_MCP_OAUTH_ENABLED` | no | `true` forces OAuth on, `false` forces it off; unset infers it (below). |
 | `HOMELAB_MCP_OAUTH_ACCEPT_STATIC_BEARER` | no | Default `true`. `false` makes `HOMELAB_MCP_TOKEN` ignored: only OAuth access tokens are accepted. |

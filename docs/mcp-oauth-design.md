@@ -63,9 +63,11 @@ Break-glass and the accepted residual risk are in `DESIGN.md` §6.1.
   request's extensions, where an MCP tool call can read them. A static-token
   caller is an operator principal with no subject and no scope, so it satisfies
   no per-tool scope requirement (the one there is, `hlctrl:admin`, is §6).
-  OAuth applies to `/mcp` only: `/mcp/grant`
-  admits grant tokens and nothing else, refuses an OAuth token with a 401 that
-  names no `resource_metadata`, and is not described by the RFC 9728 metadata
+  OAuth applies to `/mcp` only: `/mcp/grant` and the sandbox-sidecar
+  endpoints beneath it (`/mcp/grant/sandbox-agent/liveness`,
+  `/mcp/grant/sandbox-agent/log`)
+  admit grant tokens and nothing else, refuse an OAuth token with a 401 that
+  names no `resource_metadata`, and are not described by the RFC 9728 metadata
   (`DESIGN.md` §6.1, TOOLS.md *Routes and principals*).
 - **Configuration:** `issuer`, `jwks_uri`, `audience`, `resource`, and scopes,
   from `HOMELAB_MCP_OAUTH_*` (each also accepting `_FILE`), read at startup;
@@ -146,7 +148,8 @@ pre-registered client avoids this.
 Per-tool restriction is by principal, with one OAuth scope. An operator token
 (any valid OAuth access token, or the static token) is full access to every
 tool on `/mcp` except the administration tools (`homelab_grant_create`,
-`_list`, `_show`, `_revoke`, `_extend`, `_update`, `homelab_audit_list`): every client
+`_list`, `_show`, `_revoke`, `_extend`, `_update`, `homelab_audit_list`) and
+`homelab_report_status`, which only a grant can call: every client
 is issued a write-capable token, so tool scopes on the other tools would gate
 nothing. A grant token on `/mcp/grant` is restricted to the tools whose
 operations its spec lists and, per call, to the resolved targets its rules

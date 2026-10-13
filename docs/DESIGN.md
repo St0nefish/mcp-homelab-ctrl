@@ -480,6 +480,9 @@ prompt (§6.2):
   service, not to a node; no approval flag by default, for the same reason as
   the changelog (an issue is edited or closed rather than gated), and a
   grant's `approval` map can require one.
+- `homelab_report_status` — a grant's report on its own task (done, blocked
+  or question), stored in the state database against the calling grant.
+  Served to grant principals only (§6.1); no approval flag.
 
 `homelab_compose_down`, `homelab_secret_set`, `homelab_dataset_destroy`,
 `homelab_dataset_rollback`, `homelab_snapshot_destroy`, `homelab_docker_image_prune`,
@@ -495,11 +498,13 @@ Full spec for both surfaces in [`TOOLS.md`](TOOLS.md).
 
 ### 6.1 Base auth (whole server)
 
-Every route is behind the operator auth layer **except five deliberate
+Every route is behind the operator auth layer **except these deliberate
 exceptions**: `GET /healthz` (an unauthenticated liveness probe — TOOLS.md's
 Configuration section), `POST /webhook/gitea` (authenticates by HMAC signature
-instead — §3.1), `/mcp/grant` and `POST /sandbox-agent/log` (authenticate
-grant tokens themselves — below), and,
+instead — §3.1), `/mcp/grant` and the two sandbox-sidecar endpoints beneath it,
+`GET /mcp/grant/sandbox-agent/liveness` and `POST
+/mcp/grant/sandbox-agent/log` (authenticate grant tokens themselves — below),
+and,
 only when OAuth is configured, the RFC 9728
 `/.well-known/oauth-protected-resource` metadata routes, plus a second path
 derived from `HOMELAB_MCP_OAUTH_RESOURCE`'s path, e.g. `.../mcp` (a client fetches
@@ -535,7 +540,24 @@ refused on `/mcp` and admitted only on `/mcp/grant`, which is mounted when
 every request (expiry and revocation included), and admits nothing else. Its
 principal is the **grant**. The two routes run separate MCP services with
 separate session managers. Every tool maps to operation keys and a target kind
-(`ops.rs`, `TOOL_OPS`), the vocabulary grant specs are written in.
+(`ops.rs`, `TOOL_OPS`), the vocabulary grant specs are written in. A grant has
+an expiry (at most 7 days out, extendable) or none; one without lasts until it
+is revoked, which is the explicit way to end any grant.
+
+**The sandbox-sidecar contract.** An agent-sandbox sidecar holds one grant
+token and reaches this server at `/mcp/grant` (its controller URL) and at two
+endpoints beneath it. `GET /mcp/grant/sandbox-agent/liveness`
+(`liveness.rs`) tells it whether the grant is live; it is mounted beside the
+grant route's 401-on-inactive middleware rather than behind it, so a revoked
+or expired grant gets `live: false` (with the reason) instead of a 401, an
+unknown or malformed token a 401, and a state-database failure a 503 on which
+the sidecar keeps its last answer. `POST /mcp/grant/sandbox-agent/log`
+(`audit.rs`) takes its forge-request log under the active grant. An agent
+working under a grant reports where its task stands with
+`homelab_report_status` (`grant_report.rs`: done, blocked or question, a
+message, an optional link), stored against its own grant only and served only
+to grant principals; the operator reads the reports through
+`homelab_grant_list` and `_show`.
 
 **Administration and `hlctrl:admin`.** Grants are minted, listed, shown,
 revoked, extended and updated, and the audit log read, by the administration
@@ -554,7 +576,8 @@ caller read (`spec_hash`); the grant's next request is held to the new spec,
 since every request reads the grant from the store.
 
 **Grant enforcement.** An operator principal is unrestricted apart from the
-administration tools above. A grant is enforced at one choke point, the
+administration tools above (and `homelab_report_status`, which concerns a
+calling grant and so is a grant's only). A grant is enforced at one choke point, the
 server's hand-written `tools/list` and `tools/call` (`ServerHandler` for
 `HomelabServer`):
 
@@ -587,7 +610,8 @@ call for every principal (`audit.rs`): the principal (operator name, or grant
 id and label), the tool, the op keys and resolved target taken from the
 `authorize` decisions the tool made, allow or deny, and the reason for a
 denial. A sandbox's sidecar posts its forge-request log to `POST
-/sandbox-agent/log` with its grant token, one row per request. A failed audit
+/mcp/grant/sandbox-agent/log` with its grant token, one row per request; its
+liveness polls are not audited. A failed audit
 write is logged with a running count and never fails the call, which has
 already happened.
 
@@ -607,9 +631,12 @@ write tool.
   (`hlctrl:admin`); every other tool is open to any operator token, since every
   client is issued a write-capable token. Per-tool restriction of the other
   tools exists only for grant principals, through their spec.
-- A leaked `hlctrl:admin` token can mint grants, and widen the spec of any
-  active one in place, and those grants outlive it until they expire (at most
-  7 days, extendable) or are revoked.
+- A leaked `hlctrl:admin` token can mint grants, including grants with no
+  expiry, and widen the spec of any active one in place, and those grants
+  outlive it until they expire (at most 7 days, extendable) or, for a grant
+  without an expiry, until they are revoked.
+- A grant created without an expiry, and its token, stay valid until the
+  operator revokes it; nothing ends it on a timer.
 - Mitigations: a single operator, tailnet-only reachability, short-lived
   access tokens (lifetime configured on the identity provider's client; not verified
   here), and central revocation at the identity provider.
