@@ -68,6 +68,17 @@ prompts to operators (§Prompts).
     carries the scope `hlctrl:admin`, and only when `HOMELAB_MCP_STATE_DIR`
     is set. The static token and the unauthenticated mode carry no scope, so
     they can never use them. Never grantable.
+- **Server instructions:** `initialize` carries a short orientation: a service
+  is a compose project name, the `homelab_which` → `homelab_file_read` →
+  `homelab_file_edit` → `homelab_compose` loop, the automatic project lock and
+  `pre-` snapshot on file writes (the snapshot when one can be taken: the
+  response's `snapshot` is null otherwise; a compose operation takes the lock
+  but no snapshot), that a `reason` passed to a tool is recorded in the
+  changelog so `homelab_changelog_add` is for changes no tool made, that approval is a
+  client-side flag with no server-side gate, and preflight before destroy.
+  Deployments can override it (§Description overrides).
+- **The `node` parameter** of the service-targeting tools disambiguates a
+  service that exists on more than one node; it is needed only then.
 - **Return format:** structured JSON (MCP structured output). Shapes below are
   illustrative.
 - **Target resolution:** `service` is resolved across nodes via the same logic
@@ -2255,6 +2266,43 @@ operation-key table of §Routes and principals. Defaults:
 - **Unknown keys are ignored, not parse errors** — `PolicyConfig` denies no
   unknown fields, so a policy file carrying keys this version does not read
   loads normally.
+
+### Description overrides
+
+The server sends `instructions` in `initialize` (`SERVER_INSTRUCTIONS` in
+`crates/hlctrl-mcp/src/main.rs`) and each tool carries a description and
+per-parameter descriptions. A deployment can change that text without a
+release with a YAML file named by **`HOMELAB_MCP_DESCRIPTIONS_FILE`**
+(`crates/hlctrl-mcp/src/descriptions.rs`). Unset, the shipped text is served.
+
+```yaml
+instructions: |              # replaces the shipped instructions
+  Full replacement text.
+tools:
+  homelab_which: "Replacement description."   # a string replaces
+  homelab_logs:
+    append: "Site note."                      # appended to the shipped text
+params:
+  homelab_logs:
+    node: "Replacement parameter description."
+```
+
+- **Entries.** A string replaces the shipped text. A map takes `replace`,
+  `append` or both (replace first, then append). Appended text follows the
+  shipped text after a blank line in `instructions` and after a space in a
+  description. Empty text and a map with neither key are errors.
+- **Scope.** The overrides apply to every principal's `tools/list` (operator
+  on `/mcp`, grant on `/mcp/grant`) and to `initialize`. They change text
+  only: which tools a principal sees, and the approval flag advertised to it,
+  are decided independently. The instructions are the same for every caller.
+- **Validation at startup.** Unknown top-level keys and unknown entry keys are
+  errors. Every name under `tools` and `params` must be a registered tool, and
+  every parameter a top-level property of that tool's input schema; otherwise
+  the server refuses to start (`failed to load HOMELAB_MCP_DESCRIPTIONS_FILE`).
+  An override therefore cannot go stale silently after a rename. Parameters
+  reached through a nested schema type are not addressable.
+- **Applied once.** The file is read at startup; a change takes effect on
+  restart. The effective text is what `initialize` and `tools/list` return.
 
 ### Self identity
 

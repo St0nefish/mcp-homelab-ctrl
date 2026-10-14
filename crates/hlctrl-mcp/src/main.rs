@@ -67,6 +67,7 @@ use tracing::{error, info, warn};
 mod admin;
 mod audit;
 mod authz;
+mod descriptions;
 mod grant_report;
 mod grants;
 mod health;
@@ -203,6 +204,10 @@ struct HomelabServer {
     /// Per-operation approval policy. Decides, for every tool, whether it
     /// needs a reason. Approval itself is enforced client-side, not here.
     policy: Arc<policy::PolicyConfig>,
+    /// Deployment overrides of the server instructions and of the tool and
+    /// parameter descriptions (`descriptions.rs`), validated at startup.
+    /// Applied to `get_info` and to every `tools/list`.
+    descriptions: Arc<descriptions::Descriptions>,
     /// Resolves `op://` references through the 1Password CLI.
     ///
     /// `None` when no service-account token is configured. That is
@@ -295,6 +300,7 @@ impl HomelabServer {
             state_guard: Arc::new(tokio::sync::RwLock::new(())),
             scheduler,
             policy,
+            descriptions: Arc::new(descriptions::Descriptions::default()),
             resolver,
             self_identity,
             store,
@@ -302,6 +308,13 @@ impl HomelabServer {
             infra_issues,
             sessions: sessions::GrantSessions::default(),
         })
+    }
+
+    /// This server with `descriptions` as its description overrides (already
+    /// validated against the registered tools).
+    fn with_descriptions(mut self, descriptions: Arc<descriptions::Descriptions>) -> Self {
+        self.descriptions = descriptions;
+        self
     }
 
     /// This server with `audit` as its audit log (over its store, with the
@@ -662,6 +675,29 @@ fn settle(r: Result<Value, Value>) -> Json<ToolOutput> {
     Json(ToolOutput(r.unwrap_or_else(|e| e)))
 }
 
+/// The server instructions sent in `initialize`: the only text always in an
+/// agent's context, so it carries the model of the tools rather than any one
+/// tool's detail. A deployment can replace or extend it
+/// (`HOMELAB_MCP_DESCRIPTIONS_FILE`, `descriptions.rs`). It is the same for
+/// every caller, so it names no operator-only capability.
+const SERVER_INSTRUCTIONS: &str = "\
+Homelab control plane. A \"service\" is a compose project name; call homelab_which first to \
+find the node and containers it runs on, and pass `node` only when the service exists on more \
+than one.
+
+Usual change loop: homelab_file_read, homelab_file_edit (it needs the sha256 of your last \
+read), then homelab_compose `up`. Every file write takes the project lock and, when one can \
+be taken, a `pre-` snapshot (the response's `snapshot` is null when none was); a compose \
+operation takes the lock but no snapshot. For why something is down, read homelab_logs and \
+homelab_status before changing anything.
+
+A `reason` you pass to a tool is recorded in the changelog; do not also call \
+homelab_changelog_add for it. Use homelab_changelog_add only for a change no tool made.
+
+Where a tool is flagged as needing approval, the client asks the user; the server has no \
+approval gate of its own. Destructive operations are irreversible: run the matching preflight \
+(for example homelab_dataset_destroy_preflight) before destroying anything.";
+
 // ---------------------------------------------------------------------------
 // Input parameter structs
 // ---------------------------------------------------------------------------
@@ -670,7 +706,7 @@ fn settle(r: Result<Value, Value>) -> Json<ToolOutput> {
 struct WhichParams {
     /// Service name to locate.
     service: String,
-    /// Restrict search to this node (optional).
+    /// Needed only when the service exists on more than one node (optional).
     #[serde(default)]
     node: Option<String>,
 }
@@ -702,7 +738,7 @@ struct NodesParams {
 struct LogsParams {
     /// Service name.
     service: String,
-    /// Restrict to a single node (optional).
+    /// Needed only when the service exists on more than one node (optional).
     #[serde(default)]
     node: Option<String>,
     /// Number of log lines to fetch (default 200).
@@ -722,7 +758,7 @@ fn default_tail() -> u32 {
 struct CheckParams {
     /// Service name.
     service: String,
-    /// Restrict to a single node (optional).
+    /// Needed only when the service exists on more than one node (optional).
     #[serde(default)]
     node: Option<String>,
     /// Also ask each image's registry, from this server, for its current
@@ -811,7 +847,7 @@ enum FileTargetParam {
 struct FileListParams {
     /// Service name.
     service: String,
-    /// Restrict to a single node (optional).
+    /// Needed only when the service exists on more than one node (optional).
     #[serde(default)]
     node: Option<String>,
     /// Directory relative to the service directory (optional; defaults to it).
@@ -826,7 +862,7 @@ struct FileListParams {
 struct FileEditParams {
     /// Service name.
     service: String,
-    /// Restrict to a single node (optional).
+    /// Needed only when the service exists on more than one node (optional).
     #[serde(default)]
     node: Option<String>,
     /// File relative to the service directory. Mutually exclusive with `target`.
@@ -878,7 +914,7 @@ struct EditParam {
 struct FileWriteParams {
     /// Service name.
     service: String,
-    /// Restrict to a single node (optional).
+    /// Needed only when the service exists on more than one node (optional).
     #[serde(default)]
     node: Option<String>,
     /// File relative to the service directory.
@@ -910,7 +946,7 @@ struct FileWriteParams {
 struct FileAttrsParams {
     /// Service name.
     service: String,
-    /// Restrict to a single node (optional).
+    /// Needed only when the service exists on more than one node (optional).
     #[serde(default)]
     node: Option<String>,
     /// File relative to the service directory.
@@ -933,7 +969,7 @@ struct FileAttrsParams {
 struct SecretListParams {
     /// Service name.
     service: String,
-    /// Restrict to a single node (optional).
+    /// Needed only when the service exists on more than one node (optional).
     #[serde(default)]
     node: Option<String>,
 }
@@ -942,7 +978,7 @@ struct SecretListParams {
 struct SecretSetParams {
     /// Service name.
     service: String,
-    /// Restrict to a single node (optional).
+    /// Needed only when the service exists on more than one node (optional).
     #[serde(default)]
     node: Option<String>,
     /// Secret name — one file name inside the service's secret directory.
@@ -993,7 +1029,7 @@ fn secret_transform(p: Option<SecretTransformParam>) -> SecretTransform {
 struct FileReadParams {
     /// Service name.
     service: String,
-    /// Restrict to a single node (optional).
+    /// Needed only when the service exists on more than one node (optional).
     #[serde(default)]
     node: Option<String>,
     /// File relative to the service directory. Mutually exclusive with `target`.
@@ -1072,7 +1108,7 @@ struct ChangelogAddParams_ {
 struct FileRemoveParams {
     /// Service name.
     service: String,
-    /// Restrict to a single node (optional).
+    /// Needed only when the service exists on more than one node (optional).
     #[serde(default)]
     node: Option<String>,
     /// Regular file relative to the service directory.
@@ -1092,7 +1128,7 @@ struct FileRemoveParams {
 struct DirRemoveParams {
     /// Service name.
     service: String,
-    /// Restrict to a single node (optional).
+    /// Needed only when the service exists on more than one node (optional).
     #[serde(default)]
     node: Option<String>,
     /// Empty directory relative to the service directory.
@@ -1106,7 +1142,7 @@ struct DirRemoveParams {
 struct FileRenameParams {
     /// Service name.
     service: String,
-    /// Restrict to a single node (optional).
+    /// Needed only when the service exists on more than one node (optional).
     #[serde(default)]
     node: Option<String>,
     /// Existing regular file, relative to the service directory.
@@ -1476,7 +1512,13 @@ fn build_check_targets(
 impl HomelabServer {
     #[tool(
         name = "homelab_which",
-        description = "Discover which node a service runs on and return its container state."
+        description = "Discover which node a service runs on and return its container state. \
+                       `service` is a compose project name, a compose service name or a \
+                       container name (matched exactly, in that order). An operator also gets a \
+                       substring match on image and container names when none matches \
+                       exactly; a grant matches exactly only. A project with several \
+                       containers returns all of them. Start here before any other tool that \
+                       takes a service."
     )]
     async fn homelab_which(&self, Parameters(p): Parameters<WhichParams>) -> Json<ToolOutput> {
         const OP: &str = "service.which";
@@ -1492,7 +1534,11 @@ impl HomelabServer {
 
     #[tool(
         name = "homelab_status",
-        description = "Query container status across nodes. Returns running/stopped containers per node."
+        description = "Query container status across nodes: running containers per node, or \
+                       stopped ones too with `all`. Use it for \"what is down?\" sweeps; \
+                       `match` filters by container-name substring (a grant matches whole \
+                       names only). To locate one named service use homelab_which; for why a \
+                       container is down read homelab_logs."
     )]
     async fn homelab_status(&self, Parameters(p): Parameters<StatusParams>) -> Json<ToolOutput> {
         const OP: &str = "service.status";
@@ -1510,7 +1556,9 @@ impl HomelabServer {
 
     #[tool(
         name = "homelab_nodes",
-        description = "List nodes from the inventory with their SSH, Docker, and role metadata."
+        description = "List nodes from the inventory with their SSH, Docker, and role metadata. \
+                       These are the node names every other tool's `node` parameter takes; \
+                       `enabled_only` drops disabled nodes."
     )]
     async fn homelab_nodes(&self, Parameters(p): Parameters<NodesParams>) -> Json<ToolOutput> {
         const OP: &str = "node.list";
@@ -1766,7 +1814,11 @@ impl HomelabServer {
 
     #[tool(
         name = "homelab_logs",
-        description = "Fetch recent log lines from a service's container through the node helper."
+        description = "Fetch recent log lines from one container through the node helper. \
+                       `service` is resolved as in homelab_which; when it names a project \
+                       with several containers, the one whose service name equals it is read, \
+                       otherwise the call is `ambiguous`: name the service of the container \
+                       you want. Use `tail` and `since` to bound the output."
     )]
     async fn homelab_logs(&self, Parameters(p): Parameters<LogsParams>) -> Json<ToolOutput> {
         const OP: &str = "logs.read";
@@ -1913,7 +1965,9 @@ impl HomelabServer {
                        redacted file, 'old' is matched against the masked text, an edit may not \
                        touch a <redacted> value or write <redacted>, and 'content' and \
                        replace_all are refused; change secrets with homelab_secret_set. The \
-                       returned diff is masked."
+                       returned diff is masked. Takes the project lock and, when one can be \
+                       taken, a `pre-` snapshot first (`snapshot` in the response is null \
+                       when none was)."
     )]
     async fn homelab_file_edit(
         &self,
@@ -1985,7 +2039,9 @@ impl HomelabServer {
                        Requires the sha256 from your last read when the file exists; omit it \
                        when creating. Existing files are rewritten in place, keeping owner, \
                        group and mode unless owner/group/mode are given. Refused for redacted \
-                       files (use homelab_file_edit)."
+                       files (use homelab_file_edit). Takes the project lock and, when one \
+                       can be taken, a `pre-` snapshot first (`snapshot` in the response is \
+                       null when none was)."
     )]
     async fn homelab_file_write(
         &self,
@@ -2502,7 +2558,8 @@ impl HomelabServer {
                        compression, recordsize, atime, relatime, quota, refquota, xattr and \
                        acltype. Returns the property \
                        before and after (value and source), so the change can be undone with \
-                       this tool or homelab_dataset_inherit. Requires approval: a reservation \
+                       this tool or homelab_dataset_inherit. Flagged for user approval, which \
+                       the client enforces (the server has no approval gate): a reservation \
                        or quota can starve other datasets, and a user property can switch \
                        other tooling off.",
         meta = requires_user_interaction()
@@ -2544,8 +2601,8 @@ impl HomelabServer {
         name = "homelab_dataset_inherit",
         description = "Return one ZFS property of a dataset to its inherited value (`zfs \
                        inherit`, never `-r`). The settable properties are those of \
-                       homelab_dataset_set. Returns the property before and after. Requires \
-                       approval, as homelab_dataset_set.",
+                       homelab_dataset_set. Returns the property before and after. Flagged for \
+                       user approval by the client, as homelab_dataset_set.",
         meta = requires_user_interaction()
     )]
     async fn homelab_dataset_inherit(
@@ -3063,7 +3120,11 @@ impl HomelabServer {
 
     #[tool(
         name = "homelab_changelog_add",
-        description = "Write and land a new changelog entry via direct push to the changelog branch."
+        description = "Write and land a new changelog entry via direct push to the changelog branch. \
+                       Tools that take a `reason` (file writes, compose, dataset changes) \
+                       record a reason you give in the changelog, so do not add an entry for \
+                       those as well; use this only for a change no tool made, such as a manual \
+                       action on a node. `summary` is one line; put detail in `body`."
     )]
     async fn homelab_changelog_add(
         &self,
@@ -3310,7 +3371,8 @@ impl HomelabServer {
 
     /// The tool list `principal` is served: the tools it may call
     /// ([`Self::tool_visibility`]), each with the approval flag advertised
-    /// to it ([`advertise_approval`]).
+    /// to it ([`advertise_approval`]) and the deployment's description
+    /// overrides applied ([`descriptions::Descriptions::apply_tool`]).
     fn tools_for(&self, principal: &Principal) -> Vec<rmcp::model::Tool> {
         Self::tool_router()
             .list_all()
@@ -3318,6 +3380,7 @@ impl HomelabServer {
             .filter(|t| self.tool_visibility(principal, &t.name).is_ok())
             .map(|mut t| {
                 advertise_approval(&mut t, principal);
+                self.descriptions.apply_tool(&mut t);
                 t
             })
             .collect()
@@ -3358,6 +3421,7 @@ impl rmcp::ServerHandler for HomelabServer {
                 .build(),
         )
         .with_server_info(rmcp::model::Implementation::from_build_env())
+        .with_instructions(self.descriptions.instructions(SERVER_INSTRUCTIONS))
     }
 
     async fn call_tool(
@@ -3981,6 +4045,25 @@ async fn main() -> anyhow::Result<()> {
             .map_err(|e| anyhow::anyhow!("failed to load HOMELAB_MCP_POLICY_FILE: {e}"))?,
     );
 
+    // Description overrides: deployment wording for the server instructions
+    // and for tool and parameter descriptions. Every key is checked against
+    // the registered tools, so a rename cannot leave an override dangling.
+    let descriptions_path = std::env::var("HOMELAB_MCP_DESCRIPTIONS_FILE").ok();
+    let descriptions =
+        descriptions::Descriptions::load(descriptions_path.as_deref().map(std::path::Path::new))
+            .and_then(|d| {
+                d.validate(&HomelabServer::tool_router().list_all())
+                    .map(|()| d)
+            })
+            .context("failed to load HOMELAB_MCP_DESCRIPTIONS_FILE")?;
+    if !descriptions.is_empty() {
+        info!(
+            overrides = descriptions.len(),
+            "server instructions and tool descriptions overridden"
+        );
+    }
+    let descriptions = Arc::new(descriptions);
+
     // Secret backend: a 1Password service-account token, scoped to the vaults
     // this server may read. Accepts the `_FILE` form so a compose deployment
     // can deliver it as a Docker secret.
@@ -4122,6 +4205,7 @@ async fn main() -> anyhow::Result<()> {
         store,
         infra_issues,
     )?
+    .with_descriptions(descriptions)
     .with_audit(audit_log);
 
     // Webhook config: read env vars BEFORE cloning the server's state_guard.
@@ -6281,6 +6365,7 @@ mod tests {
             state_guard: Arc::new(tokio::sync::RwLock::new(())),
             scheduler: Arc::new(Scheduler::new(SchedulerConfig::default())),
             policy: Arc::new(policy::PolicyConfig::defaults()),
+            descriptions: Arc::new(descriptions::Descriptions::default()),
             // No secret backend in unit tests: `homelab_secret_set` is the
             // only consumer and it fails closed, which is what the tests
             // covering it assert.
@@ -10014,6 +10099,148 @@ nodes:
             let Json(out) = server.homelab_compose(restart("jelly")).await;
             assert_eq!(out.0["ok"], true, "{}", out.0);
             assert!(asked_for_every_container(&h));
+        }
+
+        fn with_descriptions(server: &mut HomelabServer, yaml: &str) {
+            let d = descriptions::Descriptions::from_yaml(yaml).expect("descriptions");
+            d.validate(&HomelabServer::tool_router().list_all())
+                .expect("known names");
+            server.descriptions = Arc::new(d);
+        }
+
+        fn operator_principal() -> Principal {
+            Principal::Operator {
+                credential: principal::OperatorCredential::StaticToken,
+                sub: None,
+                scopes: Vec::new(),
+            }
+        }
+
+        fn tool_named(tools: &[rmcp::model::Tool], name: &str) -> rmcp::model::Tool {
+            tools
+                .iter()
+                .find(|t| t.name == name)
+                .unwrap_or_else(|| panic!("{name} listed"))
+                .clone()
+        }
+
+        /// Description overrides reach `tools/list` for both principal types,
+        /// change only text, and leave the approval flag and the visibility
+        /// filter to their own rules.
+        #[tokio::test]
+        async fn description_overrides_apply_to_every_principal() {
+            let (_d, mut server, _h) = server_with(vec![]);
+            let spec = json!({"allow": [{"ops": ["service.which"],
+                "target": {"kind": "project", "node": "nodeA", "project": "jellyfin"}}]});
+            let shipped_op = server.tools_for(&operator_principal());
+            let shipped_grant = server.tools_for(&grant(spec.clone()));
+
+            with_descriptions(
+                &mut server,
+                "tools:\n  homelab_which: {append: \"Site note.\"}\n  homelab_dataset_set: \"Replaced.\"\n\
+                 params:\n  homelab_which:\n    node: \"Site node text.\"\n",
+            );
+            for (principal, shipped) in [
+                (operator_principal(), shipped_op),
+                (grant(spec.clone()), shipped_grant),
+            ] {
+                let tools = server.tools_for(&principal);
+                assert_eq!(tools.len(), shipped.len(), "visibility is unchanged");
+                let which = tool_named(&tools, "homelab_which");
+                let was = tool_named(&shipped, "homelab_which");
+                assert_eq!(
+                    which.description.as_deref().unwrap(),
+                    format!("{} Site note.", was.description.as_deref().unwrap())
+                );
+                assert_eq!(
+                    which.input_schema["properties"]["node"]["description"],
+                    "Site node text."
+                );
+                assert_eq!(which.meta, was.meta, "the approval flag is not touched");
+                // Text the file does not name is the shipped text: another
+                // parameter of the same tool, and the whole of another tool.
+                assert_eq!(
+                    which.input_schema["properties"]["service"],
+                    was.input_schema["properties"]["service"]
+                );
+                if let Some(logs_was) = shipped.iter().find(|t| t.name == "homelab_logs") {
+                    assert_eq!(&tool_named(&tools, "homelab_logs"), logs_was);
+                }
+            }
+
+            // A tool the grant cannot see stays hidden, whatever its override.
+            let tools = server.tools_for(&grant(spec));
+            assert!(tools.iter().all(|t| t.name != "homelab_dataset_set"));
+
+            // The operator sees the replaced description and keeps the flag.
+            let tools = server.tools_for(&operator_principal());
+            let set = tool_named(&tools, "homelab_dataset_set");
+            assert_eq!(set.description.as_deref(), Some("Replaced."));
+            assert!(set.meta.is_some(), "dataset_set stays flagged for approval");
+        }
+
+        /// The server instructions are the shipped text unless the deployment
+        /// replaces or extends them.
+        #[tokio::test]
+        async fn server_instructions_default_replace_and_append() {
+            let (_d, mut server, _h) = server_with(vec![]);
+            use rmcp::ServerHandler;
+            assert_eq!(
+                server.get_info().instructions.as_deref(),
+                Some(SERVER_INSTRUCTIONS)
+            );
+
+            with_descriptions(
+                &mut server,
+                "instructions: {append: \"Local tags: x, y.\"}\n",
+            );
+            assert_eq!(
+                server.get_info().instructions.unwrap(),
+                format!("{SERVER_INSTRUCTIONS}\n\nLocal tags: x, y.")
+            );
+
+            with_descriptions(&mut server, "instructions: \"Only this.\"\n");
+            assert_eq!(
+                server.get_info().instructions.as_deref(),
+                Some("Only this.")
+            );
+        }
+
+        /// The shipped instructions stay short (they are always in context),
+        /// and every tool has a description to match on.
+        #[test]
+        fn shipped_text_is_present_and_bounded() {
+            let words = SERVER_INSTRUCTIONS.split_whitespace().count();
+            assert!((100..=220).contains(&words), "{words} words");
+            for t in HomelabServer::tool_router().list_all() {
+                assert!(
+                    t.description
+                        .as_deref()
+                        .is_some_and(|d| !d.trim().is_empty()),
+                    "{} has no description",
+                    t.name
+                );
+            }
+        }
+
+        /// Every key of an override file is checked against the real tool set:
+        /// a renamed tool or parameter fails startup instead of silently
+        /// ceasing to apply.
+        #[test]
+        fn description_overrides_are_validated_against_the_registered_tools() {
+            let tools = HomelabServer::tool_router().list_all();
+            let ok = descriptions::Descriptions::from_yaml(
+                "tools:\n  homelab_logs: {append: \"x\"}\nparams:\n  homelab_logs:\n    since: \"y\"\n",
+            )
+            .unwrap();
+            ok.validate(&tools).expect("real names validate");
+            for yaml in [
+                "tools:\n  homelab_no_such_tool: \"x\"\n",
+                "params:\n  homelab_logs:\n    no_such_param: \"x\"\n",
+            ] {
+                let d = descriptions::Descriptions::from_yaml(yaml).unwrap();
+                assert!(d.validate(&tools).is_err(), "{yaml}");
+            }
         }
 
         /// A list tool shows a grant only what it may see: `which` and

@@ -292,6 +292,14 @@ What the container holds (the standing credentials of §6.5):
   `homelab_changelog_add`, resolves its gate through this policy engine.
   Approval (whether a write prompts the human before it runs) is a separate,
   client-enforced mechanism and is not part of this policy file (§6.2).
+- **descriptions:** the server instructions and the tool and parameter
+  descriptions have shipped text (`SERVER_INSTRUCTIONS`, the `#[tool]`
+  attributes and parameter doc comments in `crates/hlctrl-mcp/src/main.rs`)
+  and an optional per-deployment override file
+  (`HOMELAB_MCP_DESCRIPTIONS_FILE`, `descriptions.rs`), validated against the
+  registered tools at startup and applied at `tools_for` and `get_info`,
+  independently of per-principal visibility and approval flags (TOOLS.md
+  §Description overrides).
 
 No NFS mounts, no docker contexts, no socket bind — just SSH out as `hlctrl`.
 

@@ -76,6 +76,17 @@ cargo test --workspace --all-targets --no-run # compile-check integration suites
 UPDATE_PROTO_SCHEMA=1 cargo test -p hlctrl-priv proto_schema_snapshot  # regenerate crates/hlctrl-priv/proto-schema.json after a helper protocol change (bump PROTOCOL first if it is breaking)
 ```
 
+`hlctrl-priv` only compiles on Linux, so on macOS the commands above fail for
+every crate that depends on it. `docker/dev/run.sh` runs them in a Linux
+container (image from `docker/dev/Dockerfile`, built on the toolchain pinned in
+`rust-toolchain.toml`; needs a Docker daemon such as `colima start`):
+
+```bash
+docker/dev/run.sh                             # fmt --check, clippy, workspace unit tests
+docker/dev/run.sh cargo test -p hlctrl-mcp    # any command
+docker/dev/run.sh --shell                     # interactive shell
+```
+
 VM-backed integration tests are `#[ignore]`d and require a live QEMU VM (see
 `integration/README.md`). CI runs them in `ci-slow` on every PR that touches a
 code path, on the PR merged onto master (`.gitea/scripts/vm-suite.sh`). Locally (needs
