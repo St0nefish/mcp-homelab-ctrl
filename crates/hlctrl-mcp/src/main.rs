@@ -686,12 +686,13 @@ find the node and containers it runs on, and pass `node` only when the service e
 than one.
 
 Usual change loop: homelab_file_read, homelab_file_edit (it needs the sha256 of your last \
-read), then homelab_compose `up`. Every file write takes the project lock and a `pre-` \
-snapshot automatically; a compose operation takes the lock but no snapshot. For why something is down, read homelab_logs and \
+read), then homelab_compose `up`. Every file write takes the project lock and, when one can \
+be taken, a `pre-` snapshot (the response's `snapshot` is null when none was); a compose \
+operation takes the lock but no snapshot. For why something is down, read homelab_logs and \
 homelab_status before changing anything.
 
-Tools that take a `reason` record it in the changelog; do not also call homelab_changelog_add \
-for those. Use homelab_changelog_add only for a change no tool made.
+A `reason` you pass to a tool is recorded in the changelog; do not also call \
+homelab_changelog_add for it. Use homelab_changelog_add only for a change no tool made.
 
 Where a tool is flagged as needing approval, the client asks the user; the server has no \
 approval gate of its own. Destructive operations are irreversible: run the matching preflight \
@@ -1816,8 +1817,8 @@ impl HomelabServer {
         description = "Fetch recent log lines from one container through the node helper. \
                        `service` is resolved as in homelab_which; when it names a project \
                        with several containers, the one whose service name equals it is read, \
-                       otherwise the call is `ambiguous` and the container's own name must be \
-                       given. Use `tail` and `since` to bound the output."
+                       otherwise the call is `ambiguous`: name the service of the container \
+                       you want. Use `tail` and `since` to bound the output."
     )]
     async fn homelab_logs(&self, Parameters(p): Parameters<LogsParams>) -> Json<ToolOutput> {
         const OP: &str = "logs.read";
@@ -1964,8 +1965,9 @@ impl HomelabServer {
                        redacted file, 'old' is matched against the masked text, an edit may not \
                        touch a <redacted> value or write <redacted>, and 'content' and \
                        replace_all are refused; change secrets with homelab_secret_set. The \
-                       returned diff is masked. Takes the project lock and a `pre-` snapshot \
-                       first, as every write does."
+                       returned diff is masked. Takes the project lock and, when one can be \
+                       taken, a `pre-` snapshot first (`snapshot` in the response is null \
+                       when none was)."
     )]
     async fn homelab_file_edit(
         &self,
@@ -2037,8 +2039,9 @@ impl HomelabServer {
                        Requires the sha256 from your last read when the file exists; omit it \
                        when creating. Existing files are rewritten in place, keeping owner, \
                        group and mode unless owner/group/mode are given. Refused for redacted \
-                       files (use homelab_file_edit). Takes the project lock and a `pre-` \
-                       snapshot first, as every write does."
+                       files (use homelab_file_edit). Takes the project lock and, when one \
+                       can be taken, a `pre-` snapshot first (`snapshot` in the response is \
+                       null when none was)."
     )]
     async fn homelab_file_write(
         &self,
@@ -3119,8 +3122,8 @@ impl HomelabServer {
         name = "homelab_changelog_add",
         description = "Write and land a new changelog entry via direct push to the changelog branch. \
                        Tools that take a `reason` (file writes, compose, dataset changes) \
-                       already record it in the changelog, so do not add an entry for those \
-                       as well; use this only for a change no tool made, such as a manual \
+                       record a reason you give in the changelog, so do not add an entry for \
+                       those as well; use this only for a change no tool made, such as a manual \
                        action on a node. `summary` is one line; put detail in `body`."
     )]
     async fn homelab_changelog_add(

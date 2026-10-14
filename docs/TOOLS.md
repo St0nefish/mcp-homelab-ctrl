@@ -71,9 +71,10 @@ prompts to operators (§Prompts).
 - **Server instructions:** `initialize` carries a short orientation: a service
   is a compose project name, the `homelab_which` → `homelab_file_read` →
   `homelab_file_edit` → `homelab_compose` loop, the automatic project lock and
-  `pre-` snapshot on file writes (a compose operation takes the lock but no
-  snapshot), that a `reason` is recorded in the changelog so
-  `homelab_changelog_add` is for changes no tool made, that approval is a
+  `pre-` snapshot on file writes (the snapshot when one can be taken: the
+  response's `snapshot` is null otherwise; a compose operation takes the lock
+  but no snapshot), that a `reason` passed to a tool is recorded in the
+  changelog so `homelab_changelog_add` is for changes no tool made, that approval is a
   client-side flag with no server-side gate, and preflight before destroy.
   Deployments can override it (§Description overrides).
 - **The `node` parameter** of the service-targeting tools disambiguates a
