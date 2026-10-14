@@ -1,0 +1,17 @@
+# Installed by the hlctrl-priv Ansible role when hlctrl_priv_state_repo_url is set.
+# The helper reads the policy once per connection, so a pulled file takes effect on the
+# next one. A refused file is left in place and fails this unit; the helper then refuses
+# every call until a valid policy is pushed.
+[Unit]
+Description=Pull the hlctrl-priv policy from the homelab-state repo and check it
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+UMask=0022
+Environment=HOME=/root
+Environment=GIT_TERMINAL_PROMPT=0
+ExecStart=/usr/bin/git -C {{ hlctrl_priv_state_dir }} pull --ff-only --quiet
+# `$$` is a literal `$` to systemd; `<3>` logs the refusal at err priority.
+ExecStart=/bin/sh -c '{{ hlctrl_priv_binary_path }} check-policy "$$1" || { echo "<3>hlctrl-policy-sync: $$1 REFUSED by check-policy; hlctrl-priv refuses every call until a valid policy is pushed" >&2; exit 1; }' sh {{ hlctrl_priv_policy_path }}

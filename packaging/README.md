@@ -16,9 +16,16 @@ command of its own. The design is in `docs/decisions/node-privileged-helper.md`.
 | `ansible/hlctrl-priv/` | The Ubuntu role. Variables: `ansible/hlctrl-priv/README.md`. |
 | `ansible/deploy.yml`, `ansible/inventory/`, `ansible/ansible.cfg` | The deployment of the role to the owner's Ubuntu nodes (charlie, alpha): inventory, settings in `inventory/group_vars/hlctrl_nodes.yml`, and a playbook that reads the private values from 1Password at run time. |
 | `ansible/update-binary.yml`, `ansible/update-binary.sh` | Binary-only update of the helper on those nodes (see Updating the helper binary). |
-| `nodes/<node>/policy.toml` | Each node's policy: its root, `fs` rules and redaction. `[bind]` carries no grants; `hlctrl policy audit` fills it. |
-| `nodes/hlctrl_key.pub` | The controller's public key, installed for `hlctrl` on every node. |
+| `nodes/<node>/policy.toml` | Superseded: each node's policy now lives in `homelab-state` at `config/nodes/<node>/policy.toml`. |
+| `nodes/hlctrl_key.pub` | Superseded: the controller's public key now lives in `homelab-state` at `config/hlctrl_key.pub`. |
 | `../flake.nix` | `packages.x86_64-linux.hlctrl-priv` (built from source with the toolchain in `rust-toolchain.toml`) and `nixosModules.hlctrl-priv`. |
+
+The per-node policy, the controller key and the Ansible inventory now live in the
+`homelab-state` repo under `config/`: `config/nodes/<node>/policy.toml`,
+`config/hlctrl_key.pub` and `config/ansible/inventory/`. The copies under `nodes/` and
+`ansible/inventory/` here are superseded and will be removed. A node deployed with
+`hlctrl_priv_state_repo_url` reads its policy straight from a root-owned clone of
+`homelab-state` (`ansible/hlctrl-priv/README.md`, State repo mode).
 
 ## NixOS
 
@@ -155,8 +162,8 @@ The version is the highest `X.Y.Z` published as generic package `hlctrl-priv`, o
 `--version`. It is passed as `-e hlctrl_priv_version=`, so it overrides the pin in
 `group_vars/hlctrl_nodes.yml`, which only `deploy.yml` uses. On each node the play downloads
 the release next to the installed binary (checksum from the published `.sha256` file), runs
-it with `--version` and `check-policy /etc/hlctrl/policy.toml` against the node's installed
-policy, copies the current binary to `hlctrl-priv.prev` in the same directory, and renames
+it with `--version` and `check-policy` against the node's installed policy
+(`/etc/hlctrl/policy.toml`, or the `HLCTRL_POLICY_PATH` of the role's drop-in), copies the current binary to `hlctrl-priv.prev` in the same directory, and renames
 the new file over the old one. A node already at the version is skipped. The play prints
 each node's version before and after. The relay is the same binary, so the checks run
 before the rename: a binary that does not run or rejects the policy never replaces the

@@ -3,19 +3,22 @@
 //! Every path and expectation is injectable ([`LoadConfig`]) so the loader is
 //! testable without root: a test points it at a tempdir and declares its own
 //! uid as the expected owner. [`LoadConfig::production`] is the real thing,
-//! which requires uid 0.
+//! which requires uid 0; [`LoadConfig::from_env_value`] moves its policy file
+//! to the path named by [`POLICY_PATH_ENV`].
 
+use std::ffi::OsStr;
 use std::fmt;
 use std::os::fd::AsFd;
 
 use rustix::io::Errno;
 
-use super::{Policy, PolicyError};
+use super::{Policy, PolicyError, is_at_or_beneath};
 use crate::fsops::accounts::AccountDb;
 use crate::fsops::resolve::Roots;
 use crate::fsops::stat::{kind_of, mode_bits};
 use crate::fsops::{FsOpError, fixed};
 use crate::lock::LockDirs;
+use crate::path::NormPath;
 use crate::proto::error::HelperError;
 use crate::proto::stream::Sha256Hex;
 use crate::proto::types::{Kind, RootName};
@@ -24,10 +27,16 @@ use crate::server::{PeerPolicy, PolicyLoadError, PolicySource, StaticPolicy};
 /// The policy file's size limit (§5.4 item 1).
 pub const POLICY_MAX_BYTES: u64 = 1024 * 1024;
 
+/// The policy file when [`POLICY_PATH_ENV`] is unset (§5.1).
+pub const DEFAULT_POLICY_PATH: &str = "/etc/hlctrl/policy.toml";
+
+/// The environment variable `serve` reads the policy file's path from (§5.1).
+pub const POLICY_PATH_ENV: &str = "HLCTRL_POLICY_PATH";
+
 /// Where the policy and its guards live, and who must own them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoadConfig {
-    /// `/etc/hlctrl/policy.toml`.
+    /// [`DEFAULT_POLICY_PATH`] unless moved by [`POLICY_PATH_ENV`].
     pub policy_path: String,
     /// The uid the policy file and directories must be owned by: 0 in
     /// production, the test's own uid in tests.
@@ -51,7 +60,7 @@ impl LoadConfig {
     /// The node's real configuration (§5.1, §5.4).
     pub fn production() -> Self {
         Self {
-            policy_path: "/etc/hlctrl/policy.toml".to_string(),
+            policy_path: DEFAULT_POLICY_PATH.to_string(),
             expected_owner: 0,
             policy_dirs: vec!["/etc/hlctrl".to_string(), "/etc".to_string()],
             protected_hardlinks: Some("/proc/sys/fs/protected_hardlinks".to_string()),
@@ -59,6 +68,69 @@ impl LoadConfig {
             accounts: AccountDb::system(),
         }
     }
+
+    /// [`production`](Self::production), with the policy file at the value of
+    /// [`POLICY_PATH_ENV`] when it is set.
+    ///
+    /// # Errors
+    ///
+    /// [`LoadError::PolicyPath`] when the value is not an absolute, normalized
+    /// UTF-8 path to a file.
+    pub fn from_env_value(value: Option<&OsStr>) -> Result<Self, LoadError> {
+        match value {
+            None => Ok(Self::production()),
+            Some(raw) => {
+                let path = raw.to_str().ok_or_else(|| LoadError::PolicyPath {
+                    path: raw.to_string_lossy().into_owned(),
+                    reason: "is not UTF-8",
+                })?;
+                Self::production().with_policy_path(path)
+            }
+        }
+    }
+
+    /// This configuration with the policy file at `path` and the guarded
+    /// directories set to every ancestor of it, nearest first, up to and
+    /// including `/` (§5.4 item 2).
+    ///
+    /// # Errors
+    ///
+    /// [`LoadError::PolicyPath`] when `path` is not an absolute, normalized
+    /// path below `/`.
+    pub fn with_policy_path(mut self, path: &str) -> Result<Self, LoadError> {
+        self.policy_dirs = policy_ancestors(path)?;
+        self.policy_path = path.to_string();
+        Ok(self)
+    }
+}
+
+/// Every ancestor directory of the policy file at `path`, nearest first,
+/// ending with `/`.
+///
+/// # Errors
+///
+/// [`LoadError::PolicyPath`] when `path` is relative, is `/`, or is not
+/// normalized (a `.`, `..`, empty or trailing component).
+pub fn policy_ancestors(path: &str) -> Result<Vec<String>, LoadError> {
+    let refuse = |reason| LoadError::PolicyPath {
+        path: path.to_string(),
+        reason,
+    };
+    if !path.starts_with('/') {
+        return Err(refuse("must be absolute"));
+    }
+    let norm = NormPath::parse(path).map_err(|_| refuse("must be a valid path without `..`"))?;
+    if norm.to_string() != path {
+        return Err(refuse("must be normalized (no `.`, `//`, or trailing `/`)"));
+    }
+    let components = norm.components();
+    if components.is_empty() {
+        return Err(refuse("must name a file"));
+    }
+    Ok((0..components.len())
+        .rev()
+        .map(|n| format!("/{}", components[..n].join("/")))
+        .collect())
 }
 
 /// Why the helper refuses to serve (§5.4). Logged in full; the peer learns
@@ -79,6 +151,8 @@ pub enum LoadError {
     },
     #[error("policy file {path} has mode {mode:#o}; it must not be group- or other-writable")]
     PolicyMode { path: String, mode: u32 },
+    #[error("policy path {path:?} {reason}")]
+    PolicyPath { path: String, reason: &'static str },
     #[error("policy directory {path}: {reason}")]
     PolicyDir { path: String, reason: DirProblem },
     #[error("fs.protected_hardlinks is {value:?}, not 1")]
@@ -108,6 +182,12 @@ pub enum LoadError {
     PeerUidLookup {
         #[source]
         source: FsOpError,
+    },
+    #[error("root {name} ({path}) contains the policy file {policy}")]
+    RootReachesPolicy {
+        name: RootName,
+        path: String,
+        policy: String,
     },
     #[error("root {name} ({path}): {source}")]
     Root {
@@ -298,6 +378,7 @@ pub struct CheckOpts {
 pub fn check(cfg: &LoadConfig, opts: CheckOpts) -> Result<Policy, LoadError> {
     let bytes = read_checked(cfg, opts.skip_owner)?;
     let policy = policy_from_bytes(&bytes)?;
+    check_unreachable(cfg, &policy)?;
     if !opts.skip_host {
         check_host(cfg, &policy)?;
     }
@@ -310,6 +391,30 @@ fn policy_from_bytes(bytes: &[u8]) -> Result<Policy, LoadError> {
         message: "the file is not UTF-8".to_string(),
     })?;
     parse_policy(text)
+}
+
+/// No root may contain the policy file's directory (§5.4 item 4): a root at or
+/// above it would let the controller write the policy. Under the default path
+/// the forbidden `/etc` already ensures this.
+fn check_unreachable(cfg: &LoadConfig, policy: &Policy) -> Result<(), LoadError> {
+    let Some(dir) = NormPath::parse(&cfg.policy_path)
+        .ok()
+        .and_then(|p| p.parent())
+    else {
+        return Ok(());
+    };
+    match policy
+        .roots()
+        .iter()
+        .find(|(_, root)| is_at_or_beneath(&dir, &root.path))
+    {
+        Some((name, root)) => Err(LoadError::RootReachesPolicy {
+            name: name.clone(),
+            path: root.path.to_string(),
+            policy: cfg.policy_path.clone(),
+        }),
+        None => Ok(()),
+    }
 }
 
 /// The checks that look at the host: `peer_uid` exists in the passwd file, and
@@ -377,6 +482,7 @@ pub fn load(cfg: &LoadConfig) -> Result<Loaded, LoadError> {
 
     // 7, 4, 5. The policy itself.
     let policy = policy_from_bytes(&bytes)?;
+    check_unreachable(cfg, &policy)?;
     let digest = format!("sha256:{}", Sha256Hex::of(&bytes));
 
     // 4, 5. The host: peer_uid exists, each root opens.
@@ -397,5 +503,32 @@ pub struct FailedPolicySource(pub LoadError);
 impl PolicySource for FailedPolicySource {
     fn load(&self) -> Result<Box<dyn PeerPolicy>, PolicyLoadError> {
         Err(PolicyLoadError::Invalid(Box::new(self.0.clone())))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn root_owned_system_directories_pass_the_directory_check() {
+        // `/` is 0755 on any normal host; `/tmp` (01777) is the counterexample.
+        for dir in ["/", "/usr", "/var", "/var/lib"] {
+            match fixed::lstat(dir) {
+                Ok(st) if st.st_uid == 0 && kind_of(st.st_mode) == Kind::Dir => {
+                    assert_eq!(check_dir(dir, 0, false), Ok(()), "{dir}");
+                }
+                _ => eprintln!("skipping {dir}: not a root-owned directory here"),
+            }
+        }
+        if let Ok(st) = fixed::lstat("/tmp")
+            && st.st_uid == 0
+            && mode_bits(st.st_mode) & 0o002 != 0
+        {
+            assert!(matches!(
+                check_dir("/tmp", 0, false),
+                Err(DirProblem::Writable { .. })
+            ));
+        }
     }
 }

@@ -642,7 +642,11 @@ context, source }`, §12.2). It never re-stringifies it.
 ### 5.1 Location and loading
 
 - **Location.** `/etc/hlctrl/policy.toml`, written by the NixOS module or the Ansible role
-  (§13). The helper never writes it.
+  (§13), unless `serve` finds an absolute, normalized path in `HLCTRL_POLICY_PATH`
+  (`LoadConfig::from_env_value`); the Ansible role sets it to a file in a root-owned clone
+  of the `homelab-state` repo when `hlctrl_priv_state_repo_url` is set (§13.2). A relative
+  or unnormalized value refuses every call like any other load failure (§5.4). The helper
+  never writes the policy.
 - **Reading it.** The controller reads the parsed policy through `meta.policy_get`.
 - **Parsing.** TOML, `deny_unknown_fields` on every table. An unknown key fails the load: a
   dropped block entry would fail open (the same reasoning as the controller's path guard, `PathGuardBuilder` in
@@ -738,7 +742,7 @@ The helper refuses to serve when any of the following is true. It answers a root
 (§3.4), so the policy's state is never revealed to a non-root peer; it logs the cause and exits.
 
 1. **Policy file.**
-   - `/etc/hlctrl/policy.toml` is not a regular file (opened `O_NOFOLLOW`, so a symlink
+   - The policy file is not a regular file (opened `O_NOFOLLOW`, so a symlink
      fails).
    - It is not owned by uid 0.
    - `mode & 0o022 != 0`.
@@ -746,13 +750,16 @@ The helper refuses to serve when any of the following is true. It answers a root
    The fd these checks ran on is the one read (bounded at 1 MiB + 1 byte); the name is never
    opened a second time.
 2. **Policy directories.** Any of `/etc/hlctrl` or `/etc` is not root-owned, is group- or
-   other-writable, or is a symlink.
+   other-writable, or is a symlink. Under `HLCTRL_POLICY_PATH` the same holds for every
+   ancestor directory of the file, up to and including `/`.
 3. **Hardlink protection.** `/proc/sys/fs/protected_hardlinks` is not `1`.
 4. **Forbidden roots.** A root equals `/`, or equals, is an ancestor of, or is a descendant
    of any of `/etc`, `/usr`, `/boot`, `/root`, `/run`, `/proc`, `/sys`, `/dev`. (`/` is
    equality-only: every path descends from it.) This makes
    `/etc/hlctrl/` unreachable from every root. A root under `/run` would also reach
-   `/run/hlctrl-priv/`.
+   `/run/hlctrl-priv/`. A root may also not equal or contain the policy file's directory
+   (`LoadError::RootReachesPolicy`), which matters only under `HLCTRL_POLICY_PATH`; this
+   check also runs in `check-policy`.
 5. **Overlapping roots.** One root is a descendant of another, or two roots share a path.
 6. **Runtime directories.** `/run/hlctrl-priv/locks` or `/run/hlctrl-priv/holders` is
    missing, is not root-owned at mode 0700, or is a symlink; or `/run/hlctrl-priv/locks` is
@@ -2503,7 +2510,9 @@ The module also creates:
 | `hlctrl_priv_uid` | (required) | |
 | `hlctrl_priv_authorized_keys` | `[]` | Each installed as `restrict,from="<hlctrl_priv_allowed_sources>" <key>` |
 | `hlctrl_priv_allowed_sources` | (required) | Non-empty list of addresses and CIDR ranges the controller connects from (§3.1); the role fails without it |
-| `hlctrl_priv_policy_toml` | (required) | Policy file text |
+| `hlctrl_priv_policy_toml` | (required unless `hlctrl_priv_state_repo_url` is set) | Policy file text |
+| `hlctrl_priv_state_repo_url` | `""` | When set, the policy comes from a root-owned clone of this repo at `/var/lib/hlctrl-state`, file `config/nodes/<hostname>/policy.toml`, instead of `/etc/hlctrl/policy.toml` |
+| `hlctrl_priv_state_git_credentials` | `/root/.config/git/credentials-hlctrl-state` | git-credentials file (read-only token) the operator places on the node; the role does not manage it |
 | `hlctrl_priv_registry_auth_json` | unset | vaulted; written to `/root/.docker/config.json` with mode 0600 |
 | `hlctrl_priv_binary_path` | `/usr/local/libexec/hlctrl-priv` | Install path, written into `ExecStart` and `ForceCommand` |
 
@@ -2514,7 +2523,14 @@ Tasks:
 2. Download the binary with `get_url` and `checksum: sha256:…`, to
    `/usr/local/libexec/hlctrl-priv` (root:root, 0755).
 3. Template the policy to `/etc/hlctrl/policy.toml` (root:root, 0444), validated with
-   `hlctrl-priv check-policy %s --no-owner-check`.
+   `hlctrl-priv check-policy %s --no-owner-check`. With `hlctrl_priv_state_repo_url` set
+   instead: install git, clone the repo as root to `/var/lib/hlctrl-state` (0755), check
+   the node's policy file with `check-policy`, set `HLCTRL_POLICY_PATH` to it in the drop-in
+   `hlctrl-priv@.service.d/20-policy-path.conf`, and install `hlctrl-policy-sync.timer`,
+   which every 2 minutes runs `git pull --ff-only` and `check-policy` on the file and fails
+   loudly when it is refused. The helper reads the policy per connection, so a pulled file
+   takes effect on the next one; a refused file is left in place, and the helper then
+   refuses every call until a valid one is pushed.
 4. Install the units (§3.3), a drop-in `hlctrl-priv@.service.d/10-execstart.conf` that sets
    `ExecStart` to the configured binary path, the tmpfiles conf and
    `sysctl fs.protected_hardlinks=1`.
