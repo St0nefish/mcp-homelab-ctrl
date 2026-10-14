@@ -14,18 +14,18 @@ command of its own. The design is in `docs/decisions/node-privileged-helper.md`.
 | `systemd/hlctrl-priv.tmpfiles.conf` | Creates `/run/hlctrl-priv` and `/run/hlctrl-priv/{locks,holders}` (tmpfs, root 0700). |
 | `sshd/50-hlctrl.conf` | The `Match User hlctrl` block: `ForceCommand /usr/local/libexec/hlctrl-priv relay`, TCP and stream-local forwarding, tunnels, X11 and agent forwarding off, `PermitOpen none`, `PermitListen none`, no TTY, no user rc. Nothing outside the block changes, so other users keep their forwarding. The Nix module and the Ansible role substitute the binary path. |
 | `ansible/hlctrl-priv/` | The Ubuntu role. Variables: `ansible/hlctrl-priv/README.md`. |
-| `ansible/deploy.yml`, `ansible/inventory/`, `ansible/ansible.cfg` | The deployment of the role to the owner's Ubuntu nodes (charlie, alpha): inventory, settings in `inventory/group_vars/hlctrl_nodes.yml`, and a playbook that reads the private values from 1Password at run time. |
+| `ansible/deploy.yml`, `ansible/ansible.cfg` | The deployment of the role to the owner's Ubuntu nodes (charlie, alpha): a playbook that reads the private values from 1Password at run time. |
 | `ansible/update-binary.yml`, `ansible/update-binary.sh` | Binary-only update of the helper on those nodes (see Updating the helper binary). |
-| `nodes/<node>/policy.toml` | Superseded: each node's policy now lives in `homelab-state` at `config/nodes/<node>/policy.toml`. |
-| `nodes/hlctrl_key.pub` | Superseded: the controller's public key now lives in `homelab-state` at `config/hlctrl_key.pub`. |
 | `../flake.nix` | `packages.x86_64-linux.hlctrl-priv` (built from source with the toolchain in `rust-toolchain.toml`) and `nixosModules.hlctrl-priv`. |
 
-The per-node policy, the controller key and the Ansible inventory now live in the
-`homelab-state` repo under `config/`: `config/nodes/<node>/policy.toml`,
-`config/hlctrl_key.pub` and `config/ansible/inventory/`. The copies under `nodes/` and
-`ansible/inventory/` here are superseded and will be removed. A node deployed with
-`hlctrl_priv_state_repo_url` reads its policy straight from a root-owned clone of
-`homelab-state` (`ansible/hlctrl-priv/README.md`, State repo mode).
+The per-node policy, the controller key and the Ansible inventory (with its settings in
+`group_vars/hlctrl_nodes.yml`) live in the `homelab-state` repo under `config/`:
+`config/nodes/<node>/policy.toml`, `config/hlctrl_key.pub` and `config/ansible/inventory/`.
+A node deployed with `hlctrl_priv_state_repo_url` reads its policy straight from a root-owned
+clone of `homelab-state` (`ansible/hlctrl-priv/README.md`, State repo mode).
+
+The NixOS example below needs `homelab-state` as a flake input (`inputs.homelab-state`)
+beside `homelab-ctrl`.
 
 ## NixOS
 
@@ -73,9 +73,8 @@ delta is configured from `nix-config`. The flake input, in `nix-config/flake.nix
 ```nix
 { config, inputs, lib, ... }:
 let
-  src = inputs.homelab-ctrl;
   controllerKeys = lib.filter (l: l != "" && !lib.hasPrefix "#" l)
-    (lib.splitString "\n" (builtins.readFile "${src}/packaging/nodes/hlctrl_key.pub"));
+    (lib.splitString "\n" (builtins.readFile "${inputs.homelab-state}/config/hlctrl_key.pub"));
 in
 {
   imports = [ inputs.homelab-ctrl.nixosModules.hlctrl-priv ];
@@ -85,7 +84,7 @@ in
     uid = 950;
     allowedSourceRanges = [ "198.18.0.0/16" "100.64.0.0/10" ];
     authorizedKeys = controllerKeys;
-    policy = builtins.fromTOML (builtins.readFile "${src}/packaging/nodes/delta/policy.toml");
+    policy = builtins.fromTOML (builtins.readFile "${inputs.homelab-state}/config/nodes/delta/policy.toml");
     # Root's registry auth: an agenix secret holding the docker config.json, e.g.
     #   age.secrets.hlctrl-docker-config.file = inputs.nix-secrets + "/delta/hlctrl-docker-config.age";
     # registryAuthFile = config.age.secrets.hlctrl-docker-config.path;
@@ -119,8 +118,9 @@ https://git.example.org/api/packages/stonefish/generic/hlctrl-priv/<version>/hlc
 
 ### Deploying to charlie and alpha
 
-`ansible/deploy.yml` applies the role to the `hlctrl_nodes` group of `ansible/inventory/`.
-The settings are in `ansible/inventory/group_vars/hlctrl_nodes.yml`:
+`ansible/deploy.yml` applies the role to the `hlctrl_nodes` group of the inventory in
+`homelab-state` (`config/ansible/inventory/`). The settings are in its
+`group_vars/hlctrl_nodes.yml`:
 
 - `hlctrl_priv_version`: the pinned release `deploy.yml` installs (currently `0.3.4`;
   override with `-e hlctrl_priv_version=X.Y.Z`). `update-binary.sh` overrides it. The
@@ -128,7 +128,7 @@ The settings are in `ansible/inventory/group_vars/hlctrl_nodes.yml`:
 - `hlctrl_priv_uid`: 950, the uid and gid of `hlctrl`, equal to `peer_uid` in each policy. The
   playbook refuses to run on a node where another account holds 950.
 - `hlctrl_priv_allowed_sources`: `198.18.0.0/16` and `100.64.0.0/10`.
-- The keys from `nodes/hlctrl_key.pub` and the policy from `nodes/<node>/policy.toml`.
+- The keys from `config/hlctrl_key.pub` and the policy from `config/nodes/<node>/policy.toml` in `homelab-state`.
 - 1Password references, read with `op read` on the controller once per run:
   `op://vault/registry-user/username` and `op://vault/registry-user/registry-pull-token`
   (scoped `read:package`). The token downloads the binary and the checksum, and with the
@@ -138,8 +138,8 @@ The settings are in `ansible/inventory/group_vars/hlctrl_nodes.yml`:
 The `op` CLI must be signed in. From the repository root, preview first, then apply:
 
 ```bash
-ansible-playbook -i packaging/ansible/inventory packaging/ansible/deploy.yml --ask-become-pass --check --diff
-ansible-playbook -i packaging/ansible/inventory packaging/ansible/deploy.yml --ask-become-pass
+ansible-playbook -i "$(hlctrl state path)/config/ansible/inventory" packaging/ansible/deploy.yml --ask-become-pass --check --diff
+ansible-playbook -i "$(hlctrl state path)/config/ansible/inventory" packaging/ansible/deploy.yml --ask-become-pass
 ```
 
 `--limit charlie` deploys one node.

@@ -2,7 +2,7 @@
 # Replace the hlctrl-priv binary on the Ubuntu nodes and nothing else: no policy, sshd,
 # unit or key changes, no handlers. Normally run through update-binary.sh, which resolves
 # the version; by hand, from the repository root:
-#   ansible-playbook -i packaging/ansible/inventory packaging/ansible/update-binary.yml \
+#   ansible-playbook -i "$(hlctrl state path)/config/ansible/inventory" packaging/ansible/update-binary.yml \
 #     -e hlctrl_priv_version=X.Y.Z --ask-become-pass --check --diff
 # Needs the 1Password CLI (`op`) signed in on the controller.
 #

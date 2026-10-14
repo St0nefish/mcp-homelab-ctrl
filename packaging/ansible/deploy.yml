@@ -1,7 +1,7 @@
 ---
 # Install hlctrl-priv on the Ubuntu nodes. From the repository root:
-#   ansible-playbook -i packaging/ansible/inventory packaging/ansible/deploy.yml --ask-become-pass --check --diff
-#   ansible-playbook -i packaging/ansible/inventory packaging/ansible/deploy.yml --ask-become-pass
+#   ansible-playbook -i "$(hlctrl state path)/config/ansible/inventory" packaging/ansible/deploy.yml --ask-become-pass --check --diff
+#   ansible-playbook -i "$(hlctrl state path)/config/ansible/inventory" packaging/ansible/deploy.yml --ask-become-pass
 # Needs the 1Password CLI (`op`) signed in on the controller.
 - name: Deploy the hlctrl-priv node helper
   hosts: hlctrl_nodes
@@ -35,7 +35,7 @@
           - hlctrl_priv_authorized_keys | reject('match', hlctrl_deploy_key_pattern) | list | length == 0
           - hlctrl_priv_sha256 is match('^[0-9a-f]{64}$')
         fail_msg: >-
-          packaging/nodes/hlctrl_key.pub must hold the controller's OpenSSH public key(s),
+          config/hlctrl_key.pub in homelab-state must hold the controller's OpenSSH public key(s),
           one per line, with no options; and the .sha256 of release {{ hlctrl_priv_version }}
           must be published.
       vars:
