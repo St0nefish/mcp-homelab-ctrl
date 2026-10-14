@@ -35,8 +35,10 @@
 //! The server reads it at startup and again after every push whose digest
 //! differs from the last successful load; the live value is a
 //! [`SharedPolicy`], swapped only after the new file parsed, so an invalid
-//! file keeps the previous policy in force. The file must exist: a missing
-//! one is an error at startup and at reload.
+//! file keeps the previous policy in force. A file absent at startup leaves
+//! the built-in defaults in force (a degraded start, logged, like a missing
+//! state repo); an invalid or unreadable one stops the server. A reload that
+//! finds the file missing or invalid keeps the previous policy and fails.
 //!
 //! Every field at every level is optional; omitted fields fall through to the
 //! next level in the precedence chain (see below). An empty config
@@ -224,10 +226,26 @@ impl SharedPolicy {
         Self(Arc::new(RwLock::new((Arc::new(policy), None))))
     }
 
-    /// Read and parse the file at `path`. A missing, unreadable or invalid
-    /// file is an error, never the defaults.
+    /// Read and parse the file at `path`. An absent file starts the server
+    /// on the built-in defaults with no digest (so the first
+    /// [`reload_if_changed`](Self::reload_if_changed) that finds the file
+    /// loads it); an unreadable or invalid file is an error.
     pub fn load(path: &Path) -> Result<Self, PolicyError> {
-        let text = fs::read_to_string(path).map_err(PolicyError::Io)?;
+        let text = match fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                tracing::warn!(
+                    path = %path.display(),
+                    "config/server.toml is absent — the built-in default policy is in force \
+                     until the file exists"
+                );
+                return Ok(Self(Arc::new(RwLock::new((
+                    Arc::new(PolicyConfig::defaults()),
+                    None,
+                )))));
+            }
+            Err(e) => return Err(PolicyError::Io(e)),
+        };
         let policy = PolicyConfig::from_toml(&text)?;
         Ok(Self(Arc::new(RwLock::new((
             Arc::new(policy),
@@ -675,15 +693,31 @@ mod tests {
         assert!(!cfg.for_op("file.read", None).require_reason);
     }
 
-    /// A missing file is an error, not the defaults; so is an unreadable one.
+    /// An absent file starts on the defaults with no digest, and a later
+    /// reload picks the file up; an unreadable or invalid one is an error.
     #[test]
-    fn load_requires_the_file() {
+    fn load_absent_file_is_defaults() {
         let dir = tempfile::tempdir().unwrap();
-        let err = SharedPolicy::load(&dir.path().join("server.toml")).expect_err("missing");
+        let path = dir.path().join("server.toml");
+        let shared = SharedPolicy::load(&path).expect("absent is the defaults");
+        assert!(shared.0.read().unwrap().1.is_none());
+        assert!(shared.current().for_op("compose.down", None).require_reason);
+        assert!(!shared.current().for_op("file.read", None).require_reason);
+        // Still absent at reload: an error, the defaults stay.
+        let err = shared.reload_if_changed(&path).expect_err("missing");
         assert!(matches!(err, PolicyError::Io(_)));
+
+        std::fs::write(&path, "[ops.\"file.read\"]\nrequire_reason = true\n").unwrap();
+        assert!(shared.reload_if_changed(&path).expect("appeared"));
+        assert!(shared.current().for_op("file.read", None).require_reason);
+
         // A directory where the file should be cannot be read.
         let err = SharedPolicy::load(dir.path()).expect_err("a directory is not a file");
         assert!(matches!(err, PolicyError::Io(_)));
+        // An invalid file stops startup.
+        std::fs::write(&path, "[ops.\"file.read\"\n").unwrap();
+        let err = SharedPolicy::load(&path).expect_err("invalid");
+        assert!(matches!(err, PolicyError::Parse(_)));
     }
 
     /// A changed file is swapped in; an invalid one leaves the policy and

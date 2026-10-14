@@ -4119,8 +4119,9 @@ async fn main() -> anyhow::Result<()> {
     // Approval policy: which operations need a reason, from
     // `config/server.toml` in the state clone. Approval itself (whether a
     // human is prompted before a write runs) is enforced client-side and has
-    // no representation here. A missing file or one that does not parse stops
-    // the server here, while at run time (a push) it would keep the previous
+    // no representation here. A file that is absent starts the server on the
+    // built-in defaults (logged); one that does not parse or read stops the
+    // server here, while at run time (a push) it would keep the previous
     // policy.
     let policy_path = cfg.state_root.join(policy::SERVER_CONFIG_PATH);
     let policy = policy::SharedPolicy::load(&policy_path)

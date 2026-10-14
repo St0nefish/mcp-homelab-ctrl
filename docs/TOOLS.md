@@ -2250,10 +2250,11 @@ operation-key table of §Routes and principals. Defaults:
   (sha256) differs from the last successful load: the new file is parsed and
   validated first and only then swapped in, so an invalid file keeps the
   previous policy in force and fails again at every later push until it is
-  fixed (the failure is audited and logged, and shown in `/healthz`). The
-  file must exist in the state repo: a missing file is an error at reload,
-  and at startup a missing file, or one that does not parse, stops the
-  server. Settings
+  fixed (the failure is audited and logged, and shown in `/healthz`). A
+  file absent at startup leaves the built-in defaults in force (logged, a
+  degraded start like a missing state repo) until a reload finds it; a file
+  that is unreadable or does not parse at startup stops the server. A reload
+  that finds the file missing keeps the previous policy and fails. Settings
   that need a restart are not in this file: authentication, the bind address,
   OAuth and secrets stay environment-only. Op keys contain a `.` and are
   quoted:

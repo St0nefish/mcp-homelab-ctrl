@@ -323,7 +323,9 @@ whatever changed, the server checks two things of its own: the sha256 of
 `config/server.toml` against that of the last successful load (when it
 differs the file is parsed and validated, then the live policy swapped; an
 invalid or missing file keeps the previous policy and is reported as a failed
-`server_config` step, again after every later push until it is fixed), and
+`server_config` step, again after every later push until it is fixed; a file
+absent at startup leaves the built-in defaults in force, with no digest, so
+the first pull that finds it loads it), and
 that the inventory still loads (it is read from disk per use, so there is
 nothing to swap; a failure is a failed `inventory` step). If the diff of the
 pull fails (a failed `diff` step), the changed paths are unknown and every

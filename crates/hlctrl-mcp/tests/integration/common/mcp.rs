@@ -147,7 +147,8 @@ impl McpServer {
     /// Spawn `hlctrl-mcp` and wait until its HTTP port accepts connections.
     ///
     /// Environment:
-    /// - `HL_STATE_REPO` → `state_root` (contains `inventory/nodes.yaml`)
+    /// - `HL_STATE_REPO` → `state_root` (contains `inventory/nodes.yaml`; an empty
+    ///   `config/server.toml` is created if absent)
     /// - `HL_SSH_USER` → the helper account
     /// - `SSH_IDENTITY_FILE` → `vm.ssh_key_path`
     /// - `SSH_PORT` → `vm.port` (global port override — test VM uses non-22)
@@ -169,6 +170,14 @@ impl McpServer {
         // `cargo test` runs on the build host.
         let mcp_bin = std::env::var("HLCTRL_MCP_BIN")
             .unwrap_or_else(|_| env!("CARGO_BIN_EXE_hlctrl-mcp").to_owned());
+
+        // Provide `config/server.toml` so the suite runs on a loaded file rather than
+        // the absent-file defaults; an empty file is the default policy.
+        let server_config = state_root.join("config/server.toml");
+        if !server_config.exists() {
+            fs::create_dir_all(state_root.join("config")).expect("failed to create config dir");
+            fs::write(&server_config, "").expect("failed to write server.toml");
+        }
 
         let mut child = Command::new(&mcp_bin)
             .env("HL_STATE_REPO", state_root)
