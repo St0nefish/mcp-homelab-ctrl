@@ -41,6 +41,7 @@ methods! {
     // §11.2
     MetaHello => "meta.hello",
     MetaPolicyGet => "meta.policy_get",
+    PolicySync => "policy.sync",
     // §11.3
     LockSession => "lock.session",
     LockStatus => "lock.status",
@@ -150,7 +151,8 @@ impl Method {
             | Method::ComposeLocate
             | Method::ComposeConfig
             | Method::ComposePs => false,
-            Method::DirCreate
+            Method::PolicySync
+            | Method::DirCreate
             | Method::DirRemove
             | Method::FileWrite
             | Method::FileAttrs
@@ -236,6 +238,7 @@ mod tests {
             assert!(!m.is_mutating(), "{m} is read-only");
         }
         for m in [
+            Method::PolicySync,
             Method::FileWrite,
             Method::FileAttrs,
             Method::SecretSet,

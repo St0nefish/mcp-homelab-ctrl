@@ -12,7 +12,8 @@ use std::time::Duration;
 use hlctrl_priv::proto::frame::limits;
 use hlctrl_priv::proto::method::Method;
 use hlctrl_priv::proto::ops::{
-    Features, LockSessionParams, LockSessionResult, NoParams, Op, Platform,
+    Features, LockSessionParams, LockSessionResult, NoParams, Op, Platform, PolicySync,
+    PolicySyncResult,
 };
 use hlctrl_priv::proto::stream::{
     STREAM_IN, STREAM_OUT, Sha256Hex, StreamIn, data_notifications, end_notification,
@@ -298,6 +299,97 @@ fn a_policy_failure_refuses_to_serve_without_revealing_it() {
         // A non-root peer learns nothing about the policy's state.
         assert_eq!(kind(&out[0]), "unauthorized");
         assert!(out[0]["error"]["data"].get("reason").is_none());
+    }
+}
+
+/// The recovery set: `policy.sync` answering a fixed digest.
+fn recovery_dispatcher() -> Dispatcher {
+    let mut d = Dispatcher::new();
+    d.register::<PolicySync, _>(|_ctx, NoParams {}| {
+        Ok(PolicySyncResult {
+            digest: "sha256:synced".into(),
+        })
+    });
+    d
+}
+
+fn recovering_server(peer_uid: Option<u32>) -> Server {
+    server_with(FailingPolicy)
+        .with_sessions(Box::new(Opener {
+            dropped: Arc::new(AtomicBool::new(false)),
+        }))
+        .with_recovery(recovery_dispatcher(), peer_uid)
+}
+
+#[test]
+fn a_policy_failure_serves_the_recovery_ops_to_the_recovery_peer() {
+    let me = own_uid();
+    let out = exchange(
+        recovering_server(Some(me)),
+        &req(1, "meta.hello", json!({})),
+    );
+    let r = &out[0]["result"];
+    assert_eq!(r["ops"], json!(["meta.hello", "policy.sync"]), "{}", out[0]);
+    assert_eq!(r["policy_digest"], "");
+    assert_eq!(r["peer_uid"], me);
+
+    let out = exchange(
+        recovering_server(Some(me)),
+        &req(2, "policy.sync", json!({})),
+    );
+    assert_eq!(out[0]["result"]["digest"], "sha256:synced", "{}", out[0]);
+
+    // Nothing but the recovery set: not the server's ops, not a session.
+    for method in ["file.write", "path.stat", "lock.session"] {
+        let out = exchange(recovering_server(Some(me)), &req(3, method, json!({})));
+        assert_eq!(
+            kind(&out[0]),
+            "unsupported_operation",
+            "{method}: {}",
+            out[0]
+        );
+    }
+}
+
+#[test]
+fn a_policy_failure_refuses_any_other_peer_even_with_recovery() {
+    let me = own_uid();
+    if me == 0 {
+        // Root is always served.
+        return;
+    }
+    for peer_uid in [None, Some(me + 1)] {
+        let out = exchange(
+            recovering_server(peer_uid),
+            &req(1, "policy.sync", json!({})),
+        );
+        assert_eq!(out.len(), 1);
+        assert_eq!(kind(&out[0]), "unauthorized", "{peer_uid:?}");
+        assert!(out[0]["error"]["data"].get("reason").is_none());
+    }
+}
+
+#[test]
+fn a_loaded_policy_ignores_the_recovery_set() {
+    let me = own_uid();
+    let server = server()
+        .with_sessions(Box::new(Opener {
+            dropped: Arc::new(AtomicBool::new(false)),
+        }))
+        .with_recovery(recovery_dispatcher(), Some(me));
+    assert_eq!(
+        server.recovery_ops(),
+        Some(vec![Method::MetaHello, Method::PolicySync])
+    );
+    let out = exchange(server, &req(1, "policy.sync", json!({})));
+    assert_eq!(kind(&out[0]), "unsupported_operation", "{}", out[0]);
+    // And a loaded policy's peer check still applies with recovery set.
+    if me != 0 {
+        let out = exchange(
+            server_with(policy_for(me + 1)).with_recovery(recovery_dispatcher(), Some(me)),
+            &req(1, "policy.sync", json!({})),
+        );
+        assert_eq!(kind(&out[0]), "unauthorized", "{}", out[0]);
     }
 }
 

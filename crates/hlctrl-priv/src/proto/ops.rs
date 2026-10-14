@@ -185,6 +185,28 @@ impl PolicyGetResult {
     }
 }
 
+/// `policy.sync` (§11.2): bring the node's state clone up to date with its
+/// origin and validate the policy file it now holds. Takes no params: the
+/// clone, its remote and branch, and the credentials all come from the node.
+pub struct PolicySync;
+
+impl Op for PolicySync {
+    const METHOD: Method = Method::PolicySync;
+    type Params = NoParams;
+    type Result = PolicySyncResult;
+}
+
+/// `policy.sync`'s result: the digest of the policy file as it reads after
+/// the sync. The connection that ran the sync keeps serving the policy it
+/// started with; the next connection loads this one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct PolicySyncResult {
+    /// `sha256:<hex of the policy file bytes>`, the form of
+    /// [`PolicyGetResult::digest`].
+    pub digest: String,
+}
+
 // ---------------------------------------------------------------------------
 // lock.* (§11.3) — wire shapes; the helper's `lock` module validates and
 // serves them.

@@ -4,12 +4,18 @@
 #   HOMELAB_MCP_TOKEN           Static bearer token (transitional; accepted alongside OAuth). With
 #                               neither this nor OAuth configured: loopback-only, no auth
 #   MCP_BIND                    Override bind address (default: 0.0.0.0:8080 if token set, else 127.0.0.1:8080)
-#   HL_STATE_REPO               Filesystem PATH to an existing homelab-state working tree
-#                               (changelog entries + inventory; default: $HOME/homelab-state).
-#                               NOT a URL: nothing in
-#                               hlctrl clones it.  The clone must be created and mounted
-#                               by the operator before first start; the Gitea webhook
-#                               only runs `git pull --ff-only` on an existing checkout.
+#   HL_STATE_REPO               Filesystem PATH of the homelab-state working tree
+#                               (changelog entries, inventory, config/server.toml;
+#                               default: $HOME/homelab-state).  NOT a URL.  When the path
+#                               is missing or an empty directory and HL_STATE_URL is set,
+#                               the server clones it at startup (a failed clone stops the
+#                               server); an existing clone is left alone and the Gitea
+#                               webhook keeps it current.
+#   HL_STATE_URL                Remote the server clones HL_STATE_REPO from when it is
+#                               missing (unset → no clone is attempted)
+#   HL_STATE_TOKEN              Gitea access token for the state repo's remote, sent as an
+#                               HTTP header by every git command the server runs on the
+#                               clone (unset → git uses what the URL and container provide)
 #   HL_SSH_USER                 SSH user for node operations (default: hlctrl)
 #   SSH_IDENTITY_FILE           Path to the SSH private key (e.g. /run/secrets/id_ed25519)
 #   SSH_PORT                    SSH port for node connections (default: 22)
@@ -55,7 +61,7 @@
 #                               build-arg below), reported as `sha` by the unauthenticated
 #                               GET /healthz route (the "unknown" default reports as null)
 #
-# File-based configuration: each of HOMELAB_MCP_TOKEN, HL_STATE_WEBHOOK_SECRET,
+# File-based configuration: each of HOMELAB_MCP_TOKEN, HL_STATE_WEBHOOK_SECRET, HL_STATE_TOKEN,
 # HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN, HOMELAB_MCP_GITEA_TOKEN and every HOMELAB_MCP_OAUTH_* variable
 # also accepts a `_FILE` variant naming a file to read the value from. Docker
 # Compose `secrets:` mount files under /run/secrets/

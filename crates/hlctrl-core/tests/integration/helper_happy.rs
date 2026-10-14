@@ -439,7 +439,7 @@ fn exported(mnt: &str) -> bool {
 }
 
 /// NFS share, unshare, and destroy of a shared dataset, all run by the
-/// socket-activated `hlctrl-priv@.service` with `RestrictAddressFamilies=AF_UNIX`
+/// socket-activated `hlctrl-priv@.service` with its `RestrictAddressFamilies` filter
 /// (open item §15.4): `zfs share` / `zfs unshare` run `exportfs` as the
 /// unit's children, under the unit's address-family filter.
 #[tokio::test]
@@ -450,7 +450,7 @@ async fn helper_zfs_nfs_share_unshare_destroy_under_the_unit() {
     let unit = guest_root_ok("systemctl cat hlctrl-priv@probe.service");
     assert!(
         unit.lines()
-            .any(|l| l.trim() == "RestrictAddressFamilies=AF_UNIX"),
+            .any(|l| l.trim() == "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6"),
         "{unit}"
     );
     assert!(

@@ -4159,6 +4159,23 @@
         "type": "object"
       }
     },
+    "policy.sync": {
+      "params": {
+        "additionalProperties": false,
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "digest": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "digest"
+        ],
+        "type": "object"
+      }
+    },
     "proc.mount_holders": {
       "params": {
         "additionalProperties": false,

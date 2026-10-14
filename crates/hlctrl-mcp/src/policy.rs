@@ -16,32 +16,34 @@
 //!
 //! # Config file format
 //!
-//! [`PolicyConfig::load`] and [`PolicyConfig::from_yaml`] parse the config
-//! file as **YAML**, matching this repo's configuration convention
-//! (`nodes.yaml`, compose files). YAML is a superset of JSON, so an
-//! all-JSON document (as might come from a generator, or an older config
-//! written before this change) still parses without a second code path.
+//! The policy is `config/server.toml` in the state clone
+//! ([`SERVER_CONFIG_PATH`]), parsed as **TOML** by [`PolicyConfig::from_toml`]
+//! and read by [`PolicyConfig::load_file`]. Op keys contain a `.`, so they are
+//! quoted:
 //!
-//! ```yaml
-//! default:
-//!   require_reason: false
-//! ops:
-//!   compose.up:
-//!     require_reason: true
-//! projects:
-//!   hlctrl-mcp:
-//!     default:
-//!       require_reason: true
+//! ```toml
+//! [default]
+//! require_reason = false
+//!
+//! [ops."compose.up"]
+//! require_reason = true
+//!
+//! [projects.hlctrl-mcp.default]
+//! require_reason = true
 //! ```
 //!
+//! The server reads it at startup and again after every push whose digest
+//! differs from the last successful load; the live value is a
+//! [`SharedPolicy`], swapped only after the new file parsed, so an invalid
+//! file keeps the previous policy in force. The file must exist: a missing
+//! one is an error at startup and at reload.
+//!
 //! Every field at every level is optional; omitted fields fall through to the
-//! next level in the precedence chain (see below). An empty/absent config
-//! file (`PolicyConfig::load(None)` or `PolicyConfig::defaults()`) reproduces
-//! today's documented compose behaviour exactly. An unrecognized top-level or
-//! per-op key — including a stale `auth_policy:` left over from a config
-//! written before that mechanism was removed — is silently ignored rather
-//! than a parse error, since neither `OpOverride` nor `RawPolicyConfig`
-//! denies unknown fields.
+//! next level in the precedence chain (see below). An empty config
+//! file (`PolicyConfig::defaults()`) reproduces
+//! today's documented compose behaviour exactly. An unrecognized key at any level — including a
+//! stale `auth_policy` or a typo such as `require_resaon` — is a parse error,
+//! so a bad file never replaces the policy in force.
 //!
 //! # Operation key scheme
 //!
@@ -119,9 +121,19 @@
 //! `ChangelogAddParams_` in `main.rs`), not gated through the
 //! `require_reason` mechanism — this table only tracks the latter.
 
-use std::{collections::HashMap, fmt, fs, path::Path};
+use std::{
+    collections::HashMap,
+    fmt, fs,
+    path::Path,
+    sync::{Arc, RwLock},
+};
 
 use serde::Deserialize;
+
+use crate::propagate::file_digest;
+
+/// Where the server's policy lives, relative to the state clone.
+pub const SERVER_CONFIG_PATH: &str = "config/server.toml";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -138,7 +150,7 @@ pub struct OpPolicy {
 /// level in the precedence chain. This is the shape used for `default` and
 /// every entry in `ops` / `projects.*.ops` in the config file.
 #[derive(Debug, Clone, Copy, Default, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 struct OpOverride {
     require_reason: Option<bool>,
 }
@@ -156,7 +168,7 @@ impl OpOverride {
 /// Per-project policy: a project-wide default plus per-op overrides scoped
 /// to that project.
 #[derive(Debug, Clone, Default, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 struct ProjectPolicy {
     default: OpOverride,
     ops: HashMap<String, OpOverride>,
@@ -166,7 +178,7 @@ struct ProjectPolicy {
 /// defaults). Every field is optional so an empty `{}` is a valid config that
 /// reproduces the built-in defaults untouched.
 #[derive(Debug, Clone, Default, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 struct RawPolicyConfig {
     default: OpOverride,
     ops: HashMap<String, OpOverride>,
@@ -188,8 +200,84 @@ pub struct PolicyConfig {
 pub enum PolicyError {
     /// Failed to read the config file from disk.
     Io(std::io::Error),
-    /// Failed to parse the config file contents (malformed YAML).
-    Parse(serde_yaml_ng::Error),
+    /// Failed to parse the config file contents (malformed TOML, or a value
+    /// of the wrong type).
+    Parse(toml::de::Error),
+}
+
+/// The live policy: a handle every clone of the server shares, whose value
+/// a state-repo push replaces ([`replace`](Self::replace)) while tool calls
+/// read it ([`current`](Self::current)). A reader holds the lock only to
+/// clone the `Arc`, so a swap never waits on a running call, and a call
+/// keeps the policy it read for its whole run.
+///
+/// It also holds the digest (`sha256:<hex>`) of the file bytes it was last
+/// successfully loaded from, so a reload can tell whether the file changed.
+#[derive(Debug, Clone)]
+pub struct SharedPolicy(Arc<RwLock<(Arc<PolicyConfig>, Option<String>)>>);
+
+impl SharedPolicy {
+    /// A policy not read from a file: no digest, so the first
+    /// [`reload_if_changed`](Self::reload_if_changed) loads the file.
+    #[cfg(test)]
+    pub fn new(policy: PolicyConfig) -> Self {
+        Self(Arc::new(RwLock::new((Arc::new(policy), None))))
+    }
+
+    /// Read and parse the file at `path`. A missing, unreadable or invalid
+    /// file is an error, never the defaults.
+    pub fn load(path: &Path) -> Result<Self, PolicyError> {
+        let text = fs::read_to_string(path).map_err(PolicyError::Io)?;
+        let policy = PolicyConfig::from_toml(&text)?;
+        Ok(Self(Arc::new(RwLock::new((
+            Arc::new(policy),
+            Some(file_digest(text.as_bytes())),
+        )))))
+    }
+
+    /// The policy in force now.
+    pub fn current(&self) -> Arc<PolicyConfig> {
+        // A poisoned lock still holds a whole `Arc`: the swap is one store.
+        self.0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .0
+            .clone()
+    }
+
+    /// Put `policy` in force for every call that starts from now on.
+    #[cfg(test)]
+    pub fn replace(&self, policy: PolicyConfig) {
+        *self
+            .0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = (Arc::new(policy), None);
+    }
+
+    /// Read `path`; when its digest differs from the one last loaded, parse
+    /// it and put it in force (`Ok(true)`). An unchanged file is not parsed
+    /// (`Ok(false)`). On any error the policy and digest in force are kept,
+    /// so the same file fails again at the next call.
+    pub fn reload_if_changed(&self, path: &Path) -> Result<bool, PolicyError> {
+        let text = fs::read_to_string(path).map_err(PolicyError::Io)?;
+        let digest = file_digest(text.as_bytes());
+        if self
+            .0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .1
+            .as_deref()
+            == Some(digest.as_str())
+        {
+            return Ok(false);
+        }
+        let policy = PolicyConfig::from_toml(&text)?;
+        *self
+            .0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = (Arc::new(policy), Some(digest));
+        Ok(true)
+    }
 }
 
 impl fmt::Display for PolicyError {
@@ -268,7 +356,7 @@ fn builtin_ops() -> HashMap<String, OpOverride> {
 impl PolicyConfig {
     /// Built-in defaults: reproduces today's documented compose/changelog
     /// behaviour exactly, everything else defaulting to
-    /// `require_reason: false`. Equivalent to `Self::load(None).unwrap()`.
+    /// `require_reason: false`.
     pub fn defaults() -> Self {
         PolicyConfig {
             default: OpPolicy {
@@ -279,24 +367,9 @@ impl PolicyConfig {
         }
     }
 
-    /// Load a policy config from `path`, merged onto [`Self::defaults`]. A
-    /// missing `path` (`None`) returns the built-in defaults untouched.
-    ///
-    /// The file is parsed as **YAML** (see the module doc).
-    pub fn load(path: Option<&Path>) -> Result<Self, PolicyError> {
-        let Some(path) = path else {
-            return Ok(Self::defaults());
-        };
-        let text = fs::read_to_string(path).map_err(PolicyError::Io)?;
-        Self::from_yaml(&text)
-    }
-
-    /// Parse a policy config from a YAML string, merged onto
-    /// [`Self::defaults`]. Exposed separately from [`Self::load`] so callers
-    /// that already have the content in hand (env var, embedded default,
-    /// tests) don't need a file on disk.
-    pub fn from_yaml(text: &str) -> Result<Self, PolicyError> {
-        let raw: RawPolicyConfig = serde_yaml_ng::from_str(text).map_err(PolicyError::Parse)?;
+    /// Parse a policy config from TOML, merged onto [`Self::defaults`].
+    pub fn from_toml(text: &str) -> Result<Self, PolicyError> {
+        let raw: RawPolicyConfig = toml::from_str(text).map_err(PolicyError::Parse)?;
 
         let base = Self::defaults();
         let default = OpPolicy {
@@ -430,11 +503,10 @@ mod tests {
     /// read op ("everything is gateable").
     #[test]
     fn global_per_op_override_applies_even_to_a_read() {
-        let cfg = PolicyConfig::from_yaml(
+        let cfg = PolicyConfig::from_toml(
             r#"
-            ops:
-              file.read:
-                require_reason: true
+            [ops."file.read"]
+            require_reason = true
             "#,
         )
         .expect("valid config");
@@ -445,13 +517,10 @@ mod tests {
     /// that same op.
     #[test]
     fn per_project_op_override_beats_global_per_op() {
-        let cfg = PolicyConfig::from_yaml(
+        let cfg = PolicyConfig::from_toml(
             r#"
-            projects:
-              sandbox:
-                ops:
-                  compose.up:
-                    require_reason: false
+            [projects.sandbox.ops."compose.up"]
+            require_reason = false
             "#,
         )
         .expect("valid config");
@@ -468,15 +537,12 @@ mod tests {
     /// step 3) — but loses to that project's own per-op override (step 1).
     #[test]
     fn project_default_beats_global_per_op() {
-        let cfg = PolicyConfig::from_yaml(
+        let cfg = PolicyConfig::from_toml(
             r#"
-            projects:
-              hlctrl-mcp:
-                default:
-                  require_reason: true
-                ops:
-                  compose.up:
-                    require_reason: false
+            [projects.hlctrl-mcp.default]
+            require_reason = true
+            [projects.hlctrl-mcp.ops."compose.up"]
+            require_reason = false
             "#,
         )
         .expect("valid config");
@@ -497,12 +563,10 @@ mod tests {
     /// included, with zero per-op entries.
     #[test]
     fn whole_project_default_covers_every_op() {
-        let cfg = PolicyConfig::from_yaml(
+        let cfg = PolicyConfig::from_toml(
             r#"
-            projects:
-              hlctrl-mcp:
-                default:
-                  require_reason: true
+            [projects.hlctrl-mcp.default]
+            require_reason = true
             "#,
         )
         .expect("valid config");
@@ -543,17 +607,14 @@ mod tests {
     /// `require_reason` resolution walks the documented precedence chain.
     #[test]
     fn require_reason_resolution() {
-        let cfg = PolicyConfig::from_yaml(
+        let cfg = PolicyConfig::from_toml(
             r#"
-            default:
-              require_reason: true
-            ops:
-              file.write:
-                require_reason: false
-            projects:
-              audited:
-                default:
-                  require_reason: true
+            [default]
+            require_reason = true
+            [ops."file.write"]
+            require_reason = false
+            [projects.audited.default]
+            require_reason = true
             "#,
         )
         .expect("valid config");
@@ -571,53 +632,93 @@ mod tests {
         assert!(cfg.for_op("compose.up", None).require_reason);
     }
 
-    /// An unknown key in the config file — such as a stale `auth_policy:`
-    /// left over from a config written before that mechanism was removed —
-    /// is ignored rather than a parse error.
+    /// Malformed TOML, and a well-formed file whose value has the wrong
+    /// type, are parse errors — never the defaults.
     #[test]
-    fn unknown_keys_are_ignored_not_a_parse_error() {
-        let cfg = PolicyConfig::from_yaml(
-            r#"
-            ops:
-              compose.up:
-                auth_policy: fresh
-                require_reason: false
-            "#,
-        )
-        .expect("unknown keys must not cause a parse error");
-        assert!(!cfg.for_op("compose.up", None).require_reason);
+    fn invalid_toml_is_a_parse_error() {
+        for bad in [
+            "[ops.\"compose.up\"\nrequire_reason = true",
+            "[ops.\"compose.up\"]\nrequire_reason = \"yes\"",
+            "default = 3",
+            "ops:\n  compose.up:\n    require_reason: true\n",
+        ] {
+            assert!(
+                matches!(PolicyConfig::from_toml(bad), Err(PolicyError::Parse(_))),
+                "{bad:?} must not parse"
+            );
+        }
     }
 
-    /// YAML is a superset of JSON: an all-JSON config document (the format
-    /// this module used before the switch to YAML) still parses correctly
-    /// through `from_yaml`, with no separate JSON code path needed.
+    /// An unknown key at any level is rejected, not ignored.
     #[test]
-    fn json_shaped_document_still_parses_as_yaml() {
-        let cfg =
-            PolicyConfig::from_yaml(r#"{ "ops": { "file.read": { "require_reason": true } } }"#)
-                .expect("JSON is valid YAML");
-        assert!(cfg.for_op("file.read", None).require_reason);
+    fn unknown_keys_are_parse_errors() {
+        for bad in [
+            "require_resaon = true",
+            "[default]\nrequire_resaon = true",
+            "[ops.\"compose.up\"]\nrequire_resaon = true",
+            "[projects.p]\nrequire_resaon = true",
+            "[projects.p.default]\nrequire_resaon = true",
+            "[projects.p.ops.\"compose.up\"]\nrequire_resaon = true",
+        ] {
+            assert!(
+                matches!(PolicyConfig::from_toml(bad), Err(PolicyError::Parse(_))),
+                "{bad:?} must not parse"
+            );
+        }
     }
 
-    /// `load(None)` reproduces the built-in defaults.
+    /// An empty file is the built-in defaults.
     #[test]
-    fn load_none_reproduces_defaults() {
-        let loaded = PolicyConfig::load(None).expect("load(None) never fails");
-        let defaults = PolicyConfig::defaults();
-        assert_eq!(
-            loaded.for_op("compose.down", None),
-            defaults.for_op("compose.down", None)
+    fn empty_toml_reproduces_defaults() {
+        let cfg = PolicyConfig::from_toml("").expect("empty is valid");
+        assert!(cfg.for_op("compose.down", None).require_reason);
+        assert!(!cfg.for_op("file.read", None).require_reason);
+    }
+
+    /// A missing file is an error, not the defaults; so is an unreadable one.
+    #[test]
+    fn load_requires_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = SharedPolicy::load(&dir.path().join("server.toml")).expect_err("missing");
+        assert!(matches!(err, PolicyError::Io(_)));
+        // A directory where the file should be cannot be read.
+        let err = SharedPolicy::load(dir.path()).expect_err("a directory is not a file");
+        assert!(matches!(err, PolicyError::Io(_)));
+    }
+
+    /// A changed file is swapped in; an invalid one leaves the policy and
+    /// the digest in force untouched and fails again until fixed; an
+    /// unchanged file is not reloaded.
+    #[test]
+    fn reload_if_changed_follows_the_digest() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("server.toml");
+        std::fs::write(&path, "[default]\nrequire_reason = false\n").unwrap();
+        let shared = SharedPolicy::load(&path).expect("valid");
+        let held = shared.current();
+        assert!(!shared.reload_if_changed(&path).unwrap(), "unchanged");
+
+        std::fs::write(&path, "[ops.\"file.read\"]\nrequire_reason = true\n").unwrap();
+        assert!(shared.reload_if_changed(&path).expect("valid"));
+        assert!(shared.current().for_op("file.read", None).require_reason);
+        assert!(
+            !held.for_op("file.read", None).require_reason,
+            "a call keeps the policy it read"
         );
-    }
+        assert!(!shared.reload_if_changed(&path).unwrap(), "unchanged");
 
-    /// `load` surfaces an I/O error for a missing file rather than silently
-    /// falling back to defaults.
-    #[test]
-    fn load_missing_file_errors() {
-        let err = PolicyConfig::load(Some(Path::new(
-            "/nonexistent/path/hlctrl-mcp-policy-test.yaml",
-        )))
-        .expect_err("missing file must error");
+        std::fs::write(&path, "[ops.\"file.read\"\nrequire_reason = false\n").unwrap();
+        for _ in 0..2 {
+            let err = shared.reload_if_changed(&path).expect_err("invalid");
+            assert!(matches!(err, PolicyError::Parse(_)));
+        }
+        assert!(
+            shared.current().for_op("file.read", None).require_reason,
+            "the previous policy stays in force"
+        );
+
+        std::fs::remove_file(&path).unwrap();
+        let err = shared.reload_if_changed(&path).expect_err("missing");
         assert!(matches!(err, PolicyError::Io(_)));
     }
 }

@@ -239,6 +239,13 @@ allow_paths = ["{r}/apps/**"]
         let mut d = Dispatcher::new();
         register_all(&mut d, &self.rt);
         crate::lock::register(&mut d, &self.locker);
+        crate::ops::policy::register(
+            &mut d,
+            &Arc::new(crate::ops::policy::SyncConfig::new(
+                crate::policy::load::LoadConfig::production(),
+                self.rt.programs.clone(),
+            )),
+        );
         Server::new(
             Box::new(RuntimePolicySource(self.rt.clone())),
             Box::new(StaticHost {

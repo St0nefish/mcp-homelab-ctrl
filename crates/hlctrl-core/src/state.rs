@@ -1,7 +1,7 @@
 //! Keeping the standalone CLI's `homelab-state` clone current.
 //!
-//! The server never uses this: its clone is operator-created and updated by
-//! the push webhook.  The CLI owns a clone under the XDG data dir (outside any
+//! The server never uses this: it clones a missing clone once at startup and
+//! the push webhook updates it.  The CLI owns a clone under the XDG data dir (outside any
 //! project checkout) so that inventory and changelog data are only ever
 //! changed through the tools.  [`sync`] clones it when missing and
 //! fast-forwards it otherwise, tolerating an offline remote when a clone

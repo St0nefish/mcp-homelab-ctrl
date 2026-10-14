@@ -168,6 +168,9 @@ impl AuditDecision {
 pub enum PrincipalKind {
     Operator,
     Grant,
+    /// The server itself, acting on a state-repo push or on its own
+    /// reconcile ([`AuditRecord::system`]); no caller is behind the row.
+    System,
 }
 
 impl PrincipalKind {
@@ -175,6 +178,7 @@ impl PrincipalKind {
         match self {
             PrincipalKind::Operator => "operator",
             PrincipalKind::Grant => "grant",
+            PrincipalKind::System => "system",
         }
     }
 
@@ -182,10 +186,20 @@ impl PrincipalKind {
         match s {
             "operator" => Some(PrincipalKind::Operator),
             "grant" => Some(PrincipalKind::Grant),
+            "system" => Some(PrincipalKind::System),
             _ => None,
         }
     }
 }
+
+/// The `principal` of a [`PrincipalKind::System`] row.
+pub const SYSTEM_PRINCIPAL: &str = "system";
+
+/// The `tool` of a system row recording a state-repo push applied by the
+/// webhook.
+pub const STATE_APPLY_TOOL: &str = "state/apply";
+/// The `tool` of a system row recording a node policy reconcile.
+pub const STATE_RECONCILE_TOOL: &str = "state/reconcile";
 
 /// One audit row, as written.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -224,6 +238,35 @@ impl AuditRecord {
             target: None,
             decision: AuditDecision::Allow,
             reason: None,
+        }
+    }
+
+    /// Something the server did on its own: `tool` is [`STATE_APPLY_TOOL`]
+    /// or [`STATE_RECONCILE_TOOL`], `op` the action (`server_config`,
+    /// `policy_sync`, `inventory`), `target` what it concerned. `applied`
+    /// false makes the row a `deny`: the change did not take effect, and
+    /// `reason` says why.
+    pub fn system(
+        tool: &str,
+        op: &str,
+        target: Value,
+        applied: bool,
+        reason: Option<String>,
+    ) -> Self {
+        Self {
+            at: Utc::now(),
+            principal_kind: PrincipalKind::System,
+            principal: SYSTEM_PRINCIPAL.to_string(),
+            grant_id: None,
+            tool: tool.to_string(),
+            op: Some(op.to_string()),
+            target: Some(target),
+            decision: if applied {
+                AuditDecision::Allow
+            } else {
+                AuditDecision::Deny
+            },
+            reason,
         }
     }
 
@@ -1158,6 +1201,61 @@ mod tests {
                 filtered: 2
             }
         );
+    }
+
+    /// A system row is stored and listed back as written, filterable by its
+    /// principal and tool alongside the rows of callers.
+    #[tokio::test]
+    async fn a_system_row_round_trips_and_is_listed_by_principal() {
+        let (_dir, log) = log().await;
+        log.record(AuditRecord::for_call(&operator(), "homelab_status", &[]))
+            .await;
+        let ok = AuditRecord::system(
+            STATE_APPLY_TOOL,
+            "policy_sync",
+            json!({"kind": "node", "node": "charlie", "delivery": "d-1"}),
+            true,
+            None,
+        );
+        let failed = AuditRecord::system(
+            STATE_APPLY_TOOL,
+            "server_config",
+            json!({"kind": "server_config", "delivery": "d-1"}),
+            false,
+            Some("invalid config/server.toml: expected `]`".into()),
+        );
+        log.record_all(vec![ok.clone(), failed.clone()])
+            .await
+            .unwrap();
+
+        let page = log
+            .list(AuditQuery {
+                principal: Some(SYSTEM_PRINCIPAL.into()),
+                limit: 10,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(page.entries.len(), 2);
+        let newest = &page.entries[0].record;
+        assert_eq!(newest.principal_kind, PrincipalKind::System);
+        assert_eq!(newest.decision, AuditDecision::Deny);
+        assert_eq!(newest.op.as_deref(), Some("server_config"));
+        assert_eq!(newest.reason, failed.reason);
+        assert_eq!(page.entries[1].record.decision, AuditDecision::Allow);
+        assert_eq!(
+            serde_json::to_value(newest).unwrap()["principal_kind"],
+            "system"
+        );
+
+        let all = log
+            .list(AuditQuery {
+                limit: 10,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(all.entries.len(), 3, "callers' rows are listed as before");
     }
 
     /// A list call's row says how many items were filtered; one that

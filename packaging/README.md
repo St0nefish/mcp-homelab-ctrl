@@ -24,8 +24,9 @@ The per-node policy, the controller key and the Ansible inventory (with its sett
 A node deployed with `hlctrl_priv_state_repo_url` reads its policy straight from a root-owned
 clone of `homelab-state` (`ansible/hlctrl-priv/README.md`, State repo mode).
 
-The NixOS example below needs `homelab-state` as a flake input (`inputs.homelab-state`)
-beside `homelab-ctrl`.
+A NixOS node does not take `homelab-state` as a flake input: the key is copied into the
+host's configuration, and the helper reads the policy at run time from a root-owned clone of
+`homelab-state` (`policyPath`, below), which the module does not manage.
 
 ## NixOS
 
@@ -43,7 +44,7 @@ Add the flake as an input and import the module:
         uid = 990;
         authorizedKeys = [ "ssh-ed25519 AAAA... controller" ];
         allowedSourceRanges = [ "192.168.1.0/24" "100.64.0.0/10" ]; # LAN + Tailnet
-        policy = { version = 1; /* ... */ };
+        policyPath = "/var/lib/hlctrl-state/config/nodes/mynode/policy.toml";
         registryAuthFile = "/run/secrets/hlctrl-docker-config.json"; # sops/agenix runtime path
       };
     }
@@ -53,11 +54,24 @@ Add the flake as an input and import the module:
 
 The module creates the `hlctrl` user (shell `/bin/sh`: sshd runs `ForceCommand` through the
 login shell) and group, installs each key as `restrict,from="<allowedSourceRanges>" <key>`,
-installs the units, writes `/etc/hlctrl/policy.toml` (root-owned regular file, 0444,
-`peer_uid` set from `uid`), adds the sshd Match block with `ForceCommand
+installs the units, adds the sshd Match block with `ForceCommand
 <package>/bin/hlctrl-priv relay`, defaults `fs.protected_hardlinks` to 1 (and asserts it is
 not 0), and links `/root/.docker/config.json` to `registryAuthFile`, which is never copied
 into the store.
+
+The policy comes from exactly one of two options; the module asserts that one is set:
+
+- `policyPath`: an absolute path the helper reads at run time, set as
+  `Environment=HLCTRL_POLICY_PATH=<path>` in `hlctrl-priv@.service` (the setting the Ansible
+  role's `20-policy-path.conf` drop-in makes). Nothing is installed or validated at build
+  time. The module does not create or update the file: the file and every directory above
+  it must be root-owned and not group- or other-writable, and the file must set `peer_uid`
+  to `uid`. The helper refuses the policy otherwise. The module adds `git` to
+  `environment.systemPackages`: the helper's `policy.sync` runs
+  `/run/current-system/sw/bin/git` in that clone.
+- `policy`: the policy as a Nix attrset, rendered to `/etc/hlctrl/policy.toml` (root-owned
+  regular file, 0444, `peer_uid` set from `uid`) and validated with `hlctrl-priv
+  check-policy` at build time, so an invalid policy fails the build.
 
 ### delta
 
@@ -67,14 +81,13 @@ delta is configured from `nix-config`. The flake input, in `nix-config/flake.nix
     homelab-ctrl.url = "git+https://github.com/St0nefish/mcp-homelab-ctrl?ref=master";
 ```
 
-`hosts/delta/hlctrl-priv.nix`, added to the `imports` of `hosts/delta/default.nix`
-(`inputs` is in the hosts' `specialArgs`):
+`modules/hlctrl-priv.nix`, imported by each host's `hosts/<host>/hlctrl-priv.nix` (`inputs`
+is in the hosts' `specialArgs`), in outline:
 
 ```nix
 { config, inputs, lib, ... }:
 let
-  controllerKeys = lib.filter (l: l != "" && !lib.hasPrefix "#" l)
-    (lib.splitString "\n" (builtins.readFile "${inputs.homelab-state}/config/hlctrl_key.pub"));
+  host = config.networking.hostName;
 in
 {
   imports = [ inputs.homelab-ctrl.nixosModules.hlctrl-priv ];
@@ -83,8 +96,9 @@ in
     enable = true;
     uid = 950;
     allowedSourceRanges = [ "198.18.0.0/16" "100.64.0.0/10" ];
-    authorizedKeys = controllerKeys;
-    policy = builtins.fromTOML (builtins.readFile "${inputs.homelab-state}/config/nodes/delta/policy.toml");
+    # A copy of config/hlctrl_key.pub from homelab-state, committed beside the module.
+    authorizedKeys = [ (lib.removeSuffix "\n" (builtins.readFile ./hlctrl-controller.pub)) ];
+    policyPath = "/var/lib/hlctrl-state/config/nodes/${host}/policy.toml";
     # Root's registry auth: an agenix secret holding the docker config.json, e.g.
     #   age.secrets.hlctrl-docker-config.file = inputs.nix-secrets + "/delta/hlctrl-docker-config.age";
     # registryAuthFile = config.age.secrets.hlctrl-docker-config.path;
@@ -92,9 +106,9 @@ in
 }
 ```
 
-The module renders the policy back to TOML, sets `peer_uid` from `uid`, and validates it with
-`hlctrl-priv check-policy` at build time, so an invalid `policy.toml` fails the build.
-`nix flake update homelab-ctrl` picks up a changed policy or key.
+A policy change reaches the node when its clone is updated, with no rebuild. A new controller key
+is a commit to `nix-config` and a rebuild; `nix flake update homelab-ctrl` picks up a new
+module or helper.
 
 ## Source ranges
 

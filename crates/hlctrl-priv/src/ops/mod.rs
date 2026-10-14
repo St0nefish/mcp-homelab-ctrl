@@ -1,4 +1,4 @@
-//! The op handlers of §11.2 (`meta.policy_get`), §11.4 (`path.*`, `dir.*`,
+//! The op handlers of §11.2 (`meta.policy_get`, `policy.sync`), §11.4 (`path.*`, `dir.*`,
 //! `file.*`), §11.5 (`secret.*`), §11.6 (`zfs.*`), §11.7 (`btrfs.*`), §11.8
 //! (`proc.*`, `nfsd.*`), §11.9 (`docker.*`) and §11.10 (`compose.*`).
 //!
@@ -14,6 +14,7 @@ pub mod docker;
 pub mod file;
 pub mod meta;
 pub mod path;
+pub mod policy;
 pub mod proc;
 pub mod project;
 pub mod secret;
@@ -87,7 +88,9 @@ impl PolicySource for RuntimePolicySource {
     }
 }
 
-/// Register every op this module implements.
+/// Register every op this module implements on a loaded policy.
+/// `policy.sync` needs no loaded policy and is registered on its own
+/// ([`policy::register`]).
 pub fn register_all(d: &mut Dispatcher, rt: &Arc<Runtime>) {
     meta::register(d, rt);
     path::register(d, rt);

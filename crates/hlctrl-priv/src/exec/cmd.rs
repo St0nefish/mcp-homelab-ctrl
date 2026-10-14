@@ -119,18 +119,30 @@ pub const fn child_path(platform: Platform) -> &'static str {
 /// The environment every child of `program` starts with (§3.5, §6.5):
 /// `PATH` fixed per platform, `LANG=C.UTF-8`, `HOME=/root`, and for docker
 /// `DOCKER_CONFIG=/root/.docker`, which pins the CLI's config and
-/// `cli-plugins` search to root's own directory (see [`Program::Docker`]).
+/// `cli-plugins` search to root's own directory (see [`Program::Docker`]);
+/// for git [`GIT_ENV`].
 pub fn base_env(program: Program, platform: Platform) -> Vec<(&'static str, &'static str)> {
     let mut env = vec![
         ("PATH", child_path(platform)),
         ("LANG", "C.UTF-8"),
         ("HOME", "/root"),
     ];
-    if program == Program::Docker {
-        env.push(("DOCKER_CONFIG", "/root/.docker"));
+    match program {
+        Program::Docker => env.push(("DOCKER_CONFIG", "/root/.docker")),
+        Program::Git => env.extend_from_slice(&GIT_ENV),
+        Program::Zfs | Program::Zpool | Program::Btrfs => {}
     }
     env
 }
+
+/// What every git child gets on top of the base: no system or global
+/// configuration (only the repository's own and the command's `-c`
+/// settings apply), and never a credential prompt.
+pub const GIT_ENV: [(&str, &str); 3] = [
+    ("GIT_CONFIG_NOSYSTEM", "1"),
+    ("GIT_CONFIG_GLOBAL", "/dev/null"),
+    ("GIT_TERMINAL_PROMPT", "0"),
+];
 
 /// Where an element came from, for the redacted summary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

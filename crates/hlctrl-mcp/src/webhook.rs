@@ -2,9 +2,14 @@
 //!
 //! Gitea POSTs `HMAC-SHA256(secret, raw_body)` in the `X-Gitea-Signature`
 //! header (lowercase hex, no prefix).  On a valid push to the configured
-//! branch the handler takes the write side of the data-guard `RwLock` and
-//! runs `git pull --ff-only` on `state_root`, keeping the MCP server's local
-//! clone fresh.
+//! branch the handler answers 200 at once and spawns the apply
+//! ([`Propagator::apply`]): under the write side of the data-guard `RwLock`
+//! it pulls the state clone, routes the changed paths (a server policy
+//! reload, a node's `policy.sync`, an inventory check). Its outcome is not in
+//! the HTTP response — Gitea does not retry a
+//! delivery that was answered 200 — but in the log, the audit log and
+//! `/healthz` (`propagate.rs`); a failed node is retried by the next apply, or
+//! caught up by the startup reconcile.
 //!
 //! When `HL_STATE_WEBHOOK_SECRET` is **unset** at startup the route is still
 //! mounted but every request gets `503 Service Unavailable` — this prevents
@@ -17,13 +22,13 @@
 //! 200 (idempotent) without running a second `git pull`.
 //!
 //! # Pull timeout
-//! `git pull` is wrapped in a 30-second `tokio::time::timeout`.  If the pull
-//! stalls the write lock is released immediately and the handler returns 503
-//! so Gitea retries later, preventing the MCP read side from blocking.
+//! `git pull` is wrapped in a 30-second `tokio::time::timeout`
+//! ([`crate::propagate::PULL_TIMEOUT`]): a stalled pull releases the write
+//! lock and is reported as a failed apply, so the MCP read side never
+//! blocks on it.
 
 use std::{
     collections::HashMap,
-    path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -38,25 +43,23 @@ use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use tracing::{error, info, warn};
 
-use hlctrl_core::git::GitRepo;
+use crate::propagate::Propagator;
 
 // ---------------------------------------------------------------------------
 // Git-pull error classification
 // ---------------------------------------------------------------------------
 
-/// Classification of a `git pull --ff-only` failure for HTTP response mapping.
+/// Classification of a `git pull --ff-only` failure, for the log.
 #[derive(Debug, PartialEq, Eq)]
 pub enum PullError {
-    /// A transient network / connectivity problem (DNS, TCP, SSH transport).
-    /// The operation is retryable — return 503 so Gitea will retry later.
+    /// A transient network / connectivity problem (DNS, TCP, SSH transport):
+    /// the next push, or a restart, retries it.
     NetworkTransient,
     /// The local branch has diverged from the remote (non-fast-forward).
-    /// Retrying will never fix this — manual `git reset` or force-push is
-    /// required.  Return a client-error response (409 Conflict) so Gitea
-    /// stops retrying.
+    /// Retrying will never fix this — a manual `git reset` of the clone is
+    /// required, so it is logged at error level as such.
     DivergentHistory,
     /// Any other git failure (unexpected exit code, corrupt objects, …).
-    /// Return 500 with the original error message.
     Other,
 }
 
@@ -120,9 +123,6 @@ const DELIVERY_WINDOW: Duration = Duration::from_secs(300);
 /// Maximum number of delivery UUIDs retained in memory at once.
 const MAX_DELIVERY_CACHE: usize = 512;
 
-/// Timeout for the `git pull` subprocess before the write lock is released.
-const PULL_TIMEOUT: Duration = Duration::from_secs(30);
-
 // ---------------------------------------------------------------------------
 // State
 // ---------------------------------------------------------------------------
@@ -132,32 +132,30 @@ const PULL_TIMEOUT: Duration = Duration::from_secs(30);
 pub struct WebhookState {
     /// Raw HMAC secret bytes.  `None` means the webhook is disabled.
     pub secret: Option<Vec<u8>>,
-    /// Absolute path to the state-repo clone (`Config::state_root`).
-    pub state_root: PathBuf,
     /// Branch we act on, e.g. `"master"`.
     pub target_branch: String,
-    /// Shared RwLock — write-guard taken during `git pull`.
-    pub state_guard: Arc<tokio::sync::RwLock<()>>,
+    /// Applies a verified push: pull, route, sync.
+    pub propagator: Propagator,
     /// Replay-protection set: maps delivery UUID → arrival Instant.
     /// Protected by a `std::sync::Mutex` (microsecond hold only; never across
     /// an `.await` point).
     pub seen_deliveries: Arc<Mutex<HashMap<String, Instant>>>,
+    /// The applies spawned so far, so a test can wait for them; never read
+    /// in production.
+    #[cfg(test)]
+    pub spawned: Arc<Mutex<Vec<tokio::task::JoinHandle<crate::propagate::ApplyReport>>>>,
 }
 
 impl WebhookState {
     /// Create a new `WebhookState`, constructing the shared seen-deliveries set.
-    pub fn new(
-        secret: Option<Vec<u8>>,
-        state_root: PathBuf,
-        target_branch: String,
-        state_guard: Arc<tokio::sync::RwLock<()>>,
-    ) -> Self {
+    pub fn new(secret: Option<Vec<u8>>, target_branch: String, propagator: Propagator) -> Self {
         Self {
             secret,
-            state_root,
             target_branch,
-            state_guard,
+            propagator,
             seen_deliveries: Arc::new(Mutex::new(HashMap::new())),
+            #[cfg(test)]
+            spawned: Arc::default(),
         }
     }
 }
@@ -272,8 +270,10 @@ pub fn verify_and_decide(
 
 /// Axum handler for `POST /webhook/gitea`.
 ///
-/// Extracts raw body bytes, delegates to [`verify_and_decide`], then
-/// optionally pulls the state repo behind the write side of `state_guard`.
+/// Extracts raw body bytes, delegates to [`verify_and_decide`], then for a
+/// push to apply answers 200 and spawns [`Propagator::apply`]. Gitea's
+/// delivery timeout is short and a node sync can take minutes, so nothing of
+/// the apply is awaited here.
 pub async fn handle(
     State(state): State<WebhookState>,
     headers: HeaderMap,
@@ -343,62 +343,20 @@ pub async fn handle(
         }
 
         WebhookDecision::Pull => {
-            info!("gitea webhook: valid push — acquiring write guard and pulling");
-            // Take write guard for the duration of the pull.
-            let _guard = state.state_guard.write().await;
-            let repo = GitRepo::new(&state.state_root);
-
-            // Wrap the pull in a timeout so a stalled git process does not
-            // hold the write lock indefinitely (which would block all MCP reads).
-            match tokio::time::timeout(PULL_TIMEOUT, repo.pull()).await {
-                Ok(Ok(())) => {
-                    info!("gitea webhook: git pull succeeded");
-                    (StatusCode::OK, "pulled").into_response()
-                }
-                Ok(Err(e)) => {
-                    // Classify the git pull failure to distinguish between
-                    // transient (network) failures that Gitea should retry and
-                    // diverged-history failures that require manual intervention.
-                    match classify_pull_error(&e.to_string()) {
-                        PullError::NetworkTransient => {
-                            warn!(
-                                error = %e,
-                                "gitea webhook: git pull failed (transient network error) — returning 503 for retry"
-                            );
-                            (
-                                StatusCode::SERVICE_UNAVAILABLE,
-                                "git pull failed: transient network error, will retry",
-                            )
-                                .into_response()
-                        }
-                        PullError::DivergentHistory => {
-                            error!(
-                                error = %e,
-                                "gitea webhook: git pull failed (non-fast-forward / diverged history) — MANUAL INTERVENTION REQUIRED"
-                            );
-                            // 409 Conflict: retrying will not help.  The operator
-                            // must run `git reset --hard origin/<branch>` on the
-                            // state-repo clone to repair the divergence.
-                            (
-                                StatusCode::CONFLICT,
-                                "git pull failed: diverged history — manual git reset required, not retrying",
-                            ).into_response()
-                        }
-                        PullError::Other => {
-                            error!(error = %e, "gitea webhook: git pull failed");
-                            (StatusCode::INTERNAL_SERVER_ERROR, "git pull failed").into_response()
-                        }
-                    }
-                }
-                Err(_elapsed) => {
-                    error!(
-                        timeout_secs = PULL_TIMEOUT.as_secs(),
-                        "gitea webhook: git pull timed out — releasing write lock; Gitea will retry"
-                    );
-                    // Write lock released here (_guard dropped) so MCP reads resume.
-                    (StatusCode::SERVICE_UNAVAILABLE, "git pull timed out").into_response()
-                }
-            }
+            // `verify_and_decide` refused a missing delivery id already.
+            let delivery = delivery.unwrap_or_default().to_string();
+            info!(delivery = %delivery, "gitea webhook: valid push, applying in the background");
+            let propagator = state.propagator.clone();
+            let task = tokio::spawn(async move { propagator.apply(&delivery).await });
+            #[cfg(test)]
+            state
+                .spawned
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(task);
+            #[cfg(not(test))]
+            drop(task);
+            (StatusCode::OK, "accepted").into_response()
         }
     }
 }

@@ -63,6 +63,15 @@
           # could end the quoted option.
           isSourceRange = r: builtins.match "[0-9A-Fa-f.:/]+" r != null;
           keyOptions = "restrict,from=\"${lib.concatStringsSep "," cfg.allowedSourceRanges}\"";
+          # Nothing that systemd would treat as a specifier, quote or separator.
+          isPlainPath = p: builtins.match "/[A-Za-z0-9._@+/-]+" p != null;
+          policyPathLine = "Environment=HLCTRL_POLICY_PATH=${cfg.policyPath}";
+          serviceText = builtins.replaceStrings
+            ([ "/usr/local/libexec/hlctrl-priv" ]
+              ++ lib.optional (cfg.policyPath != null) "[Service]\n")
+            ([ "${cfg.package}/bin/hlctrl-priv" ]
+              ++ lib.optional (cfg.policyPath != null) "[Service]\n${policyPathLine}\n")
+            (readUnit "hlctrl-priv@.service");
         in
         {
           options.services.hlctrl-priv = {
@@ -101,10 +110,26 @@
             };
 
             policy = lib.mkOption {
-              type = tomlFormat.type;
+              type = lib.types.nullOr tomlFormat.type;
+              default = null;
               description = ''
                 The node policy, rendered to /etc/hlctrl/policy.toml (root-owned, 0444, a
-                regular file). `peer_uid` is set from `uid`.
+                regular file). `peer_uid` is set from `uid`. Exactly one of `policy` and
+                `policyPath` must be set.
+              '';
+            };
+
+            policyPath = lib.mkOption {
+              type = lib.types.nullOr lib.types.str;
+              default = null;
+              example = "/var/lib/hlctrl-state/config/nodes/delta/policy.toml";
+              description = ''
+                Absolute path of a policy file the helper reads at run time instead of
+                /etc/hlctrl/policy.toml, set as HLCTRL_POLICY_PATH on the service. Nothing
+                is installed or validated at build time: the file and every directory
+                above it must be root-owned and not group- or other-writable, and the
+                file must carry `peer_uid` equal to `uid`. A string, so the file never
+                enters the store. Exactly one of `policy` and `policyPath` must be set.
               '';
             };
 
@@ -138,6 +163,19 @@
                 assertion = lib.all isSourceRange cfg.allowedSourceRanges;
                 message = "services.hlctrl-priv.allowedSourceRanges entries must be addresses or CIDR ranges.";
               }
+              {
+                assertion = (cfg.policy == null) != (cfg.policyPath == null);
+                message = "services.hlctrl-priv: set exactly one of policy and policyPath.";
+              }
+              {
+                assertion = cfg.policyPath == null || isPlainPath cfg.policyPath;
+                message = "services.hlctrl-priv.policyPath must be an absolute path of letters, digits and ._@+/-.";
+              }
+              {
+                # Fails if the unit template ever loses the section the line goes into.
+                assertion = cfg.policyPath == null || lib.hasInfix policyPathLine serviceText;
+                message = "services.hlctrl-priv: could not add HLCTRL_POLICY_PATH to hlctrl-priv@.service.";
+              }
             ];
 
             users.groups.hlctrl.gid = cfg.uid;
@@ -159,7 +197,10 @@
 
             boot.kernel.sysctl."fs.protected_hardlinks" = lib.mkDefault 1;
 
-            environment.etc."hlctrl/policy.toml" = {
+            # policy.sync runs /run/current-system/sw/bin/git in the policyPath clone.
+            environment.systemPackages = lib.optional (cfg.policyPath != null) pkgs.git;
+
+            environment.etc."hlctrl/policy.toml" = lib.mkIf (cfg.policy != null) {
               # Built through the helper's own validator, so an invalid `policy` fails the
               # build. The sandbox has no node: the owner and host checks cannot apply.
               source = pkgs.runCommand "hlctrl-policy.toml" { } ''
@@ -175,10 +216,8 @@
               text = readUnit "hlctrl-priv.socket";
               wantedBy = [ "sockets.target" ];
             };
-            systemd.units."hlctrl-priv@.service".text = builtins.replaceStrings
-              [ "/usr/local/libexec/hlctrl-priv" ]
-              [ "${cfg.package}/bin/hlctrl-priv" ]
-              (readUnit "hlctrl-priv@.service");
+            # policyPath: the same setting as the Ansible role's 20-policy-path.conf drop-in.
+            systemd.units."hlctrl-priv@.service".text = serviceText;
 
             systemd.tmpfiles.rules = tmpfilesRules
               ++ lib.optionals (cfg.registryAuthFile != null) [
@@ -195,6 +234,47 @@
           ${hlctrl-priv}/bin/hlctrl-priv check-policy ${./packaging/policy.example.toml} --no-owner-check --no-host-check
           touch $out
         '';
+        # Eval only: the module's two policy modes and their exclusivity. Nothing is built.
+        module-policy-modes =
+          let
+            lib = nixpkgs.lib;
+            eval = extra: (lib.nixosSystem {
+              inherit system;
+              modules = [
+                self.nixosModules.hlctrl-priv
+                {
+                  boot.isContainer = true;
+                  system.stateVersion = "25.05";
+                  services.hlctrl-priv = {
+                    enable = true;
+                    uid = 950;
+                    allowedSourceRanges = [ "192.0.2.0/24" ];
+                  } // extra;
+                }
+              ];
+            }).config;
+            failed = c: map (a: a.message) (lib.filter (a: !a.assertion) c.assertions);
+            hasEnv = c: lib.hasInfix "HLCTRL_POLICY_PATH"
+              c.systemd.units."hlctrl-priv@.service".text;
+            path = "/var/lib/hlctrl-state/config/nodes/test/policy.toml";
+            inline = eval { policy = { version = 1; }; };
+            atPath = eval { policyPath = path; };
+            results = {
+              "policy: no assertion fails" = failed inline == [ ];
+              "policy: /etc/hlctrl/policy.toml installed" = inline.environment.etc ? "hlctrl/policy.toml";
+              "policy: no HLCTRL_POLICY_PATH" = !(hasEnv inline);
+              "policyPath: no assertion fails" = failed atPath == [ ];
+              "policyPath: no /etc/hlctrl/policy.toml" = !(atPath.environment.etc ? "hlctrl/policy.toml");
+              "policyPath: HLCTRL_POLICY_PATH set" = lib.hasInfix "Environment=HLCTRL_POLICY_PATH=${path}\n"
+                atPath.systemd.units."hlctrl-priv@.service".text;
+              "both set: refused" = failed (eval { policy = { version = 1; }; policyPath = path; }) != [ ];
+              "neither set: refused" = failed (eval { }) != [ ];
+              "relative policyPath: refused" = failed (eval { policyPath = "policy.toml"; }) != [ ];
+            };
+            bad = lib.attrNames (lib.filterAttrs (_: ok: !ok) results);
+          in
+          if bad == [ ] then pkgs.runCommand "hlctrl-module-policy-modes" { } "touch $out"
+          else throw "module-policy-modes failed: ${lib.concatStringsSep "; " bad}";
       };
     };
 }

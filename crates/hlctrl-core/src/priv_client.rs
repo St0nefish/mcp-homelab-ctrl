@@ -45,7 +45,7 @@ use tokio::net::UnixStream;
 use hlctrl_priv::proto::frame::{FrameError, LineBuffer, limits};
 use hlctrl_priv::proto::ops::{
     HelloResult, Holder, LockKey, LockSession, LockSessionParams, LockSessionResult, MetaHello,
-    MetaPolicyGet, NoParams,
+    MetaPolicyGet, NoParams, PolicySync,
 };
 use hlctrl_priv::proto::stream::{
     STREAM_ERR, STREAM_IN, STREAM_OUT, StreamEvent, data_notifications, decode_stream_event,
@@ -340,6 +340,15 @@ impl PolicyCell {
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(policy);
+    }
+
+    /// Forget the cached policy, so the next [`PrivClient::policy`] fetches
+    /// it whatever digest `meta.hello` reports.
+    pub fn clear(&self) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 }
 
@@ -1218,16 +1227,7 @@ impl PrivClient {
     /// not validate on the controller.
     pub async fn policy(&self) -> Result<Arc<NodePolicy>, HlError> {
         let cell = self.transport.policy_cache().await?;
-        let hello = self.call_unchecked::<MetaHello>(&NoParams {}).await?;
-        let current = hello.policy_digest.clone();
-        // The hello just fetched replaces the session's cached one, so the
-        // schema check of the calls that follow uses the helper as it is now.
-        // An unchanged hello is left as cached: nothing to recompute, and its
-        // fetch time keeps rate-limiting re-fetches.
-        let hellos = self.transport.hello_cache().await?;
-        if hellos.get().is_none_or(|old| old.hello != hello) {
-            self.store_hello(&hellos, hello);
-        }
+        let current = self.fresh_policy_digest().await?;
         if let Some(cached) = cell.get()
             && cached.digest() == current
         {
@@ -1237,6 +1237,58 @@ impl PrivClient {
         let policy = Arc::new(NodePolicy::from_result(&self.node, result)?);
         cell.set(policy.clone());
         Ok(policy)
+    }
+
+    /// The digest of the policy the helper loads now: `meta.hello`'s
+    /// `policy_digest`, fetched fresh (it replaces the cached hello as
+    /// [`policy`](Self::policy) does). The same `sha256:<hex of the file
+    /// bytes>` that `meta.policy_get` reports, read without that op, so it is
+    /// answered by a helper whose policy does not load: such a helper serves
+    /// only `meta.hello` and `policy.sync`, and reports `""`.
+    ///
+    /// # Errors
+    ///
+    /// As [`call`](Self::call).
+    pub async fn policy_digest(&self) -> Result<String, HlError> {
+        self.fresh_policy_digest().await
+    }
+
+    /// Fetch `meta.hello`, make it the session's cached hello, and return its
+    /// `policy_digest`.
+    ///
+    /// The hello just fetched replaces the session's cached one, so the
+    /// schema check of the calls that follow uses the helper as it is now.
+    /// An unchanged hello is left as cached: nothing to recompute, and its
+    /// fetch time keeps rate-limiting re-fetches.
+    async fn fresh_policy_digest(&self) -> Result<String, HlError> {
+        let hello = self.call_unchecked::<MetaHello>(&NoParams {}).await?;
+        let digest = hello.policy_digest.clone();
+        let hellos = self.transport.hello_cache().await?;
+        if hellos.get().is_none_or(|old| old.hello != hello) {
+            self.store_hello(&hellos, hello);
+        }
+        Ok(digest)
+    }
+
+    /// `policy.sync`: the helper brings its state clone up to date and
+    /// validates the node policy it now holds. Returns the digest of that
+    /// policy and forgets the policy cached for this node, so the next
+    /// operation runs on the new one.
+    ///
+    /// Needs no policy fetch first: a helper whose policy does not load still
+    /// serves `policy.sync`, and its `meta.hello` refuses nothing this call
+    /// needs (the op is checked against the digests it reports).
+    ///
+    /// # Errors
+    ///
+    /// As [`call`](Self::call): the helper's `validation_failed` (the synced
+    /// policy is refused), `unavailable` (no state clone, credentials or
+    /// git), `denied`, `conflict` and `command_failed` as
+    /// [`map_helper_error`] maps them; a lost transport as `unreachable`.
+    pub async fn sync_policy(&self) -> Result<String, HlError> {
+        let result = self.call::<PolicySync>(&NoParams {}).await?;
+        self.transport.policy_cache().await?.clear();
+        Ok(result.digest)
     }
 }
 

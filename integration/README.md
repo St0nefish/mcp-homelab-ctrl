@@ -231,7 +231,7 @@ HLCTRL_BIN=target/debug/hlctrl cargo test -p hlctrl-cli --test integration -- --
 The helper suite (`crates/hlctrl-core/tests/integration/helper_happy.rs`,
 `helper_adversarial.rs`) covers §14.4 of the helper spec: file ownership, secrets,
 compose up/down, ZFS create/snapshot/rollback/destroy, NFS share/unshare under the
-unit's `RestrictAddressFamilies=AF_UNIX`, btrfs snapshots, lock contention, and the
+unit's `RestrictAddressFamilies` filter, btrfs snapshots, lock contention, and the
 adversarial cases (escapes, a hardlink to `/etc/shadow`, setuid, chown outside
 policy, secrets, forbidden compose binds, the policy file, oversized payloads,
 version skew, a wrong peer uid, and what the `hlctrl` key cannot do over SSH). Each
@@ -285,7 +285,7 @@ or environment variables.
 | `VM_NAMESPACE` | `ci` | Namespaces tap device, VM name, run-ID file |
 | `VM_HOST_ADDR` | `localhost` | Hostname of the KVM hypervisor |
 | `VM_HOST_USER` | `deployer` | SSH user on the hypervisor |
-| `VM_HOST_SSH_KEY` | _(empty)_ | Path to SSH key for hypervisor access (empty = agent). A path, never key material: CI receives the `VM_HOST_SSH_KEY` *secret* as `VM_HOST_SSH_KEY_CONTENT`, writes it to `~/.ssh/id_rsa` and unsets both (`.gitea/scripts/vm-suite.sh`) |
+| `VM_HOST_SSH_KEY` | _(empty)_ | Path to SSH key for hypervisor access (empty = agent). A path, never key material: CI receives the `VM_HOST_SSH_KEY` _secret_ as `VM_HOST_SSH_KEY_CONTENT`, writes it to `~/.ssh/id_rsa` and unsets both (`.gitea/scripts/vm-suite.sh`) |
 | `VM_GUEST_ADDR` | `localhost` | How to reach the VM guest (usually = VM_HOST_ADDR) |
 | `VM_GUEST_PORT` | `2222` | SSH port on the VM guest (port-forward target) |
 | `VM_GUEST_USER` | `deployer` | SSH login user inside the VM |

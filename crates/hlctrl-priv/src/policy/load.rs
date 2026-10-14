@@ -372,17 +372,63 @@ pub struct CheckOpts {
 /// and `protected_hardlinks` are about the installed location and the running
 /// node, and are left to [`load`].
 ///
+/// Returns the policy with the digest of the bytes that were checked: the
+/// file is read once, so the digest is of the content that passed.
+///
 /// # Errors
 ///
 /// The first [`LoadError`] found.
-pub fn check(cfg: &LoadConfig, opts: CheckOpts) -> Result<Policy, LoadError> {
+pub fn check(cfg: &LoadConfig, opts: CheckOpts) -> Result<CheckedPolicy, LoadError> {
     let bytes = read_checked(cfg, opts.skip_owner)?;
-    let policy = policy_from_bytes(&bytes)?;
+    check_bytes(cfg, opts, &bytes)
+}
+
+/// [`check`] for policy bytes that are not (yet) the file at
+/// `cfg.policy_path`: the size bound, the content checks and the host checks
+/// of [`check`], without reading or statting any file. The digest is of
+/// `bytes`.
+///
+/// # Errors
+///
+/// The first [`LoadError`] found.
+pub fn check_bytes(
+    cfg: &LoadConfig,
+    opts: CheckOpts,
+    bytes: &[u8],
+) -> Result<CheckedPolicy, LoadError> {
+    let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    if size > POLICY_MAX_BYTES {
+        return Err(LoadError::PolicyFile {
+            path: cfg.policy_path.clone(),
+            source: FsOpError::TooLarge {
+                what: "the policy file",
+                size,
+                max: POLICY_MAX_BYTES,
+            },
+        });
+    }
+    let policy = policy_from_bytes(bytes)?;
     check_unreachable(cfg, &policy)?;
     if !opts.skip_host {
         check_host(cfg, &policy)?;
     }
-    Ok(policy)
+    Ok(CheckedPolicy {
+        policy,
+        digest: digest_of(bytes),
+    })
+}
+
+/// What [`check`] produces: the policy and the digest of the checked bytes.
+#[derive(Debug)]
+pub struct CheckedPolicy {
+    pub policy: Policy,
+    /// `sha256:<hex of the policy file bytes>`, as [`Loaded::digest`].
+    pub digest: String,
+}
+
+/// `sha256:<hex>` of a policy file's bytes.
+fn digest_of(bytes: &[u8]) -> String {
+    format!("sha256:{}", Sha256Hex::of(bytes))
 }
 
 /// Parse the checked file's bytes (§5.4 items 7, 4, 5).
@@ -483,7 +529,7 @@ pub fn load(cfg: &LoadConfig) -> Result<Loaded, LoadError> {
     // 7, 4, 5. The policy itself.
     let policy = policy_from_bytes(&bytes)?;
     check_unreachable(cfg, &policy)?;
-    let digest = format!("sha256:{}", Sha256Hex::of(&bytes));
+    let digest = digest_of(&bytes);
 
     // 4, 5. The host: peer_uid exists, each root opens.
     let roots = check_host(cfg, &policy)?;

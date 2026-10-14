@@ -113,6 +113,15 @@
         name: git
         state: present
 
+    # policy.sync reads the credentials from this compiled-in path; no other is honoured.
+    - name: Require the credentials path the helper reads
+      ansible.builtin.assert:
+        that:
+          - hlctrl_priv_state_git_credentials == '/root/.config/git/credentials-hlctrl-state'
+        fail_msg: >-
+          hlctrl_priv_state_git_credentials must stay /root/.config/git/credentials-hlctrl-state:
+          the helper's policy.sync reads that path.
+
     - name: Look up the state repo credentials
       ansible.builtin.stat:
         path: "{{ hlctrl_priv_state_git_credentials }}"
@@ -129,15 +138,53 @@
           owned by root, mode 0600 or 0400, holding a read-only git-credentials line for
           {{ hlctrl_priv_state_repo_url }}. The role does not create it.
 
-    - name: Clone the state repo
+    - name: Look up an existing clone
+      ansible.builtin.stat:
+        path: "{{ hlctrl_priv_state_dir }}/.git"
+      register: hlctrl_priv_state_git
+
+    # The node's clone is shallow and sparse (its own directory only). A full clone is
+    # replaced; the clone holds nothing but fetched state.
+    # The probe prints the two settings and fails the play if git itself fails, so an
+    # error never deletes anything; `config --get` exits 1 when sparse checkout is unset.
+    - name: Read the existing clone's shape
+      ansible.builtin.shell: >-
+        git -C {{ hlctrl_priv_state_dir | quote }} rev-parse --is-shallow-repository &&
+        { git -C {{ hlctrl_priv_state_dir | quote }} config --get core.sparseCheckout || test $? -eq 1; }
+      register: hlctrl_priv_state_shape
+      changed_when: false
+      check_mode: false
+      when: hlctrl_priv_state_git.stat.exists
+
+    - name: Remove a full clone so it is re-cloned shallow and sparse
+      ansible.builtin.file:
+        path: "{{ hlctrl_priv_state_dir }}"
+        state: absent
+      when:
+        - hlctrl_priv_state_git.stat.exists
+        - hlctrl_priv_state_shape.stdout_lines != ['true', 'true']
+
+    # The credential helper is passed per command and never stored in .git/config. The
+    # clone is blobless, so every command that checks files out carries the helper.
+    - name: Clone the state repo (shallow, sparse)
       ansible.builtin.shell: >-
         umask 022 &&
-        GIT_TERMINAL_PROMPT=0 git clone --quiet
+        GIT_TERMINAL_PROMPT=0 git clone --quiet --depth 1 --filter=blob:none --sparse
         -c credential.helper=
         -c credential.helper={{ ('store --file=' ~ hlctrl_priv_state_git_credentials) | quote }}
         -- {{ hlctrl_priv_state_repo_url | quote }} {{ hlctrl_priv_state_dir | quote }}
       args:
         creates: "{{ hlctrl_priv_state_dir }}/.git"
+
+    - name: Restrict the clone to this node's directory
+      ansible.builtin.shell: >-
+        umask 022 &&
+        GIT_TERMINAL_PROMPT=0 git -C {{ hlctrl_priv_state_dir | quote }}
+        -c credential.helper=
+        -c credential.helper={{ ('store --file=' ~ hlctrl_priv_state_git_credentials) | quote }}
+        sparse-checkout set --no-cone {{ ('/config/nodes/' ~ inventory_hostname ~ '/') | quote }}
+      changed_when: false
+      when: not ansible_check_mode or hlctrl_priv_state_git.stat.exists
 
     - name: Set the clone's ownership and mode
       ansible.builtin.file:
@@ -367,26 +414,28 @@
   no_log: true
   when: hlctrl_priv_registry_auth_json is defined
 
-- name: Install the policy sync units
-  ansible.builtin.template:
-    src: "{{ item }}.j2"
-    dest: "/etc/systemd/system/{{ item }}"
-    owner: root
-    group: root
-    mode: "0644"
+# The helper fetches policy itself (policy.sync); no timer runs on a node. Units left by
+# an earlier layout are removed so existing nodes converge.
+- name: Look up the retired policy sync timer
+  ansible.builtin.stat:
+    path: /etc/systemd/system/hlctrl-policy-sync.timer
+  register: hlctrl_priv_retired_timer
+
+- name: Stop and disable the retired policy sync timer
+  ansible.builtin.systemd:
+    name: hlctrl-policy-sync.timer
+    enabled: false
+    state: stopped
+  when: hlctrl_priv_retired_timer.stat.exists
+
+- name: Remove the retired policy sync units
+  ansible.builtin.file:
+    path: "/etc/systemd/system/{{ item }}"
+    state: absent
   loop:
     - hlctrl-policy-sync.service
     - hlctrl-policy-sync.timer
-  when: hlctrl_priv_state_repo_url | length > 0
   notify: hlctrl-priv daemon-reload
-
-- name: Enable the policy sync timer
-  ansible.builtin.systemd:
-    name: hlctrl-policy-sync.timer
-    enabled: true
-    state: started
-    daemon_reload: true
-  when: hlctrl_priv_state_repo_url | length > 0
 
 - name: Enable the helper socket
   ansible.builtin.systemd:

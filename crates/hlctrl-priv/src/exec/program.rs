@@ -40,14 +40,20 @@ pub enum Program {
     /// pass the same ownership rules as a program binary
     /// ([`DOCKER_PLUGIN_DIRS`]); otherwise `docker` is unavailable.
     Docker,
+    /// `git`, for `policy.sync` (§11.2) on the node's state clone. The child
+    /// ignores the system and global git configuration
+    /// ([`super::cmd::base_env`]). `git` is no `meta.hello` feature: an op
+    /// that needs it reports its absence when called.
+    Git,
 }
 
 impl Program {
-    pub const ALL: [Program; 4] = [
+    pub const ALL: [Program; 5] = [
         Program::Zfs,
         Program::Zpool,
         Program::Btrfs,
         Program::Docker,
+        Program::Git,
     ];
 
     /// The program's name, as error data names it.
@@ -57,16 +63,18 @@ impl Program {
             Program::Zpool => "zpool",
             Program::Btrfs => "btrfs",
             Program::Docker => "docker",
+            Program::Git => "git",
         }
     }
 
     /// The `meta.hello` feature (§4.6) and `unavailable.data.feature` this
-    /// program serves.
+    /// program serves. `git` names only an `unavailable.data.feature`.
     pub const fn feature(self) -> &'static str {
         match self {
             Program::Zfs | Program::Zpool => "zfs",
             Program::Btrfs => "btrfs",
             Program::Docker => "docker",
+            Program::Git => "git",
         }
     }
 
@@ -83,6 +91,8 @@ impl Program {
             (Program::Btrfs, Platform::Nixos) => &["/run/current-system/sw/bin/btrfs"],
             (Program::Docker, Platform::Debian) => &["/usr/bin/docker"],
             (Program::Docker, Platform::Nixos) => &["/run/current-system/sw/bin/docker"],
+            (Program::Git, Platform::Debian) => &["/usr/bin/git"],
+            (Program::Git, Platform::Nixos) => &["/run/current-system/sw/bin/git"],
         }
     }
 
@@ -92,6 +102,7 @@ impl Program {
             Program::Zpool => 1,
             Program::Btrfs => 2,
             Program::Docker => 3,
+            Program::Git => 4,
         }
     }
 }
@@ -293,7 +304,7 @@ const DOCKER_PATHS: DockerPaths<'static> = DockerPaths {
 #[derive(Debug, Clone)]
 pub struct Programs {
     platform: Platform,
-    entries: [Result<ResolvedProgram, ResolveError>; 4],
+    entries: [Result<ResolvedProgram, ResolveError>; 5],
 }
 
 impl Programs {
@@ -372,7 +383,7 @@ impl Programs {
 
     /// The `meta.hello` features (§4.6) the resolved programs support.
     /// `zfs` needs both `zfs` and `zpool`. `nfsd_unlock` is not a program
-    /// and is reported false here.
+    /// and is reported false here; `git` is no feature.
     pub fn features(&self) -> Features {
         let ok = |p: Program| self.entries[p.index()].is_ok();
         Features {

@@ -13,11 +13,14 @@ use std::os::unix::net::UnixStream;
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use hlctrl_priv::fsops::accounts::AccountDb;
 use hlctrl_priv::lock::{LockDirs, Locker};
+use hlctrl_priv::ops::policy::{self, RECOVERY_PEER_ACCOUNT, SyncConfig};
 use hlctrl_priv::ops::{Runtime, RuntimePolicySource, register_all};
 use hlctrl_priv::policy::load::{
     CheckOpts, FailedPolicySource, LoadConfig, POLICY_PATH_ENV, check, load,
 };
+use hlctrl_priv::proto::types::AccountName;
 use hlctrl_priv::proto::version::BUILD_VERSION;
 use hlctrl_priv::proto::{HELPER_SOCKET_PATH, RELAY_EXIT_UNAVAILABLE};
 use hlctrl_priv::relay::{self, RelayError};
@@ -43,7 +46,8 @@ exit status: 0 valid, 1 refused (the typed error is printed), 2 usage
 
 serve reads the policy from /etc/hlctrl/policy.toml, or from the absolute path in
 HLCTRL_POLICY_PATH; every directory above that file must be root-owned and not
-group- or other-writable.
+group- or other-writable. When the policy does not load, serve answers only
+meta.hello and policy.sync, and only to root and the hlctrl account.
 
 relay copies stdin/stdout to and from /run/hlctrl-priv.sock until the helper
 closes it. It takes no arguments and reads nothing from the environment.
@@ -164,6 +168,13 @@ fn serve() -> ExitCode {
     let locker = Locker::new(config.lock_dirs.clone().unwrap_or_else(LockDirs::system));
     let mut dispatcher = Dispatcher::new();
     hlctrl_priv::lock::register(&mut dispatcher, &locker);
+    // `policy.sync` needs no loaded policy: it is served with the policy and,
+    // when the policy does not load, as the one recovery op, so that a sync
+    // can repair it.
+    let sync = Arc::new(SyncConfig::new(config.clone(), host.programs().clone()));
+    policy::register(&mut dispatcher, &sync);
+    let mut recovery = Dispatcher::new();
+    policy::register(&mut recovery, &sync);
     // The policy is loaded once per process (§3.5). A load failure leaves
     // the file ops unregistered and the server refusing every call with the
     // cause (§5.4); later segments register their ops on the same runtime.
@@ -183,7 +194,17 @@ fn serve() -> ExitCode {
         }
         Err(e) => Box::new(FailedPolicySource(e)),
     };
-    let server = Server::new(policy, Box::new(host), dispatcher).with_sessions(Box::new(locker));
+    let server = Server::new(policy, Box::new(host), dispatcher)
+        .with_sessions(Box::new(locker))
+        .with_recovery(recovery, recovery_peer_uid());
     server.serve(read, write);
     ExitCode::SUCCESS
+}
+
+/// The uid of [`RECOVERY_PEER_ACCOUNT`] in the passwd file: the non-root
+/// peer the recovery ops are served to when the policy does not load. `None`
+/// (root only) when the account or the file cannot be read.
+fn recovery_peer_uid() -> Option<u32> {
+    let name = AccountName::parse(RECOVERY_PEER_ACCOUNT).ok()?;
+    AccountDb::system().uid_of(&name).ok().flatten()
 }

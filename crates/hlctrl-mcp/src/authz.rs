@@ -75,7 +75,6 @@ use hlctrl_core::fs::path::DatasetName;
 use hlctrl_core::fs::zfs::ZfsManager;
 use hlctrl_core::fs::zfs_mutate::CreateRequest;
 use hlctrl_core::fs::{report, resolve};
-use hlctrl_core::git::GitRepo;
 use hlctrl_core::inventory::Inventory;
 use hlctrl_core::logs::{LogsQuery, logs_of};
 use hlctrl_core::node_ops;
@@ -1650,7 +1649,7 @@ impl HomelabServer {
         // its `git fetch` against the webhook's `git pull`.
         let _guard = self.state_guard.write().await;
         let inv = Inventory::load(&self.cfg.inventory_path())?;
-        let git = GitRepo::new(&self.cfg.state_root);
+        let git = self.state_git();
         changelog_add(&self.cfg, &inv, &git, params).await
     }
 }
