@@ -180,11 +180,14 @@ jobs:
         if: steps.changes.outputs.code == 'true'
         env:
           CARGO_REGISTRIES_GITEA_TOKEN: Bearer ${{ secrets.PACKAGE_REGISTRY_TOKEN }}
-        # The dry run unpacks the freshly packaged workspace crates into the cargo registry
-        # under their (unreleased) version. A cache restored from an earlier run of the same
-        # version would hand a sibling crate its stale copy, so drop those first.
+        # The dry run unpacks the freshly packaged workspace crates into a temporary
+        # registry under their (unreleased) version and builds them in target/debug. Cargo
+        # treats a registry crate as immutable, so a cache restored from an earlier run of
+        # the same version would hand a sibling crate its stale sources or compiled output.
+        # Drop both first.
         run: |
           rm -rf target/package ~/.cargo/registry/src/*/hlctrl-* ~/.cargo/registry/cache/*/hlctrl-*
+          rm -rf target/debug/.fingerprint/hlctrl-* target/debug/deps/*hlctrl_* target/debug/deps/hlctrl_* target/debug/incremental/hlctrl_*
           cargo publish --workspace --dry-run --locked --registry gitea
       # ── end module ──
 
