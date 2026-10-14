@@ -18,11 +18,13 @@ hlctrl_priv_authorized_keys: []
 hlctrl_priv_binary_path: /usr/local/libexec/hlctrl-priv
 
 # When set, the policy is read from a root-owned clone of this repo (homelab-state) at
-# hlctrl_priv_state_dir, file config/nodes/<inventory_hostname>/policy.toml, kept current
-# by hlctrl-policy-sync.timer; /etc/hlctrl/policy.toml is then not installed. Empty keeps
+# hlctrl_priv_state_dir, file config/nodes/<inventory_hostname>/policy.toml. The clone is
+# shallow (depth 1) and sparse (that directory only); the helper keeps it current when the
+# server requests policy.sync. /etc/hlctrl/policy.toml is then not installed. Empty keeps
 # the templated /etc/hlctrl/policy.toml.
 hlctrl_priv_state_repo_url: ""
 # git-credentials file (read-only token) the operator places on the node; never managed here.
+# The helper's policy.sync reads this exact path, so the value must stay at its default.
 hlctrl_priv_state_git_credentials: /root/.config/git/credentials-hlctrl-state
 hlctrl_priv_state_dir: /var/lib/hlctrl-state
 

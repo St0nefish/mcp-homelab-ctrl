@@ -42,8 +42,8 @@ use hlctrl_priv::proto::ops::{
 };
 use hlctrl_priv::proto::types::RootName;
 use hlctrl_priv::server::{
-    CallContext, CallLog, CallRecord, Dispatcher, PolicySource, Server, SessionGuard,
-    SessionOpener, StaticHost, StaticPolicy, peer_cred,
+    CallContext, CallLog, CallRecord, Dispatcher, PolicyLoadError, PolicySource, Server,
+    SessionGuard, SessionOpener, StaticHost, StaticPolicy, peer_cred,
 };
 use serde_json::Value;
 
@@ -98,6 +98,8 @@ struct Inner {
     /// One transport per host, so the hello and policy caches live as long
     /// as the fake, as they live as long as a pooled session.
     transports: Mutex<HashMap<String, Arc<dyn PrivTransport>>>,
+    /// The hosts whose policy does not load: served the recovery set only.
+    broken_policy: Mutex<std::collections::HashSet<String>>,
 }
 
 /// What a registration closure records into, for one connection.
@@ -200,6 +202,21 @@ impl FakeHelper {
         self
     }
 
+    /// Serve `host` as a helper whose policy does not load (`broken`) or
+    /// does (`!broken`). A broken host answers as the real helper does: only
+    /// `meta.hello` (with an empty `policy_digest`) and the recovery op
+    /// `policy.sync` (when a handler is registered for it), one call per
+    /// connection; every other op is refused.
+    pub fn with_broken_policy(&self, host: &str, broken: bool) -> &Self {
+        let mut set = self.inner.broken_policy.lock().unwrap();
+        if broken {
+            set.insert(host.to_string());
+        } else {
+            set.remove(host);
+        }
+        self
+    }
+
     /// Refuse every `lock.session` with `e` (e.g. `locked`).
     pub fn fail_sessions(&self, e: HelperError) -> &Self {
         *self.inner.session_error.lock().unwrap() = Some(e);
@@ -287,8 +304,18 @@ impl FakeHelper {
                     .unwrap_or_else(|| "sha256:fake".to_string()),
             }),
         };
+        let broken = self.inner.broken_policy.lock().unwrap().contains(host);
+        let policy: Box<dyn PolicySource> = if broken {
+            Box::new(BrokenPolicy)
+        } else {
+            policy
+        };
         let features = *self.inner.features.lock().unwrap();
         let op_digests = self.inner.op_digests.lock().unwrap().clone();
+        let mut recovery = Dispatcher::new();
+        if let Some(reg) = self.inner.regs.lock().unwrap().get(&Method::PolicySync) {
+            reg(&mut recovery, &rec);
+        }
         let server = Server::new(
             policy,
             Box::new(StaticHost {
@@ -301,7 +328,8 @@ impl FakeHelper {
             rec: rec.clone(),
             runtime: rt,
         }))
-        .with_log(Box::new(Log(rec)));
+        .with_log(Box::new(Log(rec)))
+        .with_recovery(recovery, Some(own_uid()));
         match op_digests {
             Some(d) => server.with_op_digests(d),
             None => server,
@@ -327,6 +355,17 @@ pub const ROOT_RUN_PEER_UID: u32 = 65534;
 pub fn own_uid() -> u32 {
     let (a, _b) = StdUnixStream::pair().unwrap();
     peer_cred(&a).unwrap().uid
+}
+
+/// The policy of a helper whose policy file does not load.
+struct BrokenPolicy;
+
+impl PolicySource for BrokenPolicy {
+    fn load(&self) -> Result<Box<dyn hlctrl_priv::server::PeerPolicy>, PolicyLoadError> {
+        Err(PolicyLoadError::Invalid(
+            "the test's policy is broken".into(),
+        ))
+    }
 }
 
 struct Log(Recorder);
@@ -832,6 +871,69 @@ mod tests {
         let n = hellos(&h);
         c.call::<DockerImageLs>(&NoParams {}).await.unwrap();
         assert_eq!(hellos(&h), n, "the policy's hello cleared it");
+    }
+
+    /// `sync_policy` returns the digest and drops the cached policy, so the
+    /// next `policy()` fetches it again even when the digest `meta.hello`
+    /// reports did not move.
+    #[tokio::test]
+    async fn sync_policy_returns_the_digest_and_clears_the_cached_policy() {
+        use hlctrl_priv::proto::ops::{PolicySync, PolicySyncResult};
+        let h = FakeHelper::new();
+        h.with_policy(policy(
+            &[("docker", "/fast/docker", true)],
+            FsSection::default(),
+        ));
+        h.on::<PolicySync, _>(|NoParams {}| {
+            Ok(PolicySyncResult {
+                digest: "sha256:synced".into(),
+            })
+        });
+        let c = h.client("charlie");
+        c.policy().await.unwrap();
+        assert_eq!(h.calls_of(Method::MetaPolicyGet).len(), 1);
+        assert_eq!(c.sync_policy().await.unwrap(), "sha256:synced");
+        c.policy().await.unwrap();
+        assert_eq!(
+            h.calls_of(Method::MetaPolicyGet).len(),
+            2,
+            "the cache was cleared"
+        );
+    }
+
+    /// A helper whose policy does not load serves only `meta.hello` and
+    /// `policy.sync`: the client reads its (empty) digest and syncs without
+    /// any policy fetch, and once the sync repaired the file the helper is
+    /// served as usual over the same cached hello.
+    #[tokio::test]
+    async fn a_helper_with_a_broken_policy_is_recovered_by_policy_sync() {
+        use hlctrl_priv::proto::ops::{PolicySync, PolicySyncResult};
+        let h = FakeHelper::new();
+        let mut good = policy(&[("docker", "/fast/docker", true)], FsSection::default());
+        good.digest = "sha256:good".into();
+        h.with_policy(good);
+        let fixer = h.clone();
+        h.on::<PolicySync, _>(move |NoParams {}| {
+            fixer.with_broken_policy("charlie", false);
+            Ok(PolicySyncResult {
+                digest: "sha256:good".into(),
+            })
+        });
+        h.with_broken_policy("charlie", true);
+        let c = h.client("charlie");
+
+        assert_eq!(c.policy_digest().await.unwrap(), "", "recovery hello");
+        let hello = c.hello().await.unwrap();
+        assert_eq!(hello.hello.ops, ["meta.hello", "policy.sync"]);
+        assert!(hello.refusal(Method::PolicySync).is_none());
+        // `meta.policy_get` is not served in recovery.
+        assert!(c.policy().await.is_err());
+        assert!(h.calls_of(Method::MetaPolicyGet).is_empty());
+
+        assert_eq!(c.sync_policy().await.unwrap(), "sha256:good");
+        assert_eq!(h.calls_of(Method::PolicySync).len(), 1);
+        assert_eq!(c.policy_digest().await.unwrap(), "sha256:good");
+        assert_eq!(c.policy().await.unwrap().digest(), "sha256:good");
     }
 
     /// A root run names a valid non-root peer; everyone else names itself.

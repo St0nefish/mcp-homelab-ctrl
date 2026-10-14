@@ -2242,9 +2242,37 @@ operation-key table of §Routes and principals. Defaults:
   through this file — see the Conventions section and DESIGN.md.
 - **Every operation is gateable, reads included**, except
   `homelab_dataset_destroy_preflight`, which is read-only and ungated. The
-  table above is the default, not the boundary: a config file at
-  `HOMELAB_MCP_POLICY_FILE` can set `require_reason` on any op, including
-  `file.read`.
+  table above is the default, not the boundary: `config/server.toml` in the
+  state clone can set `require_reason` on any op, including `file.read`.
+- **`config/server.toml`** is TOML with the tables `default`, `ops.<op>` and
+  `projects.<project>` (with `default` and `ops`), as resolved below. It is
+  read at startup and again after every state-repo push whose file digest
+  (sha256) differs from the last successful load: the new file is parsed and
+  validated first and only then swapped in, so an invalid file keeps the
+  previous policy in force and fails again at every later push until it is
+  fixed (the failure is audited and logged, and shown in `/healthz`). A
+  file absent at startup leaves the built-in defaults in force (logged, a
+  degraded start like a missing state repo) until a reload finds it; a file
+  that is unreadable or does not parse at startup stops the server. A reload
+  that finds the file missing keeps the previous policy and fails. Settings
+  that need a restart are not in this file: authentication, the bind address,
+  OAuth and secrets stay environment-only. Op keys contain a `.` and are
+  quoted:
+
+  ```toml
+  [default]
+  require_reason = false
+
+  [ops."file.read"]
+  require_reason = true
+
+  [projects.hlctrl-mcp.default]
+  require_reason = true
+
+  [projects.jellyfin.ops."compose.restart"]
+  require_reason = true
+  ```
+
 - **Per-project overrides.** Resolution walks
   `projects[<project>].ops[<op>]` → `projects[<project>].default` →
   `ops[<op>]` → global `default`, each field independently. `<project>` is the
@@ -2263,9 +2291,9 @@ operation-key table of §Routes and principals. Defaults:
 - `file.attrs` is gated like the other writes: changing a file's owner or mode
   is a mutation, and one that can make a service's config unreadable to the
   container that needs it.
-- **Unknown keys are ignored, not parse errors** — `PolicyConfig` denies no
-  unknown fields, so a policy file carrying keys this version does not read
-  loads normally.
+- **Unknown keys are parse errors** — `PolicyConfig` denies unknown fields at
+  every level, so a typo such as `require_resaon` fails the load and the
+  previous policy stays in force.
 
 ### Description overrides
 
@@ -2682,10 +2710,10 @@ A liveness poll leaves none. A row:
 
 ```json
 { "id": 42, "at": "2026-10-13T12:00:00Z",
-  "principal_kind": "operator" | "grant",
-  "principal": "oauth:<sub>" | "static-token" | "unauthenticated" | "<grant label>",
+  "principal_kind": "operator" | "grant" | "system",
+  "principal": "oauth:<sub>" | "static-token" | "unauthenticated" | "<grant label>" | "system",
   "grant_id": "grt_…" | null,
-  "tool": "homelab_compose" | "sandbox-agent/log",
+  "tool": "homelab_compose" | "sandbox-agent/log" | "state/apply" | "state/reconcile",
   "op": "compose.restart" | null,
   "target": { "kind": "project", "node": "charlie", "project": "jellyfin" } | null,
   "decision": "allow" | "deny",
@@ -2723,6 +2751,17 @@ A liveness poll leaves none. A row:
   `decision` and (for a `deny`) `reason`.
 - `decision` records authorization, not the outcome: an allowed call that
   then failed is an `allow`.
+- What the server does on its own is recorded under `principal_kind`
+  `system` (`principal` `system`, no `grant_id`): `tool` `state/apply` for
+  each step of a webhook apply (the pull, the server-config and inventory
+  checks that fail or reload, then each node action) and
+  `state/reconcile` for each node the startup reconcile synced or failed on
+  (a node found in sync leaves no row). `op` is the step (`pull`, `diff`,
+  `inventory`, `server_config`, `policy_sync`); `target` is `{"kind":
+  "state", "action", "outcome", "node"?, "digest"?, "error"?, "delivery"?,
+  "old_head"?, "new_head"?}`. Here `decision` is the outcome: `allow` when
+  the step took effect or had nothing to do, `deny` when it did not, with
+  the error message as `reason`.
 
 A row that cannot be written does not fail the call it records. It is
 logged at `error` (`audit log write failed`, with `failures_total`, the count
@@ -2806,7 +2845,8 @@ naming a file to read the value from; setting both forms of one variable is a
 startup error. Values are trimmed. The file must be a regular file of at most
 64 KiB (a directory, FIFO, device or larger file is a startup error); the same
 rule applies to the `_FILE` form of `HOMELAB_MCP_TOKEN`,
-`HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN` and `HL_STATE_WEBHOOK_SECRET`.
+`HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN`, `HL_STATE_WEBHOOK_SECRET` and
+`HL_STATE_TOKEN` (the state repo's Gitea access token; DESIGN.md §11).
 
 | variable | required | meaning |
 | --- | --- | --- |
@@ -2886,9 +2926,42 @@ the status code. Any other method gets axum's 405. Body:
  "version": "X.Y.Z",           // env!("CARGO_PKG_VERSION")
  "sha": "abc1234"|null,        // HLCTRL_MCP_GIT_SHA
  "checks": {"state_repo": "ok"|"missing"|"not_a_git_repo"|"unreadable",
-            "secret_backend": "configured"|"absent"}}
+            "secret_backend": "configured"|"absent"},
+ "last_apply": {...}|null}     // last webhook apply
 ```
 
+- **`last_apply`** is the outcome of the most recent webhook apply, or `null`
+  before the first (`crates/hlctrl-mcp/src/propagate.rs`, `ApplyReport`):
+
+  ```json
+  {"delivery": "<X-Gitea-Delivery>", "at": "2026-10-14T12:00:00Z",
+   "old_head": "<sha>"|null, "new_head": "<sha>"|null,
+   "outcome": "ok"|"failed",
+   "actions":   [{"action": "pull"|"diff"|"inventory"|"server_config"|"policy_sync",
+                  "target": "<node>"|null,
+                  "outcome": "ok"|"skipped"|"unreachable"|"failed",
+                  "digest": "sha256:…"?, "error": "<code>"?}]}
+  ```
+
+  `actions` is the pull, then a `server_config` step when
+  `config/server.toml` was reloaded or failed to reload and an `inventory`
+  step when the inventory fails to load (both checked after every pull; an
+  unchanged config or a loading inventory leaves no step), then the node
+  actions. A webhook contacts only the nodes whose own
+  `config/nodes/<host>/` changed and the nodes whose sync failed in the
+  previous apply that reached its node phase (a failed pull keeps the
+  earlier set); a push touching no node's directory contacts none. When the
+  pull succeeded but its diff failed (a failed `diff` step), every helper
+  node is compared and synced where it differs. Otherwise the reconcile of
+  all helper nodes runs at startup only. `outcome` is `ok` when every step was `ok` or `skipped`. `error` is a code only — the error envelope's `error`
+  (`unreachable`, `validation_failed`, `git`, …), `parse` / `io` for
+  `config/server.toml`, `unknown_node` for a `config/nodes/<host>` that names
+  no inventory node, `no_helper` / `disabled` for a skipped
+  node, `no_policy_file` for a helper node with no policy file in the state
+  repo, `digest_mismatch` when a node still differs after its sync, `timeout`
+  for a stalled pull. The message behind it is never served here (the route
+  is unauthenticated); it is in the audit log (system principal) and the
+  server log. A failed apply does not change `status`.
 - **`sha`** is `HLCTRL_MCP_GIT_SHA`, read from the environment at startup. The
   image's runtime stage sets it from a build-arg: the first 7 characters of the
   git **tree** hash the image was built from (`.gitea/scripts/build-image.sh`;

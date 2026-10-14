@@ -35,7 +35,8 @@ shell-based `homelab-admin` repo.
   `$XDG_DATA_HOME/hlctrl/`; `HL_STATE_URL`; `HL_STATE_SYNC=auto|off`, unset =
   sync only when `HL_STATE_REPO` is unset): it clones/pulls before each command
   (`hlctrl_core::state`); `hlctrl state sync|path` for scripts. Never edit that
-  clone by hand; the server's clone is operator-made.
+  clone by hand; the server clones its own at startup when missing
+  (`HL_STATE_URL`, credential `HL_STATE_TOKEN`) and the webhook keeps it current.
 - `crates/hlctrl-mcp` (bin `hlctrl-mcp`) — MCP server exposing homelab ops
   (inventory, discovery, deploys, changelog) to agents. See `docs/TOOLS.md`
   for the tool inventory (naming, auth tiers, error model). Besides operator
@@ -43,7 +44,9 @@ shell-based `homelab-admin` repo.
   state in `HOMELAB_MCP_STATE_DIR`): a whitelist of ops × targets, enforced at
   one choke point (`authz`, `ops`, `grants`), with per-grant approval flags and
   an audit log. A new grantable tool needs an `ops::TOOL_OPS` entry and an
-  `Authorized` witness from `HomelabServer::authorize` before it acts.
+  `Authorized` witness from `HomelabServer::authorize` before it acts. Its policy
+  is `config/server.toml` in the state clone; the Gitea webhook is change-aware
+  (`config/server.toml` reload, `config/nodes/<host>/**` -> helper `policy.sync`).
 - `archive/hlctrl-deploy` — archived: the former deploy/lifecycle tooling. Not a
   workspace member; not built, tested or released. See
   `archive/hlctrl-deploy/ARCHIVED.md`.

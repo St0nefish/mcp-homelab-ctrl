@@ -24,8 +24,8 @@ alone breaks it.
 | `hlctrl_priv_authorized_keys` | `[]` | controller public keys, each installed with `restrict,from="<hlctrl_priv_allowed_sources>"` |
 | `hlctrl_priv_allowed_sources` | required | non-empty list of addresses or CIDR ranges the controller connects from, joined into each key's `from=`; a key used from anywhere else is refused. Set it to the LAN plus the Tailnet (`100.64.0.0/10`) |
 | `hlctrl_priv_policy_toml` | required unless `hlctrl_priv_state_repo_url` is set | the policy file text, written to `/etc/hlctrl/policy.toml` (root:root 0444, validated with `hlctrl-priv check-policy`) |
-| `hlctrl_priv_state_repo_url` | `""` | when set, the policy is not templated: the role installs git, clones this repo (`homelab-state`) as root to `hlctrl_priv_state_dir`, validates `config/nodes/<inventory_hostname>/policy.toml` in it, points the helper at that file (`HLCTRL_POLICY_PATH` in `hlctrl-priv@.service.d/20-policy-path.conf`) and enables `hlctrl-policy-sync.timer` (see State repo mode) |
-| `hlctrl_priv_state_git_credentials` | `/root/.config/git/credentials-hlctrl-state` | git-credentials file with a read-only token for the state repo; the operator places it on the node (root, 0600 or 0400) and the role only checks it is there |
+| `hlctrl_priv_state_repo_url` | `""` | when set, the policy is not templated: the role installs git, clones this repo (`homelab-state`) as root to `hlctrl_priv_state_dir` (shallow and sparse, see State repo mode), validates `config/nodes/<inventory_hostname>/policy.toml` in it and points the helper at that file (`HLCTRL_POLICY_PATH` in `hlctrl-priv@.service.d/20-policy-path.conf`) |
+| `hlctrl_priv_state_git_credentials` | `/root/.config/git/credentials-hlctrl-state` | git-credentials file with a read-only token for the state repo; the operator places it on the node (root, 0600 or 0400) and the role only checks it is there. The helper's `policy.sync` reads this exact path, so the role refuses any other value |
 | `hlctrl_priv_state_dir` | `/var/lib/hlctrl-state` | where the state repo is cloned (root:root 0755) |
 | `hlctrl_priv_registry_auth_json` | unset | docker `config.json` text for root, written to `/root/.docker/config.json` (0600); keep it in a vault |
 | `hlctrl_priv_binary_path` | `/usr/local/libexec/hlctrl-priv` | install path; written into the unit's `ExecStart` and the sshd block's `ForceCommand <path> relay` |
@@ -38,19 +38,30 @@ the block does not apply to another user.
 
 ## State repo mode
 
-With `hlctrl_priv_state_repo_url` set, a push to the state repo is the policy deploy.
-`hlctrl-policy-sync.timer` runs `hlctrl-policy-sync.service` (root) every 2 minutes:
-`git pull --ff-only` in the clone, then `hlctrl-priv check-policy` on the node's file. The
-helper reads the policy once per connection, so a pulled file takes effect on the next
-one. A file `check-policy` refuses is left in place: the unit fails with an err-priority
-journal line, and the helper refuses every call until a valid policy is pushed
-(`journalctl -u hlctrl-policy-sync`).
+With `hlctrl_priv_state_repo_url` set, a push to the state repo is the policy deploy. The
+role clones the repo with `--depth 1 --filter=blob:none --sparse` and runs
+`git sparse-checkout set --no-cone /config/nodes/<inventory_hostname>/`, so the node holds
+only its own directory and never the changelog. A clone that is not shallow and sparse is
+removed and cloned again. The git credentials are passed to each command and never stored
+in the clone's `.git/config`.
+
+No timer runs on the node. The server's webhook, on a change under
+`config/nodes/<host>/`, calls the helper's `policy.sync` op: the helper runs `git fetch
+--depth=1` in the clone with the credentials file, validates the fetched node policy as
+`check-policy` does, and only then runs `git reset --hard FETCH_HEAD`. The helper reads the
+policy once per connection, so the new file takes effect on the next one. The server
+compares policy digests at startup and re-syncs a node that differs; a webhook contacts
+only the nodes whose own `config/nodes/<host>/` changed, plus those whose sync failed in
+the previous webhook. A policy `check-policy` refuses is never applied: the live policy
+stays as it was. A node's helper must be updated
+(`packaging/ansible/update-binary.sh`) before it serves `policy.sync`; until then a policy
+push does not reach it.
 
 The helper requires the file and every directory above it, up to `/`, to be root-owned and
 not group- or other-writable, so the clone must stay root's; never edit it by hand. An
 existing `/etc/hlctrl/policy.toml` is left alone and no longer read. Setting the variable
 back to empty removes the drop-in, so the helper reads `/etc/hlctrl/policy.toml` again; the
-clone and the timer stay until removed by hand.
+clone stays until removed by hand.
 
 ## Handlers
 

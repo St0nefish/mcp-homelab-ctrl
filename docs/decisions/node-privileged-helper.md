@@ -271,7 +271,7 @@ SystemCallArchitectures=native
 SystemCallFilter=@system-service @mount
 SystemCallFilter=~@clock @cpu-emulation @debug @module @obsolete @raw-io @reboot @swap
 SystemCallErrorNumber=EPERM
-RestrictAddressFamilies=AF_UNIX
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 KillMode=control-group
 TimeoutStopSec=15s
 ```
@@ -308,10 +308,11 @@ So the unit must not carry any option that implies a mount namespace:
   `BindPaths=`, `RootDirectory=`, `MountFlags=`.
 
 Hardening is therefore limited to `NoNewPrivileges`, the seccomp filter, and
-`RestrictAddressFamilies=AF_UNIX`. Those apply to child processes too. `@mount` is
+`RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6`. Those apply to child processes too. `@mount` is
 required for `zfs` mount and unmount.
 
-`AF_UNIX` alone is enough:
+`AF_UNIX` serves every op except `policy.sync`; `AF_INET` and `AF_INET6` exist only for
+its `git fetch` of the state repo:
 
 - the docker CLI talks to dockerd over its unix socket;
 - `manifest inspect` runs on the controller (§10.8).
@@ -1999,6 +2000,13 @@ error code is in the summary and the JSON), else 2 when anything is ungrantable,
 | `meta.hello` | none | §4.6 | - | - | `PrivClient::hello` (`crates/hlctrl-core/src/priv_client.rs`), cached per pooled session and checked before every other call (§4.6), and called by `check_nodes` (`crates/hlctrl-cli/src/privileges.rs`) for `hlctrl privileges` (`Cmd::Privileges`, `crates/hlctrl-cli/src/main.rs`) | native | Read-only |
 | `meta.policy_get` | none | `{digest, roots: {name: {path, projects}}, fs: {allow_paths, block_paths, allow_datasets, block_datasets, redact}, bind, exec_into_privileged, peer_uid}` | - | - | `PrivClient::policy` (`crates/hlctrl-core/src/priv_client.rs`), which feeds `build_guard` (`crates/hlctrl-core/src/node_policy.rs`), `check_path` (`crates/hlctrl-core/src/files/target.rs`) and `build_storage_report` (`crates/hlctrl-core/src/fs/report.rs`) | native | Read-only. The controller redacts block lists before an agent sees them (§5.5) |
 
+`policy.sync` is the one op served when the current policy is broken, so a bad push can be
+repaired by a good one. It is registered outside the policy-dependent runtime, as `lock.*` is.
+
+| op | params | result | locks | stream | ctrl caller | argv | safety |
+|---|---|---|---|---|---|---|---|
+| `policy.sync` | none | `{digest}` (`sha256:<hex>` of the node's policy file as just read) | - | - | the hlctrl-mcp webhook apply and policy reconcile, through `PrivClient` | `git fetch --depth=1 origin <branch>` in the state clone, then the `check-policy` validation of the node's fetched policy blob (`git cat-file blob FETCH_HEAD:<path in the clone>`), and only if it passed `git reset --hard FETCH_HEAD`; the credential helper is `store --file=/root/.config/git/credentials-hlctrl-state`, passed per command; no request value reaches argv or the environment | Mutating. The clone path, remote and branch come from the helper's own policy path and the clone's config, never from the request. A fetched file that fails validation is reported as an error and the work tree and live policy are left untouched |
+
 ### 11.3 `lock.*`
 
 | op | params | result | locks | stream | ctrl caller | argv | safety |
@@ -2524,13 +2532,17 @@ Tasks:
    `/usr/local/libexec/hlctrl-priv` (root:root, 0755).
 3. Template the policy to `/etc/hlctrl/policy.toml` (root:root, 0444), validated with
    `hlctrl-priv check-policy %s --no-owner-check`. With `hlctrl_priv_state_repo_url` set
-   instead: install git, clone the repo as root to `/var/lib/hlctrl-state` (0755), check
-   the node's policy file with `check-policy`, set `HLCTRL_POLICY_PATH` to it in the drop-in
-   `hlctrl-priv@.service.d/20-policy-path.conf`, and install `hlctrl-policy-sync.timer`,
-   which every 2 minutes runs `git pull --ff-only` and `check-policy` on the file and fails
-   loudly when it is refused. The helper reads the policy per connection, so a pulled file
-   takes effect on the next one; a refused file is left in place, and the helper then
-   refuses every call until a valid one is pushed.
+   instead: install git, clone the repo as root to `/var/lib/hlctrl-state` (0755) with
+   `--depth 1 --filter=blob:none --sparse` and restrict it to
+   `config/nodes/<inventory_hostname>/` with `git sparse-checkout set --no-cone` (a clone
+   that is not shallow and sparse is removed and cloned again), check the node's policy file
+   with `check-policy`, and set `HLCTRL_POLICY_PATH` to it in the drop-in
+   `hlctrl-priv@.service.d/20-policy-path.conf`. The credentials file must be at the
+   helper's compiled-in path, `/root/.config/git/credentials-hlctrl-state`. No timer runs:
+   the file is updated by `policy.sync` (§11.2), which the server requests. The helper
+   reads the policy per connection, so a synced file takes effect on the next one;
+   `policy.sync` validates the fetched policy before it updates the work tree, so a refused
+   file never replaces the live one.
 4. Install the units (§3.3), a drop-in `hlctrl-priv@.service.d/10-execstart.conf` that sets
    `ExecStart` to the configured binary path, the tmpfiles conf and
    `sysctl fs.protected_hardlinks=1`.
@@ -2680,7 +2692,7 @@ can show (S4's handoff to S10):
    `denied` for both; `before`/`after` match
    `zfs get`. `zfs.share` on a dataset with `sharenfs=off` is `conflict`; with `sharenfs=on`
    it exports (`exportfs -v` shows it). `zfs share`, `zfs unshare` and the destroy of a shared
-   dataset run in the socket-activated unit under `RestrictAddressFamilies=AF_UNIX`
+   dataset run in the socket-activated unit under its `RestrictAddressFamilies` filter
    (`helper_zfs_nfs_share_unshare_destroy_under_the_unit`, §15.4).
 4. **Snapshot and rollback.** `zfs.snapshot` inside a `lock.session{P EX}` → `file.write` →
    `zfs.rollback` to it with `destroy_later` empty: content restored. Two snapshots, rollback to
@@ -2811,12 +2823,12 @@ every op against a fake `docker`, so these cover what only the real CLI can show
    root (§10.4). **Unverified:** whether any project interpolates a variable that came only
    from `deployer`'s login environment. `policy audit` should list unresolved-variable
    warnings from `compose config` so this can be checked before cut-over.
-4. **`RestrictAddressFamilies=AF_UNIX` and `zfs share`.** Verified in the VM suite (Ubuntu
+4. **`RestrictAddressFamilies` and `zfs share`.** Verified in the VM suite (Ubuntu
    24.04 guest, OpenZFS from the distribution, `nfs-kernel-server`): through the packaged,
    socket-activated `hlctrl-priv@.service`, `zfs.create`, `zfs.share` (which runs `exportfs`),
    `zfs.unshare` and the destroy of a shared dataset all succeed, and `exportfs -v` on the
-   guest shows each export appear and go. No address family beyond `AF_UNIX` is needed; the
-   filter stays as it is (`helper_zfs_nfs_share_unshare_destroy_under_the_unit`,
+   guest shows each export appear and go. These need no address family beyond `AF_UNIX`;
+   `AF_INET` and `AF_INET6` are allowed only for `policy.sync` (`helper_zfs_nfs_share_unshare_destroy_under_the_unit`,
    `helper_zfs_create_snapshot_rollback_destroy`).
 5. **No forwarding for `hlctrl`.** On OpenSSH (checked on 9.6, Ubuntu 24.04) a
    stream-local forward needs TCP forwarding allowed as well, so no Match block can grant

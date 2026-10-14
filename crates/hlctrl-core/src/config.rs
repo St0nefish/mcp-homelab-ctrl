@@ -11,7 +11,7 @@
 //! |---|---|---|
 //! | `HL_STATE_REPO` | `$XDG_DATA_HOME/hlctrl/homelab-state` (else `$HOME/.local/share/hlctrl/homelab-state`) | Path to the `homelab-state` clone |
 //! | `HL_STATE_URL` | `ssh://git@git.example.org:222/stonefish/homelab-state.git` | Remote the standalone CLI clones from when the path is missing |
-//! | `HL_STATE_SYNC` | `auto` for the default path, `off` when `HL_STATE_REPO` is set | `auto`/`off` forces the CLI to clone/pull the state repo or not (the server never does) |
+//! | `HL_STATE_SYNC` | `auto` for the default path, `off` when `HL_STATE_REPO` is set | `auto`/`off` forces the CLI to clone/pull the state repo or not (the server ignores it) |
 //! | `HL_SSH_USER` | `hlctrl` | SSH login user (DESIGN §3.1) |
 //! | `SSH_IDENTITY_FILE` | _(none)_ | Optional `-i` key path |
 //! | `LOG_TAIL_MAX` | `500` | Hard cap for `homelab_logs` |
@@ -44,14 +44,15 @@ pub struct Config {
     /// Path to the `homelab-state` clone / checkout (changelog entries and inventory).
     pub state_root: PathBuf,
     /// Remote the standalone CLI clones `state_root` from when it does not
-    /// exist (`HL_STATE_URL`).  Unused by the server, which never clones.
+    /// exist (`HL_STATE_URL`).  The server does not read this field: it
+    /// clones only when `HL_STATE_URL` itself is set, never from the default.
     pub state_url: String,
     /// Whether the standalone CLI keeps `state_root` current — cloning it when
     /// missing and pulling before commands (default `true` only for the managed
     /// default path; an explicit `HL_STATE_REPO` needs `HL_STATE_SYNC=auto`;
     /// `HL_STATE_SYNC=off`
-    /// disables).  The server ignores it: its clone is operator-created and
-    /// updated by the push webhook.
+    /// disables).  The server ignores it: it clones a missing clone at
+    /// startup and the push webhook updates it.
     pub state_sync: bool,
     /// SSH login user (default `"hlctrl"`).  Set via `HL_SSH_USER` (DESIGN §3.1).
     pub deploy_user: String,
@@ -171,7 +172,7 @@ impl Config {
             .as_deref()
         {
             // A path given explicitly is used as is (fixtures, the server's
-            // operator-made clone); only the managed default path syncs
+            // clone, which the webhook updates); only the managed default path syncs
             // unless `HL_STATE_SYNC=auto` asks for it.
             None | Some("") => get("HL_STATE_REPO").is_none(),
             Some("auto") => true,

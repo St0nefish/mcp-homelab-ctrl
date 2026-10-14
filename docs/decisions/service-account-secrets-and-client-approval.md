@@ -326,7 +326,7 @@ Net: roughly 3,100 lines removed against a few hundred added.
 | `HOMELAB_MCP_RESOLVER_HOST` | removed |
 | `HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN` / `_FILE` | **new** |
 | `HOMELAB_MCP_OP_TIMEOUT_SECS` | **new**, default 15 |
-| `HOMELAB_MCP_POLICY_FILE` | kept — now governs `require_reason` and its per-project overrides only |
+| policy file | `config/server.toml` in the state clone — governs `require_reason` and its per-project overrides only |
 
 ---
 

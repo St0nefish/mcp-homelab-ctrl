@@ -181,7 +181,7 @@ Every operation falls in one class. The class is a property of the verb:
 |---|---|---|
 | Read-only | Changes nothing | `meta.*`, `lock.status`, `path.*`, `dir.list`, `file.read`, `secret.env_keys`, `zfs.{pools,list,snapshots,holds,get,resolve_path,destroy_keys}`, `btrfs.{filesystems,usage,subvolumes,subvolume_show}`, `proc.*`, `nfsd.clients`, `docker.{ps,container_inspect,image_inspect,logs,image_ls,df}`, `compose.{discover,locate,config,ps}` |
 | Reversible | A pre-operation snapshot can undo it (§5) | `file.write`, `file.attrs`, `file.remove`, `file.rename`, `dir.create`, `dir.remove`, `secret.set`, `secret.env_set` (the file tools take the snapshot) |
-| Recoverable by hand | Changes configuration or running state; not snapshotted | `zfs.create`, `zfs.set`, `zfs.inherit`, `zfs.share`, `zfs.snapshot`, `compose.run` (all verbs), `docker.exec` |
+| Recoverable by hand | Changes configuration or running state; not snapshotted | `zfs.create`, `zfs.set`, `zfs.inherit`, `zfs.share`, `zfs.snapshot`, `compose.run` (all verbs), `docker.exec`, `policy.sync` |
 | Irreversible | Nothing undoes it | `zfs.destroy`, `zfs.rollback`, `zfs.destroy_snapshot`, `zfs.release`, `zfs.unshare`, `zfs.unmount`, `nfsd.unlock_filesystem`, `docker.image_prune`; `compose.run` `down`/`rm`/`rmi` remove containers or images |
 
 `btrfs.snapshot` takes a read-only snapshot and is recoverable by hand.
@@ -193,6 +193,11 @@ irreversible.
 session-only: they run only inside a `lock.session` that holds the destroy
 hierarchy (§9.4), so they are reachable only as steps of the dataset destroy.
 The helper serves no op that expires an NFS client.
+
+`policy.sync` is the one op in which the helper runs `git`: a fixed argv (`fetch --depth=1`, `cat-file blob FETCH_HEAD:<policy path>` to validate the fetched policy, then, only if it passed,
+`reset --hard FETCH_HEAD`) in the node's own state clone, the remote taken from the clone's
+config and never from the request, with the credentials file passed per command. It takes no
+parameters and is served even when the node policy is broken.
 
 ### 4.2 Data-flow class
 
@@ -1038,6 +1043,7 @@ unless marked unverified.
 | Relay transport | Done. Forced-command `hlctrl-priv relay`, one SSH session channel per connection through a pooled session, no forwarding (`hlctrl_core::priv_client`, `ssh_pool`). |
 | Controller-side remote shell | None on the ctrl surface: no production code path calls `SshRunner::run_remote*` (only trait definitions and test mocks reference `RemoteCmd`). The trait keeps its `&RemoteCmd` signature, and `frag!` rejects `sudo`. |
 | Node policy | Done. `/etc/hlctrl/policy.toml` (`roots`, `fs`, `fs.redact`, `bind`, `exec_into_privileged`), fetched with `meta.policy_get`, controller `PathGuard` built from it (`hlctrl_core::node_policy`). `fs_rules` in `nodes.yaml` is no longer read. |
+| Policy propagation (`policy.sync` + reconcile) | In progress. The helper op `policy.sync` fetches the node's shallow, sparse state clone, validates the fetched node policy and only then updates the work tree; the server's change-aware webhook requests it for `config/nodes/<host>/**` pushes and reconciles node policy digests (`meta.hello`'s `policy_digest` against the file in the clone) at startup only; a webhook contacts just the nodes whose own `config/nodes/<host>/` changed plus those whose sync failed in the previous apply that reached its node phase (a failed diff reconciles every node); there is no reconcile on a node reconnect. `config/server.toml` is reloaded after any push that changes its digest. Not yet verified against live nodes. |
 | Path guard | Done. Shared grammar and evaluation in `hlctrl_priv::guard`; helper policy is closed for paths, broad-read for datasets; compiled-in `ALWAYS_BLOCKED`. |
 | Path resolution | Done. `openat2` beneath root fds, no symlinks, no hardlink mutation, a clippy ban on path-taking `std::fs` calls. |
 | Secrets floor | Done. `crates/hlctrl-priv/src/floor.rs`; write-only `secrets/`; `secret.set`/`env_keys`/`env_set`; `homelab_secret_list` returns names, sizes, times and env key names, never content or a hash. |

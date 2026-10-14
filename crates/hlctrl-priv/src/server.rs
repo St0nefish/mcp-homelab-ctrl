@@ -973,6 +973,37 @@ pub struct Server {
     request_deadline: Duration,
     /// What `meta.hello` reports as `op_digests`, when not this build's own.
     op_digests: Option<BTreeMap<String, OpDigest>>,
+    /// The ops served when the policy does not load.
+    recovery: Option<Recovery>,
+}
+
+/// The ops served when the policy does not load ([`Server::with_recovery`]).
+struct Recovery {
+    dispatcher: Dispatcher,
+    /// The non-root peer served besides root, if any.
+    peer_uid: Option<u32>,
+}
+
+/// The op set a connection is served from: the server's own, or the
+/// recovery set.
+#[derive(Clone, Copy)]
+struct View<'s> {
+    dispatcher: &'s Dispatcher,
+    sessions: Option<&'s dyn SessionOpener>,
+}
+
+impl View<'_> {
+    /// Every op this view serves, as `meta.hello` lists it.
+    fn ops(self) -> Vec<Method> {
+        let mut ops: Vec<Method> = self.dispatcher.methods().collect();
+        ops.push(Method::MetaHello);
+        if self.sessions.is_some() {
+            ops.push(Method::LockSession);
+        }
+        ops.sort();
+        ops.dedup();
+        ops
+    }
 }
 
 impl Server {
@@ -990,6 +1021,30 @@ impl Server {
             idle_timeout: limits::SESSION_IDLE,
             request_deadline: limits::REQUEST_DEADLINE,
             op_digests: None,
+            recovery: None,
+        }
+    }
+
+    /// Serve `dispatcher`'s ops, and `meta.hello`, when the policy does not
+    /// load, instead of refusing every connection: the ops that can repair a
+    /// broken policy (`policy.sync`). Only root and `peer_uid` are served —
+    /// with no policy there is no policy `peer_uid` to compare with — one call
+    /// per connection and no session. `meta.hello` then reports an empty
+    /// `policy_digest` and `peer_uid` (or 0). Every other peer, and every
+    /// other op, is refused as without recovery.
+    #[must_use]
+    pub fn with_recovery(mut self, dispatcher: Dispatcher, peer_uid: Option<u32>) -> Self {
+        self.recovery = Some(Recovery {
+            dispatcher,
+            peer_uid,
+        });
+        self
+    }
+
+    fn view(&self) -> View<'_> {
+        View {
+            dispatcher: &self.dispatcher,
+            sessions: self.sessions.as_deref(),
         }
     }
 
@@ -1044,18 +1099,23 @@ impl Server {
 
     /// Every op this helper serves, as `meta.hello` lists it.
     pub fn ops(&self) -> Vec<Method> {
-        let mut ops: Vec<Method> = self.dispatcher.methods().collect();
-        ops.push(Method::MetaHello);
-        if self.sessions.is_some() {
-            ops.push(Method::LockSession);
-        }
-        ops.sort();
-        ops.dedup();
-        ops
+        self.view().ops()
     }
 
-    fn hello(&self, policy: &dyn PeerPolicy) -> HelloResult {
-        let ops = self.ops();
+    /// The ops served when the policy does not load: `None` without
+    /// recovery ([`with_recovery`](Self::with_recovery)).
+    pub fn recovery_ops(&self) -> Option<Vec<Method>> {
+        self.recovery.as_ref().map(|r| {
+            View {
+                dispatcher: &r.dispatcher,
+                sessions: None,
+            }
+            .ops()
+        })
+    }
+
+    fn hello(&self, view: View<'_>, policy: &dyn PeerPolicy) -> HelloResult {
+        let ops = view.ops();
         HelloResult {
             protocol: PROTOCOL_RANGE,
             helper_version: BUILD_VERSION.to_string(),
@@ -1093,35 +1153,56 @@ impl Server {
                 return;
             }
         };
-        let policy = match self.policy.load() {
-            Ok(p) => p,
-            Err(e) => {
-                log_line(format_args!("refusing to serve: {e}"));
-                // Only root may learn that the policy is broken; any other
-                // peer is told what it would be told anyway.
-                let refusal = if peer.uid == 0 {
-                    HelperError::internal("the helper refuses to serve").with("reason", "policy")
-                } else {
-                    HelperError::unauthorized(peer.uid)
-                };
-                conn.refuse_unread(refusal);
-                return;
+        let (policy, view): (Box<dyn PeerPolicy>, View<'_>) = match self.policy.load() {
+            Ok(p) => {
+                if peer.uid != 0 && peer.uid != p.peer_uid() {
+                    log_line(format_args!("refused peer uid {}", peer.uid));
+                    conn.refuse_unread(HelperError::unauthorized(peer.uid));
+                    return;
+                }
+                (p, self.view())
             }
+            Err(e) => match &self.recovery {
+                // Fail closed: root, or the one uid recovery names.
+                Some(r) if peer.uid == 0 || Some(peer.uid) == r.peer_uid => {
+                    log_line(format_args!(
+                        "policy not loaded ({e}); serving the recovery ops to uid {}",
+                        peer.uid
+                    ));
+                    let policy = StaticPolicy {
+                        peer_uid: r.peer_uid.unwrap_or(0),
+                        digest: String::new(),
+                    };
+                    let view = View {
+                        dispatcher: &r.dispatcher,
+                        sessions: None,
+                    };
+                    (Box::new(policy), view)
+                }
+                _ => {
+                    log_line(format_args!("refusing to serve: {e}"));
+                    // Only root may learn that the policy is broken; any other
+                    // peer is told what it would be told anyway.
+                    let refusal = if peer.uid == 0 {
+                        HelperError::internal("the helper refuses to serve")
+                            .with("reason", "policy")
+                    } else {
+                        HelperError::unauthorized(peer.uid)
+                    };
+                    conn.refuse_unread(refusal);
+                    return;
+                }
+            },
         };
-        if peer.uid != 0 && peer.uid != policy.peer_uid() {
-            log_line(format_args!("refused peer uid {}", peer.uid));
-            conn.refuse_unread(HelperError::unauthorized(peer.uid));
-            return;
-        }
 
         let Some(first) = self.read_request(&mut conn) else {
             return;
         };
         if first.method == Method::LockSession.as_str() {
-            self.serve_session(&mut conn, peer, &*policy, first);
+            self.serve_session(view, &mut conn, peer, &*policy, first);
         } else {
             let id = first.id;
-            let outcome = self.dispatch(&mut conn, peer, &*policy, first, None);
+            let outcome = self.dispatch(view, &mut conn, peer, &*policy, first, None);
             if conn.peer_gone {
                 return;
             }
@@ -1132,6 +1213,7 @@ impl Server {
 
     fn serve_session(
         &self,
+        view: View<'_>,
         conn: &mut Conn,
         peer: PeerCred,
         policy: &dyn PeerPolicy,
@@ -1153,7 +1235,7 @@ impl Server {
             input_consumed: false,
             live: None,
         };
-        let opened = match &self.sessions {
+        let opened = match view.sessions {
             None => Err(HelperError::unsupported_operation(
                 Method::LockSession.as_str(),
             )),
@@ -1193,7 +1275,7 @@ impl Server {
                 break;
             };
             let id = req.id;
-            let outcome = self.dispatch(conn, peer, policy, req, Some(&mut *guard));
+            let outcome = self.dispatch(view, conn, peer, policy, req, Some(&mut *guard));
             if conn.peer_gone {
                 break;
             }
@@ -1268,6 +1350,7 @@ impl Server {
 
     fn dispatch<'a>(
         &self,
+        view: View<'_>,
         conn: &'a mut Conn,
         peer: PeerCred,
         policy: &'a dyn PeerPolicy,
@@ -1293,11 +1376,11 @@ impl Server {
         let outcome = match method {
             None => Err(HelperError::unsupported_operation(&req.method)),
             Some(Method::MetaHello) => parse_params::<NoParams>(req.params)
-                .and_then(|NoParams {}| result_value(&self.hello(policy))),
+                .and_then(|NoParams {}| result_value(&self.hello(view, policy))),
             Some(Method::LockSession) => Err(HelperError::invalid_request(
                 "lock.session must be a connection's first request",
             )),
-            Some(method) => match self.dispatcher.handlers.get(&method) {
+            Some(method) => match view.dispatcher.handlers.get(&method) {
                 None => Err(HelperError::unsupported_operation(method.as_str())),
                 Some(handler) => handler(&mut ctx, req.params),
             },

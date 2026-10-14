@@ -149,17 +149,108 @@ pub fn validate_object_id(oid: &str) -> Result<()> {
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// Credentials
+// ---------------------------------------------------------------------------
+
+/// The user name sent with a token in [`GitAuth`]'s Basic header. Gitea
+/// authenticates a Basic credential whose password is an access token by the
+/// token alone and ignores the user name, so it is fixed.
+const TOKEN_BASIC_USER: &str = "hlctrl";
+
+/// An HTTP credential for the state repo's remote, passed to each git
+/// command through the environment and never anywhere else.
+///
+/// git reads `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_<n>` / `GIT_CONFIG_VALUE_<n>`
+/// as configuration for that one process, so the credential becomes an
+/// `http.extraHeader` without appearing in argv (visible to every user in
+/// `/proc`), in `.git/config` (where every later command, and anyone who can
+/// read the clone, would find it), or in the remote URL (which git prints in
+/// its own messages). `Debug` shows nothing of it.
+#[derive(Clone)]
+pub struct GitAuth {
+    /// The whole header: `Authorization: Basic <base64(user:token)>`.
+    header: std::sync::Arc<zeroize::Zeroizing<String>>,
+    /// The token itself, so an error can be scrubbed of it.
+    token: std::sync::Arc<zeroize::Zeroizing<String>>,
+}
+
+impl std::fmt::Debug for GitAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("GitAuth(<redacted>)")
+    }
+}
+
+impl GitAuth {
+    /// A Gitea access token, sent as the password of a Basic credential.
+    pub fn token(token: &str) -> Self {
+        use base64::Engine as _;
+        let basic =
+            base64::engine::general_purpose::STANDARD.encode(format!("{TOKEN_BASIC_USER}:{token}"));
+        Self {
+            header: std::sync::Arc::new(zeroize::Zeroizing::new(format!(
+                "Authorization: Basic {basic}"
+            ))),
+            token: std::sync::Arc::new(zeroize::Zeroizing::new(token.to_string())),
+        }
+    }
+
+    /// Set the credential on `cmd`'s environment.
+    fn apply(&self, cmd: &mut tokio::process::Command) {
+        cmd.env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "http.extraHeader")
+            .env("GIT_CONFIG_VALUE_0", self.header.as_str());
+    }
+
+    /// `text` with every occurrence of the token replaced.
+    fn scrub(&self, text: &str) -> String {
+        if self.token.is_empty() {
+            return text.to_string();
+        }
+        text.replace(self.token.as_str(), "<redacted>")
+    }
+}
+
+/// `url` without the user information of its authority
+/// (`https://user:secret@host/p` -> `https://host/p`), for an error message.
+/// A URL without a scheme (`git@host:path`, a local path) is returned as it
+/// is: its user part names an account, never a secret.
+pub fn redact_url(url: &str) -> String {
+    let Some(scheme_end) = url.find("://") else {
+        return url.to_string();
+    };
+    let rest = &url[scheme_end + 3..];
+    let authority_end = rest.find('/').unwrap_or(rest.len());
+    match rest[..authority_end].rfind('@') {
+        Some(at) => format!("{}{}", &url[..scheme_end + 3], &rest[at + 1..]),
+        None => url.to_string(),
+    }
+}
+
 /// A handle to a local git repository rooted at `dir`.
 #[derive(Debug, Clone)]
 pub struct GitRepo {
     dir: PathBuf,
+    /// The credential every command against the remote carries.
+    auth: Option<GitAuth>,
 }
 
 impl GitRepo {
     /// Create a new `GitRepo` pointing at `dir`.  The directory is not
     /// validated here — errors surface on the first git operation.
     pub fn new(dir: impl Into<PathBuf>) -> Self {
-        Self { dir: dir.into() }
+        Self {
+            dir: dir.into(),
+            auth: None,
+        }
+    }
+
+    /// This handle, with every command carrying `auth` (see [`GitAuth`]);
+    /// `None` leaves the remote's own authentication.
+    #[must_use]
+    pub fn with_auth(mut self, auth: Option<GitAuth>) -> Self {
+        self.auth = auth;
+        self
     }
 
     /// Run `git -C <dir> <args...>`, returning stdout on success with its
@@ -204,6 +295,9 @@ impl GitRepo {
         for (key, value) in env {
             cmd.env(key, value);
         }
+        if let Some(auth) = &self.auth {
+            auth.apply(&mut cmd);
+        }
 
         let output = cmd
             .output()
@@ -216,6 +310,10 @@ impl GitRepo {
         } else {
             let stderr = String::from_utf8_lossy(&output.stderr);
             let stderr = strip_line_ending(&stderr);
+            let stderr = match &self.auth {
+                Some(auth) => auth.scrub(stderr),
+                None => stderr.to_string(),
+            };
             Err(HlError::Git(format!("git {args:?} failed: {stderr}")))
         }
     }
@@ -227,21 +325,45 @@ impl GitRepo {
     /// passed after `--` so it cannot be read as an option; `branch` is
     /// validated by [`validate_git_ref`].  The parent of `dir` must exist.
     pub async fn clone_from(url: &str, branch: &str, dir: &std::path::Path) -> Result<Self> {
+        Self::clone_with_auth(url, branch, dir, None).await
+    }
+
+    /// [`clone_from`](Self::clone_from) with `auth` carried by the clone and
+    /// by the returned handle (see [`GitAuth`]): the credential reaches git
+    /// through the environment only, so the clone's `.git/config` and its
+    /// remote URL hold none of it. A failure names the URL without its user
+    /// information ([`redact_url`]) and without the token.
+    pub async fn clone_with_auth(
+        url: &str,
+        branch: &str,
+        dir: &std::path::Path,
+        auth: Option<GitAuth>,
+    ) -> Result<Self> {
         validate_git_ref(branch)?;
-        let output = tokio::process::Command::new("git")
-            .kill_on_drop(true)
+        let mut cmd = tokio::process::Command::new("git");
+        cmd.kill_on_drop(true)
             .env("GIT_TERMINAL_PROMPT", "0")
             .args(["clone", "--branch", branch, "--", url])
-            .arg(dir)
+            .arg(dir);
+        if let Some(auth) = &auth {
+            auth.apply(&mut cmd);
+        }
+        let output = cmd
             .output()
             .await
             .map_err(|e| HlError::Git(format!("failed to spawn git: {e}")))?;
         if output.status.success() {
-            Ok(Self::new(dir))
+            Ok(Self::new(dir).with_auth(auth))
         } else {
+            let shown = redact_url(url);
             let stderr = String::from_utf8_lossy(&output.stderr);
-            let stderr = strip_line_ending(&stderr);
-            Err(HlError::Git(format!("git clone of {url} failed: {stderr}")))
+            let mut stderr = strip_line_ending(&stderr).replace(url, &shown);
+            if let Some(auth) = &auth {
+                stderr = auth.scrub(&stderr);
+            }
+            Err(HlError::Git(format!(
+                "git clone of {shown} failed: {stderr}"
+            )))
         }
     }
 
@@ -249,6 +371,32 @@ impl GitRepo {
     pub async fn pull(&self) -> Result<()> {
         self.run_git(&["pull", "--ff-only"]).await?;
         Ok(())
+    }
+
+    /// `git rev-parse HEAD` — the commit checked out.
+    pub async fn head(&self) -> Result<String> {
+        self.rev_parse("HEAD").await
+    }
+
+    /// `git diff --name-only -z --no-renames <old> <new> --` — every path that
+    /// differs between two commits, as it is named in either.
+    ///
+    /// `--no-renames` reports a rename as the deletion of the old path and the
+    /// addition of the new one, so both sides are seen: moving a node's
+    /// policy file away changes that node as much as editing it. `-z` gives
+    /// NUL-separated, unquoted records; this is the one split, and nothing
+    /// downstream trims a record, so a path keeps every byte git printed.
+    pub async fn diff_names(&self, old: &str, new: &str) -> Result<Vec<String>> {
+        validate_object_id(old)?;
+        validate_object_id(new)?;
+        let out = self
+            .run_git(&["diff", "--name-only", "-z", "--no-renames", old, new, "--"])
+            .await?;
+        Ok(out
+            .split('\0')
+            .filter(|record| !record.is_empty())
+            .map(str::to_string)
+            .collect())
     }
 
     /// `git fetch origin <branch>` — update `origin/<branch>` and `FETCH_HEAD`
@@ -1035,6 +1183,167 @@ mod tests {
         assert!(
             !work.join("new.md").exists(),
             "the pushed file must NOT appear in the local working tree"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // head, diff_names, authenticated clone
+    // -----------------------------------------------------------------------
+
+    /// Commit everything in `dir` with `message`.
+    fn commit_all(dir: &std::path::Path, message: &str) {
+        git_sync(dir, &["add", "-A"]);
+        git_sync(dir, &["commit", "-q", "-m", message]);
+    }
+
+    #[tokio::test]
+    async fn diff_names_lists_added_changed_deleted_and_both_sides_of_a_rename() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_repo(tmp.path());
+        let t = tmp.path();
+        std::fs::create_dir_all(t.join("config/nodes/charlie")).unwrap();
+        std::fs::write(t.join("config/nodes/charlie/policy.toml"), "a").unwrap();
+        std::fs::write(t.join("gone.txt"), "x").unwrap();
+        commit_all(t, "base");
+        let repo = GitRepo::new(t);
+        let old = repo.head().await.unwrap();
+
+        std::fs::write(t.join("README.md"), "changed").unwrap();
+        std::fs::remove_file(t.join("gone.txt")).unwrap();
+        std::fs::create_dir_all(t.join("config/nodes/vega")).unwrap();
+        std::fs::rename(
+            t.join("config/nodes/charlie/policy.toml"),
+            t.join("config/nodes/vega/policy.toml"),
+        )
+        .unwrap();
+        std::fs::write(t.join("two words.md"), "y").unwrap();
+        commit_all(t, "change");
+        let new = repo.head().await.unwrap();
+        assert_ne!(old, new);
+
+        let mut names = repo.diff_names(&old, &new).await.unwrap();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "README.md",
+                "config/nodes/charlie/policy.toml",
+                "config/nodes/vega/policy.toml",
+                "gone.txt",
+                "two words.md",
+            ]
+        );
+        assert!(repo.diff_names(&new, &new).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn diff_names_rejects_anything_but_object_ids() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_repo(tmp.path());
+        let repo = GitRepo::new(tmp.path());
+        let head = repo.head().await.unwrap();
+        assert!(repo.diff_names("--output=/tmp/x", &head).await.is_err());
+        assert!(repo.diff_names(&head, "HEAD").await.is_err());
+    }
+
+    #[test]
+    fn redact_url_strips_user_information_only() {
+        assert_eq!(
+            redact_url("https://user:s3cret@git.example.com/o/r.git"),
+            "https://git.example.com/o/r.git"
+        );
+        assert_eq!(
+            redact_url("https://tok@git.example.com:3000/o/r.git"),
+            "https://git.example.com:3000/o/r.git"
+        );
+        assert_eq!(
+            redact_url("https://git.example.com/o/a@b.git"),
+            "https://git.example.com/o/a@b.git",
+            "an @ in the path is not user information"
+        );
+        assert_eq!(redact_url("git@host:o/r.git"), "git@host:o/r.git");
+        assert_eq!(redact_url("/srv/state"), "/srv/state");
+    }
+
+    #[test]
+    fn git_auth_debug_shows_nothing() {
+        let auth = GitAuth::token("s3cret-token");
+        let shown = format!("{auth:?}");
+        assert!(!shown.contains("s3cret"), "{shown}");
+        assert!(!auth.header.contains("s3cret"), "the header carries base64");
+    }
+
+    /// The credential reaches git as configuration of the one process: a
+    /// clone carrying it answers `http.extraHeader` with the header, while
+    /// the clone's own `.git/config` never holds it.
+    #[tokio::test]
+    async fn authenticated_clone_keeps_the_token_out_of_the_clone_config() {
+        let tmp = tempfile::tempdir().unwrap();
+        let origin = tmp.path().join("origin");
+        std::fs::create_dir_all(&origin).unwrap();
+        git_sync(&origin, &["init", "-q", "-b", "master"]);
+        git_sync(&origin, &["config", "user.email", "t@example.com"]);
+        git_sync(&origin, &["config", "user.name", "T"]);
+        std::fs::write(origin.join("a"), "1").unwrap();
+        commit_all(&origin, "one");
+
+        let token = "tok-0123456789";
+        let dir = tmp.path().join("clone");
+        let repo = GitRepo::clone_with_auth(
+            origin.to_str().unwrap(),
+            "master",
+            &dir,
+            Some(GitAuth::token(token)),
+        )
+        .await
+        .expect("clone");
+
+        let config = std::fs::read_to_string(dir.join(".git/config")).unwrap();
+        assert!(!config.contains(token), "{config}");
+        assert!(
+            !config.to_ascii_lowercase().contains("extraheader"),
+            "{config}"
+        );
+        let basic = {
+            use base64::Engine as _;
+            base64::engine::general_purpose::STANDARD.encode(format!("hlctrl:{token}"))
+        };
+        assert!(!config.contains(&basic), "{config}");
+
+        // Every command of the handle carries it.
+        let header = repo
+            .run_git(&["config", "--get", "http.extraHeader"])
+            .await
+            .unwrap();
+        assert_eq!(header, format!("Authorization: Basic {basic}"));
+        // A plain handle on the same clone does not.
+        assert!(
+            GitRepo::new(&dir)
+                .run_git(&["config", "--get", "http.extraHeader"])
+                .await
+                .is_err()
+        );
+        repo.pull().await.expect("pull with the credential");
+    }
+
+    #[tokio::test]
+    async fn a_failed_clone_names_the_url_without_its_credentials() {
+        let tmp = tempfile::tempdir().unwrap();
+        let url = "file://user:pa55word@/nonexistent/hlctrl-test-origin";
+        let err = GitRepo::clone_with_auth(
+            url,
+            "master",
+            &tmp.path().join("c"),
+            Some(GitAuth::token("pa55word")),
+        )
+        .await
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(matches!(err, HlError::Git(_)), "{err:?}");
+        assert!(!msg.contains("pa55word"), "{msg}");
+        assert!(
+            msg.contains("file:///nonexistent/hlctrl-test-origin"),
+            "{msg}"
         );
     }
 

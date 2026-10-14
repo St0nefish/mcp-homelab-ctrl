@@ -43,6 +43,7 @@
 //! Every secret this binary consumes accepts a `_FILE` variant naming a file to
 //! read the value from — `HOMELAB_MCP_TOKEN_FILE`,
 //! `HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN_FILE`, `HL_STATE_WEBHOOK_SECRET_FILE`,
+//! `HL_STATE_TOKEN_FILE`,
 //! `HOMELAB_MCP_GITEA_TOKEN_FILE`, and `<VAR>_FILE` for every `HOMELAB_MCP_OAUTH_*` variable (see
 //! [`load_oauth_config`]).  Docker Compose `secrets:` mount files under `/run/secrets/` rather than setting
 //! environment variables, so without this the secrets would have to travel as
@@ -77,6 +78,7 @@ mod ops;
 mod policy;
 mod principal;
 mod prompts;
+mod propagate;
 mod sessions;
 mod store;
 mod webhook;
@@ -117,7 +119,7 @@ use hlctrl_core::{
         observer::FsObserver,
         resolve,
     },
-    git::GitRepo,
+    git::{GitAuth, GitRepo},
     inventory::Inventory,
     logs::LogsQuery,
     priv_client::proto::ops::Holder,
@@ -201,9 +203,14 @@ struct HomelabServer {
     state_guard: Arc<tokio::sync::RwLock<()>>,
     /// Compose scheduler for single-target MCP write ops.
     scheduler: Arc<Scheduler>,
-    /// Per-operation approval policy. Decides, for every tool, whether it
-    /// needs a reason. Approval itself is enforced client-side, not here.
-    policy: Arc<policy::PolicyConfig>,
+    /// Per-operation approval policy (`config/server.toml`). Decides, for
+    /// every tool, whether it needs a reason. Approval itself is enforced
+    /// client-side, not here. Shared with the webhook, which swaps it when a
+    /// push changes the file.
+    policy: policy::SharedPolicy,
+    /// The credential every git command on the state clone carries
+    /// (`HL_STATE_TOKEN`), `None` for a remote that needs none from us.
+    state_auth: Option<GitAuth>,
     /// Deployment overrides of the server instructions and of the tool and
     /// parameter descriptions (`descriptions.rs`), validated at startup.
     /// Applied to `get_info` and to every `tools/list`.
@@ -285,7 +292,7 @@ impl HomelabServer {
     fn new(
         cfg: Config,
         scheduler: Arc<Scheduler>,
-        policy: Arc<policy::PolicyConfig>,
+        policy: policy::SharedPolicy,
         resolver: Option<Arc<OpResolver>>,
         self_identity: Option<SelfIdentity>,
         store: Option<Arc<store::Store>>,
@@ -300,6 +307,7 @@ impl HomelabServer {
             state_guard: Arc::new(tokio::sync::RwLock::new(())),
             scheduler,
             policy,
+            state_auth: None,
             descriptions: Arc::new(descriptions::Descriptions::default()),
             resolver,
             self_identity,
@@ -310,10 +318,22 @@ impl HomelabServer {
         })
     }
 
+    /// The state clone, with the credential every git command on it carries.
+    fn state_git(&self) -> GitRepo {
+        GitRepo::new(&self.cfg.state_root).with_auth(self.state_auth.clone())
+    }
+
     /// This server with `descriptions` as its description overrides (already
     /// validated against the registered tools).
     fn with_descriptions(mut self, descriptions: Arc<descriptions::Descriptions>) -> Self {
         self.descriptions = descriptions;
+        self
+    }
+
+    /// This server with `auth` as the credential of its git commands on the
+    /// state clone.
+    fn with_state_auth(mut self, auth: Option<GitAuth>) -> Self {
+        self.state_auth = auth;
         self
     }
 
@@ -454,7 +474,7 @@ impl HomelabServer {
             Ok(i) => i,
             Err(e) => return json!({"logged": false, "error": e.to_string()}),
         };
-        let git = GitRepo::new(&self.cfg.state_root);
+        let git = self.state_git();
         let params = ChangelogAddParams {
             summary: reason.to_string(),
             nodes: vec![node.to_string()],
@@ -506,7 +526,7 @@ impl HomelabServer {
         project: Option<&str>,
         reason: Option<&str>,
     ) -> Result<(), HlError> {
-        let op_policy = self.policy.for_op(op, project);
+        let op_policy = self.policy.current().for_op(op, project);
 
         if op_policy.require_reason {
             let present = reason.map(|r| !r.trim().is_empty()).unwrap_or(false);
@@ -3085,7 +3105,7 @@ impl HomelabServer {
                         )));
                     }
                 };
-                let git = GitRepo::new(&self.cfg.state_root);
+                let git = self.state_git();
                 let cl_params = ChangelogAddParams {
                     summary: reason.clone(),
                     nodes: vec![target_node.clone()],
@@ -3927,6 +3947,62 @@ fn secret_from_env(var: &str) -> anyhow::Result<Option<String>> {
 }
 
 // ---------------------------------------------------------------------------
+// The state clone
+// ---------------------------------------------------------------------------
+
+/// The credential for the state repo's remote (`_FILE` accepted): a Gitea
+/// access token, sent by git as an HTTP header ([`GitAuth`]).
+const STATE_TOKEN_VAR: &str = "HL_STATE_TOKEN";
+
+/// Clone `url` into `cfg.state_root` when the clone is missing — the path
+/// does not exist or is an empty directory — and `url` is set (non-empty).
+/// A full clone of `cfg.changelog_branch` (`HL_CHANGELOG_BRANCH`): the
+/// server owns the changelog. Anything else is left alone: an existing
+/// clone is the webhook's to update, and a non-empty directory that is not a
+/// clone is reported by `/healthz` (`not_a_git_repo`) rather than
+/// overwritten. A failed clone stops the server.
+async fn bootstrap_state_clone(
+    cfg: &Config,
+    url: Option<String>,
+    auth: Option<GitAuth>,
+) -> anyhow::Result<()> {
+    let root = &cfg.state_root;
+    let missing = match std::fs::read_dir(root) {
+        Ok(mut entries) => entries.next().is_none(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(e) => {
+            return Err(e).with_context(|| format!("cannot read HL_STATE_REPO {}", root.display()));
+        }
+    };
+    if !missing {
+        return Ok(());
+    }
+    // Configured values: surrounding whitespace is noise, blank is unset.
+    let Some(url) = url.map(|u| u.trim().to_string()).filter(|u| !u.is_empty()) else {
+        warn!(
+            path = %root.display(),
+            "the state clone is missing and HL_STATE_URL is not set — the inventory, the \
+             changelog and config/server.toml are unavailable until it exists"
+        );
+        return Ok(());
+    };
+    if let Some(parent) = root.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("cannot create {}", parent.display()))?;
+    }
+    GitRepo::clone_with_auth(&url, &cfg.changelog_branch, root, auth)
+        .await
+        .context("failed to clone the state repo (HL_STATE_URL) into HL_STATE_REPO")?;
+    info!(
+        url = %hlctrl_core::git::redact_url(&url),
+        path = %root.display(),
+        branch = %cfg.changelog_branch,
+        "state repo cloned"
+    );
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // Entry point
 // ---------------------------------------------------------------------------
 
@@ -4034,16 +4110,22 @@ async fn main() -> anyhow::Result<()> {
 
     let scheduler = Arc::new(Scheduler::new(SchedulerConfig::default()));
 
-    // Approval policy: which operations need a reason. Approval itself
-    // (whether a human is prompted before a write runs) is enforced
-    // client-side and has no representation here. Absent a config file the
-    // built-in defaults apply, which reproduce the previously hardcoded
-    // compose/changelog gating.
-    let policy_path = std::env::var("HOMELAB_MCP_POLICY_FILE").ok();
-    let policy = Arc::new(
-        policy::PolicyConfig::load(policy_path.as_deref().map(std::path::Path::new))
-            .map_err(|e| anyhow::anyhow!("failed to load HOMELAB_MCP_POLICY_FILE: {e}"))?,
-    );
+    // The state clone: cloned here when missing, then kept current by the
+    // push webhook. The token, when set, is the credential of every git
+    // command the server runs on it.
+    let state_auth = secret_from_env(STATE_TOKEN_VAR)?.map(|t| GitAuth::token(&t));
+    bootstrap_state_clone(&cfg, std::env::var("HL_STATE_URL").ok(), state_auth.clone()).await?;
+
+    // Approval policy: which operations need a reason, from
+    // `config/server.toml` in the state clone. Approval itself (whether a
+    // human is prompted before a write runs) is enforced client-side and has
+    // no representation here. A file that is absent starts the server on the
+    // built-in defaults (logged); one that does not parse or read stops the
+    // server here, while at run time (a push) it would keep the previous
+    // policy.
+    let policy_path = cfg.state_root.join(policy::SERVER_CONFIG_PATH);
+    let policy = policy::SharedPolicy::load(&policy_path)
+        .with_context(|| format!("failed to load {}", policy_path.display()))?;
 
     // Description overrides: deployment wording for the server instructions
     // and for tool and parameter descriptions. Every key is checked against
@@ -4089,11 +4171,11 @@ async fn main() -> anyhow::Result<()> {
 
     // State for the unauthenticated /healthz route. Built before `cfg` and
     // `resolver` move into `HomelabServer` below.
-    let health_state = Arc::new(health::HealthState::new(
+    let health_state = health::HealthState::new(
         cfg.state_root.clone(),
         resolver.is_some(),
         health::normalize_sha(std::env::var("HLCTRL_MCP_GIT_SHA").ok()),
-    ));
+    );
 
     // Identity of the compose project hosting this server, so compose tools can
     // refuse to act on it. A half-set pair aborts startup rather than silently
@@ -4206,7 +4288,29 @@ async fn main() -> anyhow::Result<()> {
         infra_issues,
     )?
     .with_descriptions(descriptions)
-    .with_audit(audit_log);
+    .with_audit(audit_log)
+    .with_state_auth(state_auth);
+
+    // Applies state-repo pushes (the webhook) and reconciles node policy,
+    // through the server's own runner, guard, policy and audit log.
+    let propagator = propagate::Propagator::new(
+        Arc::clone(&server.cfg),
+        Arc::clone(&server.runner),
+        server.policy.clone(),
+        Arc::clone(&server.state_guard),
+        server.state_git(),
+        server.audit.clone(),
+    );
+    let health_state = Arc::new(health_state.with_last_apply(propagator.last_apply()));
+    // Node policy may have changed while the server was down: reconcile in
+    // the background, without holding up startup.
+    {
+        let propagator = propagator.clone();
+        tokio::spawn(async move {
+            let steps = propagator.reconcile().await;
+            info!(summary = %propagate::summary(&steps), "startup node policy reconcile done");
+        });
+    }
 
     // Webhook config: read env vars BEFORE cloning the server's state_guard.
     let webhook_secret = secret_from_env("HL_STATE_WEBHOOK_SECRET")?;
@@ -4222,9 +4326,8 @@ async fn main() -> anyhow::Result<()> {
 
     let webhook_state = webhook::WebhookState::new(
         webhook_secret.map(|s| s.into_bytes()),
-        server.cfg.state_root.clone(),
         webhook_branch,
-        Arc::clone(&server.state_guard),
+        propagator,
     );
 
     // Count registered tools for logging.
@@ -4754,12 +4857,10 @@ mod tests {
             true,
             Some("abc1234".to_string()),
         ));
-        let webhook_state = webhook::WebhookState::new(
-            None,
-            state_root.to_path_buf(),
-            "master".to_string(),
-            Arc::new(tokio::sync::RwLock::new(())),
-        );
+        let runner: Arc<dyn SshRunner> = Arc::new(MockSshRunner::new(vec![]));
+        let server = test_server(state_root, runner);
+        let webhook_state =
+            webhook::WebhookState::new(None, "master".to_string(), test_propagator(&server));
         health::router(health_state).merge(webhook_router(webhook_state))
     }
 
@@ -4856,6 +4957,7 @@ mod tests {
                 "version": env!("CARGO_PKG_VERSION"),
                 "sha": "abc1234",
                 "checks": {"state_repo": "ok", "secret_backend": "configured"},
+                "last_apply": null,
             })
         );
 
@@ -6364,7 +6466,8 @@ mod tests {
             runner,
             state_guard: Arc::new(tokio::sync::RwLock::new(())),
             scheduler: Arc::new(Scheduler::new(SchedulerConfig::default())),
-            policy: Arc::new(policy::PolicyConfig::defaults()),
+            policy: policy::SharedPolicy::new(policy::PolicyConfig::defaults()),
+            state_auth: None,
             descriptions: Arc::new(descriptions::Descriptions::default()),
             // No secret backend in unit tests: `homelab_secret_set` is the
             // only consumer and it fails closed, which is what the tests
@@ -6376,6 +6479,18 @@ mod tests {
             infra_issues: None,
             sessions: sessions::GrantSessions::default(),
         }
+    }
+
+    /// The propagator `main` builds for `server`.
+    fn test_propagator(server: &HomelabServer) -> propagate::Propagator {
+        propagate::Propagator::new(
+            Arc::clone(&server.cfg),
+            Arc::clone(&server.runner),
+            server.policy.clone(),
+            Arc::clone(&server.state_guard),
+            server.state_git(),
+            server.audit.clone(),
+        )
     }
 
     fn zfs_node_yaml(name: &str, host: &str) -> String {
@@ -6835,26 +6950,28 @@ mod tests {
     /// answer: for refusals made before the node is ever contacted.
     fn destroy_server(
         responses: Vec<Result<SshOutput, hlctrl_core::SshError>>,
-        policy_yaml: Option<&str>,
+        policy_toml: Option<&str>,
     ) -> (tempfile::TempDir, Arc<MockSshRunner>, HomelabServer) {
         let mock = Arc::new(MockSshRunner::new(responses));
-        let (dir, server) = destroy_server_on(Arc::clone(&mock) as Arc<dyn SshRunner>, policy_yaml);
+        let (dir, server) = destroy_server_on(Arc::clone(&mock) as Arc<dyn SshRunner>, policy_toml);
         (dir, mock, server)
     }
 
     /// A server over one ZFS node, `charlie`, reached through `runner`.
     fn destroy_server_on(
         runner: Arc<dyn SshRunner>,
-        policy_yaml: Option<&str>,
+        policy_toml: Option<&str>,
     ) -> (tempfile::TempDir, HomelabServer) {
         let dir = tempfile::tempdir().expect("tempdir");
         write_inventory(
             dir.path(),
             &format!("nodes:\n{}", zfs_node_yaml("charlie", "charlie-host")),
         );
-        let mut server = test_server(dir.path(), runner);
-        if let Some(y) = policy_yaml {
-            server.policy = Arc::new(policy::PolicyConfig::from_yaml(y).expect("policy"));
+        let server = test_server(dir.path(), runner);
+        if let Some(t) = policy_toml {
+            server
+                .policy
+                .replace(policy::PolicyConfig::from_toml(t).expect("policy"));
         }
         (dir, server)
     }
@@ -6920,7 +7037,7 @@ mod tests {
     async fn destroy_policy_can_require_a_reason_before_any_ssh_call() {
         let (_dir, mock, server) = destroy_server(
             vec![],
-            Some("ops:\n  dataset.destroy:\n    require_reason: true\n"),
+            Some("[ops.\"dataset.destroy\"]\nrequire_reason = true\n"),
         );
         let Json(out) = server
             .homelab_dataset_destroy(Parameters(destroy_params("tank/a")))
@@ -8115,9 +8232,9 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let runner: Arc<dyn SshRunner> = Arc::new(MockSshRunner::new(vec![]));
         let mut server = test_server(dir.path(), runner);
-        server.policy = Arc::new(
-            policy::PolicyConfig::from_yaml(r#"{"ops":{"file.write":{"require_reason":true}}}"#)
-                .expect("valid policy json"),
+        server.policy = policy::SharedPolicy::new(
+            policy::PolicyConfig::from_toml("[ops.\"file.write\"]\nrequire_reason = true\n")
+                .expect("valid policy"),
         );
 
         let err = server
@@ -8547,9 +8664,10 @@ nodes:
             let Some(mut n) = FileNode::writable(layout, "") else {
                 return;
             };
-            n.server.policy = Arc::new(
-                policy::PolicyConfig::from_yaml(
-                    "ops:\n  file.remove:\n    require_reason: true\n  dir.remove:\n    require_reason: true\n",
+            n.server.policy = policy::SharedPolicy::new(
+                policy::PolicyConfig::from_toml(
+                    "[ops.\"file.remove\"]\nrequire_reason = true\n\
+                     [ops.\"dir.remove\"]\nrequire_reason = true\n",
                 )
                 .unwrap(),
             );
@@ -8920,9 +9038,10 @@ nodes:
         async fn dataset_tools_honour_the_require_reason_policy() {
             let h = app_node(&["pool/*"]);
             let (_dir, mut server) = zfs_server(&h);
-            server.policy = Arc::new(
-                policy::PolicyConfig::from_yaml(
-                    "ops:\n  dataset.rollback:\n    require_reason: true\n  snapshot.destroy:\n    require_reason: true\n",
+            server.policy = policy::SharedPolicy::new(
+                policy::PolicyConfig::from_toml(
+                    "[ops.\"dataset.rollback\"]\nrequire_reason = true\n\
+                     [ops.\"snapshot.destroy\"]\nrequire_reason = true\n",
                 )
                 .unwrap(),
             );
@@ -10391,10 +10510,9 @@ nodes:
                 compose_row("jellyfin", "web"),
             ];
             let (_d, mut server, h) = server_with(rows);
-            server.policy = Arc::new(
-                policy::PolicyConfig::from_yaml(
-                    "projects:\n  jellyfin:\n    ops:\n      compose.restart:\n        \
-                     require_reason: true\n",
+            server.policy = policy::SharedPolicy::new(
+                policy::PolicyConfig::from_toml(
+                    "[projects.jellyfin.ops.\"compose.restart\"]\nrequire_reason = true\n",
                 )
                 .unwrap(),
             );
@@ -10420,10 +10538,9 @@ nodes:
             ) else {
                 return;
             };
-            n.server.policy = Arc::new(
-                policy::PolicyConfig::from_yaml(
-                    "projects:\n  myapp:\n    ops:\n      file.read:\n        \
-                     require_reason: true\n",
+            n.server.policy = policy::SharedPolicy::new(
+                policy::PolicyConfig::from_toml(
+                    "[projects.myapp.ops.\"file.read\"]\nrequire_reason = true\n",
                 )
                 .unwrap(),
             );

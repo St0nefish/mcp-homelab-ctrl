@@ -11,9 +11,11 @@
 //! (liveness semantics). Anything worth knowing about *configuration* — a
 //! missing state repo, 1Password not wired up — is reported in the body via
 //! `status: "degraded"` and the `checks` object, never via a non-200 status.
-//! An unauthenticated caller only ever learns the version, the build SHA, and
-//! whether the state repo and secret backend look sane; nothing path-shaped or
-//! secret-shaped is in the response.
+//! An unauthenticated caller only ever learns the version, the build SHA,
+//! whether the state repo and secret backend look sane, and the outcome of
+//! the last state-repo apply (heads, actions, node names, error codes — never
+//! an error's message); nothing path-shaped or secret-shaped is in the
+//! response.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -21,12 +23,15 @@ use std::sync::Arc;
 use axum::routing::get;
 use serde::Serialize;
 
+use crate::propagate::{ApplyReport, LastApply};
+
 /// State behind `/healthz`, built once at startup from `Config` and the
 /// resolved secret backend, and shared as `Arc` across requests.
 pub struct HealthState {
     state_root: PathBuf,
     secret_backend_configured: bool,
     sha: Option<String>,
+    last_apply: LastApply,
 }
 
 impl HealthState {
@@ -35,7 +40,14 @@ impl HealthState {
             state_root,
             secret_backend_configured,
             sha,
+            last_apply: LastApply::default(),
         }
+    }
+
+    /// Report `last_apply`, the webhook's last apply, as `last_apply`.
+    pub fn with_last_apply(mut self, last_apply: LastApply) -> Self {
+        self.last_apply = last_apply;
+        self
     }
 }
 
@@ -94,6 +106,10 @@ pub struct HealthResponse {
     pub version: &'static str,
     pub sha: Option<String>,
     pub checks: HealthChecks,
+    /// The webhook's last apply (`propagate.rs`), `null` before the first.
+    /// It never changes `status`: a failed apply leaves the previous
+    /// configuration in force, which is still a serving configuration.
+    pub last_apply: Option<ApplyReport>,
 }
 
 // ---------------------------------------------------------------------------
@@ -155,6 +171,7 @@ async fn build_response(state: &HealthState) -> HealthResponse {
             state_repo,
             secret_backend,
         },
+        last_apply: state.last_apply.get(),
     }
 }
 
@@ -360,8 +377,50 @@ mod tests {
                 "version": env!("CARGO_PKG_VERSION"),
                 "sha": "abc1234",
                 "checks": {"state_repo": "ok", "secret_backend": "configured"},
+                "last_apply": null,
             })
         );
+    }
+
+    /// The last apply is served with its error codes but without any
+    /// error's message, and a failed apply does not degrade `status`.
+    #[tokio::test]
+    async fn last_apply_is_served_without_error_detail() {
+        use crate::propagate::{ApplyReport, Outcome, StepReport};
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(dir.path().join(".git")).expect("mkdir .git");
+        let last = LastApply::default();
+        last.set_for_test(ApplyReport {
+            delivery: "d-1".into(),
+            at: chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
+            old_head: Some("aaa".into()),
+            new_head: Some("bbb".into()),
+            outcome: Outcome::Failed,
+            actions: vec![StepReport {
+                action: "server_config",
+                target: None,
+                outcome: Outcome::Failed,
+                digest: None,
+                error: Some("parse".into()),
+                detail: Some("/srv/state/config/server.toml: secret detail".into()),
+            }],
+        });
+        let state = HealthState::new(dir.path().to_path_buf(), true, None).with_last_apply(last);
+        let body = serde_json::to_value(build_response(&state).await).expect("serialize");
+        assert_eq!(body["status"], "ok");
+        assert_eq!(
+            body["last_apply"],
+            serde_json::json!({
+                "delivery": "d-1",
+                "at": "2023-11-14T22:13:20Z",
+                "old_head": "aaa",
+                "new_head": "bbb",
+                "outcome": "failed",
+                "actions": [{"action": "server_config", "target": null,
+                             "outcome": "failed", "error": "parse"}],
+            })
+        );
+        assert!(!body.to_string().contains("secret detail"));
     }
 
     #[tokio::test]
@@ -376,6 +435,7 @@ mod tests {
                 "version": env!("CARGO_PKG_VERSION"),
                 "sha": null,
                 "checks": {"state_repo": "not_a_git_repo", "secret_backend": "absent"},
+                "last_apply": null,
             })
         );
     }

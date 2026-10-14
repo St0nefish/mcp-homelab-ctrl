@@ -36,6 +36,8 @@ hex           = { workspace = true }
 similar       = { workspace = true }
 toml          = { workspace = true }
 zeroize       = { workspace = true }
+# The `Authorization: Basic` header of an authenticated state-repo clone (`git::GitAuth`).
+base64        = { workspace = true }
 rumdl         = { workspace = true }
 tempfile      = { workspace = true }
 saphyr-parser = { workspace = true }
@@ -46,7 +48,6 @@ argon2        = { version = "0.6", features = ["zeroize"] }
 hlctrl-test-harness = { workspace = true }
 # The helper's server loop, run in-process by tests/priv_client.rs.
 hlctrl-priv = { workspace = true, features = ["server"] }
-base64     = { workspace = true }
 insta      = { workspace = true }
 proptest   = "1"
 tokio      = { workspace = true, features = ["rt-multi-thread", "macros"] }

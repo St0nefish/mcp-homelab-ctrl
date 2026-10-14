@@ -56,6 +56,30 @@ pub(crate) fn write_script(path: &std::path::Path, body: &str) {
     assert!(status.success(), "writing {path:?} failed: {status}");
 }
 
+/// Run `git <args>` in `dir` to build a test fixture (a temp origin, a
+/// clone), with no system or global configuration and a fixed identity;
+/// panics with git's stderr on failure. Not an operation's child.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "a test fixture builder, not an operation's child"
+)]
+pub(crate) fn git_fixture(git: &str, dir: &std::path::Path, args: &[&str]) {
+    let out = std::process::Command::new(git)
+        .current_dir(dir)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+        .args(["-c", "init.defaultBranch=master"])
+        .args(args)
+        .output()
+        .expect("run git");
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 /// A started child the test holds; dropping it kills the group and reaps.
 pub(crate) struct Held(Running);
 

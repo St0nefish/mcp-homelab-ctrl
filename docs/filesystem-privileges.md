@@ -51,7 +51,8 @@ module and the Ansible role install exactly these.
 - **Service.** Runs `hlctrl-priv serve` as root with the connection as stdin and stdout and
   the journal as stderr. Hardening is `NoNewPrivileges=yes`, a seccomp filter
   (`@system-service @mount`, minus `@clock @cpu-emulation @debug @module @obsolete @raw-io
-  @reboot @swap`, errno `EPERM`) and `RestrictAddressFamilies=AF_UNIX`.
+  @reboot @swap`, errno `EPERM`) and `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6`
+  (`policy.sync` runs `git fetch` over the network).
 - **No mount namespace.** The unit carries none of `ProtectSystem`, `ProtectHome`,
   `PrivateTmp`, `PrivateDevices`, `PrivateMounts`, `ProtectKernel*`, `ProtectControlGroups`,
   `ProtectProc`, `ProcSubset`, `ReadOnlyPaths`, `ReadWritePaths`, `InaccessiblePaths`,
@@ -62,8 +63,9 @@ module and the Ansible role install exactly these.
   changed unit applies to the next connection (`X-StopIfChanged=false`,
   `X-RestartIfChanged=false`), so a reconfiguration does not kill a `zfs` or `docker` child
   mid-operation.
-- **`AF_UNIX` is enough.** The docker CLI talks to dockerd over its unix socket; image
-  manifest checks run on the controller. `zfs create`, `share` and `unshare` (which run
+- **Address families.** `AF_UNIX` serves everything but `policy.sync`: the docker CLI talks
+  to dockerd over its unix socket; image manifest checks run on the controller. `AF_INET`
+  and `AF_INET6` are only for the `git fetch` of `policy.sync`. `zfs create`, `share` and `unshare` (which run
   `exportfs`) were exercised under the filter in the Ubuntu 24.04 VM suite.
 
 ### 2.3 Run-time directories
@@ -110,6 +112,20 @@ other peer with `unauthorized`, when:
 `hlctrl-priv check-policy <file>` runs the file checks and the policy validation without a
 running node (the packagings use it at build and install time, with `--no-owner-check`).
 
+**Clone mode.** With the Ansible role's `hlctrl_priv_state_repo_url`, the file is
+`<hlctrl_priv_state_dir>/config/nodes/<host>/policy.toml` in a root-owned clone of the state
+repo, named by `HLCTRL_POLICY_PATH`. The clone is shallow (`--depth 1`) and sparse (that
+directory only), so the node never holds the changelog or other nodes' policy; it is
+root-owned, mode 0755, and the same ownership rules apply to every directory above the
+file. The helper updates it itself on `policy.sync`: it runs `git` (`fetch --depth=1`, then
+`cat-file blob FETCH_HEAD:<policy path>` to validate the fetched policy, then, only if it
+passed, `reset --hard FETCH_HEAD`; fixed argv, cleared environment) in the clone with the read-only
+credentials file `/root/.config/git/credentials-hlctrl-state` (root-owned, mode 0600 or
+0400, placed by the operator, passed per command and never stored in the clone). The fetch
+needs the network, so the unit allows `AF_INET` and `AF_INET6` as well as `AF_UNIX`. A
+fetched file that fails validation is never applied: the work tree and the live policy are
+left as they were.
+
 ### 2.5 Sysctl
 
 `fs.protected_hardlinks=1`. It stops an unprivileged account on the node from hardlinking a
@@ -140,6 +156,7 @@ policy; the first candidate that passes the trust check is used.
 | `zpool` | `/usr/sbin/zpool`, `/sbin/zpool` | `/run/current-system/sw/bin/zpool` |
 | `btrfs` | `/usr/bin/btrfs`, `/bin/btrfs`, `/usr/sbin/btrfs` | `/run/current-system/sw/bin/btrfs` |
 | `docker` | `/usr/bin/docker` | `/run/current-system/sw/bin/docker` |
+| `git` | `/usr/bin/git` | `/run/current-system/sw/bin/git` |
 
 The platform is `nixos` when `/etc/NIXOS` exists, otherwise `debian`. The trust check: a
 root-owned, non-group/other-writable regular executable whose every ancestor directory is

@@ -19,6 +19,8 @@ tokio        = { workspace = true }
 serde        = { workspace = true }
 serde_json   = { workspace = true }
 serde_yaml_ng = { workspace = true }
+# `config/server.toml`, the server's policy in the state clone.
+toml         = { workspace = true }
 anyhow       = { workspace = true }
 tracing      = { workspace = true }
 tracing-subscriber = { workspace = true }
