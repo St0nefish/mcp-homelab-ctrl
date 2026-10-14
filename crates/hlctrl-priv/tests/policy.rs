@@ -7,13 +7,17 @@
     reason = "test fixtures are built with plain paths in a tempdir"
 )]
 
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 
 use hlctrl_priv::fsops::accounts::AccountDb;
 use hlctrl_priv::lock::LockDirs;
-use hlctrl_priv::policy::load::{DirProblem, LoadConfig, LoadError, load, parse_policy};
+use hlctrl_priv::policy::load::{
+    DirProblem, LoadConfig, LoadError, load, parse_policy, policy_ancestors,
+};
 use hlctrl_priv::policy::{FORBIDDEN_ROOTS, PolicyError};
 use hlctrl_priv::server::{PolicyLoadError, PolicySource, peer_cred};
 use proptest::prelude::*;
@@ -153,6 +157,172 @@ fn production_config_points_at_the_system_paths() {
         Some("/proc/sys/fs/protected_hardlinks")
     );
     assert_eq!(p.lock_dirs, Some(LockDirs::system()));
+}
+
+// ---------------------------------------------------------------------------
+// HLCTRL_POLICY_PATH
+// ---------------------------------------------------------------------------
+
+#[test]
+fn an_unset_policy_path_variable_keeps_the_production_layout() {
+    assert_eq!(
+        LoadConfig::from_env_value(None).unwrap(),
+        LoadConfig::production()
+    );
+}
+
+#[test]
+fn a_policy_path_override_guards_every_ancestor_up_to_the_root() {
+    let p = LoadConfig::from_env_value(Some(OsStr::new(
+        "/var/lib/hlctrl-state/config/nodes/charlie/policy.toml",
+    )))
+    .unwrap();
+    assert_eq!(
+        p.policy_path,
+        "/var/lib/hlctrl-state/config/nodes/charlie/policy.toml"
+    );
+    assert_eq!(
+        p.policy_dirs,
+        [
+            "/var/lib/hlctrl-state/config/nodes/charlie",
+            "/var/lib/hlctrl-state/config/nodes",
+            "/var/lib/hlctrl-state/config",
+            "/var/lib/hlctrl-state",
+            "/var/lib",
+            "/var",
+            "/",
+        ]
+    );
+    let rest = LoadConfig {
+        policy_path: p.policy_path.clone(),
+        policy_dirs: p.policy_dirs.clone(),
+        ..LoadConfig::production()
+    };
+    assert_eq!(p, rest, "only the path and its directories move");
+    assert_eq!(policy_ancestors("/policy.toml").unwrap(), ["/"]);
+}
+
+#[test]
+fn a_policy_path_override_must_be_absolute_and_normalized() {
+    for bad in [
+        "",
+        "policy.toml",
+        "etc/hlctrl/policy.toml",
+        "./policy.toml",
+        "/",
+        "/etc/hlctrl/",
+        "/etc//hlctrl/policy.toml",
+        "/etc/./hlctrl/policy.toml",
+        "/etc/../etc/hlctrl/policy.toml",
+    ] {
+        assert!(
+            matches!(
+                LoadConfig::from_env_value(Some(OsStr::new(bad))),
+                Err(LoadError::PolicyPath { .. })
+            ),
+            "{bad:?}"
+        );
+    }
+    let not_utf8 = OsStr::from_bytes(b"/etc/\xff/policy.toml");
+    assert!(matches!(
+        LoadConfig::from_env_value(Some(not_utf8)),
+        Err(LoadError::PolicyPath { .. })
+    ));
+}
+
+impl Fx {
+    /// The fixture's policy moved to `var/lib/state/config/nodes/n/policy.toml`
+    /// with [`LoadConfig::with_policy_path`]: every ancestor is guarded,
+    /// including those above the tempdir.
+    fn moved(&self) -> LoadConfig {
+        let dir = self.path("var/lib/state/config/nodes/n");
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o755)
+            .create(&dir)
+            .unwrap();
+        let file = dir.join("policy.toml");
+        std::fs::write(&file, self.good_policy()).unwrap();
+        chmod(&file, 0o644);
+        self.cfg
+            .clone()
+            .with_policy_path(file.to_str().unwrap())
+            .unwrap()
+    }
+
+    /// `cfg` with the guarded directories cut to those inside the tempdir,
+    /// which the test's uid owns.
+    fn inside_tempdir(&self, mut cfg: LoadConfig) -> LoadConfig {
+        let top = self.root.path().to_str().unwrap();
+        cfg.policy_dirs
+            .retain(|d| d.as_str() == top || d.starts_with(&format!("{top}/")));
+        cfg
+    }
+}
+
+#[test]
+fn an_overridden_policy_path_is_read_and_its_ancestors_checked() {
+    let Some(fx) = Fx::new() else { return };
+    let cfg = fx.moved();
+    // Every directory up to the tempdir passes; one above it (at the latest
+    // `/`, owned by root) is refused, so the chain reaches past the tempdir.
+    let e = load(&cfg).unwrap_err();
+    assert!(
+        matches!(
+            &e,
+            LoadError::PolicyDir { path, reason: DirProblem::WrongOwner { .. } | DirProblem::Writable { .. } }
+                if fx.root.path().starts_with(path) && Path::new(path) != fx.root.path()
+        ),
+        "{e}"
+    );
+    // The file read is the moved one: the default location is gone.
+    std::fs::remove_file(fx.path("etc/hlctrl/policy.toml")).unwrap();
+    if !on_tmpfs(&fx) {
+        return;
+    }
+    let loaded = load(&fx.inside_tempdir(cfg)).unwrap();
+    assert_eq!(loaded.policy.peer_uid(), 1000);
+}
+
+#[test]
+fn a_group_writable_ancestor_of_an_overridden_policy_path_is_refused() {
+    let Some(fx) = Fx::new() else { return };
+    let cfg = fx.moved();
+    chmod(&fx.path("var/lib"), 0o775);
+    let e = load(&cfg).unwrap_err();
+    let expected = fx.path("var/lib").to_str().unwrap().to_string();
+    assert!(
+        matches!(
+            &e,
+            LoadError::PolicyDir { path, reason: DirProblem::Writable { mode: 0o775 } }
+                if *path == expected
+        ),
+        "{e}"
+    );
+}
+
+#[test]
+fn a_root_containing_the_policy_file_is_refused() {
+    let Some(fx) = Fx::new() else { return };
+    let cfg = fx.inside_tempdir(fx.moved());
+    let var = fx.path("var");
+    let text = format!(
+        "version = 1\npeer_uid = 1000\n\n[roots.var]\npath = \"{}\"\n",
+        var.display()
+    );
+    let file = fx.path("var/lib/state/config/nodes/n/policy.toml");
+    std::fs::write(&file, text).unwrap();
+    let e = load(&cfg).unwrap_err();
+    assert!(
+        matches!(&e, LoadError::RootReachesPolicy { name, .. } if name.as_str() == "var"),
+        "{e}"
+    );
+    // A root beside the clone is fine as far as this check goes.
+    std::fs::write(&file, fx.good_policy()).unwrap();
+    assert!(!matches!(
+        load(&cfg),
+        Err(LoadError::RootReachesPolicy { .. })
+    ));
 }
 
 // ---------------------------------------------------------------------------

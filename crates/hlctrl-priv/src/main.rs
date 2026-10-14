@@ -15,7 +15,9 @@ use std::sync::Arc;
 
 use hlctrl_priv::lock::{LockDirs, Locker};
 use hlctrl_priv::ops::{Runtime, RuntimePolicySource, register_all};
-use hlctrl_priv::policy::load::{CheckOpts, FailedPolicySource, LoadConfig, check, load};
+use hlctrl_priv::policy::load::{
+    CheckOpts, FailedPolicySource, LoadConfig, POLICY_PATH_ENV, check, load,
+};
 use hlctrl_priv::proto::version::BUILD_VERSION;
 use hlctrl_priv::proto::{HELPER_SOCKET_PATH, RELAY_EXIT_UNAVAILABLE};
 use hlctrl_priv::relay::{self, RelayError};
@@ -38,6 +40,10 @@ every root is an existing directory reached without a symlink.
   --no-host-check   skip only the peer_uid-in-/etc/passwd check and the roots-exist
                     check; the file and policy validation still apply
 exit status: 0 valid, 1 refused (the typed error is printed), 2 usage
+
+serve reads the policy from /etc/hlctrl/policy.toml, or from the absolute path in
+HLCTRL_POLICY_PATH; every directory above that file must be root-owned and not
+group- or other-writable.
 
 relay copies stdin/stdout to and from /run/hlctrl-priv.sock until the helper
 closes it. It takes no arguments and reads nothing from the environment.
@@ -149,14 +155,23 @@ fn serve() -> ExitCode {
     // Every handler that locks takes a clone of `locker` (§9).
     // The platform and the programs are probed once per process (§6.5).
     let host = ProbedHost::probe();
-    let config = LoadConfig::production();
+    // A bad HLCTRL_POLICY_PATH refuses every call, like any other load failure.
+    let (config, path_error) =
+        match LoadConfig::from_env_value(std::env::var_os(POLICY_PATH_ENV).as_deref()) {
+            Ok(config) => (config, None),
+            Err(e) => (LoadConfig::production(), Some(e)),
+        };
     let locker = Locker::new(config.lock_dirs.clone().unwrap_or_else(LockDirs::system));
     let mut dispatcher = Dispatcher::new();
     hlctrl_priv::lock::register(&mut dispatcher, &locker);
     // The policy is loaded once per process (§3.5). A load failure leaves
     // the file ops unregistered and the server refusing every call with the
     // cause (§5.4); later segments register their ops on the same runtime.
-    let policy: Box<dyn PolicySource> = match load(&config) {
+    let loaded = match path_error {
+        Some(e) => Err(e),
+        None => load(&config),
+    };
+    let policy: Box<dyn PolicySource> = match loaded {
         Ok(loaded) => {
             let rt = Arc::new(Runtime::new(
                 loaded,

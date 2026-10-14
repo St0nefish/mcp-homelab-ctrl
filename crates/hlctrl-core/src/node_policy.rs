@@ -25,7 +25,8 @@ use crate::files::redact::RedactSpec;
 use crate::fs::guard::{Namespace, PathGuard, PatternError};
 use crate::fs::path::NormPath;
 
-/// Where the node policy lives on a node; named in errors that tell an
+/// Where the node policy lives on a node by default (a node's helper may read
+/// it from elsewhere via `HLCTRL_POLICY_PATH`); named in errors that tell an
 /// operator where a setting moved to.
 pub const NODE_POLICY_PATH: &str = "/etc/hlctrl/policy.toml";
 

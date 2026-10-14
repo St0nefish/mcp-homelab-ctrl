@@ -61,6 +61,22 @@
         # `hlctrl-priv X.Y.Z`; empty when the binary is missing or does not run.
         hlctrl_update_installed: "{{ (hlctrl_update_before.stdout | trim).split() | last | default('') if hlctrl_update_before.rc == 0 else '' }}"
 
+    # The policy the helper reads: HLCTRL_POLICY_PATH from the role's drop-in when it
+    # installed one (state repo mode), else /etc/hlctrl/policy.toml.
+    - name: Read the helper's policy path drop-in
+      ansible.builtin.slurp:
+        src: /etc/systemd/system/hlctrl-priv@.service.d/20-policy-path.conf
+      register: hlctrl_update_policy_dropin
+      failed_when: false
+
+    - name: Work out the installed policy path
+      ansible.builtin.set_fact:
+        hlctrl_update_policy_path: >-
+          {{ ((hlctrl_update_policy_dropin.content | b64decode).splitlines()
+              | select('match', 'Environment=HLCTRL_POLICY_PATH=/')
+              | map('replace', 'Environment=HLCTRL_POLICY_PATH=', '') | first)
+             if hlctrl_update_policy_dropin.content is defined else '/etc/hlctrl/policy.toml' }}
+
     - name: Replace the binary
       when: hlctrl_update_installed != hlctrl_priv_version
       block:
@@ -96,7 +112,7 @@
         # The helper's own startup validation of the installed policy, host checks
         # included: the same gate the role puts on a new policy.
         - name: Validate the installed policy with the downloaded binary
-          ansible.builtin.command: "{{ hlctrl_update_new_path }} check-policy /etc/hlctrl/policy.toml"
+          ansible.builtin.command: "{{ hlctrl_update_new_path }} check-policy {{ hlctrl_update_policy_path }}"
           changed_when: false
           check_mode: false
           when: not ansible_check_mode
