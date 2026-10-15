@@ -8,8 +8,8 @@
 # Needs the 1Password CLI (`op`) signed in, as deploy.yml does. The version, when not
 # given, is the highest X.Y.Z of the generic package hlctrl-priv in the Gitea registry.
 # --no-become-pass skips the sudo password prompt, for nodes with passwordless sudo.
-# The inventory is HLCTRL_ANSIBLE_INVENTORY, default $(hlctrl state path)/config/ansible/inventory
-# (homelab-state).
+# The inventory is HLCTRL_ANSIBLE_INVENTORY, default $(hlctrl config path)/ansible/inventory
+# (homelab-ctrl-config).
 set -euo pipefail
 shopt -s inherit_errexit
 
@@ -94,10 +94,10 @@ if ! [[ "${version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
 fi
 
 if [ -z "${inventory}" ]; then
-  inventory="$(hlctrl state path)/config/ansible/inventory"
+  inventory="$(hlctrl config path)/ansible/inventory"
 fi
 [ -d "${inventory}" ] || {
-  echo "ansible inventory not found: ${inventory} (set HLCTRL_ANSIBLE_INVENTORY or clone homelab-state)" >&2
+  echo "ansible inventory not found: ${inventory} (set HLCTRL_ANSIBLE_INVENTORY or run hlctrl config sync)" >&2
   exit 1
 }
 

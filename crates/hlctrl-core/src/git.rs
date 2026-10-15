@@ -1,4 +1,4 @@
-//! Local git operations on the state-repo working tree.
+//! Local git operations on the state and config clones.
 //!
 //! All operations shell out to the system `git` binary via `tokio::process::Command`
 //! using `git -C <dir> ...` so the struct can be constructed for any directory
@@ -247,7 +247,7 @@ pub fn validate_object_id(oid: &str) -> Result<()> {
 /// token alone and ignores the user name, so it is fixed.
 const TOKEN_BASIC_USER: &str = "hlctrl";
 
-/// An HTTP credential for the state repo's remote, passed to each git
+/// An HTTP credential for a clone's remote, passed to each git
 /// command through the environment and never anywhere else.
 ///
 /// git reads `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_<n>` / `GIT_CONFIG_VALUE_<n>`
@@ -719,6 +719,50 @@ impl GitRepo {
     /// Returns the name of the current branch via `git rev-parse --abbrev-ref HEAD`.
     pub async fn current_branch(&self) -> Result<String> {
         self.run_git(&["rev-parse", "--abbrev-ref", "HEAD"]).await
+    }
+}
+
+/// A clone this codebase only ever reads and fast-forwards: the
+/// `homelab-ctrl-config` clone. It offers the commands the config apply
+/// needs — [`clone_with_auth`](Self::clone_with_auth), [`pull`](Self::pull),
+/// [`head`](Self::head), [`diff_names`](Self::diff_names) — and no way to
+/// commit or push: there is no method that writes to its remote, and the
+/// wrapped [`GitRepo`] is private. The remote credential it carries is a
+/// read-only token; this type is the code-side half of that boundary.
+#[derive(Debug, Clone)]
+pub struct ReadOnlyClone(GitRepo);
+
+impl ReadOnlyClone {
+    /// A handle to the clone at `dir`, carrying `auth` on every command.
+    pub fn new(dir: impl Into<PathBuf>, auth: Option<GitAuth>) -> Self {
+        Self(GitRepo::new(dir).with_auth(auth))
+    }
+
+    /// [`GitRepo::clone_with_auth`], returning a read-only handle.
+    pub async fn clone_with_auth(
+        url: &str,
+        branch: &str,
+        dir: &std::path::Path,
+        auth: Option<GitAuth>,
+    ) -> Result<Self> {
+        GitRepo::clone_with_auth(url, branch, dir, auth)
+            .await
+            .map(Self)
+    }
+
+    /// [`GitRepo::pull`]: fast-forward only.
+    pub async fn pull(&self) -> std::result::Result<(), PullError> {
+        self.0.pull().await
+    }
+
+    /// [`GitRepo::head`].
+    pub async fn head(&self) -> Result<String> {
+        self.0.head().await
+    }
+
+    /// [`GitRepo::diff_names`].
+    pub async fn diff_names(&self, old: &str, new: &str) -> Result<Vec<String>> {
+        self.0.diff_names(old, new).await
     }
 }
 
@@ -1318,8 +1362,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         init_repo(tmp.path());
         let t = tmp.path();
-        std::fs::create_dir_all(t.join("config/nodes/charlie")).unwrap();
-        std::fs::write(t.join("config/nodes/charlie/policy.toml"), "a").unwrap();
+        std::fs::create_dir_all(t.join("nodes/charlie")).unwrap();
+        std::fs::write(t.join("nodes/charlie/policy.toml"), "a").unwrap();
         std::fs::write(t.join("gone.txt"), "x").unwrap();
         commit_all(t, "base");
         let repo = GitRepo::new(t);
@@ -1327,10 +1371,10 @@ mod tests {
 
         std::fs::write(t.join("README.md"), "changed").unwrap();
         std::fs::remove_file(t.join("gone.txt")).unwrap();
-        std::fs::create_dir_all(t.join("config/nodes/vega")).unwrap();
+        std::fs::create_dir_all(t.join("nodes/vega")).unwrap();
         std::fs::rename(
-            t.join("config/nodes/charlie/policy.toml"),
-            t.join("config/nodes/vega/policy.toml"),
+            t.join("nodes/charlie/policy.toml"),
+            t.join("nodes/vega/policy.toml"),
         )
         .unwrap();
         std::fs::write(t.join("two words.md"), "y").unwrap();
@@ -1344,9 +1388,9 @@ mod tests {
             names,
             [
                 "README.md",
-                "config/nodes/charlie/policy.toml",
-                "config/nodes/vega/policy.toml",
                 "gone.txt",
+                "nodes/charlie/policy.toml",
+                "nodes/vega/policy.toml",
                 "two words.md",
             ]
         );

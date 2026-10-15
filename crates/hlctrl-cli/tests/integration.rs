@@ -1,15 +1,18 @@
 //! Integration tests for the `hlctrl` binary.
 //!
-//! These tests require a live homelab environment (real SSH connectivity) and the
-//! `homelab-state` state repository. They are all marked `#[ignore]` and must be
-//! run explicitly:
+//! These tests require a live homelab environment (real SSH connectivity), the
+//! `homelab-state` repository (changelog) and the `homelab-ctrl-config`
+//! repository (inventory). They are all marked `#[ignore]` and must be run
+//! explicitly:
 //!
 //! ```text
-//! HL_STATE_REPO=/path/to/homelab-state cargo test -p hlctrl-cli --test integration -- --ignored
+//! HL_STATE_REPO=/path/to/homelab-state HL_CONFIG_REPO=/path/to/homelab-ctrl-config \
+//!   cargo test -p hlctrl-cli --test integration -- --ignored
 //! ```
 //!
 //! Environment variables used:
 //! - `HL_STATE_REPO` — path to the `homelab-state` working tree (required; tests are skipped if absent)
+//! - `HL_CONFIG_REPO` — path to the `homelab-ctrl-config` working tree (the inventory; passed through to `hlctrl`)
 //! - `HL_TEST_SERVICE` — service name for `which`/`status` probes (default: `traefik`)
 //! - `HL_SSH_USER` — SSH login user (default: `hlctrl`)
 

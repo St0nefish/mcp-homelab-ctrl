@@ -46,7 +46,7 @@ use super::vm::VmNode;
 // Inventory helpers
 // ---------------------------------------------------------------------------
 
-/// Write a minimal `inventory/nodes.yaml` into `state_root` for a single node.
+/// Write a minimal `inventory/nodes.yaml` into `config_root` for a single node.
 ///
 /// The inventory has exactly one enabled node named `node_name`, with:
 /// - `ssh_host` = `vm.host` (the VM's IP/hostname as discovery::which will SSH to)
@@ -56,9 +56,9 @@ use super::vm::VmNode;
 /// - `enabled` = true
 /// - `zfs` = false (directory-backend test fixture)
 ///
-/// Creates `<state_root>/inventory/` if it does not exist.
-pub fn write_inventory(state_root: &Path, vm: &VmNode, node_name: &str, docker_root: &str) {
-    let inventory_dir = state_root.join("inventory");
+/// Creates `<config_root>/inventory/` if it does not exist.
+pub fn write_inventory(config_root: &Path, vm: &VmNode, node_name: &str, docker_root: &str) {
+    let inventory_dir = config_root.join("inventory");
     fs::create_dir_all(&inventory_dir).expect("failed to create inventory dir");
 
     let yaml = format!(
@@ -80,7 +80,7 @@ pub fn write_inventory(state_root: &Path, vm: &VmNode, node_name: &str, docker_r
     fs::write(&path, yaml).expect("failed to write nodes.yaml");
 }
 
-/// Write a minimal `inventory/nodes.yaml` into `state_root` for a single node
+/// Write a minimal `inventory/nodes.yaml` into `config_root` for a single node
 /// that has **no `docker_root`** set at all.
 ///
 /// Sibling to [`write_inventory`] rather than a parameter on it: this exists
@@ -90,9 +90,9 @@ pub fn write_inventory(state_root: &Path, vm: &VmNode, node_name: &str, docker_r
 /// `discovery::resolve_target`), which requires the `docker_root` fallback to
 /// be entirely absent (`None`), not merely unused.
 ///
-/// Creates `<state_root>/inventory/` if it does not exist.
-pub fn write_inventory_no_docker_root(state_root: &Path, vm: &VmNode, node_name: &str) {
-    let inventory_dir = state_root.join("inventory");
+/// Creates `<config_root>/inventory/` if it does not exist.
+pub fn write_inventory_no_docker_root(config_root: &Path, vm: &VmNode, node_name: &str) {
+    let inventory_dir = config_root.join("inventory");
     fs::create_dir_all(&inventory_dir).expect("failed to create inventory dir");
 
     let yaml = format!(
@@ -147,8 +147,11 @@ impl McpServer {
     /// Spawn `hlctrl-mcp` and wait until its HTTP port accepts connections.
     ///
     /// Environment:
-    /// - `HL_STATE_REPO` → `state_root` (contains `inventory/nodes.yaml`; an empty
-    ///   `config/server.toml` is created if absent)
+    /// - `HL_CONFIG_REPO` → `config_root` (contains `inventory/nodes.yaml`; an
+    ///   empty `server.toml` is created if absent)
+    /// - `HL_STATE_REPO` → `<config_root>/.state`, which does not exist: the
+    ///   suite writes no changelog (the server must not share one directory
+    ///   between the two clones)
     /// - `HL_SSH_USER` → the helper account
     /// - `SSH_IDENTITY_FILE` → `vm.ssh_key_path`
     /// - `SSH_PORT` → `vm.port` (global port override — test VM uses non-22)
@@ -159,7 +162,7 @@ impl McpServer {
     ///
     /// # Panics
     /// Panics if the binary cannot be spawned or the port is not ready in time.
-    pub fn start(state_root: &Path, vm: &VmNode, timeout_secs: u64) -> Self {
+    pub fn start(config_root: &Path, vm: &VmNode, timeout_secs: u64) -> Self {
         let port = find_free_port();
         let bind_addr = format!("127.0.0.1:{port}");
         let base_url = format!("http://{bind_addr}");
@@ -171,16 +174,16 @@ impl McpServer {
         let mcp_bin = std::env::var("HLCTRL_MCP_BIN")
             .unwrap_or_else(|_| env!("CARGO_BIN_EXE_hlctrl-mcp").to_owned());
 
-        // Provide `config/server.toml` so the suite runs on a loaded file rather than
+        // Provide `server.toml` so the suite runs on a loaded file rather than
         // the absent-file defaults; an empty file is the default policy.
-        let server_config = state_root.join("config/server.toml");
+        let server_config = config_root.join("server.toml");
         if !server_config.exists() {
-            fs::create_dir_all(state_root.join("config")).expect("failed to create config dir");
             fs::write(&server_config, "").expect("failed to write server.toml");
         }
 
         let mut child = Command::new(&mcp_bin)
-            .env("HL_STATE_REPO", state_root)
+            .env("HL_CONFIG_REPO", config_root)
+            .env("HL_STATE_REPO", config_root.join(".state"))
             .env("HL_SSH_USER", helper_user())
             .env("SSH_IDENTITY_FILE", &vm.ssh_key_path)
             .env("SSH_PORT", vm.port.to_string())

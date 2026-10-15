@@ -16,7 +16,7 @@
 //!
 //! # Config file format
 //!
-//! The policy is `config/server.toml` in the state clone
+//! The policy is `server.toml` in the config clone
 //! ([`SERVER_CONFIG_PATH`]), parsed as **TOML** by [`PolicyConfig::from_toml`]
 //! and read by [`PolicyConfig::load_file`]. Op keys contain a `.`, so they are
 //! quoted:
@@ -144,8 +144,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::propagate::file_digest;
 
-/// Where the server's policy lives, relative to the state clone.
-pub const SERVER_CONFIG_PATH: &str = "config/server.toml";
+/// Where the server's policy lives, relative to the config clone.
+pub const SERVER_CONFIG_PATH: &str = hlctrl_core::config::SERVER_CONFIG_FILE;
 
 // ---------------------------------------------------------------------------
 // Types
@@ -243,12 +243,12 @@ impl PolicyError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PolicySource {
-    /// `config/server.toml`, as last successfully loaded.
+    /// `server.toml`, as last successfully loaded.
     File,
-    /// The last-good copy of a `config/server.toml` that has since
+    /// The last-good copy of a `server.toml` that has since
     /// disappeared from the clone: the file was absent at startup.
     LastGood,
-    /// The built-in defaults: no `config/server.toml` was ever loaded.
+    /// The built-in defaults: no `server.toml` was ever loaded.
     Defaults,
 }
 
@@ -273,12 +273,12 @@ struct Loaded {
 /// and where the policy came from ([`PolicySource`]).
 ///
 /// The file's absence means one thing whether the server is running or
-/// restarting: once a `config/server.toml` has been loaded, its policy stays
+/// restarting: once a `server.toml` has been loaded, its policy stays
 /// in force until a file that parses replaces it. A running server keeps it
 /// in memory; a restart reads the last-good copy, which every successful
 /// load writes to `last_good` (under `HOMELAB_MCP_STATE_DIR`). The built-in
 /// defaults are in force only when no file was ever loaded; an empty
-/// `config/server.toml` is how the defaults are put back on purpose.
+/// `server.toml` is how the defaults are put back on purpose.
 #[derive(Debug, Clone)]
 pub struct SharedPolicy {
     loaded: Arc<RwLock<Loaded>>,
@@ -351,7 +351,7 @@ impl SharedPolicy {
                         tracing::error!(
                             path = %path.display(),
                             last_good = %p.display(),
-                            "config/server.toml is absent — the last policy loaded from it stays \
+                            "server.toml is absent — the last policy loaded from it stays \
                              in force (its last-good copy); commit the file again, or an empty \
                              one to return to the built-in defaults"
                         );
@@ -364,7 +364,7 @@ impl SharedPolicy {
                     None => {
                         tracing::warn!(
                             path = %path.display(),
-                            "config/server.toml is absent and none was loaded before — the \
+                            "server.toml is absent and none was loaded before — the \
                              built-in default policy is in force until the file exists"
                         );
                         Ok(shared(Loaded {
@@ -468,7 +468,7 @@ impl SharedPolicy {
             tracing::error!(
                 path = %path.display(),
                 error = %e,
-                "could not save the last-good copy of config/server.toml — a restart while \
+                "could not save the last-good copy of server.toml — a restart while \
                  the file is absent would start on the built-in defaults"
             );
         }

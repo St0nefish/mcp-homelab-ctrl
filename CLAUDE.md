@@ -31,12 +31,16 @@ shell-based `homelab-admin` repo.
   lists the ops whose request schema differs from this build's (per-op schema
   digests; `PrivClient` refuses those ops until the helper is updated with
   `packaging/ansible/update-binary.sh`).
-  The CLI owns a `homelab-state` clone (`HL_STATE_REPO`, default under
-  `$XDG_DATA_HOME/hlctrl/`; `HL_STATE_URL`; `HL_STATE_SYNC=auto|off`, unset =
-  sync only when `HL_STATE_REPO` is unset): it clones/pulls before each command
-  (`hlctrl_core::state`); `hlctrl state sync|path` for scripts. Never edit that
-  clone by hand; the server clones its own at startup when missing
-  (`HL_STATE_URL`, credential `HL_STATE_TOKEN`) and the webhook keeps it current.
+  The CLI owns two clones under `$XDG_DATA_HOME/hlctrl/`: `homelab-ctrl-config`
+  (`HL_CONFIG_REPO`, `HL_CONFIG_URL`, `HL_CONFIG_SYNC`: inventory, `server.toml`,
+  `nodes/<host>/policy.toml`; read-only to every tool, written only by the
+  human admin) and `homelab-state` (`HL_STATE_REPO`, `HL_STATE_URL`,
+  `HL_STATE_SYNC`: the changelog). `*_SYNC=auto|off`, unset = sync only when
+  the matching `*_REPO` is unset. It clones/pulls config then state before each
+  command (`hlctrl_core::state`); `hlctrl config|state sync|path` for scripts.
+  Never edit those clones by hand; the server clones its own at startup when
+  missing (`HL_CONFIG_URL` with the read-only `HL_CONFIG_TOKEN`, `HL_STATE_URL`
+  with `HL_STATE_TOKEN`) and the webhook keeps them current.
 - `crates/hlctrl-mcp` (bin `hlctrl-mcp`) — MCP server exposing homelab ops
   (inventory, discovery, deploys, changelog) to agents. See `docs/TOOLS.md`
   for the tool inventory (naming, auth tiers, error model). Besides operator
@@ -45,8 +49,11 @@ shell-based `homelab-admin` repo.
   one choke point (`authz`, `ops`, `grants`), with per-grant approval flags and
   an audit log. A new grantable tool needs an `ops::TOOL_OPS` entry and an
   `Authorized` witness from `HomelabServer::authorize` before it acts. Its policy
-  is `config/server.toml` in the state clone; the Gitea webhook is change-aware
-  (`config/server.toml` reload, `config/nodes/<host>/**` -> helper `policy.sync`).
+  is `server.toml` in the config clone, which it holds read-only
+  (`hlctrl_core::git::ReadOnlyClone`, no write credential). The Gitea webhook
+  serves both repos, each with its own secret: a config-repo push is applied
+  change-aware (`server.toml` reload, `nodes/<host>/**` -> helper
+  `policy.sync`); a state-repo push only pulls the state clone.
 - `archive/hlctrl-deploy` — archived: the former deploy/lifecycle tooling. Not a
   workspace member; not built, tested or released. See
   `archive/hlctrl-deploy/ARCHIVED.md`.

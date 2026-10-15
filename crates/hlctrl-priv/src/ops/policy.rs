@@ -1,11 +1,11 @@
-//! `policy.sync` (§11.2): bring the node's state clone up to date with its
+//! `policy.sync` (§11.2): bring the node's config clone up to date with its
 //! origin, then validate the policy file it now holds.
 //!
 //! Nothing comes from the request: the op takes no params. The clone is the
 //! git work tree that contains the configured policy file
 //! ([`POLICY_PATH_ENV`](crate::policy::load::POLICY_PATH_ENV)); the remote is
 //! the clone's own `origin`; the branch is the one the clone has checked out;
-//! the credentials are the root-owned file at [`STATE_CREDENTIALS_PATH`],
+//! the credentials are the root-owned file at [`CONFIG_CREDENTIALS_PATH`],
 //! read by a get-only credential helper passed to each git command as
 //! `-c credential.helper=…` and never written into the clone's
 //! configuration. git never writes the credentials file: a `401` (which
@@ -83,7 +83,7 @@ use crate::server::Dispatcher;
 
 /// The git credentials file `policy.sync` fetches with. Compiled in: no
 /// policy, environment or request names another.
-pub const STATE_CREDENTIALS_PATH: &str = "/root/.config/git/credentials-hlctrl-state";
+pub const CONFIG_CREDENTIALS_PATH: &str = "/root/.config/git/credentials-hlctrl-config";
 
 /// The account the controller's relay runs as (sshd's `Match User`, the
 /// socket's group). When the policy did not load there is no `peer_uid`; this
@@ -117,7 +117,7 @@ pub struct SyncConfig {
     /// What the synced file must pass: [`CheckOpts::default`] in production,
     /// the checks of `hlctrl-priv check-policy` without flags.
     pub check: CheckOpts,
-    /// The credentials file: [`STATE_CREDENTIALS_PATH`] in production.
+    /// The credentials file: [`CONFIG_CREDENTIALS_PATH`] in production.
     pub credentials: String,
     pub programs: Arc<Programs>,
     /// How long to wait for another sync of the clone: [`SYNC_LOCK_WAIT`].
@@ -130,7 +130,7 @@ impl SyncConfig {
         Self {
             load,
             check: CheckOpts::default(),
-            credentials: STATE_CREDENTIALS_PATH.to_string(),
+            credentials: CONFIG_CREDENTIALS_PATH.to_string(),
             programs,
             lock_wait: SYNC_LOCK_WAIT,
         }
@@ -331,28 +331,28 @@ pub enum SyncError {
     #[error("policy file {policy} is not inside a git work tree")]
     NotAClone { policy: String },
     /// The work tree, `.git` or `.git/config` fails the ownership rules.
-    #[error("state clone {path} {problem}")]
+    #[error("config clone {path} {problem}")]
     CloneUnsafe { path: String, problem: Problem },
-    #[error("state clone credentials {path} do not exist")]
+    #[error("config clone credentials {path} do not exist")]
     CredentialsMissing { path: String },
-    #[error("state clone credentials {path} {problem}")]
+    #[error("config clone credentials {path} {problem}")]
     CredentialsUnsafe { path: String, problem: Problem },
     /// Another sync of the clone held its lock for the whole wait.
-    #[error("state clone {path}: another policy.sync is running")]
+    #[error("config clone {path}: another policy.sync is running")]
     Busy { path: String },
     /// A git lock file exists in the clone: a git command was interrupted
     /// there, or is running outside the helper.
     #[error(
-        "state clone lock file {lock} exists: a git command in the clone was interrupted or is still running; remove the file once no git runs there"
+        "config clone lock file {lock} exists: a git command in the clone was interrupted or is still running; remove the file once no git runs there"
     )]
     CloneLocked { path: String, lock: String },
     /// `HEAD` is detached or unborn: there is no branch to fetch.
-    #[error("state clone {path} has no branch checked out")]
+    #[error("config clone {path} has no branch checked out")]
     NoBranch { path: String },
-    #[error("state clone {path}: the checked-out branch {reason}")]
+    #[error("config clone {path}: the checked-out branch {reason}")]
     BadBranch { path: String, reason: &'static str },
     /// `git rev-parse` printed something that is not an object id.
-    #[error("state clone {path}: the {what} commit id git printed {reason}")]
+    #[error("config clone {path}: the {what} commit id git printed {reason}")]
     BadObjectId {
         path: String,
         what: &'static str,
@@ -360,7 +360,7 @@ pub enum SyncError {
     },
     /// The fetched commit does not descend from the installed one.
     #[error(
-        "state clone {path}: the fetched commit {fetched} does not descend from the installed commit {installed}; the branch was rewound or force-pushed"
+        "config clone {path}: the fetched commit {fetched} does not descend from the installed commit {installed}; the branch was rewound or force-pushed"
     )]
     NotFastForward {
         path: String,
@@ -406,7 +406,7 @@ pub enum SyncError {
     /// Resetting the clone back to the installed commit failed after the
     /// checkout was refused: the live file may be the refused one.
     #[error(
-        "state clone {path}: resetting to the installed commit {installed} after a refused checkout failed: {source}"
+        "config clone {path}: resetting to the installed commit {installed} after a refused checkout failed: {source}"
     )]
     RollbackFailed {
         path: String,

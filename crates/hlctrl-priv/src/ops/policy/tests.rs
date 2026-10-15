@@ -373,7 +373,7 @@ fn every_git_command_carries_its_fixed_flags() {
     let git = progs.get(Program::Git).unwrap();
     let dir = fixed::open_nofollow("/", OFlags::RDONLY | OFlags::DIRECTORY).unwrap();
     let branch = BranchName::parse("master").unwrap();
-    let helper = CredentialHelper::for_file("/bin/sh", STATE_CREDENTIALS_PATH).unwrap();
+    let helper = CredentialHelper::for_file("/bin/sh", CONFIG_CREDENTIALS_PATH).unwrap();
     let cmd = fetch_cmd(git, dir.as_fd(), &helper)
         .unwrap()
         .end_of_options()
@@ -390,7 +390,7 @@ fn every_git_command_carries_its_fixed_flags() {
             "-c",
             "credential.helper=",
             "-c",
-            "credential.helper=!f() { if test \"$1\" = get; then exec /bin/sh credential-store --file=/root/.config/git/credentials-hlctrl-state get; fi; }; f",
+            "credential.helper=!f() { if test \"$1\" = get; then exec /bin/sh credential-store --file=/root/.config/git/credentials-hlctrl-config get; fi; }; f",
             "fetch",
             "--quiet",
             "--no-tags",
@@ -577,7 +577,7 @@ fn the_blob_and_the_reset_name_the_pinned_commit() {
     let progs = Programs::for_tests(Platform::Debian, &[(Program::Git, "/bin/sh")]);
     let git = progs.get(Program::Git).unwrap();
     let dir = fixed::open_nofollow("/", OFlags::RDONLY | OFlags::DIRECTORY).unwrap();
-    let helper = CredentialHelper::for_file("/bin/sh", STATE_CREDENTIALS_PATH).unwrap();
+    let helper = CredentialHelper::for_file("/bin/sh", CONFIG_CREDENTIALS_PATH).unwrap();
     let oid = ObjectId::parse(&"a".repeat(40)).unwrap();
     let reset = reset_cmd(git, dir.as_fd(), &helper, &oid)
         .unwrap()

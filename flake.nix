@@ -122,7 +122,7 @@
             policyPath = lib.mkOption {
               type = lib.types.nullOr lib.types.str;
               default = null;
-              example = "/var/lib/hlctrl-state/config/nodes/delta/policy.toml";
+              example = "/var/lib/hlctrl-config/nodes/delta/policy.toml";
               description = ''
                 Absolute path of a policy file the helper reads at run time instead of
                 /etc/hlctrl/policy.toml, set as HLCTRL_POLICY_PATH on the service. Nothing
@@ -256,7 +256,7 @@
             failed = c: map (a: a.message) (lib.filter (a: !a.assertion) c.assertions);
             hasEnv = c: lib.hasInfix "HLCTRL_POLICY_PATH"
               c.systemd.units."hlctrl-priv@.service".text;
-            path = "/var/lib/hlctrl-state/config/nodes/test/policy.toml";
+            path = "/var/lib/hlctrl-config/nodes/test/policy.toml";
             inline = eval { policy = { version = 1; }; };
             atPath = eval { policyPath = path; };
             results = {

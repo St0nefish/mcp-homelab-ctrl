@@ -7,8 +7,10 @@
 //! runner once at startup then dispatches to the appropriate `hlctrl-core`
 //! function.
 //!
-//! The `homelab-state` clone (`HL_STATE_REPO`) is cloned/refreshed before
-//! every command; see `hlctrl state` and `hlctrl_core::state`.
+//! The `homelab-ctrl-config` clone (`HL_CONFIG_REPO`: inventory) and the
+//! `homelab-state` clone (`HL_STATE_REPO`: changelog) are cloned/refreshed
+//! before every command; see `hlctrl config`, `hlctrl state` and
+//! `hlctrl_core::state`.
 
 mod compose_ops;
 mod dataset_destroy;
@@ -275,11 +277,17 @@ enum Cmd {
         all_nodes: bool,
     },
 
-    /// Manage the local `homelab-state` clone that backs inventory and the
-    /// changelog.
+    /// Manage the local `homelab-state` clone that backs the changelog.
     State {
         #[command(subcommand)]
         subcommand: StateCmd,
+    },
+
+    /// Manage the local `homelab-ctrl-config` clone that backs the
+    /// inventory (read-only to every command).
+    Config {
+        #[command(subcommand)]
+        subcommand: ConfigCmd,
     },
 
     /// Changelog operations.
@@ -360,6 +368,14 @@ enum StateCmd {
 }
 
 #[derive(Debug, Subcommand)]
+enum ConfigCmd {
+    /// Clone or fast-forward the config repo now (ignores the 60s freshness window).
+    Sync,
+    /// Print the path of the config clone.
+    Path,
+}
+
+#[derive(Debug, Subcommand)]
 enum ChangelogCmd {
     /// List changelog entries (newest first).
     List {
@@ -430,19 +446,42 @@ async fn main() -> Result<()> {
 
     let cfg = Config::from_env().context("failed to load configuration from environment")?;
 
-    // `state` manages the clone itself; every other command first makes sure
-    // it exists and is reasonably current.
-    if let Cmd::State { subcommand } = &cli.command {
-        match subcommand {
-            StateCmd::Path => println!("{}", cfg.state_root.display()),
-            StateCmd::Sync => {
-                let outcome = hlctrl_core::state::sync(&cfg, true)
-                    .await
-                    .context("failed to sync the state repo")?;
-                emit(out, &outcome);
+    // `state` and `config` manage their clone themselves; every other
+    // command first makes sure both exist and are reasonably current — the
+    // config clone (inventory) first, then the state clone (changelog).
+    match &cli.command {
+        Cmd::State { subcommand } => {
+            match subcommand {
+                StateCmd::Path => println!("{}", cfg.state_root.display()),
+                StateCmd::Sync => {
+                    let outcome = hlctrl_core::state::sync(&cfg, true)
+                        .await
+                        .context("failed to sync the state repo")?;
+                    emit(out, &outcome);
+                }
             }
+            return Ok(());
         }
-        return Ok(());
+        Cmd::Config { subcommand } => {
+            match subcommand {
+                ConfigCmd::Path => println!("{}", cfg.config_root.display()),
+                ConfigCmd::Sync => {
+                    let outcome = hlctrl_core::state::sync_config(&cfg, true)
+                        .await
+                        .context("failed to sync the config repo")?;
+                    emit(out, &outcome);
+                }
+            }
+            return Ok(());
+        }
+        _ => {}
+    }
+    if let hlctrl_core::state::SyncOutcome::Stale { reason } =
+        hlctrl_core::state::sync_config(&cfg, false)
+            .await
+            .context("failed to sync the config repo")?
+    {
+        eprintln!("warning: config repo not refreshed, using the local clone: {reason}");
     }
     if let hlctrl_core::state::SyncOutcome::Stale { reason } = hlctrl_core::state::sync(&cfg, false)
         .await
@@ -664,7 +703,7 @@ async fn main() -> Result<()> {
         }
 
         // Handled before the inventory loads, above.
-        Cmd::State { .. } => {}
+        Cmd::State { .. } | Cmd::Config { .. } => {}
 
         Cmd::Changelog { subcommand } => match subcommand {
             ChangelogCmd::List {

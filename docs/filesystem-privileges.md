@@ -114,11 +114,12 @@ other peer with `unauthorized`, when:
 `hlctrl-priv check-policy <file>` runs the file checks and the policy validation without a
 running node (the packagings use it at build and install time, with `--no-owner-check`).
 
-**Clone mode.** With the Ansible role's `hlctrl_priv_state_repo_url`, the file is
-`<hlctrl_priv_state_dir>/config/nodes/<host>/policy.toml` in a root-owned clone of the state
-repo, named by `HLCTRL_POLICY_PATH`. The clone is shallow (cloned with `--depth 1`, then
-holding the commits fetched since) and sparse (that directory only), so the node never
-holds the changelog's files or other nodes' policy; it is root-owned, mode 0755, and the
+**Clone mode.** With the Ansible role's `hlctrl_priv_config_repo_url`, the file is
+`<hlctrl_priv_config_dir>/nodes/<host>/policy.toml` (default directory
+`/var/lib/hlctrl-config`) in a root-owned clone of the config repo `homelab-ctrl-config`,
+named by `HLCTRL_POLICY_PATH`. The clone is shallow (cloned with `--depth 1`, then holding
+the commits fetched since) and sparse (that directory only), so the node never holds the
+inventory, the server policy or other nodes' policy; it is root-owned, mode 0755, and the
 same ownership rules apply to every directory above the file. The helper updates it itself
 on `policy.sync`, holding an exclusive `flock` on the clone's `.git` for the whole sync. It
 runs `git` (fixed argv, cleared environment) in the clone: `fetch` of the checked-out
@@ -126,8 +127,9 @@ branch, `rev-parse FETCH_HEAD^{commit}` once to pin the fetched commit, `merge-b
 --is-ancestor` to require that commit to descend from the installed one, `cat-file blob
 <commit>:<policy path>` to validate the fetched policy, then, only if it passed, `reset
 --hard <commit>`, after which the live file is read back and must match the validated
-blob. The credentials are the file `/root/.config/git/credentials-hlctrl-state`
-(root-owned, mode 0600 or 0400, placed by the operator), read by a get-only credential
+blob. The credentials are the file `/root/.config/git/credentials-hlctrl-config`
+(root-owned, mode 0600 or 0400, placed by the operator, holding a read-only token or the
+equivalent of a read-only deploy key for the config repo), read by a get-only credential
 helper passed per command and never stored in the clone: git cannot rewrite or erase the
 file, so a `401` leaves the token in place. The fetch needs the network, so the unit allows
 `AF_INET` and `AF_INET6` as well as `AF_UNIX`.
@@ -153,15 +155,18 @@ What the helper refuses, leaving the work tree and the live policy as they were:
 - a second sync while one holds the clone's lock for more than 10 s (`locked`, reason
   `policy_sync`).
 
-**Operator requirement: the controller's state credential must not be able to change
-`config/nodes/**`.** Validation is a syntax and host check, not an authorization check: a
-node applies any valid policy that reaches its branch. The server pushes changelog commits to
-the state repo with its own credential (`HL_STATE_TOKEN` or its SSH key) and also triggers
-`policy.sync`, so if that credential can write `config/nodes/**`, a compromised server can
-widen a node's `roots`, `allow_paths` or `exec_into_privileged`, which the rule that no root
-may reach the policy file exists to prevent. Restrict it on the Gitea side (protected file
-patterns on the branch, or a pre-receive hook), or keep node policies where the server can
-only read. The helper does not and cannot check this.
+**The controller holds no write credential for the config repo.** Validation is a syntax
+and host check, not an authorization check: a node applies any valid policy that reaches its
+branch. Node policy therefore lives in its own repo, `homelab-ctrl-config`, which only the
+human admin writes. The server reads it with a read-only token (`HL_CONFIG_TOKEN`) and
+triggers `policy.sync`, but holds nothing that can push to it, so a compromised server cannot
+widen a node's `roots`, `allow_paths` or `exec_into_privileged` — the boundary is structural
+(which repo a credential is authorized on), not a Gitea path pattern or pre-receive hook.
+The server's other credential, the state token (`HL_STATE_TOKEN`), can push changelog commits
+to `homelab-state`; it **must not be authorized on the config repo** (the server refuses to
+start when the two tokens are one, but cannot see what Gitea grants a token). The nodes'
+credentials are read-only as well. The helper does not and cannot check any of this;
+`docs/decisions/config-repo-split.md` is the setup runbook.
 
 ### 2.5 Sysctl
 

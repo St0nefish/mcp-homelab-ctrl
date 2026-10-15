@@ -199,11 +199,15 @@ FETCH_HEAD^{commit}` once to pin the fetched commit, `merge-base --is-ancestor` 
 fast-forward of the installed commit is applied, `cat-file blob <commit>:<policy path>` to
 validate the fetched policy, then, only if it passed and names the running policy's
 `peer_uid`, `reset --hard <commit>` and a read-back of the live file that must match the
-validated blob, else a reset to the installed commit) in the node's own state clone, under
+validated blob, else a reset to the installed commit) in the node's own clone of the config
+repo (`homelab-ctrl-config`), under
 an exclusive `flock` on its `.git`, the remote taken from the clone's config and never from
 the request, with the credentials file read by a get-only helper passed per command. The
-helper validates syntax and host facts, not authorship: the controller's state credential
-must not be able to change `config/nodes/**` (`docs/filesystem-privileges.md`, clone mode). It takes no
+helper validates syntax and host facts, not authorship. Authorship is structural: only the
+human admin writes the config repo, and the controller holds no write credential for it at
+all — its config token is read-only, the server refuses one token for both repos, and its
+state token (which pushes the changelog) must not be authorized on the config repo
+(`docs/filesystem-privileges.md`, clone mode). It takes no
 parameters and is served even when the node policy is broken.
 
 ### 4.2 Data-flow class
@@ -1050,7 +1054,7 @@ unless marked unverified.
 | Relay transport | Done. Forced-command `hlctrl-priv relay`, one SSH session channel per connection through a pooled session, no forwarding (`hlctrl_core::priv_client`, `ssh_pool`). |
 | Controller-side remote shell | None on the ctrl surface: no production code path calls `SshRunner::run_remote*` (only trait definitions and test mocks reference `RemoteCmd`). The trait keeps its `&RemoteCmd` signature, and `frag!` rejects `sudo`. |
 | Node policy | Done. `/etc/hlctrl/policy.toml` (`roots`, `fs`, `fs.redact`, `bind`, `exec_into_privileged`), fetched with `meta.policy_get`, controller `PathGuard` built from it (`hlctrl_core::node_policy`). `fs_rules` in `nodes.yaml` is no longer read. |
-| Policy propagation (`policy.sync` + reconcile) | In progress. The helper op `policy.sync` fetches the node's shallow, sparse state clone, validates the fetched node policy and only then updates the work tree; the server's change-aware webhook requests it for `config/nodes/<host>/**` pushes and reconciles node policy digests (`meta.hello`'s `policy_digest` against the file in the clone) at startup only; a webhook contacts just the nodes whose own `config/nodes/<host>/` changed plus those whose sync failed in the previous apply that reached its node phase (a failed diff reconciles every node); there is no reconcile on a node reconnect. `config/server.toml` is reloaded after any push that changes its digest. Not yet verified against live nodes. |
+| Policy propagation (`policy.sync` + reconcile) | In progress. The helper op `policy.sync` fetches the node's shallow, sparse clone of the config repo, validates the fetched node policy and only then updates the work tree; the server's change-aware webhook requests it for `nodes/<host>/**` pushes to the config repo (a push to the state repo only pulls the server's state clone) and reconciles node policy digests (`meta.hello`'s `policy_digest` against the file in the clone) at startup only; a webhook contacts just the nodes whose own `nodes/<host>/` changed plus those whose sync failed in the previous apply that reached its node phase (a failed diff reconciles every node); there is no reconcile on a node reconnect. `server.toml` is reloaded after any config-repo push that changes its digest; the server holds the config repo read-only (`ReadOnlyClone`, read-only token). Not yet verified against live nodes. |
 | Path guard | Done. Shared grammar and evaluation in `hlctrl_priv::guard`; helper policy is closed for paths, broad-read for datasets; compiled-in `ALWAYS_BLOCKED`. |
 | Path resolution | Done. `openat2` beneath root fds, no symlinks, no hardlink mutation, a clippy ban on path-taking `std::fs` calls. |
 | Secrets floor | Done. `crates/hlctrl-priv/src/floor.rs`; write-only `secrets/`; `secret.set`/`env_keys`/`env_set`; `homelab_secret_list` returns names, sizes, times and env key names, never content or a hash. |

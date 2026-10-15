@@ -4,18 +4,34 @@
 #   HOMELAB_MCP_TOKEN           Static bearer token (transitional; accepted alongside OAuth). With
 #                               neither this nor OAuth configured: loopback-only, no auth
 #   MCP_BIND                    Override bind address (default: 0.0.0.0:8080 if token set, else 127.0.0.1:8080)
-#   HL_STATE_REPO               Filesystem PATH of the homelab-state working tree
-#                               (changelog entries, inventory, config/server.toml;
-#                               default: $HOME/homelab-state).  NOT a URL.  When the path
-#                               is missing or an empty directory and HL_STATE_URL is set,
-#                               the server clones it at startup (a failed clone stops the
-#                               server); an existing clone is left alone and the Gitea
-#                               webhook keeps it current.
+#   HL_CONFIG_REPO              Filesystem PATH of the homelab-ctrl-config working tree
+#                               (inventory/nodes.yaml, server.toml, nodes/<host>/policy.toml;
+#                               default: $XDG_DATA_HOME/hlctrl/homelab-ctrl-config, else
+#                               $HOME/.local/share/hlctrl/homelab-ctrl-config).  NOT a URL.
+#                               Read-only to the server. Must differ from HL_STATE_REPO.
+#                               When the path is missing or an empty directory and
+#                               HL_CONFIG_URL is set, the server clones it at startup (a
+#                               failed clone stops the server); an existing clone is left
+#                               alone and the Gitea webhook keeps it current. Without a
+#                               config clone nothing is applied.
+#   HL_CONFIG_URL               Remote the server clones HL_CONFIG_REPO from when it is
+#                               missing (unset → no clone is attempted)
+#   HL_CONFIG_TOKEN             READ-ONLY Gitea access token for the config repo, sent as an
+#                               HTTP header by every git command the server runs on that
+#                               clone (never in argv or .git/config). Must differ from
+#                               HL_STATE_TOKEN; the server holds no write credential for the
+#                               config repo
+#   HL_CONFIG_BRANCH            Branch of the config repo cloned and applied (default: master)
+#   HL_STATE_REPO               Filesystem PATH of the homelab-state working tree (the
+#                               changelog only; default: $XDG_DATA_HOME/hlctrl/homelab-state,
+#                               else $HOME/.local/share/hlctrl/homelab-state).  NOT a URL.
+#                               Cloned at startup from HL_STATE_URL as HL_CONFIG_REPO is.
 #   HL_STATE_URL                Remote the server clones HL_STATE_REPO from when it is
 #                               missing (unset → no clone is attempted)
-#   HL_STATE_TOKEN              Gitea access token for the state repo's remote, sent as an
-#                               HTTP header by every git command the server runs on the
-#                               clone (unset → git uses what the URL and container provide)
+#   HL_STATE_TOKEN              Gitea access token for the state repo's remote (pushes the
+#                               changelog), sent as an HTTP header by every git command the
+#                               server runs on that clone. Must not be authorized on the
+#                               config repo
 #   HL_SSH_USER                 SSH user for node operations (default: hlctrl)
 #   SSH_IDENTITY_FILE           Path to the SSH private key (e.g. /run/secrets/id_ed25519)
 #   SSH_PORT                    SSH port for node connections (default: 22)
@@ -48,8 +64,15 @@
 #                               Further owner/name repositories an infra issue's backlink may
 #                               name, comma- or space-separated (default: none besides the
 #                               infra-issue repository); an invalid entry fails startup
-#   HL_STATE_WEBHOOK_SECRET     HMAC-SHA256 secret for Gitea push webhook (unset → webhook returns 503)
-#   HL_STATE_WEBHOOK_BRANCH     Branch that triggers git pull (default: master)
+#   HL_CONFIG_WEBHOOK_SECRET    HMAC-SHA256 secret of the config repo's Gitea push webhook (unset →
+#                               config pushes refused); a config push is applied
+#   HL_STATE_WEBHOOK_SECRET     HMAC-SHA256 secret of the state repo's Gitea push webhook (unset →
+#                               state pushes refused; neither set → the route returns 503);
+#                               a state push only pulls the state clone
+#   HL_CONFIG_WEBHOOK_REPO      owner/name of the config repo as the webhook payload names it
+#                               (default: derived from HL_CONFIG_URL)
+#   HL_STATE_WEBHOOK_REPO       owner/name of the state repo (default: derived from HL_STATE_URL)
+#   HL_STATE_WEBHOOK_BRANCH     State-repo branch whose push pulls the clone (default: master)
 #   HOMELAB_MCP_OAUTH_ISSUER            OAuth issuer, byte-exact as in the provider's discovery document
 #   HOMELAB_MCP_OAUTH_JWKS_URI          OAuth JWKS URI (optional; discovered from the issuer)
 #   HOMELAB_MCP_OAUTH_AUDIENCE          OAuth token audience = the provider's `aud` value (see below)
@@ -61,7 +84,8 @@
 #                               build-arg below), reported as `sha` by the unauthenticated
 #                               GET /healthz route (the "unknown" default reports as null)
 #
-# File-based configuration: each of HOMELAB_MCP_TOKEN, HL_STATE_WEBHOOK_SECRET, HL_STATE_TOKEN,
+# File-based configuration: each of HOMELAB_MCP_TOKEN, HL_CONFIG_WEBHOOK_SECRET,
+# HL_STATE_WEBHOOK_SECRET, HL_CONFIG_TOKEN, HL_STATE_TOKEN,
 # HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN, HOMELAB_MCP_GITEA_TOKEN and every HOMELAB_MCP_OAUTH_* variable
 # also accepts a `_FILE` variant naming a file to read the value from. Docker
 # Compose `secrets:` mount files under /run/secrets/
@@ -204,8 +228,8 @@ RUN rm -f /var/run && mkdir -p /var/run && chmod 755 /var/run
 
 # Runtime package set — intentionally lean:
 #   openssh-client  — hlctrl-mcp SSHes to nodes to run docker compose ops
-#   git             — local homelab-state clone + webhook-triggered `git pull`
-#   git-crypt       — homelab-state may be git-crypt'd (state repo)
+#   git             — local homelab-ctrl-config and homelab-state clones + webhook-triggered `git pull`
+#   git-crypt       — a repo may be git-crypt'd
 #   ca-certificates — TLS verification for Gitea API calls and webhook HTTPS
 #   curl            — healthcheck probes and debug
 #   1password-cli   — resolves op:// references for homelab_secret_set, authenticated
@@ -281,7 +305,7 @@ ENV HLCTRL_MCP_GIT_SHA=${HLCTRL_MCP_GIT_SHA}
 EXPOSE 8080
 
 # Liveness probe against the unauthenticated /healthz route. Always 200 while the
-# process serves HTTP; degraded config (missing state repo, no secret backend) is
+# process serves HTTP; degraded config (missing config or state clone, no secret backend) is
 # reported in the body, not the status. Hardcodes 127.0.0.1:8080 — a deployment
 # that overrides MCP_BIND to a different port or a non-loopback address must
 # override this HEALTHCHECK in compose to match, or every probe reports unhealthy.

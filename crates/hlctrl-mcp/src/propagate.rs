@@ -1,50 +1,63 @@
-//! Propagating a `homelab-state` push to the server and the nodes.
+//! Propagating pushes to the server and the nodes.
 //!
-//! The webhook (`webhook.rs`) answers a verified push at once and hands it to
-//! [`Propagator::apply`], which, under the write side of the state guard,
-//! records HEAD, pulls, records HEAD again and diffs the two. The changed
-//! paths are routed by [`route`], which maps only node directories:
-//! `config/nodes/<host>/**` is `policy.sync` on that host's helper, the host
-//! resolved against the inventory. Every other path asks for nothing.
+//! Two repositories reach this module, each through its own clone:
+//!
+//! - `homelab-ctrl-config` (the **config repo**: `inventory/nodes.yaml`,
+//!   `server.toml`, `nodes/<host>/policy.toml`) is applied. The server holds
+//!   a read-only credential for it and only ever fast-forwards its clone
+//!   ([`ReadOnlyClone`]).
+//! - `homelab-state` (the **state repo**: the changelog) is only pulled
+//!   ([`Propagator::refresh_state`]); nothing in it applies to anything.
+//!
+//! The webhook (`webhook.rs`) answers a verified config-repo push at once and
+//! hands it to [`Propagator::apply`], which, under the write side of the data
+//! guard, records HEAD, pulls the config clone, records HEAD again and diffs
+//! the two. The changed paths are routed by [`route`], which maps only node
+//! directories: `nodes/<host>/**` is `policy.sync` on that host's helper, the
+//! host resolved against the inventory. Every other path asks for nothing.
 //!
 //! Two things are checked after every successful pull, whatever changed:
 //!
-//! - `config/server.toml`: its sha256 is compared with that of the last
-//!   successful load; when it differs the file is parsed and the live policy
-//!   swapped. An invalid file, or a missing one once a file has been loaded,
-//!   keeps the previous policy and reports a failed `server_config` step,
-//!   again at every later push until it is fixed (`policy.rs`).
+//! - `server.toml`: its sha256 is compared with that of the last successful
+//!   load; when it differs the file is parsed and the live policy swapped. An
+//!   invalid file, or a missing one once a file has been loaded, keeps the
+//!   previous policy and reports a failed `server_config` step, again at
+//!   every later push until it is fixed (`policy.rs`).
 //! - the inventory: it must still load (it is read from disk per use:
 //!   nothing to swap); a failure is reported as a failed `inventory` step.
 //!
-//! A webhook apply contacts only the nodes whose own `config/nodes/<host>/`
-//! changed, plus the retry set: the nodes whose sync failed or could not
-//! reach them in the previous apply that reached its node phase, or in the
-//! startup reconcile (a failed pull keeps the earlier set). A failure only a
-//! push can fix is not retried: `unknown_node`, `no_policy_file`,
-//! `invalid_input`. A push that touches no node's directory contacts no node
-//! but the retry set. When the diff of the pull fails (a failed `diff`
-//! step), the changed paths are unknown and every helper node is reconciled
-//! instead.
+//! A config clone that is absent, or a pull that fails, applies nothing: the
+//! apply stops at its failed `pull` step, the policy in force stays, and no
+//! node is contacted.
+//!
+//! A webhook apply contacts only the nodes whose own `nodes/<host>/` changed,
+//! plus the retry set: the nodes whose sync failed or could not reach them in
+//! the previous apply that reached its node phase, or in the startup
+//! reconcile (a failed pull keeps the earlier set). A failure only a push can
+//! fix is not retried: `unknown_node`, `no_policy_file`, `invalid_input`. A
+//! push that touches no node's directory contacts no node but the retry set.
+//! When the diff of the pull fails (a failed `diff` step), the changed paths
+//! are unknown and every helper node is reconciled instead.
 //!
 //! A host the inventory does not name is never contacted. When its
-//! `config/nodes/<host>/` is gone from the clone, or it was only in the retry
-//! set, it was removed: `skipped` with `node_removed`. Otherwise the push
-//! named a node directory for a host the inventory lacks: failed with
+//! `nodes/<host>/` is gone from the clone, or it was only in the retry set,
+//! it was removed: `skipped` with `node_removed`. Otherwise the push named a
+//! node directory for a host the inventory lacks: failed with
 //! `unknown_node`, reported once.
 //!
-//! Once at startup, [`Propagator::reconcile`] pulls first (the steps of an
-//! apply up to the node phase: pull, `config/server.toml`, inventory), then
-//! compares each helper node's policy digest with the sha256 of its file in
-//! the clone and runs `policy.sync` where they differ, so a push whose
-//! webhook was missed, or a node that was down, converges at the next start.
-//! A failed pull still reconciles, against the clone as it is. The nodes it
-//! fails on enter the retry set.
+//! Once at startup, [`Propagator::reconcile`] pulls the config clone first
+//! (the steps of an apply up to the node phase: pull, `server.toml`,
+//! inventory), then compares each helper node's policy digest with the sha256
+//! of its file in the clone and runs `policy.sync` where they differ, so a
+//! push whose webhook was missed, or a node that was down, converges at the
+//! next start. A failed pull still reconciles, against the clone as it is.
+//! The nodes it fails on enter the retry set.
 //!
 //! The outcome of each step is logged (structured `tracing` fields:
 //! `delivery`, `old_head`, `new_head`, `action`, `target`, `outcome`),
 //! audited under the system principal, and the last apply (or the startup
-//! reconcile, as delivery `startup`) is kept for `/healthz`.
+//! reconcile, as delivery `startup`) is kept for `/healthz`, as is the last
+//! state-repo pull.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
@@ -58,12 +71,15 @@ use tracing::{error, info, warn};
 
 use hlctrl_core::HlError;
 use hlctrl_core::config::Config;
-use hlctrl_core::git::{GitRepo, PullFailureKind};
+pub use hlctrl_core::config::{NODE_POLICY_FILE, NODES_DIR};
+use hlctrl_core::git::{PullFailureKind, ReadOnlyClone};
 use hlctrl_core::inventory::Inventory;
 use hlctrl_core::priv_client::PrivClient;
 use hlctrl_core::ssh::SshRunner;
 
-use crate::audit::{AuditLog, AuditRecord, STATE_APPLY_TOOL, STATE_RECONCILE_TOOL};
+use crate::audit::{
+    AuditLog, AuditRecord, CONFIG_APPLY_TOOL, CONFIG_RECONCILE_TOOL, STATE_PULL_TOOL,
+};
 use crate::policy::{SERVER_CONFIG_PATH, SharedPolicy};
 
 /// The delivery an [`ApplyReport`] of the startup reconcile carries.
@@ -76,12 +92,6 @@ const NOT_RETRIED: &[&str] = &["unknown_node", "no_policy_file", "invalid_input"
 /// How long the pull may take before the write guard is released.
 pub const PULL_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// The directory of the node policies in the state repo; a node's file is
-/// `<NODES_DIR>/<host>/<NODE_POLICY_FILE>`.
-pub const NODES_DIR: &str = "config/nodes";
-/// A node's policy file name within its directory.
-pub const NODE_POLICY_FILE: &str = "policy.toml";
-
 // ---------------------------------------------------------------------------
 // Routing
 // ---------------------------------------------------------------------------
@@ -89,7 +99,7 @@ pub const NODE_POLICY_FILE: &str = "policy.toml";
 /// What a changed path asks of the server.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Action {
-    /// `config/nodes/<host>/**` changed: `policy.sync` on that node.
+    /// `nodes/<host>/**` changed: `policy.sync` on that node.
     SyncNode(String),
 }
 
@@ -169,7 +179,7 @@ pub struct StepReport {
     pub digest: Option<String>,
     /// The error code: an `HlError` envelope's `error`; for a pull,
     /// `unreachable` / `diverged` / `locked` / `git` / `timeout`; for
-    /// `config/server.toml`, `parse` / `io` / `absent`; for a node,
+    /// `server.toml`, `parse` / `io` / `absent`; for a node,
     /// `unknown_node`, `node_removed`, `no_policy_file`, `digest_mismatch`,
     /// `internal`, … (docs/TOOLS.md §Health).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -211,11 +221,12 @@ impl StepReport {
     }
 }
 
-/// The outcome of one webhook apply, as `/healthz` reports it.
+/// The outcome of one webhook apply (or of one state-repo pull), as
+/// `/healthz` reports it.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ApplyReport {
     /// `X-Gitea-Delivery`, or [`STARTUP_DELIVERY`] for the startup
-    /// reconcile.
+    /// reconcile (and the startup pull of the state clone).
     pub delivery: String,
     pub at: DateTime<Utc>,
     pub old_head: Option<String>,
@@ -265,16 +276,30 @@ impl LastApply {
 // Propagator
 // ---------------------------------------------------------------------------
 
-/// Applies pushes and reconciles node policy. Cheap to clone.
+/// The two clones a [`Propagator`] pulls, each read-only to it.
+#[derive(Clone)]
+pub struct Clones {
+    /// The `homelab-ctrl-config` clone (`Config::config_root`): applied.
+    pub config: ReadOnlyClone,
+    /// The `homelab-state` clone (`Config::state_root`): only refreshed.
+    pub state: ReadOnlyClone,
+}
+
+/// Applies config-repo pushes, refreshes the state clone, and reconciles
+/// node policy. Cheap to clone.
 #[derive(Clone)]
 pub struct Propagator {
     cfg: Arc<Config>,
     runner: Arc<dyn SshRunner>,
     policy: SharedPolicy,
+    /// The data guard over both clones: a pull holds its write side, every
+    /// tool that reads either clone its read side.
     state_guard: Arc<tokio::sync::RwLock<()>>,
-    git: GitRepo,
+    clones: Clones,
     audit: Option<AuditLog>,
     last_apply: LastApply,
+    /// The last pull of the state clone, shared with `/healthz`.
+    last_state_pull: LastApply,
     /// Held across the node syncs of one apply (or of the
     /// startup reconcile), so two of them never run `policy.sync` on the same
     /// node at once: the helper runs git in one clone per node, and two
@@ -297,7 +322,7 @@ impl Propagator {
         runner: Arc<dyn SshRunner>,
         policy: SharedPolicy,
         state_guard: Arc<tokio::sync::RwLock<()>>,
-        git: GitRepo,
+        clones: Clones,
         audit: Option<AuditLog>,
     ) -> Self {
         Self {
@@ -305,9 +330,10 @@ impl Propagator {
             runner,
             policy,
             state_guard,
-            git,
+            clones,
             audit,
             last_apply: LastApply::default(),
+            last_state_pull: LastApply::default(),
             node_sync: Arc::default(),
             retry: Arc::default(),
         }
@@ -318,8 +344,39 @@ impl Propagator {
         self.last_apply.clone()
     }
 
-    /// Apply the push of `delivery`: pull, route the changed paths, run the
-    /// actions. The only nodes contacted are those whose own directory
+    /// The last state-repo pull's report, shared with `/healthz`.
+    pub fn last_state_pull(&self) -> LastApply {
+        self.last_state_pull.clone()
+    }
+
+    /// Pull the state clone for `delivery` (a state-repo push, or
+    /// [`STARTUP_DELIVERY`]): under the write guard, HEAD, pull, HEAD. One
+    /// `pull` step; nothing is applied and no node is contacted, whatever
+    /// the push changed. Logged, audited, and kept as the last state pull.
+    pub async fn refresh_state(&self, delivery: &str) -> ApplyReport {
+        let at = Utc::now();
+        let (old_head, new_head, step) = {
+            let _guard = self.state_guard.write().await;
+            pull_clone(&self.clones.state, "state").await
+        };
+        let actions = vec![step];
+        let report = ApplyReport {
+            delivery: delivery.to_string(),
+            at,
+            old_head,
+            new_head,
+            outcome: ApplyReport::overall(&actions),
+            actions,
+        };
+        self.record(STATE_PULL_TOOL, &report.actions, Some(&report))
+            .await;
+        self.last_state_pull.set(report.clone());
+        report
+    }
+
+    /// Apply the config-repo push of `delivery`: pull the config clone,
+    /// route the changed paths, run the actions. The only nodes contacted
+    /// are those whose own directory
     /// changed and those whose sync failed in the previous apply. Every step
     /// is logged and audited; the report is kept as the last apply and
     /// returned.
@@ -353,7 +410,7 @@ impl Propagator {
             outcome: ApplyReport::overall(&actions),
             actions,
         };
-        self.record(STATE_APPLY_TOOL, &report.actions, Some(&report))
+        self.record(CONFIG_APPLY_TOOL, &report.actions, Some(&report))
             .await;
         self.last_apply.set(report.clone());
         report
@@ -414,7 +471,7 @@ impl Propagator {
             outcome: ApplyReport::overall(&actions),
             actions,
         };
-        self.record(STATE_RECONCILE_TOOL, &report.actions, Some(&report))
+        self.record(CONFIG_RECONCILE_TOOL, &report.actions, Some(&report))
             .await;
         self.last_apply.set(report.clone());
         report
@@ -434,12 +491,13 @@ impl Propagator {
         }
     }
 
-    /// Under the write guard: HEAD, pull, HEAD, and the actions that read
-    /// the clone (inventory, `config/server.toml`). With `route_nodes`, also
-    /// the diff and its routing, plus the retry set: the node syncs are
+    /// Under the write guard: HEAD, pull, HEAD of the config clone, and the
+    /// actions that read it (inventory, `server.toml`). With `route_nodes`,
+    /// also the diff and its routing, plus the retry set: the node syncs are
     /// returned resolved, to run once the guard is released. Without it (the
     /// startup reconcile compares every node anyway) there is no diff and no
-    /// node.
+    /// node. A failed pull — a config clone that is absent included — stops
+    /// here: nothing is reloaded and no node is routed.
     async fn pull_and_route(
         &self,
         route_nodes: bool,
@@ -450,72 +508,15 @@ impl Propagator {
         Vec<NodeTarget>,
     ) {
         let _guard = self.state_guard.write().await;
-        let old = match self.git.head().await {
-            Ok(h) => h,
-            Err(e) => {
-                return (
-                    None,
-                    None,
-                    vec![StepReport::from_error("pull", None, &e)],
-                    vec![],
-                );
-            }
+        let (old, new, pull) = pull_clone(&self.clones.config, "config").await;
+        let (Some(old), Some(new)) = (old.clone(), new) else {
+            return (old, None, vec![pull], vec![]);
         };
-        match tokio::time::timeout(PULL_TIMEOUT, self.git.pull()).await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => {
-                match e.kind {
-                    PullFailureKind::Diverged => error!(
-                        old_head = %old,
-                        error = %e.error,
-                        "state repo pull failed: diverged history, manual reset of the clone required"
-                    ),
-                    PullFailureKind::Locked => error!(
-                        old_head = %old,
-                        error = %e.error,
-                        "state repo pull failed: a git lock file is in the clone (a git that was \
-                         killed, or one still running); remove it once no git runs there"
-                    ),
-                    PullFailureKind::Unreachable | PullFailureKind::Other => {}
-                }
-                return (
-                    Some(old),
-                    None,
-                    vec![
-                        StepReport::new("pull", None, Outcome::Failed)
-                            .because(e.kind.code(), e.error.to_string()),
-                    ],
-                    vec![],
-                );
-            }
-            Err(_elapsed) => {
-                return (
-                    Some(old),
-                    None,
-                    vec![StepReport::new("pull", None, Outcome::Failed).because(
-                        "timeout",
-                        format!("git pull timed out after {}s", PULL_TIMEOUT.as_secs()),
-                    )],
-                    vec![],
-                );
-            }
-        }
-        let new = match self.git.head().await {
-            Ok(h) => h,
-            Err(e) => {
-                return (
-                    Some(old),
-                    None,
-                    vec![StepReport::from_error("pull", None, &e)],
-                    vec![],
-                );
-            }
-        };
-        let mut steps = vec![StepReport::new("pull", None, Outcome::Ok)];
+        let mut steps = vec![pull];
 
         // Checked after every pull, whatever the diff says: a broken file
         // stays reported until it is fixed.
-        let path = self.cfg.state_root.join(SERVER_CONFIG_PATH);
+        let path = self.cfg.server_config_path();
         match self.policy.reload_if_changed(&path) {
             Ok(true) => steps.push(StepReport::new("server_config", None, Outcome::Ok)),
             Ok(false) => {}
@@ -537,7 +538,7 @@ impl Propagator {
         let paths = if old == new {
             Vec::new()
         } else {
-            match self.git.diff_names(&old, &new).await {
+            match self.clones.config.diff_names(&old, &new).await {
                 Ok(p) => p,
                 Err(e) => {
                     steps.push(StepReport::from_error("diff", None, &e));
@@ -591,13 +592,13 @@ impl Propagator {
         }
     }
 
-    /// `config/nodes/<host>` in the clone, when `host` is a single path
+    /// `nodes/<host>` in the config clone, when `host` is a single path
     /// segment; `None` for a name that cannot be a directory there.
     fn node_dir(&self, host: &str) -> Option<std::path::PathBuf> {
         if host.is_empty() || host == "." || host == ".." || host.contains('/') {
             return None;
         }
-        Some(self.cfg.state_root.join(NODES_DIR).join(host))
+        Some(self.cfg.config_root.join(NODES_DIR).join(host))
     }
 
     /// `host`'s helper client, when `host` is an enabled helper node of
@@ -684,7 +685,7 @@ impl Propagator {
             )
             .because(
                 "no_policy_file",
-                format!("{host}: no {NODES_DIR}/{host}/{NODE_POLICY_FILE} in the state repo"),
+                format!("{host}: no {NODES_DIR}/{host}/{NODE_POLICY_FILE} in the config repo"),
             )),
             // The step report is where the error becomes text: its code
             // stays `io`, its detail names the file.
@@ -739,10 +740,15 @@ impl Propagator {
             }
             // A node found in sync changed nothing: logged, not audited, so
             // every startup does not add a row per node.
-            if tool == STATE_RECONCILE_TOOL && s.outcome == Outcome::Skipped && s.error.is_none() {
+            if tool == CONFIG_RECONCILE_TOOL && s.outcome == Outcome::Skipped && s.error.is_none() {
                 continue;
             }
-            let mut t = json!({"kind": "state", "action": s.action, "outcome": s.outcome.as_str()});
+            let kind = if tool == STATE_PULL_TOOL {
+                "state"
+            } else {
+                "config"
+            };
+            let mut t = json!({"kind": kind, "action": s.action, "outcome": s.outcome.as_str()});
             if let Some(node) = &s.target {
                 t["node"] = json!(node);
             }
@@ -771,6 +777,65 @@ impl Propagator {
             // A failure is logged by the audit log itself.
             let _ = log.record_all(rows).await;
         }
+    }
+}
+
+/// HEAD, `git pull --ff-only` (bounded by [`PULL_TIMEOUT`]) and HEAD again
+/// of `git`, the caller holding the write guard: the two heads (each `None`
+/// when it could not be read, the second also when the pull failed) and the
+/// `pull` step. `repo` (`config`, `state`) names the clone in the log.
+async fn pull_clone(
+    git: &ReadOnlyClone,
+    repo: &'static str,
+) -> (Option<String>, Option<String>, StepReport) {
+    let old = match git.head().await {
+        Ok(h) => h,
+        Err(e) => return (None, None, StepReport::from_error("pull", None, &e)),
+    };
+    match tokio::time::timeout(PULL_TIMEOUT, git.pull()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            match e.kind {
+                PullFailureKind::Diverged => error!(
+                    repo,
+                    old_head = %old,
+                    error = %e.error,
+                    "{repo} repo pull failed: diverged history, manual reset of the clone required"
+                ),
+                PullFailureKind::Locked => error!(
+                    repo,
+                    old_head = %old,
+                    error = %e.error,
+                    "{repo} repo pull failed: a git lock file is in the clone (a git that was \
+                     killed, or one still running); remove it once no git runs there"
+                ),
+                PullFailureKind::Unreachable | PullFailureKind::Other => {}
+            }
+            return (
+                Some(old),
+                None,
+                StepReport::new("pull", None, Outcome::Failed)
+                    .because(e.kind.code(), e.error.to_string()),
+            );
+        }
+        Err(_elapsed) => {
+            return (
+                Some(old),
+                None,
+                StepReport::new("pull", None, Outcome::Failed).because(
+                    "timeout",
+                    format!("git pull timed out after {}s", PULL_TIMEOUT.as_secs()),
+                ),
+            );
+        }
+    }
+    match git.head().await {
+        Ok(new) => (
+            Some(old),
+            Some(new),
+            StepReport::new("pull", None, Outcome::Ok),
+        ),
+        Err(e) => (Some(old), None, StepReport::from_error("pull", None, &e)),
     }
 }
 
@@ -883,7 +948,7 @@ async fn check_one(t: NodeTarget, expected: &str) -> StepReport {
             ..StepReport::new("policy_sync", Some(host), Outcome::Failed).because(
                 "digest_mismatch",
                 format!(
-                    "{host}: after policy.sync the node holds {digest}, the state repo {expected}"
+                    "{host}: after policy.sync the node holds {digest}, the config repo {expected}"
                 ),
             )
         },

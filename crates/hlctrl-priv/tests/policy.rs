@@ -174,20 +174,19 @@ fn an_unset_policy_path_variable_keeps_the_production_layout() {
 #[test]
 fn a_policy_path_override_guards_every_ancestor_up_to_the_root() {
     let p = LoadConfig::from_env_value(Some(OsStr::new(
-        "/var/lib/hlctrl-state/config/nodes/charlie/policy.toml",
+        "/var/lib/hlctrl-config/nodes/charlie/policy.toml",
     )))
     .unwrap();
     assert_eq!(
         p.policy_path,
-        "/var/lib/hlctrl-state/config/nodes/charlie/policy.toml"
+        "/var/lib/hlctrl-config/nodes/charlie/policy.toml"
     );
     assert_eq!(
         p.policy_dirs,
         [
-            "/var/lib/hlctrl-state/config/nodes/charlie",
-            "/var/lib/hlctrl-state/config/nodes",
-            "/var/lib/hlctrl-state/config",
-            "/var/lib/hlctrl-state",
+            "/var/lib/hlctrl-config/nodes/charlie",
+            "/var/lib/hlctrl-config/nodes",
+            "/var/lib/hlctrl-config",
             "/var/lib",
             "/var",
             "/",

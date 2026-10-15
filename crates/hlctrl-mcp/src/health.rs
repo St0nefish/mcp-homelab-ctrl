@@ -12,10 +12,11 @@
 //! missing state repo, 1Password not wired up — is reported in the body via
 //! `status: "degraded"` and the `checks` object, never via a non-200 status.
 //! An unauthenticated caller only ever learns the version, the build SHA,
-//! whether the state repo and secret backend look sane, where the policy in
-//! force came from, and the outcome of the last state-repo apply (heads, actions, node names, error codes — never
-//! an error's message); nothing path-shaped or secret-shaped is in the
-//! response.
+//! whether the two clones (config and state) and the secret backend look
+//! sane, where the policy in force came from, the outcome of the last
+//! config-repo apply and of the last state-repo pull (heads, actions, node
+//! names, error codes — never an error's message); nothing path-shaped or
+//! secret-shaped is in the response.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -30,21 +31,37 @@ use crate::propagate::{ApplyReport, LastApply};
 /// resolved secret backend, and shared as `Arc` across requests.
 pub struct HealthState {
     state_root: PathBuf,
+    config_root: PathBuf,
     secret_backend_configured: bool,
     sha: Option<String>,
     last_apply: LastApply,
+    last_state_pull: LastApply,
     policy: Option<SharedPolicy>,
 }
 
 impl HealthState {
-    pub fn new(state_root: PathBuf, secret_backend_configured: bool, sha: Option<String>) -> Self {
+    pub fn new(
+        state_root: PathBuf,
+        config_root: PathBuf,
+        secret_backend_configured: bool,
+        sha: Option<String>,
+    ) -> Self {
         Self {
             state_root,
+            config_root,
             secret_backend_configured,
             sha,
             last_apply: LastApply::default(),
+            last_state_pull: LastApply::default(),
             policy: None,
         }
+    }
+
+    /// Report `last`, the last pull of the state clone, as
+    /// `last_state_pull`.
+    pub fn with_last_state_pull(mut self, last: LastApply) -> Self {
+        self.last_state_pull = last;
+        self
     }
 
     /// Report `last_apply`, the last apply (or the startup reconcile), as
@@ -74,21 +91,22 @@ pub enum HealthStatus {
     Degraded,
 }
 
-/// Result of inspecting `Config::state_root` on disk.
+/// Result of inspecting a clone (`Config::state_root`, `Config::config_root`)
+/// on disk.
 ///
 /// A small enum rather than a string, per CLAUDE.md's "errors keep their
 /// structure" rule — a caller (or a future check) matches on this instead of
 /// grepping a message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum StateRepoCheck {
-    /// `state_root` exists, is a directory, and contains `.git`.
+pub enum RepoCheck {
+    /// The path exists, is a directory, and contains `.git`.
     Ok,
-    /// `state_root` does not exist, or exists but is not a directory.
+    /// The path does not exist, or exists but is not a directory.
     Missing,
-    /// `state_root` is a directory but has no `.git` entry.
+    /// The path is a directory but has no `.git` entry.
     NotAGitRepo,
-    /// Inspecting `state_root` or its `.git` failed for a reason other than
+    /// Inspecting the path or its `.git` failed for a reason other than
     /// "not there" (permission denied, a stale network mount, …). Kept
     /// distinct from `Missing` so a fault is not misreported as absence.
     Unreadable,
@@ -106,7 +124,10 @@ pub enum SecretBackendCheck {
 
 #[derive(Debug, Serialize)]
 pub struct HealthChecks {
-    pub state_repo: StateRepoCheck,
+    /// The `homelab-state` clone (changelog).
+    pub state_repo: RepoCheck,
+    /// The `homelab-ctrl-config` clone (inventory, server and node policy).
+    pub config_repo: RepoCheck,
     pub secret_backend: SecretBackendCheck,
     /// Where the policy in force came from: `file`, `last_good` (the file
     /// is gone and its last-good copy is in force; degrades `status`) or
@@ -121,11 +142,15 @@ pub struct HealthResponse {
     pub version: &'static str,
     pub sha: Option<String>,
     pub checks: HealthChecks,
-    /// The last apply (`propagate.rs`): a webhook's, or the startup
-    /// reconcile's (delivery `startup`); `null` before the first.
+    /// The last config-repo apply (`propagate.rs`): a webhook's, or the
+    /// startup reconcile's (delivery `startup`); `null` before the first.
     /// It never changes `status`: a failed apply leaves the previous
     /// configuration in force, which is still a serving configuration.
     pub last_apply: Option<ApplyReport>,
+    /// The last pull of the state clone: a state-repo webhook's, or the
+    /// startup pull's (delivery `startup`); `null` before the first. It
+    /// never changes `status`.
+    pub last_state_pull: Option<ApplyReport>,
 }
 
 // ---------------------------------------------------------------------------
@@ -140,58 +165,63 @@ pub fn normalize_sha(raw: Option<String>) -> Option<String> {
     raw.filter(|s| !s.is_empty() && s != "unknown")
 }
 
-/// Classify `state_root` for the `state_repo` check.
+/// Classify a clone's path for the `state_repo` / `config_repo` check.
 ///
 /// `missing` when it is not a directory (nonexistent or not a directory at
 /// all); `not_a_git_repo` when it is a directory without a `.git` entry;
 /// `unreadable` when either lookup fails for any other reason; `ok`
 /// otherwise. The `.git` check uses existence, not `is_dir`, so a git
 /// worktree — whose `.git` is a file, not a directory — still counts as `ok`.
-async fn classify_state_repo(state_root: &Path) -> StateRepoCheck {
+async fn classify_repo(root: &Path) -> RepoCheck {
     use std::io::ErrorKind;
 
-    match tokio::fs::metadata(state_root).await {
+    match tokio::fs::metadata(root).await {
         Ok(meta) if meta.is_dir() => {}
-        Ok(_) => return StateRepoCheck::Missing,
+        Ok(_) => return RepoCheck::Missing,
         Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
-            return StateRepoCheck::Missing;
+            return RepoCheck::Missing;
         }
-        Err(_) => return StateRepoCheck::Unreadable,
+        Err(_) => return RepoCheck::Unreadable,
     }
-    match tokio::fs::try_exists(state_root.join(".git")).await {
-        Ok(true) => StateRepoCheck::Ok,
-        Ok(false) => StateRepoCheck::NotAGitRepo,
-        Err(_) => StateRepoCheck::Unreadable,
+    match tokio::fs::try_exists(root.join(".git")).await {
+        Ok(true) => RepoCheck::Ok,
+        Ok(false) => RepoCheck::NotAGitRepo,
+        Err(_) => RepoCheck::Unreadable,
     }
 }
 
 /// Build the response body for a single request. `status` is `degraded` iff
-/// `state_repo != Ok` or `server_config` is `last_good`;
-/// `secret_backend: Absent` alone never degrades it.
+/// `state_repo != Ok`, `config_repo != Ok` or `server_config` is
+/// `last_good`; `secret_backend: Absent` alone never degrades it.
 async fn build_response(state: &HealthState) -> HealthResponse {
-    let state_repo = classify_state_repo(&state.state_root).await;
+    let state_repo = classify_repo(&state.state_root).await;
+    let config_repo = classify_repo(&state.config_root).await;
     let secret_backend = if state.secret_backend_configured {
         SecretBackendCheck::Configured
     } else {
         SecretBackendCheck::Absent
     };
     let server_config = state.policy.as_ref().map(SharedPolicy::source);
-    let status =
-        if state_repo == StateRepoCheck::Ok && server_config != Some(PolicySource::LastGood) {
-            HealthStatus::Ok
-        } else {
-            HealthStatus::Degraded
-        };
+    let status = if state_repo == RepoCheck::Ok
+        && config_repo == RepoCheck::Ok
+        && server_config != Some(PolicySource::LastGood)
+    {
+        HealthStatus::Ok
+    } else {
+        HealthStatus::Degraded
+    };
     HealthResponse {
         status,
         version: env!("CARGO_PKG_VERSION"),
         sha: state.sha.clone(),
         checks: HealthChecks {
             state_repo,
+            config_repo,
             secret_backend,
             server_config,
         },
         last_apply: state.last_apply.get(),
+        last_state_pull: state.last_state_pull.get(),
     }
 }
 
@@ -250,59 +280,56 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // classify_state_repo
+    // classify_repo
     // -----------------------------------------------------------------------
 
     #[tokio::test]
-    async fn classify_state_repo_nonexistent_path_is_missing() {
+    async fn classify_repo_nonexistent_path_is_missing() {
         let dir = tempfile::tempdir().expect("tempdir");
         let missing = dir.path().join("does-not-exist");
-        assert_eq!(classify_state_repo(&missing).await, StateRepoCheck::Missing);
+        assert_eq!(classify_repo(&missing).await, RepoCheck::Missing);
     }
 
     #[tokio::test]
-    async fn classify_state_repo_path_is_a_file_is_missing() {
+    async fn classify_repo_path_is_a_file_is_missing() {
         let dir = tempfile::tempdir().expect("tempdir");
         let file_path = dir.path().join("not-a-dir");
         std::fs::write(&file_path, b"x").expect("write file");
         assert_eq!(
-            classify_state_repo(&file_path).await,
-            StateRepoCheck::Missing,
+            classify_repo(&file_path).await,
+            RepoCheck::Missing,
             "a plain file at state_root is not a directory, hence missing"
         );
     }
 
     #[tokio::test]
-    async fn classify_state_repo_empty_dir_is_not_a_git_repo() {
+    async fn classify_repo_empty_dir_is_not_a_git_repo() {
         let dir = tempfile::tempdir().expect("tempdir");
-        assert_eq!(
-            classify_state_repo(dir.path()).await,
-            StateRepoCheck::NotAGitRepo
-        );
+        assert_eq!(classify_repo(dir.path()).await, RepoCheck::NotAGitRepo);
     }
 
     #[tokio::test]
-    async fn classify_state_repo_dot_git_directory_is_ok() {
+    async fn classify_repo_dot_git_directory_is_ok() {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::create_dir(dir.path().join(".git")).expect("mkdir .git");
-        assert_eq!(classify_state_repo(dir.path()).await, StateRepoCheck::Ok);
+        assert_eq!(classify_repo(dir.path()).await, RepoCheck::Ok);
     }
 
     #[tokio::test]
-    async fn classify_state_repo_path_under_a_file_is_missing() {
+    async fn classify_repo_path_under_a_file_is_missing() {
         // `<file>/repo` fails with NotADirectory, not NotFound — still absence.
         let dir = tempfile::tempdir().expect("tempdir");
         let file_path = dir.path().join("not-a-dir");
         std::fs::write(&file_path, b"x").expect("write file");
         assert_eq!(
-            classify_state_repo(&file_path.join("repo")).await,
-            StateRepoCheck::Missing
+            classify_repo(&file_path.join("repo")).await,
+            RepoCheck::Missing
         );
     }
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn classify_state_repo_permission_denied_is_unreadable_not_missing() {
+    async fn classify_repo_permission_denied_is_unreadable_not_missing() {
         use std::os::unix::fs::PermissionsExt;
 
         // A directory that can be listed-by-name but not searched: stat of
@@ -312,24 +339,24 @@ mod tests {
         std::fs::create_dir_all(root.join(".git")).expect("mkdir repo/.git");
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o600)).expect("chmod 600");
         let denied = std::fs::metadata(root.join(".git")).is_err();
-        let got = classify_state_repo(&root).await;
+        let got = classify_repo(&root).await;
         // Restore so tempdir cleanup can remove the tree.
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).expect("chmod 700");
         if !denied {
             // Running as root: permission bits are not enforced, nothing to test.
             return;
         }
-        assert_eq!(got, StateRepoCheck::Unreadable);
+        assert_eq!(got, RepoCheck::Unreadable);
     }
 
     #[tokio::test]
-    async fn classify_state_repo_dot_git_file_is_ok() {
+    async fn classify_repo_dot_git_file_is_ok() {
         // A git worktree's `.git` is a file (containing `gitdir: ...`), not a
         // directory. The check must use existence, not is_dir, so a worktree
         // still counts as ok.
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(dir.path().join(".git"), b"gitdir: /elsewhere\n").expect("write .git");
-        assert_eq!(classify_state_repo(dir.path()).await, StateRepoCheck::Ok);
+        assert_eq!(classify_repo(dir.path()).await, RepoCheck::Ok);
     }
 
     // -----------------------------------------------------------------------
@@ -339,9 +366,14 @@ mod tests {
     #[tokio::test]
     async fn status_is_degraded_when_state_repo_is_bad() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let state = HealthState::new(dir.path().to_path_buf(), true, None);
+        let state = HealthState::new(
+            dir.path().to_path_buf(),
+            dir.path().to_path_buf(),
+            true,
+            None,
+        );
         let resp = build_response(&state).await;
-        assert_eq!(resp.checks.state_repo, StateRepoCheck::NotAGitRepo);
+        assert_eq!(resp.checks.state_repo, RepoCheck::NotAGitRepo);
         assert_eq!(resp.status, HealthStatus::Degraded);
     }
 
@@ -349,7 +381,12 @@ mod tests {
     async fn status_is_ok_when_secret_backend_absent_alone() {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::create_dir(dir.path().join(".git")).expect("mkdir .git");
-        let state = HealthState::new(dir.path().to_path_buf(), false, None);
+        let state = HealthState::new(
+            dir.path().to_path_buf(),
+            dir.path().to_path_buf(),
+            false,
+            None,
+        );
         let resp = build_response(&state).await;
         assert_eq!(resp.checks.secret_backend, SecretBackendCheck::Absent);
         assert_eq!(
@@ -362,9 +399,14 @@ mod tests {
     #[tokio::test]
     async fn status_is_degraded_when_state_repo_is_missing() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let state = HealthState::new(dir.path().join("does-not-exist"), true, None);
+        let state = HealthState::new(
+            dir.path().join("does-not-exist"),
+            dir.path().join("does-not-exist"),
+            true,
+            None,
+        );
         let resp = build_response(&state).await;
-        assert_eq!(resp.checks.state_repo, StateRepoCheck::Missing);
+        assert_eq!(resp.checks.state_repo, RepoCheck::Missing);
         assert_eq!(resp.status, HealthStatus::Degraded);
     }
 
@@ -373,7 +415,12 @@ mod tests {
         // The state repo can be cloned or removed after startup; the probe
         // must reflect the disk now, not the disk at boot.
         let dir = tempfile::tempdir().expect("tempdir");
-        let state = HealthState::new(dir.path().to_path_buf(), true, None);
+        let state = HealthState::new(
+            dir.path().to_path_buf(),
+            dir.path().to_path_buf(),
+            true,
+            None,
+        );
         assert_eq!(build_response(&state).await.status, HealthStatus::Degraded);
         std::fs::create_dir(dir.path().join(".git")).expect("mkdir .git");
         assert_eq!(build_response(&state).await.status, HealthStatus::Ok);
@@ -388,7 +435,12 @@ mod tests {
     async fn healthy_body_serializes_exactly() {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::create_dir(dir.path().join(".git")).expect("mkdir .git");
-        let state = HealthState::new(dir.path().to_path_buf(), true, Some("abc1234".into()));
+        let state = HealthState::new(
+            dir.path().to_path_buf(),
+            dir.path().to_path_buf(),
+            true,
+            Some("abc1234".into()),
+        );
         let body = serde_json::to_value(build_response(&state).await).expect("serialize");
         assert_eq!(
             body,
@@ -396,8 +448,9 @@ mod tests {
                 "status": "ok",
                 "version": env!("CARGO_PKG_VERSION"),
                 "sha": "abc1234",
-                "checks": {"state_repo": "ok", "secret_backend": "configured"},
+                "checks": {"state_repo": "ok", "config_repo": "ok", "secret_backend": "configured"},
                 "last_apply": null,
+                "last_state_pull": null,
             })
         );
     }
@@ -422,10 +475,16 @@ mod tests {
                 outcome: Outcome::Failed,
                 digest: None,
                 error: Some("parse".into()),
-                detail: Some("/srv/state/config/server.toml: secret detail".into()),
+                detail: Some("/srv/config/server.toml: secret detail".into()),
             }],
         });
-        let state = HealthState::new(dir.path().to_path_buf(), true, None).with_last_apply(last);
+        let state = HealthState::new(
+            dir.path().to_path_buf(),
+            dir.path().to_path_buf(),
+            true,
+            None,
+        )
+        .with_last_apply(last);
         let body = serde_json::to_value(build_response(&state).await).expect("serialize");
         assert_eq!(body["status"], "ok");
         assert_eq!(
@@ -453,7 +512,13 @@ mod tests {
         let file = dir.path().join("server.toml");
         let last_good = dir.path().join(crate::policy::LAST_GOOD_FILE);
         let body = |policy: SharedPolicy| {
-            let state = HealthState::new(dir.path().to_path_buf(), true, None).with_policy(policy);
+            let state = HealthState::new(
+                dir.path().to_path_buf(),
+                dir.path().to_path_buf(),
+                true,
+                None,
+            )
+            .with_policy(policy);
             async move { serde_json::to_value(build_response(&state).await).expect("serialize") }
         };
 
@@ -477,7 +542,12 @@ mod tests {
     #[tokio::test]
     async fn degraded_body_serializes_exactly_with_null_sha() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let state = HealthState::new(dir.path().to_path_buf(), false, None);
+        let state = HealthState::new(
+            dir.path().to_path_buf(),
+            dir.path().to_path_buf(),
+            false,
+            None,
+        );
         let body = serde_json::to_value(build_response(&state).await).expect("serialize");
         assert_eq!(
             body,
@@ -485,8 +555,9 @@ mod tests {
                 "status": "degraded",
                 "version": env!("CARGO_PKG_VERSION"),
                 "sha": null,
-                "checks": {"state_repo": "not_a_git_repo", "secret_backend": "absent"},
+                "checks": {"state_repo": "not_a_git_repo", "config_repo": "not_a_git_repo", "secret_backend": "absent"},
                 "last_apply": null,
+                "last_state_pull": null,
             })
         );
     }
@@ -494,7 +565,12 @@ mod tests {
     #[tokio::test]
     async fn missing_state_repo_serializes_as_missing() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let state = HealthState::new(dir.path().join("does-not-exist"), true, None);
+        let state = HealthState::new(
+            dir.path().join("does-not-exist"),
+            dir.path().join("does-not-exist"),
+            true,
+            None,
+        );
         let body = serde_json::to_value(build_response(&state).await).expect("serialize");
         assert_eq!(body["checks"]["state_repo"], "missing");
     }
@@ -502,7 +578,7 @@ mod tests {
     #[test]
     fn unreadable_serializes_as_unreadable() {
         assert_eq!(
-            serde_json::to_value(StateRepoCheck::Unreadable).expect("serialize"),
+            serde_json::to_value(RepoCheck::Unreadable).expect("serialize"),
             "unreadable"
         );
     }
@@ -514,7 +590,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path().to_path_buf();
         let path_str = root.to_string_lossy().into_owned();
-        let state = HealthState::new(root.clone(), true, None);
+        let state = HealthState::new(root.clone(), root.clone(), true, None);
         let degraded = serde_json::to_string(&build_response(&state).await).expect("serialize");
         std::fs::create_dir(root.join(".git")).expect("mkdir .git");
         let healthy = serde_json::to_string(&build_response(&state).await).expect("serialize");
@@ -527,8 +603,75 @@ mod tests {
     async fn version_matches_cargo_pkg_version() {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::create_dir(dir.path().join(".git")).expect("mkdir .git");
-        let state = HealthState::new(dir.path().to_path_buf(), true, None);
+        let state = HealthState::new(
+            dir.path().to_path_buf(),
+            dir.path().to_path_buf(),
+            true,
+            None,
+        );
         let resp = build_response(&state).await;
         assert_eq!(resp.version, env!("CARGO_PKG_VERSION"));
+    }
+
+    /// The two clones are checked separately: a missing config clone
+    /// degrades `status` though the state clone is fine, and is reported as
+    /// `config_repo`, not `state_repo`.
+    #[tokio::test]
+    async fn a_missing_config_clone_degrades_and_is_reported_as_config_repo() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state_root = dir.path().join("state");
+        std::fs::create_dir_all(state_root.join(".git")).expect("mkdir .git");
+        let config_root = dir.path().join("config");
+        let state = HealthState::new(state_root, config_root.clone(), true, None);
+        let resp = build_response(&state).await;
+        assert_eq!(resp.checks.state_repo, RepoCheck::Ok);
+        assert_eq!(resp.checks.config_repo, RepoCheck::Missing);
+        assert_eq!(resp.status, HealthStatus::Degraded);
+
+        std::fs::create_dir_all(config_root.join(".git")).expect("mkdir .git");
+        let resp = build_response(&state).await;
+        assert_eq!(resp.checks.config_repo, RepoCheck::Ok);
+        assert_eq!(resp.status, HealthStatus::Ok);
+    }
+
+    /// The last state pull is served beside the last apply, without detail,
+    /// and a failed one does not degrade `status`.
+    #[tokio::test]
+    async fn the_last_state_pull_is_served_separately() {
+        use crate::propagate::{ApplyReport, Outcome, StepReport};
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(dir.path().join(".git")).expect("mkdir .git");
+        let pulls = LastApply::default();
+        pulls.set_for_test(ApplyReport {
+            delivery: "d-7".into(),
+            at: chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
+            old_head: Some("aaa".into()),
+            new_head: None,
+            outcome: Outcome::Failed,
+            actions: vec![StepReport {
+                action: "pull",
+                target: None,
+                outcome: Outcome::Failed,
+                digest: None,
+                error: Some("unreachable".into()),
+                detail: Some("https://git.example.com/ secret detail".into()),
+            }],
+        });
+        let state = HealthState::new(
+            dir.path().to_path_buf(),
+            dir.path().to_path_buf(),
+            true,
+            None,
+        )
+        .with_last_state_pull(pulls);
+        let body = serde_json::to_value(build_response(&state).await).expect("serialize");
+        assert_eq!(body["status"], "ok");
+        assert_eq!(body["last_apply"], serde_json::Value::Null);
+        assert_eq!(body["last_state_pull"]["delivery"], "d-7");
+        assert_eq!(
+            body["last_state_pull"]["actions"][0]["error"],
+            "unreachable"
+        );
+        assert!(!body.to_string().contains("secret detail"));
     }
 }
