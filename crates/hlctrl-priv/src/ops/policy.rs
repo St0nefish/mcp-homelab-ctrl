@@ -6,8 +6,11 @@
 //! ([`POLICY_PATH_ENV`](crate::policy::load::POLICY_PATH_ENV)); the remote is
 //! the clone's own `origin`; the branch is the one the clone has checked out;
 //! the credentials are the root-owned file at [`STATE_CREDENTIALS_PATH`],
-//! passed to each git command as `-c credential.helper=…` and never written
-//! into the clone's configuration.
+//! read by a get-only credential helper passed to each git command as
+//! `-c credential.helper=…` and never written into the clone's
+//! configuration. git never writes the credentials file: a `401` (which
+//! makes git ask its helpers to erase the credential) and a successful
+//! fetch (which makes it ask them to store it) both leave it as it was.
 //!
 //! The steps:
 //!
@@ -17,16 +20,36 @@
 //!    acts on what that configuration says;
 //! 2. the credentials file must be a regular file owned by root, with no
 //!    group or other permission bits;
-//! 3. `git symbolic-ref --quiet --short HEAD`: the current branch, a
-//!    validated [`BranchName`];
-//! 4. `git fetch --depth=1 -- origin <branch>`;
-//! 5. the policy file's blob in the fetched tree
-//!    (`git cat-file blob FETCH_HEAD:<policy path relative to the clone>`; in
+//! 3. take an exclusive `flock` on `.git`, held until the sync returns: one
+//!    sync of a clone at a time, across every `serve` process. A sync that
+//!    cannot take it within [`SYNC_LOCK_WAIT`] fails as `locked`;
+//! 4. `git symbolic-ref --quiet --short HEAD`: the current branch, a
+//!    validated [`BranchName`]; a git lock file left in `.git`
+//!    ([`GIT_LOCK_FILES`], or the branch's ref lock) fails the sync as
+//!    `conflict`, reason `clone_locked`, before git runs again;
+//! 5. `git rev-parse --verify HEAD^{commit}`: the installed commit;
+//! 6. `git fetch -- origin <branch>` (no `--depth`: in a shallow clone this
+//!    brings the commits from the installed one to the new tip, which the
+//!    ancestry check needs), then `git rev-parse --verify FETCH_HEAD^{commit}`
+//!    once: the fetched commit's [`ObjectId`], which every later step names
+//!    instead of `FETCH_HEAD`;
+//! 7. unless it is the installed commit, `git merge-base --is-ancestor
+//!    <installed> <fetched>`: a fetched commit that does not descend from the
+//!    installed one (a rewound or force-pushed branch) is refused
+//!    (`conflict`, reason `not_fast_forward`);
+//! 8. the policy file's blob in the fetched commit
+//!    (`git cat-file blob <fetched>:<policy path relative to the clone>`; in
 //!    a blob-less clone git fetches just that blob, with the same
 //!    credentials) is validated as `hlctrl-priv check-policy` validates a
-//!    file ([`check_bytes`]);
-//! 6. only if it passed, `git reset --hard FETCH_HEAD --`, and the digest of
-//!    the bytes that passed is returned.
+//!    file ([`check_bytes`]), and its `peer_uid` must be the one the
+//!    connection's policy names ([`SyncError::PeerUidChanged`]), so that a
+//!    synced policy cannot lock the controller out;
+//! 9. only if it passed, `git reset --hard <fetched> --`; then the live file
+//!    is read again as the loader reads it ([`check`]). If that read fails or
+//!    its digest is not the validated blob's (a `.gitattributes` conversion
+//!    rewrote it on checkout), the clone is reset back to the installed
+//!    commit and the sync fails ([`SyncError::CheckoutDiffers`]). The
+//!    returned digest is that of the file as read back.
 //!
 //! A refused policy is an error (`validation_failed`), never a success, and
 //! the work tree and the live policy file are left as they were. This op is
@@ -41,15 +64,18 @@ use std::borrow::Cow;
 use std::ffi::OsStr;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use rustix::fs::{Mode, OFlags};
+use rustix::fs::{AtFlags, FlockOperation, Mode, OFlags};
 use rustix::io::Errno;
 
 use crate::exec::cmd::sealed;
-use crate::exec::{ArgValue, CaptureLimits, ChildStatus, Cmd, ExecError, Program, Programs};
+use crate::exec::{
+    ArgValue, CaptureLimits, ChildStatus, Cmd, ExecError, Program, Programs, ResolvedProgram,
+};
 use crate::fsops::fixed;
 use crate::fsops::stat::{kind_of, mode_bits};
-use crate::policy::load::{CheckOpts, LoadConfig, LoadError, check_bytes, policy_ancestors};
+use crate::policy::load::{CheckOpts, LoadConfig, LoadError, check, check_bytes, policy_ancestors};
 use crate::proto::error::{ErrorKind, HelperError};
 use crate::proto::ops::{NoParams, PolicySync, PolicySyncResult};
 use crate::proto::types::Kind;
@@ -65,6 +91,23 @@ pub const STATE_CREDENTIALS_PATH: &str = "/root/.config/git/credentials-hlctrl-s
 /// the recovery ops ([`register`]) are served to.
 pub const RECOVERY_PEER_ACCOUNT: &str = "hlctrl";
 
+/// How long a sync waits for another sync of the same clone to finish.
+pub const SYNC_LOCK_WAIT: Duration = Duration::from_secs(10);
+
+/// How often a waiting sync retries the clone's lock.
+const SYNC_LOCK_POLL: Duration = Duration::from_millis(50);
+
+/// The lock files in `.git` that git creates for an update and removes when
+/// it ends. With the sync's own lock held, one that exists was left by a git
+/// command that was killed (or by a git run by hand in the clone).
+pub const GIT_LOCK_FILES: [&str; 5] = [
+    "index.lock",
+    "shallow.lock",
+    "HEAD.lock",
+    "packed-refs.lock",
+    "config.lock",
+];
+
 /// What `policy.sync` needs, built once per process. It does not depend on a
 /// loaded policy.
 pub struct SyncConfig {
@@ -77,6 +120,8 @@ pub struct SyncConfig {
     /// The credentials file: [`STATE_CREDENTIALS_PATH`] in production.
     pub credentials: String,
     pub programs: Arc<Programs>,
+    /// How long to wait for another sync of the clone: [`SYNC_LOCK_WAIT`].
+    pub lock_wait: Duration,
 }
 
 impl SyncConfig {
@@ -87,26 +132,38 @@ impl SyncConfig {
             check: CheckOpts::default(),
             credentials: STATE_CREDENTIALS_PATH.to_string(),
             programs,
+            lock_wait: SYNC_LOCK_WAIT,
         }
     }
 }
 
-/// The `-c` value `credential.helper=store --file=<path>`: git's `store`
-/// helper reading the credentials file, for one command. git runs a helper
-/// through the shell, so the path is limited to `[A-Za-z0-9._/-]`, absolute.
+/// Whether `path` is absolute and of `[A-Za-z0-9._/-]` only: safe to place
+/// in a credential helper, which git runs through the shell.
+fn is_plain_path(path: &str) -> bool {
+    path.starts_with('/')
+        && path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/'))
+}
+
+/// The `-c` value `credential.helper=!f() { … }; f`: a get-only helper that
+/// answers `get` with git's own `credential-store` reading the credentials
+/// file, and ignores `store` and `erase`, so git never rewrites or empties
+/// the file. git runs a helper through the shell, so both the git path and
+/// the credentials path are limited to `[A-Za-z0-9._/-]`, absolute.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CredentialHelper(String);
 
 impl CredentialHelper {
-    fn for_file(path: &str) -> Result<Self, Problem> {
-        let plain = path.starts_with('/')
-            && path
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/'));
-        if !plain {
+    /// The helper for the credentials file at `path`, run by the git at
+    /// `git` (a resolved, root-owned program path).
+    fn for_file(git: &str, path: &str) -> Result<Self, Problem> {
+        if !is_plain_path(git) || !is_plain_path(path) {
             return Err(Problem::NotAPlainPath);
         }
-        Ok(Self(format!("credential.helper=store --file={path}")))
+        Ok(Self(format!(
+            "credential.helper=!f() {{ if test \"$1\" = get; then exec {git} credential-store --file={path} get; fi; }}; f"
+        )))
     }
 }
 
@@ -117,10 +174,13 @@ impl ArgValue for CredentialHelper {
     }
 }
 
-/// Register `policy.sync`.
+/// Register `policy.sync`. The synced policy must name the `peer_uid` of the
+/// connection's policy (the recovery uid when the policy did not load).
 pub fn register(d: &mut Dispatcher, cfg: &Arc<SyncConfig>) {
     let cfg = cfg.clone();
-    d.register::<PolicySync, _>(move |_ctx, NoParams {}| sync(&cfg).map_err(HelperError::from));
+    d.register::<PolicySync, _>(move |ctx, NoParams {}| {
+        sync(&cfg, ctx.policy().peer_uid()).map_err(HelperError::from)
+    });
 }
 
 /// The branch the clone has checked out, as git's `--short` names it: a
@@ -171,6 +231,43 @@ impl ArgValue for BranchName {
     }
 }
 
+/// A commit id as `git rev-parse` prints it: 40 (SHA-1) or 64 (SHA-256)
+/// lowercase hex digits. Read from the clone, never from a request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObjectId(String);
+
+impl ObjectId {
+    /// # Errors
+    ///
+    /// Why `s` is not an object id.
+    pub fn parse(s: &str) -> Result<Self, &'static str> {
+        if s.len() != 40 && s.len() != 64 {
+            return Err("is not 40 or 64 characters long");
+        }
+        if !s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return Err("has a character outside [0-9a-f]");
+        }
+        Ok(Self(s.to_string()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for ObjectId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl sealed::Sealed for ObjectId {}
+impl ArgValue for ObjectId {
+    fn to_arg(&self) -> Cow<'_, OsStr> {
+        Cow::Borrowed(OsStr::new(&self.0))
+    }
+}
+
 /// What is wrong with a path `policy.sync` trusts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Problem {
@@ -195,8 +292,9 @@ pub enum Problem {
         syscall: &'static str,
         errno: Errno,
     },
-    /// The credentials path is not absolute or has a character outside
-    /// `[A-Za-z0-9._/-]` (git runs the credential helper through a shell).
+    /// The credentials path, or the git that reads them, is not absolute or
+    /// has a character outside `[A-Za-z0-9._/-]` (git runs the credential
+    /// helper through a shell).
     NotAPlainPath,
 }
 
@@ -239,11 +337,36 @@ pub enum SyncError {
     CredentialsMissing { path: String },
     #[error("state clone credentials {path} {problem}")]
     CredentialsUnsafe { path: String, problem: Problem },
+    /// Another sync of the clone held its lock for the whole wait.
+    #[error("state clone {path}: another policy.sync is running")]
+    Busy { path: String },
+    /// A git lock file exists in the clone: a git command was interrupted
+    /// there, or is running outside the helper.
+    #[error(
+        "state clone lock file {lock} exists: a git command in the clone was interrupted or is still running; remove the file once no git runs there"
+    )]
+    CloneLocked { path: String, lock: String },
     /// `HEAD` is detached or unborn: there is no branch to fetch.
     #[error("state clone {path} has no branch checked out")]
     NoBranch { path: String },
     #[error("state clone {path}: the checked-out branch {reason}")]
     BadBranch { path: String, reason: &'static str },
+    /// `git rev-parse` printed something that is not an object id.
+    #[error("state clone {path}: the {what} commit id git printed {reason}")]
+    BadObjectId {
+        path: String,
+        what: &'static str,
+        reason: &'static str,
+    },
+    /// The fetched commit does not descend from the installed one.
+    #[error(
+        "state clone {path}: the fetched commit {fetched} does not descend from the installed commit {installed}; the branch was rewound or force-pushed"
+    )]
+    NotFastForward {
+        path: String,
+        installed: ObjectId,
+        fetched: ObjectId,
+    },
     /// A git command failed.
     #[error(transparent)]
     Exec(#[from] ExecError),
@@ -253,6 +376,43 @@ pub enum SyncError {
         path: String,
         #[source]
         source: Box<LoadError>,
+    },
+    /// The fetched policy is valid but names another `peer_uid` than the
+    /// connection's policy: applying it would refuse the controller.
+    #[error(
+        "the fetched policy file {path} names peer_uid {synced}, not the current {current}; a peer_uid change is installed by hand"
+    )]
+    PeerUidChanged {
+        path: String,
+        current: u32,
+        synced: u32,
+    },
+    /// After the checkout the live file did not read back as the validated
+    /// blob; the clone was reset to the installed commit.
+    #[error(
+        "the checked-out policy file {path} is not the validated blob {validated} (read back: {}); the clone was reset to {installed}",
+        found.as_deref().unwrap_or("unreadable")
+    )]
+    CheckoutDiffers {
+        path: String,
+        validated: String,
+        /// The digest read back, when the file read and validated at all.
+        found: Option<String>,
+        installed: ObjectId,
+        /// Why the read-back failed, when it did.
+        #[source]
+        source: Option<Box<LoadError>>,
+    },
+    /// Resetting the clone back to the installed commit failed after the
+    /// checkout was refused: the live file may be the refused one.
+    #[error(
+        "state clone {path}: resetting to the installed commit {installed} after a refused checkout failed: {source}"
+    )]
+    RollbackFailed {
+        path: String,
+        installed: ObjectId,
+        #[source]
+        source: Box<ExecError>,
     },
 }
 
@@ -286,46 +446,106 @@ impl From<SyncError> for HelperError {
             SyncError::CredentialsUnsafe { path, .. } => {
                 super::denied("state_credentials", &path, message)
             }
+            SyncError::Busy { path } => HelperError::new(ErrorKind::Locked, message)
+                .with("reason", "policy_sync")
+                .with("target", path),
+            SyncError::CloneLocked { lock, .. } => HelperError::new(ErrorKind::Conflict, message)
+                .with("reason", "clone_locked")
+                .with("target", lock),
             SyncError::NoBranch { path } | SyncError::BadBranch { path, .. } => {
                 HelperError::new(ErrorKind::Conflict, message)
                     .with("reason", "branch")
                     .with("target", path)
             }
+            SyncError::BadObjectId { path, .. } => {
+                HelperError::new(ErrorKind::CommandFailed, message)
+                    .with("reason", "object_id")
+                    .with("target", path)
+            }
+            SyncError::NotFastForward {
+                path,
+                installed,
+                fetched,
+            } => HelperError::new(ErrorKind::Conflict, message)
+                .with("reason", "not_fast_forward")
+                .with("target", path)
+                .with("installed", installed.as_str())
+                .with("fetched", fetched.as_str()),
             SyncError::Exec(e) => e.into(),
             SyncError::Policy { path, .. } => {
                 HelperError::new(ErrorKind::ValidationFailed, message)
                     .with("reason", "policy")
                     .with("target", path)
             }
+            SyncError::PeerUidChanged {
+                path,
+                current,
+                synced,
+            } => HelperError::new(ErrorKind::ValidationFailed, message)
+                .with("reason", "peer_uid")
+                .with("target", path)
+                .with("current", current)
+                .with("synced", synced),
+            SyncError::CheckoutDiffers { path, .. } => {
+                HelperError::new(ErrorKind::ValidationFailed, message)
+                    .with("reason", "checkout_differs")
+                    .with("target", path)
+            }
+            SyncError::RollbackFailed { path, source, .. } => {
+                let mut h = HelperError::from(*source)
+                    .with("reason", "rollback_failed")
+                    .with("target", path);
+                h.message = message;
+                h
+            }
         }
     }
 }
 
-/// Run `policy.sync`.
+/// Run `policy.sync`. `current_peer_uid` is the `peer_uid` of the policy the
+/// connection is served under; the synced policy must name the same one.
+/// `0` (recovery with no [`RECOVERY_PEER_ACCOUNT`] on the node: only root is
+/// served, and no policy may name uid 0) imposes nothing.
 ///
 /// # Errors
 ///
 /// [`SyncError`]; see the module docs for the order.
-pub fn sync(cfg: &SyncConfig) -> Result<PolicySyncResult, SyncError> {
+pub fn sync(cfg: &SyncConfig, current_peer_uid: u32) -> Result<PolicySyncResult, SyncError> {
     let owner = cfg.load.expected_owner;
     let clone_path = find_clone(&cfg.load.policy_path)?;
     let clone = open_clone(&clone_path, owner)?;
-    let helper = check_credentials(&cfg.credentials, owner)?;
     let git = cfg.programs.get(Program::Git)?;
+    let helper = check_credentials(&cfg.credentials, git.path(), owner)?;
 
-    let branch = current_branch(git, clone.as_fd(), &clone_path)?;
-    fetch_cmd(git, clone.as_fd(), &helper)?
+    // Held until this function returns: one sync of the clone at a time.
+    lock_clone(&clone, &clone_path, cfg.lock_wait)?;
+    let tree = clone.tree.as_fd();
+
+    let branch = current_branch(git, tree, &clone_path)?;
+    check_no_git_locks(&clone, &clone_path, &branch)?;
+    let installed = rev_parse(git, tree, &clone_path, "HEAD^{commit}", "installed")?;
+
+    fetch_cmd(git, tree, &helper)?
         .end_of_options()
         .lit("origin")
         .arg(&branch)
         .map_err(ExecError::from)?
         .capture(&CaptureLimits::default())?
         .success()?;
+    // The one read of FETCH_HEAD: every later step names this commit.
+    let fetched = rev_parse(git, tree, &clone_path, "FETCH_HEAD^{commit}", "fetched")?;
+    if fetched != installed && !is_ancestor(git, tree, &installed, &fetched)? {
+        return Err(SyncError::NotFastForward {
+            path: clone_path,
+            installed,
+            fetched,
+        });
+    }
 
     // Validate the fetched policy before the work tree is touched: a refused
     // file leaves the live one as it was.
-    let blob = FetchedBlob::for_policy(&cfg.load.policy_path, &clone_path)?;
-    let out = with_credentials(git, clone.as_fd(), &helper)?
+    let blob = FetchedBlob::for_policy(&fetched, &cfg.load.policy_path, &clone_path)?;
+    let out = with_credentials(git, tree, &helper)?
         .lits(&["cat-file", "blob"])
         .arg(&blob)
         .map_err(ExecError::from)?
@@ -337,31 +557,62 @@ pub fn sync(cfg: &SyncConfig) -> Result<PolicySyncResult, SyncError> {
             source: Box::new(source),
         }
     })?;
+    let synced = checked.policy.peer_uid();
+    if current_peer_uid != 0 && synced != current_peer_uid {
+        return Err(SyncError::PeerUidChanged {
+            path: cfg.load.policy_path.clone(),
+            current: current_peer_uid,
+            synced,
+        });
+    }
 
-    with_credentials(git, clone.as_fd(), &helper)?
-        .lits(&[
-            "reset",
-            "--hard",
-            "--quiet",
-            "--no-recurse-submodules",
-            "FETCH_HEAD",
-            "--",
-        ])
+    reset_cmd(git, tree, &helper, &fetched)?
         .capture(&CaptureLimits::default())?
         .success()?;
-    Ok(PolicySyncResult {
-        digest: checked.digest,
-    })
+
+    // The file as the loader will read it: a checkout conversion must not
+    // install bytes that were never validated.
+    let read_back = check(&cfg.load, cfg.check);
+    match read_back {
+        Ok(on_disk) if on_disk.digest == checked.digest => Ok(PolicySyncResult {
+            digest: on_disk.digest,
+        }),
+        other => {
+            let (found, source) = match other {
+                Ok(on_disk) => (Some(on_disk.digest), None),
+                Err(e) => (None, Some(Box::new(e))),
+            };
+            reset_cmd(git, tree, &helper, &installed)?
+                .capture(&CaptureLimits::default())
+                .and_then(|c| c.success())
+                .map_err(|source| SyncError::RollbackFailed {
+                    path: clone_path.clone(),
+                    installed: installed.clone(),
+                    source: Box::new(source),
+                })?;
+            Err(SyncError::CheckoutDiffers {
+                path: cfg.load.policy_path.clone(),
+                validated: checked.digest,
+                found,
+                installed,
+                source,
+            })
+        }
+    }
 }
 
-/// `FETCH_HEAD:<path>`: the one blob `policy.sync` reads from the fetched
-/// tree, the policy file's path relative to the clone. The path derives from
-/// the configured, normalized policy path, never from a request.
+/// `<commit>:<path>`: the one blob `policy.sync` reads from the fetched
+/// commit, the policy file's path relative to the clone. The path derives
+/// from the configured, normalized policy path, never from a request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FetchedBlob(String);
 
 impl FetchedBlob {
-    fn for_policy(policy_path: &str, clone_path: &str) -> Result<Self, SyncError> {
+    fn for_policy(
+        commit: &ObjectId,
+        policy_path: &str,
+        clone_path: &str,
+    ) -> Result<Self, SyncError> {
         let rel = if clone_path == "/" {
             policy_path.strip_prefix('/')
         } else {
@@ -370,7 +621,7 @@ impl FetchedBlob {
                 .and_then(|r| r.strip_prefix('/'))
         };
         match rel {
-            Some(rel) if !rel.is_empty() => Ok(Self(format!("FETCH_HEAD:{rel}"))),
+            Some(rel) if !rel.is_empty() => Ok(Self(format!("{commit}:{rel}"))),
             _ => Err(SyncError::NotAClone {
                 policy: policy_path.to_string(),
             }),
@@ -414,10 +665,16 @@ fn find_clone(policy_path: &str) -> Result<String, SyncError> {
     Err(not_a_clone())
 }
 
+/// The opened clone: the work tree (the children's cwd) and its `.git`
+/// directory (the sync's lock).
+struct StateClone {
+    tree: OwnedFd,
+    git: OwnedFd,
+}
+
 /// Open the work tree, and check it, `.git` and `.git/config`: no symlink,
 /// the expected kind, owned by `owner`, not group- or other-writable.
-/// Returns the work tree's fd, the children's cwd.
-fn open_clone(path: &str, owner: u32) -> Result<OwnedFd, SyncError> {
+fn open_clone(path: &str, owner: u32) -> Result<StateClone, SyncError> {
     let unsafe_at = |p: String| move |problem| SyncError::CloneUnsafe { path: p, problem };
     let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY;
     let tree = fixed::open_nofollow(path, dir_flags)
@@ -433,18 +690,91 @@ fn open_clone(path: &str, owner: u32) -> Result<OwnedFd, SyncError> {
         .map_err(|e| open_problem(e, "regular file"))
         .and_then(|fd| trusted(fd, Kind::File, owner, 0o022))
         .map_err(unsafe_at(format!("{git_path}/config")))?;
-    Ok(tree)
+    Ok(StateClone { tree, git })
+}
+
+/// An exclusive `flock` on the clone's `.git`, retried until `wait` has
+/// passed. Released when `clone` is dropped (its fds are `O_CLOEXEC`, so no
+/// git child holds it).
+fn lock_clone(clone: &StateClone, clone_path: &str, wait: Duration) -> Result<(), SyncError> {
+    let deadline = Instant::now() + wait;
+    loop {
+        match rustix::fs::flock(&clone.git, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => return Ok(()),
+            Err(Errno::INTR) => {}
+            Err(Errno::WOULDBLOCK) => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(SyncError::Busy {
+                        path: clone_path.to_string(),
+                    });
+                }
+                std::thread::sleep(left.min(SYNC_LOCK_POLL));
+            }
+            Err(errno) => {
+                return Err(SyncError::CloneUnsafe {
+                    path: format!("{clone_path}/.git"),
+                    problem: Problem::Syscall {
+                        syscall: "flock",
+                        errno,
+                    },
+                });
+            }
+        }
+    }
+}
+
+/// Refuse to run git in a clone that holds one of [`GIT_LOCK_FILES`] or the
+/// branch's ref lock: it was left by an interrupted git command.
+fn check_no_git_locks(
+    clone: &StateClone,
+    clone_path: &str,
+    branch: &BranchName,
+) -> Result<(), SyncError> {
+    let branch_lock = format!("refs/heads/{}.lock", branch.as_str());
+    for name in GIT_LOCK_FILES
+        .iter()
+        .copied()
+        .chain(std::iter::once(branch_lock.as_str()))
+    {
+        match rustix::fs::statat(&clone.git, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(_) => {
+                return Err(SyncError::CloneLocked {
+                    path: clone_path.to_string(),
+                    lock: format!("{clone_path}/.git/{name}"),
+                });
+            }
+            Err(Errno::NOENT | Errno::NOTDIR) => {}
+            Err(errno) => {
+                return Err(SyncError::CloneUnsafe {
+                    path: format!("{clone_path}/.git/{name}"),
+                    problem: Problem::Syscall {
+                        syscall: "fstatat",
+                        errno,
+                    },
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The credentials: a plain absolute path to a regular file, no symlink,
 /// owned by `owner`, with no group or other permission bit. Returns the
-/// helper value naming it.
-fn check_credentials(path: &str, owner: u32) -> Result<CredentialHelper, SyncError> {
+/// get-only helper that reads it with the git at `git`.
+fn check_credentials(path: &str, git: &str, owner: u32) -> Result<CredentialHelper, SyncError> {
     let refuse = |problem| SyncError::CredentialsUnsafe {
         path: path.to_string(),
         problem,
     };
-    let helper = CredentialHelper::for_file(path).map_err(refuse)?;
+    if !is_plain_path(path) {
+        return Err(refuse(Problem::NotAPlainPath));
+    }
+    let helper =
+        CredentialHelper::for_file(git, path).map_err(|problem| SyncError::CredentialsUnsafe {
+            path: git.to_string(),
+            problem,
+        })?;
     let fd = match fixed::open_nofollow(path, OFlags::RDONLY) {
         Ok(fd) => fd,
         Err(Errno::NOENT) => {
@@ -518,7 +848,7 @@ fn trusted(fd: OwnedFd, kind: Kind, owner: u32, forbidden: u32) -> Result<OwnedF
 
 /// `git` in the clone, with hooks and the filesystem monitor off whatever the
 /// repository configures.
-fn git_cmd<'a>(git: &'a crate::exec::ResolvedProgram, clone: BorrowedFd<'a>) -> Cmd<'a> {
+fn git_cmd<'a>(git: &'a ResolvedProgram, clone: BorrowedFd<'a>) -> Cmd<'a> {
     Cmd::new(git).cwd(clone).lits(&[
         "-c",
         "core.hooksPath=/dev/null",
@@ -530,7 +860,7 @@ fn git_cmd<'a>(git: &'a crate::exec::ResolvedProgram, clone: BorrowedFd<'a>) -> 
 /// [`git_cmd`] with the credentials helper reset and then pointed at the
 /// credentials file, for this command only.
 fn with_credentials<'a>(
-    git: &'a crate::exec::ResolvedProgram,
+    git: &'a ResolvedProgram,
     clone: BorrowedFd<'a>,
     helper: &CredentialHelper,
 ) -> Result<Cmd<'a>, ExecError> {
@@ -539,26 +869,83 @@ fn with_credentials<'a>(
         .opt("-c", helper)?)
 }
 
-/// `git fetch` of one branch at depth 1, up to `--`.
+/// `git fetch` of one branch, up to `--`. No `--depth`: in a shallow clone
+/// git then brings every commit from the installed one to the new tip, so
+/// the ancestry check can see that one descends from the other.
 fn fetch_cmd<'a>(
-    git: &'a crate::exec::ResolvedProgram,
+    git: &'a ResolvedProgram,
     clone: BorrowedFd<'a>,
     helper: &CredentialHelper,
 ) -> Result<Cmd<'a>, ExecError> {
     Ok(with_credentials(git, clone, helper)?.lits(&[
         "fetch",
-        "--depth=1",
         "--quiet",
         "--no-tags",
         "--no-recurse-submodules",
     ]))
 }
 
+/// `git reset --hard <commit> --`.
+fn reset_cmd<'a>(
+    git: &'a ResolvedProgram,
+    clone: BorrowedFd<'a>,
+    helper: &CredentialHelper,
+    commit: &ObjectId,
+) -> Result<Cmd<'a>, ExecError> {
+    Ok(with_credentials(git, clone, helper)?
+        .lits(&["reset", "--hard", "--quiet", "--no-recurse-submodules"])
+        .arg(commit)?
+        .lit("--"))
+}
+
+/// `git rev-parse --verify --quiet <spec>`, whose one line of output (one
+/// line ending stripped, nothing else) must be an [`ObjectId`].
+fn rev_parse(
+    git: &ResolvedProgram,
+    clone: BorrowedFd<'_>,
+    clone_path: &str,
+    spec: &'static str,
+    what: &'static str,
+) -> Result<ObjectId, SyncError> {
+    let out = git_cmd(git, clone)
+        .lits(&["rev-parse", "--verify", "--quiet", spec])
+        .capture(&CaptureLimits::default())?
+        .success()?;
+    let bad = |reason| SyncError::BadObjectId {
+        path: clone_path.to_string(),
+        what,
+        reason,
+    };
+    let text = std::str::from_utf8(out.stdout_bytes()).map_err(|_| bad("is not UTF-8"))?;
+    ObjectId::parse(crate::line::strip_line_ending(text)).map_err(bad)
+}
+
+/// `git merge-base --is-ancestor <installed> <fetched>`: exit 0 when it is,
+/// 1 when it is not; anything else is a failure.
+fn is_ancestor(
+    git: &ResolvedProgram,
+    clone: BorrowedFd<'_>,
+    installed: &ObjectId,
+    fetched: &ObjectId,
+) -> Result<bool, SyncError> {
+    let out = git_cmd(git, clone)
+        .lits(&["merge-base", "--is-ancestor"])
+        .arg(installed)
+        .and_then(|c| c.arg(fetched))
+        .map_err(ExecError::from)?
+        .capture(&CaptureLimits::default())?;
+    if out.status() == ChildStatus::Exited(1) {
+        return Ok(false);
+    }
+    out.success()?;
+    Ok(true)
+}
+
 /// The checked-out branch: `git symbolic-ref --quiet --short HEAD`, whose
 /// one line of output (one line ending stripped, nothing else) must be a
 /// [`BranchName`].
 fn current_branch(
-    git: &crate::exec::ResolvedProgram,
+    git: &ResolvedProgram,
     clone: BorrowedFd<'_>,
     clone_path: &str,
 ) -> Result<BranchName, SyncError> {

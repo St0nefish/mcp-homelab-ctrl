@@ -307,8 +307,9 @@ The container's local clone of the state repo (`state_root`: config, inventory,
 changelog) is kept current by a Gitea push-webhook: `POST /webhook/gitea`
 verifies the `X-Gitea-Signature` HMAC and the delivery UUID, answers 200, and
 then applies the push in a spawned task: under the lock that guards reads it
-records HEAD, runs `git pull --ff-only` and diffs the changed paths. That pull
-is the **only** thing that writes to the local clone's working tree:
+records HEAD, runs `git pull --ff-only` and diffs the changed paths. That pull,
+and the same pull once at startup (below), is the **only** thing that writes to
+the local clone's working tree:
 changelog landing (§7) builds its commit out of tree and never touches HEAD,
 the index, or a checked-out file. The route is mounted unconditionally but
 fails closed — every request 503s until `HL_STATE_WEBHOOK_SECRET` is set.
@@ -322,40 +323,60 @@ inventory); every other path asks for nothing. After every successful pull,
 whatever changed, the server checks two things of its own: the sha256 of
 `config/server.toml` against that of the last successful load (when it
 differs the file is parsed and validated, then the live policy swapped; an
-invalid or missing file keeps the previous policy and is reported as a failed
-`server_config` step, again after every later push until it is fixed; a file
-absent at startup leaves the built-in defaults in force, with no digest, so
-the first pull that finds it loads it), and
+invalid file keeps the previous policy and is reported as a failed
+`server_config` step, again after every later push until it is fixed), and
 that the inventory still loads (it is read from disk per use, so there is
 nothing to swap; a failure is a failed `inventory` step). If the diff of the
 pull fails (a failed `diff` step), the changed paths are unknown and every
 helper node is reconciled as at startup (digest compare, sync where they
 differ).
 
+A missing `config/server.toml` means the same on a running server and after a
+restart: once a file has been loaded, its policy stays in force until a file
+that parses replaces it. Every successful load copies the file to
+`server.toml.last-good` in `HOMELAB_MCP_STATE_DIR`; a start that finds the
+file absent loads that copy (and `/healthz` reports `server_config:
+last_good`, degraded), and a pull that finds it absent keeps the policy in
+memory and reports a failed `server_config` step (`absent`). The built-in
+defaults are in force only when no file was ever loaded, and their absence
+is then no failure. An empty file restores the defaults on purpose. Without a
+state directory there is no copy, so a restart with the file absent starts on
+the defaults. Nothing here touches grants or authorization: the file governs
+`require_reason` only.
+
 The server's own reads of the clone (the inventory, `config/server.toml`)
 happen under that lock; the node syncs run after it is released, since
 `policy.sync` reads nothing of the server's clone and a slow node would
-otherwise stall every tool that reads it. An unknown host, or a node that is
-disabled or has no helper, is reported and not contacted; an unreachable node
-is reported and does not stop the others.
+otherwise stall every tool that reads it. A node that is disabled or has no
+helper is reported and not contacted; an unreachable node is reported and
+does not stop the others. A host the inventory does not name is never
+contacted: when its `config/nodes/<host>/` is gone from the clone (a
+decommission), or only the retry set still named it, it is skipped as
+`node_removed`; otherwise it is a failed `unknown_node` step, reported once.
 
 Because the apply runs after the 200, its outcome is not in the HTTP response
 (and Gitea does not redeliver it): every step is recorded in the audit log
 under the system principal and in the `tracing` output (`delivery`,
 `old_head`, `new_head`, `action`, `target`, `outcome`), and `/healthz` reports
 the last apply (`crates/hlctrl-mcp/src/propagate.rs`). The server also
-reconciles node policy at startup (in the background): for every enabled
-helper node it compares the policy digest the
-helper reports (`meta.hello`'s `policy_digest`, the same `sha256:<hex>` as
-`meta.policy_get`, and answered by a helper whose policy does not load) with
-the sha256 of `config/nodes/<host>/policy.toml` in the clone, and runs
-`policy.sync` on a mismatch; a node without that file is a failed step. A
-webhook contacts only the nodes whose own `config/nodes/<host>/` changed in
-the push, plus the nodes whose sync failed in the previous apply that
-reached its node phase (a failed pull keeps the earlier set); a push
-touching no node's directory (the changelog, say) contacts no node. A node
-that reconnects is reconciled at the next start or by a push of its own
-config, not on the reconnect itself. A node's own clone is shallow and sparse (its
+reconciles at startup (in the background), so a push whose webhook was missed
+while it was down converges then: it first runs the apply's pull and its two
+checks (`config/server.toml`, the inventory), then, for every enabled helper
+node, compares the policy digest the helper reports (`meta.hello`'s
+`policy_digest`, the same `sha256:<hex>` as `meta.policy_get`, and answered by
+a helper whose policy does not load) with the sha256 of
+`config/nodes/<host>/policy.toml` in the clone, and runs `policy.sync` on a
+mismatch; a node without that file is a failed step. A failed pull still
+reconciles, against the clone as it is. The startup reconcile is kept as the
+last apply (delivery `startup`). A webhook contacts only the nodes whose own
+`config/nodes/<host>/` changed in the push, plus the retry set: the nodes
+whose sync failed or could not reach them in the previous apply that reached
+its node phase, or in the startup reconcile (a failed pull keeps the earlier
+set). A failure only a push can fix (`unknown_node`, `no_policy_file`,
+`invalid_input`) is not retried. A push touching no node's directory (the
+changelog, say) contacts only the retry set. A node that reconnects is synced
+by the next push (as part of the retry set), by a push of its own config, or
+at the next start, not on the reconnect itself. A node's own clone is shallow and sparse (its
 directory only, no changelog) and is fetched by the helper, not by the server
 (§11; `docs/filesystem-privileges.md` §2.4).
 
@@ -1078,13 +1099,19 @@ sent as an `Authorization: Basic` header through git's `GIT_CONFIG_COUNT`
 environment (`hlctrl_core::git::GitAuth`), so it is never in argv, the clone's
 `.git/config` or the remote URL; a failed clone names the URL without its
 user information. Unset, git uses whatever the remote URL and the container
-provide (an SSH key for an `ssh://` URL). After that it is kept current by the push webhook and
-does not pull on its own. Each node's clone is the opposite: shallow
+provide (an SSH key for an `ssh://` URL). For the server, `HL_STATE_URL` has no
+default: unset or blank means it never clones, and a missing clone is reported
+by `/healthz`. After that the clone is kept current by the push webhook and by
+one pull at startup (§3.1), and does not pull otherwise. Each node's clone is the opposite: shallow
 (`--depth 1`), sparse, restricted to `config/nodes/<host>/`, and updated only
 by the helper's `policy.sync`. The standalone `hlctrl` CLI manages its
 own clone instead (`hlctrl_core::state::sync`), outside any project checkout,
 so nothing edits the files by hand and inventory and changelog data change only
 through the tools.
+
+The standalone CLI's settings (the server reads `HL_STATE_REPO` alone from
+this table, and the server's `HL_STATE_URL` is described above; its state-repo
+settings are in TOOLS.md §Configuration, *State repo*):
 
 | Variable | Default | Meaning |
 | --- | --- | --- |

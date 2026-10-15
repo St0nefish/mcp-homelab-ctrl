@@ -12,8 +12,8 @@
 //! missing state repo, 1Password not wired up — is reported in the body via
 //! `status: "degraded"` and the `checks` object, never via a non-200 status.
 //! An unauthenticated caller only ever learns the version, the build SHA,
-//! whether the state repo and secret backend look sane, and the outcome of
-//! the last state-repo apply (heads, actions, node names, error codes — never
+//! whether the state repo and secret backend look sane, where the policy in
+//! force came from, and the outcome of the last state-repo apply (heads, actions, node names, error codes — never
 //! an error's message); nothing path-shaped or secret-shaped is in the
 //! response.
 
@@ -23,6 +23,7 @@ use std::sync::Arc;
 use axum::routing::get;
 use serde::Serialize;
 
+use crate::policy::{PolicySource, SharedPolicy};
 use crate::propagate::{ApplyReport, LastApply};
 
 /// State behind `/healthz`, built once at startup from `Config` and the
@@ -32,6 +33,7 @@ pub struct HealthState {
     secret_backend_configured: bool,
     sha: Option<String>,
     last_apply: LastApply,
+    policy: Option<SharedPolicy>,
 }
 
 impl HealthState {
@@ -41,12 +43,20 @@ impl HealthState {
             secret_backend_configured,
             sha,
             last_apply: LastApply::default(),
+            policy: None,
         }
     }
 
-    /// Report `last_apply`, the webhook's last apply, as `last_apply`.
+    /// Report `last_apply`, the last apply (or the startup reconcile), as
+    /// `last_apply`.
     pub fn with_last_apply(mut self, last_apply: LastApply) -> Self {
         self.last_apply = last_apply;
+        self
+    }
+
+    /// Report where `policy` came from as `checks.server_config`.
+    pub fn with_policy(mut self, policy: SharedPolicy) -> Self {
+        self.policy = Some(policy);
         self
     }
 }
@@ -98,6 +108,11 @@ pub enum SecretBackendCheck {
 pub struct HealthChecks {
     pub state_repo: StateRepoCheck,
     pub secret_backend: SecretBackendCheck,
+    /// Where the policy in force came from: `file`, `last_good` (the file
+    /// is gone and its last-good copy is in force; degrades `status`) or
+    /// `defaults`. Absent only when no policy was wired in.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server_config: Option<PolicySource>,
 }
 
 #[derive(Debug, Serialize)]
@@ -106,7 +121,8 @@ pub struct HealthResponse {
     pub version: &'static str,
     pub sha: Option<String>,
     pub checks: HealthChecks,
-    /// The webhook's last apply (`propagate.rs`), `null` before the first.
+    /// The last apply (`propagate.rs`): a webhook's, or the startup
+    /// reconcile's (delivery `startup`); `null` before the first.
     /// It never changes `status`: a failed apply leaves the previous
     /// configuration in force, which is still a serving configuration.
     pub last_apply: Option<ApplyReport>,
@@ -150,7 +166,8 @@ async fn classify_state_repo(state_root: &Path) -> StateRepoCheck {
 }
 
 /// Build the response body for a single request. `status` is `degraded` iff
-/// `state_repo != Ok`; `secret_backend: Absent` alone never degrades it.
+/// `state_repo != Ok` or `server_config` is `last_good`;
+/// `secret_backend: Absent` alone never degrades it.
 async fn build_response(state: &HealthState) -> HealthResponse {
     let state_repo = classify_state_repo(&state.state_root).await;
     let secret_backend = if state.secret_backend_configured {
@@ -158,11 +175,13 @@ async fn build_response(state: &HealthState) -> HealthResponse {
     } else {
         SecretBackendCheck::Absent
     };
-    let status = if state_repo == StateRepoCheck::Ok {
-        HealthStatus::Ok
-    } else {
-        HealthStatus::Degraded
-    };
+    let server_config = state.policy.as_ref().map(SharedPolicy::source);
+    let status =
+        if state_repo == StateRepoCheck::Ok && server_config != Some(PolicySource::LastGood) {
+            HealthStatus::Ok
+        } else {
+            HealthStatus::Degraded
+        };
     HealthResponse {
         status,
         version: env!("CARGO_PKG_VERSION"),
@@ -170,6 +189,7 @@ async fn build_response(state: &HealthState) -> HealthResponse {
         checks: HealthChecks {
             state_repo,
             secret_backend,
+            server_config,
         },
         last_apply: state.last_apply.get(),
     }
@@ -421,6 +441,37 @@ mod tests {
             })
         );
         assert!(!body.to_string().contains("secret detail"));
+    }
+
+    /// `checks.server_config` names the policy's source; the last-good copy
+    /// (the file is gone) degrades `status`, the file and the defaults do
+    /// not.
+    #[tokio::test]
+    async fn server_config_reports_the_policy_source() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(dir.path().join(".git")).expect("mkdir .git");
+        let file = dir.path().join("server.toml");
+        let last_good = dir.path().join(crate::policy::LAST_GOOD_FILE);
+        let body = |policy: SharedPolicy| {
+            let state = HealthState::new(dir.path().to_path_buf(), true, None).with_policy(policy);
+            async move { serde_json::to_value(build_response(&state).await).expect("serialize") }
+        };
+
+        let defaults = SharedPolicy::load(&file, Some(&last_good)).unwrap();
+        let b = body(defaults).await;
+        assert_eq!(b["checks"]["server_config"], "defaults");
+        assert_eq!(b["status"], "ok");
+
+        std::fs::write(&file, "[default]\nrequire_reason = true\n").unwrap();
+        let b = body(SharedPolicy::load(&file, Some(&last_good)).unwrap()).await;
+        assert_eq!(b["checks"]["server_config"], "file");
+        assert_eq!(b["status"], "ok");
+
+        std::fs::remove_file(&file).unwrap();
+        let b = body(SharedPolicy::load(&file, Some(&last_good)).unwrap()).await;
+        assert_eq!(b["checks"]["server_config"], "last_good");
+        assert_eq!(b["status"], "degraded");
+        assert!(!b.to_string().contains(&*dir.path().to_string_lossy()));
     }
 
     #[tokio::test]

@@ -46,9 +46,14 @@ removed and cloned again. The git credentials are passed to each command and nev
 in the clone's `.git/config`.
 
 No timer runs on the node. The server's webhook, on a change under
-`config/nodes/<host>/`, calls the helper's `policy.sync` op: the helper runs `git fetch
---depth=1` in the clone with the credentials file, validates the fetched node policy as
-`check-policy` does, and only then runs `git reset --hard FETCH_HEAD`. The helper reads the
+`config/nodes/<host>/`, calls the helper's `policy.sync` op: the helper runs `git fetch` in the clone with the
+credentials file (read by a get-only credential helper, so git never rewrites or erases
+it), requires the fetched commit to descend from the installed one, validates the fetched
+node policy as `check-policy` does and requires its `peer_uid` to be the running policy's,
+and only then runs `git reset --hard <fetched commit>` and reads the file back. A rewound
+branch, a `peer_uid` change, or a git lock file left in the clone's `.git` is refused and
+needs a step by hand on the node (`docs/filesystem-privileges.md`, clone mode). The
+server's own state credential must not be able to change `config/nodes/**`. The helper reads the
 policy once per connection, so the new file takes effect on the next one. The server
 compares policy digests at startup and re-syncs a node that differs; a webhook contacts
 only the nodes whose own `config/nodes/<host>/` changed, plus those whose sync failed in

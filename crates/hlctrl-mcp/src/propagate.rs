@@ -11,30 +11,42 @@
 //!
 //! - `config/server.toml`: its sha256 is compared with that of the last
 //!   successful load; when it differs the file is parsed and the live policy
-//!   swapped. An invalid or missing file keeps the previous policy and
-//!   reports a failed `server_config` step, again at every later push until
-//!   it is fixed.
+//!   swapped. An invalid file, or a missing one once a file has been loaded,
+//!   keeps the previous policy and reports a failed `server_config` step,
+//!   again at every later push until it is fixed (`policy.rs`).
 //! - the inventory: it must still load (it is read from disk per use:
 //!   nothing to swap); a failure is reported as a failed `inventory` step.
 //!
 //! A webhook apply contacts only the nodes whose own `config/nodes/<host>/`
-//! changed, plus the nodes whose sync failed in the previous apply that
-//! reached its node phase (a failed pull keeps the earlier set). A push that
-//! touches no node's directory contacts no node. When the diff of the pull
-//! fails (a failed `diff` step), the changed paths are unknown and every
-//! helper node is reconciled instead.
+//! changed, plus the retry set: the nodes whose sync failed or could not
+//! reach them in the previous apply that reached its node phase, or in the
+//! startup reconcile (a failed pull keeps the earlier set). A failure only a
+//! push can fix is not retried: `unknown_node`, `no_policy_file`,
+//! `invalid_input`. A push that touches no node's directory contacts no node
+//! but the retry set. When the diff of the pull fails (a failed `diff`
+//! step), the changed paths are unknown and every helper node is reconciled
+//! instead.
 //!
-//! Once at startup, [`Propagator::reconcile`] compares each helper node's
-//! policy digest with the sha256 of its file in the clone and runs
-//! `policy.sync` where they differ, so a push whose webhook was missed, or a
-//! node that was down, converges at the next start.
+//! A host the inventory does not name is never contacted. When its
+//! `config/nodes/<host>/` is gone from the clone, or it was only in the retry
+//! set, it was removed: `skipped` with `node_removed`. Otherwise the push
+//! named a node directory for a host the inventory lacks: failed with
+//! `unknown_node`, reported once.
+//!
+//! Once at startup, [`Propagator::reconcile`] pulls first (the steps of an
+//! apply up to the node phase: pull, `config/server.toml`, inventory), then
+//! compares each helper node's policy digest with the sha256 of its file in
+//! the clone and runs `policy.sync` where they differ, so a push whose
+//! webhook was missed, or a node that was down, converges at the next start.
+//! A failed pull still reconciles, against the clone as it is. The nodes it
+//! fails on enter the retry set.
 //!
 //! The outcome of each step is logged (structured `tracing` fields:
 //! `delivery`, `old_head`, `new_head`, `action`, `target`, `outcome`),
-//! audited under the system principal, and the last apply is kept for
-//! `/healthz`.
+//! audited under the system principal, and the last apply (or the startup
+//! reconcile, as delivery `startup`) is kept for `/healthz`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -46,14 +58,20 @@ use tracing::{error, info, warn};
 
 use hlctrl_core::HlError;
 use hlctrl_core::config::Config;
-use hlctrl_core::git::GitRepo;
+use hlctrl_core::git::{GitRepo, PullFailureKind};
 use hlctrl_core::inventory::Inventory;
 use hlctrl_core::priv_client::PrivClient;
 use hlctrl_core::ssh::SshRunner;
 
 use crate::audit::{AuditLog, AuditRecord, STATE_APPLY_TOOL, STATE_RECONCILE_TOOL};
-use crate::policy::{PolicyError, SERVER_CONFIG_PATH, SharedPolicy};
-use crate::webhook::{PullError, classify_pull_error};
+use crate::policy::{SERVER_CONFIG_PATH, SharedPolicy};
+
+/// The delivery an [`ApplyReport`] of the startup reconcile carries.
+pub const STARTUP_DELIVERY: &str = "startup";
+
+/// Codes of a node failure that retrying cannot fix: only a push changes
+/// them, and a push that does routes the node itself.
+const NOT_RETRIED: &[&str] = &["unknown_node", "no_policy_file", "invalid_input"];
 
 /// How long the pull may take before the write guard is released.
 pub const PULL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -109,7 +127,10 @@ pub enum Outcome {
     /// Nothing to do: the node was in sync, or is
     /// disabled or helper-less.
     Skipped,
-    /// The node could not be reached; nothing changed on it.
+    /// The node could not be reached (error `unreachable`), or the
+    /// connection was lost after the request was sent, so whether the node
+    /// applied it is unknown. Either way the node is retried by the next
+    /// apply.
     Unreachable,
     /// Refused or failed; the previous state stays in force.
     Failed,
@@ -146,8 +167,11 @@ pub struct StepReport {
     /// The node policy's digest after a sync.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub digest: Option<String>,
-    /// The error code: an `HlError` envelope's `error`, or `parse` / `io`
-    /// for `config/server.toml`, `unknown_node` for an unresolved host.
+    /// The error code: an `HlError` envelope's `error`; for a pull,
+    /// `unreachable` / `diverged` / `locked` / `git` / `timeout`; for
+    /// `config/server.toml`, `parse` / `io` / `absent`; for a node,
+    /// `unknown_node`, `node_removed`, `no_policy_file`, `digest_mismatch`,
+    /// `internal`, … (docs/TOOLS.md §Health).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     /// Why, in words: logged and audited, never served.
@@ -190,7 +214,8 @@ impl StepReport {
 /// The outcome of one webhook apply, as `/healthz` reports it.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ApplyReport {
-    /// `X-Gitea-Delivery`.
+    /// `X-Gitea-Delivery`, or [`STARTUP_DELIVERY`] for the startup
+    /// reconcile.
     pub delivery: String,
     pub at: DateTime<Utc>,
     pub old_head: Option<String>,
@@ -300,7 +325,7 @@ impl Propagator {
     /// returned.
     pub async fn apply(&self, delivery: &str) -> ApplyReport {
         let at = Utc::now();
-        let (old_head, new_head, mut actions, syncs) = self.pull_and_route().await;
+        let (old_head, new_head, mut actions, syncs) = self.pull_and_route(true).await;
 
         // The node syncs run after the write guard is released. The guard
         // keeps tool calls from reading the clone while the pull rewrites it;
@@ -313,7 +338,7 @@ impl Propagator {
         actions.extend(sync_all(syncs).await);
         // The changed paths are unknown: compare every helper node instead.
         if actions.iter().any(|s| s.action == "diff") {
-            actions.extend(self.reconcile_steps().await);
+            self.extend_with_reconcile(&mut actions).await;
         }
         // A failed pull never reached the nodes: keep the earlier retry set.
         if pulled {
@@ -336,9 +361,11 @@ impl Propagator {
 
     /// The nodes the next apply retries: those whose sync failed or was
     /// unreachable in `steps`, plus those already waiting that `steps` did not
-    /// reach. An apply routes against the retry set before it takes the node
-    /// lock, so a concurrent earlier apply can add a node after this one took
-    /// its snapshot; replacing the set would forget that node unretried.
+    /// reach. A failure with a code in [`NOT_RETRIED`] is not retried: only a
+    /// push can change it. An apply routes against the retry set before it
+    /// takes the node lock, so a concurrent earlier apply can add a node after
+    /// this one took its snapshot; replacing the set would forget that node
+    /// unretried.
     fn remember_failures(&self, steps: &[StepReport]) {
         let reached: BTreeSet<&str> = steps
             .iter()
@@ -353,28 +380,69 @@ impl Propagator {
         retry.extend(
             steps
                 .iter()
-                .filter(|s| {
-                    s.action == "policy_sync"
-                        && matches!(s.outcome, Outcome::Failed | Outcome::Unreachable)
-                })
+                .filter(|s| s.action == "policy_sync" && retried(s))
                 .filter_map(|s| s.target.clone()),
         );
     }
 
-    /// The reconcile run at startup: logged and audited, not kept as an
-    /// apply.
-    pub async fn reconcile(&self) -> Vec<StepReport> {
-        let _nodes = self.node_sync.lock().await;
-        let steps = self.reconcile_steps().await;
-        self.record(STATE_RECONCILE_TOOL, &steps, None).await;
-        steps
+    /// The nodes waiting to be retried by the next apply.
+    #[cfg(test)]
+    fn retry_set(&self) -> BTreeSet<String> {
+        self.retry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
-    /// Under the write guard: HEAD, pull, HEAD, diff, route, and the actions
-    /// that read the clone (inventory, `config/server.toml`); the node syncs
-    /// are returned resolved, to run once the guard is released.
+    /// The reconcile run at startup: the pull and the clone checks of an
+    /// apply (so a push missed while the server was down is in the clone
+    /// first), then every helper node compared with the clone and synced
+    /// where it differs. The nodes it fails on enter the retry set. Logged
+    /// and audited, and kept as the last apply with delivery
+    /// [`STARTUP_DELIVERY`].
+    pub async fn reconcile(&self) -> ApplyReport {
+        let at = Utc::now();
+        let (old_head, new_head, mut actions, _) = self.pull_and_route(false).await;
+        let _nodes = self.node_sync.lock().await;
+        self.extend_with_reconcile(&mut actions).await;
+        self.remember_failures(&actions);
+        let report = ApplyReport {
+            delivery: STARTUP_DELIVERY.to_string(),
+            at,
+            old_head,
+            new_head,
+            outcome: ApplyReport::overall(&actions),
+            actions,
+        };
+        self.record(STATE_RECONCILE_TOOL, &report.actions, Some(&report))
+            .await;
+        self.last_apply.set(report.clone());
+        report
+    }
+
+    /// Append the reconcile of every helper node to `steps`; an inventory
+    /// that does not load is one `inventory` step, unless `steps` already
+    /// reports it.
+    async fn extend_with_reconcile(&self, steps: &mut Vec<StepReport>) {
+        match self.reconcile_steps().await {
+            Ok(more) => steps.extend(more),
+            Err(inventory) => {
+                if steps.iter().all(|s| s.action != "inventory") {
+                    steps.push(inventory);
+                }
+            }
+        }
+    }
+
+    /// Under the write guard: HEAD, pull, HEAD, and the actions that read
+    /// the clone (inventory, `config/server.toml`). With `route_nodes`, also
+    /// the diff and its routing, plus the retry set: the node syncs are
+    /// returned resolved, to run once the guard is released. Without it (the
+    /// startup reconcile compares every node anyway) there is no diff and no
+    /// node.
     async fn pull_and_route(
         &self,
+        route_nodes: bool,
     ) -> (
         Option<String>,
         Option<String>,
@@ -396,18 +464,27 @@ impl Propagator {
         match tokio::time::timeout(PULL_TIMEOUT, self.git.pull()).await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
-                let class = classify_pull_error(&e.to_string());
-                if class == PullError::DivergentHistory {
-                    error!(
+                match e.kind {
+                    PullFailureKind::Diverged => error!(
                         old_head = %old,
-                        error = %e,
+                        error = %e.error,
                         "state repo pull failed: diverged history, manual reset of the clone required"
-                    );
+                    ),
+                    PullFailureKind::Locked => error!(
+                        old_head = %old,
+                        error = %e.error,
+                        "state repo pull failed: a git lock file is in the clone (a git that was \
+                         killed, or one still running); remove it once no git runs there"
+                    ),
+                    PullFailureKind::Unreachable | PullFailureKind::Other => {}
                 }
                 return (
                     Some(old),
                     None,
-                    vec![StepReport::from_error("pull", None, &e)],
+                    vec![
+                        StepReport::new("pull", None, Outcome::Failed)
+                            .because(e.kind.code(), e.error.to_string()),
+                    ],
                     vec![],
                 );
             }
@@ -443,19 +520,18 @@ impl Propagator {
             Ok(true) => steps.push(StepReport::new("server_config", None, Outcome::Ok)),
             Ok(false) => {}
             Err(e) => {
-                let code = match e {
-                    PolicyError::Parse(_) => "parse",
-                    PolicyError::Io(_) => "io",
-                };
                 steps.push(
                     StepReport::new("server_config", None, Outcome::Failed)
-                        .because(code, format!("{SERVER_CONFIG_PATH}: {e}")),
+                        .because(e.code(), format!("{SERVER_CONFIG_PATH}: {e}")),
                 );
             }
         }
         let inventory = Inventory::load(&self.cfg.inventory_path());
         if let Err(e) = &inventory {
             steps.push(StepReport::from_error("inventory", None, e));
+        }
+        if !route_nodes {
+            return (Some(old), Some(new), steps, vec![]);
         }
 
         let paths = if old == new {
@@ -471,24 +547,57 @@ impl Propagator {
         };
 
         let mut syncs = Vec::new();
-        let mut sync_hosts: BTreeSet<String> = self
+        let retry: BTreeSet<String> = self
             .retry
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        for Action::SyncNode(host) in route(&paths) {
-            sync_hosts.insert(host);
-        }
-        for host in sync_hosts {
+        let routed: BTreeSet<String> = route(&paths)
+            .into_iter()
+            .map(|Action::SyncNode(host)| host)
+            .collect();
+        for host in retry.union(&routed) {
             match &inventory {
-                Ok(inv) => match self.node_target(inv, &host) {
+                Ok(inv) if inv.get(host).is_none() => {
+                    steps.push(self.unknown_host(host, routed.contains(host)));
+                }
+                Ok(inv) => match self.node_target(inv, host) {
                     Ok(t) => syncs.push(t),
                     Err(step) => steps.push(step),
                 },
-                Err(e) => steps.push(StepReport::from_error("policy_sync", Some(&host), e)),
+                Err(e) => steps.push(StepReport::from_error("policy_sync", Some(host), e)),
             }
         }
         (Some(old), Some(new), steps, syncs)
+    }
+
+    /// The step for `host`, which the inventory does not name. It was
+    /// removed when its directory is gone from the clone, or when only the
+    /// retry set named it (the push did not): `skipped`, `node_removed`.
+    /// Otherwise the push names a node directory for a host the inventory
+    /// lacks: failed, `unknown_node`. Neither is retried.
+    fn unknown_host(&self, host: &str, routed: bool) -> StepReport {
+        let dir_present = self.node_dir(host).is_some_and(|d| d.is_dir());
+        if routed && dir_present {
+            StepReport::new("policy_sync", Some(host), Outcome::Failed).because(
+                "unknown_node",
+                format!("{NODES_DIR}/{host} names no inventory node"),
+            )
+        } else {
+            StepReport::new("policy_sync", Some(host), Outcome::Skipped).because(
+                "node_removed",
+                format!("{host}: no longer in the inventory; nothing to sync"),
+            )
+        }
+    }
+
+    /// `config/nodes/<host>` in the clone, when `host` is a single path
+    /// segment; `None` for a name that cannot be a directory there.
+    fn node_dir(&self, host: &str) -> Option<std::path::PathBuf> {
+        if host.is_empty() || host == "." || host == ".." || host.contains('/') {
+            return None;
+        }
+        Some(self.cfg.state_root.join(NODES_DIR).join(host))
     }
 
     /// `host`'s helper client, when `host` is an enabled helper node of
@@ -526,17 +635,16 @@ impl Propagator {
     }
 
     /// Compare every helper node's policy digest with its file in the clone
-    /// and sync the ones that differ.
-    async fn reconcile_steps(&self) -> Vec<StepReport> {
+    /// and sync the ones that differ; `Err` is the `inventory` step when the
+    /// inventory does not load.
+    async fn reconcile_steps(&self) -> Result<Vec<StepReport>, StepReport> {
         let mut steps = Vec::new();
         let mut checks = Vec::new();
         {
             // Read side: the clone is read, not written.
             let _guard = self.state_guard.read().await;
-            let inv = match Inventory::load(&self.cfg.inventory_path()) {
-                Ok(inv) => inv,
-                Err(e) => return vec![StepReport::from_error("policy_sync", None, &e)],
-            };
+            let inv = Inventory::load(&self.cfg.inventory_path())
+                .map_err(|e| StepReport::from_error("inventory", None, &e))?;
             let hosts: Vec<String> = inv.helper_nodes().map(|(n, _)| n.to_string()).collect();
             for host in hosts {
                 match self.expected_digest(&host) {
@@ -550,7 +658,7 @@ impl Propagator {
         }
         steps.extend(check_all(checks).await);
         steps.sort_by(|a, b| a.target.cmp(&b.target));
-        steps
+        Ok(steps)
     }
 
     /// `sha256:<hex>` of `host`'s policy file in the clone; a failed step
@@ -558,20 +666,15 @@ impl Propagator {
     fn expected_digest(&self, host: &str) -> Result<String, StepReport> {
         // The inventory names the directory; one that is not a single path
         // segment names no node directory.
-        if host.is_empty() || host == "." || host == ".." || host.contains('/') {
+        let Some(dir) = self.node_dir(host) else {
             return Err(
                 StepReport::new("policy_sync", Some(host), Outcome::Failed).because(
                     "invalid_input",
                     format!("{host:?} cannot name a directory under {NODES_DIR}"),
                 ),
             );
-        }
-        let path = self
-            .cfg
-            .state_root
-            .join(NODES_DIR)
-            .join(host)
-            .join(NODE_POLICY_FILE);
+        };
+        let path = dir.join(NODE_POLICY_FILE);
         match std::fs::read(&path) {
             Ok(bytes) => Ok(file_digest(&bytes)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(StepReport::new(
@@ -583,11 +686,10 @@ impl Propagator {
                 "no_policy_file",
                 format!("{host}: no {NODES_DIR}/{host}/{NODE_POLICY_FILE} in the state repo"),
             )),
-            Err(e) => Err(StepReport::from_error(
-                "policy_sync",
-                Some(host),
-                &HlError::Io(e),
-            )),
+            // The step report is where the error becomes text: its code
+            // stays `io`, its detail names the file.
+            Err(e) => Err(StepReport::new("policy_sync", Some(host), Outcome::Failed)
+                .because("io", format!("{}: {e}", path.display()))),
         }
     }
 
@@ -677,12 +779,61 @@ pub fn file_digest(bytes: &[u8]) -> String {
     format!("sha256:{}", hex::encode(Sha256::digest(bytes)))
 }
 
+/// Whether a node step's failure is retried by the next apply: it could not
+/// reach the node, or failed with a code a retry can change.
+fn retried(s: &StepReport) -> bool {
+    match s.outcome {
+        Outcome::Unreachable => true,
+        Outcome::Failed => !s.error.as_deref().is_some_and(|c| NOT_RETRIED.contains(&c)),
+        Outcome::Ok | Outcome::Skipped => false,
+    }
+}
+
+/// Node tasks, each spawned with the node it works on, so a task that
+/// panics is still reported against its node.
+struct NodeTasks {
+    set: tokio::task::JoinSet<StepReport>,
+    hosts: HashMap<tokio::task::Id, String>,
+}
+
+impl NodeTasks {
+    fn new() -> Self {
+        Self {
+            set: tokio::task::JoinSet::new(),
+            hosts: HashMap::new(),
+        }
+    }
+
+    fn spawn<F>(&mut self, host: &str, task: F)
+    where
+        F: std::future::Future<Output = StepReport> + Send + 'static,
+    {
+        let handle = self.set.spawn(task);
+        self.hosts.insert(handle.id(), host.to_string());
+    }
+
+    /// Every task's report; a task that panicked or was cancelled is
+    /// reported as failed (`internal`) against its node.
+    async fn joined(mut self) -> Vec<StepReport> {
+        let mut out = Vec::new();
+        while let Some(r) = self.set.join_next().await {
+            out.push(r.unwrap_or_else(|e| {
+                let host = self.hosts.get(&e.id()).map(String::as_str);
+                StepReport::new("policy_sync", host, Outcome::Failed)
+                    .because("internal", format!("policy sync task failed: {e}"))
+            }));
+        }
+        out
+    }
+}
+
 /// `policy.sync` on each node, concurrently; a node that cannot be reached
 /// is reported as such and does not hold up the others.
 async fn sync_all(targets: Vec<NodeTarget>) -> Vec<StepReport> {
-    let mut set = tokio::task::JoinSet::new();
+    let mut tasks = NodeTasks::new();
     for t in targets {
-        set.spawn(async move {
+        let host = t.host.clone();
+        tasks.spawn(&host, async move {
             match t.client.sync_policy().await {
                 Ok(digest) => StepReport {
                     digest: Some(digest),
@@ -692,7 +843,7 @@ async fn sync_all(targets: Vec<NodeTarget>) -> Vec<StepReport> {
             }
         });
     }
-    let mut out = joined(set).await;
+    let mut out = tasks.joined().await;
     out.sort_by(|a, b| a.target.cmp(&b.target));
     out
 }
@@ -700,11 +851,12 @@ async fn sync_all(targets: Vec<NodeTarget>) -> Vec<StepReport> {
 /// For each `(node, expected digest)`, the node's digest now, and a
 /// `policy.sync` where it differs.
 async fn check_all(checks: Vec<(NodeTarget, String)>) -> Vec<StepReport> {
-    let mut set = tokio::task::JoinSet::new();
+    let mut tasks = NodeTasks::new();
     for (t, expected) in checks {
-        set.spawn(async move { check_one(t, &expected).await });
+        let host = t.host.clone();
+        tasks.spawn(&host, async move { check_one(t, &expected).await });
     }
-    joined(set).await
+    tasks.joined().await
 }
 
 async fn check_one(t: NodeTarget, expected: &str) -> StepReport {
@@ -737,18 +889,6 @@ async fn check_one(t: NodeTarget, expected: &str) -> StepReport {
         },
         Err(e) => StepReport::from_error("policy_sync", Some(host), &e),
     }
-}
-
-/// Every task's report; a task that panicked is reported as failed.
-async fn joined(mut set: tokio::task::JoinSet<StepReport>) -> Vec<StepReport> {
-    let mut out = Vec::new();
-    while let Some(r) = set.join_next().await {
-        out.push(r.unwrap_or_else(|e| {
-            StepReport::new("policy_sync", None, Outcome::Failed)
-                .because("internal", format!("policy sync task failed: {e}"))
-        }));
-    }
-    out
 }
 
 /// A JSON summary of a step list, for the startup log line.

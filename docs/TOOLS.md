@@ -2250,11 +2250,23 @@ operation-key table of §Routes and principals. Defaults:
   (sha256) differs from the last successful load: the new file is parsed and
   validated first and only then swapped in, so an invalid file keeps the
   previous policy in force and fails again at every later push until it is
-  fixed (the failure is audited and logged, and shown in `/healthz`). A
-  file absent at startup leaves the built-in defaults in force (logged, a
-  degraded start like a missing state repo) until a reload finds it; a file
-  that is unreadable or does not parse at startup stops the server. A reload
-  that finds the file missing keeps the previous policy and fails. Settings
+  fixed (the failure is audited and logged, and shown in `/healthz`). A file
+  that is unreadable or does not parse at startup stops the server. Absence
+  means the same on a running server and after a restart: once a file has
+  been loaded, its policy stays in force until a file that parses replaces
+  it. Every successful load copies the file to `server.toml.last-good` in
+  `HOMELAB_MCP_STATE_DIR`; a start that finds the file absent loads that copy
+  (logged at `error`; `/healthz` `checks.server_config` is `last_good` and
+  `status` is `degraded`), and a reload that finds it absent keeps the policy
+  in force and fails with `absent`. Only when no file was ever loaded (no
+  copy) are the built-in defaults in force (`server_config: defaults`,
+  logged); a push then reports no failure for the absence, and the first
+  push that adds the file loads it. To return to the defaults on purpose,
+  commit an empty file. Without `HOMELAB_MCP_STATE_DIR` there is no copy, so
+  a restart with the file absent starts on the defaults. A copy that cannot
+  be read or parsed stops the server. The retired `HOMELAB_MCP_POLICY_FILE`
+  (or `_FILE`) is not read: set while the defaults would be in force, it stops
+  the server; otherwise it is logged at `error`. Settings
   that need a restart are not in this file: authentication, the bind address,
   OAuth and secrets stay environment-only. Op keys contain a `.` and are
   quoted:
@@ -2393,13 +2405,29 @@ configured host only; a request times out after 20 s (5 s to connect).
   issue's `backlink` may name besides the infra-issue repository. Unset or
   blank: none. An entry that is not a repository aborts startup.
 
+### State repo
+
+Environment variables read once at startup (`crates/hlctrl-mcp/src/main.rs`,
+`main()`; DESIGN.md §11) for the server's clone of `homelab-state`:
+
+| variable | default | meaning |
+| --- | --- | --- |
+| `HL_STATE_REPO` | `$XDG_DATA_HOME/hlctrl/homelab-state`, else `~/.local/share/hlctrl/homelab-state` | Path of the clone. |
+| `HL_STATE_URL` | none | Remote cloned at startup when the clone is missing (the path does not exist or is an empty directory). Unset or blank: no clone, and a missing clone is reported by `/healthz`. A failed clone stops the server. |
+| `HL_STATE_TOKEN` (or `_FILE`) | none | Gitea access token: the HTTP credential of every git command the server runs on the clone (the bootstrap clone, the pulls, the changelog push), passed through git's environment, never in argv or `.git/config`. Unset: git uses what the remote URL and the container provide. |
+| `HL_CHANGELOG_BRANCH` | `master` | Branch the bootstrap clone checks out and the changelog lands on. |
+| `HL_STATE_WEBHOOK_SECRET` (or `_FILE`) | none | HMAC secret of the Gitea push webhook (`POST /webhook/gitea`). Unset: the route answers 503. |
+| `HL_STATE_WEBHOOK_BRANCH` | `master` | The pushed branch the webhook applies; a push to any other branch is ignored. |
+
 ### State directory
 
 - **`HOMELAB_MCP_STATE_DIR`** — a writable, persistent directory for the
   server's own state, read once at startup (`crates/hlctrl-mcp/src/main.rs`,
   `main()`). The server keeps one SQLite database there, `hlctrl-mcp.sqlite3`
   (`crates/hlctrl-mcp/src/store.rs`), with tables for grants, the status
-  reports grants make, and the audit log. The directory is created mode 0700
+  reports grants make, and the audit log, and the last-good copy of
+  `config/server.toml`, `server.toml.last-good` (§Per-operation policy). The
+  directory is created mode 0700
   when absent; the schema (version 1, tracked in `PRAGMA user_version`) is
   created on first open, and a database whose schema is newer than the
   running build, or a directory that cannot be opened, aborts startup. Unset or empty means grants, grant
@@ -2755,8 +2783,9 @@ A liveness poll leaves none. A row:
   `system` (`principal` `system`, no `grant_id`): `tool` `state/apply` for
   each step of a webhook apply (the pull, the server-config and inventory
   checks that fail or reload, then each node action) and
-  `state/reconcile` for each node the startup reconcile synced or failed on
-  (a node found in sync leaves no row). `op` is the step (`pull`, `diff`,
+  `state/reconcile` for each step of the startup reconcile (its pull, the
+  same checks, then each node it synced or failed on; a node found in sync
+  leaves no row, and `delivery` is `startup`). `op` is the step (`pull`, `diff`,
   `inventory`, `server_config`, `policy_sync`); `target` is `{"kind":
   "state", "action", "outcome", "node"?, "digest"?, "error"?, "delivery"?,
   "old_head"?, "new_head"?}`. Here `decision` is the outcome: `allow` when
@@ -2926,15 +2955,17 @@ the status code. Any other method gets axum's 405. Body:
  "version": "X.Y.Z",           // env!("CARGO_PKG_VERSION")
  "sha": "abc1234"|null,        // HLCTRL_MCP_GIT_SHA
  "checks": {"state_repo": "ok"|"missing"|"not_a_git_repo"|"unreadable",
-            "secret_backend": "configured"|"absent"},
- "last_apply": {...}|null}     // last webhook apply
+            "secret_backend": "configured"|"absent",
+            "server_config": "file"|"last_good"|"defaults"},
+ "last_apply": {...}|null}     // last apply, or the startup reconcile
 ```
 
-- **`last_apply`** is the outcome of the most recent webhook apply, or `null`
-  before the first (`crates/hlctrl-mcp/src/propagate.rs`, `ApplyReport`):
+- **`last_apply`** is the outcome of the most recent webhook apply or of the
+  startup reconcile, whichever ended last, or `null` before the first
+  (`crates/hlctrl-mcp/src/propagate.rs`, `ApplyReport`):
 
   ```json
-  {"delivery": "<X-Gitea-Delivery>", "at": "2026-10-14T12:00:00Z",
+  {"delivery": "<X-Gitea-Delivery>"|"startup", "at": "2026-10-14T12:00:00Z",
    "old_head": "<sha>"|null, "new_head": "<sha>"|null,
    "outcome": "ok"|"failed",
    "actions":   [{"action": "pull"|"diff"|"inventory"|"server_config"|"policy_sync",
@@ -2948,20 +2979,47 @@ the status code. Any other method gets axum's 405. Body:
   step when the inventory fails to load (both checked after every pull; an
   unchanged config or a loading inventory leaves no step), then the node
   actions. A webhook contacts only the nodes whose own
-  `config/nodes/<host>/` changed and the nodes whose sync failed in the
-  previous apply that reached its node phase (a failed pull keeps the
-  earlier set); a push touching no node's directory contacts none. When the
-  pull succeeded but its diff failed (a failed `diff` step), every helper
-  node is compared and synced where it differs. Otherwise the reconcile of
-  all helper nodes runs at startup only. `outcome` is `ok` when every step was `ok` or `skipped`. `error` is a code only — the error envelope's `error`
-  (`unreachable`, `validation_failed`, `git`, …), `parse` / `io` for
-  `config/server.toml`, `unknown_node` for a `config/nodes/<host>` that names
-  no inventory node, `no_helper` / `disabled` for a skipped
-  node, `no_policy_file` for a helper node with no policy file in the state
-  repo, `digest_mismatch` when a node still differs after its sync, `timeout`
-  for a stalled pull. The message behind it is never served here (the route
-  is unauthenticated); it is in the audit log (system principal) and the
-  server log. A failed apply does not change `status`.
+  `config/nodes/<host>/` changed and the retry set: the nodes whose sync
+  failed or could not reach them in the previous apply that reached its node
+  phase, or in the startup reconcile (a failed pull keeps the earlier set). A
+  node failure with `unknown_node`, `no_policy_file` or `invalid_input` is not
+  retried: only a push changes it. A push touching no node's directory
+  contacts only the retry set. When the pull succeeded but its diff failed (a
+  failed `diff` step), every helper node is compared and synced where it
+  differs. The startup reconcile (delivery `startup`) is the pull and the two
+  checks, with no `diff`, then every helper node compared and synced where it
+  differs; a failed pull still compares, against the clone as it is.
+  `outcome` is `ok` when every step was `ok` or `skipped`. A node step is
+  `unreachable` when the node could not be reached, or when the connection
+  was lost after the request was sent (whether the node applied it is then
+  unknown); either way it is retried. `error` is a code only:
+  - `pull`: `unreachable` (the remote could not be reached), `diverged` (the
+    clone and the remote have diverged; the clone needs a manual reset),
+    `locked` (a git `*.lock` file is in the clone: a git that was killed, or
+    one still running; it is not removed automatically), `git` (any other
+    git failure), `timeout` (a pull stalled past 30s);
+  - `diff`: `git`;
+  - `server_config`: `parse`, `io`, `absent` (the file is gone while a policy
+    loaded from it is in force; that policy is kept);
+  - `inventory`: the error envelope's code (`config` for a file that does not
+    parse, `io` for one that cannot be read);
+  - `policy_sync`: the error envelope's code (`unreachable`,
+    `validation_failed`, …), `unknown_node` (a pushed `config/nodes/<host>`
+    names no inventory node; failed), `node_removed` (a host no longer in the
+    inventory whose directory is gone or that only the retry set named;
+    skipped), `no_helper` / `disabled` (skipped), `no_policy_file` (a helper
+    node with no policy file in the state repo), `invalid_input` (an
+    inventory node name that cannot be a directory under `config/nodes`),
+    `io` (its policy file cannot be read), `digest_mismatch` (the node still
+    differs after its sync), `internal` (the node's sync task failed).
+
+  The message behind a code is never served here (the route is
+  unauthenticated); it is in the audit log (system principal) and the server
+  log. A failed apply does not change `status`.
+- **`checks.server_config`** is where the policy in force came from: `file`
+  (`config/server.toml`, as last loaded), `last_good` (the file was absent at
+  startup and its last-good copy is in force), or `defaults` (no file was
+  ever loaded). See §Per-operation policy.
 - **`sha`** is `HLCTRL_MCP_GIT_SHA`, read from the environment at startup. The
   image's runtime stage sets it from a build-arg: the first 7 characters of the
   git **tree** hash the image was built from (`.gitea/scripts/build-image.sh`;
@@ -2977,7 +3035,8 @@ the status code. Any other method gets axum's 405. Body:
   `HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN` (or `_FILE`) is set. `absent` is
   informational only — running without a secret backend is a legitimate
   configuration and does not affect `status`.
-- **`status`** is `degraded` iff `state_repo != ok`.
+- **`status`** is `degraded` iff `state_repo != ok` or `server_config` is
+  `last_good`.
 - The image's Docker `HEALTHCHECK` probes this route at
   `http://127.0.0.1:8080/healthz`; a deployment that changes `MCP_BIND`'s port
   or address must override the healthcheck in its compose file.

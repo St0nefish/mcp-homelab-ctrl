@@ -65,7 +65,9 @@ module and the Ansible role install exactly these.
   mid-operation.
 - **Address families.** `AF_UNIX` serves everything but `policy.sync`: the docker CLI talks
   to dockerd over its unix socket; image manifest checks run on the controller. `AF_INET`
-  and `AF_INET6` are only for the `git fetch` of `policy.sync`. `zfs create`, `share` and `unshare` (which run
+  and `AF_INET6` are allowed because the `git fetch` of `policy.sync` needs them, but the
+  filter is unit-wide: every child of every op (`zfs`, `docker`, `exportfs`, …) may open
+  inet sockets too. Nothing narrows them to `git`. `zfs create`, `share` and `unshare` (which run
   `exportfs`) were exercised under the filter in the Ubuntu 24.04 VM suite.
 
 ### 2.3 Run-time directories
@@ -114,17 +116,52 @@ running node (the packagings use it at build and install time, with `--no-owner-
 
 **Clone mode.** With the Ansible role's `hlctrl_priv_state_repo_url`, the file is
 `<hlctrl_priv_state_dir>/config/nodes/<host>/policy.toml` in a root-owned clone of the state
-repo, named by `HLCTRL_POLICY_PATH`. The clone is shallow (`--depth 1`) and sparse (that
-directory only), so the node never holds the changelog or other nodes' policy; it is
-root-owned, mode 0755, and the same ownership rules apply to every directory above the
-file. The helper updates it itself on `policy.sync`: it runs `git` (`fetch --depth=1`, then
-`cat-file blob FETCH_HEAD:<policy path>` to validate the fetched policy, then, only if it
-passed, `reset --hard FETCH_HEAD`; fixed argv, cleared environment) in the clone with the read-only
-credentials file `/root/.config/git/credentials-hlctrl-state` (root-owned, mode 0600 or
-0400, placed by the operator, passed per command and never stored in the clone). The fetch
-needs the network, so the unit allows `AF_INET` and `AF_INET6` as well as `AF_UNIX`. A
-fetched file that fails validation is never applied: the work tree and the live policy are
-left as they were.
+repo, named by `HLCTRL_POLICY_PATH`. The clone is shallow (cloned with `--depth 1`, then
+holding the commits fetched since) and sparse (that directory only), so the node never
+holds the changelog's files or other nodes' policy; it is root-owned, mode 0755, and the
+same ownership rules apply to every directory above the file. The helper updates it itself
+on `policy.sync`, holding an exclusive `flock` on the clone's `.git` for the whole sync. It
+runs `git` (fixed argv, cleared environment) in the clone: `fetch` of the checked-out
+branch, `rev-parse FETCH_HEAD^{commit}` once to pin the fetched commit, `merge-base
+--is-ancestor` to require that commit to descend from the installed one, `cat-file blob
+<commit>:<policy path>` to validate the fetched policy, then, only if it passed, `reset
+--hard <commit>`, after which the live file is read back and must match the validated
+blob. The credentials are the file `/root/.config/git/credentials-hlctrl-state`
+(root-owned, mode 0600 or 0400, placed by the operator), read by a get-only credential
+helper passed per command and never stored in the clone: git cannot rewrite or erase the
+file, so a `401` leaves the token in place. The fetch needs the network, so the unit allows
+`AF_INET` and `AF_INET6` as well as `AF_UNIX`.
+
+What the helper refuses, leaving the work tree and the live policy as they were:
+
+- a fetched file that fails validation (`validation_failed`, reason `policy`);
+- a fetched policy whose `peer_uid` differs from the one the running policy names
+  (`validation_failed`, reason `peer_uid`), because applying it would refuse the
+  controller, including its next `policy.sync`. A `peer_uid` change is installed by hand on
+  the node (edit the clone as root, or re-run the packaging). In recovery, the reference is
+  the uid of the `hlctrl` account; when that account does not exist, nothing is compared;
+- a fetched commit that does not descend from the installed one, i.e. a rewound or
+  force-pushed branch (`conflict`, reason `not_fast_forward`). Going back to an older policy
+  is a new commit on top, or a manual `reset` in the clone as root;
+- a checkout whose file does not read back as the validated blob, for example through a
+  `.gitattributes` conversion (`validation_failed`, reason `checkout_differs`); the clone is
+  reset to the installed commit;
+- a clone holding a git lock file (`index.lock`, `shallow.lock`, `HEAD.lock`,
+  `packed-refs.lock`, `config.lock`, or the branch's ref lock), left by a killed git
+  (`conflict`, reason `clone_locked`, `target` the lock file). Once no git runs in the clone,
+  remove the file as root;
+- a second sync while one holds the clone's lock for more than 10 s (`locked`, reason
+  `policy_sync`).
+
+**Operator requirement: the controller's state credential must not be able to change
+`config/nodes/**`.** Validation is a syntax and host check, not an authorization check: a
+node applies any valid policy that reaches its branch. The server pushes changelog commits to
+the state repo with its own credential (`HL_STATE_TOKEN` or its SSH key) and also triggers
+`policy.sync`, so if that credential can write `config/nodes/**`, a compromised server can
+widen a node's `roots`, `allow_paths` or `exec_into_privileged`, which the rule that no root
+may reach the policy file exists to prevent. Restrict it on the Gitea side (protected file
+patterns on the branch, or a pre-receive hook), or keep node policies where the server can
+only read. The helper does not and cannot check this.
 
 ### 2.5 Sysctl
 

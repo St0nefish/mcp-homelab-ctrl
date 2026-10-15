@@ -311,8 +311,9 @@ Hardening is therefore limited to `NoNewPrivileges`, the seccomp filter, and
 `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6`. Those apply to child processes too. `@mount` is
 required for `zfs` mount and unmount.
 
-`AF_UNIX` serves every op except `policy.sync`; `AF_INET` and `AF_INET6` exist only for
-its `git fetch` of the state repo:
+`AF_UNIX` serves every op except `policy.sync`; `AF_INET` and `AF_INET6` are allowed for
+its `git fetch` of the state repo, but the filter is unit-wide, so every child of every op
+may open inet sockets too:
 
 - the docker CLI talks to dockerd over its unix socket;
 - `manifest inspect` runs on the controller (§10.8).
@@ -2005,7 +2006,7 @@ repaired by a good one. It is registered outside the policy-dependent runtime, a
 
 | op | params | result | locks | stream | ctrl caller | argv | safety |
 |---|---|---|---|---|---|---|---|
-| `policy.sync` | none | `{digest}` (`sha256:<hex>` of the node's policy file as just read) | - | - | the hlctrl-mcp webhook apply and policy reconcile, through `PrivClient` | `git fetch --depth=1 origin <branch>` in the state clone, then the `check-policy` validation of the node's fetched policy blob (`git cat-file blob FETCH_HEAD:<path in the clone>`), and only if it passed `git reset --hard FETCH_HEAD`; the credential helper is `store --file=/root/.config/git/credentials-hlctrl-state`, passed per command; no request value reaches argv or the environment | Mutating. The clone path, remote and branch come from the helper's own policy path and the clone's config, never from the request. A fetched file that fails validation is reported as an error and the work tree and live policy are left untouched |
+| `policy.sync` | none | `{digest}` (`sha256:<hex>` of the node's policy file as read back after the checkout) | exclusive `flock` on the clone's `.git` for the whole sync (10 s wait, then `locked`, reason `policy_sync`) | - | the hlctrl-mcp webhook apply and policy reconcile, through `PrivClient` | in the state clone: `git fetch origin <branch>`; `git rev-parse --verify FETCH_HEAD^{commit}` once, the pinned commit every later step names; `git merge-base --is-ancestor <installed> <fetched>`; the `check-policy` validation of the node's policy blob (`git cat-file blob <fetched>:<path in the clone>`); only if it passed `git reset --hard <fetched>`, then the live file is read back as the loader reads it. The credential helper is a get-only wrapper around `git credential-store --file=/root/.config/git/credentials-hlctrl-state get`, passed per command, so git never rewrites or erases the file; no request value reaches argv or the environment | Mutating. The clone path, remote and branch come from the helper's own policy path and the clone's config, never from the request. Refused, with the work tree and live policy left as they were: a fetched file that fails validation (`validation_failed`, reason `policy`); a `peer_uid` other than the connection's policy names (`validation_failed`, reason `peer_uid`; in recovery the `hlctrl` account's uid, nothing when it does not exist), so a sync cannot lock the controller out; a fetched commit that does not descend from the installed one (`conflict`, reason `not_fast_forward`); a git lock file left in `.git` (`conflict`, reason `clone_locked`). A checkout that does not read back as the validated blob (a `.gitattributes` conversion) is reset to the installed commit and refused (`validation_failed`, reason `checkout_differs`). The policy file is rewritten in place by `git reset`, not renamed over: a `serve` process that starts during the write can read a partial file |
 
 ### 11.3 `lock.*`
 
@@ -2542,7 +2543,9 @@ Tasks:
    the file is updated by `policy.sync` (§11.2), which the server requests. The helper
    reads the policy per connection, so a synced file takes effect on the next one;
    `policy.sync` validates the fetched policy before it updates the work tree, so a refused
-   file never replaces the live one.
+   file never replaces the live one. The server's own state credential must not be able to
+   change `config/nodes/**` (Gitea protected file patterns or a pre-receive hook): the
+   helper applies any valid policy that reaches the branch, and cannot check who wrote it.
 4. Install the units (§3.3), a drop-in `hlctrl-priv@.service.d/10-execstart.conf` that sets
    `ExecStart` to the configured binary path, the tmpfiles conf and
    `sysctl fs.protected_hardlinks=1`.
@@ -2828,7 +2831,7 @@ every op against a fake `docker`, so these cover what only the real CLI can show
    socket-activated `hlctrl-priv@.service`, `zfs.create`, `zfs.share` (which runs `exportfs`),
    `zfs.unshare` and the destroy of a shared dataset all succeed, and `exportfs -v` on the
    guest shows each export appear and go. These need no address family beyond `AF_UNIX`;
-   `AF_INET` and `AF_INET6` are allowed only for `policy.sync` (`helper_zfs_nfs_share_unshare_destroy_under_the_unit`,
+   `AF_INET` and `AF_INET6` are allowed for `policy.sync`, unit-wide (`helper_zfs_nfs_share_unshare_destroy_under_the_unit`,
    `helper_zfs_create_snapshot_rollback_destroy`).
 5. **No forwarding for `hlctrl`.** On OpenSSH (checked on 9.6, Ubuntu 24.04) a
    stream-local forward needs TCP forwarding allowed as well, so no Match block can grant

@@ -117,7 +117,6 @@ impl Repo {
     }
 }
 
-/// A helper answering `policy.sync` with `digest` on every host.
 /// A helper answering `policy.sync` with `digest` on every host; after a
 /// sync, `meta.hello` reports that digest, as a node's does once the new
 /// file loads.
@@ -143,7 +142,7 @@ fn propagator(repo: &Repo, h: &FakeHelper, audit: Option<AuditLog>) -> Propagato
     Propagator::new(
         Arc::new(Config::with_state_root(&repo.clone)),
         Arc::new(h.clone()),
-        SharedPolicy::load(&repo.clone.join(SERVER_CONFIG_PATH)).unwrap(),
+        SharedPolicy::load(&repo.clone.join(SERVER_CONFIG_PATH), None).unwrap(),
         Arc::new(tokio::sync::RwLock::new(())),
         GitRepo::new(&repo.clone),
         audit,
@@ -263,19 +262,58 @@ async fn a_server_config_push_swaps_the_policy_and_an_invalid_one_keeps_it() {
     assert_eq!(report.outcome, Outcome::Ok);
 }
 
+/// Deleting the file does not relax the policy it set: the previous policy
+/// stays in force and every later push reports `absent` until a file is
+/// back.
 #[tokio::test]
-async fn a_missing_server_config_fails_the_step() {
+async fn a_missing_server_config_keeps_the_previous_policy() {
     let repo = Repo::new();
     let h = helper_syncing_to("sha256:x");
     let p = propagator(&repo, &h, None);
 
-    repo.write("changes/x.md", "x\n");
+    repo.write("config/server.toml", "[default]\nrequire_reason = true\n");
+    repo.commit("strict");
+    assert_eq!(p.apply("d-1").await.outcome, Outcome::Ok);
+    assert!(p.policy.current().for_op("file.read", None).require_reason);
+
     std::fs::remove_file(repo.origin.join(SERVER_CONFIG_PATH)).unwrap();
     repo.commit("drop server.toml");
+    for delivery in ["d-2", "d-3"] {
+        let report = p.apply(delivery).await;
+        let s = step(&report.actions, "server_config", None);
+        assert_eq!(s.outcome, Outcome::Failed);
+        assert_eq!(s.error.as_deref(), Some("absent"));
+        assert_eq!(report.outcome, Outcome::Failed);
+        assert!(
+            p.policy.current().for_op("file.read", None).require_reason,
+            "the previous policy stays in force"
+        );
+        repo.write("changes/x.md", delivery);
+        repo.commit("changelog");
+    }
+}
+
+/// A deployment that never had the file runs on the defaults, and a push
+/// does not report the absence as a failure.
+#[tokio::test]
+async fn no_server_config_ever_is_the_defaults_not_a_failure() {
+    let repo = Repo::new();
+    std::fs::remove_file(repo.origin.join(SERVER_CONFIG_PATH)).unwrap();
+    repo.commit("no server.toml");
+    git(&repo.clone, &["pull", "-q", "--ff-only"]);
+    let h = helper_syncing_to("sha256:x");
+    let p = propagator(&repo, &h, None);
+    assert_eq!(p.policy.source(), crate::policy::PolicySource::Defaults);
+
+    repo.write("changes/x.md", "x\n");
+    repo.commit("changelog");
     let report = p.apply("d-1").await;
-    let s = step(&report.actions, "server_config", None);
-    assert_eq!(s.outcome, Outcome::Failed);
-    assert_eq!(s.error.as_deref(), Some("io"));
+    assert!(
+        report.actions.iter().all(|s| s.action != "server_config"),
+        "{:#?}",
+        report.actions
+    );
+    assert_eq!(report.outcome, Outcome::Ok);
 }
 
 #[tokio::test]
@@ -299,6 +337,8 @@ async fn a_node_push_syncs_that_node_only() {
     // node is contacted.
     assert_eq!(hosts_synced(&h), ["charlie-host"]);
     assert!(h.sessions().iter().all(|s| s.host == "charlie-host"));
+    assert_eq!(report.outcome, Outcome::Ok, "{report:#?}");
+    assert!(p.retry_set().is_empty());
 }
 
 /// A node whose sync failed is contacted by the next apply even when that
@@ -362,6 +402,66 @@ async fn an_unknown_or_helperless_node_is_reported_not_contacted() {
         !hosts_synced(&h).contains(&"fw-host".to_string()),
         "a helper-less node is never contacted"
     );
+
+    // Reported once: an unknown node is not retried, so the next push that
+    // does not name it is clean.
+    assert!(p.retry_set().is_empty(), "{:?}", p.retry_set());
+    repo.write("changes/x.md", "x\n");
+    repo.commit("changelog");
+    let report = p.apply("d-2").await;
+    assert_eq!(report.outcome, Outcome::Ok, "{report:#?}");
+    assert!(report.actions.iter().all(|s| s.action != "policy_sync"));
+}
+
+/// A node decommissioned in one push (its inventory entry and its directory
+/// both removed) is a skipped `node_removed`, not a failure; a node that
+/// was waiting to be retried and has since left the inventory is dropped
+/// the same way.
+#[tokio::test]
+async fn a_removed_node_is_skipped_and_leaves_the_retry_set() {
+    let repo = Repo::new();
+    let vega_policy = "version = 1\n# vega\n";
+    repo.write("config/nodes/vega/policy.toml", vega_policy);
+    repo.commit("vega");
+    git(&repo.clone, &["pull", "-q", "--ff-only"]);
+    let h = FakeHelper::new();
+    let down = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let p = unreachable_propagator(&repo, &h, "vega-host", down.clone());
+    h.on::<PolicySync, _>(|NoParams {}| {
+        Ok(PolicySyncResult {
+            digest: "sha256:x".into(),
+        })
+    });
+
+    // vega is down when its policy changes: it waits in the retry set.
+    repo.write("config/nodes/vega/policy.toml", "version = 1\n# vega 2\n");
+    repo.commit("vega 2");
+    let report = p.apply("d-1").await;
+    assert_eq!(
+        step(&report.actions, "policy_sync", Some("vega")).outcome,
+        Outcome::Unreachable
+    );
+    assert_eq!(p.retry_set(), BTreeSet::from(["vega".to_string()]));
+
+    // Then it is decommissioned: inventory entry and directory removed.
+    repo.write(
+        "inventory/nodes.yaml",
+        "nodes:\n  charlie:\n    ssh_host: charlie-host\n    ssh_user: admin\n",
+    );
+    std::fs::remove_dir_all(repo.origin.join("config/nodes/vega")).unwrap();
+    repo.commit("decommission vega");
+    let report = p.apply("d-2").await;
+    let vega = step(&report.actions, "policy_sync", Some("vega"));
+    assert_eq!(vega.outcome, Outcome::Skipped);
+    assert_eq!(vega.error.as_deref(), Some("node_removed"));
+    assert_eq!(report.outcome, Outcome::Ok, "{report:#?}");
+    assert!(p.retry_set().is_empty());
+
+    repo.write("changes/x.md", "x\n");
+    repo.commit("changelog");
+    let report = p.apply("d-3").await;
+    assert!(report.actions.iter().all(|s| s.action != "policy_sync"));
+    assert_eq!(report.outcome, Outcome::Ok);
 }
 
 #[tokio::test]
@@ -375,7 +475,8 @@ async fn an_inventory_push_is_validated() {
     let report = p.apply("d-1").await;
     let s = step(&report.actions, "inventory", None);
     assert_eq!(s.outcome, Outcome::Failed);
-    assert!(s.error.is_some());
+    assert_eq!(s.error.as_deref(), Some("config"));
+    assert_eq!(report.outcome, Outcome::Failed);
 
     repo.write("inventory/nodes.yaml", INVENTORY);
     repo.commit("fixed");
@@ -426,7 +527,7 @@ async fn a_failed_diff_reconciles_every_node() {
     assert_eq!(step(&report.actions, "pull", None).outcome, Outcome::Ok);
     let diff = step(&report.actions, "diff", None);
     assert_eq!(diff.outcome, Outcome::Failed);
-    assert!(diff.error.is_some());
+    assert_eq!(diff.error.as_deref(), Some("git"));
     assert_eq!(
         step(&report.actions, "policy_sync", Some("charlie")).outcome,
         Outcome::Ok
@@ -515,16 +616,11 @@ async fn an_unreachable_node_does_not_fail_the_batch() {
         })
     });
     // charlie cannot be reached: its runner answers with the transport error.
-    let p = Propagator::new(
-        Arc::new(Config::with_state_root(&repo.clone)),
-        Arc::new(Unreachable {
-            inner: h.clone(),
-            down: "charlie-host",
-        }),
-        SharedPolicy::load(&repo.clone.join(SERVER_CONFIG_PATH)).unwrap(),
-        Arc::new(tokio::sync::RwLock::new(())),
-        GitRepo::new(&repo.clone),
-        None,
+    let p = unreachable_propagator(
+        &repo,
+        &h,
+        "charlie-host",
+        Arc::new(std::sync::atomic::AtomicBool::new(true)),
     );
 
     repo.write("config/nodes/charlie/policy.toml", "version = 1\n# new\n");
@@ -541,13 +637,37 @@ async fn an_unreachable_node_does_not_fail_the_batch() {
         Outcome::Ok
     );
     assert_eq!(report.outcome, Outcome::Failed);
+    assert_eq!(p.retry_set(), BTreeSet::from(["charlie".to_string()]));
 }
 
-/// A runner whose `down` host cannot be reached; every other host is
-/// `inner`'s.
+/// A propagator whose runner cannot reach `down` while `is_down` is set;
+/// every other host is `h`'s.
+fn unreachable_propagator(
+    repo: &Repo,
+    h: &FakeHelper,
+    down: &'static str,
+    is_down: Arc<std::sync::atomic::AtomicBool>,
+) -> Propagator {
+    Propagator::new(
+        Arc::new(Config::with_state_root(&repo.clone)),
+        Arc::new(Unreachable {
+            inner: h.clone(),
+            down,
+            is_down,
+        }),
+        SharedPolicy::load(&repo.clone.join(SERVER_CONFIG_PATH), None).unwrap(),
+        Arc::new(tokio::sync::RwLock::new(())),
+        GitRepo::new(&repo.clone),
+        None,
+    )
+}
+
+/// A runner whose `down` host cannot be reached while `is_down` is set;
+/// every other host is `inner`'s.
 struct Unreachable {
     inner: FakeHelper,
     down: &'static str,
+    is_down: Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[async_trait::async_trait]
@@ -586,7 +706,7 @@ impl SshRunner for Unreachable {
     }
 
     fn priv_client(&self, host: &str, user: &str) -> PrivClient {
-        if host == self.down {
+        if host == self.down && self.is_down.load(std::sync::atomic::Ordering::SeqCst) {
             PrivClient::new(host, Arc::new(Down(host.to_string())))
         } else {
             self.inner.priv_client(host, user)
@@ -627,14 +747,14 @@ async fn reconcile_syncs_a_mismatched_node_and_leaves_a_matching_one() {
 
     // charlie reports another digest: synced.
     h.with_policy(policy_with_digest("sha256:stale"));
-    let steps = p.reconcile().await;
+    let steps = p.reconcile().await.actions;
     let charlie = step(&steps, "policy_sync", Some("charlie"));
     assert_eq!(charlie.outcome, Outcome::Ok, "{charlie:?}");
     assert_eq!(hosts_synced(&h), ["charlie-host"]);
 
     // charlie now reports the repo's digest (the sync loaded it): nothing to
     // do.
-    let steps = p.reconcile().await;
+    let steps = p.reconcile().await.actions;
     let charlie = step(&steps, "policy_sync", Some("charlie"));
     assert_eq!(charlie.outcome, Outcome::Skipped);
     assert_eq!(charlie.error, None, "in sync");
@@ -644,6 +764,237 @@ async fn reconcile_syncs_a_mismatched_node_and_leaves_a_matching_one() {
     assert_eq!(vega.outcome, Outcome::Failed);
     assert_eq!(vega.error.as_deref(), Some("no_policy_file"));
     assert!(steps.iter().all(|s| s.target.as_deref() != Some("fw")));
+    // A missing policy file is for a push to fix, not a retry.
+    assert!(p.retry_set().is_empty(), "{:?}", p.retry_set());
+}
+
+/// A push made while the server was down is pulled before the reconcile
+/// compares: the server's policy and a node that missed the push both
+/// converge at startup, and the reconcile is kept as the last apply.
+#[tokio::test]
+async fn reconcile_pulls_a_push_missed_while_down_first() {
+    let repo = Repo::new();
+    let new_policy = "version = 1\n# charlie, changed while down\n";
+    let new_digest = file_digest(new_policy.as_bytes());
+    let h = helper_syncing_to(&new_digest);
+    // charlie holds what the stale clone holds: a compare against the clone
+    // without a pull would call it in sync.
+    h.with_policy(policy_with_digest(&file_digest(CHARLIE_POLICY.as_bytes())));
+    let p = propagator(&repo, &h, None);
+
+    repo.write("config/nodes/charlie/policy.toml", new_policy);
+    repo.write("config/server.toml", "[default]\nrequire_reason = true\n");
+    repo.commit("pushed while the server was down");
+
+    let report = p.reconcile().await;
+    assert_eq!(report.delivery, STARTUP_DELIVERY);
+    assert_eq!(step(&report.actions, "pull", None).outcome, Outcome::Ok);
+    assert_ne!(report.old_head, report.new_head);
+    assert_eq!(
+        step(&report.actions, "server_config", None).outcome,
+        Outcome::Ok
+    );
+    assert!(p.policy.current().for_op("file.read", None).require_reason);
+    let charlie = step(&report.actions, "policy_sync", Some("charlie"));
+    assert_eq!(charlie.outcome, Outcome::Ok, "{charlie:?}");
+    assert_eq!(charlie.digest.as_deref(), Some(new_digest.as_str()));
+    assert!(report.actions.iter().all(|s| s.action != "diff"));
+    assert_eq!(p.last_apply().get(), Some(report));
+}
+
+/// A node unreachable during the startup reconcile enters the retry set: the
+/// next apply contacts it even though that push does not touch it.
+#[tokio::test]
+async fn a_node_unreachable_at_startup_is_retried_by_the_next_apply() {
+    let repo = Repo::new();
+    let digest = file_digest(CHARLIE_POLICY.as_bytes());
+    let h = helper_syncing_to(&digest);
+    h.with_policy(policy_with_digest("sha256:stale"));
+    let down = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let p = unreachable_propagator(&repo, &h, "charlie-host", down.clone());
+
+    let report = p.reconcile().await;
+    assert_eq!(
+        step(&report.actions, "policy_sync", Some("charlie")).outcome,
+        Outcome::Unreachable
+    );
+    assert_eq!(p.retry_set(), BTreeSet::from(["charlie".to_string()]));
+    assert!(hosts_synced(&h).is_empty());
+
+    down.store(false, std::sync::atomic::Ordering::SeqCst);
+    repo.write("changes/x.md", "x\n");
+    repo.commit("changelog only");
+    let report = p.apply("d-1").await;
+    assert_eq!(
+        step(&report.actions, "policy_sync", Some("charlie")).outcome,
+        Outcome::Ok
+    );
+    assert_eq!(hosts_synced(&h), ["charlie-host"]);
+    assert!(p.retry_set().is_empty());
+}
+
+/// A failed startup pull still reconciles, against the clone as it is.
+#[tokio::test]
+async fn reconcile_after_a_failed_pull_compares_the_clone_it_has() {
+    let repo = Repo::new();
+    let h = helper_syncing_to(&file_digest(CHARLIE_POLICY.as_bytes()));
+    h.with_policy(policy_with_digest("sha256:stale"));
+    let p = propagator(&repo, &h, None);
+    std::fs::remove_dir_all(&repo.origin).unwrap();
+
+    let report = p.reconcile().await;
+    let pull = step(&report.actions, "pull", None);
+    assert_eq!(pull.outcome, Outcome::Failed);
+    assert_eq!(pull.error.as_deref(), Some("git"));
+    assert_eq!(
+        step(&report.actions, "policy_sync", Some("charlie")).outcome,
+        Outcome::Ok
+    );
+    assert_eq!(report.outcome, Outcome::Failed);
+}
+
+/// An inventory that does not load is one `inventory` step, under that
+/// action, whether the pull reported it or only the reconcile did.
+#[tokio::test]
+async fn reconcile_reports_a_broken_inventory_once_as_inventory() {
+    let repo = Repo::new();
+    let h = helper_syncing_to("sha256:x");
+    let p = propagator(&repo, &h, None);
+    repo.write("inventory/nodes.yaml", "nodes: [not, a, map]\n");
+    repo.commit("broken inventory");
+
+    let report = p.reconcile().await;
+    let inventory: Vec<_> = report
+        .actions
+        .iter()
+        .filter(|s| s.action == "inventory")
+        .collect();
+    assert_eq!(inventory.len(), 1, "{:#?}", report.actions);
+    assert_eq!(inventory[0].error.as_deref(), Some("config"));
+    assert!(
+        report
+            .actions
+            .iter()
+            .all(|s| s.action != "policy_sync" || s.target.is_some())
+    );
+
+    // The pull fails too: the reconcile's own inventory step is the one.
+    std::fs::remove_dir_all(&repo.origin).unwrap();
+    let report = p.reconcile().await;
+    assert_eq!(
+        step(&report.actions, "inventory", None).error.as_deref(),
+        Some("config")
+    );
+}
+
+/// A pull blocked by a left-behind git lock file is reported as `locked`,
+/// classified from git's own error rather than its message text.
+#[tokio::test]
+async fn a_pull_blocked_by_a_git_lock_is_locked() {
+    let repo = Repo::new();
+    let h = helper_syncing_to("sha256:x");
+    let p = propagator(&repo, &h, None);
+    std::fs::write(repo.clone.join(".git/index.lock"), "").unwrap();
+    repo.write("changes/x.md", "x\n");
+    repo.commit("changelog");
+
+    let report = p.apply("d-1").await;
+    let pull = step(&report.actions, "pull", None);
+    assert_eq!(pull.outcome, Outcome::Failed);
+    assert_eq!(pull.error.as_deref(), Some("locked"), "{pull:?}");
+}
+
+/// A node task that panics is reported against its node (so the retry set
+/// can hold it), and the other tasks' reports are kept.
+#[tokio::test]
+async fn a_panicked_node_task_is_attributed_to_its_node() {
+    let mut tasks = NodeTasks::new();
+    tasks.spawn("vega", async { panic!("a node task panics") });
+    tasks.spawn("charlie", async {
+        StepReport::new("policy_sync", Some("charlie"), Outcome::Ok)
+    });
+    let mut out = tasks.joined().await;
+    out.sort_by(|a, b| a.target.cmp(&b.target));
+    assert_eq!(out.len(), 2, "{out:#?}");
+    assert_eq!(out[0].target.as_deref(), Some("charlie"));
+    assert_eq!(out[0].outcome, Outcome::Ok);
+    let vega = &out[1];
+    assert_eq!(vega.target.as_deref(), Some("vega"));
+    assert_eq!(vega.outcome, Outcome::Failed);
+    assert_eq!(vega.error.as_deref(), Some("internal"));
+    assert!(retried(vega), "a panic is retried");
+}
+
+/// Two applies at once never run `policy.sync` on the same node
+/// concurrently: the node phase is serialized.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_applies_serialize_their_node_syncs() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let repo = Repo::new();
+    let h = FakeHelper::new();
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let most = Arc::new(AtomicUsize::new(0));
+    let (f, m) = (in_flight.clone(), most.clone());
+    // charlie's sync always fails (retryably): every apply retries it.
+    h.on::<PolicySync, _>(move |NoParams {}| {
+        let now = f.fetch_add(1, Ordering::SeqCst) + 1;
+        m.fetch_max(now, Ordering::SeqCst);
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        f.fetch_sub(1, Ordering::SeqCst);
+        Err(HelperError::new(ErrorKind::ValidationFailed, "bad"))
+    });
+    let p = propagator(&repo, &h, None);
+
+    repo.write("config/nodes/charlie/policy.toml", "version = 1\n# a\n");
+    repo.commit("charlie");
+    p.apply("d-0").await;
+    assert_eq!(p.retry_set(), BTreeSet::from(["charlie".to_string()]));
+
+    repo.write("changes/x.md", "x\n");
+    repo.commit("changelog");
+    let (a, b) = tokio::join!(
+        tokio::spawn({
+            let p = p.clone();
+            async move { p.apply("d-1").await }
+        }),
+        tokio::spawn({
+            let p = p.clone();
+            async move { p.apply("d-2").await }
+        }),
+    );
+    for r in [a.unwrap(), b.unwrap()] {
+        assert_eq!(
+            step(&r.actions, "policy_sync", Some("charlie")).outcome,
+            Outcome::Failed
+        );
+    }
+    assert_eq!(hosts_synced(&h).len(), 3);
+    assert_eq!(most.load(Ordering::SeqCst), 1, "one sync at a time");
+    assert_eq!(p.retry_set(), BTreeSet::from(["charlie".to_string()]));
+}
+
+/// The retry set merges: a step list that reaches only some nodes leaves
+/// the others waiting (a concurrent earlier apply may have added them after
+/// this apply took its snapshot).
+#[tokio::test]
+async fn remembering_failures_keeps_nodes_this_apply_did_not_reach() {
+    let repo = Repo::new();
+    let h = helper_syncing_to("sha256:x");
+    let p = propagator(&repo, &h, None);
+    let failed = |host: &str| {
+        StepReport::new("policy_sync", Some(host), Outcome::Unreachable).because("unreachable", "x")
+    };
+
+    p.remember_failures(&[failed("vega")]);
+    p.remember_failures(&[StepReport::new("policy_sync", Some("charlie"), Outcome::Ok)]);
+    assert_eq!(p.retry_set(), BTreeSet::from(["vega".to_string()]));
+
+    p.remember_failures(&[
+        StepReport::new("policy_sync", Some("vega"), Outcome::Ok),
+        failed("charlie"),
+        StepReport::new("policy_sync", Some("ghost"), Outcome::Failed).because("unknown_node", "x"),
+    ]);
+    assert_eq!(p.retry_set(), BTreeSet::from(["charlie".to_string()]));
 }
 
 /// A node whose policy does not load reports an empty digest and serves
@@ -665,7 +1016,7 @@ async fn reconcile_repairs_a_node_whose_policy_does_not_load() {
     h.with_broken_policy("charlie-host", true);
     let p = propagator(&repo, &h, None);
 
-    let steps = p.reconcile().await;
+    let steps = p.reconcile().await.actions;
     assert_eq!(
         step(&steps, "policy_sync", Some("charlie")).outcome,
         Outcome::Ok
@@ -681,7 +1032,7 @@ async fn a_refused_sync_is_reported_with_its_error_code() {
         Err(HelperError::new(ErrorKind::ValidationFailed, "bad policy").with("reason", "policy"))
     });
     let p = propagator(&repo, &h, None);
-    let steps = p.reconcile().await;
+    let steps = p.reconcile().await.actions;
     let charlie = step(&steps, "policy_sync", Some("charlie"));
     assert_eq!(charlie.outcome, Outcome::Failed);
     assert_eq!(charlie.error.as_deref(), Some("validation_failed"));

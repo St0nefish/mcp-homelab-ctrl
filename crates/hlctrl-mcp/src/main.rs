@@ -4006,8 +4006,45 @@ async fn bootstrap_state_clone(
 // Entry point
 // ---------------------------------------------------------------------------
 
-/// Directory holding the server's state database ([`store`]).
+/// Directory holding the server's state database ([`store`]) and the
+/// last-good copy of `config/server.toml` ([`policy::LAST_GOOD_FILE`]).
 const STATE_DIR_VAR: &str = "HOMELAB_MCP_STATE_DIR";
+
+/// The retired variables that once named the policy file; the policy is now
+/// `config/server.toml` in the state clone.
+const RETIRED_POLICY_VARS: &[&str] = &["HOMELAB_MCP_POLICY_FILE", "HOMELAB_MCP_POLICY_FILE_FILE"];
+
+/// Refuse to start when a retired policy variable is set and no
+/// `config/server.toml` was ever loaded (`source` is the defaults): the
+/// operator's policy file would be ignored and its reason gates silently
+/// dropped. With a policy from the state repo in force the variable is only
+/// stale, and is logged at `error` so it gets removed.
+fn check_retired_policy_var(
+    get: impl Fn(&str) -> Option<String>,
+    source: policy::PolicySource,
+) -> anyhow::Result<()> {
+    let Some(&var) = RETIRED_POLICY_VARS
+        .iter()
+        .find(|v| get(v).is_some_and(|value| !value.trim().is_empty()))
+    else {
+        return Ok(());
+    };
+    if source == policy::PolicySource::Defaults {
+        anyhow::bail!(
+            "{var} is set but no longer read: the policy is {} in the state repo, which is \
+             absent. Refusing to start on the built-in defaults, which would drop that file's \
+             reason requirements. Move its content to {} in homelab-state, then unset {var}.",
+            policy::SERVER_CONFIG_PATH,
+            policy::SERVER_CONFIG_PATH,
+        );
+    }
+    error!(
+        var,
+        "{var} is set but no longer read — the policy is {} in the state repo; unset it",
+        policy::SERVER_CONFIG_PATH
+    );
+    Ok(())
+}
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -4119,13 +4156,29 @@ async fn main() -> anyhow::Result<()> {
     // Approval policy: which operations need a reason, from
     // `config/server.toml` in the state clone. Approval itself (whether a
     // human is prompted before a write runs) is enforced client-side and has
-    // no representation here. A file that is absent starts the server on the
-    // built-in defaults (logged); one that does not parse or read stops the
-    // server here, while at run time (a push) it would keep the previous
+    // no representation here. A file that is absent starts the server on its
+    // last-good copy in the state directory when one was ever loaded, else on
+    // the built-in defaults (logged); one that does not parse or read stops
+    // the server here, while at run time (a push) it would keep the previous
     // policy.
     let policy_path = cfg.state_root.join(policy::SERVER_CONFIG_PATH);
-    let policy = policy::SharedPolicy::load(&policy_path)
+    let last_good = std::env::var_os(STATE_DIR_VAR)
+        .filter(|v| !v.is_empty())
+        .map(|dir| std::path::PathBuf::from(dir).join(policy::LAST_GOOD_FILE));
+    if let Some(p) = &last_good
+        && let Some(dir) = p.parent()
+    {
+        // Owner-only when created, as the state database creates it.
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .with_context(|| format!("failed to create {STATE_DIR_VAR}={}", dir.display()))?;
+    }
+    let policy = policy::SharedPolicy::load(&policy_path, last_good.as_deref())
         .with_context(|| format!("failed to load {}", policy_path.display()))?;
+    check_retired_policy_var(|v| std::env::var(v).ok(), policy.source())?;
 
     // Description overrides: deployment wording for the server instructions
     // and for tool and parameter descriptions. Every key is checked against
@@ -4301,14 +4354,23 @@ async fn main() -> anyhow::Result<()> {
         server.state_git(),
         server.audit.clone(),
     );
-    let health_state = Arc::new(health_state.with_last_apply(propagator.last_apply()));
-    // Node policy may have changed while the server was down: reconcile in
-    // the background, without holding up startup.
+    let health_state = Arc::new(
+        health_state
+            .with_last_apply(propagator.last_apply())
+            .with_policy(server.policy.clone()),
+    );
+    // The state repo and node policy may have changed while the server was
+    // down: pull, then reconcile every node, in the background, without
+    // holding up startup.
     {
         let propagator = propagator.clone();
         tokio::spawn(async move {
-            let steps = propagator.reconcile().await;
-            info!(summary = %propagate::summary(&steps), "startup node policy reconcile done");
+            let report = propagator.reconcile().await;
+            info!(
+                summary = %propagate::summary(&report.actions),
+                outcome = ?report.outcome,
+                "startup state pull and node policy reconcile done"
+            );
         });
     }
 
@@ -4417,6 +4479,31 @@ mod tests {
     /// answer or the error envelope.
     async fn settled(fut: impl std::future::Future<Output = Result<Value, Value>>) -> Value {
         fut.await.unwrap_or_else(|e| e)
+    }
+
+    /// A retired policy variable stops startup when the defaults would be in
+    /// force, is only logged when a state-repo policy is, and blank or unset
+    /// is nothing.
+    #[test]
+    fn a_retired_policy_variable_refuses_the_defaults() {
+        use policy::PolicySource;
+        let set = |var: &'static str, value: &'static str| {
+            move |v: &str| (v == var).then(|| value.to_string())
+        };
+        for &var in RETIRED_POLICY_VARS {
+            let err =
+                check_retired_policy_var(set(var, "/etc/policy.toml"), PolicySource::Defaults)
+                    .expect_err("refused on the defaults");
+            assert!(err.to_string().contains(var), "{err}");
+            assert!(err.to_string().contains("config/server.toml"), "{err}");
+            for source in [PolicySource::File, PolicySource::LastGood] {
+                check_retired_policy_var(set(var, "/etc/policy.toml"), source)
+                    .expect("only stale with a state-repo policy");
+            }
+        }
+        check_retired_policy_var(|_| None, PolicySource::Defaults).expect("unset");
+        check_retired_policy_var(set("HOMELAB_MCP_POLICY_FILE", " "), PolicySource::Defaults)
+            .expect("blank is unset");
     }
 
     /// The tool handlers in this file reach a node, the compose scheduler

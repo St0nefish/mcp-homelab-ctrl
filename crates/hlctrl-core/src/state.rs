@@ -80,9 +80,9 @@ pub async fn sync(cfg: &Config, force: bool) -> Result<SyncOutcome> {
 
     match GitRepo::new(dir).pull().await {
         Ok(()) => Ok(SyncOutcome::Updated),
-        Err(e) if force => Err(e),
+        Err(e) if force => Err(*e.error),
         Err(e) => Ok(SyncOutcome::Stale {
-            reason: e.to_string(),
+            reason: e.error.to_string(),
         }),
     }
 }

@@ -194,9 +194,16 @@ session-only: they run only inside a `lock.session` that holds the destroy
 hierarchy (§9.4), so they are reachable only as steps of the dataset destroy.
 The helper serves no op that expires an NFS client.
 
-`policy.sync` is the one op in which the helper runs `git`: a fixed argv (`fetch --depth=1`, `cat-file blob FETCH_HEAD:<policy path>` to validate the fetched policy, then, only if it passed,
-`reset --hard FETCH_HEAD`) in the node's own state clone, the remote taken from the clone's
-config and never from the request, with the credentials file passed per command. It takes no
+`policy.sync` is the one op in which the helper runs `git`: a fixed argv (`fetch`, `rev-parse
+FETCH_HEAD^{commit}` once to pin the fetched commit, `merge-base --is-ancestor` so that only a
+fast-forward of the installed commit is applied, `cat-file blob <commit>:<policy path>` to
+validate the fetched policy, then, only if it passed and names the running policy's
+`peer_uid`, `reset --hard <commit>` and a read-back of the live file that must match the
+validated blob, else a reset to the installed commit) in the node's own state clone, under
+an exclusive `flock` on its `.git`, the remote taken from the clone's config and never from
+the request, with the credentials file read by a get-only helper passed per command. The
+helper validates syntax and host facts, not authorship: the controller's state credential
+must not be able to change `config/nodes/**` (`docs/filesystem-privileges.md`, clone mode). It takes no
 parameters and is served even when the node policy is broken.
 
 ### 4.2 Data-flow class
