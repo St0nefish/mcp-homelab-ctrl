@@ -427,16 +427,16 @@ impl From<SyncError> for HelperError {
         };
         match e {
             SyncError::NotAClone { policy } => HelperError::new(ErrorKind::Unavailable, message)
-                .with("feature", "state_clone")
+                .with("feature", "config_clone")
                 .with("target", policy),
             SyncError::CloneUnsafe {
                 problem: Problem::Syscall { syscall: s, errno },
                 path,
             } => syscall(s, errno).with("target", path),
-            SyncError::CloneUnsafe { path, .. } => super::denied("state_clone", &path, message),
+            SyncError::CloneUnsafe { path, .. } => super::denied("config_clone", &path, message),
             SyncError::CredentialsMissing { path } => {
                 HelperError::new(ErrorKind::Unavailable, message)
-                    .with("feature", "state_credentials")
+                    .with("feature", "config_credentials")
                     .with("target", path)
             }
             SyncError::CredentialsUnsafe {
@@ -444,7 +444,7 @@ impl From<SyncError> for HelperError {
                 path,
             } => syscall(s, errno).with("target", path),
             SyncError::CredentialsUnsafe { path, .. } => {
-                super::denied("state_credentials", &path, message)
+                super::denied("config_credentials", &path, message)
             }
             SyncError::Busy { path } => HelperError::new(ErrorKind::Locked, message)
                 .with("reason", "policy_sync")

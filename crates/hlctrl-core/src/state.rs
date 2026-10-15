@@ -15,8 +15,8 @@ use std::time::{Duration, SystemTime};
 use serde::Serialize;
 
 use crate::config::Config;
-use crate::error::{HlError, Result};
-use crate::git::GitRepo;
+use crate::error::HlError;
+use crate::git::{GitRepo, PullError, PullFailureKind};
 
 /// A pull newer than this is not repeated unless forced.
 pub const SYNC_TTL: Duration = Duration::from_secs(60);
@@ -37,6 +37,28 @@ pub enum SyncOutcome {
     Stale { reason: String },
 }
 
+/// Why [`sync`] or [`sync_config`] failed.
+#[derive(Debug, thiserror::Error)]
+pub enum SyncError {
+    /// The clone could not be checked or made: a directory that is not a
+    /// clone, a parent that cannot be created, a failed clone.
+    #[error(transparent)]
+    Clone(#[from] HlError),
+    /// A forced pull failed, classified by [`GitRepo::pull`].
+    #[error(transparent)]
+    Pull(#[from] PullError),
+}
+
+impl SyncError {
+    /// The kind of a failed pull; `None` for a failure to make the clone.
+    pub fn pull_kind(&self) -> Option<PullFailureKind> {
+        match self {
+            SyncError::Pull(e) => Some(e.kind),
+            SyncError::Clone(_) => None,
+        }
+    }
+}
+
 /// Time since the clone last talked to its remote (`.git/FETCH_HEAD` mtime).
 fn age(dir: &Path) -> Option<Duration> {
     let modified = std::fs::metadata(dir.join(".git").join("FETCH_HEAD"))
@@ -48,9 +70,10 @@ fn age(dir: &Path) -> Option<Duration> {
 /// Make `cfg.state_root` a current clone of `cfg.state_url`.
 ///
 /// `force` skips the [`SYNC_TTL`] check and turns a failed pull into an error
-/// rather than [`SyncOutcome::Stale`].  A missing clone that cannot be created
+/// rather than [`SyncOutcome::Stale`] ([`SyncError::Pull`], keeping the
+/// pull's [`PullFailureKind`]).  A missing clone that cannot be created
 /// is always an error: there is no data to fall back on.
-pub async fn sync(cfg: &Config, force: bool) -> Result<SyncOutcome> {
+pub async fn sync(cfg: &Config, force: bool) -> Result<SyncOutcome, SyncError> {
     if !cfg.state_sync {
         return Ok(SyncOutcome::Disabled);
     }
@@ -67,7 +90,7 @@ pub async fn sync(cfg: &Config, force: bool) -> Result<SyncOutcome> {
 /// Make `cfg.config_root` a current clone of `cfg.config_url` (branch
 /// `cfg.config_branch`), as [`sync`] does for the state clone, under
 /// `HL_CONFIG_SYNC`. The CLI only reads this clone.
-pub async fn sync_config(cfg: &Config, force: bool) -> Result<SyncOutcome> {
+pub async fn sync_config(cfg: &Config, force: bool) -> Result<SyncOutcome, SyncError> {
     if !cfg.config_sync {
         return Ok(SyncOutcome::Disabled);
     }
@@ -90,7 +113,7 @@ async fn sync_clone(
     branch: &str,
     repo_var: &str,
     force: bool,
-) -> Result<SyncOutcome> {
+) -> Result<SyncOutcome, SyncError> {
     if !dir.join(".git").exists() {
         if dir.exists()
             && dir
@@ -98,10 +121,10 @@ async fn sync_clone(
                 .map(|mut d| d.next().is_some())
                 .unwrap_or(true)
         {
-            return Err(HlError::Config(format!(
+            return Err(SyncError::Clone(HlError::Config(format!(
                 "{} exists but is not a git clone; move it aside or set {repo_var}",
                 dir.display()
-            )));
+            ))));
         }
         if let Some(parent) = dir.parent() {
             std::fs::create_dir_all(parent)
@@ -117,7 +140,7 @@ async fn sync_clone(
 
     match GitRepo::new(dir).pull().await {
         Ok(()) => Ok(SyncOutcome::Updated),
-        Err(e) if force => Err(*e.error),
+        Err(e) if force => Err(SyncError::Pull(e)),
         Err(e) => Ok(SyncOutcome::Stale {
             reason: e.error.to_string(),
         }),
@@ -199,12 +222,74 @@ mod tests {
         let mut gone = c.clone();
         gone.state_url = "unused".into();
         drop(o); // origin disappears
-        assert!(matches!(sync(&gone, true).await, Err(HlError::Git(_))));
+        assert!(matches!(
+            sync(&gone, true).await,
+            Err(SyncError::Pull(PullError { error, .. })) if matches!(*error, HlError::Git(_))
+        ));
         std::fs::remove_file(root.join(".git").join("FETCH_HEAD")).ok();
         assert!(matches!(
             sync(&gone, false).await.unwrap(),
             SyncOutcome::Stale { .. }
         ));
+    }
+
+    /// A forced sync that fails to pull keeps the pull's classified kind,
+    /// for each kind, so the CLI can tell them apart.
+    #[tokio::test]
+    async fn a_forced_sync_keeps_the_kind_of_a_failed_pull() {
+        async fn forced_kind(c: &Config) -> PullFailureKind {
+            let e = sync(c, true).await.expect_err("the pull fails");
+            assert!(matches!(e, SyncError::Pull(_)), "{e:?}");
+            e.pull_kind().expect("a pull failure has a kind")
+        }
+        let upstream_commit = |o: &Path, name: &str| {
+            std::fs::write(o.join(name), name).unwrap();
+            git(o, &["add", name]);
+            git(o, &["commit", "-q", "-m", name]);
+        };
+        let t = tempfile::tempdir().unwrap();
+
+        // Diverged: a local commit and an upstream one.
+        let o = origin();
+        let c = cfg(o.path(), &t.path().join("diverged"));
+        sync(&c, false).await.unwrap();
+        upstream_commit(o.path(), "up");
+        upstream_commit(&c.state_root, "local");
+        assert_eq!(forced_kind(&c).await, PullFailureKind::Diverged);
+
+        // Locked: a lock file left in the clone blocks the fast-forward.
+        let o = origin();
+        let c = cfg(o.path(), &t.path().join("locked"));
+        sync(&c, false).await.unwrap();
+        upstream_commit(o.path(), "up");
+        std::fs::write(c.state_root.join(".git/index.lock"), "").unwrap();
+        assert_eq!(forced_kind(&c).await, PullFailureKind::Locked);
+
+        // Unreachable: the remote refuses the connection.
+        let o = origin();
+        let c = cfg(o.path(), &t.path().join("unreachable"));
+        sync(&c, false).await.unwrap();
+        git(
+            &c.state_root,
+            &["remote", "set-url", "origin", "http://127.0.0.1:1/r.git"],
+        );
+        assert_eq!(forced_kind(&c).await, PullFailureKind::Unreachable);
+
+        // Other: the remote is gone.
+        let o = origin();
+        let c = cfg(o.path(), &t.path().join("other"));
+        sync(&c, false).await.unwrap();
+        drop(o);
+        assert_eq!(forced_kind(&c).await, PullFailureKind::Other);
+
+        // A failure to make the clone has no pull kind.
+        let stray = t.path().join("stray");
+        std::fs::create_dir(&stray).unwrap();
+        std::fs::write(stray.join("x"), "x").unwrap();
+        let e = sync(&cfg(Path::new("/unused"), &stray), true)
+            .await
+            .expect_err("not a clone");
+        assert_eq!(e.pull_kind(), None);
     }
 
     /// The config clone syncs from its own URL into its own path, under its
@@ -250,7 +335,7 @@ mod tests {
         c.config_sync = true;
         assert!(matches!(
             sync_config(&c, false).await,
-            Err(HlError::Config(m)) if m.contains("HL_CONFIG_REPO")
+            Err(SyncError::Clone(HlError::Config(m))) if m.contains("HL_CONFIG_REPO")
         ));
     }
 
@@ -260,6 +345,9 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         std::fs::write(t.path().join("stray"), "x").unwrap();
         let c = cfg(o.path(), t.path());
-        assert!(matches!(sync(&c, false).await, Err(HlError::Config(_))));
+        assert!(matches!(
+            sync(&c, false).await,
+            Err(SyncError::Clone(HlError::Config(_)))
+        ));
     }
 }

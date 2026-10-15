@@ -226,7 +226,7 @@ fn credentials_must_exist_and_grant_nothing_to_group_or_other() {
             ),
             "{mode:o}: {e}"
         );
-        assert_eq!(HelperError::from(e).data["rule"], "state_credentials");
+        assert_eq!(HelperError::from(e).data["rule"], "config_credentials");
     }
     std::fs::remove_file(fx.path("creds")).unwrap();
     let e = sync(&fx.config(), UID).unwrap_err();
@@ -277,7 +277,7 @@ fn a_policy_outside_a_work_tree_is_refused() {
     assert!(matches!(e, SyncError::NotAClone { .. }), "{e}");
     let h = HelperError::from(e);
     assert_eq!(h.kind, ErrorKind::Unavailable);
-    assert_eq!(h.data["feature"], "state_clone");
+    assert_eq!(h.data["feature"], "config_clone");
     // A relative path is no clone either.
     assert!(matches!(
         find_clone("relative/policy.toml"),
@@ -294,7 +294,7 @@ fn a_writable_git_config_or_a_gitfile_is_refused() {
         matches!(&e, SyncError::CloneUnsafe { path, problem: Problem::Writable { .. } } if path.ends_with(".git/config")),
         "{e}"
     );
-    assert_eq!(HelperError::from(e).data["rule"], "state_clone");
+    assert_eq!(HelperError::from(e).data["rule"], "config_clone");
     chmod(&fx.path("clone/.git/config"), 0o644);
     chmod(&fx.path("clone"), 0o775);
     assert!(matches!(

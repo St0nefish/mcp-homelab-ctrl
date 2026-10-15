@@ -1174,7 +1174,10 @@ other repo settings are in TOOLS.md §Configuration):
   data. When no clone exists and the clone fails, the command fails.
 - **`hlctrl config sync`** / **`hlctrl state sync`** force a pull of that clone
   regardless of the window and fail on any error, including an unreachable
-  remote. With `--output json` they print `{"status": "<outcome>"}`, where the
+  remote. A failed pull keeps git's classified kind to the CLI, whose error
+  says which it was: an unreachable remote (retry later), a clone diverged
+  from its remote (reset it by hand), a git lock file in the clone (remove it
+  once no git runs there), or any other git failure. With `--output json` they print `{"status": "<outcome>"}`, where the
   outcome is `disabled` (syncing is off; nothing touched), `cloned`, `updated`,
   `fresh` or `stale` (`stale` also carries `reason`; a forced sync itself never
   reports `fresh` or `stale`).

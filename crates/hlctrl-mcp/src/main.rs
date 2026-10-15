@@ -4029,6 +4029,68 @@ fn create_parent(root: &std::path::Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// What differs between the clones [`bootstrap_clones`] makes.
+struct BootstrapClone<'a> {
+    /// `config` or `state`, as the log and error text name the repo.
+    label: &'static str,
+    /// The variable that sets `root`.
+    repo_var: &'static str,
+    /// The variable that sets the clone URL.
+    url_var: &'static str,
+    root: &'a std::path::Path,
+    branch: &'a str,
+    /// Clone as a [`ReadOnlyClone`] rather than a [`GitRepo`].
+    read_only: bool,
+    /// What is unavailable while the clone is missing, for the warning.
+    unavailable: &'static str,
+}
+
+/// Clone `c.root` from `url` when the clone is missing and the URL is set;
+/// warn when it is missing and the URL is not.
+async fn bootstrap_clone(
+    c: BootstrapClone<'_>,
+    url: Option<String>,
+    auth: Option<GitAuth>,
+) -> anyhow::Result<()> {
+    if !clone_missing(c.root, c.repo_var)? {
+        return Ok(());
+    }
+    let Some(url) = configured_url(url) else {
+        warn!(
+            path = %c.root.display(),
+            "the {} clone is missing and {} is not set — {}",
+            c.label,
+            c.url_var,
+            c.unavailable
+        );
+        return Ok(());
+    };
+    create_parent(c.root)?;
+    let cloned = if c.read_only {
+        ReadOnlyClone::clone_with_auth(&url, c.branch, c.root, auth)
+            .await
+            .map(drop)
+    } else {
+        GitRepo::clone_with_auth(&url, c.branch, c.root, auth)
+            .await
+            .map(drop)
+    };
+    cloned.with_context(|| {
+        format!(
+            "failed to clone the {} repo ({}) into {}",
+            c.label, c.url_var, c.repo_var
+        )
+    })?;
+    info!(
+        url = %hlctrl_core::git::redact_url(&url),
+        path = %c.root.display(),
+        branch = %c.branch,
+        "{} repo cloned",
+        c.label
+    );
+    Ok(())
+}
+
 /// Clone each missing clone — a path that does not exist or is an empty
 /// directory — whose URL is set (non-empty). The config clone first
 /// (`HL_CONFIG_URL`, branch `HL_CONFIG_BRANCH`, with the read-only
@@ -4050,53 +4112,35 @@ async fn bootstrap_clones(
     state_auth: Option<GitAuth>,
     config_auth: Option<GitAuth>,
 ) -> anyhow::Result<()> {
-    if clone_missing(&cfg.config_root, "HL_CONFIG_REPO")? {
-        match configured_url(urls.config) {
-            Some(url) => {
-                create_parent(&cfg.config_root)?;
-                ReadOnlyClone::clone_with_auth(
-                    &url,
-                    &cfg.config_branch,
-                    &cfg.config_root,
-                    config_auth,
-                )
-                .await
-                .context("failed to clone the config repo (HL_CONFIG_URL) into HL_CONFIG_REPO")?;
-                info!(
-                    url = %hlctrl_core::git::redact_url(&url),
-                    path = %cfg.config_root.display(),
-                    branch = %cfg.config_branch,
-                    "config repo cloned"
-                );
-            }
-            None => warn!(
-                path = %cfg.config_root.display(),
-                "the config clone is missing and HL_CONFIG_URL is not set — the inventory, \
-                 server.toml and node policy are unavailable and nothing is applied until it exists"
-            ),
-        }
-    }
-    if clone_missing(&cfg.state_root, "HL_STATE_REPO")? {
-        match configured_url(urls.state) {
-            Some(url) => {
-                create_parent(&cfg.state_root)?;
-                GitRepo::clone_with_auth(&url, &cfg.changelog_branch, &cfg.state_root, state_auth)
-                    .await
-                    .context("failed to clone the state repo (HL_STATE_URL) into HL_STATE_REPO")?;
-                info!(
-                    url = %hlctrl_core::git::redact_url(&url),
-                    path = %cfg.state_root.display(),
-                    branch = %cfg.changelog_branch,
-                    "state repo cloned"
-                );
-            }
-            None => warn!(
-                path = %cfg.state_root.display(),
-                "the state clone is missing and HL_STATE_URL is not set — the changelog is \
-                 unavailable until it exists"
-            ),
-        }
-    }
+    bootstrap_clone(
+        BootstrapClone {
+            label: "config",
+            repo_var: "HL_CONFIG_REPO",
+            url_var: "HL_CONFIG_URL",
+            root: &cfg.config_root,
+            branch: &cfg.config_branch,
+            read_only: true,
+            unavailable: "the inventory, server.toml and node policy are unavailable and \
+                          nothing is applied until it exists",
+        },
+        urls.config,
+        config_auth,
+    )
+    .await?;
+    bootstrap_clone(
+        BootstrapClone {
+            label: "state",
+            repo_var: "HL_STATE_REPO",
+            url_var: "HL_STATE_URL",
+            root: &cfg.state_root,
+            branch: &cfg.changelog_branch,
+            read_only: false,
+            unavailable: "the changelog is unavailable until it exists",
+        },
+        urls.state,
+        state_auth,
+    )
+    .await?;
     Ok(())
 }
 

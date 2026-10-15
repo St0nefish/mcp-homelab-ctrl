@@ -439,6 +439,28 @@ enum ChangelogCmd {
 // Entry point
 // ---------------------------------------------------------------------------
 
+/// The error of a forced `hlctrl state|config sync`: the typed failure kept
+/// as the cause, under a message that says what a failed pull's kind means.
+fn sync_failed(repo: &str, e: hlctrl_core::state::SyncError) -> anyhow::Error {
+    use hlctrl_core::git::PullFailureKind;
+    let what = match e.pull_kind() {
+        None => format!("failed to sync the {repo} repo"),
+        Some(PullFailureKind::Unreachable) => {
+            format!("failed to sync the {repo} repo: its remote is unreachable; retry later")
+        }
+        Some(PullFailureKind::Diverged) => format!(
+            "failed to sync the {repo} repo: the local clone has diverged from its remote; \
+             reset it to the remote branch (`hlctrl {repo} path`)"
+        ),
+        Some(PullFailureKind::Locked) => format!(
+            "failed to sync the {repo} repo: a git lock file is present in the clone; \
+             remove it once no git runs there"
+        ),
+        Some(PullFailureKind::Other) => format!("failed to sync the {repo} repo: git failed"),
+    };
+    anyhow::Error::new(e).context(what)
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -456,7 +478,7 @@ async fn main() -> Result<()> {
                 StateCmd::Sync => {
                     let outcome = hlctrl_core::state::sync(&cfg, true)
                         .await
-                        .context("failed to sync the state repo")?;
+                        .map_err(|e| sync_failed("state", e))?;
                     emit(out, &outcome);
                 }
             }
@@ -468,7 +490,7 @@ async fn main() -> Result<()> {
                 ConfigCmd::Sync => {
                     let outcome = hlctrl_core::state::sync_config(&cfg, true)
                         .await
-                        .context("failed to sync the config repo")?;
+                        .map_err(|e| sync_failed("config", e))?;
                     emit(out, &outcome);
                 }
             }

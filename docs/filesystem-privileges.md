@@ -153,7 +153,13 @@ What the helper refuses, leaving the work tree and the live policy as they were:
   (`conflict`, reason `clone_locked`, `target` the lock file). Once no git runs in the clone,
   remove the file as root;
 - a second sync while one holds the clone's lock for more than 10 s (`locked`, reason
-  `policy_sync`).
+  `policy_sync`);
+- a policy file in no git work tree (`unavailable`, feature `config_clone`), or a work tree,
+  `.git` or `.git/config` that is a symlink, not root-owned or group- or other-writable
+  (`denied`, rule `config_clone`);
+- a missing credentials file (`unavailable`, feature `config_credentials`), or one that is
+  a symlink, not a root-owned regular file, or grants anything to group or other (`denied`,
+  rule `config_credentials`).
 
 **The controller holds no write credential for the config repo.** Validation is a syntax
 and host check, not an authorization check: a node applies any valid policy that reaches its

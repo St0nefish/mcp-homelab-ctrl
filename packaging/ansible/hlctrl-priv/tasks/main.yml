@@ -121,6 +121,10 @@
 # not group- or other-writable, so the clone is root's and made under umask 022.
 - name: Clone the policy from the config repo
   when: hlctrl_priv_config_repo_url | length > 0
+  vars:
+    hlctrl_priv_config_credential_helper: >-
+      credential.helper=!f() { if test "$1" = get; then exec git credential-store
+      --file={{ hlctrl_priv_config_git_credentials }} get; fi; }; f
   block:
     - name: Install git
       ansible.builtin.apt:
@@ -180,13 +184,15 @@
         - hlctrl_priv_config_shape.stdout_lines != ['true', 'true']
 
     # The credential helper is passed per command and never stored in .git/config. The
-    # clone is blobless, so every command that checks files out carries the helper.
+    # clone is blobless, so every command that checks files out carries the helper. It is
+    # the get-only wrapper policy.sync uses: it answers `get` from the credentials file and
+    # ignores `store` and `erase`, so a 401 never empties the file.
     - name: Clone the config repo (shallow, sparse)
       ansible.builtin.shell: >-
         umask 022 &&
         GIT_TERMINAL_PROMPT=0 git clone --quiet --depth 1 --filter=blob:none --sparse
         -c credential.helper=
-        -c credential.helper={{ ('store --file=' ~ hlctrl_priv_config_git_credentials) | quote }}
+        -c {{ hlctrl_priv_config_credential_helper | quote }}
         -- {{ hlctrl_priv_config_repo_url | quote }} {{ hlctrl_priv_config_dir | quote }}
       args:
         creates: "{{ hlctrl_priv_config_dir }}/.git"
@@ -196,7 +202,7 @@
         umask 022 &&
         GIT_TERMINAL_PROMPT=0 git -C {{ hlctrl_priv_config_dir | quote }}
         -c credential.helper=
-        -c credential.helper={{ ('store --file=' ~ hlctrl_priv_config_git_credentials) | quote }}
+        -c {{ hlctrl_priv_config_credential_helper | quote }}
         sparse-checkout set --no-cone {{ ('/nodes/' ~ inventory_hostname ~ '/') | quote }}
       changed_when: false
       when: not ansible_check_mode or hlctrl_priv_config_git.stat.exists

@@ -47,7 +47,9 @@ is the policy deploy. The role clones the repo with `--depth 1 --filter=blob:non
 and runs `git sparse-checkout set --no-cone /nodes/<inventory_hostname>/`, so the node holds
 only its own directory. A clone that is not shallow and sparse is
 removed and cloned again. The git credentials are passed to each command and never stored
-in the clone's `.git/config`.
+in the clone's `.git/config`, through the same get-only credential helper `policy.sync`
+uses (it answers `get` from the credentials file and ignores `store` and `erase`), so git
+never rewrites or erases the file.
 
 No timer runs on the node. The server's webhook, on a config-repo change under
 `nodes/<host>/`, calls the helper's `policy.sync` op: the helper runs `git fetch` in the clone with the
