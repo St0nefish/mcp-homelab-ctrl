@@ -23,10 +23,10 @@ alone breaks it.
 | `hlctrl_priv_uid` | required | uid and gid of `hlctrl`; must equal `peer_uid` in the policy |
 | `hlctrl_priv_authorized_keys` | `[]` | controller public keys, each installed with `restrict,from="<hlctrl_priv_allowed_sources>"` |
 | `hlctrl_priv_allowed_sources` | required | non-empty list of addresses or CIDR ranges the controller connects from, joined into each key's `from=`; a key used from anywhere else is refused. Set it to the LAN plus the Tailnet (`100.64.0.0/10`) |
-| `hlctrl_priv_policy_toml` | required unless `hlctrl_priv_state_repo_url` is set | the policy file text, written to `/etc/hlctrl/policy.toml` (root:root 0444, validated with `hlctrl-priv check-policy`) |
-| `hlctrl_priv_state_repo_url` | `""` | when set, the policy is not templated: the role installs git, clones this repo (`homelab-state`) as root to `hlctrl_priv_state_dir` (shallow and sparse, see State repo mode), validates `config/nodes/<inventory_hostname>/policy.toml` in it and points the helper at that file (`HLCTRL_POLICY_PATH` in `hlctrl-priv@.service.d/20-policy-path.conf`) |
-| `hlctrl_priv_state_git_credentials` | `/root/.config/git/credentials-hlctrl-state` | git-credentials file with a read-only token for the state repo; the operator places it on the node (root, 0600 or 0400) and the role only checks it is there. The helper's `policy.sync` reads this exact path, so the role refuses any other value |
-| `hlctrl_priv_state_dir` | `/var/lib/hlctrl-state` | where the state repo is cloned (root:root 0755) |
+| `hlctrl_priv_policy_toml` | required unless `hlctrl_priv_config_repo_url` is set | the policy file text, written to `/etc/hlctrl/policy.toml` (root:root 0444, validated with `hlctrl-priv check-policy`) |
+| `hlctrl_priv_config_repo_url` | `""` | when set, the policy is not templated: the role installs git, clones this repo (`homelab-ctrl-config`) as root to `hlctrl_priv_config_dir` (shallow and sparse, see Config repo mode), validates `nodes/<inventory_hostname>/policy.toml` in it and points the helper at that file (`HLCTRL_POLICY_PATH` in `hlctrl-priv@.service.d/20-policy-path.conf`) |
+| `hlctrl_priv_config_git_credentials` | `/root/.config/git/credentials-hlctrl-config` | git-credentials file with a read-only token for the config repo; the operator places it on the node (root, 0600 or 0400) and the role only checks it is there. The helper's `policy.sync` reads this exact path, so the role refuses any other value |
+| `hlctrl_priv_config_dir` | `/var/lib/hlctrl-config` | where the config repo is cloned (root:root 0755) |
 | `hlctrl_priv_registry_auth_json` | unset | docker `config.json` text for root, written to `/root/.docker/config.json` (0600); keep it in a vault |
 | `hlctrl_priv_binary_path` | `/usr/local/libexec/hlctrl-priv` | install path; written into the unit's `ExecStart` and the sshd block's `ForceCommand <path> relay` |
 
@@ -36,22 +36,37 @@ drop-in the role checks, with `sshd -T -C user=hlctrl,...`, that every keyword o
 is in effect (`ForceCommand <path> relay`, every forwarding off, no TTY, no user rc), and that
 the block does not apply to another user.
 
-## State repo mode
+The retired variables `hlctrl_priv_state_repo_url`, `hlctrl_priv_state_git_credentials` and
+`hlctrl_priv_state_dir` are refused; `docs/decisions/config-repo-split.md` is the migration
+runbook.
 
-With `hlctrl_priv_state_repo_url` set, a push to the state repo is the policy deploy. The
-role clones the repo with `--depth 1 --filter=blob:none --sparse` and runs
-`git sparse-checkout set --no-cone /config/nodes/<inventory_hostname>/`, so the node holds
-only its own directory and never the changelog. A clone that is not shallow and sparse is
+## Config repo mode
+
+With `hlctrl_priv_config_repo_url` set, a push to the config repo (`homelab-ctrl-config`)
+is the policy deploy. The role clones the repo with `--depth 1 --filter=blob:none --sparse`
+and runs `git sparse-checkout set --no-cone /nodes/<inventory_hostname>/`, so the node holds
+only its own directory. A clone that is not shallow and sparse is
 removed and cloned again. The git credentials are passed to each command and never stored
-in the clone's `.git/config`.
+in the clone's `.git/config`, through the same get-only credential helper `policy.sync`
+uses (it answers `get` from the credentials file and ignores `store` and `erase`), so git
+never rewrites or erases the file.
 
-No timer runs on the node. The server's webhook, on a change under
-`config/nodes/<host>/`, calls the helper's `policy.sync` op: the helper runs `git fetch
---depth=1` in the clone with the credentials file, validates the fetched node policy as
-`check-policy` does, and only then runs `git reset --hard FETCH_HEAD`. The helper reads the
+No timer runs on the node. The server's webhook, on a config-repo change under
+`nodes/<host>/`, calls the helper's `policy.sync` op: the helper runs `git fetch` in the clone with the
+credentials file (read by a get-only credential helper, so git never rewrites or erases
+it), requires the fetched commit to descend from the installed one, validates the fetched
+node policy as `check-policy` does and requires its `peer_uid` to be the running policy's,
+and only then runs `git reset --hard <fetched commit>` and reads the file back. A rewound
+branch, a `peer_uid` change, or a git lock file left in the clone's `.git` is refused and
+needs a step by hand on the node (`docs/filesystem-privileges.md`, clone mode). Only the
+human admin writes the config repo: the controller holds no write credential for it at all
+(its config token is read-only; this is structural, not a Gitea path-pattern requirement),
+and its state token, which pushes the changelog to `homelab-state`, must not be authorized
+on the config repo. The nodes' credentials are read-only tokens (or deploy keys) for the
+config repo. The helper reads the
 policy once per connection, so the new file takes effect on the next one. The server
 compares policy digests at startup and re-syncs a node that differs; a webhook contacts
-only the nodes whose own `config/nodes/<host>/` changed, plus those whose sync failed in
+only the nodes whose own `nodes/<host>/` changed, plus those whose sync failed in
 the previous webhook. A policy `check-policy` refuses is never applied: the live policy
 stays as it was. A node's helper must be updated
 (`packaging/ansible/update-binary.sh`) before it serves `policy.sync`; until then a policy

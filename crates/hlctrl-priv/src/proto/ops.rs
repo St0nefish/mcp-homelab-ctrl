@@ -185,7 +185,7 @@ impl PolicyGetResult {
     }
 }
 
-/// `policy.sync` (§11.2): bring the node's state clone up to date with its
+/// `policy.sync` (§11.2): bring the node's config clone up to date with its
 /// origin and validate the policy file it now holds. Takes no params: the
 /// clone, its remote and branch, and the credentials all come from the node.
 pub struct PolicySync;

@@ -19,14 +19,15 @@ command of its own. The design is in `docs/decisions/node-privileged-helper.md`.
 | `../flake.nix` | `packages.x86_64-linux.hlctrl-priv` (built from source with the toolchain in `rust-toolchain.toml`) and `nixosModules.hlctrl-priv`. |
 
 The per-node policy, the controller key and the Ansible inventory (with its settings in
-`group_vars/hlctrl_nodes.yml`) live in the `homelab-state` repo under `config/`:
-`config/nodes/<node>/policy.toml`, `config/hlctrl_key.pub` and `config/ansible/inventory/`.
-A node deployed with `hlctrl_priv_state_repo_url` reads its policy straight from a root-owned
-clone of `homelab-state` (`ansible/hlctrl-priv/README.md`, State repo mode).
+`group_vars/hlctrl_nodes.yml`) live at the root of the `homelab-ctrl-config` repo, which
+only the human admin writes: `nodes/<node>/policy.toml`, `hlctrl_key.pub` and
+`ansible/inventory/` (`hlctrl config path` prints the CLI's clone of it).
+A node deployed with `hlctrl_priv_config_repo_url` reads its policy straight from a
+root-owned clone of `homelab-ctrl-config` (`ansible/hlctrl-priv/README.md`, Config repo mode).
 
-A NixOS node does not take `homelab-state` as a flake input: the key is copied into the
+A NixOS node does not take `homelab-ctrl-config` as a flake input: the key is copied into the
 host's configuration, and the helper reads the policy at run time from a root-owned clone of
-`homelab-state` (`policyPath`, below), which the module does not manage.
+`homelab-ctrl-config` (`policyPath`, below), which the module does not manage.
 
 ## NixOS
 
@@ -44,7 +45,7 @@ Add the flake as an input and import the module:
         uid = 990;
         authorizedKeys = [ "ssh-ed25519 AAAA... controller" ];
         allowedSourceRanges = [ "192.168.1.0/24" "100.64.0.0/10" ]; # LAN + Tailnet
-        policyPath = "/var/lib/hlctrl-state/config/nodes/mynode/policy.toml";
+        policyPath = "/var/lib/hlctrl-config/nodes/mynode/policy.toml";
         registryAuthFile = "/run/secrets/hlctrl-docker-config.json"; # sops/agenix runtime path
       };
     }
@@ -96,9 +97,9 @@ in
     enable = true;
     uid = 950;
     allowedSourceRanges = [ "198.18.0.0/16" "100.64.0.0/10" ];
-    # A copy of config/hlctrl_key.pub from homelab-state, committed beside the module.
+    # A copy of hlctrl_key.pub from homelab-ctrl-config, committed beside the module.
     authorizedKeys = [ (lib.removeSuffix "\n" (builtins.readFile ./hlctrl-controller.pub)) ];
-    policyPath = "/var/lib/hlctrl-state/config/nodes/${host}/policy.toml";
+    policyPath = "/var/lib/hlctrl-config/nodes/${host}/policy.toml";
     # Root's registry auth: an agenix secret holding the docker config.json, e.g.
     #   age.secrets.hlctrl-docker-config.file = inputs.nix-secrets + "/delta/hlctrl-docker-config.age";
     # registryAuthFile = config.age.secrets.hlctrl-docker-config.path;
@@ -133,7 +134,7 @@ https://git.example.org/api/packages/stonefish/generic/hlctrl-priv/<version>/hlc
 ### Deploying to charlie and alpha
 
 `ansible/deploy.yml` applies the role to the `hlctrl_nodes` group of the inventory in
-`homelab-state` (`config/ansible/inventory/`). The settings are in its
+`homelab-ctrl-config` (`ansible/inventory/`). The settings are in its
 `group_vars/hlctrl_nodes.yml`:
 
 - `hlctrl_priv_version`: the pinned release `deploy.yml` installs (currently `0.3.4`;
@@ -142,7 +143,7 @@ https://git.example.org/api/packages/stonefish/generic/hlctrl-priv/<version>/hlc
 - `hlctrl_priv_uid`: 950, the uid and gid of `hlctrl`, equal to `peer_uid` in each policy. The
   playbook refuses to run on a node where another account holds 950.
 - `hlctrl_priv_allowed_sources`: `198.18.0.0/16` and `100.64.0.0/10`.
-- The keys from `config/hlctrl_key.pub` and the policy from `config/nodes/<node>/policy.toml` in `homelab-state`.
+- The keys from `hlctrl_key.pub` and the policy from `nodes/<node>/policy.toml` in `homelab-ctrl-config`.
 - 1Password references, read with `op read` on the controller once per run:
   `op://vault/registry-user/username` and `op://vault/registry-user/registry-pull-token`
   (scoped `read:package`). The token downloads the binary and the checksum, and with the
@@ -152,8 +153,8 @@ https://git.example.org/api/packages/stonefish/generic/hlctrl-priv/<version>/hlc
 The `op` CLI must be signed in. From the repository root, preview first, then apply:
 
 ```bash
-ansible-playbook -i "$(hlctrl state path)/config/ansible/inventory" packaging/ansible/deploy.yml --ask-become-pass --check --diff
-ansible-playbook -i "$(hlctrl state path)/config/ansible/inventory" packaging/ansible/deploy.yml --ask-become-pass
+ansible-playbook -i "$(hlctrl config path)/ansible/inventory" packaging/ansible/deploy.yml --ask-become-pass --check --diff
+ansible-playbook -i "$(hlctrl config path)/ansible/inventory" packaging/ansible/deploy.yml --ask-become-pass
 ```
 
 `--limit charlie` deploys one node.

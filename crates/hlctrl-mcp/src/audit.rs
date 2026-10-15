@@ -195,11 +195,14 @@ impl PrincipalKind {
 /// The `principal` of a [`PrincipalKind::System`] row.
 pub const SYSTEM_PRINCIPAL: &str = "system";
 
-/// The `tool` of a system row recording a state-repo push applied by the
+/// The `tool` of a system row recording a config-repo push applied by the
 /// webhook.
-pub const STATE_APPLY_TOOL: &str = "state/apply";
+pub const CONFIG_APPLY_TOOL: &str = "config/apply";
 /// The `tool` of a system row recording a node policy reconcile.
-pub const STATE_RECONCILE_TOOL: &str = "state/reconcile";
+pub const CONFIG_RECONCILE_TOOL: &str = "config/reconcile";
+/// The `tool` of a system row recording a pull of the state clone (a
+/// state-repo push, or startup); it applies nothing.
+pub const STATE_PULL_TOOL: &str = "state/pull";
 
 /// One audit row, as written.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -241,8 +244,8 @@ impl AuditRecord {
         }
     }
 
-    /// Something the server did on its own: `tool` is [`STATE_APPLY_TOOL`]
-    /// or [`STATE_RECONCILE_TOOL`], `op` the action (`server_config`,
+    /// Something the server did on its own: `tool` is [`CONFIG_APPLY_TOOL`],
+    /// [`CONFIG_RECONCILE_TOOL`] or [`STATE_PULL_TOOL`], `op` the action (`server_config`,
     /// `policy_sync`, `inventory`), `target` what it concerned. `applied`
     /// false makes the row a `deny`: the change did not take effect, and
     /// `reason` says why.
@@ -1211,18 +1214,18 @@ mod tests {
         log.record(AuditRecord::for_call(&operator(), "homelab_status", &[]))
             .await;
         let ok = AuditRecord::system(
-            STATE_APPLY_TOOL,
+            CONFIG_APPLY_TOOL,
             "policy_sync",
             json!({"kind": "node", "node": "charlie", "delivery": "d-1"}),
             true,
             None,
         );
         let failed = AuditRecord::system(
-            STATE_APPLY_TOOL,
+            CONFIG_APPLY_TOOL,
             "server_config",
             json!({"kind": "server_config", "delivery": "d-1"}),
             false,
-            Some("invalid config/server.toml: expected `]`".into()),
+            Some("invalid server.toml: expected `]`".into()),
         );
         log.record_all(vec![ok.clone(), failed.clone()])
             .await

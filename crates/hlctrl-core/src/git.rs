@@ -1,4 +1,4 @@
-//! Local git operations on the state-repo working tree.
+//! Local git operations on the state and config clones.
 //!
 //! All operations shell out to the system `git` binary via `tokio::process::Command`
 //! using `git -C <dir> ...` so the struct can be constructed for any directory
@@ -90,6 +90,97 @@ pub fn classify_push_stderr(stderr: &str) -> PushFailureKind {
 }
 
 // ---------------------------------------------------------------------------
+// Pull failure classification
+// ---------------------------------------------------------------------------
+
+/// Why a `git pull --ff-only` ([`GitRepo::pull`]) failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PullFailureKind {
+    /// The remote could not be reached (DNS, TCP, TLS, SSH transport, a
+    /// connection dropped mid-transfer): the next pull may succeed.
+    Unreachable,
+    /// The local branch and the remote have diverged (non-fast-forward).
+    /// Retrying never fixes it: the clone needs a manual reset.
+    Diverged,
+    /// git found one of its lock files (`*.lock`) already present in the
+    /// clone: another git is running there, or one was killed and left it
+    /// behind. Retrying fails the same way until the stale file is removed.
+    Locked,
+    /// Any other git failure (corrupt objects, a missing remote, …).
+    Other,
+}
+
+impl PullFailureKind {
+    /// The kind's error code: `unreachable`, `diverged`, `locked`, or `git`
+    /// for any other failure.
+    pub fn code(self) -> &'static str {
+        match self {
+            PullFailureKind::Unreachable => "unreachable",
+            PullFailureKind::Diverged => "diverged",
+            PullFailureKind::Locked => "locked",
+            PullFailureKind::Other => "git",
+        }
+    }
+}
+
+/// A failed [`GitRepo::pull`]: what kind of failure it was, classified from
+/// git's own stderr where it was captured, and the git error itself.
+#[derive(Debug, thiserror::Error)]
+#[error("git pull failed ({})", .kind.code())]
+pub struct PullError {
+    pub kind: PullFailureKind,
+    /// Boxed only to keep the `Result` small (`clippy::result_large_err`).
+    #[source]
+    pub error: Box<HlError>,
+}
+
+/// Classify the stderr of a failing `git pull --ff-only` into a
+/// [`PullFailureKind`]. The patterns are matched case-insensitively.
+///
+/// # Pattern rationale
+/// - **Lock file**: git prints `Unable to create '<path>.lock': File exists.`
+///   for the index and for refs alike. Checked first: the message can also
+///   mention a ref, which says nothing about divergence.
+/// - **Diverged**: `Not possible to fast-forward, aborting`, a fetch-side
+///   `(non-fast-forward)`, or `have diverged`. A bare "rejected" is
+///   deliberately not matched: "remote rejected" is a server-side refusal,
+///   not a divergence.
+/// - **Unreachable**: "Could not resolve host", "Connection refused",
+///   "unable to access", "ssh: connect", "Network is unreachable", "The
+///   remote end hung up unexpectedly", any "timed out", "No route to host".
+pub fn classify_pull_stderr(stderr: &str) -> PullFailureKind {
+    let lower = stderr.to_ascii_lowercase();
+
+    if lower.contains(".lock") && lower.contains("file exists") {
+        return PullFailureKind::Locked;
+    }
+
+    if lower.contains("not possible to fast-forward")
+        || lower.contains("non-fast-forward")
+        || lower.contains("diverged")
+    {
+        return PullFailureKind::Diverged;
+    }
+
+    if lower.contains("could not resolve host")
+        || lower.contains("connection refused")
+        || lower.contains("unable to connect")
+        || lower.contains("unable to access")
+        || lower.contains("network is unreachable")
+        || lower.contains("ssh: connect")
+        || lower.contains("the remote end hung up unexpectedly")
+        || lower.contains("timed out")
+        || lower.contains("connection reset")
+        || lower.contains("connection closed")
+        || lower.contains("no route to host")
+    {
+        return PullFailureKind::Unreachable;
+    }
+
+    PullFailureKind::Other
+}
+
+// ---------------------------------------------------------------------------
 // CE-4: Git argument injection guard
 // ---------------------------------------------------------------------------
 
@@ -158,7 +249,7 @@ pub fn validate_object_id(oid: &str) -> Result<()> {
 /// token alone and ignores the user name, so it is fixed.
 const TOKEN_BASIC_USER: &str = "hlctrl";
 
-/// An HTTP credential for the state repo's remote, passed to each git
+/// An HTTP credential for a clone's remote, passed to each git
 /// command through the environment and never anywhere else.
 ///
 /// git reads `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_<n>` / `GIT_CONFIG_VALUE_<n>`
@@ -283,6 +374,21 @@ impl GitRepo {
     /// blob never opens `.git/index` and therefore cannot disturb a change the
     /// operator has staged but not yet committed.
     async fn run_git_env(&self, env: &[(&str, &std::path::Path)], args: &[&str]) -> Result<String> {
+        self.exec_git(env, args)
+            .await?
+            .map_err(|stderr| HlError::Git(format!("git {args:?} failed: {stderr}")))
+    }
+
+    /// Run git as [`run_git_env`](Self::run_git_env) does: `Ok(Ok(stdout))`
+    /// on success, `Ok(Err(stderr))` on a non-zero exit (its trailing line
+    /// ending removed, the credential scrubbed), `Err` when git could not be
+    /// spawned. A caller that classifies a failure reads git's own stderr
+    /// here rather than an error's message.
+    async fn exec_git(
+        &self,
+        env: &[(&str, &std::path::Path)],
+        args: &[&str],
+    ) -> Result<std::result::Result<String, String>> {
         let mut cmd = tokio::process::Command::new("git");
         // Never wait on a credential prompt: this runs unattended (webhook
         // pulls, the standalone CLI's background sync), where a prompt would
@@ -306,7 +412,7 @@ impl GitRepo {
 
         if output.status.success() {
             let stdout = String::from_utf8_lossy(&output.stdout);
-            Ok(strip_line_ending(&stdout).to_string())
+            Ok(Ok(strip_line_ending(&stdout).to_string()))
         } else {
             let stderr = String::from_utf8_lossy(&output.stderr);
             let stderr = strip_line_ending(&stderr);
@@ -314,7 +420,7 @@ impl GitRepo {
                 Some(auth) => auth.scrub(stderr),
                 None => stderr.to_string(),
             };
-            Err(HlError::Git(format!("git {args:?} failed: {stderr}")))
+            Ok(Err(stderr))
         }
     }
 
@@ -368,9 +474,22 @@ impl GitRepo {
     }
 
     /// `git pull --ff-only` — fast-forward the current branch from remote.
-    pub async fn pull(&self) -> Result<()> {
-        self.run_git(&["pull", "--ff-only"]).await?;
-        Ok(())
+    /// A failure carries its [`PullFailureKind`], classified from git's
+    /// stderr ([`classify_pull_stderr`]); git that could not be spawned is
+    /// [`PullFailureKind::Other`].
+    pub async fn pull(&self) -> std::result::Result<(), PullError> {
+        const ARGS: &[&str] = &["pull", "--ff-only"];
+        match self.exec_git(&[], ARGS).await {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(stderr)) => Err(PullError {
+                kind: classify_pull_stderr(&stderr),
+                error: Box::new(HlError::Git(format!("git {ARGS:?} failed: {stderr}"))),
+            }),
+            Err(error) => Err(PullError {
+                kind: PullFailureKind::Other,
+                error: Box::new(error),
+            }),
+        }
     }
 
     /// `git rev-parse HEAD` — the commit checked out.
@@ -602,6 +721,52 @@ impl GitRepo {
     /// Returns the name of the current branch via `git rev-parse --abbrev-ref HEAD`.
     pub async fn current_branch(&self) -> Result<String> {
         self.run_git(&["rev-parse", "--abbrev-ref", "HEAD"]).await
+    }
+}
+
+/// A clone this codebase only ever reads and fast-forwards: the
+/// `homelab-ctrl-config` clone. It offers the commands the config apply
+/// needs — [`clone_with_auth`](Self::clone_with_auth), [`pull`](Self::pull),
+/// [`head`](Self::head), [`diff_names`](Self::diff_names) — and no way to
+/// commit or push: there is no method that writes to its remote, and the
+/// wrapped [`GitRepo`] is private. For the config clone the remote credential
+/// it carries is a read-only token and this type is the code-side half of that
+/// boundary; the type offers no write method whatever credential it is given
+/// (the server also wraps its state clone, whose token can push, to pull it).
+#[derive(Debug, Clone)]
+pub struct ReadOnlyClone(GitRepo);
+
+impl ReadOnlyClone {
+    /// A handle to the clone at `dir`, carrying `auth` on every command.
+    pub fn new(dir: impl Into<PathBuf>, auth: Option<GitAuth>) -> Self {
+        Self(GitRepo::new(dir).with_auth(auth))
+    }
+
+    /// [`GitRepo::clone_with_auth`], returning a read-only handle.
+    pub async fn clone_with_auth(
+        url: &str,
+        branch: &str,
+        dir: &std::path::Path,
+        auth: Option<GitAuth>,
+    ) -> Result<Self> {
+        GitRepo::clone_with_auth(url, branch, dir, auth)
+            .await
+            .map(Self)
+    }
+
+    /// [`GitRepo::pull`]: fast-forward only.
+    pub async fn pull(&self) -> std::result::Result<(), PullError> {
+        self.0.pull().await
+    }
+
+    /// [`GitRepo::head`].
+    pub async fn head(&self) -> Result<String> {
+        self.0.head().await
+    }
+
+    /// [`GitRepo::diff_names`].
+    pub async fn diff_names(&self, old: &str, new: &str) -> Result<Vec<String>> {
+        self.0.diff_names(old, new).await
     }
 }
 
@@ -1201,8 +1366,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         init_repo(tmp.path());
         let t = tmp.path();
-        std::fs::create_dir_all(t.join("config/nodes/charlie")).unwrap();
-        std::fs::write(t.join("config/nodes/charlie/policy.toml"), "a").unwrap();
+        std::fs::create_dir_all(t.join("nodes/charlie")).unwrap();
+        std::fs::write(t.join("nodes/charlie/policy.toml"), "a").unwrap();
         std::fs::write(t.join("gone.txt"), "x").unwrap();
         commit_all(t, "base");
         let repo = GitRepo::new(t);
@@ -1210,10 +1375,10 @@ mod tests {
 
         std::fs::write(t.join("README.md"), "changed").unwrap();
         std::fs::remove_file(t.join("gone.txt")).unwrap();
-        std::fs::create_dir_all(t.join("config/nodes/vega")).unwrap();
+        std::fs::create_dir_all(t.join("nodes/vega")).unwrap();
         std::fs::rename(
-            t.join("config/nodes/charlie/policy.toml"),
-            t.join("config/nodes/vega/policy.toml"),
+            t.join("nodes/charlie/policy.toml"),
+            t.join("nodes/vega/policy.toml"),
         )
         .unwrap();
         std::fs::write(t.join("two words.md"), "y").unwrap();
@@ -1227,9 +1392,9 @@ mod tests {
             names,
             [
                 "README.md",
-                "config/nodes/charlie/policy.toml",
-                "config/nodes/vega/policy.toml",
                 "gone.txt",
+                "nodes/charlie/policy.toml",
+                "nodes/vega/policy.toml",
                 "two words.md",
             ]
         );
@@ -1385,5 +1550,125 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // classify_pull_stderr
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn classify_pull_stderr_table() {
+        use PullFailureKind::*;
+        let cases: &[(&str, PullFailureKind)] = &[
+            ("fatal: Not possible to fast-forward, aborting.", Diverged),
+            (
+                " ! [rejected] master -> master (non-fast-forward)",
+                Diverged,
+            ),
+            (
+                "error: Your branch and 'origin/master' have diverged",
+                Diverged,
+            ),
+            (
+                "Updates were rejected because the tip of your current branch is behind \
+                 (non-fast-forward)",
+                Diverged,
+            ),
+            (
+                "fatal: unable to access 'https://gitea.example.com/': Could not resolve host: \
+                 gitea.example.com",
+                Unreachable,
+            ),
+            (
+                "ssh: connect to host gitea.example.com port 22: Connection refused",
+                Unreachable,
+            ),
+            (
+                "fatal: unable to access 'https://g/': Connection timed out",
+                Unreachable,
+            ),
+            ("fatal: the remote end hung up unexpectedly", Unreachable),
+            (
+                "kex_exchange_identification: read: Connection reset by peer",
+                Unreachable,
+            ),
+            (
+                "Connection closed by 10.0.0.1 port 222\nfatal: Could not read from remote repository.",
+                Unreachable,
+            ),
+            (
+                "fatal: Unable to create '/srv/state/.git/index.lock': File exists.",
+                Locked,
+            ),
+            (
+                "error: cannot lock ref 'refs/remotes/origin/master': Unable to create \
+                 '/srv/state/.git/refs/remotes/origin/master.lock': File exists.",
+                Locked,
+            ),
+            (
+                "error: Your local changes would be overwritten by merge.",
+                Other,
+            ),
+            // A server-side refusal is not a divergence.
+            (
+                " ! [remote rejected] main -> main (pre-receive hook declined)",
+                Other,
+            ),
+        ];
+        for (stderr, want) in cases {
+            assert_eq!(classify_pull_stderr(stderr), *want, "{stderr:?}");
+        }
+    }
+
+    /// A clone, and an origin with one commit more than the clone.
+    fn clone_behind_origin(tmp: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
+        let origin = tmp.join("origin");
+        std::fs::create_dir_all(&origin).unwrap();
+        init_repo(&origin);
+        let clone = tmp.join("clone");
+        git_sync(
+            tmp,
+            &[
+                "clone",
+                "-q",
+                origin.to_str().unwrap(),
+                clone.to_str().unwrap(),
+            ],
+        );
+        std::fs::write(origin.join("new.md"), "new").unwrap();
+        git_sync(&origin, &["add", "new.md"]);
+        git_sync(&origin, &["commit", "-q", "-m", "second"]);
+        (origin, clone)
+    }
+
+    /// A pull classifies from git's own stderr: a left-behind index lock is
+    /// `Locked`, keeping the git error whole as its source.
+    #[tokio::test]
+    async fn a_pull_blocked_by_a_lock_file_is_locked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_origin, clone) = clone_behind_origin(tmp.path());
+        std::fs::write(clone.join(".git/index.lock"), "").unwrap();
+
+        let err = GitRepo::new(&clone).pull().await.unwrap_err();
+        assert_eq!(err.kind, PullFailureKind::Locked, "{err:?}");
+        assert_eq!(err.kind.code(), "locked");
+        assert!(matches!(*err.error, HlError::Git(_)), "{err:?}");
+        assert!(std::error::Error::source(&err).is_some());
+
+        std::fs::remove_file(clone.join(".git/index.lock")).unwrap();
+        GitRepo::new(&clone)
+            .pull()
+            .await
+            .expect("pulls once removed");
+    }
+
+    #[tokio::test]
+    async fn a_pull_from_a_missing_remote_is_other() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (origin, clone) = clone_behind_origin(tmp.path());
+        std::fs::remove_dir_all(origin).unwrap();
+        let err = GitRepo::new(&clone).pull().await.unwrap_err();
+        assert_eq!(err.kind, PullFailureKind::Other, "{err:?}");
+        assert_eq!(err.kind.code(), "git");
     }
 }

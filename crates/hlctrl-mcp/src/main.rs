@@ -42,7 +42,8 @@
 //! # Secret delivery
 //! Every secret this binary consumes accepts a `_FILE` variant naming a file to
 //! read the value from — `HOMELAB_MCP_TOKEN_FILE`,
-//! `HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN_FILE`, `HL_STATE_WEBHOOK_SECRET_FILE`,
+//! `HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN_FILE`, `HL_CONFIG_WEBHOOK_SECRET_FILE`,
+//! `HL_STATE_WEBHOOK_SECRET_FILE`, `HL_CONFIG_TOKEN_FILE`,
 //! `HL_STATE_TOKEN_FILE`,
 //! `HOMELAB_MCP_GITEA_TOKEN_FILE`, and `<VAR>_FILE` for every `HOMELAB_MCP_OAUTH_*` variable (see
 //! [`load_oauth_config`]).  Docker Compose `secrets:` mount files under `/run/secrets/` rather than setting
@@ -119,7 +120,7 @@ use hlctrl_core::{
         observer::FsObserver,
         resolve,
     },
-    git::{GitAuth, GitRepo},
+    git::{GitAuth, GitRepo, ReadOnlyClone},
     inventory::Inventory,
     logs::LogsQuery,
     priv_client::proto::ops::Holder,
@@ -186,9 +187,10 @@ impl ToolOutput {
 /// The struct itself must be `Clone` because rmcp clones the service struct
 /// for each request.
 ///
-/// `state_guard` serialises the webhook `git pull` against tool handlers that
-/// read files from `state_root` (inventory, changelog).  Read-side tools
-/// acquire the read lock; the webhook handler acquires the write lock.
+/// `state_guard` serialises the webhook `git pull` of either clone against
+/// tool handlers that read files from `config_root` (inventory) or
+/// `state_root` (changelog).  Read-side tools acquire the read lock; the
+/// webhook handler acquires the write lock.
 #[derive(Clone)]
 struct HomelabServer {
     cfg: Arc<Config>,
@@ -199,17 +201,20 @@ struct HomelabServer {
     /// real SSH pool. `HomelabServer::new` still wires up the real
     /// `OpenSshRunner` for production.
     runner: Arc<dyn SshRunner>,
-    /// Protects concurrent access to the `state_root` working tree.
+    /// Protects concurrent access to the `state_root` and `config_root`
+    /// working trees.
     state_guard: Arc<tokio::sync::RwLock<()>>,
     /// Compose scheduler for single-target MCP write ops.
     scheduler: Arc<Scheduler>,
-    /// Per-operation approval policy (`config/server.toml`). Decides, for
+    /// Per-operation approval policy (`server.toml`). Decides, for
     /// every tool, whether it needs a reason. Approval itself is enforced
     /// client-side, not here. Shared with the webhook, which swaps it when a
     /// push changes the file.
     policy: policy::SharedPolicy,
     /// The credential every git command on the state clone carries
-    /// (`HL_STATE_TOKEN`), `None` for a remote that needs none from us.
+    /// (`HL_STATE_TOKEN`; it pushes the changelog), `None` for a remote that
+    /// needs none from us. The server holds no write credential for the
+    /// config repo.
     state_auth: Option<GitAuth>,
     /// Deployment overrides of the server instructions and of the tool and
     /// parameter descriptions (`descriptions.rs`), validated at startup.
@@ -3947,67 +3952,302 @@ fn secret_from_env(var: &str) -> anyhow::Result<Option<String>> {
 }
 
 // ---------------------------------------------------------------------------
-// The state clone
+// The two clones
 // ---------------------------------------------------------------------------
 
 /// The credential for the state repo's remote (`_FILE` accepted): a Gitea
-/// access token, sent by git as an HTTP header ([`GitAuth`]).
+/// access token, sent by git as an HTTP header ([`GitAuth`]). It must be
+/// able to push to `homelab-state` (the changelog) and must not be
+/// authorized on the config repo at all.
 const STATE_TOKEN_VAR: &str = "HL_STATE_TOKEN";
 
-/// Clone `url` into `cfg.state_root` when the clone is missing — the path
-/// does not exist or is an empty directory — and `url` is set (non-empty).
-/// A full clone of `cfg.changelog_branch` (`HL_CHANGELOG_BRANCH`): the
-/// server owns the changelog. Anything else is left alone: an existing
-/// clone is the webhook's to update, and a non-empty directory that is not a
-/// clone is reported by `/healthz` (`not_a_git_repo`) rather than
-/// overwritten. A failed clone stops the server.
-async fn bootstrap_state_clone(
-    cfg: &Config,
-    url: Option<String>,
-    auth: Option<GitAuth>,
-) -> anyhow::Result<()> {
-    let root = &cfg.state_root;
-    let missing = match std::fs::read_dir(root) {
-        Ok(mut entries) => entries.next().is_none(),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
-        Err(e) => {
-            return Err(e).with_context(|| format!("cannot read HL_STATE_REPO {}", root.display()));
-        }
-    };
-    if !missing {
-        return Ok(());
-    }
-    // Configured values: surrounding whitespace is noise, blank is unset.
-    let Some(url) = url.map(|u| u.trim().to_string()).filter(|u| !u.is_empty()) else {
-        warn!(
-            path = %root.display(),
-            "the state clone is missing and HL_STATE_URL is not set — the inventory, the \
-             changelog and config/server.toml are unavailable until it exists"
+/// The credential for the config repo's remote (`_FILE` accepted): a
+/// read-only Gitea access token, sent as [`STATE_TOKEN_VAR`]'s is. The
+/// server holds no credential that can write to the config repo.
+const CONFIG_TOKEN_VAR: &str = "HL_CONFIG_TOKEN";
+
+/// The configured remote URLs of the two clones (`HL_STATE_URL`,
+/// `HL_CONFIG_URL`), as read from the environment.
+#[derive(Debug, Default, Clone)]
+struct CloneUrls {
+    state: Option<String>,
+    config: Option<String>,
+}
+
+/// Refuse a deployment where the two clones are one directory: the config
+/// clone would then be the clone the changelog is pushed from, and a push to
+/// either repo would apply the other.
+fn check_clone_paths(cfg: &Config) -> anyhow::Result<()> {
+    if cfg.state_root == cfg.config_root {
+        anyhow::bail!(
+            "HL_STATE_REPO and HL_CONFIG_REPO are both {} — the state clone (changelog) and \
+             the config clone (inventory and policy) must be separate directories",
+            cfg.state_root.display()
         );
-        return Ok(());
-    };
+    }
+    Ok(())
+}
+
+/// Refuse one token configured for both repos: the state token can push,
+/// and a credential that can push must not be authorized on the config repo.
+/// (A different token that Gitea also authorizes there is not detectable
+/// here; docs/decisions/config-repo-split.md says how to scope them.)
+fn check_tokens_distinct(state: Option<&str>, config: Option<&str>) -> anyhow::Result<()> {
+    if let (Some(s), Some(c)) = (state, config)
+        && s == c
+    {
+        anyhow::bail!(
+            "{STATE_TOKEN_VAR} and {CONFIG_TOKEN_VAR} are the same token. The state token can \
+             push and must not be authorized on the config repo: give the server a separate, \
+             read-only token for {CONFIG_TOKEN_VAR}"
+        );
+    }
+    Ok(())
+}
+
+/// Whether `root` needs cloning: it does not exist or is an empty directory.
+/// `repo_var` names the variable that sets it, for an error reading it.
+fn clone_missing(root: &std::path::Path, repo_var: &str) -> anyhow::Result<bool> {
+    match std::fs::read_dir(root) {
+        Ok(mut entries) => Ok(entries.next().is_none()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(e) => Err(e).with_context(|| format!("cannot read {repo_var} {}", root.display())),
+    }
+}
+
+/// A configured URL: surrounding whitespace is noise, blank is unset.
+fn configured_url(url: Option<String>) -> Option<String> {
+    url.map(|u| u.trim().to_string()).filter(|u| !u.is_empty())
+}
+
+/// Create the parent directory of a clone about to be made.
+fn create_parent(root: &std::path::Path) -> anyhow::Result<()> {
     if let Some(parent) = root.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("cannot create {}", parent.display()))?;
     }
-    GitRepo::clone_with_auth(&url, &cfg.changelog_branch, root, auth)
-        .await
-        .context("failed to clone the state repo (HL_STATE_URL) into HL_STATE_REPO")?;
+    Ok(())
+}
+
+/// What differs between the clones [`bootstrap_clones`] makes.
+struct BootstrapClone<'a> {
+    /// `config` or `state`, as the log and error text name the repo.
+    label: &'static str,
+    /// The variable that sets `root`.
+    repo_var: &'static str,
+    /// The variable that sets the clone URL.
+    url_var: &'static str,
+    root: &'a std::path::Path,
+    branch: &'a str,
+    /// Clone as a [`ReadOnlyClone`] rather than a [`GitRepo`].
+    read_only: bool,
+    /// What is unavailable while the clone is missing, for the warning.
+    unavailable: &'static str,
+}
+
+/// Clone `c.root` from `url` when the clone is missing and the URL is set;
+/// warn when it is missing and the URL is not.
+async fn bootstrap_clone(
+    c: BootstrapClone<'_>,
+    url: Option<String>,
+    auth: Option<GitAuth>,
+) -> anyhow::Result<()> {
+    if !clone_missing(c.root, c.repo_var)? {
+        return Ok(());
+    }
+    let Some(url) = configured_url(url) else {
+        warn!(
+            path = %c.root.display(),
+            "the {} clone is missing and {} is not set — {}",
+            c.label,
+            c.url_var,
+            c.unavailable
+        );
+        return Ok(());
+    };
+    create_parent(c.root)?;
+    let cloned = if c.read_only {
+        ReadOnlyClone::clone_with_auth(&url, c.branch, c.root, auth)
+            .await
+            .map(drop)
+    } else {
+        GitRepo::clone_with_auth(&url, c.branch, c.root, auth)
+            .await
+            .map(drop)
+    };
+    cloned.with_context(|| {
+        format!(
+            "failed to clone the {} repo ({}) into {}",
+            c.label, c.url_var, c.repo_var
+        )
+    })?;
     info!(
         url = %hlctrl_core::git::redact_url(&url),
-        path = %root.display(),
-        branch = %cfg.changelog_branch,
-        "state repo cloned"
+        path = %c.root.display(),
+        branch = %c.branch,
+        "{} repo cloned",
+        c.label
     );
     Ok(())
+}
+
+/// Clone each missing clone — a path that does not exist or is an empty
+/// directory — whose URL is set (non-empty). The config clone first
+/// (`HL_CONFIG_URL`, branch `HL_CONFIG_BRANCH`, with the read-only
+/// `config_auth`; [`ReadOnlyClone`]): it is what the server applies and
+/// what every inventory read needs. Then the state clone (`HL_STATE_URL`,
+/// a full clone of `HL_CHANGELOG_BRANCH`, with `state_auth`): the server
+/// owns the changelog.
+///
+/// Anything else is left alone: an existing clone is the webhook's to
+/// update, and a non-empty directory that is not a clone is reported by
+/// `/healthz` (`not_a_git_repo`) rather than overwritten. A missing clone
+/// without a URL is logged and the server starts without it — with no
+/// config clone it applies nothing and serves the last-good policy (or the
+/// defaults); with no state clone the changelog is unavailable. A failed
+/// clone stops the server.
+async fn bootstrap_clones(
+    cfg: &Config,
+    urls: CloneUrls,
+    state_auth: Option<GitAuth>,
+    config_auth: Option<GitAuth>,
+) -> anyhow::Result<()> {
+    bootstrap_clone(
+        BootstrapClone {
+            label: "config",
+            repo_var: "HL_CONFIG_REPO",
+            url_var: "HL_CONFIG_URL",
+            root: &cfg.config_root,
+            branch: &cfg.config_branch,
+            read_only: true,
+            unavailable: "the inventory, server.toml and node policy are unavailable and \
+                          nothing is applied until it exists",
+        },
+        urls.config,
+        config_auth,
+    )
+    .await?;
+    bootstrap_clone(
+        BootstrapClone {
+            label: "state",
+            repo_var: "HL_STATE_REPO",
+            url_var: "HL_STATE_URL",
+            root: &cfg.state_root,
+            branch: &cfg.changelog_branch,
+            read_only: false,
+            unavailable: "the changelog is unavailable until it exists",
+        },
+        urls.state,
+        state_auth,
+    )
+    .await?;
+    Ok(())
+}
+
+/// The webhook's repositories: the config repo and the state repo, each
+/// configured when its secret is set (`HL_CONFIG_WEBHOOK_SECRET`,
+/// `HL_STATE_WEBHOOK_SECRET`, `_FILE` accepted). A repository's name is
+/// `HL_<KIND>_WEBHOOK_REPO` when set, else derived from its clone URL; a
+/// secret without a name is an error rather than a hook that can never
+/// match. Branches: `HL_CONFIG_BRANCH` for the config repo,
+/// `HL_STATE_WEBHOOK_BRANCH` (default `master`) for the state repo.
+fn webhook_repos(
+    cfg: &Config,
+    get: impl Fn(&str) -> Option<String>,
+    config_secret: Option<String>,
+    state_secret: Option<String>,
+) -> anyhow::Result<Vec<webhook::RepoHook>> {
+    let name = |kind: &str, url_var: &str| -> anyhow::Result<String> {
+        let var = format!("HL_{kind}_WEBHOOK_REPO");
+        if let Some(n) = get(&var)
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+        {
+            return Ok(n);
+        }
+        get(url_var)
+            .as_deref()
+            .and_then(webhook::repo_full_name)
+            .with_context(|| {
+                format!(
+                    "HL_{kind}_WEBHOOK_SECRET is set but the repository it is for is unknown: \
+                     set {var} (owner/name) or {url_var}"
+                )
+            })
+    };
+    let mut repos = Vec::new();
+    if let Some(secret) = config_secret {
+        repos.push(webhook::RepoHook {
+            kind: webhook::RepoKind::Config,
+            full_name: name("CONFIG", "HL_CONFIG_URL")?,
+            branch: cfg.config_branch.clone(),
+            secret: secret.into_bytes(),
+        });
+    }
+    if let Some(secret) = state_secret {
+        repos.push(webhook::RepoHook {
+            kind: webhook::RepoKind::State,
+            full_name: name("STATE", "HL_STATE_URL")?,
+            branch: get("HL_STATE_WEBHOOK_BRANCH")
+                .filter(|b| !b.is_empty())
+                .unwrap_or_else(|| "master".to_string()),
+            secret: secret.into_bytes(),
+        });
+    }
+    if let [a, b] = repos.as_slice()
+        && a.full_name.eq_ignore_ascii_case(&b.full_name)
+    {
+        anyhow::bail!(
+            "the config and state webhooks both name {} — they must be different repositories",
+            a.full_name
+        );
+    }
+    Ok(repos)
 }
 
 // ---------------------------------------------------------------------------
 // Entry point
 // ---------------------------------------------------------------------------
 
-/// Directory holding the server's state database ([`store`]).
+/// Directory holding the server's state database ([`store`]) and the
+/// last-good copy of `server.toml` ([`policy::LAST_GOOD_FILE`]).
 const STATE_DIR_VAR: &str = "HOMELAB_MCP_STATE_DIR";
+
+/// The retired variables that once named the policy file; the policy is now
+/// `server.toml` in the config clone.
+const RETIRED_POLICY_VARS: &[&str] = &["HOMELAB_MCP_POLICY_FILE", "HOMELAB_MCP_POLICY_FILE_FILE"];
+
+/// Refuse to start when a retired policy variable is set and no
+/// `server.toml` was ever loaded (`source` is the defaults): the
+/// operator's policy file would be ignored and its reason gates silently
+/// dropped. With a policy from the config repo in force the variable is only
+/// stale, and is logged at `error` so it gets removed.
+fn check_retired_policy_var(
+    get: impl Fn(&str) -> Option<String>,
+    source: policy::PolicySource,
+) -> anyhow::Result<()> {
+    let Some(&var) = RETIRED_POLICY_VARS
+        .iter()
+        .find(|v| get(v).is_some_and(|value| !value.trim().is_empty()))
+    else {
+        return Ok(());
+    };
+    if source == policy::PolicySource::Defaults {
+        anyhow::bail!(
+            "{var} is set but no longer read: the policy is {} in the config repo, which is \
+             absent. Refusing to start on the built-in defaults, which would drop that file's \
+             reason requirements. Move its content to {} in homelab-ctrl-config, then unset {var}.",
+            policy::SERVER_CONFIG_PATH,
+            policy::SERVER_CONFIG_PATH,
+        );
+    }
+    error!(
+        var,
+        "{var} is set but no longer read — the policy is {} in the config repo; unset it",
+        policy::SERVER_CONFIG_PATH
+    );
+    Ok(())
+}
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -4110,22 +4350,53 @@ async fn main() -> anyhow::Result<()> {
 
     let scheduler = Arc::new(Scheduler::new(SchedulerConfig::default()));
 
-    // The state clone: cloned here when missing, then kept current by the
-    // push webhook. The token, when set, is the credential of every git
-    // command the server runs on it.
-    let state_auth = secret_from_env(STATE_TOKEN_VAR)?.map(|t| GitAuth::token(&t));
-    bootstrap_state_clone(&cfg, std::env::var("HL_STATE_URL").ok(), state_auth.clone()).await?;
+    // The two clones: cloned here when missing (the config clone first), then
+    // kept current by the push webhook. Each token, when set, is the
+    // credential of every git command the server runs on its clone: the
+    // state token pushes the changelog; the config token is read-only.
+    check_clone_paths(&cfg)?;
+    let state_token = secret_from_env(STATE_TOKEN_VAR)?;
+    let config_token = secret_from_env(CONFIG_TOKEN_VAR)?;
+    check_tokens_distinct(state_token.as_deref(), config_token.as_deref())?;
+    let state_auth = state_token.map(|t| GitAuth::token(&t));
+    let config_auth = config_token.map(|t| GitAuth::token(&t));
+    bootstrap_clones(
+        &cfg,
+        CloneUrls {
+            state: std::env::var("HL_STATE_URL").ok(),
+            config: std::env::var("HL_CONFIG_URL").ok(),
+        },
+        state_auth.clone(),
+        config_auth.clone(),
+    )
+    .await?;
 
     // Approval policy: which operations need a reason, from
-    // `config/server.toml` in the state clone. Approval itself (whether a
+    // `server.toml` in the config clone. Approval itself (whether a
     // human is prompted before a write runs) is enforced client-side and has
-    // no representation here. A file that is absent starts the server on the
-    // built-in defaults (logged); one that does not parse or read stops the
-    // server here, while at run time (a push) it would keep the previous
+    // no representation here. A file that is absent starts the server on its
+    // last-good copy in the state directory when one was ever loaded, else on
+    // the built-in defaults (logged); one that does not parse or read stops
+    // the server here, while at run time (a push) it would keep the previous
     // policy.
-    let policy_path = cfg.state_root.join(policy::SERVER_CONFIG_PATH);
-    let policy = policy::SharedPolicy::load(&policy_path)
+    let policy_path = cfg.server_config_path();
+    let last_good = std::env::var_os(STATE_DIR_VAR)
+        .filter(|v| !v.is_empty())
+        .map(|dir| std::path::PathBuf::from(dir).join(policy::LAST_GOOD_FILE));
+    if let Some(p) = &last_good
+        && let Some(dir) = p.parent()
+    {
+        // Owner-only when created, as the state database creates it.
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .with_context(|| format!("failed to create {STATE_DIR_VAR}={}", dir.display()))?;
+    }
+    let policy = policy::SharedPolicy::load(&policy_path, last_good.as_deref())
         .with_context(|| format!("failed to load {}", policy_path.display()))?;
+    check_retired_policy_var(|v| std::env::var(v).ok(), policy.source())?;
 
     // Description overrides: deployment wording for the server instructions
     // and for tool and parameter descriptions. Every key is checked against
@@ -4173,6 +4444,7 @@ async fn main() -> anyhow::Result<()> {
     // `resolver` move into `HomelabServer` below.
     let health_state = health::HealthState::new(
         cfg.state_root.clone(),
+        cfg.config_root.clone(),
         resolver.is_some(),
         health::normalize_sha(std::env::var("HLCTRL_MCP_GIT_SHA").ok()),
     );
@@ -4291,44 +4563,70 @@ async fn main() -> anyhow::Result<()> {
     .with_audit(audit_log)
     .with_state_auth(state_auth);
 
-    // Applies state-repo pushes (the webhook) and reconciles node policy,
-    // through the server's own runner, guard, policy and audit log.
+    // Applies config-repo pushes (the webhook), pulls the state clone on a
+    // state-repo push, and reconciles node policy, through the server's own
+    // runner, guard, policy and audit log. Both clones are read-only to it.
     let propagator = propagate::Propagator::new(
         Arc::clone(&server.cfg),
         Arc::clone(&server.runner),
         server.policy.clone(),
         Arc::clone(&server.state_guard),
-        server.state_git(),
+        propagate::Clones {
+            config: ReadOnlyClone::new(&server.cfg.config_root, config_auth),
+            state: ReadOnlyClone::new(&server.cfg.state_root, server.state_auth.clone()),
+        },
         server.audit.clone(),
     );
-    let health_state = Arc::new(health_state.with_last_apply(propagator.last_apply()));
-    // Node policy may have changed while the server was down: reconcile in
-    // the background, without holding up startup.
+    let health_state = Arc::new(
+        health_state
+            .with_last_apply(propagator.last_apply())
+            .with_last_state_pull(propagator.last_state_pull())
+            .with_policy(server.policy.clone()),
+    );
+    // Either repo and node policy may have changed while the server was
+    // down: pull the state clone, then pull the config clone and reconcile
+    // every node, in the background, without holding up startup.
     {
         let propagator = propagator.clone();
         tokio::spawn(async move {
-            let steps = propagator.reconcile().await;
-            info!(summary = %propagate::summary(&steps), "startup node policy reconcile done");
+            let state = propagator.refresh_state(propagate::STARTUP_DELIVERY).await;
+            info!(outcome = ?state.outcome, "startup state pull done");
+            let report = propagator.reconcile().await;
+            info!(
+                summary = %propagate::summary(&report.actions),
+                outcome = ?report.outcome,
+                "startup config pull and node policy reconcile done"
+            );
         });
     }
 
-    // Webhook config: read env vars BEFORE cloning the server's state_guard.
-    let webhook_secret = secret_from_env("HL_STATE_WEBHOOK_SECRET")?;
-    if webhook_secret.is_none() {
-        warn!(
-            "HL_STATE_WEBHOOK_SECRET is not set — the /webhook/gitea route is mounted but \
-             will return 503 on every request. Set this variable (or \
-             HL_STATE_WEBHOOK_SECRET_FILE) to enable push-triggered git pull."
-        );
+    // Webhook config: one secret per repository.
+    let repos = webhook_repos(
+        &server.cfg,
+        |v| std::env::var(v).ok(),
+        secret_from_env("HL_CONFIG_WEBHOOK_SECRET")?,
+        secret_from_env("HL_STATE_WEBHOOK_SECRET")?,
+    )
+    .context("invalid webhook configuration")?;
+    for kind in [webhook::RepoKind::Config, webhook::RepoKind::State] {
+        match repos.iter().find(|r| r.kind == kind) {
+            Some(r) => info!(
+                repo = kind.as_str(),
+                full_name = %r.full_name,
+                branch = %r.branch,
+                "webhook enabled for this repository"
+            ),
+            None => warn!(
+                repo = kind.as_str(),
+                "HL_{}_WEBHOOK_SECRET is not set — /webhook/gitea refuses this repository's \
+                 pushes; set it (or HL_{}_WEBHOOK_SECRET_FILE) to act on them",
+                kind.as_str().to_ascii_uppercase(),
+                kind.as_str().to_ascii_uppercase(),
+            ),
+        }
     }
-    let webhook_branch =
-        std::env::var("HL_STATE_WEBHOOK_BRANCH").unwrap_or_else(|_| "master".to_string());
 
-    let webhook_state = webhook::WebhookState::new(
-        webhook_secret.map(|s| s.into_bytes()),
-        webhook_branch,
-        propagator,
-    );
+    let webhook_state = webhook::WebhookState::new(repos, propagator);
 
     // Count registered tools for logging.
     let tool_count = HomelabServer::tool_router().list_all().len();
@@ -4417,6 +4715,235 @@ mod tests {
     /// answer or the error envelope.
     async fn settled(fut: impl std::future::Future<Output = Result<Value, Value>>) -> Value {
         fut.await.unwrap_or_else(|e| e)
+    }
+
+    /// A retired policy variable stops startup when the defaults would be in
+    /// force, is only logged when a config-repo policy is, and blank or unset
+    /// is nothing.
+    #[test]
+    fn a_retired_policy_variable_refuses_the_defaults() {
+        use policy::PolicySource;
+        let set = |var: &'static str, value: &'static str| {
+            move |v: &str| (v == var).then(|| value.to_string())
+        };
+        for &var in RETIRED_POLICY_VARS {
+            let err =
+                check_retired_policy_var(set(var, "/etc/policy.toml"), PolicySource::Defaults)
+                    .expect_err("refused on the defaults");
+            assert!(err.to_string().contains(var), "{err}");
+            assert!(err.to_string().contains("server.toml"), "{err}");
+            for source in [PolicySource::File, PolicySource::LastGood] {
+                check_retired_policy_var(set(var, "/etc/policy.toml"), source)
+                    .expect("only stale with a config-repo policy");
+            }
+        }
+        check_retired_policy_var(|_| None, PolicySource::Defaults).expect("unset");
+        check_retired_policy_var(set("HOMELAB_MCP_POLICY_FILE", " "), PolicySource::Defaults)
+            .expect("blank is unset");
+    }
+
+    // -----------------------------------------------------------------------
+    // The two clones: bootstrap, paths, tokens, webhook repositories
+    // -----------------------------------------------------------------------
+
+    fn git_in(dir: &std::path::Path, args: &[&str]) {
+        let st = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .status()
+            .expect("git runs");
+        assert!(st.success(), "git {args:?} failed");
+    }
+
+    /// An origin with `file` committed on `master`.
+    fn origin_with(dir: &std::path::Path, file: &str) {
+        std::fs::create_dir_all(dir.join(file).parent().unwrap()).unwrap();
+        git_in(dir, &["init", "-q", "-b", "master"]);
+        std::fs::write(dir.join(file), "x\n").unwrap();
+        git_in(dir, &["add", "-A"]);
+        git_in(dir, &["commit", "-q", "-m", "one"]);
+    }
+
+    /// Both clones missing and both URLs set: each is cloned from its own
+    /// remote into its own path.
+    #[tokio::test]
+    async fn bootstrap_clones_each_missing_clone_from_its_own_url() {
+        let t = tempfile::tempdir().unwrap();
+        let (state_origin, config_origin) = (t.path().join("so"), t.path().join("co"));
+        origin_with(&state_origin, "changes/a.md");
+        origin_with(&config_origin, "inventory/nodes.yaml");
+        let cfg = Config::with_roots(t.path().join("deep/state"), t.path().join("deep/config"));
+        check_clone_paths(&cfg).expect("separate paths");
+
+        bootstrap_clones(
+            &cfg,
+            CloneUrls {
+                state: Some(state_origin.display().to_string()),
+                config: Some(format!(" {} ", config_origin.display())),
+            },
+            None,
+            None,
+        )
+        .await
+        .expect("bootstrap");
+        assert!(cfg.state_root.join("changes/a.md").is_file());
+        assert!(cfg.inventory_path().is_file());
+        assert!(!cfg.state_root.join("inventory").exists());
+        assert!(!cfg.config_root.join("changes").exists());
+    }
+
+    /// A clone that exists is left alone, and a missing clone without a URL
+    /// is not an error: the server starts without it.
+    #[tokio::test]
+    async fn bootstrap_leaves_existing_clones_and_skips_unset_urls() {
+        let t = tempfile::tempdir().unwrap();
+        let config_origin = t.path().join("co");
+        origin_with(&config_origin, "server.toml");
+        let cfg = Config::with_roots(t.path().join("state"), t.path().join("config"));
+        std::fs::create_dir_all(&cfg.state_root).unwrap();
+        std::fs::write(cfg.state_root.join("keep"), "mine").unwrap();
+
+        bootstrap_clones(
+            &cfg,
+            CloneUrls {
+                state: Some("/nonexistent/never-cloned".into()),
+                config: None,
+            },
+            None,
+            None,
+        )
+        .await
+        .expect("nothing to clone");
+        assert!(!cfg.config_root.exists(), "no URL, no clone");
+        assert_eq!(
+            std::fs::read_to_string(cfg.state_root.join("keep")).unwrap(),
+            "mine"
+        );
+
+        // The config URL set, the state URL blank: only the config clone.
+        std::fs::remove_dir_all(&cfg.state_root).unwrap();
+        bootstrap_clones(
+            &cfg,
+            CloneUrls {
+                state: Some("  ".into()),
+                config: Some(config_origin.display().to_string()),
+            },
+            None,
+            None,
+        )
+        .await
+        .expect("config only");
+        assert!(cfg.server_config_path().is_file());
+        assert!(!cfg.state_root.exists());
+    }
+
+    /// A clone that fails stops startup, naming the variable of the clone
+    /// that failed — the config clone is tried first.
+    #[tokio::test]
+    async fn a_failed_config_clone_stops_startup() {
+        let t = tempfile::tempdir().unwrap();
+        let cfg = Config::with_roots(t.path().join("state"), t.path().join("config"));
+        let err = bootstrap_clones(
+            &cfg,
+            CloneUrls {
+                state: None,
+                config: Some(t.path().join("no-origin").display().to_string()),
+            },
+            None,
+            None,
+        )
+        .await
+        .expect_err("the clone fails");
+        assert!(format!("{err:#}").contains("HL_CONFIG_URL"), "{err:#}");
+        assert!(!cfg.state_root.exists());
+    }
+
+    #[test]
+    fn one_directory_for_both_clones_is_refused() {
+        let err = check_clone_paths(&Config::with_state_root("/srv/x")).expect_err("refused");
+        assert!(err.to_string().contains("HL_CONFIG_REPO"), "{err}");
+        check_clone_paths(&Config::with_roots("/srv/s", "/srv/c")).expect("separate");
+    }
+
+    #[test]
+    fn one_token_for_both_repos_is_refused() {
+        let err = check_tokens_distinct(Some("t"), Some("t")).expect_err("same token");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("HL_CONFIG_TOKEN") && !msg.contains(" t "),
+            "{msg}"
+        );
+        check_tokens_distinct(Some("a"), Some("b")).expect("distinct");
+        check_tokens_distinct(Some("a"), None).expect("config token unset");
+        check_tokens_distinct(None, None).expect("neither");
+    }
+
+    fn vars(pairs: &[(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> {
+        let m: std::collections::HashMap<&str, &str> = pairs.iter().copied().collect();
+        move |k: &str| m.get(k).map(|v| v.to_string())
+    }
+
+    #[test]
+    fn webhook_repositories_are_named_from_their_urls_or_explicitly() {
+        let cfg = Config::with_roots("/s", "/c");
+        let get = vars(&[
+            (
+                "HL_CONFIG_URL",
+                "https://git.example.com/stonefish/homelab-ctrl-config.git",
+            ),
+            (
+                "HL_STATE_URL",
+                "ssh://git@git.example.com:222/stonefish/homelab-state.git",
+            ),
+            ("HL_STATE_WEBHOOK_BRANCH", "main"),
+        ]);
+        let repos =
+            webhook_repos(&cfg, get, Some("c".into()), Some("s".into())).expect("configured");
+        assert_eq!(repos.len(), 2);
+        assert_eq!(repos[0].kind, webhook::RepoKind::Config);
+        assert_eq!(repos[0].full_name, "stonefish/homelab-ctrl-config");
+        assert_eq!(repos[0].branch, "master");
+        assert_eq!(repos[0].secret, b"c");
+        assert_eq!(repos[1].kind, webhook::RepoKind::State);
+        assert_eq!(repos[1].full_name, "stonefish/homelab-state");
+        assert_eq!(repos[1].branch, "main");
+
+        // An explicit name wins over the URL.
+        let get = vars(&[
+            ("HL_CONFIG_URL", "https://h/o/derived.git"),
+            ("HL_CONFIG_WEBHOOK_REPO", "o/explicit"),
+        ]);
+        let repos = webhook_repos(&cfg, get, Some("c".into()), None).expect("configured");
+        assert_eq!(repos.len(), 1);
+        assert_eq!(repos[0].full_name, "o/explicit");
+    }
+
+    #[test]
+    fn a_webhook_secret_without_a_repository_name_is_refused() {
+        let cfg = Config::with_roots("/s", "/c");
+        let err = webhook_repos(&cfg, vars(&[]), Some("c".into()), None).expect_err("no name");
+        assert!(
+            format!("{err:#}").contains("HL_CONFIG_WEBHOOK_REPO"),
+            "{err:#}"
+        );
+        // No secret, no hook, no name needed.
+        assert!(
+            webhook_repos(&cfg, vars(&[]), None, None)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn webhooks_naming_one_repository_twice_are_refused() {
+        let cfg = Config::with_roots("/s", "/c");
+        let get = vars(&[
+            ("HL_CONFIG_WEBHOOK_REPO", "o/same"),
+            ("HL_STATE_WEBHOOK_REPO", "O/Same"),
+        ]);
+        assert!(webhook_repos(&cfg, get, Some("c".into()), Some("s".into())).is_err());
     }
 
     /// The tool handlers in this file reach a node, the compose scheduler
@@ -4854,13 +5381,13 @@ mod tests {
     fn unauthenticated_routes(state_root: &std::path::Path) -> Router {
         let health_state = Arc::new(health::HealthState::new(
             state_root.to_path_buf(),
+            state_root.to_path_buf(),
             true,
             Some("abc1234".to_string()),
         ));
         let runner: Arc<dyn SshRunner> = Arc::new(MockSshRunner::new(vec![]));
         let server = test_server(state_root, runner);
-        let webhook_state =
-            webhook::WebhookState::new(None, "master".to_string(), test_propagator(&server));
+        let webhook_state = webhook::WebhookState::new(vec![], test_propagator(&server));
         health::router(health_state).merge(webhook_router(webhook_state))
     }
 
@@ -4956,8 +5483,9 @@ mod tests {
                 "status": "ok",
                 "version": env!("CARGO_PKG_VERSION"),
                 "sha": "abc1234",
-                "checks": {"state_repo": "ok", "secret_backend": "configured"},
+                "checks": {"state_repo": "ok", "config_repo": "ok", "secret_backend": "configured"},
                 "last_apply": null,
+                "last_state_pull": null,
             })
         );
 
@@ -6488,7 +7016,10 @@ mod tests {
             Arc::clone(&server.runner),
             server.policy.clone(),
             Arc::clone(&server.state_guard),
-            server.state_git(),
+            propagate::Clones {
+                config: ReadOnlyClone::new(&server.cfg.config_root, None),
+                state: ReadOnlyClone::new(&server.cfg.state_root, None),
+            },
             server.audit.clone(),
         )
     }

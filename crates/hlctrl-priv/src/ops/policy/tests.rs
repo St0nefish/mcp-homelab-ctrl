@@ -7,7 +7,7 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
 use super::*;
-use crate::exec::testing::git_fixture;
+use crate::exec::testing::{git_fixture, git_fixture_io};
 use crate::fsops::accounts::AccountDb;
 use crate::policy::load::check;
 use crate::proto::ops::Platform;
@@ -16,8 +16,13 @@ use crate::proto::stream::Sha256Hex;
 const GIT: &str = "/usr/bin/git";
 const NODE: &str = "config/nodes/node1/policy.toml";
 const GOOD: &str = "version = 1\npeer_uid = 990\n\n[roots.srv]\npath = \"/srv\"\nprojects = true\n\n[fs]\nallow_paths = [\"/srv/**\"]\n";
-const GOOD2: &str = "version = 1\npeer_uid = 991\n\n[roots.srv]\npath = \"/srv\"\nprojects = true\n\n[fs]\nallow_paths = [\"/srv/**\"]\n";
+const GOOD2: &str = "version = 1\npeer_uid = 990\n\n[roots.data]\npath = \"/srv\"\nprojects = true\n\n[fs]\nallow_paths = [\"/srv/**\"]\n";
 const BAD: &str = "version = 1\npeer_uid = 0\n";
+/// Valid, but for another controller account.
+const FOREIGN: &str =
+    "version = 1\npeer_uid = 991\n\n[roots.srv]\npath = \"/srv\"\nprojects = true\n";
+/// The `peer_uid` the connection's policy names.
+const UID: u32 = 990;
 
 fn own_uid() -> u32 {
     rustix::process::getuid().as_raw()
@@ -110,6 +115,7 @@ impl Fx {
                 Platform::Debian,
                 &[(Program::Git, GIT)],
             )),
+            lock_wait: Duration::from_millis(200),
         }
     }
 
@@ -127,9 +133,9 @@ fn a_sync_brings_the_new_policy_and_returns_its_digest() {
     let Some(fx) = Fx::new() else { return };
     let cfg = fx.config();
     // Up to date already: the current file's digest.
-    assert_eq!(sync(&cfg).unwrap().digest, digest(GOOD));
+    assert_eq!(sync(&cfg, UID).unwrap().digest, digest(GOOD));
     fx.commit(GOOD2);
-    let r = sync(&cfg).unwrap();
+    let r = sync(&cfg, UID).unwrap();
     assert_eq!(r.digest, digest(GOOD2));
     assert_eq!(fx.on_disk(), GOOD2);
     // The credentials never land in the clone's configuration.
@@ -175,7 +181,7 @@ fn a_sparse_partial_clone_syncs_too() {
     chmod(&policy, 0o644);
     let cfg = fx.config_at(policy.to_str().unwrap().to_string());
     fx.commit(GOOD2);
-    assert_eq!(sync(&cfg).unwrap().digest, digest(GOOD2));
+    assert_eq!(sync(&cfg, UID).unwrap().digest, digest(GOOD2));
     assert_eq!(std::fs::read_to_string(&policy).unwrap(), GOOD2);
     assert!(fixed::lstat(fx.path("sparse/changelog").to_str().unwrap()).is_err());
 }
@@ -184,7 +190,7 @@ fn a_sparse_partial_clone_syncs_too() {
 fn a_synced_policy_that_fails_validation_is_an_error() {
     let Some(fx) = Fx::new() else { return };
     fx.commit(BAD);
-    let e = sync(&fx.config()).unwrap_err();
+    let e = sync(&fx.config(), UID).unwrap_err();
     assert!(
         matches!(&e, SyncError::Policy { source, .. } if matches!(**source, LoadError::Policy { .. })),
         "{e}"
@@ -200,7 +206,7 @@ fn a_synced_policy_that_fails_validation_is_an_error() {
     assert_eq!(h.data["reason"], "policy");
     // A later good push repairs it.
     fx.commit(GOOD2);
-    assert_eq!(sync(&fx.config()).unwrap().digest, digest(GOOD2));
+    assert_eq!(sync(&fx.config(), UID).unwrap().digest, digest(GOOD2));
 }
 
 #[test]
@@ -209,7 +215,7 @@ fn credentials_must_exist_and_grant_nothing_to_group_or_other() {
     fx.commit(GOOD2);
     for mode in [0o640, 0o604, 0o660] {
         chmod(&fx.path("creds"), mode);
-        let e = sync(&fx.config()).unwrap_err();
+        let e = sync(&fx.config(), UID).unwrap_err();
         assert!(
             matches!(
                 e,
@@ -220,10 +226,10 @@ fn credentials_must_exist_and_grant_nothing_to_group_or_other() {
             ),
             "{mode:o}: {e}"
         );
-        assert_eq!(HelperError::from(e).data["rule"], "state_credentials");
+        assert_eq!(HelperError::from(e).data["rule"], "config_credentials");
     }
     std::fs::remove_file(fx.path("creds")).unwrap();
-    let e = sync(&fx.config()).unwrap_err();
+    let e = sync(&fx.config(), UID).unwrap_err();
     assert!(matches!(e, SyncError::CredentialsMissing { .. }), "{e}");
     assert_eq!(HelperError::from(e).kind, ErrorKind::Unavailable);
     // Nothing was fetched.
@@ -236,7 +242,7 @@ fn credentials_owned_by_another_uid_are_refused() {
     let mut cfg = fx.config();
     // The fixture is the test's; expect another owner for everything.
     cfg.load.expected_owner = own_uid() + 1;
-    let e = sync(&cfg).unwrap_err();
+    let e = sync(&cfg, UID).unwrap_err();
     // The clone is checked first, with the same owner rule.
     assert!(
         matches!(
@@ -248,7 +254,7 @@ fn credentials_owned_by_another_uid_are_refused() {
         ),
         "{e}"
     );
-    let e = check_credentials(&cfg.credentials, own_uid() + 1).unwrap_err();
+    let e = check_credentials(&cfg.credentials, GIT, own_uid() + 1).unwrap_err();
     assert!(
         matches!(
             e,
@@ -267,11 +273,11 @@ fn a_policy_outside_a_work_tree_is_refused() {
     let plain = fx.path("plain/policy.toml");
     std::fs::create_dir_all(plain.parent().unwrap()).unwrap();
     std::fs::write(&plain, GOOD).unwrap();
-    let e = sync(&fx.config_at(plain.to_str().unwrap().to_string())).unwrap_err();
+    let e = sync(&fx.config_at(plain.to_str().unwrap().to_string()), UID).unwrap_err();
     assert!(matches!(e, SyncError::NotAClone { .. }), "{e}");
     let h = HelperError::from(e);
     assert_eq!(h.kind, ErrorKind::Unavailable);
-    assert_eq!(h.data["feature"], "state_clone");
+    assert_eq!(h.data["feature"], "config_clone");
     // A relative path is no clone either.
     assert!(matches!(
         find_clone("relative/policy.toml"),
@@ -283,16 +289,16 @@ fn a_policy_outside_a_work_tree_is_refused() {
 fn a_writable_git_config_or_a_gitfile_is_refused() {
     let Some(fx) = Fx::new() else { return };
     chmod(&fx.path("clone/.git/config"), 0o664);
-    let e = sync(&fx.config()).unwrap_err();
+    let e = sync(&fx.config(), UID).unwrap_err();
     assert!(
         matches!(&e, SyncError::CloneUnsafe { path, problem: Problem::Writable { .. } } if path.ends_with(".git/config")),
         "{e}"
     );
-    assert_eq!(HelperError::from(e).data["rule"], "state_clone");
+    assert_eq!(HelperError::from(e).data["rule"], "config_clone");
     chmod(&fx.path("clone/.git/config"), 0o644);
     chmod(&fx.path("clone"), 0o775);
     assert!(matches!(
-        sync(&fx.config()),
+        sync(&fx.config(), UID),
         Err(SyncError::CloneUnsafe {
             problem: Problem::Writable { .. },
             ..
@@ -304,7 +310,7 @@ fn a_writable_git_config_or_a_gitfile_is_refused() {
     std::fs::rename(fx.path("clone/.git"), fx.path("gitdir")).unwrap();
     std::fs::write(fx.path("clone/.git"), b"gitdir: ../gitdir\n").unwrap();
     assert!(matches!(
-        sync(&fx.config()),
+        sync(&fx.config(), UID),
         Err(SyncError::CloneUnsafe {
             problem: Problem::WrongKind { .. },
             ..
@@ -316,7 +322,7 @@ fn a_writable_git_config_or_a_gitfile_is_refused() {
 fn a_detached_head_has_no_branch_to_fetch() {
     let Some(fx) = Fx::new() else { return };
     git(&fx.path("clone"), &["checkout", "--quiet", "--detach"]);
-    let e = sync(&fx.config()).unwrap_err();
+    let e = sync(&fx.config(), UID).unwrap_err();
     assert!(matches!(e, SyncError::NoBranch { .. }), "{e}");
     assert_eq!(HelperError::from(e).kind, ErrorKind::Conflict);
 }
@@ -326,7 +332,7 @@ fn without_git_the_op_is_unavailable() {
     let Some(fx) = Fx::new() else { return };
     let mut cfg = fx.config();
     cfg.programs = Arc::new(Programs::none(Platform::Debian));
-    let h = HelperError::from(sync(&cfg).unwrap_err());
+    let h = HelperError::from(sync(&cfg, UID).unwrap_err());
     assert_eq!(h.kind, ErrorKind::Unavailable);
     assert_eq!(h.data["feature"], "git");
 }
@@ -367,7 +373,7 @@ fn every_git_command_carries_its_fixed_flags() {
     let git = progs.get(Program::Git).unwrap();
     let dir = fixed::open_nofollow("/", OFlags::RDONLY | OFlags::DIRECTORY).unwrap();
     let branch = BranchName::parse("master").unwrap();
-    let helper = CredentialHelper::for_file(STATE_CREDENTIALS_PATH).unwrap();
+    let helper = CredentialHelper::for_file("/bin/sh", CONFIG_CREDENTIALS_PATH).unwrap();
     let cmd = fetch_cmd(git, dir.as_fd(), &helper)
         .unwrap()
         .end_of_options()
@@ -384,9 +390,8 @@ fn every_git_command_carries_its_fixed_flags() {
             "-c",
             "credential.helper=",
             "-c",
-            "credential.helper=store --file=/root/.config/git/credentials-hlctrl-state",
+            "credential.helper=!f() { if test \"$1\" = get; then exec /bin/sh credential-store --file=/root/.config/git/credentials-hlctrl-config get; fi; }; f",
             "fetch",
-            "--depth=1",
             "--quiet",
             "--no-tags",
             "--no-recurse-submodules",
@@ -412,16 +417,249 @@ fn a_credentials_path_the_shell_would_read_otherwise_is_refused() {
         "/a'b",
     ] {
         assert_eq!(
-            CredentialHelper::for_file(bad),
+            CredentialHelper::for_file(GIT, bad),
             Err(Problem::NotAPlainPath),
             "{bad:?}"
         );
         assert!(matches!(
-            check_credentials(bad, own_uid()),
+            check_credentials(bad, GIT, own_uid()),
             Err(SyncError::CredentialsUnsafe {
                 problem: Problem::NotAPlainPath,
                 ..
             })
         ));
     }
+}
+
+fn commit_id(dir: &Path, rev: &str) -> String {
+    let out = git_fixture_io(GIT, dir, &["rev-parse", "--verify", rev], b"");
+    crate::line::strip_line_ending(std::str::from_utf8(&out).unwrap()).to_string()
+}
+
+#[test]
+fn a_rewound_branch_is_refused_and_the_installed_policy_stays() {
+    let Some(fx) = Fx::new() else { return };
+    fx.commit(GOOD2);
+    assert_eq!(sync(&fx.config(), UID).unwrap().digest, digest(GOOD2));
+    let installed = commit_id(&fx.path("clone"), "HEAD");
+    // The branch is moved back to the first commit and force-pushed.
+    let seed = fx.path("seed");
+    git(&seed, &["reset", "--quiet", "--hard", "HEAD~1"]);
+    git(
+        &seed,
+        &[
+            "push",
+            "--quiet",
+            "--force",
+            &fx.url(),
+            "HEAD:refs/heads/master",
+        ],
+    );
+    let e = sync(&fx.config(), UID).unwrap_err();
+    assert!(matches!(e, SyncError::NotFastForward { .. }), "{e}");
+    let h = HelperError::from(e);
+    assert_eq!(h.kind, ErrorKind::Conflict);
+    assert_eq!(h.data["reason"], "not_fast_forward");
+    assert_eq!(h.data["installed"], installed.as_str());
+    assert_eq!(fx.on_disk(), GOOD2);
+    assert_eq!(commit_id(&fx.path("clone"), "HEAD"), installed);
+    // A new commit on top of the rewound branch does not descend either.
+    fx.commit(&format!("{GOOD}# rewritten\n"));
+    let r = sync(&fx.config(), UID);
+    assert!(matches!(r, Err(SyncError::NotFastForward { .. })), "{r:?}");
+    assert_eq!(fx.on_disk(), GOOD2);
+}
+
+#[test]
+fn several_commits_since_the_installed_one_fast_forward() {
+    let Some(fx) = Fx::new() else { return };
+    fx.commit(GOOD2);
+    fx.commit(GOOD);
+    fx.commit(GOOD2);
+    assert_eq!(sync(&fx.config(), UID).unwrap().digest, digest(GOOD2));
+    assert_eq!(fx.on_disk(), GOOD2);
+}
+
+#[test]
+fn a_second_sync_waits_for_the_first_and_then_gives_up() {
+    let Some(fx) = Fx::new() else { return };
+    fx.commit(GOOD2);
+    // Another sync (another `serve` process) holds the clone's lock.
+    let held = fixed::open_nofollow(
+        fx.path("clone/.git").to_str().unwrap(),
+        OFlags::RDONLY | OFlags::DIRECTORY,
+    )
+    .unwrap();
+    rustix::fs::flock(&held, FlockOperation::NonBlockingLockExclusive).unwrap();
+    let e = sync(&fx.config(), UID).unwrap_err();
+    assert!(matches!(e, SyncError::Busy { .. }), "{e}");
+    let h = HelperError::from(e);
+    assert_eq!(h.kind, ErrorKind::Locked);
+    assert_eq!(h.data["reason"], "policy_sync");
+    assert_eq!(fx.on_disk(), GOOD);
+    drop(held);
+    assert_eq!(sync(&fx.config(), UID).unwrap().digest, digest(GOOD2));
+}
+
+#[test]
+fn a_git_lock_file_left_in_the_clone_is_reported_not_run_into() {
+    let Some(fx) = Fx::new() else { return };
+    fx.commit(GOOD2);
+    for name in ["index.lock", "shallow.lock", "refs/heads/master.lock"] {
+        let lock = fx.path(&format!("clone/.git/{name}"));
+        std::fs::write(&lock, b"").unwrap();
+        let e = sync(&fx.config(), UID).unwrap_err();
+        assert!(
+            matches!(&e, SyncError::CloneLocked { lock: l, .. } if l.ends_with(name)),
+            "{name}: {e}"
+        );
+        let h = HelperError::from(e);
+        assert_eq!(h.kind, ErrorKind::Conflict);
+        assert_eq!(h.data["reason"], "clone_locked");
+        assert_eq!(fx.on_disk(), GOOD);
+        std::fs::remove_file(&lock).unwrap();
+    }
+    assert_eq!(sync(&fx.config(), UID).unwrap().digest, digest(GOOD2));
+}
+
+#[test]
+fn a_policy_for_another_peer_uid_is_refused_unless_none_is_current() {
+    let Some(fx) = Fx::new() else { return };
+    fx.commit(FOREIGN);
+    let e = sync(&fx.config(), UID).unwrap_err();
+    assert!(
+        matches!(
+            e,
+            SyncError::PeerUidChanged {
+                current: 990,
+                synced: 991,
+                ..
+            }
+        ),
+        "{e}"
+    );
+    let h = HelperError::from(e);
+    assert_eq!(h.kind, ErrorKind::ValidationFailed);
+    assert_eq!(h.data["reason"], "peer_uid");
+    assert_eq!(fx.on_disk(), GOOD);
+    // Recovery with no controller account: only root is served, and nothing
+    // can be locked out.
+    assert_eq!(sync(&fx.config(), 0).unwrap().digest, digest(FOREIGN));
+}
+
+#[test]
+fn a_checkout_conversion_is_rolled_back_and_the_live_file_kept() {
+    let Some(fx) = Fx::new() else { return };
+    let installed = commit_id(&fx.path("clone"), "HEAD");
+    // The blob is GOOD2 with LF; the checkout would write CRLF.
+    std::fs::write(
+        fx.path("seed/.gitattributes"),
+        format!("{NODE} text eol=crlf\n"),
+    )
+    .unwrap();
+    fx.commit(GOOD2);
+    let e = sync(&fx.config(), UID).unwrap_err();
+    assert!(
+        matches!(&e, SyncError::CheckoutDiffers { validated, found: Some(found), .. }
+            if *validated == digest(GOOD2) && *found != digest(GOOD2)),
+        "{e}"
+    );
+    let h = HelperError::from(e);
+    assert_eq!(h.kind, ErrorKind::ValidationFailed);
+    assert_eq!(h.data["reason"], "checkout_differs");
+    assert_eq!(fx.on_disk(), GOOD);
+    assert_eq!(commit_id(&fx.path("clone"), "HEAD"), installed);
+    assert!(fixed::lstat(fx.path("clone/.gitattributes").to_str().unwrap()).is_err());
+}
+
+#[test]
+fn the_blob_and_the_reset_name_the_pinned_commit() {
+    let progs = Programs::for_tests(Platform::Debian, &[(Program::Git, "/bin/sh")]);
+    let git = progs.get(Program::Git).unwrap();
+    let dir = fixed::open_nofollow("/", OFlags::RDONLY | OFlags::DIRECTORY).unwrap();
+    let helper = CredentialHelper::for_file("/bin/sh", CONFIG_CREDENTIALS_PATH).unwrap();
+    let oid = ObjectId::parse(&"a".repeat(40)).unwrap();
+    let reset = reset_cmd(git, dir.as_fd(), &helper, &oid)
+        .unwrap()
+        .summary()
+        .0;
+    assert_eq!(
+        reset[reset.len() - 6..],
+        [
+            "reset",
+            "--hard",
+            "--quiet",
+            "--no-recurse-submodules",
+            oid.as_str(),
+            "--"
+        ]
+    );
+    let blob = FetchedBlob::for_policy(&oid, "/state/config/p.toml", "/state").unwrap();
+    assert_eq!(blob.0, format!("{oid}:config/p.toml"));
+}
+
+#[test]
+fn object_ids_are_hex_of_one_of_the_two_lengths() {
+    for ok in ["0".repeat(40), "f".repeat(64), "0123456789abcdef".repeat(4)] {
+        assert_eq!(ObjectId::parse(&ok).unwrap().as_str(), ok);
+    }
+    for bad in [
+        String::new(),
+        "a".repeat(39),
+        "a".repeat(41),
+        "A".repeat(40),
+        "g".repeat(40),
+        format!("-{}", "a".repeat(39)),
+        format!("{}\n", "a".repeat(40)),
+    ] {
+        assert!(ObjectId::parse(&bad).is_err(), "{bad:?}");
+    }
+}
+
+/// What git does on a `401` (`credential reject`: every helper's `erase`) and
+/// on success (`credential approve`: `store`) leaves the credentials file
+/// byte-for-byte as it was; `get` still answers from it. git's own `store`
+/// helper, run the same way, empties it.
+#[test]
+fn git_never_rewrites_the_credentials_file() {
+    if fixed::lstat(GIT).is_err() {
+        eprintln!("skipping: no {GIT}");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let creds = dir.path().join("creds");
+    let line = b"https://hlctrl:s3cret@git.example.test\n";
+    std::fs::write(&creds, line).unwrap();
+    chmod(&creds, 0o600);
+    let creds_s = creds.to_str().unwrap();
+    let helper = CredentialHelper::for_file(GIT, creds_s).unwrap();
+    let full = "protocol=https\nhost=git.example.test\nusername=hlctrl\npassword=s3cret\n\n";
+    let credential = |helper: &str, action: &str, input: &str| -> String {
+        let args = [
+            "-c",
+            "credential.helper=",
+            "-c",
+            helper,
+            "credential",
+            action,
+        ];
+        String::from_utf8(git_fixture_io(GIT, dir.path(), &args, input.as_bytes())).unwrap()
+    };
+    let before = std::fs::metadata(&creds).unwrap();
+    credential(&helper.0, "reject", full);
+    credential(&helper.0, "approve", full);
+    assert_eq!(std::fs::read(&creds).unwrap(), line);
+    let after = std::fs::metadata(&creds).unwrap();
+    assert_eq!(before.modified().unwrap(), after.modified().unwrap());
+    assert_eq!(after.permissions().mode() & 0o777, 0o600);
+    let filled = credential(
+        &helper.0,
+        "fill",
+        "protocol=https\nhost=git.example.test\n\n",
+    );
+    assert!(filled.contains("password=s3cret\n"), "{filled}");
+    // The contrast: git's `store` helper erases the entry on a reject.
+    let store = format!("credential.helper=store --file={creds_s}");
+    credential(&store, "reject", full);
+    assert!(std::fs::read(&creds).unwrap().is_empty());
 }

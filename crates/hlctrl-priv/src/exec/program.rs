@@ -40,7 +40,7 @@ pub enum Program {
     /// pass the same ownership rules as a program binary
     /// ([`DOCKER_PLUGIN_DIRS`]); otherwise `docker` is unavailable.
     Docker,
-    /// `git`, for `policy.sync` (§11.2) on the node's state clone. The child
+    /// `git`, for `policy.sync` (§11.2) on the node's config clone. The child
     /// ignores the system and global git configuration
     /// ([`super::cmd::base_env`]). `git` is no `meta.hello` feature: an op
     /// that needs it reports its absence when called.

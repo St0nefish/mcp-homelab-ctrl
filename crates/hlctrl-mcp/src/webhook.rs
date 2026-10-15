@@ -1,19 +1,35 @@
 //! Gitea push-webhook receiver for `hlctrl-mcp`.
 //!
-//! Gitea POSTs `HMAC-SHA256(secret, raw_body)` in the `X-Gitea-Signature`
-//! header (lowercase hex, no prefix).  On a valid push to the configured
-//! branch the handler answers 200 at once and spawns the apply
-//! ([`Propagator::apply`]): under the write side of the data-guard `RwLock`
-//! it pulls the state clone, routes the changed paths (a server policy
-//! reload, a node's `policy.sync`, an inventory check). Its outcome is not in
-//! the HTTP response — Gitea does not retry a
-//! delivery that was answered 200 — but in the log, the audit log and
-//! `/healthz` (`propagate.rs`); a failed node is retried by the next apply, or
-//! caught up by the startup reconcile.
+//! One route serves two repositories, each with a webhook of its own in
+//! Gitea:
 //!
-//! When `HL_STATE_WEBHOOK_SECRET` is **unset** at startup the route is still
-//! mounted but every request gets `503 Service Unavailable` — this prevents
-//! a silently unauthenticated endpoint when the operator forgets the secret.
+//! - the **config repo** (`homelab-ctrl-config`): a push to its branch is
+//!   applied ([`Propagator::apply`]): the config clone is pulled and the
+//!   changed paths routed (a server policy reload, a node's `policy.sync`,
+//!   an inventory check);
+//! - the **state repo** (`homelab-state`, the changelog): a push to its
+//!   branch only pulls the state clone ([`Propagator::refresh_state`]);
+//!   nothing is applied.
+//!
+//! Each repo is a [`RepoHook`]: its kind, its `owner/name` as Gitea reports
+//! it in the payload's `repository.full_name`, its branch, and its own HMAC
+//! secret. Gitea POSTs `HMAC-SHA256(secret, raw_body)` in the
+//! `X-Gitea-Signature` header (lowercase hex, no prefix). A delivery is acted
+//! on only when its signature verifies under the secret **of the repository
+//! the payload names**: a body signed with the state repo's secret that names
+//! the config repo is refused (`401`), as is a payload naming a repository
+//! that is not configured at all (`403`). Configuring both secrets with the
+//! same value is accepted; the repository name then decides alone.
+//!
+//! On a valid push the handler answers 200 at once and spawns the work.
+//! Its outcome is not in the HTTP response — Gitea does not retry a
+//! delivery that was answered 200 — but in the log, the audit log and
+//! `/healthz` (`propagate.rs`); a failed node is retried by the next apply,
+//! or caught up by the startup reconcile.
+//!
+//! When neither secret is configured the route is still mounted but every
+//! request gets `503 Service Unavailable` — this prevents a silently
+//! unauthenticated endpoint when the operator forgets the secret.
 //!
 //! # Replay protection
 //! Each webhook delivery carries a unique `X-Gitea-Delivery` UUID assigned
@@ -45,83 +61,86 @@ use tracing::{error, info, warn};
 
 use crate::propagate::Propagator;
 
-// ---------------------------------------------------------------------------
-// Git-pull error classification
-// ---------------------------------------------------------------------------
-
-/// Classification of a `git pull --ff-only` failure, for the log.
-#[derive(Debug, PartialEq, Eq)]
-pub enum PullError {
-    /// A transient network / connectivity problem (DNS, TCP, SSH transport):
-    /// the next push, or a restart, retries it.
-    NetworkTransient,
-    /// The local branch has diverged from the remote (non-fast-forward).
-    /// Retrying will never fix this — a manual `git reset` of the clone is
-    /// required, so it is logged at error level as such.
-    DivergentHistory,
-    /// Any other git failure (unexpected exit code, corrupt objects, …).
-    Other,
-}
-
-/// Inspect the stderr message embedded in an `HlError::Git` string to classify
-/// a `git pull --ff-only` failure.
-///
-/// `msg` should be the `Display` representation of the `HlError::Git` value
-/// (or just the raw stderr).  The patterns are matched **case-insensitively**
-/// against known git output strings.
-///
-/// # Pattern rationale
-/// - **Non-ff / diverged**: git prints "Not possible to fast-forward, aborting"
-///   or "fatal: Not possible to fast-forward" when `--ff-only` is set and the
-///   local branch has diverged.  It also prints "rejected … (non-fast-forward)"
-///   from the fetch negotiation.  These are checked first as unambiguous.
-/// - **Network/transient**: git prints messages containing substrings like
-///   "Could not resolve host", "connection timed out", "Connection refused",
-///   "unable to access", "ssh: connect", "Network is unreachable",
-///   "The remote end hung up unexpectedly" (mid-stream).
-pub fn classify_pull_error(msg: &str) -> PullError {
-    let lower = msg.to_ascii_lowercase();
-
-    // Non-ff / diverged history — check first (unambiguous git message).
-    //
-    // "rejected" alone is deliberately NOT included here.  A bare
-    // `.contains("rejected")` also matches "remote rejected" (pre-receive hook
-    // decline, push policy, etc.) which is a TRANSIENT server-side error — not a
-    // permanent divergence that requires manual `git reset`.  Misclassifying it
-    // as DivergentHistory makes Gitea stop retrying, so the deploy clone silently
-    // falls behind.  The genuine non-fast-forward rejection from git fetch already
-    // contains "non-fast-forward", which is an unambiguous match for divergence.
-    if lower.contains("not possible to fast-forward")
-        || lower.contains("non-fast-forward")
-        || lower.contains("diverged")
-    {
-        return PullError::DivergentHistory;
-    }
-
-    // Network / transient errors.
-    if lower.contains("could not resolve host")
-        || lower.contains("connection timed out")
-        || lower.contains("connection refused")
-        || lower.contains("unable to connect")
-        || lower.contains("unable to access")
-        || lower.contains("network is unreachable")
-        || lower.contains("ssh: connect")
-        || lower.contains("the remote end hung up unexpectedly")
-        || lower.contains("timed out")
-        || lower.contains("no route to host")
-        || lower.contains("operation timed out")
-    {
-        return PullError::NetworkTransient;
-    }
-
-    PullError::Other
-}
-
 /// How long a delivery UUID is retained in the seen-set before being pruned.
 const DELIVERY_WINDOW: Duration = Duration::from_secs(300);
 
 /// Maximum number of delivery UUIDs retained in memory at once.
 const MAX_DELIVERY_CACHE: usize = 512;
+
+// ---------------------------------------------------------------------------
+// Repositories
+// ---------------------------------------------------------------------------
+
+/// Which of the two repositories a delivery concerns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepoKind {
+    /// `homelab-ctrl-config`: a push is applied.
+    Config,
+    /// `homelab-state`: a push only refreshes the state clone.
+    State,
+}
+
+impl RepoKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RepoKind::Config => "config",
+            RepoKind::State => "state",
+        }
+    }
+}
+
+/// One repository the webhook acts on.
+#[derive(Clone)]
+pub struct RepoHook {
+    pub kind: RepoKind,
+    /// `owner/name`, compared ASCII-case-insensitively with the payload's
+    /// `repository.full_name` (Gitea's names are case-insensitive).
+    pub full_name: String,
+    /// The branch acted on, without `refs/heads/`.
+    pub branch: String,
+    /// The HMAC secret of this repository's webhook.
+    pub secret: Vec<u8>,
+}
+
+impl std::fmt::Debug for RepoHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RepoHook")
+            .field("kind", &self.kind)
+            .field("full_name", &self.full_name)
+            .field("branch", &self.branch)
+            .finish_non_exhaustive()
+    }
+}
+
+/// `owner/name` of the repository a clone URL names: the last two path
+/// segments, without a trailing `.git`. Accepts `scheme://[user@]host[:port]/…`,
+/// scp-like `user@host:owner/name.git` and a local path. `None` when the URL
+/// has fewer than two segments. Configured values: surrounding whitespace is
+/// noise.
+pub fn repo_full_name(url: &str) -> Option<String> {
+    let url = url.trim();
+    let path = if let Some(i) = url.find("://") {
+        let rest = &url[i + 3..];
+        &rest[rest.find('/')?..]
+    } else if let Some(colon) = url.find(':')
+        && !url[..colon].contains('/')
+    {
+        &url[colon + 1..]
+    } else {
+        url
+    };
+    let mut segments = path
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>();
+    let name = segments.pop()?;
+    let name = name.strip_suffix(".git").unwrap_or(name);
+    let owner = segments.pop()?;
+    if name.is_empty() {
+        return None;
+    }
+    Some(format!("{owner}/{name}"))
+}
 
 // ---------------------------------------------------------------------------
 // State
@@ -130,17 +149,16 @@ const MAX_DELIVERY_CACHE: usize = 512;
 /// State injected into the webhook route via `axum::extract::State`.
 #[derive(Clone)]
 pub struct WebhookState {
-    /// Raw HMAC secret bytes.  `None` means the webhook is disabled.
-    pub secret: Option<Vec<u8>>,
-    /// Branch we act on, e.g. `"master"`.
-    pub target_branch: String,
-    /// Applies a verified push: pull, route, sync.
+    /// The repositories acted on; empty means the webhook is disabled.
+    pub repos: Arc<Vec<RepoHook>>,
+    /// Applies a verified config push; pulls the state clone on a verified
+    /// state push.
     pub propagator: Propagator,
     /// Replay-protection set: maps delivery UUID → arrival Instant.
     /// Protected by a `std::sync::Mutex` (microsecond hold only; never across
     /// an `.await` point).
     pub seen_deliveries: Arc<Mutex<HashMap<String, Instant>>>,
-    /// The applies spawned so far, so a test can wait for them; never read
+    /// The tasks spawned so far, so a test can wait for them; never read
     /// in production.
     #[cfg(test)]
     pub spawned: Arc<Mutex<Vec<tokio::task::JoinHandle<crate::propagate::ApplyReport>>>>,
@@ -148,10 +166,9 @@ pub struct WebhookState {
 
 impl WebhookState {
     /// Create a new `WebhookState`, constructing the shared seen-deliveries set.
-    pub fn new(secret: Option<Vec<u8>>, target_branch: String, propagator: Propagator) -> Self {
+    pub fn new(repos: Vec<RepoHook>, propagator: Propagator) -> Self {
         Self {
-            secret,
-            target_branch,
+            repos: Arc::new(repos),
             propagator,
             seen_deliveries: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(test)]
@@ -167,34 +184,34 @@ impl WebhookState {
 /// Outcome of [`verify_and_decide`].
 #[derive(Debug, PartialEq, Eq)]
 pub enum WebhookDecision {
-    /// Run `git pull` on the state repo.
-    Pull,
+    /// A push to the branch of this repository: act on it.
+    Pull(RepoKind),
     /// Valid request but nothing to do; carries a human-readable reason.
     Ignore(&'static str),
-    /// Signature missing, invalid, or does not match.
+    /// Signature missing or invalid, or not valid under the secret of the
+    /// repository the payload names.
     Unauthorized,
+    /// Signed, but the payload names no configured repository.
+    Forbidden(&'static str),
     /// Valid delivery UUID already seen — idempotent success, skip pull.
     AlreadySeen,
 }
 
-/// Pure function: verify the HMAC over `body`, inspect event + ref headers,
-/// and decide what to do — with no I/O.
+/// Pure function: verify the HMAC over `body`, inspect event + ref +
+/// repository, and decide what to do — with no I/O.
 ///
-/// * `secret` — raw bytes of `HL_STATE_WEBHOOK_SECRET`
+/// * `repos` — the configured repositories, each with its secret and branch
 /// * `signature_header` — value of `X-Gitea-Signature` (lowercase hex)
 /// * `event_header` — value of `X-Gitea-Event` (e.g. `"push"`, `"ping"`)
 /// * `delivery_header` — value of `X-Gitea-Delivery` UUID (for replay protection)
-/// * `target_branch` — branch name without `refs/heads/` prefix (e.g. `"master"`)
 /// * `body` — raw request body bytes (HMAC is computed over these)
 /// * `seen_deliveries` — mutable map of UUID → arrival time; pruned here
 /// * `now` — current instant (injectable for testing)
-#[allow(clippy::too_many_arguments)]
 pub fn verify_and_decide(
-    secret: &[u8],
+    repos: &[RepoHook],
     signature_header: Option<&str>,
     event_header: Option<&str>,
     delivery_header: Option<&str>,
-    target_branch: &str,
     body: &[u8],
     seen_deliveries: &mut HashMap<String, Instant>,
     now: Instant,
@@ -209,10 +226,19 @@ pub fn verify_and_decide(
         Err(_) => return WebhookDecision::Unauthorized,
     };
 
-    // 2. Verify HMAC-SHA256 (constant-time via `Mac::verify_slice`).
-    let mut mac = Hmac::<Sha256>::new_from_slice(secret).expect("HMAC accepts any key length");
-    mac.update(body);
-    if mac.verify_slice(&sig_bytes).is_err() {
+    // 2. Verify HMAC-SHA256 (constant-time via `Mac::verify_slice`) under
+    //    each repository's secret; the ones it verifies under are the only
+    //    repositories this delivery may concern.
+    let signed_by: Vec<&RepoHook> = repos
+        .iter()
+        .filter(|r| {
+            let mut mac =
+                Hmac::<Sha256>::new_from_slice(&r.secret).expect("HMAC accepts any key length");
+            mac.update(body);
+            mac.verify_slice(&sig_bytes).is_ok()
+        })
+        .collect();
+    if signed_by.is_empty() {
         return WebhookDecision::Unauthorized;
     }
 
@@ -251,17 +277,37 @@ pub fn verify_and_decide(
         return WebhookDecision::Ignore("non-push event");
     }
 
-    // 5. Parse the `ref` field from JSON and check branch.
-    let target_ref = format!("refs/heads/{target_branch}");
-    let pushed_ref: Option<String> = serde_json::from_slice::<serde_json::Value>(body)
-        .ok()
-        .and_then(|v| v.get("ref").and_then(|r| r.as_str()).map(str::to_owned));
+    // 5. Parse `ref` and `repository.full_name` from the JSON.
+    let Ok(payload) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return WebhookDecision::Ignore("unparseable payload");
+    };
+    let Some(pushed_ref) = payload.get("ref").and_then(|r| r.as_str()) else {
+        return WebhookDecision::Ignore("unparseable payload");
+    };
+    let Some(full_name) = payload
+        .get("repository")
+        .and_then(|r| r.get("full_name"))
+        .and_then(|n| n.as_str())
+    else {
+        return WebhookDecision::Forbidden("payload names no repository");
+    };
 
-    match pushed_ref {
-        None => WebhookDecision::Ignore("unparseable payload"),
-        Some(r) if r != target_ref => WebhookDecision::Ignore("other branch"),
-        _ => WebhookDecision::Pull,
+    // 6. The repository must be one this delivery is signed for; one that is
+    //    configured but signed with another repository's secret is refused
+    //    as unauthenticated, one that is not configured at all as forbidden.
+    let names = |r: &RepoHook| r.full_name.eq_ignore_ascii_case(full_name);
+    let Some(repo) = signed_by.iter().find(|r| names(r)) else {
+        if repos.iter().any(names) {
+            return WebhookDecision::Unauthorized;
+        }
+        return WebhookDecision::Forbidden("unknown repository");
+    };
+
+    // 7. Branch.
+    if pushed_ref != format!("refs/heads/{}", repo.branch) {
+        return WebhookDecision::Ignore("other branch");
     }
+    WebhookDecision::Pull(repo.kind)
 }
 
 // ---------------------------------------------------------------------------
@@ -271,26 +317,26 @@ pub fn verify_and_decide(
 /// Axum handler for `POST /webhook/gitea`.
 ///
 /// Extracts raw body bytes, delegates to [`verify_and_decide`], then for a
-/// push to apply answers 200 and spawns [`Propagator::apply`]. Gitea's
-/// delivery timeout is short and a node sync can take minutes, so nothing of
-/// the apply is awaited here.
+/// push answers 200 and spawns [`Propagator::apply`] (config) or
+/// [`Propagator::refresh_state`] (state). Gitea's delivery timeout is short
+/// and a node sync can take minutes, so nothing of the work is awaited here.
 pub async fn handle(
     State(state): State<WebhookState>,
     headers: HeaderMap,
     body: Bytes,
 ) -> impl IntoResponse {
-    // If the secret was not configured, return 503 immediately.
-    let secret = match &state.secret {
-        Some(s) => s.clone(),
-        None => {
-            warn!("gitea webhook received but HL_STATE_WEBHOOK_SECRET is not set — returning 503");
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                "webhook disabled: HL_STATE_WEBHOOK_SECRET not configured",
-            )
-                .into_response();
-        }
-    };
+    // With no repository configured, return 503 immediately.
+    if state.repos.is_empty() {
+        warn!(
+            "gitea webhook received but neither HL_CONFIG_WEBHOOK_SECRET nor \
+             HL_STATE_WEBHOOK_SECRET is set — returning 503"
+        );
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "webhook disabled: no webhook secret configured",
+        )
+            .into_response();
+    }
 
     let sig = headers
         .get("x-gitea-signature")
@@ -313,23 +359,21 @@ pub async fn handle(
             );
             e.into_inner()
         });
-        verify_and_decide(
-            &secret,
-            sig,
-            event,
-            delivery,
-            &state.target_branch,
-            &body,
-            &mut seen,
-            now,
-        )
+        verify_and_decide(&state.repos, sig, event, delivery, &body, &mut seen, now)
         // Lock released here.
     };
 
     match decision {
         WebhookDecision::Unauthorized => {
-            warn!("gitea webhook: unauthorized (bad/missing signature)");
+            warn!(
+                "gitea webhook: unauthorized (bad/missing signature, or not the named repository's)"
+            );
             (StatusCode::UNAUTHORIZED, "unauthorized").into_response()
+        }
+
+        WebhookDecision::Forbidden(reason) => {
+            warn!(reason, "gitea webhook: refused");
+            (StatusCode::FORBIDDEN, reason).into_response()
         }
 
         WebhookDecision::AlreadySeen => {
@@ -342,12 +386,21 @@ pub async fn handle(
             (StatusCode::OK, reason).into_response()
         }
 
-        WebhookDecision::Pull => {
+        WebhookDecision::Pull(kind) => {
             // `verify_and_decide` refused a missing delivery id already.
             let delivery = delivery.unwrap_or_default().to_string();
-            info!(delivery = %delivery, "gitea webhook: valid push, applying in the background");
+            info!(
+                delivery = %delivery,
+                repo = kind.as_str(),
+                "gitea webhook: valid push, handling it in the background"
+            );
             let propagator = state.propagator.clone();
-            let task = tokio::spawn(async move { propagator.apply(&delivery).await });
+            let task = tokio::spawn(async move {
+                match kind {
+                    RepoKind::Config => propagator.apply(&delivery).await,
+                    RepoKind::State => propagator.refresh_state(&delivery).await,
+                }
+            });
             #[cfg(test)]
             state
                 .spawned
@@ -371,8 +424,28 @@ mod tests {
     use hmac::{Hmac, Mac};
     use sha2::Sha256;
 
-    const SECRET: &[u8] = b"test-secret";
+    const SECRET: &[u8] = b"config-secret";
+    const STATE_SECRET: &[u8] = b"state-secret";
     const BRANCH: &str = "master";
+    const CONFIG_REPO: &str = "stonefish/homelab-ctrl-config";
+    const STATE_REPO: &str = "stonefish/homelab-state";
+
+    fn hooks() -> Vec<RepoHook> {
+        vec![
+            RepoHook {
+                kind: RepoKind::Config,
+                full_name: CONFIG_REPO.into(),
+                branch: BRANCH.into(),
+                secret: SECRET.to_vec(),
+            },
+            RepoHook {
+                kind: RepoKind::State,
+                full_name: STATE_REPO.into(),
+                branch: BRANCH.into(),
+                secret: STATE_SECRET.to_vec(),
+            },
+        ]
+    }
 
     /// Compute HMAC-SHA256(secret, body) and return lowercase hex.
     fn make_sig(secret: &[u8], body: &[u8]) -> String {
@@ -381,8 +454,16 @@ mod tests {
         hex::encode(mac.finalize().into_bytes())
     }
 
+    /// A push of `branch` to the config repo.
     fn push_body(branch: &str) -> Vec<u8> {
-        format!(r#"{{"ref":"refs/heads/{branch}","commits":[]}}"#).into_bytes()
+        repo_push(CONFIG_REPO, branch)
+    }
+
+    fn repo_push(full_name: &str, branch: &str) -> Vec<u8> {
+        format!(
+            r#"{{"ref":"refs/heads/{branch}","commits":[],"repository":{{"full_name":"{full_name}"}}}}"#
+        )
+        .into_bytes()
     }
 
     /// Helper: call verify_and_decide with an empty seen-set and arbitrary now.
@@ -392,126 +473,18 @@ mod tests {
         delivery: Option<&str>,
         body: &[u8],
     ) -> WebhookDecision {
+        decide_with(&hooks(), sig, event, delivery, body)
+    }
+
+    fn decide_with(
+        repos: &[RepoHook],
+        sig: Option<&str>,
+        event: Option<&str>,
+        delivery: Option<&str>,
+        body: &[u8],
+    ) -> WebhookDecision {
         let mut seen = HashMap::new();
-        verify_and_decide(
-            SECRET,
-            sig,
-            event,
-            delivery,
-            BRANCH,
-            body,
-            &mut seen,
-            Instant::now(),
-        )
-    }
-
-    // ---------------------------------------------------------------------------
-    // classify_pull_error tests
-    // ---------------------------------------------------------------------------
-
-    // C1. Non-ff message → DivergentHistory
-    #[test]
-    fn classify_non_ff_returns_divergent() {
-        let msg =
-            "git [\"pull\", \"--ff-only\"] failed: fatal: Not possible to fast-forward, aborting.";
-        assert_eq!(
-            classify_pull_error(msg),
-            PullError::DivergentHistory,
-            "non-ff message must classify as DivergentHistory"
-        );
-    }
-
-    // C2. Fetch-side "rejected (non-fast-forward)" → DivergentHistory
-    #[test]
-    fn classify_non_fast_forward_rejected_returns_divergent() {
-        let msg = "git [\"pull\", \"--ff-only\"] failed: ! [rejected] master -> master (non-fast-forward)";
-        assert_eq!(classify_pull_error(msg), PullError::DivergentHistory);
-    }
-
-    // C3. Diverged keyword → DivergentHistory
-    #[test]
-    fn classify_diverged_keyword_returns_divergent() {
-        let msg = "git [\"pull\", \"--ff-only\"] failed: error: Your branch and 'origin/master' have diverged";
-        assert_eq!(classify_pull_error(msg), PullError::DivergentHistory);
-    }
-
-    // C4. DNS failure → NetworkTransient
-    #[test]
-    fn classify_dns_failure_returns_network_transient() {
-        let msg = "git [\"pull\", \"--ff-only\"] failed: fatal: unable to access 'https://gitea.example.com/': Could not resolve host: gitea.example.com";
-        assert_eq!(
-            classify_pull_error(msg),
-            PullError::NetworkTransient,
-            "DNS resolution failure must classify as NetworkTransient"
-        );
-    }
-
-    // C5. SSH connection refused → NetworkTransient
-    #[test]
-    fn classify_connection_refused_returns_network_transient() {
-        let msg = "git [\"pull\", \"--ff-only\"] failed: ssh: connect to host gitea.example.com port 22: Connection refused";
-        assert_eq!(classify_pull_error(msg), PullError::NetworkTransient);
-    }
-
-    // C6. Connection timed out → NetworkTransient
-    #[test]
-    fn classify_timed_out_returns_network_transient() {
-        let msg = "git [\"pull\", \"--ff-only\"] failed: fatal: unable to access 'https://gitea.example.com/': Connection timed out";
-        assert_eq!(classify_pull_error(msg), PullError::NetworkTransient);
-    }
-
-    // C7. Unrecognised error → Other
-    #[test]
-    fn classify_unknown_error_returns_other() {
-        let msg = "git [\"pull\", \"--ff-only\"] failed: error: Your local changes would be overwritten by merge.";
-        assert_eq!(
-            classify_pull_error(msg),
-            PullError::Other,
-            "unrecognised git error must classify as Other"
-        );
-    }
-
-    // C8. Pre-receive hook rejection ("remote rejected") → NOT DivergentHistory.
-    //
-    // A Gitea/GitHub pre-receive hook decline is a transient server-side policy
-    // error, not a local-branch divergence.  Classifying it as DivergentHistory
-    // would return 409 Conflict and stop Gitea from redelivering the webhook,
-    // silently leaving the deploy clone behind.
-    //
-    // Before the fix the bare `lower.contains("rejected")` arm matched this
-    // message and returned DivergentHistory.  After the fix the arm is removed,
-    // so the message falls through to PullError::Other (retryable via 500).
-    #[test]
-    fn classify_pre_receive_hook_rejection_is_not_divergent() {
-        let msg = "git [\"pull\", \"--ff-only\"] failed: ! [remote rejected] main -> main (pre-receive hook declined)";
-        assert_ne!(
-            classify_pull_error(msg),
-            PullError::DivergentHistory,
-            "pre-receive hook rejection must NOT be treated as permanent divergence"
-        );
-        assert_eq!(
-            classify_pull_error(msg),
-            PullError::Other,
-            "pre-receive hook rejection falls through to Other (retryable)"
-        );
-    }
-
-    // C9. Genuine non-fast-forward divergence spelled out in error text → DivergentHistory.
-    //
-    // git outputs a message that includes both "rejected" AND "non-fast-forward"
-    // (or a standalone message mentioning "non-fast-forward") for a true divergence.
-    // The fix retains this classification via the `"non-fast-forward"` arm.
-    #[test]
-    fn classify_updates_rejected_non_fast_forward_returns_divergent() {
-        let msg = "git [\"pull\", \"--ff-only\"] failed: Updates were rejected because the tip \
-                   of your current branch is behind its remote counterpart. \
-                   Integrate the remote changes (e.g. 'git pull ...') before pushing again. \
-                   See the 'Note about fast-forwards' (non-fast-forward) for details.";
-        assert_eq!(
-            classify_pull_error(msg),
-            PullError::DivergentHistory,
-            "a non-fast-forward divergence description must still be classified as DivergentHistory"
-        );
+        verify_and_decide(repos, sig, event, delivery, body, &mut seen, Instant::now())
     }
 
     // ---------------------------------------------------------------------------
@@ -522,7 +495,7 @@ mod tests {
         let sig = make_sig(SECRET, &body);
         assert_eq!(
             decide(Some(&sig), Some("push"), Some("uuid-001"), &body),
-            WebhookDecision::Pull,
+            WebhookDecision::Pull(RepoKind::Config),
         );
     }
 
@@ -606,28 +579,26 @@ mod tests {
 
         // First delivery → Pull.
         let first = verify_and_decide(
-            SECRET,
+            &hooks(),
             Some(&sig),
             Some("push"),
             Some(delivery),
-            BRANCH,
             &body,
             &mut seen,
             now,
         );
         assert_eq!(
             first,
-            WebhookDecision::Pull,
+            WebhookDecision::Pull(RepoKind::Config),
             "first delivery should be Pull"
         );
 
         // Replay of same delivery UUID → AlreadySeen.
         let replay = verify_and_decide(
-            SECRET,
+            &hooks(),
             Some(&sig),
             Some("push"),
             Some(delivery),
-            BRANCH,
             &body,
             &mut seen,
             now + Duration::from_secs(1),
@@ -648,43 +619,35 @@ mod tests {
         let mut seen = HashMap::new();
 
         let first = verify_and_decide(
-            SECRET,
+            &hooks(),
             Some(&sig),
             Some("push"),
             Some("uuid-first"),
-            BRANCH,
             &body,
             &mut seen,
             now,
         );
-        assert_eq!(first, WebhookDecision::Pull);
+        assert_eq!(first, WebhookDecision::Pull(RepoKind::Config));
 
         // Re-sign the same body (valid) with a NEW delivery UUID.
         let second = verify_and_decide(
-            SECRET,
+            &hooks(),
             Some(&sig),
             Some("push"),
             Some("uuid-second"),
-            BRANCH,
             &body,
             &mut seen,
             now + Duration::from_secs(1),
         );
         assert_eq!(
             second,
-            WebhookDecision::Pull,
+            WebhookDecision::Pull(RepoKind::Config),
             "a different delivery UUID must not be blocked by replay protection"
         );
     }
 
     // MC-1 regression: missing X-Gitea-Delivery header is a hard rejection, not a
     // silent replay-protection bypass.
-    //
-    // Non-vacuous: before the fix, `decide(…, None, &body)` with a valid
-    // signature and a push to the target branch would return `Pull` (replay
-    // protection silently skipped).  After the fix it must return `Unauthorized`.
-    // If the fix were reverted the assertion would fire because the result would
-    // be `Pull` instead of `Unauthorized`.
     #[test]
     fn missing_delivery_id_is_rejected() {
         let body = push_body(BRANCH);
@@ -725,11 +688,10 @@ mod tests {
 
         // First delivery recorded at `now`.
         verify_and_decide(
-            SECRET,
+            &hooks(),
             Some(&sig),
             Some("push"),
             Some(delivery),
-            BRANCH,
             &body,
             &mut seen,
             now,
@@ -738,19 +700,164 @@ mod tests {
         // Re-deliver after the retention window has elapsed.
         let after_expiry = now + DELIVERY_WINDOW + Duration::from_secs(1);
         let result = verify_and_decide(
-            SECRET,
+            &hooks(),
             Some(&sig),
             Some("push"),
             Some(delivery),
-            BRANCH,
             &body,
             &mut seen,
             after_expiry,
         );
         assert_eq!(
             result,
-            WebhookDecision::Pull,
+            WebhookDecision::Pull(RepoKind::Config),
             "delivery UUID should be accepted again after retention window expires"
         );
+    }
+
+    // ---------------------------------------------------------------------------
+    // Repository discrimination
+    // ---------------------------------------------------------------------------
+
+    #[test]
+    fn a_state_push_signed_with_the_state_secret_pulls_the_state_clone() {
+        let body = repo_push(STATE_REPO, BRANCH);
+        let sig = make_sig(STATE_SECRET, &body);
+        assert_eq!(
+            decide(Some(&sig), Some("push"), Some("uuid-s1"), &body),
+            WebhookDecision::Pull(RepoKind::State),
+        );
+    }
+
+    /// The state repo's secret cannot trigger a config apply: a payload that
+    /// names the config repo must verify under the config repo's secret.
+    #[test]
+    fn a_config_payload_signed_with_the_state_secret_is_unauthorized() {
+        let body = push_body(BRANCH);
+        let sig = make_sig(STATE_SECRET, &body);
+        assert_eq!(
+            decide(Some(&sig), Some("push"), Some("uuid-x1"), &body),
+            WebhookDecision::Unauthorized,
+        );
+    }
+
+    #[test]
+    fn a_state_payload_signed_with_the_config_secret_is_unauthorized() {
+        let body = repo_push(STATE_REPO, BRANCH);
+        let sig = make_sig(SECRET, &body);
+        assert_eq!(
+            decide(Some(&sig), Some("push"), Some("uuid-x2"), &body),
+            WebhookDecision::Unauthorized,
+        );
+    }
+
+    #[test]
+    fn an_unknown_repository_is_forbidden() {
+        let body = repo_push("stonefish/something-else", BRANCH);
+        let sig = make_sig(SECRET, &body);
+        assert_eq!(
+            decide(Some(&sig), Some("push"), Some("uuid-u1"), &body),
+            WebhookDecision::Forbidden("unknown repository"),
+        );
+    }
+
+    #[test]
+    fn a_push_naming_no_repository_is_forbidden() {
+        let body = br#"{"ref":"refs/heads/master","commits":[]}"#;
+        let sig = make_sig(SECRET, body);
+        assert!(matches!(
+            decide(Some(&sig), Some("push"), Some("uuid-u2"), body),
+            WebhookDecision::Forbidden(_)
+        ));
+    }
+
+    /// A repository whose webhook is not configured (no secret) is unknown:
+    /// with only the config repo configured, a state push is refused even
+    /// when signed with the config secret.
+    #[test]
+    fn a_repository_without_a_configured_hook_is_forbidden() {
+        let only_config: Vec<RepoHook> = hooks()
+            .into_iter()
+            .filter(|h| h.kind == RepoKind::Config)
+            .collect();
+        let body = repo_push(STATE_REPO, BRANCH);
+        let sig = make_sig(SECRET, &body);
+        assert_eq!(
+            decide_with(&only_config, Some(&sig), Some("push"), Some("u3"), &body),
+            WebhookDecision::Forbidden("unknown repository"),
+        );
+    }
+
+    #[test]
+    fn the_repository_name_matches_without_regard_to_ascii_case() {
+        let body = repo_push("Stonefish/Homelab-Ctrl-Config", BRANCH);
+        let sig = make_sig(SECRET, &body);
+        assert_eq!(
+            decide(Some(&sig), Some("push"), Some("uuid-c1"), &body),
+            WebhookDecision::Pull(RepoKind::Config),
+        );
+    }
+
+    /// One secret shared by both hooks verifies under both; the payload's
+    /// repository then decides.
+    #[test]
+    fn with_one_shared_secret_the_repository_name_decides() {
+        let mut shared = hooks();
+        for h in &mut shared {
+            h.secret = b"shared".to_vec();
+        }
+        for (name, kind) in [
+            (CONFIG_REPO, RepoKind::Config),
+            (STATE_REPO, RepoKind::State),
+        ] {
+            let body = repo_push(name, BRANCH);
+            let sig = make_sig(b"shared", &body);
+            assert_eq!(
+                decide_with(&shared, Some(&sig), Some("push"), Some(name), &body),
+                WebhookDecision::Pull(kind),
+            );
+        }
+    }
+
+    #[test]
+    fn each_repository_is_acted_on_at_its_own_branch() {
+        let mut repos = hooks();
+        repos[1].branch = "main".into();
+        let body = repo_push(STATE_REPO, "master");
+        let sig = make_sig(STATE_SECRET, &body);
+        assert_eq!(
+            decide_with(&repos, Some(&sig), Some("push"), Some("b1"), &body),
+            WebhookDecision::Ignore("other branch"),
+        );
+        let body = repo_push(STATE_REPO, "main");
+        let sig = make_sig(STATE_SECRET, &body);
+        assert_eq!(
+            decide_with(&repos, Some(&sig), Some("push"), Some("b2"), &body),
+            WebhookDecision::Pull(RepoKind::State),
+        );
+    }
+
+    #[test]
+    fn repo_full_name_table() {
+        let cases: &[(&str, Option<&str>)] = &[
+            (
+                "ssh://git@git.example.org:222/stonefish/homelab-ctrl-config.git",
+                Some("stonefish/homelab-ctrl-config"),
+            ),
+            (
+                "https://git.example.org/stonefish/homelab-state.git",
+                Some("stonefish/homelab-state"),
+            ),
+            ("https://git.example.com/sub/path/o/r/", Some("o/r")),
+            ("git@git.example.com:o/r.git", Some("o/r")),
+            ("/srv/git/o/r.git", Some("o/r")),
+            ("  https://h/o/r  ", Some("o/r")),
+            ("https://h/r.git", None),
+            ("https://h", None),
+            ("", None),
+        ];
+        for (url, want) in cases {
+            assert_eq!(repo_full_name(url).as_deref(), *want, "{url:?}");
+        }
     }
 }

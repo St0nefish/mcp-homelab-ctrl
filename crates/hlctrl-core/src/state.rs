@@ -1,11 +1,13 @@
-//! Keeping the standalone CLI's `homelab-state` clone current.
+//! Keeping the standalone CLI's two clones current: `homelab-state` (the
+//! changelog) and `homelab-ctrl-config` (inventory, server and node policy).
 //!
 //! The server never uses this: it clones a missing clone once at startup and
-//! the push webhook updates it.  The CLI owns a clone under the XDG data dir (outside any
-//! project checkout) so that inventory and changelog data are only ever
-//! changed through the tools.  [`sync`] clones it when missing and
-//! fast-forwards it otherwise, tolerating an offline remote when a clone
-//! already exists.
+//! the push webhook updates it.  The CLI owns both clones under the XDG data
+//! dir (outside any project checkout) so that nothing edits them by hand: the
+//! changelog changes only through the tools, the config repo only through
+//! the admin's own working copy and a push.  [`sync`] (state) and
+//! [`sync_config`] (config) clone their clone when missing and fast-forward
+//! it otherwise, tolerating an offline remote when a clone already exists.
 
 use std::path::Path;
 use std::time::{Duration, SystemTime};
@@ -13,8 +15,8 @@ use std::time::{Duration, SystemTime};
 use serde::Serialize;
 
 use crate::config::Config;
-use crate::error::{HlError, Result};
-use crate::git::GitRepo;
+use crate::error::HlError;
+use crate::git::{GitRepo, PullError, PullFailureKind};
 
 /// A pull newer than this is not repeated unless forced.
 pub const SYNC_TTL: Duration = Duration::from_secs(60);
@@ -23,7 +25,7 @@ pub const SYNC_TTL: Duration = Duration::from_secs(60);
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum SyncOutcome {
-    /// `HL_STATE_SYNC=off`: nothing was touched.
+    /// `HL_STATE_SYNC=off` (`HL_CONFIG_SYNC=off`): nothing was touched.
     Disabled,
     /// The clone did not exist and was created.
     Cloned,
@@ -33,6 +35,28 @@ pub enum SyncOutcome {
     Fresh,
     /// The pull failed but a clone exists, so the CLI carries on with it.
     Stale { reason: String },
+}
+
+/// Why [`sync`] or [`sync_config`] failed.
+#[derive(Debug, thiserror::Error)]
+pub enum SyncError {
+    /// The clone could not be checked or made: a directory that is not a
+    /// clone, a parent that cannot be created, a failed clone.
+    #[error(transparent)]
+    Clone(#[from] HlError),
+    /// A forced pull failed, classified by [`GitRepo::pull`].
+    #[error(transparent)]
+    Pull(#[from] PullError),
+}
+
+impl SyncError {
+    /// The kind of a failed pull; `None` for a failure to make the clone.
+    pub fn pull_kind(&self) -> Option<PullFailureKind> {
+        match self {
+            SyncError::Pull(e) => Some(e.kind),
+            SyncError::Clone(_) => None,
+        }
+    }
 }
 
 /// Time since the clone last talked to its remote (`.git/FETCH_HEAD` mtime).
@@ -46,14 +70,50 @@ fn age(dir: &Path) -> Option<Duration> {
 /// Make `cfg.state_root` a current clone of `cfg.state_url`.
 ///
 /// `force` skips the [`SYNC_TTL`] check and turns a failed pull into an error
-/// rather than [`SyncOutcome::Stale`].  A missing clone that cannot be created
+/// rather than [`SyncOutcome::Stale`] ([`SyncError::Pull`], keeping the
+/// pull's [`PullFailureKind`]).  A missing clone that cannot be created
 /// is always an error: there is no data to fall back on.
-pub async fn sync(cfg: &Config, force: bool) -> Result<SyncOutcome> {
+pub async fn sync(cfg: &Config, force: bool) -> Result<SyncOutcome, SyncError> {
     if !cfg.state_sync {
         return Ok(SyncOutcome::Disabled);
     }
-    let dir = &cfg.state_root;
+    sync_clone(
+        &cfg.state_root,
+        &cfg.state_url,
+        &cfg.changelog_branch,
+        "HL_STATE_REPO",
+        force,
+    )
+    .await
+}
 
+/// Make `cfg.config_root` a current clone of `cfg.config_url` (branch
+/// `cfg.config_branch`), as [`sync`] does for the state clone, under
+/// `HL_CONFIG_SYNC`. The CLI only reads this clone.
+pub async fn sync_config(cfg: &Config, force: bool) -> Result<SyncOutcome, SyncError> {
+    if !cfg.config_sync {
+        return Ok(SyncOutcome::Disabled);
+    }
+    sync_clone(
+        &cfg.config_root,
+        &cfg.config_url,
+        &cfg.config_branch,
+        "HL_CONFIG_REPO",
+        force,
+    )
+    .await
+}
+
+/// Clone `url`'s `branch` into `dir` when there is no clone, else
+/// fast-forward it (see [`sync`]). `repo_var` names the variable that moves
+/// `dir`, for the error about a directory that is not a clone.
+async fn sync_clone(
+    dir: &Path,
+    url: &str,
+    branch: &str,
+    repo_var: &str,
+    force: bool,
+) -> Result<SyncOutcome, SyncError> {
     if !dir.join(".git").exists() {
         if dir.exists()
             && dir
@@ -61,16 +121,16 @@ pub async fn sync(cfg: &Config, force: bool) -> Result<SyncOutcome> {
                 .map(|mut d| d.next().is_some())
                 .unwrap_or(true)
         {
-            return Err(HlError::Config(format!(
-                "{} exists but is not a git clone; move it aside or set HL_STATE_REPO",
+            return Err(SyncError::Clone(HlError::Config(format!(
+                "{} exists but is not a git clone; move it aside or set {repo_var}",
                 dir.display()
-            )));
+            ))));
         }
         if let Some(parent) = dir.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| HlError::Config(format!("cannot create {}: {e}", parent.display())))?;
         }
-        GitRepo::clone_from(&cfg.state_url, &cfg.changelog_branch, dir).await?;
+        GitRepo::clone_from(url, branch, dir).await?;
         return Ok(SyncOutcome::Cloned);
     }
 
@@ -80,9 +140,9 @@ pub async fn sync(cfg: &Config, force: bool) -> Result<SyncOutcome> {
 
     match GitRepo::new(dir).pull().await {
         Ok(()) => Ok(SyncOutcome::Updated),
-        Err(e) if force => Err(e),
+        Err(e) if force => Err(SyncError::Pull(e)),
         Err(e) => Ok(SyncOutcome::Stale {
-            reason: e.to_string(),
+            reason: e.error.to_string(),
         }),
     }
 }
@@ -162,11 +222,120 @@ mod tests {
         let mut gone = c.clone();
         gone.state_url = "unused".into();
         drop(o); // origin disappears
-        assert!(matches!(sync(&gone, true).await, Err(HlError::Git(_))));
+        assert!(matches!(
+            sync(&gone, true).await,
+            Err(SyncError::Pull(PullError { error, .. })) if matches!(*error, HlError::Git(_))
+        ));
         std::fs::remove_file(root.join(".git").join("FETCH_HEAD")).ok();
         assert!(matches!(
             sync(&gone, false).await.unwrap(),
             SyncOutcome::Stale { .. }
+        ));
+    }
+
+    /// A forced sync that fails to pull keeps the pull's classified kind,
+    /// for each kind, so the CLI can tell them apart.
+    #[tokio::test]
+    async fn a_forced_sync_keeps_the_kind_of_a_failed_pull() {
+        async fn forced_kind(c: &Config) -> PullFailureKind {
+            let e = sync(c, true).await.expect_err("the pull fails");
+            assert!(matches!(e, SyncError::Pull(_)), "{e:?}");
+            e.pull_kind().expect("a pull failure has a kind")
+        }
+        let upstream_commit = |o: &Path, name: &str| {
+            std::fs::write(o.join(name), name).unwrap();
+            git(o, &["add", name]);
+            git(o, &["commit", "-q", "-m", name]);
+        };
+        let t = tempfile::tempdir().unwrap();
+
+        // Diverged: a local commit and an upstream one.
+        let o = origin();
+        let c = cfg(o.path(), &t.path().join("diverged"));
+        sync(&c, false).await.unwrap();
+        upstream_commit(o.path(), "up");
+        upstream_commit(&c.state_root, "local");
+        assert_eq!(forced_kind(&c).await, PullFailureKind::Diverged);
+
+        // Locked: a lock file left in the clone blocks the fast-forward.
+        let o = origin();
+        let c = cfg(o.path(), &t.path().join("locked"));
+        sync(&c, false).await.unwrap();
+        upstream_commit(o.path(), "up");
+        std::fs::write(c.state_root.join(".git/index.lock"), "").unwrap();
+        assert_eq!(forced_kind(&c).await, PullFailureKind::Locked);
+
+        // Unreachable: the remote refuses the connection.
+        let o = origin();
+        let c = cfg(o.path(), &t.path().join("unreachable"));
+        sync(&c, false).await.unwrap();
+        git(
+            &c.state_root,
+            &["remote", "set-url", "origin", "http://127.0.0.1:1/r.git"],
+        );
+        assert_eq!(forced_kind(&c).await, PullFailureKind::Unreachable);
+
+        // Other: the remote is gone.
+        let o = origin();
+        let c = cfg(o.path(), &t.path().join("other"));
+        sync(&c, false).await.unwrap();
+        drop(o);
+        assert_eq!(forced_kind(&c).await, PullFailureKind::Other);
+
+        // A failure to make the clone has no pull kind.
+        let stray = t.path().join("stray");
+        std::fs::create_dir(&stray).unwrap();
+        std::fs::write(stray.join("x"), "x").unwrap();
+        let e = sync(&cfg(Path::new("/unused"), &stray), true)
+            .await
+            .expect_err("not a clone");
+        assert_eq!(e.pull_kind(), None);
+    }
+
+    /// The config clone syncs from its own URL into its own path, under its
+    /// own switch, and never touches the state clone.
+    #[tokio::test]
+    async fn the_config_clone_syncs_independently_of_the_state_clone() {
+        let state_origin = origin();
+        let config_origin = tempfile::tempdir().unwrap();
+        git(config_origin.path(), &["init", "-q", "-b", "master"]);
+        std::fs::write(config_origin.path().join("server.toml"), "").unwrap();
+        git(config_origin.path(), &["add", "server.toml"]);
+        git(config_origin.path(), &["commit", "-q", "-m", "config"]);
+
+        let t = tempfile::tempdir().unwrap();
+        let mut c = Config::with_roots(t.path().join("state"), t.path().join("config"));
+        c.state_url = state_origin.path().display().to_string();
+        c.config_url = config_origin.path().display().to_string();
+
+        // Off by default for explicit paths.
+        assert_eq!(sync_config(&c, false).await.unwrap(), SyncOutcome::Disabled);
+        c.config_sync = true;
+        assert_eq!(sync_config(&c, false).await.unwrap(), SyncOutcome::Cloned);
+        assert!(t.path().join("config/server.toml").is_file());
+        assert!(
+            !t.path().join("state").exists(),
+            "the state clone is not made"
+        );
+
+        c.state_sync = true;
+        assert_eq!(sync(&c, false).await.unwrap(), SyncOutcome::Cloned);
+        assert!(t.path().join("state/a").is_file());
+        assert!(!t.path().join("state/server.toml").exists());
+        assert_eq!(sync_config(&c, true).await.unwrap(), SyncOutcome::Updated);
+    }
+
+    #[tokio::test]
+    async fn a_non_git_config_directory_names_hl_config_repo() {
+        let o = origin();
+        let t = tempfile::tempdir().unwrap();
+        std::fs::write(t.path().join("stray"), "x").unwrap();
+        let mut c = Config::with_roots(t.path().join("unused"), t.path());
+        c.config_url = o.path().display().to_string();
+        c.config_sync = true;
+        assert!(matches!(
+            sync_config(&c, false).await,
+            Err(SyncError::Clone(HlError::Config(m))) if m.contains("HL_CONFIG_REPO")
         ));
     }
 
@@ -176,6 +345,9 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         std::fs::write(t.path().join("stray"), "x").unwrap();
         let c = cfg(o.path(), t.path());
-        assert!(matches!(sync(&c, false).await, Err(HlError::Config(_))));
+        assert!(matches!(
+            sync(&c, false).await,
+            Err(SyncError::Clone(HlError::Config(_)))
+        ));
     }
 }

@@ -27,26 +27,33 @@ fn route_table() {
         (&["README.md", "docs/x.md"], vec![]),
         // The server config and the inventory are checked after every pull,
         // not routed.
-        (&["config/server.toml", "inventory/nodes.yaml"], vec![]),
-        (&["config/server.toml.bak", "config/other.toml"], vec![]),
-        (&["config/nodes/charlie/policy.toml"], vec![sync("charlie")]),
-        (&["config/nodes/charlie/extra/file"], vec![sync("charlie")]),
+        (&["server.toml", "inventory/nodes.yaml"], vec![]),
+        (&["server.toml.bak", "other.toml"], vec![]),
+        (&["nodes/charlie/policy.toml"], vec![sync("charlie")]),
+        (&["nodes/charlie/extra/file"], vec![sync("charlie")]),
         // A file directly under `nodes/` names no host directory.
-        (&["config/nodes/charlie", "config/nodes//x"], vec![]),
-        (&["config/nodesx/charlie/policy.toml"], vec![]),
+        (&["nodes/charlie", "nodes//x"], vec![]),
+        (&["nodesx/charlie/policy.toml"], vec![]),
         (
             &[
-                "config/nodes/vega/policy.toml",
+                "nodes/vega/policy.toml",
                 "changes/c.md",
-                "config/nodes/charlie/policy.toml",
-                "config/server.toml",
-                "config/nodes/charlie/other.toml",
+                "nodes/charlie/policy.toml",
+                "server.toml",
+                "nodes/charlie/other.toml",
                 "inventory/nodes.yaml",
             ],
             vec![sync("charlie"), sync("vega")],
         ),
         // A host name keeps every byte: no trimming.
-        (&["config/nodes/ charlie /policy.toml"], vec![sync(" charlie ")]),
+        (&["nodes/ charlie /policy.toml"], vec![sync(" charlie ")]),
+        // The paths of the layout before the config repo split name nothing:
+        // the config repo has no `config/` directory.
+        (
+            &["config/nodes/charlie/policy.toml", "config/server.toml"],
+            vec![],
+        ),
+        (&["x/nodes/charlie/policy.toml"], vec![]),
     ];
     for (paths, want) in cases {
         assert_eq!(&route(paths), want, "{paths:?}");
@@ -54,7 +61,7 @@ fn route_table() {
 }
 
 // ---------------------------------------------------------------------------
-// A state repo: an origin and the server's clone
+// The two repos: for each, an origin and the server's clone
 // ---------------------------------------------------------------------------
 
 fn git(dir: &Path, args: &[&str]) {
@@ -74,50 +81,96 @@ const INVENTORY: &str = "nodes:\n  charlie:\n    ssh_host: charlie-host\n    ssh
                          vega:\n    ssh_host: vega-host\n    ssh_user: admin\n  \
                          fw:\n    ssh_host: fw-host\n    ssh_user: admin\n    helper: false\n";
 
+/// The config repo (`origin`, the server's `clone`) and the state repo
+/// (`state_origin`, `state_clone`). `write` and `commit` act on the config
+/// origin; `write_state` and `commit_state` on the state origin.
 struct Repo {
     _tmp: tempfile::TempDir,
     origin: std::path::PathBuf,
     clone: std::path::PathBuf,
+    state_origin: std::path::PathBuf,
+    state_clone: std::path::PathBuf,
+}
+
+/// A non-bare origin on `master` at `dir`.
+fn init_origin(dir: &Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    git(dir, &["init", "-q", "-b", "master"]);
+    // The clone pulls into a checked-out branch of a non-bare origin.
+    git(dir, &["config", "receive.denyCurrentBranch", "ignore"]);
+}
+
+fn write_in(origin: &Path, rel: &str, text: &str) {
+    let p = origin.join(rel);
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(p, text).unwrap();
+}
+
+fn commit_in(origin: &Path, message: &str) {
+    git(origin, &["add", "-A"]);
+    git(origin, &["commit", "-q", "-m", message]);
 }
 
 impl Repo {
     fn new() -> Self {
         let tmp = tempfile::tempdir().unwrap();
-        let origin = tmp.path().join("origin");
-        std::fs::create_dir_all(&origin).unwrap();
-        git(&origin, &["init", "-q", "-b", "master"]);
-        // The clone pulls into a checked-out branch of a non-bare origin.
-        git(&origin, &["config", "receive.denyCurrentBranch", "ignore"]);
         let r = Self {
-            clone: tmp.path().join("clone"),
-            origin,
+            origin: tmp.path().join("config-origin"),
+            clone: tmp.path().join("config"),
+            state_origin: tmp.path().join("state-origin"),
+            state_clone: tmp.path().join("state"),
             _tmp: tmp,
         };
+        init_origin(&r.origin);
         r.write("inventory/nodes.yaml", INVENTORY);
-        r.write("config/server.toml", SERVER_TOML);
-        r.write("config/nodes/charlie/policy.toml", CHARLIE_POLICY);
-        r.write("changes/first.md", "entry\n");
+        r.write("server.toml", SERVER_TOML);
+        r.write("nodes/charlie/policy.toml", CHARLIE_POLICY);
         r.commit("base");
-        git(
-            r._tmp.path(),
-            &["clone", "-q", r.origin.to_str().unwrap(), "clone"],
-        );
+        init_origin(&r.state_origin);
+        r.write_state("changes/first.md", "entry\n");
+        r.commit_state("base");
+        for (origin, clone) in [(&r.origin, &r.clone), (&r.state_origin, &r.state_clone)] {
+            git(
+                r._tmp.path(),
+                &[
+                    "clone",
+                    "-q",
+                    origin.to_str().unwrap(),
+                    clone.to_str().unwrap(),
+                ],
+            );
+        }
         r
     }
 
     fn write(&self, rel: &str, text: &str) {
-        let p = self.origin.join(rel);
-        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-        std::fs::write(p, text).unwrap();
+        write_in(&self.origin, rel, text);
     }
 
     fn commit(&self, message: &str) {
-        git(&self.origin, &["add", "-A"]);
-        git(&self.origin, &["commit", "-q", "-m", message]);
+        commit_in(&self.origin, message);
+    }
+
+    fn write_state(&self, rel: &str, text: &str) {
+        write_in(&self.state_origin, rel, text);
+    }
+
+    fn commit_state(&self, message: &str) {
+        commit_in(&self.state_origin, message);
+    }
+
+    fn config(&self) -> Config {
+        Config::with_roots(&self.state_clone, &self.clone)
+    }
+
+    fn clones(&self) -> Clones {
+        Clones {
+            config: ReadOnlyClone::new(&self.clone, None),
+            state: ReadOnlyClone::new(&self.state_clone, None),
+        }
     }
 }
 
-/// A helper answering `policy.sync` with `digest` on every host.
 /// A helper answering `policy.sync` with `digest` on every host; after a
 /// sync, `meta.hello` reports that digest, as a node's does once the new
 /// file loads.
@@ -141,11 +194,11 @@ fn policy_with_digest(digest: &str) -> hlctrl_priv::proto::ops::PolicyGetResult 
 
 fn propagator(repo: &Repo, h: &FakeHelper, audit: Option<AuditLog>) -> Propagator {
     Propagator::new(
-        Arc::new(Config::with_state_root(&repo.clone)),
+        Arc::new(repo.config()),
         Arc::new(h.clone()),
-        SharedPolicy::load(&repo.clone.join(SERVER_CONFIG_PATH)).unwrap(),
+        SharedPolicy::load(&repo.clone.join(SERVER_CONFIG_PATH), None).unwrap(),
         Arc::new(tokio::sync::RwLock::new(())),
-        GitRepo::new(&repo.clone),
+        repo.clones(),
         audit,
     )
 }
@@ -172,12 +225,12 @@ fn step<'a>(steps: &'a [StepReport], action: &str, target: Option<&str>) -> &'a 
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn a_changelog_only_push_pulls_and_does_nothing_else() {
+async fn a_config_push_touching_no_node_pulls_and_does_nothing_else() {
     let repo = Repo::new();
     let h = helper_syncing_to(&file_digest(CHARLIE_POLICY.as_bytes()));
     let p = propagator(&repo, &h, None);
 
-    repo.write("changes/second.md", "entry two\n");
+    repo.write("notes/second.md", "entry two\n");
     repo.write("docs/other.md", "not a node path\n");
     repo.commit("changelog");
     let report = p.apply("d-1").await;
@@ -190,10 +243,135 @@ async fn a_changelog_only_push_pulls_and_does_nothing_else() {
     assert_eq!(report.actions[0].action, "pull");
     assert_eq!(report.actions[0].outcome, Outcome::Ok);
     assert_ne!(report.old_head, report.new_head);
-    assert!(repo.clone.join("changes/second.md").exists(), "pulled");
+    assert!(repo.clone.join("notes/second.md").exists(), "pulled");
     assert!(hosts_synced(&h).is_empty(), "no node was synced");
     assert_eq!(report.outcome, Outcome::Ok, "{report:#?}");
     assert_eq!(p.last_apply().get(), Some(report));
+}
+
+// ---------------------------------------------------------------------------
+// refresh_state: the state repo is pulled, never applied
+// ---------------------------------------------------------------------------
+
+/// A state-repo push pulls the state clone and does nothing else: files
+/// that would mean something in the config repo (`server.toml`, a node
+/// directory) mean nothing here, and the config clone is not touched.
+#[tokio::test]
+async fn a_state_push_pulls_the_state_clone_and_applies_nothing() {
+    let repo = Repo::new();
+    let h = helper_syncing_to("sha256:x");
+    let p = propagator(&repo, &h, None);
+    let config_head = p.clones.config.head().await.unwrap();
+
+    repo.write_state("changes/second.md", "entry two\n");
+    repo.write_state("server.toml", "[default]\nrequire_reason = true\n");
+    repo.write_state("nodes/charlie/policy.toml", "version = 1\n# not applied\n");
+    // A config-repo commit not yet pulled stays unpulled.
+    repo.write("nodes/charlie/policy.toml", "version = 1\n# pending\n");
+    repo.commit("pending config");
+    repo.commit_state("changelog");
+
+    let report = p.refresh_state("d-s1").await;
+    assert_eq!(report.outcome, Outcome::Ok, "{report:#?}");
+    assert_eq!(report.actions.len(), 1, "{:#?}", report.actions);
+    assert_eq!(report.actions[0].action, "pull");
+    assert_ne!(report.old_head, report.new_head);
+    assert!(
+        repo.state_clone.join("changes/second.md").is_file(),
+        "pulled"
+    );
+    assert!(
+        h.calls().is_empty() && h.sessions().is_empty(),
+        "no node was contacted"
+    );
+    assert!(
+        !p.policy.current().for_op("file.read", None).require_reason,
+        "the state repo's server.toml is not the policy"
+    );
+    assert_eq!(p.clones.config.head().await.unwrap(), config_head);
+    assert_eq!(p.last_state_pull().get(), Some(report));
+    assert!(
+        p.last_apply().get().is_none(),
+        "a state pull is not an apply"
+    );
+}
+
+/// A config apply pulls the config clone only.
+#[tokio::test]
+async fn a_config_apply_does_not_pull_the_state_clone() {
+    let repo = Repo::new();
+    let h = helper_syncing_to("sha256:x");
+    let p = propagator(&repo, &h, None);
+    repo.write_state("changes/second.md", "entry two\n");
+    repo.commit_state("changelog");
+    repo.write("notes/x.md", "x\n");
+    repo.commit("notes");
+    let report = p.apply("d-c1").await;
+    assert_eq!(report.outcome, Outcome::Ok, "{report:#?}");
+    assert!(!repo.state_clone.join("changes/second.md").exists());
+    assert!(p.last_state_pull().get().is_none());
+}
+
+/// No config clone at all (the config repo absent): the apply fails at its
+/// pull, keeps the policy in force and contacts no node; the reconcile
+/// reports the inventory it cannot read and contacts no node either.
+#[tokio::test]
+async fn without_a_config_clone_nothing_is_applied() {
+    let repo = Repo::new();
+    let h = helper_syncing_to("sha256:x");
+    repo.write("server.toml", "[default]\nrequire_reason = true\n");
+    repo.commit("server");
+    let policy = SharedPolicy::load(&repo.clone.join(SERVER_CONFIG_PATH), None).unwrap();
+    std::fs::remove_dir_all(&repo.clone).unwrap();
+    let p = Propagator::new(
+        Arc::new(repo.config()),
+        Arc::new(h.clone()),
+        policy,
+        Arc::new(tokio::sync::RwLock::new(())),
+        repo.clones(),
+        None,
+    );
+
+    let report = p.apply("d-absent").await;
+    assert_eq!(report.outcome, Outcome::Failed);
+    assert_eq!(report.actions.len(), 1, "{:#?}", report.actions);
+    assert_eq!(report.actions[0].action, "pull");
+    assert_eq!(report.actions[0].outcome, Outcome::Failed);
+    assert!(!p.policy.current().for_op("file.read", None).require_reason);
+
+    let report = p.reconcile().await;
+    assert_eq!(report.outcome, Outcome::Failed);
+    assert!(report.actions.iter().any(|s| s.action == "inventory"));
+    assert!(h.calls().is_empty() && h.sessions().is_empty());
+}
+
+/// A state pull is audited as `state/pull`, kind `state`.
+#[tokio::test]
+async fn a_state_pull_is_audited_as_state_pull() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(dir.path()).await.unwrap());
+    let log = AuditLog::new(store);
+    let repo = Repo::new();
+    let h = helper_syncing_to("sha256:x");
+    let p = propagator(&repo, &h, Some(log.clone()));
+    repo.write_state("changes/second.md", "entry two\n");
+    repo.commit_state("changelog");
+    p.refresh_state("d-s2").await;
+
+    let rows = log
+        .list(AuditQuery {
+            limit: 50,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .entries;
+    assert!(!rows.is_empty());
+    assert!(
+        rows.iter().all(|r| r.record.tool == STATE_PULL_TOOL),
+        "{rows:#?}"
+    );
+    assert_eq!(rows[0].record.target.as_ref().unwrap()["kind"], "state");
 }
 
 #[tokio::test]
@@ -205,7 +383,7 @@ async fn a_server_config_push_swaps_the_policy_and_an_invalid_one_keeps_it() {
     assert!(!policy.current().for_op("file.read", None).require_reason);
 
     repo.write(
-        "config/server.toml",
+        "server.toml",
         "[ops.\"file.read\"]\nrequire_reason = true\n",
     );
     repo.commit("require a reason to read");
@@ -217,7 +395,7 @@ async fn a_server_config_push_swaps_the_policy_and_an_invalid_one_keeps_it() {
     assert!(policy.current().for_op("file.read", None).require_reason);
 
     repo.write(
-        "config/server.toml",
+        "server.toml",
         "[ops.\"file.read\"\nrequire_reason = false\n",
     );
     repo.commit("broken");
@@ -232,7 +410,7 @@ async fn a_server_config_push_swaps_the_policy_and_an_invalid_one_keeps_it() {
     );
 
     // A harmless push does not hide the broken file: it fails again.
-    repo.write("changes/x.md", "x\n");
+    repo.write("notes/x.md", "x\n");
     repo.commit("changelog only");
     let report = p.apply("d-3").await;
     let s = step(&report.actions, "server_config", None);
@@ -242,7 +420,7 @@ async fn a_server_config_push_swaps_the_policy_and_an_invalid_one_keeps_it() {
 
     // Fixed: reloaded once, then the unchanged digest is not reloaded.
     repo.write(
-        "config/server.toml",
+        "server.toml",
         "[ops.\"file.read\"]\nrequire_reason = false\n",
     );
     repo.commit("fixed");
@@ -252,7 +430,7 @@ async fn a_server_config_push_swaps_the_policy_and_an_invalid_one_keeps_it() {
         Outcome::Ok
     );
     assert!(!policy.current().for_op("file.read", None).require_reason);
-    repo.write("changes/y.md", "y\n");
+    repo.write("notes/y.md", "y\n");
     repo.commit("changelog again");
     let report = p.apply("d-5").await;
     assert!(
@@ -263,19 +441,58 @@ async fn a_server_config_push_swaps_the_policy_and_an_invalid_one_keeps_it() {
     assert_eq!(report.outcome, Outcome::Ok);
 }
 
+/// Deleting the file does not relax the policy it set: the previous policy
+/// stays in force and every later push reports `absent` until a file is
+/// back.
 #[tokio::test]
-async fn a_missing_server_config_fails_the_step() {
+async fn a_missing_server_config_keeps_the_previous_policy() {
     let repo = Repo::new();
     let h = helper_syncing_to("sha256:x");
     let p = propagator(&repo, &h, None);
 
-    repo.write("changes/x.md", "x\n");
+    repo.write("server.toml", "[default]\nrequire_reason = true\n");
+    repo.commit("strict");
+    assert_eq!(p.apply("d-1").await.outcome, Outcome::Ok);
+    assert!(p.policy.current().for_op("file.read", None).require_reason);
+
     std::fs::remove_file(repo.origin.join(SERVER_CONFIG_PATH)).unwrap();
     repo.commit("drop server.toml");
+    for delivery in ["d-2", "d-3"] {
+        let report = p.apply(delivery).await;
+        let s = step(&report.actions, "server_config", None);
+        assert_eq!(s.outcome, Outcome::Failed);
+        assert_eq!(s.error.as_deref(), Some("absent"));
+        assert_eq!(report.outcome, Outcome::Failed);
+        assert!(
+            p.policy.current().for_op("file.read", None).require_reason,
+            "the previous policy stays in force"
+        );
+        repo.write("notes/x.md", delivery);
+        repo.commit("changelog");
+    }
+}
+
+/// A deployment that never had the file runs on the defaults, and a push
+/// does not report the absence as a failure.
+#[tokio::test]
+async fn no_server_config_ever_is_the_defaults_not_a_failure() {
+    let repo = Repo::new();
+    std::fs::remove_file(repo.origin.join(SERVER_CONFIG_PATH)).unwrap();
+    repo.commit("no server.toml");
+    git(&repo.clone, &["pull", "-q", "--ff-only"]);
+    let h = helper_syncing_to("sha256:x");
+    let p = propagator(&repo, &h, None);
+    assert_eq!(p.policy.source(), crate::policy::PolicySource::Defaults);
+
+    repo.write("notes/x.md", "x\n");
+    repo.commit("changelog");
     let report = p.apply("d-1").await;
-    let s = step(&report.actions, "server_config", None);
-    assert_eq!(s.outcome, Outcome::Failed);
-    assert_eq!(s.error.as_deref(), Some("io"));
+    assert!(
+        report.actions.iter().all(|s| s.action != "server_config"),
+        "{:#?}",
+        report.actions
+    );
+    assert_eq!(report.outcome, Outcome::Ok);
 }
 
 #[tokio::test]
@@ -285,7 +502,7 @@ async fn a_node_push_syncs_that_node_only() {
     let h = helper_syncing_to(&file_digest(new_policy.as_bytes()));
     let p = propagator(&repo, &h, None);
 
-    repo.write("config/nodes/charlie/policy.toml", new_policy);
+    repo.write("nodes/charlie/policy.toml", new_policy);
     repo.commit("charlie policy");
     let report = p.apply("d-1").await;
 
@@ -299,6 +516,8 @@ async fn a_node_push_syncs_that_node_only() {
     // node is contacted.
     assert_eq!(hosts_synced(&h), ["charlie-host"]);
     assert!(h.sessions().iter().all(|s| s.host == "charlie-host"));
+    assert_eq!(report.outcome, Outcome::Ok, "{report:#?}");
+    assert!(p.retry_set().is_empty());
 }
 
 /// A node whose sync failed is contacted by the next apply even when that
@@ -319,14 +538,14 @@ async fn a_node_that_failed_is_retried_by_the_next_apply_only() {
     });
     let p = propagator(&repo, &h, None);
 
-    repo.write("config/nodes/charlie/policy.toml", "version = 1\n# new\n");
+    repo.write("nodes/charlie/policy.toml", "version = 1\n# new\n");
     repo.commit("charlie");
     let report = p.apply("d-1").await;
     assert_eq!(report.outcome, Outcome::Failed);
     assert_eq!(hosts_synced(&h), ["charlie-host"]);
 
     fail.store(false, std::sync::atomic::Ordering::SeqCst);
-    repo.write("changes/x.md", "x\n");
+    repo.write("notes/x.md", "x\n");
     repo.commit("changelog");
     let report = p.apply("d-2").await;
     assert_eq!(
@@ -335,7 +554,7 @@ async fn a_node_that_failed_is_retried_by_the_next_apply_only() {
     );
     assert_eq!(hosts_synced(&h).len(), 2, "retried once");
 
-    repo.write("changes/y.md", "y\n");
+    repo.write("notes/y.md", "y\n");
     repo.commit("changelog again");
     p.apply("d-3").await;
     assert_eq!(hosts_synced(&h).len(), 2, "not contacted again");
@@ -347,8 +566,8 @@ async fn an_unknown_or_helperless_node_is_reported_not_contacted() {
     let h = helper_syncing_to("sha256:x");
     let p = propagator(&repo, &h, None);
 
-    repo.write("config/nodes/ghost/policy.toml", "version = 1\n");
-    repo.write("config/nodes/fw/policy.toml", "version = 1\n");
+    repo.write("nodes/ghost/policy.toml", "version = 1\n");
+    repo.write("nodes/fw/policy.toml", "version = 1\n");
     repo.commit("nodes the server cannot sync");
     let report = p.apply("d-1").await;
 
@@ -362,6 +581,66 @@ async fn an_unknown_or_helperless_node_is_reported_not_contacted() {
         !hosts_synced(&h).contains(&"fw-host".to_string()),
         "a helper-less node is never contacted"
     );
+
+    // Reported once: an unknown node is not retried, so the next push that
+    // does not name it is clean.
+    assert!(p.retry_set().is_empty(), "{:?}", p.retry_set());
+    repo.write("notes/x.md", "x\n");
+    repo.commit("changelog");
+    let report = p.apply("d-2").await;
+    assert_eq!(report.outcome, Outcome::Ok, "{report:#?}");
+    assert!(report.actions.iter().all(|s| s.action != "policy_sync"));
+}
+
+/// A node decommissioned in one push (its inventory entry and its directory
+/// both removed) is a skipped `node_removed`, not a failure; a node that
+/// was waiting to be retried and has since left the inventory is dropped
+/// the same way.
+#[tokio::test]
+async fn a_removed_node_is_skipped_and_leaves_the_retry_set() {
+    let repo = Repo::new();
+    let vega_policy = "version = 1\n# vega\n";
+    repo.write("nodes/vega/policy.toml", vega_policy);
+    repo.commit("vega");
+    git(&repo.clone, &["pull", "-q", "--ff-only"]);
+    let h = FakeHelper::new();
+    let down = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let p = unreachable_propagator(&repo, &h, "vega-host", down.clone());
+    h.on::<PolicySync, _>(|NoParams {}| {
+        Ok(PolicySyncResult {
+            digest: "sha256:x".into(),
+        })
+    });
+
+    // vega is down when its policy changes: it waits in the retry set.
+    repo.write("nodes/vega/policy.toml", "version = 1\n# vega 2\n");
+    repo.commit("vega 2");
+    let report = p.apply("d-1").await;
+    assert_eq!(
+        step(&report.actions, "policy_sync", Some("vega")).outcome,
+        Outcome::Unreachable
+    );
+    assert_eq!(p.retry_set(), BTreeSet::from(["vega".to_string()]));
+
+    // Then it is decommissioned: inventory entry and directory removed.
+    repo.write(
+        "inventory/nodes.yaml",
+        "nodes:\n  charlie:\n    ssh_host: charlie-host\n    ssh_user: admin\n",
+    );
+    std::fs::remove_dir_all(repo.origin.join("nodes/vega")).unwrap();
+    repo.commit("decommission vega");
+    let report = p.apply("d-2").await;
+    let vega = step(&report.actions, "policy_sync", Some("vega"));
+    assert_eq!(vega.outcome, Outcome::Skipped);
+    assert_eq!(vega.error.as_deref(), Some("node_removed"));
+    assert_eq!(report.outcome, Outcome::Ok, "{report:#?}");
+    assert!(p.retry_set().is_empty());
+
+    repo.write("notes/x.md", "x\n");
+    repo.commit("changelog");
+    let report = p.apply("d-3").await;
+    assert!(report.actions.iter().all(|s| s.action != "policy_sync"));
+    assert_eq!(report.outcome, Outcome::Ok);
 }
 
 #[tokio::test]
@@ -375,7 +654,8 @@ async fn an_inventory_push_is_validated() {
     let report = p.apply("d-1").await;
     let s = step(&report.actions, "inventory", None);
     assert_eq!(s.outcome, Outcome::Failed);
-    assert!(s.error.is_some());
+    assert_eq!(s.error.as_deref(), Some("config"));
+    assert_eq!(report.outcome, Outcome::Failed);
 
     repo.write("inventory/nodes.yaml", INVENTORY);
     repo.commit("fixed");
@@ -419,14 +699,14 @@ async fn a_failed_diff_reconciles_every_node() {
         ],
     );
 
-    repo.write("changes/x.md", "x\n");
+    repo.write("notes/x.md", "x\n");
     repo.commit("changelog only");
     let report = p.apply("d-1").await;
 
     assert_eq!(step(&report.actions, "pull", None).outcome, Outcome::Ok);
     let diff = step(&report.actions, "diff", None);
     assert_eq!(diff.outcome, Outcome::Failed);
-    assert!(diff.error.is_some());
+    assert_eq!(diff.error.as_deref(), Some("git"));
     assert_eq!(
         step(&report.actions, "policy_sync", Some("charlie")).outcome,
         Outcome::Ok
@@ -459,7 +739,7 @@ async fn the_retry_set_survives_a_failed_pull() {
     });
     let p = propagator(&repo, &h, None);
 
-    repo.write("config/nodes/charlie/policy.toml", "version = 1\n# new\n");
+    repo.write("nodes/charlie/policy.toml", "version = 1\n# new\n");
     repo.commit("charlie");
     p.apply("d-1").await;
     assert_eq!(hosts_synced(&h).len(), 1);
@@ -477,7 +757,7 @@ async fn the_retry_set_survives_a_failed_pull() {
 
     git(&repo.clone, &["remote", "set-url", "origin", origin]);
     fail.store(false, std::sync::atomic::Ordering::SeqCst);
-    repo.write("changes/x.md", "x\n");
+    repo.write("notes/x.md", "x\n");
     repo.commit("changelog");
     let report = p.apply("d-3").await;
     assert_eq!(
@@ -515,20 +795,15 @@ async fn an_unreachable_node_does_not_fail_the_batch() {
         })
     });
     // charlie cannot be reached: its runner answers with the transport error.
-    let p = Propagator::new(
-        Arc::new(Config::with_state_root(&repo.clone)),
-        Arc::new(Unreachable {
-            inner: h.clone(),
-            down: "charlie-host",
-        }),
-        SharedPolicy::load(&repo.clone.join(SERVER_CONFIG_PATH)).unwrap(),
-        Arc::new(tokio::sync::RwLock::new(())),
-        GitRepo::new(&repo.clone),
-        None,
+    let p = unreachable_propagator(
+        &repo,
+        &h,
+        "charlie-host",
+        Arc::new(std::sync::atomic::AtomicBool::new(true)),
     );
 
-    repo.write("config/nodes/charlie/policy.toml", "version = 1\n# new\n");
-    repo.write("config/nodes/vega/policy.toml", vega_policy);
+    repo.write("nodes/charlie/policy.toml", "version = 1\n# new\n");
+    repo.write("nodes/vega/policy.toml", vega_policy);
     repo.commit("both");
     let report = p.apply("d-1").await;
 
@@ -541,13 +816,37 @@ async fn an_unreachable_node_does_not_fail_the_batch() {
         Outcome::Ok
     );
     assert_eq!(report.outcome, Outcome::Failed);
+    assert_eq!(p.retry_set(), BTreeSet::from(["charlie".to_string()]));
 }
 
-/// A runner whose `down` host cannot be reached; every other host is
-/// `inner`'s.
+/// A propagator whose runner cannot reach `down` while `is_down` is set;
+/// every other host is `h`'s.
+fn unreachable_propagator(
+    repo: &Repo,
+    h: &FakeHelper,
+    down: &'static str,
+    is_down: Arc<std::sync::atomic::AtomicBool>,
+) -> Propagator {
+    Propagator::new(
+        Arc::new(repo.config()),
+        Arc::new(Unreachable {
+            inner: h.clone(),
+            down,
+            is_down,
+        }),
+        SharedPolicy::load(&repo.clone.join(SERVER_CONFIG_PATH), None).unwrap(),
+        Arc::new(tokio::sync::RwLock::new(())),
+        repo.clones(),
+        None,
+    )
+}
+
+/// A runner whose `down` host cannot be reached while `is_down` is set;
+/// every other host is `inner`'s.
 struct Unreachable {
     inner: FakeHelper,
     down: &'static str,
+    is_down: Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[async_trait::async_trait]
@@ -586,7 +885,7 @@ impl SshRunner for Unreachable {
     }
 
     fn priv_client(&self, host: &str, user: &str) -> PrivClient {
-        if host == self.down {
+        if host == self.down && self.is_down.load(std::sync::atomic::Ordering::SeqCst) {
             PrivClient::new(host, Arc::new(Down(host.to_string())))
         } else {
             self.inner.priv_client(host, user)
@@ -627,14 +926,14 @@ async fn reconcile_syncs_a_mismatched_node_and_leaves_a_matching_one() {
 
     // charlie reports another digest: synced.
     h.with_policy(policy_with_digest("sha256:stale"));
-    let steps = p.reconcile().await;
+    let steps = p.reconcile().await.actions;
     let charlie = step(&steps, "policy_sync", Some("charlie"));
     assert_eq!(charlie.outcome, Outcome::Ok, "{charlie:?}");
     assert_eq!(hosts_synced(&h), ["charlie-host"]);
 
     // charlie now reports the repo's digest (the sync loaded it): nothing to
     // do.
-    let steps = p.reconcile().await;
+    let steps = p.reconcile().await.actions;
     let charlie = step(&steps, "policy_sync", Some("charlie"));
     assert_eq!(charlie.outcome, Outcome::Skipped);
     assert_eq!(charlie.error, None, "in sync");
@@ -644,6 +943,237 @@ async fn reconcile_syncs_a_mismatched_node_and_leaves_a_matching_one() {
     assert_eq!(vega.outcome, Outcome::Failed);
     assert_eq!(vega.error.as_deref(), Some("no_policy_file"));
     assert!(steps.iter().all(|s| s.target.as_deref() != Some("fw")));
+    // A missing policy file is for a push to fix, not a retry.
+    assert!(p.retry_set().is_empty(), "{:?}", p.retry_set());
+}
+
+/// A push made while the server was down is pulled before the reconcile
+/// compares: the server's policy and a node that missed the push both
+/// converge at startup, and the reconcile is kept as the last apply.
+#[tokio::test]
+async fn reconcile_pulls_a_push_missed_while_down_first() {
+    let repo = Repo::new();
+    let new_policy = "version = 1\n# charlie, changed while down\n";
+    let new_digest = file_digest(new_policy.as_bytes());
+    let h = helper_syncing_to(&new_digest);
+    // charlie holds what the stale clone holds: a compare against the clone
+    // without a pull would call it in sync.
+    h.with_policy(policy_with_digest(&file_digest(CHARLIE_POLICY.as_bytes())));
+    let p = propagator(&repo, &h, None);
+
+    repo.write("nodes/charlie/policy.toml", new_policy);
+    repo.write("server.toml", "[default]\nrequire_reason = true\n");
+    repo.commit("pushed while the server was down");
+
+    let report = p.reconcile().await;
+    assert_eq!(report.delivery, STARTUP_DELIVERY);
+    assert_eq!(step(&report.actions, "pull", None).outcome, Outcome::Ok);
+    assert_ne!(report.old_head, report.new_head);
+    assert_eq!(
+        step(&report.actions, "server_config", None).outcome,
+        Outcome::Ok
+    );
+    assert!(p.policy.current().for_op("file.read", None).require_reason);
+    let charlie = step(&report.actions, "policy_sync", Some("charlie"));
+    assert_eq!(charlie.outcome, Outcome::Ok, "{charlie:?}");
+    assert_eq!(charlie.digest.as_deref(), Some(new_digest.as_str()));
+    assert!(report.actions.iter().all(|s| s.action != "diff"));
+    assert_eq!(p.last_apply().get(), Some(report));
+}
+
+/// A node unreachable during the startup reconcile enters the retry set: the
+/// next apply contacts it even though that push does not touch it.
+#[tokio::test]
+async fn a_node_unreachable_at_startup_is_retried_by_the_next_apply() {
+    let repo = Repo::new();
+    let digest = file_digest(CHARLIE_POLICY.as_bytes());
+    let h = helper_syncing_to(&digest);
+    h.with_policy(policy_with_digest("sha256:stale"));
+    let down = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let p = unreachable_propagator(&repo, &h, "charlie-host", down.clone());
+
+    let report = p.reconcile().await;
+    assert_eq!(
+        step(&report.actions, "policy_sync", Some("charlie")).outcome,
+        Outcome::Unreachable
+    );
+    assert_eq!(p.retry_set(), BTreeSet::from(["charlie".to_string()]));
+    assert!(hosts_synced(&h).is_empty());
+
+    down.store(false, std::sync::atomic::Ordering::SeqCst);
+    repo.write("notes/x.md", "x\n");
+    repo.commit("changelog only");
+    let report = p.apply("d-1").await;
+    assert_eq!(
+        step(&report.actions, "policy_sync", Some("charlie")).outcome,
+        Outcome::Ok
+    );
+    assert_eq!(hosts_synced(&h), ["charlie-host"]);
+    assert!(p.retry_set().is_empty());
+}
+
+/// A failed startup pull still reconciles, against the clone as it is.
+#[tokio::test]
+async fn reconcile_after_a_failed_pull_compares_the_clone_it_has() {
+    let repo = Repo::new();
+    let h = helper_syncing_to(&file_digest(CHARLIE_POLICY.as_bytes()));
+    h.with_policy(policy_with_digest("sha256:stale"));
+    let p = propagator(&repo, &h, None);
+    std::fs::remove_dir_all(&repo.origin).unwrap();
+
+    let report = p.reconcile().await;
+    let pull = step(&report.actions, "pull", None);
+    assert_eq!(pull.outcome, Outcome::Failed);
+    assert_eq!(pull.error.as_deref(), Some("git"));
+    assert_eq!(
+        step(&report.actions, "policy_sync", Some("charlie")).outcome,
+        Outcome::Ok
+    );
+    assert_eq!(report.outcome, Outcome::Failed);
+}
+
+/// An inventory that does not load is one `inventory` step, under that
+/// action, whether the pull reported it or only the reconcile did.
+#[tokio::test]
+async fn reconcile_reports_a_broken_inventory_once_as_inventory() {
+    let repo = Repo::new();
+    let h = helper_syncing_to("sha256:x");
+    let p = propagator(&repo, &h, None);
+    repo.write("inventory/nodes.yaml", "nodes: [not, a, map]\n");
+    repo.commit("broken inventory");
+
+    let report = p.reconcile().await;
+    let inventory: Vec<_> = report
+        .actions
+        .iter()
+        .filter(|s| s.action == "inventory")
+        .collect();
+    assert_eq!(inventory.len(), 1, "{:#?}", report.actions);
+    assert_eq!(inventory[0].error.as_deref(), Some("config"));
+    assert!(
+        report
+            .actions
+            .iter()
+            .all(|s| s.action != "policy_sync" || s.target.is_some())
+    );
+
+    // The pull fails too: the reconcile's own inventory step is the one.
+    std::fs::remove_dir_all(&repo.origin).unwrap();
+    let report = p.reconcile().await;
+    assert_eq!(
+        step(&report.actions, "inventory", None).error.as_deref(),
+        Some("config")
+    );
+}
+
+/// A pull blocked by a left-behind git lock file is reported as `locked`,
+/// classified from git's own error rather than its message text.
+#[tokio::test]
+async fn a_pull_blocked_by_a_git_lock_is_locked() {
+    let repo = Repo::new();
+    let h = helper_syncing_to("sha256:x");
+    let p = propagator(&repo, &h, None);
+    std::fs::write(repo.clone.join(".git/index.lock"), "").unwrap();
+    repo.write("notes/x.md", "x\n");
+    repo.commit("changelog");
+
+    let report = p.apply("d-1").await;
+    let pull = step(&report.actions, "pull", None);
+    assert_eq!(pull.outcome, Outcome::Failed);
+    assert_eq!(pull.error.as_deref(), Some("locked"), "{pull:?}");
+}
+
+/// A node task that panics is reported against its node (so the retry set
+/// can hold it), and the other tasks' reports are kept.
+#[tokio::test]
+async fn a_panicked_node_task_is_attributed_to_its_node() {
+    let mut tasks = NodeTasks::new();
+    tasks.spawn("vega", async { panic!("a node task panics") });
+    tasks.spawn("charlie", async {
+        StepReport::new("policy_sync", Some("charlie"), Outcome::Ok)
+    });
+    let mut out = tasks.joined().await;
+    out.sort_by(|a, b| a.target.cmp(&b.target));
+    assert_eq!(out.len(), 2, "{out:#?}");
+    assert_eq!(out[0].target.as_deref(), Some("charlie"));
+    assert_eq!(out[0].outcome, Outcome::Ok);
+    let vega = &out[1];
+    assert_eq!(vega.target.as_deref(), Some("vega"));
+    assert_eq!(vega.outcome, Outcome::Failed);
+    assert_eq!(vega.error.as_deref(), Some("internal"));
+    assert!(retried(vega), "a panic is retried");
+}
+
+/// Two applies at once never run `policy.sync` on the same node
+/// concurrently: the node phase is serialized.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_applies_serialize_their_node_syncs() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let repo = Repo::new();
+    let h = FakeHelper::new();
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let most = Arc::new(AtomicUsize::new(0));
+    let (f, m) = (in_flight.clone(), most.clone());
+    // charlie's sync always fails (retryably): every apply retries it.
+    h.on::<PolicySync, _>(move |NoParams {}| {
+        let now = f.fetch_add(1, Ordering::SeqCst) + 1;
+        m.fetch_max(now, Ordering::SeqCst);
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        f.fetch_sub(1, Ordering::SeqCst);
+        Err(HelperError::new(ErrorKind::ValidationFailed, "bad"))
+    });
+    let p = propagator(&repo, &h, None);
+
+    repo.write("nodes/charlie/policy.toml", "version = 1\n# a\n");
+    repo.commit("charlie");
+    p.apply("d-0").await;
+    assert_eq!(p.retry_set(), BTreeSet::from(["charlie".to_string()]));
+
+    repo.write("notes/x.md", "x\n");
+    repo.commit("changelog");
+    let (a, b) = tokio::join!(
+        tokio::spawn({
+            let p = p.clone();
+            async move { p.apply("d-1").await }
+        }),
+        tokio::spawn({
+            let p = p.clone();
+            async move { p.apply("d-2").await }
+        }),
+    );
+    for r in [a.unwrap(), b.unwrap()] {
+        assert_eq!(
+            step(&r.actions, "policy_sync", Some("charlie")).outcome,
+            Outcome::Failed
+        );
+    }
+    assert_eq!(hosts_synced(&h).len(), 3);
+    assert_eq!(most.load(Ordering::SeqCst), 1, "one sync at a time");
+    assert_eq!(p.retry_set(), BTreeSet::from(["charlie".to_string()]));
+}
+
+/// The retry set merges: a step list that reaches only some nodes leaves
+/// the others waiting (a concurrent earlier apply may have added them after
+/// this apply took its snapshot).
+#[tokio::test]
+async fn remembering_failures_keeps_nodes_this_apply_did_not_reach() {
+    let repo = Repo::new();
+    let h = helper_syncing_to("sha256:x");
+    let p = propagator(&repo, &h, None);
+    let failed = |host: &str| {
+        StepReport::new("policy_sync", Some(host), Outcome::Unreachable).because("unreachable", "x")
+    };
+
+    p.remember_failures(&[failed("vega")]);
+    p.remember_failures(&[StepReport::new("policy_sync", Some("charlie"), Outcome::Ok)]);
+    assert_eq!(p.retry_set(), BTreeSet::from(["vega".to_string()]));
+
+    p.remember_failures(&[
+        StepReport::new("policy_sync", Some("vega"), Outcome::Ok),
+        failed("charlie"),
+        StepReport::new("policy_sync", Some("ghost"), Outcome::Failed).because("unknown_node", "x"),
+    ]);
+    assert_eq!(p.retry_set(), BTreeSet::from(["charlie".to_string()]));
 }
 
 /// A node whose policy does not load reports an empty digest and serves
@@ -665,7 +1195,7 @@ async fn reconcile_repairs_a_node_whose_policy_does_not_load() {
     h.with_broken_policy("charlie-host", true);
     let p = propagator(&repo, &h, None);
 
-    let steps = p.reconcile().await;
+    let steps = p.reconcile().await.actions;
     assert_eq!(
         step(&steps, "policy_sync", Some("charlie")).outcome,
         Outcome::Ok
@@ -681,7 +1211,7 @@ async fn a_refused_sync_is_reported_with_its_error_code() {
         Err(HelperError::new(ErrorKind::ValidationFailed, "bad policy").with("reason", "policy"))
     });
     let p = propagator(&repo, &h, None);
-    let steps = p.reconcile().await;
+    let steps = p.reconcile().await.actions;
     let charlie = step(&steps, "policy_sync", Some("charlie"));
     assert_eq!(charlie.outcome, Outcome::Failed);
     assert_eq!(charlie.error.as_deref(), Some("validation_failed"));
@@ -700,7 +1230,7 @@ async fn every_apply_is_audited_under_the_system_principal() {
     let h = helper_syncing_to("sha256:other");
     let p = propagator(&repo, &h, Some(log.clone()));
 
-    repo.write("config/server.toml", "[default]\nrequire_reason = true\n");
+    repo.write("server.toml", "[default]\nrequire_reason = true\n");
     repo.commit("server");
     p.apply("d-1").await;
 
@@ -720,13 +1250,13 @@ async fn every_apply_is_audited_under_the_system_principal() {
         .iter()
         .map(|r| (r.record.tool.as_str(), r.record.op.as_deref().unwrap()))
         .collect();
-    assert!(ops.contains(&(STATE_APPLY_TOOL, "pull")), "{ops:?}");
+    assert!(ops.contains(&(CONFIG_APPLY_TOOL, "pull")), "{ops:?}");
     assert!(
-        ops.contains(&(STATE_APPLY_TOOL, "server_config")),
+        ops.contains(&(CONFIG_APPLY_TOOL, "server_config")),
         "{ops:?}"
     );
     // No node directory changed: no node row.
-    assert!(rows.iter().all(|r| r.record.tool == STATE_APPLY_TOOL));
+    assert!(rows.iter().all(|r| r.record.tool == CONFIG_APPLY_TOOL));
 }
 
 /// The startup reconcile audits a node that fails.
@@ -751,7 +1281,7 @@ async fn the_startup_reconcile_audits_a_failed_node() {
     let charlie = rows
         .iter()
         .find(|r| {
-            r.record.tool == STATE_RECONCILE_TOOL
+            r.record.tool == CONFIG_RECONCILE_TOOL
                 && r.record.target.as_ref().unwrap()["node"] == "charlie"
         })
         .expect("an charlie reconcile row");
@@ -770,40 +1300,61 @@ async fn the_startup_reconcile_audits_a_failed_node() {
 // webhook: 200 first, then the apply
 // ---------------------------------------------------------------------------
 
+/// The webhook's two repositories, with their secrets.
+fn hooks() -> Vec<crate::webhook::RepoHook> {
+    use crate::webhook::{RepoHook, RepoKind};
+    vec![
+        RepoHook {
+            kind: RepoKind::Config,
+            full_name: "stonefish/homelab-ctrl-config".into(),
+            branch: "master".into(),
+            secret: b"config-s3cret".to_vec(),
+        },
+        RepoHook {
+            kind: RepoKind::State,
+            full_name: "stonefish/homelab-state".into(),
+            branch: "master".into(),
+            secret: b"state-s3cret".to_vec(),
+        },
+    ]
+}
+
+/// A signed push delivery of `repo`'s `master`.
+fn delivery(secret: &[u8], repo: &str, id: &str) -> (axum::http::HeaderMap, axum::body::Bytes) {
+    use hmac::{Hmac, Mac};
+    let body = format!(r#"{{"ref":"refs/heads/master","repository":{{"full_name":"{repo}"}}}}"#)
+        .into_bytes();
+    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(secret).unwrap();
+    mac.update(&body);
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(
+        "x-gitea-signature",
+        hex::encode(mac.finalize().into_bytes()).parse().unwrap(),
+    );
+    headers.insert("x-gitea-event", "push".parse().unwrap());
+    headers.insert("x-gitea-delivery", id.parse().unwrap());
+    (headers, body.into())
+}
+
 #[tokio::test]
 async fn the_webhook_answers_200_and_applies_in_the_background() {
     use axum::extract::State;
-    use axum::http::{HeaderMap, StatusCode};
+    use axum::http::StatusCode;
     use axum::response::IntoResponse;
-    use hmac::{Hmac, Mac};
 
     let repo = Repo::new();
     let h = helper_syncing_to("sha256:x");
     let p = propagator(&repo, &h, None);
-    let state = crate::webhook::WebhookState::new(
-        Some(b"s3cret".to_vec()),
-        "master".to_string(),
-        p.clone(),
-    );
-    repo.write("config/server.toml", "[default]\nrequire_reason = true\n");
+    let state = crate::webhook::WebhookState::new(hooks(), p.clone());
+    repo.write("server.toml", "[default]\nrequire_reason = true\n");
     repo.commit("server");
 
     // Hold the write guard: the apply cannot pull, yet the handler answers.
     let guard = p.state_guard.clone();
     let held = guard.write().await;
 
-    let body = br#"{"ref":"refs/heads/master"}"#.to_vec();
-    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(b"s3cret").unwrap();
-    mac.update(&body);
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        "x-gitea-signature",
-        hex::encode(mac.finalize().into_bytes()).parse().unwrap(),
-    );
-    headers.insert("x-gitea-event", "push".parse().unwrap());
-    headers.insert("x-gitea-delivery", "d-42".parse().unwrap());
-
-    let resp = crate::webhook::handle(State(state.clone()), headers, body.into())
+    let (headers, body) = delivery(b"config-s3cret", "stonefish/homelab-ctrl-config", "d-42");
+    let resp = crate::webhook::handle(State(state.clone()), headers, body)
         .await
         .into_response();
     assert_eq!(resp.status(), StatusCode::OK);
@@ -823,4 +1374,63 @@ async fn the_webhook_answers_200_and_applies_in_the_background() {
         Outcome::Ok
     );
     assert!(p.policy.current().for_op("file.read", None).require_reason);
+}
+
+/// A state-repo delivery pulls the state clone and applies nothing; a
+/// delivery for an unknown repository, or one naming the config repo but
+/// signed with the state repo's secret, spawns nothing.
+#[tokio::test]
+async fn the_webhook_routes_each_repository_and_refuses_the_rest() {
+    use axum::extract::State;
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    let repo = Repo::new();
+    let h = helper_syncing_to("sha256:x");
+    let p = propagator(&repo, &h, None);
+    let state = crate::webhook::WebhookState::new(hooks(), p.clone());
+    repo.write("server.toml", "[default]\nrequire_reason = true\n");
+    repo.commit("server");
+    repo.write_state("changes/second.md", "entry two\n");
+    repo.commit_state("changelog");
+
+    let send = |secret: &'static [u8], name: &'static str, id: &'static str| {
+        let state = state.clone();
+        async move {
+            let (headers, body) = delivery(secret, name, id);
+            crate::webhook::handle(State(state), headers, body)
+                .await
+                .into_response()
+                .status()
+        }
+    };
+
+    // Wrong secret for the repository named: refused, nothing spawned.
+    assert_eq!(
+        send(b"state-s3cret", "stonefish/homelab-ctrl-config", "w-1").await,
+        StatusCode::UNAUTHORIZED
+    );
+    // A repository that is not configured: refused, nothing spawned.
+    assert_eq!(
+        send(b"config-s3cret", "stonefish/elsewhere", "w-2").await,
+        StatusCode::FORBIDDEN
+    );
+    assert!(state.spawned.lock().unwrap().is_empty());
+
+    // The state repo: its clone is pulled, nothing is applied.
+    assert_eq!(
+        send(b"state-s3cret", "stonefish/homelab-state", "w-3").await,
+        StatusCode::OK
+    );
+    let task = state.spawned.lock().unwrap().pop().expect("a pull");
+    let report = task.await.unwrap();
+    assert_eq!(report.delivery, "w-3");
+    assert_eq!(p.last_state_pull().get(), Some(report));
+    assert!(repo.state_clone.join("changes/second.md").is_file());
+    assert!(p.last_apply().get().is_none(), "no apply ran");
+    assert!(
+        !p.policy.current().for_op("file.read", None).require_reason,
+        "the config push was not applied by a state delivery"
+    );
+    assert!(h.calls().is_empty());
 }

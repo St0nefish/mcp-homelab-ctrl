@@ -5,7 +5,8 @@
 the homelab control plane. `hlctrl-deploy` is archived and out of scope (see
 `archive/hlctrl-deploy/ARCHIVED.md`).
 **Supersedes:** the shell-based `homelab-admin` repo (`hl` scripts + skills);
-the changelog and inventory live in `homelab-state` (§11).
+the changelog lives in `homelab-state`, the inventory and policy in
+`homelab-ctrl-config` (§11).
 **Related (separate) project:** the `devbox` dev host — a container on charlie
 that is *where* Claude Code runs and a *consumer* of this control plane. Out of
 scope here; tracked in `infra-tracker#144`.
@@ -274,20 +275,22 @@ What the container holds (the standing credentials of §6.5):
 
 - the **`hlctrl` SSH key** (§3.2) — its standing node access, valid only for the
   relay;
-- a **scoped git push credential** for changelog landing (§7);
+- a **scoped git push credential** for changelog landing (§7), authorized on
+  `homelab-state` only, and a **read-only** credential for `homelab-ctrl-config`
+  (§11): the server holds no credential that can write the config repo;
 - **server-side secrets:** the base-auth token, a **1Password service-account
   token** (`HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN`, `read_items` on the
   `homelab` vault — §6.5) used to resolve `op://` references for
-  `homelab_secret_set`, a **webhook HMAC secret**
-  (`HL_STATE_WEBHOOK_SECRET`) that authenticates incoming Gitea push
-  notifications, and, when the infra-issue tools are enabled, a **Gitea API
+  `homelab_secret_set`, one **webhook HMAC secret** per repository
+  (`HL_CONFIG_WEBHOOK_SECRET`, `HL_STATE_WEBHOOK_SECRET`) that authenticates
+  incoming Gitea push notifications, and, when the infra-issue tools are enabled, a **Gitea API
   token** (`HOMELAB_MCP_GITEA_TOKEN`) that files issues and labels in one
   configured repository (`HOMELAB_MCP_INFRA_ISSUE_REPO` on
   `HOMELAB_MCP_GITEA_URL`) and reads back-links only in that repository and
   those of `HOMELAB_MCP_INFRA_ISSUE_BACKLINK_REPOS` (TOOLS.md §Configuration);
 - **policy:** the per-op `require_reason` table has built-in defaults
   (`crates/hlctrl-mcp/src/policy.rs`) but is operator-configurable via
-  `config/server.toml` in the state clone, with global and per-project
+  `server.toml` in the config clone, with global and per-project
   overrides, validated and swapped at run time on a push (below); every write tool, including `homelab_compose` and
   `homelab_changelog_add`, resolves its gate through this policy engine.
   Approval (whether a write prompts the human before it runs) is a separate,
@@ -303,60 +306,91 @@ What the container holds (the standing credentials of §6.5):
 
 No NFS mounts, no docker contexts, no socket bind — just SSH out as `hlctrl`.
 
-The container's local clone of the state repo (`state_root`: config, inventory,
-changelog) is kept current by a Gitea push-webhook: `POST /webhook/gitea`
-verifies the `X-Gitea-Signature` HMAC and the delivery UUID, answers 200, and
-then applies the push in a spawned task: under the lock that guards reads it
-records HEAD, runs `git pull --ff-only` and diffs the changed paths. That pull
-is the **only** thing that writes to the local clone's working tree:
-changelog landing (§7) builds its commit out of tree and never touches HEAD,
-the index, or a checked-out file. The route is mounted unconditionally but
-fails closed — every request 503s until `HL_STATE_WEBHOOK_SECRET` is set.
-Delivery UUIDs are deduplicated in memory for 5 minutes so a retried delivery
-doesn't double-pull, and the pull itself is bounded by a 30s timeout so a
-stalled fetch can't wedge the read side.
+The container holds two local clones (§11): the config clone (`config_root`:
+inventory, `server.toml`, node policy) and the state clone (`state_root`: the
+changelog). Both are kept current by one Gitea push-webhook route, `POST
+/webhook/gitea`, with a hook per repository. It verifies the
+`X-Gitea-Signature` HMAC under the secret of the repository the payload's
+`repository.full_name` names (a body signed with the state repo's secret that
+names the config repo is refused, `401`; a repository that is not configured,
+`403`), and the delivery UUID, answers 200, and then handles the push in a
+spawned task. A **config-repo** push is applied: under the lock that guards
+reads it records HEAD, runs `git pull --ff-only` on the config clone and diffs
+the changed paths. A **state-repo** push only pulls the state clone under the
+same lock; nothing in it applies to anything. Those pulls, and the same pulls
+once at startup (below), are the **only** things that write to the local
+clones' working trees: changelog landing (§7) builds its commit out of tree and
+never touches HEAD, the index, or a checked-out file, and nothing in the server
+commits or pushes to the config clone (`hlctrl_core::git::ReadOnlyClone` has no
+method that could). The route is mounted unconditionally but fails closed —
+every request 503s until a webhook secret is set, and a repository whose secret
+is unset is refused. Delivery UUIDs are deduplicated in memory for 5 minutes so
+a retried delivery doesn't double-pull, and each pull is bounded by a 30s
+timeout so a stalled fetch can't wedge the read side.
 
-The changed paths are routed to nodes only: `config/nodes/<host>/**` is
+The changed paths of a config push are routed to nodes only: `nodes/<host>/**` is
 `policy.sync` on that host's helper (the host is resolved against the
 inventory); every other path asks for nothing. After every successful pull,
 whatever changed, the server checks two things of its own: the sha256 of
-`config/server.toml` against that of the last successful load (when it
+`server.toml` against that of the last successful load (when it
 differs the file is parsed and validated, then the live policy swapped; an
-invalid or missing file keeps the previous policy and is reported as a failed
-`server_config` step, again after every later push until it is fixed; a file
-absent at startup leaves the built-in defaults in force, with no digest, so
-the first pull that finds it loads it), and
+invalid file keeps the previous policy and is reported as a failed
+`server_config` step, again after every later push until it is fixed), and
 that the inventory still loads (it is read from disk per use, so there is
 nothing to swap; a failure is a failed `inventory` step). If the diff of the
 pull fails (a failed `diff` step), the changed paths are unknown and every
 helper node is reconciled as at startup (digest compare, sync where they
-differ).
+differ). A config clone that is absent, or a pull that fails, applies nothing:
+the apply stops at its failed `pull` step and the policy in force stays.
 
-The server's own reads of the clone (the inventory, `config/server.toml`)
+A missing `server.toml` means the same on a running server and after a
+restart: once a file has been loaded, its policy stays in force until a file
+that parses replaces it. Every successful load copies the file to
+`server.toml.last-good` in `HOMELAB_MCP_STATE_DIR`; a start that finds the
+file absent loads that copy (and `/healthz` reports `server_config:
+last_good`, degraded), and a pull that finds it absent keeps the policy in
+memory and reports a failed `server_config` step (`absent`). The built-in
+defaults are in force only when no file was ever loaded, and their absence
+is then no failure. An empty file restores the defaults on purpose. Without a
+state directory there is no copy, so a restart with the file absent starts on
+the defaults. Nothing here touches grants or authorization: the file governs
+`require_reason` only.
+
+The server's own reads of the clones (the inventory, `server.toml`, the changelog)
 happen under that lock; the node syncs run after it is released, since
 `policy.sync` reads nothing of the server's clone and a slow node would
-otherwise stall every tool that reads it. An unknown host, or a node that is
-disabled or has no helper, is reported and not contacted; an unreachable node
-is reported and does not stop the others.
+otherwise stall every tool that reads it. A node that is disabled or has no
+helper is reported and not contacted; an unreachable node is reported and
+does not stop the others. A host the inventory does not name is never
+contacted: when its `nodes/<host>/` is gone from the clone (a
+decommission), or only the retry set still named it, it is skipped as
+`node_removed`; otherwise it is a failed `unknown_node` step, reported once.
 
 Because the apply runs after the 200, its outcome is not in the HTTP response
 (and Gitea does not redeliver it): every step is recorded in the audit log
 under the system principal and in the `tracing` output (`delivery`,
 `old_head`, `new_head`, `action`, `target`, `outcome`), and `/healthz` reports
-the last apply (`crates/hlctrl-mcp/src/propagate.rs`). The server also
-reconciles node policy at startup (in the background): for every enabled
-helper node it compares the policy digest the
-helper reports (`meta.hello`'s `policy_digest`, the same `sha256:<hex>` as
-`meta.policy_get`, and answered by a helper whose policy does not load) with
-the sha256 of `config/nodes/<host>/policy.toml` in the clone, and runs
-`policy.sync` on a mismatch; a node without that file is a failed step. A
-webhook contacts only the nodes whose own `config/nodes/<host>/` changed in
-the push, plus the nodes whose sync failed in the previous apply that
-reached its node phase (a failed pull keeps the earlier set); a push
-touching no node's directory (the changelog, say) contacts no node. A node
-that reconnects is reconciled at the next start or by a push of its own
-config, not on the reconnect itself. A node's own clone is shallow and sparse (its
-directory only, no changelog) and is fetched by the helper, not by the server
+the last apply and, separately, the last state pull
+(`crates/hlctrl-mcp/src/propagate.rs`). The server also pulls the state clone
+and then reconciles at startup (in the background), so a push whose webhook was
+missed while it was down converges then: it first runs the apply's pull of the
+config clone and its two checks (`server.toml`, the inventory), then, for every enabled helper
+node, compares the policy digest the helper reports (`meta.hello`'s
+`policy_digest`, the same `sha256:<hex>` as `meta.policy_get`, and answered by
+a helper whose policy does not load) with the sha256 of
+`nodes/<host>/policy.toml` in the config clone, and runs `policy.sync` on a
+mismatch; a node without that file is a failed step. A failed pull still
+reconciles, against the clone as it is. The startup reconcile is kept as the
+last apply (delivery `startup`). A webhook contacts only the nodes whose own
+`nodes/<host>/` changed in the push, plus the retry set: the nodes
+whose sync failed or could not reach them in the previous apply that reached
+its node phase, or in the startup reconcile (a failed pull keeps the earlier
+set). A failure only a push can fix (`unknown_node`, `no_policy_file`,
+`invalid_input`) is not retried. A config push touching no node's directory
+contacts only the retry set; a state push contacts no node. A node that reconnects is synced
+by the next push (as part of the retry set), by a push of its own config, or
+at the next start, not on the reconnect itself. A node's own clone is shallow and sparse (its
+directory of the config repo only) and is fetched by the helper, not by the server
 (§11; `docs/filesystem-privileges.md` §2.4).
 
 ### 3.2 Remote node identity and registry auth
@@ -833,8 +867,11 @@ operator stays in the loop through §6.2. See
 - The **MCP container** holds the `hlctrl` SSH key, plus the base-auth token, a
   **1Password service-account token** with `read_items` on the existing
   `homelab` vault (used to resolve `op://` references for
-  `homelab_secret_set`), a git push credential for the changelog, and the
-  webhook HMAC secret. The key's reach is bounded by the helper: it can call
+  `homelab_secret_set`), a git push credential for the changelog
+  (`homelab-state` only), a read-only credential for the config repo, and the
+  webhook HMAC secrets. It holds nothing that can write `homelab-ctrl-config`,
+  so a compromise of the container cannot change server or node policy, nor
+  the inventory (§11). The key's reach is bounded by the helper: it can call
   only the typed ops, as each node's policy allows, and only from the
   controller's source ranges. It opens no shell, command, TTY or forward. The
   auth layer gates *callers*, not the container's own capability, so a compromise
@@ -1054,62 +1091,98 @@ Scoped to `homelab-ctrl`. (Dev-host/transport decisions live in the `devbox` doc
 
 ---
 
-## 11. The state repo (`homelab-state`)
+## 11. The two repos: `homelab-ctrl-config` and `homelab-state`
 
-`homelab-state` is the backing store for the MCP server and is not used
-directly. It is the only repo the server holds a clone of (`HL_STATE_REPO`), and
-holds everything the server tracks:
+The MCP server and the CLI are backed by two git repos, neither used directly:
 
-- **`config/server.toml`** — the server's policy (TOOLS.md §Configuration).
-- **`config/nodes/<host>/policy.toml`** — each node helper's policy, delivered
-  to the node by `policy.sync` (§3.1).
-- **`inventory/nodes.yaml`** — read by `hlctrl-core` (`Config::inventory_path`).
-- **`changes/`** — the changelog, written and read only through the
-  `changelog_*` tools (§7); nothing else writes entries.
+- **`homelab-ctrl-config`** (the **config repo**) — everything that defines what
+  the server and the nodes do. Only the human admin writes it; the server, the
+  CLI and the nodes hold read-only clones. At its root:
+  - **`server.toml`** — the server's policy (TOOLS.md §Configuration).
+  - **`nodes/<host>/policy.toml`** — each node helper's policy, delivered to the
+    node by `policy.sync` (§3.1).
+  - **`inventory/nodes.yaml`** — read by `hlctrl-core` (`Config::inventory_path`).
+  - **`hlctrl_key.pub`** and **`ansible/inventory/`** — the controller's public
+    key and the Ansible inventory of `packaging/` (`packaging/README.md`).
+- **`homelab-state`** (the **state repo**) — **`changes/`**, the changelog,
+  written and read only through the `changelog_*` tools (§7); nothing else
+  writes entries, and nothing in this repo applies to anything.
 
-The server's clone is a **full** clone (the server owns the changelog). When
-`HL_STATE_REPO` is missing or empty and `HL_STATE_URL` is set, the server clones
-it at startup (a full clone of `HL_CHANGELOG_BRANCH`; a failed clone stops the
-server, and a non-empty directory that is not a clone is left alone and
-reported by `/healthz`). `HL_STATE_TOKEN` (or `HL_STATE_TOKEN_FILE`), a Gitea
-access token, is the HTTP credential of every git command the server runs on
-the clone — the bootstrap clone, the webhook's pull and the changelog's push —
-sent as an `Authorization: Basic` header through git's `GIT_CONFIG_COUNT`
-environment (`hlctrl_core::git::GitAuth`), so it is never in argv, the clone's
-`.git/config` or the remote URL; a failed clone names the URL without its
-user information. Unset, git uses whatever the remote URL and the container
-provide (an SSH key for an `ssh://` URL). After that it is kept current by the push webhook and
-does not pull on its own. Each node's clone is the opposite: shallow
-(`--depth 1`), sparse, restricted to `config/nodes/<host>/`, and updated only
-by the helper's `policy.sync`. The standalone `hlctrl` CLI manages its
-own clone instead (`hlctrl_core::state::sync`), outside any project checkout,
-so nothing edits the files by hand and inventory and changelog data change only
-through the tools.
+**The server's config clone** (`HL_CONFIG_REPO`) is a full clone of
+`HL_CONFIG_BRANCH` (default `master`), made at startup when the path is missing
+or empty and `HL_CONFIG_URL` is set. `HL_CONFIG_TOKEN` (or
+`HL_CONFIG_TOKEN_FILE`) is a **read-only** Gitea access token, the credential of
+the bootstrap clone and of every pull. The server holds no write credential for
+the config repo at all, and its code has no way to use one: the clone is
+handled through `hlctrl_core::git::ReadOnlyClone`, which offers clone, pull,
+HEAD and diff and no commit or push. It refuses to start when `HL_STATE_TOKEN`
+and `HL_CONFIG_TOKEN` are the same token, and when `HL_STATE_REPO` and
+`HL_CONFIG_REPO` are the same directory.
+
+**The server's state clone** (`HL_STATE_REPO`) is a **full** clone (the server
+owns the changelog) of `HL_CHANGELOG_BRANCH`, made at startup when the path is
+missing or empty and `HL_STATE_URL` is set. `HL_STATE_TOKEN` (or
+`HL_STATE_TOKEN_FILE`) is the credential of the bootstrap clone, the webhook's
+pull and the changelog's push; it must not be authorized on the config repo.
+
+Startup clones the config clone first, then the state clone. A failed clone
+stops the server; a non-empty directory that is not a clone is left alone and
+reported by `/healthz`; a missing clone whose URL is unset or blank is logged
+and the server starts without it (no config clone: nothing is applied and the
+last-good `server.toml` or the defaults are in force; no state clone: the
+changelog is unavailable). For the server neither URL has a default. Each token
+is sent as an `Authorization: Basic` header through git's `GIT_CONFIG_COUNT`
+environment (`hlctrl_core::git::GitAuth`), so it is never in argv, a clone's
+`.git/config` or the remote URL; a failed clone names the URL without its user
+information. Unset, git uses whatever the remote URL and the container provide
+(an SSH key for an `ssh://` URL). After that each clone is kept current by the
+push webhook and by one pull at startup (§3.1), and does not pull otherwise.
+
+Each node's clone of the config repo is the opposite: shallow (`--depth 1`),
+sparse, restricted to `nodes/<host>/`, fetched with a read-only credential and
+updated only by the helper's `policy.sync`. The standalone `hlctrl` CLI manages
+its own two clones instead (`hlctrl_core::state::sync_config` and
+`hlctrl_core::state::sync`), outside any project checkout, so nothing edits the
+files by hand; the CLI reads the inventory from the config clone only.
+
+The standalone CLI's settings (the server reads `HL_STATE_REPO` and
+`HL_CONFIG_REPO` alone from this table, and its URLs are described above; its
+other repo settings are in TOOLS.md §Configuration):
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `HL_STATE_REPO` | `$XDG_DATA_HOME/hlctrl/homelab-state`, else `~/.local/share/hlctrl/homelab-state` | Path of the clone. |
+| `HL_CONFIG_REPO` | `$XDG_DATA_HOME/hlctrl/homelab-ctrl-config`, else `~/.local/share/hlctrl/homelab-ctrl-config` | Path of the config clone. |
+| `HL_CONFIG_URL` | `ssh://git@git.example.org:222/stonefish/homelab-ctrl-config.git` | Remote cloned when the path is missing (empty means the default). Anything `git clone` accepts, including a local path. |
+| `HL_CONFIG_SYNC` | `auto` when `HL_CONFIG_REPO` is unset, else `off` | As `HL_STATE_SYNC`, for the config clone. |
+| `HL_CONFIG_BRANCH` | `master` | Branch of the config repo that is cloned. |
+| `HL_STATE_REPO` | `$XDG_DATA_HOME/hlctrl/homelab-state`, else `~/.local/share/hlctrl/homelab-state` | Path of the state clone. |
 | `HL_STATE_URL` | `ssh://git@git.example.org:222/stonefish/homelab-state.git` | Remote cloned when the path is missing (empty means the default). Anything `git clone` accepts, including a local path. |
 | `HL_STATE_SYNC` | `auto` when `HL_STATE_REPO` is unset, else `off` | `auto` or `off`, case-insensitive; empty means unset; any other value is a configuration error. `off` disables syncing everywhere; `auto` enables it even for an explicit `HL_STATE_REPO`. |
 
-- **Every command** other than `hlctrl state` syncs before loading the
-  inventory. A missing clone is created with `git clone --branch
-  <changelog branch>` (`HL_CHANGELOG_BRANCH`, default `master`); an existing
-  one is fast-forwarded with `git pull --ff-only`. A directory that exists, is
-  non-empty and is not a git clone is a configuration error.
+- **Every command** other than `hlctrl state` and `hlctrl config` syncs the
+  config clone, then the state clone, before loading the inventory. A missing
+  clone is created with `git clone --branch <branch>` (`HL_CONFIG_BRANCH`, or
+  `HL_CHANGELOG_BRANCH` for the state clone, both default `master`); an
+  existing one is fast-forwarded with `git pull --ff-only`. A directory that
+  exists, is non-empty and is not a git clone is a configuration error.
 - **Freshness window.** A pull is skipped while `.git/FETCH_HEAD` is newer than
   60 seconds, so back-to-back commands make no network calls. A fresh clone has
   no `FETCH_HEAD`, so the next command pulls once.
 - **Offline behaviour is warn-only.** When the pull fails and a clone exists,
-  the command prints `warning: state repo not refreshed, using the local clone:
-  <reason>` on stderr and carries on with the local data. When no clone exists
-  and the clone fails, the command fails.
-- **`hlctrl state sync`** forces a pull regardless of the window and fails on
-  any error, including an unreachable remote. With `--output json` it prints
-  `{"status": "<outcome>"}`, where the outcome is `disabled` (syncing is off;
-  nothing touched), `cloned`, `updated`, `fresh` or `stale` (`stale` also
-  carries `reason`; `state sync` itself never reports `fresh` or `stale`).
-- **`hlctrl state path`** prints the resolved clone path and touches nothing.
+  the command prints `warning: config repo not refreshed, using the local
+  clone: <reason>` (or `state repo`) on stderr and carries on with the local
+  data. When no clone exists and the clone fails, the command fails.
+- **`hlctrl config sync`** / **`hlctrl state sync`** force a pull of that clone
+  regardless of the window and fail on any error, including an unreachable
+  remote. A failed pull keeps git's classified kind to the CLI, whose error
+  says which it was: an unreachable remote (retry later), a clone diverged
+  from its remote (reset it by hand), a git lock file in the clone (remove it
+  once no git runs there), or any other git failure. With `--output json` they print `{"status": "<outcome>"}`, where the
+  outcome is `disabled` (syncing is off; nothing touched), `cloned`, `updated`,
+  `fresh` or `stale` (`stale` also carries `reason`; a forced sync itself never
+  reports `fresh` or `stale`).
+- **`hlctrl config path`** / **`hlctrl state path`** print the resolved clone
+  path and touch nothing.
 - Git runs with `GIT_TERMINAL_PROMPT=0`; authentication is the user's own
   git/ssh configuration.
 

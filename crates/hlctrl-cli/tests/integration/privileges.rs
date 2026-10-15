@@ -23,8 +23,8 @@ fn hl_bin() -> String {
     std::env::var("HLCTRL_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_hlctrl").to_string())
 }
 
-/// A state root whose `inventory/nodes.yaml` names the VM as `NODE`, at
-/// `host`.
+/// A directory, used as both the state and the config root, whose
+/// `inventory/nodes.yaml` names the VM as `NODE`, at `host`.
 fn state_root(tag: &str, host: &str) -> PathBuf {
     let root = std::env::temp_dir().join(format!("hlctrl-cli-privileges-{tag}"));
     let _ = std::fs::remove_dir_all(&root);
@@ -41,6 +41,7 @@ fn privileges_check(root: &PathBuf) -> std::process::Output {
     let vm = vm::vm_node();
     Command::new(hl_bin())
         .env("HL_STATE_REPO", root)
+        .env("HL_CONFIG_REPO", root)
         .env("HL_SSH_USER", helper::helper_user())
         .env("SSH_IDENTITY_FILE", &vm.ssh_key_path)
         .env("SSH_PORT", vm.port.to_string())

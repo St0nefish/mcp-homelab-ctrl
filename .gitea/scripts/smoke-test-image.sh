@@ -10,8 +10,9 @@
 #
 # Starts `hlctrl-mcp` with nothing but a throwaway static bearer token
 #   (HOMELAB_MCP_TOKEN; with it set the server binds 0.0.0.0:8080 and enforces auth) and
-#   HL_STATE_REPO pointing at a path that does not exist. Neither a state repo, an SSH key,
-#   an inventory, a secret backend nor OAuth is needed to start: those are reported as
+#   HL_STATE_REPO and HL_CONFIG_REPO pointing at paths that do not exist. Neither a state
+#   repo, a config repo, an SSH key, an inventory, a secret backend nor OAuth is needed to
+#   start: those are reported as
 #   degraded in the /healthz body or fail per tool call. Asserts:
 #   - the image's org.opencontainers.image.revision label is <revision>;
 #   - GET /healthz is 200 with a JSON body whose `version` is <version> (the workspace
@@ -73,6 +74,7 @@ smoke_mcp() {
   docker run -d --name "$name" \
     -e HOMELAB_MCP_TOKEN="$token" \
     -e HL_STATE_REPO=/nonexistent/homelab-state \
+    -e HL_CONFIG_REPO=/nonexistent/homelab-ctrl-config \
     "$image" >/dev/null || fail "docker run failed"
 
   for _ in $(seq 1 60); do

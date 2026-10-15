@@ -2,7 +2,9 @@
 # Required (no default): hlctrl_priv_version, hlctrl_priv_sha256, hlctrl_priv_uid,
 # hlctrl_priv_allowed_sources (the addresses and CIDR ranges the controller connects from,
 # written into each key's from=; e.g. the LAN plus the Tailnet, 100.64.0.0/10), and
-# hlctrl_priv_policy_toml unless hlctrl_priv_state_repo_url is set.
+# hlctrl_priv_policy_toml unless hlctrl_priv_config_repo_url is set. The variables of the
+# earlier layout (hlctrl_priv_state_repo_url, hlctrl_priv_state_git_credentials,
+# hlctrl_priv_state_dir) are refused: rename them to the hlctrl_priv_config_* ones.
 
 hlctrl_priv_url: >-
   https://git.example.org/api/packages/stonefish/generic/hlctrl-priv/{{ hlctrl_priv_version }}/hlctrl-priv-x86_64-unknown-linux-musl
@@ -17,18 +19,19 @@ hlctrl_priv_authorized_keys: []
 
 hlctrl_priv_binary_path: /usr/local/libexec/hlctrl-priv
 
-# When set, the policy is read from a root-owned clone of this repo (homelab-state) at
-# hlctrl_priv_state_dir, file config/nodes/<inventory_hostname>/policy.toml. The clone is
+# When set, the policy is read from a root-owned clone of this repo (homelab-ctrl-config)
+# at hlctrl_priv_config_dir, file nodes/<inventory_hostname>/policy.toml. The clone is
 # shallow (depth 1) and sparse (that directory only); the helper keeps it current when the
 # server requests policy.sync. /etc/hlctrl/policy.toml is then not installed. Empty keeps
 # the templated /etc/hlctrl/policy.toml.
-hlctrl_priv_state_repo_url: ""
-# git-credentials file (read-only token) the operator places on the node; never managed here.
+hlctrl_priv_config_repo_url: ""
+# git-credentials file (read-only token for the config repo) the operator places on the
+# node; never managed here.
 # The helper's policy.sync reads this exact path, so the value must stay at its default.
-hlctrl_priv_state_git_credentials: /root/.config/git/credentials-hlctrl-state
-hlctrl_priv_state_dir: /var/lib/hlctrl-state
+hlctrl_priv_config_git_credentials: /root/.config/git/credentials-hlctrl-config
+hlctrl_priv_config_dir: /var/lib/hlctrl-config
 
 # The policy file the helper reads; derived, not meant to be set.
 hlctrl_priv_policy_path: >-
-  {{ (hlctrl_priv_state_dir ~ '/config/nodes/' ~ inventory_hostname ~ '/policy.toml')
-     if hlctrl_priv_state_repo_url | length > 0 else '/etc/hlctrl/policy.toml' }}
+  {{ (hlctrl_priv_config_dir ~ '/nodes/' ~ inventory_hostname ~ '/policy.toml')
+     if hlctrl_priv_config_repo_url | length > 0 else '/etc/hlctrl/policy.toml' }}

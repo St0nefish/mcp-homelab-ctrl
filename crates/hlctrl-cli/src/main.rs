@@ -7,8 +7,10 @@
 //! runner once at startup then dispatches to the appropriate `hlctrl-core`
 //! function.
 //!
-//! The `homelab-state` clone (`HL_STATE_REPO`) is cloned/refreshed before
-//! every command; see `hlctrl state` and `hlctrl_core::state`.
+//! The `homelab-ctrl-config` clone (`HL_CONFIG_REPO`: inventory) and the
+//! `homelab-state` clone (`HL_STATE_REPO`: changelog) are cloned/refreshed
+//! before every command; see `hlctrl config`, `hlctrl state` and
+//! `hlctrl_core::state`.
 
 mod compose_ops;
 mod dataset_destroy;
@@ -275,11 +277,17 @@ enum Cmd {
         all_nodes: bool,
     },
 
-    /// Manage the local `homelab-state` clone that backs inventory and the
-    /// changelog.
+    /// Manage the local `homelab-state` clone that backs the changelog.
     State {
         #[command(subcommand)]
         subcommand: StateCmd,
+    },
+
+    /// Manage the local `homelab-ctrl-config` clone that backs the
+    /// inventory (read-only to every command).
+    Config {
+        #[command(subcommand)]
+        subcommand: ConfigCmd,
     },
 
     /// Changelog operations.
@@ -360,6 +368,14 @@ enum StateCmd {
 }
 
 #[derive(Debug, Subcommand)]
+enum ConfigCmd {
+    /// Clone or fast-forward the config repo now (ignores the 60s freshness window).
+    Sync,
+    /// Print the path of the config clone.
+    Path,
+}
+
+#[derive(Debug, Subcommand)]
 enum ChangelogCmd {
     /// List changelog entries (newest first).
     List {
@@ -423,6 +439,28 @@ enum ChangelogCmd {
 // Entry point
 // ---------------------------------------------------------------------------
 
+/// The error of a forced `hlctrl state|config sync`: the typed failure kept
+/// as the cause, under a message that says what a failed pull's kind means.
+fn sync_failed(repo: &str, e: hlctrl_core::state::SyncError) -> anyhow::Error {
+    use hlctrl_core::git::PullFailureKind;
+    let what = match e.pull_kind() {
+        None => format!("failed to sync the {repo} repo"),
+        Some(PullFailureKind::Unreachable) => {
+            format!("failed to sync the {repo} repo: its remote is unreachable; retry later")
+        }
+        Some(PullFailureKind::Diverged) => format!(
+            "failed to sync the {repo} repo: the local clone has diverged from its remote; \
+             reset it to the remote branch (`hlctrl {repo} path`)"
+        ),
+        Some(PullFailureKind::Locked) => format!(
+            "failed to sync the {repo} repo: a git lock file is present in the clone; \
+             remove it once no git runs there"
+        ),
+        Some(PullFailureKind::Other) => format!("failed to sync the {repo} repo: git failed"),
+    };
+    anyhow::Error::new(e).context(what)
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -430,23 +468,49 @@ async fn main() -> Result<()> {
 
     let cfg = Config::from_env().context("failed to load configuration from environment")?;
 
-    // `state` manages the clone itself; every other command first makes sure
-    // it exists and is reasonably current.
-    if let Cmd::State { subcommand } = &cli.command {
-        match subcommand {
-            StateCmd::Path => println!("{}", cfg.state_root.display()),
-            StateCmd::Sync => {
-                let outcome = hlctrl_core::state::sync(&cfg, true)
-                    .await
-                    .context("failed to sync the state repo")?;
-                emit(out, &outcome);
+    // `state` and `config` manage their clone themselves; every other
+    // command first makes sure both exist and are reasonably current — the
+    // config clone (inventory) first, then the state clone (changelog).
+    match &cli.command {
+        Cmd::State { subcommand } => {
+            match subcommand {
+                StateCmd::Path => println!("{}", cfg.state_root.display()),
+                StateCmd::Sync => {
+                    let outcome = hlctrl_core::state::sync(&cfg, true)
+                        .await
+                        .map_err(|e| sync_failed("state", e))?;
+                    emit(out, &outcome);
+                }
             }
+            return Ok(());
         }
-        return Ok(());
+        Cmd::Config { subcommand } => {
+            match subcommand {
+                ConfigCmd::Path => println!("{}", cfg.config_root.display()),
+                ConfigCmd::Sync => {
+                    let outcome = hlctrl_core::state::sync_config(&cfg, true)
+                        .await
+                        .map_err(|e| sync_failed("config", e))?;
+                    emit(out, &outcome);
+                }
+            }
+            return Ok(());
+        }
+        _ => {}
     }
-    if let hlctrl_core::state::SyncOutcome::Stale { reason } = hlctrl_core::state::sync(&cfg, false)
-        .await
-        .context("failed to sync the state repo")?
+    // The two clones are independent: refresh them concurrently, report in
+    // order (config first).
+    let (config_sync, state_sync) = tokio::join!(
+        hlctrl_core::state::sync_config(&cfg, false),
+        hlctrl_core::state::sync(&cfg, false),
+    );
+    if let hlctrl_core::state::SyncOutcome::Stale { reason } =
+        config_sync.context("failed to sync the config repo")?
+    {
+        eprintln!("warning: config repo not refreshed, using the local clone: {reason}");
+    }
+    if let hlctrl_core::state::SyncOutcome::Stale { reason } =
+        state_sync.context("failed to sync the state repo")?
     {
         eprintln!("warning: state repo not refreshed, using the local clone: {reason}");
     }
@@ -664,7 +728,7 @@ async fn main() -> Result<()> {
         }
 
         // Handled before the inventory loads, above.
-        Cmd::State { .. } => {}
+        Cmd::State { .. } | Cmd::Config { .. } => {}
 
         Cmd::Changelog { subcommand } => match subcommand {
             ChangelogCmd::List {

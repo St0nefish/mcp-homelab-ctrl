@@ -29,7 +29,7 @@ SystemCallArchitectures=native
 SystemCallFilter=@system-service @mount
 SystemCallFilter=~@clock @cpu-emulation @debug @module @obsolete @raw-io @reboot @swap
 SystemCallErrorNumber=EPERM
-# AF_INET/AF_INET6: policy.sync runs git fetch against the state repo.
+# AF_INET/AF_INET6: policy.sync runs git fetch against the config repo.
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 KillMode=control-group
 TimeoutStopSec=15s

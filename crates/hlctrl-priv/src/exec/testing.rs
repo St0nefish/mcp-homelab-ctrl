@@ -80,6 +80,52 @@ pub(crate) fn git_fixture(git: &str, dir: &std::path::Path, args: &[&str]) {
     );
 }
 
+/// Run `git <args>` in `dir` with `input` on stdin and return its stdout, for
+/// a test that inspects a fixture (a commit id, what `git credential` does
+/// with a helper). The environment is cleared but for a fixed `PATH`,
+/// `HOME=dir`, no system or global configuration and no prompt; panics with
+/// git's stderr on failure. Not an operation's child.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "a test fixture probe, not an operation's child"
+)]
+pub(crate) fn git_fixture_io(
+    git: &str,
+    dir: &std::path::Path,
+    args: &[&str],
+    input: &[u8],
+) -> Vec<u8> {
+    use std::io::Write as _;
+    use std::process::Stdio;
+    let mut child = std::process::Command::new(git)
+        .current_dir(dir)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", dir)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run git");
+    child
+        .stdin
+        .take()
+        .expect("stdin is piped")
+        .write_all(input)
+        .expect("write git's stdin");
+    let out = child.wait_with_output().expect("wait for git");
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out.stdout
+}
+
 /// A started child the test holds; dropping it kills the group and reaps.
 pub(crate) struct Held(Running);
 
