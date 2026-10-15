@@ -476,16 +476,19 @@ async fn main() -> Result<()> {
         }
         _ => {}
     }
+    // The two clones are independent: refresh them concurrently, report in
+    // order (config first).
+    let (config_sync, state_sync) = tokio::join!(
+        hlctrl_core::state::sync_config(&cfg, false),
+        hlctrl_core::state::sync(&cfg, false),
+    );
     if let hlctrl_core::state::SyncOutcome::Stale { reason } =
-        hlctrl_core::state::sync_config(&cfg, false)
-            .await
-            .context("failed to sync the config repo")?
+        config_sync.context("failed to sync the config repo")?
     {
         eprintln!("warning: config repo not refreshed, using the local clone: {reason}");
     }
-    if let hlctrl_core::state::SyncOutcome::Stale { reason } = hlctrl_core::state::sync(&cfg, false)
-        .await
-        .context("failed to sync the state repo")?
+    if let hlctrl_core::state::SyncOutcome::Stale { reason } =
+        state_sync.context("failed to sync the state repo")?
     {
         eprintln!("warning: state repo not refreshed, using the local clone: {reason}");
     }

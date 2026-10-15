@@ -23,8 +23,11 @@ fn hl_bin() -> &'static str {
     env!("CARGO_BIN_EXE_hlctrl")
 }
 
-/// Return the value of `HL_STATE_REPO`, or `None` if unset.
+/// Return the value of `HL_STATE_REPO`, or `None` if it or `HL_CONFIG_REPO` is
+/// unset. `hlctrl` inherits `HL_CONFIG_REPO`; without it the CLI would clone the
+/// real config repo over the network into the user's data directory.
 fn state_repo() -> Option<String> {
+    std::env::var("HL_CONFIG_REPO").ok()?;
     std::env::var("HL_STATE_REPO").ok()
 }
 

@@ -170,6 +170,8 @@ pub fn classify_pull_stderr(stderr: &str) -> PullFailureKind {
         || lower.contains("ssh: connect")
         || lower.contains("the remote end hung up unexpectedly")
         || lower.contains("timed out")
+        || lower.contains("connection reset")
+        || lower.contains("connection closed")
         || lower.contains("no route to host")
     {
         return PullFailureKind::Unreachable;
@@ -727,8 +729,10 @@ impl GitRepo {
 /// needs — [`clone_with_auth`](Self::clone_with_auth), [`pull`](Self::pull),
 /// [`head`](Self::head), [`diff_names`](Self::diff_names) — and no way to
 /// commit or push: there is no method that writes to its remote, and the
-/// wrapped [`GitRepo`] is private. The remote credential it carries is a
-/// read-only token; this type is the code-side half of that boundary.
+/// wrapped [`GitRepo`] is private. For the config clone the remote credential
+/// it carries is a read-only token and this type is the code-side half of that
+/// boundary; the type offers no write method whatever credential it is given
+/// (the server also wraps its state clone, whose token can push, to pull it).
 #[derive(Debug, Clone)]
 pub struct ReadOnlyClone(GitRepo);
 
@@ -1584,6 +1588,14 @@ mod tests {
                 Unreachable,
             ),
             ("fatal: the remote end hung up unexpectedly", Unreachable),
+            (
+                "kex_exchange_identification: read: Connection reset by peer",
+                Unreachable,
+            ),
+            (
+                "Connection closed by 10.0.0.1 port 222\nfatal: Could not read from remote repository.",
+                Unreachable,
+            ),
             (
                 "fatal: Unable to create '/srv/state/.git/index.lock': File exists.",
                 Locked,

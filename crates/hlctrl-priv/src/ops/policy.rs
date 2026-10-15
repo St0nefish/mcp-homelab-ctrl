@@ -667,14 +667,14 @@ fn find_clone(policy_path: &str) -> Result<String, SyncError> {
 
 /// The opened clone: the work tree (the children's cwd) and its `.git`
 /// directory (the sync's lock).
-struct StateClone {
+struct ConfigClone {
     tree: OwnedFd,
     git: OwnedFd,
 }
 
 /// Open the work tree, and check it, `.git` and `.git/config`: no symlink,
 /// the expected kind, owned by `owner`, not group- or other-writable.
-fn open_clone(path: &str, owner: u32) -> Result<StateClone, SyncError> {
+fn open_clone(path: &str, owner: u32) -> Result<ConfigClone, SyncError> {
     let unsafe_at = |p: String| move |problem| SyncError::CloneUnsafe { path: p, problem };
     let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY;
     let tree = fixed::open_nofollow(path, dir_flags)
@@ -690,13 +690,13 @@ fn open_clone(path: &str, owner: u32) -> Result<StateClone, SyncError> {
         .map_err(|e| open_problem(e, "regular file"))
         .and_then(|fd| trusted(fd, Kind::File, owner, 0o022))
         .map_err(unsafe_at(format!("{git_path}/config")))?;
-    Ok(StateClone { tree, git })
+    Ok(ConfigClone { tree, git })
 }
 
 /// An exclusive `flock` on the clone's `.git`, retried until `wait` has
 /// passed. Released when `clone` is dropped (its fds are `O_CLOEXEC`, so no
 /// git child holds it).
-fn lock_clone(clone: &StateClone, clone_path: &str, wait: Duration) -> Result<(), SyncError> {
+fn lock_clone(clone: &ConfigClone, clone_path: &str, wait: Duration) -> Result<(), SyncError> {
     let deadline = Instant::now() + wait;
     loop {
         match rustix::fs::flock(&clone.git, FlockOperation::NonBlockingLockExclusive) {
@@ -727,7 +727,7 @@ fn lock_clone(clone: &StateClone, clone_path: &str, wait: Duration) -> Result<()
 /// Refuse to run git in a clone that holds one of [`GIT_LOCK_FILES`] or the
 /// branch's ref lock: it was left by an interrupted git command.
 fn check_no_git_locks(
-    clone: &StateClone,
+    clone: &ConfigClone,
     clone_path: &str,
     branch: &BranchName,
 ) -> Result<(), SyncError> {
