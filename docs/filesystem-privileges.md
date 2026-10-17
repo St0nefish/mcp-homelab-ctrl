@@ -158,8 +158,12 @@ What the helper refuses, leaving the work tree and the live policy as they were:
   `.git` or `.git/config` that is a symlink, not root-owned or group- or other-writable
   (`denied`, rule `config_clone`);
 - a missing credentials file (`unavailable`, feature `config_credentials`), or one that is
-  a symlink, not a root-owned regular file, or grants anything to group or other (`denied`,
-  rule `config_credentials`).
+  not a root-owned regular file or grants anything to group or other (`denied`, rule
+  `config_credentials`). The path may be a symlink (agenix installs secrets as one): the
+  checks then apply to the file it resolves to, every directory above that file must be
+  root-owned and not group- or other-writable, and git is given the resolved path. A link
+  to a file or directory that fails any of these is refused the same way, and a dangling
+  link is a missing file.
 
 **The controller holds no write credential for the config repo.** Validation is a syntax
 and host check, not an authorization check: a node applies any valid policy that reaches its

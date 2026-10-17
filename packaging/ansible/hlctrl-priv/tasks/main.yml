@@ -143,6 +143,7 @@
     - name: Look up the config repo credentials
       ansible.builtin.stat:
         path: "{{ hlctrl_priv_config_git_credentials }}"
+        follow: true
       register: hlctrl_priv_config_creds
 
     - name: Require the config repo credentials
