@@ -27,7 +27,8 @@ root-owned clone of `homelab-ctrl-config` (`ansible/hlctrl-priv/README.md`, Conf
 
 A NixOS node does not take `homelab-ctrl-config` as a flake input: the key is copied into the
 host's configuration, and the helper reads the policy at run time from a root-owned clone of
-`homelab-ctrl-config` (`policyPath`, below), which the module does not manage.
+`homelab-ctrl-config` (`policyPath`, below), which the helper creates itself when the module
+is given `configRepoUrl`.
 
 ## NixOS
 
@@ -70,6 +71,14 @@ The policy comes from exactly one of two options; the module asserts that one is
   to `uid`. The helper refuses the policy otherwise. The module adds `git` to
   `environment.systemPackages`: the helper's `policy.sync` runs
   `/run/current-system/sw/bin/git` in that clone.
+- `configRepoUrl` (with `policyPath`): an `https://`, `ssh://` or `file://` URL of the config
+  repo, set as `Environment=HLCTRL_CONFIG_URL=<url>`. With it the helper creates the clone
+  itself on the first `policy.sync` (shallow, sparse to `nodes/<host>/`, root-owned, 0755), so
+  the node needs no clone step: the operator provides the URL and the git credentials file
+  `/root/.config/git/credentials-hlctrl-config` (an agenix or sops-nix symlink is accepted).
+  `configDir` (`HLCTRL_CONFIG_DIR`, default `/var/lib/hlctrl-config`) moves the clone;
+  `policyPath` must then be `<configDir>/nodes/<host>/policy.toml`, since the host is read
+  from it. An existing clone is never touched.
 - `policy`: the policy as a Nix attrset, rendered to `/etc/hlctrl/policy.toml` (root-owned
   regular file, 0444, `peer_uid` set from `uid`) and validated with `hlctrl-priv
   check-policy` at build time, so an invalid policy fails the build.
@@ -100,6 +109,8 @@ in
     # A copy of hlctrl_key.pub from homelab-ctrl-config, committed beside the module.
     authorizedKeys = [ (lib.removeSuffix "\n" (builtins.readFile ./hlctrl-controller.pub)) ];
     policyPath = "/var/lib/hlctrl-config/nodes/${host}/policy.toml";
+    # The helper clones the config repo itself on its first policy.sync.
+    configRepoUrl = "https://github.com/St0nefish/mcp-homelab-ctrl-config.git";
     # Root's registry auth: an agenix secret holding the docker config.json, e.g.
     #   age.secrets.hlctrl-docker-config.file = inputs.nix-secrets + "/delta/hlctrl-docker-config.age";
     # registryAuthFile = config.age.secrets.hlctrl-docker-config.path;

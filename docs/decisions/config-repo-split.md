@@ -178,9 +178,9 @@ sha256sum "$(hlctrl config path)/nodes/<node>/policy.toml"   # … must equal th
 ```
 
 Then the remaining nodes (`--limit` dropped). NixOS nodes: change `policyPath`
-to `/var/lib/hlctrl-config/nodes/<host>/policy.toml`, clone the config repo
-there (root-owned, sparse to `/nodes/<host>/`) before switching, and place the
-credentials file from step 3.
+to `/var/lib/hlctrl-config/nodes/<host>/policy.toml`, set `configRepoUrl` so the
+helper clones the config repo itself (root-owned, sparse to `/nodes/<host>/`) on
+its first `policy.sync`, and place the credentials file from step 3.
 
 ## 7. Server
 
