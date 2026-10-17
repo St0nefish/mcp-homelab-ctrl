@@ -370,7 +370,9 @@ labeled; concurrency `pr-<n>`), three jobs:
 
 - **`ci-fast`** — always runs: YAML lint, actionlint (pinned, checksum-verified,
   no suppressions), `shellcheck -x .gitea/scripts`, the Rust-version pin check
-  and the workspace version rules (`check-workspace-version.sh`). When a code
+  the workspace version rules (`check-workspace-version.sh`) and the flake's
+  eval-only `module-policy-modes` check (`docker/dev/nix-check.sh`, a pinned
+  `nixos/nix` container; `flake.nix` is not a code path). When a code
   path changed (`.gitea/scripts/code-paths.sh`: `crates/`, `docker/`,
   `integration/`, `packaging/`, `.cargo/`, `.gitea/{workflows,scripts}/`,
   `Cargo.toml`/`Cargo.lock` beyond the workspace's own version,

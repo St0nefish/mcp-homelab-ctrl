@@ -3,8 +3,8 @@ name: CI
 # pr-manual-release, PR half (KB dev/tools/merge-train-pattern.md, "Gitea mechanics").
 # One workflow, three jobs, per PR:
 #
-#   ci-fast  always runs, never skipped: workflow/script lint and the workspace version
-#            rules always; fmt, clippy, unit tests, a compile of every test target and
+#   ci-fast  always runs, never skipped: workflow/script lint, the workspace version
+#            rules and the flake's eval-only module check always; fmt, clippy, unit tests, a compile of every test target and
 #            `cargo publish --workspace --dry-run` when a code path changed
 #            (.gitea/scripts/code-paths.sh)
 #   ci-slow  needs ci-fast and runs even when it failed, so it FAILS rather than skips
@@ -115,6 +115,13 @@ jobs:
           tar -xzf "${tmp}/${archive}" -C "${tmp}" actionlint
           "${tmp}/actionlint" -version
           "${tmp}/actionlint" -config-file .gitea/actionlint.yaml .gitea/workflows/*.y*ml
+
+      # flake.nix is not a code path, so this runs on every PR. Eval only (the NixOS module's
+      # assertions and policy modes; nothing is built beyond a trivial derivation), in a
+      # pinned nixos/nix container on the runner's docker daemon; the /nix volume stays warm.
+      - name: Flake module checks
+        timeout-minutes: 10
+        run: docker/dev/nix-check.sh module-policy-modes
 
       - name: Detect code changes
         id: changes
