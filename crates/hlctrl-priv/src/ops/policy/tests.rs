@@ -323,6 +323,11 @@ fn a_symlink_to_credentials_that_fail_the_checks_is_refused() {
     let h = HelperError::from(e);
     assert_eq!(h.kind, ErrorKind::Denied);
     assert_eq!(h.data["rule"], "config_credentials");
+    // The wire names the file that failed, not the link.
+    assert_eq!(
+        h.data["target"],
+        std::fs::canonicalize(&secret).unwrap().to_str().unwrap()
+    );
     chmod(&secret, 0o600);
 
     // The target, and the directories above it, belong to someone else.
@@ -373,6 +378,56 @@ fn a_symlink_to_credentials_that_fail_the_checks_is_refused() {
     );
     chmod(&fx.path("store"), 0o700);
     assert!(check_credentials(&cfg.credentials, GIT, own_uid(), &cfg.credentials_anchor).is_ok());
+}
+
+#[test]
+fn a_failure_after_the_credentials_moved_is_retried_with_the_new_target() {
+    let Some(fx) = Fx::new() else { return };
+    let old = secret_in(&fx, "gen1");
+    let new = secret_in(&fx, "gen2");
+    link_creds(&fx, &new);
+    let cfg = fx.config();
+    let stale = || {
+        let real = std::fs::canonicalize(&old).unwrap();
+        CredentialHelper::for_file(GIT, real.to_str().unwrap()).unwrap()
+    };
+    let current = std::fs::canonicalize(&new).unwrap();
+    let current = CredentialHelper::for_file(GIT, current.to_str().unwrap()).unwrap();
+    let boom = || SyncError::NotAClone {
+        policy: String::new(),
+    };
+
+    // The old generation fails, the new one works: one retry, and the
+    // helper is replaced for the steps that follow.
+    let mut helper = stale();
+    let calls = std::cell::Cell::new(0);
+    let out = with_current_credentials(&cfg, GIT, &mut helper, |h| {
+        calls.set(calls.get() + 1);
+        if *h == current { Ok(7) } else { Err(boom()) }
+    });
+    assert_eq!(out.unwrap(), 7);
+    assert_eq!(calls.get(), 2);
+    assert_eq!(helper, current);
+
+    // Credentials that did not move: the first failure stands, no retry.
+    let mut helper = current.clone();
+    calls.set(0);
+    let e = with_current_credentials::<()>(&cfg, GIT, &mut helper, |_| {
+        calls.set(calls.get() + 1);
+        Err(boom())
+    })
+    .unwrap_err();
+    assert!(matches!(e, SyncError::NotAClone { .. }), "{e}");
+    assert_eq!(calls.get(), 1);
+
+    // Credentials that now fail the checks: that error is the one reported.
+    let mut helper = stale();
+    chmod(&new, 0o644);
+    let e = with_current_credentials::<()>(&cfg, GIT, &mut helper, |_| Err(boom())).unwrap_err();
+    assert!(
+        matches!(e, SyncError::CredentialsTargetUnsafe { .. }),
+        "{e}"
+    );
 }
 
 #[test]

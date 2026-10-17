@@ -180,8 +180,10 @@ What the helper refuses, leaving the work tree and the live policy as they were:
   `config_credentials`). The path may be a symlink (agenix installs secrets as one): the
   checks then apply to the file it resolves to, every directory above that file must be
   root-owned and not group- or other-writable, and git is given the resolved path. A link
-  to a file or directory that fails any of these is refused the same way, and a dangling
-  link is a missing file.
+  to a file or directory that fails any of these is refused the same way (the error's
+  `target` is the file or directory that failed), and a dangling link is a missing file. If
+  the fetch fails and the link now resolves elsewhere (a secrets manager switched
+  generations mid-sync), the fetch is run once more with the new target.
 
 **The controller holds no write credential for the config repo.** Validation is a syntax
 and host check, not an authorization check: a node applies any valid policy that reaches its

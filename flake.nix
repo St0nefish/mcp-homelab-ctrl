@@ -225,6 +225,15 @@
                 message = "services.hlctrl-priv.configRepoUrl needs policyPath (the clone holds the policy file).";
               }
               {
+                # The helper takes the host from the policy path and refuses a
+                # first clone, or an existing clone elsewhere, when it is not here.
+                assertion = cfg.configRepoUrl == null || cfg.policyPath == null
+                  || builtins.match
+                    "${lib.escapeRegex (if cfg.configDir != null then cfg.configDir else "/var/lib/hlctrl-config")}/nodes/[A-Za-z0-9_-][A-Za-z0-9._-]*/policy[.]toml"
+                    cfg.policyPath != null;
+                message = "services.hlctrl-priv.policyPath must be <configDir>/nodes/<host>/policy.toml (configDir defaults to /var/lib/hlctrl-config) when configRepoUrl is set.";
+              }
+              {
                 assertion = (cfg.configRepoUrl == null && cfg.configDir == null)
                   || lib.hasInfix "HLCTRL_CONFIG_" serviceText;
                 message = "services.hlctrl-priv: could not add HLCTRL_CONFIG_* to hlctrl-priv@.service.";
@@ -330,6 +339,14 @@
                 failed (eval { policy = { version = 1; }; configRepoUrl = url; }) != [ ];
               "bad configRepoUrl: refused" =
                 failed (eval { policyPath = path; configRepoUrl = "git@example.org:me/r.git"; }) != [ ];
+              "bootstrap: default configDir accepted" =
+                failed (eval { policyPath = path; configRepoUrl = url; }) == [ ];
+              "bootstrap: policyPath outside configDir: refused" =
+                failed (eval { policyPath = path; configRepoUrl = url; configDir = "/srv/cfg"; }) != [ ];
+              "bootstrap: policyPath not under nodes/<host>: refused" =
+                failed (eval { policyPath = "/var/lib/hlctrl-config/policy.toml"; configRepoUrl = url; }) != [ ];
+              "bootstrap: custom configDir accepted" =
+                failed (eval { policyPath = "/srv/cfg/nodes/a.b/policy.toml"; configRepoUrl = url; configDir = "/srv/cfg"; }) == [ ];
               "no bootstrap: no HLCTRL_CONFIG_" = !(lib.hasInfix "HLCTRL_CONFIG_"
                 atPath.systemd.units."hlctrl-priv@.service".text);
               "policy: no assertion fails" = failed inline == [ ];
