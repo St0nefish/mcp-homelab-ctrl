@@ -80,8 +80,9 @@ pub fn read_regular(path: &str, what: &'static str, max: u64) -> Result<Vec<u8>,
 /// symlinks: the candidate lists name `/run/current-system/sw/bin/*` on
 /// NixOS, which is a symlink chain into `/nix/store` by design. What the
 /// chain reaches is then named by [`fd_real_path`] and checked component by
-/// component with [`lstat`]. `path` is only ever a `&'static str` from
-/// `exec::program`'s candidate table, or a test fixture.
+/// component with [`lstat`]. `path` is a `&'static str` from
+/// `exec::program`'s candidate table, a test fixture, or the credentials
+/// symlink of `policy.sync`, whose resolution is checked the same way.
 pub fn open_program_candidate(path: &str) -> Result<OwnedFd, Errno> {
     rustix::fs::open(
         path,
@@ -91,7 +92,8 @@ pub fn open_program_candidate(path: &str) -> Result<OwnedFd, Errno> {
 }
 
 /// The kernel's name for the inode `fd` holds: `readlink(/proc/self/fd/N)`.
-/// Used only to canonicalize a program candidate (§6.5).
+/// Used to canonicalize a program candidate (§6.5) and the credentials
+/// symlink of `policy.sync`.
 pub fn fd_real_path(fd: &impl AsFd) -> Result<std::ffi::OsString, Errno> {
     use std::os::unix::ffi::OsStringExt as _;
     rustix::fs::readlink(proc_fd_path(fd), Vec::new())

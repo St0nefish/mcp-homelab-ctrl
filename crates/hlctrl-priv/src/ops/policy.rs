@@ -19,7 +19,10 @@
 //!    the policy's owner (root) and not group- or other-writable, because git
 //!    acts on what that configuration says;
 //! 2. the credentials file must be a regular file owned by root, with no
-//!    group or other permission bits;
+//!    group or other permission bits. It may be a symlink (agenix installs
+//!    secrets that way) only if the path it resolves to passes the same
+//!    checks and every directory above that target is owned by root and not
+//!    group- or other-writable; git is then given the resolved path;
 //! 3. take an exclusive `flock` on `.git`, held until the sync returns: one
 //!    sync of a clone at a time, across every `serve` process. A sync that
 //!    cannot take it within [`SYNC_LOCK_WAIT`] fails as `locked`;
@@ -119,6 +122,10 @@ pub struct SyncConfig {
     pub check: CheckOpts,
     /// The credentials file: [`CONFIG_CREDENTIALS_PATH`] in production.
     pub credentials: String,
+    /// The topmost directory whose ownership and mode are checked when
+    /// `credentials` is a symlink: `/` in production, so every directory
+    /// above the resolved target is checked.
+    pub credentials_anchor: String,
     pub programs: Arc<Programs>,
     /// How long to wait for another sync of the clone: [`SYNC_LOCK_WAIT`].
     pub lock_wait: Duration,
@@ -131,6 +138,7 @@ impl SyncConfig {
             load,
             check: CheckOpts::default(),
             credentials: CONFIG_CREDENTIALS_PATH.to_string(),
+            credentials_anchor: "/".to_string(),
             programs,
             lock_wait: SYNC_LOCK_WAIT,
         }
@@ -337,6 +345,14 @@ pub enum SyncError {
     CredentialsMissing { path: String },
     #[error("config clone credentials {path} {problem}")]
     CredentialsUnsafe { path: String, problem: Problem },
+    /// The credentials are a symlink and `target`, what it resolves to or a
+    /// directory above it, fails the checks.
+    #[error("config clone credentials {path} resolve to {target}, which {problem}")]
+    CredentialsTargetUnsafe {
+        path: String,
+        target: String,
+        problem: Problem,
+    },
     /// Another sync of the clone held its lock for the whole wait.
     #[error("config clone {path}: another policy.sync is running")]
     Busy { path: String },
@@ -442,8 +458,14 @@ impl From<SyncError> for HelperError {
             SyncError::CredentialsUnsafe {
                 problem: Problem::Syscall { syscall: s, errno },
                 path,
+            }
+            | SyncError::CredentialsTargetUnsafe {
+                problem: Problem::Syscall { syscall: s, errno },
+                path,
+                ..
             } => syscall(s, errno).with("target", path),
-            SyncError::CredentialsUnsafe { path, .. } => {
+            SyncError::CredentialsUnsafe { path, .. }
+            | SyncError::CredentialsTargetUnsafe { path, .. } => {
                 super::denied("config_credentials", &path, message)
             }
             SyncError::Busy { path } => HelperError::new(ErrorKind::Locked, message)
@@ -515,7 +537,7 @@ pub fn sync(cfg: &SyncConfig, current_peer_uid: u32) -> Result<PolicySyncResult,
     let clone_path = find_clone(&cfg.load.policy_path)?;
     let clone = open_clone(&clone_path, owner)?;
     let git = cfg.programs.get(Program::Git)?;
-    let helper = check_credentials(&cfg.credentials, git.path(), owner)?;
+    let helper = check_credentials(&cfg.credentials, git.path(), owner, &cfg.credentials_anchor)?;
 
     // Held until this function returns: one sync of the clone at a time.
     lock_clone(&clone, &clone_path, cfg.lock_wait)?;
@@ -759,23 +781,53 @@ fn check_no_git_locks(
     Ok(())
 }
 
-/// The credentials: a plain absolute path to a regular file, no symlink,
-/// owned by `owner`, with no group or other permission bit. Returns the
-/// get-only helper that reads it with the git at `git`.
-fn check_credentials(path: &str, git: &str, owner: u32) -> Result<CredentialHelper, SyncError> {
-    let refuse = |problem| SyncError::CredentialsUnsafe {
-        path: path.to_string(),
-        problem,
-    };
+/// The credentials: a plain absolute path to a regular file owned by
+/// `owner`, with no group or other permission bit. If `path` is a symlink it
+/// is resolved first ([`resolve_credentials_link`]) and the checks apply to
+/// what it resolves to; the returned get-only helper, which reads the file
+/// with the git at `git`, names that resolved path, never the link.
+fn check_credentials(
+    path: &str,
+    git: &str,
+    owner: u32,
+    anchor: &str,
+) -> Result<CredentialHelper, SyncError> {
     if !is_plain_path(path) {
-        return Err(refuse(Problem::NotAPlainPath));
+        return Err(SyncError::CredentialsUnsafe {
+            path: path.to_string(),
+            problem: Problem::NotAPlainPath,
+        });
     }
-    let helper =
-        CredentialHelper::for_file(git, path).map_err(|problem| SyncError::CredentialsUnsafe {
+    let resolved = match fixed::lstat(path) {
+        Ok(st) if kind_of(st.st_mode) == Kind::Symlink => {
+            resolve_credentials_link(path, owner, anchor)?
+        }
+        // Absent or unreadable: the open below reports it.
+        _ => path.to_string(),
+    };
+    let target = resolved.as_str();
+    // A problem with the file itself, named by its link when there is one.
+    let refuse = |problem| {
+        if target == path {
+            SyncError::CredentialsUnsafe {
+                path: path.to_string(),
+                problem,
+            }
+        } else {
+            SyncError::CredentialsTargetUnsafe {
+                path: path.to_string(),
+                target: target.to_string(),
+                problem,
+            }
+        }
+    };
+    let helper = CredentialHelper::for_file(git, target).map_err(|problem| {
+        SyncError::CredentialsUnsafe {
             path: git.to_string(),
             problem,
-        })?;
-    let fd = match fixed::open_nofollow(path, OFlags::RDONLY) {
+        }
+    })?;
+    let fd = match fixed::open_nofollow(target, OFlags::RDONLY) {
         Ok(fd) => fd,
         Err(Errno::NOENT) => {
             return Err(SyncError::CredentialsMissing {
@@ -786,6 +838,69 @@ fn check_credentials(path: &str, git: &str, owner: u32) -> Result<CredentialHelp
     };
     trusted(fd, Kind::File, owner, 0o077).map_err(refuse)?;
     Ok(helper)
+}
+
+/// What the symlink `path` resolves to, if the target and every directory
+/// above it at or below `anchor` is owned by `owner` and not group- or
+/// other-writable: nobody but `owner` can then swap the target or a
+/// directory on the way to it. The kernel's own resolution names the
+/// result, so it has no symlink component left and the open that follows
+/// needs no further walk. The target file's own kind, owner and mode are
+/// checked by the caller on the fd it opens.
+fn resolve_credentials_link(path: &str, owner: u32, anchor: &str) -> Result<String, SyncError> {
+    let unsafe_at = |target: &str, problem| SyncError::CredentialsTargetUnsafe {
+        path: path.to_string(),
+        target: target.to_string(),
+        problem,
+    };
+    let fd = match fixed::open_program_candidate(path) {
+        Ok(fd) => fd,
+        // A dangling link.
+        Err(Errno::NOENT) => {
+            return Err(SyncError::CredentialsMissing {
+                path: path.to_string(),
+            });
+        }
+        Err(errno) => {
+            return Err(SyncError::CredentialsUnsafe {
+                path: path.to_string(),
+                problem: Problem::Syscall {
+                    syscall: "open",
+                    errno,
+                },
+            });
+        }
+    };
+    let real = fixed::fd_real_path(&fd).map_err(|errno| SyncError::CredentialsUnsafe {
+        path: path.to_string(),
+        problem: Problem::Syscall {
+            syscall: "readlink",
+            errno,
+        },
+    })?;
+    let real = real
+        .into_string()
+        .map_err(|raw| unsafe_at(&raw.to_string_lossy(), Problem::NotAPlainPath))?;
+    if !is_plain_path(&real) {
+        return Err(unsafe_at(&real, Problem::NotAPlainPath));
+    }
+    let dirs = policy_ancestors(&real).map_err(|_| unsafe_at(&real, Problem::NotAPlainPath))?;
+    for dir in dirs.iter().filter(|d| within(d, anchor)) {
+        fixed::open_nofollow(dir, OFlags::RDONLY | OFlags::DIRECTORY)
+            .map_err(|e| open_problem(e, "directory"))
+            .and_then(|fd| trusted(fd, Kind::Dir, owner, 0o022))
+            .map_err(|problem| unsafe_at(dir, problem))?;
+    }
+    Ok(real)
+}
+
+/// Whether the normalized absolute `dir` is `anchor` or below it.
+fn within(dir: &str, anchor: &str) -> bool {
+    anchor == "/"
+        || dir == anchor
+        || dir
+            .strip_prefix(anchor)
+            .is_some_and(|rest| rest.starts_with('/'))
 }
 
 /// `name` directly in `dir`, without following a symlink.

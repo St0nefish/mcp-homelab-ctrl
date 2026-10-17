@@ -111,6 +111,12 @@ impl Fx {
                 skip_host: true,
             },
             credentials: self.path("creds").to_str().unwrap().to_string(),
+            // Canonical: the resolved target is named by the kernel.
+            credentials_anchor: std::fs::canonicalize(self.dir.path())
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_string(),
             programs: Arc::new(Programs::for_tests(
                 Platform::Debian,
                 &[(Program::Git, GIT)],
@@ -236,6 +242,146 @@ fn credentials_must_exist_and_grant_nothing_to_group_or_other() {
     assert_eq!(fx.on_disk(), GOOD);
 }
 
+/// Replace the fixture's credentials with a symlink to `target`.
+fn link_creds(fx: &Fx, target: &Path) {
+    std::fs::remove_file(fx.path("creds")).unwrap();
+    std::os::unix::fs::symlink(target, fx.path("creds")).unwrap();
+}
+
+/// A `0600` credentials file in a fresh `0700` directory `name` of the
+/// fixture; returns its path.
+fn secret_in(fx: &Fx, name: &str) -> PathBuf {
+    std::fs::create_dir(fx.path(name)).unwrap();
+    chmod(&fx.path(name), 0o700);
+    let file = fx.path(name).join("secret");
+    std::fs::write(&file, b"").unwrap();
+    chmod(&file, 0o600);
+    file
+}
+
+#[test]
+fn a_symlinked_credentials_file_is_read_through_its_resolved_target() {
+    let Some(fx) = Fx::new() else { return };
+    fx.commit(GOOD2);
+    let secret = secret_in(&fx, "store");
+    link_creds(&fx, &secret);
+    let cfg = fx.config();
+    let real = std::fs::canonicalize(&secret).unwrap();
+    let helper =
+        check_credentials(&cfg.credentials, GIT, own_uid(), &cfg.credentials_anchor).unwrap();
+    // git reads the path that was checked, not the link.
+    assert_eq!(
+        helper,
+        CredentialHelper::for_file(GIT, real.to_str().unwrap()).unwrap()
+    );
+    assert_eq!(sync(&cfg, UID).unwrap().digest, digest(GOOD2));
+}
+
+#[test]
+fn a_chain_of_symlinks_resolves_to_the_final_target() {
+    let Some(fx) = Fx::new() else { return };
+    let secret = secret_in(&fx, "store");
+    let hop = fx.path("store/hop");
+    std::os::unix::fs::symlink(&secret, &hop).unwrap();
+    link_creds(&fx, &hop);
+    let cfg = fx.config();
+    let helper =
+        check_credentials(&cfg.credentials, GIT, own_uid(), &cfg.credentials_anchor).unwrap();
+    let real = std::fs::canonicalize(&secret).unwrap();
+    assert_eq!(
+        helper,
+        CredentialHelper::for_file(GIT, real.to_str().unwrap()).unwrap()
+    );
+}
+
+#[test]
+fn a_symlink_to_credentials_that_fail_the_checks_is_refused() {
+    let Some(fx) = Fx::new() else { return };
+    let secret = secret_in(&fx, "store");
+    link_creds(&fx, &secret);
+    let cfg = fx.config();
+    let check = |owner| {
+        check_credentials(&cfg.credentials, GIT, owner, &cfg.credentials_anchor).unwrap_err()
+    };
+
+    // The target grants group or other something.
+    chmod(&secret, 0o644);
+    let e = check(own_uid());
+    assert!(
+        matches!(
+            e,
+            SyncError::CredentialsTargetUnsafe {
+                problem: Problem::Accessible { .. },
+                ..
+            }
+        ),
+        "{e}"
+    );
+    let h = HelperError::from(e);
+    assert_eq!(h.kind, ErrorKind::Denied);
+    assert_eq!(h.data["rule"], "config_credentials");
+    chmod(&secret, 0o600);
+
+    // The target, and the directories above it, belong to someone else.
+    let e = check(own_uid() + 1);
+    assert!(
+        matches!(
+            e,
+            SyncError::CredentialsTargetUnsafe {
+                problem: Problem::WrongOwner { .. },
+                ..
+            }
+        ),
+        "{e}"
+    );
+
+    // The directory holding the target can be written by group or other.
+    chmod(&fx.path("store"), 0o770);
+    let e = check(own_uid());
+    assert!(
+        matches!(
+            e,
+            SyncError::CredentialsTargetUnsafe {
+                problem: Problem::Writable { .. },
+                ..
+            }
+        ),
+        "{e}"
+    );
+    chmod(&fx.path("store"), 0o700);
+
+    // So can a directory further up, down to the anchor.
+    std::fs::create_dir(fx.path("store/inner")).unwrap();
+    let inner = fx.path("store/inner/secret");
+    std::fs::write(&inner, b"").unwrap();
+    chmod(&inner, 0o600);
+    link_creds(&fx, &inner);
+    chmod(&fx.path("store"), 0o707);
+    let e = check(own_uid());
+    assert!(
+        matches!(
+            e,
+            SyncError::CredentialsTargetUnsafe {
+                problem: Problem::Writable { .. },
+                ..
+            }
+        ),
+        "{e}"
+    );
+    chmod(&fx.path("store"), 0o700);
+    assert!(check_credentials(&cfg.credentials, GIT, own_uid(), &cfg.credentials_anchor).is_ok());
+}
+
+#[test]
+fn a_dangling_credentials_symlink_is_missing_credentials() {
+    let Some(fx) = Fx::new() else { return };
+    link_creds(&fx, &fx.path("nowhere"));
+    let cfg = fx.config();
+    let e = sync(&cfg, UID).unwrap_err();
+    assert!(matches!(e, SyncError::CredentialsMissing { .. }), "{e}");
+    assert_eq!(HelperError::from(e).kind, ErrorKind::Unavailable);
+}
+
 #[test]
 fn credentials_owned_by_another_uid_are_refused() {
     let Some(fx) = Fx::new() else { return };
@@ -254,7 +400,13 @@ fn credentials_owned_by_another_uid_are_refused() {
         ),
         "{e}"
     );
-    let e = check_credentials(&cfg.credentials, GIT, own_uid() + 1).unwrap_err();
+    let e = check_credentials(
+        &cfg.credentials,
+        GIT,
+        own_uid() + 1,
+        &cfg.credentials_anchor,
+    )
+    .unwrap_err();
     assert!(
         matches!(
             e,
@@ -422,7 +574,7 @@ fn a_credentials_path_the_shell_would_read_otherwise_is_refused() {
             "{bad:?}"
         );
         assert!(matches!(
-            check_credentials(bad, GIT, own_uid()),
+            check_credentials(bad, GIT, own_uid(), "/"),
             Err(SyncError::CredentialsUnsafe {
                 problem: Problem::NotAPlainPath,
                 ..
