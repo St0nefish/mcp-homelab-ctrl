@@ -97,6 +97,16 @@ docker/dev/run.sh cargo test -p hlctrl-mcp    # any command
 docker/dev/run.sh --shell                     # interactive shell
 ```
 
+`flake.nix` (NixOS module, `hlctrl-priv` package, checks) is validated without a
+host Nix install by `docker/dev/nix-check.sh`, which runs the flake's checks in a
+pinned `nixos/nix` container (same approach as nix-config's `tools/check.sh`).
+`git add` new files first; flakes only see tracked files:
+
+```bash
+docker/dev/nix-check.sh                      # nix flake check (builds hlctrl-priv)
+docker/dev/nix-check.sh module-policy-modes  # one check; this one is eval-only
+```
+
 VM-backed integration tests are `#[ignore]`d and require a live QEMU VM (see
 `integration/README.md`). CI runs them in `ci-slow` on every PR that touches a
 code path, on the PR merged onto master (`.gitea/scripts/vm-suite.sh`). Locally (needs
@@ -360,7 +370,9 @@ labeled; concurrency `pr-<n>`), three jobs:
 
 - **`ci-fast`** — always runs: YAML lint, actionlint (pinned, checksum-verified,
   no suppressions), `shellcheck -x .gitea/scripts`, the Rust-version pin check
-  and the workspace version rules (`check-workspace-version.sh`). When a code
+  the workspace version rules (`check-workspace-version.sh`) and the flake's
+  eval-only `module-policy-modes` check (`docker/dev/nix-check.sh`, a pinned
+  `nixos/nix` container; `flake.nix` is not a code path). When a code
   path changed (`.gitea/scripts/code-paths.sh`: `crates/`, `docker/`,
   `integration/`, `packaging/`, `.cargo/`, `.gitea/{workflows,scripts}/`,
   `Cargo.toml`/`Cargo.lock` beyond the workspace's own version,
