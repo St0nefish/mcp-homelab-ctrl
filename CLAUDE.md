@@ -97,6 +97,16 @@ docker/dev/run.sh cargo test -p hlctrl-mcp    # any command
 docker/dev/run.sh --shell                     # interactive shell
 ```
 
+`flake.nix` (NixOS module, `hlctrl-priv` package, checks) is validated without a
+host Nix install by `docker/dev/nix-check.sh`, which runs the flake's checks in a
+pinned `nixos/nix` container (same approach as nix-config's `tools/check.sh`).
+`git add` new files first; flakes only see tracked files:
+
+```bash
+docker/dev/nix-check.sh                      # nix flake check (builds hlctrl-priv)
+docker/dev/nix-check.sh module-policy-modes  # one check; this one is eval-only
+```
+
 VM-backed integration tests are `#[ignore]`d and require a live QEMU VM (see
 `integration/README.md`). CI runs them in `ci-slow` on every PR that touches a
 code path, on the PR merged onto master (`.gitea/scripts/vm-suite.sh`). Locally (needs
