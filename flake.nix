@@ -66,11 +66,21 @@
           # Nothing that systemd would treat as a specifier, quote or separator.
           isPlainPath = p: builtins.match "/[A-Za-z0-9._@+/-]+" p != null;
           policyPathLine = "Environment=HLCTRL_POLICY_PATH=${cfg.policyPath}";
+          configRepoUrlLine = "Environment=HLCTRL_CONFIG_URL=${cfg.configRepoUrl}";
+          configDirLine = "Environment=HLCTRL_CONFIG_DIR=${cfg.configDir}";
+          # A URL helper-side `RepoUrl` accepts, without what systemd would
+          # treat as a specifier, quote or separator.
+          isRepoUrl = u: builtins.match "(https|ssh|file)://[A-Za-z0-9._@+:/-]+" u != null;
+          envLines =
+            lib.optional (cfg.policyPath != null) policyPathLine
+            ++ lib.optional (cfg.configRepoUrl != null) configRepoUrlLine
+            ++ lib.optional (cfg.configDir != null) configDirLine;
           serviceText = builtins.replaceStrings
             ([ "/usr/local/libexec/hlctrl-priv" ]
-              ++ lib.optional (cfg.policyPath != null) "[Service]\n")
+              ++ lib.optional (envLines != [ ]) "[Service]\n")
             ([ "${cfg.package}/bin/hlctrl-priv" ]
-              ++ lib.optional (cfg.policyPath != null) "[Service]\n${policyPathLine}\n")
+              ++ lib.optional (envLines != [ ])
+                "[Service]\n${lib.concatStringsSep "\n" envLines}\n")
             (readUnit "hlctrl-priv@.service");
         in
         {
@@ -133,6 +143,32 @@
               '';
             };
 
+            configRepoUrl = lib.mkOption {
+              type = lib.types.nullOr lib.types.str;
+              default = null;
+              example = "https://git.example.org/me/homelab-ctrl-config.git";
+              description = ''
+                URL (https://, ssh:// or file://) of the config repo, set as
+                HLCTRL_CONFIG_URL on the service. When set and no clone exists, the
+                helper's `policy.sync` clones the repo itself (shallow, sparse to
+                `nodes/<host>/`, root-owned) into `configDir`, using the git
+                credentials file /root/.config/git/credentials-hlctrl-config, which the
+                operator provisions (agenix and sops-nix symlinks are accepted).
+                `policyPath` must be `<configDir>/nodes/<host>/policy.toml`; the host is
+                taken from it. An existing clone is never touched. Requires `policyPath`.
+              '';
+            };
+
+            configDir = lib.mkOption {
+              type = lib.types.nullOr lib.types.str;
+              default = null;
+              example = "/var/lib/hlctrl-config";
+              description = ''
+                Directory of the config clone, set as HLCTRL_CONFIG_DIR on the service.
+                The helper's default, when null, is /var/lib/hlctrl-config.
+              '';
+            };
+
             registryAuthFile = lib.mkOption {
               type = lib.types.nullOr lib.types.str;
               default = null;
@@ -175,6 +211,23 @@
                 # Fails if the unit template ever loses the section the line goes into.
                 assertion = cfg.policyPath == null || lib.hasInfix policyPathLine serviceText;
                 message = "services.hlctrl-priv: could not add HLCTRL_POLICY_PATH to hlctrl-priv@.service.";
+              }
+              {
+                assertion = cfg.configRepoUrl == null || isRepoUrl cfg.configRepoUrl;
+                message = "services.hlctrl-priv.configRepoUrl must be an https://, ssh:// or file:// URL of letters, digits and ._@+:/-.";
+              }
+              {
+                assertion = cfg.configDir == null || isPlainPath cfg.configDir;
+                message = "services.hlctrl-priv.configDir must be an absolute path of letters, digits and ._@+/-.";
+              }
+              {
+                assertion = cfg.configRepoUrl == null || cfg.policyPath != null;
+                message = "services.hlctrl-priv.configRepoUrl needs policyPath (the clone holds the policy file).";
+              }
+              {
+                assertion = (cfg.configRepoUrl == null && cfg.configDir == null)
+                  || lib.hasInfix "HLCTRL_CONFIG_" serviceText;
+                message = "services.hlctrl-priv: could not add HLCTRL_CONFIG_* to hlctrl-priv@.service.";
               }
             ];
 
@@ -259,7 +312,26 @@
             path = "/var/lib/hlctrl-config/nodes/test/policy.toml";
             inline = eval { policy = { version = 1; }; };
             atPath = eval { policyPath = path; };
+            url = "https://git.example.org/me/homelab-ctrl-config.git";
+            bootstrapped = eval {
+              policyPath = path;
+              configRepoUrl = url;
+              configDir = "/var/lib/hlctrl-config";
+            };
             results = {
+              "bootstrap: no assertion fails" = failed bootstrapped == [ ];
+              "bootstrap: HLCTRL_CONFIG_URL set" = lib.hasInfix "Environment=HLCTRL_CONFIG_URL=${url}\n"
+                bootstrapped.systemd.units."hlctrl-priv@.service".text;
+              "bootstrap: HLCTRL_CONFIG_DIR set" = lib.hasInfix "Environment=HLCTRL_CONFIG_DIR=/var/lib/hlctrl-config\n"
+                bootstrapped.systemd.units."hlctrl-priv@.service".text;
+              "bootstrap: HLCTRL_POLICY_PATH kept" = lib.hasInfix "Environment=HLCTRL_POLICY_PATH=${path}\n"
+                bootstrapped.systemd.units."hlctrl-priv@.service".text;
+              "configRepoUrl without policyPath: refused" =
+                failed (eval { policy = { version = 1; }; configRepoUrl = url; }) != [ ];
+              "bad configRepoUrl: refused" =
+                failed (eval { policyPath = path; configRepoUrl = "git@example.org:me/r.git"; }) != [ ];
+              "no bootstrap: no HLCTRL_CONFIG_" = !(lib.hasInfix "HLCTRL_CONFIG_"
+                atPath.systemd.units."hlctrl-priv@.service".text);
               "policy: no assertion fails" = failed inline == [ ];
               "policy: /etc/hlctrl/policy.toml installed" = inline.environment.etc ? "hlctrl/policy.toml";
               "policy: no HLCTRL_POLICY_PATH" = !(hasEnv inline);

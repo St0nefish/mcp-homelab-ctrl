@@ -284,6 +284,8 @@
     content: |
       [Service]
       Environment=HLCTRL_POLICY_PATH={{ hlctrl_priv_policy_path }}
+      Environment=HLCTRL_CONFIG_DIR={{ hlctrl_priv_config_dir }}
+      Environment=HLCTRL_CONFIG_URL={{ hlctrl_priv_config_repo_url | replace('%', '%%') }}
     owner: root
     group: root
     mode: "0644"

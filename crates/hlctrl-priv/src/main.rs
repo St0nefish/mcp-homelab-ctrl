@@ -15,7 +15,9 @@ use std::sync::Arc;
 
 use hlctrl_priv::fsops::accounts::AccountDb;
 use hlctrl_priv::lock::{LockDirs, Locker};
-use hlctrl_priv::ops::policy::{self, RECOVERY_PEER_ACCOUNT, SyncConfig};
+use hlctrl_priv::ops::policy::{
+    self, CONFIG_DIR_ENV, CONFIG_URL_ENV, RECOVERY_PEER_ACCOUNT, SyncConfig,
+};
 use hlctrl_priv::ops::{Runtime, RuntimePolicySource, register_all};
 use hlctrl_priv::policy::load::{
     CheckOpts, FailedPolicySource, LoadConfig, POLICY_PATH_ENV, check, load,
@@ -48,6 +50,12 @@ serve reads the policy from /etc/hlctrl/policy.toml, or from the absolute path i
 HLCTRL_POLICY_PATH; every directory above that file must be root-owned and not
 group- or other-writable. When the policy does not load, serve answers only
 meta.hello and policy.sync, and only to root and the hlctrl account.
+
+policy.sync creates the config clone itself when none exists and HLCTRL_CONFIG_URL
+names the repository (https://, ssh:// or file://): it clones shallow and sparse
+into HLCTRL_CONFIG_DIR (default /var/lib/hlctrl-config), which must hold the
+configured policy as <dir>/nodes/<host>/policy.toml. An existing clone is never
+touched.
 
 relay copies stdin/stdout to and from /run/hlctrl-priv.sock until the helper
 closes it. It takes no arguments and reads nothing from the environment.
@@ -171,7 +179,12 @@ fn serve() -> ExitCode {
     // `policy.sync` needs no loaded policy: it is served with the policy and,
     // when the policy does not load, as the one recovery op, so that a sync
     // can repair it.
-    let sync = Arc::new(SyncConfig::new(config.clone(), host.programs().clone()));
+    let sync = Arc::new(
+        SyncConfig::new(config.clone(), host.programs().clone()).with_bootstrap_env(
+            std::env::var_os(CONFIG_DIR_ENV).as_deref(),
+            std::env::var_os(CONFIG_URL_ENV).as_deref(),
+        ),
+    );
     policy::register(&mut dispatcher, &sync);
     let mut recovery = Dispatcher::new();
     policy::register(&mut recovery, &sync);

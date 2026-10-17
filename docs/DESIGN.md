@@ -1140,7 +1140,8 @@ push webhook and by one pull at startup (§3.1), and does not pull otherwise.
 
 Each node's clone of the config repo is the opposite: shallow (`--depth 1`),
 sparse, restricted to `nodes/<host>/`, fetched with a read-only credential and
-updated only by the helper's `policy.sync`. The standalone `hlctrl` CLI manages
+created (when `HLCTRL_CONFIG_URL` names the repo and none exists) and updated only by
+the helper's `policy.sync`. The standalone `hlctrl` CLI manages
 its own two clones instead (`hlctrl_core::state::sync_config` and
 `hlctrl_core::state::sync`), outside any project checkout, so nothing edits the
 files by hand; the CLI reads the inventory from the config clone only.

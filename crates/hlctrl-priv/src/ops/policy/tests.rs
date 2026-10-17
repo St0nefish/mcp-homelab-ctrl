@@ -6,6 +6,8 @@
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
+mod bootstrap;
+
 use super::*;
 use crate::exec::testing::{git_fixture, git_fixture_io};
 use crate::fsops::accounts::AccountDb;
@@ -117,6 +119,7 @@ impl Fx {
                 .to_str()
                 .unwrap()
                 .to_string(),
+            bootstrap: None,
             programs: Arc::new(Programs::for_tests(
                 Platform::Debian,
                 &[(Program::Git, GIT)],

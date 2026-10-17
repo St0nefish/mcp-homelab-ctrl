@@ -84,6 +84,11 @@ use crate::proto::ops::{NoParams, PolicySync, PolicySyncResult};
 use crate::proto::types::Kind;
 use crate::server::Dispatcher;
 
+mod bootstrap;
+pub use bootstrap::{
+    Bootstrap, CONFIG_DIR_ENV, CONFIG_URL_ENV, DEFAULT_CONFIG_DIR, NodeName, RepoUrl,
+};
+
 /// The git credentials file `policy.sync` fetches with. Compiled in: no
 /// policy, environment or request names another.
 pub const CONFIG_CREDENTIALS_PATH: &str = "/root/.config/git/credentials-hlctrl-config";
@@ -126,6 +131,10 @@ pub struct SyncConfig {
     /// `credentials` is a symlink: `/` in production, so every directory
     /// above the resolved target is checked.
     pub credentials_anchor: String,
+    /// The first-time clone, when the unit names a repository
+    /// ([`CONFIG_URL_ENV`]): `Err` holds why that configuration is unusable.
+    /// `None` leaves a missing clone a [`SyncError::NotAClone`].
+    pub bootstrap: Option<Result<Bootstrap, String>>,
     pub programs: Arc<Programs>,
     /// How long to wait for another sync of the clone: [`SYNC_LOCK_WAIT`].
     pub lock_wait: Duration,
@@ -139,9 +148,19 @@ impl SyncConfig {
             check: CheckOpts::default(),
             credentials: CONFIG_CREDENTIALS_PATH.to_string(),
             credentials_anchor: "/".to_string(),
+            bootstrap: None,
             programs,
             lock_wait: SYNC_LOCK_WAIT,
         }
+    }
+
+    /// This configuration with the bootstrap named by the unit's
+    /// [`CONFIG_DIR_ENV`] and [`CONFIG_URL_ENV`] values (see
+    /// [`Bootstrap::from_env`]).
+    #[must_use]
+    pub fn with_bootstrap_env(mut self, dir: Option<&OsStr>, url: Option<&OsStr>) -> Self {
+        self.bootstrap = Bootstrap::from_env(dir, url, &self.load.policy_path);
+        self
     }
 }
 
@@ -353,6 +372,19 @@ pub enum SyncError {
         target: String,
         problem: Problem,
     },
+    /// The bootstrap configuration ([`CONFIG_URL_ENV`], [`CONFIG_DIR_ENV`],
+    /// the policy path) is unusable, and a clone is missing.
+    #[error("config clone bootstrap is misconfigured: {reason}")]
+    BootstrapConfig { reason: String },
+    /// A bootstrap is configured for `expected`, but the clone found for the
+    /// policy file is `found`.
+    #[error("config clone {found} is not the configured clone directory {expected}")]
+    BootstrapDirMismatch { found: String, expected: String },
+    /// `path`, where the bootstrap makes the clone or its staging
+    /// directory, exists and is not an empty directory; the helper removes
+    /// only an empty one.
+    #[error("config clone bootstrap: {path} exists and is not an empty directory")]
+    BootstrapBlocked { path: String },
     /// Another sync of the clone held its lock for the whole wait.
     #[error("config clone {path}: another policy.sync is running")]
     Busy { path: String },
@@ -450,6 +482,10 @@ impl From<SyncError> for HelperError {
                 path,
             } => syscall(s, errno).with("target", path),
             SyncError::CloneUnsafe { path, .. } => super::denied("config_clone", &path, message),
+            SyncError::BootstrapConfig { .. } => HelperError::new(ErrorKind::Unavailable, message)
+                .with("feature", "config_bootstrap"),
+            SyncError::BootstrapDirMismatch { found: path, .. }
+            | SyncError::BootstrapBlocked { path } => super::denied("config_clone", &path, message),
             SyncError::CredentialsMissing { path } => {
                 HelperError::new(ErrorKind::Unavailable, message)
                     .with("feature", "config_credentials")
@@ -534,7 +570,18 @@ impl From<SyncError> for HelperError {
 /// [`SyncError`]; see the module docs for the order.
 pub fn sync(cfg: &SyncConfig, current_peer_uid: u32) -> Result<PolicySyncResult, SyncError> {
     let owner = cfg.load.expected_owner;
-    let clone_path = find_clone(&cfg.load.policy_path)?;
+    let clone_path = match (find_clone(&cfg.load.policy_path), &cfg.bootstrap) {
+        // A configured bootstrap names the one directory the clone lives in.
+        (Ok(found), Some(Ok(b))) => b.expect_dir(found)?,
+        (Ok(found), _) => found,
+        (Err(SyncError::NotAClone { .. }), Some(Ok(b))) => bootstrap::bootstrap_clone(cfg, b)?,
+        (Err(SyncError::NotAClone { .. }), Some(Err(reason))) => {
+            return Err(SyncError::BootstrapConfig {
+                reason: reason.clone(),
+            });
+        }
+        (Err(e), _) => return Err(e),
+    };
     let clone = open_clone(&clone_path, owner)?;
     let git = cfg.programs.get(Program::Git)?;
     let helper = check_credentials(&cfg.credentials, git.path(), owner, &cfg.credentials_anchor)?;
@@ -719,23 +766,35 @@ fn open_clone(path: &str, owner: u32) -> Result<ConfigClone, SyncError> {
 /// passed. Released when `clone` is dropped (its fds are `O_CLOEXEC`, so no
 /// git child holds it).
 fn lock_clone(clone: &ConfigClone, clone_path: &str, wait: Duration) -> Result<(), SyncError> {
+    lock_dir(&clone.git, clone_path, &format!("{clone_path}/.git"), wait)
+}
+
+/// An exclusive `flock` on the directory `dir`, retried until `wait` has
+/// passed: [`SyncError::Busy`] for `busy_path` then, and a failure of the
+/// lock itself is reported against `dir_path`.
+fn lock_dir(
+    dir: &impl AsFd,
+    busy_path: &str,
+    dir_path: &str,
+    wait: Duration,
+) -> Result<(), SyncError> {
     let deadline = Instant::now() + wait;
     loop {
-        match rustix::fs::flock(&clone.git, FlockOperation::NonBlockingLockExclusive) {
+        match rustix::fs::flock(dir, FlockOperation::NonBlockingLockExclusive) {
             Ok(()) => return Ok(()),
             Err(Errno::INTR) => {}
             Err(Errno::WOULDBLOCK) => {
                 let left = deadline.saturating_duration_since(Instant::now());
                 if left.is_zero() {
                     return Err(SyncError::Busy {
-                        path: clone_path.to_string(),
+                        path: busy_path.to_string(),
                     });
                 }
                 std::thread::sleep(left.min(SYNC_LOCK_POLL));
             }
             Err(errno) => {
                 return Err(SyncError::CloneUnsafe {
-                    path: format!("{clone_path}/.git"),
+                    path: dir_path.to_string(),
                     problem: Problem::Syscall {
                         syscall: "flock",
                         errno,

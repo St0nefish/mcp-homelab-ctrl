@@ -134,6 +134,24 @@ helper passed per command and never stored in the clone: git cannot rewrite or e
 file, so a `401` leaves the token in place. The fetch needs the network, so the unit allows
 `AF_INET` and `AF_INET6` as well as `AF_UNIX`.
 
+**First clone.** With `HLCTRL_CONFIG_URL` set on the unit (an `https://`, `ssh://` or
+`file://` URL), `policy.sync` on a node with no clone makes it, with the same credentials
+file and credential helper: `git clone --depth 1 --filter=blob:none --sparse` and
+`sparse-checkout set --no-cone /nodes/<host>/` in a sibling `<dir>.bootstrap`, `fchmod`
+0755, then a no-replace rename onto the clone directory; the sync continues in it. The
+directory is `HLCTRL_CONFIG_DIR` (default `/var/lib/hlctrl-config`); `<host>` is read from
+`HLCTRL_POLICY_PATH`, which must be `<dir>/nodes/<host>/policy.toml`. The directory above
+the clone must be root-owned and not group- or other-writable, and an exclusive `flock` on
+it serialises bootstraps. The helper removes nothing but an empty directory: a clone
+directory or `<dir>.bootstrap` holding anything else is refused (`denied`, rule
+`config_clone`), except that a `<dir>.bootstrap` holding a root-owned clone (a bootstrap
+that failed after its `git clone`) is finished, not cloned again. With `HLCTRL_CONFIG_URL` valid, a `.git` found anywhere but at the
+configured directory is never adopted (`denied`, rule `config_clone`). An unusable
+`HLCTRL_CONFIG_URL`, `HLCTRL_CONFIG_DIR` or policy path is `unavailable`, feature
+`config_bootstrap`, only when a clone is missing. A fetched policy that fails validation
+leaves the new clone in place for the next sync to repair. Without `HLCTRL_CONFIG_URL` a
+missing clone is `unavailable`, feature `config_clone`.
+
 What the helper refuses, leaving the work tree and the live policy as they were:
 
 - a fetched file that fails validation (`validation_failed`, reason `policy`);
