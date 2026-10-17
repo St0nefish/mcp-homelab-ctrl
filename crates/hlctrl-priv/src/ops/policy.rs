@@ -129,8 +129,8 @@ pub struct SyncConfig {
     pub credentials: String,
     /// The topmost directory whose ownership and mode are checked when
     /// `credentials` is a symlink: `/` in production, so every directory
-    /// above the resolved target is checked.
-    pub credentials_anchor: String,
+    /// above the resolved target is checked. Only this module's tests move it.
+    credentials_anchor: String,
     /// The first-time clone, when the unit names a repository
     /// ([`CONFIG_URL_ENV`]): `Err` holds why that configuration is unusable.
     /// `None` leaves a missing clone a [`SyncError::NotAClone`].
@@ -497,11 +497,11 @@ impl From<SyncError> for HelperError {
             }
             | SyncError::CredentialsTargetUnsafe {
                 problem: Problem::Syscall { syscall: s, errno },
-                path,
+                target: path,
                 ..
             } => syscall(s, errno).with("target", path),
             SyncError::CredentialsUnsafe { path, .. }
-            | SyncError::CredentialsTargetUnsafe { path, .. } => {
+            | SyncError::CredentialsTargetUnsafe { target: path, .. } => {
                 super::denied("config_credentials", &path, message)
             }
             SyncError::Busy { path } => HelperError::new(ErrorKind::Locked, message)
@@ -584,7 +584,8 @@ pub fn sync(cfg: &SyncConfig, current_peer_uid: u32) -> Result<PolicySyncResult,
     };
     let clone = open_clone(&clone_path, owner)?;
     let git = cfg.programs.get(Program::Git)?;
-    let helper = check_credentials(&cfg.credentials, git.path(), owner, &cfg.credentials_anchor)?;
+    let mut helper =
+        check_credentials(&cfg.credentials, git.path(), owner, &cfg.credentials_anchor)?;
 
     // Held until this function returns: one sync of the clone at a time.
     lock_clone(&clone, &clone_path, cfg.lock_wait)?;
@@ -594,13 +595,16 @@ pub fn sync(cfg: &SyncConfig, current_peer_uid: u32) -> Result<PolicySyncResult,
     check_no_git_locks(&clone, &clone_path, &branch)?;
     let installed = rev_parse(git, tree, &clone_path, "HEAD^{commit}", "installed")?;
 
-    fetch_cmd(git, tree, &helper)?
-        .end_of_options()
-        .lit("origin")
-        .arg(&branch)
-        .map_err(ExecError::from)?
-        .capture(&CaptureLimits::default())?
-        .success()?;
+    with_current_credentials(cfg, git.path(), &mut helper, |helper| {
+        fetch_cmd(git, tree, helper)?
+            .end_of_options()
+            .lit("origin")
+            .arg(&branch)
+            .map_err(ExecError::from)?
+            .capture(&CaptureLimits::default())?
+            .success()?;
+        Ok(())
+    })?;
     // The one read of FETCH_HEAD: every later step names this commit.
     let fetched = rev_parse(git, tree, &clone_path, "FETCH_HEAD^{commit}", "fetched")?;
     if fetched != installed && !is_ancestor(git, tree, &installed, &fetched)? {
@@ -897,6 +901,30 @@ fn check_credentials(
     };
     trusted(fd, Kind::File, owner, 0o077).map_err(refuse)?;
     Ok(helper)
+}
+
+/// Run `op` with `helper`. If it fails and the credentials now resolve
+/// elsewhere (a secrets manager switched generations and removed the one
+/// `helper` names), run it once more with the new helper, which then stays in
+/// `helper` for the rest of the sync. If the credentials no longer pass the
+/// checks, that error replaces the failure, which was a symptom of it.
+fn with_current_credentials<T>(
+    cfg: &SyncConfig,
+    git: &str,
+    helper: &mut CredentialHelper,
+    op: impl Fn(&CredentialHelper) -> Result<T, SyncError>,
+) -> Result<T, SyncError> {
+    let first = match op(helper) {
+        Ok(v) => return Ok(v),
+        Err(e) => e,
+    };
+    let owner = cfg.load.expected_owner;
+    let current = check_credentials(&cfg.credentials, git, owner, &cfg.credentials_anchor)?;
+    if current == *helper {
+        return Err(first);
+    }
+    *helper = current;
+    op(helper)
 }
 
 /// What the symlink `path` resolves to, if the target and every directory

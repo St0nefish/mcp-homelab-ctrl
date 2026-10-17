@@ -78,7 +78,8 @@ The policy comes from exactly one of two options; the module asserts that one is
   `/root/.config/git/credentials-hlctrl-config` (an agenix or sops-nix symlink is accepted).
   `configDir` (`HLCTRL_CONFIG_DIR`, default `/var/lib/hlctrl-config`) moves the clone;
   `policyPath` must then be `<configDir>/nodes/<host>/policy.toml`, since the host is read
-  from it. An existing clone is never touched.
+  from it; an assertion refuses any other `policyPath` at build time. An existing clone is
+  never touched.
 - `policy`: the policy as a Nix attrset, rendered to `/etc/hlctrl/policy.toml` (root-owned
   regular file, 0444, `peer_uid` set from `uid`) and validated with `hlctrl-priv
   check-policy` at build time, so an invalid policy fails the build.
