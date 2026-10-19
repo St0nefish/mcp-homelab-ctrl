@@ -6586,6 +6586,12 @@ mod tests {
             })
         });
         h.on::<ComposeRun, _>(|_| Ok(ExitResult { exit_code: 0 }));
+        h.on::<hlctrl_priv::proto::docker_ops::ComposeLocate, _>(|_| {
+            Err(hlctrl_priv::proto::HelperError::new(
+                hlctrl_priv::proto::ErrorKind::NotFound,
+                "no project",
+            ))
+        });
         h
     }
 
@@ -10751,6 +10757,71 @@ nodes:
             assert!(asked_for_every_container(&h));
         }
 
+        /// A server whose node defines project `traefik` on disk and runs no
+        /// container (issue #213).
+        fn server_defining_traefik() -> (tempfile::TempDir, HomelabServer, FakeHelper) {
+            use hlctrl_priv::proto::docker_ops::{ComposeLocate, LocateResult, ProjectSource};
+            use hlctrl_priv::proto::types::{PathRef, RelPath, RootName};
+            let (d, server, h) = server_with(vec![]);
+            h.on::<ComposeLocate, _>(|p| {
+                assert_eq!(p.project.as_str(), "traefik");
+                Ok(LocateResult {
+                    dir: PathRef {
+                        root: RootName::parse("docker").unwrap(),
+                        rel: RelPath::parse("traefik").unwrap(),
+                    },
+                    files: vec![RelPath::parse("docker-compose.yml").unwrap()],
+                    from: ProjectSource::Probe,
+                })
+            });
+            h.with_policy(hlctrl_core::priv_client::testing::policy(
+                &[("docker", "/data/docker", true)],
+                Default::default(),
+            ));
+            (d, server, h)
+        }
+
+        fn up(service: &str) -> Parameters<ComposeLifecycleParams> {
+            let mut p = restart(service);
+            p.0.operation = ComposeLifecycleOperation::Up;
+            p.0.reason = Some("first deploy".into());
+            p
+        }
+
+        /// A project with a compose file and no container resolves for
+        /// `up`: the first start of a new project needs no out-of-band step.
+        #[tokio::test]
+        async fn up_starts_a_project_that_has_never_had_a_container() {
+            let (_d, server, h) = server_defining_traefik();
+            let Json(out) = server.homelab_compose(up("traefik")).await;
+            assert_eq!(out.0["ok"], true, "{}", out.0);
+            let runs = h.calls_of(Method::ComposeRun);
+            assert_eq!(runs.len(), 1, "{:?}", h.methods());
+            assert_eq!(runs[0].params["project"], "traefik");
+        }
+
+        /// A grant with a project rule reaches the container-less project; one
+        /// with a container rule does not (it has no container to name).
+        #[tokio::test]
+        async fn a_grant_reaches_a_container_less_project_by_its_project_rule() {
+            let (_d, server, h) = server_defining_traefik();
+            let rule =
+                |target: Value| json!({"allow": [{"ops": ["compose.up"], "target": target}]});
+            let by_project =
+                rule(json!({"kind": "project", "node": "nodeA", "project": "traefik"}));
+            let Json(out) =
+                principal::scope(grant(by_project), server.homelab_compose(up("traefik"))).await;
+            assert_eq!(out.0["ok"], true, "{}", out.0);
+            assert_eq!(h.calls_of(Method::ComposeRun).len(), 1);
+
+            let by_container =
+                rule(json!({"kind": "container", "node": "nodeA", "container": "traefik"}));
+            let Json(out) =
+                principal::scope(grant(by_container), server.homelab_compose(up("traefik"))).await;
+            assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
+            assert_eq!(h.calls_of(Method::ComposeRun).len(), 1);
+        }
+
         fn with_descriptions(server: &mut HomelabServer, yaml: &str) {
             let d = descriptions::Descriptions::from_yaml(yaml).expect("descriptions");
             d.validate(&HomelabServer::tool_router().list_all())
@@ -11253,9 +11324,17 @@ nodes:
             (dir, server, h)
         }
 
-        /// [`authelia_server`] over a plain fake: nothing reads a file.
+        /// [`authelia_server`] over a plain fake: nothing reads a file, and no
+        /// project is defined on disk (`compose.locate` is `not_found`).
         fn authelia() -> (tempfile::TempDir, HomelabServer, FakeHelper) {
-            authelia_server(FakeHelper::new(), "/srv/docker")
+            let h = FakeHelper::new();
+            h.on::<hlctrl_priv::proto::docker_ops::ComposeLocate, _>(|_| {
+                Err(hlctrl_priv::proto::HelperError::new(
+                    hlctrl_priv::proto::ErrorKind::NotFound,
+                    "no project",
+                ))
+            });
+            authelia_server(h, "/srv/docker")
         }
 
         /// [`authelia_server`] over a helper runtime serving

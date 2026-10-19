@@ -94,6 +94,13 @@ prompts to operators (§Prompts).
   `candidates` (each `{node, project, compose_path}`) only when the query
   matches **two or more distinct locations** — this can happen even when
   `node` is given, if that node alone still resolves to more than one project.
+  A name no container carries is then asked of each node's helper as a compose
+  project (`compose.locate`, exact name only), so a project whose compose file
+  is on disk but that has never been started resolves to a match with
+  `state: "absent"` and no container; a name outside the project grammar, or
+  a project the helper does not know, matches nothing. A container-backed
+  match always wins over this lookup. `homelab_logs` needs a container and
+  treats such a match as `not_found`.
   `homelab_logs` targets a **container**, not a project, and resolves
   differently — see its own section. `homelab_check` is a deliberate exception
   to location collapsing (see its own section): it checks every location a
@@ -355,6 +362,11 @@ Locate a service across nodes.
   informational — the same path `homelab_file_read` and `homelab_compose`
   resolve internally from `service` (+`node`); there is no argument on either
   tool to pass a path back in directly (see Deferred / candidate tools).
+- A project defined on a node's disk (a compose file under a `projects = true`
+  policy root) that has no container is reported as one match with
+  `"state": "absent"`, `"container": ""`, empty `status` and `image`, no
+  `ports`, `service` equal to `project`, and `compose_path` from the helper's
+  `compose.locate`. It is looked up only when no container carries the name.
 - Each enabled node with a helper is asked through it (`docker.ps`), whether
   or not it has a `docker_root`. A node marked `helper: false` in the
   inventory (a firewall) is never contacted: it contributes no matches, and
@@ -2700,7 +2712,10 @@ authorization (`crates/hlctrl-mcp/src/authz.rs`):
   matched exactly: a project label, a service label or a container name, never
   the substring fallback an operator gets (§Target resolution). A name that
   matches nothing exactly is `forbidden_by_grant`, as for anything outside
-  the grant's rules.
+  the grant's rules. An exact name also reaches a project defined on disk
+  with no container (§Target resolution), on the nodes the grant has a rule
+  for, so a grant can learn that such a project exists by its name; a
+  `project` rule covers it, a `container` rule never does.
 - **List tools filter per item.** Unlike an action tool, a list tool shows
   a grant the part of what it names that the grant may see; it acts on
   nothing. `homelab_which` and `homelab_status` drop
