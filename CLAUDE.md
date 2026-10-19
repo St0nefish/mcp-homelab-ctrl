@@ -267,8 +267,16 @@ happen to have prompted them.
 **1. The caller never chooses the verb — only fills typed holes.**
 Destructiveness is a property of the *verb*, not the argument. The helper
 serves a closed set of ops (the `Method` enum); a request names one of them and
-supplies typed params. There is no "run this command" op, and none may be
-added. An op's destructive variants are separate ops, not a flag on a read op.
+supplies typed params. The helper never runs an arbitrary command on the
+**host**: there is no "run this command on the node" op, and none may be added.
+The one carve-out is container exec (`docker.exec`), which runs a
+caller-supplied argv *inside a container the helper resolved*. The container is
+a lookup key, resolved by the controller (`discovery::which`) to the name of a
+container it enumerated, and the helper is sent that name (which it resolves to
+the id), never the caller's string; the command is an
+argv array only (no shell string); and no TTY, `--privileged`, detach or
+environment flag is representable. An op's destructive variants are separate
+ops, not a flag on a read op.
 
 **2. Children are built with `exec::Cmd`, never from a string.**
 Inside the helper, the one module that runs a program is

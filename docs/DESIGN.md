@@ -531,7 +531,7 @@ Gated only by base server auth (§6.1). No approval prompt.
 ### 5.3 MCP write surface
 
 Every mutating tool is server-gated by `require_reason` where configured
-(§6.1's policy engine) and, for ten of them, by a client-enforced approval
+(§6.1's policy engine) and, for eleven of them, by a client-enforced approval
 prompt (§6.2):
 
 - `homelab_compose` — a bounded `operation` enum, optionally limited to named
@@ -559,6 +559,10 @@ prompt (§6.2):
   (held snapshots). It withdraws NFS shares and releases NFSv4 client state on
   the hierarchy itself.
 - `homelab_docker_image_prune` — images only.
+- `homelab_docker_exec` — an argv array (never a shell string) run inside one
+  container resolved through discovery, bounded by a helper-side timeout and
+  output cap; not undoable. The server's own container is refused
+  (`self_target`).
 - `homelab_changelog_add` — a git write (direct push to the changelog branch)
   rather than an infra mutation. No approval flag: entries are append-only,
   git-tracked and revertible, so a bad one is corrected rather than gated.
@@ -574,9 +578,10 @@ prompt (§6.2):
 
 `homelab_compose_down`, `homelab_secret_set`, `homelab_dataset_destroy`,
 `homelab_dataset_rollback`, `homelab_snapshot_destroy`, `homelab_docker_image_prune`,
-`homelab_file_remove`, `homelab_dir_remove`, `homelab_dataset_set` and
-`homelab_dataset_inherit` are the only tools that
-carry `_meta["anthropic/requiresUserInteraction"]`; see §6.2.
+`homelab_docker_exec`, `homelab_file_remove`, `homelab_dir_remove`,
+`homelab_dataset_set` and `homelab_dataset_inherit` are the only write tools
+that carry `_meta["anthropic/requiresUserInteraction"]`; the four grant
+administration tools carry it too (§6.2).
 
 Full spec for both surfaces in [`TOOLS.md`](TOOLS.md).
 
@@ -601,7 +606,7 @@ credential). Everything else is gated: connect, all reads (§5.2), and every
 write (§5.3). The credential is an OAuth access token issued by the identity provider (Authelia) and
 sent as `Authorization: Bearer` (or, transitionally, the static token); the
 write surface additionally carries the client-enforced approval prompt of §6.2
-for ten of its tools, and three administration tools carry it too. Never
+for eleven of its tools, and four administration tools carry it too. Never
 per-call, never in the transcript.
 
 **OAuth 2.1 is the primary mechanism; the static token is transitional.**
@@ -786,10 +791,10 @@ write tool.
 
 ### 6.2 Approval — client-enforced
 
-Mutating tools carry no server-side approval gate. Instead, exactly ten tools
+Mutating tools carry no server-side approval gate. Instead, exactly eleven tools
 — `homelab_compose_down`, `homelab_secret_set`, `homelab_dataset_destroy`,
 `homelab_dataset_rollback`, `homelab_snapshot_destroy`, `homelab_docker_image_prune`,
-`homelab_file_remove`, `homelab_dir_remove`, `homelab_dataset_set` and
+`homelab_docker_exec`, `homelab_file_remove`, `homelab_dir_remove`, `homelab_dataset_set` and
 `homelab_dataset_inherit` — set
 `_meta["anthropic/requiresUserInteraction"]: true` in the `tools/list`
 response (`crates/hlctrl-mcp/src/main.rs`, `requires_user_interaction()`), as
@@ -873,7 +878,9 @@ operator stays in the loop through §6.2. See
   so a compromise of the container cannot change server or node policy, nor
   the inventory (§11). The key's reach is bounded by the helper: it can call
   only the typed ops, as each node's policy allows, and only from the
-  controller's source ranges. It opens no shell, command, TTY or forward. The
+  controller's source ranges. The node account opens no shell, command, TTY or
+  forward; the one command-running op is `docker.exec`, an argv inside a
+  container the controller resolved (`homelab_docker_exec`), never on the host. The
   auth layer gates *callers*, not the container's own capability, so a compromise
   of the container **from inside the tailnet** yields every op on every node, as
   policy allows. **Accepted** as a homelab risk given the internal-only posture.
@@ -891,7 +898,8 @@ operator stays in the loop through §6.2. See
     token can drive every write tool with no gate at all through a client, or
     a client version, that does not honour the approval flag.
 - There is no read-only docker-socket-proxy: write verbs (restart/deploy) are
-  required, and the helper exposes no docker passthrough.
+  required, and the helper exposes no docker passthrough. `docker.exec` is not
+  one: it runs an argv in a resolved container only, with no flag that widens it.
 - A **grant principal** (§6.1) is bounded by its spec, checked on the server
   against resolved targets; the node helper knows nothing of grants and
   enforces only the node policy. A grant's reach is therefore at most what the
@@ -1071,7 +1079,7 @@ Scoped to `homelab-ctrl`. (Dev-host/transport decisions live in the `devbox` doc
 | Compose dispatch | One `compose.run` helper call per target; no docker contexts or bind mounts. |
 | Compose concurrency | Two-level semaphores (global + per-node), always acquired global-then-node. |
 | Compose dep ordering | Forward graph for `up`/`restart`, reverse for `down`, no gating for `pull`/`rm`/`rmi`. |
-| Approval mechanism | Client-enforced, via per-tool `_meta["anthropic/requiresUserInteraction"]` on the tools of §6.2, overridable per tool in a grant's spec. A server-enforced single-use credential is reserved for if an exec-shaped tool is introduced. |
+| Approval mechanism | Client-enforced, via per-tool `_meta["anthropic/requiresUserInteraction"]` on the tools of §6.2, overridable per tool in a grant's spec. A grant principal has no interactive client, so its `approval` map is the only gate for it; `homelab_docker_exec` is flagged by default and its output is neither redacted nor allowlisted. A server-enforced single-use credential is not built. |
 | Grant administration | Operator OAuth token with scope `hlctrl:admin` only; the static token can never mint a grant. Audit row per tool call, written at the one `call_tool` choke point. |
 | Read hardening | Fixed verbs, no passthrough; no docker-socket proxy. |
 | MCP write surface | `homelab_compose` with a bounded `operation` enum, `down` split into its own tool (Claude Code's permission rules match tool names only). |

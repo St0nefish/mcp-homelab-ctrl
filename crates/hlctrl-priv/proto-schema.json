@@ -1944,9 +1944,25 @@
           "container": {
             "type": "string"
           },
+          "max_output_bytes": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "stdin": {
             "default": false,
             "type": "boolean"
+          },
+          "timeout_secs": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "user": {
             "type": [
@@ -1972,6 +1988,12 @@
           "exit_code": {
             "format": "int32",
             "type": "integer"
+          },
+          "timed_out": {
+            "type": "boolean"
+          },
+          "truncated": {
+            "type": "boolean"
           }
         },
         "required": [

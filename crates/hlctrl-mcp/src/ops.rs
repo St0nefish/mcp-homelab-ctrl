@@ -250,6 +250,12 @@ pub const TOOL_OPS: &[ToolOps] = &[
         Node,
         true,
     ),
+    // A command in one container: a container rule covers its container, a
+    // project rule every container of its project.
+    also(
+        entry("homelab_docker_exec", &["docker.exec"], Container, true),
+        Project,
+    ),
     entry("homelab_lock_status", &["lock.status"], Node, true),
     // Changelog.
     entry("homelab_changelog_list", &["changelog.list"], Global, true),
@@ -409,7 +415,13 @@ mod tests {
         ] {
             assert!(container_scopable(op), "{op}");
         }
-        for op in ["compose.down", "logs.read", "secret.list", "file.read"] {
+        for op in [
+            "compose.down",
+            "logs.read",
+            "secret.list",
+            "file.read",
+            "docker.exec",
+        ] {
             assert!(!container_scopable(op), "{op}");
         }
         let on_container = |ops: serde_json::Value| {
@@ -425,6 +437,35 @@ mod tests {
         assert!(!grant_sees("homelab_compose_down", &spec));
         let err = on_container(serde_json::json!(["compose.down"])).unwrap_err();
         assert!(err.to_string().contains("compose.down"), "{err}");
+    }
+
+    /// `docker.exec` may be granted on a container, a project or a node
+    /// rule, and on nothing that cannot cover a container.
+    #[test]
+    fn docker_exec_is_grantable_on_containers_and_projects() {
+        let spec = |target: serde_json::Value| {
+            serde_json::from_value::<crate::grants::GrantSpec>(serde_json::json!({
+                "allow": [{"ops": ["docker.exec"], "target": target}]
+            }))
+        };
+        for target in [
+            serde_json::json!({"kind": "container", "node": "alpha", "container": "authelia"}),
+            serde_json::json!({"kind": "project", "node": "alpha", "project": "authelia"}),
+            serde_json::json!({"kind": "node", "node": "alpha"}),
+        ] {
+            let s = spec(target.clone()).unwrap_or_else(|e| panic!("{target}: {e}"));
+            assert!(grant_sees("homelab_docker_exec", &s), "{target}");
+        }
+        for target in [
+            serde_json::json!({"kind": "global"}),
+            serde_json::json!({"kind": "dataset", "node": "alpha", "prefix": "scratch/x"}),
+        ] {
+            assert!(spec(target.clone()).is_err(), "{target}");
+        }
+        let e = for_tool("homelab_docker_exec").expect("entry");
+        assert_eq!(e.target, TargetKind::Container);
+        assert_eq!(e.also, Some(TargetKind::Project));
+        assert!(e.grantable && !e.admin);
     }
 
     /// Every dataset and snapshot op resolves to a dataset, so a `dataset`

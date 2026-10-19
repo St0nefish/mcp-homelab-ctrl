@@ -1345,6 +1345,73 @@ impl HomelabServer {
         logs_of(self.runner.as_ref(), inv, &self.cfg, auth.subject.0, query).await
     }
 
+    // ---- exec --------------------------------------------------------------
+
+    /// Run `req` in the authorized container (`docker.exec`). The container
+    /// sent is the name discovery resolved, never the caller's string.
+    ///
+    /// A container of this server's own compose project is refused
+    /// (`self_target`), whoever calls, before anything reaches the helper:
+    /// a command inside it runs with the server's credentials and secrets.
+    ///
+    /// The call's audit row records the container target with the argv
+    /// ([`crate::exec_recorded_argv`]: the array, or past 1 KiB its JSON
+    /// text cut there with `argv_truncated`), noted before the run (so a
+    /// run that fails still records what was attempted) and again after it
+    /// with the exit code, duration, output size and the timeout and
+    /// truncation flags.
+    pub(crate) async fn docker_exec_on(
+        &self,
+        inv: &Inventory,
+        auth: &Authorized<Container>,
+        req: node_ops::ExecRequest,
+    ) -> Result<node_ops::DockerExecResult, HlError> {
+        auth.require("docker.exec")?;
+        let m = &auth.subject.0;
+        if let Some(id) = &self.self_identity
+            && id.matches(m)
+        {
+            return Err(HlError::SelfTarget {
+                message: format!(
+                    "'{}' is a container of this server's own compose project '{}' on {}: \
+                     a command inside it runs with this server's credentials and secrets. \
+                     Use `docker exec` on the node directly",
+                    m.container, id.project, id.node
+                ),
+            });
+        }
+        let mut noted = json!(container_of(m));
+        let argv: Vec<&str> = req.argv.iter().map(|a| a.as_str()).collect();
+        let (argv, cut) = crate::exec_recorded_argv(&argv);
+        noted["argv"] = argv;
+        if cut {
+            noted["argv_truncated"] = json!(true);
+        }
+        audit::note_allowed(auth.op, noted.clone());
+        let container =
+            hlctrl_core::priv_client::proto::docker_ops::ContainerRef::parse(&m.container)
+                .map_err(|e| HlError::InvalidInput {
+                    message: e.to_string(),
+                })?;
+        let out = node_ops::docker_exec(
+            self.runner.as_ref(),
+            inv,
+            &self.cfg.deploy_user,
+            &m.node,
+            container,
+            req,
+        )
+        .await?;
+        noted["exit_code"] = json!(out.exit_code);
+        noted["duration_ms"] = json!(out.duration_ms);
+        noted["stdout_bytes"] = json!(out.stdout.len());
+        noted["stderr_bytes"] = json!(out.stderr.len());
+        noted["timed_out"] = json!(out.timed_out);
+        noted["truncated"] = json!(out.truncated);
+        audit::note_allowed(auth.op, noted);
+        Ok(out)
+    }
+
     // ---- files -------------------------------------------------------------
 
     pub(crate) async fn list_dir_of(

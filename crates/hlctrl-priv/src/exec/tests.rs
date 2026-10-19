@@ -411,6 +411,24 @@ fn a_timeout_kills_the_whole_group() {
     );
 }
 
+/// A child that exits before the deadline is not timed out because a group
+/// member still holds its pipe past it: the drain reads to EOF.
+#[test]
+fn the_deadline_does_not_cut_the_drain_after_exit() {
+    let p = sh_programs();
+    let limits = CaptureLimits {
+        timeout: Duration::from_millis(300),
+        drain_grace: Duration::from_secs(5),
+        ..quick()
+    };
+    let out = sh(&p, "(sleep 1; printf tail) & printf head")
+        .capture(&limits)
+        .unwrap()
+        .success()
+        .unwrap();
+    assert_eq!(out.stdout_bytes(), b"headtail");
+}
+
 #[test]
 fn output_over_a_cap_is_limit_exceeded() {
     let p = sh_programs();
@@ -715,6 +733,7 @@ fn fast() -> RunOptions {
         kill_grace: Duration::from_millis(200),
         drain_grace: Duration::from_millis(200),
         stderr_lines: None,
+        output_max: None,
     }
 }
 
@@ -746,6 +765,61 @@ fn stream_out_forwards_stdout_and_stderr_live() {
     assert_eq!(fin["result"]["exit_code"], 7, "{fin}");
     assert_eq!(seen.out, b"out1\nout2");
     assert_eq!(seen.err, b"err1\n");
+    drop(r);
+    h.join().unwrap();
+}
+
+/// `output_max` counts streams 1 and 2 together: exactly that many bytes
+/// are sent, the byte past it kills the group, and the overrun names the
+/// stream that crossed it with the reaped status.
+#[test]
+fn stream_output_over_the_cap_is_cut_and_killed() {
+    let programs = std::sync::Arc::new(sh_programs());
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut d = Dispatcher::new();
+    d.register::<Logs, _>(move |ctx, NoParams {}| {
+        let r = Cmd::new(programs.get(Program::Docker)?)
+            .lit("-c")
+            .lit("printf 0123; sleep 0.2; printf 456 >&2; sleep 30")
+            .stream(
+                ctx,
+                &RunOptions {
+                    output_max: Some(5),
+                    ..fast()
+                },
+            );
+        let e = r.expect_err("the cap was crossed");
+        let _ = tx.send(matches!(
+            e,
+            ExecError::OutputLimit {
+                stream: OutStream::Stderr,
+                max: 5,
+                value: 7,
+                status: Some(_),
+                ..
+            }
+        ));
+        Err(e.into())
+    });
+    let (client, h) = spawn_server(server(d));
+    let started = Instant::now();
+    (&client).write_all(&req(1, "docker.logs")).unwrap();
+    let mut r = Reader {
+        sock: client,
+        buf: Vec::new(),
+    };
+    let mut seen = Seen::default();
+    let fin = loop {
+        let v = r.next().expect("the server closed before responding");
+        if let Some(fin) = seen.take(v) {
+            break fin;
+        }
+    };
+    assert!(rx.recv().unwrap(), "unexpected error shape");
+    assert_eq!(fin["error"]["data"]["limit"], "child_stderr", "{fin}");
+    assert_eq!(seen.out, b"0123");
+    assert_eq!(seen.err, b"4");
+    assert!(started.elapsed() < Duration::from_secs(10));
     drop(r);
     h.join().unwrap();
 }

@@ -258,11 +258,12 @@ well-intentioned agent that can be wrong", and a prompt showing the resolved
 tool and its arguments tells the operator *what* they are authorizing. A TOTP
 code proves presence and conveys nothing.
 
-**Reopen condition.** §6's invariant already states the model holds only while
-no exec-shaped tool exists. That condition now governs this decision too: if an
-exec-shaped tool is introduced, or the server acquires a caller that is not an
-interactive Claude Code session, client-enforced approval stops being sufficient
-and the two-step `PlanHash` binding must be built.
+**Scope of client-enforced approval.** It is sufficient for a caller whose client
+honours `requiresUserInteraction`, an interactive Claude Code session. A caller
+that is not one (a grant principal driven unattended) is gated only by its
+grant's `approval` map, and `homelab_docker_exec` reaches any container such a
+caller may target. `operation-safety-architecture.md` §6 states the reach and the
+guards; the two-step `PlanHash` binding is not built.
 
 ---
 
@@ -291,8 +292,10 @@ incident response.
 The invariant in `operation-safety-architecture.md` §6 changes target: it read
 "the OTP seed must be unreachable", and becomes the same statement about the
 service-account token — unreachable through file reads, compose-file reads and
-log tails, and with no exec-shaped tool. The token is delivered as a Docker
-secret, so `/run/secrets/**` being denied for every operation already covers it.
+log tails. The token is delivered as a Docker secret, so `/run/secrets/**` being
+denied for every operation covers those reads; `homelab_docker_exec` into the
+server's own container is not covered by that rule (see
+`operation-safety-architecture.md` §6).
 
 ---
 

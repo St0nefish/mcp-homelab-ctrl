@@ -28,6 +28,15 @@ pub mod limits {
     pub const STREAM_IN_ENV_VALUE: u64 = 64 * 1024;
     /// Stream-in total for `docker.exec` stdin.
     pub const STREAM_IN_EXEC: u64 = 16 * 1024 * 1024;
+    /// `docker.exec` run time when the request names none.
+    pub const EXEC_TIMEOUT_DEFAULT_SECS: u32 = 60;
+    /// The longest `docker.exec` `timeout_secs` a request may ask for.
+    pub const EXEC_TIMEOUT_MAX_SECS: u32 = 3600;
+    /// `docker.exec` output (streams 1 and 2 together) when the request
+    /// names no `max_output_bytes`.
+    pub const EXEC_OUTPUT_DEFAULT: u32 = 1024 * 1024;
+    /// The largest `docker.exec` `max_output_bytes` a request may ask for.
+    pub const EXEC_OUTPUT_MAX: u32 = 16 * 1024 * 1024;
     /// A session closes after this long with no request (§4.2).
     pub const SESSION_IDLE: std::time::Duration = std::time::Duration::from_secs(600);
     /// Once a request line has started, it must be complete within this

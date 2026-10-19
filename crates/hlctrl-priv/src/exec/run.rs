@@ -53,8 +53,9 @@ impl Default for CaptureLimits {
 /// Options of a streaming run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RunOptions {
-    /// Kill the child after this long; `None` runs until it exits or the
-    /// peer goes (`docker.logs --follow`, `docker.exec`).
+    /// Kill the child after this long (`docker.exec`'s `timeout_secs`);
+    /// `None` runs until it exits or the peer goes (`docker.logs --follow`).
+    /// It bounds the child's run, not the drain after it exits.
     pub timeout: Option<Duration>,
     /// `SIGTERM` to `SIGKILL` (§3.5: 10 s).
     pub kill_grace: Duration,
@@ -65,6 +66,12 @@ pub struct RunOptions {
     /// §11.10). A line longer than [`STDERR_LINE_MAX`] is cut there and its
     /// rest dropped.
     pub stderr_lines: Option<LineFilter>,
+    /// Streaming modes only: the most bytes streams 1 and 2 may carry
+    /// together. Exactly this many are sent; the byte past it kills the
+    /// group, and the run ends in [`ExecError::OutputLimit`] naming the
+    /// stream that crossed it (`docker.exec`'s `max_output_bytes`). `None`
+    /// streams without a cap.
+    pub output_max: Option<usize>,
 }
 
 impl Default for RunOptions {
@@ -74,6 +81,7 @@ impl Default for RunOptions {
             kill_grace: KILL_GRACE,
             drain_grace: Duration::from_secs(2),
             stderr_lines: None,
+            output_max: None,
         }
     }
 }
@@ -98,6 +106,62 @@ impl PartialEq for LineFilter {
 }
 
 impl Eq for LineFilter {}
+
+/// What a streaming run may still send ([`RunOptions::output_max`]).
+#[derive(Debug, Clone, Copy)]
+struct Budget {
+    max: Option<usize>,
+    sent: usize,
+}
+
+impl Budget {
+    fn new(max: Option<usize>) -> Self {
+        Self { max, sent: 0 }
+    }
+
+    /// Charge `len` bytes: how many of them may be sent, and the overrun
+    /// (`max`, total offered) when they do not all fit.
+    fn charge(&mut self, len: usize) -> (usize, Option<(usize, usize)>) {
+        let value = self.sent.saturating_add(len);
+        match self.max {
+            Some(max) if value > max => {
+                let fit = max - self.sent;
+                self.sent = max;
+                (fit, Some((max, value)))
+            }
+            _ => {
+                self.sent = value;
+                (len, None)
+            }
+        }
+    }
+}
+
+/// Send `bytes` on `stream`, within `budget`.
+fn send_capped(
+    ctx: &mut CallContext<'_>,
+    budget: &mut Budget,
+    which: OutStream,
+    bytes: &[u8],
+) -> Result<(), Stop> {
+    let stream = match which {
+        OutStream::Stdout => STREAM_OUT,
+        OutStream::Stderr => STREAM_ERR,
+    };
+    let (fit, over) = budget.charge(bytes.len());
+    if fit > 0 {
+        ctx.write_output(stream, &bytes[..fit])
+            .map_err(|_| Stop::PeerGone)?;
+    }
+    match over {
+        Some((max, value)) => Err(Stop::Output {
+            stream: which,
+            max,
+            value,
+        }),
+        None => Ok(()),
+    }
+}
 
 /// The stderr of a filtered stream, split into lines.
 struct Lines {
@@ -229,6 +293,7 @@ enum Mode<'c, 'a> {
         early: bool,
         /// [`RunOptions::stderr_lines`], with its line buffer.
         err_lines: Option<Lines>,
+        budget: Budget,
     },
     Interactive {
         ctx: &'c mut CallContext<'a>,
@@ -237,6 +302,7 @@ enum Mode<'c, 'a> {
         /// `stream.end` arrived: close the child's stdin once `pending` is
         /// written.
         ended: bool,
+        budget: Budget,
     },
 }
 
@@ -329,6 +395,7 @@ impl<'a> Cmd<'a> {
                 buf: Vec::new(),
                 cut: false,
             }),
+            budget: Budget::new(opts.output_max),
         };
         let status = drive(
             self,
@@ -341,15 +408,29 @@ impl<'a> Cmd<'a> {
         if let Mode::Stream {
             ctx,
             err_lines: Some(lines),
+            budget,
             ..
         } = &mut mode
         {
             let rest = lines.finish();
-            if !rest.is_empty() {
-                ctx.write_output(STREAM_ERR, &rest)
-                    .map_err(|_| ExecError::PeerGone {
+            match send_capped(ctx, budget, OutStream::Stderr, &rest) {
+                Ok(()) => {}
+                Err(Stop::Output { stream, max, value }) => {
+                    // The child has already been reaped: nothing to kill.
+                    return Err(ExecError::OutputLimit {
                         program: self.program(),
-                    })?;
+                        argv: self.summary(),
+                        stream,
+                        max,
+                        value,
+                        status: Some(status),
+                    });
+                }
+                Err(_) => {
+                    return Err(ExecError::PeerGone {
+                        program: self.program(),
+                    });
+                }
             }
         }
         Ok(status)
@@ -378,6 +459,7 @@ impl<'a> Cmd<'a> {
             ctx,
             pending: Vec::new(),
             ended: false,
+            budget: Budget::new(opts.output_max),
         };
         drive(
             self,
@@ -427,12 +509,13 @@ fn drive(
         Ok(()) => return running.reap(),
         Err(stop) => stop,
     };
-    running.terminate(kill_grace);
+    let status = running.terminate(kill_grace);
     Err(match stop {
         Stop::Timeout => ExecError::Timeout {
             program,
             argv: cmd.summary(),
             timeout: timeout.unwrap_or_default(),
+            status,
         },
         Stop::Output { stream, max, value } => ExecError::OutputLimit {
             program,
@@ -440,6 +523,7 @@ fn drive(
             stream,
             max,
             value,
+            status,
         },
         Stop::PeerGone => ExecError::PeerGone { program },
         Stop::Input(error) => ExecError::Input { program, error },
@@ -469,6 +553,9 @@ fn pump(
             return Ok(());
         }
         let now = Instant::now();
+        // The deadline bounds the child's run, not the drain: once it has
+        // exited, its pipes are read to EOF within the drain grace.
+        let deadline = deadline.filter(|_| exited_at.is_none());
         if deadline.is_some_and(|d| now >= d) {
             return Err(Stop::Timeout);
         }
@@ -626,21 +713,17 @@ fn pipe_out(
         Mode::Stream {
             ctx,
             err_lines: Some(lines),
+            budget,
             ..
         } if which == OutStream::Stderr => {
             let out = lines.push(bytes);
             if out.is_empty() {
                 return Ok(());
             }
-            ctx.write_output(STREAM_ERR, &out)
-                .map_err(|_| Stop::PeerGone)
+            send_capped(ctx, budget, which, &out)
         }
-        Mode::Stream { ctx, .. } | Mode::Interactive { ctx, .. } => {
-            let stream = match which {
-                OutStream::Stdout => STREAM_OUT,
-                OutStream::Stderr => STREAM_ERR,
-            };
-            ctx.write_output(stream, bytes).map_err(|_| Stop::PeerGone)
+        Mode::Stream { ctx, budget, .. } | Mode::Interactive { ctx, budget, .. } => {
+            send_capped(ctx, budget, which, bytes)
         }
     }
 }
@@ -672,6 +755,7 @@ fn live_drain(mode: &mut Mode<'_, '_>, read: bool) -> Result<(), Stop> {
         ctx,
         pending,
         ended,
+        ..
     } = mode
     else {
         return Ok(());
