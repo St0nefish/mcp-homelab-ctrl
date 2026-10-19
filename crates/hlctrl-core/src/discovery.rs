@@ -12,9 +12,9 @@ use futures::future::join_all;
 
 use hlctrl_priv::proto::ErrorKind;
 use hlctrl_priv::proto::docker_ops::{
-    ContainerName, ContainerRow, DockerPs, DockerPsParams, PsFilter,
+    ComposeLocate, ContainerName, ContainerRow, DockerPs, DockerPsParams, ProjectParams, PsFilter,
 };
-use hlctrl_priv::proto::types::{ProjectName, ServiceName};
+use hlctrl_priv::proto::types::{PathRef, ProjectName, RelPath, ServiceName};
 
 use crate::config::Config;
 use crate::error::{HlError, Result, error_chain};
@@ -267,6 +267,16 @@ pub async fn which_scoped(
         }
     }
 
+    // No container carries the name. A project defined on disk but never
+    // started has none, yet the helper knows it: ask it, exactly by name.
+    let defined = defined_projects(runner, &targets, user, service).await?;
+    if !defined.is_empty() {
+        return Ok(WhichResult {
+            query: service.to_string(),
+            matches: defined,
+        });
+    }
+
     if mode == NameMatch::Exact {
         return Ok(WhichResult {
             query: service.to_string(),
@@ -312,6 +322,74 @@ pub async fn which_scoped(
         query: service.to_string(),
         matches,
     })
+}
+
+/// The `state` of a [`ServiceMatch`] for a project the helper knows from its
+/// directory but that has no container.
+pub const STATE_ABSENT: &str = "absent";
+
+/// The nodes among `targets` whose helper defines compose project `service`
+/// (`compose.locate`), as one container-less match each. Exact name only: a
+/// name outside the project grammar matches nothing, and a node whose helper
+/// answers `not_found` (or has no docker) does not define it. Any other
+/// failure is returned as it is, so an unreachable node is not read as "no
+/// such project".
+async fn defined_projects(
+    runner: &dyn SshRunner,
+    targets: &[(&str, &crate::inventory::NodeEntry)],
+    user: &str,
+    service: &str,
+) -> Result<Vec<ServiceMatch>> {
+    let Ok(project) = ProjectName::parse(service) else {
+        return Ok(Vec::new());
+    };
+    let futs = targets.iter().map(|(name, entry)| {
+        let client = runner.priv_client(entry.ssh_host.as_str(), user);
+        let params = ProjectParams {
+            project: project.clone(),
+        };
+        let project_name = project.as_str().to_string();
+        async move {
+            let located = match client.call::<ComposeLocate>(&params).await {
+                Ok(l) => l,
+                Err(HlError::NotFound { .. }) => return Ok(None),
+                Err(HlError::Helper { error, .. }) if error.kind == ErrorKind::Unavailable => {
+                    return Ok(None);
+                }
+                Err(e) => return Err(e),
+            };
+            let policy = client.policy().await?;
+            let mut paths = Vec::with_capacity(located.files.len());
+            for f in &located.files {
+                let rel = RelPath::parse(&format!("{}/{}", located.dir.rel, f)).map_err(|e| {
+                    HlError::InvalidInput {
+                        message: e.to_string(),
+                    }
+                })?;
+                let r = PathRef {
+                    root: located.dir.root.clone(),
+                    rel,
+                };
+                paths.push(policy.abs_path(&r).unwrap_or_else(|| r.to_string()));
+            }
+            Ok(Some(ServiceMatch {
+                project: project_name.clone(),
+                service: project_name,
+                node: (*name).to_string(),
+                container: String::new(),
+                state: STATE_ABSENT.to_string(),
+                status: String::new(),
+                image: String::new(),
+                compose_path: paths.join(","),
+                ports: Vec::new(),
+            }))
+        }
+    });
+    let mut out = Vec::new();
+    for r in join_all(futs).await {
+        out.extend(r?);
+    }
+    Ok(out)
 }
 
 /// Every container of compose project `project` on `node`, stopped ones
@@ -589,10 +667,11 @@ pub fn resolve_container(
     node: Option<&str>,
     query: &str,
 ) -> Result<ServiceMatch> {
-    let filtered: Vec<ServiceMatch> = match node {
-        Some(n) => matches.into_iter().filter(|m| m.node == n).collect(),
-        None => matches,
-    };
+    // A project the helper defines but that never ran has no container to act on.
+    let filtered: Vec<ServiceMatch> = matches
+        .into_iter()
+        .filter(|m| !m.container.is_empty() && node.is_none_or(|n| m.node == n))
+        .collect();
 
     if filtered.is_empty() {
         return Err(HlError::NotFound {
@@ -650,7 +729,9 @@ mod tests {
     use crate::priv_client::testing::FakeHelper;
     use crate::test_nodes::Nodes;
     use hlctrl_priv::proto::HelperError;
+    use hlctrl_priv::proto::docker_ops::{LocateResult, ProjectSource};
     use hlctrl_priv::proto::method::Method;
+    use hlctrl_priv::proto::types::RootName;
 
     // -----------------------------------------------------------------------
     // Helpers
@@ -712,6 +793,7 @@ nodes:
     ) -> FakeHelper {
         let h = FakeHelper::new();
         h.on::<DockerPs, _>(move |p| Ok(rows_for(&p.filter)));
+        h.on::<ComposeLocate, _>(|_| Err(HelperError::new(ErrorKind::NotFound, "no project")));
         h
     }
 
@@ -813,6 +895,161 @@ nodes:
         let call = &a.calls_of(Method::DockerPs)[0];
         assert_eq!(call.params["filter"]["project"], "jellyfin");
         assert_eq!(call.params["include_stopped"], true);
+    }
+
+    /// A helper that defines project `traefik` (a compose file in
+    /// `/data/docker/traefik`) and runs no container.
+    fn defining_helper() -> FakeHelper {
+        let h = empty();
+        h.on::<ComposeLocate, _>(|p| {
+            assert_eq!(p.project.as_str(), "traefik");
+            Ok(LocateResult {
+                dir: PathRef {
+                    root: RootName::parse("docker").unwrap(),
+                    rel: RelPath::parse("traefik").unwrap(),
+                },
+                files: vec![RelPath::parse("docker-compose.yml").unwrap()],
+                from: ProjectSource::Probe,
+            })
+        });
+        h.with_policy(crate::priv_client::testing::policy(
+            &[("docker", "/data/docker", true)],
+            Default::default(),
+        ));
+        h
+    }
+
+    /// A project defined on disk but never started has no container; the
+    /// helper's `compose.locate` finds it, exactly, in either mode.
+    #[tokio::test]
+    async fn which_finds_a_project_with_no_container_through_the_helper() {
+        for mode in [NameMatch::Fuzzy, NameMatch::Exact] {
+            let runner = Nodes::new()
+                .up("nodea.host", defining_helper())
+                .up("nodeb.host", empty());
+            let result = which_with(&runner, &test_inv(), &test_cfg(), "traefik", None, mode)
+                .await
+                .unwrap();
+            assert_eq!(result.matches.len(), 1, "{mode:?}");
+            let m = &result.matches[0];
+            assert_eq!(m.node, "nodeA");
+            assert_eq!(m.project, "traefik");
+            assert_eq!(m.service, "traefik");
+            assert_eq!(m.state, STATE_ABSENT);
+            assert!(m.container.is_empty());
+            assert_eq!(m.compose_path, "/data/docker/traefik/docker-compose.yml");
+        }
+    }
+
+    /// A container-less project resolves as a target, never as a container.
+    #[tokio::test]
+    async fn a_container_less_project_is_a_target_but_not_a_container() {
+        let runner = Nodes::new()
+            .up("nodea.host", defining_helper())
+            .up("nodeb.host", empty());
+        let result = which(&runner, &test_inv(), &test_cfg(), "traefik", None)
+            .await
+            .unwrap();
+        let target = resolve_target(result.matches.clone(), None).unwrap();
+        assert_eq!(target.project, "traefik");
+        let err = resolve_container(result.matches, None, "traefik").unwrap_err();
+        assert!(matches!(err, HlError::NotFound { .. }), "{err:?}");
+    }
+
+    /// A container-backed match wins: the helper is never asked for the
+    /// project's directory.
+    #[tokio::test]
+    async fn which_prefers_containers_over_a_defined_project() {
+        let a = ps_helper(|f| {
+            if is_project(f, "traefik") {
+                vec![row(
+                    "traefik",
+                    "traefik:v3",
+                    "/data/docker/traefik/compose.yaml",
+                    "traefik",
+                    "traefik",
+                    &[],
+                )]
+            } else {
+                vec![]
+            }
+        });
+        a.on::<ComposeLocate, _>(|_| panic!("compose.locate must not be asked"));
+        let runner = Nodes::new().up("nodea.host", a).up("nodeb.host", empty());
+        let result = which(&runner, &test_inv(), &test_cfg(), "traefik", None)
+            .await
+            .unwrap();
+        assert_eq!(result.matches.len(), 1);
+        assert_eq!(result.matches[0].container, "traefik");
+    }
+
+    /// Two nodes defining the project are two matches, so the caller must
+    /// name a node (`resolve_target` is ambiguous).
+    #[tokio::test]
+    async fn a_project_defined_on_two_nodes_is_ambiguous() {
+        let runner = Nodes::new()
+            .up("nodea.host", defining_helper())
+            .up("nodeb.host", defining_helper());
+        let result = which(&runner, &test_inv(), &test_cfg(), "traefik", None)
+            .await
+            .unwrap();
+        assert_eq!(result.matches.len(), 2);
+        let err = resolve_target(result.matches, None).unwrap_err();
+        assert!(matches!(err, HlError::Ambiguous { .. }), "{err:?}");
+    }
+
+    /// A name outside the project grammar matches no directory, and no
+    /// helper is asked.
+    #[tokio::test]
+    async fn which_asks_no_helper_for_a_name_outside_the_project_grammar() {
+        let a = empty();
+        a.on::<ComposeLocate, _>(|_| panic!("compose.locate must not be asked"));
+        let runner = Nodes::new().up("nodea.host", a).up("nodeb.host", empty());
+        let result = which_with(
+            &runner,
+            &test_inv(),
+            &test_cfg(),
+            "Traefik",
+            Some("nodeA"),
+            NameMatch::Exact,
+        )
+        .await
+        .unwrap();
+        assert!(result.matches.is_empty());
+    }
+
+    /// A node the scope refuses is not asked for its projects either.
+    #[tokio::test]
+    async fn which_scoped_does_not_ask_an_out_of_scope_node_for_projects() {
+        let b = defining_helper();
+        b.on::<ComposeLocate, _>(|_| panic!("compose.locate must not be asked"));
+        let runner = Nodes::new().up("nodea.host", empty()).up("nodeb.host", b);
+        let result = which_scoped(
+            &runner,
+            &test_inv(),
+            &test_cfg(),
+            "traefik",
+            None,
+            NameMatch::Exact,
+            &|n| n == "nodeA",
+        )
+        .await
+        .unwrap();
+        assert!(result.matches.is_empty());
+    }
+
+    /// An unreachable node is an error, never "no such project".
+    #[tokio::test]
+    async fn which_does_not_read_an_unreachable_locate_as_no_project() {
+        // No helper behind either host: `helper_unavailable` on docker.ps
+        // already propagates; make docker.ps succeed and locate fail.
+        let a = empty();
+        a.on::<ComposeLocate, _>(|_| Err(HelperError::new(ErrorKind::Internal, "boom")));
+        let runner = Nodes::new().up("nodea.host", a).up("nodeb.host", empty());
+        let err = which(&runner, &test_inv(), &test_cfg(), "traefik", None)
+            .await
+            .unwrap_err();
+        assert!(!matches!(err, HlError::NotFound { .. }), "{err:?}");
     }
 
     /// A name that only a substring matches: found fuzzily, never exactly,
@@ -1220,6 +1457,12 @@ nodes:
         let mk = || {
             let h = FakeHelper::new();
             h.on::<DockerPs, _>(|_p| {
+                Err(
+                    HelperError::new(ErrorKind::Unavailable, "docker is not installed")
+                        .with("feature", "docker"),
+                )
+            });
+            h.on::<ComposeLocate, _>(|_| {
                 Err(
                     HelperError::new(ErrorKind::Unavailable, "docker is not installed")
                         .with("feature", "docker"),
