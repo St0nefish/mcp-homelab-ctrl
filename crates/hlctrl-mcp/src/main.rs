@@ -907,10 +907,10 @@ struct FileEditParams {
     /// The `sha256` from the read this edit is based on. An edit against
     /// content you have not read, or that changed since, is refused.
     read_sha256: String,
-    /// New owner (optional; by default the file keeps its owner).
+    /// New owner, a name or numeric id (optional; by default the file keeps its owner).
     #[serde(default)]
     owner: Option<String>,
-    /// New group (optional; by default the file keeps its group).
+    /// New group, a name or numeric id (optional; by default the file keeps its group).
     #[serde(default)]
     group: Option<String>,
     /// New mode, three or four octal digits, at most 0777 (optional; by
@@ -950,15 +950,15 @@ struct FileWriteParams {
     /// must be omitted when creating a new file.
     #[serde(default)]
     read_sha256: Option<String>,
-    /// Owner (optional). A new file defaults to its parent directory's; an
+    /// Owner, a name or numeric id (optional). A new file defaults to its parent directory's; an
     /// existing one keeps its own.
     #[serde(default)]
     owner: Option<String>,
-    /// Group (optional). A new file defaults to its parent directory's; an
+    /// Group, a name or numeric id (optional). A new file defaults to its parent directory's; an
     /// existing one keeps its own.
     #[serde(default)]
     group: Option<String>,
-    /// Mode, three or four octal digits, at most 0777 (optional). A new file
+    /// Mode, three or four octal digits, at most 2777 (2 = setgid, directories only) (optional). A new file
     /// takes its parent directory's mode minus the execute bits; an existing one keeps its own.
     #[serde(default)]
     mode: Option<String>,
@@ -982,7 +982,7 @@ struct FileAttrsParams {
     /// New group (optional).
     #[serde(default)]
     group: Option<String>,
-    /// New mode, three or four octal digits, at most 0777 (optional).
+    /// New mode, three or four octal digits, at most 2777 (2 = setgid, directories only) (optional).
     #[serde(default)]
     mode: Option<String>,
     /// Why — recorded in the changelog when supplied.
@@ -1192,14 +1192,14 @@ struct DatasetCreateParams {
     /// lie beneath a root the node's policy lists and be allowed by it.
     #[serde(default)]
     mountpoint: Option<String>,
-    /// Owner of the new mountpoint directory (optional).
+    /// Owner of the new mountpoint directory, a name or numeric id (optional).
     #[serde(default)]
     owner: Option<String>,
-    /// Group of the new mountpoint directory (optional).
+    /// Group of the new mountpoint directory, a name or numeric id (optional).
     #[serde(default)]
     group: Option<String>,
     /// Mode of the new mountpoint directory, three or four octal digits, at
-    /// most 0777 (optional).
+    /// most 2777 (2 = setgid) (optional).
     #[serde(default)]
     mode: Option<String>,
     /// Properties to create the dataset with (at most 16): `compression`,

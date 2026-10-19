@@ -124,7 +124,7 @@ pub enum NodeCmd {
         /// Group of the new mountpoint directory.
         #[arg(long)]
         group: Option<String>,
-        /// Mode of the new mountpoint directory (octal, at most 0777).
+        /// Mode of the new mountpoint directory (octal, at most 2777; 2770 sets setgid).
         #[arg(long)]
         mode: Option<String>,
         /// A property to create it with, `name=value` (repeatable, at most
