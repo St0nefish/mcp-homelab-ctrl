@@ -126,7 +126,7 @@ unchanged; it cannot touch a masked value.
 | **Client-side masking scripts (`yq` or python) in homelab-admin** | Every client machine needs the same tool at a compatible version, and `yq` has several incompatible variants that are hard to pin on macOS. A client-side script also can't stop the raw file being read through hl-ctrl's own file tools. Masking belongs in the server that already gates file access. |
 | **A lossless YAML editor crate (e.g. `yaml-edit`)** to edit the tree | Solves round-tripping, but not the problem here: the masked view, exact-span mapping of an `old` match back onto the real text, and the "every masked value survives" check are ours either way. A span scanner over a mature, widely used parser (`saphyr-parser`) is smaller, and doesn't depend on a young 0.x editing crate, than adopting an editing model and then bolting the masking layer on top of it. |
 | **Deny-only** (extend the filename floor to these configs) | Hides the settings the agent needs, which was the status quo. |
-| **`docker exec` into the Authelia container for `authelia crypto hash generate`** | Needs an exec-shaped tool the server deliberately does not have (`DESIGN.md` §6.2 reserves stronger gating for one), puts the plaintext on a process command line or stdin inside a container, and ties the operation to the service being up. |
+| **`docker exec` into the Authelia container for `authelia crypto hash generate`** | Needs `homelab_docker_exec`, whose output is not redacted and which is gated only by per-call approval, puts the plaintext on a process command line or stdin inside a container, and ties the operation to the service being up. |
 
 ## 4. Consequences
 

@@ -333,8 +333,11 @@ to stderr and exits 69. The helper's peer check (`SO_PEERCRED`) then admits only
 - Group membership (`docker`) is root by another name. `hlctrl` has none.
 - Grants written by hand per node drift from the code. The helper's operation set ships in
   one binary with one policy file per node.
-- The controller never needs to run a command of its own choosing, so no shell is opened
-  for it: its only session channels are relay channels.
+- The controller never runs a command of its own choosing on the host, so no shell is
+  opened for it: its only session channels are relay channels. The one caller-supplied
+  command, `docker.exec` (`homelab_docker_exec`), is an argv run by the helper inside a
+  container it resolved, and needs no privilege beyond the `docker` calls the helper
+  already makes as root.
 
 A host administrator still uses sudo and root for their own work. The `deployer` account
 and its grants, where a node still has them, are not part of the ctrl surface and this

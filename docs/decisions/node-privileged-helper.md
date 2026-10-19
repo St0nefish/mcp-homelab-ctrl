@@ -429,8 +429,8 @@ Streams are NDJSON notifications. Stream ids are small integers, fixed per op in
 - The final response always comes last and ends the stream.
 - Output streams carry raw bytes. The client splits lines with `hlctrl_core::line`.
 - Each chunk's `data` decodes to at most 64 KiB.
-- There is no total cap on the output of `docker.logs`, `docker.exec` or `compose.run`.
-  Backpressure is the socket: a slow reader blocks the helper, which blocks the child's pipe.
+- There is no total cap on the output of `docker.logs` or `compose.run`; `docker.exec`'s
+  is its `max_output_bytes` (§10.5). Backpressure is the socket: a slow reader blocks the helper, which blocks the child's pipe.
 - A child's output is forwarded as raw chunks as it is read from the pipe, stdout on
   stream 1 and stderr on stream 2; the relative order of the two streams is the order the
   helper read them, not necessarily the order the child wrote them.
@@ -1842,7 +1842,20 @@ $DOCKER exec [-i] [-u <user>] [-w <workdir>] -- <full id> <argv…>
 - `workdir`: an absolute path, at most 4096 bytes, no NUL.
 - Never `--privileged`, `-t`, `-e`, `--env-file` or `-d`.
 - `stdin: true` adds `-i` and pipes stream 0.
-- Stdout goes to stream 1, stderr to stream 2, and the final response is `{exit_code}`.
+- `timeout_secs?`: whole seconds, 1 to 3600 (`limits::EXEC_TIMEOUT_MAX_SECS`); absent
+  is 60 (`limits::EXEC_TIMEOUT_DEFAULT_SECS`). When it expires the helper kills the
+  process group of the `docker exec` client it started, and the final response carries
+  `timed_out: true`.
+- `max_output_bytes?`: 1 to 16 MiB (`limits::EXEC_OUTPUT_MAX`); absent is 1 MiB
+  (`limits::EXEC_OUTPUT_DEFAULT`). The cap counts stdout and stderr together: exactly
+  that many bytes are streamed, the byte past it kills the `docker exec` client's process
+  group, and the final response carries `truncated: true`.
+- Killing the `docker exec` client does not stop the process it started inside the
+  container: dockerd keeps that process, which may run on after the response.
+  `exit_code` is then how the killed client ended. A killed client whose status cannot
+  be reaped is a `limit_exceeded` error instead of a result.
+- Stdout goes to stream 1, stderr to stream 2, and the final response is `{exit_code,
+  timed_out?, truncated?}` (each flag omitted when false).
 - The exec is refused (`denied`, rule `exec_into_privileged`) when the target is privileged
   (§10.6) and `exec_into_privileged = false`.
 
@@ -2235,7 +2248,7 @@ which aborts the destroy before `zfs destroy -r`).
 | `docker.container_inspect` | `container: ContainerRef` | `{id, name, image_id, image_ref, state, pid, privileged, unjudged_mounts: [path], labels: {com.docker.compose.*}}` | - | - | `check_project_with` (`crates/hlctrl-compose/src/checker.rs`) | `$DOCKER inspect --type container --format <INSPECT_FORMAT> -- <id>` | Read. Never returns env, mounts or full config; the template asks docker for the subset only, so env never leaves dockerd |
 | `docker.image_inspect` | `image: ImageRef` (the reference grammar, no leading `-`) | `{id, repo_digests, os, arch, variant?}` | - | - | `check_project_with` (`crates/hlctrl-compose/src/checker.rs`) | `$DOCKER image inspect --format <IMAGE_FORMAT> -- <ref>` | Read. A missing image is `not_found` |
 | `docker.logs` | `container`; `tail: 1..=100000` (the controller enforces `Config::log_tail_max`, `crates/hlctrl-core/src/config.rs`); `since?: Since` (at most 64 bytes, never a leading `-`; a strict subset of what docker's `GetTimestamp` accepts, moby `api/types/time/timestamp.go`: an unsigned Go duration — one or more `<n><unit>`, `n` decimal with an optional fraction, unit `ns`, `us`, `µs`/`μs`, `ms`, `s`, `m`, `h`, at most `i64::MAX` ns; no day unit, so `7d` is `schema` — or a unix timestamp `\d{1,18}(\.\d{1,9})?`, or `YYYY-MM-DD` optionally followed by `THH`, `THH:MM`, `THH:MM:SS` or `THH:MM:SS.\d{1,9}`, then optionally `Z` or `±HH:MM`; without a zone it is local time. Fields are range-checked as Go's `time.Parse` does; `T` and `Z` are upper case only); `follow: bool` | streams 1/2; final `{}` | - | out (1, 2) | `logs` (`crates/hlctrl-core/src/logs.rs`), via `homelab_logs` (`crates/hlctrl-mcp/src/main.rs`) and `Cmd::Logs` (`crates/hlctrl-cli/src/main.rs`) | `$DOCKER logs --tail <n> [--since <s>] [--follow] -- <id>` | Read. `Since` closes today's unvalidated pass-through |
-| `docker.exec` | `container`; `argv`; `user?`; `workdir?`; `stdin: bool` | streams 1/2; final `{exit_code}` | - | in (0), out (1, 2) | none | §10.5 | §10.5, §10.6 |
+| `docker.exec` | `container`; `argv`; `user?`; `workdir?`; `stdin: bool`; `timeout_secs?` (1..=3600, default 60); `max_output_bytes?` (1..=16 MiB, default 1 MiB, stdout and stderr together) | streams 1/2; final `{exit_code, timed_out?, truncated?}` | - | in (0), out (1, 2) | `docker_exec` (`crates/hlctrl-core/src/node_ops.rs`, no stdin), via `homelab_docker_exec` (`crates/hlctrl-mcp/src/main.rs`) | §10.5 | §10.5, §10.6 |
 | `docker.image_prune` | `mode: dangling \| {unused_older_than_hours: 1..=8760}` | `{deleted: [String], untagged: [String], space_reclaimed}`, from docker's `deleted:`, `untagged:` and `Total reclaimed space:` lines | - | - | `docker_image_prune` (`crates/hlctrl-core/src/node_ops.rs`), via `homelab_docker_image_prune` (`crates/hlctrl-mcp/src/main.rs`) | `$DOCKER image prune -f [-a --filter until=<N>h]` | Images only; never `system prune` or `volume prune` |
 | `docker.image_ls` | none | `[{id, repository, tag, digest, created_at, size}]` | - | - | `docker_image_ls` (`crates/hlctrl-core/src/node_ops.rs`), via `homelab_docker_image_ls` (`crates/hlctrl-mcp/src/main.rs`) | `$DOCKER image ls --no-trunc --digests --format '{{json .}}'` | Read |
 | `docker.df` | none | `{images, containers, volumes, build_cache}`, each `{total, active, size, reclaimable}` as docker prints them | - | - | `docker_df` (`crates/hlctrl-core/src/node_ops.rs`), via `homelab_docker_df` (`crates/hlctrl-mcp/src/main.rs`) | `$DOCKER system df --format '{{json .}}'` | Read |

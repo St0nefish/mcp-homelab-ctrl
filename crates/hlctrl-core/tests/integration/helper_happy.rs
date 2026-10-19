@@ -38,7 +38,8 @@ use crate::common::helper::{
 };
 use crate::common::vm::vm_node;
 use crate::helper_util::{
-    call, call_with_input, content_decl, read_file, sha256_hex, unique, write_file,
+    GuestContainer, call, call_with_input, content_decl, exec, read_file, sha256_hex, unique,
+    write_file,
 };
 
 fn holder(op: &str) -> Holder {
@@ -590,4 +591,66 @@ async fn helper_lock_contention_between_sessions() {
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
     panic!("the key was never released: {last:?}");
+}
+
+/// `docker.exec` into a running container: the argv runs as given, stdout
+/// and stderr come back byte for byte (no trim), and a non-zero exit is a
+/// result. A run past its timeout is killed and reported `timed_out`; one
+/// whose stdout and stderr together pass the cap is killed and reported
+/// `truncated`, with exactly the cap's bytes streamed (§10.5).
+#[tokio::test]
+#[ignore]
+#[serial]
+async fn helper_docker_exec_runs_reports_and_bounds() {
+    let client = helper::client();
+    let c = GuestContainer::start("exec", "");
+
+    let (r, out) = exec(
+        &client,
+        json!({"container": c.0, "argv": ["sh", "-c",
+            r"printf 'out \n\n'; printf 'err\t' >&2; exit 3"]}),
+    )
+    .await
+    .expect("docker.exec");
+    assert_eq!(r.exit_code, 3, "{r:?}");
+    assert!(!r.timed_out && !r.truncated, "{r:?}");
+    assert_eq!(out.out, b"out \n\n");
+    assert_eq!(out.err, b"err\t");
+
+    // A user and a working directory reach `docker exec -u` / `-w`.
+    let (r, out) = exec(
+        &client,
+        json!({"container": c.0, "argv": ["sh", "-c", "id -u; pwd"],
+               "user": "nobody", "workdir": "/tmp"}),
+    )
+    .await
+    .expect("docker.exec -u -w");
+    assert_eq!(r.exit_code, 0, "{}", String::from_utf8_lossy(&out.err));
+    assert_eq!(out.out, b"65534\n/tmp\n");
+
+    let started = std::time::Instant::now();
+    let (r, _) = exec(
+        &client,
+        json!({"container": c.0, "argv": ["sleep", "60"], "timeout_secs": 1}),
+    )
+    .await
+    .expect("a timed-out exec is a result");
+    assert!(r.timed_out && !r.truncated, "{r:?}");
+    assert!(
+        started.elapsed() < Duration::from_secs(30),
+        "killed at its timeout: {:?}",
+        started.elapsed()
+    );
+
+    // The cap counts stdout and stderr together.
+    let (r, out) = exec(
+        &client,
+        json!({"container": c.0, "argv": ["sh", "-c",
+            "head -c 600 /dev/zero; head -c 600 /dev/zero >&2; sleep 60"],
+               "max_output_bytes": 1000}),
+    )
+    .await
+    .expect("a truncated exec is a result");
+    assert!(r.truncated && !r.timed_out, "{r:?}");
+    assert_eq!(out.out.len() + out.err.len(), 1000, "{r:?}");
 }

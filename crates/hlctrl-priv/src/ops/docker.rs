@@ -15,7 +15,7 @@ use crate::exec::{ChildStatus, Cmd, ExecError, RunOptions, StderrExcerpt};
 use crate::proto::docker_ops::{
     ContainerInspect, ContainerParams, ContainerRow, DfResult, DockerContainerInspect, DockerDf,
     DockerExec, DockerImageInspect, DockerImageLs, DockerImagePrune, DockerLogs, DockerPs,
-    DockerPsParams, EXEC_ARGV_MAX, Empty, ExecParams, ExitResult, ImageInspect, ImageInspectParams,
+    DockerPsParams, EXEC_ARGV_MAX, Empty, ExecParams, ExecResult, ImageInspect, ImageInspectParams,
     ImagePruneParams, ImagePruneResult, ImageRow, LogsParams, PruneMode, PsFilter,
 };
 use crate::proto::error::{ErrorKind, HelperError};
@@ -159,7 +159,7 @@ fn exec(
     rt: &Runtime,
     ctx: &mut CallContext<'_>,
     p: &ExecParams,
-) -> Result<ExitResult, HelperError> {
+) -> Result<ExecResult, HelperError> {
     let found = docker::resolve_container(&rt.programs, &p.container)?;
     let program = docker::docker(&rt.programs)?;
     let c = exec_cmd(program, p, &found.id)?;
@@ -190,13 +190,39 @@ fn exec(
             .with("mounts", info.unjudged_mounts.clone()));
         }
     }
-    let status = if p.stdin {
-        c.interactive(ctx, &RunOptions::default(), limits::STREAM_IN_EXEC)?
-    } else {
-        c.stream(ctx, &RunOptions::default())?
+    let opts = RunOptions {
+        timeout: Some(p.timeout()),
+        output_max: Some(p.output_max()),
+        ..RunOptions::default()
     };
-    Ok(ExitResult {
+    let run = if p.stdin {
+        c.interactive(ctx, &opts, limits::STREAM_IN_EXEC)
+    } else {
+        c.stream(ctx, &opts)
+    };
+    exec_result(run)
+}
+
+/// A killed run is still a result: the caller sees how the child ended and
+/// why the helper ended it. One whose status could not be reaped stays the
+/// error it was.
+fn exec_result(run: Result<ChildStatus, ExecError>) -> Result<ExecResult, HelperError> {
+    let (status, timed_out, truncated) = match run {
+        Ok(status) => (status, false, false),
+        Err(ExecError::Timeout {
+            status: Some(status),
+            ..
+        }) => (status, true, false),
+        Err(ExecError::OutputLimit {
+            status: Some(status),
+            ..
+        }) => (status, false, true),
+        Err(e) => return Err(e.into()),
+    };
+    Ok(ExecResult {
         exit_code: status.exit_code(),
+        timed_out,
+        truncated,
     })
 }
 

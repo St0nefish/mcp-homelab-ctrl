@@ -27,8 +27,8 @@ use crate::common::helper::{
 };
 use crate::common::vm::vm_node;
 use crate::helper_util::{
-    call, call_with_input, content_decl, params, read_file, request_line, sha256_hex,
-    stream_data_line, stream_end_line, unique, write_file,
+    GuestContainer, call, call_with_input, content_decl, exec, params, read_file, request_line,
+    sha256_hex, stream_data_line, stream_end_line, unique, write_file,
 };
 
 /// The guest state the escapes aim at, captured before and compared after.
@@ -326,6 +326,87 @@ async fn helper_refuses_reading_secrets() {
         .expect_err("file.write into secrets/");
     expect_denied(&e, "secret_dir");
     assert!(!guest_exists("/testpool/hl/apps/db/secrets/planted"));
+}
+
+/// `docker.exec`'s argv runs after the container (§10.5): an element that
+/// looks like a `docker exec` option or shell syntax is the command's own
+/// argument, and never widens the exec.
+#[tokio::test]
+#[ignore]
+#[serial]
+async fn helper_docker_exec_argv_is_never_options() {
+    let client = helper::client();
+    let c = GuestContainer::start("execflags", "");
+
+    // Elements that look like `docker exec` options, or shell syntax, are
+    // the command's own arguments: echoed back verbatim.
+    let argv = [
+        "echo",
+        "--privileged",
+        "-u",
+        "root",
+        "$(id)",
+        ";",
+        "rm",
+        "-rf",
+        "/",
+    ];
+    let (r, out) = exec(&client, json!({"container": c.0, "argv": argv}))
+        .await
+        .expect("docker.exec");
+    assert_eq!(r.exit_code, 0, "{}", String::from_utf8_lossy(&out.err));
+    assert_eq!(out.out, b"--privileged -u root $(id) ; rm -rf /\n");
+
+    // An option-looking first element is the program: there is no such
+    // program in the container, so the command fails, and docker took
+    // none of it as an option.
+    let (r, _) = exec(
+        &client,
+        json!({"container": c.0, "argv": ["--privileged", "id"]}),
+    )
+    .await
+    .expect("docker.exec with an option-looking program");
+    assert_ne!(r.exit_code, 0, "{r:?}");
+    assert_eq!(
+        guest_root_ok(&format!(
+            "docker inspect -f '{{{{.HostConfig.Privileged}}}}' {}",
+            c.0
+        ))
+        .trim(),
+        "false"
+    );
+
+    // An option-looking container, or user, never reaches docker: the typed
+    // client cannot express either, so they go over a raw connection.
+    for p in [
+        json!({"container": "--privileged", "argv": ["id"]}),
+        json!({"container": c.0, "argv": ["id"], "user": "--privileged"}),
+    ] {
+        let lines = raw_exchange(&request_line(1, "docker.exec", p.clone())).await;
+        let e = only_error(&lines);
+        assert_eq!(raw_error_kind(e), Some("schema"), "{p}: {e}");
+    }
+}
+
+/// `docker.exec` into a privileged container is `denied` with rule
+/// `exec_into_privileged` under the suite's policy
+/// (`exec_into_privileged = false`), and runs nothing (§10.6).
+#[tokio::test]
+#[ignore]
+#[serial]
+async fn helper_refuses_exec_into_a_privileged_container() {
+    let client = helper::client();
+    let c = GuestContainer::start("execpriv", "--privileged");
+    let marker = format!("/tmp/{}", unique("ran"));
+    let e = exec(
+        &client,
+        json!({"container": c.0, "argv": ["touch", marker]}),
+    )
+    .await
+    .expect_err("a privileged target");
+    expect_denied(&e, "exec_into_privileged");
+    let ran = crate::common::helper::guest_root(&format!("docker exec {} test -e {marker}", c.0));
+    assert_ne!(ran.status, 0, "the command never ran");
 }
 
 /// `compose.run up` of a project binding `/etc`, and of one binding its own

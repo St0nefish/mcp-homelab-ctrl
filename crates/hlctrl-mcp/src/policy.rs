@@ -77,6 +77,8 @@
 //!   `docker.image_prune` — `homelab_docker_image_prune`. None has a project.
 //!   (The read tools `docker.image_ls`, `docker.df` and `lock.status` are
 //!   untracked and fall back to the global default.)
+//! - `docker.exec` — `homelab_docker_exec`. Its project is the resolved
+//!   container's compose project.
 //! - `changelog.add` — `homelab_changelog_add`. (`changelog.list`/`.show` are
 //!   read-only and untracked here; they fall back to the global default,
 //!   which matches their current unauthenticated behaviour.)
@@ -126,6 +128,7 @@
 //! | `file.remove`, `dir.remove`, `file.rename` | `false` |
 //! | `dataset.create`, `.set`, `.inherit`, `.share`, `.rollback` | `false` |
 //! | `snapshot.destroy`, `docker.image_prune` | `false` |
+//! | `docker.exec`    | `true`            |
 //! | *(everything else)* | `false`        |
 //!
 //! `changelog.add`'s `require_reason` is `false` here because its `reason`
@@ -533,6 +536,7 @@ const BUILTIN_OPS: &[(&str, bool)] = &[
     ("dataset.rollback", false),
     ("snapshot.destroy", false),
     ("docker.image_prune", false),
+    ("docker.exec", true),
 ];
 
 /// The op keys [`BUILTIN_OPS`] sets a default for.

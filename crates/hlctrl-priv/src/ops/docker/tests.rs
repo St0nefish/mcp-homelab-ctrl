@@ -43,7 +43,13 @@ inspect)
   *) cat "$T/fx/inspect.out" ;;
   esac ;;
 logs) printf 'line1\n'; printf 'err1\n' >&2 ;;
-exec) cat; exit 3 ;;
+exec)
+  case "$*" in
+  *' sleepy') exec sleep 30 ;;
+  *' flood') head -c 100000 /dev/zero; printf tail >&2; exit 0 ;;
+  *' exact') printf 0123456789; exit 0 ;;
+  *) cat; exit 3 ;;
+  esac ;;
 image)
   case "$2" in
   inspect) case "$*" in *missing*) echo 'Error: No such image: missing' >&2; exit 1 ;; esac; cat "$T/fx/image.out" ;;
@@ -573,6 +579,87 @@ fn exec_pipes_stdin_and_reports_the_exit_code() {
         json!({"container": "web-1", "argv": ["x"], "user": "-u"}),
     );
     assert_eq!(err_kind(&r), "schema");
+}
+
+#[test]
+fn exec_reports_a_normal_exit_without_flags() {
+    let Some(fx) = Fx::new(true) else { return };
+    let (out, _, r) = fx.call_in(
+        "docker.exec",
+        json!({"container": "web-1", "argv": ["exact"], "max_output_bytes": 10}),
+        None,
+    );
+    assert_eq!(
+        ok(&r),
+        &json!({"exit_code": 0}),
+        "at the cap is not over it"
+    );
+    assert_eq!(out, b"0123456789");
+}
+
+#[test]
+fn exec_timeout_kills_the_run_and_says_so() {
+    let Some(fx) = Fx::new(true) else { return };
+    let started = std::time::Instant::now();
+    let (_, _, r) = fx.call_in(
+        "docker.exec",
+        json!({"container": "web-1", "argv": ["sleepy"], "timeout_secs": 1}),
+        None,
+    );
+    let res = ok(&r);
+    assert_eq!(res["timed_out"], true, "{r}");
+    assert!(res.get("truncated").is_none(), "{r}");
+    assert_eq!(res["exit_code"], 128 + 15, "SIGTERM ended it: {r}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+}
+
+#[test]
+fn exec_output_cap_truncates_and_kills() {
+    let Some(fx) = Fx::new(true) else { return };
+    let (out, err, r) = fx.call_in(
+        "docker.exec",
+        json!({"container": "web-1", "argv": ["flood"], "max_output_bytes": 1000}),
+        None,
+    );
+    let res = ok(&r);
+    assert_eq!(res["truncated"], true, "{r}");
+    assert!(res.get("timed_out").is_none(), "{r}");
+    assert_eq!(out.len(), 1000, "exactly the cap was streamed");
+    assert!(err.is_empty(), "nothing after the cap: {err:?}");
+}
+
+#[test]
+fn exec_bounds_above_the_ceiling_are_schema_errors() {
+    let Some(fx) = Fx::new(true) else { return };
+    for extra in [
+        json!({"timeout_secs": crate::proto::frame::limits::EXEC_TIMEOUT_MAX_SECS + 1}),
+        json!({"timeout_secs": 0}),
+        json!({"max_output_bytes": crate::proto::frame::limits::EXEC_OUTPUT_MAX + 1}),
+        json!({"max_output_bytes": 0}),
+        json!({"timeout": 5}),
+    ] {
+        let mut params = json!({"container": "web-1", "argv": ["true"]});
+        params
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        fx.clear_log();
+        let r = fx.call("docker.exec", params);
+        assert_eq!(err_kind(&r), "schema", "{extra}: {r}");
+        assert!(fx.runs().is_empty(), "{extra}: docker ran");
+    }
+    // At the ceiling is accepted.
+    let (_, _, r) = fx.call_in(
+        "docker.exec",
+        json!({
+            "container": "web-1",
+            "argv": ["true"],
+            "timeout_secs": crate::proto::frame::limits::EXEC_TIMEOUT_MAX_SECS,
+            "max_output_bytes": crate::proto::frame::limits::EXEC_OUTPUT_MAX,
+        }),
+        None,
+    );
+    assert_eq!(ok(&r)["exit_code"], 3);
 }
 
 #[test]

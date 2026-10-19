@@ -467,6 +467,22 @@ bounded_u32!(
     8760
 );
 
+bounded_u32!(
+    /// `docker.exec` `timeout_secs`: 1..=[`limits::EXEC_TIMEOUT_MAX_SECS`].
+    ExecTimeoutSecs,
+    "timeout_secs",
+    1,
+    3600
+);
+
+bounded_u32!(
+    /// `docker.exec` `max_output_bytes`: 1..=[`limits::EXEC_OUTPUT_MAX`].
+    ExecOutputMax,
+    "max_output_bytes",
+    1,
+    16_777_216
+);
+
 // ---------------------------------------------------------------------------
 // docker.ps
 // ---------------------------------------------------------------------------
@@ -666,13 +682,13 @@ pub struct LogsParams {
 pub struct Empty {}
 
 /// `docker.exec` (§10.5): stream 0 live in when `stdin`, streams 1 and 2
-/// out, then `{exit_code}`.
+/// out, then `{exit_code, timed_out?, truncated?}`.
 pub struct DockerExec;
 
 impl Op for DockerExec {
     const METHOD: Method = Method::DockerExec;
     type Params = ExecParams;
-    type Result = ExitResult;
+    type Result = ExecResult;
     const INPUT_MAX: u64 = limits::STREAM_IN_EXEC;
 }
 
@@ -692,6 +708,45 @@ pub struct ExecParams {
     pub workdir: Option<ExecWorkdir>,
     #[serde(default)]
     pub stdin: bool,
+    /// The run is killed after this long; absent is
+    /// [`limits::EXEC_TIMEOUT_DEFAULT_SECS`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<ExecTimeoutSecs>,
+    /// Streams 1 and 2 together carry at most this many bytes; the run is
+    /// killed at the byte past it. Absent is [`limits::EXEC_OUTPUT_DEFAULT`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_bytes: Option<ExecOutputMax>,
+}
+
+impl ExecParams {
+    /// The run time this request gets.
+    pub fn timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(u64::from(
+            self.timeout_secs
+                .map_or(limits::EXEC_TIMEOUT_DEFAULT_SECS, ExecTimeoutSecs::get),
+        ))
+    }
+
+    /// The output cap this request gets.
+    pub fn output_max(&self) -> usize {
+        self.max_output_bytes
+            .map_or(limits::EXEC_OUTPUT_DEFAULT, ExecOutputMax::get) as usize
+    }
+}
+
+/// `docker.exec`'s result: the child's code (or 128 + signal), and whether
+/// the helper killed it. `timed_out`: the run reached its timeout.
+/// `truncated`: the output passed its cap, and only the first
+/// `max_output_bytes` were streamed. Either way `exit_code` is how the killed
+/// child ended. Both are omitted when false.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct ExecResult {
+    pub exit_code: i32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub timed_out: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
 }
 
 /// `{exit_code}`: the child's code, or 128 + signal.
@@ -1314,6 +1369,19 @@ mod tests {
         assert!(ExecArg::parse("").is_err());
         assert!(ExecArg::parse("a\0b").is_err());
         assert!(ExecArg::parse(&"a".repeat(4097)).is_err());
+        // The bounds are the limits' constants.
+        let max = limits::EXEC_TIMEOUT_MAX_SECS;
+        assert!(ExecTimeoutSecs::parse(max).is_ok());
+        assert!(ExecTimeoutSecs::parse(max + 1).is_err());
+        assert!(ExecTimeoutSecs::parse(0).is_err());
+        let max = limits::EXEC_OUTPUT_MAX;
+        assert!(ExecOutputMax::parse(max).is_ok());
+        assert!(ExecOutputMax::parse(max + 1).is_err());
+        assert!(ExecOutputMax::parse(0).is_err());
+        const {
+            assert!(limits::EXEC_TIMEOUT_DEFAULT_SECS <= limits::EXEC_TIMEOUT_MAX_SECS);
+            assert!(limits::EXEC_OUTPUT_DEFAULT <= limits::EXEC_OUTPUT_MAX);
+        }
     }
 
     #[test]

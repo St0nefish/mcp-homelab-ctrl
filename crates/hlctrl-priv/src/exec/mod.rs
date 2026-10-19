@@ -214,6 +214,8 @@ pub enum ExecError {
         program: Program,
         argv: ArgvSummary,
         timeout: Duration,
+        /// How the killed child ended, when it could be reaped.
+        status: Option<ChildStatus>,
     },
     /// The child wrote more than the cap; its group was killed.
     #[error("{program} wrote more than {max} bytes to {} and was killed", .stream.as_str())]
@@ -223,6 +225,8 @@ pub enum ExecError {
         stream: OutStream,
         max: usize,
         value: usize,
+        /// How the killed child ended, when it could be reaped.
+        status: Option<ChildStatus>,
     },
     /// The child ran and failed.
     #[error("{program} {status}")]
@@ -301,6 +305,7 @@ impl From<ExecError> for HelperError {
                 program,
                 argv,
                 timeout,
+                ..
             } => {
                 let ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
                 HelperError::limit_exceeded("child_timeout_ms", ms, ms)
@@ -313,6 +318,7 @@ impl From<ExecError> for HelperError {
                 stream,
                 max,
                 value,
+                ..
             } => HelperError::limit_exceeded(stream.limit_name(), max as u64, value as u64)
                 .with("program", program.as_str())
                 .with("argv", argv_value(&argv)),

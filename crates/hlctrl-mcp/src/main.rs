@@ -1310,6 +1310,109 @@ struct DockerImagePruneParams {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct DockerExecParams {
+    /// Service name, resolved to one container as in homelab_logs.
+    service: String,
+    /// Needed only when the service exists on more than one node (optional).
+    #[serde(default)]
+    node: Option<String>,
+    /// The command as an argv array: 1 to 64 elements, each 1 to 4096 bytes
+    /// with no NUL; the first is the program. Never a shell string: for a
+    /// pipeline or redirection pass ["sh", "-c", "..."].
+    argv: Vec<String>,
+    /// Run as this user (`docker exec -u`; a name or uid[:gid]) (optional).
+    #[serde(default)]
+    user: Option<String>,
+    /// Absolute working directory inside the container (optional).
+    #[serde(default)]
+    workdir: Option<String>,
+    /// Kill the `docker exec` client after this many seconds, 1 to 3600
+    /// (default 60); the command inside the container may keep running.
+    #[serde(default)]
+    timeout_secs: Option<u32>,
+    /// Kill the `docker exec` client once stdout and stderr together pass
+    /// this many bytes, 1 to 16777216 (default 1048576); the command inside
+    /// the container may keep running.
+    #[serde(default)]
+    max_output_bytes: Option<u32>,
+    /// Why. Required, and auto-written as a changelog entry.
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+/// What a killed exec leaves behind, said in its response.
+const EXEC_KILLED_NOTE: &str = "the helper killed the `docker exec` client; the command it \
+                                started inside the container may still be running";
+
+/// The argv an exec records, in its changelog entry and its audit row: the
+/// JSON array, cut to this many bytes.
+const EXEC_ARGV_RECORD_MAX: usize = 1024;
+
+/// `argv` as a JSON array, cut at a char boundary to
+/// [`EXEC_ARGV_RECORD_MAX`] bytes with a trailing `…` when longer.
+fn exec_changelog_argv<S: AsRef<str>>(argv: &[S]) -> String {
+    exec_cut_argv(argv).0
+}
+
+/// [`exec_changelog_argv`] and whether it cut the JSON. Cut-ness is decided
+/// against the original length: the cut text plus `…` can itself be exactly
+/// [`EXEC_ARGV_RECORD_MAX`] bytes.
+fn exec_cut_argv<S: AsRef<str>>(argv: &[S]) -> (String, bool) {
+    let s = json!(argv.iter().map(AsRef::as_ref).collect::<Vec<&str>>()).to_string();
+    if s.len() <= EXEC_ARGV_RECORD_MAX {
+        return (s, false);
+    }
+    let mut end = EXEC_ARGV_RECORD_MAX;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    (format!("{}…", &s[..end]), true)
+}
+
+/// `argv` as an exec's audit row records it: the array itself when its
+/// JSON fits [`EXEC_ARGV_RECORD_MAX`], else that JSON text cut there (as
+/// [`exec_changelog_argv`]). The flag is true when it was cut. An argv may
+/// be 64 × 4 KiB; uncut it would push the row past the audit log's target
+/// limit, which keeps only a prefix and drops the outcome fields.
+fn exec_recorded_argv(argv: &[&str]) -> (Value, bool) {
+    match exec_cut_argv(argv) {
+        (text, true) => (json!(text), true),
+        (_, false) => (json!(argv), false),
+    }
+}
+
+/// Whether a failed exec may have run its command: false only for a refusal
+/// made before the helper started `docker exec` (bad input, not found,
+/// denied, out of scope, this server's own container, a busy lock, a helper
+/// schema mismatch refused client-side, a node that was never reached).
+/// `Unreachable` counts as run only when `outcome_unknown` says the
+/// connection was lost after the request was sent.
+fn exec_may_have_run(e: &HlError) -> bool {
+    if let HlError::Unreachable {
+        outcome_unknown, ..
+    } = e
+    {
+        return *outcome_unknown;
+    }
+    !matches!(
+        e,
+        HlError::NotFound { .. }
+            | HlError::HelperSchemaMismatch { .. }
+            | HlError::Ambiguous { .. }
+            | HlError::ReasonRequired
+            | HlError::Schema { .. }
+            | HlError::InvalidInput { .. }
+            | HlError::Denied { .. }
+            | HlError::SelfTarget { .. }
+            | HlError::ForbiddenByGrant { .. }
+            | HlError::UnknownNode { .. }
+            | HlError::Locked { .. }
+            | HlError::Busy { .. }
+            | HlError::UnsupportedOperation { .. }
+    )
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct LockStatusParams {
     /// The inventory node to ask.
     node: String,
@@ -2832,6 +2935,80 @@ impl HomelabServer {
                 .log_change("docker", "image.prune", &p.node, &subject, &p.reason)
                 .await;
             Ok(node_body(&p.node, &out, Some(changelog)))
+        }
+        .await;
+        reply(result)
+    }
+
+    #[tool(
+        name = "homelab_docker_exec",
+        description = "Run a command inside one container (`docker exec`, no TTY, no stdin) \
+                       through the node helper. `argv` is an array, never a shell string: for \
+                       a pipeline pass [\"sh\", \"-c\", \"...\"]. `service` is resolved to one \
+                       container as in homelab_logs. Requires a reason, auto-logged as a \
+                       changelog entry. Returns exit_code, stdout, stderr, timed_out, \
+                       truncated and duration_ms; a non-zero exit is a result, not an error. \
+                       The run is killed at timeout_secs (default 60) or once stdout and \
+                       stderr together pass max_output_bytes (default 1 MiB); after a kill \
+                       the command may still be running inside the container. Output is not \
+                       redacted. NOT undoable.",
+        meta = requires_user_interaction()
+    )]
+    async fn homelab_docker_exec(
+        &self,
+        Parameters(p): Parameters<DockerExecParams>,
+    ) -> Json<ToolOutput> {
+        const OP: &str = "docker.exec";
+        let result = async {
+            let principal = Self::caller()?;
+            // The caller's values first: a bad argv costs no round trip.
+            let req = node_ops::exec_request(
+                &p.argv,
+                p.user.as_deref(),
+                p.workdir.as_deref(),
+                p.timeout_secs,
+                p.max_output_bytes,
+            )?;
+            let (inv, container) = self
+                .container_target(&principal, OP, &p.service, p.node.as_deref())
+                .await?;
+            self.enforce_policy(OP, Some(&container.0.project), p.reason.as_deref())?;
+            let m = &container.0;
+            let subject = format!("{}: {}", m.container, exec_changelog_argv(&p.argv));
+            let out = match self.docker_exec_on(&inv, &container, req).await {
+                Ok(out) => out,
+                Err(e) => {
+                    // The command may have run (the session dropped, the
+                    // helper failed mid-run): record it, outcome unknown.
+                    if exec_may_have_run(&e) {
+                        let subject = format!("{subject} (outcome unknown: the call failed)");
+                        self.log_change("docker", "exec", &m.node, &subject, &p.reason)
+                            .await;
+                    }
+                    return Err(e);
+                }
+            };
+            let changelog = self
+                .log_change("docker", "exec", &m.node, &subject, &p.reason)
+                .await;
+            // Bytes become text here, at the edge, and nowhere below:
+            // invalid UTF-8 is replaced (U+FFFD), nothing is trimmed.
+            let mut body = json!({
+                "node": m.node,
+                "service": m.service,
+                "container": m.container,
+                "exit_code": out.exit_code,
+                "stdout": String::from_utf8_lossy(&out.stdout),
+                "stderr": String::from_utf8_lossy(&out.stderr),
+                "timed_out": out.timed_out,
+                "truncated": out.truncated,
+                "duration_ms": out.duration_ms,
+                "changelog": changelog,
+            });
+            if out.timed_out || out.truncated {
+                body["note"] = json!(EXEC_KILLED_NOTE);
+            }
+            Ok(body)
         }
         .await;
         reply(result)
@@ -4992,6 +5169,7 @@ mod tests {
             "docker_df",
             "docker_image_ls",
             "docker_image_prune",
+            "docker_exec",
             "lock_status",
             "zfs_manager_for",
             "lookup_dataset",
@@ -8687,6 +8865,7 @@ mod tests {
             "homelab_dataset_rollback",
             "homelab_snapshot_destroy",
             "homelab_docker_image_prune",
+            "homelab_docker_exec",
             "homelab_file_remove",
             "homelab_dir_remove",
             "homelab_dataset_set",
@@ -11580,6 +11759,408 @@ nodes:
             assert!(logs_asked(&h).is_empty());
         }
 
+        // ---- homelab_docker_exec ---------------------------------------------
+
+        fn exec(service: &str, argv: &[&str]) -> Parameters<DockerExecParams> {
+            Parameters(DockerExecParams {
+                service: service.into(),
+                node: None,
+                argv: argv.iter().map(|a| a.to_string()).collect(),
+                user: None,
+                workdir: None,
+                timeout_secs: None,
+                max_output_bytes: None,
+                reason: Some("debugging".into()),
+            })
+        }
+
+        /// [`authelia`], whose `docker.exec` answers `result` after writing
+        /// `out` to stdout and `err` to stderr.
+        fn exec_server(
+            out: &'static [u8],
+            err: &'static [u8],
+            result: hlctrl_priv::proto::docker_ops::ExecResult,
+        ) -> (tempfile::TempDir, HomelabServer, FakeHelper) {
+            use hlctrl_priv::proto::docker_ops::DockerExec;
+            use hlctrl_priv::proto::stream::{STREAM_ERR, STREAM_OUT};
+            let (d, server, h) = authelia();
+            h.on_ctx::<DockerExec, _>(move |ctx, _| {
+                ctx.write_output(STREAM_OUT, out)?;
+                ctx.write_output(STREAM_ERR, err)?;
+                Ok(result)
+            });
+            (d, server, h)
+        }
+
+        fn exited(code: i32) -> hlctrl_priv::proto::docker_ops::ExecResult {
+            hlctrl_priv::proto::docker_ops::ExecResult {
+                exit_code: code,
+                timed_out: false,
+                truncated: false,
+            }
+        }
+
+        /// What every `docker.exec` was sent: `[container, argv]`.
+        fn execs(h: &FakeHelper) -> Vec<Value> {
+            h.calls_of(Method::DockerExec)
+                .iter()
+                .map(|c| json!([c.params["container"], c.params["argv"]]))
+                .collect()
+        }
+
+        /// The resolved container gets the argv as given; the output comes
+        /// back byte for byte as text (no trim), a non-zero exit is a
+        /// result, and the audit row records the container, the argv, the
+        /// exit code, the duration and the output size.
+        #[tokio::test]
+        async fn exec_runs_the_argv_in_the_resolved_container() {
+            let (_d, server, h) = exec_server(b"hi \r\n\n", b"\twarn ", exited(3));
+            let me = principal::Principal::Operator {
+                credential: principal::OperatorCredential::Unauthenticated,
+                sub: None,
+                scopes: Vec::new(),
+            };
+            let (Json(out), notes) = audit::collect(principal::scope(
+                me.clone(),
+                server.homelab_docker_exec(exec("authelia", &["sh", "-c", "echo hi"])),
+            ))
+            .await;
+            let out = out.0;
+            assert!(out.get("error").is_none(), "{out}");
+            assert_eq!(out["node"], "alpha");
+            assert_eq!(out["container"], "authelia");
+            assert_eq!(out["service"], "authelia");
+            assert_eq!(out["exit_code"], 3);
+            assert_eq!(out["stdout"], "hi \r\n\n");
+            assert_eq!(out["stderr"], "\twarn ");
+            assert_eq!(out["timed_out"], false);
+            assert_eq!(out["truncated"], false);
+            assert!(out["duration_ms"].is_u64(), "{out}");
+            assert!(out.get("note").is_none(), "{out}");
+            assert!(out["changelog"].is_object(), "{out}");
+            assert_eq!(
+                execs(&h),
+                [json!(["authelia", ["sh", "-c", "echo hi"]])],
+                "{:?}",
+                h.methods()
+            );
+            let sent = &h.calls_of(Method::DockerExec)[0].params;
+            assert_eq!(sent["stdin"], false);
+
+            let row = audit::AuditRecord::for_call(&me, "homelab_docker_exec", &notes);
+            assert_eq!(row.decision, audit::AuditDecision::Allow);
+            assert_eq!(row.op.as_deref(), Some("docker.exec"));
+            let t = row.target.expect("target");
+            assert_eq!(t["kind"], "container", "{t}");
+            assert_eq!(t["container"], "authelia", "{t}");
+            assert_eq!(t["argv"], json!(["sh", "-c", "echo hi"]), "{t}");
+            assert_eq!(t["exit_code"], 3, "{t}");
+            assert_eq!(t["stdout_bytes"], 6, "{t}");
+            assert_eq!(t["stderr_bytes"], 6, "{t}");
+            assert!(t["duration_ms"].is_u64(), "{t}");
+        }
+
+        /// Output that is not UTF-8 is decoded lossily at the response, and
+        /// only there.
+        #[tokio::test]
+        async fn exec_output_that_is_not_utf8_is_replaced_not_dropped() {
+            let (_d, server, _h) = exec_server(b"a\xffb", b"", exited(0));
+            let Json(out) = server.homelab_docker_exec(exec("authelia", &["x"])).await;
+            assert_eq!(out.0["stdout"], "a\u{fffd}b", "{}", out.0);
+        }
+
+        /// A flag-looking element is an argv element like any other: it is
+        /// sent as argv, after the container, which is the one discovery
+        /// resolved. A flag-looking service resolves to nothing.
+        #[tokio::test]
+        async fn exec_flag_like_values_stay_values() {
+            let (_d, server, h) = exec_server(b"", b"", exited(0));
+            let Json(out) = server
+                .homelab_docker_exec(exec("authelia-whoami", &["--privileged", "-u", "root"]))
+                .await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
+            assert_eq!(
+                execs(&h),
+                [json!(["authelia-whoami", ["--privileged", "-u", "root"]])]
+            );
+
+            // Discovery refuses a leading `-` outright (its identifier
+            // guard); a name with a space matches nothing. Either way an
+            // error, and nothing is run.
+            for service in ["--privileged", "-u", "authelia --privileged"] {
+                let Json(out) = server.homelab_docker_exec(exec(service, &["id"])).await;
+                assert!(out.0["error"].is_string(), "{service}: {}", out.0);
+                assert!(out.0.get("exit_code").is_none(), "{service}: {}", out.0);
+            }
+            assert_eq!(execs(&h).len(), 1, "{:?}", h.methods());
+        }
+
+        /// An unknown service is `not_found`; bad argv, user, workdir or
+        /// bounds are `invalid_input` before any node is asked; a missing
+        /// reason is `reason_required`. None reaches `docker.exec`.
+        #[tokio::test]
+        async fn exec_refusals_never_reach_the_helper() {
+            let (_d, server, h) = exec_server(b"", b"", exited(0));
+            let Json(out) = server
+                .homelab_docker_exec(exec("nothing-here", &["id"]))
+                .await;
+            assert_eq!(out.0["error"], "not_found", "{}", out.0);
+
+            let asked = h.calls().len();
+            let bad: [fn(&mut DockerExecParams); 7] = [
+                |p| p.argv.clear(),
+                |p| p.argv = vec![String::new()],
+                |p| p.argv = vec!["a\0b".into()],
+                |p| p.user = Some("-u".into()),
+                |p| p.workdir = Some("relative".into()),
+                |p| p.timeout_secs = Some(3601),
+                |p| p.max_output_bytes = Some(16 * 1024 * 1024 + 1),
+            ];
+            for (i, f) in bad.iter().enumerate() {
+                let Parameters(mut p) = exec("authelia", &["id"]);
+                f(&mut p);
+                let Json(out) = server.homelab_docker_exec(Parameters(p)).await;
+                assert_eq!(out.0["error"], "invalid_input", "case {i}: {}", out.0);
+            }
+            assert_eq!(h.calls().len(), asked, "{:?}", h.methods());
+
+            for reason in [None, Some("  ".to_string())] {
+                let Parameters(mut p) = exec("authelia", &["id"]);
+                p.reason = reason;
+                let Json(out) = server.homelab_docker_exec(Parameters(p)).await;
+                assert_eq!(out.0["error"], "reason_required", "{}", out.0);
+            }
+            assert!(execs(&h).is_empty(), "{:?}", h.methods());
+        }
+
+        /// A run the helper killed is a result: the flag says why, and the
+        /// note says the command may still be running in the container.
+        #[tokio::test]
+        async fn exec_reports_a_timeout_and_a_truncation() {
+            use hlctrl_priv::proto::docker_ops::ExecResult;
+            for (timed_out, truncated) in [(true, false), (false, true)] {
+                let (_d, server, _h) = exec_server(
+                    b"partial",
+                    b"",
+                    ExecResult {
+                        exit_code: 137,
+                        timed_out,
+                        truncated,
+                    },
+                );
+                let Parameters(mut p) = exec("authelia", &["sleep", "100"]);
+                p.timeout_secs = Some(1);
+                p.max_output_bytes = Some(7);
+                let Json(out) = server.homelab_docker_exec(Parameters(p)).await;
+                let out = out.0;
+                assert!(out.get("error").is_none(), "{out}");
+                assert_eq!(out["timed_out"], timed_out, "{out}");
+                assert_eq!(out["truncated"], truncated, "{out}");
+                assert_eq!(out["exit_code"], 137);
+                assert_eq!(out["stdout"], "partial");
+                assert_eq!(out["note"], EXEC_KILLED_NOTE, "{out}");
+            }
+        }
+
+        /// The helper's refusal of a privileged target keeps its code and
+        /// rule.
+        #[tokio::test]
+        async fn exec_into_a_privileged_container_is_denied_with_its_rule() {
+            use hlctrl_priv::proto::docker_ops::DockerExec;
+            let (_d, server, h) = authelia();
+            h.on::<DockerExec, _>(|_| {
+                Err(hlctrl_priv::proto::HelperError::new(
+                    hlctrl_priv::proto::ErrorKind::Denied,
+                    "container authelia is privileged",
+                )
+                .with("rule", "exec_into_privileged")
+                .with("target", "0".repeat(64)))
+            });
+            let Json(out) = server.homelab_docker_exec(exec("authelia", &["id"])).await;
+            assert_eq!(out.0["error"], "denied", "{}", out.0);
+            assert_eq!(out.0["rule"], "exec_into_privileged", "{}", out.0);
+        }
+
+        /// A container of this server's own project is refused
+        /// (`self_target`) before the helper is asked; the same project
+        /// name on another node is not this server.
+        #[tokio::test]
+        async fn exec_refuses_this_servers_own_container() {
+            let (_d, mut server, h) = exec_server(b"", b"", exited(0));
+            server.self_identity = Some(SelfIdentity {
+                project: "authelia".into(),
+                node: "alpha".into(),
+            });
+            let Json(out) = server.homelab_docker_exec(exec("authelia", &["id"])).await;
+            assert_eq!(out.0["error"], "self_target", "{}", out.0);
+            assert!(execs(&h).is_empty(), "{:?}", h.methods());
+
+            server.self_identity = Some(SelfIdentity {
+                project: "authelia".into(),
+                node: "elsewhere".into(),
+            });
+            let Json(out) = server.homelab_docker_exec(exec("authelia", &["id"])).await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
+            assert_eq!(execs(&h).len(), 1, "{:?}", h.methods());
+        }
+
+        /// An argv past 1 KiB of JSON is recorded cut, so the audit row
+        /// stays under its target limit and keeps the outcome fields.
+        #[tokio::test]
+        async fn exec_audit_row_bounds_a_long_argv() {
+            let (_d, server, _h) = exec_server(b"ok", b"", exited(0));
+            let me = principal::Principal::Operator {
+                credential: principal::OperatorCredential::Unauthenticated,
+                sub: None,
+                scopes: Vec::new(),
+            };
+            let long = "x".repeat(4096);
+            let argv: Vec<&str> = std::iter::repeat_n(long.as_str(), 3).collect();
+            let (Json(out), notes) = audit::collect(principal::scope(
+                me.clone(),
+                server.homelab_docker_exec(exec("authelia", &argv)),
+            ))
+            .await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
+            let row = audit::AuditRecord::for_call(&me, "homelab_docker_exec", &notes);
+            let t = row.target.expect("target");
+            assert!(t.to_string().len() < 8 * 1024, "{t}");
+            assert_eq!(t["argv_truncated"], true, "{t}");
+            let recorded = t["argv"].as_str().expect("cut argv is text");
+            assert!(recorded.ends_with('…'), "{recorded}");
+            assert!(recorded.len() <= EXEC_ARGV_RECORD_MAX + '…'.len_utf8());
+            assert_eq!(t["container"], "authelia", "{t}");
+            assert_eq!(t["node"], "alpha", "{t}");
+            assert_eq!(t["exit_code"], 0, "{t}");
+        }
+
+        /// A call that failed after the helper may have started the command
+        /// is not a refusal: its error is returned as is, and a changelog
+        /// entry is still written for it. A refusal before the run is not.
+        #[tokio::test]
+        async fn exec_failure_after_start_is_returned_and_counts_as_maybe_run() {
+            use hlctrl_priv::proto::docker_ops::DockerExec;
+            let (_d, server, h) = authelia();
+            h.on::<DockerExec, _>(|_| {
+                Err(hlctrl_priv::proto::HelperError::new(
+                    hlctrl_priv::proto::ErrorKind::Internal,
+                    "the client died",
+                ))
+            });
+            let Json(out) = server.homelab_docker_exec(exec("authelia", &["id"])).await;
+            assert!(out.0["error"].is_string(), "{}", out.0);
+            assert!(out.0.get("exit_code").is_none(), "{}", out.0);
+            assert_eq!(execs(&h).len(), 1);
+            let e = hlctrl_core::priv_client::map_helper_error(
+                "alpha",
+                hlctrl_priv::proto::HelperError::new(
+                    hlctrl_priv::proto::ErrorKind::Internal,
+                    "the client died",
+                ),
+            );
+            assert!(exec_may_have_run(&e), "{e:?}");
+            for refused in [
+                HlError::InvalidInput {
+                    message: "x".into(),
+                },
+                HlError::SelfTarget {
+                    message: "x".into(),
+                },
+                HlError::ForbiddenByGrant { op: "x".into() },
+            ] {
+                assert!(!exec_may_have_run(&refused), "{refused:?}");
+            }
+            let unreachable = |outcome_unknown| HlError::Unreachable {
+                node: "alpha".into(),
+                message: "x".into(),
+                outcome_unknown,
+            };
+            assert!(!exec_may_have_run(&unreachable(false)));
+            assert!(exec_may_have_run(&unreachable(true)));
+            assert!(!exec_may_have_run(&HlError::HelperSchemaMismatch {
+                node: "alpha".into(),
+                op: hlctrl_priv::proto::Method::DockerExec,
+                helper_version: "1".into(),
+                client_version: "2".into(),
+                params: true,
+                result: false,
+            }));
+        }
+
+        /// A cut that backs off a multi-byte char can land the cut text plus
+        /// `…` on exactly the limit; it is still recorded as cut.
+        #[test]
+        fn exec_recorded_argv_flags_a_cut_that_lands_on_the_limit() {
+            // `["` is 2 bytes; with 3 pad bytes the emoji run starts at byte
+            // 5, byte 1024 falls inside a 4-byte char, the cut backs off to
+            // 1021 and 1021 + 3 (`…`) is exactly the limit. The other pads
+            // cover the other alignments.
+            for pad in 0..4 {
+                let arg = format!("{}{}", "x".repeat(pad), "😀".repeat(400));
+                let (v, cut) = exec_recorded_argv(&[arg.as_str()]);
+                assert!(cut, "pad {pad}");
+                let t = v.as_str().expect("cut argv is text");
+                assert!(t.ends_with('…'), "pad {pad}");
+                assert!(
+                    t.len() <= EXEC_ARGV_RECORD_MAX + '…'.len_utf8(),
+                    "pad {pad}"
+                );
+            }
+        }
+
+        /// A container rule reaches its own container and nothing else,
+        /// not even by its project's name; a project rule reaches every
+        /// container of the project, the project's name resolving as for an
+        /// operator.
+        #[tokio::test]
+        async fn exec_grants_cover_their_container_or_project_only() {
+            let (_d, server, h) = exec_server(b"ok", b"", exited(0));
+            let mine = grant(container_rule(&["docker.exec"], &["authelia-whoami"]));
+            let Json(out) = principal::scope(
+                mine.clone(),
+                server.homelab_docker_exec(exec("authelia-whoami", &["id"])),
+            )
+            .await;
+            assert_eq!(out.0["container"], "authelia-whoami", "{}", out.0);
+            for other in ["authelia", "authelia-session-redis", "auth-a"] {
+                let Json(out) = principal::scope(
+                    mine.clone(),
+                    server.homelab_docker_exec(exec(other, &["id"])),
+                )
+                .await;
+                assert_eq!(out.0["error"], "forbidden_by_grant", "{other}: {}", out.0);
+                assert_eq!(out.0["op"], "docker.exec");
+            }
+            assert_eq!(execs(&h), [json!(["authelia-whoami", ["id"]])]);
+
+            let project = grant(project_rule(&["docker.exec"], "authelia"));
+            for (named, container) in [
+                ("authelia", "authelia"),
+                ("authelia-session-redis", "authelia-session-redis"),
+            ] {
+                let Json(out) = principal::scope(
+                    project.clone(),
+                    server.homelab_docker_exec(exec(named, &["id"])),
+                )
+                .await;
+                assert_eq!(out.0["container"], container, "{named}: {}", out.0);
+            }
+            let Json(out) =
+                principal::scope(project, server.homelab_docker_exec(exec("auth-a", &["id"])))
+                    .await;
+            assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
+            assert_eq!(execs(&h).len(), 3);
+
+            // A grant listing another op only is refused the same way.
+            let Json(out) = principal::scope(
+                grant(project_rule(&["logs.read"], "authelia")),
+                server.homelab_docker_exec(exec("authelia", &["id"])),
+            )
+            .await;
+            assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
+            assert_eq!(execs(&h).len(), 3);
+        }
+
         /// A container rule lets a lifecycle call act on its container's
         /// service, named in `services`, and on nothing else: not the whole
         /// project, not another service, not a mix. The run names exactly
@@ -12694,6 +13275,7 @@ nodes:
                     json!({"node": "nodeA"})
                 }
                 "homelab_docker_image_prune" => json!({"node": "nodeA", "reason": "r"}),
+                "homelab_docker_exec" => with(json!({"argv": ["id"]})),
                 "homelab_changelog_list" => json!({}),
                 "homelab_changelog_show" => json!({"file": "2026-01-01-x.md"}),
                 "homelab_changelog_add" => json!({"summary": "s"}),
@@ -12741,6 +13323,7 @@ nodes:
                 "homelab_docker_image_ls" => server.homelab_docker_image_ls(p(args)).await,
                 "homelab_docker_df" => server.homelab_docker_df(p(args)).await,
                 "homelab_docker_image_prune" => server.homelab_docker_image_prune(p(args)).await,
+                "homelab_docker_exec" => server.homelab_docker_exec(p(args)).await,
                 "homelab_lock_status" => server.homelab_lock_status(p(args)).await,
                 "homelab_changelog_list" => server.homelab_changelog_list(p(args)).await,
                 "homelab_changelog_show" => server.homelab_changelog_show(p(args)).await,

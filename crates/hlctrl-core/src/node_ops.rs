@@ -1,14 +1,17 @@
 //! Node-scoped helper ops that name no service and no dataset: the docker
-//! image surface (`docker.image_ls`, `docker.df`, `docker.image_prune`) and
-//! `lock.status`.
+//! image surface (`docker.image_ls`, `docker.df`, `docker.image_prune`),
+//! `docker.exec` into an already-resolved container, and `lock.status`.
 //!
 //! The caller names a node of the inventory; it is a lookup key, never a
 //! host. Every value a caller adds becomes the helper's own newtype in this
 //! module's `parse_*` functions before anything is sent.
 
+use std::time::Instant;
+
 use hlctrl_priv::proto::docker_ops::{
-    DfResult, DockerDf, DockerImageLs, DockerImagePrune, ImagePruneParams, ImagePruneResult,
-    ImageRow, PruneHours, PruneMode,
+    ContainerRef, DfResult, DockerDf, DockerExec, DockerImageLs, DockerImagePrune, EXEC_ARGV_MAX,
+    ExecArg, ExecOutputMax, ExecParams, ExecTimeoutSecs, ExecUser, ExecWorkdir, ImagePruneParams,
+    ImagePruneResult, ImageRow, PruneHours, PruneMode,
 };
 use hlctrl_priv::proto::ops::{
     LockHolder, LockKind, LockRef, LockStatus, LockStatusParams, NoParams,
@@ -20,7 +23,7 @@ use serde::Serialize;
 use crate::error::{HlError, Result, holder_age};
 use crate::fs::resolve::reject_wildcard;
 use crate::inventory::Inventory;
-use crate::priv_client::PrivClient;
+use crate::priv_client::{PrivClient, StreamBuffers};
 use crate::ssh::SshRunner;
 
 /// The helper client of the enabled inventory node `node`.
@@ -112,6 +115,129 @@ pub async fn docker_image_prune(
         .await
 }
 
+/// What [`docker_exec`] runs in the container: every value already the
+/// helper's own newtype (build one with [`exec_request`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecRequest {
+    /// 1..=[`EXEC_ARGV_MAX`] elements; run as argv, never through a shell.
+    pub argv: Vec<ExecArg>,
+    pub user: Option<ExecUser>,
+    pub workdir: Option<ExecWorkdir>,
+    /// `None` is the helper's default (`limits::EXEC_TIMEOUT_DEFAULT_SECS`).
+    pub timeout_secs: Option<ExecTimeoutSecs>,
+    /// `None` is the helper's default (`limits::EXEC_OUTPUT_DEFAULT`).
+    pub max_output_bytes: Option<ExecOutputMax>,
+}
+
+/// The caller's raw values as an [`ExecRequest`].
+///
+/// # Errors
+///
+/// [`HlError::InvalidInput`] for an empty argv or one over
+/// [`EXEC_ARGV_MAX`] elements, an element, user or workdir the helper's
+/// newtype refuses, or a timeout or output cap outside the helper's range.
+/// Nothing is stripped or rewritten: a bad value is refused whole.
+pub fn exec_request(
+    argv: &[String],
+    user: Option<&str>,
+    workdir: Option<&str>,
+    timeout_secs: Option<u32>,
+    max_output_bytes: Option<u32>,
+) -> Result<ExecRequest> {
+    fn invalid(e: impl std::fmt::Display) -> HlError {
+        HlError::InvalidInput {
+            message: e.to_string(),
+        }
+    }
+    if argv.is_empty() || argv.len() > EXEC_ARGV_MAX {
+        return Err(invalid(format_args!(
+            "argv must have 1 to {EXEC_ARGV_MAX} elements"
+        )));
+    }
+    Ok(ExecRequest {
+        argv: argv
+            .iter()
+            .map(|a| ExecArg::parse(a).map_err(invalid))
+            .collect::<Result<_>>()?,
+        user: user
+            .map(|u| ExecUser::parse(u).map_err(invalid))
+            .transpose()?,
+        workdir: workdir
+            .map(|w| ExecWorkdir::parse(w).map_err(invalid))
+            .transpose()?,
+        timeout_secs: timeout_secs
+            .map(|t| ExecTimeoutSecs::parse(t).map_err(invalid))
+            .transpose()?,
+        max_output_bytes: max_output_bytes
+            .map(|m| ExecOutputMax::parse(m).map_err(invalid))
+            .transpose()?,
+    })
+}
+
+/// How a [`docker_exec`] ended. `stdout` and `stderr` are the bytes the
+/// helper streamed, exactly: nothing is trimmed, split or decoded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DockerExecResult {
+    /// The command's exit code, or 128 + signal; for a killed run, how the
+    /// killed `docker exec` ended.
+    pub exit_code: i32,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    /// The helper killed the run at its timeout.
+    pub timed_out: bool,
+    /// The helper killed the run at its output cap; `stdout` and `stderr`
+    /// together hold exactly the cap's bytes.
+    pub truncated: bool,
+    /// Wall time of the call, as the controller measured it.
+    pub duration_ms: u64,
+}
+
+/// Run `req` in `container` on `node` (`docker.exec`, no stdin).
+///
+/// `container` must be a container this codebase resolved itself (the name
+/// discovery returned, or an id from `docker.ps`), never the caller's
+/// string; the helper resolves it to an id against `docker ps -a`.
+///
+/// # Errors
+///
+/// [`HlError::UnknownNode`]; the helper's errors (`not_found`, `denied` for
+/// `exec_into_privileged`, `unreachable`, `helper_unavailable`, ...) as they
+/// are. A run killed at its timeout or output cap is not an error: see
+/// [`DockerExecResult::timed_out`] and [`DockerExecResult::truncated`].
+pub async fn docker_exec(
+    runner: &dyn SshRunner,
+    inv: &Inventory,
+    user: &str,
+    node: &str,
+    container: ContainerRef,
+    req: ExecRequest,
+) -> Result<DockerExecResult> {
+    let client = node_client(runner, inv, user, node)?;
+    let params = ExecParams {
+        container,
+        argv: req.argv,
+        user: req.user,
+        workdir: req.workdir,
+        stdin: false,
+        timeout_secs: req.timeout_secs,
+        max_output_bytes: req.max_output_bytes,
+    };
+    let mut out = StreamBuffers::default();
+    let started = Instant::now();
+    let r = client
+        .call_streaming::<DockerExec>(&params, None, &mut out)
+        .await?;
+    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    Ok(DockerExecResult {
+        exit_code: r.exit_code,
+        stdout: out.out,
+        stderr: out.err,
+        timed_out: r.timed_out,
+        truncated: r.truncated,
+        duration_ms,
+    })
+}
+
 /// A held lock with how long it has been held.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct HeldLock {
@@ -184,8 +310,9 @@ pub async fn lock_status(
 
 #[cfg(test)]
 mod tests {
-    use hlctrl_priv::proto::docker_ops::DfRow;
+    use hlctrl_priv::proto::docker_ops::{DfRow, ExecResult};
     use hlctrl_priv::proto::ops::{Holder, HolderTool, LockMode};
+    use hlctrl_priv::proto::stream::{STREAM_ERR, STREAM_OUT};
     use hlctrl_priv::proto::{ErrorKind, HelperError, Method};
 
     use super::*;
@@ -270,6 +397,139 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(e, HlError::Denied { .. }), "{e:?}");
+    }
+
+    fn strings(v: &[&str]) -> Vec<String> {
+        v.iter().map(|a| (*a).to_string()).collect()
+    }
+
+    fn exec_req(argv: &[&str]) -> ExecRequest {
+        exec_request(&strings(argv), None, None, None, None).unwrap()
+    }
+
+    fn container() -> ContainerRef {
+        ContainerRef::parse("abc123").unwrap()
+    }
+
+    #[tokio::test]
+    async fn exec_sends_our_container_and_keeps_output_bytes_exact() {
+        let h = FakeHelper::new();
+        h.on_ctx::<DockerExec, _>(|ctx, p| {
+            assert_eq!(p.container.as_str(), "abc123");
+            let argv: Vec<&str> = p.argv.iter().map(ExecArg::as_str).collect();
+            assert_eq!(argv, ["sh", "-c", "echo hi"]);
+            assert_eq!(p.user.as_ref().map(ExecUser::as_str), Some("www-data"));
+            assert_eq!(p.workdir.as_ref().map(ExecWorkdir::as_str), Some("/app"));
+            assert_eq!(p.timeout_secs.map(ExecTimeoutSecs::get), Some(5));
+            assert_eq!(p.max_output_bytes.map(ExecOutputMax::get), Some(4096));
+            assert!(!p.stdin);
+            ctx.write_output(STREAM_OUT, b"a \r\r\n")?;
+            ctx.write_output(STREAM_ERR, b"\twarn ")?;
+            ctx.write_output(STREAM_OUT, b"\n\n")?;
+            Ok(ExecResult {
+                exit_code: 2,
+                timed_out: false,
+                truncated: false,
+            })
+        });
+        let req = exec_request(
+            &strings(&["sh", "-c", "echo hi"]),
+            Some("www-data"),
+            Some("/app"),
+            Some(5),
+            Some(4096),
+        )
+        .unwrap();
+        let out = docker_exec(&h, &inv(), "hlctrl", "charlie", container(), req)
+            .await
+            .unwrap();
+        assert_eq!(out.exit_code, 2);
+        assert_eq!(out.stdout, b"a \r\r\n\n\n", "no byte trimmed");
+        assert_eq!(out.stderr, b"\twarn ");
+        assert!(!out.timed_out && !out.truncated);
+        assert_eq!(h.calls_of(Method::DockerExec).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn exec_reports_timeout_and_truncation_and_keeps_errors_typed() {
+        let h = FakeHelper::new();
+        h.on::<DockerExec, _>(|_| {
+            Ok(ExecResult {
+                exit_code: 143,
+                timed_out: true,
+                truncated: false,
+            })
+        });
+        let out = docker_exec(&h, &inv(), "hlctrl", "charlie", container(), exec_req(&["x"]))
+            .await
+            .unwrap();
+        assert!(out.timed_out && !out.truncated);
+        assert_eq!(out.exit_code, 143);
+
+        h.on::<DockerExec, _>(|_| {
+            Ok(ExecResult {
+                exit_code: 0,
+                timed_out: false,
+                truncated: true,
+            })
+        });
+        let out = docker_exec(&h, &inv(), "hlctrl", "charlie", container(), exec_req(&["x"]))
+            .await
+            .unwrap();
+        assert!(out.truncated && !out.timed_out);
+
+        h.on::<DockerExec, _>(|_| Err(HelperError::new(ErrorKind::Denied, "privileged")));
+        let e = docker_exec(&h, &inv(), "hlctrl", "charlie", container(), exec_req(&["x"]))
+            .await
+            .unwrap_err();
+        assert!(matches!(e, HlError::Denied { .. }), "{e:?}");
+
+        h.on::<DockerExec, _>(|_| Err(HelperError::new(ErrorKind::NotFound, "gone")));
+        let e = docker_exec(&h, &inv(), "hlctrl", "charlie", container(), exec_req(&["x"]))
+            .await
+            .unwrap_err();
+        assert!(matches!(e, HlError::NotFound { .. }), "{e:?}");
+
+        let calls = h.calls().len();
+        let e = docker_exec(&h, &inv(), "hlctrl", "off", container(), exec_req(&["x"]))
+            .await
+            .unwrap_err();
+        assert!(matches!(e, HlError::UnknownNode { .. }), "{e:?}");
+        assert_eq!(h.calls().len(), calls, "nothing called for an unknown node");
+    }
+
+    #[test]
+    fn exec_request_refuses_bad_values_whole() {
+        let ok = exec_request(&strings(&["ls", " -la "]), None, None, None, None).unwrap();
+        assert_eq!(ok.argv[1].as_str(), " -la ", "kept as given");
+        let too_many = vec!["x".to_string(); EXEC_ARGV_MAX + 1];
+        let ls = || strings(&["ls"]);
+        type Case<'a> = (
+            Vec<String>,
+            Option<&'a str>,
+            Option<&'a str>,
+            Option<u32>,
+            Option<u32>,
+        );
+        let cases: Vec<Case<'_>> = vec![
+            (vec![], None, None, None, None),
+            (too_many, None, None, None, None),
+            (strings(&["a\0b"]), None, None, None, None),
+            (strings(&[""]), None, None, None, None),
+            (ls(), Some("-u"), None, None, None),
+            (ls(), None, Some("rel"), None, None),
+            (ls(), None, None, Some(0), None),
+            (ls(), None, None, Some(3601), None),
+            (ls(), None, None, None, Some(0)),
+            (ls(), None, None, None, Some(16 * 1024 * 1024 + 1)),
+        ];
+        for (argv, user, workdir, t, m) in cases {
+            let r = exec_request(&argv, user, workdir, t, m);
+            assert!(
+                matches!(r, Err(HlError::InvalidInput { .. })),
+                "{user:?} {workdir:?} {t:?} {m:?}: {r:?}"
+            );
+        }
     }
 
     #[test]

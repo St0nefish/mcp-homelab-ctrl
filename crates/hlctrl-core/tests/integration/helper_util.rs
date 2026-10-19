@@ -6,6 +6,7 @@
 
 use hlctrl_core::HlError;
 use hlctrl_core::priv_client::proto::Op;
+use hlctrl_core::priv_client::proto::docker_ops::{DockerExec, ExecResult};
 use hlctrl_core::priv_client::proto::fs_ops::{
     FileRead, FileReadResult, FileWrite, FileWriteResult,
 };
@@ -132,4 +133,36 @@ pub fn unique(prefix: &str) -> String {
         .expect("clock after the epoch")
         .as_nanos();
     format!("{prefix}-{}", nanos % 1_000_000_000)
+}
+
+/// A plain `alpine:3.21` container (`sleep 600`) started on the guest as root
+/// for one case, removed when dropped. `extra` are further `docker run`
+/// options, written by the test itself. Setup only, never the path under
+/// test.
+pub struct GuestContainer(pub String);
+
+impl GuestContainer {
+    pub fn start(prefix: &str, extra: &str) -> Self {
+        let name = unique(prefix);
+        crate::common::helper::guest_root_ok(&format!(
+            "docker run -d --name {name} {extra} alpine:3.21 sleep 600"
+        ));
+        Self(name)
+    }
+}
+
+impl Drop for GuestContainer {
+    fn drop(&mut self) {
+        let _ = crate::common::helper::guest_root(&format!("docker rm -f {}", self.0));
+    }
+}
+
+/// `docker.exec` with params `v` and no stdin; its result and the output
+/// streams it wrote, exactly.
+pub async fn exec(client: &PrivClient, v: Value) -> Result<(ExecResult, StreamBuffers), HlError> {
+    let mut sink = StreamBuffers::default();
+    let r = client
+        .call_streaming::<DockerExec>(&params(v), None, &mut sink)
+        .await?;
+    Ok((r, sink))
 }

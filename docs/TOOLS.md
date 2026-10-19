@@ -6,14 +6,16 @@ The agent-facing tools exposed by the `hlctrl-mcp` server. Each is a thin
 entrypoint over an `hlctrl-core` / `hlctrl-compose` function; the same functions
 back the `hlctrl` CLI (see DESIGN.md for the `hlctrl compose` CLI surface).
 Every node operation goes through the node's privileged helper (`hlctrl-priv`);
-no tool runs a shell command on a node.
+no tool runs a command on the node's host. The one command-running tool,
+`homelab_docker_exec`, runs an argv inside a container, never a shell string
+and never on the host.
 
 ---
 
 ## Tool index
 
-43 tools. `*` marks `_meta["anthropic/requiresUserInteraction"]: true` by
-default (the fourteen tools in Conventions; a grant's `approval` map can
+44 tools. `*` marks `_meta["anthropic/requiresUserInteraction"]: true` by
+default (the fifteen tools in Conventions; a grant's `approval` map can
 override it, §Routes and principals). Tier is `base` for reads, `write` for
 the rest, and `admin` for the administration tools. The two infra-issue tools
 are listed only when a Gitea repository is configured (§Configuration,
@@ -24,7 +26,7 @@ prompts to operators (§Prompts).
 | Tier | Tools |
 | --- | --- |
 | base | `homelab_which`, `homelab_status`, `homelab_nodes`, `homelab_logs`, `homelab_check`, `homelab_dataset_list`, `homelab_dataset_destroy_preflight`, `homelab_file_list`, `homelab_file_read`, `homelab_secret_list`, `homelab_docker_image_ls`, `homelab_docker_df`, `homelab_lock_status`, `homelab_changelog_list`, `homelab_changelog_show`, `homelab_infra_issue_search` |
-| write | `homelab_compose`, `homelab_compose_down`\*, `homelab_file_edit`, `homelab_file_write`, `homelab_file_attrs`, `homelab_file_remove`\*, `homelab_dir_remove`\*, `homelab_file_rename`, `homelab_secret_set`\*, `homelab_dataset_create`, `homelab_dataset_set`\*, `homelab_dataset_inherit`\*, `homelab_dataset_share`, `homelab_dataset_rollback`\*, `homelab_snapshot_destroy`\*, `homelab_dataset_destroy`\*, `homelab_docker_image_prune`\*, `homelab_changelog_add`, `homelab_infra_issue_file`, `homelab_report_status` |
+| write | `homelab_compose`, `homelab_compose_down`\*, `homelab_file_edit`, `homelab_file_write`, `homelab_file_attrs`, `homelab_file_remove`\*, `homelab_dir_remove`\*, `homelab_file_rename`, `homelab_secret_set`\*, `homelab_dataset_create`, `homelab_dataset_set`\*, `homelab_dataset_inherit`\*, `homelab_dataset_share`, `homelab_dataset_rollback`\*, `homelab_snapshot_destroy`\*, `homelab_dataset_destroy`\*, `homelab_docker_image_prune`\*, `homelab_docker_exec`\*, `homelab_changelog_add`, `homelab_infra_issue_file`, `homelab_report_status` |
 | admin | `homelab_grant_create`\*, `homelab_grant_list`, `homelab_grant_show`, `homelab_grant_revoke`\*, `homelab_grant_extend`\*, `homelab_grant_update`\*, `homelab_audit_list` |
 
 ---
@@ -38,10 +40,11 @@ prompts to operators (§Prompts).
     `/mcp/grant`, a grant token instead; §Routes and principals). All read
     tools.
   - **write** — same base auth, plus `require_reason` where the policy table
-    (§Configuration) sets it for that operation. Ten write tools,
+    (§Configuration) sets it for that operation. Eleven write tools,
     `homelab_compose_down`, `homelab_secret_set`,
     `homelab_dataset_destroy`, `homelab_dataset_rollback`,
     `homelab_snapshot_destroy`, `homelab_docker_image_prune`,
+    `homelab_docker_exec`,
     `homelab_file_remove`, `homelab_dir_remove`, `homelab_dataset_set` and
     `homelab_dataset_inherit`, additionally carry
     `_meta["anthropic/requiresUserInteraction"]: true`, which makes Claude
@@ -152,9 +155,10 @@ prompts to operators (§Prompts).
     with `holders_error`), and `reason: "keys_grew"` when the keys an op
     needed kept growing while they were being locked.
   - `self_target` — the service resolves to the MCP server's own compose project
-    (`homelab_compose` / `homelab_compose_down` only). Refused before any
-    `compose.run` is sent; `message` names the supported path (a published release, or the
-    `hlctrl` CLI from a workstation).
+    (`homelab_compose` / `homelab_compose_down`), or to a container of it
+    (`homelab_docker_exec`). Refused before any `compose.run` or `docker.exec`
+    is sent; for compose, `message` names the supported path (a published
+    release, or the `hlctrl` CLI from a workstation).
   - `forbidden_by_grant` (+`op`) — the caller is a grant (on `/mcp/grant`)
     and may not perform `op` on what the call named. The envelope is exactly
     `{"error": "forbidden_by_grant", "op", "message": "the grant does not
@@ -310,7 +314,9 @@ prompts to operators (§Prompts).
     know which layer produced the failure, or parse `message` to find out.
 - **No generic passthrough:** there is no "run arbitrary docker/compose" verb.
   Only the specific verbs/operations below; args are bounded values, never
-  shell-spliced.
+  shell-spliced. `homelab_docker_exec` runs a caller-supplied argv, but only
+  inside a container the server resolved, never on the host, and never through
+  a shell.
 
 ---
 
@@ -2199,6 +2205,101 @@ volumes or networks.
 - **Errors:** `reason_required`, `invalid_input`, `unknown_node`,
   `unreachable`, `denied`, `helper`.
 
+### `homelab_docker_exec`
+
+Run a command inside one container (`docker exec`), through the helper's
+`docker.exec`. The command is an argv array: it is never a shell string, and the
+tool never runs anything on the node's host. No TTY, stdin, `--privileged`,
+detach or environment flag can be expressed: the tool has no argument for any of
+them, and the helper sends `stdin: false`. **Not undoable**: whatever the
+command does inside the container stays done, and the server does not know what
+that is. There is no CLI counterpart.
+
+- **Args:** `service` (required), `node?`, `argv` (required; array of 1 to 64
+  strings, each 1 to 4096 bytes and free of NUL; the first is the program; for
+  a pipeline or redirection pass `["sh", "-c", "..."]`), `user?` (`docker exec
+  -u`: `[A-Za-z0-9_.-]{1,32}(:[A-Za-z0-9_.-]{1,32})?`, no leading `-`),
+  `workdir?` (`docker exec -w`: an absolute path, at most 4096 bytes, no NUL),
+  `timeout_secs?` (1 to 3600; default 60), `max_output_bytes?` (1 to 16777216,
+  16 MiB; default 1048576, 1 MiB), `reason` (required). A value outside these
+  rules is `invalid_input`, refused whole (nothing is stripped), before any
+  node is asked. An argv element may start with `-`: it runs after the
+  container, as the command's own argument, never as a `docker exec` option.
+- **Target resolution is per container**, as `homelab_logs`: `service` is a
+  lookup key resolved through discovery (`docker.ps`, stopped containers
+  included) against the containers the nodes run, and the helper is sent the
+  name of the container discovery resolved, never the caller's string; the
+  helper resolves that name again against `docker ps -a` and runs `docker exec`
+  on its full id. Several matches with none whose service name equals the query
+  is `ambiguous` (+`candidates`, `{node, service, container}` objects); no match
+  is `not_found`. A project the helper locates but that has no container (one
+  that never ran) has nothing to exec into: `not_found`. A stopped container
+  does resolve: `docker exec` itself then fails, which comes back as a result
+  with a non-zero `exit_code` and docker's message on `stderr`.
+- **Returns:** `{ "node", "service", "container", "exit_code", "stdout",
+  "stderr", "timed_out", "truncated", "duration_ms", "changelog" }`, plus
+  `"note"` when `timed_out` or `truncated` is true. A command that exits
+  non-zero is a successful call with that `exit_code` (128 + signal for a
+  signalled one), not an error. `stdout` and `stderr` are the bytes the
+  container wrote, decoded to text only here: invalid UTF-8 is replaced with
+  U+FFFD (as is a character the output cap cut in half), and nothing is
+  trimmed. `duration_ms` is the wall time of the helper call as the server
+  measured it.
+- **Timeout and output cap.** `timed_out` is true when the run reached
+  `timeout_secs` (default 60); `truncated` is true when stdout and stderr
+  **together** passed `max_output_bytes` (default 1 MiB): exactly that many
+  bytes are returned, split between the two as the command wrote them. Either
+  way the helper killed the process group of the `docker exec` client it
+  started; `exit_code` is how that client ended. **The command inside the
+  container may still be running**: killing the client does not stop the
+  process dockerd started in the container, and `note` says so. A killed client
+  whose status could not be reaped is an error (`helper`, kind
+  `limit_exceeded`) rather than a result.
+- Carries `_meta["anthropic/requiresUserInteraction"]: true` by default. Tier:
+  write. Policy key `docker.exec`, with `require_reason = true` by default; the
+  project the policy is resolved for is the resolved container's compose
+  project, and the check runs after resolution, so a missing reason on a
+  service that does not resolve is that resolution's error.
+- **Grants.** Grantable on a container, a project or a node target (§Routes
+  and principals). A container rule reaches its own container only, never its
+  project by the project's name; a project rule reaches every container of the
+  project. A grant may name the `hlctrl-mcp` container or its project in a
+  rule, but the call is still refused (below).
+- **Self-target refusal.** A resolved container of the server's own compose
+  project (`HLCTRL_MCP_SELF_PROJECT` on `HLCTRL_MCP_SELF_NODE`, see *Self
+  identity*) is refused with `self_target`, whoever calls, before any
+  `docker.exec` is sent: a command there would run beside the server's
+  credentials and secrets. See `docs/operation-safety-architecture.md` §6,
+  *Reach of `homelab_docker_exec`*.
+- **Approval.** The flag makes an interactive client prompt on every call, and
+  that prompt is the only gate for an operator. A grant principal has no
+  interactive client, so for it the per-tool `approval` map of the grant is the
+  only gate (§Routes and principals, *Approval overrides*); the server has no
+  approval gate of its own.
+- **No output redaction and no argv allowlist.** What the command prints is
+  returned whole, so a command that reads a secret (`cat /run/secrets/...`,
+  `env`) returns it to the caller and into its transcript. Per-call approval is
+  the only control on that.
+- **Node policy.** The helper refuses an exec into a privileged container
+  (`HostConfig.Privileged`, `pid: host`, or a mount reaching the docker
+  socket) unless the node policy sets `exec_into_privileged = true`: `denied`
+  with `rule: exec_into_privileged`. A container with a mount whose reach to
+  the socket cannot be judged is refused the same way, with `reason:
+  unjudgeable_mount` and the `mounts` (helper design §10.6).
+- **Audit and changelog.** The audit row's target is the container
+  (`{kind: container, node, project, container}`) with `argv` as supplied; once
+  the run returns it also carries `exit_code`, `duration_ms`, `stdout_bytes`,
+  `stderr_bytes`, `timed_out` and `truncated`. A run that fails at the helper
+  still records the container and argv. The changelog entry has `reason` as
+  its summary, tags `docker` and `exec`, the node, and a body naming the
+  container and the argv as a JSON array cut to 1024 bytes (`…` marks a cut).
+  The argv is recorded as given, so an argv that carries a secret puts it in
+  both.
+- **Errors:** `invalid_input`, `not_found`, `ambiguous` (+`candidates`),
+  `unknown_node`, `reason_required`, `forbidden_by_grant`, `unreachable`,
+  `denied` (+`rule: exec_into_privileged`, `target`), `helper` (e.g. kind
+  `helper_unavailable`, `limit_exceeded`).
+
 ### `homelab_lock_status`
 
 Who holds the node helper's locks right now. Read-only, tier: base; takes no
@@ -2252,12 +2353,13 @@ operation-key table of §Routes and principals. Defaults:
 | `file.remove`, `dir.remove`, `file.rename` | no |
 | `dataset.create`, `dataset.set`, `dataset.inherit`, `dataset.share`, `dataset.rollback` | no |
 | `snapshot.destroy`, `docker.image_prune` | no |
+| `docker.exec` | yes |
 | everything else (`file.read`, `file.list`, `secret.list`, `docker.image_ls`, `docker.df`, `lock.status`, unknown keys) | no |
 
 - **`require_reason`** — when true the op must carry `reason` (→ auto-changelog),
   else `reason_required`. This is the only thing the policy engine governs;
   approval (whether a human is prompted before a write runs) is a separate,
-  client-enforced mechanism on ten specific tools and is not configurable
+  client-enforced mechanism on specific tools and is not configurable
   through this file — see the Conventions section and DESIGN.md.
 - **Every operation is gateable, reads included**, except
   `homelab_dataset_destroy_preflight`, which is read-only and ungated. The
@@ -2684,7 +2786,7 @@ authorization (`crates/hlctrl-mcp/src/authz.rs`):
 
   | tool | `project` rule | `container` rule |
   | --- | --- | --- |
-  | `homelab_logs`, `homelab_which`, `homelab_status` | every container of the project | that container |
+  | `homelab_logs`, `homelab_which`, `homelab_status`, `homelab_docker_exec` | every container of the project | that container |
   | `homelab_compose` | the whole project, or any of its `services` | only calls naming, in `services`, services whose containers (and for `up`/`start` their dependencies' containers) such rules cover |
   | `homelab_compose_down` | the whole project | never (refused when the grant is created) |
   | `homelab_check`, `homelab_secret_list` | the project | never |
@@ -2895,6 +2997,7 @@ registered tool has no entry or an entry names no tool.
 | `homelab_dataset_create` | `dataset.create` | dataset, and the mountpoint as a path | yes |
 | `homelab_snapshot_destroy` | `snapshot.destroy` | dataset | yes |
 | `homelab_docker_image_ls`, `_df`, `_image_prune` | `docker.image_ls`, `docker.df`, `docker.image_prune` | node | yes |
+| `homelab_docker_exec` | `docker.exec` | container (also project) | yes |
 | `homelab_lock_status` | `lock.status` | node | yes |
 | `homelab_changelog_list`, `_show`, `_add` | `changelog.list`, `changelog.show`, `changelog.add` | global | yes |
 | `homelab_infra_issue_file`, `_search` | `issue.infra_file`, `issue.infra_search` | global | yes |
