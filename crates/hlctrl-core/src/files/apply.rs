@@ -373,14 +373,18 @@ pub(crate) fn differing(
         return attrs.clone();
     };
     ProtoAttrs {
-        owner: attrs
-            .owner
-            .clone()
-            .filter(|_| request.owner.as_ref().map(|o| o.as_str()) != st.owner.as_deref()),
-        group: attrs
-            .group
-            .clone()
-            .filter(|_| request.group.as_ref().map(|g| g.as_str()) != st.group.as_deref()),
+        owner: attrs.owner.clone().filter(|_| {
+            !request
+                .owner
+                .as_ref()
+                .is_some_and(|o| o.matches(st.owner.as_deref(), st.uid))
+        }),
+        group: attrs.group.clone().filter(|_| {
+            !request
+                .group
+                .as_ref()
+                .is_some_and(|g| g.matches(st.group.as_deref(), st.gid))
+        }),
         mode: attrs.mode.filter(|m| m.bits() != st.mode & 0o7777),
     }
 }
@@ -797,6 +801,23 @@ mod tests {
             dev: 1,
             ino: 1,
         }
+    }
+
+    /// A numeric request is compared with the node's uid/gid, a name with
+    /// the name it reports, so neither re-applies an attribute already held.
+    #[test]
+    fn differing_compares_ids_with_ids_and_names_with_names() {
+        let st = stat("app", 0o644);
+        let same = AttrRequest::parse(Some("1000"), Some("998"), Some("0644")).unwrap();
+        let fix = differing(&same.to_proto().unwrap(), &same, Some(&st));
+        assert!(fix.is_empty(), "{fix:?}");
+
+        let other = AttrRequest::parse(Some("1001"), Some("999"), None).unwrap();
+        let fix = differing(&other.to_proto().unwrap(), &other, Some(&st));
+        assert!(fix.owner.is_some() && fix.group.is_some() && fix.mode.is_none());
+
+        let named = AttrRequest::parse(Some("app"), Some("docker"), None).unwrap();
+        assert!(differing(&named.to_proto().unwrap(), &named, Some(&st)).is_empty());
     }
 
     fn canned_write(h: &FakeHelper) {

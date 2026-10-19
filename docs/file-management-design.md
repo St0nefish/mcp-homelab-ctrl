@@ -408,7 +408,7 @@ Create a file, or replace an existing file wholesale.
 Change the owner, group, or mode of an existing file.
 
 - **Args:** `service`, `node?`, `path`, `owner?`, `group?`, `mode?`, `reason?` —
-  validated as in §5 step 1 (no setuid, setgid or sticky mode).
+  validated as in §5 step 1 (no setuid or sticky mode).
 
 ### `homelab_secret_list`
 
@@ -465,10 +465,10 @@ the same code):
    anything else runs; this is server-enforced (policy.rs). Approval for the
    operations that need it (§7) is enforced by the MCP client, not the server.
    Arguments become typed values here: `owner` and `group` must be 1–32
-   characters of `[A-Za-z0-9._-]` not starting with `-` or `.` (a name, never a
-   numeric id; no colon, whitespace or wildcard), and `mode` three or four octal
-   digits no higher than `0777` — no setuid, setgid or sticky bit, no symbolic
-   mode. A bad value is `invalid_input` before any node is touched; no other
+   characters of `[A-Za-z0-9._-]` not starting with `-` or `.` (no colon,
+   whitespace or wildcard) or a numeric id that fits a `u32`, and `mode` three or
+   four octal digits no higher than `2777` — setgid allowed (the helper refuses
+   it on a non-directory), no setuid or sticky bit, no symbolic mode. A bad value is `invalid_input` before any node is touched; no other
    string reaches `chown` or `chmod`. `homelab_secret_set` additionally checks
    its 1Password backend is configured before touching a node.
 2. Resolve the target (discovery, `compose.locate`, then `path.resolve`) and evaluate the guard.

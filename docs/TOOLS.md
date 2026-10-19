@@ -485,11 +485,14 @@ anything touches a node, and anything else is `invalid_input`:
 
 - `owner` / `group`: a name of 1–32 characters from `[A-Za-z0-9._-]`, not
   starting with `-` or `.` — no colon (give `owner` and `group` separately),
-  whitespace or wildcard, and not a numeric id (digits alone): a write
-  compares the requested value with the name the file reports.
-- `mode`: three or four octal digits, at most `0777` (`644`, `0640`). Symbolic
-  modes (`u+s`), flags (`-R`) and the setuid, setgid and sticky bits (`4755`)
-  are refused.
+  whitespace or wildcard — or a numeric id (digits alone, at most `4294967295`)
+  for an account the node has no name for. A write compares a name with the
+  name the file reports and an id with its uid/gid, so a value the file already
+  has is not applied again.
+- `mode`: three or four octal digits, at most `2777` (`644`, `0640`, `2770`).
+  The setgid bit is accepted; the helper refuses it on anything but a
+  directory. Symbolic modes (`u+s`), flags (`-R`) and the setuid and sticky
+  bits (`4755`, `1777`) are refused.
 
 **Writes keep attributes.** Every content write (`homelab_file_edit`,
 `homelab_file_write`) goes through the node's helper (`hlctrl-priv`), which
@@ -673,8 +676,8 @@ Write a file in full, creating it if needed.
 Change owner, group or mode of an existing file. At least one must be given.
 
 - **Args:** `service`, `node?`, `path`, `owner?`, `group?`, `mode?`,
-  `reason?` — in the forms given at the top of this section (no setuid,
-  setgid or sticky bit).
+  `reason?` — in the forms given at the top of this section (no setuid or
+  sticky bit).
 - The change is the helper's `file.attrs`, which takes the project lock
   itself and refuses a symlink or a hard-linked file.
 - **Returns:** `{ "node", "path", "owner", "group", "mode", "changelog" }`,
