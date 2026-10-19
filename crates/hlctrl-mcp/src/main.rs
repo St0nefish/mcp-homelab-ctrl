@@ -827,6 +827,22 @@ struct DatasetDestroyPreflightParams {
     node: Option<String>,
 }
 
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct SnapshotListParams {
+    /// ZFS dataset whose snapshots to list, e.g. `tank/app`. Wildcards are
+    /// rejected.
+    dataset: String,
+    /// Node hosting the dataset. When omitted, the node is resolved from the
+    /// dataset's pool (`ambiguous`/`not_found` unless exactly one enabled
+    /// node hosts it).
+    #[serde(default)]
+    node: Option<String>,
+    /// Also list the snapshots of the dataset's descendants. A grant sees only
+    /// the descendants its rules cover. Default false.
+    #[serde(default)]
+    recursive: Option<bool>,
+}
+
 /// A user hold to release, exactly as the preflight listed it.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct HoldRefParams {
@@ -1840,6 +1856,41 @@ impl HomelabServer {
             // The report carries no node; this tool adds the inventory
             // name, as `homelab_dataset_destroy` does.
             let mut body = serde_json::to_value(&pre).unwrap_or_else(|_| json!({}));
+            if let Value::Object(m) = &mut body {
+                m.insert("node".to_string(), json!(auth.node));
+            }
+            Ok(body)
+        }
+        .await;
+        match result {
+            Ok(v) => Json(ToolOutput::ok(v)),
+            Err(e) => Json(ToolOutput::err(&e)),
+        }
+    }
+
+    /// List a dataset's snapshots with their age, transaction group and user
+    /// holds. Read-only: `zfs list -t snapshot` and `zfs holds`.
+    #[tool(
+        name = "homelab_snapshot_list",
+        description = "List a ZFS dataset's snapshots in creation order: name, creation (epoch \
+                       seconds), age_seconds, createtxg, userrefs and the user holds (tag, \
+                       timestamp) on each. `recursive` adds the snapshots of descendant \
+                       datasets. Read-only: nothing is changed."
+    )]
+    async fn homelab_snapshot_list(
+        &self,
+        Parameters(p): Parameters<SnapshotListParams>,
+    ) -> Json<ToolOutput> {
+        const OP: &str = "snapshot.list";
+        let result = async {
+            let principal = Self::caller()?;
+            let auth = self
+                .dataset_target(&principal, OP, &p.dataset, p.node.as_deref())
+                .await?;
+            let listing = self
+                .snapshot_list_of(&principal, &auth, p.recursive.unwrap_or(false))
+                .await?;
+            let mut body = serde_json::to_value(&listing).unwrap_or_else(|_| json!({}));
             if let Value::Object(m) = &mut body {
                 m.insert("node".to_string(), json!(auth.node));
             }
@@ -9682,6 +9733,102 @@ nodes:
             h
         }
 
+        fn snapshot_list_params(dataset: &str, recursive: bool) -> Parameters<SnapshotListParams> {
+            Parameters(SnapshotListParams {
+                dataset: dataset.into(),
+                node: None,
+                recursive: Some(recursive),
+            })
+        }
+
+        fn now_secs() -> u64 {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+        }
+
+        /// A listing carries each snapshot's age and createtxg, and the
+        /// holds of exactly the snapshots with `userrefs` above zero, asked
+        /// in one call.
+        #[tokio::test]
+        async fn snapshot_list_shows_holds_and_age() {
+            use hlctrl_priv::proto::zfs_ops::{HoldRow, ZfsHolds, ZfsSnapshotsResult};
+            let h = app_node(&["pool/*"]);
+            let created = now_secs() - 100;
+            h.on::<ZfsSnapshots, _>(move |p| {
+                assert!(!p.recursive);
+                let mut held = snap_row("pool/app@baseline", 7);
+                held.creation = created;
+                held.userrefs = 1;
+                let mut plain = snap_row("pool/app@pre-x", 9);
+                plain.creation = created + 50;
+                Ok(ZfsSnapshotsResult {
+                    snapshots: vec![held, plain],
+                    hidden: 0,
+                })
+            });
+            h.on::<ZfsHolds, _>(|p| {
+                assert_eq!(p.snapshots.len(), 1);
+                Ok(vec![HoldRow {
+                    snapshot: p.snapshots[0].clone(),
+                    tag: "keep".into(),
+                    timestamp: "Mon Jan  1 00:00 2024".into(),
+                }])
+            });
+            let (_dir, server) = zfs_server(&h);
+            let Json(out) = server
+                .homelab_snapshot_list(snapshot_list_params("pool/app", false))
+                .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_eq!(out.0["node"], "charlie");
+            let snaps = out.0["snapshots"].as_array().unwrap();
+            assert_eq!(snaps.len(), 2, "{:?}", out.0);
+            assert_eq!(snaps[0]["name"], "pool/app@baseline");
+            assert_eq!(snaps[0]["creation"], created);
+            assert_eq!(snaps[0]["createtxg"], 7);
+            assert_eq!(snaps[0]["userrefs"], 1);
+            let age = snaps[0]["age_seconds"].as_u64().unwrap();
+            assert!((100..110).contains(&age), "{age}");
+            assert_eq!(
+                snaps[0]["holds"],
+                json!([{"tag": "keep", "timestamp": "Mon Jan  1 00:00 2024"}])
+            );
+            assert_eq!(snaps[1]["holds"], json!([]));
+            assert_eq!(h.calls_of(Method::ZfsHolds).len(), 1);
+            assert!(h.methods().iter().all(|m| !m.is_mutating()));
+        }
+
+        /// No held snapshot, no holds call.
+        #[tokio::test]
+        async fn snapshot_list_without_holds_makes_no_holds_call() {
+            let h = app_node(&["pool/*"]);
+            let (_dir, server) = zfs_server(&h);
+            let Json(out) = server
+                .homelab_snapshot_list(snapshot_list_params("pool/app", false))
+                .await;
+            assert_eq!(out.0["snapshots"], json!([]), "{:?}", out.0);
+            assert!(h.calls_of(Method::ZfsHolds).is_empty());
+        }
+
+        #[tokio::test]
+        async fn snapshot_list_rejects_wildcards_and_unknown_datasets() {
+            let h = app_node(&["pool/*"]);
+            let (_dir, server) = zfs_server(&h);
+            for bad in ["pool/*", "pool/ap?", "pool/[a]"] {
+                let Json(out) = server
+                    .homelab_snapshot_list(snapshot_list_params(bad, false))
+                    .await;
+                assert_eq!(out.0["error"], "invalid_input", "{bad}: {:?}", out.0);
+            }
+            assert!(h.calls_of(Method::ZfsSnapshots).is_empty());
+            let Json(out) = server
+                .homelab_snapshot_list(snapshot_list_params("pool/nope", false))
+                .await;
+            assert_eq!(out.0["error"], "not_found", "{:?}", out.0);
+            assert!(h.calls_of(Method::ZfsSnapshots).is_empty());
+        }
+
         #[tokio::test]
         async fn dataset_rollback_to_the_newest_pre_snapshot() {
             let h = rollback_node(vec![
@@ -13264,6 +13411,7 @@ nodes:
                 "homelab_dataset_destroy_preflight" => {
                     json!({"dataset": "scratch/test/x", "node": "nodeA"})
                 }
+                "homelab_snapshot_list" => ds_with(json!({"recursive": true})),
                 "homelab_dataset_destroy" | "homelab_dataset_share" => ds.clone(),
                 "homelab_dataset_create" => ds.clone(),
                 "homelab_dataset_set" => ds_with(json!({"prop": "atime", "value": "off"})),
@@ -13319,6 +13467,7 @@ nodes:
                 "homelab_dataset_inherit" => server.homelab_dataset_inherit(p(args)).await,
                 "homelab_dataset_share" => server.homelab_dataset_share(p(args)).await,
                 "homelab_dataset_rollback" => server.homelab_dataset_rollback(p(args)).await,
+                "homelab_snapshot_list" => server.homelab_snapshot_list(p(args)).await,
                 "homelab_snapshot_destroy" => server.homelab_snapshot_destroy(p(args)).await,
                 "homelab_docker_image_ls" => server.homelab_docker_image_ls(p(args)).await,
                 "homelab_docker_df" => server.homelab_docker_df(p(args)).await,
@@ -14355,6 +14504,79 @@ nodes:
             assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
             assert!(out.0.get("target").is_none(), "{}", out.0);
             assert_eq!(h.calls_of(Method::ZfsDestroySnapshot).len(), 1);
+        }
+
+        /// A grant lists the snapshots of the datasets its prefix covers, and
+        /// a recursive listing reaches the covered descendants.
+        #[tokio::test]
+        async fn a_snapshot_list_is_scoped_by_its_dataset() {
+            use hlctrl_priv::proto::zfs_ops::{SnapshotName, SnapshotRow, ZfsSnapshotsResult};
+            let (_d, server, h) = devbox_node();
+            h.on::<ZfsSnapshots, _>(|p| {
+                Ok(ZfsSnapshotsResult {
+                    snapshots: vec![SnapshotRow {
+                        name: SnapshotName::parse(&format!("{}@s", p.root)).unwrap(),
+                        userrefs: 0,
+                        clones: vec![],
+                        clones_hidden: 0,
+                        creation: 1,
+                        createtxg: 1,
+                    }],
+                    hidden: 0,
+                })
+            });
+            let snapshot_list_params = |dataset: &str, recursive: bool| {
+                Parameters(SnapshotListParams {
+                    dataset: dataset.into(),
+                    node: None,
+                    recursive: Some(recursive),
+                })
+            };
+            let names = |out: &Value| -> Vec<String> {
+                out["snapshots"]
+                    .as_array()
+                    .unwrap_or_else(|| panic!("{out}"))
+                    .iter()
+                    .map(|s| s["name"].as_str().unwrap().to_string())
+                    .collect()
+            };
+            let Json(out) = principal::scope(
+                grant(devbox_a(&["snapshot.list"])),
+                server.homelab_snapshot_list(snapshot_list_params("scratch/test/devbox-a", true)),
+            )
+            .await;
+            assert_eq!(
+                names(&out.0),
+                [
+                    "scratch/test/devbox-a@s",
+                    "scratch/test/devbox-a/data@s",
+                    "scratch/test/devbox-a/data/cache@s"
+                ],
+                "{}",
+                out.0
+            );
+            let Json(out) = principal::scope(
+                grant(devbox_a(&["snapshot.list"])),
+                server.homelab_snapshot_list(snapshot_list_params("scratch/test/devbox-a", false)),
+            )
+            .await;
+            assert_eq!(names(&out.0), ["scratch/test/devbox-a@s"], "{}", out.0);
+            for outside in ["scratch/test/devbox-a2", "scratch/test"] {
+                let asked = h.calls_of(Method::ZfsSnapshots).len();
+                let Json(out) = principal::scope(
+                    grant(devbox_a(&["snapshot.list"])),
+                    server.homelab_snapshot_list(snapshot_list_params(outside, true)),
+                )
+                .await;
+                assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
+                assert!(out.0.get("target").is_none(), "{}", out.0);
+                assert_eq!(h.calls_of(Method::ZfsSnapshots).len(), asked);
+            }
+            // An operator's recursive listing reaches every dataset beneath.
+            let Json(out) = server
+                .homelab_snapshot_list(snapshot_list_params("scratch/test", true))
+                .await;
+            assert_eq!(names(&out.0).len(), 5, "{}", out.0);
         }
 
         /// `homelab_dataset_list` shows a dataset rule only the datasets it

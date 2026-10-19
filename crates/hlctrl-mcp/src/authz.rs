@@ -72,6 +72,7 @@ use hlctrl_core::files::target::{
 use hlctrl_core::fs::destroy::DestroyOptions;
 use hlctrl_core::fs::guard::Operation;
 use hlctrl_core::fs::path::DatasetName;
+use hlctrl_core::fs::traits::ZfsExtras;
 use hlctrl_core::fs::zfs::ZfsManager;
 use hlctrl_core::fs::zfs_mutate::CreateRequest;
 use hlctrl_core::fs::{report, resolve};
@@ -194,6 +195,37 @@ pub(crate) struct ZfsDataset {
     pub name: DatasetName,
     pub mgr: ZfsManager,
     pub node: String,
+}
+
+/// What `homelab_snapshot_list` returns, before the tool adds the node.
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct SnapshotListing {
+    pub snapshots: Vec<SnapshotEntry>,
+    /// Snapshots the node's policy hid from the listing.
+    pub hidden: usize,
+}
+
+/// One snapshot of a [`SnapshotListing`].
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct SnapshotEntry {
+    /// `dataset@name`.
+    pub name: String,
+    /// Epoch seconds.
+    pub creation: u64,
+    /// Seconds from `creation` to the call (never negative).
+    pub age_seconds: u64,
+    pub createtxg: u64,
+    pub userrefs: u64,
+    /// Empty when the snapshot has no holds.
+    pub holds: Vec<SnapshotHoldEntry>,
+}
+
+/// One user hold on a [`SnapshotEntry`].
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct SnapshotHoldEntry {
+    pub tag: String,
+    /// As `zfs holds` printed it.
+    pub timestamp: String,
 }
 
 /// A snapshot whose dataset its node listed.
@@ -1553,6 +1585,69 @@ impl HomelabServer {
     ) -> Result<hlctrl_core::fs::destroy::DestroyPreflight, HlError> {
         auth.require("dataset.destroy_preflight")?;
         Ok(auth.mgr.dataset_destroy_preflight(&auth.name).await?)
+    }
+
+    /// The snapshots of the authorized dataset, with their holds. With
+    /// `recursive`, those of its descendants too, each kept only when
+    /// `principal` may list snapshots on it: a grant never learns of a
+    /// dataset it does not cover.
+    pub(crate) async fn snapshot_list_of(
+        &self,
+        principal: &Principal,
+        auth: &Authorized<ZfsDataset>,
+        recursive: bool,
+    ) -> Result<SnapshotListing, HlError> {
+        auth.require("snapshot.list")?;
+        let mut datasets = vec![auth.name.to_string()];
+        if recursive {
+            let tree = auth
+                .mgr
+                .list_datasets(&auth.name.to_string(), u32::MAX)
+                .await?;
+            for d in tree.entries {
+                if d.name != datasets[0]
+                    && permits(principal, auth.op(), &dataset_of(&auth.node, &d.name))
+                {
+                    datasets.push(d.name);
+                }
+            }
+        }
+        let mut entries = Vec::new();
+        let mut hidden = 0;
+        for dataset in &datasets {
+            let list = auth.mgr.list_snapshots(dataset).await?;
+            hidden += list.hidden;
+            entries.extend(list.entries);
+        }
+        let held: Vec<String> = entries
+            .iter()
+            .filter(|s| s.userrefs > 0)
+            .map(|s| s.name.clone())
+            .collect();
+        let mut holds = auth.mgr.list_holds_many(&held).await?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let snapshots = entries
+            .into_iter()
+            .map(|s| SnapshotEntry {
+                age_seconds: now.saturating_sub(s.creation),
+                holds: holds
+                    .remove(&s.name)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|h| SnapshotHoldEntry {
+                        tag: h.tag,
+                        timestamp: h.timestamp,
+                    })
+                    .collect(),
+                name: s.name,
+                creation: s.creation,
+                createtxg: s.createtxg,
+                userrefs: s.userrefs,
+            })
+            .collect();
+        Ok(SnapshotListing { snapshots, hidden })
     }
 
     pub(crate) async fn dataset_destroy_of(

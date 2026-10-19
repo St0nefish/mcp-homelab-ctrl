@@ -516,6 +516,8 @@ Gated only by base server auth (§6.1). No approval prompt.
 - `homelab_dataset_list` — enumerate ZFS datasets or btrfs subvolumes on one node.
 - `homelab_dataset_destroy_preflight` — the read-only facts a dataset destroy
   re-verifies.
+- `homelab_snapshot_list` — a dataset's snapshots (optionally its descendants')
+  with age, transaction group and user holds.
 - `homelab_file_list` / `homelab_file_read` — list a service's directory, or
   read one file under it; content is masked by the node's redaction rules.
 - `homelab_secret_list` — names, sizes and timestamps of a service's docker
