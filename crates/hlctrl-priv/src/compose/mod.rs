@@ -75,12 +75,22 @@ impl Opened<'_> {
 ///
 /// # Errors
 ///
-/// As [`project::locate`]; `not_found` when the directory vanished.
+/// As [`project::locate`]; `not_found` when the directory vanished, and
+/// `not_found` with reason `no_compose_file` for a project whose directory
+/// holds no compose file yet (there is nothing to render, run or list).
 pub fn open<'r>(
     rt: &'r Runtime,
     name: &crate::proto::types::ProjectName,
 ) -> Result<Opened<'r>, HelperError> {
     let project = project::locate(&rt.roots, &rt.programs, name)?;
+    if project.files.is_empty() {
+        return Err(HelperError::new(
+            ErrorKind::NotFound,
+            format!("project {name:?} has no compose file yet"),
+        )
+        .with("target", name.as_str())
+        .with("reason", "no_compose_file"));
+    }
     let root = rt
         .roots
         .get(&project.root)

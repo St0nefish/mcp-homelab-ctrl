@@ -95,9 +95,15 @@ prompts to operators (§Prompts).
   matches **two or more distinct locations** — this can happen even when
   `node` is given, if that node alone still resolves to more than one project.
   A name no container carries is then asked of each node's helper as a compose
-  project (`compose.locate`, exact name only), so a project whose compose file
-  is on disk but that has never been started resolves to a match with
-  `state: "absent"` and no container; a name outside the project grammar, or
+  project (`compose.locate`, exact name only), so a project whose directory is
+  on disk but that has never been started resolves to a match with
+  `state: "absent"` and no container. The directory need not hold a compose
+  file yet: a new project is a directory (`homelab_dataset_create` makes one)
+  that `homelab_file_write` then gives its first `compose.yaml`; `compose_path`
+  is empty until then, and the tools that need the file (`homelab_compose`, a
+  `target: compose` read) report it `not_found`. That first file is checked for
+  YAML syntax only: `compose.config` renders what is on disk, so the render
+  and the bind-policy pre-check first run when the project is started. A name outside the project grammar, or
   a project the helper does not know, matches nothing. A container-backed
   match always wins over this lookup. `homelab_logs` needs a container and
   treats such a match as `not_found`.
@@ -362,8 +368,9 @@ Locate a service across nodes.
   informational — the same path `homelab_file_read` and `homelab_compose`
   resolve internally from `service` (+`node`); there is no argument on either
   tool to pass a path back in directly (see Deferred / candidate tools).
-- A project defined on a node's disk (a compose file under a `projects = true`
-  policy root) that has no container is reported as one match with
+- A project defined on a node's disk (a directory directly under a
+  `projects = true` policy root, with or without a compose file) that has no
+  container is reported as one match with
   `"state": "absent"`, `"container": ""`, empty `status` and `image`, no
   `ports`, `service` equal to `project`, and `compose_path` from the helper's
   `compose.locate`. It is looked up only when no container carries the name.

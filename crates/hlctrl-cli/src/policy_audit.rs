@@ -303,7 +303,9 @@ async fn audit_node(
         .await?;
     let skipped = found.skipped;
     let client = &client;
-    let results: Vec<Result<ProjectAudit, HlError>> = futures::stream::iter(found.projects)
+    // A project directory with no compose file yet has nothing to render.
+    let projects = found.projects.into_iter().filter(|p| !p.files.is_empty());
+    let results: Vec<Result<ProjectAudit, HlError>> = futures::stream::iter(projects)
         .map(|p| async move {
             let name = p.project.as_str().to_string();
             let params = ConfigParams {

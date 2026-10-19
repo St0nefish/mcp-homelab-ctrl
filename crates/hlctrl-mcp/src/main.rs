@@ -8409,6 +8409,46 @@ mod tests {
         assert_eq!(n.helper.sessions().len(), 1);
     }
 
+    /// Issue #213, the bootstrap with no special tool or argument: a project
+    /// directory with no compose file and no container (made by
+    /// `homelab_dataset_create`, here by the layout) resolves like any
+    /// project, so the first compose file is an ordinary create, and the
+    /// project then reads and renders as one.
+    #[tokio::test]
+    async fn the_first_compose_file_of_an_empty_project_directory_is_an_ordinary_write() {
+        use hlctrl_priv::proto::docker_ops::DockerPs;
+        let Some(n) = FileNode::writable(
+            |app| std::fs::create_dir_all(app.parent().unwrap().join("fresh")).unwrap(),
+            "",
+        ) else {
+            return;
+        };
+        // Nothing runs: no container carries the name `fresh` or any other.
+        n.helper.on::<DockerPs, _>(|_| Ok(vec![]));
+        let write = |service: &str| {
+            Parameters(FileWriteParams {
+                service: service.to_string(),
+                node: None,
+                path: "compose.yaml".to_string(),
+                content: "services:\n  web:\n    image: nginx\n".to_string(),
+                read_sha256: None,
+                owner: None,
+                group: None,
+                mode: None,
+                reason: Some("first deploy".to_string()),
+            })
+        };
+        let Json(out) = n.server.homelab_file_write(write("fresh")).await;
+        assert!(out.0.get("error").is_none(), "{:?}", out.0);
+        assert_eq!(out.0["created"], true);
+        assert!(n.fx.path().join("apps/fresh/compose.yaml").exists());
+
+        // A name no directory carries is still not_found.
+        let Json(out) = n.server.homelab_file_write(write("nowhere")).await;
+        assert_eq!(out.0["error"], "not_found", "{:?}", out.0);
+        assert!(!n.fx.path().join("apps/nowhere").exists());
+    }
+
     // ---- homelab_file_edit -----------------------------------------------------
 
     /// A stale `read_sha256` is refused with both hashes in the envelope, and

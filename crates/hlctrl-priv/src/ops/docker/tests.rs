@@ -724,7 +724,7 @@ fn the_pid_map_for_mount_holders() {
 #[test]
 fn discover_and_locate() {
     let Some(fx) = Fx::new(true) else { return };
-    // A probe-only project, and a directory without a compose file.
+    // A probe-only project, and a directory without a compose file yet.
     std::fs::create_dir(fx.path("apps/solo")).unwrap();
     std::fs::write(fx.path("apps/solo/docker-compose.yml"), "services: {}\n").unwrap();
     std::fs::create_dir(fx.path("apps/empty")).unwrap();
@@ -743,14 +743,16 @@ fn discover_and_locate() {
     assert_eq!(
         names,
         [
+            ("empty", "probe"),
             ("homeassistant", "probe"),
             ("nextcloud", "probe"),
             ("solo", "probe"),
             ("web", "label")
         ]
     );
+    assert_eq!(list[0]["files"], json!([]));
     assert_eq!(
-        list[0]["dir"],
+        list[1]["dir"],
         json!({"root": "apps", "rel": "home.assistant"})
     );
     let mut skipped: Vec<(String, String)> = ok(&r)["skipped"]
@@ -774,7 +776,11 @@ fn discover_and_locate() {
     );
     let list: Vec<&Value> = list
         .iter()
-        .filter(|p| p["project"] != "homeassistant" && p["project"] != "nextcloud")
+        .filter(|p| {
+            p["project"] != "empty"
+                && p["project"] != "homeassistant"
+                && p["project"] != "nextcloud"
+        })
         .collect();
     assert_eq!(list[1]["dir"], json!({"root": "apps", "rel": "web"}));
     assert_eq!(list[1]["files"], json!(["compose.yml"]));
@@ -783,8 +789,25 @@ fn discover_and_locate() {
     assert_eq!(ok(&r)["files"], json!(["docker-compose.yml"]));
     let r = fx.call("compose.locate", json!({"project": "nextcloud"}));
     assert_eq!(ok(&r)["dir"], json!({"root": "apps", "rel": "Nextcloud"}));
+    // A directory with no compose file is a project with no files: it
+    // resolves, and what needs the files says so.
     let r = fx.call("compose.locate", json!({"project": "empty"}));
+    assert_eq!(ok(&r)["dir"], json!({"root": "apps", "rel": "empty"}));
+    assert_eq!(ok(&r)["files"], json!([]));
+    let r = fx.call("compose.config", json!({"project": "empty"}));
     assert_eq!(err_kind(&r), "not_found");
+    let r = fx.call("compose.locate", json!({"project": "nope"}));
+    assert_eq!(err_kind(&r), "not_found");
+    // It does not contest a name with the directory that has files.
+    std::fs::create_dir(fx.path("apps/Solo")).unwrap();
+    std::fs::write(fx.path("apps/Solo/compose.yml"), "services: {}\n").unwrap();
+    std::fs::create_dir(fx.path("apps/SOLO")).unwrap();
+    let r = fx.call("compose.locate", json!({"project": "solo"}));
+    assert_eq!(err_kind(&r), "conflict", "two with files stay ambiguous");
+    std::fs::remove_file(fx.path("apps/Solo/compose.yml")).unwrap();
+    std::fs::remove_dir(fx.path("apps/Solo")).unwrap();
+    let r = fx.call("compose.locate", json!({"project": "solo"}));
+    assert_eq!(ok(&r)["dir"], json!({"root": "apps", "rel": "solo"}));
     let r = fx.call("compose.discover", json!({"root": "nope"}));
     assert_eq!(err_kind(&r), "not_found");
 }
