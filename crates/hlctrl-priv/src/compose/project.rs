@@ -13,7 +13,10 @@
 //!   project's file, followed by its override — `compose.override.yml` or
 //!   `.yaml` for `compose.*`, `docker-compose.override.*` for
 //!   `docker-compose.*` — when that is a regular file, as plain
-//!   `docker compose` does);
+//!   `docker compose` does). A directory holding none of them is still a
+//!   project, with no files: the place its first compose file is written.
+//!   Every operation that needs the files ([`crate::compose::open`]) refuses
+//!   it as `not_found` (reason `no_compose_file`);
 //! - **label** — a container in `docker ps -a` carries
 //!   `com.docker.compose.project` (a valid `ProjectName`) and
 //!   `…project.working_dir` naming such a directory. Its
@@ -266,9 +269,9 @@ fn probe(root: &RootFd) -> Result<Probe, HelperError> {
             }
             continue;
         };
-        let Some(files) = default_compose_files(&dir) else {
-            continue;
-        };
+        // A directory with no compose file is a project with no files yet,
+        // not a non-project: it is where the project's first file goes.
+        let files = default_compose_files(&dir).unwrap_or_default();
         let Ok(abs_dir) = NormPath::parse(&format!("{}/{name}", root.path)) else {
             skip(name, SkipReason::BadName);
             continue;
@@ -463,6 +466,11 @@ pub fn locate(
         .with("reason", "config_files_disagree"));
     }
     let mut found: Vec<Project> = e.projects.into_iter().filter(|p| &p.name == name).collect();
+    // A directory with no compose file yet does not contest a name with the
+    // one directory that has files (`Nextcloud` beside an empty `nextcloud`).
+    if found.len() > 1 && found.iter().filter(|p| !p.files.is_empty()).count() == 1 {
+        found.retain(|p| !p.files.is_empty());
+    }
     match found.len() {
         0 => Err(e.label_error.unwrap_or_else(|| {
             HelperError::new(

@@ -107,15 +107,21 @@ pub async fn discover_on_node(
     let found = client
         .call::<ComposeDiscover>(&DiscoverParams { root: None })
         .await?;
-    if found.projects.is_empty() {
+    // A project directory with no compose file yet exists for the file tools
+    // but has nothing to bring up, check or list here.
+    let deployable: Vec<_> = found
+        .projects
+        .into_iter()
+        .filter(|p| !p.files.is_empty())
+        .collect();
+    if deployable.is_empty() {
         return Ok(Discovery {
             projects: Vec::new(),
             skipped: found.skipped,
         });
     }
     let policy = client.policy().await?;
-    let mut projects = found
-        .projects
+    let mut projects = deployable
         .into_iter()
         .map(|p| {
             Ok(DiscoveredProject {
@@ -241,6 +247,25 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(p.len(), 1);
+    }
+
+    /// A directory with no compose file yet is a project to the file tools,
+    /// and not one to list, bring up or check.
+    #[tokio::test]
+    async fn a_project_with_no_compose_file_yet_is_not_listed() {
+        let h = helper(vec![
+            found("fresh", "docker", "fresh", &[]),
+            found("web", "docker", "web", &["compose.yaml"]),
+        ]);
+        let projects = discover_projects_on_node(&h, "charlie.lan", "deploy")
+            .await
+            .unwrap();
+        let names: Vec<_> = projects.iter().map(|p| p.project.as_str()).collect();
+        assert_eq!(names, ["web"]);
+
+        let h = helper(vec![found("fresh", "docker", "fresh", &[])]);
+        let d = discover_on_node(&h, "charlie.lan", "deploy").await.unwrap();
+        assert!(d.projects.is_empty());
     }
 
     #[tokio::test]

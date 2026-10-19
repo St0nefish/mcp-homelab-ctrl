@@ -1508,7 +1508,13 @@ verbatim.
     for its name (`hidden`, `ignored`, `not_utf8`, `bad_name`, `no_project_name` when nothing
     or more than 64 bytes is left) or because it cannot be opened as a directory
     (`unopenable`, a symlink included) is reported in `compose.discover`'s `skipped`, never
-    dropped silently; a directory without a compose file is simply not a project;
+    dropped silently. A directory holding none of `COMPOSE_FILENAMES` is still a project,
+    with an empty `files`: it is where the project's first compose file is written, so
+    `compose.locate` resolves it and the file tools reach it. What needs the files
+    (`compose.config`, `compose.run`, `compose.ps`) refuses it as `not_found` with
+    `data.reason: no_compose_file`, and the controller's bulk listing
+    (`discover_on_node`) leaves it out. When two directories claim one project name and only
+    one holds compose files, `compose.locate` resolves to that one;
   - **label:** a container in `docker ps -a` carries a valid `com.docker.compose.project`,
     and `…project.working_dir` names such a directory.
 
