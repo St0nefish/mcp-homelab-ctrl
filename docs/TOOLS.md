@@ -26,7 +26,7 @@ prompts to operators (§Prompts).
 | Tier | Tools |
 | --- | --- |
 | base | `homelab_which`, `homelab_status`, `homelab_nodes`, `homelab_logs`, `homelab_check`, `homelab_dataset_list`, `homelab_dataset_destroy_preflight`, `homelab_snapshot_list`, `homelab_file_list`, `homelab_file_read`, `homelab_secret_list`, `homelab_docker_image_ls`, `homelab_docker_df`, `homelab_lock_status`, `homelab_changelog_list`, `homelab_changelog_show`, `homelab_infra_issue_search` |
-| write | `homelab_compose`, `homelab_compose_down`\*, `homelab_file_edit`, `homelab_file_write`, `homelab_file_attrs`, `homelab_file_remove`\*, `homelab_dir_remove`\*, `homelab_file_rename`, `homelab_secret_set`\*, `homelab_dataset_create`, `homelab_dataset_set`\*, `homelab_dataset_inherit`\*, `homelab_dataset_share`, `homelab_dataset_rollback`\*, `homelab_snapshot_destroy`\*, `homelab_dataset_destroy`\*, `homelab_docker_image_prune`\*, `homelab_docker_exec`\*, `homelab_changelog_add`, `homelab_infra_issue_file`, `homelab_report_status` |
+| write | `homelab_compose`, `homelab_compose_down`\*, `homelab_file_edit`, `homelab_file_write`, `homelab_file_attrs`, `homelab_file_remove`\*, `homelab_dir_remove`\*, `homelab_file_rename`, `homelab_secret_set`\*, `homelab_dataset_create`, `homelab_dataset_set`\*, `homelab_dataset_inherit`\*, `homelab_dataset_share`, `homelab_dataset_rollback`\*, `homelab_snapshot_create`, `homelab_snapshot_destroy`\*, `homelab_dataset_destroy`\*, `homelab_docker_image_prune`\*, `homelab_docker_exec`\*, `homelab_changelog_add`, `homelab_infra_issue_file`, `homelab_report_status` |
 | admin | `homelab_grant_create`\*, `homelab_grant_list`, `homelab_grant_show`, `homelab_grant_revoke`\*, `homelab_grant_extend`\*, `homelab_grant_update`\*, `homelab_audit_list` |
 
 ---
@@ -2041,7 +2041,7 @@ any node is asked. Snapshot names are `pool/ds@name`; a `%` range, a `,` list,
 `#` bookmark or `@` in the name cannot be expressed.
 
 Every changing dataset tool, `homelab_dataset_destroy`,
-`homelab_dataset_destroy_preflight` and `homelab_snapshot_list` then resolve
+`homelab_dataset_destroy_preflight`, `homelab_snapshot_list` and `homelab_snapshot_create` then resolve
 the dataset (a snapshot's dataset, for `homelab_dataset_rollback` and
 `homelab_snapshot_destroy`)
 against the datasets the node lists: the helper is asked for it (`zfs.list`
@@ -2205,6 +2205,31 @@ Tier: base.
   node-helper op, all as for `homelab_dataset_destroy_preflight`;
   `forbidden_by_grant` for a grant that does not cover the dataset.
 - Policy key `snapshot.list`; grantable, on a `dataset` or `node` rule.
+
+### `homelab_snapshot_create`
+
+Take a snapshot of one dataset (`zfs snapshot`, never `-r`). The node-helper
+op `zfs.snapshot` names it `pre-<slug>-<UTC YYYYmmddTHHMMSS>`: only the `pre-`
+form can be made, so every snapshot this tool takes is a target for
+`homelab_dataset_rollback`, removable with `homelab_snapshot_destroy`, and
+reaped per the dataset's `dredge:ttl` by `fs-dredge`. Not destructive.
+
+- **Args:** `dataset`, `slug`, `node?`, `reason?`. `slug` is 1 to 64 bytes of
+  `[A-Za-z0-9_.-]`, not starting with `-`, and not `.` or `..`; anything else
+  is `invalid_input` and is never altered. `dataset` is resolved and
+  authorized as for the other dataset tools (the intro of "Dataset, snapshot,
+  docker and lock tools"). A pool root (a dataset with no parent, e.g. `tank`)
+  is then `invalid_input` and no snapshot is requested; a dataset beneath one
+  is allowed. A
+  second snapshot of the same dataset with the same slug within the same
+  second is `helper`, `kind: conflict`, `data.reason: exists`.
+- Carries no approval flag. Tier: write. Policy key `snapshot.create`.
+- **Returns:** `{ "node", "snapshot": "pool/ds@pre-<slug>-<timestamp>",
+  "changelog" }`.
+- **Errors:** `invalid_input`, `unknown_node`, `not_found`, `ambiguous`,
+  `denied`, `locked`, `unreachable`, and `helper` for a failed node-helper op;
+  `forbidden_by_grant` for a grant that does not cover the dataset.
+- Grantable, on a `dataset` or `node` rule.
 
 ### `homelab_snapshot_destroy`
 
@@ -2400,7 +2425,7 @@ operation-key table of §Routes and principals. Defaults:
 | `dataset.destroy` | no |
 | `file.remove`, `dir.remove`, `file.rename` | no |
 | `dataset.create`, `dataset.set`, `dataset.inherit`, `dataset.share`, `dataset.rollback` | no |
-| `snapshot.destroy`, `docker.image_prune` | no |
+| `snapshot.create`, `snapshot.destroy`, `docker.image_prune` | no |
 | `docker.exec` | yes |
 | everything else (`file.read`, `file.list`, `secret.list`, `docker.image_ls`, `docker.df`, `lock.status`, unknown keys) | no |
 
@@ -2844,6 +2869,7 @@ authorization (`crates/hlctrl-mcp/src/authz.rs`):
   | `global` | the global target (the changelog, infrastructure issues) only |  |
 
   The dataset tools (`homelab_dataset_*`, `homelab_snapshot_list`,
+  `homelab_snapshot_create`,
   `homelab_snapshot_destroy`)
   resolve to a dataset, so a `dataset` rule scopes every one of them,
   destructive ones included; a `node` rule grants them on every dataset of
@@ -3045,6 +3071,7 @@ registered tool has no entry or an entry names no tool.
 | `homelab_dataset_destroy`, `_set`, `_inherit`, `_share`, `_rollback` | `dataset.destroy`, `dataset.set`, `dataset.inherit`, `dataset.share`, `dataset.rollback` | dataset | yes |
 | `homelab_dataset_create` | `dataset.create` | dataset, and the mountpoint as a path | yes |
 | `homelab_snapshot_list` | `snapshot.list` | dataset | yes |
+| `homelab_snapshot_create` | `snapshot.create` | dataset | yes |
 | `homelab_snapshot_destroy` | `snapshot.destroy` | dataset | yes |
 | `homelab_docker_image_ls`, `_df`, `_image_prune` | `docker.image_ls`, `docker.df`, `docker.image_prune` | node | yes |
 | `homelab_docker_exec` | `docker.exec` | container (also project) | yes |
