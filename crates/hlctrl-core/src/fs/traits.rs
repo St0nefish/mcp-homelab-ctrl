@@ -102,6 +102,16 @@ pub trait ZfsExtras: FsBase {
     /// here.
     async fn list_holds(&self, snapshot: &str) -> Result<Vec<HoldInfo>, FsError>;
 
+    /// The user holds on each of `snapshots` (`zfs.holds`), batched at the
+    /// helper's per-call limit, keyed by snapshot name.
+    ///
+    /// Every snapshot is guard-evaluated up front with `Operation::Read`, as
+    /// [`ZfsExtras::list_holds`] does. A snapshot with no holds has no key.
+    async fn list_holds_many(
+        &self,
+        snapshots: &[String],
+    ) -> Result<HashMap<String, Vec<HoldInfo>>, FsError>;
+
     /// The dataset whose filesystem `path` is on (`zfs.resolve_path`, by the
     /// path's device in the node's mount table). `path` must lie beneath one
     /// of the node's roots.

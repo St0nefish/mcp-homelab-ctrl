@@ -235,6 +235,7 @@ pub const TOOL_OPS: &[ToolOps] = &[
         Dataset,
         true,
     ),
+    entry("homelab_snapshot_list", &["snapshot.list"], Dataset, true),
     entry(
         "homelab_snapshot_destroy",
         &["snapshot.destroy"],

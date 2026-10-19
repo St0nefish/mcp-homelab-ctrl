@@ -36,7 +36,7 @@ use async_trait::async_trait;
 use hlctrl_priv::proto::ops::NoParams;
 use hlctrl_priv::proto::types::NameError;
 use hlctrl_priv::proto::zfs_ops::{
-    Dataset, DatasetRow, ListDepth, ListView, PropName, SnapshotName, ZfsDepthN, ZfsGet,
+    Dataset, DatasetRow, HOLDS_MAX, ListDepth, ListView, PropName, SnapshotName, ZfsDepthN, ZfsGet,
     ZfsGetParams, ZfsHolds, ZfsHoldsParams, ZfsList, ZfsListParams, ZfsPools, ZfsResolvePath,
     ZfsResolvePathParams, ZfsSnapshots, ZfsSnapshotsParams,
 };
@@ -402,6 +402,39 @@ impl ZfsExtras for ZfsManager {
                 timestamp: h.timestamp,
             })
             .collect())
+    }
+
+    /// `zfs.holds` of many snapshots, [`HOLDS_MAX`] per call.
+    async fn list_holds_many(
+        &self,
+        snapshots: &[String],
+    ) -> Result<HashMap<String, Vec<HoldInfo>>, FsError> {
+        let mut names = Vec::with_capacity(snapshots.len());
+        for s in snapshots {
+            let snap = SnapshotName::parse(s).map_err(invalid)?;
+            self.guard()
+                .permits(Target::Dataset(snap.dataset()), Operation::Read)?;
+            names.push(snap);
+        }
+        let mut held: HashMap<String, Vec<HoldInfo>> = HashMap::new();
+        for chunk in names.chunks(HOLDS_MAX) {
+            let rows = self
+                .client()
+                .call::<ZfsHolds>(&ZfsHoldsParams {
+                    snapshots: chunk.to_vec(),
+                })
+                .await
+                .map_err(|e| FsError::zfs_call("Failed to list snapshot holds", e))?;
+            for h in rows {
+                held.entry(h.snapshot.to_string())
+                    .or_default()
+                    .push(HoldInfo {
+                        tag: h.tag,
+                        timestamp: h.timestamp,
+                    });
+            }
+        }
+        Ok(held)
     }
 
     /// `zfs.resolve_path`: the dataset whose filesystem `path` is on, found
@@ -831,6 +864,42 @@ mod tests {
         let m = mgr(Arc::new(h.clone())).await;
         assert!(matches!(
             m.list_holds("tank/secret@s").await,
+            Err(FsError::Denied(_))
+        ));
+        assert!(h.methods().is_empty());
+    }
+
+    #[tokio::test]
+    async fn list_holds_many_batches_at_the_helper_limit_and_keys_by_snapshot() {
+        let h = helper(&[]);
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = calls.clone();
+        h.on::<ZfsHolds, _>(move |p| {
+            seen.lock().unwrap().push(p.snapshots.len());
+            Ok(p.snapshots
+                .iter()
+                .map(|s| HoldRow {
+                    snapshot: s.clone(),
+                    tag: "keep".into(),
+                    timestamp: "Mon Jan  1 00:00 2024".into(),
+                })
+                .collect())
+        });
+        let m = mgr(Arc::new(h)).await;
+        let names: Vec<String> = (0..=HOLDS_MAX).map(|i| format!("tank/app@s{i}")).collect();
+        let held = m.list_holds_many(&names).await.unwrap();
+        assert_eq!(held.len(), names.len());
+        assert_eq!(held["tank/app@s0"][0].tag, "keep");
+        assert_eq!(*calls.lock().unwrap(), vec![HOLDS_MAX, 1]);
+    }
+
+    #[tokio::test]
+    async fn list_holds_many_of_nothing_makes_no_call_and_a_denied_owner_is_refused() {
+        let h = helper(&["tank/secret"]);
+        let m = mgr(Arc::new(h.clone())).await;
+        assert!(m.list_holds_many(&[]).await.unwrap().is_empty());
+        assert!(matches!(
+            m.list_holds_many(&["tank/secret@s".to_string()]).await,
             Err(FsError::Denied(_))
         ));
         assert!(h.methods().is_empty());
