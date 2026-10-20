@@ -29,8 +29,8 @@
 //!   sends the helper.
 //! - `validate` — format checks run against candidate content before it is
 //!   written.
-//! - `remove` — remove a file or an empty directory, or rename a file, in the
-//!   write's lock session after its pre-write snapshot.
+//! - `remove` — remove a file or an empty directory, rename a file, or create a
+//!   directory, in the write's lock session after its pre-write snapshot.
 //! - `secrets` — the secret storage pattern, listing, write-by-reference, and
 //!   the drift lint.
 //! - `snapshot` — pre-write snapshots: the ZFS dataset or btrfs subvolume

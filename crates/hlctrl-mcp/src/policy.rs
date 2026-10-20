@@ -67,8 +67,8 @@
 //!
 //! - `compose.{up,down,start,stop,restart}` — `homelab_compose` with that
 //!   `operation`.
-//! - `file.{list,read,edit,write,attrs,remove,rename}` and `dir.remove` — the
-//!   `homelab_file_*` and `homelab_dir_remove` tools.
+//! - `file.{list,read,edit,write,attrs,remove,rename}` and `dir.{create,remove}` — the
+//!   `homelab_file_*` and `homelab_dir_*` tools.
 //! - `secret.{list,set}` — the `homelab_secret_*` tools.
 //! - `dataset.destroy` — `homelab_dataset_destroy`. It has no project, so
 //!   only the global `ops` overrides apply.
@@ -126,7 +126,7 @@
 //! | `file.attrs`     | `false`           |
 //! | `secret.set`     | `false`           |
 //! | `dataset.destroy` | `false`          |
-//! | `file.remove`, `dir.remove`, `file.rename` | `false` |
+//! | `file.remove`, `dir.create`, `dir.remove`, `file.rename` | `false` |
 //! | `dataset.create`, `.set`, `.inherit`, `.share`, `.rollback` | `false` |
 //! | `snapshot.create`, `snapshot.destroy`, `docker.image_prune` | `false` |
 //! | `docker.exec`    | `true`            |
@@ -528,6 +528,7 @@ const BUILTIN_OPS: &[(&str, bool)] = &[
     ("secret.set", false),
     ("dataset.destroy", false),
     ("file.remove", false),
+    ("dir.create", false),
     ("dir.remove", false),
     ("file.rename", false),
     ("dataset.create", false),

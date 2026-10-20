@@ -544,9 +544,10 @@ prompt (§6.2):
   `homelab_compose` so it can carry the approval flag independently (§6.2).
   Requires a `reason`.
 - `homelab_file_edit` / `homelab_file_write` / `homelab_file_attrs` /
-  `homelab_file_rename` / `homelab_file_remove` / `homelab_dir_remove` —
-  guarded edit, whole-file write or create, owner/group/mode change, rename
-  and removal under a node's policy roots. Writes are in place and keep the
+  `homelab_file_rename` / `homelab_file_remove` / `homelab_dir_create` /
+  `homelab_dir_remove` —
+  guarded edit, whole-file write or create, owner/group/mode change, rename,
+  directory creation and removal under a node's policy roots. Writes are in place and keep the
   file's owner, group and mode unless explicitly changed.
 - `homelab_secret_set` — write a docker secret by `op://` reference, resolved
   by the server's own 1Password service account. With `key`, sets a single
