@@ -2437,18 +2437,27 @@ lock.
   and `age` (e.g. `3m12s`) are absent for a lock whose holder left no record.
 - **Errors:** `invalid_input`, `unknown_node`, `unreachable`, `helper`.
 
-**CLI.** `hlctrl file-edit`, `file-write`, `file-attrs`, `file-remove`, `dir-create`, `dir-remove`, `file-rename`, `dataset-create`,
+**CLI.** `hlctrl file-edit`, `file-write`, `file-attrs`, `file-remove`, `dir-create`, `dir-remove`, `file-rename`, `secret-list`, `secret-set`, `dataset-create`,
 `dataset-set`, `dataset-inherit`, `dataset-share`, `dataset-rollback`,
-`snapshot-destroy`, `docker-image-ls`, `docker-df`, `docker-image-prune` and
+`snapshot-list`, `snapshot-create`, `snapshot-destroy`, `docker-image-ls`,
+`docker-df`, `docker-image-prune` and
 `lock-status` run the same operations with the same argument rules (`hlctrl
 <command> --help`). The irreversible ones (`file-remove`, `dir-remove`,
-`dataset-rollback`, `snapshot-destroy`, `docker-image-prune`) and the property
-changes (`dataset-set`, `dataset-inherit`) need the target retyped, or `--yes`;
+`dataset-rollback`, `snapshot-destroy`, `docker-image-prune`), the property
+changes (`dataset-set`, `dataset-inherit`) and `secret-set` (retype the secret's
+`--name`) need the target retyped, or `--yes`;
 with no terminal and no `--yes` they refuse. With `-o json` a failure is printed
 on stdout as the tool error envelope (`error`, and for a helper error `kind`,
 `code` and `data`), and the command exits non-zero. Only `file-edit`,
-`file-write` and `file-attrs` take `--reason` and write a changelog entry (the
-tool's, when it is given); the other commands write none. `hlctrl compose <op> <service> --services a,b` limits the
+`file-write`, `file-attrs`, `snapshot-create` and `secret-set` take `--reason`
+and write a changelog entry (the tool's, when it is given); the other commands
+write none. `snapshot-list` takes `--recursive` and prints every descendant (the
+CLI has no grant to narrow it); `secret-set` takes `--op-ref`, `--name`,
+`--key`, `--transform none|argon2id`, `--owner` and `--group`, resolves the
+reference with the same `HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN[_FILE]` and
+`HOMELAB_MCP_OP_TIMEOUT_SECS` environment the server reads, and without a token
+fails `secret_backend_unavailable` before touching a node; neither the
+reference nor the value is printed or recorded. `hlctrl compose <op> <service> --services a,b` limits the
 operation to those services, as `homelab_compose`'s `services`. The SSH user is
 `HL_SSH_USER`, default `hlctrl`.
 

@@ -991,6 +991,7 @@ dependencies = [
  "hmac",
  "indexmap",
  "insta",
+ "oauth-resource-server",
  "openssh",
  "proptest",
  "regex",

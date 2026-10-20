@@ -54,7 +54,6 @@
 //! (`SSH_IDENTITY_FILE` needs no such variant — it is already a path.)
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use anyhow::Context;
 use axum::{Router, http::HeaderName};
@@ -107,7 +106,7 @@ use hlctrl_core::{
     config::Config,
     files::{
         apply::{FileEdit, HolderTool, write_holder},
-        attrs::{AttrRequest, AttrWarning},
+        attrs::AttrRequest,
         edit::Edit,
         secrets::{EnvKey, SecretWrite, check_secret_name, validate_secret_set_target},
         target::{FileSelector, dir_selector},
@@ -438,13 +437,6 @@ impl HomelabServer {
 // ---------------------------------------------------------------------------
 // Error helper
 // ---------------------------------------------------------------------------
-
-/// The `attr_warnings` of a write response: each attribute step that failed
-/// after the content was written — the attributes it concerned, and its error
-/// in the [`err_json`] envelope.
-fn attr_warnings_json(warnings: &[AttrWarning]) -> Value {
-    hlctrl_core::files::change::attr_warnings_value(warnings)
-}
 
 /// The body of a completed remove or rename: `node`, the `subject` fields
 /// (`path`, or `from` and `to`), the snapshot taken first, the stat of what
@@ -2353,19 +2345,15 @@ impl HomelabServer {
 
         // The changelog records that a secret (or one env-file key) was set,
         // never which reference it came from or what it contained.
-        let result = &written.result;
-        let subject = match &result.key {
-            Some(key) => format!("{} (key {key})", result.path),
-            None => result.path.clone(),
-        };
         let changelog = self
-            .log_file_change("secret.set", &result.node, &subject, &p.reason)
+            .log_file_change(
+                "secret.set",
+                &written.result.node,
+                &written.changelog_subject(),
+                &p.reason,
+            )
             .await;
-        let mut value = serde_json::to_value(result).unwrap_or_else(|_| json!({}));
-        value["attr_warnings"] = attr_warnings_json(&written.warnings);
-        value["snapshot"] = json!(written.snapshot);
-        value["changelog"] = changelog;
-        Json(ToolOutput::ok(value))
+        Json(ToolOutput::ok(written.to_value(changelog)))
     }
 
     /// Load the inventory under the data guard, which is released on return so
@@ -4595,15 +4583,8 @@ async fn main() -> anyhow::Result<()> {
     // Secret backend: a 1Password service-account token, scoped to the vaults
     // this server may read. Accepts the `_FILE` form so a compose deployment
     // can deliver it as a Docker secret.
-    let resolver = match secret_from_env("HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN")? {
-        Some(token) => {
-            let timeout = std::env::var("HOMELAB_MCP_OP_TIMEOUT_SECS")
-                .ok()
-                .and_then(|v| v.parse::<u64>().ok())
-                .map(Duration::from_secs)
-                .unwrap_or(hlctrl_core::resolver::op_cli::DEFAULT_TIMEOUT);
-            Some(Arc::new(OpResolver::new(token).with_timeout(timeout)))
-        }
+    let resolver = match OpResolver::from_env()? {
+        Some(resolver) => Some(Arc::new(resolver)),
         None => {
             warn!(
                 "HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN is not set — homelab_secret_set will \
@@ -4884,6 +4865,8 @@ async fn main() -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
     /// A handler that builds its own envelopes, as its caller sees it: the

@@ -689,10 +689,20 @@ async fn main() -> Result<()> {
             let runner: Arc<dyn SshRunner> = Arc::new(OpenSshRunner::new(
                 SessionPool::new(cfg.ssh_opts()).context("cannot set up the SSH session pool")?,
             ));
+            let op_resolver = match node_cmds::op_resolver_for(&cmd) {
+                Ok(r) => r,
+                Err(e) => {
+                    if matches!(out, OutputFormat::Json) {
+                        emit(out, &node_cmds::error_json(&e));
+                    }
+                    return Err(e);
+                }
+            };
             let env = node_cmds::Env {
                 inv: &inv,
                 cfg: &cfg,
                 runner,
+                op_resolver,
             };
             node_cmds::run(cmd, &env, out).await?;
         }

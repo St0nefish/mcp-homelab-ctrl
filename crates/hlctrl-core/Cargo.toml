@@ -42,6 +42,9 @@ rumdl         = { workspace = true }
 tempfile      = { workspace = true }
 saphyr-parser = { workspace = true }
 colored       = "2"
+# `env::secret_from_env`: the `VAR` / `VAR_FILE` rules `OpResolver::from_env`
+# reads the service-account token by.
+oauth-resource-server = { version = "0.4", features = ["env"] }
 argon2        = { version = "0.6", features = ["zeroize"] }
 
 [dev-dependencies]

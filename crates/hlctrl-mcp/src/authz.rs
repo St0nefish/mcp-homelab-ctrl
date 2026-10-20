@@ -70,7 +70,6 @@ use hlctrl_core::files::target::{
 use hlctrl_core::fs::destroy::DestroyOptions;
 use hlctrl_core::fs::guard::Operation;
 use hlctrl_core::fs::path::DatasetName;
-use hlctrl_core::fs::traits::ZfsExtras;
 use hlctrl_core::fs::zfs::ZfsManager;
 use hlctrl_core::fs::zfs_mutate::CreateRequest;
 use hlctrl_core::fs::{report, resolve};
@@ -193,37 +192,6 @@ pub(crate) struct ZfsDataset {
     pub name: DatasetName,
     pub mgr: ZfsManager,
     pub node: String,
-}
-
-/// What `homelab_snapshot_list` returns, before the tool adds the node.
-#[derive(Debug, serde::Serialize)]
-pub(crate) struct SnapshotListing {
-    pub snapshots: Vec<SnapshotEntry>,
-    /// Snapshots the node's policy hid from the listing.
-    pub hidden: usize,
-}
-
-/// One snapshot of a [`SnapshotListing`].
-#[derive(Debug, serde::Serialize)]
-pub(crate) struct SnapshotEntry {
-    /// `dataset@name`.
-    pub name: String,
-    /// Epoch seconds.
-    pub creation: u64,
-    /// Seconds from `creation` to the call (never negative).
-    pub age_seconds: u64,
-    pub createtxg: u64,
-    pub userrefs: u64,
-    /// Empty when the snapshot has no holds.
-    pub holds: Vec<SnapshotHoldEntry>,
-}
-
-/// One user hold on a [`SnapshotEntry`].
-#[derive(Debug, serde::Serialize)]
-pub(crate) struct SnapshotHoldEntry {
-    pub tag: String,
-    /// As `zfs holds` printed it.
-    pub timestamp: String,
 }
 
 /// A snapshot whose dataset its node listed.
@@ -1608,58 +1576,13 @@ impl HomelabServer {
         principal: &Principal,
         auth: &Authorized<ZfsDataset>,
         recursive: bool,
-    ) -> Result<SnapshotListing, HlError> {
+    ) -> Result<hlctrl_core::fs::snapshots::SnapshotListing, HlError> {
         auth.require("snapshot.list")?;
-        let mut datasets = vec![auth.name.to_string()];
-        if recursive {
-            let tree = auth
-                .mgr
-                .list_datasets(&auth.name.to_string(), u32::MAX)
-                .await?;
-            for d in tree.entries {
-                if d.name != datasets[0]
-                    && permits(principal, auth.op(), &dataset_of(&auth.node, &d.name))
-                {
-                    datasets.push(d.name);
-                }
-            }
-        }
-        let mut entries = Vec::new();
-        let mut hidden = 0;
-        for dataset in &datasets {
-            let list = auth.mgr.list_snapshots(dataset).await?;
-            hidden += list.hidden;
-            entries.extend(list.entries);
-        }
-        let held: Vec<String> = entries
-            .iter()
-            .filter(|s| s.userrefs > 0)
-            .map(|s| s.name.clone())
-            .collect();
-        let mut holds = auth.mgr.list_holds_many(&held).await?;
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        let snapshots = entries
-            .into_iter()
-            .map(|s| SnapshotEntry {
-                age_seconds: now.saturating_sub(s.creation),
-                holds: holds
-                    .remove(&s.name)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|h| SnapshotHoldEntry {
-                        tag: h.tag,
-                        timestamp: h.timestamp,
-                    })
-                    .collect(),
-                name: s.name,
-                creation: s.creation,
-                createtxg: s.createtxg,
-                userrefs: s.userrefs,
+        auth.mgr
+            .list_snapshots_with_holds(&auth.name, recursive, |d| {
+                permits(principal, auth.op(), &dataset_of(&auth.node, d))
             })
-            .collect();
-        Ok(SnapshotListing { snapshots, hidden })
+            .await
     }
 
     pub(crate) async fn dataset_destroy_of(
@@ -1734,16 +1657,9 @@ impl HomelabServer {
         slug: &hlctrl_core::priv_client::proto::types::PreOpSlug,
     ) -> Result<hlctrl_core::priv_client::proto::zfs_ops::ZfsSnapshotResult, HlError> {
         auth.require("snapshot.create")?;
-        // Decided after authorization, so a grant never learns of a pool it
-        // does not cover from this refusal.
-        if auth.name.parent().is_none() {
-            return Err(HlError::InvalidInput {
-                message: format!(
-                    "{} is a pool root; snapshot a dataset beneath it",
-                    auth.name
-                ),
-            });
-        }
+        // The pool-root refusal is `create_snapshot`'s own, so it comes after
+        // authorization: a grant never learns of a pool it does not cover
+        // from it.
         auth.mgr
             .create_snapshot(&Dataset::from(auth.name.clone()), slug)
             .await

@@ -37,12 +37,17 @@ use serde_json::{Value, json};
 
 use hlctrl_core::HlError;
 use hlctrl_core::config::Config;
+use hlctrl_core::discovery::{resolve_target, which};
 use hlctrl_core::error::envelope;
 use hlctrl_core::files::apply::{HolderTool, write_holder};
 use hlctrl_core::files::attrs::AttrRequest;
 use hlctrl_core::files::change::{self, FileTarget};
 use hlctrl_core::files::edit::Edit;
 use hlctrl_core::files::remove as file_remove;
+use hlctrl_core::files::secrets::{
+    EnvKey, SecretWrite, check_secret_name, secret_list, secret_set_matched,
+    validate_secret_set_target,
+};
 use hlctrl_core::files::target::{FileSelector, ResolvedFile, resolve_file};
 use hlctrl_core::fs::guard::Operation;
 use hlctrl_core::fs::{resolve, zfs_mutate};
@@ -50,6 +55,10 @@ use hlctrl_core::git::GitRepo;
 use hlctrl_core::inventory::{Inventory, NodeEntry};
 use hlctrl_core::line::strip_line_ending;
 use hlctrl_core::node_ops;
+use hlctrl_core::priv_client::proto::zfs_ops::Dataset;
+use hlctrl_core::resolver::OpRef;
+use hlctrl_core::resolver::op_cli::OpResolver;
+use hlctrl_core::resolver::transform::SecretTransform;
 use hlctrl_core::ssh::SshRunner;
 
 use crate::{OutputFormat, emit};
@@ -67,6 +76,24 @@ impl From<FileTargetArg> for FileTarget {
         match t {
             FileTargetArg::Compose => FileTarget::Compose,
             FileTargetArg::Env => FileTarget::Env,
+        }
+    }
+}
+
+/// `--transform` values for `secret-set`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum SecretTransformArg {
+    /// The value itself.
+    None,
+    /// An Argon2id PHC hash of the value.
+    Argon2id,
+}
+
+impl From<SecretTransformArg> for SecretTransform {
+    fn from(t: SecretTransformArg) -> Self {
+        match t {
+            SecretTransformArg::None => SecretTransform::None,
+            SecretTransformArg::Argon2id => SecretTransform::Argon2id,
         }
     }
 }
@@ -289,6 +316,94 @@ pub enum NodeCmd {
         to: String,
     },
 
+    /// List a service's docker secrets by name, size and timestamp, and the
+    /// key names an env file assigns. Never content.
+    #[command(name = "secret-list")]
+    SecretList {
+        /// Service name.
+        service: String,
+        /// Limit to a single node.
+        #[arg(long)]
+        node: Option<String>,
+    },
+
+    /// Write a docker secret from a 1Password reference (`op://vault/item/field`).
+    ///
+    /// Resolved with the service-account token in
+    /// `HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN` (or `..._FILE`); without one the
+    /// command fails with `secret_backend_unavailable`. The value is never
+    /// printed, logged or recorded. With `--key`, sets that one key of the env
+    /// file `--name` (ending `.env`). The secret NAME must be retyped to
+    /// confirm, unless `--yes`.
+    #[command(name = "secret-set")]
+    SecretSet {
+        /// Service name.
+        service: String,
+        /// Limit to a single node.
+        #[arg(long)]
+        node: Option<String>,
+        /// The secret file's name inside the service's `secrets/`.
+        #[arg(long)]
+        name: String,
+        /// The 1Password reference, `op://vault/item/field`.
+        #[arg(long)]
+        op_ref: String,
+        /// Set only this key of the env file `--name`, as `KEY='value'`.
+        #[arg(long)]
+        key: Option<String>,
+        /// Store the value as it is (`none`) or an Argon2id PHC hash of it.
+        #[arg(long, value_enum)]
+        transform: Option<SecretTransformArg>,
+        /// Owner: a user name or a numeric uid [default: the secret
+        /// directory's].
+        #[arg(long)]
+        owner: Option<String>,
+        /// Group: a group name or a numeric gid [default: the secret
+        /// directory's].
+        #[arg(long)]
+        group: Option<String>,
+        /// Why; recorded in the changelog (the reference and value never are).
+        #[arg(long)]
+        reason: Option<String>,
+        /// Skip the typed-name confirmation.
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
+
+    /// List a ZFS dataset's snapshots in creation order, with age, createtxg,
+    /// userrefs and user holds (read-only).
+    #[command(name = "snapshot-list")]
+    SnapshotList {
+        /// Dataset, e.g. `tank/app`. Wildcards are rejected.
+        dataset: String,
+        /// Node hosting the pool [default: the one node hosting it].
+        #[arg(long)]
+        node: Option<String>,
+        /// Include the snapshots of descendant datasets.
+        #[arg(long)]
+        recursive: bool,
+    },
+
+    /// Take a ZFS snapshot of one dataset (`zfs snapshot`, never recursive).
+    ///
+    /// The node names it `pre-<slug>-<UTC timestamp>`, so it is a rollback
+    /// point for `dataset-rollback` and removable with `snapshot-destroy`. A
+    /// pool root is refused. `--reason` is recorded in the changelog.
+    #[command(name = "snapshot-create")]
+    SnapshotCreate {
+        /// Dataset, e.g. `tank/app`. Wildcards are rejected.
+        dataset: String,
+        /// The slug of the snapshot name.
+        #[arg(long)]
+        slug: String,
+        /// Node hosting the pool [default: the one node hosting it].
+        #[arg(long)]
+        node: Option<String>,
+        /// Why; recorded in the changelog.
+        #[arg(long)]
+        reason: Option<String>,
+    },
+
     /// Create a ZFS dataset (`zfs create`; its parent must exist).
     #[command(name = "dataset-create")]
     DatasetCreate {
@@ -451,6 +566,28 @@ pub struct Env<'a> {
     pub inv: &'a Inventory,
     pub cfg: &'a Config,
     pub runner: Arc<dyn SshRunner>,
+    /// The 1Password resolver `secret-set` reads references with; `None`
+    /// when no service-account token is configured. See
+    /// [`op_resolver_for`].
+    pub op_resolver: Option<Arc<OpResolver>>,
+}
+
+/// The resolver `cmd` needs: the one the environment configures for
+/// `secret-set`, and `None` for every other command (so a misconfigured token
+/// breaks nothing else).
+///
+/// # Errors
+///
+/// [`HlError::SecretBackendUnavailable`] when the token's variables are
+/// unusable (set both ways, or an unreadable file).
+pub fn op_resolver_for(cmd: &NodeCmd) -> Result<Option<Arc<OpResolver>>> {
+    if !matches!(cmd, NodeCmd::SecretSet { .. }) {
+        return Ok(None);
+    }
+    let resolver = OpResolver::from_env().map_err(|e| HlError::SecretBackendUnavailable {
+        message: e.to_string(),
+    })?;
+    Ok(resolver.map(Arc::new))
 }
 
 /// Run `cmd` and print its result. With `-o json` a failure is printed too,
@@ -677,6 +814,128 @@ pub async fn execute(
                 json!({"from": from.path, "to": to.path}),
                 &change,
             ))
+        }
+
+        NodeCmd::SecretList { service, node } => {
+            let listed = secret_list(
+                env.runner.as_ref(),
+                env.inv,
+                env.cfg,
+                &service,
+                node.as_deref(),
+            )
+            .await?;
+            Ok(serde_json::to_value(listed).unwrap_or_else(|_| json!({})))
+        }
+
+        NodeCmd::SecretSet {
+            service,
+            node,
+            name,
+            op_ref,
+            key,
+            transform,
+            owner,
+            group,
+            reason,
+            yes,
+        } => {
+            let op_ref = OpRef::parse(&op_ref)?;
+            let attrs = AttrRequest::parse(owner.as_deref(), group.as_deref(), None)?;
+            let key = key
+                .as_deref()
+                .map(|k| EnvKey::parse(k).map_err(HlError::from))
+                .transpose()?;
+            validate_secret_set_target(&name, key.as_ref())?;
+            check_secret_name(&name)?;
+            // The backend is checked before a node is touched or the
+            // operator is asked anything.
+            let resolver =
+                env.op_resolver
+                    .as_ref()
+                    .ok_or_else(|| HlError::SecretBackendUnavailable {
+                        message: "no 1Password service-account token is configured".to_string(),
+                    })?;
+            let matched = resolve_target(
+                which(
+                    env.runner.as_ref(),
+                    env.inv,
+                    env.cfg,
+                    &service,
+                    node.as_deref(),
+                )
+                .await?
+                .matches,
+                node.as_deref(),
+            )?;
+            confirmed(yes, &name, confirm)?;
+            let req = SecretWrite {
+                name: &name,
+                key: key.as_ref(),
+                op_ref: &op_ref,
+                resolver: resolver.as_ref(),
+                transform: transform.map_or(SecretTransform::None, SecretTransform::from),
+                owner: attrs.owner.as_ref(),
+                group: attrs.group.as_ref(),
+                holder: write_holder(HolderTool::Cli, "secret.set", reason.as_deref()),
+            };
+            let written =
+                secret_set_matched(env.runner.as_ref(), env.inv, env.cfg, matched, req).await?;
+            // The changelog records that a secret (or one env-file key) was
+            // set, never which reference it came from or what it contained.
+            let changelog = hlctrl_core::changelog::log_change(
+                env.cfg,
+                &GitRepo::new(&env.cfg.state_root),
+                &tokio::sync::RwLock::new(()),
+                "files",
+                "secret.set",
+                &written.result.node,
+                &written.changelog_subject(),
+                reason.as_deref(),
+            )
+            .await;
+            Ok(written.to_value(changelog))
+        }
+
+        NodeCmd::SnapshotList {
+            dataset,
+            node,
+            recursive,
+        } => {
+            let dataset = zfs_mutate::parse_dataset(&dataset)?;
+            let (name, mgr, node) =
+                dataset_target(env, &dataset.to_string(), node.as_deref()).await?;
+            let listing = mgr
+                .list_snapshots_with_holds(&name, recursive, |_| true)
+                .await?;
+            Ok(with_node(&node, &listing))
+        }
+
+        NodeCmd::SnapshotCreate {
+            dataset,
+            slug,
+            node,
+            reason,
+        } => {
+            let dataset = zfs_mutate::parse_dataset(&dataset)?;
+            let slug = zfs_mutate::parse_slug(&slug)?;
+            let (name, mgr, node) =
+                dataset_target(env, &dataset.to_string(), node.as_deref()).await?;
+            let out = mgr.create_snapshot(&Dataset::from(name), &slug).await?;
+            let changelog = hlctrl_core::changelog::log_change(
+                env.cfg,
+                &GitRepo::new(&env.cfg.state_root),
+                &tokio::sync::RwLock::new(()),
+                "zfs",
+                "snapshot.create",
+                &node,
+                &out.snapshot.to_string(),
+                reason.as_deref(),
+            )
+            .await;
+            let mut body = with_node(&node, &out);
+            body["changelog"] = changelog;
+            Ok(body)
         }
 
         NodeCmd::DatasetCreate {
@@ -1128,6 +1387,41 @@ mod tests {
                 "--yes",
             ],
             &["snapshot-destroy", "tank/app@pre-x"],
+            &[
+                "snapshot-list",
+                "tank/app",
+                "--recursive",
+                "--node",
+                "charlie",
+            ],
+            &[
+                "snapshot-create",
+                "tank/app",
+                "--slug",
+                "before-upgrade",
+                "--reason",
+                "why",
+            ],
+            &["secret-list", "myapp", "--node", "charlie"],
+            &[
+                "secret-set",
+                "myapp",
+                "--name",
+                "app.env",
+                "--op-ref",
+                "op://v/i/f",
+                "--key",
+                "DB_PASSWORD",
+                "--transform",
+                "argon2id",
+                "--owner",
+                "app",
+                "--group",
+                "app",
+                "--reason",
+                "why",
+                "-y",
+            ],
             &["docker-image-ls", "charlie"],
             &["docker-df", "charlie"],
             &[
@@ -1211,6 +1505,7 @@ mod tests {
             inv: &inv,
             cfg: &cfg,
             runner: Arc::new(h.clone()),
+            op_resolver: None,
         };
         execute(parse(args), &env, confirm).await
     }
@@ -1621,6 +1916,7 @@ mod tests {
             inv,
             cfg: &cfg,
             runner: Arc::new(h.clone()),
+            op_resolver: None,
         };
         execute(parse(args), &env, confirm).await
     }
@@ -2176,5 +2472,464 @@ mod tests {
         assert!(out["after"].is_object());
         assert_eq!(h.sessions().len(), 2);
         assert!(h.calls_of(Method::FileRename).len() == 1);
+    }
+
+    // ---- snapshots, against a canned helper ----------------------------------------
+
+    #[tokio::test]
+    async fn snapshot_list_prints_the_listing_for_the_node_with_holds() {
+        use hlctrl_core::priv_client::proto::zfs_ops::{
+            DatasetRow, HoldRow, ZfsHolds, ZfsList, ZfsListResult,
+        };
+        let h = zfs_helper();
+        h.on::<ZfsList, _>(|_| {
+            Ok(ZfsListResult {
+                rows: ["pool/app", "pool/app/sub"]
+                    .iter()
+                    .map(|n| DatasetRow {
+                        name: (*n).into(),
+                        used: Some(1),
+                        avail: Some(1),
+                        refer: Some(1),
+                        mountpoint: Some(format!("/{n}")),
+                        mounted: Some(true),
+                        ..DatasetRow::default()
+                    })
+                    .collect(),
+                hidden: 0,
+            })
+        });
+        h.on::<ZfsSnapshots, _>(|p| {
+            let ds = p.root.to_string();
+            let mut r = row(&format!("{ds}@pre-a"), 1);
+            r.userrefs = 1;
+            Ok(ZfsSnapshotsResult {
+                snapshots: vec![r],
+                hidden: 0,
+            })
+        });
+        h.on::<ZfsHolds, _>(|p| {
+            Ok(p.snapshots
+                .iter()
+                .map(|s| HoldRow {
+                    snapshot: s.clone(),
+                    tag: "keep".into(),
+                    timestamp: "Mon Jan  1 00:00 2024".into(),
+                })
+                .collect())
+        });
+        let out = run_cmd(&h, &["snapshot-list", "pool/app"], &never_asked)
+            .await
+            .unwrap();
+        assert_eq!(out["node"], "charlie");
+        assert_eq!(out["hidden"], 0);
+        assert_eq!(out["snapshots"].as_array().unwrap().len(), 1);
+        assert_eq!(out["snapshots"][0]["name"], "pool/app@pre-a");
+        assert_eq!(out["snapshots"][0]["holds"][0]["tag"], "keep");
+        assert!(out["snapshots"][0]["age_seconds"].is_u64());
+        assert!(h.calls_of(Method::ZfsList).is_empty());
+
+        let out = run_cmd(
+            &h,
+            &["snapshot-list", "pool/app", "--recursive"],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        let names: Vec<&str> = out["snapshots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["pool/app@pre-a", "pool/app/sub@pre-a"]);
+    }
+
+    #[tokio::test]
+    async fn snapshot_create_sends_the_dataset_and_slug_and_logs_only_with_a_reason() {
+        use hlctrl_core::priv_client::proto::zfs_ops::{ZfsSnapshot, ZfsSnapshotResult};
+        let h = zfs_helper();
+        h.on::<ZfsSnapshot, _>(|p| {
+            assert_eq!(p.dataset.to_string(), "pool/app");
+            assert_eq!(serde_json::to_value(&p.slug).unwrap(), "upgrade");
+            Ok(ZfsSnapshotResult {
+                snapshot: SnapshotName::parse("pool/app@pre-upgrade-20260101T000000").unwrap(),
+            })
+        });
+        let out = run_cmd(
+            &h,
+            &["snapshot-create", "pool/app", "--slug", "upgrade"],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["node"], "charlie");
+        assert_eq!(out["snapshot"], "pool/app@pre-upgrade-20260101T000000");
+        assert_eq!(out["changelog"]["reason"], "no reason");
+
+        // With a reason an entry is tried; the state clone here does not
+        // exist, which is reported, not raised.
+        let out = run_cmd(
+            &h,
+            &[
+                "snapshot-create",
+                "pool/app",
+                "--slug",
+                "upgrade",
+                "--reason",
+                "before the upgrade",
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["changelog"]["logged"], false);
+        assert!(out["changelog"].get("error").is_some(), "{out}");
+        assert_eq!(h.calls_of(Method::ZfsSnapshot).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn snapshot_create_refuses_bad_input_and_a_pool_root_before_the_helper_snapshots() {
+        use hlctrl_core::priv_client::proto::zfs_ops::ZfsSnapshot;
+        let h = zfs_helper();
+        h.on::<ZfsSnapshot, _>(|_| panic!("snapshotted"));
+        for args in [
+            &["snapshot-create", "pool/*", "--slug", "x"][..],
+            &["snapshot-create", "pool//app", "--slug", "x"],
+            &["snapshot-create", "pool/app", "--slug", ""],
+            &["snapshot-create", "pool/app", "--slug", "has space"],
+            &["snapshot-create", "pool/app", "--slug", "a/b"],
+            // A pool root is refused by the shared create function.
+            &["snapshot-create", "pool", "--slug", "x"],
+        ] {
+            let e = run_cmd(&h, args, &never_asked).await.unwrap_err();
+            assert!(
+                matches!(hl(&e), HlError::InvalidInput { .. }),
+                "{args:?}: {e:?}"
+            );
+        }
+        assert!(h.calls_of(Method::ZfsSnapshot).is_empty());
+    }
+
+    // ---- secrets, against a canned helper ------------------------------------------
+
+    /// A resolver whose `op` prints `value`, written into `dir`.
+    fn stub_resolver(dir: &std::path::Path, value: &str) -> Arc<OpResolver> {
+        use std::os::unix::fs::PermissionsExt;
+        let file = dir.join("op-value");
+        std::fs::write(&file, value).unwrap();
+        let path = dir.join("op-stub");
+        std::fs::write(&path, format!("#!/bin/sh\nexec cat '{}'\n", file.display())).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        Arc::new(OpResolver::new("token".to_string()).with_program(path))
+    }
+
+    async fn run_secret_cmd(
+        h: &FakeHelper,
+        inv: &Inventory,
+        resolver: Option<Arc<OpResolver>>,
+        args: &[&str],
+        confirm: &dyn Fn(&str) -> Result<()>,
+    ) -> Result<Value> {
+        let cfg = Config::with_state_root("/nonexistent");
+        let env = Env {
+            inv,
+            cfg: &cfg,
+            runner: Arc::new(h.clone()),
+            op_resolver: resolver,
+        };
+        execute(parse(args), &env, confirm).await
+    }
+
+    #[tokio::test]
+    async fn secret_list_prints_names_for_the_node_and_never_content() {
+        use hlctrl_core::priv_client::proto::fs_ops::{DirList, DirListResult};
+        let (h, inv) = file_helper();
+        h.on::<DirList, _>(|_| {
+            Ok(DirListResult {
+                entries: vec![
+                    serde_json::from_value(json!({
+                        "rel": "tok", "kind": "file", "size": 3, "mtime_ns": 1_000_000_000i64
+                    }))
+                    .unwrap(),
+                ],
+                hidden: 0,
+                truncated: false,
+            })
+        });
+        let out = run_secret_cmd(&h, &inv, None, &["secret-list", "myapp"], &never_asked)
+            .await
+            .unwrap();
+        assert_eq!(out["node"], "charlie");
+        assert_eq!(out["service"], "myapp");
+        assert_eq!(out["path"], "/srv/apps/myapp/secrets");
+        assert_eq!(out["secrets"][0]["name"], "tok");
+        assert_eq!(out["secrets"][0]["size"], 3);
+        assert!(h.sessions().is_empty());
+    }
+
+    #[tokio::test]
+    async fn secret_set_writes_the_resolved_value_and_reports_without_the_reference() {
+        use hlctrl_core::priv_client::proto::fs_ops::{SecretSet, SecretSetResult};
+        let (h, inv) = file_helper();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = seen.clone();
+        h.on_ctx::<SecretSet, _>(move |ctx, p| {
+            let value = ctx.read_input(&p.content)?;
+            record
+                .lock()
+                .unwrap()
+                .push((p.name.to_string(), String::from_utf8(value).unwrap()));
+            Ok(SecretSetResult {
+                created: false,
+                size: p.content.length,
+                mtime_ns: 0,
+                before: Some(stat()),
+                after: Some(stat()),
+            })
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let resolver = stub_resolver(dir.path(), "s3cret");
+        let asked = AtomicUsize::new(0);
+        let confirm = |target: &str| {
+            assert_eq!(target, "db-password");
+            asked.fetch_add(1, SeqCst);
+            Ok(())
+        };
+        let out = run_secret_cmd(
+            &h,
+            &inv,
+            Some(resolver),
+            &[
+                "secret-set",
+                "myapp",
+                "--name",
+                "db-password",
+                "--op-ref",
+                "op://vault/item/field",
+                "--reason",
+                "rotate",
+            ],
+            &confirm,
+        )
+        .await
+        .unwrap();
+        assert_eq!(asked.load(SeqCst), 1);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![("db-password".to_string(), "s3cret".to_string())]
+        );
+        assert_eq!(out["node"], "charlie");
+        assert_eq!(out["name"], "db-password");
+        assert_eq!(out["path"], "/srv/apps/myapp/secrets/db-password");
+        for field in ["size", "attr_warnings", "snapshot", "changelog"] {
+            assert!(out.get(field).is_some(), "{field} missing from {out}");
+        }
+        // The state clone does not exist: the entry is tried, not raised.
+        assert_eq!(out["changelog"]["logged"], false);
+        let rendered = out.to_string();
+        assert!(
+            !rendered.contains("op://") && !rendered.contains("s3cret"),
+            "{rendered}"
+        );
+        assert_eq!(h.sessions().len(), 1);
+        assert_eq!(h.sessions()[0].params.holder.op, "secret.set");
+        assert_eq!(
+            h.sessions()[0].params.holder.reason.as_deref(),
+            Some("rotate")
+        );
+        assert!(matches!(
+            h.sessions()[0].params.holder.tool,
+            hlctrl_core::priv_client::proto::ops::HolderTool::Cli
+        ));
+
+        // --yes asks nothing.
+        run_secret_cmd(
+            &h,
+            &inv,
+            Some(stub_resolver(dir.path(), "again")),
+            &[
+                "secret-set",
+                "myapp",
+                "--name",
+                "db-password",
+                "--op-ref",
+                "op://vault/item/field",
+                "--yes",
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn secret_set_without_a_token_or_with_bad_input_touches_no_node() {
+        let (h, inv) = file_helper();
+        let dir = tempfile::tempdir().unwrap();
+        // No resolver: the backend error the MCP tool answers with.
+        let e = run_secret_cmd(
+            &h,
+            &inv,
+            None,
+            &[
+                "secret-set",
+                "myapp",
+                "--name",
+                "tok",
+                "--op-ref",
+                "op://v/i/f",
+                "--yes",
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(hl(&e), HlError::SecretBackendUnavailable { .. }),
+            "{e:?}"
+        );
+        assert_eq!(error_json(&e)["error"], "secret_backend_unavailable");
+
+        for args in [
+            // not an op reference
+            &[
+                "secret-set",
+                "myapp",
+                "--name",
+                "tok",
+                "--op-ref",
+                "plain",
+                "-y",
+            ][..],
+            // a name that is a path
+            &[
+                "secret-set",
+                "myapp",
+                "--name",
+                "a/b",
+                "--op-ref",
+                "op://v/i/f",
+                "-y",
+            ],
+            &[
+                "secret-set",
+                "myapp",
+                "--name",
+                "..",
+                "--op-ref",
+                "op://v/i/f",
+                "-y",
+            ],
+            // an env file needs a key, and a key needs an env file
+            &[
+                "secret-set",
+                "myapp",
+                "--name",
+                "app.env",
+                "--op-ref",
+                "op://v/i/f",
+                "-y",
+            ],
+            &[
+                "secret-set",
+                "myapp",
+                "--name",
+                "tok",
+                "--op-ref",
+                "op://v/i/f",
+                "--key",
+                "K",
+                "-y",
+            ],
+            // a bad key, owner and group
+            &[
+                "secret-set",
+                "myapp",
+                "--name",
+                "app.env",
+                "--op-ref",
+                "op://v/i/f",
+                "--key",
+                "1bad",
+                "-y",
+            ],
+            &[
+                "secret-set",
+                "myapp",
+                "--name",
+                "tok",
+                "--op-ref",
+                "op://v/i/f",
+                "--owner=-evil",
+                "-y",
+            ],
+        ] {
+            let e = run_secret_cmd(
+                &h,
+                &inv,
+                Some(stub_resolver(dir.path(), "v")),
+                args,
+                &never_asked,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(hl(&e), HlError::InvalidInput { .. }),
+                "{args:?}: {e:?}"
+            );
+        }
+        assert!(h.calls().is_empty(), "{:?}", h.methods());
+        assert!(h.sessions().is_empty());
+    }
+
+    #[tokio::test]
+    async fn secret_set_declined_confirmation_resolves_and_writes_nothing() {
+        use hlctrl_core::priv_client::proto::fs_ops::SecretSet;
+        let (h, inv) = file_helper();
+        h.on::<SecretSet, _>(|_| panic!("wrote without confirmation"));
+        let dir = tempfile::tempdir().unwrap();
+        // A resolver that fails loudly if it is ever run.
+        let marker = dir.path().join("ran");
+        let resolver = {
+            use std::os::unix::fs::PermissionsExt;
+            let path = dir.path().join("op-stub");
+            std::fs::write(
+                &path,
+                format!("#!/bin/sh\ntouch '{}'\nprintf x\n", marker.display()),
+            )
+            .unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            Arc::new(OpResolver::new("token".to_string()).with_program(path))
+        };
+        let e = run_secret_cmd(
+            &h,
+            &inv,
+            Some(resolver),
+            &[
+                "secret-set",
+                "myapp",
+                "--name",
+                "tok",
+                "--op-ref",
+                "op://v/i/f",
+            ],
+            &declined,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e.to_string(), "declined");
+        assert!(!marker.exists(), "the reference was resolved");
+        assert!(h.sessions().is_empty());
+        assert!(h.calls_of(Method::SecretSet).is_empty());
+    }
+
+    #[test]
+    fn only_secret_set_builds_a_resolver() {
+        let list = parse(&["secret-list", "myapp"]);
+        assert!(op_resolver_for(&list).unwrap().is_none());
+        let snap = parse(&["snapshot-list", "tank/app"]);
+        assert!(op_resolver_for(&snap).unwrap().is_none());
     }
 }
