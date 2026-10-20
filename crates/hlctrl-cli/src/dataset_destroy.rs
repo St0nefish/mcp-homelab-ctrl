@@ -13,11 +13,14 @@ use anyhow::{Result, anyhow, bail};
 use serde_json::{Value, json};
 
 use hlctrl_core::HlError;
+use hlctrl_core::changelog::ChangeRecord;
 use hlctrl_core::config::Config;
+use hlctrl_core::files::apply::{HolderTool, write_holder};
 use hlctrl_core::fs::destroy::{Blocker, DestroyError, DestroyOptions, DestroyPreflight, HoldRef};
 use hlctrl_core::fs::observer::FsObserver;
 use hlctrl_core::fs::path::DatasetName;
 use hlctrl_core::fs::resolve;
+use hlctrl_core::git::GitRepo;
 use hlctrl_core::inventory::Inventory;
 use hlctrl_core::line::strip_line_ending;
 use hlctrl_core::ssh::SshRunner;
@@ -39,6 +42,9 @@ pub struct Request<'a> {
     pub yes: bool,
     pub remediations: Remediations,
     pub json: bool,
+    /// Why; held as the lock holder's reason and, after a destroy, recorded
+    /// in the changelog.
+    pub reason: Option<&'a str>,
 }
 
 /// Turn the requested remediations into the options the destroy takes, naming
@@ -198,7 +204,9 @@ pub async fn run(
     let (name, mgr, node) =
         resolve::resolve_destroy_target(inv, &runner, &cfg.deploy_user, req.dataset, req.node)
             .await?;
-    let mgr = mgr.with_observer(Arc::new(StderrObserver));
+    let mgr = mgr
+        .with_observer(Arc::new(StderrObserver))
+        .with_lock_holder(write_holder(HolderTool::Cli, "dataset_destroy", req.reason));
     let pre = mgr
         .dataset_destroy_preflight(&name)
         .await
@@ -251,10 +259,26 @@ pub async fn run(
 
     match mgr.destroy_dataset(&name, &opts).await {
         Ok(out) => {
+            // The destroy already happened: a changelog failure is reported,
+            // never a failed destroy.
+            let changelog = hlctrl_core::changelog::log_change(
+                cfg,
+                &GitRepo::new(&cfg.state_root),
+                &tokio::sync::RwLock::new(()),
+                ChangeRecord {
+                    area: "zfs",
+                    op: "dataset.destroy",
+                    node: &node,
+                    subject: &out.dataset,
+                },
+                req.reason,
+            )
+            .await;
             if req.json {
                 let mut v = serde_json::to_value(&out)?;
                 if let Value::Object(m) = &mut v {
                     m.insert("node".to_string(), json!(node));
+                    m.insert("changelog".to_string(), changelog);
                 }
                 println!("{}", serde_json::to_string_pretty(&v)?);
             } else {
@@ -262,6 +286,9 @@ pub async fn run(
                     println!("{step}");
                 }
                 println!("Destroyed {} on {node}.", out.dataset);
+                if let Some(error) = changelog.get("error") {
+                    eprintln!("warning: changelog entry not written: {error}");
+                }
             }
             Ok(true)
         }

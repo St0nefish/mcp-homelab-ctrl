@@ -65,8 +65,9 @@
 //! `ops.rs` (`TOOL_OPS`); a key this module has no default for falls back to
 //! the global default. The keys with built-in defaults:
 //!
-//! - `compose.{up,down,start,stop,restart}` — `homelab_compose` with that
-//!   `operation`.
+//! - `compose.{up,start,stop,restart,pull,rebuild}` — `homelab_compose` with
+//!   that `operation`; `compose.down` — `homelab_compose_down`;
+//!   `compose.{rm,rmi}` — `homelab_compose_remove` with that `operation`.
 //! - `file.{list,read,edit,write,attrs,remove,rename}` and `dir.{create,remove}` — the
 //!   `homelab_file_*` and `homelab_dir_*` tools.
 //! - `secret.{list,set}` — the `homelab_secret_*` tools.
@@ -120,6 +121,10 @@
 //! | `compose.start`  | `false`           |
 //! | `compose.stop`   | `false`           |
 //! | `compose.restart`| `false`           |
+//! | `compose.pull`   | `false`           |
+//! | `compose.rebuild`| `false`           |
+//! | `compose.rm`     | `false`           |
+//! | `compose.rmi`    | `false`           |
 //! | `changelog.add`  | `false`           |
 //! | `file.edit`      | `false`           |
 //! | `file.write`     | `false`           |
@@ -521,6 +526,10 @@ const BUILTIN_OPS: &[(&str, bool)] = &[
     ("compose.start", false),
     ("compose.stop", false),
     ("compose.restart", false),
+    ("compose.pull", false),
+    ("compose.rebuild", false),
+    ("compose.rm", false),
+    ("compose.rmi", false),
     ("changelog.add", false),
     ("file.edit", false),
     ("file.write", false),
@@ -669,6 +678,20 @@ mod tests {
                 require_reason: false
             }
         );
+        for op in [
+            "compose.pull",
+            "compose.rebuild",
+            "compose.rm",
+            "compose.rmi",
+        ] {
+            assert_eq!(
+                cfg.for_op(op, None),
+                OpPolicy {
+                    require_reason: false
+                },
+                "{op}"
+            );
+        }
     }
 
     /// `file.attrs` defaults to no `reason` requirement, same as the other

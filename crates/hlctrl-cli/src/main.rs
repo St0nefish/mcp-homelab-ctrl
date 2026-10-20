@@ -51,7 +51,8 @@ use hlctrl_core::ssh_pool::SessionPool;
 use hlctrl_tui::{TuiConfig, run_tui};
 
 use compose_ops::{
-    ComposeOp, TargetSelection, build_targets, fetch_yaml_for_targets, op_to_cmd, render_event,
+    ComposeOp, TargetSelection, build_targets, fetch_yaml_for_targets, op_name, op_to_cmd,
+    render_event,
 };
 
 // ---------------------------------------------------------------------------
@@ -241,6 +242,10 @@ enum Cmd {
         /// Release every user hold the preflight lists.
         #[arg(long)]
         release_holds: bool,
+        /// Why; recorded in the changelog once the dataset is destroyed (not
+        /// for `--dry-run`) and shown as the lock holder's reason.
+        #[arg(long)]
+        reason: Option<String>,
     },
 
     /// Node-helper file, dataset, docker-image and lock commands
@@ -356,6 +361,13 @@ enum Cmd {
         /// project's own compose config on the node.
         #[arg(long, value_delimiter = ',')]
         services: Vec<String>,
+
+        /// Why; recorded in the changelog for every project the operation
+        /// succeeded on (one entry per successful project, naming its node).
+        /// Ignored by `check`,
+        /// which changes nothing.
+        #[arg(long)]
+        reason: Option<String>,
     },
 }
 
@@ -662,6 +674,7 @@ async fn main() -> Result<()> {
             dry_run,
             yes,
             release_holds,
+            reason,
         } => {
             let runner: Arc<dyn SshRunner> = Arc::new(OpenSshRunner::new(
                 SessionPool::new(cfg.ssh_opts()).context("cannot set up the SSH session pool")?,
@@ -677,6 +690,7 @@ async fn main() -> Result<()> {
                     yes,
                     remediations: dataset_destroy::Remediations { release_holds },
                     json: matches!(out, OutputFormat::Json),
+                    reason: reason.as_deref(),
                 },
             )
             .await?;
@@ -855,6 +869,7 @@ async fn main() -> Result<()> {
             json,
             registry,
             services,
+            reason,
         } => {
             let selection = TargetSelection::validate(service, node, all_nodes, include, exclude)
                 .and_then(|s| s.with_services(op, services))
@@ -877,6 +892,7 @@ async fn main() -> Result<()> {
                 json,
                 out,
                 registry,
+                reason.as_deref(),
             )
             .await?;
         }
@@ -928,6 +944,51 @@ fn check_report(
     (serde_json::json!({ "checks": check_output }), any_errors)
 }
 
+/// Write the changelog entries of a finished compose run: one per result that
+/// succeeded ([`log_compose_runs`]), after the run, whatever the output mode.
+/// A failed entry is a warning on stderr only (stdout may be NDJSON) and never
+/// changes the exit status.
+async fn record_compose_runs(
+    cfg: &Config,
+    op: ComposeOp,
+    results: &[hlctrl_compose::event::ComposeResult],
+    reason: Option<&str>,
+) {
+    let git = GitRepo::new(&cfg.state_root);
+    let guard = tokio::sync::RwLock::new(());
+    for (key, outcome) in log_compose_runs(cfg, &git, &guard, op, results, reason).await {
+        if let Some(error) = outcome.get("error") {
+            eprintln!("warning: changelog entry for {key} not written: {error}");
+        }
+    }
+}
+
+/// The changelog attempt for each successful result of `op`, keyed by the
+/// result's `node/project`: [`hlctrl_core::changelog::log_compose`] with the
+/// result's node and the operation's name, as the MCP tool writes it. Empty
+/// when no reason was given (no entry is attempted) and for `check`, which
+/// changes nothing. A failed result gets none.
+async fn log_compose_runs(
+    cfg: &Config,
+    git: &GitRepo,
+    guard: &tokio::sync::RwLock<()>,
+    op: ComposeOp,
+    results: &[hlctrl_compose::event::ComposeResult],
+    reason: Option<&str>,
+) -> Vec<(String, serde_json::Value)> {
+    let mut attempts = Vec::new();
+    if op == ComposeOp::Check || reason.is_none_or(|r| r.trim().is_empty()) {
+        return attempts;
+    }
+    for result in results.iter().filter(|r| r.success) {
+        let outcome =
+            hlctrl_core::changelog::log_compose(cfg, git, guard, &result.node, op_name(op), reason)
+                .await;
+        attempts.push((result.key.clone(), outcome));
+    }
+    attempts
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_compose_cmd(
     runner: Arc<OpenSshRunner>,
@@ -941,6 +1002,7 @@ async fn run_compose_cmd(
     json_mode: bool,
     out: OutputFormat,
     check_registry: bool,
+    reason: Option<&str>,
 ) -> Result<()> {
     // ------------------------------------------------------------------
     // Step 1: Build targets
@@ -1055,6 +1117,7 @@ async fn run_compose_cmd(
             }
         };
 
+        record_compose_runs(cfg, op, &sched_results, reason).await;
         let any_failed = sched_results.iter().any(|r| !r.success) || tui_failed;
         if any_failed {
             process::exit(1);
@@ -1076,6 +1139,7 @@ async fn run_compose_cmd(
             drain_future
         );
 
+        record_compose_runs(cfg, op, &sched_results, reason).await;
         let any_failed = sched_results.iter().any(|r| !r.success);
         if any_failed {
             process::exit(1);
@@ -1096,6 +1160,8 @@ async fn run_compose_cmd(
             scheduler.run(Arc::clone(&runner_dyn), targets_clone, cmd, &graph, tx),
             drain_future
         );
+
+        record_compose_runs(cfg, op, &sched_results, reason).await;
 
         // Print a short summary.
         let failed: Vec<&hlctrl_compose::event::ComposeResult> =
@@ -1650,6 +1716,7 @@ mod tests {
                 dry_run,
                 yes,
                 release_holds,
+                ..
             } => {
                 assert_eq!(dataset, "tank/app");
                 assert_eq!(node.as_deref(), Some("charlie"));
@@ -2866,6 +2933,66 @@ mod tests {
                 assert!(!all_nodes);
             }
             other => panic!("expected Privileges, got {other:?}"),
+        }
+    }
+
+    fn compose_result(
+        node: &str,
+        project: &str,
+        success: bool,
+    ) -> hlctrl_compose::event::ComposeResult {
+        serde_json::from_value(serde_json::json!({
+            "key": format!("{node}/{project}"),
+            "node": node,
+            "project": project,
+            "success": success,
+            "exit_code": i32::from(!success),
+            "stdout": "",
+            "stderr": "",
+            "duration_ms": 1,
+            "containers_affected": 0,
+        }))
+        .expect("a ComposeResult")
+    }
+
+    #[tokio::test]
+    async fn compose_runs_are_logged_once_per_success_and_only_with_a_reason() {
+        let cfg = Config::with_state_root("/nonexistent");
+        let git = GitRepo::new(&cfg.state_root);
+        let guard = tokio::sync::RwLock::new(());
+        let results = [
+            compose_result("charlie", "a", true),
+            compose_result("charlie", "b", false),
+            compose_result("node4", "c", true),
+        ];
+
+        let attempts =
+            log_compose_runs(&cfg, &git, &guard, ComposeOp::Up, &results, Some("why")).await;
+        let keys: Vec<&str> = attempts.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(keys, ["charlie/a", "node4/c"]);
+        for (_, outcome) in &attempts {
+            // The test state clone does not exist: reported, not raised.
+            assert_eq!(outcome["logged"], false);
+            assert!(outcome.get("error").is_some(), "{outcome}");
+        }
+
+        for reason in [None, Some(""), Some("  ")] {
+            let none = log_compose_runs(&cfg, &git, &guard, ComposeOp::Up, &results, reason).await;
+            assert!(none.is_empty(), "{reason:?}");
+        }
+        let check =
+            log_compose_runs(&cfg, &git, &guard, ComposeOp::Check, &results, Some("why")).await;
+        assert!(check.is_empty(), "check changes nothing");
+    }
+
+    #[test]
+    fn compose_accepts_reason() {
+        let cli =
+            Cli::try_parse_from(["hlctrl", "compose", "pull", "myapp", "--reason", "refresh"])
+                .expect("parses");
+        match cli.command {
+            Cmd::Compose { reason, .. } => assert_eq!(reason.as_deref(), Some("refresh")),
+            other => panic!("expected Compose, got {other:?}"),
         }
     }
 }

@@ -101,7 +101,7 @@ use rmcp::{
 // `tests::handlers_reach_actions_only_through_authz`.
 use hlctrl_core::{
     HlError,
-    changelog::{ChangelogAddParams, ChangelogFilter, changelog_add},
+    changelog::{ChangelogAddParams, ChangelogFilter},
     compose_read::ComposeTarget,
     config::Config,
     files::{
@@ -593,8 +593,10 @@ than one.
 Usual change loop: homelab_file_read, homelab_file_edit (it needs the sha256 of your last \
 read), then homelab_compose `up`. Every file write takes the project lock and, when one can \
 be taken, a `pre-` snapshot (the response's `snapshot` is null when none was); a compose \
-operation takes the lock but no snapshot. For why something is down, read homelab_logs and \
-homelab_status before changing anything.
+operation takes the lock but no snapshot. To update images: homelab_check, then homelab_compose \
+`pull`, then `up` (`rebuild` builds from the project's build contexts); homelab_compose_remove \
+(`rm`, `rmi`) deletes containers or images and needs approval. For why something is down, read \
+homelab_logs and homelab_status before changing anything.
 
 A `reason` you pass to a tool is recorded in the changelog; do not also call \
 homelab_changelog_add for it. Use homelab_changelog_add only for a change no tool made.
@@ -1336,8 +1338,9 @@ fn requires_user_interaction() -> rmcp::model::Meta {
 
 /// Every `docker compose` operation the server can run.
 ///
-/// Internal: `down` is not reachable through `homelab_compose`'s schema. It
-/// has its own tool so it can carry `requiresUserInteraction` on its own —
+/// Internal: `down`, `rm` and `rmi` are not reachable through
+/// `homelab_compose`'s schema. `down` has its own tool, and `rm`/`rmi` share
+/// another, so they can carry `requiresUserInteraction` on their own —
 /// Claude Code's permission rules match tool names and cannot match argument
 /// values, so `down` and `restart` sharing one tool would mean sharing one
 /// approval treatment. See
@@ -1349,9 +1352,13 @@ enum ComposeOperation {
     Start,
     Stop,
     Restart,
+    Pull,
+    Rebuild,
+    Rm,
+    Rmi,
 }
 
-/// The operations `homelab_compose` accepts — everything except `down`.
+/// The operations `homelab_compose` accepts — the non-destructive ones.
 #[derive(Debug, Clone, Copy, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 enum ComposeLifecycleOperation {
@@ -1359,6 +1366,8 @@ enum ComposeLifecycleOperation {
     Start,
     Stop,
     Restart,
+    Pull,
+    Rebuild,
 }
 
 impl ComposeLifecycleOperation {
@@ -1368,6 +1377,28 @@ impl ComposeLifecycleOperation {
             Self::Start => ComposeOperation::Start,
             Self::Stop => ComposeOperation::Stop,
             Self::Restart => ComposeOperation::Restart,
+            Self::Pull => ComposeOperation::Pull,
+            Self::Rebuild => ComposeOperation::Rebuild,
+        }
+    }
+}
+
+/// The operations `homelab_compose_remove` accepts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "lowercase")]
+enum ComposeRemoveOperation {
+    /// `docker compose rm -f`: remove stopped containers; volumes are kept.
+    Rm,
+    /// `docker compose down --rmi all`: remove containers, networks and all
+    /// images of the project's services; named volumes are kept.
+    Rmi,
+}
+
+impl ComposeRemoveOperation {
+    fn as_operation(self) -> ComposeOperation {
+        match self {
+            Self::Rm => ComposeOperation::Rm,
+            Self::Rmi => ComposeOperation::Rmi,
         }
     }
 }
@@ -1401,8 +1432,29 @@ struct ComposeLifecycleParams {
     /// containers here.
     #[serde(default)]
     services: Vec<String>,
-    /// Human-readable reason for the operation.  Required for `up`
-    /// (auto-writes a changelog entry on success).
+    /// Human-readable reason for the operation.  Required for `up`; for any
+    /// operation, a reason is written as a changelog entry on success.
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+/// Parameters for the `homelab_compose_remove` write tool.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct ComposeRemoveParams {
+    /// Service name whose compose project to remove from.
+    service: String,
+    /// Restrict to a single node (required if service runs on multiple nodes).
+    #[serde(default)]
+    node: Option<String>,
+    /// `rm` removes stopped containers; `rmi` also removes the project's
+    /// networks and all images of its services.
+    operation: ComposeRemoveOperation,
+    /// Limit `rm` to these services of the compose project (optional; default
+    /// every service). Refused for `rmi`, which always acts on the whole
+    /// project. At most 64; no wildcards.
+    #[serde(default)]
+    services: Vec<String>,
+    /// Human-readable reason, written as a changelog entry on success.
     #[serde(default)]
     reason: Option<String>,
 }
@@ -1432,6 +1484,10 @@ fn compose_op_key(op: &ComposeOperation) -> &'static str {
         ComposeOperation::Start => "compose.start",
         ComposeOperation::Stop => "compose.stop",
         ComposeOperation::Restart => "compose.restart",
+        ComposeOperation::Pull => "compose.pull",
+        ComposeOperation::Rebuild => "compose.rebuild",
+        ComposeOperation::Rm => "compose.rm",
+        ComposeOperation::Rmi => "compose.rmi",
     }
 }
 
@@ -1447,6 +1503,10 @@ fn op_str(op: &ComposeOperation) -> &'static str {
         ComposeOperation::Start => "start",
         ComposeOperation::Stop => "stop",
         ComposeOperation::Restart => "restart",
+        ComposeOperation::Pull => "pull",
+        ComposeOperation::Rebuild => "rebuild",
+        ComposeOperation::Rm => "rm",
+        ComposeOperation::Rmi => "rmi",
     }
 }
 
@@ -2999,10 +3059,15 @@ impl HomelabServer {
 
     #[tool(
         name = "homelab_compose",
-        description = "Run a docker compose lifecycle operation (up/start/stop/restart) on a \
-                       service's compose project, or only on the named `services` of it. `up` \
-                       requires a reason, which is auto-logged as a changelog entry on \
-                       success. To bring a service down, use homelab_compose_down."
+        description = "Run a docker compose operation (up/start/stop/restart/pull/rebuild) on a \
+                       service's compose project, or only on the named `services` of it. \
+                       `pull` pulls images without recreating containers; `rebuild` is \
+                       `up -d --build` (rebuilds images from the project's build contexts, \
+                       with the layer cache, and recreates changed containers). `up` \
+                       requires a reason; a reason given for any operation is auto-logged as \
+                       a changelog entry on success. To bring a service down, use \
+                       homelab_compose_down; to remove containers or images, use \
+                       homelab_compose_remove."
     )]
     async fn homelab_compose(
         &self,
@@ -3042,13 +3107,53 @@ impl HomelabServer {
         .await
     }
 
-    /// Shared body for both compose tools.
+    /// Remove a project's containers (`rm`) or, irreversibly, its containers,
+    /// networks and images (`rmi`). Its own tool so it can carry
+    /// `requiresUserInteraction`, like `homelab_compose_down`.
+    #[tool(
+        name = "homelab_compose_remove",
+        description = "Remove parts of a service's compose project. operation `rm` runs \
+                       `docker compose rm -f`: it removes STOPPED containers (all of the \
+                       project's, or only the named `services`) and keeps volumes. operation \
+                       `rmi` runs `docker compose down --rmi all`: it removes the project's \
+                       containers, networks AND all images of its services (a superset of \
+                       homelab_compose_down); named volumes are kept; `services` is not \
+                       accepted. Images come back only by a later pull or rebuild. A reason \
+                       is auto-logged as a changelog entry on success.",
+        meta = requires_user_interaction()
+    )]
+    async fn homelab_compose_remove(
+        &self,
+        Parameters(p): Parameters<ComposeRemoveParams>,
+    ) -> Json<ToolOutput> {
+        self.run_compose(ComposeParams {
+            service: p.service,
+            node: p.node,
+            operation: p.operation.as_operation(),
+            services: p.services,
+            reason: p.reason,
+        })
+        .await
+    }
+
+    /// Shared body for the compose tools.
     async fn run_compose(&self, p: ComposeParams) -> Json<ToolOutput> {
         let op = compose_op_key(&p.operation);
         let principal = match Self::caller() {
             Ok(p) => p,
             Err(e) => return Json(ToolOutput::err(&e)),
         };
+
+        // The helper refuses `services` for `rmi`; refuse it here, after the
+        // caller is known and before anything is discovered, locked or
+        // dispatched for a call that cannot run.
+        if matches!(p.operation, ComposeOperation::Rmi) && !p.services.is_empty() {
+            return Json(ToolOutput::err(&HlError::InvalidInput {
+                message: "`services` is not valid for operation rmi, which acts on the whole \
+                          project; use operation rm to limit it to services"
+                    .to_string(),
+            }));
+        }
 
         // ---- Step 1: the services, as the helper's own newtype ----
         //
@@ -3189,46 +3294,15 @@ impl HomelabServer {
         // it still serialises this call's `git fetch` against the webhook's
         // `git pull`, which contend on the repository's ref locks.
         let op_str = op_str(&p.operation);
-        let changelog_result: Value = if let Some(ref reason) = p.reason {
-            if !reason.trim().is_empty() {
-                let _guard = self.state_guard.write().await;
-                let inv = match Inventory::load(&self.cfg.inventory_path()) {
-                    Ok(i) => i,
-                    Err(e) => {
-                        warn!("changelog: failed to load inventory: {}", e);
-                        return Json(ToolOutput::ok(build_compose_success(
-                            op_str,
-                            &p.service,
-                            &target_node,
-                            &result,
-                            json!({"logged": false, "error": e.to_string()}),
-                        )));
-                    }
-                };
-                let git = self.state_git();
-                let cl_params = ChangelogAddParams {
-                    summary: reason.clone(),
-                    nodes: vec![target_node.clone()],
-                    tags: vec!["docker".to_string(), op_str.to_string()],
-                    issues: vec![],
-                    body: None,
-                    date: None,
-                };
-                match changelog_add(&self.cfg, &inv, &git, cl_params).await {
-                    Ok(add_result) => {
-                        json!({"logged": true, "file": add_result.file})
-                    }
-                    Err(e) => {
-                        warn!("changelog: add failed: {}", e);
-                        json!({"logged": false, "error": e.to_string()})
-                    }
-                }
-            } else {
-                json!({"logged": false, "reason": "no reason"})
-            }
-        } else {
-            json!({"logged": false, "reason": "no reason"})
-        };
+        let changelog_result: Value = hlctrl_core::changelog::log_compose(
+            &self.cfg,
+            &self.state_git(),
+            &self.state_guard,
+            &target_node,
+            op_str,
+            p.reason.as_deref(),
+        )
+        .await;
 
         let mut body =
             build_compose_success(op_str, &p.service, &target_node, &result, changelog_result);
@@ -6852,6 +6926,158 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
+    // pull, rebuild, rm, rmi
+    // -----------------------------------------------------------------------
+
+    fn compose_params(
+        operation: ComposeLifecycleOperation,
+        services: &[&str],
+        reason: Option<&str>,
+    ) -> Parameters<ComposeLifecycleParams> {
+        Parameters(ComposeLifecycleParams {
+            service: "web".to_string(),
+            node: None,
+            operation,
+            services: services.iter().map(|s| s.to_string()).collect(),
+            reason: reason.map(str::to_string),
+        })
+    }
+
+    fn remove_params(
+        operation: ComposeRemoveOperation,
+        services: &[&str],
+        reason: Option<&str>,
+    ) -> Parameters<ComposeRemoveParams> {
+        Parameters(ComposeRemoveParams {
+            service: "web".to_string(),
+            node: None,
+            operation,
+            services: services.iter().map(|s| s.to_string()).collect(),
+            reason: reason.map(str::to_string),
+        })
+    }
+
+    fn compose_server_fixture() -> (
+        tempfile::TempDir,
+        HomelabServer,
+        hlctrl_core::priv_client::testing::FakeHelper,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_inventory(
+            dir.path(),
+            &format!("nodes:\n{}", zfs_node_yaml("nodeA", "nodea-host")),
+        );
+        let h = compose_helper(vec![compose_row("myapp", "web")]);
+        let server = test_server(dir.path(), Arc::new(h.clone()));
+        (dir, server, h)
+    }
+
+    /// `pull` and `rebuild` of `homelab_compose` and `rm` and `rmi` of
+    /// `homelab_compose_remove` each reach the helper as their own
+    /// `compose.run` verb, and `rm` carries the services it was given.
+    #[tokio::test]
+    async fn pull_rebuild_rm_and_rmi_reach_the_helper_with_their_verb() {
+        use hlctrl_priv::proto::method::Method;
+        let (_d, server, h) = compose_server_fixture();
+
+        let Json(out) = server
+            .homelab_compose(compose_params(
+                ComposeLifecycleOperation::Pull,
+                &["web"],
+                None,
+            ))
+            .await;
+        assert_eq!(out.0["ok"], true, "{}", out.0);
+        assert_eq!(out.0["operation"], "pull", "{}", out.0);
+        let Json(out) = server
+            .homelab_compose(compose_params(
+                ComposeLifecycleOperation::Rebuild,
+                &[],
+                None,
+            ))
+            .await;
+        assert_eq!(out.0["ok"], true, "{}", out.0);
+        assert_eq!(out.0["operation"], "rebuild", "{}", out.0);
+        let Json(out) = server
+            .homelab_compose_remove(remove_params(ComposeRemoveOperation::Rm, &["web"], None))
+            .await;
+        assert_eq!(out.0["ok"], true, "{}", out.0);
+        assert_eq!(out.0["operation"], "rm", "{}", out.0);
+        let Json(out) = server
+            .homelab_compose_remove(remove_params(ComposeRemoveOperation::Rmi, &[], None))
+            .await;
+        assert_eq!(out.0["ok"], true, "{}", out.0);
+        assert_eq!(out.0["operation"], "rmi", "{}", out.0);
+
+        let runs: Vec<serde_json::Value> = h
+            .calls_of(Method::ComposeRun)
+            .iter()
+            .map(|c| c.params.clone())
+            .collect();
+        assert_eq!(
+            runs,
+            [
+                json!({"project": "myapp", "verb": "pull", "services": ["web"]}),
+                json!({"project": "myapp", "verb": "rebuild"}),
+                json!({"project": "myapp", "verb": "rm", "services": ["web"]}),
+                json!({"project": "myapp", "verb": "rmi"}),
+            ]
+        );
+    }
+
+    /// `rmi` acts on the whole project: naming `services` is `invalid_input`
+    /// before anything is discovered, locked or dispatched.
+    #[tokio::test]
+    async fn rmi_with_services_is_refused_before_any_helper_call() {
+        let (_d, server, h) = compose_server_fixture();
+        let Json(out) = server
+            .homelab_compose_remove(remove_params(
+                ComposeRemoveOperation::Rmi,
+                &["web"],
+                Some("r"),
+            ))
+            .await;
+        assert_eq!(out.0["error"], "invalid_input", "{}", out.0);
+        assert!(h.methods().is_empty(), "{:?}", h.methods());
+    }
+
+    /// A reason is attempted as a changelog entry for each new operation; no
+    /// reason (or a blank one) writes none. (The test server has no state
+    /// repository, so an attempt reports its error rather than landing.)
+    #[tokio::test]
+    async fn new_compose_operations_log_a_reason_and_only_a_reason() {
+        let (_d, server, _h) = compose_server_fixture();
+        for with_reason in [Some("why"), None, Some("  ")] {
+            for op in [
+                ComposeLifecycleOperation::Pull,
+                ComposeLifecycleOperation::Rebuild,
+            ] {
+                let Json(out) = server
+                    .homelab_compose(compose_params(op, &[], with_reason))
+                    .await;
+                assert_eq!(out.0["ok"], true, "{}", out.0);
+                check_changelog_attempt(&out.0["changelog"], with_reason);
+            }
+            for op in [ComposeRemoveOperation::Rm, ComposeRemoveOperation::Rmi] {
+                let Json(out) = server
+                    .homelab_compose_remove(remove_params(op, &[], with_reason))
+                    .await;
+                assert_eq!(out.0["ok"], true, "{}", out.0);
+                check_changelog_attempt(&out.0["changelog"], with_reason);
+            }
+        }
+    }
+
+    fn check_changelog_attempt(changelog: &Value, reason: Option<&str>) {
+        assert_eq!(changelog["logged"], false, "{changelog}");
+        if reason.is_some_and(|r| !r.trim().is_empty()) {
+            assert!(changelog.get("error").is_some(), "{changelog}");
+        } else {
+            assert_eq!(changelog["reason"], "no reason", "{changelog}");
+        }
+    }
+
+    // -----------------------------------------------------------------------
     // Self-target refusal (#113)
     // -----------------------------------------------------------------------
 
@@ -6896,6 +7122,8 @@ mod tests {
             ComposeLifecycleOperation::Start,
             ComposeLifecycleOperation::Stop,
             ComposeLifecycleOperation::Restart,
+            ComposeLifecycleOperation::Pull,
+            ComposeLifecycleOperation::Rebuild,
         ] {
             let dir = tempfile::tempdir().expect("tempdir");
             let (h, server) = self_target_server(
@@ -6932,6 +7160,28 @@ mod tests {
             }))
             .await;
         assert_refused_without_mutation(&out, &h);
+    }
+
+    #[tokio::test]
+    async fn compose_remove_refuses_own_project() {
+        for op in [ComposeRemoveOperation::Rm, ComposeRemoveOperation::Rmi] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let (h, server) = self_target_server(
+                dir.path(),
+                &["nodeA"],
+                vec![compose_row("mcp-hl-ctrl", "mcp")],
+            );
+            let Json(out) = server
+                .homelab_compose_remove(Parameters(ComposeRemoveParams {
+                    service: "mcp".to_string(),
+                    node: None,
+                    operation: op,
+                    services: vec![],
+                    reason: Some("test".into()),
+                }))
+                .await;
+            assert_refused_without_mutation(&out, &h);
+        }
     }
 
     #[tokio::test]
@@ -8764,6 +9014,7 @@ mod tests {
 
         let expected: std::collections::BTreeSet<String> = [
             "homelab_compose_down",
+            "homelab_compose_remove",
             "homelab_secret_set",
             "homelab_dataset_destroy",
             "homelab_dataset_rollback",
@@ -8787,24 +9038,43 @@ mod tests {
         assert_eq!(flagged, expected, "approval flags drifted");
     }
 
-    /// `down` is not reachable through `homelab_compose`, because a tool that
-    /// accepted both would have to share one approval treatment with it.
+    /// `down`, `rm` and `rmi` are not reachable through `homelab_compose`,
+    /// because a tool that accepted them would have to share one approval
+    /// treatment with the non-destructive operations.
     #[test]
-    fn compose_schema_does_not_accept_down() {
+    fn compose_schema_does_not_accept_down_rm_or_rmi() {
         let tools = HomelabServer::tool_router().list_all();
         let compose = tools
             .iter()
             .find(|t| t.name == "homelab_compose")
             .expect("homelab_compose is registered");
         let schema = serde_json::to_string(&compose.input_schema).expect("serialize schema");
+        for banned in ["down", "rm", "rmi"] {
+            assert!(
+                !schema.contains(&format!("\"{banned}\"")),
+                "homelab_compose still offers `{banned}`: {schema}"
+            );
+        }
+        for offered in ["up", "start", "stop", "restart", "pull", "rebuild"] {
+            assert!(
+                schema.contains(&format!("\"{offered}\"")),
+                "schema lost `{offered}`: {schema}"
+            );
+        }
+        for tool in ["homelab_compose_down", "homelab_compose_remove"] {
+            assert!(
+                tools.iter().any(|t| t.name == tool),
+                "{tool} is not registered"
+            );
+        }
+        let remove = tools
+            .iter()
+            .find(|t| t.name == "homelab_compose_remove")
+            .expect("registered");
+        let schema = serde_json::to_string(&remove.input_schema).expect("serialize schema");
         assert!(
-            !schema.contains("\"down\""),
-            "homelab_compose still offers `down`: {schema}"
-        );
-        assert!(schema.contains("restart"), "schema lost its other ops");
-        assert!(
-            tools.iter().any(|t| t.name == "homelab_compose_down"),
-            "homelab_compose_down is not registered"
+            schema.contains("\"rm\"") && schema.contains("\"rmi\""),
+            "{schema}"
         );
     }
 
@@ -12431,6 +12701,84 @@ nodes:
             .await;
             assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
             assert_eq!(runs(&h).len(), 1);
+
+            // `rm` and `rmi` are project-wide too, even when naming services.
+            for operation in [ComposeRemoveOperation::Rm, ComposeRemoveOperation::Rmi] {
+                let services = if matches!(operation, ComposeRemoveOperation::Rm) {
+                    vec!["authelia".to_string()]
+                } else {
+                    vec![]
+                };
+                let Json(out) = principal::scope(
+                    grant(container_rule(&["compose.restart"], &["authelia"])),
+                    server.homelab_compose_remove(Parameters(ComposeRemoveParams {
+                        service: "authelia".into(),
+                        node: None,
+                        operation,
+                        services,
+                        reason: Some("test".into()),
+                    })),
+                )
+                .await;
+                assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
+            }
+            assert_eq!(runs(&h).len(), 1);
+        }
+
+        /// `pull` acts on exactly the named services, so a container rule
+        /// covers it for those services and for nothing wider.
+        #[tokio::test]
+        async fn a_container_rule_pulls_only_its_own_service() {
+            use ComposeLifecycleOperation::Pull;
+            let (_d, server, h) = authelia();
+            let me = grant(container_rule(&["compose.pull"], &["authelia"]));
+            let call = |services: &'static [&'static str]| {
+                let server = server.clone();
+                let me = me.clone();
+                async move {
+                    let Json(out) = principal::scope(
+                        me,
+                        server.homelab_compose(lifecycle(Pull, "authelia", services)),
+                    )
+                    .await;
+                    out.0
+                }
+            };
+            let out = call(&["authelia"]).await;
+            assert_eq!(out["ok"], true, "{out}");
+            assert_eq!(runs(&h), [json!(["authelia", "pull", ["authelia"]])]);
+            for services in [&[][..], &["redis"], &["authelia", "redis"]] {
+                let out = call(services).await;
+                assert_eq!(out["error"], "forbidden_by_grant", "{services:?}: {out}");
+            }
+            assert_eq!(runs(&h).len(), 1);
+        }
+
+        /// `rebuild` creates containers like `up`, so a container rule must
+        /// cover the dependencies' containers too.
+        #[tokio::test]
+        async fn rebuild_needs_the_dependencies_covered_too() {
+            use ComposeLifecycleOperation::Rebuild;
+            let Some((_fx, _d, server, h)) = authelia_with_compose_file() else {
+                return;
+            };
+            let call = |containers: &'static [&'static str]| {
+                let server = server.clone();
+                async move {
+                    let Json(out) = principal::scope(
+                        grant(container_rule(&["compose.rebuild"], containers)),
+                        server.homelab_compose(lifecycle(Rebuild, "authelia", &["authelia"])),
+                    )
+                    .await;
+                    out.0
+                }
+            };
+            let out = call(&["authelia"]).await;
+            assert_eq!(out["error"], "forbidden_by_grant", "{out}");
+            assert!(runs(&h).is_empty(), "{:?}", runs(&h));
+            let out = call(&["authelia", "authelia-session-redis"]).await;
+            assert_eq!(out["ok"], true, "{out}");
+            assert_eq!(runs(&h), [json!(["authelia", "rebuild", ["authelia"]])]);
         }
 
         /// A project rule covers the whole project and any of its services.
@@ -13441,6 +13789,7 @@ nodes:
                 "homelab_status" | "homelab_nodes" => json!({"node": "nodeA"}),
                 "homelab_compose" => with(json!({"operation": "restart"})),
                 "homelab_compose_down" => svc.clone(),
+                "homelab_compose_remove" => with(json!({"operation": "rm"})),
                 "homelab_file_list" => with(json!({"path": "."})),
                 "homelab_file_read" => with(json!({"path": "a.yml"})),
                 "homelab_file_edit" => {
@@ -13493,6 +13842,7 @@ nodes:
                 "homelab_logs" => server.homelab_logs(p(args)).await,
                 "homelab_compose" => server.homelab_compose(p(args)).await,
                 "homelab_compose_down" => server.homelab_compose_down(p(args)).await,
+                "homelab_compose_remove" => server.homelab_compose_remove(p(args)).await,
                 "homelab_file_list" => server.homelab_file_list(p(args)).await,
                 "homelab_file_read" => server.homelab_file_read(p(args)).await,
                 "homelab_file_edit" => server.homelab_file_edit(p(args)).await,

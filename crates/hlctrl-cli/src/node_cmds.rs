@@ -19,10 +19,15 @@
 //! retyped, or `--yes`.
 //!
 //! `file-edit`, `file-write` and `file-attrs` run `hlctrl_core::files::change`,
-//! the implementation behind the MCP tools of the same names, and take
-//! `--reason`, which both holds the lock under that reason and writes the
-//! changelog entry the tools write; without it no entry is written. The
-//! content arguments are taken byte for byte (`--content-file -` is stdin).
+//! the implementation behind the MCP tools of the same names. Every command
+//! here that changes something (all but the `*-list`, `*-ls`, `docker-df`,
+//! `lock-status` and `infra-issue-*` ones) takes `--reason`, which writes
+//! the changelog entry the MCP twin writes (same area, op, node and subject),
+//! after the change succeeded; without it no entry is written
+//! (`changelog: {"logged": false, "reason": "no reason"}`), and a changelog
+//! failure never fails the change. For the file commands, `--reason` also
+//! names the lock holder. The content arguments are taken byte for byte
+//! (`--content-file -` is stdin).
 //!
 //! `infra-issue-file` and `infra-issue-search` run `hlctrl_core::infra_issue`,
 //! the implementation behind the MCP tools of the same names, against the
@@ -284,7 +289,8 @@ pub enum NodeCmd {
     /// through the pre-removal snapshot it prints.
     ///
     /// Takes the project lock and a `pre-` snapshot first, as a write does.
-    /// The path must be retyped to confirm, unless `--yes`.
+    /// The path must be retyped to confirm, unless `--yes`. `--reason` is
+    /// recorded in the changelog.
     #[command(name = "file-remove")]
     FileRemove {
         /// Service name.
@@ -299,6 +305,9 @@ pub enum NodeCmd {
         /// `file-read`) names.
         #[arg(long)]
         read_sha256: Option<String>,
+        /// Why; recorded in the changelog.
+        #[arg(long)]
+        reason: Option<String>,
         /// Skip the typed-path confirmation.
         #[arg(long, short = 'y')]
         yes: bool,
@@ -307,7 +316,8 @@ pub enum NodeCmd {
     /// Create a directory under a service's directory; its parent must exist.
     ///
     /// Takes the project lock and a `pre-` snapshot first, as a write does. A
-    /// directory that already exists is left untouched (`created: false`).
+    /// directory that already exists is left untouched (`created: false`) and
+    /// not recorded. `--reason` is recorded in the changelog.
     #[command(name = "dir-create")]
     DirCreate {
         /// Service name.
@@ -328,12 +338,16 @@ pub enum NodeCmd {
         /// parent's].
         #[arg(long)]
         mode: Option<String>,
+        /// Why; recorded in the changelog.
+        #[arg(long)]
+        reason: Option<String>,
     },
 
     /// Remove an EMPTY directory under a service's directory. IRREVERSIBLE
     /// except through the pre-removal snapshot it prints.
     ///
-    /// The path must be retyped to confirm, unless `--yes`.
+    /// The path must be retyped to confirm, unless `--yes`. `--reason` is
+    /// recorded in the changelog.
     #[command(name = "dir-remove")]
     DirRemove {
         /// Service name.
@@ -344,13 +358,16 @@ pub enum NodeCmd {
         /// Directory to remove, relative to the service directory.
         #[arg(long)]
         path: String,
+        /// Why; recorded in the changelog.
+        #[arg(long)]
+        reason: Option<String>,
         /// Skip the typed-path confirmation.
         #[arg(long, short = 'y')]
         yes: bool,
     },
 
     /// Rename a regular file within a service's directory. Never replaces an
-    /// existing file.
+    /// existing file. `--reason` is recorded in the changelog.
     #[command(name = "file-rename")]
     FileRename {
         /// Service name.
@@ -364,6 +381,9 @@ pub enum NodeCmd {
         /// New path, relative to the service directory.
         #[arg(long)]
         to: String,
+        /// Why; recorded in the changelog.
+        #[arg(long)]
+        reason: Option<String>,
     },
 
     /// List a service's docker secrets by name, size and timestamp, and the
@@ -455,6 +475,7 @@ pub enum NodeCmd {
     },
 
     /// Create a ZFS dataset (`zfs create`; its parent must exist).
+    /// `--reason` is recorded in the changelog.
     #[command(name = "dataset-create")]
     DatasetCreate {
         /// Dataset to create, e.g. `tank/app`. Wildcards are rejected.
@@ -479,12 +500,16 @@ pub enum NodeCmd {
         /// reservation, refreservation, xattr, acltype, or `ns:name`.
         #[arg(long = "prop")]
         props: Vec<String>,
+        /// Why; recorded in the changelog.
+        #[arg(long)]
+        reason: Option<String>,
     },
 
     /// Set one ZFS property on a dataset (`zfs set`); prints it before and
     /// after.
     ///
     /// The dataset name must be retyped to confirm, unless `--yes`.
+    /// `--reason` is recorded in the changelog.
     #[command(name = "dataset-set")]
     DatasetSet {
         /// Dataset, e.g. `tank/app`. Wildcards are rejected.
@@ -497,6 +522,9 @@ pub enum NodeCmd {
         /// Node hosting the pool [default: the one node hosting it].
         #[arg(long)]
         node: Option<String>,
+        /// Why; recorded in the changelog.
+        #[arg(long)]
+        reason: Option<String>,
         /// Skip the typed-name confirmation.
         #[arg(long, short = 'y')]
         yes: bool,
@@ -506,6 +534,7 @@ pub enum NodeCmd {
     /// inherit`, never recursive); prints it before and after.
     ///
     /// The dataset name must be retyped to confirm, unless `--yes`.
+    /// `--reason` is recorded in the changelog.
     #[command(name = "dataset-inherit")]
     DatasetInherit {
         /// Dataset, e.g. `tank/app`. Wildcards are rejected.
@@ -515,12 +544,16 @@ pub enum NodeCmd {
         /// Node hosting the pool [default: the one node hosting it].
         #[arg(long)]
         node: Option<String>,
+        /// Why; recorded in the changelog.
+        #[arg(long)]
+        reason: Option<String>,
         /// Skip the typed-name confirmation.
         #[arg(long, short = 'y')]
         yes: bool,
     },
 
     /// NFS-share a ZFS dataset under its existing `sharenfs` (`zfs share`).
+    /// `--reason` is recorded in the changelog.
     #[command(name = "dataset-share")]
     DatasetShare {
         /// Dataset, e.g. `tank/app`. Wildcards are rejected.
@@ -528,6 +561,9 @@ pub enum NodeCmd {
         /// Node hosting the pool [default: the one node hosting it].
         #[arg(long)]
         node: Option<String>,
+        /// Why; recorded in the changelog.
+        #[arg(long)]
+        reason: Option<String>,
     },
 
     /// Roll a ZFS dataset back to a `pre-*` snapshot. IRREVERSIBLE:
@@ -536,7 +572,8 @@ pub enum NodeCmd {
     ///
     /// A rollback past newer snapshots is refused, naming them, unless
     /// `--destroy-later`. Containers using the dataset are not stopped. The
-    /// snapshot name must be retyped to confirm, unless `--yes`.
+    /// snapshot name must be retyped to confirm, unless `--yes`. `--reason` is
+    /// recorded in the changelog.
     #[command(name = "dataset-rollback")]
     DatasetRollback {
         /// Snapshot to roll back to, `pool/dataset@pre-...`.
@@ -548,13 +585,17 @@ pub enum NodeCmd {
         /// `pre-*`, unheld and uncloned).
         #[arg(long)]
         destroy_later: bool,
+        /// Why; recorded in the changelog.
+        #[arg(long)]
+        reason: Option<String>,
         /// Skip the typed-name confirmation.
         #[arg(long, short = 'y')]
         yes: bool,
     },
 
     /// Destroy one `pre-*` ZFS snapshot. IRREVERSIBLE. The snapshot name must
-    /// be retyped to confirm, unless `--yes`.
+    /// be retyped to confirm, unless `--yes`. `--reason` is recorded in the
+    /// changelog.
     #[command(name = "snapshot-destroy")]
     SnapshotDestroy {
         /// Snapshot to destroy, `pool/dataset@pre-...`.
@@ -562,6 +603,9 @@ pub enum NodeCmd {
         /// Node hosting the pool [default: the one node hosting it].
         #[arg(long)]
         node: Option<String>,
+        /// Why; recorded in the changelog.
+        #[arg(long)]
+        reason: Option<String>,
         /// Skip the typed-name confirmation.
         #[arg(long, short = 'y')]
         yes: bool,
@@ -584,7 +628,8 @@ pub enum NodeCmd {
     /// Remove unused docker images on a node. IRREVERSIBLE. Images only.
     ///
     /// Dangling images only, unless `--unused-older-than-hours`. The node
-    /// name must be retyped to confirm, unless `--yes`.
+    /// name must be retyped to confirm, unless `--yes`. `--reason` is recorded
+    /// in the changelog.
     #[command(name = "docker-image-prune")]
     DockerImagePrune {
         /// The inventory node to prune.
@@ -592,6 +637,9 @@ pub enum NodeCmd {
         /// Remove every unused image older than this many hours (1 to 8760).
         #[arg(long)]
         unused_older_than_hours: Option<u32>,
+        /// Why; recorded in the changelog.
+        #[arg(long)]
+        reason: Option<String>,
         /// Skip the typed-node confirmation.
         #[arg(long, short = 'y')]
         yes: bool,
@@ -978,6 +1026,7 @@ pub async fn execute(
             node,
             path,
             read_sha256,
+            reason,
             yes,
         } => {
             let expect = file_remove::remove_expectation(read_sha256.as_deref())?;
@@ -987,15 +1036,14 @@ pub async fn execute(
                 .inv
                 .get(&resolved.node)
                 .ok_or_else(|| anyhow!("node {} left the inventory", resolved.node))?;
-            let holder = write_holder(HolderTool::Cli, "file.remove", None);
+            let holder = write_holder(HolderTool::Cli, "file.remove", reason.as_deref());
             let change =
                 file_remove::remove_file(env.runner.as_ref(), entry, &resolved, expect, holder)
                     .await?;
-            Ok(change_value(
-                &resolved.node,
-                json!({"path": resolved.path}),
-                &change,
-            ))
+            let changelog = log_file_change(env, "file.remove", &resolved, reason.as_deref()).await;
+            let mut body = change_value(&resolved.node, json!({"path": resolved.path}), &change);
+            body["changelog"] = changelog;
+            Ok(body)
         }
 
         NodeCmd::DirCreate {
@@ -1005,6 +1053,7 @@ pub async fn execute(
             owner,
             group,
             mode,
+            reason,
         } => {
             let attrs = AttrRequest::parse(owner.as_deref(), group.as_deref(), mode.as_deref())?;
             let resolved = file_target(env, &service, node.as_deref(), &path).await?;
@@ -1012,21 +1061,30 @@ pub async fn execute(
                 .inv
                 .get(&resolved.node)
                 .ok_or_else(|| anyhow!("node {} left the inventory", resolved.node))?;
-            let holder = write_holder(HolderTool::Cli, "dir.create", None);
+            let holder = write_holder(HolderTool::Cli, "dir.create", reason.as_deref());
             let (change, created) =
                 file_remove::create_dir(env.runner.as_ref(), entry, &resolved, &attrs, holder)
                     .await?;
-            Ok(change_value(
+            // A directory that was already there changed nothing: no entry.
+            let changelog = if created {
+                log_file_change(env, "dir.create", &resolved, reason.as_deref()).await
+            } else {
+                Value::Null
+            };
+            let mut body = change_value(
                 &resolved.node,
                 json!({"path": resolved.path, "created": created}),
                 &change,
-            ))
+            );
+            body["changelog"] = changelog;
+            Ok(body)
         }
 
         NodeCmd::DirRemove {
             service,
             node,
             path,
+            reason,
             yes,
         } => {
             let resolved = file_target(env, &service, node.as_deref(), &path).await?;
@@ -1035,14 +1093,13 @@ pub async fn execute(
                 .inv
                 .get(&resolved.node)
                 .ok_or_else(|| anyhow!("node {} left the inventory", resolved.node))?;
-            let holder = write_holder(HolderTool::Cli, "dir.remove", None);
+            let holder = write_holder(HolderTool::Cli, "dir.remove", reason.as_deref());
             let change =
                 file_remove::remove_dir(env.runner.as_ref(), entry, &resolved, holder).await?;
-            Ok(change_value(
-                &resolved.node,
-                json!({"path": resolved.path}),
-                &change,
-            ))
+            let changelog = log_file_change(env, "dir.remove", &resolved, reason.as_deref()).await;
+            let mut body = change_value(&resolved.node, json!({"path": resolved.path}), &change);
+            body["changelog"] = changelog;
+            Ok(body)
         }
 
         NodeCmd::FileRename {
@@ -1050,6 +1107,7 @@ pub async fn execute(
             node,
             from,
             to,
+            reason,
         } => {
             let from = file_target(env, &service, node.as_deref(), &from).await?;
             // The destination resolves on the node the source did.
@@ -1058,14 +1116,27 @@ pub async fn execute(
                 .inv
                 .get(&from.node)
                 .ok_or_else(|| anyhow!("node {} left the inventory", from.node))?;
-            let holder = write_holder(HolderTool::Cli, "file.rename", None);
+            let holder = write_holder(HolderTool::Cli, "file.rename", reason.as_deref());
             let change =
                 file_remove::rename_file(env.runner.as_ref(), entry, &from, &to, holder).await?;
-            Ok(change_value(
+            let changelog = env
+                .log(
+                    ChangeRecord {
+                        area: "files",
+                        op: "file.rename",
+                        node: &from.node,
+                        subject: &format!("{} -> {}", from.path, to.path),
+                    },
+                    reason.as_deref(),
+                )
+                .await;
+            let mut body = change_value(
                 &from.node,
                 json!({"from": from.path, "to": to.path}),
                 &change,
-            ))
+            );
+            body["changelog"] = changelog;
+            Ok(body)
         }
 
         NodeCmd::SecretList { service, node } => {
@@ -1198,6 +1269,7 @@ pub async fn execute(
             group,
             mode,
             props,
+            reason,
         } => {
             let props = parse_props(&props)?;
             let req = zfs_mutate::CreateRequest::parse(
@@ -1211,7 +1283,20 @@ pub async fn execute(
             let (_, mgr, node) =
                 dataset_target(env, &req.dataset.to_string(), node.as_deref()).await?;
             let out = mgr.create_dataset(&req).await?;
-            Ok(with_node(&node, &out))
+            let changelog = env
+                .log(
+                    ChangeRecord {
+                        area: "zfs",
+                        op: "dataset.create",
+                        node: &node,
+                        subject: &req.dataset.to_string(),
+                    },
+                    reason.as_deref(),
+                )
+                .await;
+            let mut body = with_node(&node, &out);
+            body["changelog"] = changelog;
+            Ok(body)
         }
 
         NodeCmd::DatasetSet {
@@ -1219,20 +1304,36 @@ pub async fn execute(
             prop,
             value,
             node,
+            reason,
             yes,
         } => {
             let dataset = zfs_mutate::parse_dataset(&dataset)?;
-            let (prop, value) = zfs_mutate::parse_set(&prop, &value)?;
+            let (prop, parsed) = zfs_mutate::parse_set(&prop, &value)?;
             let (_, mgr, node) = dataset_target(env, &dataset.to_string(), node.as_deref()).await?;
             confirmed(yes, &dataset.to_string(), confirm)?;
-            let out = mgr.set_property(&dataset, prop, value).await?;
-            Ok(with_node(&node, &out))
+            let out = mgr.set_property(&dataset, prop, parsed).await?;
+            // The raw value the caller gave, as the tool records it.
+            let changelog = env
+                .log(
+                    ChangeRecord {
+                        area: "zfs",
+                        op: "dataset.set",
+                        node: &node,
+                        subject: &format!("{dataset} {}={value}", out.prop),
+                    },
+                    reason.as_deref(),
+                )
+                .await;
+            let mut body = with_node(&node, &out);
+            body["changelog"] = changelog;
+            Ok(body)
         }
 
         NodeCmd::DatasetInherit {
             dataset,
             prop,
             node,
+            reason,
             yes,
         } => {
             let dataset = zfs_mutate::parse_dataset(&dataset)?;
@@ -1240,20 +1341,51 @@ pub async fn execute(
             let (_, mgr, node) = dataset_target(env, &dataset.to_string(), node.as_deref()).await?;
             confirmed(yes, &dataset.to_string(), confirm)?;
             let out = mgr.inherit_property(&dataset, prop).await?;
-            Ok(with_node(&node, &out))
+            let changelog = env
+                .log(
+                    ChangeRecord {
+                        area: "zfs",
+                        op: "dataset.inherit",
+                        node: &node,
+                        subject: &format!("{dataset} {}", out.prop),
+                    },
+                    reason.as_deref(),
+                )
+                .await;
+            let mut body = with_node(&node, &out);
+            body["changelog"] = changelog;
+            Ok(body)
         }
 
-        NodeCmd::DatasetShare { dataset, node } => {
+        NodeCmd::DatasetShare {
+            dataset,
+            node,
+            reason,
+        } => {
             let dataset = zfs_mutate::parse_dataset(&dataset)?;
             let (_, mgr, node) = dataset_target(env, &dataset.to_string(), node.as_deref()).await?;
             let out = mgr.share_dataset(&dataset).await?;
-            Ok(with_node(&node, &out))
+            let changelog = env
+                .log(
+                    ChangeRecord {
+                        area: "zfs",
+                        op: "dataset.share",
+                        node: &node,
+                        subject: &dataset.to_string(),
+                    },
+                    reason.as_deref(),
+                )
+                .await;
+            let mut body = with_node(&node, &out);
+            body["changelog"] = changelog;
+            Ok(body)
         }
 
         NodeCmd::DatasetRollback {
             snapshot,
             node,
             destroy_later,
+            reason,
             yes,
         } => {
             let snapshot = zfs_mutate::parse_snapshot(&snapshot)?;
@@ -1261,12 +1393,26 @@ pub async fn execute(
                 dataset_target(env, &snapshot.dataset().to_string(), node.as_deref()).await?;
             confirmed(yes, &snapshot.to_string(), confirm)?;
             let out = mgr.rollback_to(&snapshot, destroy_later).await?;
-            Ok(with_node(&node, &out))
+            let changelog = env
+                .log(
+                    ChangeRecord {
+                        area: "zfs",
+                        op: "dataset.rollback",
+                        node: &node,
+                        subject: &snapshot.to_string(),
+                    },
+                    reason.as_deref(),
+                )
+                .await;
+            let mut body = with_node(&node, &out);
+            body["changelog"] = changelog;
+            Ok(body)
         }
 
         NodeCmd::SnapshotDestroy {
             snapshot,
             node,
+            reason,
             yes,
         } => {
             let snapshot = zfs_mutate::parse_snapshot(&snapshot)?;
@@ -1274,7 +1420,23 @@ pub async fn execute(
                 dataset_target(env, &snapshot.dataset().to_string(), node.as_deref()).await?;
             confirmed(yes, &snapshot.to_string(), confirm)?;
             mgr.destroy_snapshot(&snapshot).await?;
-            Ok(json!({"node": node, "snapshot": snapshot.to_string(), "destroyed": true}))
+            let changelog = env
+                .log(
+                    ChangeRecord {
+                        area: "zfs",
+                        op: "snapshot.destroy",
+                        node: &node,
+                        subject: &snapshot.to_string(),
+                    },
+                    reason.as_deref(),
+                )
+                .await;
+            Ok(json!({
+                "node": node,
+                "snapshot": snapshot.to_string(),
+                "destroyed": true,
+                "changelog": changelog,
+            }))
         }
 
         NodeCmd::DockerImageLs { node } => {
@@ -1297,6 +1459,7 @@ pub async fn execute(
         NodeCmd::DockerImagePrune {
             node,
             unused_older_than_hours,
+            reason,
             yes,
         } => {
             let mode = node_ops::prune_mode(unused_older_than_hours)?;
@@ -1309,7 +1472,24 @@ pub async fn execute(
                 mode,
             )
             .await?;
-            Ok(with_node(&node, &out))
+            let subject = match unused_older_than_hours {
+                Some(h) => format!("unused images older than {h}h"),
+                None => "dangling images".to_string(),
+            };
+            let changelog = env
+                .log(
+                    ChangeRecord {
+                        area: "docker",
+                        op: "image.prune",
+                        node: &node,
+                        subject: &subject,
+                    },
+                    reason.as_deref(),
+                )
+                .await;
+            let mut body = with_node(&node, &out);
+            body["changelog"] = changelog;
+            Ok(body)
         }
 
         NodeCmd::DockerExec {
@@ -2918,7 +3098,179 @@ mod tests {
         assert!(h.calls_of(Method::FileRename).len() == 1);
     }
 
-    // ---- snapshots, against a canned helper ----------------------------------------
+    // ---- --reason and the changelog ---------------------------------------------
+
+    /// The result tried a changelog entry (the test state clone does not
+    /// exist, so it reports why it was not written).
+    fn assert_logged_attempt(out: &Value, what: &str) {
+        assert_eq!(out["changelog"]["logged"], false, "{what}: {out}");
+        assert!(out["changelog"].get("error").is_some(), "{what}: {out}");
+    }
+
+    fn assert_no_reason(out: &Value, what: &str) {
+        assert_eq!(out["changelog"]["reason"], "no reason", "{what}: {out}");
+    }
+
+    #[tokio::test]
+    async fn file_commands_carry_the_reason_to_the_lock_and_the_changelog() {
+        use hlctrl_core::priv_client::proto::fs_ops::{DirCreate, DirCreateResult, FileRename};
+        let (h, inv) = file_helper();
+        h.on::<FileRemove, _>(|_| {
+            Ok(Mutated {
+                before: Some(stat()),
+                after: None,
+            })
+        });
+        h.on::<DirRemove, _>(|_| {
+            Ok(Mutated {
+                before: Some(stat()),
+                after: None,
+            })
+        });
+        h.on::<FileRename, _>(|_| {
+            Ok(Mutated {
+                before: Some(stat()),
+                after: Some(stat()),
+            })
+        });
+        h.on::<DirCreate, _>(|p| {
+            Ok(DirCreateResult {
+                created: vec![p.path.rel.clone()],
+                before: None,
+                after: Some(stat()),
+            })
+        });
+        let cases: [(&str, &[&str]); 4] = [
+            (
+                "file.remove",
+                &["file-remove", "myapp", "--path", "a", "-y"],
+            ),
+            ("dir.create", &["dir-create", "myapp", "--path", "d"]),
+            ("dir.remove", &["dir-remove", "myapp", "--path", "d", "-y"]),
+            (
+                "file.rename",
+                &["file-rename", "myapp", "--from", "a", "--to", "b"],
+            ),
+        ];
+        for (op, args) in cases {
+            let out = run_file_cmd(&h, &inv, args, &never_asked).await.unwrap();
+            assert_no_reason(&out, op);
+            let mut with = args.to_vec();
+            with.extend(["--reason", "because"]);
+            let out = run_file_cmd(&h, &inv, &with, &never_asked).await.unwrap();
+            assert_logged_attempt(&out, op);
+        }
+        let sessions = h.sessions();
+        assert_eq!(sessions.len(), 8);
+        for (i, (op, _)) in cases.iter().enumerate() {
+            assert_eq!(sessions[2 * i].params.holder.op, *op);
+            assert_eq!(sessions[2 * i].params.holder.reason, None);
+            assert_eq!(
+                sessions[2 * i + 1].params.holder.reason.as_deref(),
+                Some("because"),
+                "{op}"
+            );
+        }
+
+        // A directory that was already there changed nothing: no attempt.
+        h.on::<DirCreate, _>(|_| {
+            Ok(DirCreateResult {
+                created: vec![],
+                before: Some(stat()),
+                after: Some(stat()),
+            })
+        });
+        let out = run_file_cmd(
+            &h,
+            &inv,
+            &["dir-create", "myapp", "--path", "d", "--reason", "because"],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["created"], false);
+        assert!(out["changelog"].is_null(), "{out}");
+    }
+
+    #[tokio::test]
+    async fn zfs_and_docker_changes_log_only_with_a_reason() {
+        use hlctrl_core::priv_client::proto::zfs_ops::{ZfsShare, ZfsShareResult};
+        let h = zfs_helper();
+        let v = |s: &str| PropValue {
+            value: s.into(),
+            source: "local".into(),
+        };
+        h.on::<ZfsCreate, _>(|p| {
+            Ok(ZfsCreateResult {
+                dataset: p.dataset.clone(),
+                mountpoint: None,
+                after: None,
+                warnings: vec![],
+            })
+        });
+        h.on::<ZfsSet, _>(move |_| {
+            Ok(PropChangeResult {
+                prop: SetProp::parse("atime").unwrap(),
+                before: v("on"),
+                after: v("off"),
+            })
+        });
+        h.on::<ZfsInherit, _>(move |_| {
+            Ok(PropChangeResult {
+                prop: SetProp::parse("atime").unwrap(),
+                before: PropValue {
+                    value: "off".into(),
+                    source: "local".into(),
+                },
+                after: PropValue {
+                    value: "on".into(),
+                    source: "default".into(),
+                },
+            })
+        });
+        h.on::<ZfsShare, _>(|_| {
+            Ok(ZfsShareResult {
+                sharenfs: "on".into(),
+            })
+        });
+        h.on::<ZfsSnapshots, _>(|_| {
+            Ok(ZfsSnapshotsResult {
+                snapshots: vec![row("pool/app@pre-a", 1)],
+                hidden: 0,
+            })
+        });
+        h.on::<ZfsRollback, _>(|p| {
+            Ok(ZfsRollbackResult {
+                rolled_back_to: p.snapshot.clone(),
+                destroyed: vec![],
+            })
+        });
+        h.on::<ZfsDestroySnapshot, _>(|_| Ok(Default::default()));
+        h.on::<DockerImagePrune, _>(|_| {
+            Ok(ImagePruneResult {
+                deleted: vec![],
+                untagged: vec![],
+                space_reclaimed: "0B".into(),
+            })
+        });
+        let cases: [&[&str]; 7] = [
+            &["dataset-create", "pool/new"],
+            &["dataset-set", "pool/app", "atime", "off", "-y"],
+            &["dataset-inherit", "pool/app", "atime", "-y"],
+            &["dataset-share", "pool/app"],
+            &["dataset-rollback", "pool/app@pre-a", "-y"],
+            &["snapshot-destroy", "pool/app@pre-a", "-y"],
+            &["docker-image-prune", "charlie", "-y"],
+        ];
+        for args in cases {
+            let out = run_cmd(&h, args, &never_asked).await.unwrap();
+            assert_no_reason(&out, args[0]);
+            let mut with = args.to_vec();
+            with.extend(["--reason", "because"]);
+            let out = run_cmd(&h, &with, &never_asked).await.unwrap();
+            assert_logged_attempt(&out, args[0]);
+        }
+    }
 
     #[tokio::test]
     async fn snapshot_list_prints_the_listing_for_the_node_with_holds() {
