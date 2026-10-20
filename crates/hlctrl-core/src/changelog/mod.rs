@@ -338,6 +338,62 @@ async fn land_entry(
 }
 
 // ---------------------------------------------------------------------------
+// log_change
+// ---------------------------------------------------------------------------
+
+/// Record a change to `subject` (a file path, a dataset) on `node` in the
+/// changelog under the `area` and `op` tags, when a reason was given: the
+/// entry both ingress paths write for a tool's `reason`.
+///
+/// Returns `{"logged": true, "file"}`; `{"logged": false, "reason": "no
+/// reason"}` for a missing or blank reason; `{"logged": false, "error"}` when
+/// the entry could not be written. **Never fails the change it records**: the
+/// change already happened, and reporting a failure would invite a retry that
+/// changes twice.
+///
+/// `guard` is the lock serialising this clone's `git pull` against the
+/// changelog push (see [`changelog_add`]); a caller with no concurrent pull
+/// passes a fresh one. The inventory is loaded under it, so an entry is
+/// validated against the nodes the clone currently lists.
+#[allow(clippy::too_many_arguments)]
+pub async fn log_change(
+    cfg: &Config,
+    git: &GitRepo,
+    guard: &tokio::sync::RwLock<()>,
+    area: &str,
+    op: &str,
+    node: &str,
+    subject: &str,
+    reason: Option<&str>,
+) -> serde_json::Value {
+    use serde_json::json;
+
+    let Some(reason) = reason.filter(|r| !r.trim().is_empty()) else {
+        return json!({"logged": false, "reason": "no reason"});
+    };
+    let _guard = guard.write().await;
+    let inv = match Inventory::load(&cfg.inventory_path()) {
+        Ok(i) => i,
+        Err(e) => return json!({"logged": false, "error": e.to_string()}),
+    };
+    let params = ChangelogAddParams {
+        summary: reason.to_string(),
+        nodes: vec![node.to_string()],
+        tags: vec![area.to_string(), op.to_string()],
+        issues: vec![],
+        body: Some(format!("`{subject}`")),
+        date: None,
+    };
+    match changelog_add(cfg, &inv, git, params).await {
+        Ok(r) => json!({"logged": true, "file": r.file}),
+        Err(e) => {
+            tracing::warn!("changelog: add failed: {e}");
+            json!({"logged": false, "error": e.to_string()})
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // changelog_list
 // ---------------------------------------------------------------------------
 
@@ -597,6 +653,46 @@ mod tests {
     use super::slug;
     use super::*;
     use tempfile::TempDir;
+
+    // ── log_change ───────────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn log_change_without_a_reason_logs_nothing_and_a_failure_does_not_raise() {
+        let cfg = Config::with_state_root("/nonexistent");
+        let git = GitRepo::new(&cfg.state_root);
+        let guard = tokio::sync::RwLock::new(());
+        for reason in [None, Some(""), Some("  \n")] {
+            let v = log_change(
+                &cfg,
+                &git,
+                &guard,
+                "files",
+                "file.edit",
+                "charlie",
+                "/p",
+                reason,
+            )
+            .await;
+            assert_eq!(
+                v,
+                serde_json::json!({"logged": false, "reason": "no reason"})
+            );
+        }
+        // A reason with nowhere to record it is reported, never an error.
+        let v = log_change(
+            &cfg,
+            &git,
+            &guard,
+            "files",
+            "file.edit",
+            "charlie",
+            "/p",
+            Some("why"),
+        )
+        .await;
+        assert_eq!(v["logged"], false);
+        assert!(v.get("error").is_some(), "{v}");
+    }
 
     // ── Inventory fixture ────────────────────────────────────────────────────
 

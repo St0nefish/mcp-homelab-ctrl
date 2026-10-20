@@ -106,13 +106,11 @@ use hlctrl_core::{
     compose_read::ComposeTarget,
     config::Config,
     files::{
-        apply::{FileEdit, HolderTool, Precondition, write_holder},
+        apply::{FileEdit, HolderTool, write_holder},
         attrs::{AttrRequest, AttrWarning},
-        edit::{Edit, unified_diff},
-        redact,
+        edit::Edit,
         secrets::{EnvKey, SecretWrite, check_secret_name, validate_secret_set_target},
         target::{FileSelector, dir_selector},
-        validate::{kind_for, validate_local},
     },
     fs::{
         destroy::{DestroyError, DestroyOptions, HoldRef},
@@ -349,102 +347,8 @@ impl HomelabServer {
         self
     }
 
-    /// Validate, lock, snapshot, write, and log — the shared tail of every
-    /// content-writing file tool.
-    ///
-    /// The order is §11.11 item 1 of `docs/decisions/node-privileged-helper.md`
-    /// ([`write_file`]), and each step exists because the one before it can
-    /// fail cheaply: content is validated before anything on the node is
-    /// touched, the project lock is held across snapshot and write so a deploy
-    /// cannot interleave with them, the snapshot is taken before the write so
-    /// there is a rollback point, and the write is compare-and-swap on
-    /// `before` (or on the file's absence), in place, keeping the file's
-    /// owner, group and mode except where `attrs` changes them. The changelog
-    /// is written after the session closes.
-    #[allow(clippy::too_many_arguments)]
-    async fn write_validated(
-        &self,
-        inv: &Inventory,
-        resolved: &authz::Authorized<ResolvedFile>,
-        before: &str,
-        after: &str,
-        attrs: &AttrRequest,
-        reason: Option<String>,
-        op: &str,
-    ) -> Json<ToolOutput> {
-        // ---- validate the candidate, never the file ----
-        //
-        // A parser's or `docker compose config`'s message can quote the
-        // content it choked on, so for a redacted file only the fact of the
-        // failure is reported.
-        let redacted = resolved.redaction.as_ref();
-        let withhold = |e: HlError| match (redacted, e) {
-            (Some(_), HlError::ValidationFailed { .. }) => HlError::ValidationFailed {
-                message: format!(
-                    "{} failed validation; details withheld because the file is redacted",
-                    resolved.path
-                ),
-            },
-            (_, e) => e,
-        };
-        if let Err(e) = validate_local(kind_for(&resolved.path), after) {
-            return Json(ToolOutput::err(&withhold(e)));
-        }
-
-        // ---- the session: lock, snapshot, re-validate, write ----
-        let expect = if resolved.exists {
-            Precondition::Content(before)
-        } else {
-            Precondition::Absent
-        };
-        let holder = write_holder(HolderTool::Mcp, op, reason.as_deref());
-        let written = match self
-            .write_file_of(inv, resolved, expect, after, attrs, holder)
-            .await
-        {
-            Ok(w) => w,
-            Err(e) => return Json(ToolOutput::err(&withhold(e))),
-        };
-        let (snapshot, committed) = (written.snapshot, written.commit);
-
-        let changelog = self
-            .log_file_change(op, &resolved.node, &resolved.path, &reason)
-            .await;
-
-        // A redacted file's diff is between the two masked renderings; when
-        // either cannot be masked there is no diff at all, never a raw one.
-        let diff = match redacted {
-            None => json!(unified_diff(&resolved.path, before, after)),
-            Some(spec) => match (
-                redact::masked(&resolved.path, before, spec),
-                redact::masked(&resolved.path, after, spec),
-            ) {
-                (Ok(b), Ok(a)) => json!(unified_diff(&resolved.path, &b, &a)),
-                _ => Value::Null,
-            },
-        };
-
-        // For a redacted file, the token and masked size a read would give:
-        // the real hash and size would test a guessed secret.
-        let (sha256, size) = match hlctrl_core::files::read::served_digest(resolved, after) {
-            Ok(d) => d,
-            Err(e) => return Json(ToolOutput::err(&e)),
-        };
-        Json(ToolOutput::ok(json!({
-            "node": resolved.node,
-            "path": resolved.path,
-            "diff": diff,
-            "sha256": sha256,
-            "size": size,
-            "created": committed.created,
-            "attrs": committed.attrs,
-            "attr_warnings": attr_warnings_json(&committed.warnings),
-            "snapshot": snapshot,
-            "changelog": changelog,
-        })))
-    }
-
-    /// Record a file change in the changelog when a reason was given.
+    /// Record a file change in the changelog when a reason was given
+    /// ([`hlctrl_core::changelog::log_change`]).
     ///
     /// A changelog failure never fails the write: the change already happened,
     /// and reporting it as a failure would invite a retry that writes twice.
@@ -471,30 +375,17 @@ impl HomelabServer {
         subject: &str,
         reason: &Option<String>,
     ) -> Value {
-        let Some(reason) = reason.as_deref().filter(|r| !r.trim().is_empty()) else {
-            return json!({"logged": false, "reason": "no reason"});
-        };
-        let _guard = self.state_guard.write().await;
-        let inv = match Inventory::load(&self.cfg.inventory_path()) {
-            Ok(i) => i,
-            Err(e) => return json!({"logged": false, "error": e.to_string()}),
-        };
-        let git = self.state_git();
-        let params = ChangelogAddParams {
-            summary: reason.to_string(),
-            nodes: vec![node.to_string()],
-            tags: vec![area.to_string(), op.to_string()],
-            issues: vec![],
-            body: Some(format!("`{subject}`")),
-            date: None,
-        };
-        match changelog_add(&self.cfg, &inv, &git, params).await {
-            Ok(r) => json!({"logged": true, "file": r.file}),
-            Err(e) => {
-                warn!("changelog: add failed: {e}");
-                json!({"logged": false, "error": e.to_string()})
-            }
-        }
+        hlctrl_core::changelog::log_change(
+            &self.cfg,
+            &self.state_git(),
+            &self.state_guard,
+            area,
+            op,
+            node,
+            subject,
+            reason.as_deref(),
+        )
+        .await
     }
 
     /// The principal of the tool call being served, which `call_tool` scopes
@@ -552,12 +443,7 @@ impl HomelabServer {
 /// after the content was written — the attributes it concerned, and its error
 /// in the [`err_json`] envelope.
 fn attr_warnings_json(warnings: &[AttrWarning]) -> Value {
-    Value::Array(
-        warnings
-            .iter()
-            .map(|w| json!({ "attrs": w.attrs, "error": err_json(&w.error) }))
-            .collect(),
-    )
+    hlctrl_core::files::change::attr_warnings_value(warnings)
 }
 
 /// The body of a completed remove or rename: `node`, the `subject` fields
@@ -2232,26 +2118,18 @@ impl HomelabServer {
         }
         // A redacted file is edited as it was read — masked — and secrets
         // cannot be touched by an edit; see `apply_edits_redacted`.
-        let prepared = match self.prepare_edit_of(&resolved, &p.read_sha256, &edit).await {
-            Ok(r) => r,
+        let holder = write_holder(HolderTool::Mcp, "file.edit", p.reason.as_deref());
+        let change = match self
+            .edit_file_of(&inv, &resolved, &p.read_sha256, &edit, &attrs, holder)
+            .await
+        {
+            Ok(c) => c,
             Err(e) => return Json(ToolOutput::err(&e)),
         };
-
-        let Json(ToolOutput(mut out)) = self
-            .write_validated(
-                &inv,
-                &resolved,
-                &prepared.before,
-                &prepared.after,
-                &attrs,
-                p.reason,
-                "file.edit",
-            )
+        let changelog = self
+            .log_file_change("file.edit", &resolved.node, &resolved.path, &p.reason)
             .await;
-        if out.get("error").is_none() {
-            out["replacements"] = json!(prepared.replacements);
-        }
-        Json(ToolOutput(out))
+        Json(ToolOutput::ok(change.to_edit_value(changelog)))
     }
 
     #[tool(
@@ -2296,58 +2174,27 @@ impl HomelabServer {
         if let Err(e) = self.authorize_attrs(&principal, &resolved, &attrs) {
             return Json(ToolOutput::err(&e));
         }
-        // A whole-file write of a redacted file would have to carry every
-        // secret the agent was never shown; refuse it outright.
-        if resolved.redaction.is_some() {
-            return Json(ToolOutput::err(&HlError::Denied {
-                data: Default::default(),
-                message: format!(
-                    "{} is a redacted file and cannot be written whole; change its \
-                     configuration with homelab_file_edit and its secrets with \
-                     homelab_secret_set",
-                    resolved.path
-                ),
-            }));
-        }
-
-        // A hash is required for an existing file and rejected for a new one:
-        // the two cases are different intentions, and silently accepting the
-        // wrong one is how an overwrite gets mistaken for a create.
-        let before = if resolved.exists {
-            let Some(expected) = p.read_sha256.as_deref() else {
-                return Json(ToolOutput::err(&HlError::InvalidInput {
-                    message: format!(
-                        "{} exists — supply read_sha256 from your last read to overwrite it",
-                        resolved.path
-                    ),
-                }));
-            };
-            match self.read_fresh_of(&resolved, expected).await {
-                Ok(before) => before,
-                Err(e) => return Json(ToolOutput::err(&e)),
-            }
-        } else {
-            if p.read_sha256.is_some() {
-                return Json(ToolOutput::err(&HlError::InvalidInput {
-                    message: format!(
-                        "{} does not exist — omit read_sha256 when creating a file",
-                        resolved.path
-                    ),
-                }));
-            }
-            String::new()
+        // A redacted file is refused, and a read hash is required exactly
+        // when the file exists; see `hlctrl_core::files::change::write_whole`.
+        let holder = write_holder(HolderTool::Mcp, "file.write", p.reason.as_deref());
+        let change = match self
+            .write_whole_of(
+                &inv,
+                &resolved,
+                p.read_sha256.as_deref(),
+                &p.content,
+                &attrs,
+                holder,
+            )
+            .await
+        {
+            Ok(c) => c,
+            Err(e) => return Json(ToolOutput::err(&e)),
         };
-
-        self.write_validated(
-            &inv,
-            &resolved,
-            &before,
-            &p.content,
-            &attrs,
-            p.reason,
-            "file.write",
-        )
-        .await
+        let changelog = self
+            .log_file_change("file.write", &resolved.node, &resolved.path, &p.reason)
+            .await;
+        Json(ToolOutput::ok(change.to_value(changelog)))
     }
 
     #[tool(
@@ -2367,10 +2214,8 @@ impl HomelabServer {
                 Ok(a) => a,
                 Err(e) => return Json(ToolOutput::err(&e)),
             };
-        if attrs.is_empty() {
-            return Json(ToolOutput::err(&HlError::InvalidInput {
-                message: "supply at least one of owner, group or mode".to_string(),
-            }));
+        if let Err(e) = hlctrl_core::files::change::require_attrs(&attrs) {
+            return Json(ToolOutput::err(&e));
         }
 
         let (_, resolved) = match self
@@ -2388,29 +2233,15 @@ impl HomelabServer {
             Ok(t) => t,
             Err(e) => return Json(ToolOutput::err(&e)),
         };
-        if !resolved.exists {
-            return Json(ToolOutput::err(&HlError::NotFound {
-                data: Default::default(),
-                message: format!("{} does not exist", resolved.path),
-            }));
-        }
-
-        let meta = match self.set_attrs_of(&resolved, &attrs).await {
-            Ok(m) => m,
+        let change = match self.change_attrs_of(&resolved, &attrs).await {
+            Ok(c) => c,
             Err(e) => return Json(ToolOutput::err(&e)),
         };
 
         let changelog = self
             .log_file_change("file.attrs", &resolved.node, &resolved.path, &p.reason)
             .await;
-        Json(ToolOutput::ok(json!({
-            "node": resolved.node,
-            "path": resolved.path,
-            "owner": meta.owner,
-            "group": meta.group,
-            "mode": meta.mode,
-            "changelog": changelog,
-        })))
+        Json(ToolOutput::ok(change.to_value(changelog)))
     }
 
     #[tool(
@@ -4025,17 +3856,13 @@ fn file_selector(
     path: Option<String>,
     target: Option<FileTargetParam>,
 ) -> hlctrl_core::Result<FileSelector> {
-    match (path, target) {
-        (Some(_), Some(_)) => Err(HlError::InvalidInput {
-            message: "supply either path or target, not both".to_string(),
+    hlctrl_core::files::change::file_selector(
+        path,
+        target.map(|t| match t {
+            FileTargetParam::Compose => hlctrl_core::files::change::FileTarget::Compose,
+            FileTargetParam::Env => hlctrl_core::files::change::FileTarget::Env,
         }),
-        (None, None) => Err(HlError::InvalidInput {
-            message: "supply a path, or target 'compose' or 'env'".to_string(),
-        }),
-        (Some(p), None) => Ok(FileSelector::Relative(p)),
-        (None, Some(FileTargetParam::Compose)) => Ok(FileSelector::Compose),
-        (None, Some(FileTargetParam::Env)) => Ok(FileSelector::Env),
-    }
+    )
 }
 
 /// The [`FileEdit`] a `homelab_file_edit` call asks for: its `edits` or its
@@ -4044,14 +3871,8 @@ fn file_edit(
     edits: Option<Vec<EditParam>>,
     content: Option<String>,
 ) -> hlctrl_core::Result<FileEdit> {
-    match (edits, content) {
-        (Some(_), Some(_)) => Err(HlError::InvalidInput {
-            message: "supply either edits or content, not both".to_string(),
-        }),
-        (None, None) => Err(HlError::InvalidInput {
-            message: "supply edits (search/replace pairs) or content (the whole file)".to_string(),
-        }),
-        (Some(edits), None) => Ok(FileEdit::Replace(
+    hlctrl_core::files::change::file_edit(
+        edits.map(|edits| {
             edits
                 .into_iter()
                 .map(|e| Edit {
@@ -4059,10 +3880,10 @@ fn file_edit(
                     new: e.new,
                     replace_all: e.replace_all,
                 })
-                .collect(),
-        )),
-        (None, Some(content)) => Ok(FileEdit::Overwrite(content)),
-    }
+                .collect()
+        }),
+        content,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -5333,6 +5154,9 @@ mod tests {
             "read_fresh",
             "write_file",
             "set_attrs",
+            "edit_file",
+            "write_whole",
+            "change_attrs",
             "remove_file",
             "remove_dir",
             "rename_file",

@@ -25,6 +25,9 @@
 //!   then, inside the project's lock session, snapshot and write in place
 //!   under compare-and-swap, keeping ownership and mode unless explicitly
 //!   changed.
+//! - `change` — the file tools' shared implementation for the CLI and the MCP
+//!   server: argument rules, the validate-write-diff sequence, and the
+//!   response bodies.
 //! - `attrs` — validated owner, group and mode: the only values a file tool
 //!   sends the helper.
 //! - `validate` — format checks run against candidate content before it is
@@ -38,6 +41,7 @@
 
 pub mod apply;
 pub mod attrs;
+pub mod change;
 pub mod edit;
 pub mod list;
 pub mod model;

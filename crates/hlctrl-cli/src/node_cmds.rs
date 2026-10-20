@@ -1,6 +1,6 @@
 //! The node-helper commands that change or inspect what is under a service's
 //! directory, a ZFS dataset, docker's images or the helper's locks:
-//! `file-remove`, `dir-create`, `dir-remove`, `file-rename`, `dataset-create`,
+//! `file-edit`, `file-write`, `file-attrs`, `file-remove`, `dir-create`, `dir-remove`, `file-rename`, `dataset-create`,
 //! `dataset-set`, `dataset-inherit`, `dataset-share`, `dataset-rollback`,
 //! `snapshot-destroy`, `docker-image-ls`, `docker-df`, `docker-image-prune`
 //! and `lock-status`.
@@ -16,6 +16,12 @@
 //! (`dataset-set`, `dataset-inherit`: a reservation can starve other
 //! datasets, a user property can switch other tooling off) need the target
 //! retyped, or `--yes`.
+//!
+//! `file-edit`, `file-write` and `file-attrs` run `hlctrl_core::files::change`,
+//! the implementation behind the MCP tools of the same names, and take
+//! `--reason`, which both holds the lock under that reason and writes the
+//! changelog entry the tools write; without it no entry is written. The
+//! content arguments are taken byte for byte (`--content-file -` is stdin).
 //!
 //! With `-o json` a failure is printed as the same JSON envelope the MCP
 //! tools answer with ([`error_json`]), so its code, `kind`, `data.reason`
@@ -34,20 +40,169 @@ use hlctrl_core::config::Config;
 use hlctrl_core::error::envelope;
 use hlctrl_core::files::apply::{HolderTool, write_holder};
 use hlctrl_core::files::attrs::AttrRequest;
+use hlctrl_core::files::change::{self, FileTarget};
+use hlctrl_core::files::edit::Edit;
 use hlctrl_core::files::remove as file_remove;
 use hlctrl_core::files::target::{FileSelector, ResolvedFile, resolve_file};
 use hlctrl_core::fs::guard::Operation;
 use hlctrl_core::fs::{resolve, zfs_mutate};
-use hlctrl_core::inventory::Inventory;
+use hlctrl_core::git::GitRepo;
+use hlctrl_core::inventory::{Inventory, NodeEntry};
 use hlctrl_core::line::strip_line_ending;
 use hlctrl_core::node_ops;
 use hlctrl_core::ssh::SshRunner;
 
 use crate::{OutputFormat, emit};
 
+/// `--target` values for `file-edit`: well-known files a caller can name
+/// without knowing their real path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum FileTargetArg {
+    Compose,
+    Env,
+}
+
+impl From<FileTargetArg> for FileTarget {
+    fn from(t: FileTargetArg) -> Self {
+        match t {
+            FileTargetArg::Compose => FileTarget::Compose,
+            FileTargetArg::Env => FileTarget::Env,
+        }
+    }
+}
+
+/// One search/replace pair of an `--edits-file`: the MCP tool's `edits`
+/// element.
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EditArg {
+    old: String,
+    new: String,
+    #[serde(default)]
+    replace_all: bool,
+}
+
 /// The node-helper commands.
 #[derive(Debug, Subcommand)]
 pub enum NodeCmd {
+    /// Edit an existing file under a service's directory, keeping its owner,
+    /// group and mode unless `--owner`/`--group`/`--mode` are given.
+    ///
+    /// Either `--edits-file` (a JSON array of `{"old", "new", "replace_all"}`
+    /// pairs, each `old` occurring exactly once unless `replace_all`; `-`
+    /// reads it from stdin) or `--content`/`--content-file` (the whole new
+    /// file; `-` reads stdin). Requires the sha256 from your last `file-read`.
+    /// In a redacted file `old` is matched against the masked text, an edit
+    /// may not touch a `<redacted>` value, and whole content and `replace_all`
+    /// are refused. Takes the project lock and a `pre-` snapshot first.
+    /// `--reason` is recorded in the changelog.
+    #[command(name = "file-edit")]
+    FileEdit {
+        /// Service name.
+        service: String,
+        /// Limit to a single node.
+        #[arg(long)]
+        node: Option<String>,
+        /// File relative to the service directory (or use `--target`).
+        #[arg(long)]
+        path: Option<String>,
+        /// `compose` or `env` instead of a path.
+        #[arg(long, value_enum)]
+        target: Option<FileTargetArg>,
+        /// JSON file holding the replacements (`-` for stdin).
+        #[arg(long, value_name = "FILE")]
+        edits_file: Option<String>,
+        /// The complete new contents, instead of replacements.
+        #[arg(long)]
+        content: Option<String>,
+        /// Read the complete new contents from this file (`-` for stdin).
+        #[arg(long, value_name = "FILE")]
+        content_file: Option<String>,
+        /// The sha256 `file-read` served for the content this edit is based on.
+        #[arg(long)]
+        read_sha256: String,
+        /// New owner: a user name or a numeric uid.
+        #[arg(long)]
+        owner: Option<String>,
+        /// New group: a group name or a numeric gid.
+        #[arg(long)]
+        group: Option<String>,
+        /// New mode, three or four octal digits, at most 0777.
+        #[arg(long)]
+        mode: Option<String>,
+        /// Why; recorded in the changelog.
+        #[arg(long)]
+        reason: Option<String>,
+    },
+
+    /// Write a file under a service's directory in full, creating it if
+    /// needed.
+    ///
+    /// `--read-sha256` (from `file-read`) is required when the file exists
+    /// and refused when it does not. Refused for a redacted file (use
+    /// `file-edit`). Takes the project lock and a `pre-` snapshot first.
+    /// `--reason` is recorded in the changelog.
+    #[command(name = "file-write")]
+    FileWrite {
+        /// Service name.
+        service: String,
+        /// Limit to a single node.
+        #[arg(long)]
+        node: Option<String>,
+        /// File relative to the service directory.
+        #[arg(long)]
+        path: String,
+        /// The complete new contents.
+        #[arg(long)]
+        content: Option<String>,
+        /// Read the complete new contents from this file (`-` for stdin).
+        #[arg(long, value_name = "FILE")]
+        content_file: Option<String>,
+        /// The sha256 from your last read; only for a file that exists.
+        #[arg(long)]
+        read_sha256: Option<String>,
+        /// Owner: a user name or a numeric uid [default: the parent's for a
+        /// new file, unchanged for an existing one].
+        #[arg(long)]
+        owner: Option<String>,
+        /// Group: a group name or a numeric gid [default: as `--owner`].
+        #[arg(long)]
+        group: Option<String>,
+        /// Mode, three or four octal digits, at most 2777 [default: as
+        /// `--owner`].
+        #[arg(long)]
+        mode: Option<String>,
+        /// Why; recorded in the changelog.
+        #[arg(long)]
+        reason: Option<String>,
+    },
+
+    /// Change the owner, group or mode of an existing file under a service's
+    /// directory. At least one of them is required.
+    #[command(name = "file-attrs")]
+    FileAttrs {
+        /// Service name.
+        service: String,
+        /// Limit to a single node.
+        #[arg(long)]
+        node: Option<String>,
+        /// File relative to the service directory.
+        #[arg(long)]
+        path: String,
+        /// New owner: a user name or a numeric uid.
+        #[arg(long)]
+        owner: Option<String>,
+        /// New group: a group name or a numeric gid.
+        #[arg(long)]
+        group: Option<String>,
+        /// New mode, three or four octal digits, at most 2777.
+        #[arg(long)]
+        mode: Option<String>,
+        /// Why; recorded in the changelog.
+        #[arg(long)]
+        reason: Option<String>,
+    },
+
     /// Remove a regular file under a service's directory. IRREVERSIBLE except
     /// through the pre-removal snapshot it prints.
     ///
@@ -344,6 +499,91 @@ pub async fn execute(
     confirm: &dyn Fn(&str) -> Result<()>,
 ) -> Result<Value> {
     match cmd {
+        NodeCmd::FileEdit {
+            service,
+            node,
+            path,
+            target,
+            edits_file,
+            content,
+            content_file,
+            read_sha256,
+            owner,
+            group,
+            mode,
+            reason,
+        } => {
+            let selector = change::file_selector(path, target.map(FileTarget::from))?;
+            let content = text_arg("content", content, content_file)?;
+            let edits = edits_file.as_deref().map(read_edits).transpose()?;
+            let edit = change::file_edit(edits, content)?;
+            let attrs = AttrRequest::parse(owner.as_deref(), group.as_deref(), mode.as_deref())?;
+            let resolved = file_selected(env, &service, node.as_deref(), &selector).await?;
+            let entry = node_entry(env, &resolved)?;
+            let holder = write_holder(HolderTool::Cli, "file.edit", reason.as_deref());
+            let changed = change::edit_file(
+                env.runner.as_ref(),
+                entry,
+                &resolved,
+                &read_sha256,
+                &edit,
+                &attrs,
+                holder,
+            )
+            .await?;
+            let changelog = log_file_change(env, "file.edit", &resolved, reason.as_deref()).await;
+            Ok(changed.to_edit_value(changelog))
+        }
+
+        NodeCmd::FileWrite {
+            service,
+            node,
+            path,
+            content,
+            content_file,
+            read_sha256,
+            owner,
+            group,
+            mode,
+            reason,
+        } => {
+            let content = text_arg("content", content, content_file)?
+                .ok_or_else(|| anyhow!("supply --content or --content-file"))?;
+            let attrs = AttrRequest::parse(owner.as_deref(), group.as_deref(), mode.as_deref())?;
+            let resolved = file_target(env, &service, node.as_deref(), &path).await?;
+            let entry = node_entry(env, &resolved)?;
+            let holder = write_holder(HolderTool::Cli, "file.write", reason.as_deref());
+            let changed = change::write_whole(
+                env.runner.as_ref(),
+                entry,
+                &resolved,
+                read_sha256.as_deref(),
+                &content,
+                &attrs,
+                holder,
+            )
+            .await?;
+            let changelog = log_file_change(env, "file.write", &resolved, reason.as_deref()).await;
+            Ok(changed.to_value(changelog))
+        }
+
+        NodeCmd::FileAttrs {
+            service,
+            node,
+            path,
+            owner,
+            group,
+            mode,
+            reason,
+        } => {
+            let attrs = AttrRequest::parse(owner.as_deref(), group.as_deref(), mode.as_deref())?;
+            change::require_attrs(&attrs)?;
+            let resolved = file_target(env, &service, node.as_deref(), &path).await?;
+            let changed = change::change_attrs(env.runner.as_ref(), &resolved, &attrs).await?;
+            let changelog = log_file_change(env, "file.attrs", &resolved, reason.as_deref()).await;
+            Ok(changed.to_value(changelog))
+        }
+
         NodeCmd::FileRemove {
             service,
             node,
@@ -586,16 +826,96 @@ async fn file_target(
     node: Option<&str>,
     rel: &str,
 ) -> Result<ResolvedFile> {
+    file_selected(env, service, node, &FileSelector::Relative(rel.to_string())).await
+}
+
+/// [`file_target`] for any [`FileSelector`] (a path, or `compose` / `env`).
+async fn file_selected(
+    env: &Env<'_>,
+    service: &str,
+    node: Option<&str>,
+    selector: &FileSelector,
+) -> Result<ResolvedFile> {
     Ok(resolve_file(
         env.runner.as_ref(),
         env.inv,
         env.cfg,
         service,
         node,
-        &FileSelector::Relative(rel.to_string()),
+        selector,
         Operation::Mutate,
     )
     .await?)
+}
+
+/// The inventory entry of the node `resolved` is on.
+fn node_entry<'a>(env: &'a Env<'_>, resolved: &ResolvedFile) -> Result<&'a NodeEntry> {
+    env.inv
+        .get(&resolved.node)
+        .ok_or_else(|| anyhow!("node {} left the inventory", resolved.node))
+}
+
+/// The changelog outcome of a file change: the entry the MCP tools write for
+/// the same `reason` ([`hlctrl_core::changelog::log_change`]), or
+/// `{"logged": false}` when none was given. Never fails the change.
+async fn log_file_change(
+    env: &Env<'_>,
+    op: &str,
+    resolved: &ResolvedFile,
+    reason: Option<&str>,
+) -> Value {
+    hlctrl_core::changelog::log_change(
+        env.cfg,
+        &GitRepo::new(&env.cfg.state_root),
+        &tokio::sync::RwLock::new(()),
+        "files",
+        op,
+        &resolved.node,
+        &resolved.path,
+        reason,
+    )
+    .await
+}
+
+/// A text argument given inline (`--content`) or from a file (`--content-file`,
+/// `-` for stdin), byte for byte: the file's own line endings and trailing
+/// whitespace are the content. `None` when neither was given.
+fn text_arg(name: &str, inline: Option<String>, file: Option<String>) -> Result<Option<String>> {
+    match (inline, file) {
+        (Some(_), Some(_)) => bail!("supply either --{name} or --{name}-file, not both"),
+        (Some(s), None) => Ok(Some(s)),
+        (None, Some(f)) => Ok(Some(read_file_or_stdin(&f, name)?)),
+        (None, None) => Ok(None),
+    }
+}
+
+/// The text of `path`, or of stdin for `-`.
+fn read_file_or_stdin(path: &str, what: &str) -> Result<String> {
+    if path == "-" {
+        let mut s = String::new();
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut s)
+            .with_context(|| format!("reading {what} from stdin"))?;
+        Ok(s)
+    } else {
+        std::fs::read_to_string(path).with_context(|| format!("reading {what} from {path}"))
+    }
+}
+
+/// The replacements of an `--edits-file`: a JSON array of `{old, new,
+/// replace_all?}`.
+fn read_edits(path: &str) -> Result<Vec<Edit>> {
+    let text = read_file_or_stdin(path, "edits")?;
+    let args: Vec<EditArg> = serde_json::from_str(&text).with_context(|| {
+        format!("--edits-file {path}: expected a JSON array of {{old, new}} pairs")
+    })?;
+    Ok(args
+        .into_iter()
+        .map(|e| Edit {
+            old: e.old,
+            new: e.new,
+            replace_all: e.replace_all,
+        })
+        .collect())
 }
 
 async fn dataset_target(
@@ -725,6 +1045,41 @@ mod tests {
     #[test]
     fn every_command_parses() {
         for args in [
+            &[
+                "file-edit",
+                "myapp",
+                "--target",
+                "compose",
+                "--edits-file",
+                "-",
+                "--read-sha256",
+                "ab",
+                "--reason",
+                "why",
+            ][..],
+            &[
+                "file-edit",
+                "myapp",
+                "--path",
+                "a",
+                "--content-file",
+                "-",
+                "--read-sha256",
+                "ab",
+                "--mode",
+                "0640",
+            ],
+            &[
+                "file-write",
+                "myapp",
+                "--path",
+                "a",
+                "--content",
+                "x",
+                "--owner",
+                "app",
+            ],
+            &["file-attrs", "myapp", "--path", "a", "--group", "app"],
             &["file-remove", "myapp", "--path", "a.yml", "--yes"][..],
             &[
                 "file-remove",
@@ -1393,6 +1748,395 @@ mod tests {
         .unwrap_err();
         assert!(matches!(hl(&e), HlError::InvalidInput { .. }), "{e:?}");
         assert!(h.sessions().is_empty());
+    }
+
+    /// The `(expectation, content)` of each `file.write` a helper received.
+    type Writes = Arc<std::sync::Mutex<Vec<(String, String)>>>;
+
+    /// `file_helper` that also serves `content` for `file.read` and records
+    /// every `file.write` as `(expect, created?, written content)`.
+    fn content_helper(content: &'static str, exists: bool) -> (FakeHelper, Inventory, Writes) {
+        use hlctrl_core::priv_client::proto::fs_ops::{
+            FileRead, FileReadResult, FileWrite, PathResolve, PathResolveResult,
+        };
+        use hlctrl_core::priv_client::proto::stream::{STREAM_OUT, Sha256Hex};
+        let (h, inv) = file_helper();
+        h.on::<PathResolve, _>(move |p| {
+            Ok(PathResolveResult {
+                exists,
+                kind: exists.then_some(Kind::File),
+                abs_path: format!("/srv/apps/{}", p.path.rel),
+            })
+        });
+        h.on_ctx::<FileRead, _>(move |ctx, _| {
+            ctx.write_output(STREAM_OUT, content.as_bytes())?;
+            Ok(FileReadResult {
+                stat: stat(),
+                sha256: Sha256Hex::of(content.as_bytes()),
+                size: content.len() as u64,
+            })
+        });
+        let writes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = writes.clone();
+        h.on_ctx::<FileWrite, _>(move |ctx, p| {
+            let written = ctx.read_input(&p.content)?;
+            seen.lock().unwrap().push((
+                format!("{:?}", p.expect),
+                String::from_utf8(written).unwrap(),
+            ));
+            Ok(hlctrl_core::priv_client::proto::fs_ops::FileWriteResult {
+                created: !exists,
+                sha256: p.content.sha256.clone(),
+                before: exists.then(stat),
+                after: Some(stat()),
+            })
+        });
+        (h, inv, writes)
+    }
+
+    fn sha_of(content: &str) -> String {
+        hlctrl_core::files::model::content_hash(content)
+    }
+
+    #[tokio::test]
+    async fn file_edit_applies_the_edits_file_and_reports_what_the_tool_does() {
+        let (h, inv, writes) = content_helper("a: 1\nb: 2\n", true);
+        let dir = tempfile::tempdir().unwrap();
+        let edits = dir.path().join("edits.json");
+        std::fs::write(&edits, r#"[{"old": "b: 2", "new": "b: 3"}]"#).unwrap();
+        let sha = sha_of("a: 1\nb: 2\n");
+        let out = run_file_cmd(
+            &h,
+            &inv,
+            &[
+                "file-edit",
+                "myapp",
+                "--path",
+                "conf/a.yml",
+                "--edits-file",
+                edits.to_str().unwrap(),
+                "--read-sha256",
+                &sha,
+                "--reason",
+                "bump b",
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(writes.lock().unwrap()[0].1, "a: 1\nb: 3\n");
+        assert_eq!(h.sessions().len(), 1);
+        assert_eq!(h.sessions()[0].params.holder.op, "file.edit");
+        assert_eq!(
+            h.sessions()[0].params.holder.reason.as_deref(),
+            Some("bump b")
+        );
+        assert_eq!(out["node"], "charlie");
+        assert_eq!(out["path"], "/srv/apps/myapp/conf/a.yml");
+        assert_eq!(out["replacements"], 1);
+        assert_eq!(out["created"], false);
+        assert_eq!(out["sha256"], sha_of("a: 1\nb: 3\n"));
+        assert!(out["diff"].as_str().unwrap().contains("+b: 3"));
+        assert!(out["attr_warnings"].as_array().unwrap().is_empty());
+        for field in ["size", "attrs", "snapshot", "changelog"] {
+            assert!(out.get(field).is_some(), "{field} missing from {out}");
+        }
+        // The reason was given, so a changelog entry was tried; the state
+        // clone here does not exist, which is reported, not raised.
+        assert_eq!(out["changelog"]["logged"], false);
+        assert!(out["changelog"].get("error").is_some(), "{out}");
+    }
+
+    #[tokio::test]
+    async fn file_edit_without_a_reason_writes_no_changelog_entry() {
+        let (h, inv, _) = content_helper("x\n", true);
+        let sha = sha_of("x\n");
+        let out = run_file_cmd(
+            &h,
+            &inv,
+            &[
+                "file-edit",
+                "myapp",
+                "--path",
+                "n.txt",
+                "--content",
+                "y\n",
+                "--read-sha256",
+                &sha,
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["changelog"]["reason"], "no reason");
+        assert_eq!(out["replacements"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn file_edit_refuses_bad_arguments_before_any_session() {
+        let (h, inv, writes) = content_helper("x\n", true);
+        let sha = sha_of("x\n");
+        let dir = tempfile::tempdir().unwrap();
+        let bad = dir.path().join("bad.json");
+        std::fs::write(&bad, "{not an array").unwrap();
+        for args in [
+            // neither path nor target; both
+            vec![
+                "file-edit",
+                "myapp",
+                "--content",
+                "y",
+                "--read-sha256",
+                &sha,
+            ],
+            vec![
+                "file-edit",
+                "myapp",
+                "--path",
+                "a",
+                "--target",
+                "env",
+                "--content",
+                "y",
+                "--read-sha256",
+                &sha,
+            ],
+            // neither edits nor content
+            vec!["file-edit", "myapp", "--path", "a", "--read-sha256", &sha],
+            // content twice over
+            vec![
+                "file-edit",
+                "myapp",
+                "--path",
+                "a",
+                "--content",
+                "y",
+                "--content-file",
+                "-",
+                "--read-sha256",
+                &sha,
+            ],
+            // unreadable edits
+            vec![
+                "file-edit",
+                "myapp",
+                "--path",
+                "a",
+                "--edits-file",
+                bad.to_str().unwrap(),
+                "--read-sha256",
+                &sha,
+            ],
+            // a bad mode
+            vec![
+                "file-edit",
+                "myapp",
+                "--path",
+                "a",
+                "--content",
+                "y",
+                "--mode",
+                "9999",
+                "--read-sha256",
+                &sha,
+            ],
+        ] {
+            let e = run_file_cmd(&h, &inv, &args, &never_asked)
+                .await
+                .unwrap_err();
+            let _ = e;
+            assert!(h.sessions().is_empty(), "{args:?}");
+            assert!(writes.lock().unwrap().is_empty(), "{args:?}");
+        }
+        // The same input is refused for the same reason as the tool's.
+        let e = run_file_cmd(
+            &h,
+            &inv,
+            &["file-edit", "myapp", "--path", "a", "--read-sha256", &sha],
+            &never_asked,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(hl(&e), HlError::InvalidInput { .. }), "{e:?}");
+        // A stale hash writes nothing.
+        let e = run_file_cmd(
+            &h,
+            &inv,
+            &[
+                "file-edit",
+                "myapp",
+                "--path",
+                "a",
+                "--content",
+                "y",
+                "--read-sha256",
+                &sha_of("other"),
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(hl(&e), HlError::StaleRead { .. }), "{e:?}");
+        assert!(writes.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn file_write_creates_and_overwrites_under_the_hash_rule() {
+        // Creating: no hash, the write expects the file absent.
+        let (h, inv, writes) = content_helper("", false);
+        let out = run_file_cmd(
+            &h,
+            &inv,
+            &[
+                "file-write",
+                "myapp",
+                "--path",
+                "new.txt",
+                "--content",
+                "brand new\n",
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["created"], true);
+        assert_eq!(out["path"], "/srv/apps/myapp/new.txt");
+        assert_eq!(out["snapshot"], Value::Null);
+        assert!(out.get("replacements").is_none());
+        assert_eq!(out["changelog"]["reason"], "no reason");
+        assert_eq!(writes.lock().unwrap()[0].1, "brand new\n");
+        assert!(writes.lock().unwrap()[0].0.contains("Absent"));
+        assert_eq!(h.sessions().len(), 1);
+
+        // A hash for a file that does not exist is refused.
+        let (h, inv, writes) = content_helper("", false);
+        let e = run_file_cmd(
+            &h,
+            &inv,
+            &[
+                "file-write",
+                "myapp",
+                "--path",
+                "new.txt",
+                "--content",
+                "x",
+                "--read-sha256",
+                "ab",
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(hl(&e), HlError::InvalidInput { .. }), "{e:?}");
+        assert!(h.sessions().is_empty() && writes.lock().unwrap().is_empty());
+
+        // An existing file needs the hash.
+        let (h, inv, writes) = content_helper("old\n", true);
+        let e = run_file_cmd(
+            &h,
+            &inv,
+            &["file-write", "myapp", "--path", "a.txt", "--content", "x"],
+            &never_asked,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(hl(&e), HlError::InvalidInput { .. }), "{e:?}");
+        assert!(h.sessions().is_empty() && writes.lock().unwrap().is_empty());
+
+        // With it, the file is rewritten, content taken verbatim from a file.
+        let dir = tempfile::tempdir().unwrap();
+        let body = dir.path().join("body.txt");
+        std::fs::write(&body, "new \r\n\n").unwrap();
+        let out = run_file_cmd(
+            &h,
+            &inv,
+            &[
+                "file-write",
+                "myapp",
+                "--path",
+                "a.txt",
+                "--content-file",
+                body.to_str().unwrap(),
+                "--read-sha256",
+                &sha_of("old\n"),
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["created"], false);
+        assert_eq!(writes.lock().unwrap()[0].1, "new \r\n\n");
+        assert_eq!(out["sha256"], sha_of("new \r\n\n"));
+
+        // No content at all is refused before any session.
+        let (h, inv, _) = content_helper("", false);
+        run_file_cmd(
+            &h,
+            &inv,
+            &["file-write", "myapp", "--path", "n"],
+            &never_asked,
+        )
+        .await
+        .unwrap_err();
+        assert!(h.sessions().is_empty());
+    }
+
+    #[tokio::test]
+    async fn file_attrs_sends_the_request_and_refuses_an_empty_one() {
+        use hlctrl_core::priv_client::proto::fs_ops::FileAttrs;
+        let (h, inv) = file_helper();
+        h.on::<FileAttrs, _>(|p| {
+            assert_eq!(p.path.rel.as_str(), "myapp/a.conf");
+            assert_eq!(p.mode.map(|m| m.bits()), Some(0o600));
+            Ok(Mutated {
+                before: Some(stat()),
+                after: Some(Stat {
+                    mode: 0o100600,
+                    ..stat()
+                }),
+            })
+        });
+        let out = run_file_cmd(
+            &h,
+            &inv,
+            &["file-attrs", "myapp", "--path", "a.conf", "--mode", "0600"],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["node"], "charlie");
+        assert_eq!(out["path"], "/srv/apps/myapp/a.conf");
+        assert_eq!(out["owner"], "app");
+        assert_eq!(out["group"], "app");
+        assert_eq!(out["mode"], "0600");
+        assert_eq!(out["changelog"]["reason"], "no reason");
+        assert_eq!(h.calls_of(Method::FileAttrs).len(), 1);
+
+        // Nothing to change, or a bad value: refused with no call.
+        for args in [
+            &["file-attrs", "myapp", "--path", "a.conf"][..],
+            &["file-attrs", "myapp", "--path", "a.conf", "--mode", "9999"],
+        ] {
+            let (h, inv) = file_helper();
+            let e = run_file_cmd(&h, &inv, args, &never_asked)
+                .await
+                .unwrap_err();
+            assert!(matches!(hl(&e), HlError::InvalidInput { .. }), "{e:?}");
+            assert!(h.calls_of(Method::FileAttrs).is_empty());
+        }
+        let (h, inv) = file_helper();
+        let e = run_file_cmd(
+            &h,
+            &inv,
+            &["file-attrs", "myapp", "--path", "a.conf"],
+            &never_asked,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            e.to_string()
+                .contains("at least one of owner, group or mode")
+        );
     }
 
     #[tokio::test]

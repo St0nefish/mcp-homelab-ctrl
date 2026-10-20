@@ -642,6 +642,15 @@ its owner, group and mode.
   masked, as for a read. `diff` is computed between the masked
   renderings (`null` if either cannot be masked), and a validation failure's
   details are withheld. Error messages carry document paths, never values.
+- **CLI.** `hlctrl file-edit <service> [--node N] (--path P | --target
+  compose|env) (--edits-file FILE | --content S | --content-file FILE)
+  --read-sha256 H [--owner O] [--group G] [--mode M] [--reason R]`. It runs the
+  same function as the tool, so the same input is refused for the same reason
+  and `-o json` prints the same fields. `--edits-file` names a JSON file (`-`
+  for stdin) holding the `edits` array; `--content-file -` reads stdin.
+  Content is taken byte for byte. `--reason` is held as the lock's reason and
+  writes the changelog entry the tool writes; without it no entry is written
+  (`changelog` is `{"logged": false, "reason": "no reason"}`).
 
 ### `homelab_file_write`
 
@@ -670,6 +679,10 @@ Write a file in full, creating it if needed.
   over it.
 - **Returns:** as `homelab_file_edit`, without `replacements`; `created` is
   `true` for a new file.
+- **CLI.** `hlctrl file-write <service> [--node N] --path P (--content S |
+  --content-file FILE) [--read-sha256 H] [--owner O] [--group G] [--mode M]
+  [--reason R]`: the same function, rules and `-o json` fields as the tool;
+  `--reason` as for `hlctrl file-edit`.
 
 ### `homelab_file_attrs`
 
@@ -682,6 +695,11 @@ Change owner, group or mode of an existing file. At least one must be given.
   itself and refuses a symlink or a hard-linked file.
 - **Returns:** `{ "node", "path", "owner", "group", "mode", "changelog" }`,
   the attributes as the helper reports them after the change.
+- **CLI.** `hlctrl file-attrs <service> [--node N] --path P [--owner O]
+  [--group G] [--mode M] [--reason R]`: the same function, rules and `-o json`
+  fields as the tool (none of owner, group and mode is `invalid_input`,
+  refused before the node is contacted); `--reason` writes the changelog entry
+  the tool writes.
 
 ### `homelab_file_remove`
 
@@ -2419,7 +2437,7 @@ lock.
   and `age` (e.g. `3m12s`) are absent for a lock whose holder left no record.
 - **Errors:** `invalid_input`, `unknown_node`, `unreachable`, `helper`.
 
-**CLI.** `hlctrl file-remove`, `dir-create`, `dir-remove`, `file-rename`, `dataset-create`,
+**CLI.** `hlctrl file-edit`, `file-write`, `file-attrs`, `file-remove`, `dir-create`, `dir-remove`, `file-rename`, `dataset-create`,
 `dataset-set`, `dataset-inherit`, `dataset-share`, `dataset-rollback`,
 `snapshot-destroy`, `docker-image-ls`, `docker-df`, `docker-image-prune` and
 `lock-status` run the same operations with the same argument rules (`hlctrl
@@ -2428,8 +2446,9 @@ lock.
 changes (`dataset-set`, `dataset-inherit`) need the target retyped, or `--yes`;
 with no terminal and no `--yes` they refuse. With `-o json` a failure is printed
 on stdout as the tool error envelope (`error`, and for a helper error `kind`,
-`code` and `data`), and the command exits non-zero. They write no changelog
-entry. `hlctrl compose <op> <service> --services a,b` limits the
+`code` and `data`), and the command exits non-zero. Only `file-edit`,
+`file-write` and `file-attrs` take `--reason` and write a changelog entry (the
+tool's, when it is given); the other commands write none. `hlctrl compose <op> <service> --services a,b` limits the
 operation to those services, as `homelab_compose`'s `services`. The SSH user is
 `HL_SSH_USER`, default `hlctrl`.
 

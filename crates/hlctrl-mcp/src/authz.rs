@@ -57,11 +57,9 @@ use hlctrl_core::changelog::{
 };
 use hlctrl_core::compose_read;
 use hlctrl_core::discovery::{self, StatusScope};
-use hlctrl_core::files::apply::{
-    FileEdit, Precondition, PreparedEdit, WriteOutcome, prepare_edit, read_fresh, set_attrs,
-    write_file,
-};
+use hlctrl_core::files::apply::FileEdit;
 use hlctrl_core::files::attrs::AttrRequest;
+use hlctrl_core::files::change::{AttrsChange, FileChange, change_attrs, edit_file, write_whole};
 use hlctrl_core::files::list::list_dir;
 use hlctrl_core::files::read::read_file;
 use hlctrl_core::files::remove as file_remove;
@@ -1463,59 +1461,61 @@ impl HomelabServer {
         read_file(self.runner.as_ref(), auth).await
     }
 
-    pub(crate) async fn prepare_edit_of(
-        &self,
-        auth: &Authorized<ResolvedFile>,
-        read_sha256: &str,
-        edit: &FileEdit,
-    ) -> Result<PreparedEdit, HlError> {
-        auth.require("file.edit")?;
-        prepare_edit(self.runner.as_ref(), auth, read_sha256, edit).await
-    }
-
-    pub(crate) async fn read_fresh_of(
-        &self,
-        auth: &Authorized<ResolvedFile>,
-        read_sha256: &str,
-    ) -> Result<String, HlError> {
-        auth.require("file.write")?;
-        read_fresh(self.runner.as_ref(), auth, read_sha256).await
-    }
-
-    /// Write the authorized file (`file.edit` or `file.write`).
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn write_file_of(
+    /// Edit the authorized file (`file.edit`).
+    pub(crate) async fn edit_file_of(
         &self,
         inv: &Inventory,
         auth: &Authorized<ResolvedFile>,
-        expect: Precondition<'_>,
-        after: &str,
+        read_sha256: &str,
+        edit: &FileEdit,
         attrs: &AttrRequest,
         holder: Holder,
-    ) -> Result<WriteOutcome, HlError> {
-        if auth.op() != "file.edit" {
-            auth.require("file.write")?;
-        }
+    ) -> Result<FileChange, HlError> {
+        auth.require("file.edit")?;
         let entry = node_entry(inv, &auth.node)?;
-        write_file(
+        edit_file(
             self.runner.as_ref(),
             entry,
             auth,
-            expect,
-            after,
+            read_sha256,
+            edit,
             attrs,
             holder,
         )
         .await
     }
 
-    pub(crate) async fn set_attrs_of(
+    /// Write the authorized file in full (`file.write`).
+    pub(crate) async fn write_whole_of(
+        &self,
+        inv: &Inventory,
+        auth: &Authorized<ResolvedFile>,
+        read_sha256: Option<&str>,
+        content: &str,
+        attrs: &AttrRequest,
+        holder: Holder,
+    ) -> Result<FileChange, HlError> {
+        auth.require("file.write")?;
+        let entry = node_entry(inv, &auth.node)?;
+        write_whole(
+            self.runner.as_ref(),
+            entry,
+            auth,
+            read_sha256,
+            content,
+            attrs,
+            holder,
+        )
+        .await
+    }
+
+    pub(crate) async fn change_attrs_of(
         &self,
         auth: &Authorized<ResolvedFile>,
         attrs: &AttrRequest,
-    ) -> Result<hlctrl_core::files::attrs::Attrs, HlError> {
+    ) -> Result<AttrsChange, HlError> {
         auth.require("file.attrs")?;
-        set_attrs(self.runner.as_ref(), auth, attrs).await
+        change_attrs(self.runner.as_ref(), auth, attrs).await
     }
 
     pub(crate) async fn remove_file_of(
