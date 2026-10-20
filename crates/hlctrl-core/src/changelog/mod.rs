@@ -351,8 +351,9 @@ pub struct ChangeRecord<'a> {
     pub op: &'a str,
     /// The inventory node the change was made on.
     pub node: &'a str,
-    /// What changed: a file path, a dataset or snapshot name, a container
-    /// and command.
+    /// What changed: a file path, a dataset or snapshot name, or for an exec
+    /// the container and the program it ran (argv[0] only,
+    /// `node_ops::exec_changelog_subject`).
     pub subject: &'a str,
 }
 

@@ -1401,7 +1401,8 @@ any argument is validated. An issue, as both tools return it:
   leading or trailing whitespace), `body` (string, Markdown, 1 byte to
   32 KiB, no control character other than newline, carriage return and tab),
   `node` (string, optional — an inventory node, exact name; for a grant, a
-  node one of its rules names, any other being `forbidden_by_grant`), `service`
+  node one of its rules names, a stored node rule that authorizes nothing not
+  counting, any other being `forbidden_by_grant`), `service`
   (string, optional — 1-42 of `[A-Za-z0-9_.-]`, starting with a letter or
   digit), `backlink` (object, optional), `allow_duplicate` (bool, default
   false). Every value is validated before anything is sent; a bad one is
@@ -2417,17 +2418,43 @@ that is. `hlctrl docker-exec` is the CLI counterpart (see *CLI* below).
   rules is `invalid_input`, refused whole (nothing is stripped), before any
   node is asked. An argv element may start with `-`: it runs after the
   container, as the command's own argument, never as a `docker exec` option.
-- **Target resolution is per container**, as `homelab_logs`: `service` is a
-  lookup key resolved through discovery (`docker.ps`, stopped containers
-  included) against the containers the nodes run, and the helper is sent the
-  name of the container discovery resolved, never the caller's string; the
-  helper resolves that name again against `docker ps -a` and runs `docker exec`
-  on its full id. Several matches with none whose service name equals the query
-  is `ambiguous` (+`candidates`, `{node, service, container}` objects); no match
-  is `not_found`. A project the helper locates but that has no container (one
-  that never ran) has nothing to exec into: `not_found`. A stopped container
-  does resolve: `docker exec` itself then fails, which comes back as a result
-  with a non-zero `exit_code` and docker's message on `stderr`.
+  An argument the tool does not take (`env`, `stdin`, `tty`, `privileged`, any
+  other) is refused when the call is decoded, never ignored: the answer is a
+  JSON-RPC error `invalid_params` ("failed to deserialize parameters: unknown
+  field ..."), not a tool error envelope, and nothing is resolved. The grant
+  and audit administration tools and `homelab_report_status` refuse an
+  unknown argument the same way; every other tool ignores one.
+- **Target resolution is per running container, by exact name, for every
+  caller.** `service` is a lookup key resolved through discovery (`docker.ps`)
+  against the containers the nodes run, matched exactly as a compose project
+  label, a compose service label or a container name: never a substring of a
+  name or an image, an operator's call included (unlike `homelab_logs`, where
+  an operator's name falls back to a substring). The name is resolved to one
+  compose service first, stopped containers included, and then to that
+  service's running container (`discovery::resolve_exec_container`), so a
+  stopped service is never exchanged for a running sibling: the candidates are
+  the matches whose service label or container name equals `service` (when
+  none does, as for a bare project name, every match: a query equal to a
+  service or container name names that service, even when it is also the
+  project's name); candidates of more than
+  one service (by node, project and service, running or not) are `ambiguous`;
+  of the one service's candidates, only a container whose state is `running`
+  counts, so a stopped container of the same service (a stale replica) is
+  never chosen and never makes the name ambiguous, while two running ones are
+  `ambiguous` until one is named by its container name. `ambiguous` carries
+  `candidates`, `{node, service, container, state}` objects. Nothing running
+  to resolve to (the name matches nothing, the service it names is stopped, or
+  it is a project the helper locates but that never ran) is `not_found` with
+  the message `'<service>' matches no running container`, whatever the case.
+  The helper is sent the name of the container discovery resolved, never the
+  caller's string; it resolves that name again against `docker ps -a` and runs
+  `docker exec` on its full id. For a grant, the name is resolved over every
+  match on the nodes the grant lists `docker.exec` on, and only the container
+  it resolves to must be in scope (out of scope: `forbidden_by_grant`), so a
+  container the resolution passes over (a stopped replica, a project service
+  the name did not name) never refuses the call; an `ambiguous` reaches a
+  grant only when every candidate is in scope, and is otherwise
+  `forbidden_by_grant`, as is `not_found`.
 - **Returns:** `{ "node", "service", "container", "exit_code", "stdout",
   "stderr", "timed_out", "truncated", "duration_ms", "changelog" }`, plus
   `"note"` when `timed_out` or `truncated` is true. A command that exits
@@ -2452,51 +2479,89 @@ that is. `hlctrl docker-exec` is the CLI counterpart (see *CLI* below).
   project the policy is resolved for is the resolved container's compose
   project, and the check runs after resolution, so a missing reason on a
   service that does not resolve is that resolution's error.
-- **Grants.** Grantable on a container, a project or a node target (§Routes
-  and principals). A container rule reaches its own container only, never its
-  project by the project's name; a project rule reaches every container of the
-  project. A grant may name the `hlctrl-mcp` container or its project in a
-  rule, but the call is still refused (below).
+- **Grants.** Grantable on a container or a project target only (§Routes and
+  principals). A node rule listing `docker.exec` is refused when a spec is
+  created or replaced (`homelab_grant_create` and `homelab_grant_update`
+  answer `invalid_input`: the op may be granted only on a rule naming a
+  container or a compose project). A stored grant whose node rule lists it
+  still loads, so `homelab_grant_show`, `homelab_grant_update`,
+  `homelab_grant_extend` and `homelab_grant_revoke` work on it, but that rule
+  authorizes no `docker.exec` call and does not make `homelab_docker_exec`
+  visible to the grant; its other ops on the node take effect. A container
+  rule reaches its own container only, never its project by the project's
+  name; a project rule reaches every container of the project. A grant may
+  name the `hlctrl-mcp` container or its project in a rule, but the call is
+  still refused (below).
 - **Self-target refusal.** A resolved container of the server's own compose
   project (`HLCTRL_MCP_SELF_PROJECT` on `HLCTRL_MCP_SELF_NODE`, see *Self
   identity*) is refused with `self_target`, whoever calls, before any
   `docker.exec` is sent: a command there would run beside the server's
-  credentials and secrets. See `docs/operation-safety-architecture.md` §6,
+  credentials and secrets. The refusal exists only when both variables are
+  set: without them the server's own containers are exec-able, and startup
+  logs a warning saying so. See `docs/operation-safety-architecture.md` §6,
   *Reach of `homelab_docker_exec`*.
 - **Approval.** The flag makes an interactive client prompt on every call, and
   that prompt is the only gate for an operator. A grant principal has no
-  interactive client, so for it the per-tool `approval` map of the grant is the
-  only gate (§Routes and principals, *Approval overrides*); the server has no
-  approval gate of its own.
+  interactive client: for it the per-tool `approval` map of the grant is
+  advertised metadata only, and nothing acts on it, so a grant's call is not
+  gated. The server has no approval gate of its own (issue #171; §Routes and
+  principals, *Approval overrides*;
+  `docs/decisions/docker-exec-without-plan-binding.md`).
 - **No output redaction and no argv allowlist.** What the command prints is
   returned whole, so a command that reads a secret (`cat /run/secrets/...`,
   `env`) returns it to the caller and into its transcript. Per-call approval is
   the only control on that.
-- **Node policy.** The helper refuses an exec into a privileged container
-  (`HostConfig.Privileged`, `pid: host`, or a mount reaching the docker
-  socket) unless the node policy sets `exec_into_privileged = true`: `denied`
-  with `rule: exec_into_privileged`. A container with a mount whose reach to
-  the socket cannot be judged is refused the same way, with `reason:
-  unjudgeable_mount` and the `mounts` (helper design §10.6).
-- **Audit and changelog.** The audit row's target is the container
-  (`{kind: container, node, project, container}`) with `argv` as supplied; once
-  the run returns it also carries `exit_code`, `duration_ms`, `stdout_bytes`,
-  `stderr_bytes`, `timed_out` and `truncated`. A run that fails at the helper
-  still records the container and argv. The changelog entry has `reason` as
-  its summary, tags `docker` and `exec`, the node, and a body naming the
-  container and the argv as a JSON array cut to 1024 bytes (`…` marks a cut).
-  The argv is recorded as given, so an argv that carries a secret puts it in
-  both.
+- **Node policy.** `exec_into_privileged` defaults to **`true`**: unless a
+  node's policy sets it to `false`, the helper execs into a privileged
+  container as into any other, and a privileged container is root on the
+  host. With `exec_into_privileged = false` the helper refuses an exec into a
+  privileged container (`denied`, `rule: exec_into_privileged`), and one with
+  a mount whose reach to the docker socket cannot be judged the same way, with
+  `reason: unjudgeable_mount` and the `mounts`. A container is privileged when
+  any of these holds: `HostConfig.Privileged`; `pid: host`; `network_mode:
+  host`; an added capability among `SYS_ADMIN`, `SYS_PTRACE`, `SYS_MODULE`,
+  `SYS_RAWIO`, `SYS_BOOT`, `DAC_READ_SEARCH`, `DAC_OVERRIDE`, `BPF` and `ALL`
+  (with or without the `CAP_` prefix); any mapped device; a mount, writable or
+  not, of a docker socket or a directory holding one; a writable bind mount
+  (any mount but a docker volume; a mount of unreported type counts as a
+  bind) whose source, as written, is at, beneath or above one of `/etc`, `/root`,
+  `/var/run`, `/run`, `/proc`, `/sys`, `/dev`, `/boot`, `/usr` and
+  `/var/lib/docker`, has a `.ssh` component, or is `/home` or a home directory
+  directly beneath it (helper design §10.6;
+  `docker::parse::container_inspect_with`). This judgement is the node helper's: a node keeps the rule of the `hlctrl-priv` it runs until that helper is updated (`packaging/ansible/update-binary.sh`), and `hlctrl privileges --check` does not report a helper whose rule differs, since the rule changes no request schema.
+  The judgement is a denylist (listed capabilities, host namespaces, devices,
+  the socket, writable binds at, beneath or above the listed host
+  directories judged by the source path as written, symlinks not followed),
+  so against whoever creates the container it is a speed bump, not a
+  boundary: the control on exec is per-call approval and not granting
+  `docker.exec` broadly.
+- **Audit and changelog record different things.** The audit row (local to
+  the server, in its state directory) has the container as its target
+  (`{kind: container, node, project, container}`) and `argv` as supplied: the
+  array, or, when its JSON passes 1024 bytes, that JSON text cut there (`…`
+  marks the cut) with `argv_truncated: true`. Once the run returns it also
+  carries `exit_code`, `duration_ms`, `stdout_bytes`, `stderr_bytes`,
+  `timed_out` and `truncated`; a run that fails at the helper still records the
+  container and argv. An argv that carries a secret therefore puts it in the
+  audit row. The changelog entry (git-tracked, pushed to the state
+  repository) has `reason` as its summary, tags `docker` and `exec`, the node,
+  and a body naming only the container and the program, `<container>:
+  <argv[0]>`: never an argument, the exit code or the output. An `argv[0]`
+  holding a backtick, whitespace or a control character is recorded as
+  `<withheld>` (`node_ops::exec_changelog_program`). A call that failed after
+  the command may have started is recorded with `(outcome unknown: the call
+  failed)` appended.
 - **Errors:** `invalid_input`, `not_found`, `ambiguous` (+`candidates`),
-  `unknown_node`, `reason_required`, `forbidden_by_grant`, `unreachable`,
-  `denied` (+`rule: exec_into_privileged`, `target`), `helper` (e.g. kind
-  `helper_unavailable`, `limit_exceeded`).
+  `unknown_node`, `reason_required`, `forbidden_by_grant`, `self_target`,
+  `unreachable`, `denied` (+`rule: exec_into_privileged`, `target`), `helper`
+  (e.g. kind `helper_unavailable`, `limit_exceeded`).
 - **CLI.** `hlctrl docker-exec <service> [--node N] [--user U] [--workdir W]
   [--timeout-secs N] [--max-output-bytes N] --reason R [--yes] -- <argv...>`.
   It runs the same core function as the tool (`node_ops::run_recorded_exec`
   over `node_ops::exec_request` and `node_ops::docker_exec`), so the same input
-  is refused for the same reason, the service resolves to one container as for
-  `homelab_logs`, and the printed fields, the `note`, and the changelog entry
+  is refused for the same reason, the service resolves to one running
+  container exactly as for the tool (`discovery::exec_container` over
+  `discovery::resolve_exec_container`), and the printed fields, the `note`, and the changelog entry
   (including the entry for a failed call that may have run) are the tool's. The
   argv is whatever follows `--`, verbatim, and is never a shell string; the
   command has no TTY, stdin, `--privileged`, detach or environment flag.
@@ -2506,7 +2571,9 @@ that is. `hlctrl docker-exec` is the CLI counterpart (see *CLI* below).
   stderr, not the service typed) must be retyped to confirm, or `--yes`; with
   no terminal and no `--yes` it refuses. A command that exits non-zero is a successful call: the
   JSON carries its `exit_code` and the process exits 0. The self-target refusal
-  and the policy engine are the server's; the CLI has neither.
+  and the policy engine are the server's; the CLI has neither. The CLI keeps
+  no audit log, so a CLI run's full argv is recorded nowhere durable: its
+  changelog entry names the container and the program (argv[0]) only.
 
 ### `homelab_lock_status`
 
@@ -2708,7 +2775,8 @@ params:
 Environment variables read once at startup (`crates/hlctrl-mcp/src/main.rs`,
 `main()`) that tell the server which compose project hosts it, so
 `homelab_compose` / `homelab_compose_down` / `homelab_compose_remove` can
-refuse to act on it:
+refuse to act on it, and `homelab_docker_exec` can refuse to run a command in
+any of its containers (`self_target`):
 
 - **`HLCTRL_MCP_SELF_PROJECT`** — the compose project name (the
   `com.docker.compose.project` label) this server runs in, e.g. `mcp-hl-ctrl`.
@@ -2716,7 +2784,9 @@ refuse to act on it:
 
 Set both or neither; setting one alone aborts startup. Surrounding whitespace
 is trimmed and a blank value counts as unset. With neither set the guard is off
-and startup logs a warning. The match is on both project and node: the same
+for all four tools (compose operations and `homelab_docker_exec` alike reach
+the server's own project) and startup logs a warning naming both; startup is
+not refused. The match is on both project and node: the same
 project name on another node is not refused.
 
 ### Secret backend
@@ -2976,7 +3046,9 @@ authorization (`crates/hlctrl-mcp/src/authz.rs`):
   covered; `homelab_secret_list` — its project is covered; the file tools —
   a rule listing the operation could cover a path in its project (a `node`
   rule, its `project` rule, or a `path` rule on its node not tied to another
-  project); `homelab_compose` — below.
+  project); `homelab_compose` — below. `homelab_docker_exec` is the one
+  exception: only the container the name resolves to, and the candidates of
+  an ambiguity, must be in scope (§`homelab_docker_exec`).
 - **Compose: a project or its services.** `homelab_compose`
   (`up`/`start`/`stop`/`restart`/`pull`/`rebuild`) may be granted on a `project` rule or on
   `container` rules. A `project` rule (or a `node` rule) covering the
@@ -3021,7 +3093,7 @@ authorization (`crates/hlctrl-mcp/src/authz.rs`):
 
   | rule target | covers |
   | --- | --- |
-  | `node` | every target on that node, every dataset on it included |
+  | `node` | every target on that node, every dataset on it included; a `node` rule may not list `docker.exec` (refused when a spec is created or replaced; one a stored grant carries authorizes nothing) |
   | `project` | that project, every one of its containers and compose services, and paths inside its directory |
   | `container` | that container only: never its project, another container of the project, or a path |
 
@@ -3093,8 +3165,9 @@ authorization (`crates/hlctrl-mcp/src/authz.rs`):
   btrfs node, or a node or pool no rule could cover, is
   `forbidden_by_grant`.
 - **Infrastructure issues.** A grant may label an issue (`node`) only with a
-  node one of its rules names; any other, in the inventory or not, is
-  `forbidden_by_grant`.
+  node one of its rules names (a stored node rule that authorizes nothing,
+  such as one listing only `docker.exec`, names none); any other, in the
+  inventory or not, is `forbidden_by_grant`.
 
 The `require_reason` policy (§Per-operation policy) applies to every
 principal, keyed on the resolved project.

@@ -337,7 +337,19 @@ to stderr and exits 69. The helper's peer check (`SO_PEERCRED`) then admits only
   opened for it: its only session channels are relay channels. The one caller-supplied
   command, `docker.exec` (`homelab_docker_exec`), is an argv run by the helper inside a
   container it resolved, and needs no privilege beyond the `docker` calls the helper
-  already makes as root.
+  already makes as root. What the command can reach is the container's: in a privileged
+  container that is root on the node. The policy key `exec_into_privileged` (default
+  `true`) decides whether the helper execs into one; with `false` it refuses. The helper
+  judges a container privileged, from `docker inspect`, when it runs in privileged mode,
+  with `pid: host` or `network_mode: host`, with an added `SYS_ADMIN`, `SYS_PTRACE`, `SYS_MODULE`, `SYS_RAWIO`, `SYS_BOOT`, `DAC_READ_SEARCH`, `DAC_OVERRIDE`, `BPF` or `ALL`
+  capability, with any mapped device, with any mount of a docker socket or a directory
+  holding one, or with a writable bind mount (any mount but a docker volume, a
+  mount of unreported type included) whose source is at, beneath or above one of `/etc`,
+  `/root`, `/var/run`, `/run`, `/proc`, `/sys`, `/dev`, `/boot`, `/usr` and
+  `/var/lib/docker`, has a `.ssh` component, or is `/home` or a home directory directly
+  beneath it (`docs/operation-safety-architecture.md` §8,
+  `docker::parse::container_inspect_with`). The judgement is the node's helper's: a node
+  applies the rule of the `hlctrl-priv` it runs.
 
 A host administrator still uses sudo and root for their own work. The `deployer` account
 and its grants, where a node still has them, are not part of the ctrl surface and this

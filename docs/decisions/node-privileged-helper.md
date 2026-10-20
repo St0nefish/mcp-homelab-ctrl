@@ -1865,7 +1865,16 @@ For the exec toggle, a container is privileged when **any** of these holds in
 `docker inspect`:
 
 - `HostConfig.Privileged == true`;
-- `HostConfig.PidMode == "host"`;
+- `HostConfig.PidMode == "host"`, or `HostConfig.NetworkMode == "host"`;
+- `HostConfig.CapAdd` holds `SYS_ADMIN`, `SYS_PTRACE`, `SYS_MODULE`, `SYS_RAWIO`, `SYS_BOOT`, `DAC_READ_SEARCH`, `DAC_OVERRIDE`, `BPF` or `ALL`, with or without
+  the `CAP_` prefix, in any case (`docker::parse::PRIVILEGED_CAPS`);
+- `HostConfig.Devices` maps any device;
+- a writable bind mount (`Mounts[].RW` true, or absent; `Mounts[].Type` anything but
+  `volume`, or absent) whose `Source`, as written, is at,
+  beneath or above one of `/etc`, `/root`, `/var/run`, `/run`, `/proc`, `/sys`, `/dev`,
+  `/boot`, `/usr` and `/var/lib/docker` (`/etc/cron.d`, `/root/.ssh`, `/`, `/var/lib`), has a
+  `.ssh` component, or is `/home` or a home directory directly beneath it
+  (`docker::parse::covers_host_dir`, `PRIVILEGED_HOST_DIRS`);
 - any `Mounts[].Source` reaches the daemon's socket: it is `/var/run/docker.sock` or
   `/run/docker.sock`, or a directory holding one (`/var/run`, `/run`, `/var`, `/`), as
   written (`docker::parse::covers_socket`) or after following root-owned links on the host

@@ -36,8 +36,10 @@ pub const INSPECT_FORMAT: &str = concat!(
     r#"{"id":{{json .Id}},"name":{{json .Name}},"image":{{json .Image}},"#,
     r#""config_image":{{json .Config.Image}},"state":{{json .State.Status}},"#,
     r#""pid":{{json .State.Pid}},"privileged":{{json .HostConfig.Privileged}},"#,
-    r#""pid_mode":{{json .HostConfig.PidMode}},"mounts":{{json .Mounts}},"#,
-    r#""labels":{{json .Config.Labels}}}"#
+    r#""pid_mode":{{json .HostConfig.PidMode}},"#,
+    r#""network_mode":{{json .HostConfig.NetworkMode}},"#,
+    r#""cap_add":{{json .HostConfig.CapAdd}},"devices":{{json .HostConfig.Devices}},"#,
+    r#""mounts":{{json .Mounts}},"labels":{{json .Config.Labels}}}"#
 );
 
 /// `docker inspect --type container --format`: pid, id and name, one line
@@ -222,6 +224,24 @@ pub fn ps(bytes: &[u8]) -> Result<Vec<PsEntry>, ParseError> {
 struct MountLine {
     #[serde(rename = "Source", default)]
     source: String,
+    /// A mount whose `RW` docker does not report counts as writable.
+    #[serde(rename = "RW", default = "crate::policy::schema::default_true")]
+    rw: bool,
+    /// docker's mount type (`bind`, `volume`, `tmpfs`, ...). `None` when
+    /// docker does not report it.
+    #[serde(rename = "Type", default)]
+    kind: Option<String>,
+}
+
+impl MountLine {
+    /// Whether the host-directory rule judges this mount's source: every
+    /// mount except a docker `volume`, whose `Source` is the volume's data
+    /// directory under `/var/lib/docker/volumes`, not a path the container's
+    /// creator chose. A mount whose type docker does not report, or reports
+    /// as anything else, is judged as a bind.
+    fn judged_as_bind(&self) -> bool {
+        self.kind.as_deref() != Some("volume")
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -234,6 +254,13 @@ struct InspectLine {
     pid: i64,
     privileged: bool,
     pid_mode: String,
+    network_mode: String,
+    /// `null` when the container adds no capability.
+    #[serde(default)]
+    cap_add: Option<Vec<String>>,
+    /// `null` when the container maps no device; only the count matters.
+    #[serde(default)]
+    devices: Option<Vec<serde_json::Value>>,
     #[serde(default)]
     mounts: Option<Vec<MountLine>>,
     #[serde(default)]
@@ -244,6 +271,89 @@ struct InspectLine {
 /// `DOCKER_HOST` is never set for the helper's children (§6.5), so the
 /// daemon's socket is the default one.
 pub const DOCKER_SOCKETS: &[&str] = &["/var/run/docker.sock", "/run/docker.sock"];
+
+/// Added capabilities that make a container privileged (§10.6), without
+/// docker's `CAP_` prefix. Each is a known route from inside the container
+/// to the host or past its file permissions: mounts and namespaces
+/// (`SYS_ADMIN`), tracing host-visible processes (`SYS_PTRACE`), loading
+/// kernel modules (`SYS_MODULE`), raw device and I/O-port access
+/// (`SYS_RAWIO`), rebooting the host or loading a new kernel (`SYS_BOOT`),
+/// reading any file by handle (`DAC_READ_SEARCH`), ignoring file permission
+/// checks on whatever is mounted (`DAC_OVERRIDE`), and kernel BPF programs
+/// (`BPF`). `ALL` counts too. A capability that only reconfigures the
+/// container's own namespaces (`NET_ADMIN`, `NET_RAW`) or its own clock and
+/// ownership bookkeeping (`SYS_TIME`, `CHOWN`) is not listed.
+pub const PRIVILEGED_CAPS: &[&str] = &[
+    "SYS_ADMIN",
+    "SYS_PTRACE",
+    "SYS_MODULE",
+    "SYS_RAWIO",
+    "SYS_BOOT",
+    "DAC_READ_SEARCH",
+    "DAC_OVERRIDE",
+    "BPF",
+    "ALL",
+];
+
+/// Host directories a writable bind at, beneath or above which makes a
+/// container privileged (§10.6): the host's configuration and boot files
+/// (`/etc`, `/boot`, `/usr`), root's home, the runtime sockets (`/var/run`,
+/// `/run`), the kernel's interfaces (`/proc`, `/sys`, `/dev`) and the docker
+/// daemon's own state (`/var/lib/docker`). A writable bind of a directory
+/// above one (`/`, `/var`) reaches it too. [`covers_host_dir`] adds users'
+/// `.ssh` directories.
+pub const PRIVILEGED_HOST_DIRS: &[&str] = &[
+    "/etc",
+    "/root",
+    "/var/run",
+    "/run",
+    "/proc",
+    "/sys",
+    "/dev",
+    "/boot",
+    "/usr",
+    "/var/lib/docker",
+];
+
+/// The directory whose children are users' home directories: a writable
+/// bind of it, or of one home directory, reaches that user's `.ssh`.
+const HOME_DIR: &str = "/home";
+
+/// Whether an added capability as docker reports it (`CAP_SYS_ADMIN` or
+/// `SYS_ADMIN`, any case) is one of [`PRIVILEGED_CAPS`].
+pub fn is_privileged_cap(cap: &str) -> bool {
+    let up = cap.to_ascii_uppercase();
+    let bare = up.strip_prefix("CAP_").unwrap_or(&up);
+    PRIVILEGED_CAPS.contains(&bare)
+}
+
+/// Whether a writable bind of `source`, as written, reaches a sensitive host
+/// directory: `source` is one of [`PRIVILEGED_HOST_DIRS`], beneath one or
+/// above one; or a path component of it is `.ssh`; or it is `/home` or one
+/// home directory directly beneath it (each holds a `.ssh`), or above
+/// `/home`. A source beneath a home directory that is not in a `.ssh`
+/// (`/home/u/media`) does not count. An unparsable source counts.
+pub fn covers_host_dir(source: &str) -> bool {
+    use crate::path::NormPath;
+    use crate::policy::is_at_or_beneath;
+    let Ok(src) = NormPath::parse(source) else {
+        return true;
+    };
+    let related = |d: &str| {
+        NormPath::parse(d)
+            .is_ok_and(|dir| is_at_or_beneath(&dir, &src) || is_at_or_beneath(&src, &dir))
+    };
+    if PRIVILEGED_HOST_DIRS.iter().any(|d| related(d)) {
+        return true;
+    }
+    if src.components().iter().any(|c| c == ".ssh") {
+        return true;
+    }
+    NormPath::parse(HOME_DIR).is_ok_and(|home| {
+        is_at_or_beneath(&home, &src)
+            || (is_at_or_beneath(&src, &home) && src.depth() <= home.depth() + 1)
+    })
+}
 
 /// Parse `docker inspect --format INSPECT_FORMAT` output for one container.
 ///
@@ -280,6 +390,21 @@ pub fn covers_socket(source: &str) -> bool {
 /// [`covers_socket`]) whether a mount source reaches a daemon socket — the
 /// runner passes one that follows root-owned links on the host.
 ///
+/// `privileged` (§10.6) is true when any of these holds:
+///
+/// - `HostConfig.Privileged`;
+/// - `HostConfig.PidMode` is `host`, or `HostConfig.NetworkMode` is `host`;
+/// - `HostConfig.CapAdd` holds one of [`PRIVILEGED_CAPS`] ([`is_privileged_cap`]);
+/// - `HostConfig.Devices` maps any device;
+/// - a mount, writable or not, is a daemon socket or a directory holding one
+///   ([`covers_socket`], or `exposes` says [`SocketReach::Yes`]);
+/// - a writable bind mount's source is at, beneath or above one of
+///   [`PRIVILEGED_HOST_DIRS`], or reaches a `.ssh` directory
+///   ([`covers_host_dir`], as written: no link is followed for this rule).
+///   A docker `volume` mount is not judged by this rule (its `Source` is
+///   docker's own `/var/lib/docker/volumes/<name>/_data`); a mount of any
+///   other type, or whose type docker does not report, is judged as a bind.
+///
 /// # Errors
 ///
 /// As [`container_inspect`].
@@ -297,8 +422,12 @@ pub fn container_inspect_with(
     }
     let l = lines.remove(0);
     let mut socket = false;
+    let mut host_dir = false;
     let mut unjudged_mounts = Vec::new();
     for m in l.mounts.iter().flatten().filter(|m| !m.source.is_empty()) {
+        if m.rw && m.judged_as_bind() && covers_host_dir(&m.source) {
+            host_dir = true;
+        }
         if covers_socket(&m.source) {
             socket = true;
             continue;
@@ -309,7 +438,13 @@ pub fn container_inspect_with(
             SocketReach::No => {}
         }
     }
-    let privileged = l.privileged || l.pid_mode == "host" || socket;
+    let privileged = l.privileged
+        || l.pid_mode == "host"
+        || l.network_mode == "host"
+        || l.cap_add.iter().flatten().any(|c| is_privileged_cap(c))
+        || l.devices.as_ref().is_some_and(|d| !d.is_empty())
+        || socket
+        || host_dir;
     Ok(ContainerInspect {
         unjudged_mounts,
         id: l.id,
@@ -639,7 +774,7 @@ mod tests {
     fn inspect_subset_and_privilege() {
         let row = |extra: &str| {
             format!(
-                r#"{{"id":"{}","name":"/web-1","image":"sha256:1","config_image":"nginx:1","state":"running","pid":42,"privileged":false,"pid_mode":"","mounts":[{{"Type":"bind","Source":"/srv/x","Destination":"/x"}}],"labels":{{"com.docker.compose.project":"web","maintainer":"x"}}{extra}}}"#,
+                r#"{{"id":"{}","name":"/web-1","image":"sha256:1","config_image":"nginx:1","state":"running","pid":42,"privileged":false,"pid_mode":"","network_mode":"bridge","cap_add":null,"devices":[],"mounts":[{{"Type":"bind","Source":"/srv/x","Destination":"/x","RW":true}}],"labels":{{"com.docker.compose.project":"web","maintainer":"x"}}{extra}}}"#,
                 id('a')
             )
         };
@@ -664,8 +799,12 @@ mod tests {
                 "{sock}"
             );
         }
+        // Read-only, so only the socket rule judges them (a writable bind
+        // beneath `/run` is privileged by the host-directory rule).
         for plain in ["/var/lib/x", "/run/user", "/srv"] {
-            let s = row("").replace("/srv/x", plain);
+            let s = row("")
+                .replace("/srv/x", plain)
+                .replace(r#""RW":true"#, r#""RW":false"#);
             assert!(
                 !container_inspect(s.as_bytes()).unwrap().privileged,
                 "{plain}"
@@ -689,17 +828,172 @@ mod tests {
         assert_eq!(i.unjudged_mounts, ["/srv/dockerrun"]);
         let nulls = row("")
             .replace(
-                r#""mounts":[{"Type":"bind","Source":"/srv/x","Destination":"/x"}]"#,
+                r#""mounts":[{"Type":"bind","Source":"/srv/x","Destination":"/x","RW":true}]"#,
                 r#""mounts":null"#,
             )
+            .replace(r#""devices":[]"#, r#""devices":null"#)
             .replace(
                 r#"{"com.docker.compose.project":"web","maintainer":"x"}"#,
                 "null",
             );
         let n = container_inspect(nulls.as_bytes()).unwrap();
         assert!(n.labels.is_empty());
+        assert!(!n.privileged);
         let two = format!("{}\n{}\n", row(""), row(""));
         assert!(container_inspect(two.as_bytes()).is_err());
+        // The network mode is part of the judgement: a row without it is
+        // refused, never judged without it.
+        let no_net = row("").replace(r#""network_mode":"bridge","#, "");
+        assert!(container_inspect(no_net.as_bytes()).is_err());
+    }
+
+    /// Host networking, a listed capability (with or without `CAP_`, any
+    /// case), any mapped device, and a writable bind at, beneath or above a
+    /// sensitive host directory (or reaching a `.ssh`) each make a container
+    /// privileged; harmless capabilities, read-only binds of those
+    /// directories and unrelated binds do not.
+    #[test]
+    fn inspect_privilege_beyond_privileged_mode() {
+        let row = |net: &str, caps: &str, devices: &str, source: &str, rw: bool| {
+            format!(
+                r#"{{"id":"{}","name":"/a","image":"sha256:1","config_image":"x","state":"running","pid":1,"privileged":false,"pid_mode":"","network_mode":"{net}","cap_add":{caps},"devices":{devices},"mounts":[{{"Type":"bind","Source":"{source}","Destination":"/m","RW":{rw}}}],"labels":null}}"#,
+                id('a')
+            )
+        };
+        let judged = |r: String| container_inspect(r.as_bytes()).expect("parses").privileged;
+        assert!(!judged(row("bridge", "null", "null", "/srv/x", true)));
+        assert!(!judged(row("default", "[]", "[]", "/srv/x", true)));
+        assert!(!judged(row(
+            "container:abc",
+            "null",
+            "null",
+            "/srv/x",
+            true
+        )));
+        assert!(judged(row("host", "null", "null", "/srv/x", true)));
+
+        for cap in [
+            "SYS_ADMIN",
+            "CAP_SYS_ADMIN",
+            "cap_sys_ptrace",
+            "SYS_MODULE",
+            "CAP_DAC_READ_SEARCH",
+            "SYS_RAWIO",
+            "sys_boot",
+            "CAP_DAC_OVERRIDE",
+            "BPF",
+            "ALL",
+        ] {
+            let caps = format!(r#"["NET_BIND_SERVICE","{cap}"]"#);
+            assert!(
+                judged(row("bridge", &caps, "null", "/srv/x", true)),
+                "{cap}"
+            );
+        }
+        for cap in [
+            "NET_BIND_SERVICE",
+            "CAP_CHOWN",
+            "NET_ADMIN",
+            "NET_RAW",
+            "SYS_TIME",
+            "SYS_CHROOT",
+        ] {
+            let caps = format!(r#"["{cap}"]"#);
+            assert!(
+                !judged(row("bridge", &caps, "null", "/srv/x", true)),
+                "{cap}"
+            );
+        }
+
+        let dev =
+            r#"[{"PathOnHost":"/dev/dri","PathInContainer":"/dev/dri","CgroupPermissions":"rwm"}]"#;
+        assert!(judged(row("bridge", "null", dev, "/srv/x", true)));
+
+        for dir in [
+            "/",
+            "/etc",
+            "/root",
+            "/var",
+            "/var/run",
+            "/run",
+            "/etc/",
+            // Beneath a sensitive directory.
+            "/etc/ssl/certs",
+            "/etc/cron.d",
+            "/etc/sudoers.d",
+            "/etc/systemd/system",
+            "/root/.ssh",
+            "/run/user/1000",
+            // The kernel's interfaces, boot, /usr, docker's state.
+            "/proc",
+            "/proc/sys",
+            "/sys",
+            "/sys/fs/cgroup",
+            "/dev",
+            "/dev/shm",
+            "/boot",
+            "/usr",
+            "/usr/local/bin",
+            "/var/lib",
+            "/var/lib/docker",
+            "/var/lib/docker/volumes",
+            // Users' homes and any `.ssh`.
+            "/home",
+            "/home/alice",
+            "/home/alice/.ssh",
+            "/home/alice/.ssh/authorized_keys",
+            "/srv/x/.ssh",
+        ] {
+            assert!(judged(row("bridge", "null", "null", dir, true)), "{dir}");
+        }
+        // Read-only, the sensitive directories are not this rule's (the
+        // socket rule still holds `/run` and its ancestors, read-only too).
+        for dir in ["/etc", "/root"] {
+            assert!(!judged(row("bridge", "null", "null", dir, false)), "{dir}");
+        }
+        assert!(judged(row("bridge", "null", "null", "/run", false)));
+        for dir in [
+            "/root2",
+            "/srv/etc",
+            "/var/lib/app",
+            "/var/lib/dockerx",
+            "/usrdata",
+            "/home/alice/media",
+            "/home/alice/.sshx",
+            "/srv/data",
+        ] {
+            assert!(!judged(row("bridge", "null", "null", dir, true)), "{dir}");
+        }
+        // A mount whose RW docker did not report counts as writable.
+        let no_rw = row("bridge", "null", "null", "/etc", false).replace(r#","RW":false"#, "");
+        assert!(judged(no_rw));
+        assert!(covers_host_dir("not/absolute"));
+    }
+
+    /// The host-directory rule judges bind mounts: a writable named or
+    /// anonymous volume (whose `Source` docker reports under
+    /// `/var/lib/docker/volumes`) is not privileged, a bind of the same path
+    /// is, and a mount whose type docker did not report, or reported as
+    /// something unknown, is judged as a bind.
+    #[test]
+    fn inspect_host_dir_rule_judges_binds_only() {
+        let row = |kind: &str, source: &str| {
+            format!(
+                r#"{{"id":"{}","name":"/a","image":"sha256:1","config_image":"x","state":"running","pid":1,"privileged":false,"pid_mode":"","network_mode":"bridge","cap_add":null,"devices":null,"mounts":[{{{kind}"Source":"{source}","Destination":"/m","RW":true}}],"labels":null}}"#,
+                id('a')
+            )
+        };
+        let judged = |r: String| container_inspect(r.as_bytes()).expect("parses").privileged;
+        let vol = "/var/lib/docker/volumes/x/_data";
+        assert!(!judged(row(r#""Type":"volume","#, vol)));
+        assert!(judged(row(r#""Type":"bind","#, vol)));
+        assert!(judged(row(r#""Type":"bind","#, "/var/lib/docker")));
+        assert!(judged(row("", vol)), "no Type is judged as a bind");
+        assert!(judged(row("", "/etc")));
+        assert!(judged(row(r#""Type":null,"#, vol)));
+        assert!(judged(row(r#""Type":"cluster","#, vol)));
+        // A volume does not escape the socket rule.
+        assert!(judged(row(r#""Type":"volume","#, "/var/run/docker.sock")));
     }
 
     #[test]

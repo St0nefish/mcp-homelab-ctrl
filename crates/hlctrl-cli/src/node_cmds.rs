@@ -51,7 +51,7 @@ use serde_json::{Value, json};
 use hlctrl_core::HlError;
 use hlctrl_core::changelog::ChangeRecord;
 use hlctrl_core::config::Config;
-use hlctrl_core::discovery::{NameMatch, resolve_target, which};
+use hlctrl_core::discovery::{exec_container, resolve_target, which};
 use hlctrl_core::error::envelope;
 use hlctrl_core::files::apply::{HolderTool, write_holder};
 use hlctrl_core::files::attrs::AttrRequest;
@@ -72,7 +72,6 @@ use hlctrl_core::infra_issue::{
 };
 use hlctrl_core::inventory::{Inventory, NodeEntry};
 use hlctrl_core::line::strip_line_ending;
-use hlctrl_core::logs::resolve_logs_container;
 use hlctrl_core::node_ops;
 use hlctrl_core::priv_client::proto::docker_ops::ContainerRef;
 use hlctrl_core::priv_client::proto::zfs_ops::Dataset;
@@ -649,8 +648,9 @@ pub enum NodeCmd {
     /// NOT undoable; the output is not redacted.
     ///
     /// The command is the argv after `--`, never a shell string: for a
-    /// pipeline pass `-- sh -c '...'`. `service` is resolved to one container
-    /// as for `logs`. A non-zero exit is a result (`exit_code`), not an error;
+    /// pipeline pass `-- sh -c '...'`. `service` is resolved to one running
+    /// container, matched exactly (a project, service or container name,
+    /// never a substring); stopped containers are not candidates. A non-zero exit is a result (`exit_code`), not an error;
     /// the run is killed at `--timeout-secs` (default 60) or once stdout and
     /// stderr together pass `--max-output-bytes` (default 1 MiB), and then the
     /// command may still be running inside the container. `--reason` is
@@ -659,7 +659,7 @@ pub enum NodeCmd {
     /// unless `--yes`.
     #[command(name = "docker-exec")]
     DockerExec {
-        /// Service name (resolved to one container as for `logs`).
+        /// Service name: resolved, exactly, to one running container.
         service: String,
         /// Limit to a single node.
         #[arg(long)]
@@ -1515,21 +1515,23 @@ pub async fn execute(
             if reason.trim().is_empty() {
                 return Err(HlError::ReasonRequired.into());
             }
-            let m = resolve_logs_container(
+            // Exactly by name, to one service and then its running
+            // container (as the MCP tool).
+            let m = exec_container(
                 env.runner.as_ref(),
                 env.inv,
                 env.cfg,
                 &service,
                 node.as_deref(),
-                NameMatch::Fuzzy,
             )
             .await?;
             let container =
                 ContainerRef::parse(&m.container).map_err(|e| HlError::InvalidInput {
                     message: e.to_string(),
                 })?;
-            // The name resolved fuzzily, so the operator retypes what it
-            // resolved to, not what they typed; the context says where.
+            // The operator retypes the container the name resolved to (a
+            // project's name resolves to one of its services); the context
+            // says where.
             if !yes {
                 eprintln!(
                     "docker-exec on node {} in container {}: {}",
@@ -3558,8 +3560,7 @@ mod tests {
         let e = run_file_cmd(
             &h,
             &inv,
-            // Fuzzy: a part of the container's name, not its name.
-            &["docker-exec", "myap", "--reason", "r", "--", "ls"],
+            &["docker-exec", "myapp", "--reason", "r", "--", "ls"],
             &ask,
         )
         .await
@@ -3571,6 +3572,95 @@ mod tests {
             "asked for the resolved container, not the service typed"
         );
         assert!(h.calls_of(Method::DockerExec).is_empty());
+    }
+
+    /// A row as `docker.ps` reports it for project and service `myapp`.
+    fn myapp_row(name: &str, state: &str) -> ContainerRow {
+        ContainerRow {
+            id: "0".repeat(64),
+            name: name.into(),
+            state: state.into(),
+            status: "x".into(),
+            image: "img".into(),
+            project: Some("myapp".into()),
+            service: Some("myapp".into()),
+            working_dir: Some("/srv/apps/myapp".into()),
+            config_files: Some(vec!["/srv/apps/myapp/compose.yaml".into()]),
+            ports: vec![],
+        }
+    }
+
+    /// The name is matched exactly: a part of a running container's name
+    /// (which only the substring listing would find) is not found, and
+    /// nothing runs.
+    #[tokio::test]
+    async fn docker_exec_never_resolves_a_substring() {
+        use hlctrl_core::priv_client::proto::docker_ops::{DockerExec, PsFilter};
+        let (h, inv) = exec_helper();
+        h.on::<DockerPs, _>(|p| {
+            Ok(match p.filter {
+                PsFilter::All => vec![myapp_row("myapp", "running")],
+                _ => vec![],
+            })
+        });
+        h.on::<DockerExec, _>(|_| panic!("a substring resolved"));
+        let e = run_file_cmd(
+            &h,
+            &inv,
+            &["docker-exec", "myap", "--reason", "r", "-y", "--", "ls"],
+            &never_asked,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(hl(&e), HlError::NotFound { .. }), "{e:?}");
+        assert!(h.calls_of(Method::DockerExec).is_empty());
+    }
+
+    /// Only a running container is chosen: a stopped container of the same
+    /// service is neither ambiguous nor chosen, and a stopped container
+    /// alone is not found.
+    #[tokio::test]
+    async fn docker_exec_resolves_running_containers_only() {
+        use hlctrl_core::priv_client::proto::docker_ops::DockerExec;
+        let (h, inv) = exec_helper();
+        h.on::<DockerPs, _>(|_| {
+            Ok(vec![
+                myapp_row("myapp-old", "exited"),
+                myapp_row("myapp-1", "running"),
+            ])
+        });
+        let out = run_file_cmd(
+            &h,
+            &inv,
+            &["docker-exec", "myapp", "--reason", "r", "-y", "--", "ls"],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["container"], "myapp-1");
+        let sent: Vec<Value> = h
+            .calls_of(Method::DockerExec)
+            .iter()
+            .map(|c| c.params["container"].clone())
+            .collect();
+        assert_eq!(sent, [json!("myapp-1")]);
+
+        h.on::<DockerPs, _>(|_| Ok(vec![myapp_row("myapp-old", "exited")]));
+        h.on::<DockerExec, _>(|_| panic!("ran in a stopped container"));
+        let e = run_file_cmd(
+            &h,
+            &inv,
+            &["docker-exec", "myapp", "--reason", "r", "-y", "--", "ls"],
+            &never_asked,
+        )
+        .await
+        .unwrap_err();
+        match hl(&e) {
+            HlError::NotFound { message, .. } => {
+                assert!(message.contains("no running container"), "{message}")
+            }
+            other => panic!("expected not_found; got {other:?}"),
+        }
     }
 
     #[tokio::test]

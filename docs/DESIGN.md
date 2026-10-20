@@ -574,9 +574,11 @@ prompt (§6.2):
   the hierarchy itself.
 - `homelab_docker_image_prune` — images only.
 - `homelab_docker_exec` — an argv array (never a shell string) run inside one
-  container resolved through discovery, bounded by a helper-side timeout and
-  output cap; not undoable. The server's own container is refused
-  (`self_target`).
+  running container resolved through discovery by exact name, bounded by a
+  helper-side timeout and output cap; not undoable. The server's own container
+  is refused (`self_target`) when the self identity is configured. Its
+  changelog entry names the container and the program only. Grantable on a
+  container or a project rule, never a node rule.
 - `homelab_changelog_add` — a git write (direct push to the changelog branch)
   rather than an infra mutation. No approval flag: entries are append-only,
   git-tracked and revertible, so a bad one is corrected rather than gated.
@@ -732,7 +734,9 @@ server's hand-written `tools/list` and `tools/call` (`ServerHandler` for
   to those the grant covers, so a project's name, which matches all of the
   project's containers, does not reach one of them through a `container`
   rule. With every match in scope the name resolves as for an operator,
-  an ambiguity included. A `project` rule covers the project, every
+  an ambiguity included. `homelab_docker_exec` resolves first, over every
+  match, and requires only the resolved container, or every candidate of
+  an ambiguity, to be in scope (`HomelabServer::exec_target`). A `project` rule covers the project, every
   container and service of it, and the paths in its directory; a
   `container` rule covers that container only. `homelab_compose`'s
   lifecycle ops may be granted on either: a `project` rule allows the whole
@@ -1095,7 +1099,7 @@ Scoped to `homelab-ctrl`. (Dev-host/transport decisions live in the `devbox` doc
 | Compose dispatch | One `compose.run` helper call per target; no docker contexts or bind mounts. |
 | Compose concurrency | Two-level semaphores (global + per-node), always acquired global-then-node. |
 | Compose dep ordering | Forward graph for `up`/`restart`, reverse for `down`, no gating for `pull`/`rm`/`rmi`. |
-| Approval mechanism | Client-enforced, via per-tool `_meta["anthropic/requiresUserInteraction"]` on the tools of §6.2, overridable per tool in a grant's spec. A grant principal has no interactive client, so its `approval` map is the only gate for it; `homelab_docker_exec` is flagged by default and its output is neither redacted nor allowlisted. A server-enforced single-use credential is not built. |
+| Approval mechanism | Client-enforced, via per-tool `_meta["anthropic/requiresUserInteraction"]` on the tools of §6.2, overridable per tool in a grant's spec. A grant principal has no interactive client, so for it the `approval` map is advertised metadata only and nothing gates its calls (#171); `homelab_docker_exec` is flagged by default and its output is neither redacted nor allowlisted. A server-enforced single-use credential is not built (`docs/decisions/docker-exec-without-plan-binding.md`, proposed). |
 | Grant administration | Operator OAuth token with scope `hlctrl:admin` only; the static token can never mint a grant. Audit row per tool call, written at the one `call_tool` choke point. |
 | Read hardening | Fixed verbs, no passthrough; no docker-socket proxy. |
 | MCP write surface | `homelab_compose` with a bounded `operation` enum, `down` and `rm`/`rmi` split into their own tools (Claude Code's permission rules match tool names only). |

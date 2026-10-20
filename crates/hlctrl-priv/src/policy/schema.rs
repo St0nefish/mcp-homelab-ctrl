@@ -19,7 +19,7 @@ use crate::proto::types::{NameError, ProfileName, ProjectName, RootName, Service
 /// The one policy version this build reads.
 pub const POLICY_VERSION: u32 = 1;
 
-fn default_true() -> bool {
+pub(crate) fn default_true() -> bool {
     true
 }
 

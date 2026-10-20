@@ -243,19 +243,47 @@ pub async fn docker_exec(
 pub const EXEC_KILLED_NOTE: &str = "the helper killed the `docker exec` client; the command it \
                                     started inside the container may still be running";
 
-/// The argv an exec records, in its changelog entry and its audit row: the
-/// JSON array, cut to this many bytes.
+/// The argv an exec's audit row records: the JSON array, cut to this many
+/// bytes.
 pub const EXEC_ARGV_RECORD_MAX: usize = 1024;
 
-/// `argv` as a JSON array, cut at a char boundary to
-/// [`EXEC_ARGV_RECORD_MAX`] bytes with a trailing `…` when longer.
-pub fn exec_changelog_argv<S: AsRef<str>>(argv: &[S]) -> String {
-    exec_cut_argv(argv).0
+/// What an exec's changelog entry names in place of a program it may not
+/// show.
+pub const EXEC_PROGRAM_WITHHELD: &str = "<withheld>";
+
+/// The longest `argv[0]` the changelog records; a longer one is withheld.
+pub const EXEC_PROGRAM_MAX_BYTES: usize = 256;
+
+/// The program an exec's changelog entry names: `argv[0]` alone, never the
+/// arguments (which can carry a secret, and the changelog is a git
+/// repository). An `argv[0]` holding a backtick, whitespace or a control
+/// character would not render as one code span in the entry's markdown, so
+/// it is [`EXEC_PROGRAM_WITHHELD`] instead; so is a missing one.
+pub fn exec_changelog_program<S: AsRef<str>>(argv: &[S]) -> &str {
+    match argv.first().map(AsRef::as_ref) {
+        Some(p)
+            if !p.is_empty()
+                && p.len() <= EXEC_PROGRAM_MAX_BYTES
+                && !p
+                    .chars()
+                    .any(|c| c == '`' || c.is_whitespace() || c.is_control()) =>
+        {
+            p
+        }
+        _ => EXEC_PROGRAM_WITHHELD,
+    }
 }
 
-/// [`exec_changelog_argv`] and whether it cut the JSON. Cut-ness is decided
-/// against the original length: the cut text plus `…` can itself be exactly
-/// [`EXEC_ARGV_RECORD_MAX`] bytes.
+/// The subject of an exec's changelog entry: `<container>: <program>`
+/// ([`exec_changelog_program`]). Nothing else of the argv.
+pub fn exec_changelog_subject<S: AsRef<str>>(m: &ServiceMatch, argv: &[S]) -> String {
+    format!("{}: {}", m.container, exec_changelog_program(argv))
+}
+
+/// `argv` as a JSON array, cut at a char boundary to
+/// [`EXEC_ARGV_RECORD_MAX`] bytes with a trailing `…` when longer, and
+/// whether it was cut. Cut-ness is decided against the original length: the
+/// cut text plus `…` can itself be exactly [`EXEC_ARGV_RECORD_MAX`] bytes.
 pub fn exec_cut_argv<S: AsRef<str>>(argv: &[S]) -> (String, bool) {
     let s = serde_json::json!(argv.iter().map(AsRef::as_ref).collect::<Vec<&str>>()).to_string();
     if s.len() <= EXEC_ARGV_RECORD_MAX {
@@ -326,7 +354,8 @@ pub fn exec_response_body(
 }
 
 /// Run an exec in the resolved container `m` through `run` and record it in
-/// the changelog (`docker` / `exec`, subject `<container>: <argv>`), the one
+/// the changelog (`docker` / `exec`, subject `<container>: <program>`, the
+/// program being [`exec_changelog_program`], never the arguments), the one
 /// path both the CLI and the MCP server take.
 ///
 /// `run` is the call itself (the caller's own gate, then [`docker_exec`]).
@@ -347,7 +376,7 @@ pub async fn run_recorded_exec(
     reason: Option<&str>,
     run: impl std::future::Future<Output = Result<DockerExecResult>>,
 ) -> Result<serde_json::Value> {
-    let subject = format!("{}: {}", m.container, exec_changelog_argv(argv));
+    let subject = exec_changelog_subject(m, argv);
     let out = match run.await {
         Ok(out) => out,
         Err(e) => {
@@ -549,9 +578,45 @@ mod tests {
         assert!(matches!(e, HlError::Denied { .. }), "{e:?}");
     }
 
+    /// The changelog names the program only; one that would break the
+    /// entry's code span is withheld.
     #[test]
-    fn exec_changelog_argv_is_the_json_array_cut_at_the_limit() {
-        assert_eq!(exec_changelog_argv(&["ls", "-la"]), r#"["ls","-la"]"#);
+    fn exec_changelog_program_is_argv0_or_withheld() {
+        assert_eq!(
+            exec_changelog_program(&["psql", "postgres://u:secret@db/x"]),
+            "psql"
+        );
+        assert_eq!(exec_changelog_program(&["/usr/bin/env"]), "/usr/bin/env");
+        for bad in [
+            "a`b", "a b", "a\tb", "a\nb", "a\u{7}b", "a\u{85}b", "a\u{a0}b", "",
+        ] {
+            assert_eq!(
+                exec_changelog_program(&[bad]),
+                EXEC_PROGRAM_WITHHELD,
+                "{bad:?}"
+            );
+        }
+        let long = "a".repeat(EXEC_PROGRAM_MAX_BYTES + 1);
+        assert_eq!(exec_changelog_program(&[long]), EXEC_PROGRAM_WITHHELD);
+        let longest = "a".repeat(EXEC_PROGRAM_MAX_BYTES);
+        assert_eq!(exec_changelog_program(&[longest.as_str()]), longest);
+        assert_eq!(exec_changelog_program::<&str>(&[]), EXEC_PROGRAM_WITHHELD);
+        assert_eq!(
+            exec_changelog_subject(&matched(), &["sh", "-c", "echo $TOKEN"]),
+            "app-web-1: sh"
+        );
+        assert_eq!(
+            exec_changelog_subject(&matched(), &["x`y", "secret"]),
+            "app-web-1: <withheld>"
+        );
+    }
+
+    #[test]
+    fn exec_cut_argv_is_the_json_array_cut_at_the_limit() {
+        assert_eq!(
+            exec_cut_argv(&["ls", "-la"]),
+            (r#"["ls","-la"]"#.to_string(), false)
+        );
         assert_eq!(exec_cut_argv(&["ls"]), (r#"["ls"]"#.to_string(), false));
 
         let long = "x".repeat(4096);

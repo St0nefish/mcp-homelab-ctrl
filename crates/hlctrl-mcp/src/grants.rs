@@ -99,6 +99,17 @@ pub enum InvalidGrant {
         acts_on: &'static str,
         rule_kind: &'static str,
     },
+    #[error(
+        "allow rule {index} lists op {op:?} on a node target; tool {tool} may be granted \
+         only on a rule naming {acts_on}"
+    )]
+    NodeRuleRefused {
+        index: usize,
+        op: String,
+        tool: &'static str,
+        /// The tool's own target kinds ([`crate::ops::ToolOps::kinds`]).
+        acts_on: String,
+    },
     #[error("approval names {tool:?}, which is not a tool")]
     UnknownTool { tool: String },
     #[error("approval names {tool:?}, which this grant cannot call")]
@@ -596,13 +607,43 @@ impl TryFrom<RawSpec> for GrantSpec {
     }
 }
 
+/// How strictly a spec is checked: [`Check::New`] for a spec being created
+/// or replaced, [`Check::Stored`] for one read back from the store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Check {
+    New,
+    /// As [`Check::New`], except that a `node` rule listing an op whose tool
+    /// refuses one ([`crate::ops::ToolOps::node_rule`]) and an approval
+    /// override for a tool only such a rule names are kept rather than
+    /// refused, so a grant stored with one still loads (and can be shown,
+    /// updated and revoked). Neither ever takes effect: [`GrantSpec`]'s
+    /// rule lookups skip the rule for that op.
+    Stored,
+}
+
 impl GrantSpec {
+    /// A spec read back from the store: as deserializing, with
+    /// [`Check::Stored`].
+    fn from_stored(text: &str) -> Result<Self, CorruptGrant> {
+        let raw: RawSpec = serde_json::from_str(text).map_err(CorruptGrant::Spec)?;
+        Self::checked(raw.allow, Check::Stored)
+            .and_then(|s| s.approval_checked(raw.approval, Check::Stored))
+            .map_err(CorruptGrant::Rules)
+    }
+
     /// A spec of `allow` rules. Every op of every rule must be performed by
     /// some tool of `ops::TOOL_OPS` ([`InvalidGrant::UnknownOp`]), and the
     /// rule's target must be able to cover what that tool acts on
     /// ([`InvalidGrant::OpTargetMismatch`]): a rule that could never let
     /// anything through is refused rather than stored.
+    /// A tool that refuses a node rule ([`crate::ops::ToolOps::node_rule`])
+    /// may not have its ops on a `node` target
+    /// ([`InvalidGrant::NodeRuleRefused`]).
     pub fn new(allow: Vec<AllowRule>) -> Result<Self, InvalidGrant> {
+        Self::checked(allow, Check::New)
+    }
+
+    fn checked(allow: Vec<AllowRule>, check: Check) -> Result<Self, InvalidGrant> {
         if allow.is_empty() {
             return Err(InvalidGrant::NoRules);
         }
@@ -611,7 +652,7 @@ impl GrantSpec {
         }
         for (index, rule) in allow.iter().enumerate() {
             for op in &rule.ops {
-                check_rule_op(index, &rule.target, op.as_str())?;
+                check_rule_op(index, &rule.target, op.as_str(), check)?;
             }
         }
         Ok(Self {
@@ -624,15 +665,25 @@ impl GrantSpec {
     /// `ops::TOOL_OPS` that this spec lets the grant call
     /// ([`crate::ops::grant_sees`]); the first that does not fails the whole
     /// spec.
-    pub fn with_approval(
+    pub fn with_approval(self, approval: BTreeMap<String, Approval>) -> Result<Self, InvalidGrant> {
+        self.approval_checked(approval, Check::New)
+    }
+
+    fn approval_checked(
         mut self,
         approval: BTreeMap<String, Approval>,
+        check: Check,
     ) -> Result<Self, InvalidGrant> {
         for tool in approval.keys() {
             if crate::ops::for_tool(tool).is_none() {
                 return Err(InvalidGrant::UnknownTool { tool: tool.clone() });
             }
-            if !crate::ops::grant_sees(tool, &self) {
+            let named = check == Check::Stored
+                && self.allow.iter().any(|r| {
+                    crate::ops::for_tool(tool)
+                        .is_some_and(|e| r.ops.iter().any(|o| e.ops.contains(&o.as_str())))
+                });
+            if !crate::ops::grant_sees(tool, &self) && !named {
                 return Err(InvalidGrant::ApprovalForHiddenTool { tool: tool.clone() });
             }
         }
@@ -649,11 +700,10 @@ impl GrantSpec {
         self.approval.get(tool).copied()
     }
 
-    /// Whether some rule lists `op`, whatever its target.
+    /// Whether some rule lists `op` and can take effect for it, whatever its
+    /// target ([`Self::rules_for`]).
     pub fn has_op(&self, op: &str) -> bool {
-        self.allow
-            .iter()
-            .any(|r| r.ops.iter().any(|o| o.as_str() == op))
+        self.rules_for(op).next().is_some()
     }
 
     /// Whether some rule allows `op` on the resolved `target`; see
@@ -749,16 +799,35 @@ impl GrantSpec {
         )
     }
 
-    /// Every node any rule names, whatever its ops.
+    /// Every node a rule names that takes effect for at least one of its
+    /// ops ([`Self::rules_for`]), whatever those ops are. A stored node rule
+    /// whose every op refuses one authorizes nothing, so its node is not
+    /// named.
     pub fn named_nodes(&self) -> std::collections::BTreeSet<&str> {
-        self.allow.iter().filter_map(|r| r.target.node()).collect()
+        self.allow
+            .iter()
+            .filter(|r| r.ops.iter().any(|o| takes_effect(r, o.as_str())))
+            .filter_map(|r| r.target.node())
+            .collect()
     }
 
+    /// The rules that list `op` and take effect for it ([`takes_effect`]).
+    /// Every rule lookup of this type goes through here.
     fn rules_for<'s>(&'s self, op: &str) -> impl Iterator<Item = &'s AllowRule> {
         self.allow
             .iter()
-            .filter(move |r| r.ops.iter().any(|o| o.as_str() == op))
+            .filter(move |r| r.ops.iter().any(|o| o.as_str() == op) && takes_effect(r, op))
     }
+}
+
+/// Whether `rule` takes effect for `op`. A `node` rule takes no effect for
+/// an op whose tool refuses one (a [`crate::ops::TOOL_OPS`] entry with
+/// [`crate::ops::ToolOps::node_rule`] false): [`GrantSpec::new`] refuses
+/// such a rule, and one a stored grant carries ([`Check::Stored`])
+/// authorizes nothing. An op with no entry refuses nothing.
+fn takes_effect(rule: &AllowRule, op: &str) -> bool {
+    crate::ops::for_op(op).is_none_or(|e| e.node_rule)
+        || !matches!(rule.target, Target::Node { .. })
 }
 
 impl Target {
@@ -1071,6 +1140,8 @@ pub enum GrantError {
 pub enum CorruptGrant {
     #[error("invalid spec")]
     Spec(#[source] serde_json::Error),
+    #[error("invalid spec rules")]
+    Rules(#[source] InvalidGrant),
     #[error("invalid field")]
     Field(#[source] InvalidGrant),
     #[error("timestamp {0} out of range")]
@@ -1446,8 +1517,7 @@ impl RawGrant {
             |secs: i64| DateTime::from_timestamp(secs, 0).ok_or(CorruptGrant::Timestamp(secs));
         let id = GrantId::parse(&self.id).map_err(|e| corrupt(CorruptGrant::Field(e)))?;
         let label = GrantLabel::parse(&self.label).map_err(|e| corrupt(CorruptGrant::Field(e)))?;
-        let spec: GrantSpec =
-            serde_json::from_str(&self.spec).map_err(|e| corrupt(CorruptGrant::Spec(e)))?;
+        let spec = GrantSpec::from_stored(&self.spec).map_err(corrupt)?;
         let created_at = time(self.created_at).map_err(corrupt)?;
         let expires_at = self.expires_at.map(time).transpose().map_err(corrupt)?;
         let revoked = match self.revoked_at {
@@ -1620,15 +1690,37 @@ fn rule_kind_covers(target: &Target, kind: crate::ops::TargetKind) -> bool {
 }
 
 /// The check [`GrantSpec::new`] applies to each op of rule `index`: some
-/// tool performs `op`, and `target` can cover one of the kinds that tool
-/// resolves to.
-fn check_rule_op(index: usize, target: &Target, op: &str) -> Result<(), InvalidGrant> {
+/// tool performs `op`, `target` can cover one of the kinds that tool
+/// resolves to, and `target` is not a node when the tool refuses a node
+/// rule ([`crate::ops::ToolOps::node_rule`]) — the last only with
+/// [`Check::New`].
+fn check_rule_op(
+    index: usize,
+    target: &Target,
+    op: &str,
+    check: Check,
+) -> Result<(), InvalidGrant> {
     let Some(e) = crate::ops::for_op(op) else {
         return Err(InvalidGrant::UnknownOp {
             index,
             op: op.to_string(),
         });
     };
+    if !e.node_rule && matches!(target, Target::Node { .. }) {
+        if check == Check::Stored {
+            return Ok(());
+        }
+        return Err(InvalidGrant::NodeRuleRefused {
+            index,
+            op: op.to_string(),
+            tool: e.tool,
+            acts_on: e
+                .kinds()
+                .map(describe_kind)
+                .collect::<Vec<_>>()
+                .join(" or "),
+        });
+    }
     if e.kinds().any(|k| rule_kind_covers(target, k)) {
         Ok(())
     } else {
@@ -2274,6 +2366,86 @@ mod tests {
             f.grants.verify(minted.token.expose()).await,
             Err(GrantError::Corrupt { .. })
         ));
+    }
+
+    /// A stored grant whose node rule lists `docker.exec` (and an approval
+    /// override for `homelab_docker_exec`) still loads, so it can be shown,
+    /// verified, updated and revoked; that rule authorizes no exec, while its
+    /// other ops on the node keep working. A new spec with it is refused.
+    #[tokio::test]
+    async fn a_stored_node_rule_for_docker_exec_loads_and_authorizes_no_exec() {
+        let legacy = r#"{"allow":[{"ops":["docker.exec","logs.read"],"target":{"kind":"node","node":"charlie"}}],"approval":{"homelab_docker_exec":"not_required"}}"#;
+        assert!(matches!(
+            serde_json::from_str::<GrantSpec>(legacy),
+            Err(e) if e.to_string().contains("a container or a compose project")
+        ));
+
+        let f = Fixture::new().await;
+        let minted = f.mint(Duration::hours(1)).await;
+        let id = minted.grant.id.clone();
+        let key = id.clone();
+        f.store
+            .call(move |c| {
+                c.execute(
+                    "UPDATE grants SET spec = ?2 WHERE id = ?1",
+                    params![key.as_str(), legacy],
+                )?;
+                Ok::<_, GrantError>(())
+            })
+            .await
+            .unwrap();
+
+        let shown = f.grants.show(&id).await.expect("a legacy grant loads");
+        let verified = f.grants.verify(minted.token.expose()).await.unwrap();
+        for spec in [&shown.spec, &verified.spec] {
+            let target = container("charlie", "app", "app-1");
+            assert!(!spec.allows("docker.exec", &target));
+            assert!(!spec.allows("docker.exec", &project("charlie", "app")));
+            assert!(!spec.has_op("docker.exec"));
+            assert!(!crate::ops::grant_sees("homelab_docker_exec", spec));
+            assert!(spec.nodes_for("docker.exec").is_empty());
+            assert!(spec.allows("logs.read", &target));
+        }
+        assert!(f.grants.list(true).await.unwrap().corrupt.is_empty());
+
+        let revoked = f.grants.revoke(&id, "op", Some("legacy")).await.unwrap();
+        assert!(revoked.revoked.is_some());
+    }
+
+    /// Only an op whose `TOOL_OPS` entry refuses a node rule loses one: an
+    /// op with no entry keeps it (such a rule never reaches a spec, which
+    /// refuses an unknown op, but the default is permissive). A stored node
+    /// rule that authorizes nothing names no node; one listing another op
+    /// still does.
+    #[test]
+    fn only_an_entry_refusing_node_rules_drops_one_and_named_nodes_follows() {
+        let rule: AllowRule = serde_json::from_value(json!(
+            {"ops": ["no_such.op", "docker.exec"], "target": {"kind": "node", "node": "charlie"}}
+        ))
+        .unwrap();
+        assert!(crate::ops::for_op("no_such.op").is_none());
+        assert!(takes_effect(&rule, "no_such.op"));
+        assert!(!takes_effect(&rule, "docker.exec"));
+        assert!(takes_effect(&rule, "logs.read"));
+        let unchecked = GrantSpec {
+            allow: vec![rule],
+            approval: BTreeMap::new(),
+        };
+        assert!(unchecked.has_op("no_such.op"));
+        assert!(!unchecked.has_op("docker.exec"));
+
+        let only_exec = r#"{"allow":[{"ops":["docker.exec"],"target":{"kind":"node","node":"charlie"}},{"ops":["logs.read"],"target":{"kind":"node","node":"alpha"}}]}"#;
+        let spec = GrantSpec::from_stored(only_exec).expect("a legacy spec loads");
+        assert_eq!(
+            spec.named_nodes().into_iter().collect::<Vec<_>>(),
+            ["alpha"]
+        );
+        let mixed = r#"{"allow":[{"ops":["docker.exec","logs.read"],"target":{"kind":"node","node":"charlie"}}]}"#;
+        let spec = GrantSpec::from_stored(mixed).expect("a legacy spec loads");
+        assert_eq!(
+            spec.named_nodes().into_iter().collect::<Vec<_>>(),
+            ["charlie"]
+        );
     }
 
     /// A row that does not read back as a grant is named in the listing,

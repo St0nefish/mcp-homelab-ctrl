@@ -154,7 +154,7 @@ impl Fx {
         );
         let inspect = |i: &str, privileged: bool| {
             format!(
-                r#"{{"id":"{i}","name":"/n","image":"sha256:1","config_image":"nginx","state":"running","pid":42,"privileged":{privileged},"pid_mode":"","mounts":[],"labels":{{"com.docker.compose.project":"web","other":"x"}}}}"#
+                r#"{{"id":"{i}","name":"/n","image":"sha256:1","config_image":"nginx","state":"running","pid":42,"privileged":{privileged},"pid_mode":"","network_mode":"bridge","cap_add":null,"devices":null,"mounts":[],"labels":{{"com.docker.compose.project":"web","other":"x"}}}}"#
             )
         };
         fx("inspect.out", inspect(&id('a'), false) + "\n");
@@ -696,6 +696,60 @@ fn exec_into_a_privileged_container_follows_the_policy() {
     );
 }
 
+/// A container that is not in privileged mode but reaches the host another
+/// way (a listed capability, host networking, a device, a writable bind of
+/// `/etc` or beneath `/root`) is privileged too: `container_inspect` says so, and
+/// `exec_into_privileged = false` refuses an exec into it.
+#[test]
+fn exec_refuses_every_privileged_shape_under_the_policy() {
+    let Some(fx) = Fx::new(false) else { return };
+    let shapes = [
+        (
+            r#""bridge""#,
+            r#"["CAP_SYS_ADMIN"]"#,
+            "null",
+            "/srv/x",
+            true,
+        ),
+        (r#""bridge""#, r#"["SYS_PTRACE"]"#, "null", "/srv/x", true),
+        (r#""host""#, "null", "null", "/srv/x", true),
+        (
+            r#""bridge""#,
+            "null",
+            r#"[{"PathOnHost":"/dev/kvm","PathInContainer":"/dev/kvm","CgroupPermissions":"rwm"}]"#,
+            "/srv/x",
+            true,
+        ),
+        (r#""bridge""#, "null", "null", "/etc", true),
+        (r#""bridge""#, "null", "null", "/root/.ssh", true),
+        (r#""bridge""#, r#"["DAC_OVERRIDE"]"#, "null", "/srv/x", true),
+    ];
+    for (net, caps, devices, source, rw) in shapes {
+        std::fs::write(
+            fx.path("fx/inspect.out"),
+            format!(
+                r#"{{"id":"{}","name":"/web-1","image":"sha256:1","config_image":"nginx","state":"running","pid":42,"privileged":false,"pid_mode":"","network_mode":{net},"cap_add":{caps},"devices":{devices},"mounts":[{{"Type":"bind","Source":"{source}","Destination":"/x","RW":{rw}}}],"labels":{{}}}}"#,
+                id('a')
+            ) + "\n",
+        )
+        .unwrap();
+        let r = fx.call("docker.container_inspect", json!({"container": "web-1"}));
+        assert_eq!(
+            ok(&r)["privileged"],
+            true,
+            "{net} {caps} {devices} {source}"
+        );
+        fx.clear_log();
+        let r = fx.call(
+            "docker.exec",
+            json!({"container": "web-1", "argv": ["true"]}),
+        );
+        assert_eq!(err_kind(&r), "denied", "{net} {caps} {devices} {source}");
+        assert_eq!(r["error"]["data"]["rule"], "exec_into_privileged");
+        assert!(!fx.runs().iter().any(|r| r.argv[0] == "exec"));
+    }
+}
+
 /// A mount source behind a user-owned symlink cannot be judged: it is not
 /// called privileged, but `exec_into_privileged = false` refuses it with
 /// its own reason, and `true` allows it.
@@ -708,7 +762,7 @@ fn an_unjudgeable_mount_is_reported_not_privileged() {
         std::fs::write(
             fx.path("fx/inspect.out"),
             format!(
-                r#"{{"id":"{}","name":"/web-1","image":"sha256:1","config_image":"nginx","state":"running","pid":42,"privileged":false,"pid_mode":"","mounts":[{{"Type":"bind","Source":"{source}","Destination":"/x"}}],"labels":{{}}}}"#,
+                r#"{{"id":"{}","name":"/web-1","image":"sha256:1","config_image":"nginx","state":"running","pid":42,"privileged":false,"pid_mode":"","network_mode":"bridge","cap_add":null,"devices":null,"mounts":[{{"Type":"bind","Source":"{source}","Destination":"/x"}}],"labels":{{}}}}"#,
                 id('a')
             ) + "\n",
         )
