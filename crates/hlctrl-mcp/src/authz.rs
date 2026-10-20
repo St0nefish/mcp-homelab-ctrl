@@ -1541,6 +1541,18 @@ impl HomelabServer {
         file_remove::remove_dir(self.runner.as_ref(), entry, auth, holder).await
     }
 
+    pub(crate) async fn create_dir_of(
+        &self,
+        inv: &Inventory,
+        auth: &Authorized<ResolvedFile>,
+        attrs: &AttrRequest,
+        holder: Holder,
+    ) -> Result<(file_remove::Change, bool), HlError> {
+        auth.require("dir.create")?;
+        let entry = node_entry(inv, &auth.node)?;
+        file_remove::create_dir(self.runner.as_ref(), entry, auth, attrs, holder).await
+    }
+
     pub(crate) async fn rename_file_of(
         &self,
         inv: &Inventory,

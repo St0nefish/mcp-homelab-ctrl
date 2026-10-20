@@ -1,5 +1,5 @@
-//! Removing and renaming what lies under a service's directory: the helper's
-//! `file.remove`, `dir.remove` and `file.rename`.
+//! Removing, renaming and creating directories under a service's directory:
+//! the helper's `file.remove`, `dir.remove`, `file.rename` and `dir.create`.
 //!
 //! Each runs the edit sequence of §11.11 item 3 of
 //! `docs/decisions/node-privileged-helper.md`, the one [`write_file`] runs
@@ -15,7 +15,8 @@
 //! [`write_file`]: crate::files::apply::write_file
 
 use hlctrl_priv::proto::fs_ops::{
-    DirRemove, DirRemoveParams, FileRemove, FileRemoveParams, FileRename, FileRenameParams,
+    DirCreate, DirCreateParams, DirRemove, DirRemoveParams, FileRemove, FileRemoveParams,
+    FileRename, FileRenameParams,
 };
 use hlctrl_priv::proto::ops::Holder;
 use hlctrl_priv::proto::stream::Sha256Hex;
@@ -24,6 +25,7 @@ use serde::Serialize;
 
 use crate::error::{ErrorData, HlError, Result};
 use crate::files::apply::WRITE_LOCK_WAIT_MS;
+use crate::files::attrs::AttrRequest;
 use crate::files::model::{self, EntryKind};
 use crate::files::snapshot::capture_pre_write;
 use crate::files::target::ResolvedFile;
@@ -176,6 +178,57 @@ pub async fn remove_dir(
     Ok(Change::new(snapshot, &removed))
 }
 
+/// Create the directory `resolved` names, whose parent exists (that is what
+/// resolving a path that does not exist yet establishes), with the
+/// attributes `attrs` sets and the parent's defaults for the rest.
+///
+/// Returns the change and whether a directory was created: a directory that
+/// already exists is left untouched (no chown, no chmod) and reported with
+/// `false`, its stat as `before`. `parents` is never sent, so a missing
+/// parent is the helper's own refusal.
+///
+/// # Errors
+///
+/// [`HlError::InvalidInput`] for an owner, group or mode the helper's rules
+/// refuse; as [`remove_file`] otherwise, without the not-found check: the
+/// helper refuses an existing path that is not a directory, a secret path and
+/// anything outside the node's policy.
+pub async fn create_dir(
+    runner: &dyn SshRunner,
+    entry: &NodeEntry,
+    resolved: &ResolvedFile,
+    attrs: &AttrRequest,
+    holder: Holder,
+) -> Result<(Change, bool)> {
+    let attrs = attrs.to_proto()?;
+    let mut session = runner
+        .priv_client(&resolved.host, &resolved.user)
+        .session(vec![resolved.project_lock()?], WRITE_LOCK_WAIT_MS, holder)
+        .await?;
+    // An existing path changes nothing (the helper refuses a non-directory),
+    // so there is nothing for a snapshot to roll back.
+    let snapshot = if resolved.exists {
+        None
+    } else {
+        capture_pre_write(&mut session, entry, resolved).await?
+    };
+    let made = session
+        .call::<DirCreate>(&DirCreateParams {
+            path: resolved.path_ref.clone(),
+            owner: attrs.owner,
+            group: attrs.group,
+            mode: attrs.mode,
+            parents: false,
+        })
+        .await?;
+    let created = !made.created.is_empty();
+    let mutated = Mutated {
+        before: made.before,
+        after: made.after,
+    };
+    Ok((Change::new(snapshot, &mutated), created))
+}
+
 /// Refuse a rename onto a name a write validates (§11.11): one of the
 /// project's compose files, any name Docker Compose loads by itself
 /// (`compose.yaml`, `docker-compose.yml`, ...), or an env file (`.env`,
@@ -267,7 +320,9 @@ mod tests {
     use crate::files::testing::{CANNED_ROOT, canned_helper, inventory, resolve_canned};
     use crate::fs::guard::Operation;
     use crate::priv_client::testing::FakeHelper;
-    use hlctrl_priv::proto::fs_ops::{DirRemove, FileRemove, FileRename};
+    use hlctrl_priv::proto::fs_ops::{
+        DirCreate, DirCreateResult, DirRemove, FileRemove, FileRename,
+    };
     use hlctrl_priv::proto::types::Kind;
     use hlctrl_priv::proto::{ErrorKind, HelperError, Method};
 
@@ -415,6 +470,76 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn create_dir_sends_the_attrs_without_parents_in_one_lock_session() {
+        let h = canned_helper();
+        h.on::<DirCreate, _>(|p| {
+            assert_eq!(p.path.rel.as_str(), "myapp/build");
+            assert!(!p.parents, "parents is never sent");
+            assert_eq!(p.mode.map(|m| m.bits()), Some(0o750));
+            assert!(p.owner.is_none() && p.group.is_none());
+            Ok(DirCreateResult {
+                created: vec![p.path.rel.clone()],
+                before: None,
+                after: Some(stat(Kind::Dir, 4096)),
+            })
+        });
+        let r = at(&h, "build").await;
+        let attrs = AttrRequest::parse(None, None, Some("0750")).unwrap();
+        let (c, created) = create_dir(&h, &entry(), &r, &attrs, holder())
+            .await
+            .unwrap();
+        assert!(created);
+        assert!(c.before.is_none());
+        assert_eq!(c.after.unwrap().owner, "app");
+        let sessions = h.sessions();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].params.keys[0].name, "myapp");
+        assert!(h.methods().contains(&Method::DirCreate));
+    }
+
+    #[tokio::test]
+    async fn create_dir_on_an_existing_directory_reports_not_created() {
+        let h = canned_helper();
+        h.on::<DirCreate, _>(|_| {
+            Ok(DirCreateResult {
+                created: vec![],
+                before: Some(stat(Kind::Dir, 4096)),
+                after: Some(stat(Kind::Dir, 4096)),
+            })
+        });
+        let r = at(&h, "build").await;
+        let (c, created) = create_dir(&h, &entry(), &r, &AttrRequest::default(), holder())
+            .await
+            .unwrap();
+        assert!(!created);
+        assert!(c.before.is_some());
+    }
+
+    #[tokio::test]
+    async fn create_dir_surfaces_a_missing_parent_whole() {
+        let h = canned_helper();
+        h.on::<DirCreate, _>(|_| Err(HelperError::new(ErrorKind::NotFound, "no such parent")));
+        let r = at(&h, "a/b").await;
+        let e = create_dir(&h, &entry(), &r, &AttrRequest::default(), holder())
+            .await
+            .unwrap_err();
+        assert!(matches!(e, HlError::NotFound { .. }), "{e:?}");
+    }
+
+    #[tokio::test]
+    async fn create_dir_locked_creates_nothing() {
+        let h = canned_helper();
+        h.fail_sessions(HelperError::new(ErrorKind::Locked, "project is locked"));
+        h.on::<DirCreate, _>(|_| panic!("dir.create ran without the lock"));
+        let r = at(&h, "build").await;
+        let e = create_dir(&h, &entry(), &r, &AttrRequest::default(), holder())
+            .await
+            .unwrap_err();
+        assert!(matches!(e, HlError::Locked { .. }), "{e:?}");
+        assert!(h.calls_of(Method::DirCreate).is_empty());
     }
 
     #[tokio::test]

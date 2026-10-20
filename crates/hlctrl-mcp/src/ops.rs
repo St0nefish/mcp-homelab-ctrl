@@ -198,6 +198,7 @@ pub const TOOL_OPS: &[ToolOps] = &[
     entry("homelab_file_write", &["file.write"], Path, true),
     entry("homelab_file_attrs", &["file.attrs"], Path, true),
     entry("homelab_file_remove", &["file.remove"], Path, true),
+    entry("homelab_dir_create", &["dir.create"], Path, true),
     entry("homelab_dir_remove", &["dir.remove"], Path, true),
     entry("homelab_file_rename", &["file.rename"], Path, true),
     // Secrets: listing names is grantable, writing a value is not.

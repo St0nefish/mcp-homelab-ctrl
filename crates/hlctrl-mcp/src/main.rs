@@ -1166,6 +1166,31 @@ struct FileRemoveParams {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct DirCreateParams {
+    /// Service name.
+    service: String,
+    /// Needed only when the service exists on more than one node (optional).
+    #[serde(default)]
+    node: Option<String>,
+    /// Directory to create, relative to the service directory. Its parent must
+    /// exist.
+    path: String,
+    /// Owner: a user name or a numeric uid (optional). Default: the parent's.
+    #[serde(default)]
+    owner: Option<String>,
+    /// Group: a group name or a numeric gid (optional). Default: the parent's.
+    #[serde(default)]
+    group: Option<String>,
+    /// Mode, three or four octal digits, at most 2777 (2 = setgid) (optional).
+    /// Default: derived from the parent's.
+    #[serde(default)]
+    mode: Option<String>,
+    /// Why — recorded in the changelog when supplied.
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct DirRemoveParams {
     /// Service name.
     service: String,
@@ -2586,6 +2611,58 @@ impl HomelabServer {
         Json(ToolOutput::ok(change_json(
             &resolved.node,
             json!({ "path": resolved.path }),
+            &change,
+            changelog,
+        )))
+    }
+
+    #[tool(
+        name = "homelab_dir_create",
+        description = "Create a directory under a service's directory; its parent must exist \
+                       (one level per call). Optional owner, group and mode; the rest come \
+                       from the parent. A directory that already exists is left untouched and \
+                       reported with `created: false` (owner, group and mode are not applied \
+                       to it: use homelab_file_attrs). Takes the project lock and, when it \
+                       creates, a `pre-` snapshot first. Refuses a secret path, a path that exists as a \
+                       non-directory and anything outside the node's policy."
+    )]
+    async fn homelab_dir_create(
+        &self,
+        Parameters(p): Parameters<DirCreateParams>,
+    ) -> Json<ToolOutput> {
+        let attrs =
+            match AttrRequest::parse(p.owner.as_deref(), p.group.as_deref(), p.mode.as_deref()) {
+                Ok(a) => a,
+                Err(e) => return Json(ToolOutput::err(&e)),
+            };
+        let (inv, resolved) = match self
+            .mutation_target(
+                "dir.create",
+                &p.service,
+                p.node.as_deref(),
+                &p.path,
+                p.reason.as_deref(),
+            )
+            .await
+        {
+            Ok(t) => t,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+        let holder = write_holder(HolderTool::Mcp, "dir.create", p.reason.as_deref());
+        let (change, created) = match self.create_dir_of(&inv, &resolved, &attrs, holder).await {
+            Ok(c) => c,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+        // A directory that was already there changed nothing: no entry.
+        let changelog = if created {
+            self.log_file_change("dir.create", &resolved.node, &resolved.path, &p.reason)
+                .await
+        } else {
+            Value::Null
+        };
+        Json(ToolOutput::ok(change_json(
+            &resolved.node,
+            json!({ "path": resolved.path, "created": created }),
             &change,
             changelog,
         )))
@@ -9381,6 +9458,91 @@ nodes:
             assert!(n.app("conf/a.yml").exists());
         }
 
+        fn mkdir(path: &str, mode: Option<&str>) -> DirCreateParams {
+            DirCreateParams {
+                service: "myapp".into(),
+                node: Some("charlie".into()),
+                path: path.into(),
+                owner: None,
+                group: None,
+                mode: mode.map(str::to_string),
+                reason: None,
+            }
+        }
+
+        #[tokio::test]
+        async fn dir_create_makes_one_directory_and_leaves_an_existing_one_alone() {
+            use std::os::unix::fs::PermissionsExt;
+            let Some(n) = FileNode::writable(layout, "") else {
+                return;
+            };
+            let Json(out) = n
+                .server
+                .homelab_dir_create(Parameters(mkdir("build", Some("0750"))))
+                .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_eq!(out.0["created"], true);
+            assert_eq!(out.0["after"]["kind"], "dir");
+            assert!(out.0["before"].is_null());
+            let meta = std::fs::metadata(n.app("build")).unwrap();
+            assert!(meta.is_dir());
+            assert_eq!(meta.permissions().mode() & 0o7777, 0o750);
+
+            // Already there: untouched, reported, not logged.
+            let Json(out) = n
+                .server
+                .homelab_dir_create(Parameters(mkdir("conf", Some("0700"))))
+                .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_eq!(out.0["created"], false);
+            assert!(out.0["changelog"].is_null(), "{:?}", out.0);
+            assert_ne!(
+                std::fs::metadata(n.app("conf"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o7777,
+                0o700
+            );
+        }
+
+        #[tokio::test]
+        async fn dir_create_refuses_what_it_must() {
+            let Some(n) = FileNode::writable(layout, "") else {
+                return;
+            };
+            // A missing parent is not created.
+            let Json(out) = n
+                .server
+                .homelab_dir_create(Parameters(mkdir("x/y", None)))
+                .await;
+            assert!(out.0.get("error").is_some(), "{:?}", out.0);
+            assert!(!n.app("x").exists());
+
+            // The secret area.
+            let Json(out) = n
+                .server
+                .homelab_dir_create(Parameters(mkdir("secrets/sub", None)))
+                .await;
+            assert!(out.0.get("error").is_some(), "{:?}", out.0);
+            assert!(!n.app("secrets/sub").exists());
+
+            // An existing file is not a directory.
+            let Json(out) = n
+                .server
+                .homelab_dir_create(Parameters(mkdir("conf/a.yml", None)))
+                .await;
+            assert!(out.0.get("error").is_some(), "{:?}", out.0);
+
+            // A bad mode is rejected before anything is locked or created.
+            let Json(out) = n
+                .server
+                .homelab_dir_create(Parameters(mkdir("bad", Some("9999"))))
+                .await;
+            assert_eq!(out.0["error"], "invalid_input", "{:?}", out.0);
+            assert!(!n.app("bad").exists());
+        }
+
         #[tokio::test]
         async fn dir_remove_removes_an_empty_directory_only() {
             let Some(n) = FileNode::writable(layout, "") else {
@@ -13559,7 +13721,7 @@ nodes:
                 "homelab_file_write" => with(json!({"path": "a.yml", "content": "a: 1\n"})),
                 "homelab_file_attrs" => with(json!({"path": "a.yml", "mode": "0644"})),
                 "homelab_file_remove" => with(json!({"path": "a", "read_sha256": "0".repeat(64)})),
-                "homelab_dir_remove" => with(json!({"path": "a"})),
+                "homelab_dir_create" | "homelab_dir_remove" => with(json!({"path": "a"})),
                 "homelab_file_rename" => with(json!({"from": "a.yml", "to": "b.yml"})),
                 "homelab_dataset_list" => json!({"node": "nodeA"}),
                 "homelab_dataset_destroy_preflight" => {
@@ -13608,6 +13770,7 @@ nodes:
                 "homelab_file_write" => server.homelab_file_write(p(args)).await,
                 "homelab_file_attrs" => server.homelab_file_attrs(p(args)).await,
                 "homelab_file_remove" => server.homelab_file_remove(p(args)).await,
+                "homelab_dir_create" => server.homelab_dir_create(p(args)).await,
                 "homelab_dir_remove" => server.homelab_dir_remove(p(args)).await,
                 "homelab_file_rename" => server.homelab_file_rename(p(args)).await,
                 "homelab_secret_list" => server.homelab_secret_list(p(args)).await,

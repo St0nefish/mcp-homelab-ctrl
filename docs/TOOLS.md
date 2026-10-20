@@ -14,7 +14,7 @@ and never on the host.
 
 ## Tool index
 
-44 tools. `*` marks `_meta["anthropic/requiresUserInteraction"]: true` by
+45 tools. `*` marks `_meta["anthropic/requiresUserInteraction"]: true` by
 default (the fifteen tools in Conventions; a grant's `approval` map can
 override it, §Routes and principals). Tier is `base` for reads, `write` for
 the rest, and `admin` for the administration tools. The two infra-issue tools
@@ -26,7 +26,7 @@ prompts to operators (§Prompts).
 | Tier | Tools |
 | --- | --- |
 | base | `homelab_which`, `homelab_status`, `homelab_nodes`, `homelab_logs`, `homelab_check`, `homelab_dataset_list`, `homelab_dataset_destroy_preflight`, `homelab_snapshot_list`, `homelab_file_list`, `homelab_file_read`, `homelab_secret_list`, `homelab_docker_image_ls`, `homelab_docker_df`, `homelab_lock_status`, `homelab_changelog_list`, `homelab_changelog_show`, `homelab_infra_issue_search` |
-| write | `homelab_compose`, `homelab_compose_down`\*, `homelab_file_edit`, `homelab_file_write`, `homelab_file_attrs`, `homelab_file_remove`\*, `homelab_dir_remove`\*, `homelab_file_rename`, `homelab_secret_set`\*, `homelab_dataset_create`, `homelab_dataset_set`\*, `homelab_dataset_inherit`\*, `homelab_dataset_share`, `homelab_dataset_rollback`\*, `homelab_snapshot_create`, `homelab_snapshot_destroy`\*, `homelab_dataset_destroy`\*, `homelab_docker_image_prune`\*, `homelab_docker_exec`\*, `homelab_changelog_add`, `homelab_infra_issue_file`, `homelab_report_status` |
+| write | `homelab_compose`, `homelab_compose_down`\*, `homelab_file_edit`, `homelab_file_write`, `homelab_file_attrs`, `homelab_file_remove`\*, `homelab_dir_create`, `homelab_dir_remove`\*, `homelab_file_rename`, `homelab_secret_set`\*, `homelab_dataset_create`, `homelab_dataset_set`\*, `homelab_dataset_inherit`\*, `homelab_dataset_share`, `homelab_dataset_rollback`\*, `homelab_snapshot_create`, `homelab_snapshot_destroy`\*, `homelab_dataset_destroy`\*, `homelab_docker_image_prune`\*, `homelab_docker_exec`\*, `homelab_changelog_add`, `homelab_infra_issue_file`, `homelab_report_status` |
 | admin | `homelab_grant_create`\*, `homelab_grant_list`, `homelab_grant_show`, `homelab_grant_revoke`\*, `homelab_grant_extend`\*, `homelab_grant_update`\*, `homelab_audit_list` |
 
 ---
@@ -713,6 +713,36 @@ manual).
 - **Errors:** `reason_required`, target resolution (`not_found`, `ambiguous`,
   `unknown_node`, `unreachable`), `invalid_input`, `denied`, `stale_read`,
   `locked`, `helper`.
+
+### `homelab_dir_create`
+
+Create one directory under a service's directory.
+
+- **Args:** `service`, `node?`, `path` (relative to the service directory; its
+  parent must exist), `owner?`, `group?`, `mode?`, `reason?` — `owner`,
+  `group` and `mode` in the forms given at the top of this section. Omitted
+  attributes come from the parent directory (its owner and group; its mode
+  per the helper's `dir.create`). There is no `parents` form: one level per
+  call, and a missing parent is `not_found`.
+- A directory that already exists is left untouched (no chown, no chmod) and
+  reported with `created: false` (`owner`, `group` and `mode` are not applied
+  to it; use `homelab_file_attrs`); no snapshot is taken and no changelog
+  entry is written for it. An
+  existing path that is not a directory, a symlink, a secret path
+  (`secrets/…`) and anything outside the node's policy are `denied` or
+  `helper` as the helper answers.
+- Runs as a write does: inside a session holding the project's lock (waiting
+  up to 5 s, else `locked`), after the `pre-` snapshot when it creates (a
+  failed snapshot fails the call and nothing is created). `owner`, `group` and `mode` are checked
+  before anything is locked (`invalid_input`).
+- Tier: write; no approval flag (creating an empty directory loses no data).
+  Policy key `dir.create`.
+- **Returns:** `{ "node", "path" (absolute), "created", "before" (the
+  directory's stat when it already existed, else `null`), "after" (its stat),
+  "snapshot": ["pool/ds@pre-…"] | null, "changelog" }`.
+- **Errors:** `reason_required`, target resolution (`not_found`, `ambiguous`,
+  `unknown_node`, `unreachable`), `invalid_input`, `denied`, `locked`,
+  `helper`.
 
 ### `homelab_dir_remove`
 
@@ -2423,7 +2453,7 @@ operation-key table of §Routes and principals. Defaults:
 | `file.attrs` | no |
 | `secret.set` | no |
 | `dataset.destroy` | no |
-| `file.remove`, `dir.remove`, `file.rename` | no |
+| `file.remove`, `dir.create`, `dir.remove`, `file.rename` | no |
 | `dataset.create`, `dataset.set`, `dataset.inherit`, `dataset.share`, `dataset.rollback` | no |
 | `snapshot.create`, `snapshot.destroy`, `docker.image_prune` | no |
 | `docker.exec` | yes |
@@ -3063,6 +3093,7 @@ registered tool has no entry or an entry names no tool.
 | `homelab_compose` | `compose.up`, `compose.start`, `compose.stop`, `compose.restart` | project | yes |
 | `homelab_compose_down` | `compose.down` | project | yes |
 | `homelab_file_list`, `_read`, `_edit`, `_write`, `_attrs`, `_remove`, `_rename` | `file.list`, `file.read`, `file.edit`, `file.write`, `file.attrs`, `file.remove`, `file.rename` | path | yes |
+| `homelab_dir_create` | `dir.create` | path | yes |
 | `homelab_dir_remove` | `dir.remove` | path | yes |
 | `homelab_secret_list` | `secret.list` | project | yes |
 | `homelab_secret_set` | `secret.set` | project | **no** |
