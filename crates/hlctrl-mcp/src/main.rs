@@ -4590,17 +4590,13 @@ async fn main() -> anyhow::Result<()> {
     // Infrastructure issues: a Gitea instance, token and repository. All
     // three or the tools are hidden; a value that is set but invalid aborts
     // startup.
-    let infra_issues = match infra_issue::InfraIssues::from_parts(
-        std::env::var(infra_issue::URL_VAR).ok(),
-        std::env::var(infra_issue::REPO_VAR).ok(),
-        secret_from_env(infra_issue::TOKEN_VAR)?,
-    )
-    .context("invalid infra-issue configuration")?
-    {
+    let infra_issues = match infra_issue::InfraIssues::from_env().map_err(|e| match e {
+        infra_issue::SetupError::Token(e) => anyhow::Error::new(e),
+        infra_issue::SetupError::Config(e) => {
+            anyhow::Error::new(e).context("invalid infra-issue configuration")
+        }
+    })? {
         infra_issue::Setup::Enabled(infra) => {
-            let infra = infra
-                .with_backlink_repos(std::env::var(infra_issue::BACKLINK_REPOS_VAR).ok())
-                .context("invalid infra-issue configuration")?;
             info!(
                 repo = %infra.repo(),
                 backlink_repos = %infra

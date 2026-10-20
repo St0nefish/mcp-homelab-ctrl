@@ -2,8 +2,9 @@
 //! directory, a ZFS dataset, docker's images or the helper's locks:
 //! `file-edit`, `file-write`, `file-attrs`, `file-remove`, `dir-create`, `dir-remove`, `file-rename`, `dataset-create`,
 //! `dataset-set`, `dataset-inherit`, `dataset-share`, `dataset-rollback`,
-//! `snapshot-destroy`, `docker-image-ls`, `docker-df`, `docker-image-prune`
-//! and `lock-status`.
+//! `snapshot-destroy`, `docker-image-ls`, `docker-df`, `docker-image-prune`,
+//! `lock-status`, and the Gitea-backed `infra-issue-file` and
+//! `infra-issue-search`.
 //!
 //! Each is a thin edge over `hlctrl-core`: the arguments are parsed into the
 //! helper's own types by the same functions the MCP tools use, the call goes
@@ -22,6 +23,13 @@
 //! `--reason`, which both holds the lock under that reason and writes the
 //! changelog entry the tools write; without it no entry is written. The
 //! content arguments are taken byte for byte (`--content-file -` is stdin).
+//!
+//! `infra-issue-file` and `infra-issue-search` run `hlctrl_core::infra_issue`,
+//! the implementation behind the MCP tools of the same names, against the
+//! Gitea repository `HOMELAB_MCP_GITEA_URL`, `HOMELAB_MCP_INFRA_ISSUE_REPO`
+//! and `HOMELAB_MCP_GITEA_TOKEN` (or `_FILE`) name ([`infra_issues_for`]);
+//! unset, they fail as the tools do, with `infra_issues_unavailable`. They
+//! touch no node.
 //!
 //! With `-o json` a failure is printed as the same JSON envelope the MCP
 //! tools answer with ([`error_json`]), so its code, `kind`, `data.reason`
@@ -52,6 +60,10 @@ use hlctrl_core::files::target::{FileSelector, ResolvedFile, resolve_file};
 use hlctrl_core::fs::guard::Operation;
 use hlctrl_core::fs::{resolve, zfs_mutate};
 use hlctrl_core::git::GitRepo;
+use hlctrl_core::infra_issue::{
+    BacklinkKind, BacklinkParams, InfraError, InfraIssueFileParams, InfraIssueSearchParams,
+    InfraIssues, Setup, StateFilter, resolve_node,
+};
 use hlctrl_core::inventory::{Inventory, NodeEntry};
 use hlctrl_core::line::strip_line_ending;
 use hlctrl_core::logs::resolve_logs_container;
@@ -78,6 +90,40 @@ impl From<FileTargetArg> for FileTarget {
         match t {
             FileTargetArg::Compose => FileTarget::Compose,
             FileTargetArg::Env => FileTarget::Env,
+        }
+    }
+}
+
+/// `--backlink-kind` values for `infra-issue-file`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum BacklinkKindArg {
+    Issue,
+    Pull,
+}
+
+impl From<BacklinkKindArg> for BacklinkKind {
+    fn from(k: BacklinkKindArg) -> Self {
+        match k {
+            BacklinkKindArg::Issue => BacklinkKind::Issue,
+            BacklinkKindArg::Pull => BacklinkKind::Pull,
+        }
+    }
+}
+
+/// `--state` values for `infra-issue-search`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum IssueStateArg {
+    Open,
+    Closed,
+    All,
+}
+
+impl From<IssueStateArg> for StateFilter {
+    fn from(k: IssueStateArg) -> Self {
+        match k {
+            IssueStateArg::Open => StateFilter::Open,
+            IssueStateArg::Closed => StateFilter::Closed,
+            IssueStateArg::All => StateFilter::All,
         }
     }
 }
@@ -591,6 +637,74 @@ pub enum NodeCmd {
         argv: Vec<String>,
     },
 
+    /// File an infrastructure issue in the configured Gitea repository.
+    ///
+    /// The tool of the same name over MCP, with the same JSON answer: the
+    /// issue (`created: true`, plus the `labels_created`), or the open issue
+    /// that already has this title and these labels (`created: false`,
+    /// `duplicate_of`) unless `--allow-duplicate`. Needs
+    /// HOMELAB_MCP_GITEA_URL, HOMELAB_MCP_INFRA_ISSUE_REPO and
+    /// HOMELAB_MCP_GITEA_TOKEN (or HOMELAB_MCP_GITEA_TOKEN_FILE). Missing
+    /// labels (`node:<n>`, `service:<s>`) are created. The back-link is
+    /// `--backlink-url` alone, or `--backlink-kind` with
+    /// `--backlink-number` (and optionally `--backlink-repo`).
+    #[command(name = "infra-issue-file")]
+    InfraIssueFile {
+        /// Title, 1-200 characters, no control character, no leading or
+        /// trailing whitespace.
+        #[arg(long)]
+        title: String,
+        /// Body (Markdown), 1 byte to 32 KiB.
+        #[arg(long)]
+        body: Option<String>,
+        /// Read the body from this file (`-` for stdin).
+        #[arg(long, value_name = "FILE")]
+        body_file: Option<String>,
+        /// Inventory node the issue concerns (exact name); labels the issue
+        /// `node:<node>`.
+        #[arg(long)]
+        node: Option<String>,
+        /// Compose service the issue concerns, 1-42 of [A-Za-z0-9_.-];
+        /// labels the issue `service:<service>`.
+        #[arg(long)]
+        service: Option<String>,
+        /// Back-link: `<gitea base>/<owner>/<repo>/issues/<n>` or
+        /// `.../pulls/<n>`, exactly. Not with the other `--backlink-*`.
+        #[arg(long)]
+        backlink_url: Option<String>,
+        /// Back-link: whether it is an issue or a pull request.
+        #[arg(long, value_enum)]
+        backlink_kind: Option<BacklinkKindArg>,
+        /// Back-link: `owner/name` [default: the infra-issue repository].
+        #[arg(long)]
+        backlink_repo: Option<String>,
+        /// Back-link: the issue or pull request number.
+        #[arg(long)]
+        backlink_number: Option<u64>,
+        /// File even when an open issue with the same title and labels
+        /// exists.
+        #[arg(long)]
+        allow_duplicate: bool,
+    },
+
+    /// Search the configured Gitea repository's issues (read-only).
+    ///
+    /// The tool of the same name over MCP, with the same JSON answer
+    /// (`repo`, `issues`); pull requests are left out. Needs the same
+    /// environment as `infra-issue-file`.
+    #[command(name = "infra-issue-search")]
+    InfraIssueSearch {
+        /// Keywords, 1-256 characters (Gitea's issue search).
+        #[arg(long)]
+        query: String,
+        /// Which issues: open, closed or all [default: open].
+        #[arg(long, value_enum)]
+        state: Option<IssueStateArg>,
+        /// Results, 1 to 50 [default: 20].
+        #[arg(long)]
+        limit: Option<u32>,
+    },
+
     /// Show the locks held on a node's helper (read-only).
     #[command(name = "lock-status")]
     LockStatus {
@@ -614,6 +728,50 @@ pub struct Env<'a> {
     /// when no service-account token is configured. See
     /// [`op_resolver_for`].
     pub op_resolver: Option<Arc<OpResolver>>,
+    /// The Gitea backend of `infra-issue-file` and `infra-issue-search`;
+    /// `None` when it is not configured. See [`infra_issues_for`].
+    pub infra_issues: Option<Arc<InfraIssues>>,
+}
+
+/// The infra-issue backend `cmd` needs: the one the environment configures
+/// for `infra-issue-file` and `infra-issue-search`, and `None` for every
+/// other command (so a misconfigured Gitea breaks nothing else) and for an
+/// unconfigured or incompletely configured one, which those commands answer
+/// with [`InfraError::Unavailable`].
+///
+/// # Errors
+///
+/// [`hlctrl_core::infra_issue::SetupError`] when a configured value is
+/// invalid or the token's variables are unusable.
+pub fn infra_issues_for(cmd: &NodeCmd) -> Result<Option<Arc<InfraIssues>>> {
+    if !matches!(
+        cmd,
+        NodeCmd::InfraIssueFile { .. } | NodeCmd::InfraIssueSearch { .. }
+    ) {
+        return Ok(None);
+    }
+    match InfraIssues::from_env().context("invalid infra-issue configuration")? {
+        Setup::Enabled(infra) => Ok(Some(Arc::new(infra))),
+        Setup::Disabled { .. } => Ok(None),
+    }
+}
+
+/// Who the CLI records as having filed an issue: `cli:<local user>`, or
+/// `cli` when the user is unknown or not a plain name.
+fn cli_identity() -> String {
+    let user = std::env::var("USER")
+        .ok()
+        .or_else(|| std::env::var("LOGNAME").ok())
+        .filter(|u| {
+            !u.is_empty()
+                && u.len() <= 64
+                && u.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+        });
+    match user {
+        Some(u) => format!("cli:{u}"),
+        None => "cli".to_string(),
+    }
 }
 
 /// The resolver `cmd` needs: the one the environment configures for
@@ -655,11 +813,16 @@ pub async fn run(cmd: NodeCmd, env: &Env<'_>, out: OutputFormat) -> Result<()> {
     }
 }
 
-/// A failed command as JSON: the [`HlError`]'s [`envelope`] — the `error`
+/// A failed command as JSON: an infra-issue failure's
+/// [`InfraError::envelope`] (the tools' own, including `gitea` and
+/// `infra_issues_unavailable`); the [`HlError`]'s [`envelope`] — the `error`
 /// code and every structured field (a helper error's `kind`, `code` and
 /// `data`, a denial's `rule`) — or, for a failure of this command's own (a
 /// declined confirmation), `{"error": "cli", "message"}`.
 pub fn error_json(e: &anyhow::Error) -> Value {
+    if let Some(infra) = e.downcast_ref::<InfraError>() {
+        return infra.envelope();
+    }
     match e.downcast_ref::<HlError>() {
         Some(hl) => envelope(hl),
         None => json!({"error": "cli", "message": format!("{e:#}")}),
@@ -1161,6 +1324,60 @@ pub async fn execute(
             .map_err(Into::into)
         }
 
+        NodeCmd::InfraIssueFile {
+            title,
+            body,
+            body_file,
+            node,
+            service,
+            backlink_url,
+            backlink_kind,
+            backlink_repo,
+            backlink_number,
+            allow_duplicate,
+        } => {
+            let body = text_arg("body", body, body_file)?
+                .ok_or_else(|| anyhow!("supply --body or --body-file"))?;
+            let backlink = (backlink_url.is_some()
+                || backlink_kind.is_some()
+                || backlink_repo.is_some()
+                || backlink_number.is_some())
+            .then(|| BacklinkParams {
+                url: backlink_url,
+                kind: backlink_kind.map(BacklinkKind::from),
+                repo: backlink_repo,
+                number: backlink_number,
+            });
+            let infra = env.infra_issues.as_deref().ok_or(InfraError::Unavailable)?;
+            let draft = infra.check_file(&InfraIssueFileParams {
+                title,
+                body,
+                node,
+                service,
+                backlink,
+                allow_duplicate,
+            })?;
+            let node = draft.node().map(|n| resolve_node(env.inv, n)).transpose()?;
+            Ok(infra
+                .file_issue(draft.into_issue(node, cli_identity(), "hlctrl"))
+                .await?)
+        }
+
+        NodeCmd::InfraIssueSearch {
+            query,
+            state,
+            limit,
+        } => {
+            let infra = env.infra_issues.as_deref().ok_or(InfraError::Unavailable)?;
+            Ok(infra
+                .search_issues(&InfraIssueSearchParams {
+                    query,
+                    state: state.map(StateFilter::from).unwrap_or_default(),
+                    limit,
+                })
+                .await?)
+        }
+
         NodeCmd::LockStatus {
             node,
             projects,
@@ -1637,6 +1854,7 @@ mod tests {
             cfg: &cfg,
             runner: Arc::new(h.clone()),
             op_resolver: None,
+            infra_issues: None,
         };
         execute(parse(args), &env, confirm).await
     }
@@ -2048,6 +2266,7 @@ mod tests {
             cfg: &cfg,
             runner: Arc::new(h.clone()),
             op_resolver: None,
+            infra_issues: None,
         };
         execute(parse(args), &env, confirm).await
     }
@@ -2956,6 +3175,7 @@ mod tests {
             cfg: &cfg,
             runner: Arc::new(h.clone()),
             op_resolver: resolver,
+            infra_issues: None,
         };
         execute(parse(args), &env, confirm).await
     }
@@ -3242,6 +3462,352 @@ mod tests {
         assert!(!marker.exists(), "the reference was resolved");
         assert!(h.sessions().is_empty());
         assert!(h.calls_of(Method::SecretSet).is_empty());
+    }
+
+    // ---- infra issues, against the in-process fake Gitea ---------------------
+
+    use hlctrl_core::infra_issue::fake::FakeGitea;
+
+    async fn run_infra(infra: Option<InfraIssues>, args: &[&str]) -> Result<Value> {
+        let inv = inventory();
+        let cfg = Config::with_state_root("/nonexistent");
+        let env = Env {
+            inv: &inv,
+            cfg: &cfg,
+            runner: Arc::new(FakeHelper::new()),
+            op_resolver: None,
+            infra_issues: infra.map(Arc::new),
+        };
+        execute(parse(args), &env, &never_asked).await
+    }
+
+    fn requests(g: &FakeGitea) -> Vec<String> {
+        g.state.lock().unwrap().requests.clone()
+    }
+
+    #[test]
+    fn infra_issue_commands_parse() {
+        for args in [
+            &["infra-issue-file", "--title", "T", "--body", "B"][..],
+            &[
+                "infra-issue-file",
+                "--title",
+                "T",
+                "--body-file",
+                "-",
+                "--node",
+                "charlie",
+                "--service",
+                "jellyfin",
+                "--backlink-kind",
+                "pull",
+                "--backlink-repo",
+                "a/b",
+                "--backlink-number",
+                "3",
+                "--allow-duplicate",
+            ],
+            &[
+                "infra-issue-file",
+                "--title",
+                "T",
+                "--body",
+                "B",
+                "--backlink-url",
+                "https://git.example.org/a/b/issues/1",
+            ],
+            &["infra-issue-search", "--query", "disk"],
+            &[
+                "infra-issue-search",
+                "--query",
+                "disk",
+                "--state",
+                "all",
+                "--limit",
+                "5",
+            ],
+        ] {
+            let _ = parse(args);
+        }
+        assert!(Harness::try_parse_from(["hlctrl", "infra-issue-file", "--body", "B"]).is_err());
+        assert!(Harness::try_parse_from(["hlctrl", "infra-issue-search"]).is_err());
+        assert!(
+            Harness::try_parse_from([
+                "hlctrl",
+                "infra-issue-search",
+                "--query",
+                "q",
+                "--state",
+                "x"
+            ])
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn infra_issue_file_sends_the_arguments_and_answers_as_the_tool_does() {
+        let g = FakeGitea::start().await;
+        let out = run_infra(
+            Some(g.infra()),
+            &[
+                "infra-issue-file",
+                "--title",
+                "Disk full",
+                "--body",
+                "It is filling up.\n",
+                "--node",
+                "charlie",
+                "--service",
+                "jellyfin",
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["created"], true);
+        assert_eq!(out["repo"], hlctrl_core::infra_issue::fake::REPO);
+        assert_eq!(out["issue"]["title"], "Disk full");
+        assert_eq!(
+            out["issue"]["labels"],
+            json!(["node:charlie", "service:jellyfin"])
+        );
+        assert_eq!(
+            out["labels_created"],
+            json!(["node:charlie", "service:jellyfin"])
+        );
+        let body = g.state.lock().unwrap().issues[0].body.clone();
+        assert!(body.starts_with("It is filling up.\n"), "{body}");
+        assert!(body.contains("via hlctrl."), "{body}");
+        assert!(body.contains("Filed by `cli"), "{body}");
+
+        // The same title and labels again: the existing issue, not a new one.
+        let again = run_infra(
+            Some(g.infra()),
+            &[
+                "infra-issue-file",
+                "--title",
+                "disk  FULL",
+                "--body",
+                "x",
+                "--node",
+                "charlie",
+                "--service",
+                "jellyfin",
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(again["created"], false);
+        assert_eq!(again["duplicate_of"]["number"], 1);
+    }
+
+    #[tokio::test]
+    async fn infra_issue_file_reads_the_body_file_byte_for_byte() {
+        let g = FakeGitea::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("body.md");
+        std::fs::write(&path, "line one\r\nline two  \n").unwrap();
+        run_infra(
+            Some(g.infra()),
+            &[
+                "infra-issue-file",
+                "--title",
+                "T",
+                "--body-file",
+                path.to_str().unwrap(),
+            ],
+        )
+        .await
+        .unwrap();
+        let body = g.state.lock().unwrap().issues[0].body.clone();
+        assert!(
+            body.starts_with("line one\r\nline two  \n\n\n---\n"),
+            "{body:?}"
+        );
+
+        let e = run_infra(Some(g.infra()), &["infra-issue-file", "--title", "T"])
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("--body"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn infra_issue_file_refuses_bad_input_before_any_request() {
+        let g = FakeGitea::start().await;
+        for args in [
+            &["infra-issue-file", "--title", " lead", "--body", "b"][..],
+            &["infra-issue-file", "--title", "t", "--body", ""],
+            &[
+                "infra-issue-file",
+                "--title",
+                "t",
+                "--body",
+                "b",
+                "--service",
+                "a b",
+            ],
+            &[
+                "infra-issue-file",
+                "--title",
+                "t",
+                "--body",
+                "b",
+                "--node",
+                "a:b",
+            ],
+            &[
+                "infra-issue-file",
+                "--title",
+                "t",
+                "--body",
+                "b",
+                "--backlink-kind",
+                "pull",
+            ],
+            &[
+                "infra-issue-file",
+                "--title",
+                "t",
+                "--body",
+                "b",
+                "--backlink-url",
+                "https://evil.example.org/a/b/issues/1",
+            ],
+        ] {
+            let e = run_infra(Some(g.infra()), args).await.unwrap_err();
+            assert_eq!(error_json(&e)["error"], "invalid_input", "{args:?}: {e}");
+        }
+        // A node outside the inventory is refused before Gitea is asked.
+        let e = run_infra(
+            Some(g.infra()),
+            &[
+                "infra-issue-file",
+                "--title",
+                "t",
+                "--body",
+                "b",
+                "--node",
+                "nodeZ",
+            ],
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error_json(&e)["error"], "unknown_node", "{e}");
+        assert!(requests(&g).is_empty(), "{:?}", requests(&g));
+    }
+
+    #[tokio::test]
+    async fn infra_issue_commands_are_unavailable_without_a_backend() {
+        for args in [
+            &["infra-issue-file", "--title", "t", "--body", "b"][..],
+            &["infra-issue-search", "--query", "q"],
+        ] {
+            let e = run_infra(None, args).await.unwrap_err();
+            let j = error_json(&e);
+            assert_eq!(j["error"], "infra_issues_unavailable", "{j}");
+            assert!(
+                j["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("HOMELAB_MCP_GITEA_URL"),
+                "{j}"
+            );
+        }
+        // Only these two read the environment.
+        assert!(
+            infra_issues_for(&parse(&["lock-status", "charlie"]))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn infra_issue_search_filters_and_bounds_its_limit() {
+        let g = FakeGitea::start().await;
+        {
+            let mut s = g.state.lock().unwrap();
+            s.seed(
+                hlctrl_core::infra_issue::fake::REPO,
+                "Disk full on charlie",
+                &[],
+                false,
+            );
+            s.seed(
+                hlctrl_core::infra_issue::fake::REPO,
+                "Disk full on alpha",
+                &[],
+                false,
+            );
+            s.issues[1].state = "closed".into();
+        }
+        let open = run_infra(
+            Some(g.infra()),
+            &["infra-issue-search", "--query", "disk full"],
+        )
+        .await
+        .unwrap();
+        assert_eq!(open["repo"], hlctrl_core::infra_issue::fake::REPO);
+        assert_eq!(open["issues"].as_array().unwrap().len(), 1);
+        let all = run_infra(
+            Some(g.infra()),
+            &[
+                "infra-issue-search",
+                "--query",
+                "disk full",
+                "--state",
+                "all",
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(all["issues"].as_array().unwrap().len(), 2);
+        let one = run_infra(
+            Some(g.infra()),
+            &[
+                "infra-issue-search",
+                "--query",
+                "disk full",
+                "--state",
+                "all",
+                "--limit",
+                "1",
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(one["issues"].as_array().unwrap().len(), 1);
+
+        let before = requests(&g).len();
+        for limit in ["0", "51"] {
+            let e = run_infra(
+                Some(g.infra()),
+                &["infra-issue-search", "--query", "q", "--limit", limit],
+            )
+            .await
+            .unwrap_err();
+            let j = error_json(&e);
+            assert_eq!(j["error"], "invalid_input", "{j}");
+            assert!(j["message"].as_str().unwrap().contains("1 to 50"), "{j}");
+        }
+        let e = run_infra(Some(g.infra()), &["infra-issue-search", "--query", "  "])
+            .await
+            .unwrap_err();
+        assert_eq!(error_json(&e)["error"], "invalid_input");
+        assert_eq!(requests(&g).len(), before, "a refused search reached Gitea");
+    }
+
+    #[tokio::test]
+    async fn a_gitea_failure_keeps_its_envelope() {
+        let g = FakeGitea::start().await;
+        let e = run_infra(
+            Some(g.infra_with_token("wrong")),
+            &["infra-issue-search", "--query", "disk"],
+        )
+        .await
+        .unwrap_err();
+        let j = error_json(&e);
+        assert_eq!(j["error"], "gitea", "{j}");
+        assert_eq!(j["kind"], "unauthorized");
+        assert_eq!(j["status"], 401);
     }
 
     #[test]

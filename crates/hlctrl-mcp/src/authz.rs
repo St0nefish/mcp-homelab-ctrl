@@ -11,11 +11,13 @@
 //! cover every target the subject resolves to ([`Subject::targets`]). An
 //! operator is always authorized.
 //!
-//! Every action a grantable tool performs on a node, in the state database
-//! or at the Gitea instance takes the witness as a parameter: the wrappers
-//! here around `hlctrl_core`'s node operations, and the mcp-side actions
-//! themselves (`InfraIssues::file`, `ReportLog::add`). A handler holding no
-//! witness has no way to reach them. A list tool reaches its items through a
+//! Every action a grantable tool performs on a node or in the state
+//! database takes the witness as a parameter: the wrappers here around
+//! `hlctrl_core`'s node operations, and the mcp-side actions themselves
+//! (`ReportLog::add`). A handler holding no witness has no way to reach
+//! them. The infra-issue actions are `hlctrl_core::infra_issue`'s, shared
+//! with the CLI and so taking no witness: their handlers (`infra_issue.rs`)
+//! obtain it, and check it is for their op, before calling in. A list tool reaches its items through a
 //! [`ListGate`] instead, whose wrappers filter every item through the gate.
 //!
 //! # What a grant learns
@@ -119,13 +121,6 @@ impl<T> Authorized<T> {
                 self.op
             )))
         }
-    }
-
-    /// A witness for a unit test of an action below the server, which has
-    /// no principal to authorize.
-    #[cfg(test)]
-    pub(crate) fn for_test(op: &'static str, subject: T) -> Self {
-        Self { op, subject }
     }
 }
 

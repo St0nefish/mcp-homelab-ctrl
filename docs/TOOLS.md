@@ -1431,14 +1431,29 @@ any argument is validated. An issue, as both tools return it:
   uniqueness constraint.
 - **Body:** the caller's body, then a footer: ``Filed by `<principal>` via
   hlctrl-mcp.`` (the audit name: `oauth:<sub>`, `static-token`, or the
-  grant's label) and, with a back-link, `Originating pull request: <url>`
-  (or `issue`).
+  grant's label; from the CLI ``Filed by `cli:<user>` via hlctrl.``) and, with
+  a back-link, `Originating pull request: <url>` (or `issue`).
 - **Returns:** filed — `{ "created": true, "repo": "<owner>/<name>",
   "issue": <issue>, "labels_created": ["service:jellyfin"] }`; a duplicate —
   `{ "created": false, "repo", "duplicate_of": <issue> }`.
 - **Errors:** `invalid_input`, `unknown_node` (an operator's `node`),
   `not_found` (the back-link), `forbidden_by_grant` (`op`
   `issue.infra_file`), `gitea`, `infra_issues_unavailable`.
+- **CLI.** `hlctrl infra-issue-file --title T (--body B | --body-file
+  <FILE|->) [--node N] [--service S] [--backlink-url U | --backlink-kind
+  issue|pull --backlink-number N [--backlink-repo R]] [--allow-duplicate]`. It
+  runs the tool's implementation (`hlctrl_core::infra_issue`: the same
+  validation, node lookup, deduplication, labels and footer), so the same
+  input is refused for the same reason, nothing is sent to Gitea before every
+  value validated, and the JSON answer is the tool's. `--body-file` is read
+  byte for byte (`-` is stdin); `--body` and `--body-file` are alternatives,
+  and one is required. The back-link flags mirror `backlink`'s fields. Filing
+  needs no typed confirmation or `--yes`, as the tool has no approval flag by
+  default. `node` is looked up in the CLI's inventory; the server's grants and
+  policy do not apply. The issue is attributed to `cli:<local user>`
+  (`$USER`, else `$LOGNAME`; plain `cli` when neither is a plain name). It
+  needs the environment of *Infrastructure issues* (§Configuration) and
+  answers `infra_issues_unavailable` without it.
 
 ### `homelab_infra_issue_search`
 
@@ -1449,6 +1464,11 @@ any argument is validated. An issue, as both tools return it:
   Gitea's order, pull requests excluded.
 - **Errors:** `invalid_input`, `forbidden_by_grant` (`op`
   `issue.infra_search`), `gitea`, `infra_issues_unavailable`.
+- **CLI.** `hlctrl infra-issue-search --query Q [--state open|closed|all]
+  [--limit N]`: the same implementation and JSON answer as the tool. A
+  `--limit` outside 1 to 50 is `invalid_input` (it is refused, not clamped),
+  before Gitea is asked. Same environment and `infra_issues_unavailable` as
+  `infra-issue-file`.
 
 ---
 
@@ -2455,8 +2475,8 @@ lock.
 **CLI.** `hlctrl file-edit`, `file-write`, `file-attrs`, `file-remove`, `dir-create`, `dir-remove`, `file-rename`, `secret-list`, `secret-set`, `dataset-create`,
 `dataset-set`, `dataset-inherit`, `dataset-share`, `dataset-rollback`,
 `snapshot-list`, `snapshot-create`, `snapshot-destroy`, `docker-image-ls`,
-`docker-df`, `docker-image-prune`, `docker-exec` and
-`lock-status` run the same operations with the same argument rules (`hlctrl
+`docker-df`, `docker-image-prune`, `docker-exec`,
+`lock-status`, `infra-issue-file` and `infra-issue-search` run the same operations with the same argument rules (`hlctrl
 <command> --help`). The irreversible ones (`file-remove`, `dir-remove`,
 `dataset-rollback`, `snapshot-destroy`, `docker-image-prune`), the property
 changes (`dataset-set`, `dataset-inherit`), `docker-exec` (retype the service)
@@ -2466,7 +2486,9 @@ on stdout as the tool error envelope (`error`, and for a helper error `kind`,
 `code` and `data`), and the command exits non-zero. Only `file-edit`,
 `file-write`, `file-attrs`, `snapshot-create` and `secret-set` take `--reason`
 and write a changelog entry (the tool's, when it is given), and `docker-exec`
-requires `--reason` and always writes one; the other commands write none. `snapshot-list` takes `--recursive` and prints every descendant (the
+requires `--reason` and always writes one; the other commands write none
+(`infra-issue-file` and `infra-issue-search` touch no node and no changelog,
+only Gitea). `snapshot-list` takes `--recursive` and prints every descendant (the
 CLI has no grant to narrow it); `secret-set` takes `--op-ref`, `--name`,
 `--key`, `--transform none|argon2id`, `--owner` and `--group`, resolves the
 reference with the same `HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN[_FILE]` and
@@ -2642,9 +2664,11 @@ Environment variables read once at startup
 
 ### Infrastructure issues
 
-Environment variables read once at startup (`crates/hlctrl-mcp/src/main.rs`,
-`main()`; `crates/hlctrl-mcp/src/infra_issue.rs`) that enable the
-infra-issue tools:
+Environment variables that enable the infra-issue tools, read once at server
+startup (`crates/hlctrl-mcp/src/main.rs`, `main()`) and by each `hlctrl
+infra-issue-file` / `infra-issue-search` run, both through
+`InfraIssues::from_env` (`crates/hlctrl-core/src/infra_issue.rs`), so the
+same variables, the same `_FILE` rule and the same validation apply to both:
 
 - **`HOMELAB_MCP_GITEA_URL`** — the Gitea instance's base URL
   (`https://gitea.example.org`): `http` or `https`, a host, no credentials,
@@ -2661,7 +2685,9 @@ infra-issue tools:
 
 All three set: the tools are listed. None set: they are listed to no one,
 and startup says so at `info`. Some but not all: the same, and startup logs
-a warning naming what is missing. A value that is set but invalid (a URL
+a warning naming what is missing. The CLI commands answer
+`infra_issues_unavailable` in both cases, and fail with the validation error
+(not that code) when a value is invalid. A value that is set but invalid (a URL
 outside the form above, a repository part outside 1-100 of `[A-Za-z0-9_.-]`
 or starting with `.` or `-`, a token that is not a valid HTTP header value)
 aborts startup. Surrounding whitespace is trimmed and a blank value counts

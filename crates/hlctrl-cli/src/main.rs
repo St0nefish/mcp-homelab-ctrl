@@ -698,11 +698,21 @@ async fn main() -> Result<()> {
                     return Err(e);
                 }
             };
+            let infra_issues = match node_cmds::infra_issues_for(&cmd) {
+                Ok(i) => i,
+                Err(e) => {
+                    if matches!(out, OutputFormat::Json) {
+                        emit(out, &node_cmds::error_json(&e));
+                    }
+                    return Err(e);
+                }
+            };
             let env = node_cmds::Env {
                 inv: &inv,
                 cfg: &cfg,
                 runner,
                 op_resolver,
+                infra_issues,
             };
             node_cmds::run(cmd, &env, out).await?;
         }
