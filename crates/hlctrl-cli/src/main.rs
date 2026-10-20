@@ -296,7 +296,7 @@ enum Cmd {
         subcommand: ChangelogCmd,
     },
 
-    /// Run compose operations (up/down/pull/restart/stop/rebuild/rm/rmi/check)
+    /// Run compose operations (up/down/pull/start/restart/stop/rebuild/rm/rmi/check)
     /// against one or more projects.
     Compose {
         /// Operation to run.
@@ -350,7 +350,7 @@ enum Cmd {
         #[arg(long)]
         registry: bool,
 
-        /// Limit `up`, `pull`, `restart`, `stop`, `rebuild` and `rm` to these
+        /// Limit `up`, `pull`, `start`, `restart`, `stop`, `rebuild` and `rm` to these
         /// services of the project <SERVICE> resolves to (comma-separated or
         /// repeated; default every service). Each is resolved against the
         /// project's own compose config on the node.
@@ -689,10 +689,31 @@ async fn main() -> Result<()> {
             let runner: Arc<dyn SshRunner> = Arc::new(OpenSshRunner::new(
                 SessionPool::new(cfg.ssh_opts()).context("cannot set up the SSH session pool")?,
             ));
+            let op_resolver = match node_cmds::op_resolver_for(&cmd) {
+                Ok(r) => r,
+                Err(e) => {
+                    if matches!(out, OutputFormat::Json) {
+                        emit(out, &node_cmds::error_json(&e));
+                    }
+                    return Err(e);
+                }
+            };
+            let (infra_issues, infra_missing) = match node_cmds::infra_issues_for(&cmd) {
+                Ok(i) => i,
+                Err(e) => {
+                    if matches!(out, OutputFormat::Json) {
+                        emit(out, &node_cmds::error_json(&e));
+                    }
+                    return Err(e);
+                }
+            };
             let env = node_cmds::Env {
                 inv: &inv,
                 cfg: &cfg,
                 runner,
+                op_resolver,
+                infra_issues,
+                infra_missing,
             };
             node_cmds::run(cmd, &env, out).await?;
         }

@@ -1,9 +1,10 @@
 //! The node-helper commands that change or inspect what is under a service's
 //! directory, a ZFS dataset, docker's images or the helper's locks:
-//! `file-remove`, `dir-create`, `dir-remove`, `file-rename`, `dataset-create`,
+//! `file-edit`, `file-write`, `file-attrs`, `file-remove`, `dir-create`, `dir-remove`, `file-rename`, `dataset-create`,
 //! `dataset-set`, `dataset-inherit`, `dataset-share`, `dataset-rollback`,
-//! `snapshot-destroy`, `docker-image-ls`, `docker-df`, `docker-image-prune`
-//! and `lock-status`.
+//! `snapshot-destroy`, `docker-image-ls`, `docker-df`, `docker-image-prune`,
+//! `lock-status`, and the Gitea-backed `infra-issue-file` and
+//! `infra-issue-search`.
 //!
 //! Each is a thin edge over `hlctrl-core`: the arguments are parsed into the
 //! helper's own types by the same functions the MCP tools use, the call goes
@@ -16,6 +17,19 @@
 //! (`dataset-set`, `dataset-inherit`: a reservation can starve other
 //! datasets, a user property can switch other tooling off) need the target
 //! retyped, or `--yes`.
+//!
+//! `file-edit`, `file-write` and `file-attrs` run `hlctrl_core::files::change`,
+//! the implementation behind the MCP tools of the same names, and take
+//! `--reason`, which both holds the lock under that reason and writes the
+//! changelog entry the tools write; without it no entry is written. The
+//! content arguments are taken byte for byte (`--content-file -` is stdin).
+//!
+//! `infra-issue-file` and `infra-issue-search` run `hlctrl_core::infra_issue`,
+//! the implementation behind the MCP tools of the same names, against the
+//! Gitea repository `HOMELAB_MCP_GITEA_URL`, `HOMELAB_MCP_INFRA_ISSUE_REPO`
+//! and `HOMELAB_MCP_GITEA_TOKEN` (or `_FILE`) name ([`infra_issues_for`]);
+//! unset, they fail as the tools do, with `infra_issues_unavailable`. They
+//! touch no node.
 //!
 //! With `-o json` a failure is printed as the same JSON envelope the MCP
 //! tools answer with ([`error_json`]), so its code, `kind`, `data.reason`
@@ -30,24 +44,242 @@ use clap::Subcommand;
 use serde_json::{Value, json};
 
 use hlctrl_core::HlError;
+use hlctrl_core::changelog::ChangeRecord;
 use hlctrl_core::config::Config;
+use hlctrl_core::discovery::{NameMatch, resolve_target, which};
 use hlctrl_core::error::envelope;
 use hlctrl_core::files::apply::{HolderTool, write_holder};
 use hlctrl_core::files::attrs::AttrRequest;
+use hlctrl_core::files::change::{self, FileTarget};
+use hlctrl_core::files::edit::Edit;
 use hlctrl_core::files::remove as file_remove;
+use hlctrl_core::files::secrets::{
+    EnvKey, SecretWrite, check_secret_name, secret_list, secret_set_matched,
+    validate_secret_set_target,
+};
 use hlctrl_core::files::target::{FileSelector, ResolvedFile, resolve_file};
 use hlctrl_core::fs::guard::Operation;
 use hlctrl_core::fs::{resolve, zfs_mutate};
-use hlctrl_core::inventory::Inventory;
+use hlctrl_core::git::GitRepo;
+use hlctrl_core::infra_issue::{
+    BacklinkKind, BacklinkParams, InfraError, InfraIssueFileParams, InfraIssueSearchParams,
+    InfraIssues, Setup, StateFilter, resolve_node,
+};
+use hlctrl_core::inventory::{Inventory, NodeEntry};
 use hlctrl_core::line::strip_line_ending;
+use hlctrl_core::logs::resolve_logs_container;
 use hlctrl_core::node_ops;
+use hlctrl_core::priv_client::proto::docker_ops::ContainerRef;
+use hlctrl_core::priv_client::proto::zfs_ops::Dataset;
+use hlctrl_core::resolver::OpRef;
+use hlctrl_core::resolver::op_cli::OpResolver;
+use hlctrl_core::resolver::transform::SecretTransform;
 use hlctrl_core::ssh::SshRunner;
 
 use crate::{OutputFormat, emit};
 
+/// `--target` values for `file-edit`: well-known files a caller can name
+/// without knowing their real path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum FileTargetArg {
+    Compose,
+    Env,
+}
+
+impl From<FileTargetArg> for FileTarget {
+    fn from(t: FileTargetArg) -> Self {
+        match t {
+            FileTargetArg::Compose => FileTarget::Compose,
+            FileTargetArg::Env => FileTarget::Env,
+        }
+    }
+}
+
+/// `--backlink-kind` values for `infra-issue-file`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum BacklinkKindArg {
+    Issue,
+    Pull,
+}
+
+impl From<BacklinkKindArg> for BacklinkKind {
+    fn from(k: BacklinkKindArg) -> Self {
+        match k {
+            BacklinkKindArg::Issue => BacklinkKind::Issue,
+            BacklinkKindArg::Pull => BacklinkKind::Pull,
+        }
+    }
+}
+
+/// `--state` values for `infra-issue-search`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum IssueStateArg {
+    Open,
+    Closed,
+    All,
+}
+
+impl From<IssueStateArg> for StateFilter {
+    fn from(k: IssueStateArg) -> Self {
+        match k {
+            IssueStateArg::Open => StateFilter::Open,
+            IssueStateArg::Closed => StateFilter::Closed,
+            IssueStateArg::All => StateFilter::All,
+        }
+    }
+}
+
+/// `--transform` values for `secret-set`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum SecretTransformArg {
+    /// The value itself.
+    None,
+    /// An Argon2id PHC hash of the value.
+    Argon2id,
+}
+
+impl From<SecretTransformArg> for SecretTransform {
+    fn from(t: SecretTransformArg) -> Self {
+        match t {
+            SecretTransformArg::None => SecretTransform::None,
+            SecretTransformArg::Argon2id => SecretTransform::Argon2id,
+        }
+    }
+}
+
+/// One search/replace pair of an `--edits-file`: the MCP tool's `edits`
+/// element.
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EditArg {
+    old: String,
+    new: String,
+    #[serde(default)]
+    replace_all: bool,
+}
+
 /// The node-helper commands.
 #[derive(Debug, Subcommand)]
 pub enum NodeCmd {
+    /// Edit an existing file under a service's directory, keeping its owner,
+    /// group and mode unless `--owner`/`--group`/`--mode` are given.
+    ///
+    /// Either `--edits-file` (a JSON array of `{"old", "new", "replace_all"}`
+    /// pairs, each `old` occurring exactly once unless `replace_all`; `-`
+    /// reads it from stdin) or `--content`/`--content-file` (the whole new
+    /// file; `-` reads stdin). Requires the sha256 from your last `file-read`.
+    /// In a redacted file `old` is matched against the masked text, an edit
+    /// may not touch a `<redacted>` value, and whole content and `replace_all`
+    /// are refused. Takes the project lock and a `pre-` snapshot first.
+    /// `--reason` is recorded in the changelog.
+    #[command(name = "file-edit")]
+    FileEdit {
+        /// Service name.
+        service: String,
+        /// Limit to a single node.
+        #[arg(long)]
+        node: Option<String>,
+        /// File relative to the service directory (or use `--target`).
+        #[arg(long)]
+        path: Option<String>,
+        /// `compose` or `env` instead of a path.
+        #[arg(long, value_enum)]
+        target: Option<FileTargetArg>,
+        /// JSON file holding the replacements (`-` for stdin).
+        #[arg(long, value_name = "FILE")]
+        edits_file: Option<String>,
+        /// The complete new contents, instead of replacements.
+        #[arg(long)]
+        content: Option<String>,
+        /// Read the complete new contents from this file (`-` for stdin).
+        #[arg(long, value_name = "FILE")]
+        content_file: Option<String>,
+        /// The sha256 `file-read` served for the content this edit is based on.
+        #[arg(long)]
+        read_sha256: String,
+        /// New owner: a user name or a numeric uid.
+        #[arg(long)]
+        owner: Option<String>,
+        /// New group: a group name or a numeric gid.
+        #[arg(long)]
+        group: Option<String>,
+        /// New mode, three or four octal digits, at most 2777 (2 = setgid,
+        /// directories only).
+        #[arg(long)]
+        mode: Option<String>,
+        /// Why; recorded in the changelog.
+        #[arg(long)]
+        reason: Option<String>,
+    },
+
+    /// Write a file under a service's directory in full, creating it if
+    /// needed.
+    ///
+    /// `--read-sha256` (from `file-read`) is required when the file exists
+    /// and refused when it does not. Refused for a redacted file (use
+    /// `file-edit`). Takes the project lock and a `pre-` snapshot first.
+    /// `--reason` is recorded in the changelog.
+    #[command(name = "file-write")]
+    FileWrite {
+        /// Service name.
+        service: String,
+        /// Limit to a single node.
+        #[arg(long)]
+        node: Option<String>,
+        /// File relative to the service directory.
+        #[arg(long)]
+        path: String,
+        /// The complete new contents.
+        #[arg(long)]
+        content: Option<String>,
+        /// Read the complete new contents from this file (`-` for stdin).
+        #[arg(long, value_name = "FILE")]
+        content_file: Option<String>,
+        /// The sha256 from your last read; only for a file that exists.
+        #[arg(long)]
+        read_sha256: Option<String>,
+        /// Owner: a user name or a numeric uid [default: the parent's for a
+        /// new file, unchanged for an existing one].
+        #[arg(long)]
+        owner: Option<String>,
+        /// Group: a group name or a numeric gid [default: as `--owner`].
+        #[arg(long)]
+        group: Option<String>,
+        /// Mode, three or four octal digits, at most 2777 [default: as
+        /// `--owner`].
+        #[arg(long)]
+        mode: Option<String>,
+        /// Why; recorded in the changelog.
+        #[arg(long)]
+        reason: Option<String>,
+    },
+
+    /// Change the owner, group or mode of an existing file under a service's
+    /// directory. At least one of them is required.
+    #[command(name = "file-attrs")]
+    FileAttrs {
+        /// Service name.
+        service: String,
+        /// Limit to a single node.
+        #[arg(long)]
+        node: Option<String>,
+        /// File relative to the service directory.
+        #[arg(long)]
+        path: String,
+        /// New owner: a user name or a numeric uid.
+        #[arg(long)]
+        owner: Option<String>,
+        /// New group: a group name or a numeric gid.
+        #[arg(long)]
+        group: Option<String>,
+        /// New mode, three or four octal digits, at most 2777.
+        #[arg(long)]
+        mode: Option<String>,
+        /// Why; recorded in the changelog.
+        #[arg(long)]
+        reason: Option<String>,
+    },
+
     /// Remove a regular file under a service's directory. IRREVERSIBLE except
     /// through the pre-removal snapshot it prints.
     ///
@@ -132,6 +364,94 @@ pub enum NodeCmd {
         /// New path, relative to the service directory.
         #[arg(long)]
         to: String,
+    },
+
+    /// List a service's docker secrets by name, size and timestamp, and the
+    /// key names an env file assigns. Never content.
+    #[command(name = "secret-list")]
+    SecretList {
+        /// Service name.
+        service: String,
+        /// Limit to a single node.
+        #[arg(long)]
+        node: Option<String>,
+    },
+
+    /// Write a docker secret from a 1Password reference (`op://vault/item/field`).
+    ///
+    /// Resolved with the service-account token in
+    /// `HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN` (or `..._FILE`); without one the
+    /// command fails with `secret_backend_unavailable`. The value is never
+    /// printed, logged or recorded. With `--key`, sets that one key of the env
+    /// file `--name` (ending `.env`). The secret NAME must be retyped to
+    /// confirm, unless `--yes`.
+    #[command(name = "secret-set")]
+    SecretSet {
+        /// Service name.
+        service: String,
+        /// Limit to a single node.
+        #[arg(long)]
+        node: Option<String>,
+        /// The secret file's name inside the service's `secrets/`.
+        #[arg(long)]
+        name: String,
+        /// The 1Password reference, `op://vault/item/field`.
+        #[arg(long)]
+        op_ref: String,
+        /// Set only this key of the env file `--name`, as `KEY='value'`.
+        #[arg(long)]
+        key: Option<String>,
+        /// Store the value as it is (`none`) or an Argon2id PHC hash of it.
+        #[arg(long, value_enum)]
+        transform: Option<SecretTransformArg>,
+        /// Owner: a user name or a numeric uid [default: the secret
+        /// directory's].
+        #[arg(long)]
+        owner: Option<String>,
+        /// Group: a group name or a numeric gid [default: the secret
+        /// directory's].
+        #[arg(long)]
+        group: Option<String>,
+        /// Why; recorded in the changelog (the reference and value never are).
+        #[arg(long)]
+        reason: Option<String>,
+        /// Skip the typed-name confirmation.
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
+
+    /// List a ZFS dataset's snapshots in creation order, with age, createtxg,
+    /// userrefs and user holds (read-only).
+    #[command(name = "snapshot-list")]
+    SnapshotList {
+        /// Dataset, e.g. `tank/app`. Wildcards are rejected.
+        dataset: String,
+        /// Node hosting the pool [default: the one node hosting it].
+        #[arg(long)]
+        node: Option<String>,
+        /// Include the snapshots of descendant datasets.
+        #[arg(long)]
+        recursive: bool,
+    },
+
+    /// Take a ZFS snapshot of one dataset (`zfs snapshot`, never recursive).
+    ///
+    /// The node names it `pre-<slug>-<UTC timestamp>`, so it is a rollback
+    /// point for `dataset-rollback` and removable with `snapshot-destroy`. A
+    /// pool root is refused. `--reason` is recorded in the changelog.
+    #[command(name = "snapshot-create")]
+    SnapshotCreate {
+        /// Dataset, e.g. `tank/app`. Wildcards are rejected.
+        dataset: String,
+        /// The slug of the snapshot name.
+        #[arg(long)]
+        slug: String,
+        /// Node hosting the pool [default: the one node hosting it].
+        #[arg(long)]
+        node: Option<String>,
+        /// Why; recorded in the changelog.
+        #[arg(long)]
+        reason: Option<String>,
     },
 
     /// Create a ZFS dataset (`zfs create`; its parent must exist).
@@ -277,6 +597,117 @@ pub enum NodeCmd {
         yes: bool,
     },
 
+    /// Run a command inside one container (`docker exec`, no TTY, no stdin).
+    /// NOT undoable; the output is not redacted.
+    ///
+    /// The command is the argv after `--`, never a shell string: for a
+    /// pipeline pass `-- sh -c '...'`. `service` is resolved to one container
+    /// as for `logs`. A non-zero exit is a result (`exit_code`), not an error;
+    /// the run is killed at `--timeout-secs` (default 60) or once stdout and
+    /// stderr together pass `--max-output-bytes` (default 1 MiB), and then the
+    /// command may still be running inside the container. `--reason` is
+    /// required and is recorded in the changelog. The resolved container's
+    /// name (shown on stderr with its node) must be retyped to confirm,
+    /// unless `--yes`.
+    #[command(name = "docker-exec")]
+    DockerExec {
+        /// Service name (resolved to one container as for `logs`).
+        service: String,
+        /// Limit to a single node.
+        #[arg(long)]
+        node: Option<String>,
+        /// User to run as inside the container.
+        #[arg(long)]
+        user: Option<String>,
+        /// Absolute working directory inside the container.
+        #[arg(long)]
+        workdir: Option<String>,
+        /// Kill the run after this many seconds, 1 to 3600 (default 60).
+        #[arg(long)]
+        timeout_secs: Option<u32>,
+        /// Kill the run once stdout and stderr together pass this many bytes,
+        /// 1 to 16777216 (default 1048576).
+        #[arg(long)]
+        max_output_bytes: Option<u32>,
+        /// Why; required, recorded in the changelog.
+        #[arg(long)]
+        reason: String,
+        /// Skip the typed-service confirmation.
+        #[arg(long, short = 'y')]
+        yes: bool,
+        /// The command and its arguments, after `--`.
+        #[arg(last = true, required = true, value_name = "ARGV")]
+        argv: Vec<String>,
+    },
+
+    /// File an infrastructure issue in the configured Gitea repository.
+    ///
+    /// The tool of the same name over MCP, with the same JSON answer: the
+    /// issue (`created: true`, plus the `labels_created`), or the open issue
+    /// that already has this title and these labels (`created: false`,
+    /// `duplicate_of`) unless `--allow-duplicate`. Needs
+    /// HOMELAB_MCP_GITEA_URL, HOMELAB_MCP_INFRA_ISSUE_REPO and
+    /// HOMELAB_MCP_GITEA_TOKEN (or HOMELAB_MCP_GITEA_TOKEN_FILE). Missing
+    /// labels (`node:<n>`, `service:<s>`) are created. The back-link is
+    /// `--backlink-url` alone, or `--backlink-kind` with
+    /// `--backlink-number` (and optionally `--backlink-repo`).
+    #[command(name = "infra-issue-file")]
+    InfraIssueFile {
+        /// Title, 1-200 characters, no control character, no leading or
+        /// trailing whitespace.
+        #[arg(long)]
+        title: String,
+        /// Body (Markdown), 1 byte to 32 KiB.
+        #[arg(long)]
+        body: Option<String>,
+        /// Read the body from this file (`-` for stdin).
+        #[arg(long, value_name = "FILE")]
+        body_file: Option<String>,
+        /// Inventory node the issue concerns (exact name); labels the issue
+        /// `node:<node>`.
+        #[arg(long)]
+        node: Option<String>,
+        /// Compose service the issue concerns, 1-42 of [A-Za-z0-9_.-];
+        /// labels the issue `service:<service>`.
+        #[arg(long)]
+        service: Option<String>,
+        /// Back-link: `<gitea base>/<owner>/<repo>/issues/<n>` or
+        /// `.../pulls/<n>`, exactly. Not with the other `--backlink-*`.
+        #[arg(long)]
+        backlink_url: Option<String>,
+        /// Back-link: whether it is an issue or a pull request.
+        #[arg(long, value_enum)]
+        backlink_kind: Option<BacklinkKindArg>,
+        /// Back-link: `owner/name` [default: the infra-issue repository].
+        #[arg(long)]
+        backlink_repo: Option<String>,
+        /// Back-link: the issue or pull request number.
+        #[arg(long)]
+        backlink_number: Option<u64>,
+        /// File even when an open issue with the same title and labels
+        /// exists.
+        #[arg(long)]
+        allow_duplicate: bool,
+    },
+
+    /// Search the configured Gitea repository's issues (read-only).
+    ///
+    /// The tool of the same name over MCP, with the same JSON answer
+    /// (`repo`, `issues`); pull requests are left out. Needs the same
+    /// environment as `infra-issue-file`.
+    #[command(name = "infra-issue-search")]
+    InfraIssueSearch {
+        /// Keywords, 1-256 characters (Gitea's issue search).
+        #[arg(long)]
+        query: String,
+        /// Which issues: open, closed or all [default: open].
+        #[arg(long, value_enum)]
+        state: Option<IssueStateArg>,
+        /// Results, 1 to 50 [default: 20].
+        #[arg(long)]
+        limit: Option<u32>,
+    },
+
     /// Show the locks held on a node's helper (read-only).
     #[command(name = "lock-status")]
     LockStatus {
@@ -296,6 +727,106 @@ pub struct Env<'a> {
     pub inv: &'a Inventory,
     pub cfg: &'a Config,
     pub runner: Arc<dyn SshRunner>,
+    /// The 1Password resolver `secret-set` reads references with; `None`
+    /// when no service-account token is configured. See
+    /// [`op_resolver_for`].
+    pub op_resolver: Option<Arc<OpResolver>>,
+    /// The Gitea backend of `infra-issue-file` and `infra-issue-search`;
+    /// `None` when it is not configured. See [`infra_issues_for`].
+    pub infra_issues: Option<Arc<InfraIssues>>,
+    /// The variables whose absence left `infra_issues` `None`, named in the
+    /// `infra_issues_unavailable` error. Empty when unknown.
+    pub infra_missing: Vec<&'static str>,
+}
+
+impl Env<'_> {
+    /// Record a change in the changelog under `reason`
+    /// ([`hlctrl_core::changelog::log_change`]): the state clone, with a
+    /// guard of its own, because the CLI runs no concurrent pull. The
+    /// outcome (`{"logged": ...}`); never fails the change.
+    async fn log(&self, record: ChangeRecord<'_>, reason: Option<&str>) -> Value {
+        hlctrl_core::changelog::log_change(
+            self.cfg,
+            &GitRepo::new(&self.cfg.state_root),
+            &tokio::sync::RwLock::new(()),
+            record,
+            reason,
+        )
+        .await
+    }
+}
+
+/// The infra-issue backend `cmd` needs: the one the environment configures
+/// for `infra-issue-file` and `infra-issue-search`, and `None` for every
+/// other command (so a misconfigured Gitea breaks nothing else) and for an
+/// unconfigured or incompletely configured one, which those commands answer
+/// with [`InfraError::Unavailable`].
+///
+/// # Errors
+///
+/// [`hlctrl_core::infra_issue::SetupError`] when a configured value is
+/// invalid or the token's variables are unusable.
+pub fn infra_issues_for(cmd: &NodeCmd) -> Result<InfraSetup> {
+    if !matches!(
+        cmd,
+        NodeCmd::InfraIssueFile { .. } | NodeCmd::InfraIssueSearch { .. }
+    ) {
+        return Ok((None, Vec::new()));
+    }
+    match InfraIssues::from_env().context("invalid infra-issue configuration")? {
+        Setup::Enabled(infra) => Ok((Some(Arc::new(infra)), Vec::new())),
+        Setup::Disabled { missing } => Ok((None, missing)),
+    }
+}
+
+/// [`infra_issues_for`]'s answer: the backend if configured, else the names
+/// of the variables that are not set.
+pub type InfraSetup = (Option<Arc<InfraIssues>>, Vec<&'static str>);
+
+/// The configured infra-issue backend, or [`InfraError::Unavailable`] naming
+/// the variables that are not set.
+fn infra_backend<'a>(env: &'a Env<'_>) -> Result<&'a InfraIssues, InfraError> {
+    env.infra_issues
+        .as_deref()
+        .ok_or_else(|| InfraError::Unavailable {
+            missing: env.infra_missing.clone(),
+        })
+}
+
+/// Who the CLI records as having filed an issue: `cli:<local user>`, or
+/// `cli` when the user is unknown or not a plain name.
+fn cli_identity() -> String {
+    let user = std::env::var("USER")
+        .ok()
+        .or_else(|| std::env::var("LOGNAME").ok())
+        .filter(|u| {
+            !u.is_empty()
+                && u.len() <= 64
+                && u.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+        });
+    match user {
+        Some(u) => format!("cli:{u}"),
+        None => "cli".to_string(),
+    }
+}
+
+/// The resolver `cmd` needs: the one the environment configures for
+/// `secret-set`, and `None` for every other command (so a misconfigured token
+/// breaks nothing else).
+///
+/// # Errors
+///
+/// [`HlError::SecretBackendUnavailable`] when the token's variables are
+/// unusable (set both ways, or an unreadable file).
+pub fn op_resolver_for(cmd: &NodeCmd) -> Result<Option<Arc<OpResolver>>> {
+    if !matches!(cmd, NodeCmd::SecretSet { .. }) {
+        return Ok(None);
+    }
+    let resolver = OpResolver::from_env().map_err(|e| HlError::SecretBackendUnavailable {
+        message: e.to_string(),
+    })?;
+    Ok(resolver.map(Arc::new))
 }
 
 /// Run `cmd` and print its result. With `-o json` a failure is printed too,
@@ -319,11 +850,16 @@ pub async fn run(cmd: NodeCmd, env: &Env<'_>, out: OutputFormat) -> Result<()> {
     }
 }
 
-/// A failed command as JSON: the [`HlError`]'s [`envelope`] — the `error`
+/// A failed command as JSON: an infra-issue failure's
+/// [`InfraError::envelope`] (the tools' own, including `gitea` and
+/// `infra_issues_unavailable`); the [`HlError`]'s [`envelope`] — the `error`
 /// code and every structured field (a helper error's `kind`, `code` and
 /// `data`, a denial's `rule`) — or, for a failure of this command's own (a
 /// declined confirmation), `{"error": "cli", "message"}`.
 pub fn error_json(e: &anyhow::Error) -> Value {
+    if let Some(infra) = e.downcast_ref::<InfraError>() {
+        return infra.envelope();
+    }
     match e.downcast_ref::<HlError>() {
         Some(hl) => envelope(hl),
         None => json!({"error": "cli", "message": format!("{e:#}")}),
@@ -344,6 +880,99 @@ pub async fn execute(
     confirm: &dyn Fn(&str) -> Result<()>,
 ) -> Result<Value> {
     match cmd {
+        NodeCmd::FileEdit {
+            service,
+            node,
+            path,
+            target,
+            edits_file,
+            content,
+            content_file,
+            read_sha256,
+            owner,
+            group,
+            mode,
+            reason,
+        } => {
+            let selector = change::file_selector(path, target.map(FileTarget::from))?;
+            // Exactly one of edits or content, decided before any file or
+            // stdin is read (`-` for both would consume stdin twice).
+            // The rule is `change::file_edit`'s, so the refusal is the MCP
+            // tool's; only presence is passed, nothing is read.
+            change::file_edit(
+                edits_file.as_ref().map(|_| Vec::new()),
+                (content.is_some() || content_file.is_some()).then(String::new),
+            )?;
+            let content = text_arg("content", content, content_file)?;
+            let edits = edits_file.as_deref().map(read_edits).transpose()?;
+            let edit = change::file_edit(edits, content)?;
+            let attrs = AttrRequest::parse(owner.as_deref(), group.as_deref(), mode.as_deref())?;
+            let resolved = file_selected(env, &service, node.as_deref(), &selector).await?;
+            let entry = node_entry(env, &resolved)?;
+            let holder = write_holder(HolderTool::Cli, "file.edit", reason.as_deref());
+            let changed = change::edit_file(
+                env.runner.as_ref(),
+                entry,
+                &resolved,
+                &read_sha256,
+                &edit,
+                &attrs,
+                holder,
+            )
+            .await?;
+            let changelog = log_file_change(env, "file.edit", &resolved, reason.as_deref()).await;
+            Ok(changed.to_edit_value(changelog))
+        }
+
+        NodeCmd::FileWrite {
+            service,
+            node,
+            path,
+            content,
+            content_file,
+            read_sha256,
+            owner,
+            group,
+            mode,
+            reason,
+        } => {
+            let content = text_arg("content", content, content_file)?
+                .ok_or_else(|| anyhow!("supply --content or --content-file"))?;
+            let attrs = AttrRequest::parse(owner.as_deref(), group.as_deref(), mode.as_deref())?;
+            let resolved = file_target(env, &service, node.as_deref(), &path).await?;
+            let entry = node_entry(env, &resolved)?;
+            let holder = write_holder(HolderTool::Cli, "file.write", reason.as_deref());
+            let changed = change::write_whole(
+                env.runner.as_ref(),
+                entry,
+                &resolved,
+                read_sha256.as_deref(),
+                &content,
+                &attrs,
+                holder,
+            )
+            .await?;
+            let changelog = log_file_change(env, "file.write", &resolved, reason.as_deref()).await;
+            Ok(changed.to_value(changelog))
+        }
+
+        NodeCmd::FileAttrs {
+            service,
+            node,
+            path,
+            owner,
+            group,
+            mode,
+            reason,
+        } => {
+            let attrs = AttrRequest::parse(owner.as_deref(), group.as_deref(), mode.as_deref())?;
+            change::require_attrs(&attrs)?;
+            let resolved = file_target(env, &service, node.as_deref(), &path).await?;
+            let changed = change::change_attrs(env.runner.as_ref(), &resolved, &attrs).await?;
+            let changelog = log_file_change(env, "file.attrs", &resolved, reason.as_deref()).await;
+            Ok(changed.to_value(changelog))
+        }
+
         NodeCmd::FileRemove {
             service,
             node,
@@ -437,6 +1066,128 @@ pub async fn execute(
                 json!({"from": from.path, "to": to.path}),
                 &change,
             ))
+        }
+
+        NodeCmd::SecretList { service, node } => {
+            let listed = secret_list(
+                env.runner.as_ref(),
+                env.inv,
+                env.cfg,
+                &service,
+                node.as_deref(),
+            )
+            .await?;
+            Ok(serde_json::to_value(listed).unwrap_or_else(|_| json!({})))
+        }
+
+        NodeCmd::SecretSet {
+            service,
+            node,
+            name,
+            op_ref,
+            key,
+            transform,
+            owner,
+            group,
+            reason,
+            yes,
+        } => {
+            let op_ref = OpRef::parse(&op_ref)?;
+            let attrs = AttrRequest::parse(owner.as_deref(), group.as_deref(), None)?;
+            let key = key
+                .as_deref()
+                .map(|k| EnvKey::parse(k).map_err(HlError::from))
+                .transpose()?;
+            validate_secret_set_target(&name, key.as_ref())?;
+            check_secret_name(&name)?;
+            // The backend is checked before a node is touched or the
+            // operator is asked anything.
+            let resolver =
+                env.op_resolver
+                    .as_ref()
+                    .ok_or_else(|| HlError::SecretBackendUnavailable {
+                        message: "no 1Password service-account token is configured".to_string(),
+                    })?;
+            let matched = resolve_target(
+                which(
+                    env.runner.as_ref(),
+                    env.inv,
+                    env.cfg,
+                    &service,
+                    node.as_deref(),
+                )
+                .await?
+                .matches,
+                node.as_deref(),
+            )?;
+            confirmed(yes, &name, confirm)?;
+            let req = SecretWrite {
+                name: &name,
+                key: key.as_ref(),
+                op_ref: &op_ref,
+                resolver: resolver.as_ref(),
+                transform: transform.map_or(SecretTransform::None, SecretTransform::from),
+                owner: attrs.owner.as_ref(),
+                group: attrs.group.as_ref(),
+                holder: write_holder(HolderTool::Cli, "secret.set", reason.as_deref()),
+            };
+            let written =
+                secret_set_matched(env.runner.as_ref(), env.inv, env.cfg, matched, req).await?;
+            // The changelog records that a secret (or one env-file key) was
+            // set, never which reference it came from or what it contained.
+            let changelog = env
+                .log(
+                    ChangeRecord {
+                        area: "files",
+                        op: "secret.set",
+                        node: &written.result.node,
+                        subject: &written.changelog_subject(),
+                    },
+                    reason.as_deref(),
+                )
+                .await;
+            Ok(written.to_value(changelog))
+        }
+
+        NodeCmd::SnapshotList {
+            dataset,
+            node,
+            recursive,
+        } => {
+            let dataset = zfs_mutate::parse_dataset(&dataset)?;
+            let (name, mgr, node) =
+                dataset_target(env, &dataset.to_string(), node.as_deref()).await?;
+            let listing = mgr
+                .list_snapshots_with_holds(&name, recursive, |_| true)
+                .await?;
+            Ok(with_node(&node, &listing))
+        }
+
+        NodeCmd::SnapshotCreate {
+            dataset,
+            slug,
+            node,
+            reason,
+        } => {
+            let dataset = zfs_mutate::parse_dataset(&dataset)?;
+            let slug = zfs_mutate::parse_slug(&slug)?;
+            let (name, mgr, node) =
+                dataset_target(env, &dataset.to_string(), node.as_deref()).await?;
+            let out = mgr.create_snapshot(&Dataset::from(name), &slug).await?;
+            let changelog = env
+                .log(
+                    ChangeRecord {
+                        area: "zfs",
+                        op: "snapshot.create",
+                        node: &node,
+                        subject: &out.snapshot.to_string(),
+                    },
+                    reason.as_deref(),
+                )
+                .await;
+            let mut body = with_node(&node, &out);
+            body["changelog"] = changelog;
+            Ok(body)
         }
 
         NodeCmd::DatasetCreate {
@@ -561,6 +1312,127 @@ pub async fn execute(
             Ok(with_node(&node, &out))
         }
 
+        NodeCmd::DockerExec {
+            service,
+            node,
+            user,
+            workdir,
+            timeout_secs,
+            max_output_bytes,
+            reason,
+            yes,
+            argv,
+        } => {
+            // The caller's values first, as the MCP tool does: a bad argv
+            // costs no session.
+            let req = node_ops::exec_request(
+                &argv,
+                user.as_deref(),
+                workdir.as_deref(),
+                timeout_secs,
+                max_output_bytes,
+            )?;
+            if reason.trim().is_empty() {
+                return Err(HlError::ReasonRequired.into());
+            }
+            let m = resolve_logs_container(
+                env.runner.as_ref(),
+                env.inv,
+                env.cfg,
+                &service,
+                node.as_deref(),
+                NameMatch::Fuzzy,
+            )
+            .await?;
+            let container =
+                ContainerRef::parse(&m.container).map_err(|e| HlError::InvalidInput {
+                    message: e.to_string(),
+                })?;
+            // The name resolved fuzzily, so the operator retypes what it
+            // resolved to, not what they typed; the context says where.
+            if !yes {
+                eprintln!(
+                    "docker-exec on node {} in container {}: {}",
+                    m.node,
+                    m.container,
+                    argv.first().map_or("", String::as_str),
+                );
+            }
+            confirmed(yes, &m.container, confirm)?;
+            node_ops::run_recorded_exec(
+                env.cfg,
+                &GitRepo::new(&env.cfg.state_root),
+                &tokio::sync::RwLock::new(()),
+                &m,
+                &argv,
+                Some(&reason),
+                node_ops::docker_exec(
+                    env.runner.as_ref(),
+                    env.inv,
+                    &env.cfg.deploy_user,
+                    &m.node,
+                    container,
+                    req,
+                ),
+            )
+            .await
+            .map_err(Into::into)
+        }
+
+        NodeCmd::InfraIssueFile {
+            title,
+            body,
+            body_file,
+            node,
+            service,
+            backlink_url,
+            backlink_kind,
+            backlink_repo,
+            backlink_number,
+            allow_duplicate,
+        } => {
+            let body = text_arg("body", body, body_file)?
+                .ok_or_else(|| anyhow!("supply --body or --body-file"))?;
+            let backlink = (backlink_url.is_some()
+                || backlink_kind.is_some()
+                || backlink_repo.is_some()
+                || backlink_number.is_some())
+            .then(|| BacklinkParams {
+                url: backlink_url,
+                kind: backlink_kind.map(BacklinkKind::from),
+                repo: backlink_repo,
+                number: backlink_number,
+            });
+            let infra = infra_backend(env)?;
+            let draft = infra.check_file(&InfraIssueFileParams {
+                title,
+                body,
+                node,
+                service,
+                backlink,
+                allow_duplicate,
+            })?;
+            let node = draft.node().map(|n| resolve_node(env.inv, n)).transpose()?;
+            Ok(infra
+                .file_issue(draft.into_issue(node, cli_identity(), "hlctrl"))
+                .await?)
+        }
+
+        NodeCmd::InfraIssueSearch {
+            query,
+            state,
+            limit,
+        } => {
+            let infra = infra_backend(env)?;
+            Ok(infra
+                .search_issues(&InfraIssueSearchParams {
+                    query,
+                    state: state.map(StateFilter::from).unwrap_or_default(),
+                    limit,
+                })
+                .await?)
+        }
+
         NodeCmd::LockStatus {
             node,
             projects,
@@ -586,16 +1458,98 @@ async fn file_target(
     node: Option<&str>,
     rel: &str,
 ) -> Result<ResolvedFile> {
+    file_selected(env, service, node, &FileSelector::Relative(rel.to_string())).await
+}
+
+/// [`file_target`] for any [`FileSelector`] (a path, or `compose` / `env`).
+async fn file_selected(
+    env: &Env<'_>,
+    service: &str,
+    node: Option<&str>,
+    selector: &FileSelector,
+) -> Result<ResolvedFile> {
     Ok(resolve_file(
         env.runner.as_ref(),
         env.inv,
         env.cfg,
         service,
         node,
-        &FileSelector::Relative(rel.to_string()),
+        selector,
         Operation::Mutate,
     )
     .await?)
+}
+
+/// The inventory entry of the node `resolved` is on.
+fn node_entry<'a>(env: &'a Env<'_>, resolved: &ResolvedFile) -> Result<&'a NodeEntry> {
+    env.inv.get(&resolved.node).ok_or_else(|| {
+        HlError::UnknownNode {
+            node: resolved.node.clone(),
+        }
+        .into()
+    })
+}
+
+/// The changelog outcome of a file change: the entry the MCP tools write for
+/// the same `reason` ([`hlctrl_core::changelog::log_change`]), or
+/// `{"logged": false}` when none was given. Never fails the change.
+async fn log_file_change(
+    env: &Env<'_>,
+    op: &str,
+    resolved: &ResolvedFile,
+    reason: Option<&str>,
+) -> Value {
+    env.log(
+        ChangeRecord {
+            area: "files",
+            op,
+            node: &resolved.node,
+            subject: &resolved.path,
+        },
+        reason,
+    )
+    .await
+}
+
+/// A text argument given inline (`--content`) or from a file (`--content-file`,
+/// `-` for stdin), byte for byte: the file's own line endings and trailing
+/// whitespace are the content. `None` when neither was given.
+fn text_arg(name: &str, inline: Option<String>, file: Option<String>) -> Result<Option<String>> {
+    match (inline, file) {
+        (Some(_), Some(_)) => bail!("supply either --{name} or --{name}-file, not both"),
+        (Some(s), None) => Ok(Some(s)),
+        (None, Some(f)) => Ok(Some(read_file_or_stdin(&f, name)?)),
+        (None, None) => Ok(None),
+    }
+}
+
+/// The text of `path`, or of stdin for `-`.
+fn read_file_or_stdin(path: &str, what: &str) -> Result<String> {
+    if path == "-" {
+        let mut s = String::new();
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut s)
+            .with_context(|| format!("reading {what} from stdin"))?;
+        Ok(s)
+    } else {
+        std::fs::read_to_string(path).with_context(|| format!("reading {what} from {path}"))
+    }
+}
+
+/// The replacements of an `--edits-file`: a JSON array of `{old, new,
+/// replace_all?}`.
+fn read_edits(path: &str) -> Result<Vec<Edit>> {
+    let text = read_file_or_stdin(path, "edits")?;
+    let args: Vec<EditArg> = serde_json::from_str(&text).with_context(|| {
+        format!("--edits-file {path}: expected a JSON array of {{old, new}} pairs")
+    })?;
+    Ok(args
+        .into_iter()
+        .map(|e| Edit {
+            old: e.old,
+            new: e.new,
+            replace_all: e.replace_all,
+        })
+        .collect())
 }
 
 async fn dataset_target(
@@ -725,6 +1679,41 @@ mod tests {
     #[test]
     fn every_command_parses() {
         for args in [
+            &[
+                "file-edit",
+                "myapp",
+                "--target",
+                "compose",
+                "--edits-file",
+                "-",
+                "--read-sha256",
+                "ab",
+                "--reason",
+                "why",
+            ][..],
+            &[
+                "file-edit",
+                "myapp",
+                "--path",
+                "a",
+                "--content-file",
+                "-",
+                "--read-sha256",
+                "ab",
+                "--mode",
+                "0640",
+            ],
+            &[
+                "file-write",
+                "myapp",
+                "--path",
+                "a",
+                "--content",
+                "x",
+                "--owner",
+                "app",
+            ],
+            &["file-attrs", "myapp", "--path", "a", "--group", "app"],
             &["file-remove", "myapp", "--path", "a.yml", "--yes"][..],
             &[
                 "file-remove",
@@ -773,8 +1762,63 @@ mod tests {
                 "--yes",
             ],
             &["snapshot-destroy", "tank/app@pre-x"],
+            &[
+                "snapshot-list",
+                "tank/app",
+                "--recursive",
+                "--node",
+                "charlie",
+            ],
+            &[
+                "snapshot-create",
+                "tank/app",
+                "--slug",
+                "before-upgrade",
+                "--reason",
+                "why",
+            ],
+            &["secret-list", "myapp", "--node", "charlie"],
+            &[
+                "secret-set",
+                "myapp",
+                "--name",
+                "app.env",
+                "--op-ref",
+                "op://v/i/f",
+                "--key",
+                "DB_PASSWORD",
+                "--transform",
+                "argon2id",
+                "--owner",
+                "app",
+                "--group",
+                "app",
+                "--reason",
+                "why",
+                "-y",
+            ],
             &["docker-image-ls", "charlie"],
             &["docker-df", "charlie"],
+            &[
+                "docker-exec",
+                "myapp",
+                "--node",
+                "charlie",
+                "--user",
+                "www-data",
+                "--workdir",
+                "/app",
+                "--timeout-secs",
+                "5",
+                "--max-output-bytes",
+                "4096",
+                "--reason",
+                "why",
+                "-y",
+                "--",
+                "ls",
+                "-la",
+            ],
             &[
                 "docker-image-prune",
                 "charlie",
@@ -793,6 +1837,16 @@ mod tests {
             let _ = parse(args);
         }
         assert!(Harness::try_parse_from(["hlctrl", "file-remove", "myapp"]).is_err());
+        // `docker-exec` needs a reason and an argv after `--`.
+        for bad in [
+            &["docker-exec", "myapp", "--", "ls"][..],
+            &["docker-exec", "myapp", "--reason", "why"],
+            &["docker-exec", "myapp", "--reason", "why", "--"],
+        ] {
+            let mut args = vec!["hlctrl"];
+            args.extend_from_slice(bad);
+            assert!(Harness::try_parse_from(args).is_err(), "{bad:?}");
+        }
         assert!(Harness::try_parse_from(["hlctrl", "dataset-set", "tank/app", "atime"]).is_err());
     }
 
@@ -856,6 +1910,9 @@ mod tests {
             inv: &inv,
             cfg: &cfg,
             runner: Arc::new(h.clone()),
+            op_resolver: None,
+            infra_issues: None,
+            infra_missing: Vec::new(),
         };
         execute(parse(args), &env, confirm).await
     }
@@ -1266,6 +2323,9 @@ mod tests {
             inv,
             cfg: &cfg,
             runner: Arc::new(h.clone()),
+            op_resolver: None,
+            infra_issues: None,
+            infra_missing: Vec::new(),
         };
         execute(parse(args), &env, confirm).await
     }
@@ -1395,6 +2455,430 @@ mod tests {
         assert!(h.sessions().is_empty());
     }
 
+    /// The `(expectation, content)` of each `file.write` a helper received.
+    type Writes = Arc<std::sync::Mutex<Vec<(String, String)>>>;
+
+    /// `file_helper` that also serves `content` for `file.read` and records
+    /// every `file.write` as `(expect, created?, written content)`.
+    fn content_helper(content: &'static str, exists: bool) -> (FakeHelper, Inventory, Writes) {
+        use hlctrl_core::priv_client::proto::fs_ops::{
+            FileRead, FileReadResult, FileWrite, PathResolve, PathResolveResult,
+        };
+        use hlctrl_core::priv_client::proto::stream::{STREAM_OUT, Sha256Hex};
+        let (h, inv) = file_helper();
+        h.on::<PathResolve, _>(move |p| {
+            Ok(PathResolveResult {
+                exists,
+                kind: exists.then_some(Kind::File),
+                abs_path: format!("/srv/apps/{}", p.path.rel),
+            })
+        });
+        h.on_ctx::<FileRead, _>(move |ctx, _| {
+            ctx.write_output(STREAM_OUT, content.as_bytes())?;
+            Ok(FileReadResult {
+                stat: stat(),
+                sha256: Sha256Hex::of(content.as_bytes()),
+                size: content.len() as u64,
+            })
+        });
+        let writes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = writes.clone();
+        h.on_ctx::<FileWrite, _>(move |ctx, p| {
+            let written = ctx.read_input(&p.content)?;
+            seen.lock().unwrap().push((
+                format!("{:?}", p.expect),
+                String::from_utf8(written).unwrap(),
+            ));
+            Ok(hlctrl_core::priv_client::proto::fs_ops::FileWriteResult {
+                created: !exists,
+                sha256: p.content.sha256.clone(),
+                before: exists.then(stat),
+                after: Some(stat()),
+            })
+        });
+        (h, inv, writes)
+    }
+
+    fn sha_of(content: &str) -> String {
+        hlctrl_core::files::model::content_hash(content)
+    }
+
+    #[tokio::test]
+    async fn file_edit_applies_the_edits_file_and_reports_what_the_tool_does() {
+        let (h, inv, writes) = content_helper("a: 1\nb: 2\n", true);
+        let dir = tempfile::tempdir().unwrap();
+        let edits = dir.path().join("edits.json");
+        std::fs::write(&edits, r#"[{"old": "b: 2", "new": "b: 3"}]"#).unwrap();
+        let sha = sha_of("a: 1\nb: 2\n");
+        let out = run_file_cmd(
+            &h,
+            &inv,
+            &[
+                "file-edit",
+                "myapp",
+                "--path",
+                "conf/a.yml",
+                "--edits-file",
+                edits.to_str().unwrap(),
+                "--read-sha256",
+                &sha,
+                "--reason",
+                "bump b",
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(writes.lock().unwrap()[0].1, "a: 1\nb: 3\n");
+        assert_eq!(h.sessions().len(), 1);
+        assert_eq!(h.sessions()[0].params.holder.op, "file.edit");
+        assert_eq!(
+            h.sessions()[0].params.holder.reason.as_deref(),
+            Some("bump b")
+        );
+        assert_eq!(out["node"], "charlie");
+        assert_eq!(out["path"], "/srv/apps/myapp/conf/a.yml");
+        assert_eq!(out["replacements"], 1);
+        assert_eq!(out["created"], false);
+        assert_eq!(out["sha256"], sha_of("a: 1\nb: 3\n"));
+        assert!(out["diff"].as_str().unwrap().contains("+b: 3"));
+        assert!(out["attr_warnings"].as_array().unwrap().is_empty());
+        for field in ["size", "attrs", "snapshot", "changelog"] {
+            assert!(out.get(field).is_some(), "{field} missing from {out}");
+        }
+        // The reason was given, so a changelog entry was tried; the state
+        // clone here does not exist, which is reported, not raised.
+        assert_eq!(out["changelog"]["logged"], false);
+        assert!(out["changelog"].get("error").is_some(), "{out}");
+    }
+
+    #[tokio::test]
+    async fn file_edit_without_a_reason_writes_no_changelog_entry() {
+        let (h, inv, _) = content_helper("x\n", true);
+        let sha = sha_of("x\n");
+        let out = run_file_cmd(
+            &h,
+            &inv,
+            &[
+                "file-edit",
+                "myapp",
+                "--path",
+                "n.txt",
+                "--content",
+                "y\n",
+                "--read-sha256",
+                &sha,
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["changelog"]["reason"], "no reason");
+        assert_eq!(out["replacements"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn file_edit_with_edits_and_content_is_refused_before_reading_stdin() {
+        let (h, inv, _writes) = content_helper("x\n", true);
+        let sha = sha_of("x\n");
+        // `-` for both would read stdin twice; the pair is refused unread,
+        // with the MCP tool's message.
+        for content_arg in ["--content-file", "--content"] {
+            let e = run_file_cmd(
+                &h,
+                &inv,
+                &[
+                    "file-edit",
+                    "myapp",
+                    "--path",
+                    "a",
+                    "--edits-file",
+                    "-",
+                    content_arg,
+                    "-",
+                    "--read-sha256",
+                    &sha,
+                ],
+                &never_asked,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(hl(&e), HlError::InvalidInput { message }
+                    if message == "supply either edits or content, not both"),
+                "{e:?}"
+            );
+        }
+        assert!(h.sessions().is_empty());
+    }
+
+    #[tokio::test]
+    async fn file_edit_refuses_bad_arguments_before_any_session() {
+        let (h, inv, writes) = content_helper("x\n", true);
+        let sha = sha_of("x\n");
+        let dir = tempfile::tempdir().unwrap();
+        let bad = dir.path().join("bad.json");
+        std::fs::write(&bad, "{not an array").unwrap();
+        for args in [
+            // neither path nor target; both
+            vec![
+                "file-edit",
+                "myapp",
+                "--content",
+                "y",
+                "--read-sha256",
+                &sha,
+            ],
+            vec![
+                "file-edit",
+                "myapp",
+                "--path",
+                "a",
+                "--target",
+                "env",
+                "--content",
+                "y",
+                "--read-sha256",
+                &sha,
+            ],
+            // neither edits nor content
+            vec!["file-edit", "myapp", "--path", "a", "--read-sha256", &sha],
+            // content twice over
+            vec![
+                "file-edit",
+                "myapp",
+                "--path",
+                "a",
+                "--content",
+                "y",
+                "--content-file",
+                "-",
+                "--read-sha256",
+                &sha,
+            ],
+            // unreadable edits
+            vec![
+                "file-edit",
+                "myapp",
+                "--path",
+                "a",
+                "--edits-file",
+                bad.to_str().unwrap(),
+                "--read-sha256",
+                &sha,
+            ],
+            // a bad mode
+            vec![
+                "file-edit",
+                "myapp",
+                "--path",
+                "a",
+                "--content",
+                "y",
+                "--mode",
+                "9999",
+                "--read-sha256",
+                &sha,
+            ],
+        ] {
+            let e = run_file_cmd(&h, &inv, &args, &never_asked)
+                .await
+                .unwrap_err();
+            let _ = e;
+            assert!(h.sessions().is_empty(), "{args:?}");
+            assert!(writes.lock().unwrap().is_empty(), "{args:?}");
+        }
+        // The same input is refused for the same reason as the tool's.
+        let e = run_file_cmd(
+            &h,
+            &inv,
+            &["file-edit", "myapp", "--path", "a", "--read-sha256", &sha],
+            &never_asked,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(hl(&e), HlError::InvalidInput { .. }), "{e:?}");
+        // A stale hash writes nothing.
+        let e = run_file_cmd(
+            &h,
+            &inv,
+            &[
+                "file-edit",
+                "myapp",
+                "--path",
+                "a",
+                "--content",
+                "y",
+                "--read-sha256",
+                &sha_of("other"),
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(hl(&e), HlError::StaleRead { .. }), "{e:?}");
+        assert!(writes.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn file_write_creates_and_overwrites_under_the_hash_rule() {
+        // Creating: no hash, the write expects the file absent.
+        let (h, inv, writes) = content_helper("", false);
+        let out = run_file_cmd(
+            &h,
+            &inv,
+            &[
+                "file-write",
+                "myapp",
+                "--path",
+                "new.txt",
+                "--content",
+                "brand new\n",
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["created"], true);
+        assert_eq!(out["path"], "/srv/apps/myapp/new.txt");
+        assert_eq!(out["snapshot"], Value::Null);
+        assert!(out.get("replacements").is_none());
+        assert_eq!(out["changelog"]["reason"], "no reason");
+        assert_eq!(writes.lock().unwrap()[0].1, "brand new\n");
+        assert!(writes.lock().unwrap()[0].0.contains("Absent"));
+        assert_eq!(h.sessions().len(), 1);
+
+        // A hash for a file that does not exist is refused.
+        let (h, inv, writes) = content_helper("", false);
+        let e = run_file_cmd(
+            &h,
+            &inv,
+            &[
+                "file-write",
+                "myapp",
+                "--path",
+                "new.txt",
+                "--content",
+                "x",
+                "--read-sha256",
+                "ab",
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(hl(&e), HlError::InvalidInput { .. }), "{e:?}");
+        assert!(h.sessions().is_empty() && writes.lock().unwrap().is_empty());
+
+        // An existing file needs the hash.
+        let (h, inv, writes) = content_helper("old\n", true);
+        let e = run_file_cmd(
+            &h,
+            &inv,
+            &["file-write", "myapp", "--path", "a.txt", "--content", "x"],
+            &never_asked,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(hl(&e), HlError::InvalidInput { .. }), "{e:?}");
+        assert!(h.sessions().is_empty() && writes.lock().unwrap().is_empty());
+
+        // With it, the file is rewritten, content taken verbatim from a file.
+        let dir = tempfile::tempdir().unwrap();
+        let body = dir.path().join("body.txt");
+        std::fs::write(&body, "new \r\n\n").unwrap();
+        let out = run_file_cmd(
+            &h,
+            &inv,
+            &[
+                "file-write",
+                "myapp",
+                "--path",
+                "a.txt",
+                "--content-file",
+                body.to_str().unwrap(),
+                "--read-sha256",
+                &sha_of("old\n"),
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["created"], false);
+        assert_eq!(writes.lock().unwrap()[0].1, "new \r\n\n");
+        assert_eq!(out["sha256"], sha_of("new \r\n\n"));
+
+        // No content at all is refused before any session.
+        let (h, inv, _) = content_helper("", false);
+        run_file_cmd(
+            &h,
+            &inv,
+            &["file-write", "myapp", "--path", "n"],
+            &never_asked,
+        )
+        .await
+        .unwrap_err();
+        assert!(h.sessions().is_empty());
+    }
+
+    #[tokio::test]
+    async fn file_attrs_sends_the_request_and_refuses_an_empty_one() {
+        use hlctrl_core::priv_client::proto::fs_ops::FileAttrs;
+        let (h, inv) = file_helper();
+        h.on::<FileAttrs, _>(|p| {
+            assert_eq!(p.path.rel.as_str(), "myapp/a.conf");
+            assert_eq!(p.mode.map(|m| m.bits()), Some(0o600));
+            Ok(Mutated {
+                before: Some(stat()),
+                after: Some(Stat {
+                    mode: 0o100600,
+                    ..stat()
+                }),
+            })
+        });
+        let out = run_file_cmd(
+            &h,
+            &inv,
+            &["file-attrs", "myapp", "--path", "a.conf", "--mode", "0600"],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["node"], "charlie");
+        assert_eq!(out["path"], "/srv/apps/myapp/a.conf");
+        assert_eq!(out["owner"], "app");
+        assert_eq!(out["group"], "app");
+        assert_eq!(out["mode"], "0600");
+        assert_eq!(out["changelog"]["reason"], "no reason");
+        assert_eq!(h.calls_of(Method::FileAttrs).len(), 1);
+
+        // Nothing to change, or a bad value: refused with no call.
+        for args in [
+            &["file-attrs", "myapp", "--path", "a.conf"][..],
+            &["file-attrs", "myapp", "--path", "a.conf", "--mode", "9999"],
+        ] {
+            let (h, inv) = file_helper();
+            let e = run_file_cmd(&h, &inv, args, &never_asked)
+                .await
+                .unwrap_err();
+            assert!(matches!(hl(&e), HlError::InvalidInput { .. }), "{e:?}");
+            assert!(h.calls_of(Method::FileAttrs).is_empty());
+        }
+        let (h, inv) = file_helper();
+        let e = run_file_cmd(
+            &h,
+            &inv,
+            &["file-attrs", "myapp", "--path", "a.conf"],
+            &never_asked,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            e.to_string()
+                .contains("at least one of owner, group or mode")
+        );
+    }
+
     #[tokio::test]
     async fn dir_remove_and_rename_run_in_one_lock_session_each() {
         use hlctrl_core::priv_client::proto::fs_ops::FileRename;
@@ -1432,5 +2916,1024 @@ mod tests {
         assert!(out["after"].is_object());
         assert_eq!(h.sessions().len(), 2);
         assert!(h.calls_of(Method::FileRename).len() == 1);
+    }
+
+    // ---- snapshots, against a canned helper ----------------------------------------
+
+    #[tokio::test]
+    async fn snapshot_list_prints_the_listing_for_the_node_with_holds() {
+        use hlctrl_core::priv_client::proto::zfs_ops::{
+            DatasetRow, HoldRow, ZfsHolds, ZfsList, ZfsListResult,
+        };
+        let h = zfs_helper();
+        h.on::<ZfsList, _>(|_| {
+            Ok(ZfsListResult {
+                rows: ["pool/app", "pool/app/sub"]
+                    .iter()
+                    .map(|n| DatasetRow {
+                        name: (*n).into(),
+                        used: Some(1),
+                        avail: Some(1),
+                        refer: Some(1),
+                        mountpoint: Some(format!("/{n}")),
+                        mounted: Some(true),
+                        ..DatasetRow::default()
+                    })
+                    .collect(),
+                hidden: 0,
+            })
+        });
+        h.on::<ZfsSnapshots, _>(|p| {
+            let ds = p.root.to_string();
+            let mut r = row(&format!("{ds}@pre-a"), 1);
+            r.userrefs = 1;
+            Ok(ZfsSnapshotsResult {
+                snapshots: vec![r],
+                hidden: 0,
+            })
+        });
+        h.on::<ZfsHolds, _>(|p| {
+            Ok(p.snapshots
+                .iter()
+                .map(|s| HoldRow {
+                    snapshot: s.clone(),
+                    tag: "keep".into(),
+                    timestamp: "Mon Jan  1 00:00 2024".into(),
+                })
+                .collect())
+        });
+        let out = run_cmd(&h, &["snapshot-list", "pool/app"], &never_asked)
+            .await
+            .unwrap();
+        assert_eq!(out["node"], "charlie");
+        assert_eq!(out["hidden"], 0);
+        assert_eq!(out["snapshots"].as_array().unwrap().len(), 1);
+        assert_eq!(out["snapshots"][0]["name"], "pool/app@pre-a");
+        assert_eq!(out["snapshots"][0]["holds"][0]["tag"], "keep");
+        assert!(out["snapshots"][0]["age_seconds"].is_u64());
+        assert!(h.calls_of(Method::ZfsList).is_empty());
+
+        let out = run_cmd(
+            &h,
+            &["snapshot-list", "pool/app", "--recursive"],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        let names: Vec<&str> = out["snapshots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["pool/app@pre-a", "pool/app/sub@pre-a"]);
+    }
+
+    #[tokio::test]
+    async fn snapshot_create_sends_the_dataset_and_slug_and_logs_only_with_a_reason() {
+        use hlctrl_core::priv_client::proto::zfs_ops::{ZfsSnapshot, ZfsSnapshotResult};
+        let h = zfs_helper();
+        h.on::<ZfsSnapshot, _>(|p| {
+            assert_eq!(p.dataset.to_string(), "pool/app");
+            assert_eq!(serde_json::to_value(&p.slug).unwrap(), "upgrade");
+            Ok(ZfsSnapshotResult {
+                snapshot: SnapshotName::parse("pool/app@pre-upgrade-20260101T000000").unwrap(),
+            })
+        });
+        let out = run_cmd(
+            &h,
+            &["snapshot-create", "pool/app", "--slug", "upgrade"],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["node"], "charlie");
+        assert_eq!(out["snapshot"], "pool/app@pre-upgrade-20260101T000000");
+        assert_eq!(out["changelog"]["reason"], "no reason");
+
+        // With a reason an entry is tried; the state clone here does not
+        // exist, which is reported, not raised.
+        let out = run_cmd(
+            &h,
+            &[
+                "snapshot-create",
+                "pool/app",
+                "--slug",
+                "upgrade",
+                "--reason",
+                "before the upgrade",
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["changelog"]["logged"], false);
+        assert!(out["changelog"].get("error").is_some(), "{out}");
+        assert_eq!(h.calls_of(Method::ZfsSnapshot).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn snapshot_create_refuses_bad_input_and_a_pool_root_before_the_helper_snapshots() {
+        use hlctrl_core::priv_client::proto::zfs_ops::ZfsSnapshot;
+        let h = zfs_helper();
+        h.on::<ZfsSnapshot, _>(|_| panic!("snapshotted"));
+        for args in [
+            &["snapshot-create", "pool/*", "--slug", "x"][..],
+            &["snapshot-create", "pool//app", "--slug", "x"],
+            &["snapshot-create", "pool/app", "--slug", ""],
+            &["snapshot-create", "pool/app", "--slug", "has space"],
+            &["snapshot-create", "pool/app", "--slug", "a/b"],
+            // A pool root is refused by the shared create function.
+            &["snapshot-create", "pool", "--slug", "x"],
+        ] {
+            let e = run_cmd(&h, args, &never_asked).await.unwrap_err();
+            assert!(
+                matches!(hl(&e), HlError::InvalidInput { .. }),
+                "{args:?}: {e:?}"
+            );
+        }
+        assert!(h.calls_of(Method::ZfsSnapshot).is_empty());
+    }
+
+    // ---- docker-exec, against a canned helper --------------------------------------
+
+    fn exec_helper() -> (FakeHelper, Inventory) {
+        use hlctrl_core::priv_client::proto::docker_ops::{DockerExec, ExecResult};
+        use hlctrl_core::priv_client::proto::stream::{STREAM_ERR, STREAM_OUT};
+        let (h, inv) = file_helper();
+        h.on_ctx::<DockerExec, _>(|ctx, _| {
+            ctx.write_output(STREAM_OUT, b"out \r\n\n")?;
+            ctx.write_output(STREAM_ERR, b"err ")?;
+            Ok(ExecResult {
+                exit_code: 2,
+                timed_out: false,
+                truncated: false,
+            })
+        });
+        (h, inv)
+    }
+
+    #[tokio::test]
+    async fn docker_exec_sends_our_container_and_the_argv_verbatim() {
+        use hlctrl_core::priv_client::proto::docker_ops::{DockerExec, ExecResult};
+        let (h, inv) = exec_helper();
+        h.on::<DockerExec, _>(|p| {
+            assert_eq!(p.container.as_str(), "myapp");
+            let argv: Vec<&str> = p.argv.iter().map(|a| a.as_str()).collect();
+            assert_eq!(argv, ["sh", "-c", "--now", " -la ", "echo hi; ls"]);
+            assert_eq!(p.user.as_ref().map(|u| u.as_str()), Some("www-data"));
+            assert_eq!(p.workdir.as_ref().map(|w| w.as_str()), Some("/app"));
+            assert_eq!(p.timeout_secs.map(|t| t.get()), Some(5));
+            assert_eq!(p.max_output_bytes.map(|m| m.get()), Some(4096));
+            assert!(!p.stdin);
+            Ok(ExecResult {
+                exit_code: 0,
+                timed_out: true,
+                truncated: false,
+            })
+        });
+        let out = run_file_cmd(
+            &h,
+            &inv,
+            &[
+                "docker-exec",
+                "myapp",
+                "--user",
+                "www-data",
+                "--workdir",
+                "/app",
+                "--timeout-secs",
+                "5",
+                "--max-output-bytes",
+                "4096",
+                "--reason",
+                "look around",
+                "--yes",
+                "--",
+                "sh",
+                "-c",
+                "--now",
+                " -la ",
+                "echo hi; ls",
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["node"], "charlie");
+        assert_eq!(out["service"], "myapp");
+        assert_eq!(out["container"], "myapp");
+        assert_eq!(out["timed_out"], true);
+        assert_eq!(out["note"], node_ops::EXEC_KILLED_NOTE);
+        // The state clone does not exist here: reported, not raised.
+        assert_eq!(out["changelog"]["logged"], false);
+        assert!(out["changelog"].get("error").is_some(), "{out}");
+        assert_eq!(h.calls_of(Method::DockerExec).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn docker_exec_prints_the_bytes_the_command_wrote_and_its_exit_code() {
+        let (h, inv) = exec_helper();
+        let out = run_file_cmd(
+            &h,
+            &inv,
+            &["docker-exec", "myapp", "--reason", "r", "-y", "--", "false"],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["exit_code"], 2, "a non-zero exit is a result");
+        assert_eq!(out["stdout"], "out \r\n\n", "nothing trimmed");
+        assert_eq!(out["stderr"], "err ");
+        assert!(out.get("note").is_none(), "{out}");
+    }
+
+    #[tokio::test]
+    async fn docker_exec_refuses_a_blank_reason_and_bad_input_before_any_session() {
+        let (h, inv) = exec_helper();
+        for args in [
+            &["docker-exec", "myapp", "--reason", "", "-y", "--", "ls"][..],
+            &["docker-exec", "myapp", "--reason", "  ", "-y", "--", "ls"],
+            &["docker-exec", "myapp", "--reason", "r", "-y", "--", ""],
+            &[
+                "docker-exec",
+                "myapp",
+                "--reason",
+                "r",
+                "--user",
+                "",
+                "-y",
+                "--",
+                "ls",
+            ],
+            &[
+                "docker-exec",
+                "myapp",
+                "--reason",
+                "r",
+                "--timeout-secs",
+                "0",
+                "-y",
+                "--",
+                "ls",
+            ],
+        ] {
+            let e = run_file_cmd(&h, &inv, args, &never_asked)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    hl(&e),
+                    HlError::ReasonRequired | HlError::InvalidInput { .. }
+                ),
+                "{args:?}: {e:?}"
+            );
+        }
+        assert!(h.calls().is_empty(), "{:?}", h.methods());
+        assert!(h.sessions().is_empty());
+    }
+
+    #[tokio::test]
+    async fn docker_exec_declined_confirmation_sends_nothing() {
+        use hlctrl_core::priv_client::proto::docker_ops::DockerExec;
+        let (h, inv) = exec_helper();
+        h.on::<DockerExec, _>(|_| panic!("ran without confirmation"));
+        let asked = std::sync::Mutex::new(Vec::new());
+        let ask = |t: &str| -> Result<()> {
+            asked.lock().unwrap().push(t.to_string());
+            bail!("declined")
+        };
+        let e = run_file_cmd(
+            &h,
+            &inv,
+            // Fuzzy: a part of the container's name, not its name.
+            &["docker-exec", "myap", "--reason", "r", "--", "ls"],
+            &ask,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e.to_string(), "declined");
+        assert_eq!(
+            *asked.lock().unwrap(),
+            ["myapp"],
+            "asked for the resolved container, not the service typed"
+        );
+        assert!(h.calls_of(Method::DockerExec).is_empty());
+    }
+
+    #[tokio::test]
+    async fn docker_exec_keeps_a_helper_denial_and_not_found_typed() {
+        use hlctrl_core::priv_client::proto::docker_ops::DockerExec;
+        let (h, inv) = exec_helper();
+        h.on::<DockerExec, _>(|_| Err(HelperError::new(ErrorKind::Denied, "privileged")));
+        let e = run_file_cmd(
+            &h,
+            &inv,
+            &["docker-exec", "myapp", "--reason", "r", "-y", "--", "ls"],
+            &never_asked,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(hl(&e), HlError::Denied { .. }), "{e:?}");
+
+        h.on::<DockerExec, _>(|_| Err(HelperError::new(ErrorKind::NotFound, "gone")));
+        let e = run_file_cmd(
+            &h,
+            &inv,
+            &["docker-exec", "myapp", "--reason", "r", "-y", "--", "ls"],
+            &never_asked,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(hl(&e), HlError::NotFound { .. }), "{e:?}");
+    }
+
+    // ---- secrets, against a canned helper ------------------------------------------
+
+    /// A resolver whose `op` prints `value`, written into `dir`.
+    fn stub_resolver(dir: &std::path::Path, value: &str) -> Arc<OpResolver> {
+        use std::os::unix::fs::PermissionsExt;
+        let file = dir.join("op-value");
+        std::fs::write(&file, value).unwrap();
+        let path = dir.join("op-stub");
+        std::fs::write(&path, format!("#!/bin/sh\nexec cat '{}'\n", file.display())).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        Arc::new(OpResolver::new("token".to_string()).with_program(path))
+    }
+
+    async fn run_secret_cmd(
+        h: &FakeHelper,
+        inv: &Inventory,
+        resolver: Option<Arc<OpResolver>>,
+        args: &[&str],
+        confirm: &dyn Fn(&str) -> Result<()>,
+    ) -> Result<Value> {
+        let cfg = Config::with_state_root("/nonexistent");
+        let env = Env {
+            inv,
+            cfg: &cfg,
+            runner: Arc::new(h.clone()),
+            op_resolver: resolver,
+            infra_issues: None,
+            infra_missing: Vec::new(),
+        };
+        execute(parse(args), &env, confirm).await
+    }
+
+    #[tokio::test]
+    async fn secret_list_prints_names_for_the_node_and_never_content() {
+        use hlctrl_core::priv_client::proto::fs_ops::{DirList, DirListResult};
+        let (h, inv) = file_helper();
+        h.on::<DirList, _>(|_| {
+            Ok(DirListResult {
+                entries: vec![
+                    serde_json::from_value(json!({
+                        "rel": "tok", "kind": "file", "size": 3, "mtime_ns": 1_000_000_000i64
+                    }))
+                    .unwrap(),
+                ],
+                hidden: 0,
+                truncated: false,
+            })
+        });
+        let out = run_secret_cmd(&h, &inv, None, &["secret-list", "myapp"], &never_asked)
+            .await
+            .unwrap();
+        assert_eq!(out["node"], "charlie");
+        assert_eq!(out["service"], "myapp");
+        assert_eq!(out["path"], "/srv/apps/myapp/secrets");
+        assert_eq!(out["secrets"][0]["name"], "tok");
+        assert_eq!(out["secrets"][0]["size"], 3);
+        assert!(h.sessions().is_empty());
+    }
+
+    #[tokio::test]
+    async fn secret_set_writes_the_resolved_value_and_reports_without_the_reference() {
+        use hlctrl_core::priv_client::proto::fs_ops::{SecretSet, SecretSetResult};
+        let (h, inv) = file_helper();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = seen.clone();
+        h.on_ctx::<SecretSet, _>(move |ctx, p| {
+            let value = ctx.read_input(&p.content)?;
+            record
+                .lock()
+                .unwrap()
+                .push((p.name.to_string(), String::from_utf8(value).unwrap()));
+            Ok(SecretSetResult {
+                created: false,
+                size: p.content.length,
+                mtime_ns: 0,
+                before: Some(stat()),
+                after: Some(stat()),
+            })
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let resolver = stub_resolver(dir.path(), "s3cret");
+        let asked = AtomicUsize::new(0);
+        let confirm = |target: &str| {
+            assert_eq!(target, "db-password");
+            asked.fetch_add(1, SeqCst);
+            Ok(())
+        };
+        let out = run_secret_cmd(
+            &h,
+            &inv,
+            Some(resolver),
+            &[
+                "secret-set",
+                "myapp",
+                "--name",
+                "db-password",
+                "--op-ref",
+                "op://vault/item/field",
+                "--reason",
+                "rotate",
+            ],
+            &confirm,
+        )
+        .await
+        .unwrap();
+        assert_eq!(asked.load(SeqCst), 1);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![("db-password".to_string(), "s3cret".to_string())]
+        );
+        assert_eq!(out["node"], "charlie");
+        assert_eq!(out["name"], "db-password");
+        assert_eq!(out["path"], "/srv/apps/myapp/secrets/db-password");
+        for field in ["size", "attr_warnings", "snapshot", "changelog"] {
+            assert!(out.get(field).is_some(), "{field} missing from {out}");
+        }
+        // The state clone does not exist: the entry is tried, not raised.
+        assert_eq!(out["changelog"]["logged"], false);
+        let rendered = out.to_string();
+        assert!(
+            !rendered.contains("op://") && !rendered.contains("s3cret"),
+            "{rendered}"
+        );
+        assert_eq!(h.sessions().len(), 1);
+        assert_eq!(h.sessions()[0].params.holder.op, "secret.set");
+        assert_eq!(
+            h.sessions()[0].params.holder.reason.as_deref(),
+            Some("rotate")
+        );
+        assert!(matches!(
+            h.sessions()[0].params.holder.tool,
+            hlctrl_core::priv_client::proto::ops::HolderTool::Cli
+        ));
+
+        // --yes asks nothing.
+        run_secret_cmd(
+            &h,
+            &inv,
+            Some(stub_resolver(dir.path(), "again")),
+            &[
+                "secret-set",
+                "myapp",
+                "--name",
+                "db-password",
+                "--op-ref",
+                "op://vault/item/field",
+                "--yes",
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn secret_set_without_a_token_or_with_bad_input_touches_no_node() {
+        let (h, inv) = file_helper();
+        let dir = tempfile::tempdir().unwrap();
+        // No resolver: the backend error the MCP tool answers with.
+        let e = run_secret_cmd(
+            &h,
+            &inv,
+            None,
+            &[
+                "secret-set",
+                "myapp",
+                "--name",
+                "tok",
+                "--op-ref",
+                "op://v/i/f",
+                "--yes",
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(hl(&e), HlError::SecretBackendUnavailable { .. }),
+            "{e:?}"
+        );
+        assert_eq!(error_json(&e)["error"], "secret_backend_unavailable");
+
+        for args in [
+            // not an op reference
+            &[
+                "secret-set",
+                "myapp",
+                "--name",
+                "tok",
+                "--op-ref",
+                "plain",
+                "-y",
+            ][..],
+            // a name that is a path
+            &[
+                "secret-set",
+                "myapp",
+                "--name",
+                "a/b",
+                "--op-ref",
+                "op://v/i/f",
+                "-y",
+            ],
+            &[
+                "secret-set",
+                "myapp",
+                "--name",
+                "..",
+                "--op-ref",
+                "op://v/i/f",
+                "-y",
+            ],
+            // an env file needs a key, and a key needs an env file
+            &[
+                "secret-set",
+                "myapp",
+                "--name",
+                "app.env",
+                "--op-ref",
+                "op://v/i/f",
+                "-y",
+            ],
+            &[
+                "secret-set",
+                "myapp",
+                "--name",
+                "tok",
+                "--op-ref",
+                "op://v/i/f",
+                "--key",
+                "K",
+                "-y",
+            ],
+            // a bad key, owner and group
+            &[
+                "secret-set",
+                "myapp",
+                "--name",
+                "app.env",
+                "--op-ref",
+                "op://v/i/f",
+                "--key",
+                "1bad",
+                "-y",
+            ],
+            &[
+                "secret-set",
+                "myapp",
+                "--name",
+                "tok",
+                "--op-ref",
+                "op://v/i/f",
+                "--owner=-evil",
+                "-y",
+            ],
+        ] {
+            let e = run_secret_cmd(
+                &h,
+                &inv,
+                Some(stub_resolver(dir.path(), "v")),
+                args,
+                &never_asked,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(hl(&e), HlError::InvalidInput { .. }),
+                "{args:?}: {e:?}"
+            );
+        }
+        assert!(h.calls().is_empty(), "{:?}", h.methods());
+        assert!(h.sessions().is_empty());
+    }
+
+    #[tokio::test]
+    async fn secret_set_declined_confirmation_resolves_and_writes_nothing() {
+        use hlctrl_core::priv_client::proto::fs_ops::SecretSet;
+        let (h, inv) = file_helper();
+        h.on::<SecretSet, _>(|_| panic!("wrote without confirmation"));
+        let dir = tempfile::tempdir().unwrap();
+        // A resolver that fails loudly if it is ever run.
+        let marker = dir.path().join("ran");
+        let resolver = {
+            use std::os::unix::fs::PermissionsExt;
+            let path = dir.path().join("op-stub");
+            std::fs::write(
+                &path,
+                format!("#!/bin/sh\ntouch '{}'\nprintf x\n", marker.display()),
+            )
+            .unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            Arc::new(OpResolver::new("token".to_string()).with_program(path))
+        };
+        let e = run_secret_cmd(
+            &h,
+            &inv,
+            Some(resolver),
+            &[
+                "secret-set",
+                "myapp",
+                "--name",
+                "tok",
+                "--op-ref",
+                "op://v/i/f",
+            ],
+            &declined,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e.to_string(), "declined");
+        assert!(!marker.exists(), "the reference was resolved");
+        assert!(h.sessions().is_empty());
+        assert!(h.calls_of(Method::SecretSet).is_empty());
+    }
+
+    // ---- infra issues, against the in-process fake Gitea ---------------------
+
+    use hlctrl_core::infra_issue::fake::FakeGitea;
+
+    async fn run_infra(infra: Option<InfraIssues>, args: &[&str]) -> Result<Value> {
+        let missing = if infra.is_none() {
+            vec!["HOMELAB_MCP_GITEA_URL", "HOMELAB_MCP_INFRA_ISSUE_REPO"]
+        } else {
+            Vec::new()
+        };
+        let inv = inventory();
+        let cfg = Config::with_state_root("/nonexistent");
+        let env = Env {
+            inv: &inv,
+            cfg: &cfg,
+            runner: Arc::new(FakeHelper::new()),
+            op_resolver: None,
+            infra_issues: infra.map(Arc::new),
+            infra_missing: missing,
+        };
+        execute(parse(args), &env, &never_asked).await
+    }
+
+    fn requests(g: &FakeGitea) -> Vec<String> {
+        g.state.lock().unwrap().requests.clone()
+    }
+
+    #[test]
+    fn infra_issue_commands_parse() {
+        for args in [
+            &["infra-issue-file", "--title", "T", "--body", "B"][..],
+            &[
+                "infra-issue-file",
+                "--title",
+                "T",
+                "--body-file",
+                "-",
+                "--node",
+                "charlie",
+                "--service",
+                "jellyfin",
+                "--backlink-kind",
+                "pull",
+                "--backlink-repo",
+                "a/b",
+                "--backlink-number",
+                "3",
+                "--allow-duplicate",
+            ],
+            &[
+                "infra-issue-file",
+                "--title",
+                "T",
+                "--body",
+                "B",
+                "--backlink-url",
+                "https://git.example.org/a/b/issues/1",
+            ],
+            &["infra-issue-search", "--query", "disk"],
+            &[
+                "infra-issue-search",
+                "--query",
+                "disk",
+                "--state",
+                "all",
+                "--limit",
+                "5",
+            ],
+        ] {
+            let _ = parse(args);
+        }
+        assert!(Harness::try_parse_from(["hlctrl", "infra-issue-file", "--body", "B"]).is_err());
+        assert!(Harness::try_parse_from(["hlctrl", "infra-issue-search"]).is_err());
+        assert!(
+            Harness::try_parse_from([
+                "hlctrl",
+                "infra-issue-search",
+                "--query",
+                "q",
+                "--state",
+                "x"
+            ])
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn infra_issue_file_sends_the_arguments_and_answers_as_the_tool_does() {
+        let g = FakeGitea::start().await;
+        let out = run_infra(
+            Some(g.infra()),
+            &[
+                "infra-issue-file",
+                "--title",
+                "Disk full",
+                "--body",
+                "It is filling up.\n",
+                "--node",
+                "charlie",
+                "--service",
+                "jellyfin",
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["created"], true);
+        assert_eq!(out["repo"], hlctrl_core::infra_issue::fake::REPO);
+        assert_eq!(out["issue"]["title"], "Disk full");
+        assert_eq!(
+            out["issue"]["labels"],
+            json!(["node:charlie", "service:jellyfin"])
+        );
+        assert_eq!(
+            out["labels_created"],
+            json!(["node:charlie", "service:jellyfin"])
+        );
+        let body = g.state.lock().unwrap().issues[0].body.clone();
+        assert!(body.starts_with("It is filling up.\n"), "{body}");
+        assert!(body.contains("via hlctrl."), "{body}");
+        assert!(body.contains("Filed by `cli"), "{body}");
+
+        // The same title and labels again: the existing issue, not a new one.
+        let again = run_infra(
+            Some(g.infra()),
+            &[
+                "infra-issue-file",
+                "--title",
+                "disk  FULL",
+                "--body",
+                "x",
+                "--node",
+                "charlie",
+                "--service",
+                "jellyfin",
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(again["created"], false);
+        assert_eq!(again["duplicate_of"]["number"], 1);
+    }
+
+    #[tokio::test]
+    async fn infra_issue_file_reads_the_body_file_byte_for_byte() {
+        let g = FakeGitea::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("body.md");
+        std::fs::write(&path, "line one\r\nline two  \n").unwrap();
+        run_infra(
+            Some(g.infra()),
+            &[
+                "infra-issue-file",
+                "--title",
+                "T",
+                "--body-file",
+                path.to_str().unwrap(),
+            ],
+        )
+        .await
+        .unwrap();
+        let body = g.state.lock().unwrap().issues[0].body.clone();
+        assert!(
+            body.starts_with("line one\r\nline two  \n\n\n---\n"),
+            "{body:?}"
+        );
+
+        let e = run_infra(Some(g.infra()), &["infra-issue-file", "--title", "T"])
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("--body"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn infra_issue_file_refuses_bad_input_before_any_request() {
+        let g = FakeGitea::start().await;
+        for args in [
+            &["infra-issue-file", "--title", " lead", "--body", "b"][..],
+            &["infra-issue-file", "--title", "t", "--body", ""],
+            &[
+                "infra-issue-file",
+                "--title",
+                "t",
+                "--body",
+                "b",
+                "--service",
+                "a b",
+            ],
+            &[
+                "infra-issue-file",
+                "--title",
+                "t",
+                "--body",
+                "b",
+                "--node",
+                "a:b",
+            ],
+            &[
+                "infra-issue-file",
+                "--title",
+                "t",
+                "--body",
+                "b",
+                "--backlink-kind",
+                "pull",
+            ],
+            &[
+                "infra-issue-file",
+                "--title",
+                "t",
+                "--body",
+                "b",
+                "--backlink-url",
+                "https://evil.example.org/a/b/issues/1",
+            ],
+        ] {
+            let e = run_infra(Some(g.infra()), args).await.unwrap_err();
+            assert_eq!(error_json(&e)["error"], "invalid_input", "{args:?}: {e}");
+        }
+        // A node outside the inventory is refused before Gitea is asked.
+        let e = run_infra(
+            Some(g.infra()),
+            &[
+                "infra-issue-file",
+                "--title",
+                "t",
+                "--body",
+                "b",
+                "--node",
+                "nodeZ",
+            ],
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error_json(&e)["error"], "unknown_node", "{e}");
+        assert!(requests(&g).is_empty(), "{:?}", requests(&g));
+    }
+
+    #[tokio::test]
+    async fn infra_issue_commands_are_unavailable_without_a_backend() {
+        for args in [
+            &["infra-issue-file", "--title", "t", "--body", "b"][..],
+            &["infra-issue-search", "--query", "q"],
+        ] {
+            let e = run_infra(None, args).await.unwrap_err();
+            let j = error_json(&e);
+            assert_eq!(j["error"], "infra_issues_unavailable", "{j}");
+            assert_eq!(
+                j["missing"],
+                json!(["HOMELAB_MCP_GITEA_URL", "HOMELAB_MCP_INFRA_ISSUE_REPO"]),
+                "{j}"
+            );
+            assert!(
+                j["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("not set: HOMELAB_MCP_GITEA_URL, HOMELAB_MCP_INFRA_ISSUE_REPO"),
+                "{j}"
+            );
+            assert!(
+                j["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("HOMELAB_MCP_GITEA_URL"),
+                "{j}"
+            );
+        }
+        // Only these two read the environment.
+        assert!(
+            infra_issues_for(&parse(&["lock-status", "charlie"]))
+                .unwrap()
+                .0
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn infra_issue_search_filters_and_bounds_its_limit() {
+        let g = FakeGitea::start().await;
+        {
+            let mut s = g.state.lock().unwrap();
+            s.seed(
+                hlctrl_core::infra_issue::fake::REPO,
+                "Disk full on charlie",
+                &[],
+                false,
+            );
+            s.seed(
+                hlctrl_core::infra_issue::fake::REPO,
+                "Disk full on alpha",
+                &[],
+                false,
+            );
+            s.issues[1].state = "closed".into();
+        }
+        let open = run_infra(
+            Some(g.infra()),
+            &["infra-issue-search", "--query", "disk full"],
+        )
+        .await
+        .unwrap();
+        assert_eq!(open["repo"], hlctrl_core::infra_issue::fake::REPO);
+        assert_eq!(open["issues"].as_array().unwrap().len(), 1);
+        let all = run_infra(
+            Some(g.infra()),
+            &[
+                "infra-issue-search",
+                "--query",
+                "disk full",
+                "--state",
+                "all",
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(all["issues"].as_array().unwrap().len(), 2);
+        let one = run_infra(
+            Some(g.infra()),
+            &[
+                "infra-issue-search",
+                "--query",
+                "disk full",
+                "--state",
+                "all",
+                "--limit",
+                "1",
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(one["issues"].as_array().unwrap().len(), 1);
+
+        let before = requests(&g).len();
+        for limit in ["0", "51"] {
+            let e = run_infra(
+                Some(g.infra()),
+                &["infra-issue-search", "--query", "q", "--limit", limit],
+            )
+            .await
+            .unwrap_err();
+            let j = error_json(&e);
+            assert_eq!(j["error"], "invalid_input", "{j}");
+            assert!(j["message"].as_str().unwrap().contains("1 to 50"), "{j}");
+        }
+        let e = run_infra(Some(g.infra()), &["infra-issue-search", "--query", "  "])
+            .await
+            .unwrap_err();
+        assert_eq!(error_json(&e)["error"], "invalid_input");
+        assert_eq!(requests(&g).len(), before, "a refused search reached Gitea");
+    }
+
+    #[tokio::test]
+    async fn a_gitea_failure_keeps_its_envelope() {
+        let g = FakeGitea::start().await;
+        let e = run_infra(
+            Some(g.infra_with_token("wrong")),
+            &["infra-issue-search", "--query", "disk"],
+        )
+        .await
+        .unwrap_err();
+        let j = error_json(&e);
+        assert_eq!(j["error"], "gitea", "{j}");
+        assert_eq!(j["kind"], "unauthorized");
+        assert_eq!(j["status"], 401);
+    }
+
+    #[test]
+    fn only_secret_set_builds_a_resolver() {
+        let list = parse(&["secret-list", "myapp"]);
+        assert!(op_resolver_for(&list).unwrap().is_none());
+        let snap = parse(&["snapshot-list", "tank/app"]);
+        assert!(op_resolver_for(&snap).unwrap().is_none());
     }
 }

@@ -68,7 +68,53 @@ impl std::fmt::Debug for OpResolver {
     }
 }
 
+/// The variable holding the service-account token (or, as `<VAR>_FILE`, the
+/// path of a file holding it).
+pub const TOKEN_VAR: &str = "HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN";
+
+/// The variable holding the bound on one `op read`, in whole seconds.
+pub const TIMEOUT_VAR: &str = "HOMELAB_MCP_OP_TIMEOUT_SECS";
+
 impl OpResolver {
+    /// The resolver the environment configures, or `None` when no token is
+    /// set. This is what the MCP server and `hlctrl secret-set` both use.
+    ///
+    /// # Errors
+    ///
+    /// [`EnvError`](oauth_resource_server::env::EnvError) when the token is
+    /// given both ways or its file cannot be used.
+    pub fn from_env() -> std::result::Result<Option<Self>, oauth_resource_server::env::EnvError> {
+        let token = oauth_resource_server::env::secret_from_env(TOKEN_VAR)?;
+        Ok(Self::from_settings(
+            token,
+            std::env::var(TIMEOUT_VAR).ok().as_deref(),
+        ))
+    }
+
+    /// [`from_env`](Self::from_env) over an injected variable lookup and file
+    /// reader, so every case is testable without touching the process
+    /// environment.
+    ///
+    /// # Errors
+    ///
+    /// As [`from_env`](Self::from_env).
+    pub fn from_lookup(
+        lookup: impl Fn(&str) -> Option<String>,
+        read_file: impl Fn(&str) -> std::io::Result<String>,
+    ) -> std::result::Result<Option<Self>, oauth_resource_server::env::EnvError> {
+        let token = oauth_resource_server::env::secret_from_lookup(TOKEN_VAR, &lookup, read_file)?;
+        Ok(Self::from_settings(token, lookup(TIMEOUT_VAR).as_deref()))
+    }
+
+    /// A resolver for `token` (`None`: no backend), bounded by `timeout_secs`
+    /// when that parses as whole seconds, else by [`DEFAULT_TIMEOUT`].
+    pub fn from_settings(token: Option<String>, timeout_secs: Option<&str>) -> Option<Self> {
+        let timeout = timeout_secs
+            .and_then(|v| v.parse::<u64>().ok())
+            .map_or(DEFAULT_TIMEOUT, Duration::from_secs);
+        token.map(|t| Self::new(t).with_timeout(timeout))
+    }
+
     /// Build a resolver from a service-account token.
     pub fn new(token: String) -> Self {
         Self {
@@ -420,5 +466,72 @@ mod tests {
         let r = OpResolver::new("ops_supersecret".to_string());
         let rendered = format!("{r:?}");
         assert!(!rendered.contains("ops_supersecret"), "leaked: {rendered}");
+    }
+
+    // ---- construction from the environment, via an injected lookup ---------
+
+    fn env_of<'a>(vars: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |name| {
+            vars.iter()
+                .find(|(k, _)| *k == name)
+                .map(|(_, v)| (*v).to_string())
+        }
+    }
+
+    fn no_file(_: &str) -> std::io::Result<String> {
+        panic!("read a file");
+    }
+
+    #[test]
+    fn no_token_is_no_backend() {
+        assert!(
+            OpResolver::from_lookup(env_of(&[(TIMEOUT_VAR, "5")]), no_file)
+                .unwrap()
+                .is_none()
+        );
+        assert!(OpResolver::from_settings(None, Some("5")).is_none());
+    }
+
+    #[test]
+    fn a_token_and_its_timeout_build_the_resolver() {
+        let r = OpResolver::from_lookup(
+            env_of(&[(TOKEN_VAR, "ops_tok"), (TIMEOUT_VAR, "42")]),
+            no_file,
+        )
+        .unwrap()
+        .expect("a resolver");
+        assert_eq!(r.timeout, Duration::from_secs(42));
+        assert_eq!(r.token.as_str(), "ops_tok");
+    }
+
+    #[test]
+    fn a_missing_or_unparsable_timeout_is_the_default() {
+        for raw in [None, Some(""), Some("soon"), Some("-1"), Some("1.5")] {
+            let r = OpResolver::from_settings(Some("t".into()), raw).unwrap();
+            assert_eq!(r.timeout, DEFAULT_TIMEOUT, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn the_token_may_come_from_a_file() {
+        let name = format!("{TOKEN_VAR}_FILE");
+        let r = OpResolver::from_lookup(env_of(&[(name.as_str(), "/run/secrets/op")]), |p| {
+            assert_eq!(p, "/run/secrets/op");
+            Ok("from_file\n".to_string())
+        })
+        .unwrap()
+        .expect("a resolver");
+        assert_eq!(r.token.as_str(), "from_file");
+    }
+
+    #[test]
+    fn a_token_given_both_ways_is_an_error() {
+        let name = format!("{TOKEN_VAR}_FILE");
+        let e = OpResolver::from_lookup(
+            env_of(&[(TOKEN_VAR, "a"), (name.as_str(), "/run/secrets/op")]),
+            no_file,
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("both set"), "{e}");
     }
 }

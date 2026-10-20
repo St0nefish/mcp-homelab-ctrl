@@ -167,12 +167,14 @@ impl ZfsManager {
     /// # Errors
     ///
     /// As [`create_dataset`](Self::create_dataset); a second snapshot with the
-    /// same slug in the same second is `conflict`.
+    /// same slug in the same second is `conflict`. A pool root is
+    /// `invalid_input`, refused before anything is sent.
     pub async fn create_snapshot(
         &self,
         dataset: &Dataset,
         slug: &ProtoSlug,
     ) -> Result<ZfsSnapshotResult> {
+        Self::require_not_pool_root(dataset)?;
         self.client()
             .call::<ZfsSnapshot>(&ZfsSnapshotParams {
                 dataset: dataset.clone(),

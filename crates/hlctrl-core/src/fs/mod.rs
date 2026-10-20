@@ -44,6 +44,7 @@ pub mod path;
 pub mod preop;
 pub mod report;
 pub mod resolve;
+pub mod snapshots;
 #[cfg(test)]
 pub(crate) mod testing;
 pub mod traits;

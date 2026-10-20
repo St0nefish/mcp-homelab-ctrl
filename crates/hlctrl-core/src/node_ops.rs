@@ -25,6 +25,7 @@ use crate::fs::resolve::reject_wildcard;
 use crate::inventory::Inventory;
 use crate::priv_client::{PrivClient, StreamBuffers};
 use crate::ssh::SshRunner;
+use crate::types::ServiceMatch;
 
 /// The helper client of the enabled inventory node `node`.
 ///
@@ -238,6 +239,155 @@ pub async fn docker_exec(
     })
 }
 
+/// What a killed exec leaves behind, said in its response.
+pub const EXEC_KILLED_NOTE: &str = "the helper killed the `docker exec` client; the command it \
+                                    started inside the container may still be running";
+
+/// The argv an exec records, in its changelog entry and its audit row: the
+/// JSON array, cut to this many bytes.
+pub const EXEC_ARGV_RECORD_MAX: usize = 1024;
+
+/// `argv` as a JSON array, cut at a char boundary to
+/// [`EXEC_ARGV_RECORD_MAX`] bytes with a trailing `…` when longer.
+pub fn exec_changelog_argv<S: AsRef<str>>(argv: &[S]) -> String {
+    exec_cut_argv(argv).0
+}
+
+/// [`exec_changelog_argv`] and whether it cut the JSON. Cut-ness is decided
+/// against the original length: the cut text plus `…` can itself be exactly
+/// [`EXEC_ARGV_RECORD_MAX`] bytes.
+pub fn exec_cut_argv<S: AsRef<str>>(argv: &[S]) -> (String, bool) {
+    let s = serde_json::json!(argv.iter().map(AsRef::as_ref).collect::<Vec<&str>>()).to_string();
+    if s.len() <= EXEC_ARGV_RECORD_MAX {
+        return (s, false);
+    }
+    let mut end = EXEC_ARGV_RECORD_MAX;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    (format!("{}…", &s[..end]), true)
+}
+
+/// Whether a failed exec may have run its command: false only for a refusal
+/// made before the helper started `docker exec` (bad input, not found,
+/// denied, out of scope, this server's own container, a busy lock, a helper
+/// schema mismatch refused client-side, a node that was never reached).
+/// `Unreachable` counts as run only when `outcome_unknown` says the
+/// connection was lost after the request was sent.
+pub fn exec_may_have_run(e: &HlError) -> bool {
+    if let HlError::Unreachable {
+        outcome_unknown, ..
+    } = e
+    {
+        return *outcome_unknown;
+    }
+    !matches!(
+        e,
+        HlError::NotFound { .. }
+            | HlError::HelperSchemaMismatch { .. }
+            | HlError::Ambiguous { .. }
+            | HlError::ReasonRequired
+            | HlError::Schema { .. }
+            | HlError::InvalidInput { .. }
+            | HlError::Denied { .. }
+            | HlError::SelfTarget { .. }
+            | HlError::ForbiddenByGrant { .. }
+            | HlError::UnknownNode { .. }
+            | HlError::Locked { .. }
+            | HlError::Busy { .. }
+            | HlError::UnsupportedOperation { .. }
+    )
+}
+
+/// The response body of an exec that ran in the container `m`. Bytes become
+/// text here, at the edge, and nowhere below: invalid UTF-8 is replaced
+/// (U+FFFD), nothing is trimmed. `note` is present only for a killed run.
+pub fn exec_response_body(
+    m: &ServiceMatch,
+    out: &DockerExecResult,
+    changelog: serde_json::Value,
+) -> serde_json::Value {
+    let mut body = serde_json::json!({
+        "node": m.node,
+        "service": m.service,
+        "container": m.container,
+        "exit_code": out.exit_code,
+        "stdout": String::from_utf8_lossy(&out.stdout),
+        "stderr": String::from_utf8_lossy(&out.stderr),
+        "timed_out": out.timed_out,
+        "truncated": out.truncated,
+        "duration_ms": out.duration_ms,
+        "changelog": changelog,
+    });
+    if out.timed_out || out.truncated {
+        body["note"] = serde_json::json!(EXEC_KILLED_NOTE);
+    }
+    body
+}
+
+/// Run an exec in the resolved container `m` through `run` and record it in
+/// the changelog (`docker` / `exec`, subject `<container>: <argv>`), the one
+/// path both the CLI and the MCP server take.
+///
+/// `run` is the call itself (the caller's own gate, then [`docker_exec`]).
+/// A failed call that [`exec_may_have_run`] is still recorded, its subject
+/// suffixed `(outcome unknown: the call failed)`, and its error returned
+/// unchanged. A completed call is recorded and answered with
+/// [`exec_response_body`].
+///
+/// # Errors
+///
+/// Whatever `run` returns, as it is.
+pub async fn run_recorded_exec(
+    cfg: &crate::config::Config,
+    git: &crate::git::GitRepo,
+    guard: &tokio::sync::RwLock<()>,
+    m: &ServiceMatch,
+    argv: &[String],
+    reason: Option<&str>,
+    run: impl std::future::Future<Output = Result<DockerExecResult>>,
+) -> Result<serde_json::Value> {
+    let subject = format!("{}: {}", m.container, exec_changelog_argv(argv));
+    let out = match run.await {
+        Ok(out) => out,
+        Err(e) => {
+            // The command may have run (the session dropped, the helper
+            // failed mid-run): record it, outcome unknown.
+            if exec_may_have_run(&e) {
+                let subject = format!("{subject} (outcome unknown: the call failed)");
+                crate::changelog::log_change(
+                    cfg,
+                    git,
+                    guard,
+                    crate::changelog::ChangeRecord {
+                        area: "docker",
+                        op: "exec",
+                        node: &m.node,
+                        subject: &subject,
+                    },
+                    reason,
+                )
+                .await;
+            }
+            return Err(e);
+        }
+    };
+    let changelog = crate::changelog::log_change(
+        cfg,
+        git,
+        guard,
+        crate::changelog::ChangeRecord {
+            area: "docker",
+            op: "exec",
+            node: &m.node,
+            subject: &subject,
+        },
+        reason,
+    )
+    .await;
+    Ok(exec_response_body(m, &out, changelog))
+}
+
 /// A held lock with how long it has been held.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct HeldLock {
@@ -396,6 +546,153 @@ mod tests {
         let e = docker_image_prune(&h, &inv(), "hlctrl", "charlie", PruneMode::Dangling)
             .await
             .unwrap_err();
+        assert!(matches!(e, HlError::Denied { .. }), "{e:?}");
+    }
+
+    #[test]
+    fn exec_changelog_argv_is_the_json_array_cut_at_the_limit() {
+        assert_eq!(exec_changelog_argv(&["ls", "-la"]), r#"["ls","-la"]"#);
+        assert_eq!(exec_cut_argv(&["ls"]), (r#"["ls"]"#.to_string(), false));
+
+        let long = "x".repeat(4096);
+        let (cut, was_cut) = exec_cut_argv(&[long.as_str()]);
+        assert!(was_cut);
+        assert!(cut.ends_with('…'));
+        assert_eq!(cut.len(), EXEC_ARGV_RECORD_MAX + '…'.len_utf8());
+
+        // A cut never splits a multi-byte char: `é` is two bytes, and the
+        // JSON opens with `["` so the limit lands inside one.
+        let wide = "é".repeat(2048);
+        let (cut, was_cut) = exec_cut_argv(&[wide.as_str()]);
+        assert!(was_cut);
+        assert!(cut.ends_with('…'));
+        assert!(cut.len() <= EXEC_ARGV_RECORD_MAX + '…'.len_utf8());
+
+        // Exactly the limit is not a cut: `["` and `"]` are four bytes.
+        let exact = "y".repeat(EXEC_ARGV_RECORD_MAX - 4);
+        let (text, was_cut) = exec_cut_argv(&[exact.as_str()]);
+        assert!(!was_cut);
+        assert_eq!(text.len(), EXEC_ARGV_RECORD_MAX);
+    }
+
+    #[test]
+    fn exec_may_have_run_is_false_only_for_a_refusal_before_the_run() {
+        let nf = || HlError::NotFound {
+            data: Default::default(),
+            message: "x".into(),
+        };
+        for refused in [
+            nf(),
+            HlError::ReasonRequired,
+            HlError::InvalidInput {
+                message: "x".into(),
+            },
+            HlError::Denied {
+                message: "x".into(),
+                data: Default::default(),
+            },
+            HlError::SelfTarget {
+                message: "x".into(),
+            },
+            HlError::ForbiddenByGrant { op: "x".into() },
+            HlError::UnknownNode { node: "x".into() },
+            HlError::unreachable("charlie", "never reached"),
+        ] {
+            assert!(!exec_may_have_run(&refused), "{refused:?}");
+        }
+        let lost = HlError::Unreachable {
+            node: "charlie".into(),
+            message: "dropped".into(),
+            outcome_unknown: true,
+        };
+        assert!(exec_may_have_run(&lost));
+        assert!(exec_may_have_run(&HlError::ValidationFailed {
+            message: "x".into(),
+        }));
+    }
+
+    fn matched() -> ServiceMatch {
+        ServiceMatch {
+            project: "app".into(),
+            service: "web".into(),
+            node: "charlie".into(),
+            container: "app-web-1".into(),
+            state: "running".into(),
+            status: "Up".into(),
+            image: "img".into(),
+            compose_path: "/srv/app/compose.yaml".into(),
+            ports: vec![],
+        }
+    }
+
+    fn result(timed_out: bool, truncated: bool) -> DockerExecResult {
+        DockerExecResult {
+            exit_code: 3,
+            stdout: b"out \xff\n".to_vec(),
+            stderr: b"err\n\n".to_vec(),
+            timed_out,
+            truncated,
+            duration_ms: 12,
+        }
+    }
+
+    #[test]
+    fn exec_response_body_has_the_documented_shape_and_a_note_only_for_a_kill() {
+        let body = exec_response_body(
+            &matched(),
+            &result(false, false),
+            serde_json::json!({"a": 1}),
+        );
+        assert_eq!(body["node"], "charlie");
+        assert_eq!(body["service"], "web");
+        assert_eq!(body["container"], "app-web-1");
+        assert_eq!(body["exit_code"], 3);
+        assert_eq!(body["stdout"], "out \u{fffd}\n", "lossy, nothing trimmed");
+        assert_eq!(body["stderr"], "err\n\n");
+        assert_eq!(body["timed_out"], false);
+        assert_eq!(body["truncated"], false);
+        assert_eq!(body["duration_ms"], 12);
+        assert_eq!(body["changelog"], serde_json::json!({"a": 1}));
+        assert!(body.get("note").is_none(), "{body}");
+
+        for (t, c) in [(true, false), (false, true), (true, true)] {
+            let body = exec_response_body(&matched(), &result(t, c), serde_json::json!({}));
+            assert_eq!(body["note"], EXEC_KILLED_NOTE, "{t} {c}");
+        }
+    }
+
+    #[tokio::test]
+    async fn run_recorded_exec_answers_with_the_body_and_returns_a_failure_unchanged() {
+        let cfg = crate::config::Config::with_state_root("/nonexistent");
+        let git = crate::git::GitRepo::new(&cfg.state_root);
+        let guard = tokio::sync::RwLock::new(());
+        let argv = strings(&["ls"]);
+
+        let body = run_recorded_exec(
+            &cfg,
+            &git,
+            &guard,
+            &matched(),
+            &argv,
+            Some("look around"),
+            async { Ok(result(false, true)) },
+        )
+        .await
+        .unwrap();
+        assert_eq!(body["container"], "app-web-1");
+        assert_eq!(body["note"], EXEC_KILLED_NOTE);
+        // The state clone does not exist here: reported, not raised.
+        assert_eq!(body["changelog"]["logged"], false);
+        assert!(body["changelog"].get("error").is_some(), "{body}");
+
+        let e = run_recorded_exec(&cfg, &git, &guard, &matched(), &argv, None, async {
+            Err(HlError::Denied {
+                message: "no".into(),
+                data: Default::default(),
+            })
+        })
+        .await
+        .unwrap_err();
         assert!(matches!(e, HlError::Denied { .. }), "{e:?}");
     }
 

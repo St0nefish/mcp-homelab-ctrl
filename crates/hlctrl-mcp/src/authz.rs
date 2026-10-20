@@ -11,11 +11,13 @@
 //! cover every target the subject resolves to ([`Subject::targets`]). An
 //! operator is always authorized.
 //!
-//! Every action a grantable tool performs on a node, in the state database
-//! or at the Gitea instance takes the witness as a parameter: the wrappers
-//! here around `hlctrl_core`'s node operations, and the mcp-side actions
-//! themselves (`InfraIssues::file`, `ReportLog::add`). A handler holding no
-//! witness has no way to reach them. A list tool reaches its items through a
+//! Every action a grantable tool performs on a node or in the state
+//! database takes the witness as a parameter: the wrappers here around
+//! `hlctrl_core`'s node operations, and the mcp-side actions themselves
+//! (`ReportLog::add`). A handler holding no witness has no way to reach
+//! them. The infra-issue client is `hlctrl_core::infra_issue`'s, shared
+//! with the CLI and so taking no witness; the server holds it only as a
+//! [`GatedInfraIssues`], whose actions take the witness. A list tool reaches its items through a
 //! [`ListGate`] instead, whose wrappers filter every item through the gate.
 //!
 //! # What a grant learns
@@ -57,11 +59,9 @@ use hlctrl_core::changelog::{
 };
 use hlctrl_core::compose_read;
 use hlctrl_core::discovery::{self, StatusScope};
-use hlctrl_core::files::apply::{
-    FileEdit, Precondition, PreparedEdit, WriteOutcome, prepare_edit, read_fresh, set_attrs,
-    write_file,
-};
+use hlctrl_core::files::apply::FileEdit;
 use hlctrl_core::files::attrs::AttrRequest;
+use hlctrl_core::files::change::{AttrsChange, FileChange, change_attrs, edit_file, write_whole};
 use hlctrl_core::files::list::list_dir;
 use hlctrl_core::files::read::read_file;
 use hlctrl_core::files::remove as file_remove;
@@ -72,7 +72,6 @@ use hlctrl_core::files::target::{
 use hlctrl_core::fs::destroy::DestroyOptions;
 use hlctrl_core::fs::guard::Operation;
 use hlctrl_core::fs::path::DatasetName;
-use hlctrl_core::fs::traits::ZfsExtras;
 use hlctrl_core::fs::zfs::ZfsManager;
 use hlctrl_core::fs::zfs_mutate::CreateRequest;
 use hlctrl_core::fs::{report, resolve};
@@ -122,13 +121,6 @@ impl<T> Authorized<T> {
                 self.op
             )))
         }
-    }
-
-    /// A witness for a unit test of an action below the server, which has
-    /// no principal to authorize.
-    #[cfg(test)]
-    pub(crate) fn for_test(op: &'static str, subject: T) -> Self {
-        Self { op, subject }
     }
 }
 
@@ -195,37 +187,6 @@ pub(crate) struct ZfsDataset {
     pub name: DatasetName,
     pub mgr: ZfsManager,
     pub node: String,
-}
-
-/// What `homelab_snapshot_list` returns, before the tool adds the node.
-#[derive(Debug, serde::Serialize)]
-pub(crate) struct SnapshotListing {
-    pub snapshots: Vec<SnapshotEntry>,
-    /// Snapshots the node's policy hid from the listing.
-    pub hidden: usize,
-}
-
-/// One snapshot of a [`SnapshotListing`].
-#[derive(Debug, serde::Serialize)]
-pub(crate) struct SnapshotEntry {
-    /// `dataset@name`.
-    pub name: String,
-    /// Epoch seconds.
-    pub creation: u64,
-    /// Seconds from `creation` to the call (never negative).
-    pub age_seconds: u64,
-    pub createtxg: u64,
-    pub userrefs: u64,
-    /// Empty when the snapshot has no holds.
-    pub holds: Vec<SnapshotHoldEntry>,
-}
-
-/// One user hold on a [`SnapshotEntry`].
-#[derive(Debug, serde::Serialize)]
-pub(crate) struct SnapshotHoldEntry {
-    pub tag: String,
-    /// As `zfs holds` printed it.
-    pub timestamp: String,
 }
 
 /// A snapshot whose dataset its node listed.
@@ -1463,59 +1424,61 @@ impl HomelabServer {
         read_file(self.runner.as_ref(), auth).await
     }
 
-    pub(crate) async fn prepare_edit_of(
-        &self,
-        auth: &Authorized<ResolvedFile>,
-        read_sha256: &str,
-        edit: &FileEdit,
-    ) -> Result<PreparedEdit, HlError> {
-        auth.require("file.edit")?;
-        prepare_edit(self.runner.as_ref(), auth, read_sha256, edit).await
-    }
-
-    pub(crate) async fn read_fresh_of(
-        &self,
-        auth: &Authorized<ResolvedFile>,
-        read_sha256: &str,
-    ) -> Result<String, HlError> {
-        auth.require("file.write")?;
-        read_fresh(self.runner.as_ref(), auth, read_sha256).await
-    }
-
-    /// Write the authorized file (`file.edit` or `file.write`).
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn write_file_of(
+    /// Edit the authorized file (`file.edit`).
+    pub(crate) async fn edit_file_of(
         &self,
         inv: &Inventory,
         auth: &Authorized<ResolvedFile>,
-        expect: Precondition<'_>,
-        after: &str,
+        read_sha256: &str,
+        edit: &FileEdit,
         attrs: &AttrRequest,
         holder: Holder,
-    ) -> Result<WriteOutcome, HlError> {
-        if auth.op() != "file.edit" {
-            auth.require("file.write")?;
-        }
+    ) -> Result<FileChange, HlError> {
+        auth.require("file.edit")?;
         let entry = node_entry(inv, &auth.node)?;
-        write_file(
+        edit_file(
             self.runner.as_ref(),
             entry,
             auth,
-            expect,
-            after,
+            read_sha256,
+            edit,
             attrs,
             holder,
         )
         .await
     }
 
-    pub(crate) async fn set_attrs_of(
+    /// Write the authorized file in full (`file.write`).
+    pub(crate) async fn write_whole_of(
+        &self,
+        inv: &Inventory,
+        auth: &Authorized<ResolvedFile>,
+        read_sha256: Option<&str>,
+        content: &str,
+        attrs: &AttrRequest,
+        holder: Holder,
+    ) -> Result<FileChange, HlError> {
+        auth.require("file.write")?;
+        let entry = node_entry(inv, &auth.node)?;
+        write_whole(
+            self.runner.as_ref(),
+            entry,
+            auth,
+            read_sha256,
+            content,
+            attrs,
+            holder,
+        )
+        .await
+    }
+
+    pub(crate) async fn change_attrs_of(
         &self,
         auth: &Authorized<ResolvedFile>,
         attrs: &AttrRequest,
-    ) -> Result<hlctrl_core::files::attrs::Attrs, HlError> {
+    ) -> Result<AttrsChange, HlError> {
         auth.require("file.attrs")?;
-        set_attrs(self.runner.as_ref(), auth, attrs).await
+        change_attrs(self.runner.as_ref(), auth, attrs).await
     }
 
     pub(crate) async fn remove_file_of(
@@ -1608,58 +1571,13 @@ impl HomelabServer {
         principal: &Principal,
         auth: &Authorized<ZfsDataset>,
         recursive: bool,
-    ) -> Result<SnapshotListing, HlError> {
+    ) -> Result<hlctrl_core::fs::snapshots::SnapshotListing, HlError> {
         auth.require("snapshot.list")?;
-        let mut datasets = vec![auth.name.to_string()];
-        if recursive {
-            let tree = auth
-                .mgr
-                .list_datasets(&auth.name.to_string(), u32::MAX)
-                .await?;
-            for d in tree.entries {
-                if d.name != datasets[0]
-                    && permits(principal, auth.op(), &dataset_of(&auth.node, &d.name))
-                {
-                    datasets.push(d.name);
-                }
-            }
-        }
-        let mut entries = Vec::new();
-        let mut hidden = 0;
-        for dataset in &datasets {
-            let list = auth.mgr.list_snapshots(dataset).await?;
-            hidden += list.hidden;
-            entries.extend(list.entries);
-        }
-        let held: Vec<String> = entries
-            .iter()
-            .filter(|s| s.userrefs > 0)
-            .map(|s| s.name.clone())
-            .collect();
-        let mut holds = auth.mgr.list_holds_many(&held).await?;
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        let snapshots = entries
-            .into_iter()
-            .map(|s| SnapshotEntry {
-                age_seconds: now.saturating_sub(s.creation),
-                holds: holds
-                    .remove(&s.name)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|h| SnapshotHoldEntry {
-                        tag: h.tag,
-                        timestamp: h.timestamp,
-                    })
-                    .collect(),
-                name: s.name,
-                creation: s.creation,
-                createtxg: s.createtxg,
-                userrefs: s.userrefs,
+        auth.mgr
+            .list_snapshots_with_holds(&auth.name, recursive, |d| {
+                permits(principal, auth.op(), &dataset_of(&auth.node, d))
             })
-            .collect();
-        Ok(SnapshotListing { snapshots, hidden })
+            .await
     }
 
     pub(crate) async fn dataset_destroy_of(
@@ -1734,16 +1652,9 @@ impl HomelabServer {
         slug: &hlctrl_core::priv_client::proto::types::PreOpSlug,
     ) -> Result<hlctrl_core::priv_client::proto::zfs_ops::ZfsSnapshotResult, HlError> {
         auth.require("snapshot.create")?;
-        // Decided after authorization, so a grant never learns of a pool it
-        // does not cover from this refusal.
-        if auth.name.parent().is_none() {
-            return Err(HlError::InvalidInput {
-                message: format!(
-                    "{} is a pool root; snapshot a dataset beneath it",
-                    auth.name
-                ),
-            });
-        }
+        // The pool-root refusal is `create_snapshot`'s own, so it comes after
+        // authorization: a grant never learns of a pool it does not cover
+        // from it.
         auth.mgr
             .create_snapshot(&Dataset::from(auth.name.clone()), slug)
             .await
@@ -1846,6 +1757,52 @@ impl HomelabServer {
         let inv = Inventory::load(&self.cfg.inventory_path())?;
         let git = self.state_git();
         changelog_add(&self.cfg, &inv, &git, params).await
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Infrastructure issues: the Gitea client, behind the witness
+// ---------------------------------------------------------------------------
+
+/// The shared Gitea client ([`hlctrl_core::infra_issue::InfraIssues`], which
+/// takes no witness because the CLI uses it too) as the server holds it: the
+/// only way to file or search through it is [`Self::file`] or
+/// [`Self::search`], each of which takes the [`Authorized<Global>`] of its own
+/// op. The inner client is private to this module, so a handler has no way
+/// to reach an unauthorized call.
+pub(crate) struct GatedInfraIssues(hlctrl_core::infra_issue::InfraIssues);
+
+impl GatedInfraIssues {
+    pub(crate) fn new(inner: hlctrl_core::infra_issue::InfraIssues) -> Self {
+        Self(inner)
+    }
+
+    /// Validate a filing request; nothing is sent, so it needs no witness.
+    pub(crate) fn check_file(
+        &self,
+        p: &hlctrl_core::infra_issue::InfraIssueFileParams,
+    ) -> Result<hlctrl_core::infra_issue::FileDraft, hlctrl_core::infra_issue::InfraError> {
+        self.0.check_file(p)
+    }
+
+    /// File `issue`, for the caller `auth` authorizes for `issue.infra_file`.
+    pub(crate) async fn file(
+        &self,
+        auth: &Authorized<Global>,
+        issue: hlctrl_core::infra_issue::NewIssue,
+    ) -> Result<Value, hlctrl_core::infra_issue::InfraError> {
+        auth.require(crate::infra_issue::FILE_OP)?;
+        self.0.file_issue(issue).await
+    }
+
+    /// Search, for the caller `auth` authorizes for `issue.infra_search`.
+    pub(crate) async fn search(
+        &self,
+        auth: &Authorized<Global>,
+        p: &hlctrl_core::infra_issue::InfraIssueSearchParams,
+    ) -> Result<Value, hlctrl_core::infra_issue::InfraError> {
+        auth.require(crate::infra_issue::SEARCH_OP)?;
+        self.0.search_issues(p).await
     }
 }
 

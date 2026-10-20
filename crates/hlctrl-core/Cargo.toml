@@ -9,7 +9,8 @@ publish     = ["gitea"]
 [features]
 # `priv_client::testing`: an in-process node helper for other crates' tests.
 # Builds the helper's server, so it is for dev-dependencies only.
-test-support = ["hlctrl-priv/server"]
+# `infra_issue::fake`: an in-process Gitea (axum) for the MCP and CLI tests.
+test-support = ["hlctrl-priv/server", "dep:axum"]
 
 [dependencies]
 # The protocol library only (`default-features = false` in the workspace pin):
@@ -42,9 +43,19 @@ rumdl         = { workspace = true }
 tempfile      = { workspace = true }
 saphyr-parser = { workspace = true }
 colored       = "2"
+# `env::secret_from_env`: the `VAR` / `VAR_FILE` rules `OpResolver::from_env`
+# reads the service-account token by.
+oauth-resource-server = { version = "0.4", features = ["env"] }
 argon2        = { version = "0.6", features = ["zeroize"] }
+# The Gitea client of `infra_issue` (rustls only, like the rest of the workspace)
+# and its parameter types' JSON schemas (the MCP tools publish them).
+reqwest       = { workspace = true }
+schemars      = { workspace = true }
+# `infra_issue::fake`, with the `test-support` feature.
+axum          = { workspace = true, optional = true }
 
 [dev-dependencies]
+axum = { workspace = true }
 hlctrl-test-harness = { workspace = true }
 # The helper's server loop, run in-process by tests/priv_client.rs.
 hlctrl-priv = { workspace = true, features = ["server"] }

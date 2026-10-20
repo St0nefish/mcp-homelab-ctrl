@@ -642,6 +642,15 @@ its owner, group and mode.
   masked, as for a read. `diff` is computed between the masked
   renderings (`null` if either cannot be masked), and a validation failure's
   details are withheld. Error messages carry document paths, never values.
+- **CLI.** `hlctrl file-edit <service> [--node N] (--path P | --target
+  compose|env) (--edits-file FILE | --content S | --content-file FILE)
+  --read-sha256 H [--owner O] [--group G] [--mode M] [--reason R]`. It runs the
+  same function as the tool, so the same input is refused for the same reason
+  and `-o json` prints the same fields. `--edits-file` names a JSON file (`-`
+  for stdin) holding the `edits` array; `--content-file -` reads stdin.
+  Content is taken byte for byte. `--reason` is held as the lock's reason and
+  writes the changelog entry the tool writes; without it no entry is written
+  (`changelog` is `{"logged": false, "reason": "no reason"}`).
 
 ### `homelab_file_write`
 
@@ -670,6 +679,10 @@ Write a file in full, creating it if needed.
   over it.
 - **Returns:** as `homelab_file_edit`, without `replacements`; `created` is
   `true` for a new file.
+- **CLI.** `hlctrl file-write <service> [--node N] --path P (--content S |
+  --content-file FILE) [--read-sha256 H] [--owner O] [--group G] [--mode M]
+  [--reason R]`: the same function, rules and `-o json` fields as the tool;
+  `--reason` as for `hlctrl file-edit`.
 
 ### `homelab_file_attrs`
 
@@ -682,6 +695,11 @@ Change owner, group or mode of an existing file. At least one must be given.
   itself and refuses a symlink or a hard-linked file.
 - **Returns:** `{ "node", "path", "owner", "group", "mode", "changelog" }`,
   the attributes as the helper reports them after the change.
+- **CLI.** `hlctrl file-attrs <service> [--node N] --path P [--owner O]
+  [--group G] [--mode M] [--reason R]`: the same function, rules and `-o json`
+  fields as the tool (none of owner, group and mode is `invalid_input`,
+  refused before the node is contacted); `--reason` writes the changelog entry
+  the tool writes.
 
 ### `homelab_file_remove`
 
@@ -1413,14 +1431,29 @@ any argument is validated. An issue, as both tools return it:
   uniqueness constraint.
 - **Body:** the caller's body, then a footer: ``Filed by `<principal>` via
   hlctrl-mcp.`` (the audit name: `oauth:<sub>`, `static-token`, or the
-  grant's label) and, with a back-link, `Originating pull request: <url>`
-  (or `issue`).
+  grant's label; from the CLI ``Filed by `cli:<user>` via hlctrl.``) and, with
+  a back-link, `Originating pull request: <url>` (or `issue`).
 - **Returns:** filed — `{ "created": true, "repo": "<owner>/<name>",
   "issue": <issue>, "labels_created": ["service:jellyfin"] }`; a duplicate —
   `{ "created": false, "repo", "duplicate_of": <issue> }`.
 - **Errors:** `invalid_input`, `unknown_node` (an operator's `node`),
   `not_found` (the back-link), `forbidden_by_grant` (`op`
   `issue.infra_file`), `gitea`, `infra_issues_unavailable`.
+- **CLI.** `hlctrl infra-issue-file --title T (--body B | --body-file
+  <FILE|->) [--node N] [--service S] [--backlink-url U | --backlink-kind
+  issue|pull --backlink-number N [--backlink-repo R]] [--allow-duplicate]`. It
+  runs the tool's implementation (`hlctrl_core::infra_issue`: the same
+  validation, node lookup, deduplication, labels and footer), so the same
+  input is refused for the same reason, nothing is sent to Gitea before every
+  value validated, and the JSON answer is the tool's. `--body-file` is read
+  byte for byte (`-` is stdin); `--body` and `--body-file` are alternatives,
+  and one is required. The back-link flags mirror `backlink`'s fields. Filing
+  needs no typed confirmation or `--yes`, as the tool has no approval flag by
+  default. `node` is looked up in the CLI's inventory; the server's grants and
+  policy do not apply. The issue is attributed to `cli:<local user>`
+  (`$USER`, else `$LOGNAME`; plain `cli` when neither is a plain name). It
+  needs the environment of *Infrastructure issues* (§Configuration) and
+  answers `infra_issues_unavailable` without it.
 
 ### `homelab_infra_issue_search`
 
@@ -1431,6 +1464,11 @@ any argument is validated. An issue, as both tools return it:
   Gitea's order, pull requests excluded.
 - **Errors:** `invalid_input`, `forbidden_by_grant` (`op`
   `issue.infra_search`), `gitea`, `infra_issues_unavailable`.
+- **CLI.** `hlctrl infra-issue-search --query Q [--state open|closed|all]
+  [--limit N]`: the same implementation and JSON answer as the tool. A
+  `--limit` outside 1 to 50 is `invalid_input` (it is refused, not clamped),
+  before Gitea is asked. Same environment and `infra_issues_unavailable` as
+  `infra-issue-file`.
 
 ---
 
@@ -2316,7 +2354,7 @@ tool never runs anything on the node's host. No TTY, stdin, `--privileged`,
 detach or environment flag can be expressed: the tool has no argument for any of
 them, and the helper sends `stdin: false`. **Not undoable**: whatever the
 command does inside the container stays done, and the server does not know what
-that is. There is no CLI counterpart.
+that is. `hlctrl docker-exec` is the CLI counterpart (see *CLI* below).
 
 - **Args:** `service` (required), `node?`, `argv` (required; array of 1 to 64
   strings, each 1 to 4096 bytes and free of NUL; the first is the program; for
@@ -2402,6 +2440,22 @@ that is. There is no CLI counterpart.
   `unknown_node`, `reason_required`, `forbidden_by_grant`, `unreachable`,
   `denied` (+`rule: exec_into_privileged`, `target`), `helper` (e.g. kind
   `helper_unavailable`, `limit_exceeded`).
+- **CLI.** `hlctrl docker-exec <service> [--node N] [--user U] [--workdir W]
+  [--timeout-secs N] [--max-output-bytes N] --reason R [--yes] -- <argv...>`.
+  It runs the same core function as the tool (`node_ops::run_recorded_exec`
+  over `node_ops::exec_request` and `node_ops::docker_exec`), so the same input
+  is refused for the same reason, the service resolves to one container as for
+  `homelab_logs`, and the printed fields, the `note`, and the changelog entry
+  (including the entry for a failed call that may have run) are the tool's. The
+  argv is whatever follows `--`, verbatim, and is never a shell string; the
+  command has no TTY, stdin, `--privileged`, detach or environment flag.
+  `--reason` is required (clap refuses its absence, and a blank one is
+  `reason_required`, before any node is asked) and is the changelog summary. The
+  resolved container name (printed with its node and the argv's first word on
+  stderr, not the service typed) must be retyped to confirm, or `--yes`; with
+  no terminal and no `--yes` it refuses. A command that exits non-zero is a successful call: the
+  JSON carries its `exit_code` and the process exits 0. The self-target refusal
+  and the policy engine are the server's; the CLI has neither.
 
 ### `homelab_lock_status`
 
@@ -2419,17 +2473,29 @@ lock.
   and `age` (e.g. `3m12s`) are absent for a lock whose holder left no record.
 - **Errors:** `invalid_input`, `unknown_node`, `unreachable`, `helper`.
 
-**CLI.** `hlctrl file-remove`, `dir-create`, `dir-remove`, `file-rename`, `dataset-create`,
+**CLI.** `hlctrl file-edit`, `file-write`, `file-attrs`, `file-remove`, `dir-create`, `dir-remove`, `file-rename`, `secret-list`, `secret-set`, `dataset-create`,
 `dataset-set`, `dataset-inherit`, `dataset-share`, `dataset-rollback`,
-`snapshot-destroy`, `docker-image-ls`, `docker-df`, `docker-image-prune` and
-`lock-status` run the same operations with the same argument rules (`hlctrl
+`snapshot-list`, `snapshot-create`, `snapshot-destroy`, `docker-image-ls`,
+`docker-df`, `docker-image-prune`, `docker-exec`,
+`lock-status`, `infra-issue-file` and `infra-issue-search` run the same operations with the same argument rules (`hlctrl
 <command> --help`). The irreversible ones (`file-remove`, `dir-remove`,
-`dataset-rollback`, `snapshot-destroy`, `docker-image-prune`) and the property
-changes (`dataset-set`, `dataset-inherit`) need the target retyped, or `--yes`;
+`dataset-rollback`, `snapshot-destroy`, `docker-image-prune`), the property
+changes (`dataset-set`, `dataset-inherit`), `docker-exec` (retype the resolved container)
+and `secret-set` (retype the secret's `--name`) need the target retyped, or `--yes`;
 with no terminal and no `--yes` they refuse. With `-o json` a failure is printed
 on stdout as the tool error envelope (`error`, and for a helper error `kind`,
-`code` and `data`), and the command exits non-zero. They write no changelog
-entry. `hlctrl compose <op> <service> --services a,b` limits the
+`code` and `data`), and the command exits non-zero. Only `file-edit`,
+`file-write`, `file-attrs`, `snapshot-create` and `secret-set` take `--reason`
+and write a changelog entry (the tool's, when it is given), and `docker-exec`
+requires `--reason` and always writes one; the other commands write none
+(`infra-issue-file` and `infra-issue-search` touch no node and no changelog,
+only Gitea). `snapshot-list` takes `--recursive` and prints every descendant (the
+CLI has no grant to narrow it); `secret-set` takes `--op-ref`, `--name`,
+`--key`, `--transform none|argon2id`, `--owner` and `--group`, resolves the
+reference with the same `HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN[_FILE]` and
+`HOMELAB_MCP_OP_TIMEOUT_SECS` environment the server reads, and without a token
+fails `secret_backend_unavailable` before touching a node; neither the
+reference nor the value is printed or recorded. `hlctrl compose <op> <service> --services a,b` limits the
 operation to those services, as `homelab_compose`'s `services`. The SSH user is
 `HL_SSH_USER`, default `hlctrl`.
 
@@ -2599,9 +2665,11 @@ Environment variables read once at startup
 
 ### Infrastructure issues
 
-Environment variables read once at startup (`crates/hlctrl-mcp/src/main.rs`,
-`main()`; `crates/hlctrl-mcp/src/infra_issue.rs`) that enable the
-infra-issue tools:
+Environment variables that enable the infra-issue tools, read once at server
+startup (`crates/hlctrl-mcp/src/main.rs`, `main()`) and by each `hlctrl
+infra-issue-file` / `infra-issue-search` run, both through
+`InfraIssues::from_env` (`crates/hlctrl-core/src/infra_issue.rs`), so the
+same variables, the same `_FILE` rule and the same validation apply to both:
 
 - **`HOMELAB_MCP_GITEA_URL`** — the Gitea instance's base URL
   (`https://gitea.example.org`): `http` or `https`, a host, no credentials,
@@ -2618,7 +2686,10 @@ infra-issue tools:
 
 All three set: the tools are listed. None set: they are listed to no one,
 and startup says so at `info`. Some but not all: the same, and startup logs
-a warning naming what is missing. A value that is set but invalid (a URL
+a warning naming what is missing. The CLI commands answer
+`infra_issues_unavailable` in both cases, naming the unset variables in the
+message (`... ; not set: A, B`) and in a `missing` array, and fail with the validation error
+(not that code) when a value is invalid. A value that is set but invalid (a URL
 outside the form above, a repository part outside 1-100 of `[A-Za-z0-9_.-]`
 or starting with `.` or `-`, a token that is not a valid HTTP header value)
 aborts startup. Surrounding whitespace is trimmed and a blank value counts

@@ -297,7 +297,10 @@ means the tool opens a `lock.session` and holds it across the operations listed.
 The CLI mirrors these (`hlctrl compose`, `file-*`, `dataset-destroy`,
 `lock-status`, `policy audit`, `privileges --check`, …) through the same core
 functions. No MCP tool or CLI command exposes `nfsd.*` or `proc.*` directly.
-`docker.exec` has one surface, `homelab_docker_exec`; the CLI has none.
+`docker.exec` has two surfaces, `homelab_docker_exec` and `hlctrl docker-exec`,
+which run one core implementation (`node_ops::run_recorded_exec`) with the same
+argument rules; the CLI takes the argv after `--` and has no more reach than the
+tool (no shell string, TTY, stdin, `--privileged`, detach or environment flag).
 
 **One exec-shaped tool: `homelab_docker_exec`.** No tool takes a command to run
 on a node's host. `homelab_docker_exec` takes an argv to run inside a container:

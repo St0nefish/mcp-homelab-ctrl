@@ -54,7 +54,6 @@
 //! (`SSH_IDENTITY_FILE` needs no such variant — it is already a path.)
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use anyhow::Context;
 use axum::{Router, http::HeaderName};
@@ -106,13 +105,11 @@ use hlctrl_core::{
     compose_read::ComposeTarget,
     config::Config,
     files::{
-        apply::{FileEdit, HolderTool, Precondition, write_holder},
-        attrs::{AttrRequest, AttrWarning},
-        edit::{Edit, unified_diff},
-        redact,
+        apply::{FileEdit, HolderTool, write_holder},
+        attrs::AttrRequest,
+        edit::Edit,
         secrets::{EnvKey, SecretWrite, check_secret_name, validate_secret_set_target},
         target::{FileSelector, dir_selector},
-        validate::{kind_for, validate_local},
     },
     fs::{
         destroy::{DestroyError, DestroyOptions, HoldRef},
@@ -244,7 +241,7 @@ struct HomelabServer {
     /// The Gitea instance, token and repository of the infra-issue tools
     /// (`infra_issue.rs`). `None` when any of them is unconfigured, which
     /// hides those tools from every caller.
-    infra_issues: Option<Arc<infra_issue::InfraIssues>>,
+    infra_issues: Option<Arc<authz::GatedInfraIssues>>,
     /// The live MCP sessions of each grant, notified when the grant's rules
     /// change (`sessions.rs`). Shared by every clone of the server, so the
     /// administration tools on `/mcp` reach the sessions on `/mcp/grant`.
@@ -301,7 +298,7 @@ impl HomelabServer {
         resolver: Option<Arc<OpResolver>>,
         self_identity: Option<SelfIdentity>,
         store: Option<Arc<store::Store>>,
-        infra_issues: Option<Arc<infra_issue::InfraIssues>>,
+        infra_issues: Option<Arc<authz::GatedInfraIssues>>,
     ) -> anyhow::Result<Self> {
         let pool =
             SessionPool::new(cfg.ssh_opts()).context("cannot set up the SSH session pool")?;
@@ -349,102 +346,8 @@ impl HomelabServer {
         self
     }
 
-    /// Validate, lock, snapshot, write, and log — the shared tail of every
-    /// content-writing file tool.
-    ///
-    /// The order is §11.11 item 1 of `docs/decisions/node-privileged-helper.md`
-    /// ([`write_file`]), and each step exists because the one before it can
-    /// fail cheaply: content is validated before anything on the node is
-    /// touched, the project lock is held across snapshot and write so a deploy
-    /// cannot interleave with them, the snapshot is taken before the write so
-    /// there is a rollback point, and the write is compare-and-swap on
-    /// `before` (or on the file's absence), in place, keeping the file's
-    /// owner, group and mode except where `attrs` changes them. The changelog
-    /// is written after the session closes.
-    #[allow(clippy::too_many_arguments)]
-    async fn write_validated(
-        &self,
-        inv: &Inventory,
-        resolved: &authz::Authorized<ResolvedFile>,
-        before: &str,
-        after: &str,
-        attrs: &AttrRequest,
-        reason: Option<String>,
-        op: &str,
-    ) -> Json<ToolOutput> {
-        // ---- validate the candidate, never the file ----
-        //
-        // A parser's or `docker compose config`'s message can quote the
-        // content it choked on, so for a redacted file only the fact of the
-        // failure is reported.
-        let redacted = resolved.redaction.as_ref();
-        let withhold = |e: HlError| match (redacted, e) {
-            (Some(_), HlError::ValidationFailed { .. }) => HlError::ValidationFailed {
-                message: format!(
-                    "{} failed validation; details withheld because the file is redacted",
-                    resolved.path
-                ),
-            },
-            (_, e) => e,
-        };
-        if let Err(e) = validate_local(kind_for(&resolved.path), after) {
-            return Json(ToolOutput::err(&withhold(e)));
-        }
-
-        // ---- the session: lock, snapshot, re-validate, write ----
-        let expect = if resolved.exists {
-            Precondition::Content(before)
-        } else {
-            Precondition::Absent
-        };
-        let holder = write_holder(HolderTool::Mcp, op, reason.as_deref());
-        let written = match self
-            .write_file_of(inv, resolved, expect, after, attrs, holder)
-            .await
-        {
-            Ok(w) => w,
-            Err(e) => return Json(ToolOutput::err(&withhold(e))),
-        };
-        let (snapshot, committed) = (written.snapshot, written.commit);
-
-        let changelog = self
-            .log_file_change(op, &resolved.node, &resolved.path, &reason)
-            .await;
-
-        // A redacted file's diff is between the two masked renderings; when
-        // either cannot be masked there is no diff at all, never a raw one.
-        let diff = match redacted {
-            None => json!(unified_diff(&resolved.path, before, after)),
-            Some(spec) => match (
-                redact::masked(&resolved.path, before, spec),
-                redact::masked(&resolved.path, after, spec),
-            ) {
-                (Ok(b), Ok(a)) => json!(unified_diff(&resolved.path, &b, &a)),
-                _ => Value::Null,
-            },
-        };
-
-        // For a redacted file, the token and masked size a read would give:
-        // the real hash and size would test a guessed secret.
-        let (sha256, size) = match hlctrl_core::files::read::served_digest(resolved, after) {
-            Ok(d) => d,
-            Err(e) => return Json(ToolOutput::err(&e)),
-        };
-        Json(ToolOutput::ok(json!({
-            "node": resolved.node,
-            "path": resolved.path,
-            "diff": diff,
-            "sha256": sha256,
-            "size": size,
-            "created": committed.created,
-            "attrs": committed.attrs,
-            "attr_warnings": attr_warnings_json(&committed.warnings),
-            "snapshot": snapshot,
-            "changelog": changelog,
-        })))
-    }
-
-    /// Record a file change in the changelog when a reason was given.
+    /// Record a file change in the changelog when a reason was given
+    /// ([`hlctrl_core::changelog::log_change`]).
     ///
     /// A changelog failure never fails the write: the change already happened,
     /// and reporting it as a failure would invite a retry that writes twice.
@@ -471,30 +374,19 @@ impl HomelabServer {
         subject: &str,
         reason: &Option<String>,
     ) -> Value {
-        let Some(reason) = reason.as_deref().filter(|r| !r.trim().is_empty()) else {
-            return json!({"logged": false, "reason": "no reason"});
-        };
-        let _guard = self.state_guard.write().await;
-        let inv = match Inventory::load(&self.cfg.inventory_path()) {
-            Ok(i) => i,
-            Err(e) => return json!({"logged": false, "error": e.to_string()}),
-        };
-        let git = self.state_git();
-        let params = ChangelogAddParams {
-            summary: reason.to_string(),
-            nodes: vec![node.to_string()],
-            tags: vec![area.to_string(), op.to_string()],
-            issues: vec![],
-            body: Some(format!("`{subject}`")),
-            date: None,
-        };
-        match changelog_add(&self.cfg, &inv, &git, params).await {
-            Ok(r) => json!({"logged": true, "file": r.file}),
-            Err(e) => {
-                warn!("changelog: add failed: {e}");
-                json!({"logged": false, "error": e.to_string()})
-            }
-        }
+        hlctrl_core::changelog::log_change(
+            &self.cfg,
+            &self.state_git(),
+            &self.state_guard,
+            hlctrl_core::changelog::ChangeRecord {
+                area,
+                op,
+                node,
+                subject,
+            },
+            reason.as_deref(),
+        )
+        .await
     }
 
     /// The principal of the tool call being served, which `call_tool` scopes
@@ -547,18 +439,6 @@ impl HomelabServer {
 // ---------------------------------------------------------------------------
 // Error helper
 // ---------------------------------------------------------------------------
-
-/// The `attr_warnings` of a write response: each attribute step that failed
-/// after the content was written — the attributes it concerned, and its error
-/// in the [`err_json`] envelope.
-fn attr_warnings_json(warnings: &[AttrWarning]) -> Value {
-    Value::Array(
-        warnings
-            .iter()
-            .map(|w| json!({ "attrs": w.attrs, "error": err_json(&w.error) }))
-            .collect(),
-    )
-}
 
 /// The body of a completed remove or rename: `node`, the `subject` fields
 /// (`path`, or `from` and `to`), the snapshot taken first, the stat of what
@@ -1398,38 +1278,13 @@ struct DockerExecParams {
     reason: Option<String>,
 }
 
-/// What a killed exec leaves behind, said in its response.
-const EXEC_KILLED_NOTE: &str = "the helper killed the `docker exec` client; the command it \
-                                started inside the container may still be running";
-
-/// The argv an exec records, in its changelog entry and its audit row: the
-/// JSON array, cut to this many bytes.
-const EXEC_ARGV_RECORD_MAX: usize = 1024;
-
-/// `argv` as a JSON array, cut at a char boundary to
-/// [`EXEC_ARGV_RECORD_MAX`] bytes with a trailing `…` when longer.
-fn exec_changelog_argv<S: AsRef<str>>(argv: &[S]) -> String {
-    exec_cut_argv(argv).0
-}
-
-/// [`exec_changelog_argv`] and whether it cut the JSON. Cut-ness is decided
-/// against the original length: the cut text plus `…` can itself be exactly
-/// [`EXEC_ARGV_RECORD_MAX`] bytes.
-fn exec_cut_argv<S: AsRef<str>>(argv: &[S]) -> (String, bool) {
-    let s = json!(argv.iter().map(AsRef::as_ref).collect::<Vec<&str>>()).to_string();
-    if s.len() <= EXEC_ARGV_RECORD_MAX {
-        return (s, false);
-    }
-    let mut end = EXEC_ARGV_RECORD_MAX;
-    while !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    (format!("{}…", &s[..end]), true)
-}
+use hlctrl_core::node_ops::exec_cut_argv;
+#[cfg(test)]
+use hlctrl_core::node_ops::{EXEC_ARGV_RECORD_MAX, EXEC_KILLED_NOTE, exec_may_have_run};
 
 /// `argv` as an exec's audit row records it: the array itself when its
-/// JSON fits [`EXEC_ARGV_RECORD_MAX`], else that JSON text cut there (as
-/// [`exec_changelog_argv`]). The flag is true when it was cut. An argv may
+/// JSON fits `EXEC_ARGV_RECORD_MAX`, else that JSON text cut there (as
+/// `exec_changelog_argv`). The flag is true when it was cut. An argv may
 /// be 64 × 4 KiB; uncut it would push the row past the audit log's target
 /// limit, which keeps only a prefix and drops the outcome fields.
 fn exec_recorded_argv(argv: &[&str]) -> (Value, bool) {
@@ -1437,37 +1292,6 @@ fn exec_recorded_argv(argv: &[&str]) -> (Value, bool) {
         (text, true) => (json!(text), true),
         (_, false) => (json!(argv), false),
     }
-}
-
-/// Whether a failed exec may have run its command: false only for a refusal
-/// made before the helper started `docker exec` (bad input, not found,
-/// denied, out of scope, this server's own container, a busy lock, a helper
-/// schema mismatch refused client-side, a node that was never reached).
-/// `Unreachable` counts as run only when `outcome_unknown` says the
-/// connection was lost after the request was sent.
-fn exec_may_have_run(e: &HlError) -> bool {
-    if let HlError::Unreachable {
-        outcome_unknown, ..
-    } = e
-    {
-        return *outcome_unknown;
-    }
-    !matches!(
-        e,
-        HlError::NotFound { .. }
-            | HlError::HelperSchemaMismatch { .. }
-            | HlError::Ambiguous { .. }
-            | HlError::ReasonRequired
-            | HlError::Schema { .. }
-            | HlError::InvalidInput { .. }
-            | HlError::Denied { .. }
-            | HlError::SelfTarget { .. }
-            | HlError::ForbiddenByGrant { .. }
-            | HlError::UnknownNode { .. }
-            | HlError::Locked { .. }
-            | HlError::Busy { .. }
-            | HlError::UnsupportedOperation { .. }
-    )
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -2232,26 +2056,18 @@ impl HomelabServer {
         }
         // A redacted file is edited as it was read — masked — and secrets
         // cannot be touched by an edit; see `apply_edits_redacted`.
-        let prepared = match self.prepare_edit_of(&resolved, &p.read_sha256, &edit).await {
-            Ok(r) => r,
+        let holder = write_holder(HolderTool::Mcp, "file.edit", p.reason.as_deref());
+        let change = match self
+            .edit_file_of(&inv, &resolved, &p.read_sha256, &edit, &attrs, holder)
+            .await
+        {
+            Ok(c) => c,
             Err(e) => return Json(ToolOutput::err(&e)),
         };
-
-        let Json(ToolOutput(mut out)) = self
-            .write_validated(
-                &inv,
-                &resolved,
-                &prepared.before,
-                &prepared.after,
-                &attrs,
-                p.reason,
-                "file.edit",
-            )
+        let changelog = self
+            .log_file_change("file.edit", &resolved.node, &resolved.path, &p.reason)
             .await;
-        if out.get("error").is_none() {
-            out["replacements"] = json!(prepared.replacements);
-        }
-        Json(ToolOutput(out))
+        Json(ToolOutput::ok(change.to_edit_value(changelog)))
     }
 
     #[tool(
@@ -2296,58 +2112,27 @@ impl HomelabServer {
         if let Err(e) = self.authorize_attrs(&principal, &resolved, &attrs) {
             return Json(ToolOutput::err(&e));
         }
-        // A whole-file write of a redacted file would have to carry every
-        // secret the agent was never shown; refuse it outright.
-        if resolved.redaction.is_some() {
-            return Json(ToolOutput::err(&HlError::Denied {
-                data: Default::default(),
-                message: format!(
-                    "{} is a redacted file and cannot be written whole; change its \
-                     configuration with homelab_file_edit and its secrets with \
-                     homelab_secret_set",
-                    resolved.path
-                ),
-            }));
-        }
-
-        // A hash is required for an existing file and rejected for a new one:
-        // the two cases are different intentions, and silently accepting the
-        // wrong one is how an overwrite gets mistaken for a create.
-        let before = if resolved.exists {
-            let Some(expected) = p.read_sha256.as_deref() else {
-                return Json(ToolOutput::err(&HlError::InvalidInput {
-                    message: format!(
-                        "{} exists — supply read_sha256 from your last read to overwrite it",
-                        resolved.path
-                    ),
-                }));
-            };
-            match self.read_fresh_of(&resolved, expected).await {
-                Ok(before) => before,
-                Err(e) => return Json(ToolOutput::err(&e)),
-            }
-        } else {
-            if p.read_sha256.is_some() {
-                return Json(ToolOutput::err(&HlError::InvalidInput {
-                    message: format!(
-                        "{} does not exist — omit read_sha256 when creating a file",
-                        resolved.path
-                    ),
-                }));
-            }
-            String::new()
+        // A redacted file is refused, and a read hash is required exactly
+        // when the file exists; see `hlctrl_core::files::change::write_whole`.
+        let holder = write_holder(HolderTool::Mcp, "file.write", p.reason.as_deref());
+        let change = match self
+            .write_whole_of(
+                &inv,
+                &resolved,
+                p.read_sha256.as_deref(),
+                &p.content,
+                &attrs,
+                holder,
+            )
+            .await
+        {
+            Ok(c) => c,
+            Err(e) => return Json(ToolOutput::err(&e)),
         };
-
-        self.write_validated(
-            &inv,
-            &resolved,
-            &before,
-            &p.content,
-            &attrs,
-            p.reason,
-            "file.write",
-        )
-        .await
+        let changelog = self
+            .log_file_change("file.write", &resolved.node, &resolved.path, &p.reason)
+            .await;
+        Json(ToolOutput::ok(change.to_value(changelog)))
     }
 
     #[tool(
@@ -2367,10 +2152,8 @@ impl HomelabServer {
                 Ok(a) => a,
                 Err(e) => return Json(ToolOutput::err(&e)),
             };
-        if attrs.is_empty() {
-            return Json(ToolOutput::err(&HlError::InvalidInput {
-                message: "supply at least one of owner, group or mode".to_string(),
-            }));
+        if let Err(e) = hlctrl_core::files::change::require_attrs(&attrs) {
+            return Json(ToolOutput::err(&e));
         }
 
         let (_, resolved) = match self
@@ -2388,29 +2171,15 @@ impl HomelabServer {
             Ok(t) => t,
             Err(e) => return Json(ToolOutput::err(&e)),
         };
-        if !resolved.exists {
-            return Json(ToolOutput::err(&HlError::NotFound {
-                data: Default::default(),
-                message: format!("{} does not exist", resolved.path),
-            }));
-        }
-
-        let meta = match self.set_attrs_of(&resolved, &attrs).await {
-            Ok(m) => m,
+        let change = match self.change_attrs_of(&resolved, &attrs).await {
+            Ok(c) => c,
             Err(e) => return Json(ToolOutput::err(&e)),
         };
 
         let changelog = self
             .log_file_change("file.attrs", &resolved.node, &resolved.path, &p.reason)
             .await;
-        Json(ToolOutput::ok(json!({
-            "node": resolved.node,
-            "path": resolved.path,
-            "owner": meta.owner,
-            "group": meta.group,
-            "mode": meta.mode,
-            "changelog": changelog,
-        })))
+        Json(ToolOutput::ok(change.to_value(changelog)))
     }
 
     #[tool(
@@ -2522,19 +2291,15 @@ impl HomelabServer {
 
         // The changelog records that a secret (or one env-file key) was set,
         // never which reference it came from or what it contained.
-        let result = &written.result;
-        let subject = match &result.key {
-            Some(key) => format!("{} (key {key})", result.path),
-            None => result.path.clone(),
-        };
         let changelog = self
-            .log_file_change("secret.set", &result.node, &subject, &p.reason)
+            .log_file_change(
+                "secret.set",
+                &written.result.node,
+                &written.changelog_subject(),
+                &p.reason,
+            )
             .await;
-        let mut value = serde_json::to_value(result).unwrap_or_else(|_| json!({}));
-        value["attr_warnings"] = attr_warnings_json(&written.warnings);
-        value["snapshot"] = json!(written.snapshot);
-        value["changelog"] = changelog;
-        Json(ToolOutput::ok(value))
+        Json(ToolOutput::ok(written.to_value(changelog)))
     }
 
     /// Load the inventory under the data guard, which is released on return so
@@ -3150,42 +2915,18 @@ impl HomelabServer {
                 .container_target(&principal, OP, &p.service, p.node.as_deref())
                 .await?;
             self.enforce_policy(OP, Some(&container.0.project), p.reason.as_deref())?;
-            let m = &container.0;
-            let subject = format!("{}: {}", m.container, exec_changelog_argv(&p.argv));
-            let out = match self.docker_exec_on(&inv, &container, req).await {
-                Ok(out) => out,
-                Err(e) => {
-                    // The command may have run (the session dropped, the
-                    // helper failed mid-run): record it, outcome unknown.
-                    if exec_may_have_run(&e) {
-                        let subject = format!("{subject} (outcome unknown: the call failed)");
-                        self.log_change("docker", "exec", &m.node, &subject, &p.reason)
-                            .await;
-                    }
-                    return Err(e);
-                }
-            };
-            let changelog = self
-                .log_change("docker", "exec", &m.node, &subject, &p.reason)
-                .await;
-            // Bytes become text here, at the edge, and nowhere below:
-            // invalid UTF-8 is replaced (U+FFFD), nothing is trimmed.
-            let mut body = json!({
-                "node": m.node,
-                "service": m.service,
-                "container": m.container,
-                "exit_code": out.exit_code,
-                "stdout": String::from_utf8_lossy(&out.stdout),
-                "stderr": String::from_utf8_lossy(&out.stderr),
-                "timed_out": out.timed_out,
-                "truncated": out.truncated,
-                "duration_ms": out.duration_ms,
-                "changelog": changelog,
-            });
-            if out.timed_out || out.truncated {
-                body["note"] = json!(EXEC_KILLED_NOTE);
-            }
-            Ok(body)
+            // The run, its changelog entry (also for a failed call that may
+            // have run) and the response body are the CLI's too.
+            node_ops::run_recorded_exec(
+                &self.cfg,
+                &self.state_git(),
+                &self.state_guard,
+                &container.0,
+                &p.argv,
+                p.reason.as_deref(),
+                self.docker_exec_on(&inv, &container, req),
+            )
+            .await
         }
         .await;
         reply(result)
@@ -4025,17 +3766,13 @@ fn file_selector(
     path: Option<String>,
     target: Option<FileTargetParam>,
 ) -> hlctrl_core::Result<FileSelector> {
-    match (path, target) {
-        (Some(_), Some(_)) => Err(HlError::InvalidInput {
-            message: "supply either path or target, not both".to_string(),
+    hlctrl_core::files::change::file_selector(
+        path,
+        target.map(|t| match t {
+            FileTargetParam::Compose => hlctrl_core::files::change::FileTarget::Compose,
+            FileTargetParam::Env => hlctrl_core::files::change::FileTarget::Env,
         }),
-        (None, None) => Err(HlError::InvalidInput {
-            message: "supply a path, or target 'compose' or 'env'".to_string(),
-        }),
-        (Some(p), None) => Ok(FileSelector::Relative(p)),
-        (None, Some(FileTargetParam::Compose)) => Ok(FileSelector::Compose),
-        (None, Some(FileTargetParam::Env)) => Ok(FileSelector::Env),
-    }
+    )
 }
 
 /// The [`FileEdit`] a `homelab_file_edit` call asks for: its `edits` or its
@@ -4044,14 +3781,8 @@ fn file_edit(
     edits: Option<Vec<EditParam>>,
     content: Option<String>,
 ) -> hlctrl_core::Result<FileEdit> {
-    match (edits, content) {
-        (Some(_), Some(_)) => Err(HlError::InvalidInput {
-            message: "supply either edits or content, not both".to_string(),
-        }),
-        (None, None) => Err(HlError::InvalidInput {
-            message: "supply edits (search/replace pairs) or content (the whole file)".to_string(),
-        }),
-        (Some(edits), None) => Ok(FileEdit::Replace(
+    hlctrl_core::files::change::file_edit(
+        edits.map(|edits| {
             edits
                 .into_iter()
                 .map(|e| Edit {
@@ -4059,10 +3790,10 @@ fn file_edit(
                     new: e.new,
                     replace_all: e.replace_all,
                 })
-                .collect(),
-        )),
-        (None, Some(content)) => Ok(FileEdit::Overwrite(content)),
-    }
+                .collect()
+        }),
+        content,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -4774,15 +4505,8 @@ async fn main() -> anyhow::Result<()> {
     // Secret backend: a 1Password service-account token, scoped to the vaults
     // this server may read. Accepts the `_FILE` form so a compose deployment
     // can deliver it as a Docker secret.
-    let resolver = match secret_from_env("HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN")? {
-        Some(token) => {
-            let timeout = std::env::var("HOMELAB_MCP_OP_TIMEOUT_SECS")
-                .ok()
-                .and_then(|v| v.parse::<u64>().ok())
-                .map(Duration::from_secs)
-                .unwrap_or(hlctrl_core::resolver::op_cli::DEFAULT_TIMEOUT);
-            Some(Arc::new(OpResolver::new(token).with_timeout(timeout)))
-        }
+    let resolver = match OpResolver::from_env()? {
+        Some(resolver) => Some(Arc::new(resolver)),
         None => {
             warn!(
                 "HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN is not set — homelab_secret_set will \
@@ -4868,17 +4592,13 @@ async fn main() -> anyhow::Result<()> {
     // Infrastructure issues: a Gitea instance, token and repository. All
     // three or the tools are hidden; a value that is set but invalid aborts
     // startup.
-    let infra_issues = match infra_issue::InfraIssues::from_parts(
-        std::env::var(infra_issue::URL_VAR).ok(),
-        std::env::var(infra_issue::REPO_VAR).ok(),
-        secret_from_env(infra_issue::TOKEN_VAR)?,
-    )
-    .context("invalid infra-issue configuration")?
-    {
+    let infra_issues = match infra_issue::InfraIssues::from_env().map_err(|e| match e {
+        infra_issue::SetupError::Token(e) => anyhow::Error::new(e),
+        infra_issue::SetupError::Config(e) => {
+            anyhow::Error::new(e).context("invalid infra-issue configuration")
+        }
+    })? {
         infra_issue::Setup::Enabled(infra) => {
-            let infra = infra
-                .with_backlink_repos(std::env::var(infra_issue::BACKLINK_REPOS_VAR).ok())
-                .context("invalid infra-issue configuration")?;
             info!(
                 repo = %infra.repo(),
                 backlink_repos = %infra
@@ -4888,7 +4608,7 @@ async fn main() -> anyhow::Result<()> {
                     .join(","),
                 "infra-issue tools enabled"
             );
-            Some(Arc::new(infra))
+            Some(Arc::new(authz::GatedInfraIssues::new(infra)))
         }
         infra_issue::Setup::Disabled { missing } if missing.len() == 3 => {
             info!("infra-issue tools disabled: no Gitea repository is configured");
@@ -5063,6 +4783,8 @@ async fn main() -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
     /// A handler that builds its own envelopes, as its caller sees it: the
@@ -5333,6 +5055,9 @@ mod tests {
             "read_fresh",
             "write_file",
             "set_attrs",
+            "edit_file",
+            "write_whole",
+            "change_attrs",
             "remove_file",
             "remove_dir",
             "rename_file",
@@ -5355,6 +5080,8 @@ mod tests {
             "which_scoped",
             "status_with",
             "check_targets",
+            "file_issue",
+            "search_issues",
         ] {
             assert!(!calls(action), "main.rs calls {action} outside authz.rs");
         }
@@ -13220,7 +12947,7 @@ nodes:
 
             // Configured.
             let g = infra_issue::fake::FakeGitea::start().await;
-            server.infra_issues = Some(Arc::new(g.infra()));
+            server.infra_issues = Some(Arc::new(authz::GatedInfraIssues::new(g.infra())));
             assert_eq!(infra_tools(&server, &operator).len(), 2);
             let seen = server.tools_for(&grant(file_only.clone()));
             assert_eq!(
@@ -13310,7 +13037,9 @@ nodes:
             );
 
             // A rejected Gitea token: the typed `gitea` envelope.
-            server.infra_issues = Some(Arc::new(g.infra_with_token("wrong")));
+            server.infra_issues = Some(Arc::new(authz::GatedInfraIssues::new(
+                g.infra_with_token("wrong"),
+            )));
             let out = settled(server.infra_issue_search(infra_search("disk"))).await;
             assert_eq!(out["error"], "gitea", "{out}");
             assert_eq!(out["kind"], "unauthorized");

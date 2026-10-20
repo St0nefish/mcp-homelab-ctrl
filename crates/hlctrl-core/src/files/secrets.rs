@@ -501,6 +501,28 @@ pub struct SecretWritten {
     pub warnings: Vec<AttrWarning>,
 }
 
+impl SecretWritten {
+    /// The changelog subject of the write: the secret's path, with `(key K)`
+    /// for one env-file key. Never the reference it came from nor the value.
+    pub fn changelog_subject(&self) -> String {
+        match &self.result.key {
+            Some(key) => format!("{} (key {key})", self.result.path),
+            None => self.result.path.clone(),
+        }
+    }
+
+    /// The response of `secret.set`, for the MCP tool and the CLI alike: the
+    /// result, `attr_warnings`, `snapshot` and the `changelog` outcome.
+    pub fn to_value(&self, changelog: serde_json::Value) -> serde_json::Value {
+        let mut value =
+            serde_json::to_value(&self.result).unwrap_or_else(|_| serde_json::json!({}));
+        value["attr_warnings"] = crate::files::change::attr_warnings_value(&self.warnings);
+        value["snapshot"] = serde_json::json!(self.snapshot);
+        value["changelog"] = changelog;
+        value
+    }
+}
+
 /// Write a secret from an `op://` reference, without the plaintext passing
 /// through the caller.
 ///

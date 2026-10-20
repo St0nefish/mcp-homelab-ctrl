@@ -12,7 +12,8 @@ shell-based `homelab-admin` repo.
   JSON-RPC ops. Spec: `docs/decisions/node-privileged-helper.md`. `hlctrl-core`
   depends on its lib, which owns `line` and the path newtypes.
 - `crates/hlctrl-core` (lib) — shared logic: inventory, SSH dispatch, service
-  discovery, compose-file reads, changelog, the helper client (`priv_client`),
+  discovery, compose-file reads, changelog, the infra-issue Gitea client
+  (`infra_issue`, shared by the MCP tools and the CLI), the helper client (`priv_client`),
   and the filesystem layer (`fs`: path guard, ZFS/btrfs handles, dataset
   destroy).
 - `crates/hlctrl-compose` (lib) — parallel compose engine on top of
@@ -24,7 +25,7 @@ shell-based `homelab-admin` repo.
 - `crates/hlctrl-tui` (lib) — ratatui TUI driven by `hlctrl-compose`'s
   `RunEvent` stream.
 - `crates/hlctrl-cli` (bin `hlctrl`) — thin CLI over the libraries above.
-  Compose surface: `hlctrl compose <up|down|pull|restart|stop|rebuild|rm|rmi|check>`,
+  Compose surface: `hlctrl compose <up|down|pull|start|restart|stop|rebuild|rm|rmi|check>`,
   with single-service / `--node` / `--all-nodes` targeting and
   TUI (default) / `--json` (NDJSON) / `--no-tui` rendering. `hlctrl privileges
   --check [--node X | --all-nodes]` calls `meta.hello` on each node's helper and

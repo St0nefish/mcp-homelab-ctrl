@@ -287,7 +287,8 @@ What the container holds (the standing credentials of §6.5):
   token** (`HOMELAB_MCP_GITEA_TOKEN`) that files issues and labels in one
   configured repository (`HOMELAB_MCP_INFRA_ISSUE_REPO` on
   `HOMELAB_MCP_GITEA_URL`) and reads back-links only in that repository and
-  those of `HOMELAB_MCP_INFRA_ISSUE_BACKLINK_REPOS` (TOOLS.md §Configuration);
+  those of `HOMELAB_MCP_INFRA_ISSUE_BACKLINK_REPOS` (TOOLS.md §Configuration;
+  the CLI's `infra-issue-file` / `infra-issue-search` read the same variables);
 - **policy:** the per-op `require_reason` table has built-in defaults
   (`crates/hlctrl-mcp/src/policy.rs`) but is operator-configurable via
   `server.toml` in the config clone, with global and per-project
@@ -477,7 +478,7 @@ hlctrl compose <op> [<SERVICE> | --node <NODE> | --all-nodes]
               [--json | --no-tui]
 ```
 
-- **Operations (`op`):** `up | down | pull | restart | stop | rebuild | rm | rmi | check`
+- **Operations (`op`):** `up | down | pull | start | restart | stop | rebuild | rm | rmi | check`
 - **Target selection (exactly one):** named `<SERVICE>` (resolved via `which`),
   `--node <NODE>` (all projects on that node), `--all-nodes` (all enabled nodes
   with a `docker_root`). `--include`/`--exclude` glob filters apply on top.
