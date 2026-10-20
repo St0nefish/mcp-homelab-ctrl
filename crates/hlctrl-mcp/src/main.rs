@@ -227,7 +227,9 @@ struct HomelabServer {
     /// The compose project this server itself runs in, from
     /// `HLCTRL_MCP_SELF_PROJECT` / `HLCTRL_MCP_SELF_NODE`. Compose operations
     /// resolving to it are refused (`self_target`): recreating or stopping the
-    /// container would kill the process carrying out the operation.
+    /// container would kill the process carrying out the operation. So is
+    /// `homelab_docker_exec` into one of its containers: the command would run
+    /// with this server's credentials and secrets.
     ///
     /// `None` when unconfigured, which disables the guard.
     self_identity: Option<SelfIdentity>,
@@ -1249,9 +1251,13 @@ struct DockerImagePruneParams {
     reason: Option<String>,
 }
 
+/// Unknown fields are refused, not ignored: a caller passing `env`, `stdin`,
+/// `tty` or `privileged` must learn that the call does not do what it asked.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct DockerExecParams {
-    /// Service name, resolved to one container as in homelab_logs.
+    /// Service name, matched exactly (a project, service or container name,
+    /// never a substring) and resolved to one running container.
     service: String,
     /// Needed only when the service exists on more than one node (optional).
     #[serde(default)]
@@ -1285,8 +1291,10 @@ use hlctrl_core::node_ops::exec_cut_argv;
 use hlctrl_core::node_ops::{EXEC_ARGV_RECORD_MAX, EXEC_KILLED_NOTE, exec_may_have_run};
 
 /// `argv` as an exec's audit row records it: the array itself when its
-/// JSON fits `EXEC_ARGV_RECORD_MAX`, else that JSON text cut there (as
-/// `exec_changelog_argv`). The flag is true when it was cut. An argv may
+/// JSON fits `EXEC_ARGV_RECORD_MAX`, else that JSON text cut there
+/// (`exec_cut_argv`). The flag is true when it was cut. The audit row is
+/// local to this server; the git-tracked changelog entry names the program
+/// only (`node_ops::exec_changelog_program`). An argv may
 /// be 64 × 4 KiB; uncut it would push the row past the audit log's target
 /// limit, which keeps only a prefix and drops the outcome fields.
 fn exec_recorded_argv(argv: &[&str]) -> (Value, bool) {
@@ -2946,9 +2954,11 @@ impl HomelabServer {
         name = "homelab_docker_exec",
         description = "Run a command inside one container (`docker exec`, no TTY, no stdin) \
                        through the node helper. `argv` is an array, never a shell string: for \
-                       a pipeline pass [\"sh\", \"-c\", \"...\"]. `service` is resolved to one \
-                       container as in homelab_logs. Requires a reason, auto-logged as a \
-                       changelog entry. Returns exit_code, stdout, stderr, timed_out, \
+                       a pipeline pass [\"sh\", \"-c\", \"...\"]. `service` is matched exactly \
+                       (never a substring) to one compose service, then to its one running \
+                       container; a stopped service is not_found. Unknown arguments are refused. Requires \
+                       a reason, auto-logged as a changelog entry naming the container and \
+                       the program (argv[0]) only. Returns exit_code, stdout, stderr, timed_out, \
                        truncated and duration_ms; a non-zero exit is a result, not an error. \
                        The run is killed at timeout_secs (default 60) or once stdout and \
                        stderr together pass max_output_bytes (default 1 MiB); after a kill \
@@ -2972,7 +2982,7 @@ impl HomelabServer {
                 p.max_output_bytes,
             )?;
             let (inv, container) = self
-                .container_target(&principal, OP, &p.service, p.node.as_deref())
+                .exec_target(&principal, OP, &p.service, p.node.as_deref())
                 .await?;
             self.enforce_policy(OP, Some(&container.0.project), p.reason.as_deref())?;
             // The run, its changelog entry (also for a failed call that may
@@ -4610,11 +4620,13 @@ async fn main() -> anyhow::Result<()> {
         Some(id) => info!(
             project = %id.project,
             node = %id.node,
-            "compose operations on this server's own project will be refused"
+            "compose operations and docker exec on this server's own project will be refused"
         ),
         None => warn!(
             "HLCTRL_MCP_SELF_PROJECT and HLCTRL_MCP_SELF_NODE are not set — the server \
-             will not refuse compose operations on its own project"
+             will not refuse compose operations on its own project, nor homelab_docker_exec \
+             into its own containers (a command there runs with this server's credentials \
+             and secrets)"
         ),
     }
 
@@ -12393,6 +12405,82 @@ nodes:
             assert!(execs(&h).is_empty(), "{:?}", h.methods());
         }
 
+        /// The name is matched exactly for an operator too: a substring of a
+        /// running container's name (one `homelab_logs` resolves for an
+        /// operator) is `not_found`, and nothing runs.
+        #[tokio::test]
+        async fn exec_matches_the_name_exactly_for_an_operator() {
+            let (_d, server, h) = exec_server(b"", b"", exited(0));
+            let Json(logs_out) = server.homelab_logs(logs("authelia-whoa")).await;
+            assert!(logs_out.0.get("error").is_none(), "{}", logs_out.0);
+            for service in ["authelia-whoa", "uthelia", "img"] {
+                let Json(out) = server.homelab_docker_exec(exec(service, &["id"])).await;
+                assert_eq!(out.0["error"], "not_found", "{service}: {}", out.0);
+            }
+            assert!(execs(&h).is_empty(), "{:?}", h.methods());
+        }
+
+        /// Only a running container is a candidate: a stopped container of
+        /// the same service neither makes the name ambiguous nor is chosen,
+        /// and a name whose every container is stopped is `not_found`.
+        #[tokio::test]
+        async fn exec_resolves_running_containers_only() {
+            let (_d, server, h) = exec_server(b"", b"", exited(0));
+            let mut rows = authelia_rows("/srv/docker");
+            let mut old = rows[0].clone();
+            old.name = "authelia-old".into();
+            old.state = "exited".into();
+            rows.push(old);
+            for r in rows.iter_mut().filter(|r| r.name == "authelia-whoami") {
+                r.state = "exited".into();
+            }
+            h.on::<DockerPs, _>(move |p| {
+                Ok(rows
+                    .iter()
+                    .filter(|r| match &p.filter {
+                        PsFilter::All => true,
+                        PsFilter::Project(n) => r.project.as_deref() == Some(n.as_str()),
+                        PsFilter::Service(n) => r.service.as_deref() == Some(n.as_str()),
+                        PsFilter::Name(n) => r.name == n.as_str(),
+                    })
+                    .cloned()
+                    .collect())
+            });
+            let Json(out) = server.homelab_docker_exec(exec("authelia", &["id"])).await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
+            assert_eq!(execs(&h), [json!(["authelia", ["id"]])]);
+
+            let Json(out) = server.homelab_docker_exec(exec("whoami", &["id"])).await;
+            assert_eq!(out.0["error"], "not_found", "{}", out.0);
+            assert!(
+                out.0["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("no running container")),
+                "{}",
+                out.0
+            );
+            assert_eq!(execs(&h).len(), 1, "{:?}", h.methods());
+        }
+
+        /// An argument the tool does not take is refused when the call is
+        /// decoded, never silently ignored.
+        #[test]
+        fn exec_params_refuse_unknown_fields() {
+            let base = json!({"service": "authelia", "argv": ["id"], "reason": "r"});
+            assert!(serde_json::from_value::<DockerExecParams>(base.clone()).is_ok());
+            for (k, v) in [
+                ("env", json!({"A": "b"})),
+                ("stdin", json!("data")),
+                ("tty", json!(true)),
+                ("privileged", json!(true)),
+            ] {
+                let mut p = base.clone();
+                p[k] = v;
+                let e = serde_json::from_value::<DockerExecParams>(p).unwrap_err();
+                assert!(e.to_string().contains("unknown field"), "{k}: {e}");
+            }
+        }
+
         /// A run the helper killed is a result: the flag says why, and the
         /// note says the command may still be running in the container.
         #[tokio::test]
@@ -12619,6 +12707,67 @@ nodes:
             .await;
             assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
             assert_eq!(execs(&h).len(), 3);
+        }
+
+        /// A grant's scope is decided on the container the name resolves
+        /// to: a stopped replica of the service and the project's other
+        /// services, all out of scope, do not refuse a container rule on the
+        /// resolved one. A running out-of-scope replica of the same service
+        /// makes the name ambiguous, which reaches the grant as the uniform
+        /// refusal and never names that replica; naming the replica is
+        /// refused too. An ambiguity whose every match is in scope is
+        /// returned as it is.
+        #[tokio::test]
+        async fn exec_grant_scope_is_decided_on_the_resolved_container() {
+            let (_d, server, h) = exec_server(b"", b"", exited(0));
+            let set_rows = |replica_state: &'static str| {
+                let mut rows = authelia_rows("/srv/docker");
+                let mut replica = rows[0].clone();
+                replica.name = "authelia-2".into();
+                replica.state = replica_state.into();
+                rows.push(replica);
+                h.on::<DockerPs, _>(move |p| {
+                    Ok(rows
+                        .iter()
+                        .filter(|r| match &p.filter {
+                            PsFilter::All => true,
+                            PsFilter::Project(n) => r.project.as_deref() == Some(n.as_str()),
+                            PsFilter::Service(n) => r.service.as_deref() == Some(n.as_str()),
+                            PsFilter::Name(n) => r.name == n.as_str(),
+                        })
+                        .cloned()
+                        .collect())
+                });
+            };
+            let mine = grant(container_rule(&["docker.exec"], &["authelia"]));
+            let call = |service: &'static str, who: Principal| {
+                let server = server.clone();
+                async move {
+                    let Json(out) =
+                        principal::scope(who, server.homelab_docker_exec(exec(service, &["id"])))
+                            .await;
+                    out.0
+                }
+            };
+
+            set_rows("exited");
+            let out = call("authelia", mine.clone()).await;
+            assert_eq!(out["container"], "authelia", "{out}");
+            assert_eq!(execs(&h), [json!(["authelia", ["id"]])]);
+
+            set_rows("running");
+            for named in ["authelia", "authelia-2"] {
+                let out = call(named, mine.clone()).await;
+                assert_eq!(out["error"], "forbidden_by_grant", "{named}: {out}");
+                assert!(!out.to_string().contains("authelia-2"), "{named}: {out}");
+            }
+            let both = grant(container_rule(
+                &["docker.exec"],
+                &["authelia", "authelia-2"],
+            ));
+            let out = call("authelia", both).await;
+            assert_eq!(out["error"], "ambiguous", "{out}");
+            assert_eq!(execs(&h).len(), 1, "{:?}", h.methods());
         }
 
         /// A container rule lets a lifecycle call act on its container's

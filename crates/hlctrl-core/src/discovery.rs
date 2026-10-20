@@ -714,6 +714,116 @@ pub fn resolve_container(
     })
 }
 
+/// The `state` docker reports for a running container.
+pub const STATE_RUNNING: &str = "running";
+
+/// Resolve [`NameMatch::Exact`] `which` matches to the one **running**
+/// container a `docker exec` runs in.
+///
+/// The name is resolved to one compose service first, stopped containers
+/// included, and only then to that service's running container, so a
+/// stopped container is never exchanged for a running sibling of another
+/// service:
+///
+/// - Matches on another node than `node` (when given), and container-less
+///   ones (a project that never ran), are dropped.
+/// - The candidates are the matches whose service label or container name
+///   equals `query`; when there are none (the query named only a project),
+///   every match.
+/// - Candidates of more than one service (by node, project and service) →
+///   `Err(HlError::Ambiguous)`, whether or not they run.
+/// - Of that one service's candidates, only those whose `state` is
+///   [`STATE_RUNNING`] count: none → `Err(HlError::NotFound)`; more than one
+///   (a scaled service) → `Err(HlError::Ambiguous)`. A stopped container of
+///   the same service, such as a stale replica, is never a reason for either.
+///
+/// Every not-found answer, whether nothing matched or what matched is
+/// stopped, reads `'<query>' matches no running container`.
+pub fn resolve_exec_container(
+    matches: Vec<ServiceMatch>,
+    node: Option<&str>,
+    query: &str,
+) -> Result<ServiceMatch> {
+    let not_running = || HlError::NotFound {
+        data: Default::default(),
+        message: format!("'{query}' matches no running container"),
+    };
+    let present: Vec<ServiceMatch> = matches
+        .into_iter()
+        .filter(|m| !m.container.is_empty() && node.is_none_or(|n| m.node == n))
+        .collect();
+    let named = |m: &ServiceMatch| m.service == query || m.container == query;
+    let candidates: Vec<ServiceMatch> = if present.iter().any(named) {
+        present.into_iter().filter(named).collect()
+    } else {
+        present
+    };
+    let Some(first) = candidates.first() else {
+        return Err(not_running());
+    };
+    let same_service = |a: &ServiceMatch, b: &ServiceMatch| {
+        (&a.node, &a.project, &a.service) == (&b.node, &b.project, &b.service)
+    };
+    if !candidates.iter().all(|m| same_service(m, first)) {
+        let message = format!(
+            "'{query}' names containers of more than one service; specify one by its service \
+             or container name, and its node"
+        );
+        return Err(ambiguous_exec(message, &candidates));
+    }
+    let mut running: Vec<ServiceMatch> = candidates
+        .into_iter()
+        .filter(|m| m.state == STATE_RUNNING)
+        .collect();
+    match running.len() {
+        0 => Err(not_running()),
+        1 => Ok(running.remove(0)),
+        n => {
+            let message = format!(
+                "'{query}' matched {n} running containers of one service; specify one by its \
+                 container name"
+            );
+            Err(ambiguous_exec(message, &running))
+        }
+    }
+}
+
+fn ambiguous_exec(message: String, matches: &[ServiceMatch]) -> HlError {
+    HlError::Ambiguous {
+        message,
+        candidates: matches
+            .iter()
+            .map(|m| {
+                serde_json::json!({
+                    "node": m.node,
+                    "service": m.service,
+                    "container": m.container,
+                    "state": m.state,
+                })
+            })
+            .collect(),
+    }
+}
+
+/// The one running container `service` names (on `node`) for a `docker
+/// exec`: [`NameMatch::Exact`] discovery whoever calls, then
+/// [`resolve_exec_container`]. The CLI's path; the MCP server discovers
+/// within a grant's scope, also exactly, and resolves the same way.
+///
+/// # Errors
+///
+/// As [`which_with`] and [`resolve_exec_container`].
+pub async fn exec_container(
+    runner: &dyn SshRunner,
+    inv: &Inventory,
+    cfg: &Config,
+    service: &str,
+    node: Option<&str>,
+) -> Result<ServiceMatch> {
+    let w = which_with(runner, inv, cfg, service, node, NameMatch::Exact).await?;
+    resolve_exec_container(w.matches, node, service)
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -1905,6 +2015,183 @@ nodes:
             Err(HlError::Ambiguous { candidates, .. }) => assert_eq!(candidates.len(), 3),
             other => panic!("expected HlError::Ambiguous; got: {other:?}"),
         }
+    }
+
+    /// A stopped sibling is no candidate: it neither makes the name
+    /// ambiguous nor is chosen; with no running match the name is not found,
+    /// and a never-started project is no container at all.
+    #[test]
+    fn resolve_exec_container_keeps_running_containers_only() {
+        let path = "/data/docker/app/compose.yaml";
+        let stopped = |mut m: ServiceMatch| {
+            m.state = "exited".to_string();
+            m
+        };
+        let up = make_match_full("nodeA", "app", "app", "app-1", path);
+        let down = stopped(make_match_full("nodeA", "app", "app", "app-old", path));
+        let m = resolve_exec_container(vec![down.clone(), up.clone()], None, "app").unwrap();
+        assert_eq!(m.container, "app-1");
+        // Without the running filter the same matches are ambiguous.
+        assert!(matches!(
+            resolve_container(vec![down.clone(), up], None, "app"),
+            Err(HlError::Ambiguous { .. })
+        ));
+
+        let mut absent = make_match_full("nodeA", "app", "app", "", path);
+        absent.state = STATE_ABSENT.to_string();
+        for matches in [vec![down.clone()], vec![absent], vec![]] {
+            match resolve_exec_container(matches, None, "app") {
+                Err(HlError::NotFound { message, .. }) => {
+                    assert!(
+                        message.contains("matches no running container"),
+                        "{message}"
+                    )
+                }
+                other => panic!("expected not_found; got {other:?}"),
+            }
+        }
+        // A node filter applies before the running filter decides.
+        let other = make_match_full("nodeB", "app", "app", "app-b", path);
+        assert!(matches!(
+            resolve_exec_container(vec![other], Some("nodeA"), "app"),
+            Err(HlError::NotFound { .. })
+        ));
+    }
+
+    /// The name picks the service before the running filter picks the
+    /// container: a stopped service is not found, never swapped for a
+    /// running sibling; a project's name with services of more than one kind
+    /// is ambiguous whatever runs; a scaled service's running replicas are
+    /// ambiguous until one is named by its container.
+    #[test]
+    fn resolve_exec_container_never_swaps_a_stopped_service_for_a_sibling() {
+        let path = "/data/docker/app/compose.yaml";
+        let stopped = |mut m: ServiceMatch| {
+            m.state = "exited".to_string();
+            m
+        };
+        let app = stopped(make_match_full("nodeA", "app", "app", "app-app-1", path));
+        let db = make_match_full("nodeA", "app", "db", "app-db-1", path);
+        let both = vec![app.clone(), db.clone()];
+
+        // The project label matched both; `app` names the stopped service.
+        match resolve_exec_container(both.clone(), None, "app") {
+            Err(HlError::NotFound { message, .. }) => {
+                assert!(
+                    message.contains("matches no running container"),
+                    "{message}"
+                )
+            }
+            other => panic!("expected not_found; got {other:?}"),
+        }
+        // `db` names the running one.
+        assert_eq!(
+            resolve_exec_container(both, None, "db").unwrap().container,
+            "app-db-1"
+        );
+
+        // A project query naming no service: one service up and one down is
+        // still two services.
+        let web = stopped(make_match_full(
+            "nodeA",
+            "stack",
+            "web",
+            "stack-web-1",
+            path,
+        ));
+        let cache = make_match_full("nodeA", "stack", "cache", "stack-cache-1", path);
+        assert!(matches!(
+            resolve_exec_container(vec![web, cache.clone()], None, "stack"),
+            Err(HlError::Ambiguous { .. })
+        ));
+        // A project query whose containers are all of one service resolves
+        // to its running container, past a stale stopped one.
+        let stale = stopped(make_match_full(
+            "nodeA",
+            "stack",
+            "cache",
+            "stack-cache-0",
+            path,
+        ));
+        assert_eq!(
+            resolve_exec_container(vec![stale, cache], None, "stack")
+                .unwrap()
+                .container,
+            "stack-cache-1"
+        );
+
+        // A stale stopped container of the named service does not make the
+        // running one ambiguous, in either order.
+        let up = make_match_full("nodeA", "app", "app", "app-app-2", path);
+        for m in [vec![app.clone(), up.clone()], vec![up.clone(), app.clone()]] {
+            assert_eq!(
+                resolve_exec_container(m, None, "app").unwrap().container,
+                "app-app-2"
+            );
+        }
+
+        // Two running replicas: ambiguous by the service, resolved by the
+        // container's own name.
+        let up3 = make_match_full("nodeA", "app", "app", "app-app-3", path);
+        let replicas = vec![up.clone(), up3];
+        assert!(matches!(
+            resolve_exec_container(replicas.clone(), None, "app"),
+            Err(HlError::Ambiguous { .. })
+        ));
+        assert_eq!(
+            resolve_exec_container(replicas, None, "app-app-3")
+                .unwrap()
+                .container,
+            "app-app-3"
+        );
+
+        // The same service on two nodes, one stopped: ambiguous until the
+        // node is given.
+        let other = stopped(make_match_full("nodeB", "app", "app", "app-app-1", path));
+        assert!(matches!(
+            resolve_exec_container(vec![up.clone(), other.clone()], None, "app"),
+            Err(HlError::Ambiguous { .. })
+        ));
+        assert!(matches!(
+            resolve_exec_container(vec![up, other], Some("nodeB"), "app"),
+            Err(HlError::NotFound { .. })
+        ));
+    }
+
+    /// Running containers of two services are ambiguous.
+    #[test]
+    fn resolve_exec_container_two_running_are_ambiguous() {
+        let path = "/data/docker/monitoring/compose.yaml";
+        let matches = vec![
+            make_match_full("nodeA", "monitoring", "loki", "loki-1", path),
+            make_match_full("nodeA", "monitoring", "grafana", "grafana", path),
+        ];
+        assert!(matches!(
+            resolve_exec_container(matches, None, "monitoring"),
+            Err(HlError::Ambiguous { .. })
+        ));
+    }
+
+    /// `exec_container` matches exactly, whoever calls: a substring of a
+    /// running container's name finds nothing, and no `all` listing is asked.
+    #[tokio::test]
+    async fn exec_container_never_matches_substrings() {
+        let a = ps_helper(|f| match f {
+            PsFilter::All => vec![row("jellyfin", "img", "", "jellyfin", "jellyfin", &[])],
+            _ => vec![],
+        });
+        let runner = Nodes::new()
+            .up("nodea.host", a.clone())
+            .up("nodeb.host", empty());
+        let err = exec_container(&runner, &test_inv(), &test_cfg(), "jelly", None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, HlError::NotFound { .. }), "{err:?}");
+        assert!(
+            a.calls_of(Method::DockerPs)
+                .iter()
+                .all(|c| c.params["filter"] != serde_json::json!("all")),
+        );
     }
 
     #[test]

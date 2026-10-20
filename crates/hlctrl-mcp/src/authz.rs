@@ -58,7 +58,7 @@ use hlctrl_core::changelog::{
     ChangelogAddParams, ChangelogFilter, changelog_add, changelog_list, changelog_show,
 };
 use hlctrl_core::compose_read;
-use hlctrl_core::discovery::{self, StatusScope};
+use hlctrl_core::discovery::{self, NameMatch, StatusScope};
 use hlctrl_core::files::apply::FileEdit;
 use hlctrl_core::files::attrs::AttrRequest;
 use hlctrl_core::files::change::{AttrsChange, FileChange, change_attrs, edit_file, write_whole};
@@ -593,6 +593,19 @@ impl HomelabServer {
         service: &str,
         node: Option<&str>,
     ) -> Result<(Inventory, Vec<ServiceMatch>), HlError> {
+        self.discover_with(principal, op, service, node, principal.name_match())
+            .await
+    }
+
+    /// [`Self::discover`] matching the name as `mode` says, whoever calls.
+    async fn discover_with(
+        &self,
+        principal: &Principal,
+        op: &'static str,
+        service: &str,
+        node: Option<&str>,
+        mode: NameMatch,
+    ) -> Result<(Inventory, Vec<ServiceMatch>), HlError> {
         let named = json!({"kind": "service", "service": service, "node": node});
         let scope: Option<BTreeSet<String>> = match principal {
             Principal::Operator { .. } => None,
@@ -616,7 +629,7 @@ impl HomelabServer {
             &self.cfg,
             service,
             node,
-            principal.name_match(),
+            mode,
             &|n| scope.as_ref().is_none_or(|s| s.contains(n)),
         )
         .await;
@@ -735,6 +748,61 @@ impl HomelabServer {
             &named,
             discovery::resolve_container(matches, node, service),
         )?;
+        Ok((inv, self.authorize(principal, op, Container(m))?))
+    }
+
+    /// Resolve `service` to the one running container a `docker exec` runs
+    /// in, and authorize it. The name is matched exactly for every principal
+    /// (never a substring, an operator's included) and resolved over every
+    /// match on the grant's nodes ([`discovery::resolve_exec_container`]):
+    /// to one service, then to that service's running container.
+    ///
+    /// For a grant, only the container the name resolves to must be in
+    /// scope, so a container the resolution passes over (a stopped replica
+    /// of the service, a project sibling the query did not name) never
+    /// refuses the call. A resolved container out of scope is refused. A
+    /// failed resolution reaches a grant as the uniform refusal, except an
+    /// ambiguity every candidate of which is in scope, which is returned as
+    /// it is: an ambiguity never names a container outside the grant's
+    /// scope.
+    pub(crate) async fn exec_target(
+        &self,
+        principal: &Principal,
+        op: &'static str,
+        service: &str,
+        node: Option<&str>,
+    ) -> Result<(Inventory, Authorized<Container>), HlError> {
+        let named = json!({"kind": "service", "service": service, "node": node});
+        let (inv, matches) = self
+            .discover_with(principal, op, service, node, NameMatch::Exact)
+            .await?;
+        let in_scope = |m: &ServiceMatch| permits(principal, op, &container_of(m));
+        let m = match discovery::resolve_exec_container(matches.clone(), node, service) {
+            Ok(m) => {
+                let one = std::slice::from_ref(&m);
+                self.require_in_scope(principal, op, &named, one, in_scope, container_of)?;
+                m
+            }
+            Err(HlError::Ambiguous {
+                message,
+                candidates,
+            }) => {
+                // The matches the ambiguity names (a container name is
+                // unique on its node).
+                let named_by = |m: &&ServiceMatch| {
+                    candidates.iter().any(|c| {
+                        c["node"] == m.node.as_str() && c["container"] == m.container.as_str()
+                    })
+                };
+                let listed: Vec<ServiceMatch> = matches.iter().filter(named_by).cloned().collect();
+                self.require_in_scope(principal, op, &named, &listed, in_scope, container_of)?;
+                return Err(HlError::Ambiguous {
+                    message,
+                    candidates,
+                });
+            }
+            Err(e) => return self.conceal(principal, op, &named, Err(e)),
+        };
         Ok((inv, self.authorize(principal, op, Container(m))?))
     }
 

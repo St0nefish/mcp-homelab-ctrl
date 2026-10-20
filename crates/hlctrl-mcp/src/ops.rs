@@ -32,6 +32,10 @@
 //! list its ops, and covers only calls naming its container's service.
 //! A rule may list a tool's op only if its target can cover one of the
 //! tool's kinds ([`crate::grants::GrantSpec::new`] refuses anything else).
+//! A tool whose [`ToolOps::node_rule`] is false is further refused on a
+//! `node` rule: `homelab_docker_exec`, whose op runs an arbitrary command,
+//! is granted only on a container or a project, never on every container
+//! of a node.
 //!
 //! An ungrantable op is reserved to operator principals: secret writes, and
 //! (as `grants.rs` also refuses whole categories) the administration of
@@ -83,6 +87,9 @@ pub struct ToolOps {
     /// Served only when the state directory is configured: the tool reads or
     /// writes the state database.
     pub needs_store: bool,
+    /// Whether a `node` rule may list these ops. `false` restricts a grant
+    /// to the narrower targets the tool's kinds name.
+    pub node_rule: bool,
 }
 
 const fn entry(
@@ -101,6 +108,7 @@ const fn entry(
         infra_issue: false,
         grant_only: false,
         needs_store: false,
+        node_rule: true,
     }
 }
 
@@ -115,6 +123,7 @@ const fn admin(tool: &'static str, ops: &'static [&'static str]) -> ToolOps {
         infra_issue: false,
         grant_only: false,
         needs_store: true,
+        node_rule: true,
     }
 }
 
@@ -129,6 +138,7 @@ const fn infra(tool: &'static str, ops: &'static [&'static str]) -> ToolOps {
         infra_issue: true,
         grant_only: false,
         needs_store: false,
+        node_rule: true,
     }
 }
 
@@ -144,6 +154,15 @@ const fn own_grant(tool: &'static str, ops: &'static [&'static str]) -> ToolOps 
         infra_issue: false,
         grant_only: true,
         needs_store: true,
+        node_rule: true,
+    }
+}
+
+/// `e`, whose ops a `node` rule may not list.
+const fn no_node_rule(e: ToolOps) -> ToolOps {
+    ToolOps {
+        node_rule: false,
+        ..e
     }
 }
 
@@ -267,11 +286,11 @@ pub const TOOL_OPS: &[ToolOps] = &[
         true,
     ),
     // A command in one container: a container rule covers its container, a
-    // project rule every container of its project.
-    also(
+    // project rule every container of its project. Never a node rule.
+    no_node_rule(also(
         entry("homelab_docker_exec", &["docker.exec"], Container, true),
         Project,
-    ),
+    )),
     entry("homelab_lock_status", &["lock.status"], Node, true),
     // Changelog.
     entry("homelab_changelog_list", &["changelog.list"], Global, true),
@@ -484,8 +503,8 @@ mod tests {
         assert!(!grant_sees("homelab_compose", &project));
     }
 
-    /// `docker.exec` may be granted on a container, a project or a node
-    /// rule, and on nothing that cannot cover a container.
+    /// `docker.exec` may be granted on a container or a project rule only:
+    /// a node rule is refused, as is anything that cannot cover a container.
     #[test]
     fn docker_exec_is_grantable_on_containers_and_projects() {
         let spec = |target: serde_json::Value| {
@@ -496,11 +515,18 @@ mod tests {
         for target in [
             serde_json::json!({"kind": "container", "node": "alpha", "container": "authelia"}),
             serde_json::json!({"kind": "project", "node": "alpha", "project": "authelia"}),
-            serde_json::json!({"kind": "node", "node": "alpha"}),
         ] {
             let s = spec(target.clone()).unwrap_or_else(|e| panic!("{target}: {e}"));
             assert!(grant_sees("homelab_docker_exec", &s), "{target}");
         }
+        let node = spec(serde_json::json!({"kind": "node", "node": "alpha"})).unwrap_err();
+        assert!(
+            node.to_string().contains("docker.exec")
+                && node
+                    .to_string()
+                    .contains("a container or a compose project"),
+            "{node}"
+        );
         for target in [
             serde_json::json!({"kind": "global"}),
             serde_json::json!({"kind": "dataset", "node": "alpha", "prefix": "scratch/x"}),
@@ -510,7 +536,18 @@ mod tests {
         let e = for_tool("homelab_docker_exec").expect("entry");
         assert_eq!(e.target, TargetKind::Container);
         assert_eq!(e.also, Some(TargetKind::Project));
-        assert!(e.grantable && !e.admin);
+        assert!(e.grantable && !e.admin && !e.node_rule);
+    }
+
+    /// `homelab_docker_exec` is the one tool a node rule may not carry.
+    #[test]
+    fn only_docker_exec_refuses_a_node_rule() {
+        let refused: Vec<&str> = TOOL_OPS
+            .iter()
+            .filter(|e| !e.node_rule)
+            .map(|e| e.tool)
+            .collect();
+        assert_eq!(refused, ["homelab_docker_exec"]);
     }
 
     /// Every dataset and snapshot op resolves to a dataset, so a `dataset`

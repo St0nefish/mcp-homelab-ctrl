@@ -298,8 +298,8 @@ supplies typed params. The helper never runs an arbitrary command on the
 **host**: there is no "run this command on the node" op, and none may be added.
 The one carve-out is container exec (`docker.exec`), which runs a
 caller-supplied argv *inside a container the helper resolved*. The container is
-a lookup key, resolved by the controller (`discovery::which`) to the name of a
-container it enumerated, and the helper is sent that name (which it resolves to
+a lookup key, resolved by the controller (`discovery::exec_container`, exact name,
+running containers only) to the name of a container it enumerated, and the helper is sent that name (which it resolves to
 the id), never the caller's string; the command is an
 argv array only (no shell string); and no TTY, `--privileged`, detach or
 environment flag is representable. An op's destructive variants are separate
