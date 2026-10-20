@@ -1,6 +1,6 @@
 //! The node-helper commands that change or inspect what is under a service's
 //! directory, a ZFS dataset, docker's images or the helper's locks:
-//! `file-remove`, `dir-remove`, `file-rename`, `dataset-create`,
+//! `file-remove`, `dir-create`, `dir-remove`, `file-rename`, `dataset-create`,
 //! `dataset-set`, `dataset-inherit`, `dataset-share`, `dataset-rollback`,
 //! `snapshot-destroy`, `docker-image-ls`, `docker-df`, `docker-image-prune`
 //! and `lock-status`.
@@ -33,6 +33,7 @@ use hlctrl_core::HlError;
 use hlctrl_core::config::Config;
 use hlctrl_core::error::envelope;
 use hlctrl_core::files::apply::{HolderTool, write_holder};
+use hlctrl_core::files::attrs::AttrRequest;
 use hlctrl_core::files::remove as file_remove;
 use hlctrl_core::files::target::{FileSelector, ResolvedFile, resolve_file};
 use hlctrl_core::fs::guard::Operation;
@@ -69,6 +70,32 @@ pub enum NodeCmd {
         /// Skip the typed-path confirmation.
         #[arg(long, short = 'y')]
         yes: bool,
+    },
+
+    /// Create a directory under a service's directory; its parent must exist.
+    ///
+    /// Takes the project lock and a `pre-` snapshot first, as a write does. A
+    /// directory that already exists is left untouched (`created: false`).
+    #[command(name = "dir-create")]
+    DirCreate {
+        /// Service name.
+        service: String,
+        /// Limit to a single node.
+        #[arg(long)]
+        node: Option<String>,
+        /// Directory to create, relative to the service directory.
+        #[arg(long)]
+        path: String,
+        /// Owner: a user name or a numeric uid [default: the parent's].
+        #[arg(long)]
+        owner: Option<String>,
+        /// Group: a group name or a numeric gid [default: the parent's].
+        #[arg(long)]
+        group: Option<String>,
+        /// Mode, three or four octal digits, at most 2777 [default: from the
+        /// parent's].
+        #[arg(long)]
+        mode: Option<String>,
     },
 
     /// Remove an EMPTY directory under a service's directory. IRREVERSIBLE
@@ -338,6 +365,31 @@ pub async fn execute(
             Ok(change_value(
                 &resolved.node,
                 json!({"path": resolved.path}),
+                &change,
+            ))
+        }
+
+        NodeCmd::DirCreate {
+            service,
+            node,
+            path,
+            owner,
+            group,
+            mode,
+        } => {
+            let attrs = AttrRequest::parse(owner.as_deref(), group.as_deref(), mode.as_deref())?;
+            let resolved = file_target(env, &service, node.as_deref(), &path).await?;
+            let entry = env
+                .inv
+                .get(&resolved.node)
+                .ok_or_else(|| anyhow!("node {} left the inventory", resolved.node))?;
+            let holder = write_holder(HolderTool::Cli, "dir.create", None);
+            let (change, created) =
+                file_remove::create_dir(env.runner.as_ref(), entry, &resolved, &attrs, holder)
+                    .await?;
+            Ok(change_value(
+                &resolved.node,
+                json!({"path": resolved.path, "created": created}),
                 &change,
             ))
         }
@@ -683,6 +735,16 @@ mod tests {
                 "ab",
             ],
             &["dir-remove", "myapp", "--path", "d", "-y"],
+            &[
+                "dir-create",
+                "myapp",
+                "--path",
+                "d",
+                "--mode",
+                "0750",
+                "--owner",
+                "app",
+            ],
             &[
                 "file-rename",
                 "myapp",
@@ -1291,6 +1353,46 @@ mod tests {
         .await
         .unwrap_err();
         assert!(matches!(hl(&e), HlError::Locked { .. }), "{e:?}");
+    }
+
+    #[tokio::test]
+    async fn dir_create_sends_the_attrs_and_reports_created() {
+        use hlctrl_core::priv_client::proto::fs_ops::{DirCreate, DirCreateResult};
+        let (h, inv) = file_helper();
+        h.on::<DirCreate, _>(|p| {
+            assert_eq!(p.path.rel.as_str(), "myapp/build");
+            assert!(!p.parents);
+            assert_eq!(p.mode.map(|m| m.bits()), Some(0o750));
+            Ok(DirCreateResult {
+                created: vec![p.path.rel.clone()],
+                before: None,
+                after: Some(stat()),
+            })
+        });
+        let out = run_file_cmd(
+            &h,
+            &inv,
+            &["dir-create", "myapp", "--path", "build", "--mode", "0750"],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["created"], true);
+        assert!(out["after"].is_object());
+        assert_eq!(h.sessions().len(), 1);
+
+        // A bad mode is refused before the node is asked for anything.
+        let (h, inv) = file_helper();
+        let e = run_file_cmd(
+            &h,
+            &inv,
+            &["dir-create", "myapp", "--path", "build", "--mode", "9999"],
+            &never_asked,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(hl(&e), HlError::InvalidInput { .. }), "{e:?}");
+        assert!(h.sessions().is_empty());
     }
 
     #[tokio::test]
