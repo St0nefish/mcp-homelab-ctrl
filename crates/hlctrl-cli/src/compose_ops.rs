@@ -64,6 +64,24 @@ pub fn op_to_cmd(op: ComposeOp) -> Option<ComposeCmd> {
     }
 }
 
+/// The operation's name as the changelog records it (the MCP tool's
+/// `operation` spelling). Spelled out, not derived from `Debug`, so a renamed
+/// variant cannot change what is written.
+pub fn op_name(op: ComposeOp) -> &'static str {
+    match op {
+        ComposeOp::Up => "up",
+        ComposeOp::Down => "down",
+        ComposeOp::Pull => "pull",
+        ComposeOp::Start => "start",
+        ComposeOp::Restart => "restart",
+        ComposeOp::Stop => "stop",
+        ComposeOp::Rebuild => "rebuild",
+        ComposeOp::Rm => "rm",
+        ComposeOp::Rmi => "rmi",
+        ComposeOp::Check => "check",
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Target selection
 // ---------------------------------------------------------------------------

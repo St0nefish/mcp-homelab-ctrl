@@ -475,13 +475,16 @@ The CLI binary exposes a `compose` subcommand backed by `hlctrl-compose`:
 hlctrl compose <op> [<SERVICE> | --node <NODE> | --all-nodes]
               [--include <glob>]... [--exclude <glob>]...
               [--concurrency <N>] [--node-concurrency <N>]
-              [--json | --no-tui]
+              [--json | --no-tui] [--reason <TEXT>]
 ```
 
 - **Operations (`op`):** `up | down | pull | start | restart | stop | rebuild | rm | rmi | check`
 - **Target selection (exactly one):** named `<SERVICE>` (resolved via `which`),
   `--node <NODE>` (all projects on that node), `--all-nodes` (all enabled nodes
   with a `docker_root`). `--include`/`--exclude` glob filters apply on top.
+- **Changelog:** `--reason` writes one changelog entry per project that
+  succeeded (as `homelab_compose`), after the run in every rendering; a failed
+  entry warns on stderr and never changes the exit status. `check` ignores it.
 - **Concurrency:** `--concurrency` (global cap, default 4) and
   `--node-concurrency` (per-node cap, default 2). The scheduler always acquires
   the global semaphore before the per-node one.

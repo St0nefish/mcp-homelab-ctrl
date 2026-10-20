@@ -2138,7 +2138,7 @@ emitted.
   preflight printed ahead of the confirmation does too, so stdout stays a single
   document: the preflight (with `node`, and `unresolved`: the blockers, in the shape of
   `blockers`, that the requested remediation flags leave) under `--dry-run`, otherwise the outcome
-  (with `node`, and no `changelog`: the CLI writes no entry). A destroy that
+  (with `node` and `changelog`, the entry of `--reason`; `--dry-run` writes none). A destroy that
   fails prints `{ "error": "<message>", "completed_steps": [...] }` — plus
   `blockers` for the two refusals that carry them — and exits 1; `error` is the
   message text, not a code. Failures before the destroy starts (target
@@ -2535,19 +2535,35 @@ changes (`dataset-set`, `dataset-inherit`), `docker-exec` (retype the resolved c
 and `secret-set` (retype the secret's `--name`) need the target retyped, or `--yes`;
 with no terminal and no `--yes` they refuse. With `-o json` a failure is printed
 on stdout as the tool error envelope (`error`, and for a helper error `kind`,
-`code` and `data`), and the command exits non-zero. Only `file-edit`,
-`file-write`, `file-attrs`, `snapshot-create` and `secret-set` take `--reason`
-and write a changelog entry (the tool's, when it is given), and `docker-exec`
-requires `--reason` and always writes one; the other commands write none
-(`infra-issue-file` and `infra-issue-search` touch no node and no changelog,
-only Gitea). `snapshot-list` takes `--recursive` and prints every descendant (the
+`code` and `data`), and the command exits non-zero. Every command that
+changes something takes `--reason` (`file-edit`, `file-write`, `file-attrs`,
+`file-remove`, `dir-create`, `dir-remove`, `file-rename`, `secret-set`,
+`dataset-create`, `dataset-set`, `dataset-inherit`, `dataset-share`,
+`dataset-rollback`, `dataset-destroy`, `snapshot-create`, `snapshot-destroy`,
+`docker-image-prune` and `hlctrl compose`) and, when it is given, writes the
+changelog entry the tool of the same name writes (same area, op, node and
+subject), only after the change succeeded; the result carries it as
+`changelog`. Without it no entry is written (`changelog` is
+`{"logged": false, "reason": "no reason"}`), `dir-create` of a directory that
+already existed writes none (`changelog` is `null`), and a changelog failure
+never fails the change. The file commands and `dataset-destroy` also hold their
+lock under the reason. `docker-exec` requires `--reason` and always writes one.
+The read-only commands, `infra-issue-file` and `infra-issue-search` (Gitea
+only), `hlctrl changelog add`, `state`, `config` and `compose check` take
+none. `snapshot-list` takes `--recursive` and prints every descendant (the
 CLI has no grant to narrow it); `secret-set` takes `--op-ref`, `--name`,
 `--key`, `--transform none|argon2id`, `--owner` and `--group`, resolves the
 reference with the same `HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN[_FILE]` and
 `HOMELAB_MCP_OP_TIMEOUT_SECS` environment the server reads, and without a token
 fails `secret_backend_unavailable` before touching a node; neither the
 reference nor the value is printed or recorded. `hlctrl compose <op> <service> --services a,b` limits the
-operation to those services, as `homelab_compose`'s `services`. The SSH user is
+operation to those services, as `homelab_compose`'s `services`.
+`hlctrl compose <op> ... --reason R` writes one entry per project the
+operation succeeded on (tags `docker` and the operation, node of that project,
+summary `R`, as `homelab_compose` does), after the run and in every output
+mode; a failed project gets none, and an entry that cannot be written is a
+warning on stderr (stdout stays clean NDJSON under `--json`) that does not
+change the exit status. `check` ignores `--reason`. The SSH user is
 `HL_SSH_USER`, default `hlctrl`.
 
 ---
