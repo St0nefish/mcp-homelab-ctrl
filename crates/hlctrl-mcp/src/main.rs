@@ -1294,6 +1294,23 @@ struct DatasetRollbackParams {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct SnapshotCreateParams {
+    /// ZFS dataset to snapshot, e.g. `tank/app`; not a pool root. Wildcards
+    /// are rejected.
+    dataset: String,
+    /// What the snapshot is for: the middle of `pre-<slug>-<timestamp>`.
+    /// `[A-Za-z0-9_.-]`, 1 to 64 bytes, no leading `-`; anything else is
+    /// rejected, not altered.
+    slug: String,
+    /// Node hosting the pool. When omitted, resolved from the pool.
+    #[serde(default)]
+    node: Option<String>,
+    /// Why — recorded in the changelog when supplied.
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct SnapshotDestroyParams {
     /// The `pre-*` snapshot to destroy, `pool/dataset@pre-...`. Wildcards are
     /// rejected.
@@ -2876,6 +2893,38 @@ impl HomelabServer {
             let out = self.dataset_rollback_of(&auth, p.destroy_later).await?;
             let changelog = self
                 .log_change("zfs", OP, &auth.node, &auth.snapshot.to_string(), &p.reason)
+                .await;
+            Ok(node_body(&auth.node, &out, Some(changelog)))
+        }
+        .await;
+        reply(result)
+    }
+
+    #[tool(
+        name = "homelab_snapshot_create",
+        description = "Take a ZFS snapshot of one dataset (`zfs snapshot`, never `-r`). It is \
+                       named `pre-<slug>-<UTC timestamp>` by the node, so it is a rollback \
+                       point for homelab_dataset_rollback and removable with \
+                       homelab_snapshot_destroy; no other name can be given. A pool root is \
+                       `invalid_input`. A second snapshot with the same slug in the same \
+                       second is refused (`conflict`). Returns the snapshot's full name."
+    )]
+    async fn homelab_snapshot_create(
+        &self,
+        Parameters(p): Parameters<SnapshotCreateParams>,
+    ) -> Json<ToolOutput> {
+        const OP: &str = "snapshot.create";
+        let result = async {
+            self.enforce_policy(OP, None, p.reason.as_deref())?;
+            let dataset = zfs_mutate::parse_dataset(&p.dataset)?;
+            let slug = zfs_mutate::parse_slug(&p.slug)?;
+            let principal = Self::caller()?;
+            let auth = self
+                .dataset_target(&principal, OP, &dataset.to_string(), p.node.as_deref())
+                .await?;
+            let out = self.snapshot_create_of(&auth, &slug).await?;
+            let changelog = self
+                .log_change("zfs", OP, &auth.node, &out.snapshot.to_string(), &p.reason)
                 .await;
             Ok(node_body(&auth.node, &out, Some(changelog)))
         }
@@ -9899,6 +9948,111 @@ nodes:
             assert_eq!(out.0["error"], "locked", "{:?}", out.0);
         }
 
+        fn snapshot_create_params(dataset: &str, slug: &str) -> SnapshotCreateParams {
+            SnapshotCreateParams {
+                dataset: dataset.into(),
+                slug: slug.into(),
+                node: None,
+                reason: None,
+            }
+        }
+
+        /// A helper that names the snapshot the way the real one does.
+        fn snapshot_create_node() -> FakeHelper {
+            use hlctrl_priv::proto::zfs_ops::{SnapshotName, ZfsSnapshot, ZfsSnapshotResult};
+            let h = app_node(&["pool/*"]);
+            h.on::<ZfsSnapshot, _>(|p| {
+                Ok(ZfsSnapshotResult {
+                    snapshot: SnapshotName::parse(&format!(
+                        "{}@pre-{}-20260101T000000",
+                        p.dataset,
+                        p.slug.as_str()
+                    ))
+                    .unwrap(),
+                })
+            });
+            h
+        }
+
+        #[tokio::test]
+        async fn snapshot_create_names_the_snapshot_pre_slug_timestamp() {
+            let h = snapshot_create_node();
+            let (_dir, server) = zfs_server(&h);
+            let mut p = snapshot_create_params("pool/app", "before-upgrade");
+            p.reason = Some("about to upgrade".into());
+            let Json(out) = server.homelab_snapshot_create(Parameters(p)).await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_eq!(out.0["node"], "charlie");
+            assert_eq!(
+                out.0["snapshot"],
+                "pool/app@pre-before-upgrade-20260101T000000"
+            );
+            // The test state root is not a git checkout, so the entry cannot
+            // land; what matters is that it was attempted.
+            assert!(out.0["changelog"].get("logged").is_some(), "{:?}", out.0);
+            assert_eq!(h.calls_of(Method::ZfsSnapshot).len(), 1);
+            let Json(out) = server
+                .homelab_snapshot_create(Parameters(snapshot_create_params("pool/app", "x")))
+                .await;
+            assert_eq!(
+                out.0["changelog"],
+                json!({"logged": false, "reason": "no reason"})
+            );
+        }
+
+        #[tokio::test]
+        async fn snapshot_create_refuses_a_bad_slug_and_wildcards() {
+            let h = snapshot_create_node();
+            let (_dir, server) = zfs_server(&h);
+            for (dataset, slug) in [
+                ("pool/app", ""),
+                ("pool/app", "-x"),
+                ("pool/app", "a b"),
+                ("pool/app", "a/b"),
+                ("pool/app", ".."),
+                ("pool/*", "x"),
+            ] {
+                let Json(out) = server
+                    .homelab_snapshot_create(Parameters(snapshot_create_params(dataset, slug)))
+                    .await;
+                assert_eq!(
+                    out.0["error"], "invalid_input",
+                    "{dataset} {slug:?}: {:?}",
+                    out.0
+                );
+            }
+            assert!(h.calls().is_empty(), "{:?}", h.methods());
+        }
+
+        #[tokio::test]
+        async fn snapshot_create_refuses_a_pool_root_after_authorizing_it() {
+            use hlctrl_priv::proto::Method;
+            let h = snapshot_create_node();
+            let (_dir, server) = zfs_server(&h);
+            let Json(out) = server
+                .homelab_snapshot_create(Parameters(snapshot_create_params("pool", "x")))
+                .await;
+            assert_eq!(out.0["error"], "invalid_input", "{:?}", out.0);
+            assert!(h.calls_of(Method::ZfsSnapshot).is_empty());
+        }
+
+        #[tokio::test]
+        async fn snapshot_create_surfaces_the_helpers_refusals() {
+            use hlctrl_priv::proto::zfs_ops::ZfsSnapshot;
+            let h = snapshot_create_node();
+            h.on::<ZfsSnapshot, _>(|_| {
+                Err(HelperError::new(ErrorKind::Conflict, "snapshot exists")
+                    .with("reason", "exists"))
+            });
+            let (_dir, server) = zfs_server(&h);
+            let Json(out) = server
+                .homelab_snapshot_create(Parameters(snapshot_create_params("pool/app", "x")))
+                .await;
+            assert_eq!(out.0["error"], "helper", "{:?}", out.0);
+            assert_eq!(out.0["kind"], "conflict");
+            assert_eq!(out.0["data"]["reason"], "exists");
+        }
+
         #[tokio::test]
         async fn snapshot_destroy_is_pre_only_and_surfaces_held() {
             let h = app_node(&["pool/*"]);
@@ -13412,6 +13566,7 @@ nodes:
                     json!({"dataset": "scratch/test/x", "node": "nodeA"})
                 }
                 "homelab_snapshot_list" => ds_with(json!({"recursive": true})),
+                "homelab_snapshot_create" => ds_with(json!({"slug": "x"})),
                 "homelab_dataset_destroy" | "homelab_dataset_share" => ds.clone(),
                 "homelab_dataset_create" => ds.clone(),
                 "homelab_dataset_set" => ds_with(json!({"prop": "atime", "value": "off"})),
@@ -13468,6 +13623,7 @@ nodes:
                 "homelab_dataset_share" => server.homelab_dataset_share(p(args)).await,
                 "homelab_dataset_rollback" => server.homelab_dataset_rollback(p(args)).await,
                 "homelab_snapshot_list" => server.homelab_snapshot_list(p(args)).await,
+                "homelab_snapshot_create" => server.homelab_snapshot_create(p(args)).await,
                 "homelab_snapshot_destroy" => server.homelab_snapshot_destroy(p(args)).await,
                 "homelab_docker_image_ls" => server.homelab_docker_image_ls(p(args)).await,
                 "homelab_docker_df" => server.homelab_docker_df(p(args)).await,
@@ -14504,6 +14660,49 @@ nodes:
             assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
             assert!(out.0.get("target").is_none(), "{}", out.0);
             assert_eq!(h.calls_of(Method::ZfsDestroySnapshot).len(), 1);
+        }
+
+        /// A snapshot create is scoped by its dataset.
+        #[tokio::test]
+        async fn a_snapshot_create_is_scoped_by_its_dataset() {
+            use hlctrl_priv::proto::zfs_ops::{SnapshotName, ZfsSnapshot, ZfsSnapshotResult};
+            let (_d, server, h) = devbox_node();
+            h.on::<ZfsSnapshot, _>(|p| {
+                Ok(ZfsSnapshotResult {
+                    snapshot: SnapshotName::parse(&format!(
+                        "{}@pre-{}-20260101T000000",
+                        p.dataset,
+                        p.slug.as_str()
+                    ))
+                    .unwrap(),
+                })
+            });
+            let create = |dataset: &str| {
+                Parameters(SnapshotCreateParams {
+                    dataset: dataset.into(),
+                    slug: "x".into(),
+                    node: None,
+                    reason: None,
+                })
+            };
+            let Json(out) = principal::scope(
+                grant(devbox_a(&["snapshot.create"])),
+                server.homelab_snapshot_create(create("scratch/test/devbox-a/data")),
+            )
+            .await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
+            assert_eq!(
+                out.0["snapshot"],
+                "scratch/test/devbox-a/data@pre-x-20260101T000000"
+            );
+            let Json(out) = principal::scope(
+                grant(devbox_a(&["snapshot.create"])),
+                server.homelab_snapshot_create(create("scratch/test/devbox-a2")),
+            )
+            .await;
+            assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
+            assert!(out.0.get("target").is_none(), "{}", out.0);
+            assert_eq!(h.calls_of(Method::ZfsSnapshot).len(), 1);
         }
 
         /// A grant lists the snapshots of the datasets its prefix covers, and

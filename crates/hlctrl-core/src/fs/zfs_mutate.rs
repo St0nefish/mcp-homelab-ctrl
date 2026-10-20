@@ -1,4 +1,4 @@
-//! The dataset-changing ops the helper serves besides snapshot and destroy:
+//! The dataset-changing ops the helper serves besides destroy: `zfs.snapshot`,
 //! `zfs.create`, `zfs.set`, `zfs.inherit`, `zfs.share`, `zfs.rollback` and
 //! `zfs.destroy_snapshot`.
 //!
@@ -15,17 +15,20 @@
 
 use std::collections::BTreeMap;
 
+use hlctrl_priv::proto::types::PreOpSlug as ProtoSlug;
 use hlctrl_priv::proto::zfs_ops::{
     Dataset, DatasetParams, MountpointPath, PropChangeResult, SetProp, SnapshotName,
     SnapshotParams, ZfsCreate, ZfsCreateParams, ZfsCreateResult, ZfsDestroySnapshot, ZfsInherit,
     ZfsInheritParams, ZfsRollback, ZfsRollbackParams, ZfsRollbackResult, ZfsSet, ZfsSetParams,
-    ZfsShare, ZfsShareResult, ZfsSnapshots, ZfsSnapshotsParams,
+    ZfsShare, ZfsShareResult, ZfsSnapshot, ZfsSnapshotParams, ZfsSnapshotResult, ZfsSnapshots,
+    ZfsSnapshotsParams,
 };
 
 use hlctrl_priv::proto::{ErrorKind, HelperError};
 
 use crate::error::{HlError, Result};
 use crate::files::attrs::AttrRequest;
+use crate::fs::preop::PreOpSlug;
 use crate::fs::resolve::reject_wildcard;
 use crate::fs::zfs::ZfsManager;
 use crate::priv_client::map_helper_error;
@@ -55,6 +58,18 @@ pub fn parse_dataset(dataset: &str) -> Result<Dataset> {
 pub fn parse_snapshot(snapshot: &str) -> Result<SnapshotName> {
     reject_wildcard("snapshot", snapshot)?;
     SnapshotName::parse(snapshot).map_err(|e| invalid(e.to_string()))
+}
+
+/// The slug of a snapshot to take, from a caller: the middle of
+/// `pre-<slug>-<timestamp>`, in the character set [`PreOpSlug`] allows.
+///
+/// # Errors
+///
+/// [`HlError::InvalidInput`]; a bad slug is rejected, never altered.
+pub fn parse_slug(slug: &str) -> Result<ProtoSlug> {
+    PreOpSlug::parse(slug)
+        .and_then(|s| s.to_proto())
+        .map_err(|e| invalid(e.to_string()))
 }
 
 /// A settable property with its value checked: the helper's own rule for
@@ -143,6 +158,27 @@ impl ZfsManager {
     /// dataset that exists.
     pub async fn create_dataset(&self, req: &CreateRequest) -> Result<ZfsCreateResult> {
         self.client().call::<ZfsCreate>(req.params()).await
+    }
+
+    /// Take a `pre-<slug>-<timestamp>` snapshot of one dataset
+    /// (`zfs.snapshot`), non-recursive. The helper names it and takes the
+    /// dataset's lock.
+    ///
+    /// # Errors
+    ///
+    /// As [`create_dataset`](Self::create_dataset); a second snapshot with the
+    /// same slug in the same second is `conflict`.
+    pub async fn create_snapshot(
+        &self,
+        dataset: &Dataset,
+        slug: &ProtoSlug,
+    ) -> Result<ZfsSnapshotResult> {
+        self.client()
+            .call::<ZfsSnapshot>(&ZfsSnapshotParams {
+                dataset: dataset.clone(),
+                slug: slug.clone(),
+            })
+            .await
     }
 
     /// Set one property (`zfs.set`); the result carries it before and after.
@@ -447,6 +483,44 @@ mod tests {
         h.on::<ZfsCreate, _>(|_| Err(HelperError::new(ErrorKind::Conflict, "exists")));
         let e = manager(&h).create_dataset(&req).await.unwrap_err();
         assert!(matches!(e, HlError::Helper { .. }), "{e:?}");
+    }
+
+    #[tokio::test]
+    async fn create_snapshot_sends_the_dataset_and_slug_and_keeps_a_conflict() {
+        let h = FakeHelper::new();
+        h.on::<ZfsSnapshot, _>(|p| {
+            assert_eq!(p.dataset.to_string(), "tank/app");
+            assert_eq!(p.slug.as_str(), "before-upgrade");
+            Ok(ZfsSnapshotResult {
+                snapshot: SnapshotName::parse("tank/app@pre-before-upgrade-20260101T000000")
+                    .unwrap(),
+            })
+        });
+        let m = manager(&h);
+        let d = parse_dataset("tank/app").unwrap();
+        let slug = parse_slug("before-upgrade").unwrap();
+        let out = m.create_snapshot(&d, &slug).await.unwrap();
+        assert_eq!(
+            out.snapshot.to_string(),
+            "tank/app@pre-before-upgrade-20260101T000000"
+        );
+
+        h.on::<ZfsSnapshot, _>(|_| {
+            Err(HelperError::new(ErrorKind::Conflict, "snapshot exists").with("reason", "exists"))
+        });
+        let e = m.create_snapshot(&d, &slug).await.unwrap_err();
+        assert!(matches!(e, HlError::Helper { .. }), "{e:?}");
+    }
+
+    #[test]
+    fn slugs_are_rejected_not_sanitized() {
+        assert!(parse_slug("before-upgrade_1.2").is_ok());
+        for bad in ["", "-x", "..", "a b", "a/b", "a@b", "a*", &"x".repeat(65)] {
+            assert!(
+                matches!(parse_slug(bad), Err(HlError::InvalidInput { .. })),
+                "{bad:?}"
+            );
+        }
     }
 
     #[tokio::test]

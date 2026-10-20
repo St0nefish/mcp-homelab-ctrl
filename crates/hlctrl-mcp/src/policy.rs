@@ -73,7 +73,8 @@
 //! - `dataset.destroy` — `homelab_dataset_destroy`. It has no project, so
 //!   only the global `ops` overrides apply.
 //! - `dataset.{create,set,inherit,share,rollback}` — the `homelab_dataset_*`
-//!   tools of those names; `snapshot.destroy` — `homelab_snapshot_destroy`;
+//!   tools of those names; `snapshot.create` — `homelab_snapshot_create`;
+//!   `snapshot.destroy` — `homelab_snapshot_destroy`;
 //!   `docker.image_prune` — `homelab_docker_image_prune`. None has a project.
 //!   (The read tools `docker.image_ls`, `docker.df` and `lock.status` are
 //!   untracked and fall back to the global default.)
@@ -127,7 +128,7 @@
 //! | `dataset.destroy` | `false`          |
 //! | `file.remove`, `dir.remove`, `file.rename` | `false` |
 //! | `dataset.create`, `.set`, `.inherit`, `.share`, `.rollback` | `false` |
-//! | `snapshot.destroy`, `docker.image_prune` | `false` |
+//! | `snapshot.create`, `snapshot.destroy`, `docker.image_prune` | `false` |
 //! | `docker.exec`    | `true`            |
 //! | *(everything else)* | `false`        |
 //!
@@ -534,6 +535,7 @@ const BUILTIN_OPS: &[(&str, bool)] = &[
     ("dataset.inherit", false),
     ("dataset.share", false),
     ("dataset.rollback", false),
+    ("snapshot.create", false),
     ("snapshot.destroy", false),
     ("docker.image_prune", false),
     ("docker.exec", true),

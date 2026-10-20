@@ -1716,6 +1716,27 @@ impl HomelabServer {
         auth.mgr.rollback_to(&auth.snapshot, destroy_later).await
     }
 
+    pub(crate) async fn snapshot_create_of(
+        &self,
+        auth: &Authorized<ZfsDataset>,
+        slug: &hlctrl_core::priv_client::proto::types::PreOpSlug,
+    ) -> Result<hlctrl_core::priv_client::proto::zfs_ops::ZfsSnapshotResult, HlError> {
+        auth.require("snapshot.create")?;
+        // Decided after authorization, so a grant never learns of a pool it
+        // does not cover from this refusal.
+        if auth.name.parent().is_none() {
+            return Err(HlError::InvalidInput {
+                message: format!(
+                    "{} is a pool root; snapshot a dataset beneath it",
+                    auth.name
+                ),
+            });
+        }
+        auth.mgr
+            .create_snapshot(&Dataset::from(auth.name.clone()), slug)
+            .await
+    }
+
     pub(crate) async fn snapshot_destroy_of(
         &self,
         auth: &Authorized<ZfsSnapshot>,

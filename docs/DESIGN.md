@@ -554,6 +554,8 @@ prompt (§6.2):
   never replaced whole.
 - `homelab_dataset_create` / `_set` / `_inherit` / `_share` — dataset changes
   from a closed property set.
+- `homelab_snapshot_create` — a `pre-<slug>-<timestamp>` snapshot of one
+  dataset (non-recursive; not a pool root).
 - `homelab_dataset_rollback` / `homelab_snapshot_destroy` — irreversible,
   `pre-*` snapshots only.
 - `homelab_dataset_destroy` — `zfs destroy -r` of a dataset, its snapshots and
