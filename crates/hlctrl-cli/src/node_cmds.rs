@@ -203,7 +203,8 @@ pub enum NodeCmd {
         /// New group: a group name or a numeric gid.
         #[arg(long)]
         group: Option<String>,
-        /// New mode, three or four octal digits, at most 0777.
+        /// New mode, three or four octal digits, at most 2777 (2 = setgid,
+        /// directories only).
         #[arg(long)]
         mode: Option<String>,
         /// Why; recorded in the changelog.
@@ -605,8 +606,9 @@ pub enum NodeCmd {
     /// the run is killed at `--timeout-secs` (default 60) or once stdout and
     /// stderr together pass `--max-output-bytes` (default 1 MiB), and then the
     /// command may still be running inside the container. `--reason` is
-    /// required and is recorded in the changelog. The service name must be
-    /// retyped to confirm, unless `--yes`.
+    /// required and is recorded in the changelog. The resolved container's
+    /// name (shown on stderr with its node) must be retyped to confirm,
+    /// unless `--yes`.
     #[command(name = "docker-exec")]
     DockerExec {
         /// Service name (resolved to one container as for `logs`).
@@ -1480,9 +1482,12 @@ async fn file_selected(
 
 /// The inventory entry of the node `resolved` is on.
 fn node_entry<'a>(env: &'a Env<'_>, resolved: &ResolvedFile) -> Result<&'a NodeEntry> {
-    env.inv
-        .get(&resolved.node)
-        .ok_or_else(|| anyhow!("node {} left the inventory", resolved.node))
+    env.inv.get(&resolved.node).ok_or_else(|| {
+        HlError::UnknownNode {
+            node: resolved.node.clone(),
+        }
+        .into()
+    })
 }
 
 /// The changelog outcome of a file change: the entry the MCP tools write for
