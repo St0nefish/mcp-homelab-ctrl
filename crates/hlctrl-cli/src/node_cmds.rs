@@ -44,6 +44,7 @@ use clap::Subcommand;
 use serde_json::{Value, json};
 
 use hlctrl_core::HlError;
+use hlctrl_core::changelog::ChangeRecord;
 use hlctrl_core::config::Config;
 use hlctrl_core::discovery::{NameMatch, resolve_target, which};
 use hlctrl_core::error::envelope;
@@ -731,6 +732,26 @@ pub struct Env<'a> {
     /// The Gitea backend of `infra-issue-file` and `infra-issue-search`;
     /// `None` when it is not configured. See [`infra_issues_for`].
     pub infra_issues: Option<Arc<InfraIssues>>,
+    /// The variables whose absence left `infra_issues` `None`, named in the
+    /// `infra_issues_unavailable` error. Empty when unknown.
+    pub infra_missing: Vec<&'static str>,
+}
+
+impl Env<'_> {
+    /// Record a change in the changelog under `reason`
+    /// ([`hlctrl_core::changelog::log_change`]): the state clone, with a
+    /// guard of its own, because the CLI runs no concurrent pull. The
+    /// outcome (`{"logged": ...}`); never fails the change.
+    async fn log(&self, record: ChangeRecord<'_>, reason: Option<&str>) -> Value {
+        hlctrl_core::changelog::log_change(
+            self.cfg,
+            &GitRepo::new(&self.cfg.state_root),
+            &tokio::sync::RwLock::new(()),
+            record,
+            reason,
+        )
+        .await
+    }
 }
 
 /// The infra-issue backend `cmd` needs: the one the environment configures
@@ -743,17 +764,31 @@ pub struct Env<'a> {
 ///
 /// [`hlctrl_core::infra_issue::SetupError`] when a configured value is
 /// invalid or the token's variables are unusable.
-pub fn infra_issues_for(cmd: &NodeCmd) -> Result<Option<Arc<InfraIssues>>> {
+pub fn infra_issues_for(cmd: &NodeCmd) -> Result<InfraSetup> {
     if !matches!(
         cmd,
         NodeCmd::InfraIssueFile { .. } | NodeCmd::InfraIssueSearch { .. }
     ) {
-        return Ok(None);
+        return Ok((None, Vec::new()));
     }
     match InfraIssues::from_env().context("invalid infra-issue configuration")? {
-        Setup::Enabled(infra) => Ok(Some(Arc::new(infra))),
-        Setup::Disabled { .. } => Ok(None),
+        Setup::Enabled(infra) => Ok((Some(Arc::new(infra)), Vec::new())),
+        Setup::Disabled { missing } => Ok((None, missing)),
     }
+}
+
+/// [`infra_issues_for`]'s answer: the backend if configured, else the names
+/// of the variables that are not set.
+pub type InfraSetup = (Option<Arc<InfraIssues>>, Vec<&'static str>);
+
+/// The configured infra-issue backend, or [`InfraError::Unavailable`] naming
+/// the variables that are not set.
+fn infra_backend<'a>(env: &'a Env<'_>) -> Result<&'a InfraIssues, InfraError> {
+    env.infra_issues
+        .as_deref()
+        .ok_or_else(|| InfraError::Unavailable {
+            missing: env.infra_missing.clone(),
+        })
 }
 
 /// Who the CLI records as having filed an issue: `cli:<local user>`, or
@@ -858,6 +893,14 @@ pub async fn execute(
             reason,
         } => {
             let selector = change::file_selector(path, target.map(FileTarget::from))?;
+            // Exactly one of edits or content, decided before any file or
+            // stdin is read (`-` for both would consume stdin twice).
+            // The rule is `change::file_edit`'s, so the refusal is the MCP
+            // tool's; only presence is passed, nothing is read.
+            change::file_edit(
+                edits_file.as_ref().map(|_| Vec::new()),
+                (content.is_some() || content_file.is_some()).then(String::new),
+            )?;
             let content = text_arg("content", content, content_file)?;
             let edits = edits_file.as_deref().map(read_edits).transpose()?;
             let edit = change::file_edit(edits, content)?;
@@ -1090,17 +1133,17 @@ pub async fn execute(
                 secret_set_matched(env.runner.as_ref(), env.inv, env.cfg, matched, req).await?;
             // The changelog records that a secret (or one env-file key) was
             // set, never which reference it came from or what it contained.
-            let changelog = hlctrl_core::changelog::log_change(
-                env.cfg,
-                &GitRepo::new(&env.cfg.state_root),
-                &tokio::sync::RwLock::new(()),
-                "files",
-                "secret.set",
-                &written.result.node,
-                &written.changelog_subject(),
-                reason.as_deref(),
-            )
-            .await;
+            let changelog = env
+                .log(
+                    ChangeRecord {
+                        area: "files",
+                        op: "secret.set",
+                        node: &written.result.node,
+                        subject: &written.changelog_subject(),
+                    },
+                    reason.as_deref(),
+                )
+                .await;
             Ok(written.to_value(changelog))
         }
 
@@ -1129,17 +1172,17 @@ pub async fn execute(
             let (name, mgr, node) =
                 dataset_target(env, &dataset.to_string(), node.as_deref()).await?;
             let out = mgr.create_snapshot(&Dataset::from(name), &slug).await?;
-            let changelog = hlctrl_core::changelog::log_change(
-                env.cfg,
-                &GitRepo::new(&env.cfg.state_root),
-                &tokio::sync::RwLock::new(()),
-                "zfs",
-                "snapshot.create",
-                &node,
-                &out.snapshot.to_string(),
-                reason.as_deref(),
-            )
-            .await;
+            let changelog = env
+                .log(
+                    ChangeRecord {
+                        area: "zfs",
+                        op: "snapshot.create",
+                        node: &node,
+                        subject: &out.snapshot.to_string(),
+                    },
+                    reason.as_deref(),
+                )
+                .await;
             let mut body = with_node(&node, &out);
             body["changelog"] = changelog;
             Ok(body)
@@ -1303,7 +1346,17 @@ pub async fn execute(
                 ContainerRef::parse(&m.container).map_err(|e| HlError::InvalidInput {
                     message: e.to_string(),
                 })?;
-            confirmed(yes, &service, confirm)?;
+            // The name resolved fuzzily, so the operator retypes what it
+            // resolved to, not what they typed; the context says where.
+            if !yes {
+                eprintln!(
+                    "docker-exec on node {} in container {}: {}",
+                    m.node,
+                    m.container,
+                    argv.first().map_or("", String::as_str),
+                );
+            }
+            confirmed(yes, &m.container, confirm)?;
             node_ops::run_recorded_exec(
                 env.cfg,
                 &GitRepo::new(&env.cfg.state_root),
@@ -1348,7 +1401,7 @@ pub async fn execute(
                 repo: backlink_repo,
                 number: backlink_number,
             });
-            let infra = env.infra_issues.as_deref().ok_or(InfraError::Unavailable)?;
+            let infra = infra_backend(env)?;
             let draft = infra.check_file(&InfraIssueFileParams {
                 title,
                 body,
@@ -1368,7 +1421,7 @@ pub async fn execute(
             state,
             limit,
         } => {
-            let infra = env.infra_issues.as_deref().ok_or(InfraError::Unavailable)?;
+            let infra = infra_backend(env)?;
             Ok(infra
                 .search_issues(&InfraIssueSearchParams {
                     query,
@@ -1441,14 +1494,13 @@ async fn log_file_change(
     resolved: &ResolvedFile,
     reason: Option<&str>,
 ) -> Value {
-    hlctrl_core::changelog::log_change(
-        env.cfg,
-        &GitRepo::new(&env.cfg.state_root),
-        &tokio::sync::RwLock::new(()),
-        "files",
-        op,
-        &resolved.node,
-        &resolved.path,
+    env.log(
+        ChangeRecord {
+            area: "files",
+            op,
+            node: &resolved.node,
+            subject: &resolved.path,
+        },
         reason,
     )
     .await
@@ -1855,6 +1907,7 @@ mod tests {
             runner: Arc::new(h.clone()),
             op_resolver: None,
             infra_issues: None,
+            infra_missing: Vec::new(),
         };
         execute(parse(args), &env, confirm).await
     }
@@ -2267,6 +2320,7 @@ mod tests {
             runner: Arc::new(h.clone()),
             op_resolver: None,
             infra_issues: None,
+            infra_missing: Vec::new(),
         };
         execute(parse(args), &env, confirm).await
     }
@@ -2516,6 +2570,41 @@ mod tests {
         .unwrap();
         assert_eq!(out["changelog"]["reason"], "no reason");
         assert_eq!(out["replacements"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn file_edit_with_edits_and_content_is_refused_before_reading_stdin() {
+        let (h, inv, _writes) = content_helper("x\n", true);
+        let sha = sha_of("x\n");
+        // `-` for both would read stdin twice; the pair is refused unread,
+        // with the MCP tool's message.
+        for content_arg in ["--content-file", "--content"] {
+            let e = run_file_cmd(
+                &h,
+                &inv,
+                &[
+                    "file-edit",
+                    "myapp",
+                    "--path",
+                    "a",
+                    "--edits-file",
+                    "-",
+                    content_arg,
+                    "-",
+                    "--read-sha256",
+                    &sha,
+                ],
+                &never_asked,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(hl(&e), HlError::InvalidInput { message }
+                    if message == "supply either edits or content, not both"),
+                "{e:?}"
+            );
+        }
+        assert!(h.sessions().is_empty());
     }
 
     #[tokio::test]
@@ -3112,13 +3201,18 @@ mod tests {
         let e = run_file_cmd(
             &h,
             &inv,
-            &["docker-exec", "myapp", "--reason", "r", "--", "ls"],
+            // Fuzzy: a part of the container's name, not its name.
+            &["docker-exec", "myap", "--reason", "r", "--", "ls"],
             &ask,
         )
         .await
         .unwrap_err();
         assert_eq!(e.to_string(), "declined");
-        assert_eq!(*asked.lock().unwrap(), ["myapp"], "asked for the service");
+        assert_eq!(
+            *asked.lock().unwrap(),
+            ["myapp"],
+            "asked for the resolved container, not the service typed"
+        );
         assert!(h.calls_of(Method::DockerExec).is_empty());
     }
 
@@ -3176,6 +3270,7 @@ mod tests {
             runner: Arc::new(h.clone()),
             op_resolver: resolver,
             infra_issues: None,
+            infra_missing: Vec::new(),
         };
         execute(parse(args), &env, confirm).await
     }
@@ -3469,6 +3564,11 @@ mod tests {
     use hlctrl_core::infra_issue::fake::FakeGitea;
 
     async fn run_infra(infra: Option<InfraIssues>, args: &[&str]) -> Result<Value> {
+        let missing = if infra.is_none() {
+            vec!["HOMELAB_MCP_GITEA_URL", "HOMELAB_MCP_INFRA_ISSUE_REPO"]
+        } else {
+            Vec::new()
+        };
         let inv = inventory();
         let cfg = Config::with_state_root("/nonexistent");
         let env = Env {
@@ -3477,6 +3577,7 @@ mod tests {
             runner: Arc::new(FakeHelper::new()),
             op_resolver: None,
             infra_issues: infra.map(Arc::new),
+            infra_missing: missing,
         };
         execute(parse(args), &env, &never_asked).await
     }
@@ -3704,6 +3805,18 @@ mod tests {
             let e = run_infra(None, args).await.unwrap_err();
             let j = error_json(&e);
             assert_eq!(j["error"], "infra_issues_unavailable", "{j}");
+            assert_eq!(
+                j["missing"],
+                json!(["HOMELAB_MCP_GITEA_URL", "HOMELAB_MCP_INFRA_ISSUE_REPO"]),
+                "{j}"
+            );
+            assert!(
+                j["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("not set: HOMELAB_MCP_GITEA_URL, HOMELAB_MCP_INFRA_ISSUE_REPO"),
+                "{j}"
+            );
             assert!(
                 j["message"]
                     .as_str()
@@ -3716,6 +3829,7 @@ mod tests {
         assert!(
             infra_issues_for(&parse(&["lock-status", "charlie"]))
                 .unwrap()
+                .0
                 .is_none()
         );
     }

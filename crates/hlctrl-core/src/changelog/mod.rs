@@ -341,6 +341,21 @@ async fn land_entry(
 // log_change
 // ---------------------------------------------------------------------------
 
+/// What [`log_change`] records: named fields, because four adjacent string
+/// arguments are easy to swap without the compiler noticing.
+#[derive(Debug, Clone, Copy)]
+pub struct ChangeRecord<'a> {
+    /// The area tag (`files`, `zfs`, `docker`).
+    pub area: &'a str,
+    /// The operation tag (`file.edit`, `snapshot.create`).
+    pub op: &'a str,
+    /// The inventory node the change was made on.
+    pub node: &'a str,
+    /// What changed: a file path, a dataset or snapshot name, a container
+    /// and command.
+    pub subject: &'a str,
+}
+
 /// Record a change to `subject` (a file path, a dataset) on `node` in the
 /// changelog under the `area` and `op` tags, when a reason was given: the
 /// entry both ingress paths write for a tool's `reason`.
@@ -355,19 +370,21 @@ async fn land_entry(
 /// changelog push (see [`changelog_add`]); a caller with no concurrent pull
 /// passes a fresh one. The inventory is loaded under it, so an entry is
 /// validated against the nodes the clone currently lists.
-#[allow(clippy::too_many_arguments)]
 pub async fn log_change(
     cfg: &Config,
     git: &GitRepo,
     guard: &tokio::sync::RwLock<()>,
-    area: &str,
-    op: &str,
-    node: &str,
-    subject: &str,
+    change: ChangeRecord<'_>,
     reason: Option<&str>,
 ) -> serde_json::Value {
     use serde_json::json;
 
+    let ChangeRecord {
+        area,
+        op,
+        node,
+        subject,
+    } = change;
     let Some(reason) = reason.filter(|r| !r.trim().is_empty()) else {
         return json!({"logged": false, "reason": "no reason"});
     };
@@ -656,40 +673,27 @@ mod tests {
 
     // ── log_change ───────────────────────────────────────────────────────────
 
+    const EDIT_RECORD: ChangeRecord<'static> = ChangeRecord {
+        area: "files",
+        op: "file.edit",
+        node: "charlie",
+        subject: "/p",
+    };
+
     #[tokio::test]
     async fn log_change_without_a_reason_logs_nothing_and_a_failure_does_not_raise() {
         let cfg = Config::with_state_root("/nonexistent");
         let git = GitRepo::new(&cfg.state_root);
         let guard = tokio::sync::RwLock::new(());
         for reason in [None, Some(""), Some("  \n")] {
-            let v = log_change(
-                &cfg,
-                &git,
-                &guard,
-                "files",
-                "file.edit",
-                "charlie",
-                "/p",
-                reason,
-            )
-            .await;
+            let v = log_change(&cfg, &git, &guard, EDIT_RECORD, reason).await;
             assert_eq!(
                 v,
                 serde_json::json!({"logged": false, "reason": "no reason"})
             );
         }
         // A reason with nowhere to record it is reported, never an error.
-        let v = log_change(
-            &cfg,
-            &git,
-            &guard,
-            "files",
-            "file.edit",
-            "charlie",
-            "/p",
-            Some("why"),
-        )
-        .await;
+        let v = log_change(&cfg, &git, &guard, EDIT_RECORD, Some("why")).await;
         assert_eq!(v["logged"], false);
         assert!(v.get("error").is_some(), "{v}");
     }

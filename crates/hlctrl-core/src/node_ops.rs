@@ -356,16 +356,35 @@ pub async fn run_recorded_exec(
             if exec_may_have_run(&e) {
                 let subject = format!("{subject} (outcome unknown: the call failed)");
                 crate::changelog::log_change(
-                    cfg, git, guard, "docker", "exec", &m.node, &subject, reason,
+                    cfg,
+                    git,
+                    guard,
+                    crate::changelog::ChangeRecord {
+                        area: "docker",
+                        op: "exec",
+                        node: &m.node,
+                        subject: &subject,
+                    },
+                    reason,
                 )
                 .await;
             }
             return Err(e);
         }
     };
-    let changelog =
-        crate::changelog::log_change(cfg, git, guard, "docker", "exec", &m.node, &subject, reason)
-            .await;
+    let changelog = crate::changelog::log_change(
+        cfg,
+        git,
+        guard,
+        crate::changelog::ChangeRecord {
+            area: "docker",
+            op: "exec",
+            node: &m.node,
+            subject: &subject,
+        },
+        reason,
+    )
+    .await;
     Ok(exec_response_body(m, &out, changelog))
 }
 

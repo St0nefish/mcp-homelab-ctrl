@@ -2451,8 +2451,9 @@ that is. `hlctrl docker-exec` is the CLI counterpart (see *CLI* below).
   command has no TTY, stdin, `--privileged`, detach or environment flag.
   `--reason` is required (clap refuses its absence, and a blank one is
   `reason_required`, before any node is asked) and is the changelog summary. The
-  service name must be retyped to confirm, or `--yes`; with no terminal and no
-  `--yes` it refuses. A command that exits non-zero is a successful call: the
+  resolved container name (printed with its node and the argv's first word on
+  stderr, not the service typed) must be retyped to confirm, or `--yes`; with
+  no terminal and no `--yes` it refuses. A command that exits non-zero is a successful call: the
   JSON carries its `exit_code` and the process exits 0. The self-target refusal
   and the policy engine are the server's; the CLI has neither.
 
@@ -2479,7 +2480,7 @@ lock.
 `lock-status`, `infra-issue-file` and `infra-issue-search` run the same operations with the same argument rules (`hlctrl
 <command> --help`). The irreversible ones (`file-remove`, `dir-remove`,
 `dataset-rollback`, `snapshot-destroy`, `docker-image-prune`), the property
-changes (`dataset-set`, `dataset-inherit`), `docker-exec` (retype the service)
+changes (`dataset-set`, `dataset-inherit`), `docker-exec` (retype the resolved container)
 and `secret-set` (retype the secret's `--name`) need the target retyped, or `--yes`;
 with no terminal and no `--yes` they refuse. With `-o json` a failure is printed
 on stdout as the tool error envelope (`error`, and for a helper error `kind`,
@@ -2686,7 +2687,8 @@ same variables, the same `_FILE` rule and the same validation apply to both:
 All three set: the tools are listed. None set: they are listed to no one,
 and startup says so at `info`. Some but not all: the same, and startup logs
 a warning naming what is missing. The CLI commands answer
-`infra_issues_unavailable` in both cases, and fail with the validation error
+`infra_issues_unavailable` in both cases, naming the unset variables in the
+message (`... ; not set: A, B`) and in a `missing` array, and fail with the validation error
 (not that code) when a value is invalid. A value that is set but invalid (a URL
 outside the form above, a repository part outside 1-100 of `[A-Za-z0-9_.-]`
 or starting with `.` or `-`, a token that is not a valid HTTP header value)

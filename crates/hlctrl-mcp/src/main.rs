@@ -241,7 +241,7 @@ struct HomelabServer {
     /// The Gitea instance, token and repository of the infra-issue tools
     /// (`infra_issue.rs`). `None` when any of them is unconfigured, which
     /// hides those tools from every caller.
-    infra_issues: Option<Arc<infra_issue::InfraIssues>>,
+    infra_issues: Option<Arc<authz::GatedInfraIssues>>,
     /// The live MCP sessions of each grant, notified when the grant's rules
     /// change (`sessions.rs`). Shared by every clone of the server, so the
     /// administration tools on `/mcp` reach the sessions on `/mcp/grant`.
@@ -298,7 +298,7 @@ impl HomelabServer {
         resolver: Option<Arc<OpResolver>>,
         self_identity: Option<SelfIdentity>,
         store: Option<Arc<store::Store>>,
-        infra_issues: Option<Arc<infra_issue::InfraIssues>>,
+        infra_issues: Option<Arc<authz::GatedInfraIssues>>,
     ) -> anyhow::Result<Self> {
         let pool =
             SessionPool::new(cfg.ssh_opts()).context("cannot set up the SSH session pool")?;
@@ -378,10 +378,12 @@ impl HomelabServer {
             &self.cfg,
             &self.state_git(),
             &self.state_guard,
-            area,
-            op,
-            node,
-            subject,
+            hlctrl_core::changelog::ChangeRecord {
+                area,
+                op,
+                node,
+                subject,
+            },
             reason.as_deref(),
         )
         .await
@@ -4606,7 +4608,7 @@ async fn main() -> anyhow::Result<()> {
                     .join(","),
                 "infra-issue tools enabled"
             );
-            Some(Arc::new(infra))
+            Some(Arc::new(authz::GatedInfraIssues::new(infra)))
         }
         infra_issue::Setup::Disabled { missing } if missing.len() == 3 => {
             info!("infra-issue tools disabled: no Gitea repository is configured");
@@ -5078,6 +5080,8 @@ mod tests {
             "which_scoped",
             "status_with",
             "check_targets",
+            "file_issue",
+            "search_issues",
         ] {
             assert!(!calls(action), "main.rs calls {action} outside authz.rs");
         }
@@ -12943,7 +12947,7 @@ nodes:
 
             // Configured.
             let g = infra_issue::fake::FakeGitea::start().await;
-            server.infra_issues = Some(Arc::new(g.infra()));
+            server.infra_issues = Some(Arc::new(authz::GatedInfraIssues::new(g.infra())));
             assert_eq!(infra_tools(&server, &operator).len(), 2);
             let seen = server.tools_for(&grant(file_only.clone()));
             assert_eq!(
@@ -13033,7 +13037,9 @@ nodes:
             );
 
             // A rejected Gitea token: the typed `gitea` envelope.
-            server.infra_issues = Some(Arc::new(g.infra_with_token("wrong")));
+            server.infra_issues = Some(Arc::new(authz::GatedInfraIssues::new(
+                g.infra_with_token("wrong"),
+            )));
             let out = settled(server.infra_issue_search(infra_search("disk"))).await;
             assert_eq!(out["error"], "gitea", "{out}");
             assert_eq!(out["kind"], "unauthorized");

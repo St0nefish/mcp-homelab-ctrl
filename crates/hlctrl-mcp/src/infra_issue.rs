@@ -9,6 +9,7 @@
 //! label to the nodes its rules name, and record the caller's audit name in
 //! the issue.
 
+use crate::authz::GatedInfraIssues;
 pub use hlctrl_core::infra_issue::{
     InfraIssueFileParams, InfraIssueSearchParams, InfraIssues, Setup, SetupError,
 };
@@ -31,10 +32,10 @@ pub const SEARCH_OP: &str = "issue.infra_search";
 const VIA: &str = "hlctrl-mcp";
 
 impl HomelabServer {
-    fn infra(&self) -> Result<&InfraIssues, Value> {
+    fn infra(&self) -> Result<&GatedInfraIssues, Value> {
         self.infra_issues
             .as_deref()
-            .ok_or_else(|| InfraError::Unavailable.envelope())
+            .ok_or_else(|| InfraError::Unavailable { missing: vec![] }.envelope())
     }
 
     pub(crate) async fn infra_issue_file(&self, p: InfraIssueFileParams) -> Result<Value, Value> {
@@ -45,7 +46,6 @@ impl HomelabServer {
             .global(&caller, FILE_OP)
             .and_then(|a| self.enforce_policy(FILE_OP, None, None).map(|()| a))
             .map_err(|e| err_json(&e))?;
-        auth.require(FILE_OP).map_err(|e| err_json(&e))?;
         let infra = self.infra()?;
         let draft = infra.check_file(&p).map_err(|e| e.envelope())?;
         let node = match draft.node() {
@@ -57,7 +57,7 @@ impl HomelabServer {
             None => None,
         };
         infra
-            .file_issue(draft.into_issue(node, caller.audit_name(), VIA))
+            .file(&auth, draft.into_issue(node, caller.audit_name(), VIA))
             .await
             .map_err(|e| e.envelope())
     }
@@ -86,9 +86,8 @@ impl HomelabServer {
             .global(&caller, SEARCH_OP)
             .and_then(|a| self.enforce_policy(SEARCH_OP, None, None).map(|()| a))
             .map_err(|e| err_json(&e))?;
-        auth.require(SEARCH_OP).map_err(|e| err_json(&e))?;
         self.infra()?
-            .search_issues(&p)
+            .search(&auth, &p)
             .await
             .map_err(|e| e.envelope())
     }

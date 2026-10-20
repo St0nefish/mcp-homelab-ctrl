@@ -15,9 +15,9 @@
 //! database takes the witness as a parameter: the wrappers here around
 //! `hlctrl_core`'s node operations, and the mcp-side actions themselves
 //! (`ReportLog::add`). A handler holding no witness has no way to reach
-//! them. The infra-issue actions are `hlctrl_core::infra_issue`'s, shared
-//! with the CLI and so taking no witness: their handlers (`infra_issue.rs`)
-//! obtain it, and check it is for their op, before calling in. A list tool reaches its items through a
+//! them. The infra-issue client is `hlctrl_core::infra_issue`'s, shared
+//! with the CLI and so taking no witness; the server holds it only as a
+//! [`GatedInfraIssues`], whose actions take the witness. A list tool reaches its items through a
 //! [`ListGate`] instead, whose wrappers filter every item through the gate.
 //!
 //! # What a grant learns
@@ -1757,6 +1757,52 @@ impl HomelabServer {
         let inv = Inventory::load(&self.cfg.inventory_path())?;
         let git = self.state_git();
         changelog_add(&self.cfg, &inv, &git, params).await
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Infrastructure issues: the Gitea client, behind the witness
+// ---------------------------------------------------------------------------
+
+/// The shared Gitea client ([`hlctrl_core::infra_issue::InfraIssues`], which
+/// takes no witness because the CLI uses it too) as the server holds it: the
+/// only way to file or search through it is [`Self::file`] or
+/// [`Self::search`], each of which takes the [`Authorized<Global>`] of its own
+/// op. The inner client is private to this module, so a handler has no way
+/// to reach an unauthorized call.
+pub(crate) struct GatedInfraIssues(hlctrl_core::infra_issue::InfraIssues);
+
+impl GatedInfraIssues {
+    pub(crate) fn new(inner: hlctrl_core::infra_issue::InfraIssues) -> Self {
+        Self(inner)
+    }
+
+    /// Validate a filing request; nothing is sent, so it needs no witness.
+    pub(crate) fn check_file(
+        &self,
+        p: &hlctrl_core::infra_issue::InfraIssueFileParams,
+    ) -> Result<hlctrl_core::infra_issue::FileDraft, hlctrl_core::infra_issue::InfraError> {
+        self.0.check_file(p)
+    }
+
+    /// File `issue`, for the caller `auth` authorizes for `issue.infra_file`.
+    pub(crate) async fn file(
+        &self,
+        auth: &Authorized<Global>,
+        issue: hlctrl_core::infra_issue::NewIssue,
+    ) -> Result<Value, hlctrl_core::infra_issue::InfraError> {
+        auth.require(crate::infra_issue::FILE_OP)?;
+        self.0.file_issue(issue).await
+    }
+
+    /// Search, for the caller `auth` authorizes for `issue.infra_search`.
+    pub(crate) async fn search(
+        &self,
+        auth: &Authorized<Global>,
+        p: &hlctrl_core::infra_issue::InfraIssueSearchParams,
+    ) -> Result<Value, hlctrl_core::infra_issue::InfraError> {
+        auth.require(crate::infra_issue::SEARCH_OP)?;
+        self.0.search_issues(p).await
     }
 }
 

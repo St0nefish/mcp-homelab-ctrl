@@ -1139,11 +1139,10 @@ pub struct InfraIssueSearchParams {
 pub enum InfraError {
     /// The tools are not configured ([`Self::envelope`]: the
     /// `infra_issues_unavailable` code).
-    #[error(
-        "infra issues are not configured: set {URL_VAR}, {REPO_VAR} and {TOKEN_VAR} \
-         (or {TOKEN_VAR}_FILE)"
-    )]
-    Unavailable,
+    /// `missing` names the unset variables when the caller knows them
+    /// ([`Setup::Disabled`]), and is empty when it does not.
+    #[error("{}", unavailable_message(missing))]
+    Unavailable { missing: Vec<&'static str> },
     /// A caller value was refused.
     #[error(transparent)]
     Invalid(#[from] InvalidValue),
@@ -1154,6 +1153,20 @@ pub enum InfraError {
     /// A Gitea request failed.
     #[error(transparent)]
     Gitea(#[from] GiteaError),
+}
+
+/// The text of [`InfraError::Unavailable`]: what to set, and which of it is
+/// unset when that is known.
+fn unavailable_message(missing: &[&'static str]) -> String {
+    let mut m = format!(
+        "infra issues are not configured: set {URL_VAR}, {REPO_VAR} and {TOKEN_VAR} \
+         (or {TOKEN_VAR}_FILE)"
+    );
+    if !missing.is_empty() {
+        m.push_str("; not set: ");
+        m.push_str(&missing.join(", "));
+    }
+    m
 }
 
 impl From<FileError> for InfraError {
@@ -1173,10 +1186,16 @@ impl InfraError {
     /// `status`, `response`) and, when Gitea answered, its HTTP `status`.
     pub fn envelope(&self) -> Value {
         match self {
-            InfraError::Unavailable => json!({
-                "error": "infra_issues_unavailable",
-                "message": self.to_string(),
-            }),
+            InfraError::Unavailable { missing } => {
+                let mut j = json!({
+                    "error": "infra_issues_unavailable",
+                    "message": self.to_string(),
+                });
+                if !missing.is_empty() {
+                    j["missing"] = json!(missing);
+                }
+                j
+            }
             InfraError::Invalid(e) => envelope(&HlError::InvalidInput {
                 message: e.to_string(),
             }),
@@ -2163,12 +2182,25 @@ mod tests {
 
     #[test]
     fn errors_become_the_tools_envelopes_at_the_edge() {
-        let j = InfraError::Unavailable.envelope();
+        let j = InfraError::Unavailable { missing: vec![] }.envelope();
         assert_eq!(j["error"], "infra_issues_unavailable");
+        assert!(j.get("missing").is_none(), "{j}");
         let m = j["message"].as_str().unwrap();
         for var in [URL_VAR, REPO_VAR, TOKEN_VAR] {
             assert!(m.contains(var), "{m}");
         }
+        let j = InfraError::Unavailable {
+            missing: vec![URL_VAR, TOKEN_VAR],
+        }
+        .envelope();
+        assert_eq!(j["missing"], json!([URL_VAR, TOKEN_VAR]));
+        assert!(
+            j["message"]
+                .as_str()
+                .unwrap()
+                .ends_with(&format!("not set: {URL_VAR}, {TOKEN_VAR}")),
+            "{j}"
+        );
         let invalid = InfraError::Invalid(invalid("title", "x", "why"));
         assert_eq!(invalid.envelope()["error"], "invalid_input");
         let missing = InfraError::from(FileError::Backlink(HlError::not_found("gone")));

@@ -698,7 +698,7 @@ async fn main() -> Result<()> {
                     return Err(e);
                 }
             };
-            let infra_issues = match node_cmds::infra_issues_for(&cmd) {
+            let (infra_issues, infra_missing) = match node_cmds::infra_issues_for(&cmd) {
                 Ok(i) => i,
                 Err(e) => {
                     if matches!(out, OutputFormat::Json) {
@@ -713,6 +713,7 @@ async fn main() -> Result<()> {
                 runner,
                 op_resolver,
                 infra_issues,
+                infra_missing,
             };
             node_cmds::run(cmd, &env, out).await?;
         }
