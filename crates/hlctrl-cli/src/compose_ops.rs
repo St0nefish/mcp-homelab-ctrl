@@ -37,6 +37,7 @@ pub enum ComposeOp {
     Up,
     Down,
     Pull,
+    Start,
     Restart,
     Stop,
     Rebuild,
@@ -53,6 +54,7 @@ pub fn op_to_cmd(op: ComposeOp) -> Option<ComposeCmd> {
         ComposeOp::Up => Some(ComposeCmd::Up),
         ComposeOp::Down => Some(ComposeCmd::Down),
         ComposeOp::Pull => Some(ComposeCmd::Pull),
+        ComposeOp::Start => Some(ComposeCmd::Start),
         ComposeOp::Restart => Some(ComposeCmd::Restart),
         ComposeOp::Stop => Some(ComposeCmd::Stop),
         ComposeOp::Rebuild => Some(ComposeCmd::Rebuild),
@@ -531,6 +533,11 @@ pub mod tests {
     }
 
     #[test]
+    fn test_op_to_cmd_start() {
+        assert_eq!(op_to_cmd(ComposeOp::Start), Some(ComposeCmd::Start));
+    }
+
+    #[test]
     fn test_op_to_cmd_restart() {
         assert_eq!(op_to_cmd(ComposeOp::Restart), Some(ComposeCmd::Restart));
     }
@@ -598,8 +605,10 @@ pub mod tests {
                 .unwrap()
         };
         let names = || vec!["web".to_string(), "db".to_string()];
-        let sel = svc().with_services(ComposeOp::Restart, names()).unwrap();
-        assert_eq!(sel.services, names());
+        for op in [ComposeOp::Start, ComposeOp::Restart, ComposeOp::Stop] {
+            let sel = svc().with_services(op, names()).unwrap();
+            assert_eq!(sel.services, names(), "{op:?}");
+        }
         assert!(
             svc()
                 .with_services(ComposeOp::Up, vec![])

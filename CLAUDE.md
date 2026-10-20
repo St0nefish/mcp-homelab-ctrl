@@ -24,7 +24,7 @@ shell-based `homelab-admin` repo.
 - `crates/hlctrl-tui` (lib) — ratatui TUI driven by `hlctrl-compose`'s
   `RunEvent` stream.
 - `crates/hlctrl-cli` (bin `hlctrl`) — thin CLI over the libraries above.
-  Compose surface: `hlctrl compose <up|down|pull|restart|stop|rebuild|rm|rmi|check>`,
+  Compose surface: `hlctrl compose <up|down|pull|start|restart|stop|rebuild|rm|rmi|check>`,
   with single-service / `--node` / `--all-nodes` targeting and
   TUI (default) / `--json` (NDJSON) / `--no-tui` rendering. `hlctrl privileges
   --check [--node X | --all-nodes]` calls `meta.hello` on each node's helper and

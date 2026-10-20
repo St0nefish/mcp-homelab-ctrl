@@ -1276,38 +1276,13 @@ struct DockerExecParams {
     reason: Option<String>,
 }
 
-/// What a killed exec leaves behind, said in its response.
-const EXEC_KILLED_NOTE: &str = "the helper killed the `docker exec` client; the command it \
-                                started inside the container may still be running";
-
-/// The argv an exec records, in its changelog entry and its audit row: the
-/// JSON array, cut to this many bytes.
-const EXEC_ARGV_RECORD_MAX: usize = 1024;
-
-/// `argv` as a JSON array, cut at a char boundary to
-/// [`EXEC_ARGV_RECORD_MAX`] bytes with a trailing `…` when longer.
-fn exec_changelog_argv<S: AsRef<str>>(argv: &[S]) -> String {
-    exec_cut_argv(argv).0
-}
-
-/// [`exec_changelog_argv`] and whether it cut the JSON. Cut-ness is decided
-/// against the original length: the cut text plus `…` can itself be exactly
-/// [`EXEC_ARGV_RECORD_MAX`] bytes.
-fn exec_cut_argv<S: AsRef<str>>(argv: &[S]) -> (String, bool) {
-    let s = json!(argv.iter().map(AsRef::as_ref).collect::<Vec<&str>>()).to_string();
-    if s.len() <= EXEC_ARGV_RECORD_MAX {
-        return (s, false);
-    }
-    let mut end = EXEC_ARGV_RECORD_MAX;
-    while !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    (format!("{}…", &s[..end]), true)
-}
+use hlctrl_core::node_ops::exec_cut_argv;
+#[cfg(test)]
+use hlctrl_core::node_ops::{EXEC_ARGV_RECORD_MAX, EXEC_KILLED_NOTE, exec_may_have_run};
 
 /// `argv` as an exec's audit row records it: the array itself when its
-/// JSON fits [`EXEC_ARGV_RECORD_MAX`], else that JSON text cut there (as
-/// [`exec_changelog_argv`]). The flag is true when it was cut. An argv may
+/// JSON fits `EXEC_ARGV_RECORD_MAX`, else that JSON text cut there (as
+/// `exec_changelog_argv`). The flag is true when it was cut. An argv may
 /// be 64 × 4 KiB; uncut it would push the row past the audit log's target
 /// limit, which keeps only a prefix and drops the outcome fields.
 fn exec_recorded_argv(argv: &[&str]) -> (Value, bool) {
@@ -1315,37 +1290,6 @@ fn exec_recorded_argv(argv: &[&str]) -> (Value, bool) {
         (text, true) => (json!(text), true),
         (_, false) => (json!(argv), false),
     }
-}
-
-/// Whether a failed exec may have run its command: false only for a refusal
-/// made before the helper started `docker exec` (bad input, not found,
-/// denied, out of scope, this server's own container, a busy lock, a helper
-/// schema mismatch refused client-side, a node that was never reached).
-/// `Unreachable` counts as run only when `outcome_unknown` says the
-/// connection was lost after the request was sent.
-fn exec_may_have_run(e: &HlError) -> bool {
-    if let HlError::Unreachable {
-        outcome_unknown, ..
-    } = e
-    {
-        return *outcome_unknown;
-    }
-    !matches!(
-        e,
-        HlError::NotFound { .. }
-            | HlError::HelperSchemaMismatch { .. }
-            | HlError::Ambiguous { .. }
-            | HlError::ReasonRequired
-            | HlError::Schema { .. }
-            | HlError::InvalidInput { .. }
-            | HlError::Denied { .. }
-            | HlError::SelfTarget { .. }
-            | HlError::ForbiddenByGrant { .. }
-            | HlError::UnknownNode { .. }
-            | HlError::Locked { .. }
-            | HlError::Busy { .. }
-            | HlError::UnsupportedOperation { .. }
-    )
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -2969,42 +2913,18 @@ impl HomelabServer {
                 .container_target(&principal, OP, &p.service, p.node.as_deref())
                 .await?;
             self.enforce_policy(OP, Some(&container.0.project), p.reason.as_deref())?;
-            let m = &container.0;
-            let subject = format!("{}: {}", m.container, exec_changelog_argv(&p.argv));
-            let out = match self.docker_exec_on(&inv, &container, req).await {
-                Ok(out) => out,
-                Err(e) => {
-                    // The command may have run (the session dropped, the
-                    // helper failed mid-run): record it, outcome unknown.
-                    if exec_may_have_run(&e) {
-                        let subject = format!("{subject} (outcome unknown: the call failed)");
-                        self.log_change("docker", "exec", &m.node, &subject, &p.reason)
-                            .await;
-                    }
-                    return Err(e);
-                }
-            };
-            let changelog = self
-                .log_change("docker", "exec", &m.node, &subject, &p.reason)
-                .await;
-            // Bytes become text here, at the edge, and nowhere below:
-            // invalid UTF-8 is replaced (U+FFFD), nothing is trimmed.
-            let mut body = json!({
-                "node": m.node,
-                "service": m.service,
-                "container": m.container,
-                "exit_code": out.exit_code,
-                "stdout": String::from_utf8_lossy(&out.stdout),
-                "stderr": String::from_utf8_lossy(&out.stderr),
-                "timed_out": out.timed_out,
-                "truncated": out.truncated,
-                "duration_ms": out.duration_ms,
-                "changelog": changelog,
-            });
-            if out.timed_out || out.truncated {
-                body["note"] = json!(EXEC_KILLED_NOTE);
-            }
-            Ok(body)
+            // The run, its changelog entry (also for a failed call that may
+            // have run) and the response body are the CLI's too.
+            node_ops::run_recorded_exec(
+                &self.cfg,
+                &self.state_git(),
+                &self.state_guard,
+                &container.0,
+                &p.argv,
+                p.reason.as_deref(),
+                self.docker_exec_on(&inv, &container, req),
+            )
+            .await
         }
         .await;
         reply(result)

@@ -37,7 +37,7 @@ use serde_json::{Value, json};
 
 use hlctrl_core::HlError;
 use hlctrl_core::config::Config;
-use hlctrl_core::discovery::{resolve_target, which};
+use hlctrl_core::discovery::{NameMatch, resolve_target, which};
 use hlctrl_core::error::envelope;
 use hlctrl_core::files::apply::{HolderTool, write_holder};
 use hlctrl_core::files::attrs::AttrRequest;
@@ -54,7 +54,9 @@ use hlctrl_core::fs::{resolve, zfs_mutate};
 use hlctrl_core::git::GitRepo;
 use hlctrl_core::inventory::{Inventory, NodeEntry};
 use hlctrl_core::line::strip_line_ending;
+use hlctrl_core::logs::resolve_logs_container;
 use hlctrl_core::node_ops;
+use hlctrl_core::priv_client::proto::docker_ops::ContainerRef;
 use hlctrl_core::priv_client::proto::zfs_ops::Dataset;
 use hlctrl_core::resolver::OpRef;
 use hlctrl_core::resolver::op_cli::OpResolver;
@@ -545,6 +547,48 @@ pub enum NodeCmd {
         /// Skip the typed-node confirmation.
         #[arg(long, short = 'y')]
         yes: bool,
+    },
+
+    /// Run a command inside one container (`docker exec`, no TTY, no stdin).
+    /// NOT undoable; the output is not redacted.
+    ///
+    /// The command is the argv after `--`, never a shell string: for a
+    /// pipeline pass `-- sh -c '...'`. `service` is resolved to one container
+    /// as for `logs`. A non-zero exit is a result (`exit_code`), not an error;
+    /// the run is killed at `--timeout-secs` (default 60) or once stdout and
+    /// stderr together pass `--max-output-bytes` (default 1 MiB), and then the
+    /// command may still be running inside the container. `--reason` is
+    /// required and is recorded in the changelog. The service name must be
+    /// retyped to confirm, unless `--yes`.
+    #[command(name = "docker-exec")]
+    DockerExec {
+        /// Service name (resolved to one container as for `logs`).
+        service: String,
+        /// Limit to a single node.
+        #[arg(long)]
+        node: Option<String>,
+        /// User to run as inside the container.
+        #[arg(long)]
+        user: Option<String>,
+        /// Absolute working directory inside the container.
+        #[arg(long)]
+        workdir: Option<String>,
+        /// Kill the run after this many seconds, 1 to 3600 (default 60).
+        #[arg(long)]
+        timeout_secs: Option<u32>,
+        /// Kill the run once stdout and stderr together pass this many bytes,
+        /// 1 to 16777216 (default 1048576).
+        #[arg(long)]
+        max_output_bytes: Option<u32>,
+        /// Why; required, recorded in the changelog.
+        #[arg(long)]
+        reason: String,
+        /// Skip the typed-service confirmation.
+        #[arg(long, short = 'y')]
+        yes: bool,
+        /// The command and its arguments, after `--`.
+        #[arg(last = true, required = true, value_name = "ARGV")]
+        argv: Vec<String>,
     },
 
     /// Show the locks held on a node's helper (read-only).
@@ -1060,6 +1104,63 @@ pub async fn execute(
             Ok(with_node(&node, &out))
         }
 
+        NodeCmd::DockerExec {
+            service,
+            node,
+            user,
+            workdir,
+            timeout_secs,
+            max_output_bytes,
+            reason,
+            yes,
+            argv,
+        } => {
+            // The caller's values first, as the MCP tool does: a bad argv
+            // costs no session.
+            let req = node_ops::exec_request(
+                &argv,
+                user.as_deref(),
+                workdir.as_deref(),
+                timeout_secs,
+                max_output_bytes,
+            )?;
+            if reason.trim().is_empty() {
+                return Err(HlError::ReasonRequired.into());
+            }
+            let m = resolve_logs_container(
+                env.runner.as_ref(),
+                env.inv,
+                env.cfg,
+                &service,
+                node.as_deref(),
+                NameMatch::Fuzzy,
+            )
+            .await?;
+            let container =
+                ContainerRef::parse(&m.container).map_err(|e| HlError::InvalidInput {
+                    message: e.to_string(),
+                })?;
+            confirmed(yes, &service, confirm)?;
+            node_ops::run_recorded_exec(
+                env.cfg,
+                &GitRepo::new(&env.cfg.state_root),
+                &tokio::sync::RwLock::new(()),
+                &m,
+                &argv,
+                Some(&reason),
+                node_ops::docker_exec(
+                    env.runner.as_ref(),
+                    env.inv,
+                    &env.cfg.deploy_user,
+                    &m.node,
+                    container,
+                    req,
+                ),
+            )
+            .await
+            .map_err(Into::into)
+        }
+
         NodeCmd::LockStatus {
             node,
             projects,
@@ -1425,6 +1526,26 @@ mod tests {
             &["docker-image-ls", "charlie"],
             &["docker-df", "charlie"],
             &[
+                "docker-exec",
+                "myapp",
+                "--node",
+                "charlie",
+                "--user",
+                "www-data",
+                "--workdir",
+                "/app",
+                "--timeout-secs",
+                "5",
+                "--max-output-bytes",
+                "4096",
+                "--reason",
+                "why",
+                "-y",
+                "--",
+                "ls",
+                "-la",
+            ],
+            &[
                 "docker-image-prune",
                 "charlie",
                 "--unused-older-than-hours",
@@ -1442,6 +1563,16 @@ mod tests {
             let _ = parse(args);
         }
         assert!(Harness::try_parse_from(["hlctrl", "file-remove", "myapp"]).is_err());
+        // `docker-exec` needs a reason and an argv after `--`.
+        for bad in [
+            &["docker-exec", "myapp", "--", "ls"][..],
+            &["docker-exec", "myapp", "--reason", "why"],
+            &["docker-exec", "myapp", "--reason", "why", "--"],
+        ] {
+            let mut args = vec!["hlctrl"];
+            args.extend_from_slice(bad);
+            assert!(Harness::try_parse_from(args).is_err(), "{bad:?}");
+        }
         assert!(Harness::try_parse_from(["hlctrl", "dataset-set", "tank/app", "atime"]).is_err());
     }
 
@@ -2609,6 +2740,194 @@ mod tests {
             );
         }
         assert!(h.calls_of(Method::ZfsSnapshot).is_empty());
+    }
+
+    // ---- docker-exec, against a canned helper --------------------------------------
+
+    fn exec_helper() -> (FakeHelper, Inventory) {
+        use hlctrl_core::priv_client::proto::docker_ops::{DockerExec, ExecResult};
+        use hlctrl_core::priv_client::proto::stream::{STREAM_ERR, STREAM_OUT};
+        let (h, inv) = file_helper();
+        h.on_ctx::<DockerExec, _>(|ctx, _| {
+            ctx.write_output(STREAM_OUT, b"out \r\n\n")?;
+            ctx.write_output(STREAM_ERR, b"err ")?;
+            Ok(ExecResult {
+                exit_code: 2,
+                timed_out: false,
+                truncated: false,
+            })
+        });
+        (h, inv)
+    }
+
+    #[tokio::test]
+    async fn docker_exec_sends_our_container_and_the_argv_verbatim() {
+        use hlctrl_core::priv_client::proto::docker_ops::{DockerExec, ExecResult};
+        let (h, inv) = exec_helper();
+        h.on::<DockerExec, _>(|p| {
+            assert_eq!(p.container.as_str(), "myapp");
+            let argv: Vec<&str> = p.argv.iter().map(|a| a.as_str()).collect();
+            assert_eq!(argv, ["sh", "-c", "--now", " -la ", "echo hi; ls"]);
+            assert_eq!(p.user.as_ref().map(|u| u.as_str()), Some("www-data"));
+            assert_eq!(p.workdir.as_ref().map(|w| w.as_str()), Some("/app"));
+            assert_eq!(p.timeout_secs.map(|t| t.get()), Some(5));
+            assert_eq!(p.max_output_bytes.map(|m| m.get()), Some(4096));
+            assert!(!p.stdin);
+            Ok(ExecResult {
+                exit_code: 0,
+                timed_out: true,
+                truncated: false,
+            })
+        });
+        let out = run_file_cmd(
+            &h,
+            &inv,
+            &[
+                "docker-exec",
+                "myapp",
+                "--user",
+                "www-data",
+                "--workdir",
+                "/app",
+                "--timeout-secs",
+                "5",
+                "--max-output-bytes",
+                "4096",
+                "--reason",
+                "look around",
+                "--yes",
+                "--",
+                "sh",
+                "-c",
+                "--now",
+                " -la ",
+                "echo hi; ls",
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["node"], "charlie");
+        assert_eq!(out["service"], "myapp");
+        assert_eq!(out["container"], "myapp");
+        assert_eq!(out["timed_out"], true);
+        assert_eq!(out["note"], node_ops::EXEC_KILLED_NOTE);
+        // The state clone does not exist here: reported, not raised.
+        assert_eq!(out["changelog"]["logged"], false);
+        assert!(out["changelog"].get("error").is_some(), "{out}");
+        assert_eq!(h.calls_of(Method::DockerExec).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn docker_exec_prints_the_bytes_the_command_wrote_and_its_exit_code() {
+        let (h, inv) = exec_helper();
+        let out = run_file_cmd(
+            &h,
+            &inv,
+            &["docker-exec", "myapp", "--reason", "r", "-y", "--", "false"],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["exit_code"], 2, "a non-zero exit is a result");
+        assert_eq!(out["stdout"], "out \r\n\n", "nothing trimmed");
+        assert_eq!(out["stderr"], "err ");
+        assert!(out.get("note").is_none(), "{out}");
+    }
+
+    #[tokio::test]
+    async fn docker_exec_refuses_a_blank_reason_and_bad_input_before_any_session() {
+        let (h, inv) = exec_helper();
+        for args in [
+            &["docker-exec", "myapp", "--reason", "", "-y", "--", "ls"][..],
+            &["docker-exec", "myapp", "--reason", "  ", "-y", "--", "ls"],
+            &["docker-exec", "myapp", "--reason", "r", "-y", "--", ""],
+            &[
+                "docker-exec",
+                "myapp",
+                "--reason",
+                "r",
+                "--user",
+                "",
+                "-y",
+                "--",
+                "ls",
+            ],
+            &[
+                "docker-exec",
+                "myapp",
+                "--reason",
+                "r",
+                "--timeout-secs",
+                "0",
+                "-y",
+                "--",
+                "ls",
+            ],
+        ] {
+            let e = run_file_cmd(&h, &inv, args, &never_asked)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    hl(&e),
+                    HlError::ReasonRequired | HlError::InvalidInput { .. }
+                ),
+                "{args:?}: {e:?}"
+            );
+        }
+        assert!(h.calls().is_empty(), "{:?}", h.methods());
+        assert!(h.sessions().is_empty());
+    }
+
+    #[tokio::test]
+    async fn docker_exec_declined_confirmation_sends_nothing() {
+        use hlctrl_core::priv_client::proto::docker_ops::DockerExec;
+        let (h, inv) = exec_helper();
+        h.on::<DockerExec, _>(|_| panic!("ran without confirmation"));
+        let asked = std::sync::Mutex::new(Vec::new());
+        let ask = |t: &str| -> Result<()> {
+            asked.lock().unwrap().push(t.to_string());
+            bail!("declined")
+        };
+        let e = run_file_cmd(
+            &h,
+            &inv,
+            &["docker-exec", "myapp", "--reason", "r", "--", "ls"],
+            &ask,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e.to_string(), "declined");
+        assert_eq!(*asked.lock().unwrap(), ["myapp"], "asked for the service");
+        assert!(h.calls_of(Method::DockerExec).is_empty());
+    }
+
+    #[tokio::test]
+    async fn docker_exec_keeps_a_helper_denial_and_not_found_typed() {
+        use hlctrl_core::priv_client::proto::docker_ops::DockerExec;
+        let (h, inv) = exec_helper();
+        h.on::<DockerExec, _>(|_| Err(HelperError::new(ErrorKind::Denied, "privileged")));
+        let e = run_file_cmd(
+            &h,
+            &inv,
+            &["docker-exec", "myapp", "--reason", "r", "-y", "--", "ls"],
+            &never_asked,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(hl(&e), HlError::Denied { .. }), "{e:?}");
+
+        h.on::<DockerExec, _>(|_| Err(HelperError::new(ErrorKind::NotFound, "gone")));
+        let e = run_file_cmd(
+            &h,
+            &inv,
+            &["docker-exec", "myapp", "--reason", "r", "-y", "--", "ls"],
+            &never_asked,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(hl(&e), HlError::NotFound { .. }), "{e:?}");
     }
 
     // ---- secrets, against a canned helper ------------------------------------------

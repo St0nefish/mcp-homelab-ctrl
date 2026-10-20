@@ -2334,7 +2334,7 @@ tool never runs anything on the node's host. No TTY, stdin, `--privileged`,
 detach or environment flag can be expressed: the tool has no argument for any of
 them, and the helper sends `stdin: false`. **Not undoable**: whatever the
 command does inside the container stays done, and the server does not know what
-that is. There is no CLI counterpart.
+that is. `hlctrl docker-exec` is the CLI counterpart (see *CLI* below).
 
 - **Args:** `service` (required), `node?`, `argv` (required; array of 1 to 64
   strings, each 1 to 4096 bytes and free of NUL; the first is the program; for
@@ -2420,6 +2420,21 @@ that is. There is no CLI counterpart.
   `unknown_node`, `reason_required`, `forbidden_by_grant`, `unreachable`,
   `denied` (+`rule: exec_into_privileged`, `target`), `helper` (e.g. kind
   `helper_unavailable`, `limit_exceeded`).
+- **CLI.** `hlctrl docker-exec <service> [--node N] [--user U] [--workdir W]
+  [--timeout-secs N] [--max-output-bytes N] --reason R [--yes] -- <argv...>`.
+  It runs the same core function as the tool (`node_ops::run_recorded_exec`
+  over `node_ops::exec_request` and `node_ops::docker_exec`), so the same input
+  is refused for the same reason, the service resolves to one container as for
+  `homelab_logs`, and the printed fields, the `note`, and the changelog entry
+  (including the entry for a failed call that may have run) are the tool's. The
+  argv is whatever follows `--`, verbatim, and is never a shell string; the
+  command has no TTY, stdin, `--privileged`, detach or environment flag.
+  `--reason` is required (clap refuses its absence, and a blank one is
+  `reason_required`, before any node is asked) and is the changelog summary. The
+  service name must be retyped to confirm, or `--yes`; with no terminal and no
+  `--yes` it refuses. A command that exits non-zero is a successful call: the
+  JSON carries its `exit_code` and the process exits 0. The self-target refusal
+  and the policy engine are the server's; the CLI has neither.
 
 ### `homelab_lock_status`
 
@@ -2440,18 +2455,18 @@ lock.
 **CLI.** `hlctrl file-edit`, `file-write`, `file-attrs`, `file-remove`, `dir-create`, `dir-remove`, `file-rename`, `secret-list`, `secret-set`, `dataset-create`,
 `dataset-set`, `dataset-inherit`, `dataset-share`, `dataset-rollback`,
 `snapshot-list`, `snapshot-create`, `snapshot-destroy`, `docker-image-ls`,
-`docker-df`, `docker-image-prune` and
+`docker-df`, `docker-image-prune`, `docker-exec` and
 `lock-status` run the same operations with the same argument rules (`hlctrl
 <command> --help`). The irreversible ones (`file-remove`, `dir-remove`,
 `dataset-rollback`, `snapshot-destroy`, `docker-image-prune`), the property
-changes (`dataset-set`, `dataset-inherit`) and `secret-set` (retype the secret's
-`--name`) need the target retyped, or `--yes`;
+changes (`dataset-set`, `dataset-inherit`), `docker-exec` (retype the service)
+and `secret-set` (retype the secret's `--name`) need the target retyped, or `--yes`;
 with no terminal and no `--yes` they refuse. With `-o json` a failure is printed
 on stdout as the tool error envelope (`error`, and for a helper error `kind`,
 `code` and `data`), and the command exits non-zero. Only `file-edit`,
 `file-write`, `file-attrs`, `snapshot-create` and `secret-set` take `--reason`
-and write a changelog entry (the tool's, when it is given); the other commands
-write none. `snapshot-list` takes `--recursive` and prints every descendant (the
+and write a changelog entry (the tool's, when it is given), and `docker-exec`
+requires `--reason` and always writes one; the other commands write none. `snapshot-list` takes `--recursive` and prints every descendant (the
 CLI has no grant to narrow it); `secret-set` takes `--op-ref`, `--name`,
 `--key`, `--transform none|argon2id`, `--owner` and `--group`, resolves the
 reference with the same `HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN[_FILE]` and

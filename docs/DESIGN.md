@@ -477,7 +477,7 @@ hlctrl compose <op> [<SERVICE> | --node <NODE> | --all-nodes]
               [--json | --no-tui]
 ```
 
-- **Operations (`op`):** `up | down | pull | restart | stop | rebuild | rm | rmi | check`
+- **Operations (`op`):** `up | down | pull | start | restart | stop | rebuild | rm | rmi | check`
 - **Target selection (exactly one):** named `<SERVICE>` (resolved via `which`),
   `--node <NODE>` (all projects on that node), `--all-nodes` (all enabled nodes
   with a `docker_root`). `--include`/`--exclude` glob filters apply on top.

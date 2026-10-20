@@ -15,7 +15,7 @@ A Rust control plane for the homelab. Crate layout:
   `hlctrl-compose`.
 - **`hlctrl`** / **`hlctrl-cli`** (binary) — thin CLI: arg parsing → `hlctrl-core` /
   `hlctrl-compose` / `hlctrl-tui` calls. Compose surface:
-  `hlctrl compose <up|down|pull|restart|stop|rebuild|rm|rmi|check>`
+  `hlctrl compose <up|down|pull|start|restart|stop|rebuild|rm|rmi|check>`
   with single-service / `--node` / `--all-nodes` target selection and
   TUI (default on a terminal) / `--json` (NDJSON) / `--no-tui` (headless) rendering.
 - **`hlctrl-mcp`** (binary) — MCP server that lets agents in any project, on any
