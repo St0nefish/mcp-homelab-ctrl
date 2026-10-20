@@ -2419,7 +2419,7 @@ lock.
   and `age` (e.g. `3m12s`) are absent for a lock whose holder left no record.
 - **Errors:** `invalid_input`, `unknown_node`, `unreachable`, `helper`.
 
-**CLI.** `hlctrl file-remove`, `dir-remove`, `file-rename`, `dataset-create`,
+**CLI.** `hlctrl file-remove`, `dir-create`, `dir-remove`, `file-rename`, `dataset-create`,
 `dataset-set`, `dataset-inherit`, `dataset-share`, `dataset-rollback`,
 `snapshot-destroy`, `docker-image-ls`, `docker-df`, `docker-image-prune` and
 `lock-status` run the same operations with the same argument rules (`hlctrl
