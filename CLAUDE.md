@@ -143,6 +143,32 @@ code path, on the PR merged onto master (`.gitea/scripts/vm-suite.sh`). Locally 
   (`.cargo/config.toml`, registry `gitea`); every member crate sets
   `publish = ["gitea"]` so `cargo publish` can never reach crates.io.
 
+## CLI And MCP Stay In Feature Parity
+
+`hlctrl` and `hlctrl-mcp` are two ingress paths onto the same code in
+`hlctrl-core` (and `hlctrl-compose`). **A capability that exists on one exists
+on the other, built in the same PR.** A new MCP tool ships with its `hlctrl`
+command, and a new `hlctrl` command with its MCP tool; a change to one's
+arguments, validation or result shape is made to both.
+
+- **Both edges are thin.** The logic lives in the shared function; each edge
+  parses its arguments with the same `hlctrl-core` parsers (`AttrRequest`,
+  the path and name newtypes), calls it, and renders the result. Neither
+  edge re-implements validation, and neither adds behaviour the other lacks.
+- **Same argument rules, same result.** Flag and argument names follow the
+  tool's (`--path`, `--mode`, ...); the CLI's `-o json` body carries the
+  same fields as the tool's response; the same input is refused for the same
+  reason.
+- **What legitimately differs is the edge, not the capability:** the MCP
+  tool's auth tier, grant op key and approval flag; the CLI's typed-path
+  confirmation, `--yes` and table rendering. Surfaces that exist for only one
+  ingress by nature (OAuth sessions and grants are MCP; the TUI and config/state
+  sync are CLI) are the exception, and a PR that adds a one-sided capability
+  says why in its description.
+- **Each side is tested and documented.** Both get a test against the shared
+  function's canned helper, and `docs/TOOLS.md` names the CLI command beside
+  the tool (the *CLI* paragraph of its section).
+
 ## Errors Keep Their Structure
 
 **Preserve the structured error; flatten to a string only where it is shown to
