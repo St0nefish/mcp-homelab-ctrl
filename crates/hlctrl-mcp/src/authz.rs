@@ -834,8 +834,8 @@ impl HomelabServer {
     }
 
     /// The containers a compose call of `op` on `services` of project `m`
-    /// acts on: those of each named service and, for `up` and `start`
-    /// (which bring a service's dependencies up with it), of every service
+    /// acts on: those of each named service and, for `up`, `start` and
+    /// `rebuild` (which bring a service's dependencies up with it), of every service
     /// they depend on, transitively, as the project's compose file declares
     /// ([`compose_read::ServiceGraph`]). A service with no container, or a
     /// dependency graph that cannot be read, refuses the call: what it would
@@ -852,14 +852,15 @@ impl HomelabServer {
                                   "services": services})
         };
         let runner = self.runner.as_ref();
-        let acting: BTreeSet<String> = if matches!(op, "compose.up" | "compose.start") {
-            let graph = compose_read::service_graph_matched(runner, inv, &self.cfg, m.clone())
-                .await
-                .and_then(|g| g.closure(services.iter().map(String::as_str)));
-            self.fail_closed(op, concerned(), graph)?
-        } else {
-            services.iter().cloned().collect()
-        };
+        let acting: BTreeSet<String> =
+            if matches!(op, "compose.up" | "compose.start" | "compose.rebuild") {
+                let graph = compose_read::service_graph_matched(runner, inv, &self.cfg, m.clone())
+                    .await
+                    .and_then(|g| g.closure(services.iter().map(String::as_str)));
+                self.fail_closed(op, concerned(), graph)?
+            } else {
+                services.iter().cloned().collect()
+            };
         let all = discovery::project_containers(runner, inv, &self.cfg, &m.node, &m.project).await;
         let all = self.fail_closed(op, concerned(), all)?;
         let mut containers = Vec::new();
@@ -1293,6 +1294,10 @@ impl HomelabServer {
             "compose.stop" => ComposeCmd::Stop,
             "compose.restart" => ComposeCmd::Restart,
             "compose.down" => ComposeCmd::Down,
+            "compose.pull" => ComposeCmd::Pull,
+            "compose.rebuild" => ComposeCmd::Rebuild,
+            "compose.rm" => ComposeCmd::Rm,
+            "compose.rmi" => ComposeCmd::Rmi,
             other => {
                 return Err(HlError::denied(format!(
                     "internal: an authorization for {other} cannot run a compose operation"

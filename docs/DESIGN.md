@@ -534,16 +534,21 @@ Gated only by base server auth (§6.1). No approval prompt.
 ### 5.3 MCP write surface
 
 Every mutating tool is server-gated by `require_reason` where configured
-(§6.1's policy engine) and, for eleven of them, by a client-enforced approval
+(§6.1's policy engine) and, for twelve of them, by a client-enforced approval
 prompt (§6.2):
 
-- `homelab_compose` — a bounded `operation` enum, optionally limited to named
-  services. No per-container verbs, no generic passthrough — the enum is the
-  allowlist, args are bounded values. `up` requires a `reason` that
-  auto-writes a changelog entry (§7).
+- `homelab_compose` — a bounded `operation` enum (`up`, `start`, `stop`,
+  `restart`, `pull`, `rebuild`), optionally limited to named services. No
+  per-container verbs, no generic passthrough — the enum is the allowlist,
+  args are bounded values. `up` requires a `reason`; a `reason` given for any
+  operation auto-writes a changelog entry (§7).
 - `homelab_compose_down` — `docker compose down` on a service, split out from
   `homelab_compose` so it can carry the approval flag independently (§6.2).
   Requires a `reason`.
+- `homelab_compose_remove` — `rm` (stopped containers) or `rmi` (containers,
+  networks and all images of the project's services), split out for the same
+  reason; whole-project, so it is never grantable on a `container` rule. A
+  `reason` is optional.
 - `homelab_file_edit` / `homelab_file_write` / `homelab_file_attrs` /
   `homelab_file_rename` / `homelab_file_remove` / `homelab_dir_create` /
   `homelab_dir_remove` —
@@ -582,7 +587,8 @@ prompt (§6.2):
   or question), stored in the state database against the calling grant.
   Served to grant principals only (§6.1); no approval flag.
 
-`homelab_compose_down`, `homelab_secret_set`, `homelab_dataset_destroy`,
+`homelab_compose_down`, `homelab_compose_remove`, `homelab_secret_set`,
+`homelab_dataset_destroy`,
 `homelab_dataset_rollback`, `homelab_snapshot_destroy`, `homelab_docker_image_prune`,
 `homelab_docker_exec`, `homelab_file_remove`, `homelab_dir_remove`,
 `homelab_dataset_set` and `homelab_dataset_inherit` are the only write tools
@@ -728,10 +734,10 @@ server's hand-written `tools/list` and `tools/call` (`ServerHandler` for
   `container` rule covers that container only. `homelab_compose`'s
   lifecycle ops may be granted on either: a `project` rule allows the whole
   project, `container` rules only a call naming `services` whose containers
-  they cover, with, for `up` and `start`, the containers of every service
-  the named ones depend on (read from the project's compose file,
+  they cover, with, for `up`, `start` and `rebuild`, the containers of every
+  service the named ones depend on (read from the project's compose file,
   `compose_read::ServiceGraph`; a file it cannot follow refuses the call).
-  `homelab_compose_down` needs a `project` rule.
+  `homelab_compose_down` and `homelab_compose_remove` need a `project` rule.
 - Every refusal of a grant, and every failure before authorization that
   would tell whether something exists (not found, unknown node, refused by
   the path guard: `HomelabServer::conceal`), is the same
@@ -797,9 +803,9 @@ write tool.
 
 ### 6.2 Approval — client-enforced
 
-Mutating tools carry no server-side approval gate. Instead, exactly eleven tools
-— `homelab_compose_down`, `homelab_secret_set`, `homelab_dataset_destroy`,
-`homelab_dataset_rollback`, `homelab_snapshot_destroy`, `homelab_docker_image_prune`,
+Mutating tools carry no server-side approval gate. Instead, exactly twelve tools
+— `homelab_compose_down`, `homelab_compose_remove`, `homelab_secret_set`,
+`homelab_dataset_destroy`, `homelab_dataset_rollback`, `homelab_snapshot_destroy`, `homelab_docker_image_prune`,
 `homelab_docker_exec`, `homelab_file_remove`, `homelab_dir_remove`, `homelab_dataset_set` and
 `homelab_dataset_inherit` — set
 `_meta["anthropic/requiresUserInteraction"]: true` in the `tools/list`
@@ -843,11 +849,11 @@ these are distinguishable from a legitimate, approved call. MCP's own
 `readOnlyHint` / `destructiveHint` annotations buy nothing here either —
 Claude Code does not read them for this purpose.
 
-`homelab_compose`'s `down` operation is split into its own tool
-(`homelab_compose_down`) specifically because Claude Code's permission rules
-match on tool name only, with no argument-pattern form — `down` and `restart`
-sharing one tool would mean they could not carry different approval
-treatments.
+`homelab_compose`'s destructive operations are split into their own tools
+(`homelab_compose_down`; `homelab_compose_remove` for `rm` and `rmi`)
+specifically because Claude Code's permission rules match on tool name only,
+with no argument-pattern form — `down` and `restart` sharing one tool would
+mean they could not carry different approval treatments.
 
 ### 6.3 Node-side authorization
 
@@ -1051,7 +1057,8 @@ node it meant to reach.
    (base-auth only).
 2. **v2 (shipped)** — `hlctrl-compose` parallel compose engine + `hlctrl-tui`
    ratatui TUI + `hlctrl compose` CLI surface, plus the MCP write path
-   (`homelab_compose`, `homelab_compose_down`, `homelab_changelog_add`), gated
+   (`homelab_compose`, `homelab_compose_down`, `homelab_compose_remove`,
+   `homelab_changelog_add`), gated
    by `require_reason` and client-enforced approval (§6.2).
 3. **Node helper (implemented in this workspace).** `hlctrl-priv` with the typed
    op set, the relay transport, node policy, flock locks, the secrets floor and
@@ -1088,7 +1095,7 @@ Scoped to `homelab-ctrl`. (Dev-host/transport decisions live in the `devbox` doc
 | Approval mechanism | Client-enforced, via per-tool `_meta["anthropic/requiresUserInteraction"]` on the tools of §6.2, overridable per tool in a grant's spec. A grant principal has no interactive client, so its `approval` map is the only gate for it; `homelab_docker_exec` is flagged by default and its output is neither redacted nor allowlisted. A server-enforced single-use credential is not built. |
 | Grant administration | Operator OAuth token with scope `hlctrl:admin` only; the static token can never mint a grant. Audit row per tool call, written at the one `call_tool` choke point. |
 | Read hardening | Fixed verbs, no passthrough; no docker-socket proxy. |
-| MCP write surface | `homelab_compose` with a bounded `operation` enum, `down` split into its own tool (Claude Code's permission rules match tool names only). |
+| MCP write surface | `homelab_compose` with a bounded `operation` enum, `down` and `rm`/`rmi` split into their own tools (Claude Code's permission rules match tool names only). |
 | `require_reason` policy | Per-op, config-file-overridable, 4-level precedence (`policy.rs`). |
 | Changelog coupling | An optional `reason` on a write auto-logs it. |
 | Secret resolution | Server-resident 1Password service-account token, `op` CLI run as a subprocess. |

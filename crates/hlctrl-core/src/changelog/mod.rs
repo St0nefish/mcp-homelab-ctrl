@@ -377,14 +377,56 @@ pub async fn log_change(
     change: ChangeRecord<'_>,
     reason: Option<&str>,
 ) -> serde_json::Value {
-    use serde_json::json;
-
     let ChangeRecord {
         area,
         op,
         node,
         subject,
     } = change;
+    record_reason(
+        cfg,
+        git,
+        guard,
+        reason,
+        node,
+        [area, op],
+        Some(format!("`{subject}`")),
+    )
+    .await
+}
+
+/// Record a `docker compose` operation `op` (`up`, `pull`, `rm`) on `node` in
+/// the changelog under the tags `docker` and `op`, when a reason was given:
+/// the entry both ingress paths write for a compose call's `reason`. The
+/// summary is the reason; there is no body.
+///
+/// Same return shape and guarantee as [`log_change`]: **never fails the
+/// operation it records**. The caller invokes it only after the operation
+/// succeeded.
+pub async fn log_compose(
+    cfg: &Config,
+    git: &GitRepo,
+    guard: &tokio::sync::RwLock<()>,
+    node: &str,
+    op: &str,
+    reason: Option<&str>,
+) -> serde_json::Value {
+    record_reason(cfg, git, guard, reason, node, ["docker", op], None).await
+}
+
+/// The entry both [`log_change`] and [`log_compose`] write: `reason` as the
+/// summary, one node, the given tags.
+async fn record_reason(
+    cfg: &Config,
+    git: &GitRepo,
+    guard: &tokio::sync::RwLock<()>,
+    reason: Option<&str>,
+    node: &str,
+    tags: [&str; 2],
+    body: Option<String>,
+) -> serde_json::Value {
+    use serde_json::json;
+
     let Some(reason) = reason.filter(|r| !r.trim().is_empty()) else {
         return json!({"logged": false, "reason": "no reason"});
     };
@@ -396,9 +438,9 @@ pub async fn log_change(
     let params = ChangelogAddParams {
         summary: reason.to_string(),
         nodes: vec![node.to_string()],
-        tags: vec![area.to_string(), op.to_string()],
+        tags: tags.map(str::to_string).to_vec(),
         issues: vec![],
-        body: Some(format!("`{subject}`")),
+        body,
         date: None,
     };
     match changelog_add(cfg, &inv, git, params).await {
@@ -694,6 +736,23 @@ mod tests {
         }
         // A reason with nowhere to record it is reported, never an error.
         let v = log_change(&cfg, &git, &guard, EDIT_RECORD, Some("why")).await;
+        assert_eq!(v["logged"], false);
+        assert!(v.get("error").is_some(), "{v}");
+    }
+
+    #[tokio::test]
+    async fn log_compose_without_a_reason_logs_nothing_and_a_failure_does_not_raise() {
+        let cfg = Config::with_state_root("/nonexistent");
+        let git = GitRepo::new(&cfg.state_root);
+        let guard = tokio::sync::RwLock::new(());
+        for reason in [None, Some(""), Some("  \n")] {
+            let v = log_compose(&cfg, &git, &guard, "charlie", "pull", reason).await;
+            assert_eq!(
+                v,
+                serde_json::json!({"logged": false, "reason": "no reason"})
+            );
+        }
+        let v = log_compose(&cfg, &git, &guard, "charlie", "pull", Some("why")).await;
         assert_eq!(v["logged"], false);
         assert!(v.get("error").is_some(), "{v}");
     }
@@ -1288,6 +1347,29 @@ nodes:
             local_state(&work),
             "HEAD, branch and working-tree status must be unchanged"
         );
+    }
+
+    /// `log_compose` lands an entry whose summary is the reason, tagged
+    /// `docker` and the operation, for the node, with no body.
+    #[tokio::test]
+    async fn log_compose_lands_an_entry_tagged_docker_and_the_op() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (bare, work) = setup_git_repo(&tmp);
+        let cfg = Config::with_state_root(&work);
+        std::fs::create_dir_all(cfg.inventory_path().parent().unwrap()).unwrap();
+        std::fs::write(cfg.inventory_path(), INV_YAML).unwrap();
+        let git = GitRepo::new(&work);
+        let guard = tokio::sync::RwLock::new(());
+
+        let v = log_compose(&cfg, &git, &guard, "charlie", "rmi", Some("drop old images")).await;
+        assert_eq!(v["logged"], true, "{v}");
+        let file = v["file"].as_str().expect("file");
+        let parsed = frontmatter::parse(&read_landed(&bare, file)).expect("should parse");
+        assert_eq!(parsed.summary, "drop old images");
+        assert_eq!(parsed.nodes, vec!["charlie"]);
+        assert_eq!(parsed.tags, vec!["docker", "rmi"]);
+        assert!(parsed.issues.is_empty());
+        assert!(parsed.body.as_deref().is_none_or(|b| b.trim().is_empty()));
     }
 
     /// The regression test for the data-loss bug: uncommitted work in the

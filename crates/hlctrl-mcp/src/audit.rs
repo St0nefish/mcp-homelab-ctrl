@@ -1287,7 +1287,9 @@ mod tests {
         assert_eq!(r.decision, AuditDecision::Allow);
         assert_eq!(
             r.op.as_deref(),
-            Some("compose.up,compose.start,compose.stop,compose.restart")
+            Some(
+                "compose.up,compose.start,compose.stop,compose.restart,compose.pull,compose.rebuild"
+            )
         );
         assert_eq!(r.target, None);
         assert_eq!(r.principal, "oauth:op");

@@ -174,8 +174,8 @@ pub const TOOL_OPS: &[ToolOps] = &[
     entry("homelab_check", &["compose.check"], Project, true),
     entry("homelab_logs", &["logs.read"], Container, true),
     // Compose. A lifecycle call naming `services` acts on their containers
-    // (and, for `up`/`start`, their dependencies' containers); `down` acts
-    // on the whole project only.
+    // (and, for `up`/`start`/`rebuild`, their dependencies' containers);
+    // `down`, `rm` and `rmi` act on the whole project only.
     also(
         entry(
             "homelab_compose",
@@ -184,6 +184,8 @@ pub const TOOL_OPS: &[ToolOps] = &[
                 "compose.start",
                 "compose.stop",
                 "compose.restart",
+                "compose.pull",
+                "compose.rebuild",
             ],
             Project,
             true,
@@ -191,6 +193,12 @@ pub const TOOL_OPS: &[ToolOps] = &[
         Container,
     ),
     entry("homelab_compose_down", &["compose.down"], Project, true),
+    entry(
+        "homelab_compose_remove",
+        &["compose.rm", "compose.rmi"],
+        Project,
+        true,
+    ),
     // Files.
     entry("homelab_file_list", &["file.list"], Path, true),
     entry("homelab_file_read", &["file.read"], Path, true),
@@ -296,7 +304,8 @@ pub fn for_op(op: &str) -> Option<&'static ToolOps> {
 
 /// Whether a call performing `op` on a compose project may instead be
 /// authorized on the containers it acts on: the ops of `homelab_compose`,
-/// whose calls can name `services`. Never `compose.down`.
+/// whose calls can name `services`. Never `compose.down`, `compose.rm` or
+/// `compose.rmi`.
 pub fn container_scopable(op: &str) -> bool {
     for_op(op)
         .is_some_and(|e| e.target == TargetKind::Project && e.also == Some(TargetKind::Container))
@@ -406,25 +415,38 @@ mod tests {
         let e = for_tool("homelab_compose").expect("entry");
         assert_eq!(e.target, TargetKind::Project);
         assert!(e.ops.contains(&"compose.restart"));
+        assert!(e.ops.contains(&"compose.pull") && e.ops.contains(&"compose.rebuild"));
+        assert!(!e.ops.contains(&"compose.rm") && !e.ops.contains(&"compose.rmi"));
+        assert_eq!(e.also, Some(TargetKind::Container));
+        let r = for_tool("homelab_compose_remove").expect("entry");
+        assert_eq!(r.target, TargetKind::Project);
+        assert_eq!(r.also, None);
+        assert_eq!(r.ops, ["compose.rm", "compose.rmi"]);
+        assert!(r.grantable);
         assert!(!for_tool("homelab_secret_set").unwrap().grantable);
         assert!(!for_tool("homelab_secret_set").unwrap().admin);
         assert!(for_tool("homelab_nope").is_none());
     }
 
-    /// The compose lifecycle ops may be granted on a container rule; `down`
-    /// only on a project (or node) rule.
+    /// The compose lifecycle ops may be granted on a container rule; `down`,
+    /// `rm` and `rmi` only on a project (or node) rule.
     #[test]
-    fn compose_lifecycle_ops_are_container_scopable_and_down_is_not() {
+    fn compose_lifecycle_ops_are_container_scopable_and_down_rm_rmi_are_not() {
         for op in [
             "compose.up",
             "compose.start",
             "compose.stop",
             "compose.restart",
+            "compose.pull",
+            "compose.rebuild",
         ] {
             assert!(container_scopable(op), "{op}");
+            assert_eq!(for_op(op).unwrap().tool, "homelab_compose", "{op}");
         }
         for op in [
             "compose.down",
+            "compose.rm",
+            "compose.rmi",
             "logs.read",
             "secret.list",
             "file.read",
@@ -439,12 +461,27 @@ mod tests {
                                       "container": "authelia"}}]
             }))
         };
-        let spec = on_container(serde_json::json!(["compose.restart", "compose.up"]))
-            .expect("compose lifecycle ops on a container rule");
+        let spec = on_container(serde_json::json!([
+            "compose.restart",
+            "compose.up",
+            "compose.pull",
+            "compose.rebuild"
+        ]))
+        .expect("compose lifecycle ops on a container rule");
         assert!(grant_sees("homelab_compose", &spec));
         assert!(!grant_sees("homelab_compose_down", &spec));
-        let err = on_container(serde_json::json!(["compose.down"])).unwrap_err();
-        assert!(err.to_string().contains("compose.down"), "{err}");
+        assert!(!grant_sees("homelab_compose_remove", &spec));
+        for op in ["compose.down", "compose.rm", "compose.rmi"] {
+            let err = on_container(serde_json::json!([op])).unwrap_err();
+            assert!(err.to_string().contains(op), "{err}");
+        }
+        let project: crate::grants::GrantSpec = serde_json::from_value(serde_json::json!({
+            "allow": [{"ops": ["compose.rm", "compose.rmi"],
+                       "target": {"kind": "project", "node": "alpha", "project": "authelia"}}]
+        }))
+        .expect("rm and rmi on a project rule");
+        assert!(grant_sees("homelab_compose_remove", &project));
+        assert!(!grant_sees("homelab_compose", &project));
     }
 
     /// `docker.exec` may be granted on a container, a project or a node
