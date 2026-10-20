@@ -363,7 +363,8 @@ enum Cmd {
         services: Vec<String>,
 
         /// Why; recorded in the changelog for every project the operation
-        /// succeeded on (one entry per node and project). Ignored by `check`,
+        /// succeeded on (one entry per successful project, naming its node).
+        /// Ignored by `check`,
         /// which changes nothing.
         #[arg(long)]
         reason: Option<String>,

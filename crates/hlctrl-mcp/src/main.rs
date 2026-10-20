@@ -3126,16 +3126,6 @@ impl HomelabServer {
         &self,
         Parameters(p): Parameters<ComposeRemoveParams>,
     ) -> Json<ToolOutput> {
-        // The helper refuses `services` for `rmi`; refuse it here first so
-        // nothing is discovered, locked or dispatched for a call that cannot
-        // run.
-        if matches!(p.operation, ComposeRemoveOperation::Rmi) && !p.services.is_empty() {
-            return Json(ToolOutput::err(&HlError::InvalidInput {
-                message: "`services` is not valid for operation rmi, which acts on the whole \
-                          project; use operation rm to limit it to services"
-                    .to_string(),
-            }));
-        }
         self.run_compose(ComposeParams {
             service: p.service,
             node: p.node,
@@ -3153,6 +3143,17 @@ impl HomelabServer {
             Ok(p) => p,
             Err(e) => return Json(ToolOutput::err(&e)),
         };
+
+        // The helper refuses `services` for `rmi`; refuse it here, after the
+        // caller is known and before anything is discovered, locked or
+        // dispatched for a call that cannot run.
+        if matches!(p.operation, ComposeOperation::Rmi) && !p.services.is_empty() {
+            return Json(ToolOutput::err(&HlError::InvalidInput {
+                message: "`services` is not valid for operation rmi, which acts on the whole \
+                          project; use operation rm to limit it to services"
+                    .to_string(),
+            }));
+        }
 
         // ---- Step 1: the services, as the helper's own newtype ----
         //

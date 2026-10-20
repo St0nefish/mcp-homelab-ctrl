@@ -1505,7 +1505,10 @@ pub fn describe(spec: &GrantSpec) -> String {
                     if matches!(rule.target, Target::Container { .. })
                         && crate::ops::container_scopable(op.as_str()) =>
                 {
-                    let dependencies = if matches!(op.as_str(), "compose.up" | "compose.start") {
+                    let dependencies = if matches!(
+                        op.as_str(),
+                        "compose.up" | "compose.start" | "compose.rebuild"
+                    ) {
                         ", and only when every container of the dependencies those services \
                          bring up is covered too"
                     } else {
