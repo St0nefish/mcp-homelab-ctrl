@@ -89,7 +89,8 @@ impl LogsQuery {
     }
 }
 
-/// Resolve `service` to the one container whose logs [`logs_of`] reads.
+/// Resolve `service` to the one container whose logs [`logs_of`] reads (and
+/// which `inspect::inspect_of` reads).
 ///
 /// Logs are per container, not per project, so a multi-service project must
 /// not collapse to an arbitrary member — [`resolve_container`] prefers the

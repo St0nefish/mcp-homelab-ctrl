@@ -12,8 +12,9 @@ use serde::Deserialize;
 
 use super::args::{ContainerId, VolumeName};
 use crate::proto::docker_ops::{
-    ComposePsRow, ContainerInspect, ContainerRow, DfResult, DfRow, ImageInspect, ImagePruneResult,
-    ImageRow,
+    ComposePsRow, ContainerDetail, ContainerInspect, ContainerRow, DETAIL_HEALTH_LOG_MAX,
+    DETAIL_LIST_MAX, DETAIL_VALUE_MAX, DetailHealth, DetailMount, DetailNetwork, DetailState,
+    DfResult, DfRow, EnvVar, HealthProbe, ImageInspect, ImagePruneResult, ImageRow,
 };
 
 /// `docker ps --format`: one JSON object per container. `.Labels` is a
@@ -40,6 +41,21 @@ pub const INSPECT_FORMAT: &str = concat!(
     r#""network_mode":{{json .HostConfig.NetworkMode}},"#,
     r#""cap_add":{{json .HostConfig.CapAdd}},"devices":{{json .HostConfig.Devices}},"#,
     r#""mounts":{{json .Mounts}},"labels":{{json .Config.Labels}}}"#
+);
+
+/// `docker inspect --type container --format`: what `docker.container_detail`
+/// needs, env included. Each field is a whole object docker always renders
+/// (`.State`, `.Mounts`, ...), never a path into one that may be absent:
+/// `.State.Health` is missing without a healthcheck, and a template naming
+/// it falls back to the raw JSON with `missingkey=error` (see
+/// [`IMAGE_FORMAT`]). The parser keeps the subset [`container_detail`]
+/// documents.
+pub const DETAIL_FORMAT: &str = concat!(
+    r#"{"id":{{json .Id}},"name":{{json .Name}},"config_image":{{json .Config.Image}},"#,
+    r#""restart_count":{{json .RestartCount}},"state":{{json .State}},"#,
+    r#""env":{{json .Config.Env}},"mounts":{{json .Mounts}},"#,
+    r#""networks":{{json .NetworkSettings.Networks}},"labels":{{json .Config.Labels}},"#,
+    r#""restart_policy":{{json .HostConfig.RestartPolicy}}}"#
 );
 
 /// `docker inspect --type container --format`: pid, id and name, one line
@@ -460,6 +476,250 @@ pub fn container_inspect_with(
             .into_iter()
             .filter(|(k, _)| k.starts_with("com.docker.compose."))
             .collect(),
+    })
+}
+
+#[derive(Deserialize)]
+struct DetailLine {
+    id: String,
+    name: String,
+    config_image: String,
+    restart_count: u64,
+    state: StateLine,
+    #[serde(default)]
+    env: Option<Vec<String>>,
+    #[serde(default)]
+    mounts: Option<Vec<DetailMountLine>>,
+    #[serde(default)]
+    networks: Option<BTreeMap<String, NetworkLine>>,
+    #[serde(default)]
+    labels: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    restart_policy: Option<RestartPolicyLine>,
+}
+
+#[derive(Deserialize)]
+struct StateLine {
+    #[serde(rename = "Status")]
+    status: String,
+    #[serde(rename = "ExitCode", default)]
+    exit_code: i64,
+    #[serde(rename = "StartedAt", default)]
+    started_at: String,
+    #[serde(rename = "FinishedAt", default)]
+    finished_at: String,
+    #[serde(rename = "OOMKilled", default)]
+    oom_killed: bool,
+    /// Absent (or `null`) without a healthcheck.
+    #[serde(rename = "Health", default)]
+    health: Option<HealthLine>,
+}
+
+#[derive(Deserialize)]
+struct HealthLine {
+    #[serde(rename = "Status")]
+    status: String,
+    #[serde(rename = "FailingStreak", default)]
+    failing_streak: u64,
+    #[serde(rename = "Log", default)]
+    log: Option<Vec<ProbeLine>>,
+}
+
+#[derive(Deserialize)]
+struct ProbeLine {
+    #[serde(rename = "Start", default)]
+    start: String,
+    #[serde(rename = "End", default)]
+    end: String,
+    #[serde(rename = "ExitCode", default)]
+    exit_code: i64,
+    #[serde(rename = "Output", default)]
+    output: String,
+}
+
+#[derive(Deserialize)]
+struct DetailMountLine {
+    #[serde(rename = "Type", default)]
+    kind: String,
+    #[serde(rename = "Source", default)]
+    source: String,
+    #[serde(rename = "Destination", default)]
+    destination: String,
+    /// A mount whose `RW` docker does not report counts as writable.
+    #[serde(rename = "RW", default = "crate::policy::schema::default_true")]
+    rw: bool,
+}
+
+#[derive(Deserialize)]
+struct NetworkLine {
+    #[serde(rename = "IPAddress", default)]
+    ip: String,
+    #[serde(rename = "Aliases", default)]
+    aliases: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+struct RestartPolicyLine {
+    #[serde(rename = "Name", default)]
+    name: String,
+}
+
+/// `s` cut to at most [`DETAIL_VALUE_MAX`] bytes at a character boundary,
+/// and whether it was cut. Nothing else is changed: no trimming.
+fn bounded(mut s: String) -> (String, bool) {
+    if s.len() <= DETAIL_VALUE_MAX {
+        return (s, false);
+    }
+    let mut end = DETAIL_VALUE_MAX;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s.truncate(end);
+    (s, true)
+}
+
+/// Parse `docker inspect --format DETAIL_FORMAT` output for one container.
+///
+/// Kept: the id, the name (without docker's leading `/`), `.Config.Image`;
+/// `.State`'s status, exit code, start and finish times and `OOMKilled`,
+/// with `.RestartCount`; `.State.Health` (status, failing streak, the newest
+/// [`DETAIL_HEALTH_LOG_MAX`] probes); `.Config.Env` split at the first `=`;
+/// each mount's type, source, destination and `RW`; each network's name,
+/// address and aliases; the `com.docker.compose.*` labels; the restart
+/// policy's name. Each list keeps its first [`DETAIL_LIST_MAX`] entries and
+/// each string its first [`DETAIL_VALUE_MAX`] bytes, marked where cut.
+///
+/// # Errors
+///
+/// [`ParseError`] unless the output is exactly one template row.
+pub fn container_detail(bytes: &[u8]) -> Result<ContainerDetail, ParseError> {
+    let mut lines: Vec<DetailLine> = json_lines("docker inspect", bytes)?;
+    if lines.len() != 1 {
+        return Err(ParseError {
+            what: "docker inspect",
+            line: lines.len(),
+            detail: "expected exactly one container".into(),
+        });
+    }
+    let l = lines.remove(0);
+    let env_all = l.env.unwrap_or_default();
+    let mounts_all = l.mounts.unwrap_or_default();
+    let networks_all = l.networks.unwrap_or_default();
+    let labels_all: BTreeMap<String, String> = l
+        .labels
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(k, _)| k.starts_with("com.docker.compose."))
+        .collect();
+    let mut cut = [
+        env_all.len(),
+        mounts_all.len(),
+        networks_all.len(),
+        labels_all.len(),
+    ]
+    .iter()
+    .any(|n| *n > DETAIL_LIST_MAX);
+
+    let env = env_all
+        .into_iter()
+        .take(DETAIL_LIST_MAX)
+        .map(|e| {
+            let (name, value) = match e.split_once('=') {
+                Some((n, v)) => (n.to_string(), v.to_string()),
+                None => (e, String::new()),
+            };
+            let (name, a) = bounded(name);
+            let (value, b) = bounded(value);
+            EnvVar {
+                name,
+                value,
+                truncated: a || b,
+                withheld: false,
+            }
+        })
+        .collect();
+
+    let mut bound = |s: String| {
+        let (s, c) = bounded(s);
+        cut |= c;
+        s
+    };
+    let mounts = mounts_all
+        .into_iter()
+        .take(DETAIL_LIST_MAX)
+        .map(|m| DetailMount {
+            kind: bound(m.kind),
+            source: bound(m.source),
+            destination: bound(m.destination),
+            rw: m.rw,
+        })
+        .collect();
+    let mut aliases_over = false;
+    let networks = networks_all
+        .into_iter()
+        .take(DETAIL_LIST_MAX)
+        .map(|(name, n)| {
+            let aliases = n.aliases.unwrap_or_default();
+            aliases_over |= aliases.len() > DETAIL_LIST_MAX;
+            DetailNetwork {
+                name: bound(name),
+                ip: bound(n.ip),
+                aliases: aliases
+                    .into_iter()
+                    .take(DETAIL_LIST_MAX)
+                    .map(&mut bound)
+                    .collect(),
+            }
+        })
+        .collect();
+    let labels = labels_all
+        .into_iter()
+        .take(DETAIL_LIST_MAX)
+        .map(|(k, v)| (bound(k), bound(v)))
+        .collect();
+    cut |= aliases_over;
+
+    let health = l.state.health.map(|h| {
+        let mut log = h.log.unwrap_or_default();
+        let skip = log.len().saturating_sub(DETAIL_HEALTH_LOG_MAX);
+        DetailHealth {
+            status: h.status,
+            failing_streak: h.failing_streak,
+            log: log
+                .drain(skip..)
+                .map(|p| {
+                    let (output, truncated) = bounded(p.output);
+                    HealthProbe {
+                        start: p.start,
+                        end: p.end,
+                        exit_code: p.exit_code,
+                        output,
+                        truncated,
+                    }
+                })
+                .collect(),
+        }
+    });
+
+    Ok(ContainerDetail {
+        id: l.id,
+        name: l.name.strip_prefix('/').unwrap_or(&l.name).to_string(),
+        image_ref: l.config_image,
+        state: DetailState {
+            status: l.state.status,
+            exit_code: l.state.exit_code,
+            restart_count: l.restart_count,
+            started_at: l.state.started_at,
+            finished_at: l.state.finished_at,
+            oom_killed: l.state.oom_killed,
+        },
+        health,
+        env,
+        mounts,
+        networks,
+        labels,
+        restart_policy: l.restart_policy.map(|r| r.name).unwrap_or_default(),
+        truncated: cut,
     })
 }
 
@@ -994,6 +1254,130 @@ mod tests {
         assert!(judged(row(r#""Type":"cluster","#, vol)));
         // A volume does not escape the socket rule.
         assert!(judged(row(r#""Type":"volume","#, "/var/run/docker.sock")));
+    }
+
+    /// A `DETAIL_FORMAT` row as docker renders it: `state`, `env`, `mounts`
+    /// and `networks` spliced in raw.
+    fn detail_row(state: &str, env: &str, mounts: &str, networks: &str) -> String {
+        format!(
+            r#"{{"id":"{}","name":"/web-1","config_image":"nginx:1","restart_count":3,"state":{state},"env":{env},"mounts":{mounts},"networks":{networks},"labels":{{"com.docker.compose.project":"web","other":"x"}},"restart_policy":{{"Name":"unless-stopped","MaximumRetryCount":0}}}}"#,
+            id('a')
+        )
+    }
+
+    const EXITED: &str = r#"{"Status":"exited","Running":false,"Pid":0,"ExitCode":137,"Error":"","StartedAt":"2026-10-01T10:00:00Z","FinishedAt":"2026-10-01T11:00:00Z","OOMKilled":true}"#;
+
+    #[test]
+    fn detail_without_a_healthcheck_env_or_networks() {
+        let d = container_detail(detail_row(EXITED, "null", "null", "{}").as_bytes()).unwrap();
+        assert_eq!(d.id, id('a'));
+        assert_eq!(d.name, "web-1");
+        assert_eq!(d.image_ref, "nginx:1");
+        assert_eq!(
+            d.state,
+            DetailState {
+                status: "exited".into(),
+                exit_code: 137,
+                restart_count: 3,
+                started_at: "2026-10-01T10:00:00Z".into(),
+                finished_at: "2026-10-01T11:00:00Z".into(),
+                oom_killed: true,
+            }
+        );
+        assert!(d.health.is_none());
+        assert!(d.env.is_empty() && d.mounts.is_empty() && d.networks.is_empty());
+        assert_eq!(d.restart_policy, "unless-stopped");
+        assert_eq!(d.labels.len(), 1, "only compose labels: {:?}", d.labels);
+        assert!(!d.truncated);
+        // The template never names a field docker may leave out.
+        assert!(!DETAIL_FORMAT.contains(".State.Health"));
+    }
+
+    #[test]
+    fn detail_health_env_mounts_and_networks() {
+        let probes: Vec<String> = (0..7)
+            .map(|i| {
+                format!(r#"{{"Start":"s{i}","End":"e{i}","ExitCode":{i},"Output":"out {i} \n"}}"#)
+            })
+            .collect();
+        let state = format!(
+            r#"{{"Status":"running","ExitCode":0,"StartedAt":"t","FinishedAt":"0001-01-01T00:00:00Z","OOMKilled":false,"Health":{{"Status":"unhealthy","FailingStreak":4,"Log":[{}]}}}}"#,
+            probes.join(",")
+        );
+        let d = container_detail(
+            detail_row(
+                &state,
+                r#"["DB_PASSWORD=s3cret","URL=a=b","BARE"," SPACE =x "]"#,
+                r#"[{"Type":"bind","Source":"/srv/web","Destination":"/data","RW":false},{"Type":"volume","Name":"v","Source":"/var/lib/docker/volumes/v/_data","Destination":"/v"}]"#,
+                r#"{"front":{"IPAddress":"172.18.0.2","Aliases":["web","web-1"]},"back":{"IPAddress":"","Aliases":null}}"#,
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let h = d.health.expect("health");
+        assert_eq!((h.status.as_str(), h.failing_streak), ("unhealthy", 4));
+        let starts: Vec<&str> = h.log.iter().map(|p| p.start.as_str()).collect();
+        assert_eq!(starts, ["s2", "s3", "s4", "s5", "s6"], "the newest five");
+        assert_eq!(h.log[4].output, "out 6 \n", "never trimmed");
+        let env: Vec<(&str, &str)> = d
+            .env
+            .iter()
+            .map(|e| (e.name.as_str(), e.value.as_str()))
+            .collect();
+        assert_eq!(
+            env,
+            [
+                ("DB_PASSWORD", "s3cret"),
+                ("URL", "a=b"),
+                ("BARE", ""),
+                (" SPACE ", "x ")
+            ]
+        );
+        assert_eq!(d.mounts.len(), 2);
+        assert_eq!((d.mounts[0].kind.as_str(), d.mounts[0].rw), ("bind", false));
+        assert!(d.mounts[1].rw, "an unreported RW counts as writable");
+        assert_eq!(d.mounts[1].destination, "/v");
+        let nets: Vec<(&str, &str, usize)> = d
+            .networks
+            .iter()
+            .map(|n| (n.name.as_str(), n.ip.as_str(), n.aliases.len()))
+            .collect();
+        assert_eq!(nets, [("back", "", 0), ("front", "172.18.0.2", 2)]);
+        assert!(!d.truncated);
+    }
+
+    #[test]
+    fn detail_bounds_lists_and_values() {
+        let many: Vec<String> = (0..DETAIL_LIST_MAX + 3)
+            .map(|i| format!("\"K{i}=v\""))
+            .collect();
+        let long = format!("\"BIG={}é\"", "x".repeat(DETAIL_VALUE_MAX - 1));
+        let env = format!("[{long},{}]", many.join(","));
+        let d = container_detail(detail_row(EXITED, &env, "[]", "{}").as_bytes()).unwrap();
+        assert_eq!(d.env.len(), DETAIL_LIST_MAX);
+        assert!(d.truncated);
+        let big = &d.env[0];
+        assert!(big.truncated);
+        assert_eq!(
+            big.value.len(),
+            DETAIL_VALUE_MAX - 1,
+            "cut at a char boundary"
+        );
+        assert!(!d.env[1].truncated);
+
+        let src = "/".to_string() + &"s".repeat(DETAIL_VALUE_MAX + 10);
+        let mounts = format!(r#"[{{"Type":"bind","Source":"{src}","Destination":"/d"}}]"#);
+        let d = container_detail(detail_row(EXITED, "[]", &mounts, "{}").as_bytes()).unwrap();
+        assert_eq!(d.mounts[0].source.len(), DETAIL_VALUE_MAX);
+        assert!(d.truncated);
+    }
+
+    #[test]
+    fn detail_refuses_other_than_one_row() {
+        let one = detail_row(EXITED, "[]", "[]", "{}");
+        assert!(container_detail(format!("{one}\n{one}\n").as_bytes()).is_err());
+        assert!(container_detail(b"").is_err());
+        assert!(container_detail(b"{}").is_err());
     }
 
     #[test]

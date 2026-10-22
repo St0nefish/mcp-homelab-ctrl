@@ -598,7 +598,7 @@ be taken, a `pre-` snapshot (the response's `snapshot` is null when none was); a
 operation takes the lock but no snapshot. To update images: homelab_check, then homelab_compose \
 `pull`, then `up` (`rebuild` builds from the project's build contexts); homelab_compose_remove \
 (`rm`, `rmi`) deletes containers or images and needs approval. For why something is down, read \
-homelab_logs and homelab_status before changing anything.
+homelab_logs, homelab_status and homelab_inspect before changing anything.
 
 A `reason` you pass to a tool is recorded in the changelog; do not also call \
 homelab_changelog_add for it. Use homelab_changelog_add only for a change no tool made.
@@ -661,6 +661,15 @@ struct LogsParams {
 
 fn default_tail() -> u32 {
     200
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct InspectParams {
+    /// Service name.
+    service: String,
+    /// Needed only when the service exists on more than one node (optional).
+    #[serde(default)]
+    node: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -1943,6 +1952,29 @@ impl HomelabServer {
                 .container_target(&principal, OP, &p.service, p.node.as_deref())
                 .await?;
             self.read_logs(&inv, container, query).await
+        }
+        .await;
+        reply(result)
+    }
+
+    #[tool(
+        name = "homelab_inspect",
+        description = "Inspect one container through the node helper (read-only): state, exit \
+                       code, restart count, OOM kill, health and its last probes, env, mounts, \
+                       networks, compose labels and restart policy. Env values whose name or \
+                       shape looks secret are shown as `<redacted>` (the masking is a \
+                       heuristic). `service` is resolved as in homelab_logs: a project with \
+                       several containers picks the one whose service name equals it, otherwise \
+                       the call is `ambiguous`."
+    )]
+    async fn homelab_inspect(&self, Parameters(p): Parameters<InspectParams>) -> Json<ToolOutput> {
+        const OP: &str = "container.inspect";
+        let result = async {
+            let principal = Self::caller()?;
+            let (inv, container) = self
+                .container_target(&principal, OP, &p.service, p.node.as_deref())
+                .await?;
+            self.inspect_container(&inv, container).await
         }
         .await;
         reply(result)
@@ -5152,6 +5184,7 @@ mod tests {
             "resolve_file_matched",
             "resolve_dir_matched",
             "logs_of",
+            "inspect_of",
             "changelog_list",
             "changelog_show",
             "docker_df",
@@ -12231,6 +12264,130 @@ nodes:
             assert!(logs_asked(&h).is_empty());
         }
 
+        // ---- homelab_inspect -------------------------------------------------
+
+        fn inspect(service: &str) -> Parameters<InspectParams> {
+            Parameters(InspectParams {
+                service: service.into(),
+                node: None,
+            })
+        }
+
+        /// [`authelia`], whose node holds a policy (the env's redaction rule
+        /// is looked up in it) and answers `docker.container_detail` for the
+        /// container asked for, with a password and a plain value in its env.
+        fn authelia_inspect() -> (tempfile::TempDir, HomelabServer, FakeHelper) {
+            use hlctrl_core::priv_client::proto::docker_ops::{
+                ContainerDetail, DetailState, DockerContainerDetail, EnvVar,
+            };
+            let (d, server, h) = authelia();
+            h.with_policy(hlctrl_core::priv_client::testing::policy(
+                &[("docker", "/srv/docker", true)],
+                Default::default(),
+            ));
+            h.on::<DockerContainerDetail, _>(|p| {
+                let env = |name: &str, value: &str| EnvVar {
+                    name: name.into(),
+                    value: value.into(),
+                    truncated: false,
+                    withheld: false,
+                };
+                Ok(ContainerDetail {
+                    id: "0".repeat(64),
+                    name: p.container.as_str().into(),
+                    image_ref: "img:latest".into(),
+                    state: DetailState {
+                        status: "running".into(),
+                        exit_code: 0,
+                        restart_count: 2,
+                        started_at: "t".into(),
+                        finished_at: "f".into(),
+                        oom_killed: false,
+                    },
+                    health: None,
+                    env: vec![
+                        env("AUTHELIA_JWT_SECRET", "hunter2-jwt"),
+                        env("TZ", "Europe/Berlin"),
+                    ],
+                    mounts: vec![],
+                    networks: vec![],
+                    labels: Default::default(),
+                    restart_policy: "unless-stopped".into(),
+                    truncated: false,
+                })
+            });
+            (d, server, h)
+        }
+
+        /// The containers `docker.container_detail` was asked for, in order.
+        fn inspected(h: &FakeHelper) -> Vec<String> {
+            h.calls_of(Method::DockerContainerDetail)
+                .iter()
+                .map(|c| c.params["container"].as_str().unwrap().to_string())
+                .collect()
+        }
+
+        /// An operator's call reads the resolved container and masks its
+        /// secret env; nothing the helper returned unmasked reaches the
+        /// answer.
+        #[tokio::test]
+        async fn inspect_reads_the_resolved_container_and_masks_its_env() {
+            let (_d, server, h) = authelia_inspect();
+            let Json(out) = server.homelab_inspect(inspect("authelia")).await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
+            assert_eq!(out.0["service"], "authelia");
+            assert_eq!(out.0["node"], "alpha");
+            assert_eq!(out.0["name"], "authelia");
+            assert_eq!(out.0["state"]["restart_count"], 2);
+            assert_eq!(
+                out.0["env"],
+                json!([
+                    {"name": "AUTHELIA_JWT_SECRET", "value": "<redacted>"},
+                    {"name": "TZ", "value": "Europe/Berlin"}
+                ])
+            );
+            assert_eq!(out.0["env_masked"], 1);
+            assert!(!out.0.to_string().contains("hunter2"), "{}", out.0);
+            assert_eq!(inspected(&h), ["authelia"]);
+
+            // An unknown node and an ambiguous name are refused before the
+            // helper is asked.
+            let Json(out) = server
+                .homelab_inspect(Parameters(InspectParams {
+                    service: "authelia".into(),
+                    node: Some("nowhere".into()),
+                }))
+                .await;
+            assert_eq!(out.0["error"], "unknown_node", "{}", out.0);
+            let Json(out) = server.homelab_inspect(inspect("auth")).await;
+            assert_eq!(out.0["error"], "ambiguous", "{}", out.0);
+            assert_eq!(inspected(&h), ["authelia"]);
+        }
+
+        /// A grant's rule must list `container.inspect` and cover the
+        /// container: `logs.read` alone does not carry it, and a container
+        /// rule reaches its own container only.
+        #[tokio::test]
+        async fn inspect_is_scoped_by_its_own_op_and_the_container() {
+            let (_d, server, h) = authelia_inspect();
+            let Json(out) = principal::scope(
+                grant(project_rule(&["logs.read"], "authelia")),
+                server.homelab_inspect(inspect("authelia")),
+            )
+            .await;
+            assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
+            assert_eq!(out.0["op"], "container.inspect");
+            let me = grant(container_rule(&["container.inspect"], &["authelia-whoami"]));
+            let Json(out) =
+                principal::scope(me.clone(), server.homelab_inspect(inspect("authelia"))).await;
+            assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
+            assert!(inspected(&h).is_empty());
+            let Json(out) =
+                principal::scope(me, server.homelab_inspect(inspect("authelia-whoami"))).await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
+            assert_eq!(inspected(&h), ["authelia-whoami"]);
+        }
+
         // ---- homelab_docker_exec ---------------------------------------------
 
         fn exec(service: &str, argv: &[&str]) -> Parameters<DockerExecParams> {
@@ -13934,7 +14091,9 @@ nodes:
                 "homelab_which" | "homelab_check" | "homelab_secret_list" => {
                     json!({"service": "jellyfin", "node": "nodeA"})
                 }
-                "homelab_logs" => json!({"service": "jellyfin", "node": "nodeA"}),
+                "homelab_logs" | "homelab_inspect" => {
+                    json!({"service": "jellyfin", "node": "nodeA"})
+                }
                 "homelab_status" | "homelab_nodes" => json!({"node": "nodeA"}),
                 "homelab_compose" => with(json!({"operation": "restart"})),
                 "homelab_compose_down" => svc.clone(),
@@ -13989,6 +14148,7 @@ nodes:
                 "homelab_nodes" => server.homelab_nodes(p(args)).await,
                 "homelab_check" => server.homelab_check(p(args)).await,
                 "homelab_logs" => server.homelab_logs(p(args)).await,
+                "homelab_inspect" => server.homelab_inspect(p(args)).await,
                 "homelab_compose" => server.homelab_compose(p(args)).await,
                 "homelab_compose_down" => server.homelab_compose_down(p(args)).await,
                 "homelab_compose_remove" => server.homelab_compose_remove(p(args)).await,

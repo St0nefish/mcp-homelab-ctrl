@@ -624,6 +624,145 @@ pub struct ContainerInspect {
     pub labels: std::collections::BTreeMap<String, String>,
 }
 
+// ---------------------------------------------------------------------------
+// docker.container_detail
+// ---------------------------------------------------------------------------
+
+/// `docker.container_detail`: what diagnosing a container needs beyond its
+/// logs — state, health, env, mounts, networks, restart policy. Unlike
+/// `docker.container_inspect` it returns env. A value whose name one of the
+/// container's compose project's `secrets/*.env` files assigns is withheld
+/// here and never leaves the helper (§8); so is every value when that
+/// set cannot be established (no compose project label, the project does
+/// not resolve, a secrets file cannot be read or parsed). Every other value
+/// is returned unmasked: `fs.redact` masking is the controller's (only it
+/// evaluates `fs.redact`).
+pub struct DockerContainerDetail;
+
+impl Op for DockerContainerDetail {
+    const METHOD: Method = Method::DockerContainerDetail;
+    type Params = ContainerParams;
+    type Result = ContainerDetail;
+}
+
+/// The most entries `docker.container_detail` returns in each of `env`,
+/// `mounts`, `networks` and `labels`; the rest are dropped and `truncated`
+/// set.
+pub const DETAIL_LIST_MAX: usize = 256;
+
+/// The most bytes of any one string `docker.container_detail` returns (an env
+/// value, a health probe's output, a path); a longer one is cut at a
+/// character boundary and marked.
+pub const DETAIL_VALUE_MAX: usize = 4096;
+
+/// The most health probes `docker.container_detail` returns: the newest.
+pub const DETAIL_HEALTH_LOG_MAX: usize = 5;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct ContainerDetail {
+    pub id: String,
+    /// Without docker's leading `/`.
+    pub name: String,
+    /// `.Config.Image`: the reference it was created from.
+    pub image_ref: String,
+    pub state: DetailState,
+    /// `.State.Health`; absent when the container has no healthcheck.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<DetailHealth>,
+    /// `.Config.Env`, in docker's order: values unmasked except those
+    /// [`EnvVar::withheld`].
+    pub env: Vec<EnvVar>,
+    pub mounts: Vec<DetailMount>,
+    /// `.NetworkSettings.Networks`, by name.
+    pub networks: Vec<DetailNetwork>,
+    /// The `com.docker.compose.*` labels only.
+    pub labels: std::collections::BTreeMap<String, String>,
+    /// `.HostConfig.RestartPolicy.Name` (`no`, `always`, `unless-stopped`,
+    /// `on-failure`; empty when docker reports none).
+    pub restart_policy: String,
+    /// A list passed [`DETAIL_LIST_MAX`], or a mount, network or label
+    /// string passed [`DETAIL_VALUE_MAX`]. Omitted when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+}
+
+/// `.State`, and `.RestartCount`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct DetailState {
+    /// `created`, `running`, `paused`, `restarting`, `removing`, `exited`,
+    /// `dead`.
+    pub status: String,
+    pub exit_code: i64,
+    pub restart_count: u64,
+    /// RFC 3339, as docker reports it (`0001-01-01T00:00:00Z` for never).
+    pub started_at: String,
+    pub finished_at: String,
+    pub oom_killed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct DetailHealth {
+    /// `starting`, `healthy`, `unhealthy`.
+    pub status: String,
+    pub failing_streak: u64,
+    /// The newest [`DETAIL_HEALTH_LOG_MAX`] probes, oldest first.
+    pub log: Vec<HealthProbe>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct HealthProbe {
+    pub start: String,
+    pub end: String,
+    pub exit_code: i64,
+    /// The probe's output as docker kept it, never trimmed.
+    pub output: String,
+    /// `output` was cut at [`DETAIL_VALUE_MAX`]. Omitted when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+}
+
+/// One `.Config.Env` entry, split at its first `=` (an entry without one is
+/// a name with an empty value).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct EnvVar {
+    pub name: String,
+    pub value: String,
+    /// The name or the value was cut at [`DETAIL_VALUE_MAX`]. Omitted when
+    /// false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+    /// The value never left the helper and `value` is empty: the name is
+    /// assigned by one of the project's write-only `secrets/*.env` files,
+    /// or that set could not be established (§8). Omitted when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub withheld: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct DetailMount {
+    /// docker's mount type: `bind`, `volume`, `tmpfs`, ...
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub source: String,
+    pub destination: String,
+    pub rw: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct DetailNetwork {
+    pub name: String,
+    /// `IPAddress`; empty when the container is not running.
+    pub ip: String,
+    pub aliases: Vec<String>,
+}
+
 /// `docker.image_inspect`.
 pub struct DockerImageInspect;
 

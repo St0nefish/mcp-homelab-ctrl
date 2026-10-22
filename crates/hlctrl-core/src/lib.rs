@@ -24,6 +24,7 @@ pub mod discovery;
 pub mod files;
 pub mod fs;
 pub mod infra_issue;
+pub mod inspect;
 pub mod logs;
 pub mod node_ops;
 pub mod op_target;

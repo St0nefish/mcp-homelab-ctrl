@@ -4,8 +4,11 @@
 //! returned or logged: results carry stats and key names only, and the one
 //! hash that leaves is `stale_read.actual` on `secret.set` (§8.1).
 
+use std::collections::BTreeSet;
 use std::os::fd::AsFd;
 use std::sync::Arc;
+
+use rustix::fs::OFlags;
 
 use super::file::{Disclose, Written, write_cas};
 use super::{Checked, Runtime, check, helper_error, schema};
@@ -14,16 +17,18 @@ use crate::floor::SECRETS_DIR;
 use crate::fsops::FsOpError;
 use crate::fsops::attrs::{Requested, new_object_attrs, validate_mode};
 use crate::fsops::create::create_dir;
+use crate::fsops::dir::read_entries;
 use crate::fsops::edit::Verified;
-use crate::fsops::resolve::{Located, PATH_NOFOLLOW, fstat, locate};
+use crate::fsops::fixed::reopen;
+use crate::fsops::resolve::{Located, PATH_NOFOLLOW, RootFd, fstat, locate, open_path};
 use crate::fsops::stat::kind_of;
 use crate::guard::Operation;
-use crate::proto::error::HelperError;
+use crate::proto::error::{ErrorKind, HelperError};
 use crate::proto::fs_ops::{
     SecretEnvKeys, SecretEnvKeysParams, SecretEnvKeysResult, SecretEnvSet, SecretEnvSetParams,
     SecretEnvSetResult, SecretSet, SecretSetParams, SecretSetResult,
 };
-use crate::proto::types::{Expect, Kind, PathRef, ProjectName, SecretName};
+use crate::proto::types::{Expect, Kind, PathRef, ProjectName, RelPath, SecretName};
 use crate::server::{CallContext, Dispatcher};
 
 /// Mode of a new `secrets/` directory (§8.1).
@@ -184,6 +189,136 @@ fn read_env(located: &Located, target: &str) -> Result<(Verified, String), Helpe
         .map_err(|e| helper_error(e, target))?;
     let text = String::from_utf8(bytes).map_err(|_| helper_error(FsOpError::NotUtf8, target))?;
     Ok((verified, text))
+}
+
+/// The most entries read from a project directory, and from each of its
+/// `secrets` directories, by [`project_secret_env_names`]. A directory
+/// holding more is an error: the names it would have yielded are unknown.
+const SECRET_SCAN_MAX: usize = 4096;
+
+/// Every key name assigned by the regular `*.env` files (suffix in any case)
+/// directly inside a `secrets` directory (name in any case, as the floor
+/// matches it) of `project`'s directory: the names whose values a container's
+/// env is withheld for (§8; `docker.container_detail`).
+///
+/// Only those files are scanned. Keys assigned by any other file under
+/// `secrets/` (other names, subdirectories) are not collected, so their
+/// values are not withheld by name here; the controller's name and shape
+/// masking is all that covers them.
+///
+/// No value leaves this function. Inside the scanned directories, any file or
+/// directory that cannot be read or parsed is an error, never skipped: a name
+/// it would have yielded is not known, so the caller cannot tell which values
+/// are safe to return. The one skip is a non-UTF-8 entry in the project
+/// directory itself, which can never be named `secrets`.
+pub(super) fn project_secret_env_names(
+    rt: &Runtime,
+    project: &ProjectName,
+) -> Result<BTreeSet<String>, HelperError> {
+    let dir = rt.projects.resolve(&rt.roots, project)?;
+    let root = rt
+        .roots
+        .get(&dir.root)
+        .ok_or_else(|| HelperError::internal("a resolved project's root is not in the policy"))?;
+    let target = root
+        .abs(&dir.rel)
+        .map_err(|e| helper_error(e, dir.root.as_str()))?
+        .to_string();
+    let mut names = BTreeSet::new();
+    for secrets in read_dir_names(root, &dir.rel, &target, "project", NonUtf8::Skip)? {
+        if !secrets.eq_ignore_ascii_case(SECRETS_DIR) {
+            continue;
+        }
+        let secrets_rel = dir
+            .rel
+            .join(&secrets)
+            .map_err(|e| HelperError::internal(e.to_string()))?;
+        let (_, st) = open_path(root, &secrets_rel).map_err(|e| helper_error(e, &target))?;
+        if kind_of(st.st_mode) != Kind::Dir {
+            // A `secrets` file is no env source; a symlink is refused.
+            if kind_of(st.st_mode) == Kind::Symlink {
+                return Err(helper_error(FsOpError::Symlink, &target));
+            }
+            continue;
+        }
+        for file in read_dir_names(root, &secrets_rel, &target, "secrets", NonUtf8::Fail)? {
+            if !file.to_ascii_lowercase().ends_with(".env") {
+                continue;
+            }
+            let rel = secrets_rel
+                .join(&file)
+                .map_err(|e| HelperError::internal(e.to_string()))?;
+            let file_target = root
+                .abs(&rel)
+                .map_err(|e| helper_error(e, &target))?
+                .to_string();
+            let located = locate(root, &rel).map_err(|e| helper_error(e, &file_target))?;
+            let (_, text) = read_env(&located, &file_target)?;
+            let keys = env_keys(&text)
+                .map_err(|e| helper_error(FsOpError::Env(e.into()), &file_target))?;
+            names.extend(keys);
+        }
+    }
+    Ok(names)
+}
+
+/// How [`read_dir_names`] treats an entry whose name is not UTF-8.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NonUtf8 {
+    /// Left out: the project directory is only searched for the name
+    /// `secrets` in some case, which a non-UTF-8 name can never equal.
+    Skip,
+    /// An error: inside a secrets directory the entry might be an env file
+    /// whose keys are unknown.
+    Fail,
+}
+
+/// The UTF-8 entry names of the directory `rel` (`what` names it in an
+/// error), at most [`SECRET_SCAN_MAX`]. More entries is an error; so is a
+/// non-UTF-8 name unless `non_utf8` is [`NonUtf8::Skip`].
+fn read_dir_names(
+    root: &RootFd,
+    rel: &RelPath,
+    target: &str,
+    what: &'static str,
+    non_utf8: NonUtf8,
+) -> Result<Vec<String>, HelperError> {
+    let (fd, st) = open_path(root, rel).map_err(|e| helper_error(e, target))?;
+    if kind_of(st.st_mode) != Kind::Dir {
+        return Err(helper_error(
+            FsOpError::WrongKind {
+                what,
+                expected: "directory",
+                found: kind_of(st.st_mode),
+            },
+            target,
+        ));
+    }
+    let dir =
+        reopen(&fd, OFlags::RDONLY | OFlags::DIRECTORY).map_err(|e| helper_error(e, target))?;
+    let entries =
+        read_entries(dir.as_fd(), SECRET_SCAN_MAX).map_err(|e| helper_error(e, target))?;
+    if entries.more {
+        return Err(HelperError::limit_exceeded(
+            "directory entries",
+            SECRET_SCAN_MAX as u64,
+            SECRET_SCAN_MAX as u64 + 1,
+        )
+        .with("target", target));
+    }
+    entries
+        .entries
+        .into_iter()
+        .filter_map(|e| match e.name {
+            Ok(name) => Some(Ok(name)),
+            Err(_) if non_utf8 == NonUtf8::Skip => None,
+            Err(_) => Some(Err(HelperError::new(
+                ErrorKind::Conflict,
+                format!("{target} holds an entry whose name is not UTF-8"),
+            )
+            .with("reason", "not_utf8"))),
+        })
+        .collect()
 }
 
 fn env_keys_op(rt: &Runtime, p: SecretEnvKeysParams) -> Result<SecretEnvKeysResult, HelperError> {

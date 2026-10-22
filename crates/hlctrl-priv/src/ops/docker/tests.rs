@@ -39,6 +39,7 @@ ps) cat "$T/fx/ps.out" ;;
 inspect)
   case "$*" in
   *'{"pid":'*) cat "$T/fx/pids.out" ;;
+  *'"restart_count":'*) cat "$T/fx/detail.out" ;;
   *bbbbbbbbbbbb*) cat "$T/fx/inspect_priv.out" ;;
   *) cat "$T/fx/inspect.out" ;;
   esac ;;
@@ -159,6 +160,13 @@ impl Fx {
         };
         fx("inspect.out", inspect(&id('a'), false) + "\n");
         fx("inspect_priv.out", inspect(&id('b'), true) + "\n");
+        fx(
+            "detail.out",
+            format!(
+                r#"{{"id":"{}","name":"/web-1","config_image":"nginx","restart_count":2,"state":{{"Status":"running","ExitCode":0,"StartedAt":"t","FinishedAt":"f","OOMKilled":false}},"env":["PW=hunter2","A=1"],"mounts":[],"networks":{{}},"labels":null,"restart_policy":{{"Name":"always"}}}}"#,
+                id('a')
+            ) + "\n",
+        );
         fx(
             "pids.out",
             format!(
@@ -475,6 +483,139 @@ fn container_inspect_resolves_through_ps() {
     let r = fx.call("docker.container_inspect", json!({"container": "nope"}));
     assert_eq!(err_kind(&r), "not_found");
     assert_eq!(fx.runs().len(), 1);
+}
+
+/// `docker.container_detail` resolves as `container_inspect` does, sends only
+/// the id found, and returns env unmasked when the project has no secrets
+/// (`fs.redact` masking is the controller's).
+#[test]
+fn container_detail_resolves_through_ps() {
+    let Some(fx) = Fx::new(true) else { return };
+    let r = fx.call("docker.container_detail", json!({"container": "web-1"}));
+    let d = ok(&r);
+    assert_eq!(d["id"], id('a'));
+    assert_eq!(d["name"], "web-1");
+    assert_eq!(d["state"]["restart_count"], 2);
+    assert_eq!(d["env"][0], json!({"name": "PW", "value": "hunter2"}));
+    assert_eq!(d["restart_policy"], "always");
+    assert!(d.get("health").is_none(), "{d}");
+    let runs = fx.runs();
+    assert_eq!(runs[0].argv[..2], strs(&["ps", "-a"]));
+    assert_eq!(
+        runs[1].argv,
+        [
+            "inspect",
+            "--type",
+            "container",
+            "--format",
+            parse::DETAIL_FORMAT,
+            "--",
+            &id('a')
+        ]
+    );
+    // An unknown name is not_found and never reaches docker inspect; a
+    // malformed one is a schema error.
+    fx.clear_log();
+    let r = fx.call("docker.container_detail", json!({"container": "nope"}));
+    assert_eq!(err_kind(&r), "not_found");
+    assert_eq!(fx.runs().len(), 1);
+    let r = fx.call("docker.container_detail", json!({"container": "-x"}));
+    assert_eq!(err_kind(&r), "schema");
+}
+
+/// A value whose name the project's `secrets/*.env` assigns never leaves
+/// the helper: it comes back empty and `withheld`; the others are returned.
+#[test]
+fn container_detail_withholds_secret_env_values() {
+    let Some(fx) = Fx::new(true) else { return };
+    std::fs::create_dir(fx.path("apps/web/secrets")).unwrap();
+    std::fs::write(fx.path("apps/web/secrets/db.env"), "PW=other\n").unwrap();
+    // Not an env file: never parsed, so its content cannot fail the scan.
+    std::fs::write(fx.path("apps/web/secrets/cert.pem"), "-----BEGIN\n").unwrap();
+    let r = fx.call("docker.container_detail", json!({"container": "web-1"}));
+    let d = ok(&r);
+    assert_eq!(
+        d["env"],
+        json!([
+            {"name": "PW", "value": "", "withheld": true},
+            {"name": "A", "value": "1"},
+        ])
+    );
+    assert!(!d.to_string().contains("hunter2"), "{d}");
+}
+
+/// The floor matches a `secrets` directory and an `.env` suffix in any case;
+/// so does the scan.
+#[test]
+fn container_detail_secret_scan_ignores_case() {
+    let Some(fx) = Fx::new(true) else { return };
+    std::fs::create_dir(fx.path("apps/web/Secrets")).unwrap();
+    std::fs::write(fx.path("apps/web/Secrets/DB.ENV"), "PW=x\n").unwrap();
+    let r = fx.call("docker.container_detail", json!({"container": "web-1"}));
+    let d = ok(&r);
+    assert_eq!(
+        d["env"][0],
+        json!({"name": "PW", "value": "", "withheld": true})
+    );
+    assert_eq!(d["env"][1], json!({"name": "A", "value": "1"}));
+}
+
+/// When the secret names cannot be established, no value is known to be
+/// safe: every one is withheld and the rest of the detail still answers.
+#[test]
+fn container_detail_withholds_every_value_when_secrets_are_unknown() {
+    let Some(fx) = Fx::new(true) else { return };
+    let all_withheld = |d: &Value| {
+        assert_eq!(
+            d["env"],
+            json!([
+                {"name": "PW", "value": "", "withheld": true},
+                {"name": "A", "value": "", "withheld": true},
+            ])
+        );
+        assert_eq!(d["state"]["restart_count"], 2);
+    };
+    // An env secret that does not parse.
+    std::fs::create_dir(fx.path("apps/web/secrets")).unwrap();
+    std::fs::write(fx.path("apps/web/secrets/db.env"), "A=1\nB='open\n").unwrap();
+    let r = fx.call("docker.container_detail", json!({"container": "web-1"}));
+    all_withheld(ok(&r));
+    // An env secret that is a symlink.
+    std::fs::remove_file(fx.path("apps/web/secrets/db.env")).unwrap();
+    std::os::unix::fs::symlink("/etc/hostname", fx.path("apps/web/secrets/db.env")).unwrap();
+    let r = fx.call("docker.container_detail", json!({"container": "web-1"}));
+    all_withheld(ok(&r));
+    // No compose project label.
+    let r = fx.call("docker.container_detail", json!({"container": "priv-1"}));
+    all_withheld(ok(&r));
+}
+
+#[test]
+fn withhold_secret_env_matches_a_cut_name_by_prefix() {
+    let var = |name: &str, truncated: bool| crate::proto::docker_ops::EnvVar {
+        name: name.into(),
+        value: "v".into(),
+        truncated,
+        withheld: false,
+    };
+    let cut = "A".repeat(crate::proto::docker_ops::DETAIL_VALUE_MAX);
+    let keys: std::collections::BTreeSet<String> =
+        [format!("{cut}_LONG"), "SECRET_LONG".to_string()].into();
+    let mut env = vec![
+        var(&cut, true),
+        var(&cut, false),
+        var("OTHER", true),
+        // Only the value was cut: the short name is a prefix of a secret
+        // name but was not itself cut.
+        var("SECRET", true),
+    ];
+    super::withhold_secret_env(&mut env, Some(&keys));
+    assert!(env[0].withheld && env[0].value.is_empty());
+    assert!(!env[1].withheld && env[1].value == "v");
+    assert!(!env[2].withheld);
+    assert!(!env[3].withheld && env[3].value == "v");
+    super::withhold_secret_env(&mut env, None);
+    assert!(env.iter().all(|e| e.withheld && e.value.is_empty()));
 }
 
 #[test]

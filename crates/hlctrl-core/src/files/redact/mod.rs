@@ -60,7 +60,9 @@ pub enum RedactSpecError {
 }
 
 /// A compiled rule: which keys/paths to mask and how to treat inline secrets.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// The default is the built-in tests alone: nothing extra masked, nothing
+/// lifted.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RedactSpec {
     /// Key globs (leaf or ancestor), additive to the built-in set.
     pub mask_keys: Vec<KeyGlob>,
@@ -115,6 +117,25 @@ impl RedactSpec {
             unmask_paths: paths("unmask_paths", &rule.unmask_paths)?,
             inline_secrets: rule.inline_secrets,
         })
+    }
+}
+
+/// An environment variable's value as it may be shown: `value`, or
+/// [`REDACTION_TOKEN`] when `name` names a secret under `spec` (the key test
+/// a mapping key of that name gets, `mask_keys` and `unmask_keys` included)
+/// or the value has a credential's shape (the value test). Fails closed where
+/// a file's value node would not: an env value is always a string, so no
+/// short number or boolean is spared under a secret name. Only an empty value
+/// is shown as it is, having nothing to hide.
+pub fn mask_env(name: &str, value: &str, spec: &RedactSpec) -> String {
+    if value.is_empty() {
+        return String::new();
+    }
+    if path_is_secret(&[PathPart::Key(name.to_string())], spec) || classify::value_is_secret(value)
+    {
+        REDACTION_TOKEN.to_string()
+    } else {
+        value.to_string()
     }
 }
 
@@ -541,6 +562,48 @@ mod tests {
         ] {
             assert!(PathGlob::parse(bad).is_err(), "{bad:?} should fail");
         }
+    }
+
+    #[test]
+    fn env_values_are_masked_by_name_or_shape() {
+        let spec = RedactSpec::default();
+        let m = |n: &str, v: &str| mask_env(n, v, &spec);
+        for (name, value) in [
+            ("DB_PASSWORD", "hunter2"),
+            ("GITEA__security__SECRET_KEY", "x"),
+            ("API_TOKEN", "1234"),
+            ("ENABLE_SECRET", "true"),
+            ("DATABASE_URL", "postgres://app:pw@db/app"),
+            ("AUTH_HEADER", "Bearer abc"),
+            ("SEED", "q8Zr4LmW2xT9vKp7Yb3NcF6s"),
+        ] {
+            assert_eq!(m(name, value), REDACTION_TOKEN, "{name}");
+        }
+        for (name, value) in [
+            ("TZ", "Europe/Berlin"),
+            ("PUID", "1000"),
+            ("DB_PASSWORD", ""),
+            ("TOKEN_ENDPOINT_AUTH_METHOD", "basic"),
+            ("HOST", "auth.example.com"),
+            ("NOTE", " spaced "),
+        ] {
+            assert_eq!(m(name, value), value, "{name}");
+        }
+        let custom = RedactSpec {
+            mask_keys: vec![KeyGlob::new("site_*").unwrap()],
+            unmask_keys: vec![KeyGlob::new("public_key").unwrap()],
+            ..RedactSpec::default()
+        };
+        assert_eq!(mask_env("SITE_NAME", "home", &custom), REDACTION_TOKEN);
+        assert_eq!(
+            mask_env("PUBLIC_KEY", "ssh-ed25519", &custom),
+            "ssh-ed25519"
+        );
+        assert_eq!(
+            mask_env("PUBLIC_KEY", "-----BEGIN KEY-----", &custom),
+            REDACTION_TOKEN,
+            "unmask_keys never lifts the value test"
+        );
     }
 
     #[test]
