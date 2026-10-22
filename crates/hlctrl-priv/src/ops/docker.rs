@@ -6,6 +6,7 @@
 //! fragment chosen by the op, every value a validated newtype after the
 //! flag that takes it or after `--`.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use super::{Runtime, denied};
@@ -13,14 +14,16 @@ use crate::docker::args::{LabelFilter, UntilHours};
 use crate::docker::{self, argv_err, bad_output, capture, capture_ok, parse, says_not_found};
 use crate::exec::{ChildStatus, Cmd, ExecError, RunOptions, StderrExcerpt};
 use crate::proto::docker_ops::{
-    ContainerInspect, ContainerParams, ContainerRow, DfResult, DockerContainerInspect, DockerDf,
-    DockerExec, DockerImageInspect, DockerImageLs, DockerImagePrune, DockerLogs, DockerPs,
-    DockerPsParams, EXEC_ARGV_MAX, Empty, ExecParams, ExecResult, ImageInspect, ImageInspectParams,
-    ImagePruneParams, ImagePruneResult, ImageRow, LogsParams, PruneMode, PsFilter,
+    ContainerDetail, ContainerInspect, ContainerParams, ContainerRow, DfResult,
+    DockerContainerDetail, DockerContainerInspect, DockerDf, DockerExec, DockerImageInspect,
+    DockerImageLs, DockerImagePrune, DockerLogs, DockerPs, DockerPsParams, EXEC_ARGV_MAX, Empty,
+    EnvVar, ExecParams, ExecResult, ImageInspect, ImageInspectParams, ImagePruneParams,
+    ImagePruneResult, ImageRow, LogsParams, PruneMode, PsFilter,
 };
 use crate::proto::error::{ErrorKind, HelperError};
 use crate::proto::frame::limits;
 use crate::proto::ops::NoParams;
+use crate::proto::types::ProjectName;
 use crate::server::{CallContext, Dispatcher};
 
 #[cfg(test)]
@@ -31,6 +34,8 @@ pub fn register(d: &mut Dispatcher, rt: &Arc<Runtime>) {
     d.register::<DockerPs, _>(move |_ctx, p| ps(&r, &p));
     let r = rt.clone();
     d.register::<DockerContainerInspect, _>(move |_ctx, p| container_inspect(&r, &p));
+    let r = rt.clone();
+    d.register::<DockerContainerDetail, _>(move |_ctx, p| container_detail(&r, &p));
     let r = rt.clone();
     d.register::<DockerImageInspect, _>(move |_ctx, p| image_inspect(&r, &p));
     let r = rt.clone();
@@ -65,6 +70,55 @@ fn ps(rt: &Runtime, p: &DockerPsParams) -> Result<Vec<ContainerRow>, HelperError
 fn container_inspect(rt: &Runtime, p: &ContainerParams) -> Result<ContainerInspect, HelperError> {
     let found = docker::resolve_container(&rt.programs, &p.container)?;
     docker::inspect(&rt.programs, &found.id)
+}
+
+fn container_detail(rt: &Runtime, p: &ContainerParams) -> Result<ContainerDetail, HelperError> {
+    let found = docker::resolve_container(&rt.programs, &p.container)?;
+    let mut detail = docker::inspect_detail(&rt.programs, &found.id)?;
+    if !detail.env.is_empty() {
+        let secret_names = found
+            .row
+            .project
+            .as_deref()
+            .and_then(|p| ProjectName::parse(p).ok())
+            .and_then(|p| super::secret::project_secret_env_names(rt, &p).ok());
+        withhold_secret_env(&mut detail.env, secret_names.as_ref());
+    }
+    Ok(detail)
+}
+
+/// Withhold every env value whose name `secret_names` holds (§8: a
+/// value loaded from a write-only `secrets/*.env` never leaves the helper),
+/// and every value when the set is `None`: it could not be established (no
+/// compose project label, the project did not resolve, a secrets directory
+/// or file could not be read or parsed), so no value is known to be safe.
+/// The op still answers, as compose stderr redaction does (§11.10): state,
+/// health, mounts and networks carry no secret.
+///
+/// A name that was cut at `DETAIL_VALUE_MAX` is withheld when it is a prefix
+/// of a secret name, since the cut can hide the match. A name shorter than
+/// the limit (less one character boundary) was not cut, even when its value
+/// was, and is matched exactly only.
+fn withhold_secret_env(env: &mut [EnvVar], secret_names: Option<&BTreeSet<String>>) {
+    for e in env {
+        let withhold = secret_names.is_none_or(|keys| {
+            keys.contains(&e.name)
+                || (name_may_be_cut(e)
+                    && keys
+                        .iter()
+                        .any(|k| k.len() > e.name.len() && k.starts_with(e.name.as_str())))
+        });
+        if withhold {
+            e.value.clear();
+            e.withheld = true;
+        }
+    }
+}
+
+/// Whether `e`'s name may have been cut: the entry was cut and its name
+/// reaches the limit (less one 4-byte character boundary).
+fn name_may_be_cut(e: &EnvVar) -> bool {
+    e.truncated && e.name.len() > crate::proto::docker_ops::DETAIL_VALUE_MAX - 4
 }
 
 fn image_inspect(rt: &Runtime, p: &ImageInspectParams) -> Result<ImageInspect, HelperError> {

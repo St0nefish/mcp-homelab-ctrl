@@ -75,6 +75,7 @@ use hlctrl_core::fs::path::DatasetName;
 use hlctrl_core::fs::zfs::ZfsManager;
 use hlctrl_core::fs::zfs_mutate::CreateRequest;
 use hlctrl_core::fs::{report, resolve};
+use hlctrl_core::inspect::inspect_of;
 use hlctrl_core::inventory::Inventory;
 use hlctrl_core::logs::{LogsQuery, logs_of};
 use hlctrl_core::node_ops;
@@ -1409,6 +1410,17 @@ impl HomelabServer {
     ) -> Result<hlctrl_core::types::LogsResult, HlError> {
         auth.require("logs.read")?;
         logs_of(self.runner.as_ref(), inv, &self.cfg, auth.subject.0, query).await
+    }
+
+    // ---- inspect -----------------------------------------------------------
+
+    pub(crate) async fn inspect_container(
+        &self,
+        inv: &Inventory,
+        auth: Authorized<Container>,
+    ) -> Result<hlctrl_core::types::InspectResult, HlError> {
+        auth.require("container.inspect")?;
+        inspect_of(self.runner.as_ref(), inv, &self.cfg, auth.subject.0).await
     }
 
     // ---- exec --------------------------------------------------------------

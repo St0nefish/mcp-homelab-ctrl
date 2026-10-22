@@ -1757,6 +1757,217 @@
         "type": "object"
       }
     },
+    "docker.container_detail": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "container": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "container"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "env": {
+            "items": {
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "truncated": {
+                  "type": "boolean"
+                },
+                "value": {
+                  "type": "string"
+                },
+                "withheld": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "name",
+                "value"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "health": {
+            "properties": {
+              "failing_streak": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "log": {
+                "items": {
+                  "properties": {
+                    "end": {
+                      "type": "string"
+                    },
+                    "exit_code": {
+                      "format": "int64",
+                      "type": "integer"
+                    },
+                    "output": {
+                      "type": "string"
+                    },
+                    "start": {
+                      "type": "string"
+                    },
+                    "truncated": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "end",
+                    "exit_code",
+                    "output",
+                    "start"
+                  ],
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "status": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "failing_streak",
+              "log",
+              "status"
+            ],
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "image_ref": {
+            "type": "string"
+          },
+          "labels": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "mounts": {
+            "items": {
+              "properties": {
+                "destination": {
+                  "type": "string"
+                },
+                "rw": {
+                  "type": "boolean"
+                },
+                "source": {
+                  "type": "string"
+                },
+                "type": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "destination",
+                "rw",
+                "source",
+                "type"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "name": {
+            "type": "string"
+          },
+          "networks": {
+            "items": {
+              "properties": {
+                "aliases": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "ip": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "aliases",
+                "ip",
+                "name"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "restart_policy": {
+            "type": "string"
+          },
+          "state": {
+            "properties": {
+              "exit_code": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "finished_at": {
+                "type": "string"
+              },
+              "oom_killed": {
+                "type": "boolean"
+              },
+              "restart_count": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "started_at": {
+                "type": "string"
+              },
+              "status": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "exit_code",
+              "finished_at",
+              "oom_killed",
+              "restart_count",
+              "started_at",
+              "status"
+            ],
+            "type": "object"
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "env",
+          "id",
+          "image_ref",
+          "labels",
+          "mounts",
+          "name",
+          "networks",
+          "restart_policy",
+          "state"
+        ],
+        "type": "object"
+      }
+    },
     "docker.container_inspect": {
       "params": {
         "additionalProperties": false,

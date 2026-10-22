@@ -192,6 +192,7 @@ pub const TOOL_OPS: &[ToolOps] = &[
     entry("homelab_nodes", &["node.list"], Node, true),
     entry("homelab_check", &["compose.check"], Project, true),
     entry("homelab_logs", &["logs.read"], Container, true),
+    entry("homelab_inspect", &["container.inspect"], Container, true),
     // Compose. A lifecycle call naming `services` acts on their containers
     // (and, for `up`/`start`/`rebuild`, their dependencies' containers);
     // `down`, `rm` and `rmi` act on the whole project only.
@@ -425,6 +426,19 @@ mod tests {
             .filter(|t| grant_sees(t, &spec))
             .collect();
         assert_eq!(seen, ["homelab_logs", "homelab_compose"]);
+        // `container.inspect` is its own op: `logs.read` does not carry it.
+        assert!(!grant_sees("homelab_inspect", &spec));
+        let inspect: crate::grants::GrantSpec = serde_json::from_value(serde_json::json!({
+            "allow": [{"ops": ["container.inspect"],
+                       "target": {"kind": "container", "node": "charlie", "container": "jellyfin"}}]
+        }))
+        .unwrap();
+        let seen: Vec<&str> = TOOL_OPS
+            .iter()
+            .map(|e| e.tool)
+            .filter(|t| grant_sees(t, &inspect))
+            .collect();
+        assert_eq!(seen, ["homelab_inspect"]);
         assert!(!grant_sees("homelab_secret_set", &spec));
         assert!(!grant_sees("homelab_nope", &spec));
     }
@@ -467,6 +481,7 @@ mod tests {
             "compose.rm",
             "compose.rmi",
             "logs.read",
+            "container.inspect",
             "secret.list",
             "file.read",
             "docker.exec",

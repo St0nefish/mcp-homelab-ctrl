@@ -77,8 +77,9 @@
 //!   tools of those names; `snapshot.create` — `homelab_snapshot_create`;
 //!   `snapshot.destroy` — `homelab_snapshot_destroy`;
 //!   `docker.image_prune` — `homelab_docker_image_prune`. None has a project.
-//!   (The read tools `docker.image_ls`, `docker.df` and `lock.status` are
-//!   untracked and fall back to the global default.)
+//!   (The read tools `docker.image_ls`, `docker.df` and `lock.status`, and
+//!   the container reads `logs.read` and `container.inspect`, are untracked
+//!   and fall back to the global default.)
 //! - `docker.exec` — `homelab_docker_exec`. Its project is the resolved
 //!   container's compose project.
 //! - `changelog.add` — `homelab_changelog_add`. (`changelog.list`/`.show` are

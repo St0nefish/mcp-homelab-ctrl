@@ -2,9 +2,9 @@
 //! directory, a ZFS dataset, docker's images or the helper's locks:
 //! `file-edit`, `file-write`, `file-attrs`, `file-remove`, `dir-create`, `dir-remove`, `file-rename`, `dataset-create`,
 //! `dataset-set`, `dataset-inherit`, `dataset-share`, `dataset-rollback`,
-//! `snapshot-destroy`, `docker-image-ls`, `docker-df`, `docker-image-prune`,
-//! `lock-status`, and the Gitea-backed `infra-issue-file` and
-//! `infra-issue-search`.
+//! `snapshot-destroy`, `inspect`, `docker-image-ls`, `docker-df`,
+//! `docker-image-prune`, `lock-status`, and the Gitea-backed
+//! `infra-issue-file` and `infra-issue-search`.
 //!
 //! Each is a thin edge over `hlctrl-core`: the arguments are parsed into the
 //! helper's own types by the same functions the MCP tools use, the call goes
@@ -20,8 +20,8 @@
 //!
 //! `file-edit`, `file-write` and `file-attrs` run `hlctrl_core::files::change`,
 //! the implementation behind the MCP tools of the same names. Every command
-//! here that changes something (all but the `*-list`, `*-ls`, `docker-df`,
-//! `lock-status` and `infra-issue-*` ones) takes `--reason`, which writes
+//! here that changes something (all but the `*-list`, `*-ls`, `inspect`,
+//! `docker-df`, `lock-status` and `infra-issue-*` ones) takes `--reason`, which writes
 //! the changelog entry the MCP twin writes (same area, op, node and subject),
 //! after the change succeeded; without it no entry is written
 //! (`changelog: {"logged": false, "reason": "no reason"}`), and a changelog
@@ -608,6 +608,23 @@ pub enum NodeCmd {
         /// Skip the typed-name confirmation.
         #[arg(long, short = 'y')]
         yes: bool,
+    },
+
+    /// Inspect one container (read-only): state, exit code, restart count,
+    /// OOM kill, health and its last probes, env, mounts, networks, compose
+    /// labels and restart policy.
+    ///
+    /// The MCP tool `homelab_inspect`, with the same JSON answer. Env values
+    /// whose name or shape looks secret are shown as `<redacted>` (a
+    /// heuristic). `service` is resolved as for `logs`: a project with several
+    /// containers picks the one whose service name equals it, otherwise the
+    /// command fails as ambiguous.
+    Inspect {
+        /// Service name.
+        service: String,
+        /// Limit to a single node.
+        #[arg(long)]
+        node: Option<String>,
     },
 
     /// List the docker images on a node.
@@ -1615,6 +1632,18 @@ pub async fn execute(
                 .await?)
         }
 
+        NodeCmd::Inspect { service, node } => {
+            let result = hlctrl_core::inspect::inspect(
+                env.runner.as_ref(),
+                env.inv,
+                env.cfg,
+                &service,
+                node.as_deref(),
+            )
+            .await?;
+            Ok(serde_json::to_value(result)?)
+        }
+
         NodeCmd::LockStatus {
             node,
             projects,
@@ -1981,6 +2010,7 @@ mod tests {
             ],
             &["docker-image-ls", "charlie"],
             &["docker-df", "charlie"],
+            &["inspect", "myapp", "--node", "charlie"],
             &[
                 "docker-exec",
                 "myapp",
@@ -3407,6 +3437,84 @@ mod tests {
             );
         }
         assert!(h.calls_of(Method::ZfsSnapshot).is_empty());
+    }
+
+    // ---- inspect, against a canned helper -------------------------------------------
+
+    /// `inspect` resolves the service, sends our container name, and prints
+    /// what the MCP tool answers: the detail with its secret env masked.
+    #[tokio::test]
+    async fn inspect_prints_the_detail_with_env_masked() {
+        use hlctrl_core::priv_client::proto::docker_ops::{
+            ContainerDetail, DetailState, DockerContainerDetail, EnvVar, PsFilter,
+        };
+        let (h, inv) = file_helper();
+        h.on::<DockerPs, _>(|p| {
+            let hit = match &p.filter {
+                PsFilter::All => true,
+                PsFilter::Project(n) => n.as_str() == "myapp",
+                PsFilter::Service(n) => n.as_str() == "myapp",
+                PsFilter::Name(n) => n.as_str() == "myapp",
+            };
+            Ok(if hit {
+                vec![myapp_row("myapp", "exited")]
+            } else {
+                vec![]
+            })
+        });
+        h.on::<DockerContainerDetail, _>(|p| {
+            assert_eq!(p.container.as_str(), "myapp");
+            let env = |name: &str, value: &str| EnvVar {
+                name: name.into(),
+                value: value.into(),
+                truncated: false,
+                withheld: false,
+            };
+            Ok(ContainerDetail {
+                id: "0".repeat(64),
+                name: "myapp".into(),
+                image_ref: "img".into(),
+                state: DetailState {
+                    status: "exited".into(),
+                    exit_code: 137,
+                    restart_count: 4,
+                    started_at: "t".into(),
+                    finished_at: "f".into(),
+                    oom_killed: true,
+                },
+                health: None,
+                env: vec![env("DB_PASSWORD", "hunter2"), env("TZ", "UTC")],
+                mounts: vec![],
+                networks: vec![],
+                labels: Default::default(),
+                restart_policy: "always".into(),
+                truncated: false,
+            })
+        });
+        let out = run_file_cmd(&h, &inv, &["inspect", "myapp"], &never_asked)
+            .await
+            .unwrap();
+        assert_eq!(out["service"], "myapp");
+        assert_eq!(out["node"], "charlie");
+        assert_eq!(out["state"]["exit_code"], 137);
+        assert_eq!(out["state"]["oom_killed"], true);
+        assert_eq!(
+            out["env"],
+            json!([
+                {"name": "DB_PASSWORD", "value": "<redacted>"},
+                {"name": "TZ", "value": "UTC"}
+            ])
+        );
+        assert_eq!(out["env_masked"], 1);
+        assert_eq!(h.calls_of(Method::DockerContainerDetail).len(), 1);
+        assert!(h.sessions().is_empty(), "a read takes no lock");
+
+        // A name nothing matches is not found, and nothing is inspected.
+        let e = run_file_cmd(&h, &inv, &["inspect", "nothing"], &never_asked)
+            .await
+            .unwrap_err();
+        assert!(matches!(hl(&e), HlError::NotFound { .. }), "{e:?}");
+        assert_eq!(h.calls_of(Method::DockerContainerDetail).len(), 1);
     }
 
     // ---- docker-exec, against a canned helper --------------------------------------

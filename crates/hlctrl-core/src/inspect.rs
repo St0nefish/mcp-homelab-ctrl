@@ -1,0 +1,543 @@
+//! inspect — one container's state, health, env, mounts and networks, read
+//! through the node's helper.
+//!
+//! Resolves the service to a single node+container as `homelab_logs` does
+//! ([`resolve_logs_container`]), then calls the helper op
+//! `docker.container_detail` (§11.9 of
+//! `docs/decisions/node-privileged-helper.md`) and masks the env it returns
+//! ([`inspect_of`]). The two steps are separate so a caller can authorize the
+//! resolved container before it is read; [`inspect`] runs both.
+//!
+//! The helper withholds every value a `*.env` file directly inside the
+//! container's project `secrets` directory assigns (all of them when it
+//! cannot tell which): those arrive empty and `withheld`, and are counted
+//! here as masked. Every other value arrives unmasked and is masked here by
+//! a name and value-shape heuristic, because only the controller evaluates
+//! `fs.redact`; a secret under an innocuous name with an ordinary-looking
+//! value is shown, and health-probe output is not masked at all. An env variable has no file of its own,
+//! so the rule applied is the node policy's `fs.redact` rule for the
+//! project's `.env` in its working directory (the
+//! `com.docker.compose.project.working_dir` label), and the built-in tests
+//! alone when no rule matches or the container carries no compose project
+//! and working-directory labels.
+
+use std::collections::BTreeMap;
+
+use hlctrl_priv::proto::docker_ops::{
+    ContainerParams, ContainerRef, DETAIL_VALUE_MAX, DockerContainerDetail,
+};
+
+use crate::config::Config;
+use crate::discovery::NameMatch;
+use crate::error::{HlError, Result};
+use crate::files::redact::{REDACTION_TOKEN, RedactSpec, mask_env};
+use crate::fs::path::NormPath;
+use crate::inventory::Inventory;
+use crate::logs::resolve_logs_container;
+use crate::priv_client::PrivClient;
+use crate::ssh::SshRunner;
+use crate::types::{InspectResult, ServiceMatch};
+
+/// The compose project label.
+const PROJECT_LABEL: &str = "com.docker.compose.project";
+/// The compose project's working directory: where compose reads `.env`.
+const WORKING_DIR_LABEL: &str = "com.docker.compose.project.working_dir";
+
+/// Inspect a service's container.
+///
+/// # Errors
+///
+/// Returns `Err` when:
+/// - `which` fails or the target is not found / ambiguous.
+/// - The resolved node is missing from the inventory (`NotFound`).
+/// - The helper call fails (its error, or `Unreachable`).
+pub async fn inspect(
+    runner: &dyn SshRunner,
+    inv: &Inventory,
+    cfg: &Config,
+    service: &str,
+    node: Option<&str>,
+) -> Result<InspectResult> {
+    let m = resolve_logs_container(runner, inv, cfg, service, node, NameMatch::Fuzzy).await?;
+    inspect_of(runner, inv, cfg, m).await
+}
+
+/// Read the container `m` (from [`resolve_logs_container`]) and mask its
+/// env. The helper is sent the container name discovery enumerated, never
+/// the caller's string.
+pub async fn inspect_of(
+    runner: &dyn SshRunner,
+    inv: &Inventory,
+    cfg: &Config,
+    m: ServiceMatch,
+) -> Result<InspectResult> {
+    let entry = inv.get(&m.node).ok_or_else(|| HlError::NotFound {
+        data: Default::default(),
+        message: format!("node '{}' not found in inventory", m.node),
+    })?;
+    let container = ContainerRef::parse(&m.container).map_err(|e| HlError::InvalidInput {
+        message: e.to_string(),
+    })?;
+    let client = runner.priv_client(&entry.ssh_host, &cfg.deploy_user);
+    let mut detail = client
+        .call::<DockerContainerDetail>(&ContainerParams { container })
+        .await?;
+    // Only a shown, whole, non-empty value is judged against a rule: the
+    // policy is not fetched when there is none.
+    let judged = detail
+        .env
+        .iter()
+        .any(|v| !v.withheld && !v.truncated && !v.value.is_empty());
+    let spec = if judged {
+        env_spec(&client, &detail.labels).await?
+    } else {
+        RedactSpec::default()
+    };
+    let mut env_masked = 0;
+    for var in &mut detail.env {
+        if var.withheld {
+            // The value never left the helper: nothing is shown.
+            var.value.clear();
+            env_masked += 1;
+            continue;
+        }
+        // A value the helper cut may have lost the part the value test
+        // would have recognized: masked whatever it shows.
+        let shown = if var.truncated && !var.value.is_empty() {
+            REDACTION_TOKEN.to_string()
+        } else {
+            mask_env(&var.name, &var.value, &spec)
+        };
+        if shown != var.value {
+            env_masked += 1;
+            var.value = shown;
+        }
+    }
+    Ok(InspectResult {
+        service: m.service,
+        node: m.node,
+        detail,
+        env_masked,
+    })
+}
+
+/// The redaction rule for a container's env, from its compose `labels`: the
+/// node policy's `fs.redact` rule for the project's `.env`, else the
+/// built-in tests ([`RedactSpec::default`]).
+async fn env_spec(client: &PrivClient, labels: &BTreeMap<String, String>) -> Result<RedactSpec> {
+    let Some(env_path) = project_env_path(labels) else {
+        return Ok(RedactSpec::default());
+    };
+    let policy = client.policy().await?;
+    Ok(policy
+        .guard()
+        .redaction_for(&env_path)
+        .cloned()
+        .unwrap_or_default())
+}
+
+/// `<working_dir>/.env`, from the compose labels docker reported; `None`
+/// when the container has no compose project label, no working-directory
+/// label, or one long enough that the helper may have cut it. Never a path
+/// derived from anything else.
+fn project_env_path(labels: &BTreeMap<String, String>) -> Option<NormPath> {
+    labels.get(PROJECT_LABEL).filter(|p| !p.is_empty())?;
+    let dir = labels
+        .get(WORKING_DIR_LABEL)
+        .filter(|d| d.len() < DETAIL_VALUE_MAX)?;
+    let dir = NormPath::parse(dir).ok()?;
+    NormPath::parse(&format!("{dir}/.env")).ok()
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::inventory::{InlineSecrets, RedactRule};
+    use crate::priv_client::testing::{FakeHelper, policy};
+    use crate::test_nodes::Nodes;
+    use hlctrl_priv::policy::schema::FsSection;
+    use hlctrl_priv::proto::docker_ops::{
+        ContainerDetail, ContainerRow, DetailState, DockerPs, EnvVar, PsFilter,
+    };
+    use hlctrl_priv::proto::method::Method;
+    use hlctrl_priv::proto::{ErrorKind, HelperError};
+
+    const INV_ONE_NODE: &str = r#"
+nodes:
+    nodeA:
+        ssh_host: nodea.host
+        ssh_user: alice
+        docker_root: /data/docker
+        zfs: false
+        enabled: true
+"#;
+
+    const INV_TWO_NODES: &str = r#"
+nodes:
+    nodeA:
+        ssh_host: nodea.host
+        ssh_user: alice
+        docker_root: /data/docker
+        zfs: false
+        enabled: true
+    nodeB:
+        ssh_host: nodeb.host
+        ssh_user: bob
+        docker_root: /srv/docker
+        zfs: false
+        enabled: true
+"#;
+
+    fn inv(yaml: &str) -> Inventory {
+        Inventory::from_str(yaml).expect("fixture must parse")
+    }
+
+    fn test_cfg() -> Config {
+        Config::with_state_root("/data/homelab-state")
+    }
+
+    fn row(name: &str, project: &str, service: &str) -> ContainerRow {
+        ContainerRow {
+            id: "0".repeat(64),
+            name: name.to_string(),
+            state: "running".into(),
+            status: "Up 1 day".into(),
+            image: "img:latest".into(),
+            project: Some(project.into()),
+            service: Some(service.into()),
+            working_dir: Some(format!("/data/docker/{project}")),
+            config_files: Some(vec![format!("/data/docker/{project}/compose.yaml")]),
+            ports: vec![],
+        }
+    }
+
+    fn detail(name: &str, env: &[(&str, &str)]) -> ContainerDetail {
+        ContainerDetail {
+            id: "0".repeat(64),
+            name: name.into(),
+            image_ref: "img:latest".into(),
+            state: DetailState {
+                status: "running".into(),
+                exit_code: 0,
+                restart_count: 1,
+                started_at: "t".into(),
+                finished_at: "f".into(),
+                oom_killed: false,
+            },
+            health: None,
+            env: env
+                .iter()
+                .map(|(n, v)| EnvVar {
+                    name: (*n).into(),
+                    value: (*v).into(),
+                    truncated: false,
+                    withheld: false,
+                })
+                .collect(),
+            mounts: vec![],
+            networks: vec![],
+            // As `row` labels it: project = name, under /data/docker.
+            labels: [
+                (PROJECT_LABEL.to_string(), name.to_string()),
+                (
+                    WORKING_DIR_LABEL.to_string(),
+                    format!("/data/docker/{name}"),
+                ),
+            ]
+            .into(),
+            restart_policy: "always".into(),
+            truncated: false,
+        }
+    }
+
+    /// A helper listing `rows` for the project filter `project`, answering
+    /// `docker.container_detail` with `env` for whichever container is asked
+    /// for, and holding a policy whose `fs.redact` is `redact`.
+    fn helper(
+        project: &'static str,
+        rows: Vec<ContainerRow>,
+        env: Vec<(&'static str, &'static str)>,
+        redact: Vec<RedactRule>,
+    ) -> FakeHelper {
+        let h = FakeHelper::new();
+        h.with_policy(policy(
+            &[("docker", "/data/docker", true)],
+            FsSection {
+                allow_paths: vec!["/data/docker/**".into()],
+                redact,
+                ..Default::default()
+            },
+        ));
+        h.on::<DockerPs, _>(move |p| {
+            Ok(match &p.filter {
+                PsFilter::Project(n) if n.as_str() == project => rows.clone(),
+                _ => vec![],
+            })
+        });
+        h.on::<DockerContainerDetail, _>(move |p| Ok(detail(p.container.as_str(), &env)));
+        h
+    }
+
+    fn env_of(r: &InspectResult) -> Vec<(&str, &str)> {
+        r.detail
+            .env
+            .iter()
+            .map(|e| (e.name.as_str(), e.value.as_str()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn secrets_in_env_are_masked_and_the_rest_kept() {
+        let h = helper(
+            "app",
+            vec![row("app", "app", "app")],
+            vec![
+                ("DB_PASSWORD", "hunter2"),
+                ("API_TOKEN", "123"),
+                ("DATABASE_URL", "postgres://u:pw@db:5432/app"),
+                ("TZ", "Europe/Berlin"),
+                ("PUID", "1000"),
+                ("EMPTY_SECRET", ""),
+                ("LOG_LEVEL", "debug"),
+            ],
+            vec![],
+        );
+        let runner = Nodes::new().up("nodea.host", h.clone());
+        let r = inspect(&runner, &inv(INV_ONE_NODE), &test_cfg(), "app", None)
+            .await
+            .expect("inspect");
+        assert_eq!((r.service.as_str(), r.node.as_str()), ("app", "nodeA"));
+        assert_eq!(r.detail.name, "app");
+        assert_eq!(
+            env_of(&r),
+            [
+                ("DB_PASSWORD", REDACTION_TOKEN),
+                ("API_TOKEN", REDACTION_TOKEN),
+                ("DATABASE_URL", REDACTION_TOKEN),
+                ("TZ", "Europe/Berlin"),
+                ("PUID", "1000"),
+                ("EMPTY_SECRET", ""),
+                ("LOG_LEVEL", "debug"),
+            ]
+        );
+        assert_eq!(r.env_masked, 3);
+        let call = &h.calls_of(Method::DockerContainerDetail)[0];
+        assert_eq!(call.params["container"], "app");
+        // The JSON body is flat: the detail's fields beside service and node.
+        let v = serde_json::to_value(&r).unwrap();
+        assert_eq!(v["state"]["restart_count"], 1);
+        assert_eq!(v["env_masked"], 3);
+        assert!(!v.to_string().contains("hunter2"), "{v}");
+    }
+
+    /// The `fs.redact` rule for the project's `.env` applies: its
+    /// `mask_keys` mask more, its `unmask_keys` lift the name test (never
+    /// the value test). A rule for another path does not apply.
+    #[tokio::test]
+    async fn the_projects_env_redact_rule_applies() {
+        let rule = |path: &str| RedactRule {
+            path: path.into(),
+            mask_keys: vec!["SITE_*".into()],
+            mask_paths: vec![],
+            unmask_keys: vec!["PUBLIC_KEY".into()],
+            unmask_paths: vec![],
+            inline_secrets: InlineSecrets::Allow,
+        };
+        let env = vec![
+            ("SITE_NAME", "home"),
+            ("PUBLIC_KEY", "ssh-ed25519"),
+            ("DB_PASSWORD", "hunter2"),
+        ];
+        for (path, expect) in [
+            (
+                "/data/docker/app/.env",
+                [REDACTION_TOKEN, "ssh-ed25519", REDACTION_TOKEN],
+            ),
+            (
+                "/data/docker/other/.env",
+                ["home", REDACTION_TOKEN, REDACTION_TOKEN],
+            ),
+        ] {
+            let h = helper(
+                "app",
+                vec![row("app", "app", "app")],
+                env.clone(),
+                vec![rule(path)],
+            );
+            let runner = Nodes::new().up("nodea.host", h);
+            let r = inspect(&runner, &inv(INV_ONE_NODE), &test_cfg(), "app", None)
+                .await
+                .unwrap();
+            let shown: Vec<&str> = r.detail.env.iter().map(|e| e.value.as_str()).collect();
+            assert_eq!(shown, expect, "{path}");
+        }
+    }
+
+    /// A value the helper cut is masked whatever it shows.
+    #[tokio::test]
+    async fn a_truncated_value_is_masked() {
+        let h = helper("app", vec![row("app", "app", "app")], vec![], vec![]);
+        h.on::<DockerContainerDetail, _>(|p| {
+            let mut d = detail(p.container.as_str(), &[("NOTES", "plain words")]);
+            d.env[0].truncated = true;
+            Ok(d)
+        });
+        let runner = Nodes::new().up("nodea.host", h);
+        let r = inspect(&runner, &inv(INV_ONE_NODE), &test_cfg(), "app", None)
+            .await
+            .unwrap();
+        assert_eq!(env_of(&r), [("NOTES", REDACTION_TOKEN)]);
+        assert!(r.detail.env[0].truncated);
+    }
+
+    /// A value the helper withheld is shown as nothing and counted as
+    /// masked; with nothing else to judge, the policy is never fetched.
+    #[tokio::test]
+    async fn a_withheld_value_is_counted_and_needs_no_policy() {
+        let h = helper("app", vec![row("app", "app", "app")], vec![], vec![]);
+        h.on::<DockerContainerDetail, _>(|p| {
+            let mut d = detail(
+                p.container.as_str(),
+                &[("PW", ""), ("EMPTY", ""), ("NOTES", "cut")],
+            );
+            d.env[0].withheld = true;
+            d.env[2].truncated = true;
+            Ok(d)
+        });
+        let runner = Nodes::new().up("nodea.host", h.clone());
+        let r = inspect(&runner, &inv(INV_ONE_NODE), &test_cfg(), "app", None)
+            .await
+            .unwrap();
+        assert_eq!(
+            env_of(&r),
+            [("PW", ""), ("EMPTY", ""), ("NOTES", REDACTION_TOKEN)]
+        );
+        assert!(r.detail.env[0].withheld);
+        assert_eq!(r.env_masked, 2);
+        assert!(h.calls_of(Method::MetaPolicyGet).is_empty());
+        let v = serde_json::to_value(&r).unwrap();
+        assert_eq!(
+            v["env"][0],
+            serde_json::json!({"name": "PW", "value": "", "withheld": true})
+        );
+    }
+
+    /// Without compose project and working-directory labels no `.env` path
+    /// is invented: the built-in tests alone apply, whatever rule the policy
+    /// holds.
+    #[tokio::test]
+    async fn without_compose_labels_only_the_builtin_tests_apply() {
+        let rule = RedactRule {
+            path: "/data/docker/app/.env".into(),
+            mask_keys: vec!["SITE_*".into()],
+            mask_paths: vec![],
+            unmask_keys: vec![],
+            unmask_paths: vec![],
+            inline_secrets: InlineSecrets::Allow,
+        };
+        let h = helper("app", vec![row("app", "app", "app")], vec![], vec![rule]);
+        h.on::<DockerContainerDetail, _>(|p| {
+            let mut d = detail(p.container.as_str(), &[("SITE_NAME", "home")]);
+            d.labels.clear();
+            Ok(d)
+        });
+        let runner = Nodes::new().up("nodea.host", h);
+        let r = inspect(&runner, &inv(INV_ONE_NODE), &test_cfg(), "app", None)
+            .await
+            .unwrap();
+        assert_eq!(env_of(&r), [("SITE_NAME", "home")]);
+    }
+
+    #[tokio::test]
+    async fn an_ambiguous_service_is_ambiguous() {
+        let mk = || {
+            helper(
+                "myapp",
+                vec![row("myapp", "myapp", "myapp")],
+                vec![],
+                vec![],
+            )
+        };
+        let runner = Nodes::new().up("nodea.host", mk()).up("nodeb.host", mk());
+        let r = inspect(&runner, &inv(INV_TWO_NODES), &test_cfg(), "myapp", None).await;
+        assert!(matches!(r, Err(HlError::Ambiguous { .. })), "{r:?}");
+    }
+
+    /// A multi-service project picks the container whose service shares the
+    /// queried name; resolution alone reads nothing.
+    #[tokio::test]
+    async fn resolution_picks_the_matching_service_and_reads_nothing() {
+        let h = helper(
+            "myapp",
+            vec![
+                row("myapp", "myapp", "myapp"),
+                row("myapp-worker", "myapp", "worker"),
+            ],
+            vec![],
+            vec![],
+        );
+        let runner = Nodes::new().up("nodea.host", h.clone());
+        let (inv, cfg) = (inv(INV_ONE_NODE), test_cfg());
+        let m = resolve_logs_container(&runner, &inv, &cfg, "myapp", None, NameMatch::Exact)
+            .await
+            .unwrap();
+        assert_eq!(m.container, "myapp");
+        assert!(h.calls_of(Method::DockerContainerDetail).is_empty());
+        inspect_of(&runner, &inv, &cfg, m).await.unwrap();
+        assert_eq!(h.calls_of(Method::DockerContainerDetail).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_helper_error_keeps_its_kind() {
+        for kind in [ErrorKind::NotFound, ErrorKind::Denied] {
+            let h = helper("app", vec![row("app", "app", "app")], vec![], vec![]);
+            h.on::<DockerContainerDetail, _>(move |_| Err(HelperError::new(kind, "refused")));
+            let runner = Nodes::new().up("nodea.host", h);
+            let err = inspect(&runner, &inv(INV_ONE_NODE), &test_cfg(), "app", None)
+                .await
+                .unwrap_err();
+            let kept = match kind {
+                ErrorKind::NotFound => matches!(err, HlError::NotFound { .. }),
+                _ => matches!(err, HlError::Denied { .. }),
+            };
+            assert!(kept, "{kind:?}: {err:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_node_is_unreachable() {
+        let runner = Nodes::new().down("nodea.host", "refused", "cause");
+        let err = inspect(&runner, &inv(INV_ONE_NODE), &test_cfg(), "svc", None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, HlError::Unreachable { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn the_env_path_is_in_the_labelled_working_dir() {
+        let p = |labels: &[(&str, &str)]| {
+            let labels: BTreeMap<String, String> = labels
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect();
+            project_env_path(&labels).map(|p| p.to_string())
+        };
+        let (proj, wd) = (PROJECT_LABEL, WORKING_DIR_LABEL);
+        assert_eq!(
+            p(&[(proj, "a"), (wd, "/srv/a")]).as_deref(),
+            Some("/srv/a/.env")
+        );
+        // No project label, no working dir, an empty project, a relative or
+        // possibly cut directory: no path.
+        assert_eq!(p(&[(wd, "/srv/a")]), None);
+        assert_eq!(p(&[(proj, "a")]), None);
+        assert_eq!(p(&[(proj, ""), (wd, "/srv/a")]), None);
+        assert_eq!(p(&[(proj, "a"), (wd, "srv/a")]), None);
+        let long = format!("/{}", "d".repeat(DETAIL_VALUE_MAX));
+        assert_eq!(p(&[(proj, "a"), (wd, &long)]), None);
+    }
+}

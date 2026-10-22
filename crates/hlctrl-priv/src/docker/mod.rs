@@ -23,7 +23,7 @@ use std::collections::{BTreeSet, HashMap};
 use crate::exec::{
     CaptureLimits, Captured, Cmd, EnvExtra, ExecError, Program, Programs, ResolvedProgram,
 };
-use crate::proto::docker_ops::{ContainerInspect, ContainerRef};
+use crate::proto::docker_ops::{ContainerDetail, ContainerInspect, ContainerRef};
 use crate::proto::error::{ErrorKind, HelperError};
 
 use args::{ContainerId, LabelFilter, VolumeName};
@@ -186,6 +186,35 @@ pub fn inspect(programs: &Programs, id: &ContainerId) -> Result<ContainerInspect
     let fs = crate::compose::hostfs::RealHostFs;
     parse::container_inspect_with(out.stdout_bytes(), &|s| exposes_docker_socket(s, &fs))
         .map_err(|e| bad_output(&e))
+}
+
+/// `docker inspect --type container --format DETAIL_FORMAT -- <id>`
+/// (`docker.container_detail`).
+///
+/// # Errors
+///
+/// `not_found` when the container is gone; `command_failed`; `internal`.
+pub fn inspect_detail(
+    programs: &Programs,
+    id: &ContainerId,
+) -> Result<ContainerDetail, HelperError> {
+    let c = cmd(docker(programs)?)
+        .lits(&[
+            "inspect",
+            "--type",
+            "container",
+            "--format",
+            parse::DETAIL_FORMAT,
+        ])
+        .end_of_options()
+        .arg(id)
+        .map_err(argv_err)?;
+    let out = capture(&c)?;
+    if !out.status().success() && says_not_found(&out) {
+        return Err(not_found(id.as_str(), "container"));
+    }
+    let out = out.success()?;
+    parse::container_detail(out.stdout_bytes()).map_err(|e| bad_output(&e))
 }
 
 /// Whether a mount source reaches a daemon socket on the host (§10.6): the

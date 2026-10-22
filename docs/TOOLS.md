@@ -14,7 +14,7 @@ and never on the host.
 
 ## Tool index
 
-46 tools. `*` marks `_meta["anthropic/requiresUserInteraction"]: true` by
+47 tools. `*` marks `_meta["anthropic/requiresUserInteraction"]: true` by
 default (the sixteen tools in Conventions; a grant's `approval` map can
 override it, §Routes and principals). Tier is `base` for reads, `write` for
 the rest, and `admin` for the administration tools. The two infra-issue tools
@@ -25,7 +25,7 @@ prompts to operators (§Prompts).
 
 | Tier | Tools |
 | --- | --- |
-| base | `homelab_which`, `homelab_status`, `homelab_nodes`, `homelab_logs`, `homelab_check`, `homelab_dataset_list`, `homelab_dataset_destroy_preflight`, `homelab_snapshot_list`, `homelab_file_list`, `homelab_file_read`, `homelab_secret_list`, `homelab_docker_image_ls`, `homelab_docker_df`, `homelab_lock_status`, `homelab_changelog_list`, `homelab_changelog_show`, `homelab_infra_issue_search` |
+| base | `homelab_which`, `homelab_status`, `homelab_nodes`, `homelab_logs`, `homelab_inspect`, `homelab_check`, `homelab_dataset_list`, `homelab_dataset_destroy_preflight`, `homelab_snapshot_list`, `homelab_file_list`, `homelab_file_read`, `homelab_secret_list`, `homelab_docker_image_ls`, `homelab_docker_df`, `homelab_lock_status`, `homelab_changelog_list`, `homelab_changelog_show`, `homelab_infra_issue_search` |
 | write | `homelab_compose`, `homelab_compose_down`\*, `homelab_compose_remove`\*, `homelab_file_edit`, `homelab_file_write`, `homelab_file_attrs`, `homelab_file_remove`\*, `homelab_dir_create`, `homelab_dir_remove`\*, `homelab_file_rename`, `homelab_secret_set`\*, `homelab_dataset_create`, `homelab_dataset_set`\*, `homelab_dataset_inherit`\*, `homelab_dataset_share`, `homelab_dataset_rollback`\*, `homelab_snapshot_create`, `homelab_snapshot_destroy`\*, `homelab_dataset_destroy`\*, `homelab_docker_image_prune`\*, `homelab_docker_exec`\*, `homelab_changelog_add`, `homelab_infra_issue_file`, `homelab_report_status` |
 | admin | `homelab_grant_create`\*, `homelab_grant_list`, `homelab_grant_show`, `homelab_grant_revoke`\*, `homelab_grant_extend`\*, `homelab_grant_update`\*, `homelab_audit_list` |
 
@@ -108,10 +108,10 @@ prompts to operators (§Prompts).
   YAML syntax only: `compose.config` renders what is on disk, so the render
   and the bind-policy pre-check first run when the project is started. A name outside the project grammar, or
   a project the helper does not know, matches nothing. A container-backed
-  match always wins over this lookup. `homelab_logs` needs a container and
-  treats such a match as `not_found`.
-  `homelab_logs` targets a **container**, not a project, and resolves
-  differently — see its own section. `homelab_check` is a deliberate exception
+  match always wins over this lookup. `homelab_logs` and `homelab_inspect`
+  need a container and treat such a match as `not_found`.
+  `homelab_logs` and `homelab_inspect` target a **container**, not a project,
+  and resolve differently — see `homelab_logs`. `homelab_check` is a deliberate exception
   to location collapsing (see its own section): it checks every location a
   match runs on instead of requiring disambiguation. For a grant principal
   `service` is matched exactly, with no substring fallback, and every tool
@@ -122,8 +122,8 @@ prompts to operators (§Prompts).
   - `not_found` (+`data` when the node's helper reported it, e.g. `target`)
     — no match for the given service/query, or the target does not exist.
   - `ambiguous` (+`candidates`) — service matched multiple distinct locations
-    (or, for `homelab_logs`, multiple containers with no single one named by
-    the query); re-issue with `node`, or a more specific query.
+    (or, for `homelab_logs` and `homelab_inspect`, multiple containers with
+    no single one named by the query); re-issue with `node`, or a more specific query.
   - `channels_exhausted` (+`node`, `cap`, `waited_secs`) — every relay channel
     to the node (`cap`, `SSH_MAX_CHANNELS_PER_HOST`) stayed in use for
     `waited_secs` (`SSH_CHANNEL_WAIT_SECS`, default 60), so a node-helper call
@@ -467,6 +467,72 @@ Tail a service's container logs.
 - **Note:** logs are runtime output and *can* contain secrets if an image logs
   them — an **accepted gap** (that's the image's sec-ops failure, not ours).
   `tail` is hard-capped to bound transcript size.
+
+### `homelab_inspect`
+
+One container's runtime state, through the helper's `docker.container_detail`:
+what diagnosing a container needs beyond its logs. Read-only, tier: base.
+Never `docker exec`.
+
+- **Args:** `service` (required), `node` (optional). `service` resolves to one
+  container exactly as for `homelab_logs` (the container whose service name
+  equals the query, else `ambiguous` with `{node, service, container}`
+  candidates); the helper is sent the container name discovery enumerated,
+  which it resolves against `docker ps -a`.
+- **Returns:** `{ "service", "node", "id", "name", "image_ref", "state": {
+  "status", "exit_code", "restart_count", "started_at", "finished_at",
+  "oom_killed" }, "health"?: { "status", "failing_streak", "log": [{ "start",
+  "end", "exit_code", "output", "truncated"? }] }, "env": [{ "name", "value",
+  "truncated"?, "withheld"? }], "mounts": [{ "type", "source", "destination",
+  "rw" }], "networks": [{ "name", "ip", "aliases" }], "labels": {
+  "com.docker.compose.*" }, "restart_policy", "truncated"?, "env_masked" }`.
+  `health` is absent without a healthcheck and keeps the newest 5 probes;
+  `env` is in docker's order, each entry split at its first `=`. Each list
+  holds at most 256 entries and each string at most 4096 bytes; a cut env
+  entry or probe output is marked `truncated: true`, and any other cut sets
+  the top-level `truncated: true` (each omitted when false). Times are
+  docker's RFC 3339 text (`0001-01-01T00:00:00Z` for never).
+- **Secret env values are withheld by the helper.** The helper scans the
+  regular `*.env` files (any letter case) directly inside the `secrets`
+  directory (any letter case) of the container's compose project, and a value
+  whose name one of them assigns never leaves the node: the entry comes back
+  with an empty `value` and `withheld: true` (omitted when false). Keys
+  assigned by other files under `secrets/` (other names, subdirectories) are
+  not withheld by name; only the controller's name and shape masking below
+  covers them. When the helper cannot establish the set of names — the
+  container has no compose project label, the project does not resolve to a
+  directory in a `projects = true` root, or a scanned directory or `*.env`
+  file cannot be read or parsed — it withholds **every** env value and still
+  returns the rest of the detail; no reason is reported for that. Withheld
+  entries are counted in `env_masked`.
+- **Env masking.** Every other value arrives unmasked; the server masks it
+  before answering, since only it evaluates `fs.redact`. A value is replaced
+  by `<redacted>` when its name names a secret (the key test a mapping key of
+  that name gets in a redacted file: a last word such as `password`,
+  `secret`, `token`, `key`) or the value has a credential's shape (a password
+  hash, PEM material, a URL with a password, an `Authorization` header value,
+  a long random-looking string), and whenever the helper cut it. Unlike a
+  redacted file, no short number or boolean is spared under a secret name; an
+  empty value is shown empty. The rule applied is the node policy's
+  `fs.redact` rule for the project's `.env` in its working directory (the
+  container's `com.docker.compose.project.working_dir` label), whose
+  `mask_keys` mask more and whose `unmask_keys` lift the name test (never the
+  value test); with no such rule, or a container without the compose project
+  and working-directory labels, the built-in tests alone. The node policy is
+  fetched only when some value is shown whole and non-empty. `env_masked`
+  counts the masked and withheld values. The masking is a heuristic: a secret
+  under an innocuous name with an ordinary-looking value is shown. Mount
+  sources are host paths, shown as they are.
+- **Health-probe output is returned unmasked**, like `homelab_logs`: a probe
+  command that prints a secret shows it.
+- **Errors:** `not_found`, `ambiguous`, `unknown_node`, `forbidden_by_grant`
+  (`op` `container.inspect`), `unreachable`, `denied`, `helper`, and
+  `unsupported_operation` from a node whose helper predates
+  `docker.container_detail` (until it is updated with
+  `packaging/ansible/update-binary.sh`).
+- **CLI.** `hlctrl inspect <service> [--node N]`: the same core function as
+  the tool (`inspect::inspect`, i.e. `logs::resolve_logs_container` then
+  `inspect_of`), so the same resolution, masking and JSON body (`-o json`).
 
 ## File tools — tier: base (reads) / write (edits) — phase: v3
 
@@ -2658,7 +2724,7 @@ operation-key table of §Routes and principals. Defaults:
 | `dataset.create`, `dataset.set`, `dataset.inherit`, `dataset.share`, `dataset.rollback` | no |
 | `snapshot.create`, `snapshot.destroy`, `docker.image_prune` | no |
 | `docker.exec` | yes |
-| everything else (`file.read`, `file.list`, `secret.list`, `docker.image_ls`, `docker.df`, `lock.status`, unknown keys) | no |
+| everything else (`file.read`, `file.list`, `secret.list`, `container.inspect`, `docker.image_ls`, `docker.df`, `lock.status`, unknown keys) | no |
 
 - **`require_reason`** — when true the op must carry `reason` (→ auto-changelog),
   else `reason_required`. This is the only thing the policy engine governs;
@@ -3042,8 +3108,8 @@ authorization (`crates/hlctrl-mcp/src/authz.rs`):
   the logs of `authelia-whoami`; `authelia-whoami` itself is allowed. With
   every match in scope the name resolves as for an operator: to one
   target, or `ambiguous` with the operator's `candidates`, all of them in
-  scope. In scope means, per match: `homelab_logs` — its container is
-  covered; `homelab_secret_list` — its project is covered; the file tools —
+  scope. In scope means, per match: `homelab_logs` and `homelab_inspect` —
+  its container is covered; `homelab_secret_list` — its project is covered; the file tools —
   a rule listing the operation could cover a path in its project (a `node`
   rule, its `project` rule, or a `path` rule on its node not tied to another
   project); `homelab_compose` — below. `homelab_docker_exec` is the one
@@ -3102,7 +3168,7 @@ authorization (`crates/hlctrl-mcp/src/authz.rs`):
 
   | tool | `project` rule | `container` rule |
   | --- | --- | --- |
-  | `homelab_logs`, `homelab_which`, `homelab_status`, `homelab_docker_exec` | every container of the project | that container |
+  | `homelab_logs`, `homelab_inspect`, `homelab_which`, `homelab_status`, `homelab_docker_exec` | every container of the project | that container |
   | `homelab_compose` | the whole project, or any of its `services` | only calls naming, in `services`, services whose containers (and for `up`/`start`/`rebuild` their dependencies' containers) such rules cover |
   | `homelab_compose_down`, `homelab_compose_remove` | the whole project | never (refused when the grant is created) |
   | `homelab_check`, `homelab_secret_list` | the project | never |
@@ -3305,6 +3371,7 @@ registered tool has no entry or an entry names no tool.
 | `homelab_nodes` | `node.list` | node | yes |
 | `homelab_check` | `compose.check` | project | yes |
 | `homelab_logs` | `logs.read` | container | yes |
+| `homelab_inspect` | `container.inspect` | container | yes |
 | `homelab_compose` | `compose.up`, `compose.start`, `compose.stop`, `compose.restart`, `compose.pull`, `compose.rebuild` | project | yes |
 | `homelab_compose_down` | `compose.down` | project | yes |
 | `homelab_compose_remove` | `compose.rm`, `compose.rmi` | project | yes |
@@ -3532,8 +3599,6 @@ the status code. Any other method gets axum's 405. Body:
 None of the following exist in the implementation. They're kept separate from
 the sections above so the shipped tool contract stays unambiguous.
 
-- `homelab_inspect` — `docker inspect` (config/mounts/env). Deferred: env often
-  holds secrets; would need field filtering before it's safe to surface.
 - `homelab_conventions` — **not built**; durable conventions live in the
   **kb-search** MCP (see DESIGN.md). Agents query that, not homelab-ctrl.
 - Targeting a file by an **absolute** path (bypassing service discovery) — not

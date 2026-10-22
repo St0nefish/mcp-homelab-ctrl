@@ -105,6 +105,25 @@ pub struct LogsResult {
 }
 
 // ---------------------------------------------------------------------------
+// homelab_inspect
+// ---------------------------------------------------------------------------
+
+/// One container's state as `homelab_inspect` and `hlctrl inspect` show it:
+/// the helper's `docker.container_detail` subset, flattened. Env values the
+/// helper withheld, and those a name and value-shape heuristic flags, are
+/// replaced by the redaction token; other values are shown, and health-probe
+/// output is not masked.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InspectResult {
+    pub service: String,
+    pub node: String,
+    #[serde(flatten)]
+    pub detail: hlctrl_priv::proto::docker_ops::ContainerDetail,
+    /// How many env values were masked.
+    pub env_masked: usize,
+}
+
+// ---------------------------------------------------------------------------
 // homelab_compose_read
 // ---------------------------------------------------------------------------
 

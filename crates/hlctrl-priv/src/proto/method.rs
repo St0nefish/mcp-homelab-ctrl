@@ -93,6 +93,7 @@ methods! {
     // §11.9
     DockerPs => "docker.ps",
     DockerContainerInspect => "docker.container_inspect",
+    DockerContainerDetail => "docker.container_detail",
     DockerImageInspect => "docker.image_inspect",
     DockerLogs => "docker.logs",
     DockerExec => "docker.exec",
@@ -143,6 +144,7 @@ impl Method {
             | Method::NfsdClients
             | Method::DockerPs
             | Method::DockerContainerInspect
+            | Method::DockerContainerDetail
             | Method::DockerImageInspect
             | Method::DockerLogs
             | Method::DockerImageLs
@@ -233,6 +235,7 @@ mod tests {
             Method::BtrfsUsage,
             Method::NfsdClients,
             Method::DockerPs,
+            Method::DockerContainerDetail,
             Method::ComposeConfig,
         ] {
             assert!(!m.is_mutating(), "{m} is read-only");

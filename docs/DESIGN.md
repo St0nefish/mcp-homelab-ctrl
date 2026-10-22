@@ -517,6 +517,11 @@ Gated only by base server auth (§6.1). No approval prompt.
   `homelab_compose` operation: folding it in would force an approval prompt
   just to look at whether an update is pending.
 - `homelab_logs` — recent log lines from a service's container.
+- `homelab_inspect` — a fixed subset of one container's `docker inspect`
+  (state, health, env, mounts, networks, restart policy). Env values a
+  project `secrets/*.env` (files directly in that directory) assigns are
+  withheld by the helper; the rest are
+  masked by the controller. No exec.
 - `homelab_dataset_list` — enumerate ZFS datasets or btrfs subvolumes on one node.
 - `homelab_dataset_destroy_preflight` — the read-only facts a dataset destroy
   re-verifies.
@@ -930,7 +935,8 @@ operator stays in the loop through §6.2. See
   grantable op can be scoped to the narrowest thing it acts on: the dataset
   and snapshot ops by a `dataset` rule (a dataset and its descendants, e.g.
   `scratch/test/devbox-a`), the file ops by a `path` rule, the compose ops by a
-  `project` rule, the compose lifecycle ops and `logs.read` down to single
+  `project` rule, the compose lifecycle ops, `logs.read` and
+  `container.inspect` down to single
   containers by `container` rules; a `node` rule is the explicit way to
   grant them node-wide. Under `container` rules, `up`/`start` are checked
   against the named services and the dependencies the compose file
