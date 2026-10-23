@@ -225,10 +225,15 @@ SSH_OPTS="-o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/de
 # Namespaced resource names (allows parallel CI + local runs)
 TAP_DEVICE="tap-vm-${VM_NAMESPACE}"
 VM_NAME="${VM_HOSTNAME}-${VM_NAMESPACE}"
-CONTAINER_CI_TEST="ci-test-${VM_NAMESPACE}"
+# Stable CI container names: ci-<repo>-<job>-<purpose>-<run> (lowercase, [a-z0-9-]).
+CI_JOB="$(printf '%s' "${GITHUB_JOB:-local}" | tr 'A-Z_' 'a-z-')"
+CI_RUN="${GITHUB_RUN_ID:-local}"
+CI_LABELS=(--label ci.repo=hlctrl --label "ci.job=${CI_JOB}" --label "ci.run=${CI_RUN}")
+CONTAINER_CI_TEST="ci-hlctrl-${CI_JOB}-citest-${CI_RUN}"
+CONTAINER_WSLOAD="ci-hlctrl-${CI_JOB}-wsload-${CI_RUN}"
 
-# Export namespace for docker-compose variable substitution
-export VM_NAMESPACE
+# Export namespace and test container name for docker-compose substitution
+export VM_NAMESPACE CONTAINER_CI_TEST
 
 # Docker Compose files
 COMPOSE_FILE="${SCRIPT_DIR}/docker-compose.vm-test.yml"
@@ -575,7 +580,7 @@ compose_up() {
   # Preemptive cleanup — handle failed previous runs
   echo "  Cleaning up previous run..."
   docker compose -p "${COMPOSE_PROJECT}" -f "${COMPOSE_FILE}" down -v 2>/dev/null || true
-  docker rm -f "${CONTAINER_CI_TEST}" 2>/dev/null || true
+  docker rm -f "${CONTAINER_CI_TEST}" "${CONTAINER_WSLOAD}" 2>/dev/null || true
   docker volume rm "${volume_name}" 2>/dev/null || true
 
   # Create fresh volume and populate with workspace contents.
@@ -600,7 +605,7 @@ compose_up() {
     --exclude='__pycache__' \
     --exclude='*.pyc' \
     -C "${GITHUB_WORKSPACE:-${WORKSPACE_ROOT}}" . |
-    docker run --rm -i -v "${volume_name}:/data" alpine tar -xf - -C /data
+    docker run --rm -i --name "${CONTAINER_WSLOAD}" "${CI_LABELS[@]}" -v "${volume_name}:/data" alpine tar -xf - -C /data
 
   echo "  Volume ${volume_name} ready"
   echo "  Infrastructure ready"
@@ -618,7 +623,7 @@ compose_test() {
   # end if any did. Fail-fast (set -e) would hide later suites' failures behind
   # the first, turning each red suite into a separate ~40-min CI cycle to find.
   # Each test is #[serial] with RAII teardown, so suites don't contaminate.
-  docker compose -p "${COMPOSE_PROJECT}" -f "${COMPOSE_FILE}" run --rm ci-test \
+  docker compose -p "${COMPOSE_PROJECT}" -f "${COMPOSE_FILE}" run --rm --name "${CONTAINER_CI_TEST}" "${CI_LABELS[@]}" ci-test \
     sh -c '
       rc=0
       run_suite() {

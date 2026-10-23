@@ -60,8 +60,14 @@ nix build /repo#checks.${NIX_SYSTEM}.${check} ${nf} --no-link --print-out-paths"
   done
 fi
 
+# Stable CI name: ci-<repo>-<job>-<purpose>-<run>-<attempt> (lowercase, [a-z0-9-]).
+ci_job="$(printf '%s' "${GITHUB_JOB:-local}" | tr 'A-Z_' 'a-z-')"
+ci_run="${GITHUB_RUN_ID:-local}"
+
 args=(
   run --rm
+  --name "ci-hlctrl-${ci_job}-nixcheck-${ci_run}-${GITHUB_RUN_ATTEMPT:-1}"
+  --label ci.repo=hlctrl --label "ci.job=${ci_job}" --label "ci.run=${ci_run}"
   -e NIX_CONFIG="experimental-features = nix-command flakes"
   -v "${ROOT}:/repo:ro"
   -v "${NIX_VOLUME}:/nix"
