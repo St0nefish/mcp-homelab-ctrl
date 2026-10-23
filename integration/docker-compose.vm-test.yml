@@ -30,8 +30,8 @@
 services:
   ci-test:
     image: ${CI_TEST_IMAGE:-github.com/St0nefish/mcp-homelab-ctrl/ci-test:latest}
-    # Container name is namespaced to allow parallel CI + local runs
-    container_name: ci-test-${VM_NAMESPACE:?VM_NAMESPACE is required}
+    # Stable ci-hlctrl-<job>-citest-<run> name, exported by vm-test.sh
+    container_name: ${CONTAINER_CI_TEST:?CONTAINER_CI_TEST is required (set by vm-test.sh)}
     volumes:
       - ci-workspace:/workspace
     working_dir: /workspace

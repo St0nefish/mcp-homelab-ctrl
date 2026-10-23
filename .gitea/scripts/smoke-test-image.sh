@@ -35,7 +35,9 @@ image=${1:?$usage}
 expected_version=${2:?$usage}
 revision=${3:?$usage}
 expected_sha=${revision:0:7}
-name="hlctrl-smoke-mcp-${GITHUB_RUN_ID:-local}-$$"
+ci_job="$(printf '%s' "${GITHUB_JOB:-local}" | tr 'A-Z_' 'a-z-')"
+ci_run="${GITHUB_RUN_ID:-local}"
+name="ci-hlctrl-${ci_job}-smoke-${ci_run}"
 body=$(mktemp)
 code=000
 
@@ -72,6 +74,7 @@ smoke_mcp() {
   base="http://127.0.0.1:8080"
 
   docker run -d --name "$name" \
+    --label ci.repo=hlctrl --label "ci.job=${ci_job}" --label "ci.run=${ci_run}" \
     -e HOMELAB_MCP_TOKEN="$token" \
     -e HL_STATE_REPO=/nonexistent/homelab-state \
     -e HL_CONFIG_REPO=/nonexistent/homelab-ctrl-config \

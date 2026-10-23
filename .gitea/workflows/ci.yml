@@ -321,6 +321,8 @@ jobs:
       - name: Set up builder
         if: steps.merge.outputs.code == 'true'
         uses: docker/setup-buildx-action@v3
+        with:
+          name: ci-hlctrl-${{ github.job }}-buildx-${{ github.run_id }}
 
       - name: Login to registry
         if: steps.merge.outputs.code == 'true'
