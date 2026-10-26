@@ -50,6 +50,10 @@ concurrency:
   cancel-in-progress: false
 
 env:
+  # Same cargo profile settings as ci.yml: this fallback shares its cache keys.
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_PROFILE_TEST_DEBUG: line-tables-only
   REGISTRY: git.example.org
   OWNER: stonefish
   NAME: hlctrl-mcp
@@ -130,10 +134,10 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: cargo-slow-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock') }}
+          key: cargo-slow2-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            cargo-slow-${{ steps.rust.outputs.version }}-
-            cargo-ci-${{ steps.rust.outputs.version }}-
+            cargo-slow2-${{ steps.rust.outputs.version }}-
+            cargo-ci2-${{ steps.rust.outputs.version }}-
 
       - name: Format
         run: cargo fmt --all -- --check
