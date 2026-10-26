@@ -428,7 +428,8 @@ labeled; concurrency `pr-<n>`), three jobs:
   (`build-priv-binary.sh`), the **VM suite** with that helper installed in a
   fresh guest (`vm-suite.sh`), the helper kept as generic package
   `hlctrl-priv-tree/<tree>`) and `image` (the `hlctrl-mcp` image built and
-  smoke-tested as `:build-<tree>`, `build-tested-image.sh --stage`).
+  smoke-tested as `:build-<tree>`, `build-tested-image.sh --stage`; relabelled
+  from an earlier image when its `:src-<key>` exists).
   `ci-slow` is the gate: `needs` all of them, `if: always()`, so it **fails,
   never skips**, unless ci-fast, prepare and (code path changed) test, vm and
   image succeeded; then it retags the staged digest `:tree-<tree>`
@@ -455,9 +456,15 @@ release requires. It also rebuilds the `ci-test` image and the VM base image
 newest tested master commit (moves on every code merge); **`:latest`** is the
 current release (moves only when the owner releases); `:vX.Y.Z` is immutable
 (pin it to roll back); `:sha-<commit>` is what a release promotes;
-`:<x.y.z>-dev.<n>` and `:tree-<tree>` are CI's. `/healthz` reports `version`
-and `sha` = the first 7 characters of the image's git **tree** (its
-`org.opencontainers.image.revision` label).
+`:<x.y.z>-dev.<n>`, `:tree-<tree>` and `:src-<key>` are CI's. `/healthz` reports
+`version` and `sha` = the first 7 characters of the image's git **tree** (its
+`org.opencontainers.image.revision` label). `<key>` hashes everything that decides
+the `hlctrl-mcp` binary and its image (`image-src-key.sh`: the crates it is built
+from, `Cargo.toml`/`Cargo.lock`, the toolchain, the Dockerfile, the ISO week): a tree
+with the key of an already tested image gets that image relabelled with its own
+revision and sha (`relabel-image.sh`, seconds) instead of a compile;
+`check-image-inputs.sh` (ci-fast) fails when the crate list misses one `hlctrl-mcp`
+depends on.
 
 **Releasing (owner only).** The version lives once, in the root `Cargo.toml`
 `[workspace.package] version`, and **on master it always names the NEXT

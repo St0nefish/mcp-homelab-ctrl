@@ -255,7 +255,7 @@ jobs:
 
       - name: Prune old tested builds (newest KEEP_VERSIONS tree- tags, KEEP_HELPERS helpers)
         run: |
-          .gitea/scripts/prune-packages.sh container "${NAME}" "${KEEP_VERSIONS}" '^tree-'
+          .gitea/scripts/prune-packages.sh container "${NAME}" "${KEEP_VERSIONS}" '^tree-' '^src-'
           .gitea/scripts/prune-packages.sh generic hlctrl-priv-tree "${KEEP_HELPERS}" '.'
   # ── end module ──
 
