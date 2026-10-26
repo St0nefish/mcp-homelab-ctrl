@@ -72,7 +72,7 @@ to:
 - read or write a file outside `allow_paths` minus `block_paths` beneath a policy root;
 - read anything under the compiled-in secret floor (§8). The floor keeps secret values from
   being returned through any helper op; a container that is deliberately given a secret
-  (`env_file`, compose `secrets:`) can of course reveal it through `docker.exec`;
+  (`env_file`, compose `secrets:`) can of course reveal it through `docker.exec` (whose output scrub, §10.5, is best-effort);
 - create a setuid file, or make an existing file setuid;
 - reach `/etc/hlctrl/`, or any path through a symlink or hardlink;
 - mount a host path into a container that the bind policy (§10.3) does not allow;
@@ -432,7 +432,7 @@ Streams are NDJSON notifications. Stream ids are small integers, fixed per op in
 - There is no total cap on the output of `docker.logs` or `compose.run`; `docker.exec`'s
   is its `max_output_bytes` (§10.5). Backpressure is the socket: a slow reader blocks the helper, which blocks the child's pipe.
 - A child's output is forwarded as raw chunks as it is read from the pipe, stdout on
-  stream 1 and stderr on stream 2; the relative order of the two streams is the order the
+  stream 1 and stderr on stream 2; `docker.exec` output is scrubbed first (§10.5); the relative order of the two streams is the order the
   helper read them, not necessarily the order the child wrote them.
 - While a streaming child runs, the helper watches the socket: EOF there is cancellation
   (§3.5), and so is a write that stalls past `WRITE_STALL`.
@@ -1855,7 +1855,41 @@ $DOCKER exec [-i] [-u <user>] [-w <workdir>] -- <full id> <argv…>
   `exit_code` is then how the killed client ended. A killed client whose status cannot
   be reaped is a `limit_exceeded` error instead of a result.
 - Stdout goes to stream 1, stderr to stream 2, and the final response is `{exit_code,
-  timed_out?, truncated?}` (each flag omitted when false).
+  timed_out?, truncated?, redactions?}` (each flag omitted when false, `redactions` when 0).
+- `scrub_env?`: at most 256 names (`EXEC_SCRUB_ENV_MAX`), each an `ExecScrubEnvName` (not empty,
+  at most 4096 bytes, no `=` and no NUL: docker accepts names such as `DB-PASSWORD` and
+  `spring.datasource.password`); names only, never values. The helper looks each up in the
+  container's own environment (a name the container lacks scrubs nothing). A value the helper
+  would have to cut to inspect (over `DETAIL_VALUE_MAX`, 4096 bytes) is scrubbed only as the
+  prefix it can read, and an env list longer than `DETAIL_LIST_MAX` is read only in part.
+- **Output scrub.** Before output leaves the node the helper replaces every occurrence of a
+  known secret value, on both streams, with `<redacted>` (`REDACTION_TOKEN`, the file-redaction
+  token) and reports the count as `redactions`. The values are: (a) the content of every regular
+  file directly inside a `secrets` directory (name matched case-insensitively) of the
+  container's compose project directory, as the whole trimmed content, each line (split by
+  `line::strip_line_ending_bytes`, and also without surrounding whitespace where that differs),
+  and, for a `*.env` file only, the unquoted text after the first `=` of each line; comment lines
+  (`#`) and PEM armor lines (`-----`) are not candidates (`ops::secret::project_secret_values`).
+  A compose `secrets:` file kept outside `secrets/` is not read, so what Docker mounts at
+  `/run/secrets` from there is not scrubbed. A project that does not resolve under a policy root contributes
+  nothing here; (b) the container's own values of every env var a `secrets/*.env` file assigns
+  (`ops::secret::project_secret_env_names`, the set `docker.container_detail` withholds), whatever
+  the name or the value; if that set cannot be established (a file that does not parse), (a) and (c)
+  still apply; (c) the container's values of the env vars named in
+  `scrub_env`. A `secrets` directory that exists but cannot be listed, or a regular file in it that
+  cannot be read (a symlink, an unreadable file), refuses the exec before the child starts;
+  subdirectories are skipped. Matching is literal and on bytes, the longest value wins, and a
+  value split across pipe reads is still caught: the scrubber holds back only a trailing run that
+  is a prefix of a value, releases it when the run ends on its own, and drops it when the run is
+  killed at the timeout or output cap. The output cap counts the scrubbed bytes. Values shorter
+  than 6 bytes (`SCRUB_MIN_LEN`) are never scrubbed. The scrub depends on the output only, not on
+  the command. It does not catch output the command transformed (base64, hex, reversed, hashed),
+  a secret held only in a file outside the project's `secrets/`, or an env var the controller did
+  not name. The controller picks `scrub_env` in `hlctrl_core::node_ops::docker_exec`, from the
+  container's env read with `docker.container_detail`, by the `homelab_inspect` judgement
+  (`inspect::secret_env_names`). `scrub_env` and `redactions` change the op's schema digest, so
+  `PrivClient` refuses `docker.exec` against a helper that lacks them; the change is additive, so
+  `PROTOCOL` is unchanged.
 - The exec is refused (`denied`, rule `exec_into_privileged`) when the target is privileged
   (§10.6) and `exec_into_privileged = false`.
 
@@ -2258,7 +2292,7 @@ which aborts the destroy before `zfs destroy -r`).
 | `docker.container_detail` | `container: ContainerRef` | `{id, name, image_ref, state: {status, exit_code, restart_count, started_at, finished_at, oom_killed}, health?: {status, failing_streak, log: [{start, end, exit_code, output, truncated?}]}, env: [{name, value, truncated?, withheld?}], mounts: [{type, source, destination, rw}], networks: [{name, ip, aliases}], labels: {com.docker.compose.*}, restart_policy, truncated?}` | - | - | `inspect_of` (`crates/hlctrl-core/src/inspect.rs`), via `homelab_inspect` (`crates/hlctrl-mcp/src/main.rs`) and `NodeCmd::Inspect` (`crates/hlctrl-cli/src/node_cmds.rs`) | `$DOCKER inspect --type container --format <DETAIL_FORMAT> -- <id>` | Read. Withholds in the helper (empty `value`, `withheld: true`) every env value whose name a regular `*.env` file directly inside the `secrets` directory (any letter case) of the container's compose project assigns (keys of other files under `secrets/` are not withheld by name) (§8: a secret value never leaves the helper), found by resolving the `com.docker.compose.project` label as `secret.*` resolve a project and parsing each file as `secret.env_keys` does; when those names cannot be established (no project label, the project does not resolve, a secrets directory or `*.env` cannot be read or parsed, more than 4096 entries in a scanned directory) it withholds every env value and still answers, as compose stderr redaction keeps the rest of a line (§11.10). Every other value is returned unmasked to the controller, which masks it before any caller sees it, since only it evaluates `fs.redact`. Each list keeps at most `DETAIL_LIST_MAX` (256) entries, each string at most `DETAIL_VALUE_MAX` (4096) bytes, the health log the newest `DETAIL_HEALTH_LOG_MAX` (5) probes; a cut is marked. The template names only objects docker always renders (`.State`, not `.State.Health`), so a container without a healthcheck does not fail it. `docker.container_inspect` returns no env |
 | `docker.image_inspect` | `image: ImageRef` (the reference grammar, no leading `-`) | `{id, repo_digests, os, arch, variant?}` | - | - | `check_project_with` (`crates/hlctrl-compose/src/checker.rs`) | `$DOCKER image inspect --format <IMAGE_FORMAT> -- <ref>` | Read. A missing image is `not_found` |
 | `docker.logs` | `container`; `tail: 1..=100000` (the controller enforces `Config::log_tail_max`, `crates/hlctrl-core/src/config.rs`); `since?: Since` (at most 64 bytes, never a leading `-`; a strict subset of what docker's `GetTimestamp` accepts, moby `api/types/time/timestamp.go`: an unsigned Go duration — one or more `<n><unit>`, `n` decimal with an optional fraction, unit `ns`, `us`, `µs`/`μs`, `ms`, `s`, `m`, `h`, at most `i64::MAX` ns; no day unit, so `7d` is `schema` — or a unix timestamp `\d{1,18}(\.\d{1,9})?`, or `YYYY-MM-DD` optionally followed by `THH`, `THH:MM`, `THH:MM:SS` or `THH:MM:SS.\d{1,9}`, then optionally `Z` or `±HH:MM`; without a zone it is local time. Fields are range-checked as Go's `time.Parse` does; `T` and `Z` are upper case only); `follow: bool` | streams 1/2; final `{}` | - | out (1, 2) | `logs` (`crates/hlctrl-core/src/logs.rs`), via `homelab_logs` (`crates/hlctrl-mcp/src/main.rs`) and `Cmd::Logs` (`crates/hlctrl-cli/src/main.rs`) | `$DOCKER logs --tail <n> [--since <s>] [--follow] -- <id>` | Read. `Since` closes today's unvalidated pass-through |
-| `docker.exec` | `container`; `argv`; `user?`; `workdir?`; `stdin: bool`; `timeout_secs?` (1..=3600, default 60); `max_output_bytes?` (1..=16 MiB, default 1 MiB, stdout and stderr together) | streams 1/2; final `{exit_code, timed_out?, truncated?}` | - | in (0), out (1, 2) | `docker_exec` (`crates/hlctrl-core/src/node_ops.rs`, no stdin), via `homelab_docker_exec` (`crates/hlctrl-mcp/src/main.rs`) | §10.5 | §10.5, §10.6 |
+| `docker.exec` | `container`; `argv`; `user?`; `workdir?`; `stdin: bool`; `timeout_secs?` (1..=3600, default 60); `max_output_bytes?` (1..=16 MiB, default 1 MiB, stdout and stderr together); `scrub_env?` (at most 256 env names) | streams 1/2; final `{exit_code, timed_out?, truncated?, redactions?}` | - | in (0), out (1, 2) | `docker_exec` (`crates/hlctrl-core/src/node_ops.rs`, no stdin), via `homelab_docker_exec` (`crates/hlctrl-mcp/src/main.rs`) | §10.5 | §10.5, §10.6 |
 | `docker.image_prune` | `mode: dangling \| {unused_older_than_hours: 1..=8760}` | `{deleted: [String], untagged: [String], space_reclaimed}`, from docker's `deleted:`, `untagged:` and `Total reclaimed space:` lines | - | - | `docker_image_prune` (`crates/hlctrl-core/src/node_ops.rs`), via `homelab_docker_image_prune` (`crates/hlctrl-mcp/src/main.rs`) | `$DOCKER image prune -f [-a --filter until=<N>h]` | Images only; never `system prune` or `volume prune` |
 | `docker.image_ls` | none | `[{id, repository, tag, digest, created_at, size}]` | - | - | `docker_image_ls` (`crates/hlctrl-core/src/node_ops.rs`), via `homelab_docker_image_ls` (`crates/hlctrl-mcp/src/main.rs`) | `$DOCKER image ls --no-trunc --digests --format '{{json .}}'` | Read |
 | `docker.df` | none | `{images, containers, volumes, build_cache}`, each `{total, active, size, reclaimable}` as docker prints them | - | - | `docker_df` (`crates/hlctrl-core/src/node_ops.rs`), via `homelab_docker_df` (`crates/hlctrl-mcp/src/main.rs`) | `$DOCKER system df --format '{{json .}}'` | Read |

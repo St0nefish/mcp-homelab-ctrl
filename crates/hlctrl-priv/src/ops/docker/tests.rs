@@ -49,6 +49,8 @@ exec)
   *' sleepy') exec sleep 30 ;;
   *' flood') head -c 100000 /dev/zero; printf tail >&2; exit 0 ;;
   *' exact') printf 0123456789; exit 0 ;;
+  *' leak') cat "$T/fx/leak.out"; exit 0 ;;
+  *' leak_split') printf 'pw=hunt'; sleep 0.3; printf 'er22 ok\n'; printf 'err hunter22\n' >&2; exit 0 ;;
   *) cat; exit 3 ;;
   esac ;;
 image)
@@ -736,6 +738,159 @@ fn exec_reports_a_normal_exit_without_flags() {
         "at the cap is not over it"
     );
     assert_eq!(out, b"0123456789");
+}
+
+/// A value held by a file in the project's `secrets/` never leaves in the
+/// output, however the command came to print it (`echo true && cat <secret>`
+/// is a command, not a pattern: the output is what is matched), and the run
+/// says how many it replaced.
+#[test]
+fn exec_scrubs_the_projects_secret_values_from_the_output() {
+    let Some(fx) = Fx::new(true) else { return };
+    std::fs::create_dir(fx.path("apps/web/secrets")).unwrap();
+    std::fs::write(
+        fx.path("apps/web/secrets/db.env"),
+        "PASSWORD=\"hunter22\"\n",
+    )
+    .unwrap();
+    std::fs::write(fx.path("apps/web/secrets/token"), "tok-abcdef-123456\n").unwrap();
+    std::fs::write(
+        fx.path("fx/leak.out"),
+        "true\nPASSWORD=hunter22\nauth: tok-abcdef-123456 end\nplain text\n",
+    )
+    .unwrap();
+    let (out, _, r) = fx.call_in(
+        "docker.exec",
+        json!({"container": "web-1", "argv": ["leak"]}),
+        None,
+    );
+    let out = String::from_utf8(out).unwrap();
+    assert_eq!(
+        out,
+        "true\nPASSWORD=<redacted>\nauth: <redacted> end\nplain text\n"
+    );
+    assert_eq!(ok(&r)["redactions"], 2, "{r}");
+    assert!(
+        !out.contains("hunter22") && !out.contains("abcdef"),
+        "{out}"
+    );
+}
+
+/// An env var the project's `secrets/*.env` assigns is scrubbed in the
+/// container whatever its name or value, with no help from the controller:
+/// here the container's `PW` is `hunter2` while the file holds another value.
+#[test]
+fn exec_scrubs_the_container_value_of_every_var_a_secrets_env_file_assigns() {
+    let Some(fx) = Fx::new(true) else { return };
+    std::fs::create_dir(fx.path("apps/web/secrets")).unwrap();
+    std::fs::write(fx.path("apps/web/secrets/db.env"), "PW=other\n").unwrap();
+    std::fs::write(fx.path("fx/leak.out"), "pw is hunter2, a is 1\n").unwrap();
+    let (out, _, r) = fx.call_in(
+        "docker.exec",
+        json!({"container": "web-1", "argv": ["leak"]}),
+        None,
+    );
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        "pw is <redacted>, a is 1\n"
+    );
+    assert_eq!(ok(&r)["redactions"], 1, "{r}");
+}
+
+/// A comment and a PEM armor line in a secrets file hold no secret: output
+/// that prints them is left alone, while the value next to them is not.
+#[test]
+fn exec_does_not_scrub_comments_or_pem_armor_from_secret_files() {
+    let Some(fx) = Fx::new(true) else { return };
+    std::fs::create_dir(fx.path("apps/web/secrets")).unwrap();
+    std::fs::write(
+        fx.path("apps/web/secrets/key.pem"),
+        "# database credentials\n-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkq\n-----END PRIVATE KEY-----\n",
+    )
+    .unwrap();
+    std::fs::write(
+        fx.path("fx/leak.out"),
+        "# database credentials\n-----BEGIN PRIVATE KEY-----\nbody MIIEvQIBADANBgkq\n",
+    )
+    .unwrap();
+    let (out, _, r) = fx.call_in(
+        "docker.exec",
+        json!({"container": "web-1", "argv": ["leak"]}),
+        None,
+    );
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        "# database credentials\n-----BEGIN PRIVATE KEY-----\nbody <redacted>\n"
+    );
+    assert_eq!(ok(&r)["redactions"], 1, "{r}");
+}
+
+/// A value split across two reads of the pipe is still caught, on stdout and
+/// on stderr.
+#[test]
+fn exec_scrubs_a_value_split_across_reads_on_both_streams() {
+    let Some(fx) = Fx::new(true) else { return };
+    std::fs::create_dir(fx.path("apps/web/secrets")).unwrap();
+    std::fs::write(fx.path("apps/web/secrets/db.env"), "PW=hunter22\n").unwrap();
+    let (out, err, r) = fx.call_in(
+        "docker.exec",
+        json!({"container": "web-1", "argv": ["leak_split"]}),
+        None,
+    );
+    assert_eq!(String::from_utf8(out).unwrap(), "pw=<redacted> ok\n");
+    assert_eq!(String::from_utf8(err).unwrap(), "err <redacted>\n");
+    assert_eq!(ok(&r)["redactions"], 2, "{r}");
+}
+
+/// The controller names env vars it judged secret; their values come from
+/// the container's own env and are scrubbed. A name it does not have scrubs
+/// nothing, and the value is never in the request.
+#[test]
+fn exec_scrubs_the_values_of_the_env_vars_the_controller_names() {
+    let Some(fx) = Fx::new(true) else { return };
+    std::fs::write(fx.path("fx/leak.out"), "pw is hunter2, a is 1\n").unwrap();
+    let (out, _, r) = fx.call_in(
+        "docker.exec",
+        json!({"container": "web-1", "argv": ["leak"], "scrub_env": ["PW", "NOPE"]}),
+        None,
+    );
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        "pw is <redacted>, a is 1\n"
+    );
+    assert_eq!(ok(&r)["redactions"], 1, "{r}");
+    // Without the name, the container's env is not consulted.
+    let (out, _, r) = fx.call_in(
+        "docker.exec",
+        json!({"container": "web-1", "argv": ["leak"]}),
+        None,
+    );
+    assert_eq!(String::from_utf8(out).unwrap(), "pw is hunter2, a is 1\n");
+    assert!(ok(&r).get("redactions").is_none(), "{r}");
+}
+
+/// If a `secrets` directory cannot be read in full, no value is known to be
+/// safe: nothing runs.
+#[test]
+fn exec_is_refused_when_the_secrets_cannot_be_read() {
+    let Some(fx) = Fx::new(true) else { return };
+    std::fs::create_dir(fx.path("apps/web/secrets")).unwrap();
+    std::os::unix::fs::symlink("/etc/hostname", fx.path("apps/web/secrets/db.env")).unwrap();
+    let before = fx.runs().len();
+    let (out, _, r) = fx.call_in(
+        "docker.exec",
+        json!({"container": "web-1", "argv": ["leak"]}),
+        None,
+    );
+    assert!(out.is_empty());
+    assert!(r.get("error").is_some(), "{r}");
+    assert!(
+        fx.runs()
+            .iter()
+            .skip(before)
+            .all(|run| run.argv[0] != "exec"),
+        "the child must not start"
+    );
 }
 
 #[test]

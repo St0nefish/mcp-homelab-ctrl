@@ -42,18 +42,14 @@ binding and without any server-side approval gate:
 
 | # | Decision |
 |---|---|
-| E1 | Operator sessions rely on client-enforced per-call approval: `homelab_docker_exec` carries `requiresUserInteraction`, which an interactive Claude Code session prompts on every call. The CLI asks the operator to retype the resolved container. |
+| E1 | Operators are not prompted: `homelab_docker_exec` carries no `requiresUserInteraction` by default (a grant's `approval` map can still set it for that grant). The CLI asks the operator to retype the resolved container (or `--yes`). The control on output is the helper's scrub of known secret values (E4). |
 | E2 | Grant principals may hold `docker.exec` on a container or a project rule only, never a node rule (refused when a spec is created or replaced; one a stored grant carries authorizes nothing). For a grant the per-tool `approval` map is advertised metadata only; nothing gates the call until a server-side gate exists (#171). |
 | E3 | The server-side controls that do exist are the bound on reach: `require_reason`, exact-name resolution to one running container, the self-target refusal (when the self identity is configured), the helper's argv-only exec with timeout and output cap, and the node policy's `exec_into_privileged`. |
+| E4 | The helper scrubs known secret values from the output of every exec before it leaves the node, replacing each with `<redacted>` and counting them in `redactions`: the content of the regular files directly inside the project's `secrets` directory, the container's own values of every env var a `secrets/*.env` file assigns, and the values of the container env vars whose names the controller sends in `scrub_env` (chosen with the `homelab_inspect` judgement). A `secrets` directory or file that cannot be read refuses the exec. Values under 6 bytes are never scrubbed. The scrub is best-effort and literal: it does not catch transformed output or a secret it was not given. |
 
 ## 3. Reasoning
 
-- **The operator case is the case the earlier record already accepted.** A
-  prompt in an interactive session shows the resolved tool and its argv, which
-  is what the threat model of `operation-safety-architecture.md` §1 (a capable,
-  well-intentioned agent that can be wrong) needs. The `PlanHash` binding
-  would add replay-resistance and proof that the prompt happened; it would not
-  change what the operator sees.
+- **A prompt on every exec is friction without a matching control.** The prompt shows the argv, not what the command will print, and an operator's exec is the routine case (reading a status, running a CLI inside a container). What the threat model of `operation-safety-architecture.md` §1 (a capable, well-intentioned agent that can be wrong) needs is that the output does not carry secrets into a transcript; the scrub addresses that directly, for the values the helper can know. It is best-effort, so the reach controls of E3 remain.
 - **The grant case is bounded by scope, not by approval.** A grant names the
   containers or projects it may exec into, by exact name, checked against
   every match before anything runs. Excluding node rules keeps a grant from
@@ -79,14 +75,14 @@ binding and without any server-side approval gate:
 ## 5. Consequences
 
 - A grant holding `docker.exec` on a project or container runs commands there
-  with no human in the loop. Its output is not redacted, so a command that
-  prints a secret returns it to the agent.
+  with no human in the loop. Its output is scrubbed of known secret
+  values only (E4), so a command that prints a secret the scrub does not know,
+  or prints it transformed, returns it to the agent.
 - On a node whose policy leaves `exec_into_privileged` at its default
   (`true`), a grant whose rule covers a privileged container is root on that
   node through exec.
-- An operator whose client does not honour `requiresUserInteraction` (another
-  MCP client, a direct HTTP call, an old Claude Code) runs exec with no gate,
-  as for every other flagged tool.
+- An operator runs exec with no prompt on any client.
+- The scrub costs one extra helper round trip per exec (the container's env is read to name the variables to scrub), and a container whose env cannot be read is not run in.
 - When the self identity (`HLCTRL_MCP_SELF_PROJECT`, `HLCTRL_MCP_SELF_NODE`) is
   unset, exec reaches the server's own container and the service-account token
   it mounts; startup only warns.

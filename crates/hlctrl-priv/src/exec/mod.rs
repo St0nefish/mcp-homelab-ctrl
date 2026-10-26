@@ -45,6 +45,7 @@
 pub mod cmd;
 pub mod program;
 mod run;
+pub mod scrub;
 mod spawn;
 
 #[cfg(test)]

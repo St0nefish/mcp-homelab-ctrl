@@ -734,6 +734,7 @@ fn fast() -> RunOptions {
         drain_grace: Duration::from_millis(200),
         stderr_lines: None,
         output_max: None,
+        scrub: None,
     }
 }
 

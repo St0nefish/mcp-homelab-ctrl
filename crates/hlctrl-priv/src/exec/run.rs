@@ -6,12 +6,14 @@
 //! is reaped.
 
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags};
 use rustix::io::Errno;
 
 use super::cmd::Cmd;
+use super::scrub::{Scrubber, SecretSet};
 use super::spawn::{Running, StdinMode, spawn, timespec};
 use super::{
     CHILD_STDERR_MAX, CHILD_STDOUT_MAX, ChildStatus, DEFAULT_TIMEOUT, ExecError, KILL_GRACE,
@@ -51,7 +53,7 @@ impl Default for CaptureLimits {
 }
 
 /// Options of a streaming run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct RunOptions {
     /// Kill the child after this long (`docker.exec`'s `timeout_secs`);
     /// `None` runs until it exits or the peer goes (`docker.logs --follow`).
@@ -72,6 +74,13 @@ pub struct RunOptions {
     /// stream that crossed it (`docker.exec`'s `max_output_bytes`). `None`
     /// streams without a cap.
     pub output_max: Option<usize>,
+    /// Streaming modes only: values replaced by [`REDACTION_TOKEN`] in
+    /// streams 1 and 2 before they are counted against `output_max` and
+    /// sent (`docker.exec`'s secret scrub). `None` forwards the bytes as
+    /// they are.
+    ///
+    /// [`REDACTION_TOKEN`]: super::scrub::REDACTION_TOKEN
+    pub scrub: Option<Arc<SecretSet>>,
 }
 
 impl Default for RunOptions {
@@ -82,6 +91,7 @@ impl Default for RunOptions {
             drain_grace: Duration::from_secs(2),
             stderr_lines: None,
             output_max: None,
+            scrub: None,
         }
     }
 }
@@ -108,15 +118,21 @@ impl PartialEq for LineFilter {
 impl Eq for LineFilter {}
 
 /// What a streaming run may still send ([`RunOptions::output_max`]).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 struct Budget {
     max: Option<usize>,
     sent: usize,
+    /// Stdout's and stderr's scrub state ([`RunOptions::scrub`]).
+    scrub: Option<[Scrubber; 2]>,
 }
 
 impl Budget {
-    fn new(max: Option<usize>) -> Self {
-        Self { max, sent: 0 }
+    fn new(max: Option<usize>, scrub: Option<Arc<SecretSet>>) -> Self {
+        Self {
+            max,
+            sent: 0,
+            scrub: scrub.map(|set| [Scrubber::new(set.clone()), Scrubber::new(set)]),
+        }
     }
 
     /// Charge `len` bytes: how many of them may be sent, and the overrun
@@ -137,8 +153,46 @@ impl Budget {
     }
 }
 
-/// Send `bytes` on `stream`, within `budget`.
+/// Scrub `bytes` of `which` ([`RunOptions::scrub`]), then send what is left
+/// within `budget`.
 fn send_capped(
+    ctx: &mut CallContext<'_>,
+    budget: &mut Budget,
+    which: OutStream,
+    bytes: &[u8],
+) -> Result<(), Stop> {
+    let scrubbed;
+    let bytes = match &mut budget.scrub {
+        Some(scrubbers) => {
+            scrubbed = scrubbers[which as usize].push(bytes);
+            if scrubbed.is_empty() {
+                return Ok(());
+            }
+            &scrubbed[..]
+        }
+        None => bytes,
+    };
+    send_raw(ctx, budget, which, bytes)
+}
+
+/// The bytes each scrubber held back at the end of a run that ended on its
+/// own: no value can complete any more, so they are ordinary output. A run
+/// that was killed drops them (they are at most the start of a value).
+fn flush_scrub(ctx: &mut CallContext<'_>, budget: &mut Budget) -> Result<(), Stop> {
+    let Some(scrubbers) = &mut budget.scrub else {
+        return Ok(());
+    };
+    let rest = [scrubbers[0].finish(), scrubbers[1].finish()];
+    for (which, bytes) in [OutStream::Stdout, OutStream::Stderr].into_iter().zip(rest) {
+        if !bytes.is_empty() {
+            send_raw(ctx, budget, which, &bytes)?;
+        }
+    }
+    Ok(())
+}
+
+/// Send `bytes` on `stream`, within `budget`.
+fn send_raw(
     ctx: &mut CallContext<'_>,
     budget: &mut Budget,
     which: OutStream,
@@ -395,7 +449,7 @@ impl<'a> Cmd<'a> {
                 buf: Vec::new(),
                 cut: false,
             }),
-            budget: Budget::new(opts.output_max),
+            budget: Budget::new(opts.output_max, opts.scrub.clone()),
         };
         let status = drive(
             self,
@@ -407,13 +461,15 @@ impl<'a> Cmd<'a> {
         )?;
         if let Mode::Stream {
             ctx,
-            err_lines: Some(lines),
+            err_lines,
             budget,
             ..
         } = &mut mode
         {
-            let rest = lines.finish();
-            match send_capped(ctx, budget, OutStream::Stderr, &rest) {
+            let rest = err_lines.as_mut().map(Lines::finish).unwrap_or_default();
+            let sent = send_capped(ctx, budget, OutStream::Stderr, &rest)
+                .and_then(|()| flush_scrub(ctx, budget));
+            match sent {
                 Ok(()) => {}
                 Err(Stop::Output { stream, max, value }) => {
                     // The child has already been reaped: nothing to kill.
@@ -459,16 +515,37 @@ impl<'a> Cmd<'a> {
             ctx,
             pending: Vec::new(),
             ended: false,
-            budget: Budget::new(opts.output_max),
+            budget: Budget::new(opts.output_max, opts.scrub.clone()),
         };
-        drive(
+        let status = drive(
             self,
             running,
             &mut mode,
             opts.timeout,
             opts.kill_grace,
             opts.drain_grace,
-        )
+        )?;
+        if let Mode::Interactive { ctx, budget, .. } = &mut mode {
+            match flush_scrub(ctx, budget) {
+                Ok(()) => {}
+                Err(Stop::Output { stream, max, value }) => {
+                    return Err(ExecError::OutputLimit {
+                        program: self.program(),
+                        argv: self.summary(),
+                        stream,
+                        max,
+                        value,
+                        status: Some(status),
+                    });
+                }
+                Err(_) => {
+                    return Err(ExecError::PeerGone {
+                        program: self.program(),
+                    });
+                }
+            }
+        }
+        Ok(status)
     }
 }
 

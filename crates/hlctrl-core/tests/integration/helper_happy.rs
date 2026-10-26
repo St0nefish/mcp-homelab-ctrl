@@ -654,3 +654,38 @@ async fn helper_docker_exec_runs_reports_and_bounds() {
     assert!(r.truncated && !r.timed_out, "{r:?}");
     assert_eq!(out.out.len() + out.err.len(), 1000, "{r:?}");
 }
+
+/// A value of an env var the controller names never reaches the output, on
+/// either stream and whatever the command that printed it, and the result
+/// counts the replacements (§10.5). An unnamed variable is not scrubbed.
+#[tokio::test]
+#[ignore]
+#[serial]
+async fn helper_docker_exec_scrubs_named_env_values() {
+    let client = helper::client();
+    let c = GuestContainer::start(
+        "execscrub",
+        "-e API_KEY=hunter22secret -e PLAIN=visible-value",
+    );
+
+    let (r, out) = exec(
+        &client,
+        json!({"container": c.0, "scrub_env": ["API_KEY"], "argv": ["sh", "-c",
+            r#"echo true && printenv API_KEY; printenv PLAIN; echo "k=$API_KEY" >&2"#]}),
+    )
+    .await
+    .expect("docker.exec");
+    assert_eq!(r.exit_code, 0, "{r:?}");
+    assert_eq!(r.redactions, 2, "{r:?}");
+    assert_eq!(out.out, b"true\n<redacted>\nvisible-value\n");
+    assert_eq!(out.err, b"k=<redacted>\n");
+
+    let (r, out) = exec(
+        &client,
+        json!({"container": c.0, "argv": ["printenv", "API_KEY"]}),
+    )
+    .await
+    .expect("docker.exec without scrub_env");
+    assert_eq!(r.redactions, 0, "{r:?}");
+    assert_eq!(out.out, b"hunter22secret\n");
+}

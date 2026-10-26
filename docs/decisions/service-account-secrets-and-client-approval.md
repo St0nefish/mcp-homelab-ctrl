@@ -262,7 +262,9 @@ code proves presence and conveys nothing.
 honours `requiresUserInteraction`, an interactive Claude Code session. A caller
 that is not one (a grant principal driven unattended) is gated only by its
 grant's `approval` map, and `homelab_docker_exec` reaches any container such a
-caller may target. `operation-safety-architecture.md` §6 states the reach and the
+caller may target (it is unflagged by default and its output is scrubbed of known
+secret values; see `docker-exec-without-plan-binding.md`).
+`operation-safety-architecture.md` §6 states the reach and the
 guards; the two-step `PlanHash` binding is not built.
 
 ---
