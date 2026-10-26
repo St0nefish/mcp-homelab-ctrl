@@ -8,7 +8,7 @@
 # separate deployer container.  A single ci-test service is all that is needed.
 #
 # The shared volume (ci-workspace-${VM_NAMESPACE}) contains:
-# - Full repo checkout (including fixtures) — populated by vm-test.sh compose_up
+# - The repo checkout minus .git and target/ — populated by vm-test.sh compose_up
 # - Pre-built binaries at target/debug/hlctrl-mcp and target/debug/hlctrl
 #   (app binary used by the cli suite)
 # - Stripped integration test binaries at integration-deploy, integration-mcp,
