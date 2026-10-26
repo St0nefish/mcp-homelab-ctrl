@@ -198,6 +198,10 @@ jobs:
       - name: Unit tests
         if: steps.changes.outputs.code == 'true'
         run: cargo test --locked --workspace
+      # A workspace crate hlctrl-mcp depends on must be an input of the image reuse key.
+      - name: Image reuse inputs cover hlctrl-mcp's crates
+        if: steps.changes.outputs.code == 'true'
+        run: .gitea/scripts/check-image-inputs.sh
       # The VM suites are #[ignore]d here; compiling every test target catches a broken
       # harness before ci-slow boots a VM.
       - name: Compile all test targets
@@ -446,7 +450,8 @@ jobs:
         run: .gitea/scripts/stash-tested-priv.sh "${{ needs.prepare.outputs.tree }}"
 
   # ── module: image ──
-  # Builds and smoke-tests the image and leaves it as :build-<tree>. It is not tagged
+  # Builds (or, when hlctrl-mcp's inputs are those of an already tested image, relabels
+  # that image: image-src-key.sh) and smoke-tests the image and leaves it as :build-<tree>. It is not tagged
   # :tree-<tree> here: that tag is what master.yml reads as "this exact tree passed", so
   # the ci-slow gate adds it once test, vm and ci-fast have passed too. A code change
   # makes this a ~14 minute job, so it takes a heavy slot, not one of the general pool.
@@ -457,6 +462,7 @@ jobs:
     timeout-minutes: 60
     outputs:
       digest: ${{ steps.build.outputs.digest }}
+      reused: ${{ steps.build.outputs.reused }}
     env:
       IMAGE: git.example.org/stonefish/hlctrl-mcp
       TOKEN: ${{ secrets.PACKAGE_REGISTRY_TOKEN }} # owner-scoped; the bot token gets 401 on packages
@@ -557,6 +563,7 @@ jobs:
         env:
           INITIALISED: ${{ needs.prepare.outputs.initialised }}
           DIGEST: ${{ needs.image.outputs.digest }}
+          REUSED: ${{ needs.image.outputs.reused }}
         run: |
           if [ "${INITIALISED}" != true ]; then
             echo "uninitialised copy: nothing was pushed, nothing to tag"
