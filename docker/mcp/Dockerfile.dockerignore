@@ -5,8 +5,8 @@
 # NOTE: target/ is a symlink -> /path/to/homelab-ctrl/target on this
 # workstation; Docker's build context walker follows symlinks. Excluding it here
 # prevents accidentally sending the (potentially large) host target directory
-# into the daemon. The Dockerfile uses --mount=type=cache mounts instead, so
-# the host target dir is never needed.
+# into the daemon. The Dockerfile compiles in its own layers, so the host target
+# dir is never needed.
 target/
 .git/
 .claude/
