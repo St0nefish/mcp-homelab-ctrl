@@ -377,7 +377,8 @@ position.
 detail in `dev/tools/merge-train-pattern.md`).**
 
 - PR open -> `ci-fast`; armed (authored by `stonefish`/`ci-bot`, or `automerge`
-  label) -> `ci-slow` (incl. the VM suite) after ci-fast passes -> merge commit.
+  label) -> `ci-slow` (gate over parallel `test`/`vm`/`image`, incl. the VM suite)
+  -> merge commit.
   Never push to master; no squash/rebase.
 - A master merge ships images only: `:dev`, `:sha-<commit>`, `:x.y.z-dev.N`, plus a
   `verified` commit status. `:latest` = last release; `:dev` = every code merge.
@@ -413,17 +414,24 @@ labeled; concurrency `pr-<n>`), three jobs:
   `Cargo.toml`/`Cargo.lock` beyond the workspace's own version,
   `rust-toolchain.toml`, `rustfmt.toml`; never `*.md`): fmt, clippy, workspace
   tests, a compile of every test target and `cargo publish --workspace --dry-run`.
-- **`ci-slow`** — `needs: ci-fast`, `if: always()`: it **fails, never skips**.
-  Fails unless ci-fast passed and the PR is **armed**: authored by `stonefish`
-  or `ci-bot` (opening is the intent to merge; the roll PR is
-  `ci-bot`'s), or carrying the `automerge` label last added by `stonefish`
-  (the owner's approval of someone else's PR, workflow edits included). Then
-  merges the head onto current master (`merge-tree.sh`) and, when a code path
-  changed, on that merged tree: workspace tests, the static `hlctrl-priv`
+- **`prepare`, `test`, `vm`, `image`, `ci-slow`** — start alongside `ci-fast`
+  (the heavy stages do not wait for it). `prepare` requires the PR to be
+  **armed**: authored by `stonefish` or `ci-bot` (opening is the intent to
+  merge; the roll PR is `ci-bot`'s), or carrying the `automerge` label last
+  added by `stonefish` (the owner's approval of someone else's PR, workflow
+  edits included); then it merges the head onto current master (`merge-tree.sh`)
+  and reports the tree. The other three need `prepare` (so nothing touching a
+  secret, the VM host or the registry runs unarmed), each re-creates that tree
+  (`enter-merged-tree.sh`) and, when a code path changed, runs in parallel:
+  `test` (workspace tests), `vm` (the static `hlctrl-priv`
   (`build-priv-binary.sh`), the **VM suite** with that helper installed in a
   fresh guest (`vm-suite.sh`), the helper kept as generic package
-  `hlctrl-priv-tree/<tree>`, and last the `hlctrl-mcp` image built,
-  smoke-tested and pushed as `:tree-<tree>`. No code path → green without a build.
+  `hlctrl-priv-tree/<tree>`) and `image` (the `hlctrl-mcp` image built and
+  smoke-tested as `:build-<tree>`, `build-tested-image.sh --stage`).
+  `ci-slow` is the gate: `needs` all of them, `if: always()`, so it **fails,
+  never skips**, unless ci-fast, prepare and (code path changed) test, vm and
+  image succeeded; then it retags the staged digest `:tree-<tree>`
+  (`--promote`). No code path → green without a build.
 - **`merge`** — merge commit as `ci-bot`, pinned to the tested head.
 
 Required checks: exactly `CI / ci-fast (pull_request)` and

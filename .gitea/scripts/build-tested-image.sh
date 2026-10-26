@@ -10,8 +10,17 @@
 #                                template's: build into the local daemon, smoke-test,
 #                                push nothing, print no digest
 #
+# ci.yml builds and promotes in two jobs, so the image build runs beside the tests and the
+# VM suite while :tree- is still only put on a tree every one of them passed:
+#
+#   --stage    everything above up to and including the smoke test; leaves the digest
+#              under :build-<tree> and prints it (an existing :tree-<tree> short-circuits
+#              as above)
+#   --promote  retags the staged digest :tree-<tree> (a no-op when :tree-<tree> exists);
+#              takes the digest as a fourth argument and builds nothing
+#
 # The checkout must BE that tree (HEAD^{tree} == <tree>), and the registry login done.
-# Usage: build-tested-image.sh <image> <tree> <version>
+# Usage: build-tested-image.sh [--stage|--promote] <image> <tree> <version> [<digest>]
 # Outputs (stdout, and $GITHUB_OUTPUT when set): digest (empty when nothing was pushed).
 set -euo pipefail
 shopt -s inherit_errexit
@@ -20,10 +29,24 @@ here=$(dirname "${BASH_SOURCE[0]}")
 # shellcheck source=.gitea/scripts/lib/registry.sh
 source "${here}/lib/registry.sh"
 
-usage="usage: build-tested-image.sh <image> <tree> <version>"
+usage="usage: build-tested-image.sh [--stage|--promote] <image> <tree> <version> [<digest>]"
+phase=all
+case "${1:-}" in
+  --stage | --promote)
+    phase=${1#--}
+    shift
+    ;;
+esac
 image=${1:?$usage}
 tree=${2:?$usage}
 version=${3:?$usage}
+staged=${4:-}
+if [[ "$phase" == promote ]]; then
+  : "${staged:?${usage}}"
+elif [[ -n "$staged" ]]; then
+  echo "::error::only --promote takes a digest. ${usage}"
+  exit 2
+fi
 
 if [[ "$(git rev-parse 'HEAD^{tree}')" != "$tree" ]]; then
   echo "::error::the checkout's tree is $(git rev-parse 'HEAD^{tree}'), not ${tree}; refusing to build a different tree."
@@ -49,12 +72,20 @@ if [[ -n "$existing" ]]; then
   exit 0
 fi
 
-"${here}/build-image.sh" push "$image" "build-${tree}" "$tree"
-digest=$(registry_digest "${image}:build-${tree}")
-if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-  echo "::error::${image}:build-${tree} resolved to no usable digest: '${digest}'"
-  exit 1
+if [[ "$phase" != promote ]]; then
+  "${here}/build-image.sh" push "$image" "build-${tree}" "$tree"
+  digest=$(registry_digest "${image}:build-${tree}")
+  if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+    echo "::error::${image}:build-${tree} resolved to no usable digest: '${digest}'"
+    exit 1
+  fi
+  "${here}/smoke-test-image.sh" "${image}@${digest}" "$version" "$tree"
+  if [[ "$phase" == stage ]]; then
+    emit "$digest"
+    exit 0
+  fi
+else
+  digest=$staged
 fi
-"${here}/smoke-test-image.sh" "${image}@${digest}" "$version" "$tree"
 "${here}/retag-image.sh" "$image" "$digest" "tree-${tree}"
 emit "$digest"

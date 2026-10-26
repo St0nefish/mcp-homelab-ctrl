@@ -1,23 +1,30 @@
 name: CI
 
 # pr-manual-release, PR half (KB dev/tools/merge-train-pattern.md, "Gitea mechanics").
-# One workflow, three jobs, per PR:
+# Per PR, side by side from the start:
 #
 #   ci-fast  always runs, never skipped: workflow/script lint, the workspace version
 #            rules and the flake's eval-only module check always; fmt, clippy, unit tests, a compile of every test target and
 #            `cargo publish --workspace --dry-run` when a code path changed
 #            (.gitea/scripts/code-paths.sh)
-#   ci-slow  needs ci-fast and runs even when it failed, so it FAILS rather than skips
-#            (a skipped required check counts as passing). Fails unless ci-fast passed
-#            and the PR is armed (pr-armed.sh: author in ARM_AUTHORS, or label ARM_LABEL
-#            added by someone in LABEL_ARMERS). Then merges the head onto current master
-#            (merge-tree.sh) and, when a code path changed, on that merged tree: the
-#            workspace tests, the static node helper (build-priv-binary.sh), the VM suite
-#            with that helper installed in a fresh VM (vm-suite.sh), the helper kept for
-#            the release (stash-tested-priv.sh), and last the hlctrl-mcp image built,
-#            smoke-tested and pushed as :tree-<tree> — the marker that the tree passed
+#   prepare  arms the PR (pr-armed.sh: author in ARM_AUTHORS, or label ARM_LABEL added by
+#            someone in LABEL_ARMERS) and merges the head onto current master
+#            (merge-tree.sh). Test, vm and image need it, so nothing that touches a secret,
+#            the VM host or the registry runs for an unarmed PR
+#   test     the workspace tests on the merged tree          (when a code path changed)
+#   vm       the static node helper (build-priv-binary.sh), the VM suite with that helper
+#            installed in a fresh VM (vm-suite.sh), the helper kept for the release
+#            (stash-tested-priv.sh)                          (when a code path changed)
+#   image    the hlctrl-mcp image built and smoke-tested as :build-<tree>
+#                                                            (when a code path changed)
+#   ci-slow  the gate: needs everything above, runs even when they failed, so it FAILS
+#            rather than skips (a skipped required check counts as passing). Succeeds only
+#            when ci-fast, prepare and, if a code path changed, test, vm and image did;
+#            then tags the staged image :tree-<tree> — the marker that the tree passed
 #   merge    after ci-slow: merge commit as ci-bot, title "<PR title> (#N)", head
 #            branch deleted, pinned to the tested head (head_commit_id)
+#
+# Each of test, vm and image checks out the merged tree itself (enter-merged-tree.sh).
 #
 # Required checks (branch protection): exactly `CI / ci-fast (pull_request)` and
 # `CI / ci-slow (pull_request)`; block_on_outdated_branch off. master.yml retags the
@@ -198,13 +205,17 @@ jobs:
           cargo publish --workspace --dry-run --locked --registry gitea
       # ── end module ──
 
-  ci-slow:
-    needs: [ci-fast]
-    # Runs whatever ci-fast concluded, and fails unless it succeeded: never skipped.
-    if: ${{ always() }}
-    # heavy: Rust builds, the host docker daemon, and SSH to the VM host (charlie).
-    runs-on: heavy
-    timeout-minutes: 180
+  # Decides what ci-slow tests: arms the PR, merges the head onto the current master and
+  # reports the merged tree. Cheap, so it takes an ubuntu-latest slot, not a heavy one.
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      base: ${{ steps.merge.outputs.base }}
+      tree: ${{ steps.merge.outputs.tree }}
+      code: ${{ steps.merge.outputs.code }}
+      version: ${{ steps.merge.outputs.version }}
+      initialised: ${{ steps.merge.outputs.initialised }}
     env:
       # ci-bot (scopes write:repository, write:package): close a stale roll PR. Its token
       # has no issue scope, so labels, the timeline and comments use the job's own token.
@@ -213,30 +224,19 @@ jobs:
       PR_AUTHOR: ${{ github.event.pull_request.user.login }}
       HEAD_SHA: ${{ github.event.pull_request.head.sha }}
       HEAD_REF: ${{ github.event.pull_request.head.ref }}
-      # ── module: image ──
-      IMAGE: git.example.org/stonefish/hlctrl-mcp
-      TOKEN: ${{ secrets.PACKAGE_REGISTRY_TOKEN }} # owner-scoped; the bot token gets 401 on packages
-      # ── end module ──
     steps:
-      - name: Require ci-fast
-        env:
-          FAST: ${{ needs.ci-fast.result }}
-        run: |
-          echo "ci-fast: '${FAST}'"
-          if [ "${FAST}" != "success" ]; then
-            echo "::error::ci-fast concluded '${FAST}', not success"; exit 1
-          fi
-
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
+      # The only gate on the jobs below: they need this one, so nothing that touches a
+      # secret, the VM host or the registry runs for an unarmed PR.
       - name: Require the PR to be armed
         env:
           GITEA_TOKEN: ${{ github.token }}
         run: .gitea/scripts/pr-armed.sh
 
-      # The tree tested here is the merge of the head onto master AS OF NOW; Gitea's merge
+      # The tree tested is the merge of the head onto master AS OF NOW; Gitea's merge
       # commit has the same tree unless master moves first (then master.yml's fallback).
       - name: Merge the head onto master
         id: merge
@@ -284,56 +284,110 @@ jobs:
             echo "### no code path changed: ci-slow passes without a build" >> "$GITHUB_STEP_SUMMARY"
           fi
 
+  # The three stages below (test, vm, image) are independent of each other and of ci-fast,
+  # so they run side by side; ci-slow gates on all of them. They start before ci-fast
+  # finishes: a lint failure costs their runner time, not the PR's wall-clock.
+
+  # ci-fast ran these on the head alone; this is the merged tree.
+  test:
+    needs: [prepare]
+    if: needs.prepare.outputs.code == 'true'
+    runs-on: heavy
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check out the merged tree
+        run: >-
+          .gitea/scripts/enter-merged-tree.sh
+          "${{ needs.prepare.outputs.base }}" "${{ github.event.pull_request.head.sha }}"
+          "${{ needs.prepare.outputs.tree }}"
+
       - name: Read the Rust toolchain
         id: rust
-        if: steps.merge.outputs.code == 'true'
         run: echo "version=$(.gitea/scripts/rust-version.sh)" >> "$GITHUB_OUTPUT"
 
       - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master, 2026-09-29
-        if: steps.merge.outputs.code == 'true'
         with:
           toolchain: ${{ steps.rust.outputs.version }}
-          # The helper installed in the VM is the static musl build.
-          targets: x86_64-unknown-linux-musl
 
       - name: Cache cargo
-        if: steps.merge.outputs.code == 'true'
         uses: actions/cache@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: cargo-slow-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock') }}
+          key: cargo-slow-${{ steps.rust.outputs.version }}-test-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
+            cargo-slow-${{ steps.rust.outputs.version }}-test-
             cargo-slow-${{ steps.rust.outputs.version }}-
             cargo-ci-${{ steps.rust.outputs.version }}-
 
-      # ci-fast ran these on the head alone; this is the merged tree.
       - name: Workspace tests (merged tree)
-        if: steps.merge.outputs.code == 'true'
         run: cargo test --locked --workspace
 
+  # The static node helper, then the VM suite with that helper installed in a fresh guest.
+  vm:
+    needs: [prepare]
+    if: needs.prepare.outputs.code == 'true'
+    # heavy: Rust builds, the host docker daemon, and SSH to the VM host (charlie).
+    runs-on: heavy
+    timeout-minutes: 150
+    env:
+      TOKEN: ${{ secrets.PACKAGE_REGISTRY_TOKEN }} # owner-scoped; the bot token gets 401 on packages
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check out the merged tree
+        run: >-
+          .gitea/scripts/enter-merged-tree.sh
+          "${{ needs.prepare.outputs.base }}" "${{ github.event.pull_request.head.sha }}"
+          "${{ needs.prepare.outputs.tree }}"
+
+      - name: Read the Rust toolchain
+        id: rust
+        run: echo "version=$(.gitea/scripts/rust-version.sh)" >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master, 2026-09-29
+        with:
+          toolchain: ${{ steps.rust.outputs.version }}
+          # The helper installed in the VM is the static musl build.
+          targets: x86_64-unknown-linux-musl
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-slow-${{ steps.rust.outputs.version }}-vm-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-slow-${{ steps.rust.outputs.version }}-vm-
+            cargo-slow-${{ steps.rust.outputs.version }}-
+            cargo-ci-${{ steps.rust.outputs.version }}-
+
       - name: Build the node helper (static, checked, smoke-tested)
-        if: steps.merge.outputs.code == 'true'
         run: .gitea/scripts/build-priv-binary.sh
 
       - name: Set up builder
-        if: steps.merge.outputs.code == 'true'
         uses: docker/setup-buildx-action@v3
         with:
           name: ci-hlctrl-${{ github.job }}-buildx-${{ github.run_id }}
 
       - name: Login to registry
-        if: steps.merge.outputs.code == 'true'
         run: echo "${TOKEN}" | docker login "${REGISTRY}" -u "${OWNER}" --password-stdin
 
       - name: VM integration suite (merged tree)
-        if: steps.merge.outputs.code == 'true'
         timeout-minutes: 100
         env:
           HLCTRL_PRIV_BIN: ${{ github.workspace }}/dist/hlctrl-priv/hlctrl-priv-x86_64-unknown-linux-musl
-          CI_TEST_BASE: ${{ steps.merge.outputs.base }}
+          CI_TEST_BASE: ${{ needs.prepare.outputs.base }}
           VM_HOST_SSH_KEY_CONTENT: ${{ secrets.VM_HOST_SSH_KEY }}
           VM_HOST_ADDR: ${{ vars.VM_HOST_ADDR || 'charlie.local.example.org' }}
           VM_HOST_USER: ${{ vars.VM_HOST_USER || 'deployer' }}
@@ -350,27 +404,137 @@ jobs:
         run: .gitea/scripts/vm-suite.sh
 
       - name: Keep the tested node helper for the release
-        if: steps.merge.outputs.code == 'true' && steps.merge.outputs.initialised == 'true'
+        if: needs.prepare.outputs.initialised == 'true'
         env:
           REGISTRY_URL: ${{ github.server_url }}
           REGISTRY_TOKEN: ${{ secrets.PACKAGE_REGISTRY_TOKEN }}
-        run: .gitea/scripts/stash-tested-priv.sh "${{ steps.merge.outputs.tree }}"
+        run: .gitea/scripts/stash-tested-priv.sh "${{ needs.prepare.outputs.tree }}"
+
+  # ── module: image ──
+  # Builds and smoke-tests the image and leaves it as :build-<tree>. It is not tagged
+  # :tree-<tree> here: that tag is what master.yml reads as "this exact tree passed", so
+  # the ci-slow gate adds it once test, vm and ci-fast have passed too. The build runs on
+  # the host's docker daemon, so an ubuntu-latest slot does it.
+  image:
+    needs: [prepare]
+    if: needs.prepare.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    env:
+      IMAGE: git.example.org/stonefish/hlctrl-mcp
+      TOKEN: ${{ secrets.PACKAGE_REGISTRY_TOKEN }} # owner-scoped; the bot token gets 401 on packages
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check out the merged tree
+        run: >-
+          .gitea/scripts/enter-merged-tree.sh
+          "${{ needs.prepare.outputs.base }}" "${{ github.event.pull_request.head.sha }}"
+          "${{ needs.prepare.outputs.tree }}"
+
+      - name: Set up builder
+        uses: docker/setup-buildx-action@v3
+        with:
+          name: ci-hlctrl-${{ github.job }}-buildx-${{ github.run_id }}
+
+      - name: Login to registry
+        run: echo "${TOKEN}" | docker login "${REGISTRY}" -u "${OWNER}" --password-stdin
+
+      - name: Build and smoke-test the image
+        id: build
+        env:
+          INITIALISED: ${{ needs.prepare.outputs.initialised }}
+        run: |
+          .gitea/scripts/build-tested-image.sh --stage "${IMAGE}" \
+            "${{ needs.prepare.outputs.tree }}" "${{ needs.prepare.outputs.version }}"
+  # ── end module ──
+
+  # The required check. Never skipped, and it fails unless every stage it ran succeeded:
+  # ci-fast and prepare always, test, vm and image when a code path changed. Then it tags
+  # the staged image :tree-<tree>.
+  ci-slow:
+    needs: [ci-fast, prepare, test, vm, image]
+    # Runs whatever the stages concluded, and fails unless they succeeded: never skipped.
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      # ── module: image ──
+      IMAGE: git.example.org/stonefish/hlctrl-mcp
+      TOKEN: ${{ secrets.PACKAGE_REGISTRY_TOKEN }} # owner-scoped; the bot token gets 401 on packages
+      # ── end module ──
+    steps:
+      - name: Require every stage
+        env:
+          FAST: ${{ needs.ci-fast.result }}
+          PREPARE: ${{ needs.prepare.result }}
+          CODE: ${{ needs.prepare.outputs.code }}
+          TEST: ${{ needs.test.result }}
+          VM: ${{ needs.vm.result }}
+          IMAGE_RESULT: ${{ needs.image.result }}
+        run: |
+          echo "ci-fast: '${FAST}'  prepare: '${PREPARE}'  code: '${CODE}'"
+          echo "test: '${TEST}'  vm: '${VM}'  image: '${IMAGE_RESULT}'"
+          ok=true
+          [ "${FAST}" = success ] || ok=false
+          [ "${PREPARE}" = success ] || ok=false
+          if [ "${CODE}" = true ]; then
+            for r in "${TEST}" "${VM}" "${IMAGE_RESULT}"; do [ "${r}" = success ] || ok=false; done
+          elif [ "${CODE}" = false ]; then
+            for r in "${TEST}" "${VM}" "${IMAGE_RESULT}"; do [ "${r}" = skipped ] || ok=false; done
+          else
+            ok=false
+          fi
+          if [ "${ok}" != true ]; then
+            echo "::error::not every stage succeeded"; exit 1
+          fi
 
       # ── module: image ──
+      - uses: actions/checkout@v4
+        if: needs.prepare.outputs.code == 'true'
+        with:
+          fetch-depth: 0
+
+      - name: Check out the merged tree
+        if: needs.prepare.outputs.code == 'true'
+        run: >-
+          .gitea/scripts/enter-merged-tree.sh
+          "${{ needs.prepare.outputs.base }}" "${{ github.event.pull_request.head.sha }}"
+          "${{ needs.prepare.outputs.tree }}"
+
+      - name: Set up builder
+        if: needs.prepare.outputs.code == 'true'
+        uses: docker/setup-buildx-action@v3
+        with:
+          name: ci-hlctrl-${{ github.job }}-buildx-${{ github.run_id }}
+
+      - name: Login to registry
+        if: needs.prepare.outputs.code == 'true'
+        run: echo "${TOKEN}" | docker login "${REGISTRY}" -u "${OWNER}" --password-stdin
+
       # Last: :tree-<tree> is what master.yml reads as "this exact tree passed".
-      - name: Build, smoke-test and push :tree-<tree>
-        if: steps.merge.outputs.code == 'true'
+      - name: Tag :tree-<tree>
+        if: needs.prepare.outputs.code == 'true'
         env:
-          INITIALISED: ${{ steps.merge.outputs.initialised }}
+          INITIALISED: ${{ needs.prepare.outputs.initialised }}
+          DIGEST: ${{ needs.image.outputs.digest }}
         run: |
-          .gitea/scripts/build-tested-image.sh "${IMAGE}" \
-            "${{ steps.merge.outputs.tree }}" "${{ steps.merge.outputs.version }}"
+          if [ "${INITIALISED}" != true ]; then
+            echo "uninitialised copy: nothing was pushed, nothing to tag"
+            exit 0
+          fi
+          .gitea/scripts/build-tested-image.sh --promote "${IMAGE}" \
+            "${{ needs.prepare.outputs.tree }}" "${{ needs.prepare.outputs.version }}" "${DIGEST}"
       # ── end module ──
 
       - name: Summary
         run: |
-          echo "ci-slow passed: merge of ${HEAD_SHA} onto ${{ steps.merge.outputs.base }}," \
-            "tree ${{ steps.merge.outputs.tree }}, code changed: ${{ steps.merge.outputs.code }}"
+          echo "ci-slow passed: merge of ${{ github.event.pull_request.head.sha }} onto ${{ needs.prepare.outputs.base }}," \
+            "tree ${{ needs.prepare.outputs.tree }}, code changed: ${{ needs.prepare.outputs.code }}"
 
   merge:
     # Its own job after ci-slow: a merge from ci-slow's last step gets 405, because the
