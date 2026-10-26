@@ -542,7 +542,7 @@ Gated only by base server auth (§6.1). No approval prompt.
 ### 5.3 MCP write surface
 
 Every mutating tool is server-gated by `require_reason` where configured
-(§6.1's policy engine) and, for twelve of them, by a client-enforced approval
+(§6.1's policy engine) and, for eleven of them, by a client-enforced approval
 prompt (§6.2):
 
 - `homelab_compose` — a bounded `operation` enum (`up`, `start`, `stop`,
@@ -580,7 +580,9 @@ prompt (§6.2):
 - `homelab_docker_image_prune` — images only.
 - `homelab_docker_exec` — an argv array (never a shell string) run inside one
   running container resolved through discovery by exact name, bounded by a
-  helper-side timeout and output cap; not undoable. The server's own container
+  helper-side timeout and output cap; not undoable. Unflagged: the helper
+  scrubs known secret values (the project's `secrets/` files, container env
+  values the controller names) from the output, best-effort. The server's own container
   is refused (`self_target`) when the self identity is configured. Its
   changelog entry names the container and the program only. Grantable on a
   container or a project rule, never a node rule.
@@ -600,7 +602,7 @@ prompt (§6.2):
 `homelab_compose_down`, `homelab_compose_remove`, `homelab_secret_set`,
 `homelab_dataset_destroy`,
 `homelab_dataset_rollback`, `homelab_snapshot_destroy`, `homelab_docker_image_prune`,
-`homelab_docker_exec`, `homelab_file_remove`, `homelab_dir_remove`,
+`homelab_file_remove`, `homelab_dir_remove`,
 `homelab_dataset_set` and `homelab_dataset_inherit` are the only write tools
 that carry `_meta["anthropic/requiresUserInteraction"]`; the four grant
 administration tools carry it too (§6.2).
@@ -815,10 +817,10 @@ write tool.
 
 ### 6.2 Approval — client-enforced
 
-Mutating tools carry no server-side approval gate. Instead, exactly twelve tools
+Mutating tools carry no server-side approval gate. Instead, exactly eleven tools
 — `homelab_compose_down`, `homelab_compose_remove`, `homelab_secret_set`,
 `homelab_dataset_destroy`, `homelab_dataset_rollback`, `homelab_snapshot_destroy`, `homelab_docker_image_prune`,
-`homelab_docker_exec`, `homelab_file_remove`, `homelab_dir_remove`, `homelab_dataset_set` and
+`homelab_file_remove`, `homelab_dir_remove`, `homelab_dataset_set` and
 `homelab_dataset_inherit` — set
 `_meta["anthropic/requiresUserInteraction"]: true` in the `tools/list`
 response (`crates/hlctrl-mcp/src/main.rs`, `requires_user_interaction()`), as
@@ -1105,7 +1107,7 @@ Scoped to `homelab-ctrl`. (Dev-host/transport decisions live in the `devbox` doc
 | Compose dispatch | One `compose.run` helper call per target; no docker contexts or bind mounts. |
 | Compose concurrency | Two-level semaphores (global + per-node), always acquired global-then-node. |
 | Compose dep ordering | Forward graph for `up`/`restart`, reverse for `down`, no gating for `pull`/`rm`/`rmi`. |
-| Approval mechanism | Client-enforced, via per-tool `_meta["anthropic/requiresUserInteraction"]` on the tools of §6.2, overridable per tool in a grant's spec. A grant principal has no interactive client, so for it the `approval` map is advertised metadata only and nothing gates its calls (#171); `homelab_docker_exec` is flagged by default and its output is neither redacted nor allowlisted. A server-enforced single-use credential is not built (`docs/decisions/docker-exec-without-plan-binding.md`, proposed). |
+| Approval mechanism | Client-enforced, via per-tool `_meta["anthropic/requiresUserInteraction"]` on the tools of §6.2, overridable per tool in a grant's spec. A grant principal has no interactive client, so for it the `approval` map is advertised metadata only and nothing gates its calls (#171); `homelab_docker_exec` is unflagged by default; its output is scrubbed of known secret values by the helper (best-effort) and its argv is not allowlisted. A server-enforced single-use credential is not built (`docs/decisions/docker-exec-without-plan-binding.md`, proposed). |
 | Grant administration | Operator OAuth token with scope `hlctrl:admin` only; the static token can never mint a grant. Audit row per tool call, written at the one `call_tool` choke point. |
 | Read hardening | Fixed verbs, no passthrough; no docker-socket proxy. |
 | MCP write surface | `homelab_compose` with a bounded `operation` enum, `down` and `rm`/`rmi` split into their own tools (Claude Code's permission rules match tool names only). |

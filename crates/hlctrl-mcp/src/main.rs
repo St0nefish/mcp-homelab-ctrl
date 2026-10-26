@@ -2991,12 +2991,15 @@ impl HomelabServer {
                        container; a stopped service is not_found. Unknown arguments are refused. Requires \
                        a reason, auto-logged as a changelog entry naming the container and \
                        the program (argv[0]) only. Returns exit_code, stdout, stderr, timed_out, \
-                       truncated and duration_ms; a non-zero exit is a result, not an error. \
-                       The run is killed at timeout_secs (default 60) or once stdout and \
-                       stderr together pass max_output_bytes (default 1 MiB); after a kill \
-                       the command may still be running inside the container. Output is not \
-                       redacted. NOT undoable.",
-        meta = requires_user_interaction()
+                       truncated, redactions and duration_ms; a non-zero exit is a result, not \
+                       an error. The run is killed at timeout_secs (default 60) or once stdout \
+                       and stderr together pass max_output_bytes (default 1 MiB); after a kill \
+                       the command may still be running inside the container. The node \
+                       replaces known secret values in the output (the project's secrets/ \
+                       files and the container's secret-looking env vars) with <redacted> and \
+                       counts them in `redactions`, whatever the command that printed them; \
+                       a value the command transforms first (base64, hex, reversed) is not \
+                       recognized, and values under 6 bytes are not replaced. NOT undoable."
     )]
     async fn homelab_docker_exec(
         &self,
@@ -9065,7 +9068,6 @@ mod tests {
             "homelab_dataset_rollback",
             "homelab_snapshot_destroy",
             "homelab_docker_image_prune",
-            "homelab_docker_exec",
             "homelab_file_remove",
             "homelab_dir_remove",
             "homelab_dataset_set",
@@ -12413,6 +12415,8 @@ nodes:
             use hlctrl_priv::proto::docker_ops::DockerExec;
             use hlctrl_priv::proto::stream::{STREAM_ERR, STREAM_OUT};
             let (d, server, h) = authelia();
+            // `docker.exec` is preceded by a read of the container's env.
+            h.with_container_env(&[]);
             h.on_ctx::<DockerExec, _>(move |ctx, _| {
                 ctx.write_output(STREAM_OUT, out)?;
                 ctx.write_output(STREAM_ERR, err)?;
@@ -12426,6 +12430,7 @@ nodes:
                 exit_code: code,
                 timed_out: false,
                 truncated: false,
+                redactions: 0,
             }
         }
 
@@ -12651,6 +12656,7 @@ nodes:
                         exit_code: 137,
                         timed_out,
                         truncated,
+                        redactions: 0,
                     },
                 );
                 let Parameters(mut p) = exec("authelia", &["sleep", "100"]);
@@ -12673,6 +12679,7 @@ nodes:
         async fn exec_into_a_privileged_container_is_denied_with_its_rule() {
             use hlctrl_priv::proto::docker_ops::DockerExec;
             let (_d, server, h) = authelia();
+            h.with_container_env(&[]);
             h.on::<DockerExec, _>(|_| {
                 Err(hlctrl_priv::proto::HelperError::new(
                     hlctrl_priv::proto::ErrorKind::Denied,
@@ -12746,6 +12753,7 @@ nodes:
         async fn exec_failure_after_start_is_returned_and_counts_as_maybe_run() {
             use hlctrl_priv::proto::docker_ops::DockerExec;
             let (_d, server, h) = authelia();
+            h.with_container_env(&[]);
             h.on::<DockerExec, _>(|_| {
                 Err(hlctrl_priv::proto::HelperError::new(
                     hlctrl_priv::proto::ErrorKind::Internal,
@@ -13421,6 +13429,40 @@ nodes:
                     "scope": scopes,
                 }),
             )
+        }
+
+        /// `homelab_docker_exec` is served unflagged to an operator, and a
+        /// grant's `approval` map can still flag it for that grant.
+        #[tokio::test]
+        async fn docker_exec_is_unflagged_for_an_operator_and_flaggable_for_a_grant() {
+            let (_d, server, _h) = server_with(vec![compose_row("jellyfin", "jellyfin")]);
+            let f = GrantFixture::new().await;
+            let spec: grants::GrantSpec = serde_json::from_value(json!({
+                "allow": [{"ops": ["docker.exec"],
+                    "target": {"kind": "project", "node": "nodeA", "project": "jellyfin"}}],
+                "approval": {"homelab_docker_exec": "required"}
+            }))
+            .unwrap();
+            let minted = f
+                .mint_spec("devbox", spec, chrono::Duration::hours(1))
+                .await;
+            let auth = test_auth(Some(TOKEN), None);
+            let (_probe, srv) = mcp_app(server, &f, auth).await;
+            let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
+
+            let operator = rpc(&srv.base, "/mcp", TOKEN, list.clone()).await;
+            assert!(tool_names(&operator).contains(&"homelab_docker_exec".to_string()));
+            assert!(!flagged(&operator, "homelab_docker_exec"));
+
+            let granted = rpc(
+                &srv.base,
+                principal::GRANT_PATH,
+                minted.token.expose(),
+                list,
+            )
+            .await;
+            assert_eq!(tool_names(&granted), ["homelab_docker_exec"]);
+            assert!(flagged(&granted, "homelab_docker_exec"));
         }
 
         /// A grant's `approval` map sets or clears the flag in the list

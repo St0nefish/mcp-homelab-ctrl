@@ -15,7 +15,7 @@ and never on the host.
 ## Tool index
 
 47 tools. `*` marks `_meta["anthropic/requiresUserInteraction"]: true` by
-default (the sixteen tools in Conventions; a grant's `approval` map can
+default (the fifteen tools in Conventions; a grant's `approval` map can
 override it, §Routes and principals). Tier is `base` for reads, `write` for
 the rest, and `admin` for the administration tools. The two infra-issue tools
 are listed only when a Gitea repository is configured (§Configuration,
@@ -26,7 +26,7 @@ prompts to operators (§Prompts).
 | Tier | Tools |
 | --- | --- |
 | base | `homelab_which`, `homelab_status`, `homelab_nodes`, `homelab_logs`, `homelab_inspect`, `homelab_check`, `homelab_dataset_list`, `homelab_dataset_destroy_preflight`, `homelab_snapshot_list`, `homelab_file_list`, `homelab_file_read`, `homelab_secret_list`, `homelab_docker_image_ls`, `homelab_docker_df`, `homelab_lock_status`, `homelab_changelog_list`, `homelab_changelog_show`, `homelab_infra_issue_search` |
-| write | `homelab_compose`, `homelab_compose_down`\*, `homelab_compose_remove`\*, `homelab_file_edit`, `homelab_file_write`, `homelab_file_attrs`, `homelab_file_remove`\*, `homelab_dir_create`, `homelab_dir_remove`\*, `homelab_file_rename`, `homelab_secret_set`\*, `homelab_dataset_create`, `homelab_dataset_set`\*, `homelab_dataset_inherit`\*, `homelab_dataset_share`, `homelab_dataset_rollback`\*, `homelab_snapshot_create`, `homelab_snapshot_destroy`\*, `homelab_dataset_destroy`\*, `homelab_docker_image_prune`\*, `homelab_docker_exec`\*, `homelab_changelog_add`, `homelab_infra_issue_file`, `homelab_report_status` |
+| write | `homelab_compose`, `homelab_compose_down`\*, `homelab_compose_remove`\*, `homelab_file_edit`, `homelab_file_write`, `homelab_file_attrs`, `homelab_file_remove`\*, `homelab_dir_create`, `homelab_dir_remove`\*, `homelab_file_rename`, `homelab_secret_set`\*, `homelab_dataset_create`, `homelab_dataset_set`\*, `homelab_dataset_inherit`\*, `homelab_dataset_share`, `homelab_dataset_rollback`\*, `homelab_snapshot_create`, `homelab_snapshot_destroy`\*, `homelab_dataset_destroy`\*, `homelab_docker_image_prune`\*, `homelab_docker_exec`, `homelab_changelog_add`, `homelab_infra_issue_file`, `homelab_report_status` |
 | admin | `homelab_grant_create`\*, `homelab_grant_list`, `homelab_grant_show`, `homelab_grant_revoke`\*, `homelab_grant_extend`\*, `homelab_grant_update`\*, `homelab_audit_list` |
 
 ---
@@ -40,11 +40,10 @@ prompts to operators (§Prompts).
     `/mcp/grant`, a grant token instead; §Routes and principals). All read
     tools.
   - **write** — same base auth, plus `require_reason` where the policy table
-    (§Configuration) sets it for that operation. Twelve write tools,
+    (§Configuration) sets it for that operation. Eleven write tools,
     `homelab_compose_down`, `homelab_compose_remove`, `homelab_secret_set`,
     `homelab_dataset_destroy`, `homelab_dataset_rollback`,
     `homelab_snapshot_destroy`, `homelab_docker_image_prune`,
-    `homelab_docker_exec`,
     `homelab_file_remove`, `homelab_dir_remove`, `homelab_dataset_set` and
     `homelab_dataset_inherit`, additionally carry
     `_meta["anthropic/requiresUserInteraction"]: true`, which makes Claude
@@ -2522,14 +2521,17 @@ that is. `hlctrl docker-exec` is the CLI counterpart (see *CLI* below).
   grant only when every candidate is in scope, and is otherwise
   `forbidden_by_grant`, as is `not_found`.
 - **Returns:** `{ "node", "service", "container", "exit_code", "stdout",
-  "stderr", "timed_out", "truncated", "duration_ms", "changelog" }`, plus
+  "stderr", "timed_out", "truncated", "duration_ms", "redactions",
+  "changelog" }`, plus
   `"note"` when `timed_out` or `truncated` is true. A command that exits
   non-zero is a successful call with that `exit_code` (128 + signal for a
   signalled one), not an error. `stdout` and `stderr` are the bytes the
   container wrote, decoded to text only here: invalid UTF-8 is replaced with
   U+FFFD (as is a character the output cap cut in half), and nothing is
   trimmed. `duration_ms` is the wall time of the helper call as the server
-  measured it.
+  measured it. `redactions` is the number of occurrences of a known secret
+  value the helper replaced with `<redacted>` in `stdout` and `stderr` (0 when
+  none; always present in this body).
 - **Timeout and output cap.** `timed_out` is true when the run reached
   `timeout_secs` (default 60); `truncated` is true when stdout and stderr
   **together** passed `max_output_bytes` (default 1 MiB): exactly that many
@@ -2540,8 +2542,9 @@ that is. `hlctrl docker-exec` is the CLI counterpart (see *CLI* below).
   process dockerd started in the container, and `note` says so. A killed client
   whose status could not be reaped is an error (`helper`, kind
   `limit_exceeded`) rather than a result.
-- Carries `_meta["anthropic/requiresUserInteraction"]: true` by default. Tier:
-  write. Policy key `docker.exec`, with `require_reason = true` by default; the
+- Carries no `_meta["anthropic/requiresUserInteraction"]` flag by default, so an
+  operator is not prompted; a grant's `approval` map can set it for that grant
+  (`"homelab_docker_exec": "required"`). Tier: write. Policy key `docker.exec`, with `require_reason = true` by default; the
   project the policy is resolved for is the resolved container's compose
   project, and the check runs after resolution, so a missing reason on a
   service that does not resolve is that resolution's error.
@@ -2566,17 +2569,45 @@ that is. `hlctrl docker-exec` is the CLI counterpart (see *CLI* below).
   set: without them the server's own containers are exec-able, and startup
   logs a warning saying so. See `docs/operation-safety-architecture.md` §6,
   *Reach of `homelab_docker_exec`*.
-- **Approval.** The flag makes an interactive client prompt on every call, and
-  that prompt is the only gate for an operator. A grant principal has no
-  interactive client: for it the per-tool `approval` map of the grant is
-  advertised metadata only, and nothing acts on it, so a grant's call is not
-  gated. The server has no approval gate of its own (issue #171; §Routes and
-  principals, *Approval overrides*;
+- **Approval.** The tool is unflagged by default; a grant's `approval` map can
+  flag it for that grant, and an interactive client then prompts on every call.
+  A grant principal has no interactive client: for it the map is advertised
+  metadata only, and nothing acts on it. The server has no approval gate of its
+  own (issue #171; §Routes and principals, *Approval overrides*;
   `docs/decisions/docker-exec-without-plan-binding.md`).
-- **No output redaction and no argv allowlist.** What the command prints is
-  returned whole, so a command that reads a secret (`cat /run/secrets/...`,
-  `env`) returns it to the caller and into its transcript. Per-call approval is
-  the only control on that.
+- **Output scrub, no argv allowlist.** The helper replaces known secret values
+  in `stdout` and `stderr` with `<redacted>` before the output leaves the node
+  (`redactions` counts the replacements). The scrubbed values are: the content
+  of every regular file directly inside a `secrets` directory (name matched
+  case-insensitively) of the container's compose project directory, as the
+  whole trimmed content, each line, and, for a `*.env` file only, the unquoted
+  text after the first `=` of each line, leaving out comment lines (`#`) and
+  PEM armor lines (`-----`) (a compose `secrets:` file kept outside `secrets/`
+  is not read); the container's own values of every environment variable a
+  `secrets/*.env` file assigns, whatever its name; and the values of the
+  container's environment variables whose names the server sends (names only,
+  never values). The server picks
+  those names from the container's environment, read with
+  `docker.container_detail`, by the judgement `homelab_inspect` applies to env
+  values (`inspect::secret_env_names` over `files::redact::mask_env`'s name
+  and value-shape heuristic, plus the node policy `fs.redact` rule for the
+  project's `.env`); it costs one extra helper
+  round trip per call, and a container whose environment cannot be read is not
+  run in (the error is returned). The tool has no argument for any of this.
+  Matching is literal and on bytes; the longest value wins; a value split
+  across pipe reads is still caught; values shorter than 6 bytes are never
+  scrubbed. The scrub looks only at the output, not at the command, so
+  `sh -c`, `&&` chains and pipelines are covered alike. A `secrets` directory
+  that cannot be listed, or a regular file in it that cannot be read (a
+  symlink, an unreadable file), refuses the call before the command starts
+  (`helper`); subdirectories are skipped. It does **not** catch output the
+  command transformed (base64, hex, reversed, a hash, a character at a time),
+  a secret held only in a file outside the project's `secrets/` directory, or an
+  environment variable the server did not name (a secret under an innocuous
+  name with an ordinary-looking value). A named value longer than 4096 bytes
+  is scrubbed only as the first 4096 bytes. It is best-effort, not a boundary. The
+  argv is not filtered. Helper design `docs/decisions/node-privileged-helper.md`
+  §10.5.
 - **Node policy.** `exec_into_privileged` defaults to **`true`**: unless a
   node's policy sets it to `false`, the helper execs into a privileged
   container as into any other, and a privileged container is root on the
@@ -2599,8 +2630,7 @@ that is. `hlctrl docker-exec` is the CLI counterpart (see *CLI* below).
   the socket, writable binds at, beneath or above the listed host
   directories judged by the source path as written, symlinks not followed),
   so against whoever creates the container it is a speed bump, not a
-  boundary: the control on exec is per-call approval and not granting
-  `docker.exec` broadly.
+  boundary: the control on exec is not granting `docker.exec` broadly.
 - **Audit and changelog record different things.** The audit row (local to
   the server, in its state directory) has the container as its target
   (`{kind: container, node, project, container}`) and `argv` as supplied: the
@@ -2636,7 +2666,8 @@ that is. `hlctrl docker-exec` is the CLI counterpart (see *CLI* below).
   resolved container name (printed with its node and the argv's first word on
   stderr, not the service typed) must be retyped to confirm, or `--yes`; with
   no terminal and no `--yes` it refuses. A command that exits non-zero is a successful call: the
-  JSON carries its `exit_code` and the process exits 0. The self-target refusal
+  JSON carries its `exit_code` (and `redactions`) and the process exits 0. The
+  output goes through the same scrub. The self-target refusal
   and the policy engine are the server's; the CLI has neither. The CLI keeps
   no audit log, so a CLI run's full argv is recorded nowhere durable: its
   changelog entry names the container and the program (argv[0]) only.

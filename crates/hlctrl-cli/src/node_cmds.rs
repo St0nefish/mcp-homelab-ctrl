@@ -3523,6 +3523,8 @@ mod tests {
         use hlctrl_core::priv_client::proto::docker_ops::{DockerExec, ExecResult};
         use hlctrl_core::priv_client::proto::stream::{STREAM_ERR, STREAM_OUT};
         let (h, inv) = file_helper();
+        // `docker.exec` is preceded by a read of the container's env.
+        h.with_container_env(&[]);
         h.on_ctx::<DockerExec, _>(|ctx, _| {
             ctx.write_output(STREAM_OUT, b"out \r\n\n")?;
             ctx.write_output(STREAM_ERR, b"err ")?;
@@ -3530,6 +3532,7 @@ mod tests {
                 exit_code: 2,
                 timed_out: false,
                 truncated: false,
+                redactions: 0,
             })
         });
         (h, inv)
@@ -3552,6 +3555,7 @@ mod tests {
                 exit_code: 0,
                 timed_out: true,
                 truncated: false,
+                redactions: 0,
             })
         });
         let out = run_file_cmd(

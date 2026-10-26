@@ -2163,6 +2163,12 @@
               "null"
             ]
           },
+          "scrub_env": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "stdin": {
             "default": false,
             "type": "boolean"
@@ -2198,6 +2204,11 @@
         "properties": {
           "exit_code": {
             "format": "int32",
+            "type": "integer"
+          },
+          "redactions": {
+            "format": "uint32",
+            "minimum": 0,
             "type": "integer"
           },
           "timed_out": {

@@ -16,9 +16,9 @@ use crate::exec::{ChildStatus, Cmd, ExecError, RunOptions, StderrExcerpt};
 use crate::proto::docker_ops::{
     ContainerDetail, ContainerInspect, ContainerParams, ContainerRow, DfResult,
     DockerContainerDetail, DockerContainerInspect, DockerDf, DockerExec, DockerImageInspect,
-    DockerImageLs, DockerImagePrune, DockerLogs, DockerPs, DockerPsParams, EXEC_ARGV_MAX, Empty,
-    EnvVar, ExecParams, ExecResult, ImageInspect, ImageInspectParams, ImagePruneParams,
-    ImagePruneResult, ImageRow, LogsParams, PruneMode, PsFilter,
+    DockerImageLs, DockerImagePrune, DockerLogs, DockerPs, DockerPsParams, EXEC_ARGV_MAX,
+    EXEC_SCRUB_ENV_MAX, Empty, EnvVar, ExecParams, ExecResult, ImageInspect, ImageInspectParams,
+    ImagePruneParams, ImagePruneResult, ImageRow, LogsParams, PruneMode, PsFilter,
 };
 use crate::proto::error::{ErrorKind, HelperError};
 use crate::proto::frame::limits;
@@ -244,9 +244,13 @@ fn exec(
             .with("mounts", info.unjudged_mounts.clone()));
         }
     }
+    // Known secret values never leave the helper in the output. Built before
+    // the child starts: if the set cannot be established nothing runs.
+    let secrets = exec_secrets(rt, &found, p)?;
     let opts = RunOptions {
         timeout: Some(p.timeout()),
         output_max: Some(p.output_max()),
+        scrub: (!secrets.is_empty()).then(|| secrets.clone()),
         ..RunOptions::default()
     };
     let run = if p.stdin {
@@ -254,13 +258,71 @@ fn exec(
     } else {
         c.stream(ctx, &opts)
     };
-    exec_result(run)
+    exec_result(run, secrets.redactions())
+}
+
+/// The values `docker.exec` scrubs from a container's output (§10.5): the
+/// content of the project's `secrets/` files (a compose `secrets:` file
+/// kept elsewhere is not read), and the container's own values of the env
+/// vars those files assign and of the ones `p.scrub_env` names (a name the
+/// container does not have scrubs nothing).
+///
+/// # Errors
+///
+/// `schema` for more than [`EXEC_SCRUB_ENV_MAX`] names; whatever
+/// [`super::secret::project_secret_values`] returns when a `secrets`
+/// directory cannot be read in full; the inspect's error.
+fn exec_secrets(
+    rt: &Runtime,
+    found: &docker::PsEntry,
+    p: &ExecParams,
+) -> Result<std::sync::Arc<crate::exec::scrub::SecretSet>, HelperError> {
+    if p.scrub_env.len() > EXEC_SCRUB_ENV_MAX {
+        return Err(HelperError::new(
+            ErrorKind::Schema,
+            format!("scrub_env names more than {EXEC_SCRUB_ENV_MAX} variables"),
+        )
+        .with("field", "scrub_env"));
+    }
+    let project = found
+        .row
+        .project
+        .as_deref()
+        .and_then(|p| ProjectName::parse(p).ok());
+    let mut values: Vec<Vec<u8>> = project
+        .as_ref()
+        .map(|project| super::secret::project_secret_values(rt, project))
+        .transpose()?
+        .unwrap_or_default();
+    // Every env var a `secrets/*.env` file assigns is secret in the
+    // container too, whatever its name: the same set `container_detail`
+    // withholds. If it cannot be established (a file that does not parse), the
+    // files' content above is still scrubbed, and the controller's names below.
+    let mut names: BTreeSet<String> = project
+        .as_ref()
+        .and_then(|project| super::secret::project_secret_env_names(rt, project).ok())
+        .unwrap_or_default();
+    names.extend(p.scrub_env.iter().map(|n| n.as_str().to_string()));
+    if !names.is_empty() {
+        let detail = docker::inspect_detail(&rt.programs, &found.id)?;
+        values.extend(
+            detail
+                .env
+                .iter()
+                .filter(|e| names.contains(e.name.as_str()))
+                .map(|e| e.value.clone().into_bytes()),
+        );
+    }
+    Ok(crate::exec::scrub::SecretSet::new(values))
 }
 
 /// A killed run is still a result: the caller sees how the child ended and
 /// why the helper ended it. One whose status could not be reaped stays the
 /// error it was.
-fn exec_result(run: Result<ChildStatus, ExecError>) -> Result<ExecResult, HelperError> {
+fn exec_result(
+    run: Result<ChildStatus, ExecError>,
+    redactions: u32,
+) -> Result<ExecResult, HelperError> {
     let (status, timed_out, truncated) = match run {
         Ok(status) => (status, false, false),
         Err(ExecError::Timeout {
@@ -277,6 +339,7 @@ fn exec_result(run: Result<ChildStatus, ExecError>) -> Result<ExecResult, Helper
         exit_code: status.exit_code(),
         timed_out,
         truncated,
+        redactions,
     })
 }
 

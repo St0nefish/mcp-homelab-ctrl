@@ -24,7 +24,8 @@
 use std::collections::BTreeMap;
 
 use hlctrl_priv::proto::docker_ops::{
-    ContainerParams, ContainerRef, DETAIL_VALUE_MAX, DockerContainerDetail,
+    ContainerParams, ContainerRef, DETAIL_VALUE_MAX, DockerContainerDetail, EXEC_SCRUB_ENV_MAX,
+    EnvVar, ExecScrubEnvName,
 };
 
 use crate::config::Config;
@@ -101,13 +102,7 @@ pub async fn inspect_of(
             env_masked += 1;
             continue;
         }
-        // A value the helper cut may have lost the part the value test
-        // would have recognized: masked whatever it shows.
-        let shown = if var.truncated && !var.value.is_empty() {
-            REDACTION_TOKEN.to_string()
-        } else {
-            mask_env(&var.name, &var.value, &spec)
-        };
+        let shown = shown_env_value(var, &spec);
         if shown != var.value {
             env_masked += 1;
             var.value = shown;
@@ -119,6 +114,63 @@ pub async fn inspect_of(
         detail,
         env_masked,
     })
+}
+
+/// What `var` shows once judged against `spec`. A value the helper cut may
+/// have lost the part the value test would have recognized: masked whatever
+/// it shows.
+fn shown_env_value(var: &EnvVar, spec: &RedactSpec) -> String {
+    if var.truncated && !var.value.is_empty() {
+        REDACTION_TOKEN.to_string()
+    } else {
+        mask_env(&var.name, &var.value, spec)
+    }
+}
+
+/// The names of the env vars of the container `container` whose values the
+/// same judgement as [`inspect_of`] masks, for `docker.exec` to scrub from its
+/// output (`ExecParams::scrub_env`): names only, never a value. A value the
+/// helper withheld (its name is assigned by a `secrets/*.env` file, or the
+/// project could not be established) has no value here to judge, so it is
+/// judged by its name alone; the helper reads the real value itself. A name
+/// the helper's newtype refuses (empty, over [`DETAIL_VALUE_MAX`] bytes) is
+/// left out, as is any name past [`EXEC_SCRUB_ENV_MAX`].
+///
+/// # Errors
+///
+/// The helper's, from `docker.container_detail` or the policy fetch.
+pub(crate) async fn secret_env_names(
+    client: &PrivClient,
+    container: &ContainerRef,
+) -> Result<Vec<ExecScrubEnvName>> {
+    let detail = client
+        .call::<DockerContainerDetail>(&ContainerParams {
+            container: container.clone(),
+        })
+        .await?;
+    let judged = detail
+        .env
+        .iter()
+        .any(|v| v.withheld || (!v.truncated && !v.value.is_empty()));
+    let spec = if judged {
+        env_spec(client, &detail.labels).await?
+    } else {
+        RedactSpec::default()
+    };
+    Ok(detail
+        .env
+        .iter()
+        .filter(|v| {
+            if v.withheld {
+                // The name test alone: a plain probe value passes the value test.
+                mask_env(&v.name, "x", &spec) != "x"
+            } else {
+                !v.value.is_empty() && shown_env_value(v, &spec) != v.value
+            }
+        })
+        .filter_map(|v| ExecScrubEnvName::parse(&v.name).ok())
+        .take(EXEC_SCRUB_ENV_MAX)
+        .collect())
 }
 
 /// The redaction rule for a container's env, from its compose `labels`: the

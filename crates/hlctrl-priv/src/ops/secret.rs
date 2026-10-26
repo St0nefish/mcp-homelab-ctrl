@@ -225,41 +225,153 @@ pub(super) fn project_secret_env_names(
         .map_err(|e| helper_error(e, dir.root.as_str()))?
         .to_string();
     let mut names = BTreeSet::new();
-    for secrets in read_dir_names(root, &dir.rel, &target, "project", NonUtf8::Skip)? {
+    let is_env = |file: &str| file.to_ascii_lowercase().ends_with(".env");
+    for (file_target, located) in secrets_dir_entries(root, &dir.rel, &target, is_env)? {
+        let (_, text) = read_env(&located, &file_target)?;
+        let keys =
+            env_keys(&text).map_err(|e| helper_error(FsOpError::Env(e.into()), &file_target))?;
+        names.extend(keys);
+    }
+    Ok(names)
+}
+
+/// The candidate values to scrub from a `docker.exec` of a container of
+/// `project`: for every regular file directly inside a `secrets` directory
+/// of the project's directory, its whole trimmed content, each non-empty
+/// trimmed line, and the unquoted text after the first `=` of each line
+/// (an env file's value). Over-inclusive on purpose: a line that is not
+/// secret costs only a `<redacted>` in output that prints it.
+///
+/// Fails closed like [`project_secret_env_names`]: a `secrets` directory
+/// that cannot be listed, or a regular file in it that cannot be read, is an
+/// error, since a value it holds would go out unscrubbed. Entries that are
+/// not regular files (a subdirectory) hold no value this reads and are
+/// skipped; a symlink is refused.
+///
+/// The values stay in the helper: they are returned only to the scrubber.
+pub(super) fn project_secret_values(
+    rt: &Runtime,
+    project: &ProjectName,
+) -> Result<Vec<Vec<u8>>, HelperError> {
+    // A project that is not under a policy root has no `secrets/` directory
+    // this helper manages: nothing to scrub from files, as for a container
+    // with no compose project at all.
+    let dir = match rt.projects.resolve(&rt.roots, project) {
+        Ok(dir) => dir,
+        Err(e) if e.kind == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let root = rt
+        .roots
+        .get(&dir.root)
+        .ok_or_else(|| HelperError::internal("a resolved project's root is not in the policy"))?;
+    let target = root
+        .abs(&dir.rel)
+        .map_err(|e| helper_error(e, dir.root.as_str()))?
+        .to_string();
+    let mut values = Vec::new();
+    for (file_target, located) in secrets_dir_entries(root, &dir.rel, &target, |_| true)? {
+        let fd = located
+            .open(PATH_NOFOLLOW, "the secret file")
+            .map_err(|e| helper_error(e, &file_target))?;
+        let st = fstat(fd.as_fd()).map_err(|e| helper_error(e, &file_target))?;
+        if kind_of(st.st_mode) == Kind::Dir {
+            continue;
+        }
+        let verified = Verified::regular(fd, st, "the secret file")
+            .map_err(|e| helper_error(e, &file_target))?;
+        let (bytes, _) = verified
+            .read_all("the secret file")
+            .map_err(|e| helper_error(e, &file_target))?;
+        let is_env = file_target.to_ascii_lowercase().ends_with(".env");
+        secret_candidates(&bytes, is_env, &mut values);
+    }
+    Ok(values)
+}
+
+/// [`project_secret_values`]' candidates for one file's `bytes`.
+///
+/// The file's whole content is a candidate with its surrounding whitespace
+/// removed: a trailing newline is the file's, not part of the value it holds.
+/// Its lines are split by the project's one line rule
+/// ([`crate::line::strip_line_ending_bytes`]), each kept as the splitter
+/// returns it and, where it differs, also without surrounding whitespace.
+/// For an env file (`is_env`) the unquoted text after each line's first `=` is
+/// a candidate too. A comment (`#`) and a PEM armor line (`-----BEGIN …-----`)
+/// hold no secret and are not candidates.
+fn secret_candidates(bytes: &[u8], is_env: bool, out: &mut Vec<Vec<u8>>) {
+    let whole = bytes.trim_ascii();
+    if whole.is_empty() {
+        return;
+    }
+    out.push(whole.to_vec());
+    for raw in bytes.split_inclusive(|&b| b == b'\n') {
+        let exact = crate::line::strip_line_ending_bytes(raw);
+        let line = exact.trim_ascii();
+        if line.is_empty() || line.starts_with(b"#") || line.starts_with(b"-----") {
+            continue;
+        }
+        out.push(exact.to_vec());
+        if line != exact {
+            out.push(line.to_vec());
+        }
+        // Only an env file's line is `KEY=value`; elsewhere `=` is content.
+        if !is_env {
+            continue;
+        }
+        if let Some(eq) = line.iter().position(|&b| b == b'=') {
+            let value = line[eq + 1..].trim_ascii();
+            let unquoted = match value {
+                [q @ (b'"' | b'\''), inner @ .., end] if q == end => inner,
+                _ => value,
+            };
+            out.push(unquoted.to_vec());
+        }
+    }
+}
+
+/// Every direct entry of each `secrets` directory (name in any case) of the
+/// project directory `rel` whose name `wanted` accepts, as its absolute path
+/// (for errors) and location. The listing is what
+/// [`project_secret_env_names`] and [`project_secret_values`] read.
+fn secrets_dir_entries(
+    root: &RootFd,
+    rel: &RelPath,
+    target: &str,
+    wanted: impl Fn(&str) -> bool,
+) -> Result<Vec<(String, Located)>, HelperError> {
+    let mut entries = Vec::new();
+    for secrets in read_dir_names(root, rel, target, "project", NonUtf8::Skip)? {
         if !secrets.eq_ignore_ascii_case(SECRETS_DIR) {
             continue;
         }
-        let secrets_rel = dir
-            .rel
+        let secrets_rel = rel
             .join(&secrets)
             .map_err(|e| HelperError::internal(e.to_string()))?;
-        let (_, st) = open_path(root, &secrets_rel).map_err(|e| helper_error(e, &target))?;
+        let (_, st) = open_path(root, &secrets_rel).map_err(|e| helper_error(e, target))?;
         if kind_of(st.st_mode) != Kind::Dir {
             // A `secrets` file is no env source; a symlink is refused.
             if kind_of(st.st_mode) == Kind::Symlink {
-                return Err(helper_error(FsOpError::Symlink, &target));
+                return Err(helper_error(FsOpError::Symlink, target));
             }
             continue;
         }
-        for file in read_dir_names(root, &secrets_rel, &target, "secrets", NonUtf8::Fail)? {
-            if !file.to_ascii_lowercase().ends_with(".env") {
+        for file in read_dir_names(root, &secrets_rel, target, "secrets", NonUtf8::Fail)? {
+            if !wanted(&file) {
                 continue;
             }
-            let rel = secrets_rel
+            let file_rel = secrets_rel
                 .join(&file)
                 .map_err(|e| HelperError::internal(e.to_string()))?;
             let file_target = root
-                .abs(&rel)
-                .map_err(|e| helper_error(e, &target))?
+                .abs(&file_rel)
+                .map_err(|e| helper_error(e, target))?
                 .to_string();
-            let located = locate(root, &rel).map_err(|e| helper_error(e, &file_target))?;
-            let (_, text) = read_env(&located, &file_target)?;
-            let keys = env_keys(&text)
-                .map_err(|e| helper_error(FsOpError::Env(e.into()), &file_target))?;
-            names.extend(keys);
+            let located = locate(root, &file_rel).map_err(|e| helper_error(e, &file_target))?;
+            entries.push((file_target, located));
         }
     }
-    Ok(names)
+    Ok(entries)
 }
 
 /// How [`read_dir_names`] treats an entry whose name is not UTF-8.

@@ -189,6 +189,9 @@ pub struct DockerExecResult {
     /// The helper killed the run at its output cap; `stdout` and `stderr`
     /// together hold exactly the cap's bytes.
     pub truncated: bool,
+    /// How many occurrences of a known secret value the helper replaced with
+    /// `<redacted>` in `stdout` and `stderr`.
+    pub redactions: u32,
     /// Wall time of the call, as the controller measured it.
     pub duration_ms: u64,
 }
@@ -214,6 +217,10 @@ pub async fn docker_exec(
     req: ExecRequest,
 ) -> Result<DockerExecResult> {
     let client = node_client(runner, inv, user, node)?;
+    // The env vars the controller judges secret, by name: the helper scrubs
+    // their values (and those of the project's `secrets/`) from the output.
+    // A container whose env cannot be read is not run in.
+    let scrub_env = crate::inspect::secret_env_names(&client, &container).await?;
     let params = ExecParams {
         container,
         argv: req.argv,
@@ -222,6 +229,7 @@ pub async fn docker_exec(
         stdin: false,
         timeout_secs: req.timeout_secs,
         max_output_bytes: req.max_output_bytes,
+        scrub_env,
     };
     let mut out = StreamBuffers::default();
     let started = Instant::now();
@@ -235,6 +243,7 @@ pub async fn docker_exec(
         stderr: out.err,
         timed_out: r.timed_out,
         truncated: r.truncated,
+        redactions: r.redactions,
         duration_ms,
     })
 }
@@ -344,6 +353,7 @@ pub fn exec_response_body(
         "stderr": String::from_utf8_lossy(&out.stderr),
         "timed_out": out.timed_out,
         "truncated": out.truncated,
+        "redactions": out.redactions,
         "duration_ms": out.duration_ms,
         "changelog": changelog,
     });
@@ -489,7 +499,7 @@ pub async fn lock_status(
 
 #[cfg(test)]
 mod tests {
-    use hlctrl_priv::proto::docker_ops::{DfRow, ExecResult};
+    use hlctrl_priv::proto::docker_ops::{DfRow, DockerContainerDetail, ExecResult};
     use hlctrl_priv::proto::ops::{Holder, HolderTool, LockMode};
     use hlctrl_priv::proto::stream::{STREAM_ERR, STREAM_OUT};
     use hlctrl_priv::proto::{ErrorKind, HelperError, Method};
@@ -697,6 +707,7 @@ mod tests {
             stderr: b"err\n\n".to_vec(),
             timed_out,
             truncated,
+            redactions: 0,
             duration_ms: 12,
         }
     }
@@ -776,8 +787,10 @@ mod tests {
     #[tokio::test]
     async fn exec_sends_our_container_and_keeps_output_bytes_exact() {
         let h = FakeHelper::new();
+        h.with_container_env(&[]);
         h.on_ctx::<DockerExec, _>(|ctx, p| {
             assert_eq!(p.container.as_str(), "abc123");
+            assert!(p.scrub_env.is_empty());
             let argv: Vec<&str> = p.argv.iter().map(ExecArg::as_str).collect();
             assert_eq!(argv, ["sh", "-c", "echo hi"]);
             assert_eq!(p.user.as_ref().map(ExecUser::as_str), Some("www-data"));
@@ -792,6 +805,7 @@ mod tests {
                 exit_code: 2,
                 timed_out: false,
                 truncated: false,
+                redactions: 0,
             })
         });
         let req = exec_request(
@@ -813,13 +827,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn exec_names_the_env_vars_it_judges_secret_and_never_their_values() {
+        let h = FakeHelper::new();
+        h.with_container_env(&[
+            ("DB_PASSWORD", "hunter22"),
+            ("API_TOKEN", "tok"),
+            ("LOG_LEVEL", "debug"),
+            ("EMPTY_SECRET", ""),
+            ("DOTTED.NAME_KEY", "abcdefgh"),
+        ]);
+        h.on::<DockerExec, _>(|p| {
+            let names: Vec<&str> = p.scrub_env.iter().map(|k| k.as_str()).collect();
+            assert_eq!(names, ["DB_PASSWORD", "API_TOKEN", "DOTTED.NAME_KEY"]);
+            Ok(ExecResult {
+                exit_code: 0,
+                timed_out: false,
+                truncated: false,
+                redactions: 3,
+            })
+        });
+        let out = docker_exec(
+            &h,
+            &inv(),
+            "hlctrl",
+            "charlie",
+            container(),
+            exec_req(&["env"]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.redactions, 3);
+        let body = exec_response_body(&matched(), &out, serde_json::json!({}));
+        assert_eq!(body["redactions"], 3);
+        let sent = &h.calls_of(Method::DockerExec)[0].params;
+        assert!(!sent.to_string().contains("hunter22"), "{sent}");
+    }
+
+    #[tokio::test]
+    async fn exec_is_not_run_when_the_containers_env_cannot_be_read() {
+        let h = FakeHelper::new();
+        h.on::<DockerContainerDetail, _>(|_| {
+            Err(HelperError::new(ErrorKind::NotFound, "no such container"))
+        });
+        let e = docker_exec(
+            &h,
+            &inv(),
+            "hlctrl",
+            "charlie",
+            container(),
+            exec_req(&["env"]),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(e, HlError::NotFound { .. }), "{e:?}");
+        assert!(h.calls_of(Method::DockerExec).is_empty());
+    }
+
+    #[tokio::test]
     async fn exec_reports_timeout_and_truncation_and_keeps_errors_typed() {
         let h = FakeHelper::new();
+        h.with_container_env(&[]);
         h.on::<DockerExec, _>(|_| {
             Ok(ExecResult {
                 exit_code: 143,
                 timed_out: true,
                 truncated: false,
+                redactions: 0,
             })
         });
         let out = docker_exec(&h, &inv(), "hlctrl", "charlie", container(), exec_req(&["x"]))
@@ -833,6 +906,7 @@ mod tests {
                 exit_code: 0,
                 timed_out: false,
                 truncated: true,
+                redactions: 0,
             })
         });
         let out = docker_exec(&h, &inv(), "hlctrl", "charlie", container(), exec_req(&["x"]))

@@ -391,6 +391,27 @@ docker_newtype!(
 );
 
 docker_newtype!(
+    /// One name in `docker.exec`'s `scrub_env` (§10.5): a container env var
+    /// name, which docker accepts beyond shell identifiers
+    /// (`spring.datasource.password`, `DB-PASSWORD`). Not empty, at most
+    /// [`DETAIL_VALUE_MAX`] bytes, no `=` and no NUL.
+    ExecScrubEnvName,
+    "scrub env name",
+    |s| {
+        if s.is_empty() {
+            return Err("must not be empty");
+        }
+        if s.len() > DETAIL_VALUE_MAX {
+            return Err("too long");
+        }
+        if s.contains('=') || s.contains('\0') {
+            return Err("must not contain `=` or NUL");
+        }
+        Ok(())
+    }
+);
+
+docker_newtype!(
     /// One element of a `docker.exec` argv (§10.5): at most 4 KiB, no NUL,
     /// not empty. It runs inside the container after the id, so it may start
     /// with `-`; no host shell sees it.
@@ -855,7 +876,16 @@ pub struct ExecParams {
     /// killed at the byte past it. Absent is [`limits::EXEC_OUTPUT_DEFAULT`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_output_bytes: Option<ExecOutputMax>,
+    /// Names of the container's env vars whose values the controller judged
+    /// secret: the helper looks the values up in the container's own env and
+    /// scrubs them from the output, as it does the project's `secrets/`
+    /// content. At most [`EXEC_SCRUB_ENV_MAX`]. Names only, never values.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scrub_env: Vec<ExecScrubEnvName>,
 }
+
+/// The most names `docker.exec`'s `scrub_env` may carry.
+pub const EXEC_SCRUB_ENV_MAX: usize = 256;
 
 impl ExecParams {
     /// The run time this request gets.
@@ -886,6 +916,14 @@ pub struct ExecResult {
     pub timed_out: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
+    /// How many occurrences of a secret value were replaced by `<redacted>`
+    /// in the output. Omitted when 0.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub redactions: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 /// `{exit_code}`: the child's code, or 128 + signal.

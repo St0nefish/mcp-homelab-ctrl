@@ -128,6 +128,47 @@ impl FakeHelper {
         Self::default()
     }
 
+    /// Answer `docker.container_detail` with a running container that has
+    /// `env` (every value whole, none withheld) and no compose labels, for
+    /// code that reads a container's env before it acts on it
+    /// (`docker.exec`'s scrub names).
+    pub fn with_container_env(&self, env: &[(&str, &str)]) -> &Self {
+        use hlctrl_priv::proto::docker_ops::{
+            ContainerDetail, DetailState, DockerContainerDetail, EnvVar,
+        };
+        let env: Vec<EnvVar> = env
+            .iter()
+            .map(|(n, v)| EnvVar {
+                name: (*n).into(),
+                value: (*v).into(),
+                truncated: false,
+                withheld: false,
+            })
+            .collect();
+        self.on::<DockerContainerDetail, _>(move |p| {
+            Ok(ContainerDetail {
+                id: "0".repeat(64),
+                name: p.container.as_str().into(),
+                image_ref: "img:latest".into(),
+                state: DetailState {
+                    status: "running".into(),
+                    exit_code: 0,
+                    restart_count: 0,
+                    started_at: "t".into(),
+                    finished_at: "f".into(),
+                    oom_killed: false,
+                },
+                health: None,
+                env: env.clone(),
+                mounts: vec![],
+                networks: vec![],
+                labels: BTreeMap::new(),
+                restart_policy: "always".into(),
+                truncated: false,
+            })
+        })
+    }
+
     /// Answer `O` with `f`, recording each call.
     pub fn on<O, F>(&self, f: F) -> &Self
     where
