@@ -593,18 +593,30 @@ compose_up() {
   #   integration-cli               — stripped integration test binary (hlctrl-cli suite)
   #   .vm_ssh_keys/id_ed25519       — SSH private key for the test VM
   # These are produced by CI steps before calling compose_up; this function
-  # tar-copies the entire workspace tree so they all arrive together.
+  # tar-copies the workspace tree (minus .git and target/, bar the two binaries) so they
+  # all arrive together.
   echo "  Creating volume ${volume_name}..."
   docker volume create "${volume_name}"
 
   echo "  Copying workspace to volume..."
-  # Use tar to copy, excluding .git and __pycache__ for speed.
+  # Everything but .git, __pycache__/*.pyc and target/, plus the two binaries the suites
+  # run as subprocesses (HLCTRL_BIN, HLCTRL_MCP_BIN in the compose file): target/ holds
+  # gigabytes of build output the test container never reads. The integration-* test
+  # binaries and the SSH keys sit outside target/ and travel with the rest.
   # GITHUB_WORKSPACE defaults to the workspace root if unset (local use).
-  tar -cf - \
-    --exclude='.git' \
-    --exclude='__pycache__' \
-    --exclude='*.pyc' \
-    -C "${GITHUB_WORKSPACE:-${WORKSPACE_ROOT}}" . |
+  local ws="${GITHUB_WORKSPACE:-${WORKSPACE_ROOT}}" bin
+  {
+    find "${ws}" -mindepth 1 \
+      \( -path "${ws}/.git" -o -path "${ws}/target" -o -name __pycache__ \) -prune -o \
+      ! -name '*.pyc' -printf '%P\0'
+    for bin in hlctrl hlctrl-mcp; do
+      [[ -f "${ws}/target/debug/${bin}" ]] || {
+        echo "  ERROR: ${ws}/target/debug/${bin} is missing; build it before --compose-up" >&2
+        return 1
+      }
+      printf 'target/debug/%s\0' "${bin}"
+    done
+  } | tar -cf - -C "${ws}" --null --no-recursion -T - |
     docker run --rm -i --name "${CONTAINER_WSLOAD}" "${CI_LABELS[@]}" -v "${volume_name}:/data" alpine tar -xf - -C /data
 
   echo "  Volume ${volume_name} ready"

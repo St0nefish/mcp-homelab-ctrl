@@ -5,15 +5,17 @@
 # container. The one definition of the VM suite: ci.yml `ci-slow` runs it on the PR
 # merged onto master, master.yml's fallback on a merge commit nobody tested.
 #
-#   1. builds the app binaries (debug hlctrl-mcp, hlctrl) and the four integration test
+#   1. SSH to the VM host, clean a leftover run of this namespace, and start booting the
+#      VM in the background (the guest does not need the binaries until the suites run)
+#   2. builds the app binaries (debug hlctrl-mcp, hlctrl) and the four integration test
 #      binaries, stripped to $GITHUB_WORKSPACE/integration-{core,mcp,compose,cli}
-#   2. the ci-test image: when integration/ci-test-image/ differs between CI_TEST_BASE and
+#   3. the ci-test image: when integration/ci-test-image/ differs between CI_TEST_BASE and
 #      HEAD, it is built from this tree into the local daemon (master.yml pushes :latest
 #      only after the change merged); otherwise :latest is pulled
-#   3. SSH to the VM host, clean a leftover run of this namespace, boot, wait for SSH,
-#      provision HLCTRL_PRIV_BIN (the static helper build-priv-binary.sh staged — the
-#      exact file the release later publishes), compose up, run the suites
-#   4. always: compose down, stop the VM
+#   4. waits for the boot and for SSH, provisions HLCTRL_PRIV_BIN (the static helper
+#      build-priv-binary.sh staged — the exact file the release later publishes), compose
+#      up, runs the suites
+#   5. always: compose down, stop the VM
 #
 # The VM base image is the newest ${VM_BASE_IMAGE_NAME}-*.qcow2 on the VM host
 # (integration/vm.conf; master.yml rebuilds it when integration/packer/ changes).
@@ -36,6 +38,42 @@ ci_test_repo=${CI_TEST_IMAGE_REPO:-github.com/St0nefish/mcp-homelab-ctrl/ci-test
   echo "::error::HLCTRL_PRIV_BIN '${HLCTRL_PRIV_BIN}' is not an executable file."
   exit 1
 }
+
+echo "::group::SSH to the VM host"
+mkdir -p ~/.ssh
+chmod 700 ~/.ssh
+printf '%s\n' "$VM_HOST_SSH_KEY_CONTENT" >~/.ssh/id_rsa
+chmod 600 ~/.ssh/id_rsa
+unset VM_HOST_SSH_KEY_CONTENT VM_HOST_SSH_KEY
+ssh-keyscan -H "$VM_HOST_ADDR" >>~/.ssh/known_hosts
+echo "::endgroup::"
+
+# A leftover of this namespace (a re-run of the same run id) goes first.
+./integration/vm-test.sh --compose-down || true
+./integration/vm-test.sh --stop || true
+
+boot_pid=""
+cleanup() {
+  [[ -z "$boot_pid" ]] || kill "$boot_pid" 2>/dev/null || true
+  echo "::group::Tear down"
+  ./integration/vm-test.sh --compose-down || true
+  ./integration/vm-test.sh --stop || true
+  echo "::endgroup::"
+}
+trap cleanup EXIT
+
+keys="${workspace}/.vm_ssh_keys"
+rm -rf "$keys"
+mkdir -p "$keys"
+ssh-keygen -q -t ed25519 -f "${keys}/id_ed25519" -N "" -C "ci-vm-test"
+VM_SSH_PUBKEY=$(<"${keys}/id_ed25519.pub")
+export VM_SSH_PUBKEY VM_SSH_PRIVATE_KEY="${keys}/id_ed25519" HLCTRL_PRIV_BIN
+
+# Booting overlaps the builds above and below: its output goes to a file, shown once the
+# boot is done.
+boot_log="${workspace}/.vm_boot.log"
+timeout 180 ./integration/vm-test.sh --boot >"$boot_log" 2>&1 &
+boot_pid=$!
 
 echo "::group::Build the test and app binaries"
 cargo build --locked -p hlctrl-mcp -p hlctrl-cli
@@ -73,36 +111,15 @@ fi
 export CI_TEST_IMAGE
 echo "::endgroup::"
 
-echo "::group::SSH to the VM host"
-mkdir -p ~/.ssh
-chmod 700 ~/.ssh
-printf '%s\n' "$VM_HOST_SSH_KEY_CONTENT" >~/.ssh/id_rsa
-chmod 600 ~/.ssh/id_rsa
-unset VM_HOST_SSH_KEY_CONTENT VM_HOST_SSH_KEY
-ssh-keyscan -H "$VM_HOST_ADDR" >>~/.ssh/known_hosts
-echo "::endgroup::"
-
-# A leftover of this namespace (a re-run of the same run id) goes first.
-./integration/vm-test.sh --compose-down || true
-./integration/vm-test.sh --stop || true
-
-cleanup() {
-  echo "::group::Tear down"
-  ./integration/vm-test.sh --compose-down || true
-  ./integration/vm-test.sh --stop || true
-  echo "::endgroup::"
-}
-trap cleanup EXIT
-
-keys="${workspace}/.vm_ssh_keys"
-rm -rf "$keys"
-mkdir -p "$keys"
-ssh-keygen -q -t ed25519 -f "${keys}/id_ed25519" -N "" -C "ci-vm-test"
-VM_SSH_PUBKEY=$(<"${keys}/id_ed25519.pub")
-export VM_SSH_PUBKEY VM_SSH_PRIVATE_KEY="${keys}/id_ed25519" HLCTRL_PRIV_BIN
-
 echo "::group::Boot the VM"
-timeout 180 ./integration/vm-test.sh --boot
+boot_rc=0
+wait "$boot_pid" || boot_rc=$?
+boot_pid=""
+cat "$boot_log"
+[[ "$boot_rc" -eq 0 ]] || {
+  echo "::error::booting the VM failed (exit ${boot_rc})"
+  exit "$boot_rc"
+}
 timeout 180 ./integration/vm-test.sh --wait-ssh
 echo "::endgroup::"
 
