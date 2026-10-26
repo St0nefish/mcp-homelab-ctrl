@@ -16,9 +16,14 @@
 //! - `VM_GUEST_USER`    — SSH login user for guest setup (default: `deployer`)
 //! - `VM_GUEST_SSH_KEY` — path to the private key for VM access
 //!
-//! Every test is additionally `#[serial]` (single global group): they all share
-//! one VM and one Docker daemon, so they must never run concurrently even if the
-//! thread count is raised.
+//! Every test is `#[ignore]` and either `#[serial]` or `#[parallel]` (`serial_test`, the
+//! default group). The scheduler and dispatch tests are `#[parallel]`: each one works only on
+//! its own uniquely named projects, containers and networks (no name is a substring of
+//! another, which `ProjectDir`'s `docker ps --filter name=` cleanup relies on), and they
+//! assert on those alone, never on the guest as a whole. They run together, up to
+//! `--test-threads`, but never alongside a `#[serial]` test (the discovery and smoke tests,
+//! which look at the shared projects root). A new test that touches guest-wide state, or
+//! whose names overlap another's, must be `#[serial]`.
 
 // Suppress dead_code warnings for helper functions that are defined in `common`
 // but only consumed by a subset of the test modules.  Without this, `-D warnings`

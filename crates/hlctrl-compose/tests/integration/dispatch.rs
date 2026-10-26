@@ -23,12 +23,12 @@
 //! // 5. Send Completed manually (mirrors the scheduler).
 //! ```
 //!
-//! All tests are `#[ignore]` (no VM in CI by default) and `#[serial]` (share
+//! All tests are `#[ignore]` (no VM in CI by default) and `#[parallel]` (share
 //! one VM + one Docker daemon — must never run concurrently).
 
 use std::sync::Arc;
 
-use serial_test::serial;
+use serial_test::parallel;
 
 use hlctrl_compose::dispatch::run_compose_streaming;
 use hlctrl_compose::event::{ComposeResult, RunEvent};
@@ -117,7 +117,7 @@ async fn run_with_bookends(
 /// - After `Down`, the container is gone.
 #[tokio::test]
 #[ignore]
-#[serial]
+#[parallel]
 async fn test_up_single_service_starts_container() {
     let vm = vm::vm_node();
     let runner = vm::runner(vm);
@@ -185,7 +185,7 @@ async fn test_up_single_service_starts_container() {
 /// - The engine emitted at least one Output/Progress event.
 #[tokio::test]
 #[ignore]
-#[serial]
+#[parallel]
 async fn test_up_multi_service() {
     let vm = vm::vm_node();
     let runner = vm::runner(vm);
@@ -232,7 +232,7 @@ async fn test_up_multi_service() {
 /// (checked via `docker ps -a` so stopped containers are also included).
 #[tokio::test]
 #[ignore]
-#[serial]
+#[parallel]
 async fn test_down_removes_containers() {
     let vm = vm::vm_node();
     let runner = vm::runner(vm);
@@ -286,7 +286,7 @@ async fn test_down_removes_containers() {
 /// compose exits non-zero quickly without needing a running daemon timeout.
 #[tokio::test]
 #[ignore]
-#[serial]
+#[parallel]
 async fn test_failed_op_is_unsuccessful() {
     let vm = vm::vm_node();
     let runner = vm::runner(vm);

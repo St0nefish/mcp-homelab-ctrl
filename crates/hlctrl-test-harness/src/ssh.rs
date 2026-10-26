@@ -10,10 +10,12 @@
 //! handshake overhead across the many `poll_until` probes a test run will issue.
 //! `%C` keeps the socket path short and unique per host/port/user.
 //!
-//! All suites that use this shared harness run serially (enforced by `#[serial]`),
-//! so a single shared ControlPath socket name is safe.
+//! The ControlPath is shared by every test thread of a process, so tests that run in
+//! parallel (`#[parallel]`) share one master; `ssh` tears it down at most once per
+//! failure, not once per thread (see `MASTER_EPOCH`).
 
 use std::process::Command;
+use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -78,6 +80,12 @@ fn ssh_opts(vm: &VmNode) -> Vec<String> {
     ]
 }
 
+/// Counts ControlMaster teardowns. A call remembers the value it started under and tears
+/// the master down only if nobody has since: with tests running in parallel, a master
+/// that one thread found wedged is found wedged by every thread with a session on it,
+/// and a teardown per thread would cut the sessions the fresh master had just taken.
+static MASTER_EPOCH: Mutex<u64> = Mutex::new(0);
+
 /// Tear down any (possibly wedged) ControlMaster connection so the next call
 /// establishes a fresh one. Best-effort; ignores failure.
 fn clear_control_master(vm: &VmNode) {
@@ -112,6 +120,7 @@ pub fn ssh(vm: &VmNode, cmd: &str) -> SshOutput {
     let max_attempts = max_ssh_attempts();
     let mut attempt = 0;
     let mut cleared_master = false;
+    let epoch = *MASTER_EPOCH.lock().unwrap_or_else(|e| e.into_inner());
     loop {
         attempt += 1;
         let result = Command::new("ssh")
@@ -131,7 +140,11 @@ pub fn ssh(vm: &VmNode, cmd: &str) -> SshOutput {
             // Clear a (possibly wedged) master exactly once; subsequent retries
             // back off without churning new connections — see fn-level docs.
             if !cleared_master {
-                clear_control_master(vm);
+                let mut torn_down = MASTER_EPOCH.lock().unwrap_or_else(|e| e.into_inner());
+                if *torn_down == epoch {
+                    clear_control_master(vm);
+                    *torn_down += 1;
+                }
                 cleared_master = true;
             }
             eprintln!(

@@ -89,11 +89,11 @@ pub fn compose_yaml(service: &str, image: &str) -> String {
 
 /// Return a stable project name for the given prefix.
 ///
-/// Tests run with `--test-threads=1` (serial), so a stable name is fine and
-/// avoids container-name collisions between runs.  The prefix is sanitised
-/// (lowercase `[a-z0-9-]`) to match Docker's project-name rules.
-///
-/// If you relax `#[serial]` later, append a UUID here.
+/// The name is stable (no suffix), so it is the *test's* job to give each test its own
+/// prefix: tests running in parallel (`#[parallel]`) must not share a project name, nor
+/// use one that is a substring of another (`ProjectDir` cleans up containers with
+/// `docker ps --filter name=<project>`).  The prefix is sanitised (lowercase
+/// `[a-z0-9-]`) to match Docker's project-name rules.
 pub fn unique_project(prefix: &str) -> String {
     // Sanitise: lowercase, replace non-alphanumeric with '-', strip leading/trailing '-'.
     let sanitised: String = prefix
