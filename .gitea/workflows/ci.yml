@@ -53,6 +53,11 @@ concurrency:
   cancel-in-progress: true
 
 env:
+  # CI builds are never rebuilt incrementally, and full debug info is most of what the cargo
+  # cache holds (~8.7 GB, ~160s to restore). Line tables keep backtrace line numbers.
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_PROFILE_TEST_DEBUG: line-tables-only
   REGISTRY: git.example.org
   OWNER: stonefish
   # Space-separated Gitea logins whose PRs are armed when opened (the roll PR is ci-bot's).
@@ -181,8 +186,8 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: cargo-ci-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: cargo-ci-${{ steps.rust.outputs.version }}-
+          key: cargo-ci2-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-ci2-${{ steps.rust.outputs.version }}-
 
       - name: Format
         if: steps.changes.outputs.code == 'true'
@@ -350,11 +355,11 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: cargo-slow-${{ steps.rust.outputs.version }}-test-${{ hashFiles('Cargo.lock') }}
+          key: cargo-slow2-${{ steps.rust.outputs.version }}-test-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            cargo-slow-${{ steps.rust.outputs.version }}-test-
-            cargo-slow-${{ steps.rust.outputs.version }}-
-            cargo-ci-${{ steps.rust.outputs.version }}-
+            cargo-slow2-${{ steps.rust.outputs.version }}-test-
+            cargo-slow2-${{ steps.rust.outputs.version }}-
+            cargo-ci2-${{ steps.rust.outputs.version }}-
 
       - name: Workspace tests (merged tree)
         run: cargo test --locked --workspace
@@ -396,11 +401,11 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: cargo-slow-${{ steps.rust.outputs.version }}-vm-${{ hashFiles('Cargo.lock') }}
+          key: cargo-slow2-${{ steps.rust.outputs.version }}-vm-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            cargo-slow-${{ steps.rust.outputs.version }}-vm-
-            cargo-slow-${{ steps.rust.outputs.version }}-
-            cargo-ci-${{ steps.rust.outputs.version }}-
+            cargo-slow2-${{ steps.rust.outputs.version }}-vm-
+            cargo-slow2-${{ steps.rust.outputs.version }}-
+            cargo-ci2-${{ steps.rust.outputs.version }}-
 
       - name: Build the node helper (static, checked, smoke-tested)
         run: .gitea/scripts/build-priv-binary.sh
