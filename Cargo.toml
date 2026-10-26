@@ -98,8 +98,11 @@ tempfile     = "3"
 # dev-only
 insta        = { version = "1", features = ["json"] }
 
+# Thin LTO: most of fat LTO's cross-crate optimisation, but the modules are optimised in
+# parallel; fat LTO runs single-threaded and was ~10 minutes of every image build. Applies
+# to the release hlctrl-mcp image and to the static hlctrl-priv helper alike.
 [profile.release]
 opt-level     = 3
-lto           = true
+lto           = "thin"
 codegen-units = 1
 strip         = true
