@@ -401,8 +401,8 @@ Steps, in order:
 CI sets `VM_BRIDGE=br-ci0`:
 
 - NIC1 (user-mode, `eth-internal`, MAC `52:54:00:00:00:01`) is always created.
-- NIC2 (`eth-lan`, MAC `52:54:00:00:00:02`) is added via tap+bridge; the guest
-  gets a real LAN IP from external DHCP and pfSense Unbound registers its
+- NIC2 (`eth-lan`, a MAC derived from `VM_NAMESPACE`, see below) is added via
+  tap+bridge; the guest gets a real LAN IP from external DHCP and pfSense Unbound registers its
   hostname (`<VM_HOSTNAME>-<VM_NAMESPACE>.local.example.org`).
 - The netplan route metrics make `eth-lan` (200) the preferred default route
   over `eth-internal` (300), so traffic to the guest uses the LAN NIC.
@@ -420,6 +420,14 @@ With `VM_BRIDGE` empty:
 
 ### MAC addresses
 
-The two MACs are hardcoded in both `packer/scripts/provision.sh` (netplan) and
-in `vm-test.sh` / `qemu/launch-vm.sh` (QEMU `-device` args). If you change one,
-update both.
+NIC1 (user-mode) keeps the fixed MAC `52:54:00:00:00:01`, hardcoded in
+`packer/scripts/provision.sh` (netplan) and the QEMU args: user-mode networking
+is private to each QEMU process, so it cannot collide.
+
+NIC2 (bridge) must be unique per running VM: pfSense keys DHCP leases by MAC and
+Unbound registers one hostname per lease, so two VMs on `br-ci0` with the same
+MAC share a lease and only one hostname resolves (the other waits in `--wait-ssh`
+until it gives up). `vm-test.sh` derives it from `VM_NAMESPACE` (`52:54:00:` plus
+three bytes of its md5) and tells the guest through the cloud-init
+`network-config` (an `ci-lan` definition matching that MAC); the base image's
+netplan still matches the old constant, which is harmless.
