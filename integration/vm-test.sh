@@ -37,6 +37,8 @@ WORKSPACE_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 # Load config
 source "${SCRIPT_DIR}/vm.conf"
 [[ -f "${SCRIPT_DIR}/vm.conf.local" ]] && source "${SCRIPT_DIR}/vm.conf.local"
+# shellcheck source=integration/lib/bridge-net.sh
+source "${SCRIPT_DIR}/lib/bridge-net.sh"
 
 # Debug logging (set VM_DEBUG=1 or VM_DEBUG=2 for verbose)
 VM_DEBUG="${VM_DEBUG:-0}"
@@ -402,34 +404,21 @@ boot_vm() {
   meta_data="instance-id: ${VM_HOSTNAME}-${VM_NAMESPACE}-${RUN_ID}
 local-hostname: ${VM_HOSTNAME}-${VM_NAMESPACE}"
 
-  # MAC of the bridge NIC, derived from the namespace so concurrent VMs differ.
-  #
-  # It MUST be unique per running VM: pfSense keys DHCP leases by MAC and Unbound
-  # registers one hostname per lease, so two VMs sharing a MAC contend for one lease and
-  # only one hostname resolves; the other gets NXDOMAIN until wait-ssh gives up. The
-  # first NIC is user-mode (SLIRP), private to each QEMU process, so its fixed MAC cannot
-  # collide. Keeps QEMU's 52:54:00 prefix; stable for a namespace, distinct across runs.
-  local bridge_mac
-  bridge_mac="52:54:00:$(printf '%s' "${VM_NAMESPACE}" | md5sum | sed 's/\(..\)\(..\)\(..\).*/\1:\2:\3/')"
-  debug "bridge MAC: ${bridge_mac}"
-
-  # The base image's netplan (packer/scripts/provision.sh) matches the bridge NIC by the
-  # old constant MAC, so the guest is told this run's MAC through cloud-init's
-  # network-config. Its own id (`ci-lan`): a definition reusing the baked `eth-lan` id
-  # would be merged with it and have its `match` overridden by the baked file.
-  local network_config
-  network_config="network:
-  version: 2
-  ethernets:
-    ci-lan:
-      match:
-        macaddress: \"${bridge_mac}\"
-      set-name: eth-lan
-      dhcp4: true
-      dhcp-identifier: mac
-      dhcp4-overrides:
-        route-metric: 200
-      optional: true"
+  # The bridge NIC's MAC is unique per run and the guest is told it through cloud-init's
+  # network-config (lib/bridge-net.sh). Only when a bridge is configured.
+  local bridge_mac="" network_config="" write_network_config="" network_config_flag=""
+  if [[ -n "${VM_BRIDGE}" ]]; then
+    bridge_mac=$(bridge_mac_for "${VM_NAMESPACE}")
+    debug "bridge MAC: ${bridge_mac}"
+    network_config=$(bridge_network_config "${bridge_mac}")
+    # Single-quoted on purpose: ${CLOUD_INIT_DIR} is expanded on the host, not here.
+    # shellcheck disable=SC2016
+    write_network_config='cat > "${CLOUD_INIT_DIR}/network-config" <<'"'"'NETWORKCONFIG_EOF'"'"'
+'"${network_config}"'
+NETWORKCONFIG_EOF'
+    # shellcheck disable=SC2016
+    network_config_flag='--network-config "${CLOUD_INIT_DIR}/network-config"'
+  fi
 
   # Ship user-data and meta-data to the host, then generate the ISO
   run_on_host "
@@ -440,10 +429,8 @@ METADATA_EOF
         cat > \"\${CLOUD_INIT_DIR}/user-data\" <<'USERDATA_EOF'
 ${user_data}
 USERDATA_EOF
-        cat > \"\${CLOUD_INIT_DIR}/network-config\" <<'NETWORKCONFIG_EOF'
-${network_config}
-NETWORKCONFIG_EOF
-        cloud-localds --network-config \"\${CLOUD_INIT_DIR}/network-config\" '${cloud_init_iso}' \"\${CLOUD_INIT_DIR}/user-data\" \"\${CLOUD_INIT_DIR}/meta-data\"
+        ${write_network_config}
+        cloud-localds ${network_config_flag} '${cloud_init_iso}' \"\${CLOUD_INIT_DIR}/user-data\" \"\${CLOUD_INIT_DIR}/meta-data\"
         rm -rf \"\${CLOUD_INIT_DIR}\"
     "
 

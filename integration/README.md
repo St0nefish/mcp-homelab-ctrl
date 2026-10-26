@@ -427,7 +427,8 @@ is private to each QEMU process, so it cannot collide.
 NIC2 (bridge) must be unique per running VM: pfSense keys DHCP leases by MAC and
 Unbound registers one hostname per lease, so two VMs on `br-ci0` with the same
 MAC share a lease and only one hostname resolves (the other waits in `--wait-ssh`
-until it gives up). `vm-test.sh` derives it from `VM_NAMESPACE` (`52:54:00:` plus
-three bytes of its md5) and tells the guest through the cloud-init
-`network-config` (an `ci-lan` definition matching that MAC); the base image's
-netplan still matches the old constant, which is harmless.
+until it gives up). `vm-test.sh` and `qemu/launch-vm.sh` both derive it from
+`VM_NAMESPACE` (`52:54:00:` plus three bytes of its md5) and tell the guest through
+the cloud-init `network-config` (a `ci-lan` definition matching that MAC); both
+live in `lib/bridge-net.sh`. The base image's netplan still matches the old
+constant, which is harmless.

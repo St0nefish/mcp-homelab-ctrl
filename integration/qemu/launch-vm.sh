@@ -27,6 +27,8 @@ INTEGRATION_DIR="$(dirname "$SCRIPT_DIR")"
 
 # Load config
 source "${INTEGRATION_DIR}/vm.conf"
+# shellcheck source=integration/lib/bridge-net.sh
+source "${INTEGRATION_DIR}/lib/bridge-net.sh"
 [[ -f "${INTEGRATION_DIR}/vm.conf.local" ]] && source "${INTEGRATION_DIR}/vm.conf.local"
 
 # Locate latest base image
@@ -74,19 +76,9 @@ RUN_ID="$(date +%s)-$$"
 VM_NAMESPACE="${VM_NAMESPACE:-local}"
 TAP_DEV="tap-vm-${VM_NAMESPACE}"
 
-# MAC for the bridge NIC, derived from the namespace so concurrent VMs differ.
-#
-# This MUST be unique per running VM. pfSense keys DHCP leases by MAC and
-# Unbound registers one hostname per lease, so two VMs sharing a MAC contend
-# for a single lease and only one of their hostnames resolves — the other gets
-# NXDOMAIN until it times out. That is not hypothetical: it took down the
-# release run for fef99c5, whose VM never resolved while a concurrent run's
-# did, with both booting in the same second.
-#
-# Keeps QEMU's 52:54:00 prefix and takes the low three bytes from a hash of the
-# namespace (ci-<run_id> in CI, "local" otherwise), so the address is stable for
-# a given namespace and distinct across concurrent runs.
-BRIDGE_MAC="52:54:00:$(printf '%s' "$VM_NAMESPACE" | md5sum | sed 's/\(..\)\(..\)\(..\).*/\1:\2:\3/')"
+# MAC for the bridge NIC: unique per running VM and handed to the guest through cloud-init
+# (see lib/bridge-net.sh for why it must differ between concurrent VMs).
+BRIDGE_MAC="$(bridge_mac_for "$VM_NAMESPACE")"
 
 # Ephemeral disk paths
 OVERLAY_DISK="${VM_RUN_DIR}/overlay-${RUN_ID}.qcow2"
@@ -172,7 +164,15 @@ sed -e "s|{{ ssh_public_key }}|${SSH_PUBKEY_CONTENT}|g" \
   -e "s|{{ extra_ssh_key }}|${EXTRA_SSH_KEY}|g" \
   "${INTEGRATION_DIR}/cloud-init/user-data.yaml.j2" >"${CLOUD_INIT_DIR}/user-data"
 
-cloud-localds "$CLOUD_INIT_ISO" "${CLOUD_INIT_DIR}/user-data" "${CLOUD_INIT_DIR}/meta-data"
+# network-config: the base image's netplan matches the bridge NIC by an old constant MAC,
+# so the guest is told this run's MAC (only when a bridge is attached).
+LOCALDS_ARGS=()
+if [[ -n "${VM_BRIDGE:-}" ]]; then
+  bridge_network_config "$BRIDGE_MAC" >"${CLOUD_INIT_DIR}/network-config"
+  LOCALDS_ARGS+=(--network-config "${CLOUD_INIT_DIR}/network-config")
+fi
+
+cloud-localds ${LOCALDS_ARGS[@]+"${LOCALDS_ARGS[@]}"} "$CLOUD_INIT_ISO" "${CLOUD_INIT_DIR}/user-data" "${CLOUD_INIT_DIR}/meta-data"
 rm -rf "$CLOUD_INIT_DIR"
 
 # ============================================================================
