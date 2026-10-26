@@ -3,8 +3,10 @@ name: CI
 # pr-manual-release, PR half (KB dev/tools/merge-train-pattern.md, "Gitea mechanics").
 # Per PR, side by side from the start:
 #
-#   ci-fast  always runs, never skipped: workflow/script lint, the workspace version
-#            rules and the flake's eval-only module check always; fmt, clippy, unit tests, a compile of every test target and
+#   ci-fast  always runs, never skipped; the gate over two jobs that run side by side:
+#            lint (general runner): workflow/script lint, the workspace version rules and
+#            the flake's eval-only module check, always; rust (heavy runner): fmt, clippy,
+#            unit tests, a compile of every test target and
 #            `cargo publish --workspace --dry-run` when a code path changed
 #            (.gitea/scripts/code-paths.sh)
 #   prepare  arms the PR (pr-armed.sh: author in ARM_AUTHORS, or label ARM_LABEL added by
@@ -59,9 +61,12 @@ env:
   LABEL_ARMERS: "stonefish"
 
 jobs:
-  ci-fast:
-    runs-on: heavy
-    timeout-minutes: 45
+  # ci-fast is the required check and a gate over two jobs that run side by side: `lint`
+  # (seconds of scripting, on a general runner) and `rust` (compiles the workspace, on
+  # heavy), so the quick half never holds a heavy slot.
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
@@ -129,6 +134,14 @@ jobs:
       - name: Flake module checks
         timeout-minutes: 10
         run: docker/dev/nix-check.sh module-policy-modes
+
+  rust:
+    runs-on: heavy
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Detect code changes
         id: changes
@@ -204,6 +217,23 @@ jobs:
           rm -rf target/debug/.fingerprint/hlctrl-* target/debug/deps/*hlctrl_* target/debug/deps/hlctrl_* target/debug/incremental/hlctrl_*
           cargo publish --workspace --dry-run --locked --registry gitea
       # ── end module ──
+
+  ci-fast:
+    needs: [lint, rust]
+    # Runs whatever the two concluded, and fails unless both succeeded: never skipped.
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require lint and rust
+        env:
+          LINT: ${{ needs.lint.result }}
+          RUST: ${{ needs.rust.result }}
+        run: |
+          echo "lint: '${LINT}'  rust: '${RUST}'"
+          if [ "${LINT}" != success ] || [ "${RUST}" != success ]; then
+            echo "::error::lint or rust did not succeed"; exit 1
+          fi
 
   # Decides what ci-slow tests: arms the PR, merges the head onto the current master and
   # reports the merged tree. Cheap, so it takes an ubuntu-latest slot, not a heavy one.
@@ -413,12 +443,12 @@ jobs:
   # ── module: image ──
   # Builds and smoke-tests the image and leaves it as :build-<tree>. It is not tagged
   # :tree-<tree> here: that tag is what master.yml reads as "this exact tree passed", so
-  # the ci-slow gate adds it once test, vm and ci-fast have passed too. The build runs on
-  # the host's docker daemon, so an ubuntu-latest slot does it.
+  # the ci-slow gate adds it once test, vm and ci-fast have passed too. A code change
+  # makes this a ~14 minute job, so it takes a heavy slot, not one of the general pool.
   image:
     needs: [prepare]
     if: needs.prepare.outputs.code == 'true'
-    runs-on: ubuntu-latest
+    runs-on: heavy
     timeout-minutes: 60
     outputs:
       digest: ${{ steps.build.outputs.digest }}

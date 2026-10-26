@@ -404,11 +404,12 @@ ships nothing durable: **releases are created only by the owner, by hand.**
 **`.gitea/workflows/ci.yml`** (`pull_request`: opened, synchronize, reopened,
 labeled; concurrency `pr-<n>`), three jobs:
 
-- **`ci-fast`** — always runs: YAML lint, actionlint (pinned, checksum-verified,
+- **`ci-fast`** — always runs; the gate over `lint` (general runner) and `rust`
+  (`heavy` runner), which run side by side. `lint`: YAML lint, actionlint (pinned, checksum-verified,
   no suppressions), `shellcheck -x .gitea/scripts`, the Rust-version pin check
   the workspace version rules (`check-workspace-version.sh`) and the flake's
   eval-only `module-policy-modes` check (`docker/dev/nix-check.sh`, a pinned
-  `nixos/nix` container; `flake.nix` is not a code path). When a code
+  `nixos/nix` container; `flake.nix` is not a code path). `rust`: when a code
   path changed (`.gitea/scripts/code-paths.sh`: `crates/`, `docker/`,
   `integration/`, `packaging/`, `.cargo/`, `.gitea/{workflows,scripts}/`,
   `Cargo.toml`/`Cargo.lock` beyond the workspace's own version,
