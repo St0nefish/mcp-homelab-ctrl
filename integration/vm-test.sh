@@ -37,6 +37,8 @@ WORKSPACE_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 # Load config
 source "${SCRIPT_DIR}/vm.conf"
 [[ -f "${SCRIPT_DIR}/vm.conf.local" ]] && source "${SCRIPT_DIR}/vm.conf.local"
+# shellcheck source=integration/lib/bridge-net.sh
+source "${SCRIPT_DIR}/lib/bridge-net.sh"
 
 # Debug logging (set VM_DEBUG=1 or VM_DEBUG=2 for verbose)
 VM_DEBUG="${VM_DEBUG:-0}"
@@ -402,6 +404,22 @@ boot_vm() {
   meta_data="instance-id: ${VM_HOSTNAME}-${VM_NAMESPACE}-${RUN_ID}
 local-hostname: ${VM_HOSTNAME}-${VM_NAMESPACE}"
 
+  # The bridge NIC's MAC is unique per run and the guest is told it through cloud-init's
+  # network-config (lib/bridge-net.sh). Only when a bridge is configured.
+  local bridge_mac="" network_config="" write_network_config="" network_config_flag=""
+  if [[ -n "${VM_BRIDGE}" ]]; then
+    bridge_mac=$(bridge_mac_for "${VM_NAMESPACE}")
+    debug "bridge MAC: ${bridge_mac}"
+    network_config=$(bridge_network_config "${bridge_mac}")
+    # Single-quoted on purpose: ${CLOUD_INIT_DIR} is expanded on the host, not here.
+    # shellcheck disable=SC2016
+    write_network_config='cat > "${CLOUD_INIT_DIR}/network-config" <<'"'"'NETWORKCONFIG_EOF'"'"'
+'"${network_config}"'
+NETWORKCONFIG_EOF'
+    # shellcheck disable=SC2016
+    network_config_flag='--network-config "${CLOUD_INIT_DIR}/network-config"'
+  fi
+
   # Ship user-data and meta-data to the host, then generate the ISO
   run_on_host "
         CLOUD_INIT_DIR=\$(mktemp -d)
@@ -411,7 +429,8 @@ METADATA_EOF
         cat > \"\${CLOUD_INIT_DIR}/user-data\" <<'USERDATA_EOF'
 ${user_data}
 USERDATA_EOF
-        cloud-localds '${cloud_init_iso}' \"\${CLOUD_INIT_DIR}/user-data\" \"\${CLOUD_INIT_DIR}/meta-data\"
+        ${write_network_config}
+        cloud-localds ${network_config_flag} '${cloud_init_iso}' \"\${CLOUD_INIT_DIR}/user-data\" \"\${CLOUD_INIT_DIR}/meta-data\"
         rm -rf \"\${CLOUD_INIT_DIR}\"
     "
 
@@ -437,7 +456,7 @@ USERDATA_EOF
 
   local tap_netdev=""
   if [[ -n "${VM_BRIDGE}" ]]; then
-    tap_netdev="-netdev tap,id=net1,ifname=${TAP_DEVICE},script=no,downscript=no -device virtio-net-pci,netdev=net1,mac=52:54:00:00:00:02"
+    tap_netdev="-netdev tap,id=net1,ifname=${TAP_DEVICE},script=no,downscript=no -device virtio-net-pci,netdev=net1,mac=${bridge_mac}"
   fi
 
   run_on_host "
