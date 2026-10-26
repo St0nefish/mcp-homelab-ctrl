@@ -112,7 +112,6 @@
 # and give the client access_token_signed_response_alg: RS256.
 # Full semantics: docs/TOOLS.md's Configuration section.
 
-# --- Builder: compile workspace dependencies then source ---
 # RUST_VERSION has no default on purpose: rust-toolchain.toml is the only place the
 # Rust version is written, so the compiler that ships these binaries is the one CI
 # validates against, and a build that does not pass it fails at FROM. The image
@@ -122,6 +121,46 @@
 #     -f docker/mcp/Dockerfile .
 ARG RUST_VERSION
 
+# --- Manifests: the workspace's own version made constant ---
+# The dependency layer below is keyed on the manifests it copies. The workspace version
+# sits in Cargo.toml, in the internal crates' pins and in Cargo.lock, and every release
+# (the roll PR) changes it, which would rebuild every dependency for no reason. This stage
+# rewrites the version to 0.0.0 in those three places, so the layer's input is the same
+# bytes until a dependency really changes. (.gitea/scripts/code-paths.sh blanks the same
+# three places to decide whether a change is code; keep them in step.)
+FROM alpine:3.21 AS manifests
+WORKDIR /m
+COPY Cargo.toml Cargo.lock ./
+COPY .cargo/config.toml .cargo/config.toml
+COPY crates/hlctrl-priv/Cargo.toml    crates/hlctrl-priv/Cargo.toml
+COPY crates/hlctrl-core/Cargo.toml    crates/hlctrl-core/Cargo.toml
+COPY crates/hlctrl-compose/Cargo.toml crates/hlctrl-compose/Cargo.toml
+COPY crates/hlctrl-cli/Cargo.toml     crates/hlctrl-cli/Cargo.toml
+COPY crates/hlctrl-mcp/Cargo.toml     crates/hlctrl-mcp/Cargo.toml
+COPY crates/hlctrl-tui/Cargo.toml     crates/hlctrl-tui/Cargo.toml
+# Dev-only harness crate: a workspace member, so its manifest must be present
+# for the workspace to resolve, even though it is never built for the release
+# binary (it is a dev-dependency only).
+COPY crates/hlctrl-test-harness/Cargo.toml crates/hlctrl-test-harness/Cargo.toml
+RUN awk '\
+      /^\[/ { table = $0 } \
+      table == "[workspace.package]" && /^version *=/ { print "version = \"0.0.0\""; next } \
+      table == "[workspace.dependencies]" && /path *= *"/ && /version *= *"/ { \
+        line = $0; sub(/version *= *"[^"]*"/, "version = \"0.0.0\"", line); print line; next } \
+      { print }' Cargo.toml > Cargo.toml.new && mv Cargo.toml.new Cargo.toml && \
+    awk '\
+      function flush() { \
+        for (i = 1; i <= n; i++) { \
+          if (in_pkg && !has_source && buf[i] ~ /^version = /) print "version = \"0.0.0\""; \
+          else print buf[i] } \
+        n = 0; has_source = 0 } \
+      /^\[\[package\]\]$/ { flush(); in_pkg = 1 } \
+      { buf[++n] = $0 } \
+      /^source = / { has_source = 1 } \
+      END { flush() }' Cargo.lock > Cargo.lock.new && mv Cargo.lock.new Cargo.lock && \
+    grep -q '^version = "0.0.0"' Cargo.toml && grep -q 'version = "0.0.0"' Cargo.lock
+
+# --- Builder: compile workspace dependencies then source ---
 # The alpine series is pinned to 3.21 to match the runtime stage below. The
 # builder must not use a newer Alpine than the runtime: the binary links musl
 # dynamically, so building against a newer musl than the runtime provides is an
@@ -153,26 +192,13 @@ ENV RUSTFLAGS="-C link-arg=-fuse-ld=mold"
 WORKDIR /build
 
 # --- Dependency-cache layer ---
-# Copy workspace manifests and per-crate Cargo.toml files so Cargo can resolve
-# the full dependency graph. Stub out every workspace member's source so
-# `cargo build` can compile all external crates without the real source.
-# hlctrl-mcp depends on hlctrl-core and hlctrl-compose; all other members are
-# stubbed too so the workspace resolver doesn't fail.
-COPY Cargo.toml Cargo.lock ./
-# Defines the `gitea` registry referenced by the intra-workspace deps'
-# `registry = "gitea"`. Needed only to PARSE the manifests — path deps build
-# from the local path, so no registry network access or token is required here.
-COPY .cargo/config.toml .cargo/config.toml
-COPY crates/hlctrl-priv/Cargo.toml    crates/hlctrl-priv/Cargo.toml
-COPY crates/hlctrl-core/Cargo.toml    crates/hlctrl-core/Cargo.toml
-COPY crates/hlctrl-compose/Cargo.toml crates/hlctrl-compose/Cargo.toml
-COPY crates/hlctrl-cli/Cargo.toml     crates/hlctrl-cli/Cargo.toml
-COPY crates/hlctrl-mcp/Cargo.toml     crates/hlctrl-mcp/Cargo.toml
-COPY crates/hlctrl-tui/Cargo.toml     crates/hlctrl-tui/Cargo.toml
-# Dev-only harness crate: a workspace member, so its manifest must be present
-# for the workspace to resolve, even though it is never built for the release
-# binary (it is a dev-dependency only).
-COPY crates/hlctrl-test-harness/Cargo.toml crates/hlctrl-test-harness/Cargo.toml
+# The version-neutral manifests (stage above) with every workspace member's source
+# stubbed out, so `cargo build` compiles all external crates without the real source.
+# The `gitea` registry in .cargo/config.toml is needed only to PARSE the manifests: path
+# deps build from the local path, so no registry network access or token is required.
+# hlctrl-mcp depends on hlctrl-core and hlctrl-compose; all other members are stubbed too
+# so the workspace resolver doesn't fail.
+COPY --from=manifests /m/ ./
 
 # Stub sources: lib crates need lib.rs; binary crates need main.rs; the priv
 # crate has both a lib and a [[bin]], so both stubs are required.
@@ -194,8 +220,11 @@ RUN mkdir -p \
     echo 'pub fn _stub() {}' > crates/hlctrl-tui/src/lib.rs && \
     echo 'pub fn _stub() {}' > crates/hlctrl-test-harness/src/lib.rs
 
+# target/ is part of this layer, NOT a --mount=type=cache: a cache mount lives in the
+# builder's own state, which CI creates fresh for every run, whereas a layer is exported
+# to and restored from the registry cache (build-image.sh, :buildcache). The compiled
+# dependencies (about 280s of the build) are therefore reused until a dependency changes.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,id=hlctrl-mcp-target,target=/build/target \
     cargo build --release -p hlctrl-mcp && \
     rm -rf crates/*/src
 
@@ -203,10 +232,12 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 # hlctrl-mcp reads HLCTRL_MCP_GIT_SHA at run time only (std::env::var in main.rs; no
 # build.rs, no env!), so the runtime stage sets it and this stage must not: an ARG here
 # would put a per-commit value ahead of the compile and rebuild it on every commit.
+# The real manifests (with the real version) arrive only now, so the dependency layer
+# above does not depend on them.
 
+COPY Cargo.toml Cargo.lock ./
 COPY crates/ crates/
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,id=hlctrl-mcp-target,target=/build/target \
     touch crates/hlctrl-priv/src/lib.rs \
           crates/hlctrl-core/src/lib.rs \
           crates/hlctrl-compose/src/lib.rs \
