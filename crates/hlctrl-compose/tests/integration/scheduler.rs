@@ -1,6 +1,6 @@
 //! VM integration tests: two-level-concurrency scheduler.
 //!
-//! All tests are `#[ignore]` + `#[serial]` and require a live QEMU VM.
+//! All tests are `#[ignore]` + `#[parallel]` and require a live QEMU VM.
 //! Run via:
 //!   cargo test -p hlctrl-cli --test integration scheduler -- --ignored --test-threads=1
 //!
@@ -31,7 +31,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use serial_test::serial;
+use serial_test::parallel;
 use tokio::time::{Duration, timeout};
 
 use hlctrl_compose::deps::ProjectGraph;
@@ -131,7 +131,7 @@ fn failing_yaml() -> String {
 /// - No `Skipped` events are emitted (no dependency failures).
 #[tokio::test]
 #[ignore]
-#[serial]
+#[parallel]
 async fn test_runs_all_independent_projects() {
     let vm = vm::vm_node();
     let runner = vm::runner(vm);
@@ -292,7 +292,7 @@ async fn test_runs_all_independent_projects() {
 // to succeed.
 #[tokio::test]
 #[ignore]
-#[serial]
+#[parallel]
 async fn test_dependency_ordering_up() {
     let vm = vm::vm_node();
     let runner = vm::runner(vm);
@@ -432,7 +432,7 @@ async fn test_dependency_ordering_up() {
 /// - Never start B's container (B's compose op must never be invoked).
 #[tokio::test]
 #[ignore]
-#[serial]
+#[parallel]
 async fn test_dependency_failure_skips_dependent() {
     let vm = vm::vm_node();
     let runner = vm::runner(vm);
@@ -585,7 +585,7 @@ async fn test_dependency_failure_skips_dependent() {
 /// caps serialize rather than deadlock.
 #[tokio::test]
 #[ignore]
-#[serial]
+#[parallel]
 async fn test_no_deadlock_under_tight_caps() {
     let vm = vm::vm_node();
     let runner = vm::runner(vm);
@@ -674,7 +674,7 @@ async fn test_no_deadlock_under_tight_caps() {
 /// reversed graph (Down) consumer stops first.
 #[tokio::test]
 #[ignore]
-#[serial]
+#[parallel]
 async fn test_reverse_order_down() {
     let vm = vm::vm_node();
     let runner = vm::runner(vm);
@@ -883,7 +883,7 @@ async fn test_reverse_order_down() {
 // teardown and directory removal even on panic.
 #[tokio::test]
 #[ignore]
-#[serial]
+#[parallel]
 async fn test_multi_node_dispatch() {
     let vm = vm::vm_node();
     let runner = vm::runner(vm);

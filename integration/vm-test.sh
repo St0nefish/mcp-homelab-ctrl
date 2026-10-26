@@ -647,19 +647,21 @@ compose_test() {
 
   # Run the four test suites sequentially inside the ci-test container.
   # --ignored: run tests gated with #[ignore] (the VM-dependent tests).
-  # --test-threads=1: the suites share one guest; tests never run concurrently.
+  # --test-threads: 1 unless a suite says otherwise. The suites share one guest, and only
+  # the compose suite has #[parallel] tests (its own uniquely named projects); the rest
+  # are all #[serial]. COMPOSE_TEST_THREADS (default 3) bounds the compose suite.
   # --nocapture: surface eprintln! infrastructure validation output in CI logs.
   #
   # All suites run even if an earlier one fails, then the step fails at the
   # end if any did. Fail-fast (set -e) would hide later suites' failures behind
   # the first, turning each red suite into a separate ~40-min CI cycle to find.
   # Each test is #[serial] with RAII teardown, so suites don't contaminate.
-  docker compose -p "${COMPOSE_PROJECT}" -f "${COMPOSE_FILE}" run --rm --name "${CONTAINER_CI_TEST}" "${CI_LABELS[@]}" ci-test \
+  docker compose -p "${COMPOSE_PROJECT}" -f "${COMPOSE_FILE}" run --rm -e COMPOSE_TEST_THREADS --name "${CONTAINER_CI_TEST}" "${CI_LABELS[@]}" ci-test \
     sh -c '
       rc=0
       run_suite() {
         echo "=== $1 ==="
-        if "$2" --ignored --test-threads=1 --nocapture; then
+        if "$2" --ignored --test-threads="${3:-1}" --nocapture; then
           echo "=== $1: PASS ==="
         else
           echo "=== $1: FAIL (exit $?) ==="
@@ -670,7 +672,7 @@ compose_test() {
       # provisioned first (--provision-helper).
       run_suite "[1/4] core"    /workspace/integration-core
       run_suite "[2/4] mcp"     /workspace/integration-mcp
-      run_suite "[3/4] compose" /workspace/integration-compose
+      run_suite "[3/4] compose" /workspace/integration-compose "${COMPOSE_TEST_THREADS:-3}"
       run_suite "[4/4] cli"     /workspace/integration-cli
       echo "=== SUITE SUMMARY: overall $( [ $rc -eq 0 ] && echo PASS || echo FAIL ) (rc=$rc) ==="
       exit $rc
@@ -716,8 +718,11 @@ run_test_local() {
   local rc=0 crate
   for crate in hlctrl-core hlctrl-mcp hlctrl-compose hlctrl-cli; do
     echo "  Running ${crate} integration tests..."
+    # Only the compose suite has #[parallel] tests (see its main.rs); the rest run one at a time.
+    local threads=1
+    [[ "${crate}" == hlctrl-compose ]] && threads="${COMPOSE_TEST_THREADS:-3}"
     if ! cargo test -p "${crate}" --test integration -- ${VM_TEST_FILTER:+"${VM_TEST_FILTER}"} \
-      --ignored --test-threads=1 --nocapture; then
+      --ignored --test-threads="${threads}" --nocapture; then
       echo "  ${crate}: FAIL"
       rc=1
     fi
