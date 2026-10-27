@@ -20,8 +20,9 @@ shell-based `homelab-admin` repo.
   `hlctrl-core`: SSH-first dispatch (`docker compose --progress json -f
   <remote> <op>`), `RunEvent` streaming, two-level concurrency (global +
   per-node semaphores), dependency-ordered scheduling, image-staleness
-  checking. Modules: `event`, `model`, `dispatch`, `deps`, `discovery`,
-  `filter`, `scheduler`, `checker`.
+  checking, per-container outcomes (what a run did to each container, and
+  its state afterwards). Modules: `event`, `model`, `dispatch`, `outcome`,
+  `deps`, `discovery`, `filter`, `scheduler`, `checker`.
 - `crates/hlctrl-tui` (lib) — ratatui TUI driven by `hlctrl-compose`'s
   `RunEvent` stream.
 - `crates/hlctrl-cli` (bin `hlctrl`) — thin CLI over the libraries above.
@@ -144,22 +145,30 @@ code path, on the PR merged onto master (`.gitea/scripts/vm-suite.sh`). Locally 
   (`.cargo/config.toml`, registry `gitea`); every member crate sets
   `publish = ["gitea"]` so `cargo publish` can never reach crates.io.
 
-## CLI And MCP Stay In Feature Parity
+## CLI And MCP Share The Capability, Not The Output
 
 `hlctrl` and `hlctrl-mcp` are two ingress paths onto the same code in
-`hlctrl-core` (and `hlctrl-compose`). **A capability that exists on one exists
-on the other, built in the same PR.** A new MCP tool ships with its `hlctrl`
-command, and a new `hlctrl` command with its MCP tool; a change to one's
-arguments, validation or result shape is made to both.
+`hlctrl-core` (and `hlctrl-compose`). **The MCP server is the primary
+surface**: its results are structured data an agent can act on without parsing
+text, and nothing is held back from them for the CLI's sake. The CLI serves a
+human at a terminal: it shows the operation's real output, progress bars and
+tables. The two have different readers, so a result's *shape* may differ.
+
+**A capability that exists on one exists on the other, built in the same PR**,
+unless the PR says why not. A new MCP tool ships with its `hlctrl` command, and
+a new `hlctrl` command with its MCP tool; a change to one's arguments or
+validation is made to both. A change to the shared function's result type lands
+on both edges; each renders it for its reader.
 
 - **Both edges are thin.** The logic lives in the shared function; each edge
   parses its arguments with the same `hlctrl-core` parsers (`AttrRequest`,
   the path and name newtypes), calls it, and renders the result. Neither
   edge re-implements validation, and neither adds behaviour the other lacks.
-- **Same argument rules, same result.** Flag and argument names follow the
-  tool's (`--path`, `--mode`, ...); the CLI's `-o json` body carries the
-  same fields as the tool's response; the same input is refused for the same
-  reason.
+- **Same argument rules, same refusals.** Flag and argument names follow the
+  tool's (`--path`, `--mode`, ...); the same input is refused for the same
+  reason. The CLI's `-o json` body carries the tool's fields, but the CLI may
+  show more (compose's own output) or render less; it never withholds from the
+  tool what it shows a human.
 - **What legitimately differs is the edge, not the capability:** the MCP
   tool's auth tier, grant op key and approval flag; the CLI's typed-path
   confirmation, `--yes` and table rendering. Surfaces that exist for only one

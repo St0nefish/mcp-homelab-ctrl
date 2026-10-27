@@ -2950,7 +2950,7 @@ mod tests {
             "stdout": "",
             "stderr": "",
             "duration_ms": 1,
-            "containers_affected": 0,
+            "containers": [],
         }))
         .expect("a ComposeResult")
     }

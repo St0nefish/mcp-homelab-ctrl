@@ -1,0 +1,343 @@
+//! What one compose run did to each container, and where each one stands now.
+//!
+//! Two sources, neither of which another actor on the node can pollute:
+//!
+//! - **Action**: the progress records of the `docker compose --progress json`
+//!   process this run started ([`OutcomeFold`]). Compose names a container as
+//!   `Container <name>` in a record's `id`; that prefix is the only
+//!   discriminator the record offers, so ids with any other prefix (networks,
+//!   volumes, images, pull layers) are ignored.
+//! - **State now**: the helper (`docker.ps` for the project, then
+//!   `docker.container_detail`), read after the run ([`attach_state`]). The
+//!   container name from the progress record is only a key into the helper's
+//!   own listing; the helper is sent the name it listed.
+//!
+//! The action word is compose's wording, not a documented contract, so it maps
+//! to a closed enum ([`action_of`]) and anything unrecognised is
+//! `ContainerAction::Unknown` with the raw words kept in `reported`.
+
+use std::collections::HashMap;
+
+use hlctrl_core::discovery::ps_on_node;
+use hlctrl_core::error::{HlError, envelope};
+use hlctrl_core::ssh::SshRunner;
+use hlctrl_priv::proto::docker_ops::{
+    ContainerParams, ContainerRef, ContainerRow, DockerContainerDetail, PsFilter,
+};
+use hlctrl_priv::proto::types::ProjectName;
+
+use crate::event::{Completion, ContainerAction, ContainerOutcome, ContainerState};
+use crate::model::ComposeTarget;
+
+/// The `id` prefix compose gives a container's progress records.
+const CONTAINER_ID_PREFIX: &str = "Container ";
+
+/// The `status` of a finished record, and of a failed one.
+const STATUS_DONE: &str = "Done";
+const STATUS_ERROR: &str = "Error";
+
+#[derive(Default)]
+struct Seen {
+    /// Every distinct `text`, in the order reported.
+    reported: Vec<String>,
+    /// The distinct `text`s of records whose status was `Done`.
+    done: Vec<String>,
+    last_was_done: bool,
+    errored: bool,
+}
+
+/// Folds a run's progress records into per-container outcomes.
+#[derive(Default)]
+pub(crate) struct OutcomeFold {
+    order: Vec<String>,
+    seen: HashMap<String, Seen>,
+}
+
+impl OutcomeFold {
+    pub(crate) fn record(&mut self, id: &str, status: &str, text: &str) {
+        let Some(name) = id
+            .strip_prefix(CONTAINER_ID_PREFIX)
+            .filter(|n| !n.is_empty())
+        else {
+            return;
+        };
+        if !self.seen.contains_key(name) {
+            self.order.push(name.to_string());
+        }
+        let s = self.seen.entry(name.to_string()).or_default();
+        push_distinct(&mut s.reported, text);
+        if status == STATUS_DONE {
+            push_distinct(&mut s.done, text);
+        }
+        s.last_was_done = status == STATUS_DONE;
+        s.errored |= status == STATUS_ERROR;
+    }
+
+    /// The outcomes in the order compose first named each container, with no
+    /// state yet.
+    pub(crate) fn finish(mut self) -> Vec<ContainerOutcome> {
+        self.order
+            .into_iter()
+            .filter_map(|name| {
+                let s = self.seen.remove(&name)?;
+                let completion = if s.errored {
+                    Completion::Error
+                } else if s.last_was_done {
+                    Completion::Done
+                } else {
+                    Completion::Incomplete
+                };
+                Some(ContainerOutcome {
+                    action: action_of(&s.done, &s.reported),
+                    completion,
+                    reported: s.reported,
+                    name,
+                    service: None,
+                    state: None,
+                    state_error: None,
+                })
+            })
+            .collect()
+    }
+}
+
+fn push_distinct(v: &mut Vec<String>, text: &str) {
+    if !v.iter().any(|t| t == text) {
+        v.push(text.to_string());
+    }
+}
+
+/// The action a container's records add up to. `done` holds the words of its
+/// finished records, `reported` all of its words: a recreate ends in
+/// `Started` and a restart in `Started` too, so the last record cannot say
+/// which it was.
+pub(crate) fn action_of(done: &[String], reported: &[String]) -> ContainerAction {
+    let did = |w: &str| done.iter().any(|t| t == w);
+    let said = |w: &str| reported.iter().any(|t| t == w);
+    if did("Removed") {
+        ContainerAction::Removed
+    } else if did("Recreated") {
+        ContainerAction::Recreated
+    } else if did("Created") {
+        ContainerAction::Created
+    } else if (said("Restarting") || said("Restarted")) && (did("Started") || did("Restarted")) {
+        ContainerAction::Restarted
+    } else if did("Started") {
+        ContainerAction::Started
+    } else if did("Stopped") {
+        ContainerAction::Stopped
+    } else if did("Running") {
+        ContainerAction::Unchanged
+    } else {
+        ContainerAction::Unknown
+    }
+}
+
+/// Attach each container's current state, read through the target node's
+/// helper. A container the project no longer lists (removed) keeps no state.
+/// A failed lookup is recorded on the entry (`state_error`) and never fails
+/// the run: the compose operation already happened.
+pub(crate) async fn attach_state(
+    runner: &dyn SshRunner,
+    target: &ComposeTarget,
+    outcomes: &mut [ContainerOutcome],
+) {
+    if outcomes.is_empty() {
+        return;
+    }
+    let Ok(project) = ProjectName::parse(&target.project) else {
+        return;
+    };
+    let rows = match ps_on_node(
+        runner,
+        &target.ssh_host,
+        &target.ssh_user,
+        PsFilter::Project(project),
+        true,
+    )
+    .await
+    {
+        Ok(rows) => rows,
+        Err(e) => {
+            let env = Box::new(envelope(&e));
+            for o in outcomes.iter_mut() {
+                o.state_error = Some(env.clone());
+            }
+            return;
+        }
+    };
+
+    let client = runner.priv_client(&target.ssh_host, &target.ssh_user);
+    let lookups = outcomes.iter().map(|o| {
+        let row = rows.iter().find(|r| r.name == o.name);
+        let client = &client;
+        async move {
+            let row = row?;
+            Some((row.service.clone(), state_of(client, row).await))
+        }
+    });
+    let results = futures::future::join_all(lookups).await;
+    for (o, r) in outcomes.iter_mut().zip(results) {
+        match r {
+            None => {}
+            Some((service, Ok(state))) => {
+                o.service = service;
+                o.state = Some(state);
+            }
+            Some((service, Err(e))) => {
+                o.service = service;
+                o.state_error = Some(Box::new(envelope(&e)));
+            }
+        }
+    }
+}
+
+async fn state_of(
+    client: &hlctrl_core::priv_client::PrivClient,
+    row: &ContainerRow,
+) -> Result<ContainerState, HlError> {
+    let container = ContainerRef::parse(&row.name).map_err(|e| HlError::InvalidInput {
+        message: e.to_string(),
+    })?;
+    let d = client
+        .call::<DockerContainerDetail>(&ContainerParams { container })
+        .await?;
+    Ok(ContainerState {
+        status: d.state.status,
+        health: d.health.map(|h| h.status),
+        exit_code: d.state.exit_code,
+        restart_count: d.state.restart_count,
+        started_at: d.state.started_at,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fold(records: &[(&str, &str, &str)]) -> Vec<ContainerOutcome> {
+        let mut f = OutcomeFold::default();
+        for (id, status, text) in records {
+            f.record(id, status, text);
+        }
+        f.finish()
+    }
+
+    fn words(w: &[&str]) -> Vec<String> {
+        w.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn action_is_read_from_the_whole_set_of_records_not_the_last_one() {
+        // Compose's real wording (5.5.1). A recreate and a plain start both
+        // end in `Started`.
+        let cases: [(&[&str], &[&str], ContainerAction); 9] = [
+            (
+                &["Created", "Started"],
+                &["Creating", "Created", "Starting", "Started"],
+                ContainerAction::Created,
+            ),
+            (
+                &["Recreated", "Started"],
+                &["Recreate", "Recreated", "Starting", "Started"],
+                ContainerAction::Recreated,
+            ),
+            (
+                &["Started"],
+                &["Restarting", "Started"],
+                ContainerAction::Restarted,
+            ),
+            (
+                &["Started"],
+                &["Starting", "Started"],
+                ContainerAction::Started,
+            ),
+            (
+                &["Stopped"],
+                &["Stopping", "Stopped"],
+                ContainerAction::Stopped,
+            ),
+            (
+                &["Stopped", "Removed"],
+                &["Stopping", "Stopped", "Removing", "Removed"],
+                ContainerAction::Removed,
+            ),
+            (
+                &["Removed"],
+                &["Removing", "Removed"],
+                ContainerAction::Removed,
+            ),
+            (&["Running"], &["Running"], ContainerAction::Unchanged),
+            (
+                &["Healthy"],
+                &["Waiting", "Healthy"],
+                ContainerAction::Unknown,
+            ),
+        ];
+        for (done, reported, want) in cases {
+            assert_eq!(
+                action_of(&words(done), &words(reported)),
+                want,
+                "{reported:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_container_ids_are_folded() {
+        let out = fold(&[
+            ("Network app_default", "Done", "Created"),
+            ("Volume app_data", "Done", "Created"),
+            ("Image alpine", "Done", "Pulled"),
+            ("7b229517ed22", "Done", "Pull complete"),
+            ("Container ", "Done", "Started"),
+            ("container-1", "Done", "Started"),
+        ]);
+        assert!(out.is_empty(), "{out:?}");
+    }
+
+    #[test]
+    fn a_start_that_never_finished_is_incomplete() {
+        let out = fold(&[
+            ("Container app-web-1", "Working", "Creating"),
+            ("Container app-web-1", "Done", "Created"),
+            ("Container app-web-1", "Working", "Starting"),
+        ]);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].action, ContainerAction::Created);
+        assert_eq!(out[0].completion, Completion::Incomplete);
+    }
+
+    #[test]
+    fn an_error_record_marks_the_container() {
+        let out = fold(&[
+            ("Container app-web-1", "Working", "Starting"),
+            ("Container app-web-1", "Error", "Error"),
+        ]);
+        assert_eq!(out[0].completion, Completion::Error);
+    }
+
+    #[test]
+    fn unrecognised_wording_is_unknown_and_keeps_the_raw_words() {
+        let out = fold(&[
+            ("Container app-web-1", "Working", "Frobnicating"),
+            ("Container app-web-1", "Done", "Frobnicated"),
+        ]);
+        assert_eq!(out[0].action, ContainerAction::Unknown);
+        assert_eq!(out[0].completion, Completion::Done);
+        assert_eq!(out[0].reported, ["Frobnicating", "Frobnicated"]);
+        assert!(!out[0].action.is_change());
+    }
+
+    #[test]
+    fn containers_keep_the_order_compose_first_named_them() {
+        let out = fold(&[
+            ("Container b", "Done", "Running"),
+            ("Container a", "Done", "Running"),
+            ("Container b", "Done", "Running"),
+        ]);
+        let names: Vec<_> = out.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["b", "a"]);
+        assert_eq!(out[0].reported, ["Running"], "words are distinct");
+    }
+}

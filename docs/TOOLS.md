@@ -1852,9 +1852,54 @@ helper locates the project's compose files and runs `docker compose`).
   ```json
   { "ok": true, "operation": "up", "service": "daedalus", "node": "alpha",
     "exit_code": 0, "stdout": "...",
-    "containers_affected": 1, "duration_ms": 4213,
+    "containers": [
+      { "name": "daedalus-web-1", "service": "web", "action": "recreated",
+        "completion": "done", "reported": ["Recreate", "Recreated", "Starting", "Started"],
+        "state": { "status": "running", "health": "starting", "exit_code": 0,
+                   "restart_count": 0, "started_at": "2026-06-02T14:02:11Z" } },
+      { "name": "daedalus-db-1", "service": "db", "action": "unchanged",
+        "completion": "done", "reported": ["Running"],
+        "state": { "status": "running", "exit_code": 0, "restart_count": 0,
+                   "started_at": "2026-05-30T08:11:40Z" } }
+    ],
+    "duration_ms": 4213,
     "changelog": { "logged": true, "file": "changes/2026-06-02-....md" } }
   ```
+
+  `containers` is what this run did to each container compose reported on, and
+  where each one stands now. It is not a count and not a diff of the node's
+  containers: a container another actor touched during the run does not
+  appear unless compose reported on it.
+
+  - `action` is `created`, `recreated`, `restarted`, `started`, `stopped`,
+    `removed`, `unchanged` (already running; compose left it alone) or
+    `unknown`. It is derived from the *set* of progress records compose
+    emitted for the container (`hlctrl_compose::outcome::action_of`), not the
+    last one: a recreate and a plain start both end in `Started`. After
+    editing a compose file, `up` leaving a service `unchanged` means the edit
+    was not applied to it. The wording is compose's, not a documented
+    contract; a word the mapping does not recognise yields `unknown`, never a
+    guess, and `reported` always holds compose's own words for the container.
+  - `completion` is `done`, `incomplete` (compose began a step it never
+    finished, e.g. a start that failed) or `error` (compose marked a record
+    `Error`).
+  - `state` is read through the helper after the run (`docker.ps` for the
+    project, then `docker.container_detail`): `status` as docker reports it,
+    `health` (`starting`, `healthy`, `unhealthy`; absent without a
+    healthcheck), `exit_code`, `restart_count` (docker's restart-policy
+    counter, not compose restarts) and `started_at`. It is absent for a
+    container that no longer exists (`removed`). A failed lookup leaves
+    `state` absent and puts the error, in the standard envelope, in
+    `state_error`; it never fails the operation. `state` can be mid-transition
+    (`health: "starting"`); it is not waited on.
+  - `service` is the container's compose service label, absent with `state`.
+  - An empty list means compose reported no container activity (`pull`, `rm`
+    with nothing stopped).
+  - A failed run (`ok: false`, `exit_code` non-zero) carries the same
+    `containers` list, so the caller sees which container did not finish. Each
+    entry has `name`, `service`, `action`, `completion`, `state` and
+    `state_error`, but no `reported`: compose's own words are compose-command
+    output, which a failure does not echo (they stay in the server log).
 
   `changelog` is one of: `{"logged": true, "file": "..."}` on a successful
   auto-changelog write, `{"logged": false, "error": "..."}` if it failed, or

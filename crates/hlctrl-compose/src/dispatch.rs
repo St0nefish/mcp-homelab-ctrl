@@ -7,7 +7,6 @@
 //! fixed words. Its stdout and stderr come back as streams 1 and 2, then
 //! `{exit_code}`. The JSON-progress parsing below is the controller's.
 
-use std::collections::HashSet;
 use std::time::Instant;
 
 use tokio::sync::mpsc;
@@ -20,13 +19,15 @@ use hlctrl_priv::proto::types::{ProjectName, ServiceName};
 
 use crate::event::{ComposeResult, RunEvent};
 use crate::model::{ComposeCmd, ComposeTarget};
+use crate::outcome::{OutcomeFold, attach_state};
 
 // ---------------------------------------------------------------------------
 // Docker progress / warning wire types
 // (ported from the legacy docker-compose-controller docker.rs)
 // ---------------------------------------------------------------------------
 
-/// One JSON record emitted by `docker compose --progress json` on stdout.
+/// One JSON record emitted by `docker compose --progress json`. Compose
+/// writes these to stderr; both streams are parsed.
 #[derive(serde::Deserialize)]
 struct DockerProgress {
     id: String,
@@ -46,7 +47,7 @@ struct DockerProgress {
 }
 
 /// A warning / informational record emitted by `docker compose --progress json`
-/// on stderr (or occasionally stdout, depending on the compose version).
+/// on either stream (stderr, or stdout depending on the compose version).
 #[derive(serde::Deserialize)]
 struct DockerWarning {
     #[allow(dead_code)]
@@ -102,15 +103,14 @@ pub fn run_params(target: &ComposeTarget, cmd: ComposeCmd) -> Result<RunParams> 
 // Line parser
 // ---------------------------------------------------------------------------
 
-/// Parse a single line from the SSH output stream and return the appropriate
-/// `RunEvent`, or `None` for empty/dropped lines.  The caller is responsible
-/// for inserting the parsed `id` into `seen_ids` when the returned event is a
-/// `RunEvent::Progress` (the id is embedded in the event).
+/// Parse a single line from the helper's output stream and return the
+/// appropriate `RunEvent`, or `None` for empty/dropped lines.  The caller
+/// folds a returned `RunEvent::Progress` into the per-container outcomes.
 ///
-/// Rules (mirroring the reference `send_parsed_line` in docker.rs):
+/// Rules, the same for stdout and stderr:
 /// 1. Try `DockerProgress` JSON → `RunEvent::Progress`.
-/// 2. On parse failure for stdout: try `DockerWarning` JSON → `RunEvent::Output`
-///    with the `msg` field as the line text.
+/// 2. On parse failure: try `DockerWarning` JSON → `RunEvent::Output` with the
+///    `msg` field as the line text.
 /// 3. If neither parses and the line is non-empty → `RunEvent::Output`.
 /// 4. Empty lines are dropped (returns `None`).
 fn parse_line(key: &str, line: &str, is_stderr: bool) -> Option<RunEvent> {
@@ -118,36 +118,27 @@ fn parse_line(key: &str, line: &str, is_stderr: bool) -> Option<RunEvent> {
         return None;
     }
 
-    if !is_stderr {
-        if let Ok(p) = serde_json::from_str::<DockerProgress>(line) {
-            return Some(RunEvent::Progress {
-                key: key.to_string(),
-                id: p.id,
-                parent_id: p.parent_id,
-                status: p.status,
-                text: p.text,
-                current: p.current,
-                total: p.total,
-                percent: p.percent.map(|v| v.clamp(0.0, 100.0).round() as u8),
-            });
-        }
-        // Fall through to DockerWarning / plain Output below.
-        if let Ok(w) = serde_json::from_str::<DockerWarning>(line) {
-            return Some(RunEvent::Output {
-                key: key.to_string(),
-                line: w.msg,
-                is_stderr: false,
-            });
-        }
-    } else {
-        // Stderr: try DockerWarning first, then plain Output.
-        if let Ok(w) = serde_json::from_str::<DockerWarning>(line) {
-            return Some(RunEvent::Output {
-                key: key.to_string(),
-                line: w.msg,
-                is_stderr: true,
-            });
-        }
+    // Compose writes its `--progress json` records to stderr (stdout stays
+    // empty for most verbs), so both streams are tried.
+    if let Ok(p) = serde_json::from_str::<DockerProgress>(line) {
+        return Some(RunEvent::Progress {
+            key: key.to_string(),
+            id: p.id,
+            parent_id: p.parent_id,
+            status: p.status,
+            text: p.text,
+            current: p.current,
+            total: p.total,
+            percent: p.percent.map(|v| v.clamp(0.0, 100.0).round() as u8),
+        });
+    }
+    // Fall through to DockerWarning / plain Output below.
+    if let Ok(w) = serde_json::from_str::<DockerWarning>(line) {
+        return Some(RunEvent::Output {
+            key: key.to_string(),
+            line: w.msg,
+            is_stderr,
+        });
     }
 
     // Fallback: emit the raw line as Output.
@@ -208,15 +199,20 @@ pub async fn run_compose_streaming(
 
     let key = target.key.clone();
     let drain_fut = async {
-        let mut seen_ids: HashSet<String> = HashSet::new();
+        let mut fold = OutcomeFold::default();
         let mut stdout: Vec<String> = Vec::new();
         let mut stderr: Vec<String> = Vec::new();
         let mut tx_alive = true;
         while let Some(StreamLine { line, is_stderr }) = line_rx.recv().await {
             if let Some(ev) = parse_line(&key, &line, is_stderr) {
-                // Track distinct progress IDs for containers_affected.
-                if let RunEvent::Progress { ref id, .. } = ev {
-                    seen_ids.insert(id.clone());
+                if let RunEvent::Progress {
+                    ref id,
+                    ref status,
+                    ref text,
+                    ..
+                } = ev
+                {
+                    fold.record(id, status, text);
                 }
                 // Only stop sending if the caller's receiver has gone away;
                 // keep draining so the remote op completes regardless.
@@ -230,12 +226,14 @@ pub async fn run_compose_streaming(
                 stdout.push(line);
             }
         }
-        (seen_ids, stdout, stderr)
+        (fold, stdout, stderr)
     };
 
-    let (call_result, (seen_ids, stdout, stderr)) = tokio::join!(call_fut, drain_fut);
+    let (call_result, (fold, stdout, stderr)) = tokio::join!(call_fut, drain_fut);
     let exit = call_result?;
     let duration_ms = start.elapsed().as_millis() as u64;
+    let mut containers = fold.finish();
+    attach_state(runner, target, &mut containers).await;
 
     Ok(ComposeResult {
         key: target.key.clone(),
@@ -246,10 +244,7 @@ pub async fn run_compose_streaming(
         stdout: stdout.join("\n"),
         stderr: stderr.join("\n"),
         duration_ms,
-        // NOTE: best-effort approximation — count of distinct progress `id`s
-        // seen during streaming. This may over-count for multi-layer pulls
-        // but is consistent with the live-streaming discipline.
-        containers_affected: seen_ids.len(),
+        containers,
         lock_busy: false,
         lock_failed: false,
         error: None,
@@ -263,6 +258,7 @@ pub async fn run_compose_streaming(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::event::{Completion, ContainerAction};
     use hlctrl_core::priv_client::testing::FakeHelper;
     use hlctrl_core::test_nodes::Nodes;
     use hlctrl_priv::proto::docker_ops::{ComposeVerb, ExitResult};
@@ -745,12 +741,254 @@ mod tests {
         assert_eq!(got, Some(0), "-5 should clamp to 0; got: {got:?}");
     }
 
-    // containers_affected counts distinct progress ids seen
+    // -----------------------------------------------------------------------
+    // Per-container outcomes. The progress fixtures are `docker compose
+    // --progress json` output captured from compose 5.5.1, which writes them
+    // to stderr; stdout stays empty.
+    // -----------------------------------------------------------------------
+
+    const RESTART_ERR: &str = concat!(
+        r#"{"id":"Container myapp-web-1","status":"Working","text":"Restarting"}"#,
+        "\n",
+        r#"{"id":"Container myapp-web-1","status":"Done","text":"Started"}"#,
+        "\n",
+    );
+
+    const UP_RECREATE_ERR: &str = concat!(
+        r#"{"id":"Container myapp-db-1","status":"Done","text":"Running"}"#,
+        "\n",
+        r#"{"id":"Container myapp-web-1","status":"Working","text":"Recreate"}"#,
+        "\n",
+        r#"{"id":"Container myapp-web-1","status":"Done","text":"Recreated"}"#,
+        "\n",
+        r#"{"id":"Container myapp-web-1","status":"Working","text":"Starting"}"#,
+        "\n",
+        r#"{"id":"Container myapp-web-1","status":"Done","text":"Started"}"#,
+        "\n",
+    );
+
+    const UP_FAILED_ERR: &str = concat!(
+        r#"{"id":"Network myapp_default","status":"Working","text":"Creating"}"#,
+        "\n",
+        r#"{"id":"Network myapp_default","status":"Done","text":"Created"}"#,
+        "\n",
+        r#"{"id":"Container myapp-web-1","status":"Working","text":"Creating"}"#,
+        "\n",
+        r#"{"id":"Container myapp-web-1","status":"Done","text":"Created"}"#,
+        "\n",
+        r#"{"id":"Container myapp-web-1","status":"Working","text":"Starting"}"#,
+        "\n",
+        r#"{"error":true,"message":"Error response from daemon: exec: \"/nonexistent\": no such file"}"#,
+        "\n",
+    );
+
+    const DOWN_ERR: &str = concat!(
+        r#"{"id":"Container myapp-web-1","status":"Working","text":"Stopping"}"#,
+        "\n",
+        r#"{"id":"Container myapp-web-1","status":"Done","text":"Stopped"}"#,
+        "\n",
+        r#"{"id":"Container myapp-web-1","status":"Working","text":"Removing"}"#,
+        "\n",
+        r#"{"id":"Container myapp-web-1","status":"Done","text":"Removed"}"#,
+        "\n",
+        r#"{"id":"Network myapp_default","status":"Working","text":"Removing"}"#,
+        "\n",
+        r#"{"id":"Network myapp_default","status":"Done","text":"Removed"}"#,
+        "\n",
+    );
+
+    const PULL_ERR: &str = concat!(
+        r#"{"id":"Image alpine","status":"Working","text":"Pulling"}"#,
+        "\n",
+        r#"{"id":"7b229517ed22","parent_id":"Image alpine","status":"Working","text":"Pulling fs layer","details":"0B"}"#,
+        "\n",
+        r#"{"id":"7b229517ed22","parent_id":"Image alpine","status":"Done","text":"Pull complete","details":"0B","percent":100}"#,
+        "\n",
+        r#"{"id":"Image alpine","status":"Done","text":"Pulled"}"#,
+        "\n",
+    );
+
+    fn row(name: &str, service: &str) -> hlctrl_priv::proto::docker_ops::ContainerRow {
+        hlctrl_priv::proto::docker_ops::ContainerRow {
+            id: "0".repeat(64),
+            name: name.to_string(),
+            state: "running".into(),
+            status: "Up 1 second".into(),
+            image: "img:latest".into(),
+            project: Some("myapp".into()),
+            service: Some(service.into()),
+            working_dir: None,
+            config_files: None,
+            ports: vec![],
+        }
+    }
+
+    fn detail(
+        name: &str,
+        status: &str,
+        exit_code: i64,
+        health: Option<&str>,
+    ) -> hlctrl_priv::proto::docker_ops::ContainerDetail {
+        use hlctrl_priv::proto::docker_ops::{ContainerDetail, DetailHealth, DetailState};
+        ContainerDetail {
+            id: "0".repeat(64),
+            name: name.into(),
+            image_ref: "img:latest".into(),
+            state: DetailState {
+                status: status.into(),
+                exit_code,
+                restart_count: 0,
+                started_at: "2026-10-27T14:02:11Z".into(),
+                finished_at: "0001-01-01T00:00:00Z".into(),
+                oom_killed: false,
+            },
+            health: health.map(|h| DetailHealth {
+                status: h.into(),
+                failing_streak: 0,
+                log: vec![],
+            }),
+            env: vec![],
+            mounts: vec![],
+            networks: vec![],
+            labels: Default::default(),
+            restart_policy: "no".into(),
+            truncated: false,
+        }
+    }
+
+    /// Answer `docker.ps` with the containers `(name, service, status, exit
+    /// code, health)` and `docker.container_detail` with their state.
+    fn with_containers(
+        h: FakeHelper,
+        containers: Vec<(
+            &'static str,
+            &'static str,
+            &'static str,
+            i64,
+            Option<&'static str>,
+        )>,
+    ) -> FakeHelper {
+        use hlctrl_priv::proto::docker_ops::{DockerContainerDetail, DockerPs};
+        let rows: Vec<_> = containers.iter().map(|c| row(c.0, c.1)).collect();
+        h.on::<DockerPs, _>(move |_| Ok(rows.clone()));
+        h.on::<DockerContainerDetail, _>(move |p| {
+            containers
+                .iter()
+                .find(|c| c.0 == p.container.as_str())
+                .map(|c| detail(c.0, c.2, c.3, c.4))
+                .ok_or_else(|| HelperError::new(ErrorKind::NotFound, "no such container"))
+        });
+        h
+    }
+
     #[tokio::test]
-    async fn test_containers_affected_counts_distinct_progress_ids() {
-        let (r, _) = run(&helper(MOCK_STDOUT, "", 0), ComposeCmd::Up).await;
-        // MOCK_STDOUT has 3 progress records with ids: sha256:abc, sha256:def, container-1
-        assert_eq!(r.unwrap().containers_affected, 3);
+    async fn restart_progress_on_stderr_reports_the_container_and_its_state() {
+        let h = with_containers(
+            helper("", RESTART_ERR, 0),
+            vec![("myapp-web-1", "web", "running", 0, Some("starting"))],
+        );
+        let (r, events) = run(&h, ComposeCmd::Restart).await;
+        let r = r.unwrap();
+
+        assert_eq!(r.containers.len(), 1, "{:?}", r.containers);
+        let c = &r.containers[0];
+        assert_eq!(c.name, "myapp-web-1");
+        assert_eq!(c.service.as_deref(), Some("web"));
+        assert_eq!(c.action, ContainerAction::Restarted);
+        assert_eq!(c.completion, Completion::Done);
+        assert_eq!(c.reported, ["Restarting", "Started"]);
+        let s = c.state.as_ref().expect("state is read after the run");
+        assert_eq!((s.status.as_str(), s.exit_code), ("running", 0));
+        assert_eq!(s.health.as_deref(), Some("starting"));
+        assert!(c.state_error.is_none());
+        assert_eq!(r.containers_changed(), 1);
+
+        // The stderr records are Progress events, not raw stderr Output.
+        let progress = events
+            .iter()
+            .filter(|e| matches!(e, RunEvent::Progress { .. }))
+            .count();
+        assert_eq!(progress, 2);
+        assert!(outputs(&events).is_empty());
+    }
+
+    #[tokio::test]
+    async fn up_distinguishes_a_recreated_container_from_one_left_running() {
+        let h = with_containers(
+            helper("", UP_RECREATE_ERR, 0),
+            vec![
+                ("myapp-db-1", "db", "running", 0, None),
+                ("myapp-web-1", "web", "running", 0, None),
+            ],
+        );
+        let r = run(&h, ComposeCmd::Up).await.0.unwrap();
+
+        let by_name = |n: &str| r.containers.iter().find(|c| c.name == n).unwrap();
+        assert_eq!(by_name("myapp-db-1").action, ContainerAction::Unchanged);
+        assert_eq!(by_name("myapp-web-1").action, ContainerAction::Recreated);
+        assert_eq!(r.containers_changed(), 1);
+        assert_eq!(r.containers[0].name, "myapp-db-1", "compose's order");
+    }
+
+    #[tokio::test]
+    async fn a_failed_start_is_incomplete_and_its_state_is_reported() {
+        let h = with_containers(
+            helper("", UP_FAILED_ERR, 1),
+            vec![("myapp-web-1", "web", "created", 0, None)],
+        );
+        let (r, events) = run(&h, ComposeCmd::Up).await;
+        let r = r.unwrap();
+
+        assert!(!r.success);
+        assert_eq!(r.containers.len(), 1, "the network is not a container");
+        let c = &r.containers[0];
+        assert_eq!(c.action, ContainerAction::Created);
+        assert_eq!(c.completion, Completion::Incomplete);
+        assert_eq!(c.state.as_ref().unwrap().status, "created");
+        // The error record has no id: raw output, not Progress.
+        assert!(
+            outputs(&events)
+                .iter()
+                .any(|(l, _)| l.contains("no such file"))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_removed_container_has_no_state_and_is_never_asked_about() {
+        let h = with_containers(helper("", DOWN_ERR, 0), vec![]);
+        let r = run(&h, ComposeCmd::Down).await.0.unwrap();
+
+        assert_eq!(r.containers.len(), 1);
+        assert_eq!(r.containers[0].action, ContainerAction::Removed);
+        assert!(r.containers[0].state.is_none());
+        assert!(r.containers[0].state_error.is_none());
+        // The name compose printed is a key into the helper's own listing; a
+        // container it does not list is never sent to `docker.container_detail`.
+        assert!(h.calls_of(Method::DockerContainerDetail).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_pull_reports_no_containers_and_reads_no_state() {
+        let h = with_containers(helper("", PULL_ERR, 0), vec![]);
+        let r = run(&h, ComposeCmd::Pull).await.0.unwrap();
+
+        assert!(r.containers.is_empty(), "{:?}", r.containers);
+        assert!(h.calls_of(Method::DockerPs).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failed_state_lookup_is_recorded_and_does_not_fail_the_run() {
+        use hlctrl_priv::proto::docker_ops::DockerPs;
+        let h = helper("", RESTART_ERR, 0);
+        h.on::<DockerPs, _>(|_| Err(HelperError::new(ErrorKind::Denied, "refused")));
+        let r = run(&h, ComposeCmd::Restart).await.0.unwrap();
+
+        assert!(r.success);
+        let c = &r.containers[0];
+        assert_eq!(c.action, ContainerAction::Restarted);
+        assert!(c.state.is_none());
+        let e = c.state_error.as_ref().expect("the lookup failure");
+        assert_eq!(e["error"], "denied");
     }
 
     // -----------------------------------------------------------------------

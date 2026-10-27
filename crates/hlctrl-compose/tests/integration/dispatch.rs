@@ -225,7 +225,7 @@ async fn test_up_multi_service() {
         "engine should have emitted at least one Output/Progress event during up; got: {events:?}"
     );
 
-    // containers_affected is asserted in dispatch.rs unit tests against mock progress JSON; it is unreliable here for pre-pulled images.
+    // The per-container outcomes are asserted in dispatch.rs unit tests against compose's captured progress JSON.
 }
 
 /// After `Up` followed by `Down`, no container for the project should remain

@@ -491,12 +491,14 @@ pub fn render_event(ev: &RunEvent) -> Option<String> {
             key,
             id,
             status,
+            text,
             percent,
             ..
         } => {
-            // Condense progress lines: show status + optional percent.
+            // Condense progress lines: id, compose's own word for the step
+            // (Restarting, Recreated, ...), status and optional percent.
             let pct_str = percent.map(|p| format!(" {p}%")).unwrap_or_default();
-            Some(format!("[{key}] {status} {id}{pct_str}"))
+            Some(format!("[{key}] {id}: {text} ({status}){pct_str}"))
         }
         RunEvent::Completed { result } => {
             if result.success {
@@ -1188,6 +1190,7 @@ nodes:
         let s = render_event(&ev).unwrap();
         assert!(s.contains("charlie/myapp"));
         assert!(s.contains("Pulling"));
+        assert!(s.contains("layer"), "compose's own word for the step");
         assert!(s.contains("50%"));
     }
 
@@ -1204,7 +1207,7 @@ nodes:
                 stdout: String::new(),
                 stderr: String::new(),
                 duration_ms: 1234,
-                containers_affected: 2,
+                containers: Vec::new(),
                 lock_busy: false,
                 lock_failed: false,
                 error: None,
@@ -1229,7 +1232,7 @@ nodes:
                 stdout: String::new(),
                 stderr: "container crashed".to_string(),
                 duration_ms: 500,
-                containers_affected: 0,
+                containers: Vec::new(),
                 lock_busy: false,
                 lock_failed: false,
                 error: None,

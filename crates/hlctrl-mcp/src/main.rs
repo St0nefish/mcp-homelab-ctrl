@@ -3265,7 +3265,7 @@ impl HomelabServer {
                 stdout: String::new(),
                 stderr: "scheduler returned no results".to_string(),
                 duration_ms: 0,
-                containers_affected: 0,
+                containers: Vec::new(),
                 lock_busy: false,
                 lock_failed: false,
                 error: None,
@@ -3328,6 +3328,12 @@ impl HomelabServer {
                 "node": target_node,
                 "exit_code": result.exit_code,
                 "error": "compose operation failed; check server logs for details",
+                // What compose did to each container and where each stands
+                // (the closed action/completion values and the helper-read
+                // state), so the caller sees which one failed. `reported`,
+                // compose's own words, is compose-command output and stays
+                // server-side (MC-10).
+                "containers": containers_without_compose_words(&result.containers),
                 "duration_ms": result.duration_ms,
             })));
         }
@@ -3796,6 +3802,23 @@ impl HomelabServer {
 // homelab_compose success response helper
 // ---------------------------------------------------------------------------
 
+/// `containers` as JSON without each entry's `reported` (compose's raw
+/// progress words), for a failed run, whose compose output is not echoed.
+fn containers_without_compose_words(
+    containers: &[hlctrl_compose::event::ContainerOutcome],
+) -> Vec<Value> {
+    containers
+        .iter()
+        .map(|c| {
+            let mut v = json!(c);
+            if let Some(o) = v.as_object_mut() {
+                o.remove("reported");
+            }
+            v
+        })
+        .collect()
+}
+
 fn build_compose_success(
     op_str: &str,
     service: &str,
@@ -3810,7 +3833,7 @@ fn build_compose_success(
         "node": node,
         "exit_code": result.exit_code,
         "stdout": result.stdout,
-        "containers_affected": result.containers_affected,
+        "containers": result.containers,
         "duration_ms": result.duration_ms,
         "changelog": changelog,
     })
@@ -6739,6 +6762,90 @@ mod tests {
         assert!(
             failure_response.get("stdout").is_none(),
             "compose failure response must NOT expose 'stdout' either"
+        );
+    }
+
+    /// The success result lists what compose did to each container and its
+    /// state afterwards; a run that touched no container says so with an
+    /// empty list, and the unreliable `containers_affected` count is gone.
+    #[test]
+    fn compose_success_reports_each_container_and_its_state() {
+        use hlctrl_compose::event::{
+            Completion, ComposeResult, ContainerAction, ContainerOutcome, ContainerState,
+        };
+        let mut result: ComposeResult = serde_json::from_value(json!({
+            "key": "alpha/monitoring",
+            "node": "alpha",
+            "project": "monitoring",
+            "success": true,
+            "exit_code": 0,
+            "stdout": "",
+            "stderr": "",
+            "duration_ms": 1,
+        }))
+        .expect("a ComposeResult");
+        result.containers = vec![ContainerOutcome {
+            name: "monitoring-grafana-1".into(),
+            service: Some("grafana".into()),
+            action: ContainerAction::Restarted,
+            completion: Completion::Done,
+            reported: vec!["Restarting".into(), "Started".into()],
+            state: Some(ContainerState {
+                status: "running".into(),
+                health: None,
+                exit_code: 0,
+                restart_count: 0,
+                started_at: "2026-10-27T14:02:11Z".into(),
+            }),
+            state_error: None,
+        }];
+
+        let v = build_compose_success("restart", "monitoring", "alpha", &result, json!({}));
+        assert!(v.get("containers_affected").is_none());
+        assert_eq!(
+            v["containers"],
+            json!([{
+                "name": "monitoring-grafana-1",
+                "service": "grafana",
+                "action": "restarted",
+                "completion": "done",
+                "reported": ["Restarting", "Started"],
+                "state": {
+                    "status": "running",
+                    "exit_code": 0,
+                    "restart_count": 0,
+                    "started_at": "2026-10-27T14:02:11Z",
+                },
+            }])
+        );
+
+        result.containers.clear();
+        let v = build_compose_success("rm", "monitoring", "alpha", &result, json!({}));
+        assert_eq!(v["containers"], json!([]));
+    }
+
+    /// A failed run's `containers` keeps the closed values and the state but
+    /// not compose's own words (MC-10: compose output is not echoed).
+    #[test]
+    fn compose_failure_containers_omit_compose_words() {
+        use hlctrl_compose::event::{Completion, ContainerAction, ContainerOutcome};
+        let out = containers_without_compose_words(&[ContainerOutcome {
+            name: "monitoring-grafana-1".into(),
+            service: Some("grafana".into()),
+            action: ContainerAction::Created,
+            completion: Completion::Incomplete,
+            reported: vec!["Error response from daemon: /srv/secret/path".into()],
+            state: None,
+            state_error: None,
+        }]);
+        assert_eq!(
+            out,
+            [json!({
+                "name": "monitoring-grafana-1",
+                "service": "grafana",
+                "action": "created",
+                "completion": "incomplete",
+            })]
         );
     }
 
