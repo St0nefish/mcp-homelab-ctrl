@@ -243,6 +243,12 @@ pub async fn check_project_with(
             );
             continue;
         }
+        // A target naming services is checked for those only: no inspect calls
+        // for the rest of the project. No check caller names services, so for
+        // them this skips nothing.
+        if !target.services.is_empty() && !target.services.contains(&row.service) {
+            continue;
+        }
         if row.image.is_empty() {
             tracing::warn!(
                 target = %target.key,
@@ -599,6 +605,28 @@ mod tests {
     // -----------------------------------------------------------------------
     // Scenario 1: current container (is_stale=false)
     // -----------------------------------------------------------------------
+
+    /// A target naming services is checked for those only: the other
+    /// containers are never inspected.
+    #[tokio::test]
+    async fn named_services_are_the_only_ones_inspected() {
+        let h = helper(
+            vec![
+                ps_row("myapp-web-1", "web", "running", "img:web"),
+                ps_row("myapp-db-1", "db", "running", "img:db"),
+            ],
+            &[("myapp-web-1", "sha256:old"), ("myapp-db-1", "sha256:old")],
+            &[("img:web", "sha256:new"), ("img:db", "sha256:new")],
+        );
+        let t = target().with_services(vec!["web".into()]);
+        let result = check_project(&h, &t, false).await.unwrap();
+
+        assert_eq!(result.checks.len(), 1);
+        assert_eq!(result.checks[0].service, "web");
+        assert!(result.checks[0].is_stale);
+        assert_eq!(h.calls_of(Method::DockerContainerInspect).len(), 1);
+        assert_eq!(h.calls_of(Method::DockerImageInspect).len(), 1);
+    }
 
     #[tokio::test]
     async fn current_container_not_stale() {

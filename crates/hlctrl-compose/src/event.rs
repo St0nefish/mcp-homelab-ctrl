@@ -20,6 +20,10 @@ pub struct ComposeResult {
     /// container activity (`rm` of nothing, `pull`).
     #[serde(default)]
     pub containers: Vec<ContainerOutcome>,
+    /// For `pull` only: which containers `up -d` would now recreate onto a
+    /// newer local image. `None` for every other verb.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_status: Option<ImageStatus>,
     /// True when the deploy mutex was held by another operation at acquire time.
     /// Distinct from any other SSH/infrastructure error during lock acquisition.
     #[serde(default)]
@@ -53,6 +57,37 @@ impl ComposeResult {
             .filter(|c| c.action.is_change())
             .count()
     }
+}
+
+/// The running containers of a project (or the named services of it) and
+/// whether each is behind the local image for the reference it was created
+/// with: the answer to "if I `up -d` now, which containers would end up on a
+/// new image?". It is the state *now*, not
+/// what a pull changed: a container already behind before the pull is stale
+/// too. A container that is not running is not listed (`up` would start it on
+/// the local image), and only image-driven recreation is covered, not
+/// recreation for a config change.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct ImageStatus {
+    pub containers: Vec<ContainerImageStatus>,
+    /// Set when the project's containers could not be listed at all (the
+    /// call's error in the standard envelope); `containers` is then empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<Box<serde_json::Value>>,
+}
+
+/// One running container's image state.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ContainerImageStatus {
+    pub name: String,
+    pub service: String,
+    /// `true`: it runs an older image than the local one, and `up -d` would
+    /// recreate it. `false`: current. Absent when its check failed (`error`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale: Option<bool>,
+    /// The failed check in the standard error envelope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<Box<serde_json::Value>>,
 }
 
 /// What a compose run did to one container, derived from the set of progress
@@ -180,6 +215,7 @@ mod tests {
             stderr: String::new(),
             duration_ms: 1234,
             containers: Vec::new(),
+            image_status: None,
             lock_busy: false,
             lock_failed: false,
             error: None,
