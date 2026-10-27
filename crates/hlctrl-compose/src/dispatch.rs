@@ -19,7 +19,7 @@ use hlctrl_priv::proto::types::{ProjectName, ServiceName};
 
 use crate::event::{ComposeResult, RunEvent};
 use crate::model::{ComposeCmd, ComposeTarget};
-use crate::outcome::{OutcomeFold, attach_state};
+use crate::outcome::{OutcomeFold, attach_state, image_status};
 
 // ---------------------------------------------------------------------------
 // Docker progress / warning wire types
@@ -234,6 +234,12 @@ pub async fn run_compose_streaming(
     let duration_ms = start.elapsed().as_millis() as u64;
     let mut containers = fold.finish();
     attach_state(runner, target, &mut containers).await;
+    // A pull changes images, not containers: say which containers `up -d`
+    // would now put on a new image.
+    let image_status = match cmd {
+        ComposeCmd::Pull => Some(image_status(runner, target).await),
+        _ => None,
+    };
 
     Ok(ComposeResult {
         key: target.key.clone(),
@@ -245,6 +251,7 @@ pub async fn run_compose_streaming(
         stderr: stderr.join("\n"),
         duration_ms,
         containers,
+        image_status,
         lock_busy: false,
         lock_failed: false,
         error: None,
@@ -989,6 +996,174 @@ mod tests {
         assert!(c.state.is_none());
         let e = c.state_error.as_ref().expect("the lookup failure");
         assert_eq!(e["error"], "denied");
+    }
+
+    /// A helper for project `myapp` listing `rows` (name, service, state);
+    /// each container's image is `img:<service>`. A container runs the image
+    /// id `running[name]`, an image reference is the local image
+    /// `local[ref]`; a name or reference missing from its map fails its
+    /// inspect (`not_found`). `compose.run` writes the pull's progress.
+    fn pull_helper(
+        rows: &[(&'static str, &'static str, &'static str)],
+        running: &[(&'static str, &'static str)],
+        local: &[(&'static str, &'static str)],
+    ) -> FakeHelper {
+        use hlctrl_priv::proto::docker_ops::{
+            ComposePs, ComposePsRow, ContainerInspect, DockerContainerInspect, DockerImageInspect,
+            ImageInspect,
+        };
+        let ps: Vec<ComposePsRow> = rows
+            .iter()
+            .map(|(name, service, state)| ComposePsRow {
+                name: name.to_string(),
+                service: service.to_string(),
+                state: state.to_string(),
+                image: format!("img:{service}"),
+            })
+            .collect();
+        let running: std::collections::HashMap<_, _> = running.iter().copied().collect();
+        let local: std::collections::HashMap<_, _> = local.iter().copied().collect();
+        let h = helper("", PULL_ERR, 0);
+        h.on::<ComposePs, _>(move |_| Ok(ps.clone()));
+        h.on::<DockerContainerInspect, _>(move |p| {
+            let name = p.container.as_str().to_string();
+            let image_id = running
+                .get(name.as_str())
+                .ok_or_else(|| HelperError::new(ErrorKind::NotFound, "no such container"))?;
+            Ok(ContainerInspect {
+                id: "0".repeat(64),
+                name,
+                image_id: image_id.to_string(),
+                image_ref: String::new(),
+                state: "running".into(),
+                pid: 1,
+                privileged: false,
+                unjudged_mounts: vec![],
+                labels: Default::default(),
+            })
+        });
+        h.on::<DockerImageInspect, _>(move |p| {
+            let id = local
+                .get(p.image.as_str())
+                .ok_or_else(|| HelperError::new(ErrorKind::NotFound, "no such image"))?;
+            Ok(ImageInspect {
+                id: id.to_string(),
+                repo_digests: vec![],
+                os: "linux".into(),
+                arch: "amd64".into(),
+                variant: None,
+            })
+        });
+        h
+    }
+
+    #[tokio::test]
+    async fn a_pull_says_which_running_containers_up_would_put_on_a_new_image() {
+        let h = pull_helper(
+            &[
+                ("myapp-web-1", "web", "running"),
+                ("myapp-db-1", "db", "running"),
+                ("myapp-job-1", "job", "exited"),
+            ],
+            &[("myapp-web-1", "sha256:old"), ("myapp-db-1", "sha256:same")],
+            &[("img:web", "sha256:new"), ("img:db", "sha256:same")],
+        );
+        let r = run(&h, ComposeCmd::Pull).await.0.unwrap();
+
+        assert!(r.success);
+        assert!(r.containers.is_empty(), "a pull changes no container");
+        let s = r.image_status.expect("a pull reports image status");
+        assert!(s.error.is_none());
+        let got: Vec<_> = s
+            .containers
+            .iter()
+            .map(|c| (c.name.as_str(), c.service.as_str(), c.stale))
+            .collect();
+        // Sorted by name; the exited container is not listed.
+        assert_eq!(
+            got,
+            [
+                ("myapp-db-1", "db", Some(false)),
+                ("myapp-web-1", "web", Some(true)),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_pull_of_named_services_reports_only_those() {
+        let h = pull_helper(
+            &[
+                ("myapp-web-1", "web", "running"),
+                ("myapp-db-1", "db", "running"),
+            ],
+            &[("myapp-web-1", "sha256:old"), ("myapp-db-1", "sha256:old")],
+            &[("img:web", "sha256:new"), ("img:db", "sha256:new")],
+        );
+        let (tx, rx) = mpsc::channel(64);
+        let target = make_target().with_services(vec!["web".into()]);
+        let r = run_compose_streaming(&h, &target, ComposeCmd::Pull, tx)
+            .await
+            .unwrap();
+        drop(rx);
+
+        let s = r.image_status.unwrap();
+        assert_eq!(s.containers.len(), 1);
+        assert_eq!(s.containers[0].service, "web");
+        assert_eq!(s.containers[0].stale, Some(true));
+    }
+
+    #[tokio::test]
+    async fn a_container_that_cannot_be_checked_is_listed_with_its_error() {
+        // `myapp-db-1` has no image entry, so its image inspect fails.
+        let h = pull_helper(
+            &[
+                ("myapp-web-1", "web", "running"),
+                ("myapp-db-1", "db", "running"),
+            ],
+            &[("myapp-web-1", "sha256:old"), ("myapp-db-1", "sha256:x")],
+            &[("img:web", "sha256:new")],
+        );
+        let r = run(&h, ComposeCmd::Pull).await.0.unwrap();
+
+        assert!(r.success);
+        let s = r.image_status.unwrap();
+        assert_eq!(s.containers.len(), 2);
+        let db = &s.containers[0];
+        assert_eq!((db.name.as_str(), db.stale), ("myapp-db-1", None));
+        assert_eq!(db.error.as_ref().unwrap()["error"], "not_found");
+        assert_eq!(
+            s.containers[1].stale,
+            Some(true),
+            "the rest are still checked"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_listing_is_recorded_and_does_not_fail_the_pull() {
+        use hlctrl_priv::proto::docker_ops::ComposePs;
+        let h = helper("", PULL_ERR, 0);
+        h.on::<ComposePs, _>(|_| Err(HelperError::new(ErrorKind::Denied, "refused")));
+        let r = run(&h, ComposeCmd::Pull).await.0.unwrap();
+
+        assert!(r.success);
+        let s = r.image_status.unwrap();
+        assert!(s.containers.is_empty());
+        assert_eq!(s.error.as_ref().unwrap()["error"], "denied");
+    }
+
+    #[tokio::test]
+    async fn other_verbs_report_no_image_status_and_read_no_images() {
+        let h = pull_helper(
+            &[("myapp-web-1", "web", "running")],
+            &[("myapp-web-1", "sha256:old")],
+            &[("img:web", "sha256:new")],
+        );
+        let r = run(&h, ComposeCmd::Up).await.0.unwrap();
+
+        assert!(r.image_status.is_none());
+        assert!(h.calls_of(Method::ComposePs).is_empty());
+        assert!(h.calls_of(Method::DockerContainerInspect).is_empty());
+        assert!(h.calls_of(Method::DockerImageInspect).is_empty());
     }
 
     // -----------------------------------------------------------------------

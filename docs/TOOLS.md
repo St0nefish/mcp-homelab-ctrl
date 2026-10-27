@@ -1901,11 +1901,46 @@ helper locates the project's compose files and runs `docker compose`).
     `state_error`, but no `reported`: compose's own words are compose-command
     output, which a failure does not echo (they stay in the server log).
 
+  **`image_status` (`pull` only).** A pull changes images, not containers, so
+  `containers` is empty for it. `image_status` answers the question that
+  follows a pull: *if `up -d` ran now, which containers would end up on a new
+  image?* The key is absent for every other operation.
+
+  ```json
+  "image_status": { "containers": [
+    { "name": "monitoring-grafana-1", "service": "grafana", "stale": true },
+    { "name": "monitoring-loki-1", "service": "loki", "stale": false }
+  ] }
+  ```
+
+  - `stale: true` — the running container was started from an older image than
+    the local image for the reference the container was created with (not the
+    compose file's current text: a tag edited but not yet applied is not seen);
+    `up -d` would recreate it.
+    `stale: false` — it is current. Every checked running container is listed.
+  - A container whose check failed has no `stale` and carries `error` (standard
+    envelope); the others are still checked. If the project's containers could
+    not be listed at all, `containers` is empty and `error` is set on
+    `image_status`. Neither fails the pull.
+  - It is the state *now* (the same comparison as `homelab_check`'s `is_stale`,
+    without the registry step), not what this pull changed: a container already
+    behind before the pull is `stale: true` too.
+  - Not covered: containers that are not running (`up` would start them on the
+    local image) and recreation for a config change (only image-driven). A
+    digest-pinned reference resolves to the same image, so it reads as
+    current. With `services`, only those services' containers are listed (and
+    only those are inspected).
+  - A failed pull (`ok: false`) carries `image_status` as well. The CLI
+    (`hlctrl compose pull`) carries it in its `--json` output and does not
+    render it for a terminal.
+
   `changelog` is one of: `{"logged": true, "file": "..."}` on a successful
   auto-changelog write, `{"logged": false, "error": "..."}` if it failed, or
   `{"logged": false, "reason": "no reason"}` when `reason` was omitted/blank.
-  There is no `pulled`, `built`, `image_before`, `image_after`, or changelog
-  `url` field — none of these exist in the implementation.
+  Apart from `containers` and `image_status`, the result has no `pulled`,
+  `built`, `image_before`, `image_after`, or changelog `url` field — none of
+  these exist in the implementation.
+
 - **Gate errors** (standard `{ "error": "<code>", ... }` envelope, before the
   op ever runs): `reason_required`.
 - **Target-resolution errors** (same envelope, before the op runs):

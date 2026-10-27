@@ -3266,6 +3266,7 @@ impl HomelabServer {
                 stderr: "scheduler returned no results".to_string(),
                 duration_ms: 0,
                 containers: Vec::new(),
+                image_status: None,
                 lock_busy: false,
                 lock_failed: false,
                 error: None,
@@ -3321,21 +3322,24 @@ impl HomelabServer {
                 duration_ms = result.duration_ms,
                 "homelab_compose: compose operation failed"
             );
-            return Json(ToolOutput::ok(json!({
-                "ok": false,
-                "operation": op_str(&p.operation),
-                "service": p.service,
-                "node": target_node,
-                "exit_code": result.exit_code,
-                "error": "compose operation failed; check server logs for details",
-                // What compose did to each container and where each stands
-                // (the closed action/completion values and the helper-read
-                // state), so the caller sees which one failed. `reported`,
-                // compose's own words, is compose-command output and stays
-                // server-side (MC-10).
-                "containers": containers_without_compose_words(&result.containers),
-                "duration_ms": result.duration_ms,
-            })));
+            return Json(ToolOutput::ok(with_image_status(
+                json!({
+                    "ok": false,
+                    "operation": op_str(&p.operation),
+                    "service": p.service,
+                    "node": target_node,
+                    "exit_code": result.exit_code,
+                    "error": "compose operation failed; check server logs for details",
+                    // What compose did to each container and where each stands
+                    // (the closed action/completion values and the helper-read
+                    // state), so the caller sees which one failed. `reported`,
+                    // compose's own words, is compose-command output and stays
+                    // server-side (MC-10).
+                    "containers": containers_without_compose_words(&result.containers),
+                    "duration_ms": result.duration_ms,
+                }),
+                &result,
+            )));
         }
 
         // ---- Step 5: synchronous changelog (non-fatal on failure) ----
@@ -3826,17 +3830,30 @@ fn build_compose_success(
     result: &hlctrl_compose::event::ComposeResult,
     changelog: Value,
 ) -> Value {
-    json!({
-        "ok": true,
-        "operation": op_str,
-        "service": service,
-        "node": node,
-        "exit_code": result.exit_code,
-        "stdout": result.stdout,
-        "containers": result.containers,
-        "duration_ms": result.duration_ms,
-        "changelog": changelog,
-    })
+    with_image_status(
+        json!({
+            "ok": true,
+            "operation": op_str,
+            "service": service,
+            "node": node,
+            "exit_code": result.exit_code,
+            "stdout": result.stdout,
+            "containers": result.containers,
+            "duration_ms": result.duration_ms,
+            "changelog": changelog,
+        }),
+        result,
+    )
+}
+
+/// `body` with `image_status` (which containers `up -d` would put on a new
+/// image) when the run was a `pull`; the key is absent for every other verb.
+/// It holds container names, services and a stale flag, never compose output.
+fn with_image_status(mut body: Value, result: &hlctrl_compose::event::ComposeResult) -> Value {
+    if let (Some(status), Some(obj)) = (&result.image_status, body.as_object_mut()) {
+        obj.insert("image_status".into(), json!(status));
+    }
+    body
 }
 
 // ---------------------------------------------------------------------------
@@ -6822,6 +6839,54 @@ mod tests {
         result.containers.clear();
         let v = build_compose_success("rm", "monitoring", "alpha", &result, json!({}));
         assert_eq!(v["containers"], json!([]));
+    }
+
+    /// A pull's result says which containers `up -d` would put on a new image;
+    /// every other verb has no `image_status` key at all.
+    #[test]
+    fn compose_pull_result_carries_image_status_and_other_verbs_do_not() {
+        use hlctrl_compose::event::{ComposeResult, ContainerImageStatus, ImageStatus};
+        let mut result: ComposeResult = serde_json::from_value(json!({
+            "key": "alpha/monitoring",
+            "node": "alpha",
+            "project": "monitoring",
+            "success": true,
+            "exit_code": 0,
+            "stdout": "",
+            "stderr": "",
+            "duration_ms": 1,
+        }))
+        .expect("a ComposeResult");
+
+        let v = build_compose_success("up", "monitoring", "alpha", &result, json!({}));
+        assert!(v.get("image_status").is_none());
+
+        result.image_status = Some(ImageStatus {
+            containers: vec![
+                ContainerImageStatus {
+                    name: "monitoring-grafana-1".into(),
+                    service: "grafana".into(),
+                    stale: Some(true),
+                    error: None,
+                },
+                ContainerImageStatus {
+                    name: "monitoring-loki-1".into(),
+                    service: "loki".into(),
+                    stale: None,
+                    error: Some(Box::new(json!({"error": "not_found"}))),
+                },
+            ],
+            error: None,
+        });
+        let v = build_compose_success("pull", "monitoring", "alpha", &result, json!({}));
+        assert_eq!(
+            v["image_status"],
+            json!({"containers": [
+                {"name": "monitoring-grafana-1", "service": "grafana", "stale": true},
+                {"name": "monitoring-loki-1", "service": "loki",
+                 "error": {"error": "not_found"}},
+            ]})
+        );
     }
 
     /// A failed run's `containers` keeps the closed values and the state but

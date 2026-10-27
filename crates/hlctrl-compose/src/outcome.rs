@@ -26,7 +26,11 @@ use hlctrl_priv::proto::docker_ops::{
 };
 use hlctrl_priv::proto::types::ProjectName;
 
-use crate::event::{Completion, ContainerAction, ContainerOutcome, ContainerState};
+use crate::checker::check_project_with;
+use crate::event::{
+    Completion, ContainerAction, ContainerImageStatus, ContainerOutcome, ContainerState,
+    ImageStatus,
+};
 use crate::model::ComposeTarget;
 
 /// The `id` prefix compose gives a container's progress records.
@@ -209,6 +213,44 @@ async fn state_of(
         restart_count: d.state.restart_count,
         started_at: d.state.started_at,
     })
+}
+
+/// For a `pull`: which of the target's running containers `up -d` would now
+/// recreate onto a newer local image. It is the state after the pull
+/// (`checker::check_project` without the registry step), not a record of what
+/// the pull changed. Scoped to the target's `services` when it names some. A
+/// failed check never fails the run: it is recorded on the result.
+pub(crate) async fn image_status(runner: &dyn SshRunner, target: &ComposeTarget) -> ImageStatus {
+    let checked = match check_project_with(runner, target, None).await {
+        Ok(c) => c,
+        Err(e) => {
+            return ImageStatus {
+                containers: Vec::new(),
+                error: Some(Box::new(envelope(&e))),
+            };
+        }
+    };
+    let mut containers: Vec<ContainerImageStatus> = checked
+        .checks
+        .into_iter()
+        .map(|c| ContainerImageStatus {
+            name: c.container_name,
+            service: c.service,
+            stale: Some(c.is_stale),
+            error: None,
+        })
+        .collect();
+    containers.extend(checked.errors.into_iter().map(|e| ContainerImageStatus {
+        name: e.container,
+        service: e.service,
+        stale: None,
+        error: Some(Box::new(envelope(&e.source))),
+    }));
+    containers.sort_by(|a, b| a.name.cmp(&b.name));
+    ImageStatus {
+        containers,
+        error: None,
+    }
 }
 
 #[cfg(test)]
