@@ -355,7 +355,7 @@ fn draw_project_table(frame: &mut Frame, app: &App, area: Rect) {
 
             let details = match &project.status {
                 ProjectStatus::Success => {
-                    format!("{}{} containers", slot_prefix, project.containers_affected)
+                    format!("{}{} changed", slot_prefix, project.containers_affected)
                 }
                 ProjectStatus::Failed { exit_code } => {
                     format!("{}exit {}", slot_prefix, exit_code)
@@ -483,7 +483,7 @@ fn draw_info_popup(frame: &mut Frame, app: &App) {
             Span::raw(duration_text),
         ]),
         Line::from(vec![
-            Span::styled("  Containers:  ", Style::default().fg(Color::DarkGray)),
+            Span::styled("  Changed:     ", Style::default().fg(Color::DarkGray)),
             Span::raw(project.containers_affected.to_string()),
         ]),
         Line::from(vec![

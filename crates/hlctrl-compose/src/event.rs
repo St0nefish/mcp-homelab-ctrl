@@ -15,7 +15,11 @@ pub struct ComposeResult {
     pub stdout: String,
     pub stderr: String,
     pub duration_ms: u64,
-    pub containers_affected: usize,
+    /// The containers compose reported on during this run, each with what the
+    /// run did to it and its state afterwards. Empty when compose reported no
+    /// container activity (`rm` of nothing, `pull`).
+    #[serde(default)]
+    pub containers: Vec<ContainerOutcome>,
     /// True when the deploy mutex was held by another operation at acquire time.
     /// Distinct from any other SSH/infrastructure error during lock acquisition.
     #[serde(default)]
@@ -37,6 +41,92 @@ pub struct ComposeResult {
     /// never compose output.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<Box<serde_json::Value>>,
+}
+
+impl ComposeResult {
+    /// How many containers the run changed: created, recreated, started,
+    /// restarted, stopped or removed. Containers it left running, and ones
+    /// whose action compose did not say, are not counted.
+    pub fn containers_changed(&self) -> usize {
+        self.containers
+            .iter()
+            .filter(|c| c.action.is_change())
+            .count()
+    }
+}
+
+/// What a compose run did to one container, derived from the set of progress
+/// records compose reported for it (`outcome::action_of`). `Unknown` means
+/// compose's wording was not recognised; `ContainerOutcome::reported` then
+/// holds the raw words.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ContainerAction {
+    Created,
+    Recreated,
+    Restarted,
+    Started,
+    Stopped,
+    Removed,
+    /// Already running; compose left it alone.
+    Unchanged,
+    Unknown,
+}
+
+impl ContainerAction {
+    pub fn is_change(self) -> bool {
+        !matches!(self, Self::Unchanged | Self::Unknown)
+    }
+}
+
+/// Whether compose finished what it began on a container.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Completion {
+    /// The container's last record was `Done`.
+    Done,
+    /// Compose began a step it never finished (a start that failed).
+    Incomplete,
+    /// Compose marked a record for it `Error`.
+    Error,
+}
+
+/// A container's state after the run, from the helper (`docker.container_detail`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ContainerState {
+    /// `running`, `exited`, `restarting`, ... as docker reports it.
+    pub status: String,
+    /// `starting`, `healthy` or `unhealthy`; absent without a healthcheck.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<String>,
+    pub exit_code: i64,
+    /// Docker's restart-policy counter, not compose restarts.
+    pub restart_count: u64,
+    /// RFC 3339, as docker reports it.
+    pub started_at: String,
+}
+
+/// One container compose reported on during a run.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ContainerOutcome {
+    pub name: String,
+    /// The compose service, from the container's label; absent when the
+    /// container no longer exists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
+    pub action: ContainerAction,
+    pub completion: Completion,
+    /// Compose's own words for this container (progress `text`), distinct and
+    /// in the order reported. Evidence for `action`, and the only record of
+    /// it when it is `unknown`.
+    pub reported: Vec<String>,
+    /// Absent when the container no longer exists (removed) or the lookup
+    /// failed (`state_error`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<ContainerState>,
+    /// The failed state lookup in the standard error envelope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_error: Option<Box<serde_json::Value>>,
 }
 
 /// Live events emitted as the engine runs. Consumers match work by `key`.
@@ -89,7 +179,7 @@ mod tests {
             stdout: "done\n".to_string(),
             stderr: String::new(),
             duration_ms: 1234,
-            containers_affected: 2,
+            containers: Vec::new(),
             lock_busy: false,
             lock_failed: false,
             error: None,

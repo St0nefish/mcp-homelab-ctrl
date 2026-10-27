@@ -443,7 +443,7 @@ impl App {
                         }
                     };
                     project.duration = Some(duration);
-                    project.containers_affected = result.containers_affected;
+                    project.containers_affected = result.containers_changed();
                 }
                 self.check_all_done();
             }
@@ -680,7 +680,19 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hlctrl_compose::event::ComposeResult;
+    use hlctrl_compose::event::{Completion, ComposeResult, ContainerAction, ContainerOutcome};
+
+    fn created_container(i: usize) -> ContainerOutcome {
+        ContainerOutcome {
+            name: format!("c{i}"),
+            service: None,
+            action: ContainerAction::Created,
+            completion: Completion::Done,
+            reported: Vec::new(),
+            state: None,
+            state_error: None,
+        }
+    }
 
     fn make_app(keys: &[&str]) -> App {
         let (_tx, rx) = tokio::sync::mpsc::channel(16);
@@ -714,7 +726,7 @@ mod tests {
                 "error".to_string()
             },
             duration_ms,
-            containers_affected: containers,
+            containers: (0..containers).map(created_container).collect(),
             lock_busy: false,
             lock_failed: false,
             error: None,
@@ -1415,7 +1427,7 @@ mod tests {
                 stdout: String::new(),
                 stderr: String::new(),
                 duration_ms: 2500,
-                containers_affected: 1,
+                containers: vec![created_container(0)],
                 lock_busy: false,
                 lock_failed: false,
                 error: None,
