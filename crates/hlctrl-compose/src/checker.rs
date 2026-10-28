@@ -269,13 +269,13 @@ pub async fn check_project_with(
         };
 
         // Step 2: the running container's image id (what it was started from).
-        let container_digest = match ContainerRef::parse(&row.name) {
+        let container_image = match ContainerRef::parse(&row.name) {
             Ok(container) => {
                 match client
                     .call::<DockerContainerInspect>(&ContainerParams { container })
                     .await
                 {
-                    Ok(c) => c.image_id,
+                    Ok(c) => (c.image_id, c.image_ref),
                     Err(e) => {
                         errors.push(failed(CheckStep::ContainerInspect, e));
                         continue;
@@ -293,8 +293,18 @@ pub async fn check_project_with(
             }
         };
 
-        // Step 3: the current local image for the container's reference.
-        let local = match ImageRef::parse(&row.image) {
+        // Step 3: the current local image for the container's reference. That
+        // is the reference it was created from (`.Config.Image`), not
+        // compose.ps's image column: once a pull moves the tag, docker reports
+        // the running container's image by id there, and the id compared with
+        // itself is never stale.
+        let (container_digest, image_ref) = container_image;
+        let image_ref = if image_ref.is_empty() {
+            row.image.clone()
+        } else {
+            image_ref
+        };
+        let local = match ImageRef::parse(&image_ref) {
             Ok(image) => {
                 match client
                     .call::<DockerImageInspect>(&ImageInspectParams { image })
@@ -311,7 +321,7 @@ pub async fn check_project_with(
                 errors.push(failed(
                     CheckStep::ImageInspect,
                     HlError::InvalidInput {
-                        message: format!("image reference {:?}: {e}", row.image),
+                        message: format!("image reference {image_ref:?}: {e}"),
                     },
                 ));
                 continue;
@@ -333,7 +343,7 @@ pub async fn check_project_with(
             registry: RegistryCheck::NotChecked,
         });
         images.push((
-            row.image,
+            image_ref,
             Platform {
                 os: local.os,
                 arch: local.arch,
@@ -626,6 +636,49 @@ mod tests {
         assert!(result.checks[0].is_stale);
         assert_eq!(h.calls_of(Method::DockerContainerInspect).len(), 1);
         assert_eq!(h.calls_of(Method::DockerImageInspect).len(), 1);
+    }
+
+    /// After a pull moves the tag, compose.ps reports the running container's
+    /// image by id (`sha256:old`). The check follows the reference the
+    /// container was created from, so the moved tag is seen as stale.
+    #[tokio::test]
+    async fn a_moved_tag_is_stale_though_compose_ps_shows_the_image_id() {
+        let h = FakeHelper::new();
+        h.on::<ComposePs, _>(|_| Ok(vec![ps_row("myapp-web-1", "web", "running", "sha256:old")]));
+        h.on::<DockerContainerInspect, _>(|p| {
+            Ok(ContainerInspect {
+                id: "0".repeat(64),
+                name: p.container.as_str().to_string(),
+                image_id: "sha256:old".into(),
+                image_ref: "nginx:latest".into(),
+                state: "running".into(),
+                pid: 1,
+                privileged: false,
+                unjudged_mounts: vec![],
+                labels: Default::default(),
+            })
+        });
+        h.on::<DockerImageInspect, _>(|p| {
+            // Only the original reference resolves: asking for the image id
+            // would answer the container's own image and hide the update.
+            let id = match p.image.as_str() {
+                "nginx:latest" => "sha256:new",
+                "sha256:old" => "sha256:old",
+                _ => return Err(HelperError::new(ErrorKind::NotFound, "no such image")),
+            };
+            Ok(ImageInspect {
+                id: id.into(),
+                repo_digests: vec![],
+                os: "linux".into(),
+                arch: "amd64".into(),
+                variant: None,
+            })
+        });
+
+        let result = check_project(&h, &target(), false).await.unwrap();
+        assert_eq!(result.checks.len(), 1);
+        assert!(result.checks[0].is_stale);
+        assert_eq!(result.checks[0].local_digest, "sha256:new");
     }
 
     #[tokio::test]
