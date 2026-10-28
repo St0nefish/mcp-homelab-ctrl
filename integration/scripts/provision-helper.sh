@@ -2,7 +2,7 @@
 # provision-helper.sh - install the node helper and its fixtures in a booted test VM.
 #
 # Copies the static hlctrl-priv binary, the units and sshd block from packaging/, the
-# suite's policy (integration/helper/policy.toml) and the guest's own SSH public key into
+# suite's policy (integration/helper/policy.yaml) and the guest's own SSH public key into
 # the guest, then runs integration/helper/guest-setup.sh there as root (the login user,
 # VM_GUEST_USER, has passwordless sudo in the base image). After it the guest serves
 # /run/hlctrl-priv.sock and accepts the test key as `hlctrl`, from this host's address only,
@@ -46,7 +46,7 @@ for f in hlctrl-priv.socket hlctrl-priv@.service hlctrl-priv.tmpfiles.conf; do
   install -m 0644 "${WORKSPACE_ROOT}/packaging/systemd/${f}" "${stage}/${f}"
 done
 install -m 0644 "${WORKSPACE_ROOT}/packaging/sshd/50-hlctrl.conf" "${stage}/50-hlctrl.conf"
-install -m 0644 "${INTEGRATION_DIR}/helper/policy.toml" "${stage}/policy.toml"
+install -m 0644 "${INTEGRATION_DIR}/helper/policy.yaml" "${stage}/policy.yaml"
 install -m 0755 "${INTEGRATION_DIR}/helper/guest-setup.sh" "${stage}/guest-setup.sh"
 ssh-keygen -y -f "${key}" >"${stage}/authorized_key"
 

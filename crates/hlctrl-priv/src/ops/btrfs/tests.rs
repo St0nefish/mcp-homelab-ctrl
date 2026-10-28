@@ -21,7 +21,7 @@ use crate::exec::Programs;
 use crate::fsops::accounts::AccountDb;
 use crate::fsops::resolve::Roots;
 use crate::lock::{LockDirs, Locker};
-use crate::policy::load::parse_policy;
+use crate::policy::load::parse_policy_toml;
 use crate::proto::error::ErrorKind;
 use crate::proto::ops::{LockMode, Platform};
 use crate::proto::types::RootName;
@@ -100,7 +100,7 @@ allow_paths = ["{td}/data/**", "{td}/apps/**"]
 block_paths = ["{td}/data/mnt/hidden/**", "{td}/data/mnt/blocksnap/.snapshots/**"]
 "#
         );
-        let policy = parse_policy(&toml).expect("fixture policy is valid");
+        let policy = parse_policy_toml(&toml).expect("fixture policy is valid");
         let roots = match Roots::open(&policy) {
             Ok(r) => r,
             Err((name, e)) => {

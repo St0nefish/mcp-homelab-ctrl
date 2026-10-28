@@ -62,7 +62,10 @@
         hlctrl_update_installed: "{{ (hlctrl_update_before.stdout | trim).split() | last | default('') if hlctrl_update_before.rc == 0 else '' }}"
 
     # The policy the helper reads: HLCTRL_POLICY_PATH from the role's drop-in when it
-    # installed one (config repo mode), else /etc/hlctrl/policy.toml.
+    # installed one (config repo mode), else /etc/hlctrl/policy.yaml. The path is only
+    # handed to `check-policy`, which resolves a sibling policy.toml itself when no .yaml
+    # exists, so a drop-in that still names policy.toml and a node without a policy.yaml
+    # both validate the file the helper reads.
     - name: Read the helper's policy path drop-in
       ansible.builtin.slurp:
         src: /etc/systemd/system/hlctrl-priv@.service.d/20-policy-path.conf
@@ -75,7 +78,7 @@
           {{ ((hlctrl_update_policy_dropin.content | b64decode).splitlines()
               | select('match', 'Environment=HLCTRL_POLICY_PATH=/')
               | map('replace', 'Environment=HLCTRL_POLICY_PATH=', '') | first)
-             if hlctrl_update_policy_dropin.content is defined else '/etc/hlctrl/policy.toml' }}
+             if hlctrl_update_policy_dropin.content is defined else '/etc/hlctrl/policy.yaml' }}
 
     - name: Replace the binary
       when: hlctrl_update_installed != hlctrl_priv_version

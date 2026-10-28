@@ -14,7 +14,7 @@
 //! | `HL_STATE_REPO` | `$XDG_DATA_HOME/hlctrl/homelab-state` (else `$HOME/.local/share/hlctrl/homelab-state`) | Path to the `homelab-state` clone (changelog) |
 //! | `HL_STATE_URL` | `ssh://git@git.example.org:222/stonefish/homelab-state.git` | Remote the standalone CLI clones from when the path is missing |
 //! | `HL_STATE_SYNC` | `auto` for the default path, `off` when `HL_STATE_REPO` is set | `auto`/`off` forces the CLI to clone/pull the state repo or not (the server ignores it) |
-//! | `HL_CONFIG_REPO` | `$XDG_DATA_HOME/hlctrl/homelab-ctrl-config` (else `$HOME/.local/share/hlctrl/homelab-ctrl-config`) | Path to the `homelab-ctrl-config` clone (inventory, `server.toml`, `nodes/<host>/policy.toml`) |
+//! | `HL_CONFIG_REPO` | `$XDG_DATA_HOME/hlctrl/homelab-ctrl-config` (else `$HOME/.local/share/hlctrl/homelab-ctrl-config`) | Path to the `homelab-ctrl-config` clone (inventory, `server.yaml`, `nodes/<host>/policy.yaml`) |
 //! | `HL_CONFIG_URL` | `ssh://git@git.example.org:222/stonefish/homelab-ctrl-config.git` | Remote the standalone CLI clones the config repo from when the path is missing |
 //! | `HL_CONFIG_SYNC` | `auto` for the default path, `off` when `HL_CONFIG_REPO` is set | As `HL_STATE_SYNC`, for the config clone |
 //! | `HL_CONFIG_BRANCH` | `master` | Branch of the config repo that is cloned and applied |
@@ -44,15 +44,39 @@ pub const DEFAULT_STATE_URL: &str = "ssh://git@git.example.org:222/stonefish/hom
 pub const DEFAULT_CONFIG_URL: &str =
     "ssh://git@git.example.org:222/stonefish/homelab-ctrl-config.git";
 
-/// Where the server's policy lives, relative to the config clone.
-pub const SERVER_CONFIG_FILE: &str = "server.toml";
+/// The server policy file names in the config clone, in precedence order. The
+/// format is the extension's, never sniffed: `.yaml` is the format; `.toml`
+/// is deprecated and read only when no `.yaml` exists. This list and
+/// [`NODE_POLICY_FILES`] are the only place the candidate names are written.
+pub const SERVER_CONFIG_FILES: [&str; 2] = ["server.yaml", "server.toml"];
+
+/// Where the server's policy lives, relative to the config clone, when no
+/// file exists yet (the preferred name).
+pub const SERVER_CONFIG_FILE: &str = SERVER_CONFIG_FILES[0];
 
 /// The directory of the node policies in the config repo; a node's file is
 /// `<NODES_DIR>/<host>/<NODE_POLICY_FILE>`.
 pub const NODES_DIR: &str = "nodes";
 
-/// A node's policy file name within its directory.
-pub const NODE_POLICY_FILE: &str = "policy.toml";
+/// A node's policy file names within its directory, in precedence order
+/// (the same rule as [`SERVER_CONFIG_FILES`]).
+pub const NODE_POLICY_FILES: [&str; 2] = ["policy.yaml", "policy.toml"];
+
+/// A node's preferred policy file name within its directory.
+pub const NODE_POLICY_FILE: &str = NODE_POLICY_FILES[0];
+
+/// The first of `names` that exists in `dir` by `symlink_metadata` (a
+/// symlink, directory or any other kind counts, as in the helper's rule);
+/// `names[0]` joined to `dir` when none does. A candidate that is not a
+/// regular file is then an error for the loader, never skipped for a stale
+/// later name.
+pub fn resolve_policy_file(dir: &std::path::Path, names: &[&str; 2]) -> PathBuf {
+    names
+        .iter()
+        .map(|n| dir.join(n))
+        .find(|p| std::fs::symlink_metadata(p).is_ok())
+        .unwrap_or_else(|| dir.join(names[0]))
+}
 
 // ---------------------------------------------------------------------------
 // Config
@@ -65,7 +89,7 @@ pub struct Config {
     /// clone a tool writes to (by pushing changelog entries).
     pub state_root: PathBuf,
     /// Path to the `homelab-ctrl-config` clone / checkout: the inventory,
-    /// `server.toml` and `nodes/<host>/policy.toml`. Read-only to every tool:
+    /// `server.yaml` and `nodes/<host>/policy.yaml`. Read-only to every tool:
     /// nothing in this codebase commits or pushes to it.
     pub config_root: PathBuf,
     /// Remote the standalone CLI clones `config_root` from when it does not
@@ -286,9 +310,10 @@ impl Config {
         self.config_root.join("inventory").join("nodes.yaml")
     }
 
-    /// Path to the server policy: `<config_root>/server.toml`.
+    /// Path to the server policy: `<config_root>/server.yaml`, else
+    /// `server.toml` when only that exists.
     pub fn server_config_path(&self) -> PathBuf {
-        self.config_root.join(SERVER_CONFIG_FILE)
+        resolve_policy_file(&self.config_root, &SERVER_CONFIG_FILES)
     }
 
     /// Path to the changes directory: `<state_root>/changes`.
@@ -419,6 +444,29 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn resolve_policy_file_prefers_any_existing_candidate() {
+        let dir = tempfile::tempdir().unwrap();
+        let names = ["server.yaml", "server.toml"];
+        assert_eq!(
+            resolve_policy_file(dir.path(), &names),
+            dir.path().join("server.yaml")
+        );
+        std::fs::write(dir.path().join("server.toml"), "").unwrap();
+        assert_eq!(
+            resolve_policy_file(dir.path(), &names),
+            dir.path().join("server.toml")
+        );
+        // A directory named server.yaml wins over the stale toml, so the
+        // loader reports it instead of the stale file being used.
+        std::fs::create_dir(dir.path().join("server.yaml")).unwrap();
+        assert_eq!(
+            resolve_policy_file(dir.path(), &names),
+            dir.path().join("server.yaml")
+        );
+        assert!(std::fs::read(resolve_policy_file(dir.path(), &names)).is_err());
+    }
+
     // ── Helpers ───────────────────────────────────────────────────────────────
 
     /// Build a getter closure from a `HashMap<&str, &str>`. When the map
@@ -492,7 +540,7 @@ mod tests {
             cfg.inventory_path(),
             PathBuf::from("/c/inventory/nodes.yaml")
         );
-        assert_eq!(cfg.server_config_path(), PathBuf::from("/c/server.toml"));
+        assert_eq!(cfg.server_config_path(), PathBuf::from("/c/server.yaml"));
         assert_eq!(cfg.changes_dir(), PathBuf::from("/s/changes"));
     }
 

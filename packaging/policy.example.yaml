@@ -1,0 +1,62 @@
+version: 1
+peer_uid: 990
+
+roots:
+  srv:
+    path: /srv
+    projects: true
+
+fs:
+  allow_paths:
+    - "/srv/**"
+
+bind:
+  # Compiled-in bind classes, for every project on the node (an unknown name
+  # fails the load):
+  #   gpu           devices /dev/dri/**, /dev/kfd, /dev/nvidiactl, /dev/nvidia-uvm,
+  #                 /dev/nvidia-uvm-tools, /dev/nvidia-modeset, /dev/nvidia<N>,
+  #                 /dev/nvidia-caps/** (read-write)
+  #   host-metrics  read-only mounts of exactly /proc, /sys, /sys/fs/cgroup, /run/udev,
+  #                 /etc/os-release, /etc/machine-id,
+  #                 /var/lib/node_exporter/textfile
+  #   host-logs     a read-only mount of exactly /var/log/journal
+  classes:
+    - gpu
+    - host-metrics
+    - host-logs
+  # A vetted docker-socket proxy (tecnativa/docker-socket-proxy,
+  # wollomatic/socket-proxy, mounting the socket and nothing else) may mount the
+  # socket when it forwards reads only. One that forwards writes needs its
+  # "project/service" (or "project") here.
+  write_proxies:
+    - traefik/socket-proxy
+
+  # Subtrees any project on the node may bind read-write (not devices): shared
+  # media and data datasets.
+  allow:
+    - /data/media
+
+  profiles:
+    # A whole pool, read-only, for a backup service: the only way to mount a tree
+    # that holds secrets/ directories or project directories. Read-only, and
+    # granted only to a "project/service".
+    backup-src:
+      sources:
+        - /srv
+        - /data
+      read_only: true
+      contains_secrets: true
+    # Docker's own container state, read-only, for one service: the only way past
+    # the docker_system floor (sources must lie beneath
+    # .../docker/system/image or .../docker/system/containers).
+    alloy-docker-state:
+      sources:
+        - /srv/docker/system/containers
+      read_only: true
+      docker_state: true
+
+  grants:
+    backup/restic:
+      - backup-src
+    monitoring/alloy:
+      - alloy-docker-state

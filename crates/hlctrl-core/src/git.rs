@@ -1367,7 +1367,7 @@ mod tests {
         init_repo(tmp.path());
         let t = tmp.path();
         std::fs::create_dir_all(t.join("nodes/charlie")).unwrap();
-        std::fs::write(t.join("nodes/charlie/policy.toml"), "a").unwrap();
+        std::fs::write(t.join("nodes/charlie/policy.yaml"), "a").unwrap();
         std::fs::write(t.join("gone.txt"), "x").unwrap();
         commit_all(t, "base");
         let repo = GitRepo::new(t);
@@ -1377,8 +1377,8 @@ mod tests {
         std::fs::remove_file(t.join("gone.txt")).unwrap();
         std::fs::create_dir_all(t.join("nodes/vega")).unwrap();
         std::fs::rename(
-            t.join("nodes/charlie/policy.toml"),
-            t.join("nodes/vega/policy.toml"),
+            t.join("nodes/charlie/policy.yaml"),
+            t.join("nodes/vega/policy.yaml"),
         )
         .unwrap();
         std::fs::write(t.join("two words.md"), "y").unwrap();
@@ -1393,8 +1393,8 @@ mod tests {
             [
                 "README.md",
                 "gone.txt",
-                "nodes/charlie/policy.toml",
-                "nodes/vega/policy.toml",
+                "nodes/charlie/policy.yaml",
+                "nodes/vega/policy.yaml",
                 "two words.md",
             ]
         );

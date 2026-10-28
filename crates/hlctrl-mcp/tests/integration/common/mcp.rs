@@ -148,7 +148,7 @@ impl McpServer {
     ///
     /// Environment:
     /// - `HL_CONFIG_REPO` → `config_root` (contains `inventory/nodes.yaml`; an
-    ///   empty `server.toml` is created if absent)
+    ///   empty `server.yaml` is created if absent)
     /// - `HL_STATE_REPO` → `<config_root>/.state`, which does not exist: the
     ///   suite writes no changelog (the server must not share one directory
     ///   between the two clones)
@@ -174,11 +174,11 @@ impl McpServer {
         let mcp_bin = std::env::var("HLCTRL_MCP_BIN")
             .unwrap_or_else(|_| env!("CARGO_BIN_EXE_hlctrl-mcp").to_owned());
 
-        // Provide `server.toml` so the suite runs on a loaded file rather than
+        // Provide `server.yaml` so the suite runs on a loaded file rather than
         // the absent-file defaults; an empty file is the default policy.
-        let server_config = config_root.join("server.toml");
+        let server_config = config_root.join("server.yaml");
         if !server_config.exists() {
-            fs::write(&server_config, "").expect("failed to write server.toml");
+            fs::write(&server_config, "").expect("failed to write server.yaml");
         }
 
         let mut child = Command::new(&mcp_bin)

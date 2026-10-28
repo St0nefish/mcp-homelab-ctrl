@@ -62,7 +62,7 @@ echo "smoke test ok: ${reported}"
 
 # The sample policy must pass the helper's own validation (the file is not root-owned
 # here, and this runner is not the node, hence the two flags).
-"${bin}" check-policy packaging/policy.example.toml --no-owner-check --no-host-check
+"${bin}" check-policy packaging/policy.example.yaml --no-owner-check --no-host-check
 
 mkdir -p "${out_dir}"
 install -m 0755 "${bin}" "${out_dir}/${name}"

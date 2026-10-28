@@ -34,8 +34,12 @@ usage: hlctrl-priv serve
        hlctrl-priv --version
        hlctrl-priv check-policy <path> [--no-owner-check] [--no-host-check]
 
-check-policy runs the helper's startup validation of the policy file at <path>:
-the file must be a regular file (no symlink), at most 1 MiB, not group- or
+check-policy runs the helper's startup validation of the policy file <path> names,
+picked as serve picks it: a <path> ending in /policy.yaml or /policy.toml names
+both siblings and the .yaml one is read if it exists, else the .toml one; any
+other <path> is read as is. The format is the file's extension: .yaml or .yml is
+YAML (no anchors or aliases), .toml is TOML (deprecated, read only when no .yaml
+exists). The file must be a regular file (no symlink), at most 1 MiB, not group- or
 other-writable and owned by root, and must parse and validate. It never looks at
 the directories above the file, /proc/sys/fs/protected_hardlinks or /run/hlctrl-priv;
 `serve` checks those. It also checks that peer_uid exists in /etc/passwd and that
@@ -44,18 +48,20 @@ every root is an existing directory reached without a symlink.
                     group/other-writable check still applies)
   --no-host-check   skip only the peer_uid-in-/etc/passwd check and the roots-exist
                     check; the file and policy validation still apply
-exit status: 0 valid, 1 refused (the typed error is printed), 2 usage
+exit status: 0 valid (the file read is printed), 1 refused (the typed error is
+printed), 2 usage
 
-serve reads the policy from /etc/hlctrl/policy.toml, or from the absolute path in
-HLCTRL_POLICY_PATH; every directory above that file must be root-owned and not
-group- or other-writable. When the policy does not load, serve answers only
-meta.hello and policy.sync, and only to root and the hlctrl account.
+serve reads the policy from /etc/hlctrl/policy.yaml, or from the absolute path in
+HLCTRL_POLICY_PATH, picking the file as check-policy does (policy.yaml over
+policy.toml); every directory above that file must be root-owned and not group-
+or other-writable. When the policy does not load, serve answers only meta.hello
+and policy.sync, and only to root and the hlctrl account.
 
 policy.sync creates the config clone itself when none exists and HLCTRL_CONFIG_URL
 names the repository (https://, ssh:// or file://): it clones shallow and sparse
 into HLCTRL_CONFIG_DIR (default /var/lib/hlctrl-config), which must hold the
-configured policy as <dir>/nodes/<host>/policy.toml. An existing clone is never
-touched.
+configured policy as <dir>/nodes/<host>/policy.yaml (or policy.toml). An existing
+clone is never touched.
 
 relay copies stdin/stdout to and from /run/hlctrl-priv.sock until the helper
 closes it. It takes no arguments and reads nothing from the environment.
@@ -108,8 +114,8 @@ fn check_policy(path: &str, flags: &[&str]) -> ExitCode {
     let mut config = LoadConfig::production();
     config.policy_path = path.to_string();
     match check(&config, opts) {
-        Ok(_) => {
-            println!("policy ok: {path}");
+        Ok(checked) => {
+            println!("policy ok: {}", checked.path);
             ExitCode::SUCCESS
         }
         Err(e) => {

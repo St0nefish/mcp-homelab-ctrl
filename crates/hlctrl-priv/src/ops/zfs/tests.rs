@@ -29,7 +29,7 @@ use crate::fsops::resolve::Roots;
 use crate::lock::{DatasetTopology, LockDirs, Locker};
 use crate::ops::{Runtime, RuntimePolicySource};
 use crate::path::DatasetName;
-use crate::policy::load::parse_policy;
+use crate::policy::load::parse_policy_toml;
 use crate::proto::ops::{Features, Platform};
 use crate::proto::wire::Request;
 use crate::server::{Dispatcher, NoLog, Server, StaticHost, peer_cred};
@@ -188,7 +188,7 @@ allow_datasets = ["tank/apps", "tank/data"]
 block_datasets = ["tank/data/blocked"]
 "#
         );
-        let policy = parse_policy(&toml).expect("fixture policy is valid");
+        let policy = parse_policy_toml(&toml).expect("fixture policy is valid");
         let roots = match Roots::open(&policy) {
             Ok(r) => r,
             Err((name, e)) => {

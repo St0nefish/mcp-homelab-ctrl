@@ -5,7 +5,7 @@
 //! The guest is provisioned by `integration/scripts/provision-helper.sh`; the
 //! roots, datasets and projects named here are the ones
 //! `integration/helper/guest-setup.sh` creates and
-//! `integration/helper/policy.toml` admits. Every result is checked against
+//! `integration/helper/policy.yaml` admits. Every result is checked against
 //! the guest itself (as root, over the login user's SSH), never only against
 //! what the helper reported.
 //!
@@ -66,7 +66,7 @@ async fn helper_hello_reports_the_guest() {
         "{h:?}"
     );
     assert!(info.skew.is_empty(), "same build, no skew: {:?}", info.skew);
-    let on_disk = guest_sha256("/etc/hlctrl/policy.toml");
+    let on_disk = guest_sha256("/etc/hlctrl/policy.yaml");
     assert_eq!(h.policy_digest, format!("sha256:{on_disk}"));
 }
 

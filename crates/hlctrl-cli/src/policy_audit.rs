@@ -1040,7 +1040,7 @@ pub fn exit_code(outcomes: &[NodeOutcome]) -> i32 {
 mod tests {
     use super::*;
     use hlctrl_core::priv_client::testing::FakeHelper;
-    use hlctrl_priv::policy::load::parse_policy;
+    use hlctrl_priv::policy::load::parse_policy_toml;
     use hlctrl_priv::proto::docker_ops::{
         ConfigReport, DiscoverResult, DiscoveredProject, ProjectSource,
     };
@@ -1156,7 +1156,7 @@ mod tests {
 
     fn parse(a: &NodeAudit) -> hlctrl_priv::policy::Policy {
         let text = format!("version = 1\npeer_uid = 1000\n\n{}", render_toml(a));
-        parse_policy(&text).unwrap_or_else(|e| panic!("draft does not parse: {e}\n{text}"))
+        parse_policy_toml(&text).unwrap_or_else(|e| panic!("draft does not parse: {e}\n{text}"))
     }
 
     #[tokio::test]

@@ -19,16 +19,16 @@
       - hlctrl_priv_version is defined
       - hlctrl_priv_sha256 is defined
       - hlctrl_priv_uid is defined
-      - hlctrl_priv_config_repo_url | length > 0 or hlctrl_priv_policy_toml is defined
+      - hlctrl_priv_config_repo_url | length > 0 or hlctrl_priv_policy is defined
       - hlctrl_priv_config_repo_url | length > 0
-        or hlctrl_priv_policy_toml is search('(?m)^peer_uid\s*=\s*' ~ hlctrl_priv_uid ~ '\s*$')
+        or hlctrl_priv_policy is search('(?m)^peer_uid\s*[=:]\s*' ~ hlctrl_priv_uid ~ '\s*$')
       - hlctrl_priv_allowed_sources is defined
       - hlctrl_priv_allowed_sources is not string
       - hlctrl_priv_allowed_sources | length > 0
       - hlctrl_priv_allowed_sources | reject('match', '^[0-9A-Fa-f.:/]+\Z') | list | length == 0
     fail_msg: >-
       hlctrl_priv_version, hlctrl_priv_sha256, hlctrl_priv_uid and
-      hlctrl_priv_allowed_sources are required, and hlctrl_priv_policy_toml unless
+      hlctrl_priv_allowed_sources are required, and hlctrl_priv_policy unless
       hlctrl_priv_config_repo_url is set; the policy text must set peer_uid to
       hlctrl_priv_uid, and hlctrl_priv_allowed_sources must be a non-empty list of
       addresses or CIDR ranges.
@@ -108,8 +108,8 @@
 
     - name: Install the policy
       ansible.builtin.template:
-        src: policy.toml.j2
-        dest: /etc/hlctrl/policy.toml
+        src: policy.yaml.j2
+        dest: /etc/hlctrl/policy.yaml
         owner: root
         group: root
         mode: "0444"
@@ -221,6 +221,14 @@
         path: "{{ hlctrl_priv_policy_path }}"
       register: hlctrl_priv_config_policy
 
+    # A node whose config repo still holds policy.toml (deprecated, read when no .yaml
+    # exists) is validated through the configured path, which check-policy resolves to its
+    # sibling itself; the peer_uid check reads whichever of the two the helper will read.
+    - name: Look up the node's deprecated TOML policy in the clone
+      ansible.builtin.stat:
+        path: "{{ hlctrl_priv_policy_path | regex_replace('[.]yaml$', '.toml') }}"
+      register: hlctrl_priv_config_policy_toml
+
     # In check mode on a first run the clone is not made, so there is nothing to check.
     - name: Validate the node's policy
       ansible.builtin.command: "{{ hlctrl_priv_binary_path }} check-policy {{ hlctrl_priv_policy_path }}"
@@ -230,7 +238,10 @@
 
     - name: Read the node's policy
       ansible.builtin.slurp:
-        src: "{{ hlctrl_priv_policy_path }}"
+        src: >-
+          {{ hlctrl_priv_policy_path
+             if hlctrl_priv_config_policy.stat.exists or not hlctrl_priv_config_policy_toml.stat.exists
+             else hlctrl_priv_policy_path | regex_replace('[.]yaml$', '.toml') }}
       register: hlctrl_priv_config_policy_text
       when: not ansible_check_mode or hlctrl_priv_config_policy.stat.exists
 
@@ -238,8 +249,8 @@
       ansible.builtin.assert:
         that:
           - hlctrl_priv_config_policy_text.content | b64decode
-            is search('(?m)^peer_uid\s*=\s*' ~ hlctrl_priv_uid ~ '\s*$')
-        fail_msg: "{{ hlctrl_priv_policy_path }} must set peer_uid = {{ hlctrl_priv_uid }}."
+            is search('(?m)^peer_uid\s*[=:]\s*' ~ hlctrl_priv_uid ~ '\s*$')
+        fail_msg: "{{ hlctrl_priv_policy_path }} must set peer_uid to {{ hlctrl_priv_uid }}."
       when: not ansible_check_mode or hlctrl_priv_config_policy.stat.exists
 
 - name: Install the systemd units

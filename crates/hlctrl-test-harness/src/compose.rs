@@ -18,7 +18,7 @@
 //! # Projects root
 //!
 //! Tests write to `TEST_DOCKER_ROOT = /srv/hlctrl-compose-itest`, the `itest`
-//! root of the node helper's policy (`integration/helper/policy.toml`,
+//! root of the node helper's policy (`integration/helper/policy.yaml`,
 //! `projects = true`).  Projects are directories directly inside it, which is
 //! where the helper discovers them; the login user owns the root, so setup and
 //! teardown here are plain SSH without `sudo`.

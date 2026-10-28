@@ -34,8 +34,8 @@ shell-based `homelab-admin` repo.
   digests; `PrivClient` refuses those ops until the helper is updated with
   `packaging/ansible/update-binary.sh`).
   The CLI owns two clones under `$XDG_DATA_HOME/hlctrl/`: `homelab-ctrl-config`
-  (`HL_CONFIG_REPO`, `HL_CONFIG_URL`, `HL_CONFIG_SYNC`: inventory, `server.toml`,
-  `nodes/<host>/policy.toml`; read-only to every tool, written only by the
+  (`HL_CONFIG_REPO`, `HL_CONFIG_URL`, `HL_CONFIG_SYNC`: inventory, `server.yaml`,
+  `nodes/<host>/policy.yaml`; read-only to every tool, written only by the
   human admin) and `homelab-state` (`HL_STATE_REPO`, `HL_STATE_URL`,
   `HL_STATE_SYNC`: the changelog). `*_SYNC=auto|off`, unset = sync only when
   the matching `*_REPO` is unset. It clones/pulls config then state before each
@@ -51,10 +51,10 @@ shell-based `homelab-admin` repo.
   one choke point (`authz`, `ops`, `grants`), with per-grant approval flags and
   an audit log. A new grantable tool needs an `ops::TOOL_OPS` entry and an
   `Authorized` witness from `HomelabServer::authorize` before it acts. Its policy
-  is `server.toml` in the config clone, which it holds read-only
+  is `server.yaml` in the config clone, which it holds read-only
   (`hlctrl_core::git::ReadOnlyClone`, no write credential). The Gitea webhook
   serves both repos, each with its own secret: a config-repo push is applied
-  change-aware (`server.toml` reload, `nodes/<host>/**` -> helper
+  change-aware (`server.yaml` reload, `nodes/<host>/**` -> helper
   `policy.sync`); a state-repo push only pulls the state clone.
 - `archive/hlctrl-deploy` — archived: the former deploy/lifecycle tooling. Not a
   workspace member; not built, tested or released. See
@@ -68,7 +68,7 @@ shell-based `homelab-admin` repo.
   Ubuntu guest with Docker, ZFS, btrfs), for the VM suites of the node helper and
   the other crates. `integration/scripts/provision-helper.sh` installs the static
   helper, the `packaging/` units and sshd block, the suite policy
-  (`integration/helper/policy.toml`) and fixtures in the guest; the helper suite
+  (`integration/helper/policy.yaml`) and fixtures in the guest; the helper suite
   itself is `crates/hlctrl-core/tests/integration/helper_*.rs`. See
   `integration/README.md` for the full boot/test/teardown sequence and config
   reference.

@@ -90,12 +90,12 @@ short-lived candidate copies, which is why it stays root-only. No policy root ma
 
 ### 2.4 The policy file
 
-`/etc/hlctrl/policy.toml`: written by the NixOS module (`services.hlctrl-priv.policy`) or the
-Ansible role (`hlctrl_priv_policy_toml`), never by the helper. It must be a regular file
+`/etc/hlctrl/policy.yaml` (YAML, no anchors or aliases; the deprecated `/etc/hlctrl/policy.toml` is read only when no `policy.yaml` exists, and the format is the extension's, never sniffed): written by the NixOS module (`services.hlctrl-priv.policy`) or the
+Ansible role (`hlctrl_priv_policy`), never by the helper. It must be a regular file
 (not a symlink) owned by root, not group- or other-writable, at most 1 MiB, in directories
 (`/etc/hlctrl`, `/etc`) that are root-owned, not group/other-writable and not symlinks. Both
-packagings install it root-owned, mode 0444. Its schema (roots, `[fs]` allow and block
-lists, redact rules, `[bind]` profiles and grants, `peer_uid`, `exec_into_privileged`) and the
+packagings install it root-owned, mode 0444. Its schema (roots, `fs` allow and block
+lists, redact rules, `bind` profiles and grants, `peer_uid`, `exec_into_privileged`) and the
 rules each field must satisfy are in `node-privileged-helper.md`. Each helper process loads
 and validates the file when it starts; an edit applies to the next connection.
 
@@ -115,7 +115,7 @@ other peer with `unauthorized`, when:
 running node (the packagings use it at build and install time, with `--no-owner-check`).
 
 **Clone mode.** With the Ansible role's `hlctrl_priv_config_repo_url`, the file is
-`<hlctrl_priv_config_dir>/nodes/<host>/policy.toml` (default directory
+`<hlctrl_priv_config_dir>/nodes/<host>/policy.yaml` (default directory
 `/var/lib/hlctrl-config`) in a root-owned clone of the config repo `homelab-ctrl-config`,
 named by `HLCTRL_POLICY_PATH`. The clone is shallow (cloned with `--depth 1`, then holding
 the commits fetched since) and sparse (that directory only), so the node never holds the
@@ -140,7 +140,7 @@ file and credential helper: `git clone --depth 1 --filter=blob:none --sparse` an
 `sparse-checkout set --no-cone /nodes/<host>/` in a sibling `<dir>.bootstrap`, `fchmod`
 0755, then a no-replace rename onto the clone directory; the sync continues in it. The
 directory is `HLCTRL_CONFIG_DIR` (default `/var/lib/hlctrl-config`); `<host>` is read from
-`HLCTRL_POLICY_PATH`, which must be `<dir>/nodes/<host>/policy.toml`. The directory above
+`HLCTRL_POLICY_PATH`, which must be `<dir>/nodes/<host>/policy.yaml`. The directory above
 the clone must be root-owned and not group- or other-writable, and an exclusive `flock` on
 it serialises bootstraps. The helper removes nothing but an empty directory: a clone
 directory or `<dir>.bootstrap` holding anything else is refused (`denied`, rule
@@ -410,5 +410,5 @@ refused op does not affect the exit status. Whether a listed op succeeds on the 
 checked. The Ansible role asserts the sshd keywords with
 `sshd -T` at install time.
 
-`hlctrl policy audit` drafts the `[bind]` section of a node's policy from what its projects
+`hlctrl policy audit` drafts the `bind` section of a node's policy from what its projects
 mount; see `TOOLS.md` and `node-privileged-helper.md`.

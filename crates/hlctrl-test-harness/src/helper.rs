@@ -21,7 +21,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use crate::ssh::{self, SshOutput};
 use crate::vm::{VmNode, vm_node};
 
-/// The policy's `peer_uid` (`integration/helper/policy.toml`).
+/// The policy's `peer_uid` (`integration/helper/policy.yaml`).
 pub const HLCTRL_UID: u32 = 970;
 
 /// The account the helper suites connect as: `VM_HELPER_USER`, default

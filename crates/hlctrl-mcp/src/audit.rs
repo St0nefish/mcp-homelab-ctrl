@@ -1225,7 +1225,7 @@ mod tests {
             "server_config",
             json!({"kind": "server_config", "delivery": "d-1"}),
             false,
-            Some("invalid server.toml: expected `]`".into()),
+            Some("invalid server.yaml: did not find expected key".into()),
         );
         log.record_all(vec![ok.clone(), failed.clone()])
             .await

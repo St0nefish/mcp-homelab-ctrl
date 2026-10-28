@@ -8,7 +8,7 @@
 //! # Seams for later segments
 //!
 //! - [`PolicySource`] / [`PeerPolicy`] — S2 loads and validates
-//!   `/etc/hlctrl/policy.toml` (§5) behind these. The bin uses
+//!   `/etc/hlctrl/policy.yaml` (§5) behind these. The bin uses
 //!   [`UnimplementedPolicySource`] until then, which fails closed.
 //! - [`HostFacts`] — the platform and the feature set `meta.hello` reports.
 //!   [`ProbedHost`] detects the platform and reports the features of the

@@ -1,7 +1,7 @@
 //! Node policy (§5): the file's shape, its validation, and (with the `server`
 //! feature) its loading with the §5.4 startup refusals.
 //!
-//! - [`schema`] — the serde types of `/etc/hlctrl/policy.toml`, also the wire
+//! - [`schema`] — the serde types of `/etc/hlctrl/policy.yaml`, also the wire
 //!   shape of `meta.policy_get`.
 //! - [`Policy`] — a validated policy: every §5.2 rule that needs no I/O
 //!   (names, normalized paths, forbidden and overlapping roots, patterns in
@@ -219,7 +219,7 @@ pub fn is_docker_state_path(path: &NormPath) -> bool {
     seen
 }
 
-/// The `[bind]` section, validated (§10.3). Enforcement is the compose
+/// The `bind` section, validated (§10.3). Enforcement is the compose
 /// segment's; this is the parsed, checked form it reads.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Bind {
@@ -605,7 +605,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::guard::{Operation, Target};
 
-    /// A policy from JSON (the same serde shape as the TOML; `toml` is a
+    /// A policy from JSON (the same serde shape as the YAML; `serde_yaml_ng` is a
     /// server-only dependency).
     pub(crate) fn policy(v: serde_json::Value) -> Result<Policy, PolicyError> {
         let file: PolicyFile = serde_json::from_value(v).expect("shape");

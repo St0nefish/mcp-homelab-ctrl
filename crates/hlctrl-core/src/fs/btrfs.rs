@@ -53,7 +53,7 @@ impl BtrfsManager {
     ///
     /// Without one, the default is default-deny: nothing is allow-listed, so
     /// every mutating operation is refused. The allow/block entries come from
-    /// the node policy's `fs` table (`/etc/hlctrl/policy.toml`).
+    /// the node policy's `fs` table (`/etc/hlctrl/policy.yaml`).
     #[must_use]
     pub fn with_guard(mut self, guard: PathGuard) -> Self {
         self.guard = guard;

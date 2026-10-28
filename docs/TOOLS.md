@@ -209,8 +209,8 @@ prompts to operators (§Prompts).
     `invalid_input` — despite nothing having executed remotely.
   - `denied` (+`rule`, `data` when the node's helper refused) — the path
     guard refused the target: it is outside the node's `docker_root`, a
-    secret path, or something the `[fs]` table of the node's policy
-    (`/etc/hlctrl/policy.toml`) blocks. `message` carries the guard's own
+    secret path, or something the `fs` mapping of the node's policy
+    (`/etc/hlctrl/policy.yaml`) blocks. `message` carries the guard's own
     reason; a helper refusal also names its `rule` (e.g. `block_paths`,
     `allow_paths`, `symlink`) and its `data` (e.g. `target`). A mutation of
     a path no `allow_paths` entry allows is refused this way too — writes are
@@ -301,7 +301,7 @@ prompts to operators (§Prompts).
     `command_failed` (`data.program`, `data.exit_code`) and `protocol`.
   - `input_stream` (+`node`) — reading the local source of content being
     sent to the node's privileged helper failed; the call was abandoned.
-  - `node_policy` (+`node`) — the node policy (`/etc/hlctrl/policy.toml`)
+  - `node_policy` (+`node`) — the node policy (`/etc/hlctrl/policy.yaml`)
     that `node`'s helper reported does not validate on the controller. The
     policy is where the controller's path guard and the node's roots come
     from, so no path or dataset operation on that node can proceed.
@@ -444,7 +444,7 @@ Static inventory from `nodes.yaml`. No node access required (pure data).
   relay.
 - A node's filesystem policy (allow and block lists, redaction rules) is not
   part of the inventory: it lives on the node, in the helper's
-  `/etc/hlctrl/policy.toml`, and no node row carries it.
+  `/etc/hlctrl/policy.yaml`, and no node row carries it.
 
 ### `homelab_logs`
 
@@ -610,7 +610,7 @@ List a service's directory under the node's `docker_root`.
   `owner`/`group` are the numeric id when the node has no name for it.
   `truncated` is present, `true`, only when the node's helper stopped at its
   entry limit and the listing is incomplete.
-- An entry matching a node policy `[[fs.redact]]` rule reports `"size": null` and
+- An entry matching a node policy `fs.redact` rule reports `"size": null` and
   `"redacted": true` (the real length would be a secret-length oracle); the file
   is served masked by `homelab_file_read`. `redacted` is omitted otherwise.
 - Entries the guard or the secret floor denies are **hidden and counted**, never
@@ -645,7 +645,7 @@ Read one file under a service's directory.
 - Refuses a file over the 1 MiB cap as `helper` with `kind: limit_exceeded`
   (the helper stops at the cap), and one that is not valid UTF-8 or contains
   NUL bytes as `invalid_input`.
-- **Redacted files.** A file matching a node policy `[[fs.redact]]` rule is
+- **Redacted files.** A file matching a node policy `fs.redact` rule is
   served with every secret value replaced by `<redacted>` (a block scalar
   collapses to `key: <redacted>`); extractors run on the masked text.
   `sha256` is **not** the file's hash but an opaque freshness token (HMAC of
@@ -1333,7 +1333,7 @@ or state rows reach the caller.
 
   In the preflight, a destroy the path guard would refuse is a `guard_denied`
   blocker, not an error: the mutation of a dataset that no `allow_datasets`
-  entry of the node policy's `[fs]` table covers is denied by default.
+  entry of the node policy's `fs` mapping covers is denied by default.
 - **Errors:** `invalid_input` (a bad `dataset` or `node`, as above; a node that
   is disabled or not ZFS-backed), `unknown_node` (`node` is not in the
   inventory), `not_found` (the dataset does not exist, or no node — the named
@@ -2091,7 +2091,7 @@ emitted.
   body. A failed destroy writes no entry. A changelog failure does **not** fail
   the destroy (it already happened) — it is reported in the `changelog` field of
   the result.
-- **Guard:** the node policy's `[fs]` table must let the caller name the
+- **Guard:** the node policy's `fs` mapping must let the caller name the
   dataset and allow `Destroy` on it and on every descendant. Mutations are
   default-deny, so a node needs an `allow_datasets` entry covering the target; an entry admits the
   dataset it names and everything under it (e.g. `bulk/backup/syncoid` for a
@@ -2854,11 +2854,13 @@ operation-key table of §Routes and principals. Defaults:
   through this file — see the Conventions section and DESIGN.md.
 - **Every operation is gateable, reads included**, except
   `homelab_dataset_destroy_preflight`, which is read-only and ungated. The
-  table above is the default, not the boundary: `server.toml` in the
+  table above is the default, not the boundary: `server.yaml` in the
   config clone can set `require_reason` on any op, including `file.read`.
-- **`server.toml`** (at the root of `homelab-ctrl-config`) is TOML with the
-  tables `default`, `ops.<op>` and `projects.<project>` (with `default` and
-  `ops`), as resolved below. It is read at startup and again after every
+- **`server.yaml`** (at the root of `homelab-ctrl-config`) is YAML (no anchors
+  or aliases) with the mappings `default`, `ops` (keyed by op) and `projects`
+  (keyed by project, each with `default` and `ops`), as resolved below. A
+  `server.toml` (TOML, same keys) is read only when no `server.yaml` exists;
+  it is deprecated, and the format is the extension's, never sniffed. It is read at startup and again after every
   config-repo push whose file digest
   (sha256) differs from the last successful load: the new file is parsed and
   validated first and only then swapped in, so an invalid file keeps the
@@ -2867,8 +2869,8 @@ operation-key table of §Routes and principals. Defaults:
   that is unreadable or does not parse at startup stops the server. Absence
   means the same on a running server and after a restart: once a file has
   been loaded, its policy stays in force until a file that parses replaces
-  it. Every successful load copies the file to `server.toml.last-good` in
-  `HOMELAB_MCP_STATE_DIR`; a start that finds the file absent loads that copy
+  it. Every successful load copies the file to `server.yaml.last-good` (`server.toml.last-good` for a
+  `server.toml`) in `HOMELAB_MCP_STATE_DIR`, replacing the other's copy; a start that finds the file absent loads that copy
   (logged at `error`; `/healthz` `checks.server_config` is `last_good` and
   `status` is `degraded`), and a reload that finds it absent keeps the policy
   in force and fails with `absent`. Only when no file was ever loaded (no
@@ -2881,21 +2883,24 @@ operation-key table of §Routes and principals. Defaults:
   (or `_FILE`) is not read: set while the defaults would be in force, it stops
   the server; otherwise it is logged at `error`. Settings
   that need a restart are not in this file: authentication, the bind address,
-  OAuth and secrets stay environment-only. Op keys contain a `.` and are
-  quoted:
+  OAuth and secrets stay environment-only.
 
-  ```toml
-  [default]
-  require_reason = false
+  ```yaml
+  default:
+    require_reason: false
 
-  [ops."file.read"]
-  require_reason = true
+  ops:
+    file.read:
+      require_reason: true
 
-  [projects.hlctrl-mcp.default]
-  require_reason = true
-
-  [projects.jellyfin.ops."compose.restart"]
-  require_reason = true
+  projects:
+    hlctrl-mcp:
+      default:
+        require_reason: true
+    jellyfin:
+      ops:
+        compose.restart:
+          require_reason: true
   ```
 
 - **Per-project overrides.** Resolution walks
@@ -3030,8 +3035,8 @@ configured host only; a request times out after 20 s (5 s to connect).
 ### Config repo and state repo
 
 The server holds two clones (DESIGN.md §11): the **config repo**
-`homelab-ctrl-config` (`inventory/nodes.yaml`, `server.toml`,
-`nodes/<host>/policy.toml`), read-only — the server holds no credential that
+`homelab-ctrl-config` (`inventory/nodes.yaml`, `server.yaml`,
+`nodes/<host>/policy.yaml`), read-only — the server holds no credential that
 can write it — and applied on a push; and the **state repo** `homelab-state`
 (the changelog, `changes/`), which the changelog tools push to and which a push
 only pulls. Environment variables read once at startup
@@ -3072,7 +3077,7 @@ handled in the background: a config-repo push is applied (§Health,
   `main()`). The server keeps one SQLite database there, `hlctrl-mcp.sqlite3`
   (`crates/hlctrl-mcp/src/store.rs`), with tables for grants, the status
   reports grants make, and the audit log, and the last-good copy of
-  `server.toml`, `server.toml.last-good` (§Per-operation policy). The
+  `server.yaml` (`server.toml` while that is the policy), the last-good copy `server.yaml.last-good` or `server.toml.last-good` (§Per-operation policy). The
   directory is created mode 0700
   when absent; the schema (version 1, tracked in `PRAGMA user_version`) is
   created on first open, and a database whose schema is newer than the
@@ -3645,7 +3650,7 @@ the status code. Any other method gets axum's 405. Body:
   ```
 
   `actions` is the pull, then a `server_config` step when
-  `server.toml` was reloaded or failed to reload and an `inventory`
+  `server.yaml` was reloaded or failed to reload and an `inventory`
   step when the inventory fails to load (both checked after every pull; an
   unchanged config or a loading inventory leaves no step), then the node
   actions. A webhook contacts only the nodes whose own
@@ -3688,7 +3693,7 @@ the status code. Any other method gets axum's 405. Body:
   unauthenticated); it is in the audit log (system principal) and the server
   log. A failed apply does not change `status`.
 - **`checks.server_config`** is where the policy in force came from: `file`
-  (`server.toml`, as last loaded), `last_good` (the file was absent at
+  (`server.yaml`, as last loaded), `last_good` (the file was absent at
   startup and its last-good copy is in force), or `defaults` (no file was
   ever loaded). See §Per-operation policy.
 - **`sha`** is `HLCTRL_MCP_GIT_SHA`, read from the environment at startup. The

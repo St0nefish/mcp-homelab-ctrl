@@ -129,7 +129,7 @@ On every managed node:
   key is restricted with `restrict,from="<controller ranges>"`.
 - **Peer check.** The helper accepts a connection only from `peer_uid` (the
   `hlctrl` uid, declared in the policy) or root, read with `SO_PEERCRED`.
-- **Node policy** is `/etc/hlctrl/policy.toml`, written by the NixOS module or
+- **Node policy** is `/etc/hlctrl/policy.yaml`, written by the NixOS module or
   the Ansible role, root-owned, and not writable through the helper. It declares
   the roots the helper may touch, the path and dataset allow/block lists, the
   redaction rules, the compose bind policy (`[bind]`: allowed subtrees,
@@ -291,7 +291,7 @@ What the container holds (the standing credentials of §6.5):
   the CLI's `infra-issue-file` / `infra-issue-search` read the same variables);
 - **policy:** the per-op `require_reason` table has built-in defaults
   (`crates/hlctrl-mcp/src/policy.rs`) but is operator-configurable via
-  `server.toml` in the config clone, with global and per-project
+  `server.yaml` in the config clone, with global and per-project
   overrides, validated and swapped at run time on a push (below); every write tool, including `homelab_compose` and
   `homelab_changelog_add`, resolves its gate through this policy engine.
   Approval (whether a write prompts the human before it runs) is a separate,
@@ -308,7 +308,7 @@ What the container holds (the standing credentials of §6.5):
 No NFS mounts, no docker contexts, no socket bind — just SSH out as `hlctrl`.
 
 The container holds two local clones (§11): the config clone (`config_root`:
-inventory, `server.toml`, node policy) and the state clone (`state_root`: the
+inventory, `server.yaml`, node policy) and the state clone (`state_root`: the
 changelog). Both are kept current by one Gitea push-webhook route, `POST
 /webhook/gitea`, with a hook per repository. It verifies the
 `X-Gitea-Signature` HMAC under the secret of the repository the payload's
@@ -333,7 +333,7 @@ The changed paths of a config push are routed to nodes only: `nodes/<host>/**` i
 `policy.sync` on that host's helper (the host is resolved against the
 inventory); every other path asks for nothing. After every successful pull,
 whatever changed, the server checks two things of its own: the sha256 of
-`server.toml` against that of the last successful load (when it
+`server.yaml` against that of the last successful load (when it
 differs the file is parsed and validated, then the live policy swapped; an
 invalid file keeps the previous policy and is reported as a failed
 `server_config` step, again after every later push until it is fixed), and
@@ -344,10 +344,10 @@ helper node is reconciled as at startup (digest compare, sync where they
 differ). A config clone that is absent, or a pull that fails, applies nothing:
 the apply stops at its failed `pull` step and the policy in force stays.
 
-A missing `server.toml` means the same on a running server and after a
+A missing `server.yaml` means the same on a running server and after a
 restart: once a file has been loaded, its policy stays in force until a file
 that parses replaces it. Every successful load copies the file to
-`server.toml.last-good` in `HOMELAB_MCP_STATE_DIR`; a start that finds the
+`server.yaml.last-good` (`server.toml.last-good` for the deprecated `server.toml`, read only when no `server.yaml` exists) in `HOMELAB_MCP_STATE_DIR`; a start that finds the
 file absent loads that copy (and `/healthz` reports `server_config:
 last_good`, degraded), and a pull that finds it absent keeps the policy in
 memory and reports a failed `server_config` step (`absent`). The built-in
@@ -357,7 +357,7 @@ state directory there is no copy, so a restart with the file absent starts on
 the defaults. Nothing here touches grants or authorization: the file governs
 `require_reason` only.
 
-The server's own reads of the clones (the inventory, `server.toml`, the changelog)
+The server's own reads of the clones (the inventory, `server.yaml`, the changelog)
 happen under that lock; the node syncs run after it is released, since
 `policy.sync` reads nothing of the server's clone and a slow node would
 otherwise stall every tool that reads it. A node that is disabled or has no
@@ -375,11 +375,11 @@ the last apply and, separately, the last state pull
 (`crates/hlctrl-mcp/src/propagate.rs`). The server also pulls the state clone
 and then reconciles at startup (in the background), so a push whose webhook was
 missed while it was down converges then: it first runs the apply's pull of the
-config clone and its two checks (`server.toml`, the inventory), then, for every enabled helper
+config clone and its two checks (`server.yaml`, the inventory), then, for every enabled helper
 node, compares the policy digest the helper reports (`meta.hello`'s
 `policy_digest`, the same `sha256:<hex>` as `meta.policy_get`, and answered by
 a helper whose policy does not load) with the sha256 of
-`nodes/<host>/policy.toml` in the config clone, and runs `policy.sync` on a
+`nodes/<host>/policy.yaml` in the config clone, and runs `policy.sync` on a
 mismatch; a node without that file is a failed step. A failed pull still
 reconciles, against the clone as it is. The startup reconcile is kept as the
 last apply (delivery `startup`). A webhook contacts only the nodes whose own
@@ -1101,7 +1101,7 @@ Scoped to `homelab-ctrl`. (Dev-host/transport decisions live in the `devbox` doc
 | Code structure | `hlctrl-core` lib → `hlctrl-compose` engine → `hlctrl-tui` → `hlctrl-cli` binary; separate `hlctrl-mcp` binary. A binary never shells out to another, and the server is its own entrypoint so it cannot start by accident from the CLI. |
 | Node access | A root helper serving a closed set of typed ops, reached through a forced-command relay: the boundary is the op set, not a shell, so a mistake lands on a typed refusal. |
 | Transport | Session channels over one pooled SSH master, running the relay; no forwarding of any kind, so the key reaches no other socket on the node. |
-| Node policy | On the node (`/etc/hlctrl/policy.toml`), written by Nix/Ansible; the controller reads a validated copy for early errors and redaction. The helper is authoritative. |
+| Node policy | On the node (`/etc/hlctrl/policy.yaml`), written by Nix/Ansible; the controller reads a validated copy for early errors and redaction. The helper is authoritative. |
 | Locks | `flock` held by the helper process; released by the kernel on exit, so there is no TTL or reclaim. |
 | Compose engine home | Dedicated `hlctrl-compose` crate over `hlctrl-core`, so the core shared by the MCP stays small. |
 | Compose dispatch | One `compose.run` helper call per target; no docker contexts or bind mounts. |
@@ -1134,8 +1134,8 @@ The MCP server and the CLI are backed by two git repos, neither used directly:
 - **`homelab-ctrl-config`** (the **config repo**) — everything that defines what
   the server and the nodes do. Only the human admin writes it; the server, the
   CLI and the nodes hold read-only clones. At its root:
-  - **`server.toml`** — the server's policy (TOOLS.md §Configuration).
-  - **`nodes/<host>/policy.toml`** — each node helper's policy, delivered to the
+  - **`server.yaml`** — the server's policy (TOOLS.md §Configuration).
+  - **`nodes/<host>/policy.yaml`** — each node helper's policy, delivered to the
     node by `policy.sync` (§3.1).
   - **`inventory/nodes.yaml`** — read by `hlctrl-core` (`Config::inventory_path`).
   - **`hlctrl_key.pub`** and **`ansible/inventory/`** — the controller's public
@@ -1165,7 +1165,7 @@ Startup clones the config clone first, then the state clone. A failed clone
 stops the server; a non-empty directory that is not a clone is left alone and
 reported by `/healthz`; a missing clone whose URL is unset or blank is logged
 and the server starts without it (no config clone: nothing is applied and the
-last-good `server.toml` or the defaults are in force; no state clone: the
+last-good `server.yaml` or the defaults are in force; no state clone: the
 changelog is unavailable). For the server neither URL has a default. Each token
 is sent as an `Authorization: Basic` header through git's `GIT_CONFIG_COUNT`
 environment (`hlctrl_core::git::GitAuth`), so it is never in argv, a clone's

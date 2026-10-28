@@ -28,7 +28,7 @@ fn default_true() -> bool {
 // ---------------------------------------------------------------------------
 
 /// The redact rule and its inline-secrets switch: one definition, the node
-/// policy's (`[[fs.redact]]`, §5.2 of `docs/decisions/node-privileged-helper.md`).
+/// policy's (`fs.redact`, §5.2 of `docs/decisions/node-privileged-helper.md`).
 pub use hlctrl_priv::policy::schema::{InlineSecrets, RedactRule};
 
 /// A single node entry as stored in `nodes.yaml`.
@@ -181,9 +181,9 @@ impl<'de> Deserialize<'de> for NodeEntry {
             return Err(serde::de::Error::custom(format!(
                 "`fs_rules` is no longer read from nodes.yaml. To fix: (1) remove the \
                  `fs_rules` key from this node in nodes.yaml; (2) put its rules in \
-                 {NODE_POLICY_PATH} on the node itself, in the `[fs]` table \
+                 {NODE_POLICY_PATH} on the node itself, in the `fs:` mapping \
                  (`allow_paths`, `block_paths`, `allow_datasets`, `block_datasets`, \
-                 `[[fs.redact]]`). The controller reads them from the node's helper."
+                 `redact`). The controller reads them from the node's helper."
             )));
         }
         if let Some(key) = de.unknown.keys().find(|k| is_fs_rules_typo(k)) {
@@ -655,7 +655,7 @@ nodes:
             rendered.contains(&format!("in {NODE_POLICY_PATH} on the node itself")),
             "{rendered}"
         );
-        assert!(rendered.contains("`[fs]` table"), "{rendered}");
+        assert!(rendered.contains("`fs:` mapping"), "{rendered}");
     }
 
     /// The real `nodes.yaml` has no `fs_rules:` block; it keeps parsing.

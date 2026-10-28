@@ -642,9 +642,9 @@ the separation rests on operator discipline.
 Three layers decide whether a path or dataset may be touched. The helper is
 authoritative; the controller's copy is an early error only.
 
-1. **Node policy** (`/etc/hlctrl/policy.toml`, owned by root, written by Nix or
-   Ansible and unreachable from the helper's own roots): `roots`, the `[fs]`
-   allow/block lists for paths and datasets, `[[fs.redact]]`, and the `[bind]`
+1. **Node policy** (`/etc/hlctrl/policy.yaml`, owned by root, written by Nix or
+   Ansible and unreachable from the helper's own roots): `roots`, the `fs`
+   allow/block lists for paths and datasets, `fs.redact`, and the `bind`
    policy. The helper loads it per connection and refuses to serve on a bad
    file. The controller fetches it with `meta.policy_get` and builds its
    `PathGuard` from the `fs` table (`hlctrl_core::node_policy::NodePolicy`).
@@ -660,7 +660,7 @@ authoritative; the controller's copy is an early error only.
 A path is permitted only when it lies beneath a root, is allowed by
 `fs.allow_paths`, is not covered by `fs.block_paths`, and clears the floor.
 Reads and writes use the same rule: root ownership of a file does not stop a
-read, and a read of an unlisted path is refused. With no `[fs]` section nothing
+read, and a read of an unlisted path is refused. With no `fs` mapping nothing
 is readable or writable. Dataset operations use the dataset lists (§8.2).
 
 ### 8.2 Evaluation rules
@@ -715,7 +715,7 @@ implicitly.
 | `allow_literal` / `block_literal` | a **value** — a mountpoint, a dataset name | ordinary characters, matching only themselves |
 | `allow_pattern` / `block_pattern` | a **component-glob expression** — a policy file entry, the compiled-in table | wildcards: one whole component, and zero or more |
 
-Every entry in `policy.toml` is a pattern. A literal entry is split and
+Every entry in `policy.yaml` is a pattern. A literal entry is split and
 validated by the same `NormPath` / `DatasetName` parsers every *target* goes
 through. The split exists because the glob grammar has no escape for a literal
 `*`: a value routed through the pattern constructor, such as a mountpoint `/**`,
@@ -745,7 +745,7 @@ matches more only refuses more.
 - **A malformed entry is an error, never a dropped rule.** A dropped allow fails
   closed; a dropped block fails open and is noticed by nobody. An entry that
   parses but could never match (`block_datasets: ["tank/data@nightly"]`) is
-  refused for the same reason. `policy.toml` is parsed with
+  refused for the same reason. `policy.yaml` is parsed with
   `deny_unknown_fields` on every table, so a misspelled key fails the load.
 - **The root is not a rule target.** An entry of `/` would mean every path on
   the node; it is refused, and the refusal names narrowing as the remedy.
@@ -813,7 +813,7 @@ full bind check for the container-creating verbs (`up`, `rebuild`);
 `compose.config` runs the same steps and only reports. Any refusal is
 `bind_denied` with the full violation list, and compose is not run. The verb then
 runs on the same real files, under the same project lock. `hlctrl policy audit`
-reads the verdicts through `compose.config` and drafts a `[bind]` section.
+reads the verdicts through `compose.config` and drafts a `bind` mapping.
 
 The check collects every host path a container would receive (bind volumes,
 volume `driver_opts`, existing bind volumes, secret and config files, env and
@@ -850,7 +850,7 @@ journal, a docker-socket proxy. These are node-level settings rather than
 per-service grants, so a node's policy needs single-service exceptions only for
 the genuinely unusual:
 
-- `[bind] classes = [...]` enables compiled-in classes for every project:
+- `bind.classes` enables compiled-in classes for every project:
   `gpu` (the device nodes `/dev/dri/**`, `/dev/kfd` and the nvidia nodes),
   `host-metrics` (exactly `/proc`, `/sys`, `/sys/fs/cgroup`, `/run/udev`,
   `/etc/os-release`, `/etc/machine-id`, `/var/lib/node_exporter/textfile`, read-only) and
@@ -864,7 +864,7 @@ the genuinely unusual:
   mount is the docker socket — may mount the raw socket. One that forwards
   only reads needs no policy line; one that forwards writes (or whose tier
   cannot be read from its rendered environment and command) needs its
-  `project/service` in `[bind] write_proxies`. Every other service mounting
+  `project/service` in `bind.write_proxies`. Every other service mounting
   the socket needs a profile grant, as before.
 
 Classes and the proxy rule are allowances at rule 6: every refusal of rules 0
@@ -1204,13 +1204,13 @@ unless marked unverified.
 | Node helper (`hlctrl-priv`) | Done. Socket-activated root helper serving the `Method` enum (`crates/hlctrl-priv/src/proto/method.rs`): `meta`, `lock`, `path`, `dir`, `file`, `secret`, `zfs`, `btrfs`, `proc`, `nfsd`, `docker`, `compose`. Peer check on `SO_PEERCRED`; policy loaded per connection. |
 | Relay transport | Done. Forced-command `hlctrl-priv relay`, one SSH session channel per connection through a pooled session, no forwarding (`hlctrl_core::priv_client`, `ssh_pool`). |
 | Controller-side remote shell | None on the ctrl surface: no production code path calls `SshRunner::run_remote*` (only trait definitions and test mocks reference `RemoteCmd`). The trait keeps its `&RemoteCmd` signature, and `frag!` rejects `sudo`. |
-| Node policy | Done. `/etc/hlctrl/policy.toml` (`roots`, `fs`, `fs.redact`, `bind`, `exec_into_privileged`), fetched with `meta.policy_get`, controller `PathGuard` built from it (`hlctrl_core::node_policy`). `fs_rules` in `nodes.yaml` is no longer read. |
-| Policy propagation (`policy.sync` + reconcile) | In progress. The helper op `policy.sync` creates the node's shallow, sparse clone of the config repo when it is missing (given `HLCTRL_CONFIG_URL`), fetches it, validates the fetched node policy and only then updates the work tree; the server's change-aware webhook requests it for `nodes/<host>/**` pushes to the config repo (a push to the state repo only pulls the server's state clone) and reconciles node policy digests (`meta.hello`'s `policy_digest` against the file in the clone) at startup only; a webhook contacts just the nodes whose own `nodes/<host>/` changed plus those whose sync failed in the previous apply that reached its node phase (a failed diff reconciles every node); there is no reconcile on a node reconnect. `server.toml` is reloaded after any config-repo push that changes its digest; the server holds the config repo read-only (`ReadOnlyClone`, read-only token). Not yet verified against live nodes. |
+| Node policy | Done. `/etc/hlctrl/policy.yaml` (`roots`, `fs`, `fs.redact`, `bind`, `exec_into_privileged`), fetched with `meta.policy_get`, controller `PathGuard` built from it (`hlctrl_core::node_policy`). `fs_rules` in `nodes.yaml` is no longer read. |
+| Policy propagation (`policy.sync` + reconcile) | In progress. The helper op `policy.sync` creates the node's shallow, sparse clone of the config repo when it is missing (given `HLCTRL_CONFIG_URL`), fetches it, validates the fetched node policy and only then updates the work tree; the server's change-aware webhook requests it for `nodes/<host>/**` pushes to the config repo (a push to the state repo only pulls the server's state clone) and reconciles node policy digests (`meta.hello`'s `policy_digest` against the file in the clone) at startup only; a webhook contacts just the nodes whose own `nodes/<host>/` changed plus those whose sync failed in the previous apply that reached its node phase (a failed diff reconciles every node); there is no reconcile on a node reconnect. `server.yaml` is reloaded after any config-repo push that changes its digest; the server holds the config repo read-only (`ReadOnlyClone`, read-only token). Not yet verified against live nodes. |
 | Path guard | Done. Shared grammar and evaluation in `hlctrl_priv::guard`; helper policy is closed for paths, broad-read for datasets; compiled-in `ALWAYS_BLOCKED`. |
 | Path resolution | Done. `openat2` beneath root fds, no symlinks, no hardlink mutation, a clippy ban on path-taking `std::fs` calls. |
 | Secrets floor | Done. `crates/hlctrl-priv/src/floor.rs`; write-only `secrets/`; `secret.set`/`env_keys`/`env_set`; `homelab_secret_list` returns names, sizes, times and env key names, never content or a hash. |
 | By-reference secret write | Done. `homelab_secret_set` resolves `op://` with the `op` CLI under its own service-account token; plaintext only in a zeroizing buffer and the helper's stdin stream. |
-| Bind policy | Done. `compose::bind::check` with pre-check, profiles, grants, the `contains_secrets` and `docker_state` exceptions, node-level bind classes (`gpu`, `host-metrics`, `host-logs`) and vetted docker-socket proxies (`write_proxies` opt-in for the write tier); `hlctrl policy audit` drafts a `[bind]` from the verdicts, node-level settings first, and reports the exception counts. |
+| Bind policy | Done. `compose::bind::check` with pre-check, profiles, grants, the `contains_secrets` and `docker_state` exceptions, node-level bind classes (`gpu`, `host-metrics`, `host-logs`) and vetted docker-socket proxies (`write_proxies` opt-in for the write tier); `hlctrl policy audit` drafts a `bind` from the verdicts, node-level settings first, and reports the exception counts. |
 | Locks | Done. Helper `flock` keys, global order, `lock.session`, implied keys, destroy set, `lock.status`; the controller holds no lock of its own. |
 | Pre-operation snapshots | Done for the file tools and `homelab_secret_set` (`files::snapshot::capture_pre_write`): fail-closed, `Ok(None)` only when there is nothing to snapshot. Not taken for dataset operations, `homelab_compose`, `homelab_compose_down` or `homelab_compose_remove`. No `RecoveryProof` type exists. `fs-dredge` lives in a separate repo. |
 | Operation catalogue | Helper side: done, a closed enum with typed params and results. Tools are hand-written over the catalogue (§4.4); there is no generated surface and no `OpClass`/`DataFlow` type: the classes in §4.1 are documentation. `homelab_compose` resolves `service` through discovery and takes `operation` as an enum. |

@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::*;
 use crate::compose::hostfs::Canonical;
-use crate::policy::load::parse_policy;
+use crate::policy::load::{parse_policy, parse_policy_toml};
 
 /// A filesystem described by tables. Every path is absolute.
 #[derive(Default)]
@@ -159,7 +159,10 @@ web = ["host-metrics"]
 "web/agent" = ["docker-socket"]
 "web/kopia" = ["backup"]
 "#;
-    parse_policy(toml).expect("fixture policy").bind().clone()
+    parse_policy_toml(toml)
+        .expect("fixture policy")
+        .bind()
+        .clone()
 }
 
 struct Case {
@@ -1163,7 +1166,10 @@ sources = ["/var/run/docker.sock"]
 "web/agent" = ["docker-socket"]
 "web/granted-proxy" = ["docker-socket"]
 "#;
-    parse_policy(toml).expect("fixture policy").bind().clone()
+    parse_policy_toml(toml)
+        .expect("fixture policy")
+        .bind()
+        .clone()
 }
 
 /// `docker_state`: read-only image and container state, for the one
@@ -1193,7 +1199,7 @@ docker_state = true
 [bind.grants]
 "web/cadvisor" = ["docker-state"]
 "#;
-    let b = parse_policy(toml).expect("policy").bind().clone();
+    let b = parse_policy_toml(toml).expect("policy").bind().clone();
     let mut fs = fs();
     fs.untrusted.insert("/fast/docker/system/image/link");
     fs.trusted.insert(
@@ -1294,8 +1300,8 @@ docker_state = true
 /// The packaged example policy names every class and validates.
 #[test]
 fn the_example_policy_enables_every_class() {
-    let p = parse_policy(include_str!("../../../../../packaging/policy.example.toml"))
-        .expect("packaging/policy.example.toml");
+    let p = parse_policy(include_str!("../../../../../packaging/policy.example.yaml"))
+        .expect("packaging/policy.example.yaml");
     assert_eq!(p.bind().classes, BindClass::ALL);
     assert_eq!(p.bind().write_proxies.len(), 1);
 }

@@ -23,7 +23,7 @@ pub(crate) fn default_true() -> bool {
     true
 }
 
-/// `/etc/hlctrl/policy.toml`, parsed but not yet validated.
+/// `/etc/hlctrl/policy.yaml`, parsed but not yet validated.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
@@ -43,7 +43,7 @@ pub struct PolicyFile {
     pub bind: BindSection,
 }
 
-/// `[roots.<name>]`.
+/// `roots.<name>`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
@@ -56,7 +56,7 @@ pub struct RootEntry {
     pub projects: bool,
 }
 
-/// `[fs]`: today's `FsRules` shape. Absent or empty, nothing is readable or
+/// `fs`: today's `FsRules` shape. Absent or empty, nothing is readable or
 /// writable (§5.3).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
@@ -91,7 +91,7 @@ pub enum InlineSecrets {
     Deny,
 }
 
-/// One `[[fs.redact]]` entry: the same fields and semantics as today's
+/// One `fs.redact` entry: the same fields and semantics as today's
 /// `RedactRule`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
@@ -111,7 +111,7 @@ pub struct RedactRule {
     pub inline_secrets: InlineSecrets,
 }
 
-/// `[bind]` (§10.3). Absent, only project-local host paths are allowed.
+/// `bind` (§10.3). Absent, only project-local host paths are allowed.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
@@ -139,7 +139,7 @@ pub struct BindSection {
     pub write_proxies: Vec<GrantKey>,
 }
 
-/// `[bind.profiles.<name>]`.
+/// `bind.profiles.<name>`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
@@ -166,7 +166,7 @@ pub struct BindProfile {
     pub docker_state: bool,
 }
 
-/// A `[bind.grants]` key: a project, or a service of one.
+/// A `bind.grants` key: a project, or a service of one.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(try_from = "String", into = "String")]

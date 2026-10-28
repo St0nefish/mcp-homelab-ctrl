@@ -49,8 +49,8 @@
       nixosModules.hlctrl-priv = { config, lib, pkgs, ... }:
         let
           cfg = config.services.hlctrl-priv;
-          tomlFormat = pkgs.formats.toml { };
-          rendered = tomlFormat.generate "hlctrl-policy-unchecked.toml"
+          yamlFormat = pkgs.formats.yaml { };
+          rendered = yamlFormat.generate "hlctrl-policy-unchecked.yaml"
             (cfg.policy // { peer_uid = cfg.uid; });
           readUnit = name: builtins.readFile ./packaging/systemd/${name};
           tmpfilesRules = lib.filter (l: l != "")
@@ -120,10 +120,10 @@
             };
 
             policy = lib.mkOption {
-              type = lib.types.nullOr tomlFormat.type;
+              type = lib.types.nullOr yamlFormat.type;
               default = null;
               description = ''
-                The node policy, rendered to /etc/hlctrl/policy.toml (root-owned, 0444, a
+                The node policy, rendered to /etc/hlctrl/policy.yaml (root-owned, 0444, a
                 regular file). `peer_uid` is set from `uid`. Exactly one of `policy` and
                 `policyPath` must be set.
               '';
@@ -132,10 +132,10 @@
             policyPath = lib.mkOption {
               type = lib.types.nullOr lib.types.str;
               default = null;
-              example = "/var/lib/hlctrl-config/nodes/delta/policy.toml";
+              example = "/var/lib/hlctrl-config/nodes/delta/policy.yaml";
               description = ''
                 Absolute path of a policy file the helper reads at run time instead of
-                /etc/hlctrl/policy.toml, set as HLCTRL_POLICY_PATH on the service. Nothing
+                /etc/hlctrl/policy.yaml, set as HLCTRL_POLICY_PATH on the service. Nothing
                 is installed or validated at build time: the file and every directory
                 above it must be root-owned and not group- or other-writable, and the
                 file must carry `peer_uid` equal to `uid`. A string, so the file never
@@ -154,7 +154,7 @@
                 `nodes/<host>/`, root-owned) into `configDir`, using the git
                 credentials file /root/.config/git/credentials-hlctrl-config, which the
                 operator provisions (agenix and sops-nix symlinks are accepted).
-                `policyPath` must be `<configDir>/nodes/<host>/policy.toml`; the host is
+                `policyPath` must be `<configDir>/nodes/<host>/policy.yaml` (or the deprecated policy.toml); the host is
                 taken from it. An existing clone is never touched. Requires `policyPath`.
               '';
             };
@@ -229,9 +229,9 @@
                 # first clone, or an existing clone elsewhere, when it is not here.
                 assertion = cfg.configRepoUrl == null || cfg.policyPath == null
                   || builtins.match
-                    "${lib.escapeRegex (if cfg.configDir != null then cfg.configDir else "/var/lib/hlctrl-config")}/nodes/[A-Za-z0-9_-][A-Za-z0-9._-]*/policy[.]toml"
+                    "${lib.escapeRegex (if cfg.configDir != null then cfg.configDir else "/var/lib/hlctrl-config")}/nodes/[A-Za-z0-9_-][A-Za-z0-9._-]*/policy[.](yaml|toml)"
                     cfg.policyPath != null;
-                message = "services.hlctrl-priv.policyPath must be <configDir>/nodes/<host>/policy.toml (configDir defaults to /var/lib/hlctrl-config) when configRepoUrl is set.";
+                message = "services.hlctrl-priv.policyPath must be <configDir>/nodes/<host>/policy.yaml, or the deprecated policy.toml (configDir defaults to /var/lib/hlctrl-config) when configRepoUrl is set.";
               }
               {
                 assertion = (cfg.configRepoUrl == null && cfg.configDir == null)
@@ -262,10 +262,10 @@
             # policy.sync runs /run/current-system/sw/bin/git in the policyPath clone.
             environment.systemPackages = lib.optional (cfg.policyPath != null) pkgs.git;
 
-            environment.etc."hlctrl/policy.toml" = lib.mkIf (cfg.policy != null) {
+            environment.etc."hlctrl/policy.yaml" = lib.mkIf (cfg.policy != null) {
               # Built through the helper's own validator, so an invalid `policy` fails the
               # build. The sandbox has no node: the owner and host checks cannot apply.
-              source = pkgs.runCommand "hlctrl-policy.toml" { } ''
+              source = pkgs.runCommand "hlctrl-policy.yaml" { } ''
                 ${cfg.package}/bin/hlctrl-priv check-policy ${rendered} --no-owner-check --no-host-check
                 cp ${rendered} $out
               '';
@@ -293,7 +293,7 @@
         inherit hlctrl-priv;
         # The sample policy must pass the helper's own validation.
         policy-example = pkgs.runCommand "hlctrl-policy-example-check" { } ''
-          ${hlctrl-priv}/bin/hlctrl-priv check-policy ${./packaging/policy.example.toml} --no-owner-check --no-host-check
+          ${hlctrl-priv}/bin/hlctrl-priv check-policy ${./packaging/policy.example.yaml} --no-owner-check --no-host-check
           touch $out
         '';
         # Eval only: the module's two policy modes and their exclusivity. Nothing is built.
@@ -318,7 +318,7 @@
             failed = c: map (a: a.message) (lib.filter (a: !a.assertion) c.assertions);
             hasEnv = c: lib.hasInfix "HLCTRL_POLICY_PATH"
               c.systemd.units."hlctrl-priv@.service".text;
-            path = "/var/lib/hlctrl-config/nodes/test/policy.toml";
+            path = "/var/lib/hlctrl-config/nodes/test/policy.yaml";
             inline = eval { policy = { version = 1; }; };
             atPath = eval { policyPath = path; };
             url = "https://git.example.org/me/homelab-ctrl-config.git";
@@ -344,21 +344,23 @@
               "bootstrap: policyPath outside configDir: refused" =
                 failed (eval { policyPath = path; configRepoUrl = url; configDir = "/srv/cfg"; }) != [ ];
               "bootstrap: policyPath not under nodes/<host>: refused" =
-                failed (eval { policyPath = "/var/lib/hlctrl-config/policy.toml"; configRepoUrl = url; }) != [ ];
+                failed (eval { policyPath = "/var/lib/hlctrl-config/policy.yaml"; configRepoUrl = url; }) != [ ];
+              "bootstrap: deprecated policy.toml name accepted" =
+                failed (eval { policyPath = "/var/lib/hlctrl-config/nodes/test/policy.toml"; configRepoUrl = url; }) == [ ];
               "bootstrap: custom configDir accepted" =
-                failed (eval { policyPath = "/srv/cfg/nodes/a.b/policy.toml"; configRepoUrl = url; configDir = "/srv/cfg"; }) == [ ];
+                failed (eval { policyPath = "/srv/cfg/nodes/a.b/policy.yaml"; configRepoUrl = url; configDir = "/srv/cfg"; }) == [ ];
               "no bootstrap: no HLCTRL_CONFIG_" = !(lib.hasInfix "HLCTRL_CONFIG_"
                 atPath.systemd.units."hlctrl-priv@.service".text);
               "policy: no assertion fails" = failed inline == [ ];
-              "policy: /etc/hlctrl/policy.toml installed" = inline.environment.etc ? "hlctrl/policy.toml";
+              "policy: /etc/hlctrl/policy.yaml installed" = inline.environment.etc ? "hlctrl/policy.yaml";
               "policy: no HLCTRL_POLICY_PATH" = !(hasEnv inline);
               "policyPath: no assertion fails" = failed atPath == [ ];
-              "policyPath: no /etc/hlctrl/policy.toml" = !(atPath.environment.etc ? "hlctrl/policy.toml");
+              "policyPath: no /etc/hlctrl/policy.yaml" = !(atPath.environment.etc ? "hlctrl/policy.yaml");
               "policyPath: HLCTRL_POLICY_PATH set" = lib.hasInfix "Environment=HLCTRL_POLICY_PATH=${path}\n"
                 atPath.systemd.units."hlctrl-priv@.service".text;
               "both set: refused" = failed (eval { policy = { version = 1; }; policyPath = path; }) != [ ];
               "neither set: refused" = failed (eval { }) != [ ];
-              "relative policyPath: refused" = failed (eval { policyPath = "policy.toml"; }) != [ ];
+              "relative policyPath: refused" = failed (eval { policyPath = "policy.yaml"; }) != [ ];
             };
             bad = lib.attrNames (lib.filterAttrs (_: ok: !ok) results);
           in

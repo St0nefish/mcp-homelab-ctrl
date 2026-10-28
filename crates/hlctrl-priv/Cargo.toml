@@ -10,7 +10,7 @@ publish     = ["gitea"]
 # `server` builds the helper itself (the bin). Dependents take the protocol
 # library only, with `default-features = false` (see the workspace manifest).
 default = ["server"]
-server  = ["dep:rustix", "dep:toml", "dep:getrandom", "dep:libc", "dep:serde_yaml_ng"]
+server  = ["dep:rustix", "dep:toml", "dep:getrandom", "dep:libc"]
 
 [dependencies]
 serde      = { workspace = true }
@@ -19,14 +19,17 @@ thiserror  = { workspace = true }
 base64     = { workspace = true }
 sha2       = { workspace = true }
 rustix     = { workspace = true, optional = true }
-# The policy file (§5) is TOML; the fallback temp-file name of §7.4 is random.
+# A policy file (§5) named .toml is read as TOML (deprecated, read only when no
+# .yaml exists); the fallback temp-file name of §7.4 is random.
 toml       = { workspace = true, optional = true }
 getrandom  = { workspace = true, optional = true }
 # The exec module (§6.5): close_range and fcntl between fork and exec.
 libc       = { workspace = true, optional = true }
 # The compose bind check (§10.2) reads `include` and `extends` from the raw
-# compose YAML, which the rendered config no longer shows.
-serde_yaml_ng = { workspace = true, optional = true }
+# compose YAML, which the rendered config no longer shows; the policy file (§5)
+# is YAML. Not optional: `yaml_guard::check_duplicate_keys` is shared with the
+# controller-side policy parser.
+serde_yaml_ng = { workspace = true }
 
 [lints.clippy]
 # §6.4: every path-taking filesystem call is banned (the list is in this
