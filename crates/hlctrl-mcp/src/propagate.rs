@@ -3,7 +3,7 @@
 //! Two repositories reach this module, each through its own clone:
 //!
 //! - `homelab-ctrl-config` (the **config repo**: `inventory/nodes.yaml`,
-//!   `server.toml`, `nodes/<host>/policy.toml`) is applied. The server holds
+//!   `server.yaml`, `nodes/<host>/policy.yaml`) is applied. The server holds
 //!   a read-only credential for it and only ever fast-forwards its clone
 //!   ([`ReadOnlyClone`]).
 //! - `homelab-state` (the **state repo**: the changelog) is only pulled
@@ -14,12 +14,16 @@
 //! guard, records HEAD, pulls the config clone, records HEAD again and diffs
 //! the two. The changed paths are routed by [`route`], which maps only node
 //! directories: `nodes/<host>/**` is `policy.sync` on that host's helper, the
-//! host resolved against the inventory. Every other path asks for nothing.
+//! host resolved against the inventory. A node's policy file is
+//! `policy.yaml`, else the deprecated `policy.toml`; renaming one to the other
+//! in a single push is one sync for that node. Every other path asks for nothing.
 //!
 //! Two things are checked after every successful pull, whatever changed:
 //!
-//! - `server.toml`: its sha256 is compared with that of the last successful
-//!   load; when it differs the file is parsed and the live policy swapped. An
+//! - `server.yaml` (else the deprecated `server.toml`;
+//!   `Config::server_config_path` picks): its sha256 is compared with that of
+//!   the last successful load; a switch between the two names is a change
+//!   like any other (the digest is of whichever file is loaded). When it differs the file is parsed and the live policy swapped. An
 //!   invalid file, or a missing one once a file has been loaded, keeps the
 //!   previous policy and reports a failed `server_config` step, again at
 //!   every later push until it is fixed (`policy.rs`).
@@ -46,7 +50,7 @@
 //! `unknown_node`, reported once.
 //!
 //! Once at startup, [`Propagator::reconcile`] pulls the config clone first
-//! (the steps of an apply up to the node phase: pull, `server.toml`,
+//! (the steps of an apply up to the node phase: pull, the server policy,
 //! inventory), then compares each helper node's policy digest with the sha256
 //! of its file in the clone and runs `policy.sync` where they differ, so a
 //! push whose webhook was missed, or a node that was down, converges at the
@@ -71,7 +75,7 @@ use tracing::{error, info, warn};
 
 use hlctrl_core::HlError;
 use hlctrl_core::config::Config;
-pub use hlctrl_core::config::{NODE_POLICY_FILE, NODES_DIR};
+pub use hlctrl_core::config::{NODE_POLICY_FILE, NODE_POLICY_FILES, NODES_DIR};
 use hlctrl_core::git::{PullFailureKind, ReadOnlyClone};
 use hlctrl_core::inventory::Inventory;
 use hlctrl_core::priv_client::PrivClient;
@@ -179,7 +183,7 @@ pub struct StepReport {
     pub digest: Option<String>,
     /// The error code: an `HlError` envelope's `error`; for a pull,
     /// `unreachable` / `diverged` / `locked` / `git` / `timeout`; for
-    /// `server.toml`, `parse` / `io` / `absent`; for a node,
+    /// `server.yaml`, `parse` / `io` / `absent`; for a node,
     /// `unknown_node`, `node_removed`, `no_policy_file`, `digest_mismatch`,
     /// `internal`, … (docs/TOOLS.md §Health).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -492,7 +496,7 @@ impl Propagator {
     }
 
     /// Under the write guard: HEAD, pull, HEAD of the config clone, and the
-    /// actions that read it (inventory, `server.toml`). With `route_nodes`,
+    /// actions that read it (inventory, the server policy). With `route_nodes`,
     /// also the diff and its routing, plus the retry set: the node syncs are
     /// returned resolved, to run once the guard is released. Without it (the
     /// startup reconcile compares every node anyway) there is no diff and no
@@ -522,8 +526,14 @@ impl Propagator {
             Ok(false) => {}
             Err(e) => {
                 steps.push(
-                    StepReport::new("server_config", None, Outcome::Failed)
-                        .because(e.code(), format!("{SERVER_CONFIG_PATH}: {e}")),
+                    StepReport::new("server_config", None, Outcome::Failed).because(
+                        e.code(),
+                        format!(
+                            "{}: {e}",
+                            path.file_name()
+                                .map_or_else(|| SERVER_CONFIG_PATH.into(), |n| n.to_string_lossy())
+                        ),
+                    ),
                 );
             }
         }
@@ -675,7 +685,7 @@ impl Propagator {
                 ),
             );
         };
-        let path = dir.join(NODE_POLICY_FILE);
+        let path = hlctrl_core::config::resolve_policy_file(&dir, &NODE_POLICY_FILES);
         match std::fs::read(&path) {
             Ok(bytes) => Ok(file_digest(&bytes)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(StepReport::new(

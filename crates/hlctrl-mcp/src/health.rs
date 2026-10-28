@@ -475,7 +475,7 @@ mod tests {
                 outcome: Outcome::Failed,
                 digest: None,
                 error: Some("parse".into()),
-                detail: Some("/srv/config/server.toml: secret detail".into()),
+                detail: Some("/srv/config/server.yaml: secret detail".into()),
             }],
         });
         let state = HealthState::new(
@@ -509,8 +509,8 @@ mod tests {
     async fn server_config_reports_the_policy_source() {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::create_dir(dir.path().join(".git")).expect("mkdir .git");
-        let file = dir.path().join("server.toml");
-        let last_good = dir.path().join(crate::policy::LAST_GOOD_FILE);
+        let file = dir.path().join("server.yaml");
+        let last_good = dir.path();
         let body = |policy: SharedPolicy| {
             let state = HealthState::new(
                 dir.path().to_path_buf(),
@@ -522,18 +522,18 @@ mod tests {
             async move { serde_json::to_value(build_response(&state).await).expect("serialize") }
         };
 
-        let defaults = SharedPolicy::load(&file, Some(&last_good)).unwrap();
+        let defaults = SharedPolicy::load(&file, Some(last_good)).unwrap();
         let b = body(defaults).await;
         assert_eq!(b["checks"]["server_config"], "defaults");
         assert_eq!(b["status"], "ok");
 
-        std::fs::write(&file, "[default]\nrequire_reason = true\n").unwrap();
-        let b = body(SharedPolicy::load(&file, Some(&last_good)).unwrap()).await;
+        std::fs::write(&file, "default:\n  require_reason: true\n").unwrap();
+        let b = body(SharedPolicy::load(&file, Some(last_good)).unwrap()).await;
         assert_eq!(b["checks"]["server_config"], "file");
         assert_eq!(b["status"], "ok");
 
         std::fs::remove_file(&file).unwrap();
-        let b = body(SharedPolicy::load(&file, Some(&last_good)).unwrap()).await;
+        let b = body(SharedPolicy::load(&file, Some(last_good)).unwrap()).await;
         assert_eq!(b["checks"]["server_config"], "last_good");
         assert_eq!(b["status"], "degraded");
         assert!(!b.to_string().contains(&*dir.path().to_string_lossy()));

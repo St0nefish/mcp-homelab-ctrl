@@ -1,7 +1,7 @@
 //! A node's policy as its helper reports it (`meta.policy_get`, §5.5 of
 //! `docs/decisions/node-privileged-helper.md`).
 //!
-//! The policy lives on the node (`/etc/hlctrl/policy.toml`); `nodes.yaml` no
+//! The policy lives on the node (`/etc/hlctrl/policy.yaml`); `nodes.yaml` no
 //! longer carries `fs_rules`. The controller fetches the policy once per
 //! pooled session ([`crate::priv_client::PrivClient::policy`]), re-validates
 //! it with the helper's own validator ([`Policy::from_file`]), and builds
@@ -28,7 +28,7 @@ use crate::fs::path::NormPath;
 /// Where the node policy lives on a node by default (a node's helper may read
 /// it from elsewhere via `HLCTRL_POLICY_PATH`); named in errors that tell an
 /// operator where a setting moved to.
-pub const NODE_POLICY_PATH: &str = "/etc/hlctrl/policy.toml";
+pub const NODE_POLICY_PATH: &str = "/etc/hlctrl/policy.yaml";
 
 /// One node's validated policy and what the controller derives from it.
 #[derive(Debug, Clone)]

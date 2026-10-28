@@ -203,7 +203,7 @@ struct HomelabServer {
     state_guard: Arc<tokio::sync::RwLock<()>>,
     /// Compose scheduler for single-target MCP write ops.
     scheduler: Arc<Scheduler>,
-    /// Per-operation approval policy (`server.toml`). Decides, for
+    /// Per-operation approval policy (`server.yaml`). Decides, for
     /// every tool, whether it needs a reason. Approval itself is enforced
     /// client-side, not here. Shared with the webhook, which swaps it when a
     /// push changes the file.
@@ -4364,7 +4364,7 @@ async fn bootstrap_clones(
             root: &cfg.config_root,
             branch: &cfg.config_branch,
             read_only: true,
-            unavailable: "the inventory, server.toml and node policy are unavailable and \
+            unavailable: "the inventory, server.yaml and node policy are unavailable and \
                           nothing is applied until it exists",
         },
         urls.config,
@@ -4454,15 +4454,15 @@ fn webhook_repos(
 // ---------------------------------------------------------------------------
 
 /// Directory holding the server's state database ([`store`]) and the
-/// last-good copy of `server.toml` ([`policy::LAST_GOOD_FILE`]).
+/// last-good copy of the server policy ([`policy::last_good_file`]).
 const STATE_DIR_VAR: &str = "HOMELAB_MCP_STATE_DIR";
 
 /// The retired variables that once named the policy file; the policy is now
-/// `server.toml` in the config clone.
+/// `server.yaml` in the config clone.
 const RETIRED_POLICY_VARS: &[&str] = &["HOMELAB_MCP_POLICY_FILE", "HOMELAB_MCP_POLICY_FILE_FILE"];
 
 /// Refuse to start when a retired policy variable is set and no
-/// `server.toml` was ever loaded (`source` is the defaults): the
+/// server policy file was ever loaded (`source` is the defaults): the
 /// operator's policy file would be ignored and its reason gates silently
 /// dropped. With a policy from the config repo in force the variable is only
 /// stale, and is logged at `error` so it gets removed.
@@ -4616,7 +4616,7 @@ async fn main() -> anyhow::Result<()> {
     .await?;
 
     // Approval policy: which operations need a reason, from
-    // `server.toml` in the config clone. Approval itself (whether a
+    // `server.yaml` in the config clone. Approval itself (whether a
     // human is prompted before a write runs) is enforced client-side and has
     // no representation here. A file that is absent starts the server on its
     // last-good copy in the state directory when one was ever loaded, else on
@@ -4624,12 +4624,10 @@ async fn main() -> anyhow::Result<()> {
     // the server here, while at run time (a push) it would keep the previous
     // policy.
     let policy_path = cfg.server_config_path();
-    let last_good = std::env::var_os(STATE_DIR_VAR)
+    let state_dir = std::env::var_os(STATE_DIR_VAR)
         .filter(|v| !v.is_empty())
-        .map(|dir| std::path::PathBuf::from(dir).join(policy::LAST_GOOD_FILE));
-    if let Some(p) = &last_good
-        && let Some(dir) = p.parent()
-    {
+        .map(std::path::PathBuf::from);
+    if let Some(dir) = &state_dir {
         // Owner-only when created, as the state database creates it.
         use std::os::unix::fs::DirBuilderExt;
         std::fs::DirBuilder::new()
@@ -4638,7 +4636,7 @@ async fn main() -> anyhow::Result<()> {
             .create(dir)
             .with_context(|| format!("failed to create {STATE_DIR_VAR}={}", dir.display()))?;
     }
-    let policy = policy::SharedPolicy::load(&policy_path, last_good.as_deref())
+    let policy = policy::SharedPolicy::load(&policy_path, state_dir.as_deref())
         .with_context(|| format!("failed to load {}", policy_path.display()))?;
     check_retired_policy_var(|v| std::env::var(v).ok(), policy.source())?;
 
@@ -4965,12 +4963,12 @@ mod tests {
         };
         for &var in RETIRED_POLICY_VARS {
             let err =
-                check_retired_policy_var(set(var, "/etc/policy.toml"), PolicySource::Defaults)
+                check_retired_policy_var(set(var, "/etc/policy.yaml"), PolicySource::Defaults)
                     .expect_err("refused on the defaults");
             assert!(err.to_string().contains(var), "{err}");
-            assert!(err.to_string().contains("server.toml"), "{err}");
+            assert!(err.to_string().contains("server.yaml"), "{err}");
             for source in [PolicySource::File, PolicySource::LastGood] {
-                check_retired_policy_var(set(var, "/etc/policy.toml"), source)
+                check_retired_policy_var(set(var, "/etc/policy.yaml"), source)
                     .expect("only stale with a config-repo policy");
             }
         }
@@ -5037,7 +5035,7 @@ mod tests {
     async fn bootstrap_leaves_existing_clones_and_skips_unset_urls() {
         let t = tempfile::tempdir().unwrap();
         let config_origin = t.path().join("co");
-        origin_with(&config_origin, "server.toml");
+        origin_with(&config_origin, "server.yaml");
         let cfg = Config::with_roots(t.path().join("state"), t.path().join("config"));
         std::fs::create_dir_all(&cfg.state_root).unwrap();
         std::fs::write(cfg.state_root.join("keep"), "mine").unwrap();
@@ -8039,17 +8037,17 @@ mod tests {
     /// answer: for refusals made before the node is ever contacted.
     fn destroy_server(
         responses: Vec<Result<SshOutput, hlctrl_core::SshError>>,
-        policy_toml: Option<&str>,
+        policy_yaml: Option<&str>,
     ) -> (tempfile::TempDir, Arc<MockSshRunner>, HomelabServer) {
         let mock = Arc::new(MockSshRunner::new(responses));
-        let (dir, server) = destroy_server_on(Arc::clone(&mock) as Arc<dyn SshRunner>, policy_toml);
+        let (dir, server) = destroy_server_on(Arc::clone(&mock) as Arc<dyn SshRunner>, policy_yaml);
         (dir, mock, server)
     }
 
     /// A server over one ZFS node, `charlie`, reached through `runner`.
     fn destroy_server_on(
         runner: Arc<dyn SshRunner>,
-        policy_toml: Option<&str>,
+        policy_yaml: Option<&str>,
     ) -> (tempfile::TempDir, HomelabServer) {
         let dir = tempfile::tempdir().expect("tempdir");
         write_inventory(
@@ -8057,10 +8055,10 @@ mod tests {
             &format!("nodes:\n{}", zfs_node_yaml("charlie", "charlie-host")),
         );
         let server = test_server(dir.path(), runner);
-        if let Some(t) = policy_toml {
+        if let Some(t) = policy_yaml {
             server
                 .policy
-                .replace(policy::PolicyConfig::from_toml(t).expect("policy"));
+                .replace(policy::PolicyConfig::from_yaml(t).expect("policy"));
         }
         (dir, server)
     }
@@ -8126,7 +8124,7 @@ mod tests {
     async fn destroy_policy_can_require_a_reason_before_any_ssh_call() {
         let (_dir, mock, server) = destroy_server(
             vec![],
-            Some("[ops.\"dataset.destroy\"]\nrequire_reason = true\n"),
+            Some("ops:\n  dataset.destroy:\n    require_reason: true\n"),
         );
         let Json(out) = server
             .homelab_dataset_destroy(Parameters(destroy_params("tank/a")))
@@ -8469,7 +8467,7 @@ mod tests {
     // homelab_nodes carries no filesystem policy
     // -----------------------------------------------------------------------
 
-    /// Filesystem policy lives on the node (`/etc/hlctrl/policy.toml`), not
+    /// Filesystem policy lives on the node (`/etc/hlctrl/policy.yaml`), not
     /// in the inventory, so a node row has no `fs_rules` to disclose.
     #[tokio::test]
     async fn nodes_rows_carry_no_fs_rules() {
@@ -9382,7 +9380,7 @@ mod tests {
         let runner: Arc<dyn SshRunner> = Arc::new(MockSshRunner::new(vec![]));
         let mut server = test_server(dir.path(), runner);
         server.policy = policy::SharedPolicy::new(
-            policy::PolicyConfig::from_toml("[ops.\"file.write\"]\nrequire_reason = true\n")
+            policy::PolicyConfig::from_yaml("ops:\n  file.write:\n    require_reason: true\n")
                 .expect("valid policy"),
         );
 
@@ -9899,9 +9897,8 @@ nodes:
                 return;
             };
             n.server.policy = policy::SharedPolicy::new(
-                policy::PolicyConfig::from_toml(
-                    "[ops.\"file.remove\"]\nrequire_reason = true\n\
-                     [ops.\"dir.remove\"]\nrequire_reason = true\n",
+                policy::PolicyConfig::from_yaml(
+                    "ops:\n  file.remove:\n    require_reason: true\n  dir.remove:\n    require_reason: true\n",
                 )
                 .unwrap(),
             );
@@ -10474,9 +10471,8 @@ nodes:
             let h = app_node(&["pool/*"]);
             let (_dir, mut server) = zfs_server(&h);
             server.policy = policy::SharedPolicy::new(
-                policy::PolicyConfig::from_toml(
-                    "[ops.\"dataset.rollback\"]\nrequire_reason = true\n\
-                     [ops.\"snapshot.destroy\"]\nrequire_reason = true\n",
+                policy::PolicyConfig::from_yaml(
+                    "ops:\n  dataset.rollback:\n    require_reason: true\n  snapshot.destroy:\n    require_reason: true\n",
                 )
                 .unwrap(),
             );
@@ -12011,8 +12007,8 @@ nodes:
             ];
             let (_d, mut server, h) = server_with(rows);
             server.policy = policy::SharedPolicy::new(
-                policy::PolicyConfig::from_toml(
-                    "[projects.jellyfin.ops.\"compose.restart\"]\nrequire_reason = true\n",
+                policy::PolicyConfig::from_yaml(
+                    "projects:\n  jellyfin:\n    ops:\n      compose.restart:\n        require_reason: true\n",
                 )
                 .unwrap(),
             );
@@ -12039,8 +12035,8 @@ nodes:
                 return;
             };
             n.server.policy = policy::SharedPolicy::new(
-                policy::PolicyConfig::from_toml(
-                    "[projects.myapp.ops.\"file.read\"]\nrequire_reason = true\n",
+                policy::PolicyConfig::from_yaml(
+                    "projects:\n  myapp:\n    ops:\n      file.read:\n        require_reason: true\n",
                 )
                 .unwrap(),
             );

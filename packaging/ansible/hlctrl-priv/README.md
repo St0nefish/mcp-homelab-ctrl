@@ -23,8 +23,8 @@ alone breaks it.
 | `hlctrl_priv_uid` | required | uid and gid of `hlctrl`; must equal `peer_uid` in the policy |
 | `hlctrl_priv_authorized_keys` | `[]` | controller public keys, each installed with `restrict,from="<hlctrl_priv_allowed_sources>"` |
 | `hlctrl_priv_allowed_sources` | required | non-empty list of addresses or CIDR ranges the controller connects from, joined into each key's `from=`; a key used from anywhere else is refused. Set it to the LAN plus the Tailnet (`100.64.0.0/10`) |
-| `hlctrl_priv_policy_toml` | required unless `hlctrl_priv_config_repo_url` is set | the policy file text, written to `/etc/hlctrl/policy.toml` (root:root 0444, validated with `hlctrl-priv check-policy`) |
-| `hlctrl_priv_config_repo_url` | `""` | when set, the policy is not templated: the role installs git, clones this repo (`homelab-ctrl-config`) as root to `hlctrl_priv_config_dir` (shallow and sparse, see Config repo mode), validates `nodes/<inventory_hostname>/policy.toml` in it and points the helper at that file (`HLCTRL_POLICY_PATH`, with `HLCTRL_CONFIG_DIR` and `HLCTRL_CONFIG_URL` from this variable and `hlctrl_priv_config_dir`, in `hlctrl-priv@.service.d/20-policy-path.conf`; the helper clones the repo itself only when the clone is missing, which the role has already made) |
+| `hlctrl_priv_policy` | required unless `hlctrl_priv_config_repo_url` is set | the policy file text, written to `/etc/hlctrl/policy.yaml` (root:root 0444, validated with `hlctrl-priv check-policy`) |
+| `hlctrl_priv_config_repo_url` | `""` | when set, the policy is not templated: the role installs git, clones this repo (`homelab-ctrl-config`) as root to `hlctrl_priv_config_dir` (shallow and sparse, see Config repo mode), validates `nodes/<inventory_hostname>/policy.yaml` in it and points the helper at that file (`HLCTRL_POLICY_PATH`, with `HLCTRL_CONFIG_DIR` and `HLCTRL_CONFIG_URL` from this variable and `hlctrl_priv_config_dir`, in `hlctrl-priv@.service.d/20-policy-path.conf`; the helper clones the repo itself only when the clone is missing, which the role has already made) |
 | `hlctrl_priv_config_git_credentials` | `/root/.config/git/credentials-hlctrl-config` | git-credentials file with a read-only token for the config repo; the operator places it on the node (root, 0600 or 0400; a symlink to such a file, as agenix installs, is accepted) and the role only checks it is there. The helper's `policy.sync` reads this exact path, so the role refuses any other value |
 | `hlctrl_priv_config_dir` | `/var/lib/hlctrl-config` | where the config repo is cloned (root:root 0755) |
 | `hlctrl_priv_registry_auth_json` | unset | docker `config.json` text for root, written to `/root/.docker/config.json` (0600); keep it in a vault |
@@ -75,8 +75,15 @@ push does not reach it.
 The helper requires the file and every directory above it, up to `/`, to be root-owned and
 not group- or other-writable, so the clone must stay root's; never edit it by hand. An
 existing `/etc/hlctrl/policy.toml` is left alone and no longer read. Setting the variable
-back to empty removes the drop-in, so the helper reads `/etc/hlctrl/policy.toml` again; the
+back to empty removes the drop-in, so the helper reads `/etc/hlctrl/policy.yaml` (or, when
+that does not exist, the deprecated `/etc/hlctrl/policy.toml`) again; the
 clone stays until removed by hand.
+
+The templated policy is installed as `/etc/hlctrl/policy.yaml`. An existing `/etc/hlctrl/policy.toml`
+is never removed or overwritten; TOML is deprecated and still read only when no `.yaml` exists,
+so once the role installs the `.yaml` it wins and the old `.toml` can be deleted by hand.
+
+Upgrade the `hlctrl-priv` binary before (or together with) applying this role version: the role writes `HLCTRL_POLICY_PATH` to `policy.yaml`, which a pre-YAML helper reads as TOML.
 
 ## Handlers
 
@@ -95,6 +102,6 @@ clone stays until removed by hand.
         hlctrl_priv_uid: 990
         hlctrl_priv_authorized_keys: ["ssh-ed25519 AAAA... controller"]
         hlctrl_priv_allowed_sources: ["192.168.1.0/24", "100.64.0.0/10"]
-        hlctrl_priv_policy_toml: "{{ lookup('file', 'policy/' ~ inventory_hostname ~ '.toml') }}"
+        hlctrl_priv_policy: "{{ lookup('file', 'policy/' ~ inventory_hostname ~ '.yaml') }}"
         hlctrl_priv_registry_auth_json: "{{ vault_root_docker_config }}"
 ```

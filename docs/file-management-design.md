@@ -38,8 +38,8 @@ Out of scope:
   §8) before a command is built: component-wise matching, `..` rejected, floor
   deny → config deny → allow-list → default deny, config narrows only.
 - **Allow-list:** `<docker_root>/**` for each node, from inventory, narrowed by the
-  node policy's `[fs]` table (`allow_paths`).
-- **Config deny list:** the node policy's `block_paths` (`/etc/hlctrl/policy.toml`, read from the node's helper): operator-configured paths and globs under `docker_root`
+  node policy's `fs` mapping (`allow_paths`).
+- **Config deny list:** the node policy's `block_paths` (`/etc/hlctrl/policy.yaml`, read from the node's helper): operator-configured paths and globs under `docker_root`
   that tools must not touch. Narrows only. Deny entries may glob inside a
   component (`/**/*.env`, `/**/.env.*`, `/**/*.sqlite*`), still matched one
   component at a time; allow entries match whole components only.
@@ -54,7 +54,7 @@ Out of scope:
 - **Denial semantics** follow §8 of the safety architecture: a listing hides denied
   entries and reports how many were hidden; a read or write of a denied path is an
   error.
-- **Redaction is not a guard verdict.** A node policy's `[[fs.redact]]` entries change
+- **Redaction is not a guard verdict.** A node policy's `fs.redact` entries change
   what a *permitted* read returns; they never permit anything the guard or the
   §3.2 floor denies (§3.5).
 
@@ -111,7 +111,7 @@ Some services keep settings and credentials in one file that cannot be split
 (Authelia's `configuration.yml`, Seerr's `settings.json`, a Docker
 `config.json`). Denying the file hides the settings the agent needs; serving it
 raw puts the secrets in the transcript. A file matched by a node's
-`[[fs.redact]]` rule is instead **served masked**: every secret value is
+`fs.redact` rule is instead **served masked**: every secret value is
 replaced by `<redacted>`, and everything else is byte-identical.
 Design record: [`decisions/redacted-files-masked-read-edit.md`](decisions/redacted-files-masked-read-edit.md).
 
@@ -120,8 +120,8 @@ Design record: [`decisions/redacted-files-masked-read-edit.md`](decisions/redact
 filename floor is inert, because `check_path` refuses the path before any
 redaction is computed. A rule can only narrow what a permitted read shows.
 
-**Config.** `redact` is the list of `[[fs.redact]]` tables in the node policy,
-`/etc/hlctrl/policy.toml`; the helper stores and validates the rule and the
+**Config.** `redact` is the list of `fs.redact` entries in the node policy,
+`/etc/hlctrl/policy.yaml`; the helper stores and validates the rule and the
 controller evaluates the globs. Each entry (`deny_unknown_fields`, like the rest
 of the policy):
 
@@ -518,7 +518,7 @@ is the recovery path.
 helper runs as root and performs every read and write; the controller reaches it
 only as the `hlctrl` SSH account, whose sole command is `hlctrl-priv relay`.
 What the helper will touch is bounded by the node policy
-(`/etc/hlctrl/policy.toml`), described in `filesystem-privileges.md`.
+(`/etc/hlctrl/policy.yaml`), described in `filesystem-privileges.md`.
 
 ---
 

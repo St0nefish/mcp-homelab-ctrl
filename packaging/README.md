@@ -20,7 +20,7 @@ command of its own. The design is in `docs/decisions/node-privileged-helper.md`.
 
 The per-node policy, the controller key and the Ansible inventory (with its settings in
 `group_vars/hlctrl_nodes.yml`) live at the root of the `homelab-ctrl-config` repo, which
-only the human admin writes: `nodes/<node>/policy.toml`, `hlctrl_key.pub` and
+only the human admin writes: `nodes/<node>/policy.yaml`, `hlctrl_key.pub` and
 `ansible/inventory/` (`hlctrl config path` prints the CLI's clone of it).
 A node deployed with `hlctrl_priv_config_repo_url` reads its policy straight from a
 root-owned clone of `homelab-ctrl-config` (`ansible/hlctrl-priv/README.md`, Config repo mode).
@@ -46,7 +46,7 @@ Add the flake as an input and import the module:
         uid = 990;
         authorizedKeys = [ "ssh-ed25519 AAAA... controller" ];
         allowedSourceRanges = [ "192.168.1.0/24" "100.64.0.0/10" ]; # LAN + Tailnet
-        policyPath = "/var/lib/hlctrl-config/nodes/mynode/policy.toml";
+        policyPath = "/var/lib/hlctrl-config/nodes/mynode/policy.yaml";
         registryAuthFile = "/run/secrets/hlctrl-docker-config.json"; # sops/agenix runtime path
       };
     }
@@ -77,10 +77,10 @@ The policy comes from exactly one of two options; the module asserts that one is
   the node needs no clone step: the operator provides the URL and the git credentials file
   `/root/.config/git/credentials-hlctrl-config` (an agenix or sops-nix symlink is accepted).
   `configDir` (`HLCTRL_CONFIG_DIR`, default `/var/lib/hlctrl-config`) moves the clone;
-  `policyPath` must then be `<configDir>/nodes/<host>/policy.toml`, since the host is read
+  `policyPath` must then be `<configDir>/nodes/<host>/policy.yaml`, since the host is read
   from it; an assertion refuses any other `policyPath` at build time. An existing clone is
-  never touched.
-- `policy`: the policy as a Nix attrset, rendered to `/etc/hlctrl/policy.toml` (root-owned
+  never touched. A `policy.toml` there (or at `policyPath`) is still read when no `policy.yaml` exists; TOML is deprecated.
+- `policy`: the policy as a Nix attrset, rendered to `/etc/hlctrl/policy.yaml` (root-owned
   regular file, 0444, `peer_uid` set from `uid`) and validated with `hlctrl-priv
   check-policy` at build time, so an invalid policy fails the build.
 
@@ -109,7 +109,7 @@ in
     allowedSourceRanges = [ "198.18.0.0/16" "100.64.0.0/10" ];
     # A copy of hlctrl_key.pub from homelab-ctrl-config, committed beside the module.
     authorizedKeys = [ (lib.removeSuffix "\n" (builtins.readFile ./hlctrl-controller.pub)) ];
-    policyPath = "/var/lib/hlctrl-config/nodes/${host}/policy.toml";
+    policyPath = "/var/lib/hlctrl-config/nodes/${host}/policy.yaml";
     # The helper clones the config repo itself on its first policy.sync.
     configRepoUrl = "https://github.com/St0nefish/mcp-homelab-ctrl-config.git";
     # Root's registry auth: an agenix secret holding the docker config.json, e.g.
@@ -155,7 +155,7 @@ https://git.example.org/api/packages/stonefish/generic/hlctrl-priv/<version>/hlc
 - `hlctrl_priv_uid`: 950, the uid and gid of `hlctrl`, equal to `peer_uid` in each policy. The
   playbook refuses to run on a node where another account holds 950.
 - `hlctrl_priv_allowed_sources`: `198.18.0.0/16` and `100.64.0.0/10`.
-- The keys from `hlctrl_key.pub` and the policy from `nodes/<node>/policy.toml` in `homelab-ctrl-config`.
+- The keys from `hlctrl_key.pub` and the policy from `nodes/<node>/policy.yaml` in `homelab-ctrl-config`.
 - 1Password references, read with `op read` on the controller once per run:
   `op://vault/registry-user/username` and `op://vault/registry-user/registry-pull-token`
   (scoped `read:package`). The token downloads the binary and the checksum, and with the
@@ -190,7 +190,7 @@ The version is the highest `X.Y.Z` published as generic package `hlctrl-priv`, o
 `group_vars/hlctrl_nodes.yml`, which only `deploy.yml` uses. On each node the play downloads
 the release next to the installed binary (checksum from the published `.sha256` file), runs
 it with `--version` and `check-policy` against the node's installed policy
-(`/etc/hlctrl/policy.toml`, or the `HLCTRL_POLICY_PATH` of the role's drop-in), copies the current binary to `hlctrl-priv.prev` in the same directory, and renames
+(`/etc/hlctrl/policy.yaml`, or the `HLCTRL_POLICY_PATH` of the role's drop-in), copies the current binary to `hlctrl-priv.prev` in the same directory, and renames
 the new file over the old one. A node already at the version is skipped. The play prints
 each node's version before and after. The relay is the same binary, so the checks run
 before the rename: a binary that does not run or rejects the policy never replaces the

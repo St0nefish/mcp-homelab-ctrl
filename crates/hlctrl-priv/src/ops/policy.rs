@@ -40,19 +40,27 @@
 //!    <installed> <fetched>`: a fetched commit that does not descend from the
 //!    installed one (a rewound or force-pushed branch) is refused
 //!    (`conflict`, reason `not_fast_forward`);
-//! 8. the policy file's blob in the fetched commit
-//!    (`git cat-file blob <fetched>:<policy path relative to the clone>`; in
-//!    a blob-less clone git fetches just that blob, with the same
-//!    credentials) is validated as `hlctrl-priv check-policy` validates a
-//!    file ([`check_bytes`]), and its `peer_uid` must be the one the
-//!    connection's policy names ([`SyncError::PeerUidChanged`]), so that a
-//!    synced policy cannot lock the controller out;
+//! 8. the policy file of the fetched commit is the one the loader would pick
+//!    there: the first of the configured path's candidates
+//!    ([`policy_candidates`]: `policy.yaml`, then `policy.toml`) that
+//!    `git ls-tree <fetched> -- <candidates relative to the clone>` lists. A
+//!    candidate listed as anything but a regular file is refused; none
+//!    listed is a refusal too. Its blob
+//!    (`git cat-file blob <fetched>:<that path>`; in a blob-less clone git
+//!    fetches just that blob, with the same credentials) is validated in the
+//!    format of its extension as `hlctrl-priv check-policy` validates a file
+//!    ([`check_bytes`]), and its `peer_uid` must be the one the connection's
+//!    policy names ([`SyncError::PeerUidChanged`]), so that a synced policy
+//!    cannot lock the controller out;
 //! 9. only if it passed, `git reset --hard <fetched> --`; then the live file
-//!    is read again as the loader reads it ([`check`]). If that read fails or
-//!    its digest is not the validated blob's (a `.gitattributes` conversion
-//!    rewrote it on checkout), the clone is reset back to the installed
-//!    commit and the sync fails ([`SyncError::CheckoutDiffers`]). The
-//!    returned digest is that of the file as read back.
+//!    is read again as the loader reads it ([`check`], which picks among the
+//!    candidates on disk). If that read fails, picks another file than the
+//!    validated one (an untracked `policy.yaml` shadowing a synced
+//!    `policy.toml`), or its digest is not the validated blob's (a
+//!    `.gitattributes` conversion rewrote it on checkout), the clone is
+//!    reset back to the installed commit and the sync fails
+//!    ([`SyncError::CheckoutDiffers`]). The returned digest is that of the
+//!    file as read back.
 //!
 //! A refused policy is an error (`validation_failed`), never a success, and
 //! the work tree and the live policy file are left as they were. This op is
@@ -78,7 +86,9 @@ use crate::exec::{
 };
 use crate::fsops::fixed;
 use crate::fsops::stat::{kind_of, mode_bits};
-use crate::policy::load::{CheckOpts, LoadConfig, LoadError, check, check_bytes, policy_ancestors};
+use crate::policy::load::{
+    CheckOpts, LoadConfig, LoadError, check, check_bytes, policy_ancestors, policy_candidates,
+};
 use crate::proto::error::{ErrorKind, HelperError};
 use crate::proto::ops::{NoParams, PolicySync, PolicySyncResult};
 use crate::proto::types::Kind;
@@ -436,16 +446,21 @@ pub enum SyncError {
         synced: u32,
     },
     /// After the checkout the live file did not read back as the validated
-    /// blob; the clone was reset to the installed commit.
+    /// blob, or the loader picked another file; the clone was reset to the
+    /// installed commit.
     #[error(
-        "the checked-out policy file {path} is not the validated blob {validated} (read back: {}); the clone was reset to {installed}",
-        found.as_deref().unwrap_or("unreadable")
+        "the checked-out policy file {path} is not the validated blob {validated} (read back: {} from {}); the clone was reset to {installed}",
+        found.as_deref().unwrap_or("unreadable"),
+        found_path.as_deref().unwrap_or(path)
     )]
     CheckoutDiffers {
+        /// The validated file.
         path: String,
         validated: String,
         /// The digest read back, when the file read and validated at all.
         found: Option<String>,
+        /// The file read back, when it read and validated at all.
+        found_path: Option<Box<str>>,
         installed: ObjectId,
         /// Why the read-back failed, when it did.
         #[source]
@@ -616,24 +631,33 @@ pub fn sync(cfg: &SyncConfig, current_peer_uid: u32) -> Result<PolicySyncResult,
     }
 
     // Validate the fetched policy before the work tree is touched: a refused
-    // file leaves the live one as it was.
-    let blob = FetchedBlob::for_policy(&fetched, &cfg.load.policy_path, &clone_path)?;
+    // file leaves the live one as it was. The file is the one the loader
+    // would pick in the fetched commit (the `.yaml` sibling over the `.toml`).
+    let (policy_file, blob) = fetched_policy(
+        git,
+        tree,
+        &helper,
+        &fetched,
+        &cfg.load.policy_path,
+        &clone_path,
+    )?;
     let out = with_credentials(git, tree, &helper)?
         .lits(&["cat-file", "blob"])
         .arg(&blob)
         .map_err(ExecError::from)?
         .capture(&CaptureLimits::default())?
         .success()?;
-    let checked = check_bytes(&cfg.load, cfg.check, out.stdout_bytes()).map_err(|source| {
-        SyncError::Policy {
-            path: cfg.load.policy_path.clone(),
-            source: Box::new(source),
-        }
-    })?;
+    let checked =
+        check_bytes(&cfg.load, cfg.check, &policy_file, out.stdout_bytes()).map_err(|source| {
+            SyncError::Policy {
+                path: policy_file.clone(),
+                source: Box::new(source),
+            }
+        })?;
     let synced = checked.policy.peer_uid();
     if current_peer_uid != 0 && synced != current_peer_uid {
         return Err(SyncError::PeerUidChanged {
-            path: cfg.load.policy_path.clone(),
+            path: policy_file,
             current: current_peer_uid,
             synced,
         });
@@ -644,16 +668,24 @@ pub fn sync(cfg: &SyncConfig, current_peer_uid: u32) -> Result<PolicySyncResult,
         .success()?;
 
     // The file as the loader will read it: a checkout conversion must not
-    // install bytes that were never validated.
+    // install bytes that were never validated, and the file the loader picks
+    // must be the validated one (an untracked `.yaml` the reset left in
+    // place would shadow a synced `.toml`).
     let read_back = check(&cfg.load, cfg.check);
     match read_back {
-        Ok(on_disk) if on_disk.digest == checked.digest => Ok(PolicySyncResult {
-            digest: on_disk.digest,
-        }),
+        Ok(on_disk) if on_disk.digest == checked.digest && on_disk.path == checked.path => {
+            Ok(PolicySyncResult {
+                digest: on_disk.digest,
+            })
+        }
         other => {
-            let (found, source) = match other {
-                Ok(on_disk) => (Some(on_disk.digest), None),
-                Err(e) => (None, Some(Box::new(e))),
+            let (found, found_path, source) = match other {
+                Ok(on_disk) => (
+                    Some(on_disk.digest),
+                    Some(on_disk.path.into_boxed_str()),
+                    None,
+                ),
+                Err(e) => (None, None, Some(Box::new(e))),
             };
             reset_cmd(git, tree, &helper, &installed)?
                 .capture(&CaptureLimits::default())
@@ -664,14 +696,132 @@ pub fn sync(cfg: &SyncConfig, current_peer_uid: u32) -> Result<PolicySyncResult,
                     source: Box::new(source),
                 })?;
             Err(SyncError::CheckoutDiffers {
-                path: cfg.load.policy_path.clone(),
+                path: checked.path,
                 validated: checked.digest,
                 found,
+                found_path,
                 installed,
                 source,
             })
         }
     }
+}
+
+/// A path relative to the clone, for `git ls-tree`: derived from the
+/// configured policy path, never from a request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TreePath(String);
+
+impl sealed::Sealed for TreePath {}
+impl ArgValue for TreePath {
+    fn to_arg(&self) -> Cow<'_, OsStr> {
+        Cow::Borrowed(OsStr::new(&self.0))
+    }
+}
+
+/// The policy file of the fetched commit: the first of the
+/// [`policy_candidates`] of `policy_path` that is an entry of the commit's
+/// tree (`git ls-tree`, which needs no blob), as the loader picks the first
+/// that exists on disk. Returns its path in the work tree and its blob. A
+/// candidate that is there but not a regular file (a symlink, a directory, a
+/// submodule) is refused, not passed over, as the loader refuses it.
+fn fetched_policy(
+    git: &ResolvedProgram,
+    tree: BorrowedFd<'_>,
+    helper: &CredentialHelper,
+    fetched: &ObjectId,
+    policy_path: &str,
+    clone_path: &str,
+) -> Result<(String, FetchedBlob), SyncError> {
+    let refused = |path: &str, source: LoadError| SyncError::Policy {
+        path: path.to_string(),
+        source: Box::new(source),
+    };
+    let candidates = policy_candidates(policy_path).map_err(|e| refused(policy_path, e))?;
+    let mut rels = Vec::with_capacity(candidates.len());
+    for path in &candidates {
+        rels.push(TreePath(
+            relative_to(path, clone_path)
+                .ok_or_else(|| SyncError::NotAClone {
+                    policy: policy_path.to_string(),
+                })?
+                .to_string(),
+        ));
+    }
+    let out = with_credentials(git, tree, helper)?
+        .lits(&["--literal-pathspecs", "ls-tree", "-z", "--full-tree"])
+        .arg(fetched)
+        .map_err(ExecError::from)?
+        .end_of_options()
+        .args(&rels)
+        .map_err(ExecError::from)?
+        .capture(&CaptureLimits::default())?
+        .success()?;
+    // `<mode> SP <type> SP <object> TAB <path> NUL` per entry, unquoted.
+    let entries: Vec<(&[u8], &[u8])> = out
+        .stdout_bytes()
+        .split(|b| *b == 0)
+        .filter(|e| !e.is_empty())
+        .filter_map(|e| {
+            let tab = e.iter().position(|b| *b == b'\t')?;
+            let mode = e[..tab].split(|b| *b == b' ').next()?;
+            Some((mode, &e[tab + 1..]))
+        })
+        .collect();
+    for (path, rel) in candidates.iter().zip(&rels) {
+        let Some((mode, _)) = entries.iter().find(|(_, p)| *p == rel.0.as_bytes()) else {
+            continue;
+        };
+        let wrong = |found| {
+            refused(
+                path,
+                LoadError::PolicyFile {
+                    path: path.clone(),
+                    source: crate::fsops::FsOpError::WrongKind {
+                        what: "the policy file",
+                        expected: "regular file",
+                        found,
+                    },
+                },
+            )
+        };
+        return match *mode {
+            b"100644" | b"100755" => Ok((
+                path.clone(),
+                FetchedBlob::for_policy(fetched, path, clone_path)?,
+            )),
+            b"120000" => Err(refused(
+                path,
+                LoadError::PolicyFile {
+                    path: path.clone(),
+                    source: crate::fsops::FsOpError::Symlink,
+                },
+            )),
+            b"040000" => Err(wrong(Kind::Dir)),
+            _ => Err(wrong(Kind::Other)),
+        };
+    }
+    Err(refused(
+        &candidates[0],
+        LoadError::PolicyFile {
+            path: candidates[0].clone(),
+            source: crate::fsops::FsOpError::NotFound {
+                what: "the policy file",
+            },
+        },
+    ))
+}
+
+/// `path` relative to the clone at `clone_path`; `None` when it is not
+/// beneath it.
+fn relative_to<'p>(path: &'p str, clone_path: &str) -> Option<&'p str> {
+    let rel = if clone_path == "/" {
+        path.strip_prefix('/')
+    } else {
+        path.strip_prefix(clone_path)
+            .and_then(|r| r.strip_prefix('/'))
+    };
+    rel.filter(|r| !r.is_empty())
 }
 
 /// `<commit>:<path>`: the one blob `policy.sync` reads from the fetched
@@ -686,16 +836,9 @@ impl FetchedBlob {
         policy_path: &str,
         clone_path: &str,
     ) -> Result<Self, SyncError> {
-        let rel = if clone_path == "/" {
-            policy_path.strip_prefix('/')
-        } else {
-            policy_path
-                .strip_prefix(clone_path)
-                .and_then(|r| r.strip_prefix('/'))
-        };
-        match rel {
-            Some(rel) if !rel.is_empty() => Ok(Self(format!("{commit}:{rel}"))),
-            _ => Err(SyncError::NotAClone {
+        match relative_to(policy_path, clone_path) {
+            Some(rel) => Ok(Self(format!("{commit}:{rel}"))),
+            None => Err(SyncError::NotAClone {
                 policy: policy_path.to_string(),
             }),
         }

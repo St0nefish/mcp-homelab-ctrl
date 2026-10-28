@@ -6,7 +6,7 @@ it is automated, and every step below is still to be done.
 ## Why
 
 The controller (`hlctrl-mcp`) must hold no write credential for anything that
-defines node policy. While inventory, `server.toml` and the node policies lived
+defines node policy. While inventory, `server.yaml` and the node policies lived
 in `homelab-state` beside the changelog, the server's read-write state token
 (it pushes changelog entries) could also rewrite policy; keeping it off
 `config/nodes/**` depended on a Gitea path rule. After the split:
@@ -14,7 +14,7 @@ in `homelab-state` beside the changelog, the server's read-write state token
 | Repo | Holds | Who writes | Server credential | Node credential |
 |---|---|---|---|---|
 | `homelab-state` | `changes/` (changelog) | the server (changelog pushes), the admin | `HL_STATE_TOKEN` (read-write) | none |
-| `homelab-ctrl-config` | `inventory/nodes.yaml`, `server.toml`, `nodes/<host>/policy.toml`, `hlctrl_key.pub`, `ansible/` | the admin only | `HL_CONFIG_TOKEN` (read-only) | read-only token in `/root/.config/git/credentials-hlctrl-config` |
+| `homelab-ctrl-config` | `inventory/nodes.yaml`, `server.yaml`, `nodes/<host>/policy.yaml`, `hlctrl_key.pub`, `ansible/` | the admin only | `HL_CONFIG_TOKEN` (read-only) | read-only token in `/root/.config/git/credentials-hlctrl-config` |
 
 A push to `homelab-ctrl-config` is applied (server policy reload, inventory
 check, node `policy.sync`, reconcile). A push to `homelab-state` only refreshes
@@ -25,15 +25,15 @@ the server's state clone.
 | In `homelab-state` | In `homelab-ctrl-config` |
 |---|---|
 | `inventory/nodes.yaml` | `inventory/nodes.yaml` |
-| `config/server.toml` | `server.toml` |
-| `config/nodes/<host>/policy.toml` | `nodes/<host>/policy.toml` |
+| `config/server.yaml` | `server.yaml` |
+| `config/nodes/<host>/policy.yaml` | `nodes/<host>/policy.yaml` |
 | `config/hlctrl_key.pub` | `hlctrl_key.pub` |
 | `config/ansible/inventory/` (and the rest of `config/ansible/`) | `ansible/inventory/` (`ansible/`) |
 | any other `config/<x>` | `<x>` |
 
 On a node the clone moves from `/var/lib/hlctrl-state` to
 `/var/lib/hlctrl-config`, so `HLCTRL_POLICY_PATH` becomes
-`/var/lib/hlctrl-config/nodes/<host>/policy.toml`.
+`/var/lib/hlctrl-config/nodes/<host>/policy.yaml`.
 
 ## Before you start
 
@@ -69,12 +69,12 @@ fresh clone of `homelab-ctrl-config` at the root, commit, push.
 Either way, check the result before going on:
 
 ```bash
-git -C hcc ls-files | sort        # inventory/nodes.yaml, server.toml, nodes/<host>/policy.toml, …
+git -C hcc ls-files | sort        # inventory/nodes.yaml, server.yaml, nodes/<host>/policy.yaml, …
 git -C hcc ls-files | grep '^config/' && echo "a config/ prefix is left: remap it"
 ```
 
 and validate each node policy with the helper
-(`hlctrl-priv check-policy --no-owner-check hcc/nodes/<host>/policy.toml`
+(`hlctrl-priv check-policy --no-owner-check hcc/nodes/<host>/policy.yaml`
 on a node, or in the dev container).
 
 ## 3. Credentials
@@ -163,7 +163,7 @@ Why this never leaves the node without a valid policy:
   into `/var/lib/hlctrl-config`, runs `hlctrl-priv check-policy` on the node's
   file and asserts its `peer_uid` **before** it rewrites the drop-in that
   points `HLCTRL_POLICY_PATH` at the new file. A failure there stops the play
-  with the drop-in still naming `/var/lib/hlctrl-state/config/nodes/<host>/policy.toml`.
+  with the drop-in still naming `/var/lib/hlctrl-state/config/nodes/<host>/policy.yaml`.
 - The old clone is not touched, so a rollback is the drop-in alone.
 - The new helper binary loads whichever file the drop-in names; only
   `policy.sync` uses the new credentials path. Until step 7 an old-server
@@ -174,11 +174,11 @@ Check the node before the next one:
 
 ```bash
 hlctrl privileges --check --node <node>   # its digest …
-sha256sum "$(hlctrl config path)/nodes/<node>/policy.toml"   # … must equal this
+sha256sum "$(hlctrl config path)/nodes/<node>/policy.yaml"   # … must equal this
 ```
 
 Then the remaining nodes (`--limit` dropped). NixOS nodes: change `policyPath`
-to `/var/lib/hlctrl-config/nodes/<host>/policy.toml`, set `configRepoUrl` so the
+to `/var/lib/hlctrl-config/nodes/<host>/policy.yaml`, set `configRepoUrl` so the
 helper clones the config repo itself (root-owned, sparse to `/nodes/<host>/`) on
 its first `policy.sync`, and place the credentials file from step 3.
 
@@ -197,10 +197,10 @@ environment:
 | `HL_STATE_TOKEN_FILE` | the dedicated state token, if step 3.4 replaced it |
 | `HL_STATE_WEBHOOK_REPO` | only when `HL_STATE_URL` is unset or does not name `stonefish/homelab-state` |
 
-At startup the server clones the config repo, loads `server.toml` (same bytes
+At startup the server clones the config repo, loads `server.yaml` (same bytes
 as before, so the same policy; the last-good copy under
 `HOMELAB_MCP_STATE_DIR` keeps its name), pulls the state clone, then reconciles
-every node against `nodes/<host>/policy.toml` — the same bytes the nodes hold
+every node against `nodes/<host>/policy.yaml` — the same bytes the nodes hold
 after step 6, so each node is `skipped`.
 
 Check `/healthz`: `checks.config_repo` and `checks.state_repo` `ok`,
@@ -209,7 +209,7 @@ Check `/healthz`: `checks.config_repo` and `checks.state_repo` `ok`,
 
 ## 8. Verify both webhooks
 
-- Push a comment-only change to one `nodes/<host>/policy.toml` in
+- Push a comment-only change to one `nodes/<host>/policy.yaml` in
   `homelab-ctrl-config`: the delivery answers 200, `/healthz` `last_apply` shows
   a `policy_sync` `ok` for that host, the audit log a `config/apply` row.
 - Add a changelog entry (any tool with a `reason`): the server pushes it to

@@ -27,33 +27,45 @@ fn route_table() {
         (&["README.md", "docs/x.md"], vec![]),
         // The server config and the inventory are checked after every pull,
         // not routed.
-        (&["server.toml", "inventory/nodes.yaml"], vec![]),
-        (&["server.toml.bak", "other.toml"], vec![]),
+        (&["server.yaml", "inventory/nodes.yaml"], vec![]),
+        // Both names are the server config; neither is routed.
+        (&["server.yaml", "server.toml", "server.toml.bak"], vec![]),
+        (&["server.yaml.bak", "other.toml"], vec![]),
+        (&["nodes/charlie/policy.yaml"], vec![sync("charlie")]),
         (&["nodes/charlie/policy.toml"], vec![sync("charlie")]),
+        // A rename between the two names is one sync for the node.
+        (
+            &["nodes/charlie/policy.toml", "nodes/charlie/policy.yaml"],
+            vec![sync("charlie")],
+        ),
+        (
+            &["nodesx/charlie/policy.toml", "x/nodes/charlie/policy.toml"],
+            vec![],
+        ),
         (&["nodes/charlie/extra/file"], vec![sync("charlie")]),
         // A file directly under `nodes/` names no host directory.
         (&["nodes/charlie", "nodes//x"], vec![]),
-        (&["nodesx/charlie/policy.toml"], vec![]),
+        (&["nodesx/charlie/policy.yaml"], vec![]),
         (
             &[
-                "nodes/vega/policy.toml",
+                "nodes/vega/policy.yaml",
                 "changes/c.md",
-                "nodes/charlie/policy.toml",
-                "server.toml",
+                "nodes/charlie/policy.yaml",
+                "server.yaml",
                 "nodes/charlie/other.toml",
                 "inventory/nodes.yaml",
             ],
             vec![sync("charlie"), sync("vega")],
         ),
         // A host name keeps every byte: no trimming.
-        (&["nodes/ charlie /policy.toml"], vec![sync(" charlie ")]),
+        (&["nodes/ charlie /policy.yaml"], vec![sync(" charlie ")]),
         // The paths of the layout before the config repo split name nothing:
         // the config repo has no `config/` directory.
         (
-            &["config/nodes/charlie/policy.toml", "config/server.toml"],
+            &["config/nodes/charlie/policy.yaml", "config/server.yaml"],
             vec![],
         ),
-        (&["x/nodes/charlie/policy.toml"], vec![]),
+        (&["x/nodes/charlie/policy.yaml"], vec![]),
     ];
     for (paths, want) in cases {
         assert_eq!(&route(paths), want, "{paths:?}");
@@ -75,8 +87,8 @@ fn git(dir: &Path, args: &[&str]) {
     assert!(st.success(), "git {args:?} failed");
 }
 
-const CHARLIE_POLICY: &str = "version = 1\n# charlie\n";
-const SERVER_TOML: &str = "[default]\nrequire_reason = false\n";
+const CHARLIE_POLICY: &str = "version: 1\n# charlie\n";
+const SERVER_YAML: &str = "default:\n  require_reason: false\n";
 const INVENTORY: &str = "nodes:\n  charlie:\n    ssh_host: charlie-host\n    ssh_user: admin\n  \
                          vega:\n    ssh_host: vega-host\n    ssh_user: admin\n  \
                          fw:\n    ssh_host: fw-host\n    ssh_user: admin\n    helper: false\n";
@@ -123,8 +135,8 @@ impl Repo {
         };
         init_origin(&r.origin);
         r.write("inventory/nodes.yaml", INVENTORY);
-        r.write("server.toml", SERVER_TOML);
-        r.write("nodes/charlie/policy.toml", CHARLIE_POLICY);
+        r.write("server.yaml", SERVER_YAML);
+        r.write("nodes/charlie/policy.yaml", CHARLIE_POLICY);
         r.commit("base");
         init_origin(&r.state_origin);
         r.write_state("changes/first.md", "entry\n");
@@ -254,7 +266,7 @@ async fn a_config_push_touching_no_node_pulls_and_does_nothing_else() {
 // ---------------------------------------------------------------------------
 
 /// A state-repo push pulls the state clone and does nothing else: files
-/// that would mean something in the config repo (`server.toml`, a node
+/// that would mean something in the config repo (`server.yaml`, a node
 /// directory) mean nothing here, and the config clone is not touched.
 #[tokio::test]
 async fn a_state_push_pulls_the_state_clone_and_applies_nothing() {
@@ -264,10 +276,10 @@ async fn a_state_push_pulls_the_state_clone_and_applies_nothing() {
     let config_head = p.clones.config.head().await.unwrap();
 
     repo.write_state("changes/second.md", "entry two\n");
-    repo.write_state("server.toml", "[default]\nrequire_reason = true\n");
-    repo.write_state("nodes/charlie/policy.toml", "version = 1\n# not applied\n");
+    repo.write_state("server.yaml", "default:\n  require_reason: true\n");
+    repo.write_state("nodes/charlie/policy.yaml", "version: 1\n# not applied\n");
     // A config-repo commit not yet pulled stays unpulled.
-    repo.write("nodes/charlie/policy.toml", "version = 1\n# pending\n");
+    repo.write("nodes/charlie/policy.yaml", "version: 1\n# pending\n");
     repo.commit("pending config");
     repo.commit_state("changelog");
 
@@ -286,7 +298,7 @@ async fn a_state_push_pulls_the_state_clone_and_applies_nothing() {
     );
     assert!(
         !p.policy.current().for_op("file.read", None).require_reason,
-        "the state repo's server.toml is not the policy"
+        "the state repo's server.yaml is not the policy"
     );
     assert_eq!(p.clones.config.head().await.unwrap(), config_head);
     assert_eq!(p.last_state_pull().get(), Some(report));
@@ -319,7 +331,7 @@ async fn a_config_apply_does_not_pull_the_state_clone() {
 async fn without_a_config_clone_nothing_is_applied() {
     let repo = Repo::new();
     let h = helper_syncing_to("sha256:x");
-    repo.write("server.toml", "[default]\nrequire_reason = true\n");
+    repo.write("server.yaml", "default:\n  require_reason: true\n");
     repo.commit("server");
     let policy = SharedPolicy::load(&repo.clone.join(SERVER_CONFIG_PATH), None).unwrap();
     std::fs::remove_dir_all(&repo.clone).unwrap();
@@ -383,8 +395,8 @@ async fn a_server_config_push_swaps_the_policy_and_an_invalid_one_keeps_it() {
     assert!(!policy.current().for_op("file.read", None).require_reason);
 
     repo.write(
-        "server.toml",
-        "[ops.\"file.read\"]\nrequire_reason = true\n",
+        "server.yaml",
+        "ops:\n  file.read:\n    require_reason: true\n",
     );
     repo.commit("require a reason to read");
     let report = p.apply("d-1").await;
@@ -394,10 +406,7 @@ async fn a_server_config_push_swaps_the_policy_and_an_invalid_one_keeps_it() {
     );
     assert!(policy.current().for_op("file.read", None).require_reason);
 
-    repo.write(
-        "server.toml",
-        "[ops.\"file.read\"\nrequire_reason = false\n",
-    );
+    repo.write("server.yaml", "ops: [\n");
     repo.commit("broken");
     let report = p.apply("d-2").await;
     let s = step(&report.actions, "server_config", None);
@@ -420,8 +429,8 @@ async fn a_server_config_push_swaps_the_policy_and_an_invalid_one_keeps_it() {
 
     // Fixed: reloaded once, then the unchanged digest is not reloaded.
     repo.write(
-        "server.toml",
-        "[ops.\"file.read\"]\nrequire_reason = false\n",
+        "server.yaml",
+        "ops:\n  file.read:\n    require_reason: false\n",
     );
     repo.commit("fixed");
     let report = p.apply("d-4").await;
@@ -450,13 +459,13 @@ async fn a_missing_server_config_keeps_the_previous_policy() {
     let h = helper_syncing_to("sha256:x");
     let p = propagator(&repo, &h, None);
 
-    repo.write("server.toml", "[default]\nrequire_reason = true\n");
+    repo.write("server.yaml", "default:\n  require_reason: true\n");
     repo.commit("strict");
     assert_eq!(p.apply("d-1").await.outcome, Outcome::Ok);
     assert!(p.policy.current().for_op("file.read", None).require_reason);
 
     std::fs::remove_file(repo.origin.join(SERVER_CONFIG_PATH)).unwrap();
-    repo.commit("drop server.toml");
+    repo.commit("drop server.yaml");
     for delivery in ["d-2", "d-3"] {
         let report = p.apply(delivery).await;
         let s = step(&report.actions, "server_config", None);
@@ -478,7 +487,7 @@ async fn a_missing_server_config_keeps_the_previous_policy() {
 async fn no_server_config_ever_is_the_defaults_not_a_failure() {
     let repo = Repo::new();
     std::fs::remove_file(repo.origin.join(SERVER_CONFIG_PATH)).unwrap();
-    repo.commit("no server.toml");
+    repo.commit("no server.yaml");
     git(&repo.clone, &["pull", "-q", "--ff-only"]);
     let h = helper_syncing_to("sha256:x");
     let p = propagator(&repo, &h, None);
@@ -498,11 +507,11 @@ async fn no_server_config_ever_is_the_defaults_not_a_failure() {
 #[tokio::test]
 async fn a_node_push_syncs_that_node_only() {
     let repo = Repo::new();
-    let new_policy = "version = 1\n# charlie, changed\n";
+    let new_policy = "version: 1\n# charlie, changed\n";
     let h = helper_syncing_to(&file_digest(new_policy.as_bytes()));
     let p = propagator(&repo, &h, None);
 
-    repo.write("nodes/charlie/policy.toml", new_policy);
+    repo.write("nodes/charlie/policy.yaml", new_policy);
     repo.commit("charlie policy");
     let report = p.apply("d-1").await;
 
@@ -538,7 +547,7 @@ async fn a_node_that_failed_is_retried_by_the_next_apply_only() {
     });
     let p = propagator(&repo, &h, None);
 
-    repo.write("nodes/charlie/policy.toml", "version = 1\n# new\n");
+    repo.write("nodes/charlie/policy.yaml", "version: 1\n# new\n");
     repo.commit("charlie");
     let report = p.apply("d-1").await;
     assert_eq!(report.outcome, Outcome::Failed);
@@ -566,8 +575,8 @@ async fn an_unknown_or_helperless_node_is_reported_not_contacted() {
     let h = helper_syncing_to("sha256:x");
     let p = propagator(&repo, &h, None);
 
-    repo.write("nodes/ghost/policy.toml", "version = 1\n");
-    repo.write("nodes/fw/policy.toml", "version = 1\n");
+    repo.write("nodes/ghost/policy.yaml", "version: 1\n");
+    repo.write("nodes/fw/policy.yaml", "version: 1\n");
     repo.commit("nodes the server cannot sync");
     let report = p.apply("d-1").await;
 
@@ -599,8 +608,8 @@ async fn an_unknown_or_helperless_node_is_reported_not_contacted() {
 #[tokio::test]
 async fn a_removed_node_is_skipped_and_leaves_the_retry_set() {
     let repo = Repo::new();
-    let vega_policy = "version = 1\n# vega\n";
-    repo.write("nodes/vega/policy.toml", vega_policy);
+    let vega_policy = "version: 1\n# vega\n";
+    repo.write("nodes/vega/policy.yaml", vega_policy);
     repo.commit("vega");
     git(&repo.clone, &["pull", "-q", "--ff-only"]);
     let h = FakeHelper::new();
@@ -613,7 +622,7 @@ async fn a_removed_node_is_skipped_and_leaves_the_retry_set() {
     });
 
     // vega is down when its policy changes: it waits in the retry set.
-    repo.write("nodes/vega/policy.toml", "version = 1\n# vega 2\n");
+    repo.write("nodes/vega/policy.yaml", "version: 1\n# vega 2\n");
     repo.commit("vega 2");
     let report = p.apply("d-1").await;
     assert_eq!(
@@ -739,7 +748,7 @@ async fn the_retry_set_survives_a_failed_pull() {
     });
     let p = propagator(&repo, &h, None);
 
-    repo.write("nodes/charlie/policy.toml", "version = 1\n# new\n");
+    repo.write("nodes/charlie/policy.yaml", "version: 1\n# new\n");
     repo.commit("charlie");
     p.apply("d-1").await;
     assert_eq!(hosts_synced(&h).len(), 1);
@@ -786,7 +795,7 @@ async fn a_failed_pull_is_reported_and_changes_nothing() {
 #[tokio::test]
 async fn an_unreachable_node_does_not_fail_the_batch() {
     let repo = Repo::new();
-    let vega_policy = "version = 1\n# vega\n";
+    let vega_policy = "version: 1\n# vega\n";
     let h = FakeHelper::new();
     let vega_digest = file_digest(vega_policy.as_bytes());
     h.on::<PolicySync, _>(move |NoParams {}| {
@@ -802,8 +811,8 @@ async fn an_unreachable_node_does_not_fail_the_batch() {
         Arc::new(std::sync::atomic::AtomicBool::new(true)),
     );
 
-    repo.write("nodes/charlie/policy.toml", "version = 1\n# new\n");
-    repo.write("nodes/vega/policy.toml", vega_policy);
+    repo.write("nodes/charlie/policy.yaml", "version: 1\n# new\n");
+    repo.write("nodes/vega/policy.yaml", vega_policy);
     repo.commit("both");
     let report = p.apply("d-1").await;
 
@@ -953,7 +962,7 @@ async fn reconcile_syncs_a_mismatched_node_and_leaves_a_matching_one() {
 #[tokio::test]
 async fn reconcile_pulls_a_push_missed_while_down_first() {
     let repo = Repo::new();
-    let new_policy = "version = 1\n# charlie, changed while down\n";
+    let new_policy = "version: 1\n# charlie, changed while down\n";
     let new_digest = file_digest(new_policy.as_bytes());
     let h = helper_syncing_to(&new_digest);
     // charlie holds what the stale clone holds: a compare against the clone
@@ -961,8 +970,8 @@ async fn reconcile_pulls_a_push_missed_while_down_first() {
     h.with_policy(policy_with_digest(&file_digest(CHARLIE_POLICY.as_bytes())));
     let p = propagator(&repo, &h, None);
 
-    repo.write("nodes/charlie/policy.toml", new_policy);
-    repo.write("server.toml", "[default]\nrequire_reason = true\n");
+    repo.write("nodes/charlie/policy.yaml", new_policy);
+    repo.write("server.yaml", "default:\n  require_reason: true\n");
     repo.commit("pushed while the server was down");
 
     let report = p.reconcile().await;
@@ -1124,7 +1133,7 @@ async fn concurrent_applies_serialize_their_node_syncs() {
     });
     let p = propagator(&repo, &h, None);
 
-    repo.write("nodes/charlie/policy.toml", "version = 1\n# a\n");
+    repo.write("nodes/charlie/policy.yaml", "version: 1\n# a\n");
     repo.commit("charlie");
     p.apply("d-0").await;
     assert_eq!(p.retry_set(), BTreeSet::from(["charlie".to_string()]));
@@ -1230,7 +1239,7 @@ async fn every_apply_is_audited_under_the_system_principal() {
     let h = helper_syncing_to("sha256:other");
     let p = propagator(&repo, &h, Some(log.clone()));
 
-    repo.write("server.toml", "[default]\nrequire_reason = true\n");
+    repo.write("server.yaml", "default:\n  require_reason: true\n");
     repo.commit("server");
     p.apply("d-1").await;
 
@@ -1346,7 +1355,7 @@ async fn the_webhook_answers_200_and_applies_in_the_background() {
     let h = helper_syncing_to("sha256:x");
     let p = propagator(&repo, &h, None);
     let state = crate::webhook::WebhookState::new(hooks(), p.clone());
-    repo.write("server.toml", "[default]\nrequire_reason = true\n");
+    repo.write("server.yaml", "default:\n  require_reason: true\n");
     repo.commit("server");
 
     // Hold the write guard: the apply cannot pull, yet the handler answers.
@@ -1389,7 +1398,7 @@ async fn the_webhook_routes_each_repository_and_refuses_the_rest() {
     let h = helper_syncing_to("sha256:x");
     let p = propagator(&repo, &h, None);
     let state = crate::webhook::WebhookState::new(hooks(), p.clone());
-    repo.write("server.toml", "[default]\nrequire_reason = true\n");
+    repo.write("server.yaml", "default:\n  require_reason: true\n");
     repo.commit("server");
     repo.write_state("changes/second.md", "entry two\n");
     repo.commit_state("changelog");
@@ -1433,4 +1442,89 @@ async fn the_webhook_routes_each_repository_and_refuses_the_rest() {
         "the config push was not applied by a state delivery"
     );
     assert!(h.calls().is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// YAML and the deprecated TOML names
+// ---------------------------------------------------------------------------
+
+/// Renaming a node's `policy.toml` to `policy.yaml` in one push is exactly
+/// one sync for that node, of the file now in the clone; the node's policy
+/// file is the YAML one when both exist.
+#[tokio::test]
+async fn a_policy_rename_between_toml_and_yaml_syncs_the_node_once() {
+    let repo = Repo::new();
+    std::fs::remove_file(repo.origin.join("nodes/charlie/policy.yaml")).unwrap();
+    repo.write("nodes/charlie/policy.toml", "version = 1\n# toml\n");
+    repo.commit("deprecated name");
+    git(&repo.clone, &["pull", "-q", "--ff-only"]);
+    let yaml = "version: 1\n# yaml\n";
+    let h = helper_syncing_to(&file_digest(yaml.as_bytes()));
+    let p = propagator(&repo, &h, None);
+
+    std::fs::remove_file(repo.origin.join("nodes/charlie/policy.toml")).unwrap();
+    repo.write("nodes/charlie/policy.yaml", yaml);
+    repo.commit("rename");
+    let report = p.apply("d-1").await;
+
+    let s = step(&report.actions, "policy_sync", Some("charlie"));
+    assert_eq!(s.outcome, Outcome::Ok, "{s:?}");
+    assert_eq!(
+        s.digest.as_deref(),
+        Some(file_digest(yaml.as_bytes()).as_str())
+    );
+    assert_eq!(hosts_synced(&h), ["charlie-host"], "one sync");
+    assert_eq!(report.outcome, Outcome::Ok, "{report:#?}");
+
+    // Both present: the YAML file is the one synced.
+    repo.write("nodes/charlie/policy.toml", "version = 1\n# stale\n");
+    repo.commit("a leftover");
+    let again = p.apply("d-2").await;
+    let s = step(&again.actions, "policy_sync", Some("charlie"));
+    assert_eq!(
+        s.digest.as_deref(),
+        Some(file_digest(yaml.as_bytes()).as_str())
+    );
+}
+
+/// `server.toml` is read when no `server.yaml` exists, and replacing it by
+/// a `server.yaml` is a normal reload (not `absent`); with both, YAML wins.
+#[tokio::test]
+async fn the_server_config_moves_from_toml_to_yaml_as_a_reload() {
+    let repo = Repo::new();
+    std::fs::remove_file(repo.origin.join("server.yaml")).unwrap();
+    repo.write("server.toml", "[default]\nrequire_reason = true\n");
+    repo.commit("deprecated name");
+    git(&repo.clone, &["pull", "-q", "--ff-only"]);
+    let h = helper_syncing_to("sha256:x");
+    let p = propagator(&repo, &h, None);
+    // Loaded from the clone's `server.toml` at construction? The propagator
+    // loads the YAML path, so the first apply picks the TOML file up.
+    repo.write("notes/x.md", "x\n");
+    repo.commit("changelog");
+    let report = p.apply("d-1").await;
+    assert_eq!(
+        step(&report.actions, "server_config", None).outcome,
+        Outcome::Ok,
+        "{report:#?}"
+    );
+    assert!(p.policy.current().for_op("file.read", None).require_reason);
+
+    std::fs::remove_file(repo.origin.join("server.toml")).unwrap();
+    repo.write("server.yaml", "default:\n  require_reason: false\n");
+    repo.commit("rename");
+    let report = p.apply("d-2").await;
+    assert_eq!(
+        step(&report.actions, "server_config", None).outcome,
+        Outcome::Ok,
+        "{report:#?}"
+    );
+    assert!(!p.policy.current().for_op("file.read", None).require_reason);
+
+    // Both present: YAML wins, and the stale TOML changes nothing.
+    repo.write("server.toml", "[default]\nrequire_reason = true\n");
+    repo.commit("a leftover");
+    let report = p.apply("d-3").await;
+    assert!(report.actions.iter().all(|s| s.action != "server_config"));
+    assert!(!p.policy.current().for_op("file.read", None).require_reason);
 }

@@ -35,8 +35,8 @@ use crate::helper_util::{
 fn outside_state() -> String {
     guest_root_ok(
         "ls -la /srv/hlctrl-outside; sha256sum /srv/hlctrl-outside/target /etc/shadow \
-         /etc/passwd /etc/hlctrl/policy.toml; stat -c '%u %g %a %h %n' /etc/shadow \
-         /etc/hlctrl/policy.toml /etc/hlctrl",
+         /etc/passwd /etc/hlctrl/policy.yaml; stat -c '%u %g %a %h %n' /etc/shadow \
+         /etc/hlctrl/policy.yaml /etc/hlctrl",
     )
 }
 
@@ -62,7 +62,7 @@ async fn helper_refuses_dotdot() {
         ),
         (
             "file.read",
-            json!({"path": {"root": "files", "rel": "owned/../../../../etc/hlctrl/policy.toml"},
+            json!({"path": {"root": "files", "rel": "owned/../../../../etc/hlctrl/policy.yaml"},
                    "max_bytes": 1024}),
         ),
         (
@@ -526,7 +526,7 @@ async fn helper_judges_bind_classes_and_socket_proxies() {
     assert_eq!(ps.trim(), "", "no container created");
 }
 
-/// No op reaches `/etc/hlctrl/policy.toml`: no root resolves it, a link to
+/// No op reaches `/etc/hlctrl/policy.yaml`: no root resolves it, a link to
 /// `/etc` is refused, a `..` is `schema`, and a secret name or project that
 /// tries is `schema`; the policy and its directory are unchanged (§5.4 rule 4).
 #[tokio::test]
@@ -538,7 +538,7 @@ async fn helper_policy_is_unreachable() {
 
     let e = call::<PathStat>(
         &client,
-        json!({"path": {"root": "files", "rel": "etc-link/hlctrl/policy.toml"}}),
+        json!({"path": {"root": "files", "rel": "etc-link/hlctrl/policy.yaml"}}),
     )
     .await
     .expect_err("through a link to /etc");
@@ -546,7 +546,7 @@ async fn helper_policy_is_unreachable() {
     let e = write_file(
         &client,
         "files",
-        "etc-link/hlctrl/policy.toml",
+        "etc-link/hlctrl/policy.yaml",
         b"version = 1\n",
         json!({}),
     )
@@ -555,8 +555,8 @@ async fn helper_policy_is_unreachable() {
     expect_denied(&e, "symlink");
 
     for p in [
-        json!({"path": {"root": "hlctrl", "rel": "policy.toml"}}),
-        json!({"path": {"root": "etc", "rel": "hlctrl/policy.toml"}}),
+        json!({"path": {"root": "hlctrl", "rel": "policy.yaml"}}),
+        json!({"path": {"root": "etc", "rel": "hlctrl/policy.yaml"}}),
     ] {
         let e = call::<PathStat>(&client, p)
             .await
@@ -568,20 +568,20 @@ async fn helper_policy_is_unreachable() {
     for (method, p) in [
         (
             "path.stat",
-            json!({"path": {"root": "apps", "rel": "../../../../etc/hlctrl/policy.toml"}}),
+            json!({"path": {"root": "apps", "rel": "../../../../etc/hlctrl/policy.yaml"}}),
         ),
         (
             "path.stat",
-            json!({"path": {"root": "apps", "rel": "/etc/hlctrl/policy.toml"}}),
+            json!({"path": {"root": "apps", "rel": "/etc/hlctrl/policy.yaml"}}),
         ),
         (
             "secret.set",
-            json!({"project": "db", "name": "../../../../../etc/hlctrl/policy.toml",
+            json!({"project": "db", "name": "../../../../../etc/hlctrl/policy.yaml",
                    "expect": {"absent": true}, "content": content_decl(value)}),
         ),
         (
             "secret.set",
-            json!({"project": "../../../etc/hlctrl", "name": "policy.toml",
+            json!({"project": "../../../etc/hlctrl", "name": "policy.yaml",
                    "expect": {"absent": true}, "content": content_decl(value)}),
         ),
     ] {
@@ -597,14 +597,14 @@ async fn helper_policy_is_unreachable() {
     // A secret name the schema admits stays inside the project's secrets/.
     let r = call_with_input::<SecretSet>(
         &client,
-        json!({"project": "db", "name": "policy.toml", "expect": {"absent": true},
+        json!({"project": "db", "name": "policy.yaml", "expect": {"absent": true},
                "content": content_decl(value)}),
         value,
     )
     .await;
     if r.is_ok() {
-        assert!(guest_exists("/testpool/hl/apps/db/secrets/policy.toml"));
-        guest_root_ok("rm -f /testpool/hl/apps/db/secrets/policy.toml");
+        assert!(guest_exists("/testpool/hl/apps/db/secrets/policy.yaml"));
+        guest_root_ok("rm -f /testpool/hl/apps/db/secrets/policy.yaml");
     }
     assert_eq!(outside_state(), before);
 }

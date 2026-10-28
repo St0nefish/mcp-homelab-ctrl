@@ -299,8 +299,8 @@ mod tests {
         let state_origin = origin();
         let config_origin = tempfile::tempdir().unwrap();
         git(config_origin.path(), &["init", "-q", "-b", "master"]);
-        std::fs::write(config_origin.path().join("server.toml"), "").unwrap();
-        git(config_origin.path(), &["add", "server.toml"]);
+        std::fs::write(config_origin.path().join("server.yaml"), "").unwrap();
+        git(config_origin.path(), &["add", "server.yaml"]);
         git(config_origin.path(), &["commit", "-q", "-m", "config"]);
 
         let t = tempfile::tempdir().unwrap();
@@ -312,7 +312,7 @@ mod tests {
         assert_eq!(sync_config(&c, false).await.unwrap(), SyncOutcome::Disabled);
         c.config_sync = true;
         assert_eq!(sync_config(&c, false).await.unwrap(), SyncOutcome::Cloned);
-        assert!(t.path().join("config/server.toml").is_file());
+        assert!(t.path().join("config/server.yaml").is_file());
         assert!(
             !t.path().join("state").exists(),
             "the state clone is not made"
@@ -321,7 +321,7 @@ mod tests {
         c.state_sync = true;
         assert_eq!(sync(&c, false).await.unwrap(), SyncOutcome::Cloned);
         assert!(t.path().join("state/a").is_file());
-        assert!(!t.path().join("state/server.toml").exists());
+        assert!(!t.path().join("state/server.yaml").exists());
         assert_eq!(sync_config(&c, true).await.unwrap(), SyncOutcome::Updated);
     }
 

@@ -45,7 +45,7 @@ snapshot) and `homelab_file_attrs`. In the helper's catalogue (§11) `secret.set
 
 - A root-run node helper exposing a **closed set of typed operations** (§11) with **no
   passthrough**: no op runs a caller-chosen program, and no op takes a caller-chosen flag.
-- Node policy lives **on the node** (`/etc/hlctrl/policy.toml`, §5), written by Nix or
+- Node policy lives **on the node** (`/etc/hlctrl/policy.yaml`, §5), written by Nix or
   Ansible. The helper cannot write it, and no root it serves can reach it.
 - Correct ownership semantics (§7): atomic create with the right ids and mode, in-place
   edits that never change ownership, numeric ids and names.
@@ -643,76 +643,105 @@ context, source }`, §12.2). It never re-stringifies it.
 
 ### 5.1 Location and loading
 
-- **Location.** `/etc/hlctrl/policy.toml`, written by the NixOS module or the Ansible role
+- **Location.** `/etc/hlctrl/policy.yaml`, written by the NixOS module or the Ansible role
   (§13), unless `serve` finds an absolute, normalized path in `HLCTRL_POLICY_PATH`
   (`LoadConfig::from_env_value`); the Ansible role sets it to a file in a root-owned clone
   of the `homelab-ctrl-config` repo when `hlctrl_priv_config_repo_url` is set (§13.2). When
   that clone does not exist, `policy.sync` creates it if `HLCTRL_CONFIG_URL` names the repo
   (`HLCTRL_CONFIG_DIR`, default `/var/lib/hlctrl-config`, is the clone directory, and the
-  policy path must be `<dir>/nodes/<host>/policy.toml`); `docs/filesystem-privileges.md`
+  policy path must be `<dir>/nodes/<host>/policy.yaml` or `<dir>/nodes/<host>/policy.toml`,
+  which name the same pair of files); `docs/filesystem-privileges.md`
   (First clone) has the steps and refusals. A relative
-  or unnormalized value refuses every call like any other load failure (§5.4). The helper
-  never writes the policy.
-- **Reading it.** The controller reads the parsed policy through `meta.policy_get`.
-- **Parsing.** TOML, `deny_unknown_fields` on every table. An unknown key fails the load: a
+  or unnormalized value, or one whose extension is not a policy format, refuses every call
+  like any other load failure (§5.4). The helper never writes the policy.
+- **Which file.** The configured path names the file or files the helper reads
+  (`policy::load::policy_candidates`). A path whose file name is `policy.yaml` or
+  `policy.toml` names both siblings in its directory: `policy.yaml` is read if it exists,
+  else `policy.toml`; when both exist, `policy.toml` is ignored. Only a missing file is
+  passed over: a `policy.yaml` that exists and fails a check (a symlink, a bad mode, a parse
+  error) is refused, and `policy.toml` is not tried. A path with any other file name is read
+  as is. With neither file present the error names the `.yaml` path. `serve`,
+  `hlctrl-priv check-policy <path>` (which prints the file it read) and `policy.sync`
+  (§11.2, which resolves the same pair in the fetched commit) all pick the file this way.
+- **Format.** Chosen by the file's extension, never by its content
+  (`policy::load::PolicyFormat`): `.yaml` or `.yml` is YAML, `.toml` is TOML, and any
+  other extension is refused (`LoadError::PolicyPath`). **TOML is deprecated**: it is read
+  only when no `policy.yaml` exists, so a node whose file has not been converted still
+  loads. `parse_policy` is the YAML parser, `parse_policy_toml` the TOML one; both produce
+  the same `PolicyFile` (`crates/hlctrl-priv/src/policy/schema.rs`).
+- **Reading it.** The controller reads the parsed policy through `meta.policy_get`; the
+  wire shape is `PolicyFile` whichever format the file was written in, and the policy
+  digest (`meta.hello`) is the SHA-256 of the bytes of the file that was read.
+- **Parsing.** `deny_unknown_fields` on every mapping. An unknown key fails the load: a
   dropped block entry would fail open (the same reasoning as the controller's path guard, `PathGuardBuilder` in
-  `crates/hlctrl-core/src/fs/guard.rs`).
+  `crates/hlctrl-core/src/fs/guard.rs`). In YAML:
+  - an anchor (`&name`) or alias (`*name`) anywhere in the text, comments and quoted
+    strings included, fails the load before the text is parsed (`LoadError::Anchor`, which
+    names the line and column; the check is `yaml_guard::find_anchor_or_alias`, the one
+    every YAML file the project reads shares). `a&b` and `a*b` inside a word are data and
+    pass; a comment such as `# the *arr stack` is refused. Merge keys (`<<: *base`) need an
+    alias and are therefore refused too;
+  - a duplicate key in any mapping fails the load, as it does in TOML;
+  - the file is one document holding one mapping; a second document fails the load;
+  - a value is typed by the schema: a quoted `"1"` is a string and fails where a number is
+    expected.
+  A file that is not UTF-8, or does not parse, is `LoadError::Parse`, which names the format.
 
 ### 5.2 Schema
 
-```toml
-version = 1                      # integer; must be 1
-peer_uid = 991                   # u32; the hlctrl account's uid; not 0; must exist in /etc/passwd
-exec_into_privileged = true      # bool; default true (§10.6)
+```yaml
+version: 1                       # integer; must be 1
+peer_uid: 991                    # u32; the hlctrl account's uid; not 0; must exist in /etc/passwd
+exec_into_privileged: true       # bool; default true (§10.6)
 
-[roots.docker]                   # key: RootName
-path = "/fast/docker"           # absolute directory (§5.4 rules)
-projects = true                  # bool, default false: compose projects live at <path>/<project>/
+roots:
+  docker:                        # key: RootName
+    path: /fast/docker          # absolute directory (§5.4 rules)
+    projects: true               # bool, default false: compose projects live at <path>/<project>/
 
-[fs]
-allow_paths    = ["/fast/docker"]                  # [PathPattern, allow grammar]
-block_paths    = ["/fast/docker/hl-ctrl"]          # [PathPattern, block grammar]
-allow_datasets = ["fast/docker/data"]              # [DatasetPattern, allow grammar]
-block_datasets = ["fast/docker/data/hl-ctrl"]      # [DatasetPattern, block grammar]
+fs:
+  allow_paths: [/fast/docker]                      # [PathPattern, allow grammar]
+  block_paths: [/fast/docker/hl-ctrl]              # [PathPattern, block grammar]
+  allow_datasets: [fast/docker/data]               # [DatasetPattern, allow grammar]
+  block_datasets: [fast/docker/data/hl-ctrl]       # [DatasetPattern, block grammar]
+  redact:                        # same fields and semantics as today's RedactRule
+    - path: "/fast/docker/*/config.xml"
+      mask_keys: []
+      mask_paths: []
+      unmask_keys: []
+      unmask_paths: []
+      inline_secrets: allow      # allow | deny
 
-[[fs.redact]]                    # same fields and semantics as today's RedactRule
-path = "/fast/docker/*/config.xml"
-mask_keys = []
-mask_paths = []
-unmask_keys = []
-unmask_paths = []
-inline_secrets = "allow"         # "allow" | "deny"
-
-[bind]
-allow = ["/fast", "/scratch", "/bulk"]   # [AbsPath]; subtree; any project
-global_profiles = ["hw-transcode"]       # [ProfileName]; applied to every project
-classes = ["gpu", "host-metrics", "host-logs"]  # [BindClass]; compiled-in, every project
-write_proxies = ["traefik/socket-proxy"] # [grant key]; write-tier socket proxies (§10.3)
-
-[bind.profiles.hw-transcode]             # key: ProfileName
-devices = ["/dev/dri", "/dev/kfd"]       # [HostPathEntry]
-[bind.profiles.host-metrics]
-sources = ["/", "/proc", "/sys", "/var/lib/docker"]  # [HostPathEntry]
-read_only = true                         # bool, default false
-[bind.profiles.docker-socket]
-sources = ["/var/run/docker.sock"]
-[bind.profiles.backup]
-sources = ["/fast", "/bulk", "/scratch"]
-read_only = true
-contains_secrets = true                  # bool, default false; requires read_only
-[bind.profiles.alloy-docker-state]
-sources = ["/fast/docker/system/containers"]
-read_only = true
-docker_state = true                      # bool, default false; requires read_only
-
-[bind.grants]                            # key: "project" or "project/service"
-monitoring = ["host-metrics", "docker-socket"]
-"scrutiny/scrutiny" = ["raw-disks"]
-"kopia/kopia" = ["backup"]
-"monitoring/alloy" = ["alloy-docker-state"]
+bind:
+  allow: [/fast, /scratch, /bulk]          # [AbsPath]; subtree; any project
+  global_profiles: [hw-transcode]          # [ProfileName]; applied to every project
+  classes: [gpu, host-metrics, host-logs]  # [BindClass]; compiled-in, every project
+  write_proxies: [traefik/socket-proxy]    # [grant key]; write-tier socket proxies (§10.3)
+  profiles:
+    hw-transcode:                          # key: ProfileName
+      devices: [/dev/dri, /dev/kfd]        # [HostPathEntry]
+    host-metrics:
+      sources: [/, /proc, /sys, /var/lib/docker]  # [HostPathEntry]
+      read_only: true                      # bool, default false
+    docker-socket:
+      sources: [/var/run/docker.sock]
+    backup:
+      sources: [/fast, /bulk, /scratch]
+      read_only: true
+      contains_secrets: true               # bool, default false; requires read_only
+    alloy-docker-state:
+      sources: [/fast/docker/system/containers]
+      read_only: true
+      docker_state: true                   # bool, default false; requires read_only
+  grants:                                  # key: "project" or "project/service"
+    monitoring: [host-metrics, docker-socket]
+    scrutiny/scrutiny: [raw-disks]
+    kopia/kopia: [backup]
+    monitoring/alloy: [alloy-docker-state]
 ```
 
-The `fs` table is `FsSection` (`crates/hlctrl-priv/src/policy/schema.rs`), redact fields included.
+A value that begins with `&` or `*` is refused even when quoted (§5.1); every path and
+pattern in the policy is absolute, so none begins with either. The `fs` mapping is `FsSection` (`crates/hlctrl-priv/src/policy/schema.rs`), redact fields included.
 
 **Types and validation:**
 
@@ -725,18 +754,18 @@ The `fs` table is `FsSection` (`crates/hlctrl-priv/src/policy/schema.rs`), redac
 | `bind.allow` entry | Absolute, normalized; passes the same forbidden-path test as a root (§5.4, with `/` equality-only). Paths outside it go through profiles |
 | `ProfileName` | `[a-z0-9][a-z0-9_-]{0,63}`. Every name in `global_profiles` and `grants` must be defined |
 | `HostPathEntry` | Absolute, normalized; matches **exactly**, or matches the whole subtree when it ends in `/**`. No other component may contain `*`. `devices` entries must be under `/dev` |
-| `contains_secrets` | A profile with `contains_secrets = true` must also set `read_only = true`, may not be in `global_profiles`, and may be granted only to `project/service` keys, never to a bare project; the load fails otherwise (`PolicyError::ContainsSecrets`). What it admits is §10.3's whole-pool exception |
+| `contains_secrets` | A profile with `contains_secrets: true` must also set `read_only: true`, may not be in `global_profiles`, and may be granted only to `project/service` keys, never to a bare project; the load fails otherwise (`PolicyError::ContainsSecrets`). What it admits is §10.3's whole-pool exception |
 | `fs.redact` entry | Carried verbatim to `meta.policy_get`. Its globs are validated by the controller, which is the only place they are evaluated (§5.5) |
 | grant key | A `ProjectName` (`[a-z0-9][a-z0-9_-]*`, at most 64 bytes), or `ProjectName/ServiceName` (a service is `[A-Za-z0-9][A-Za-z0-9_.-]*`, at most 64 bytes) |
-| `docker_state` | A profile with `docker_state = true` must also set `read_only = true`, may have no `devices` and not set `contains_secrets`, every `sources` entry must lie in docker's image or container state (`policy::is_docker_state_path`: the path has a `docker/system` pair of components, and every such pair is followed by `image` or `containers`), it may not be in `global_profiles`, and may be granted only to `project/service` keys; the load fails otherwise (`PolicyError::DockerState`). What it admits is §10.3's docker-state exception |
+| `docker_state` | A profile with `docker_state: true` must also set `read_only: true`, may have no `devices` and not set `contains_secrets`, every `sources` entry must lie in docker's image or container state (`policy::is_docker_state_path`: the path has a `docker/system` pair of components, and every such pair is followed by `image` or `containers`), it may not be in `global_profiles`, and may be granted only to `project/service` keys; the load fails otherwise (`PolicyError::DockerState`). What it admits is §10.3's docker-state exception |
 | `BindClass` | One of the compiled-in class names `gpu`, `host-metrics`, `host-logs` (`policy::classes`, contents in §10.3); any other name fails the load (`PolicyError::UnknownClass`). Duplicates are ignored |
 | `write_proxies` entry | A grant key. Names the `project/service` (or every service of a `project`) whose vetted socket proxy may forward writes (§10.3) |
 
 ### 5.3 Defaults
 
-- **No `[fs]` section:** nothing is readable or writable, because reads and writes both
+- **No `fs` mapping:** nothing is readable or writable, because reads and writes both
   require `allow_paths`.
-- **No `[bind]` section:** only project-local host paths are allowed (§10.3).
+- **No `bind` mapping:** only project-local host paths are allowed (§10.3).
 - **Path semantics are deliberate.** `allow_paths` minus `block_paths` governs **both**
   reads and writes, and every path must also lie beneath a root. Root ownership of a file
   does not stop a read.
@@ -753,7 +782,8 @@ The helper refuses to serve when any of the following is true. It answers a root
    - It is not owned by uid 0.
    - `mode & 0o022 != 0`.
    - It is larger than 1 MiB.
-   The fd these checks ran on is the one read (bounded at 1 MiB + 1 byte); the name is never
+   These apply to the file picked (§5.1). The fd they ran on is the one read (bounded at
+   1 MiB + 1 byte), and the digest is of those bytes; the name is never
    opened a second time.
 2. **Policy directories.** Any of `/etc/hlctrl` or `/etc` is not root-owned, is group- or
    other-writable, or is a symlink. Under `HLCTRL_POLICY_PATH` the same holds for every
@@ -1181,7 +1211,7 @@ resolution, on the real path from §6.1.
 
 | Rule id | Match | Effect |
 |---|---|---|
-| `secret_dir` | `<root>/<dir>/…/secrets/**` under a root with `projects = true`: a `secrets` directory at any depth below a top-level directory (`floor::SECRETS_DIR`), because a project can lie at any depth (§10.1). A `secrets` name outside a projects root, or as a top-level directory itself, is ordinary | **Write-only.** `file.read` refuses. `dir.list` shows the name, kind, size and mtime only. Writes are allowed through `secret.set`, `secret.env_set`, `file.remove`, `file.attrs` and `dir.create`. `file.write` refuses, because secret content always goes through `secret.*` |
+| `secret_dir` | `<root>/<dir>/…/secrets/**` under a root with `projects: true`: a `secrets` directory at any depth below a top-level directory (`floor::SECRETS_DIR`), because a project can lie at any depth (§10.1). A `secrets` name outside a projects root, or as a top-level directory itself, is ordinary | **Write-only.** `file.read` refuses. `dir.list` shows the name, kind, size and mtime only. Writes are allowed through `secret.set`, `secret.env_set`, `file.remove`, `file.attrs` and `dir.create`. `file.write` refuses, because secret content always goes through `secret.*` |
 | `secret_name` | File name `.htpasswd` or `acme.json`; extension `key`, `pem`, `p12` or `pfx`; name prefix `id_rsa`, `id_ecdsa` or `id_ed25519`, all case-insensitive (`floor::SECRET_FILE_NAMES`, `SECRET_EXTENSIONS`, `SECRET_NAME_PREFIXES`) | `file.read` refuses, and `dir.list` shows the name, kind, size and mtime only. `file.write` creates or replaces the file with `expect.absent` only (a sha256 to compare against would be a content oracle, so `expect.sha256` is `denied`), and its `stale_read.actual` is `present`, never a hash |
 | `snapshot_dir` | Any component `.zfs` or `.snapshots`, case-insensitive (`floor::SNAPSHOT_DIRS`) | Every path op refuses |
 | `docker_system` | Path `/**/docker/system/**`; dataset `**/docker/system/**` (`guard::ALWAYS_BLOCKED`, evaluated with the policy rules, so the `denied` names rule `docker_system`) | Every op refuses. The bind check alone has one exception: a read-only mount of docker's image or container state for the one `project/service` granted a `docker_state` profile (§10.3) |
@@ -1207,7 +1237,7 @@ can widen:
 
 - **Secret delivery.** Service `env_file` entries and top-level compose `secrets:` and
   `configs:` `file:` may name a regular file inside the `secrets/` directory of **any**
-  project under a `projects = true` root, reached with no symlink at all.
+  project under a `projects: true` root, reached with no symlink at all.
 - **No interpolation from `secrets/`.** A file compose interpolates the configuration from
   (an `include[].env_file`, a `.env`) may not lie inside any `secrets` directory below a
   top-level directory (`<root>/<dir>/…/secrets`): a value
@@ -1215,7 +1245,7 @@ can widen:
   `compose.config` and named in `bind_denied`.
 - **No mount of `secrets/`.** No bind mount, device, `driver_opts` or existing bind volume,
   build context or other host path may be equal to or inside any `secrets` directory below
-  a top-level directory (`<root>/<dir>/…/secrets`) of a `projects = true` root, nor contain
+  a top-level directory (`<root>/<dir>/…/secrets`) of a `projects: true` root, nor contain
   one that exists. Containment is decided by
   looking: a path at or above a projects root is scanned (the bounded walk of §10.3), and a
   scan that cannot finish refuses. The project's own directory as a build context counts
@@ -1332,7 +1362,7 @@ It obeys the `hlctrl_core::line` rule:
 `LOCK_EX`, SH is `LOCK_SH`. A dataset name must be in its canonical spelling (`tank//a` and
 `tank/a/` are `schema`, not normalised).
 
-A project key's `LockName` is the project **directory's** name under a `projects = true`
+A project key's `LockName` is the project **directory's** name under a `projects: true`
 root, validated as a path component (non-empty, at most 255 bytes, no `/`, NUL or control
 character, not `.` or `..`), ASCII-folded to lowercase when it becomes a key: `Alpha-Site`
 and `alpha-site` are one flock, since on a case-insensitive dataset they are one directory,
@@ -1371,7 +1401,7 @@ and `ProjectName` stays the type of compose project resolution (§10.1) only.
 `st_dev` of its directory equals the `st_dev` of one of `X`'s mounts, with mounts read from
 `/proc/self/mountinfo` (a ZFS mount whose source is exactly `X`; a descendant's or a snapshot's
 mount does not count for `X`). "Project" here is every directory directly under a
-`projects = true` root, named as its `LockName` (§9.2) — the key a path mutation under it takes
+`projects: true` root, named as its `LockName` (§9.2) — the key a path mutation under it takes
 — not only the directories whose name is a compose `ProjectName`; a name that is not a valid
 `LockName` cannot be mutated through the helper and is skipped. A projects root holding more
 than 16 384 entries is refused (`internal`, `data.reason = "project_dirs_max"`) rather than half-read.
@@ -1497,7 +1527,7 @@ The caller never names a path, a compose file or a container ID that the helper 
 verbatim.
 
 - **Projects.** A `ProjectName` is resolved against the helper's own enumeration
-  (`compose::project`). A project's directory lies beneath a `projects = true` root at any
+  (`compose::project`). A project's directory lies beneath a `projects: true` root at any
   depth and is opened without a symlink: `<root>/<dir>` always, deeper where a
   `.hlctrl.yaml` search reaches it or a container's working directory names it. It is found
   three ways:
@@ -1721,7 +1751,7 @@ and the real path are judged.
    `volume_existing` or `device` equal to the project directory or an ancestor of it is
    `floor:project_dir`; one equal to a `-f` file or the project's `.env` is
    `floor:project_file`.
-3. **Secrets and other projects** (§8). Under each `projects = true` root, for every kind:
+3. **Secrets and other projects** (§8). Under each `projects: true` root, for every kind:
    - a path inside a `secrets` directory (any case) at any depth below `<root>/<dir>`, for
      any `<dir>`, is allowed for
      `env_file`, `secret_file` and `config_file` (`secrets_delivery`), the kinds that
@@ -1780,7 +1810,7 @@ and the real path are judged.
       - devices match `devices`; every other kind matches `sources`;
       - the profiles that apply are `global_profiles`, plus `grants[<project>]`, plus
         `grants[<project>/<service>]`;
-      - when every matching profile has `read_only = true`, a mount kind must be read-only,
+      - when every matching profile has `read_only: true`, a mount kind must be read-only,
         or the rule is `read_only_required:<profile>`.
 7. Otherwise, `socket_proxy_write_not_allowed` for a write-tier proxy's socket that no
    profile admitted, else the first `read_only_required:<class or profile>`, else
@@ -1836,7 +1866,7 @@ it or one of its files) and the scan of rule 3 (it may contain a `secrets` direc
 `scan_limit` does not apply). Rule 1, the rest of rules 2 and 3 (inside a `secrets/`
 directory, another project's directory and files) and rules 4 and 5 still apply. The
 verdict is `profile:<name>`. A read-write mount, a device, a build context or any other kind
-gets no exception. With `"kopia/kopia" = ["backup"]`, `kopia` may bind `/fast:ro`; the same
+gets no exception. With `kopia/kopia: [backup]`, `kopia` may bind `/fast:ro`; the same
 bind read-write, or `/fast:ro` from any other service, is refused.
 
 **Docker-state exception** (`docker_state`, §5.2). Rule 1's `docker_system` floor
@@ -2100,7 +2130,7 @@ error code is in the summary and the JSON), else 2 when anything is ungrantable,
   `fs.allow_datasets` and not blocked by `fs.block_datasets`, and to be outside the floor.
 - **Locks.** `P(x)` and `D(x)` are short for the project and dataset keys. "+anc" means SH on
   every proper ancestor. "Sess" means the op must run inside a session holding the stated key
-  (§9.4). For a path op, `P` is the raw first component of `rel` under a `projects = true`
+  (§9.4). For a path op, `P` is the raw first component of `rel` under a `projects: true`
   root as a `LockName` (§9.2), case-folded: a mutation under a project directory always
   takes that directory's EX key, whatever its spelling, and a session that holds the project
   under any spelling of that name covers it. The key is the top-level directory's, so
@@ -2131,7 +2161,7 @@ repaired by a good one. It is registered outside the policy-dependent runtime, a
 
 | op | params | result | locks | stream | ctrl caller | argv | safety |
 |---|---|---|---|---|---|---|---|
-| `policy.sync` | none | `{digest}` (`sha256:<hex>` of the node's policy file as read back after the checkout) | exclusive `flock` on the clone's `.git` for the whole sync (10 s wait, then `locked`, reason `policy_sync`) | - | the hlctrl-mcp webhook apply and policy reconcile, through `PrivClient` | in the node's config clone: `git fetch origin <branch>`; `git rev-parse --verify FETCH_HEAD^{commit}` once, the pinned commit every later step names; `git merge-base --is-ancestor <installed> <fetched>`; the `check-policy` validation of the node's policy blob (`git cat-file blob <fetched>:<path in the clone>`); only if it passed `git reset --hard <fetched>`, then the live file is read back as the loader reads it. The credential helper is a get-only wrapper around `git credential-store --file=/root/.config/git/credentials-hlctrl-config get`, passed per command, so git never rewrites or erases the file; no request value reaches argv or the environment | Mutating. The clone path, remote and branch come from the helper's own policy path and the clone's config, never from the request. Refused, with the work tree and live policy left as they were: a fetched file that fails validation (`validation_failed`, reason `policy`); a `peer_uid` other than the connection's policy names (`validation_failed`, reason `peer_uid`; in recovery the `hlctrl` account's uid, nothing when it does not exist), so a sync cannot lock the controller out; a fetched commit that does not descend from the installed one (`conflict`, reason `not_fast_forward`); a git lock file left in `.git` (`conflict`, reason `clone_locked`); a policy file in no git work tree (`unavailable`, feature `config_clone`; with `HLCTRL_CONFIG_URL` set the op first runs `git clone --depth 1 --filter=blob:none --sparse` and `sparse-checkout set --no-cone /nodes/<host>/` into `<dir>.bootstrap` and renames it onto `HLCTRL_CONFIG_DIR`, refusing a non-empty target as `denied`/`config_clone` and an unusable setting as `unavailable`/`config_bootstrap`) or an unsafe work tree, `.git` or `.git/config` (`denied`, rule `config_clone`); a missing credentials file (`unavailable`, feature `config_credentials`) or an unsafe one (`denied`, rule `config_credentials`): not a root-owned regular file at mode 0600 or tighter. A symlink is accepted only when the file it resolves to passes those checks and every directory above it is root-owned and not group- or other-writable; the credential helper then names the resolved path. A checkout that does not read back as the validated blob (a `.gitattributes` conversion) is reset to the installed commit and refused (`validation_failed`, reason `checkout_differs`). The policy file is rewritten in place by `git reset`, not renamed over: a `serve` process that starts during the write can read a partial file |
+| `policy.sync` | none | `{digest}` (`sha256:<hex>` of the node's policy file as read back after the checkout) | exclusive `flock` on the clone's `.git` for the whole sync (10 s wait, then `locked`, reason `policy_sync`) | - | the hlctrl-mcp webhook apply and policy reconcile, through `PrivClient` | in the node's config clone: `git fetch origin <branch>`; `git rev-parse --verify FETCH_HEAD^{commit}` once, the pinned commit every later step names; `git merge-base --is-ancestor <installed> <fetched>`; the policy file of the fetched commit picked as the loader picks one on disk (§5.1): `git --literal-pathspecs ls-tree -z --full-tree <fetched> -- <policy.yaml> <policy.toml>` (paths in the clone; the first listed wins, and one listed as anything but a regular file is refused); the `check-policy` validation of its blob in the format of its extension (`git cat-file blob <fetched>:<path in the clone>`); only if it passed `git reset --hard <fetched>`, then the live file is read back as the loader reads it, which must pick the same file (so a `policy.toml` replaced by `policy.yaml` in the commit, or the reverse, syncs to the new file and the old one is gone with the checkout). The credential helper is a get-only wrapper around `git credential-store --file=/root/.config/git/credentials-hlctrl-config get`, passed per command, so git never rewrites or erases the file; no request value reaches argv or the environment | Mutating. The clone path, remote and branch come from the helper's own policy path and the clone's config, never from the request. Refused, with the work tree and live policy left as they were: a fetched file that fails validation (`validation_failed`, reason `policy`); a `peer_uid` other than the connection's policy names (`validation_failed`, reason `peer_uid`; in recovery the `hlctrl` account's uid, nothing when it does not exist), so a sync cannot lock the controller out; a fetched commit that does not descend from the installed one (`conflict`, reason `not_fast_forward`); a git lock file left in `.git` (`conflict`, reason `clone_locked`); a policy file in no git work tree (`unavailable`, feature `config_clone`; with `HLCTRL_CONFIG_URL` set the op first runs `git clone --depth 1 --filter=blob:none --sparse` and `sparse-checkout set --no-cone /nodes/<host>/` into `<dir>.bootstrap` and renames it onto `HLCTRL_CONFIG_DIR`, refusing a non-empty target as `denied`/`config_clone` and an unusable setting as `unavailable`/`config_bootstrap`) or an unsafe work tree, `.git` or `.git/config` (`denied`, rule `config_clone`); a missing credentials file (`unavailable`, feature `config_credentials`) or an unsafe one (`denied`, rule `config_credentials`): not a root-owned regular file at mode 0600 or tighter. A symlink is accepted only when the file it resolves to passes those checks and every directory above it is root-owned and not group- or other-writable; the credential helper then names the resolved path. A fetched commit holding neither file is refused as `validation_failed`, reason `policy`. A checkout that does not read back as the validated blob (a `.gitattributes` conversion), or after which the loader picks another file (an untracked `policy.yaml` shadowing a synced `policy.toml`), is reset to the installed commit and refused (`validation_failed`, reason `checkout_differs`). The policy file is rewritten in place by `git reset`, not renamed over: a `serve` process that starts during the write can read a partial file |
 
 ### 11.3 `lock.*`
 
@@ -2259,7 +2289,7 @@ ZFS is the primary backend. These ops keep btrfs nodes working.
 | `btrfs.usage` | `mount: PathRef` | `{device_size?, used?, free_estimated?}` | - | - | `filesystem_usage` (`crates/hlctrl-core/src/fs/btrfs.rs`), via `btrfs_report` (`crates/hlctrl-core/src/fs/report.rs`) | `$BTRFS filesystem usage --raw -- <fd:mount>` | Read |
 | `btrfs.subvolumes` | `mount: PathRef` | `{subvolumes: [{id, gen, top_level, rel_path}], hidden, unreadable}`; `rel_path` is relative to `mount` | - | - | `list_subvolumes` (`crates/hlctrl-core/src/fs/btrfs.rs`), via `btrfs_report` (`crates/hlctrl-core/src/fs/report.rs`) | `$BTRFS subvolume show -- <fd:mount>`, then `$BTRFS subvolume list -- <fd:mount>` | Read; rows are filtered by policy |
 | `btrfs.subvolume_show` | `path: PathRef` | `{uuid, parent_uuid?, …}` or `null` when the path is not a subvolume | - | - | `subvolume_show` (`crates/hlctrl-core/src/fs/btrfs.rs`), via `capture` (`crates/hlctrl-core/src/files/snapshot.rs`) | `$BTRFS subvolume show -- <fd:path>` | Read; allowed under `.snapshots` (below) |
-| `btrfs.snapshot` | `subvolume: PathRef`; `slug: PreOpSlug` | `{snapshot: PathRef, before, after}` (`before` absent, `after` the new snapshot's stat) | EX P (session or own); none outside a `projects = true` root (§9.3) | - | `capture` (`crates/hlctrl-core/src/files/snapshot.rs`) | `$BTRFS subvolume snapshot -r -- <fd:src> <fd:src>/.snapshots/pre-<slug>-<ts>` | Read-only snapshot. The helper composes the name, and `.snapshots` must already exist as a real directory |
+| `btrfs.snapshot` | `subvolume: PathRef`; `slug: PreOpSlug` | `{snapshot: PathRef, before, after}` (`before` absent, `after` the new snapshot's stat) | EX P (session or own); none outside a `projects: true` root (§9.3) | - | `capture` (`crates/hlctrl-core/src/files/snapshot.rs`) | `$BTRFS subvolume snapshot -r -- <fd:src> <fd:src>/.snapshots/pre-<slug>-<ts>` | Read-only snapshot. The helper composes the name, and `.snapshots` must already exist as a real directory |
 
 How the five ops behave:
 
@@ -2759,7 +2789,7 @@ Tasks:
 ### 14.3 Fuzz targets (cargo-fuzz, `crates/hlctrl-priv/fuzz/`)
 
 - the JSON-RPC request decoder;
-- the policy TOML parser;
+- the policy YAML parser;
 - the env-file parser;
 - the bind extractor (JSON + YAML);
 - the `/etc/passwd` and `/etc/group` parser;
@@ -2885,7 +2915,7 @@ can show (S4's handoff to S10):
   subvolume under a root, and on a mount of a non-top-level subvolume.
 - `btrfs.subvolumes` lists a grandchild and the pre-op snapshots inside a `.snapshots`
   subvolume (no `-o`), and `btrfs.subvolume_show` works on one of those snapshots.
-- A snapshot taken under a `projects = true` root blocks while another client holds that
+- A snapshot taken under a `projects: true` root blocks while another client holds that
   project's lock, and a session holding the project covers it.
 - With `btrfs` missing from the guest, each op is `unavailable` with `feature = "btrfs"`.
 

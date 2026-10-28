@@ -12,7 +12,7 @@
 #   hlctrl-priv@.service         } packaging/systemd/, installed unchanged
 #   hlctrl-priv.tmpfiles.conf   /
 #   50-hlctrl.conf              packaging/sshd/, installed unchanged
-#   policy.toml                 integration/helper/policy.toml
+#   policy.yaml                 integration/helper/policy.yaml
 #   authorized_key              the public key the suite connects as `hlctrl` with
 #   allowed_sources             the key's from= ranges, one line, comma-separated
 #
@@ -114,7 +114,7 @@ systemctl reload ssh 2>/dev/null || systemctl restart ssh
 # ---------------------------------------------------------------------------
 step "policy"
 install -d -o root -g root -m 0755 /etc/hlctrl
-install -o root -g root -m 0644 "${STAGE}/policy.toml" /etc/hlctrl/policy.toml
+install -o root -g root -m 0644 "${STAGE}/policy.yaml" /etc/hlctrl/policy.yaml
 
 # ---------------------------------------------------------------------------
 # Fixtures: the roots' datasets and directories

@@ -24,7 +24,7 @@ use crate::fsops::accounts::AccountDb;
 use crate::fsops::resolve::Roots;
 use crate::lock::{LockDirs, Locker};
 use crate::ops::{Runtime, RuntimePolicySource, register_all};
-use crate::policy::load::parse_policy;
+use crate::policy::load::parse_policy_toml;
 use crate::proto::ops::{Features, Platform};
 use crate::proto::stream::{STREAM_IN, StreamIn, data_notifications, end_notification};
 use crate::proto::wire::Request;
@@ -214,7 +214,7 @@ projects = true
 allow_paths = ["{r}/apps/**"]
 "#
         );
-        let policy = parse_policy(&toml).unwrap();
+        let policy = parse_policy_toml(&toml).unwrap();
         let roots = match Roots::open(&policy) {
             Ok(r) => r,
             Err((name, e)) => {

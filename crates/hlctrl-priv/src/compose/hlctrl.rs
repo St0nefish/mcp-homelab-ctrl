@@ -138,19 +138,7 @@ struct RawSearch {
 /// The price is refusing text that merely has such a word in a comment or a
 /// string (`# & note`, `"a & b"`); `a&b` and `a*b` are data and pass.
 fn has_anchor_or_alias(text: &str) -> bool {
-    let mut prev = '\n';
-    for c in text.chars() {
-        if matches!(c, '&' | '*') && word_start(prev) {
-            return true;
-        }
-        prev = c;
-    }
-    false
-}
-
-/// Whether a word can begin after `prev`.
-fn word_start(prev: char) -> bool {
-    prev.is_whitespace() || matches!(prev, '[' | '{' | ',' | ':' | '-' | '?' | '!' | '"' | '\'')
+    crate::yaml_guard::find_anchor_or_alias(text).is_some()
 }
 
 /// Parse the text of a `.hlctrl.yaml`.

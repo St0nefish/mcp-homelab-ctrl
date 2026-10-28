@@ -18,7 +18,7 @@
 //!    matched component-wise — `/fast/docker/data` must not admit
 //!    `/fast/docker/data-old`.
 //! 3. **The guard.** [`PathGuard::evaluate`] applies the hardcoded floor, the
-//!    node policy's block entries (`/etc/hlctrl/policy.toml`), and — for
+//!    node policy's block entries (`/etc/hlctrl/policy.yaml`), and — for
 //!    mutations — default-deny.
 //!
 //! Secret paths are refused for reads on top of all three; see

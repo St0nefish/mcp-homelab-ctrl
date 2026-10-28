@@ -5,7 +5,7 @@
 #                               neither this nor OAuth configured: loopback-only, no auth
 #   MCP_BIND                    Override bind address (default: 0.0.0.0:8080 if token set, else 127.0.0.1:8080)
 #   HL_CONFIG_REPO              Filesystem PATH of the homelab-ctrl-config working tree
-#                               (inventory/nodes.yaml, server.toml, nodes/<host>/policy.toml;
+#                               (inventory/nodes.yaml, server.yaml, nodes/<host>/policy.yaml;
 #                               default: $XDG_DATA_HOME/hlctrl/homelab-ctrl-config, else
 #                               $HOME/.local/share/hlctrl/homelab-ctrl-config).  NOT a URL.
 #                               Read-only to the server. Must differ from HL_STATE_REPO.

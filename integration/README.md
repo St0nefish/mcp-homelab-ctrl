@@ -8,7 +8,7 @@ Every controller operation on a node goes through the node helper,
 `hlctrl-priv` (`docs/decisions/node-privileged-helper.md`), so a booted guest is
 first **provisioned** with it: `scripts/provision-helper.sh` installs the static
 helper, the units and sshd block from `packaging/`, the suite policy
-(`helper/policy.toml`) and the fixtures its tests name (`helper/guest-setup.sh`).
+(`helper/policy.yaml`) and the fixtures its tests name (`helper/guest-setup.sh`).
 The suites then reach the guest two ways:
 
 - **as `hlctrl`** (the helper's peer), through SSH session channels whose forced
@@ -65,7 +65,7 @@ integration/
     user-data.yaml.j2     Template (variables: {{ ssh_public_key }}, {{ extra_ssh_key }})
     meta-data.yaml        Static meta-data reference (vm-test.sh generates the real one)
   helper/
-    policy.toml           The node policy the suites run under (/etc/hlctrl/policy.toml)
+    policy.yaml           The node policy the suites run under (/etc/hlctrl/policy.yaml)
     guest-setup.sh        Runs as root in the guest: helper, units, sshd block, policy, fixtures
   scripts/
     provision-helper.sh   Copies the helper and helper/ into the guest and runs guest-setup.sh

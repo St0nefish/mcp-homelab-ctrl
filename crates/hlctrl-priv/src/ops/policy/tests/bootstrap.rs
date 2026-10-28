@@ -296,3 +296,44 @@ fn a_staging_clone_an_interrupted_bootstrap_left_is_finished() {
     assert!(!fx.path("boot.bootstrap").exists());
     assert!(!fx.path("boot/nodes/node2").exists());
 }
+
+#[test]
+fn the_host_is_taken_from_either_policy_file_name() {
+    let url = OsStr::new("https://git.example.test/stonefish/homelab-ctrl-config.git");
+    for name in ["policy.yaml", "policy.toml"] {
+        let policy = format!("/var/lib/hlctrl-config/nodes/node1/{name}");
+        let b = Bootstrap::from_env(None, Some(url), &policy)
+            .unwrap()
+            .unwrap();
+        assert_eq!(b.host.as_str(), "node1", "{name}");
+    }
+    for bad in ["policy.yml", "node1.yaml", "policy.json"] {
+        let policy = format!("/var/lib/hlctrl-config/nodes/node1/{bad}");
+        assert!(
+            Bootstrap::from_env(None, Some(url), &policy)
+                .unwrap()
+                .is_err(),
+            "{bad}"
+        );
+    }
+}
+
+/// A node configured with the `.yaml` name bootstraps from a repository
+/// that holds either file; the YAML one wins when both are there.
+#[test]
+fn a_bootstrap_configured_for_yaml_takes_whichever_file_the_repository_holds() {
+    let Some(fx) = Fx::new() else { return };
+    let url = boot_origin(&fx, GOOD);
+    let yaml_path = format!("{}/nodes/node1/policy.yaml", boot_dir(&fx));
+    let cfg = fx
+        .config_at(yaml_path.clone())
+        .with_bootstrap_env(Some(OsStr::new(&boot_dir(&fx))), Some(OsStr::new(&url)));
+    // Only policy.toml in the repository.
+    assert_eq!(sync(&cfg, UID).unwrap().digest, digest(GOOD));
+    // policy.yaml added beside it.
+    let seed = fx.path("bootseed");
+    std::fs::write(seed.join("nodes/node1/policy.yaml"), GOOD_YAML).unwrap();
+    boot_commit(&fx, GOOD2);
+    assert_eq!(sync(&cfg, UID).unwrap().digest, digest(GOOD_YAML));
+    assert_eq!(std::fs::read_to_string(&yaml_path).unwrap(), GOOD_YAML);
+}

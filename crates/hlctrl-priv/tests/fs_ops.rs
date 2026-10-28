@@ -25,7 +25,7 @@ use hlctrl_priv::fsops::accounts::AccountDb;
 use hlctrl_priv::fsops::resolve::Roots;
 use hlctrl_priv::lock::{LockDirs, Locker};
 use hlctrl_priv::ops::{Runtime, RuntimePolicySource, register_all};
-use hlctrl_priv::policy::load::parse_policy;
+use hlctrl_priv::policy::load::parse_policy_toml;
 use hlctrl_priv::proto::ops::{Features, Platform};
 use hlctrl_priv::proto::stream::{
     STREAM_IN, Sha256Hex, StreamIn, data_notifications, end_notification,
@@ -101,7 +101,7 @@ allow_paths = ["{td}/data/**", "{td}/apps/**"]
 block_paths = ["{td}/data/blocked/**"]
 "#
         );
-        let policy = parse_policy(&toml).expect("fixture policy is valid");
+        let policy = parse_policy_toml(&toml).expect("fixture policy is valid");
         let roots = match Roots::open(&policy) {
             Ok(r) => r,
             Err((name, e)) => {
