@@ -1002,6 +1002,14 @@
                     {
                       "const": "unopenable",
                       "type": "string"
+                    },
+                    {
+                      "const": "bad_hlctrl",
+                      "type": "string"
+                    },
+                    {
+                      "const": "scan_limit",
+                      "type": "string"
                     }
                   ]
                 },
@@ -6250,5 +6258,5 @@
       }
     }
   },
-  "protocol": 2
+  "protocol": 3
 }

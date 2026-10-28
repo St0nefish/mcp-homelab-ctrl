@@ -128,9 +128,9 @@ pub fn has_snapshot_component<'a>(components: impl IntoIterator<Item = &'a str>)
 /// Evaluate the floor for a target at `abs` (the real path, §6.1).
 ///
 /// `project_rel` is the path relative to the root when that root holds
-/// projects (`projects = true`), or `None`: the `secret_dir` rule applies only
-/// to the `secrets` directory directly inside a project directory, i.e. the
-/// second component of such a path.
+/// projects (`projects = true`), or `None`: the `secret_dir` rule applies to
+/// a `secrets` directory at any depth below the top-level directory, i.e. any
+/// component of such a path after the first.
 ///
 /// Returns the most restrictive matching rule: a `Refuse` rule wins over a
 /// `WriteOnly` one.
@@ -147,9 +147,14 @@ pub fn floor_for(abs: &NormPath, project_rel: Option<&[&str]>) -> Option<FloorRu
     }
     // Then the read floor. Case-insensitive, like every other floor name:
     // `SECRETS/` is a secrets directory.
+    // A `secrets` directory at any depth below the top-level directory: a
+    // project can lie at any depth beneath a projects root, so the floor
+    // cannot assume it is the second component.
     if let Some(rel) = project_rel
-        && rel.len() >= 2
-        && rel[1].eq_ignore_ascii_case(SECRETS_DIR)
+        && rel
+            .iter()
+            .skip(1)
+            .any(|c| c.eq_ignore_ascii_case(SECRETS_DIR))
     {
         return Some(FloorRule::SecretDir);
     }
@@ -250,12 +255,26 @@ mod tests {
             floor_for(&p("/fast/docker/app/secrets"), Some(&["app", "secrets"])),
             Some(FloorRule::SecretDir)
         );
-        // `secrets` deeper than the project's own directory is ordinary.
+        // A project can lie at any depth below the top-level directory, so a
+        // `secrets` directory at any depth below it is a secrets directory.
         assert_eq!(
             floor_for(
                 &p("/fast/docker/app/config/secrets/x"),
                 Some(&["app", "config", "secrets", "x"])
             ),
+            Some(FloorRule::SecretDir)
+        );
+        assert_eq!(
+            floor_for(
+                &p("/fast/docker/games/valheim/secrets/pw"),
+                Some(&["games", "valheim", "secrets", "pw"])
+            ),
+            Some(FloorRule::SecretDir)
+        );
+        // Not below the top-level directory: the first component is the
+        // top-level directory itself, whatever it is called.
+        assert_eq!(
+            floor_for(&p("/fast/docker/secrets/x"), Some(&["secrets", "x"])),
             None
         );
         // Not a projects root: no secret_dir rule.

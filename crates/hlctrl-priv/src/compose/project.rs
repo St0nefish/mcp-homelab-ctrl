@@ -1,8 +1,9 @@
 //! Compose project resolution (§10.1): the helper's own enumeration, which
 //! every `ProjectName` a caller sends is a lookup key into.
 //!
-//! A project lives in a directory directly inside a `projects = true` root:
-//! `<root>/<dir>`. It is found two ways:
+//! A project lives in a directory beneath a `projects = true` root, at any
+//! depth: `<root>/<dir>` always, `<root>/<group>/…/<dir>` where a
+//! `.hlctrl.yaml` ([`super::hlctrl`]) says to search. It is found two ways:
 //!
 //! - **probe** — `<dir>` is a directory whose name is a valid `LockName`,
 //!   does not start with `.` and is not in [`IGNORED_DIRS`]; its project
@@ -18,10 +19,13 @@
 //!   `docker compose` does). A directory holding none of them is still a
 //!   project, with no files: the place its first compose file is written.
 //!   Every operation that needs the files ([`crate::compose::open`]) refuses
-//!   it as `not_found` (reason `no_compose_file`);
+//!   it as `not_found` (reason `no_compose_file`). Below the top level a
+//!   directory is a project only when it holds a compose file, and only
+//!   inside what a `.hlctrl.yaml` search reaches;
 //! - **label** — a container in `docker ps -a` carries
 //!   `com.docker.compose.project` (a valid `ProjectName`) and
-//!   `…project.working_dir` naming such a directory. Its
+//!   `…project.working_dir` naming a directory beneath a projects root, at
+//!   any depth. Its
 //!   `…project.config_files`, when set, are used in label order; each must be
 //!   a `.yml`/`.yaml` regular file inside the directory, reached without a
 //!   symlink, and not `.env`-named. A label that fails any check is ignored.
@@ -30,15 +34,19 @@
 //!   still disagree make the project a `conflict`.
 //!
 //! The helper then uses **its own** directory fd and file list, never the
-//! label's strings. The project's lock key is its directory's name (§9.2),
-//! the same key a path mutation under that directory takes.
+//! label's strings. The project's lock key is its top-level directory's name
+//! (§9.2), the same key a path mutation under that directory takes; projects
+//! nested under one top-level directory share it. A project backed by a
+//! container (a label) outranks a probe-only one of the same name
+//! ([`locate`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::os::fd::{AsFd, OwnedFd};
 use std::sync::Arc;
 
 use rustix::fs::OFlags;
 
+use super::hlctrl::{self, Marker};
 use crate::docker;
 use crate::exec::Programs;
 use crate::fsops::dir::read_entries;
@@ -61,13 +69,19 @@ const ROOT_ENTRIES_MAX: usize = 10_000;
 pub struct Project {
     pub name: ProjectName,
     pub root: RootName,
-    /// The directory's name inside the root.
+    /// The lock unit: the first component of [`rel`](Self::rel), the
+    /// top-level directory under the root. Every path mutation beneath it
+    /// takes the same lock (§9.2), whatever depth the project lies at.
     pub dir_name: LockName,
+    /// The project directory beneath the root, one component or more.
+    pub rel: RelPath,
     /// The directory's real path.
     pub abs_dir: NormPath,
     /// The compose files, relative to the directory, in `-f` order.
     pub files: Vec<RelPath>,
     pub from: ProjectSource,
+    /// A running container's labels back this project ([`locate`]).
+    pub live: bool,
 }
 
 impl Project {
@@ -75,8 +89,7 @@ impl Project {
     pub fn dir_ref(&self) -> PathRef {
         PathRef {
             root: self.root.clone(),
-            rel: RelPath::from_component(self.dir_name.as_str())
-                .unwrap_or_else(|_| unreachable!("a lock name is one component")),
+            rel: self.rel.clone(),
         }
     }
 
@@ -172,6 +185,11 @@ pub enum SkipReason {
     NoProjectName,
     /// The entry is a symlink, or it could not be opened as a directory.
     Unopenable,
+    /// A `.hlctrl.yaml` that applies nothing: not valid, or refused.
+    BadHlctrl,
+    /// A `.hlctrl.yaml` search stopped at its entry limit
+    /// ([`super::hlctrl::ENTRIES_MAX`]); directories beyond it were not seen.
+    ScanLimit,
 }
 
 impl SkipReason {
@@ -184,6 +202,8 @@ impl SkipReason {
             Self::BadName => W::BadName,
             Self::NoProjectName => W::NoProjectName,
             Self::Unopenable => W::Unopenable,
+            Self::BadHlctrl => W::BadHlctrl,
+            Self::ScanLimit => W::ScanLimit,
         }
     }
 }
@@ -226,18 +246,14 @@ const NAME_FILE_MAX: u64 = 4 * 1024 * 1024;
 /// when no file declares a usable name: a file that cannot be read or parsed,
 /// a `name:` that is not a string, one that interpolates (`$`: its value
 /// depends on an environment this helper does not have) or one that is not a
-/// valid `ProjectName`. The caller then keeps the directory-derived name.
-fn declared_name(dir: &OwnedFd, files: &[RelPath]) -> Option<ProjectName> {
+/// valid `ProjectName`. `max` bounds each file read. The caller then keeps the
+/// directory-derived name.
+fn declared_name(dir: &OwnedFd, files: &[RelPath], max: u64) -> Option<ProjectName> {
     let mut name = None;
     for rel in files {
-        // Not `PATH_NOFOLLOW`: an `O_PATH` fd cannot be read. `NONBLOCK` keeps
-        // a file swapped for a FIFO since it was classified from hanging us.
-        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK;
-        let Ok(fd) = open_beneath(dir.as_fd(), rel.as_str(), flags, "compose file") else {
-            continue;
-        };
-        let Ok(bytes) = crate::fsops::edit::read_bounded(fd.as_fd(), "compose file", NAME_FILE_MAX)
-        else {
+        // Opened `O_PATH`, checked, then reopened: a file swapped for a device
+        // or FIFO is never opened for I/O (§6.1).
+        let Ok(Some(bytes)) = hlctrl::read_regular(dir, rel.as_str(), "compose file", max) else {
             continue;
         };
         let Ok(doc) = serde_yaml_ng::from_slice::<serde_yaml_ng::Value>(&bytes) else {
@@ -253,6 +269,256 @@ fn declared_name(dir: &OwnedFd, files: &[RelPath]) -> Option<ProjectName> {
     name
 }
 
+/// Whether a directory below a top-level directory may be searched, or be a
+/// project: not hidden, not a built-in ignored name, and not a `secrets`
+/// directory (the helper never reads files inside one to find a project).
+fn searchable(name: &str) -> bool {
+    !name.starts_with('.')
+        && !IGNORED_DIRS.contains(&name)
+        && !name.eq_ignore_ascii_case(crate::floor::SECRETS_DIR)
+}
+
+/// Whether `path` is `base` or lies beneath it.
+fn at_or_beneath(path: &RelPath, base: &RelPath) -> bool {
+    let b: Vec<&str> = base.components().collect();
+    let p: Vec<&str> = path.components().collect();
+    p.len() >= b.len() && p[..b.len()] == b[..]
+}
+
+/// One directory a `.hlctrl.yaml` search still has to list. It holds a path,
+/// never an open directory: the queue can hold thousands, a file descriptor
+/// each would exhaust the helper's limit, and the search would silently
+/// miss projects.
+struct Pending {
+    rel: RelPath,
+    /// Levels still to search, counting this directory's children as one.
+    levels: usize,
+    /// The ignore list in force: relative paths beneath the root.
+    ignore: Vec<RelPath>,
+}
+
+/// What one search may still spend: directory entries read, and files parsed
+/// (every compose file read for its `name:`, every `.hlctrl.yaml`). Parsing
+/// is the expensive part, and what is read is writable by whoever can write
+/// the tree.
+struct Budget {
+    entries: usize,
+    parses: usize,
+    exhausted: bool,
+}
+
+impl Budget {
+    fn new() -> Self {
+        Self {
+            entries: hlctrl::ENTRIES_MAX,
+            parses: hlctrl::PARSES_MAX,
+            exhausted: false,
+        }
+    }
+
+    /// Charge one parse; `false` (and the search is reported as cut short)
+    /// when none is left.
+    fn parse(&mut self) -> bool {
+        if self.parses == 0 {
+            self.exhausted = true;
+            return false;
+        }
+        self.parses -= 1;
+        true
+    }
+}
+
+/// Read the `.hlctrl.yaml` in `dir` (whose path beneath the root is `at`) and
+/// queue the searches it asks for. `true` when the file applies, so its
+/// `search` replaces the one inherited; a missing or bad file does not
+/// ([`super::hlctrl`], "Nearest wins").
+#[allow(clippy::too_many_arguments)]
+fn apply_marker(
+    root: &RootFd,
+    top: &RelPath,
+    at: &RelPath,
+    dir: &OwnedFd,
+    inherited: &[RelPath],
+    queue: &mut VecDeque<Pending>,
+    seen: &mut BTreeSet<String>,
+    budget: &mut Budget,
+    out: &mut Probe,
+) -> bool {
+    if !budget.parse() {
+        return false;
+    }
+    let discover = match hlctrl::read(dir) {
+        Marker::Absent => {
+            // Nothing was parsed: give the charge back.
+            budget.parses += 1;
+            return false;
+        }
+        Marker::Bad(_) => {
+            out.skipped.push(Skipped {
+                root: root.name.clone(),
+                name: format!("{at}/{}", hlctrl::FILE_NAME),
+                reason: SkipReason::BadHlctrl,
+            });
+            return false;
+        }
+        Marker::Present(d) => d,
+    };
+    let mut ignore = inherited.to_vec();
+    ignore.extend(
+        discover
+            .ignore
+            .iter()
+            .filter_map(|ig| at.join_rel(ig.as_str()).ok()),
+    );
+    for s in &discover.search {
+        // A `path` is a plain way down: never through a hidden, built-in
+        // ignored or `secrets` directory.
+        if !s.path.components().all(searchable) {
+            continue;
+        }
+        let Ok(start) = (if s.path.is_root() {
+            Ok(at.clone())
+        } else {
+            at.join_rel(s.path.as_str())
+        }) else {
+            continue;
+        };
+        // `path` components count towards the cap, like every level.
+        let used = start.depth().saturating_sub(top.depth());
+        let levels = s.depth.min(hlctrl::DEPTH_MAX.saturating_sub(used));
+        if levels == 0 || ignore.iter().any(|ig| at_or_beneath(&start, ig)) {
+            continue;
+        }
+        // A `path` that does not exist (yet) is skipped without a report:
+        // it is checked when the search reaches it.
+        if seen.insert(start.as_str().to_string()) {
+            queue.push_back(Pending {
+                rel: start,
+                levels,
+                ignore: ignore.clone(),
+            });
+        }
+    }
+    true
+}
+
+/// The projects a `.hlctrl.yaml` search finds below the top-level directory
+/// `top` (open as `top_dir`): breadth first, within [`Budget`], at most
+/// [`hlctrl::DEPTH_MAX`] levels below `top`. A directory below the top level
+/// is a project when it holds a compose file, and the search still goes on
+/// into it (a project can hold projects).
+fn search_below(
+    root: &RootFd,
+    top: &RelPath,
+    top_dir: &OwnedFd,
+    lock: &LockName,
+    found: &mut Vec<Project>,
+    out: &mut Probe,
+) {
+    let mut queue = VecDeque::new();
+    let mut seen = BTreeSet::new();
+    let mut budget = Budget::new();
+    apply_marker(
+        root,
+        top,
+        top,
+        top_dir,
+        &[],
+        &mut queue,
+        &mut seen,
+        &mut budget,
+        out,
+    );
+    let mut truncated = false;
+    'search: while let Some(p) = queue.pop_front() {
+        let Ok(dir) = open_beneath(root.fd.as_fd(), p.rel.as_str(), DIR_RDONLY, "search path")
+        else {
+            continue;
+        };
+        let entries = match read_entries(dir.as_fd(), budget.entries) {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        budget.entries -= entries.entries.len().min(budget.entries);
+        if entries.more || budget.entries == 0 {
+            truncated = true;
+        }
+        for e in entries.entries {
+            if e.file_type != rustix::fs::FileType::Directory {
+                continue;
+            }
+            let Ok(name) = e.name else { continue };
+            if !searchable(&name) {
+                continue;
+            }
+            let Ok(child_rel) = p.rel.join(&name) else {
+                continue;
+            };
+            if p.ignore.iter().any(|ig| at_or_beneath(&child_rel, ig)) {
+                continue;
+            }
+            let Ok(child) = open_beneath(dir.as_fd(), &name, DIR_RDONLY, "project directory")
+            else {
+                continue;
+            };
+            if let Some(files) = default_compose_files(&child)
+                && budget.parse()
+                && let Some(project) = declared_name(&child, &files, hlctrl::NESTED_NAME_FILE_MAX)
+                    .or_else(|| project_name_of_dir(&name))
+                && let Ok(abs_dir) = root.abs(&child_rel)
+            {
+                found.push(Project {
+                    name: project,
+                    root: root.name.clone(),
+                    dir_name: lock.clone(),
+                    rel: child_rel.clone(),
+                    abs_dir,
+                    files,
+                    from: ProjectSource::Probe,
+                    live: false,
+                });
+            }
+            let overridden = apply_marker(
+                root,
+                top,
+                &child_rel,
+                &child,
+                &p.ignore,
+                &mut queue,
+                &mut seen,
+                &mut budget,
+                out,
+            );
+            let used = child_rel.depth().saturating_sub(top.depth());
+            if !overridden
+                && p.levels > 1
+                && used < hlctrl::DEPTH_MAX
+                && seen.insert(child_rel.as_str().to_string())
+            {
+                queue.push_back(Pending {
+                    rel: child_rel,
+                    levels: p.levels - 1,
+                    ignore: p.ignore.clone(),
+                });
+            }
+            if budget.exhausted {
+                truncated = true;
+                break 'search;
+            }
+        }
+        if truncated {
+            break;
+        }
+    }
+    if truncated || budget.exhausted {
+        out.skipped.push(Skipped {
+            root: root.name.clone(),
+            name: top.as_str().to_string(),
+            reason: SkipReason::ScanLimit,
+        });
+    }
+}
+
 /// Every probed project under `root`, and every directory skipped.
 fn probe(root: &RootFd) -> Result<Probe, HelperError> {
     let rd = crate::fsops::fixed::reopen(&root.fd, OFlags::RDONLY | OFlags::DIRECTORY)
@@ -260,7 +526,7 @@ fn probe(root: &RootFd) -> Result<Probe, HelperError> {
     let entries = read_entries(rd.as_fd(), ROOT_ENTRIES_MAX)
         .map_err(|e| crate::ops::helper_error(e, &root.path.to_string()))?;
     let mut out = Probe::default();
-    let mut skip = |name: String, reason| {
+    let skip = |out: &mut Probe, name: String, reason| {
         out.skipped.push(Skipped {
             root: root.name.clone(),
             name,
@@ -280,6 +546,7 @@ fn probe(root: &RootFd) -> Result<Probe, HelperError> {
             Ok(n) => n,
             Err(raw) => {
                 skip(
+                    &mut out,
                     String::from_utf8_lossy(&raw).into_owned(),
                     SkipReason::NotUtf8,
                 );
@@ -292,17 +559,17 @@ fn probe(root: &RootFd) -> Result<Probe, HelperError> {
         let (lock, project) = match classify_dir_name(&name) {
             Ok(v) => v,
             Err(r) => {
-                skip(name, r);
+                skip(&mut out, name, r);
                 continue;
             }
         };
         if is_link {
-            skip(name, SkipReason::Unopenable);
+            skip(&mut out, name, SkipReason::Unopenable);
             continue;
         }
         let Some(dir) = open_dir(root, &name) else {
             if !unknown {
-                skip(name, SkipReason::Unopenable);
+                skip(&mut out, name, SkipReason::Unopenable);
             }
             continue;
         };
@@ -310,20 +577,28 @@ fn probe(root: &RootFd) -> Result<Probe, HelperError> {
         // not a non-project: it is where the project's first file goes.
         let files = default_compose_files(&dir).unwrap_or_default();
         let Ok(abs_dir) = NormPath::parse(&format!("{}/{name}", root.path)) else {
-            skip(name, SkipReason::BadName);
+            skip(&mut out, name, SkipReason::BadName);
             continue;
         };
         // docker compose names the project after the file's top-level `name:`
         // when it has one, before the directory (`/x/arr` holding `name:
         // arr-test` is `arr-test`, so it does not contest `arr`).
-        let project = declared_name(&dir, &files).unwrap_or(project);
+        let project = declared_name(&dir, &files, NAME_FILE_MAX).unwrap_or(project);
+        let Ok(rel) = RelPath::from_component(&name) else {
+            skip(&mut out, name, SkipReason::BadName);
+            continue;
+        };
+        // A `.hlctrl.yaml` here may point at projects further down.
+        search_below(root, &rel, &dir, &lock, &mut found, &mut out);
         found.push(Project {
             dir_name: lock,
             name: project,
             root: root.name.clone(),
+            rel,
             abs_dir,
             files,
             from: ProjectSource::Probe,
+            live: false,
         });
     }
     out.projects = found;
@@ -342,12 +617,20 @@ fn label_file_ok(rel: &RelPath) -> bool {
 fn from_labels(roots: &Roots, row: &crate::proto::docker_ops::ContainerRow) -> Option<Project> {
     let name = ProjectName::parse(row.project.as_deref()?).ok()?;
     let wd = NormPath::parse(row.working_dir.as_deref()?).ok()?;
-    let root = roots.iter().filter(|r| r.projects).find(|r| {
-        wd.depth() == r.path.depth() + 1 && crate::policy::is_at_or_beneath(&wd, &r.path)
-    })?;
-    let dir_name = wd.file_name()?.to_string();
-    let lock = LockName::parse(&dir_name).ok()?;
-    let dir = open_dir(root, &dir_name)?;
+    // Any depth beneath a projects root: a container's own working directory
+    // is the one fact docker holds about where its project lives.
+    let root = roots
+        .iter()
+        .filter(|r| r.projects)
+        .find(|r| wd.depth() > r.path.depth() && crate::policy::is_at_or_beneath(&wd, &r.path))?;
+    let rel = RelPath::parse(&wd.components()[root.path.depth()..].join("/")).ok()?;
+    // Below the top-level directory, never a hidden, built-in ignored or
+    // `secrets` directory: a label is no way to name one a search skips.
+    if !rel.components().skip(1).all(searchable) {
+        return None;
+    }
+    let lock = LockName::parse(rel.first()).ok()?;
+    let dir = open_dir(root, rel.as_str())?;
     let files = match &row.config_files {
         None => default_compose_files(&dir)?,
         Some(list) => {
@@ -370,9 +653,11 @@ fn from_labels(roots: &Roots, row: &crate::proto::docker_ops::ContainerRow) -> O
         name,
         root: root.name.clone(),
         dir_name: lock,
+        rel,
         abs_dir: wd,
         files,
         from: ProjectSource::Label,
+        live: false,
     })
 }
 
@@ -410,7 +695,10 @@ pub fn enumerate(
         let found = probe(root)?;
         skipped.extend(found.skipped);
         for p in found.projects {
-            by_key.insert((p.name.clone(), p.root.clone(), p.dir_name.to_string()), p);
+            by_key.insert(
+                (p.name.clone(), p.root.clone(), p.rel.as_str().to_string()),
+                p,
+            );
         }
     }
     let mut label_error = None;
@@ -423,7 +711,7 @@ pub fn enumerate(
                     && only.is_none_or(|o| o == &p.root)
                 {
                     claims
-                        .entry((p.name.clone(), p.root.clone(), p.dir_name.to_string()))
+                        .entry((p.name.clone(), p.root.clone(), p.rel.as_str().to_string()))
                         .or_default()
                         .push(Claim {
                             running: row.row.state == "running",
@@ -433,8 +721,10 @@ pub fn enumerate(
                 }
             }
             for (key, list) in claims {
+                let live = list.iter().any(|c| c.running);
                 match choose(list) {
-                    Some(p) => {
+                    Some(mut p) => {
+                        p.live = live;
                         by_key.insert(key, p);
                     }
                     None => {
@@ -498,6 +788,20 @@ pub fn locate(
     programs: &Programs,
     name: &ProjectName,
 ) -> Result<Project, HelperError> {
+    locate_all(roots, programs, name).map(|(p, _)| p)
+}
+
+/// [`locate`], and every project the enumeration found (the bind check needs
+/// the other projects' `secrets/` directories).
+///
+/// # Errors
+///
+/// As [`locate`].
+pub fn locate_all(
+    roots: &Roots,
+    programs: &Programs,
+    name: &ProjectName,
+) -> Result<(Project, Vec<Project>), HelperError> {
     let e = enumerate(roots, programs, None)?;
     if e.conflicts.contains(name) {
         return Err(HelperError::new(
@@ -506,25 +810,38 @@ pub fn locate(
         )
         .with("reason", "config_files_disagree"));
     }
-    let mut found: Vec<Project> = e.projects.into_iter().filter(|p| &p.name == name).collect();
+    let all = e.projects;
+    let mut found: Vec<Project> = all.iter().filter(|p| &p.name == name).cloned().collect();
     // A directory with no compose file yet does not contest a name with the
     // one directory that has files (`Nextcloud` beside an empty `nextcloud`).
     if found.len() > 1 && found.iter().filter(|p| !p.files.is_empty()).count() == 1 {
         found.retain(|p| !p.files.is_empty());
     }
+    // A project a RUNNING container says lives somewhere outranks a compose
+    // file that merely sits somewhere under the same name (a copy, a
+    // template). A stopped container's label does not: it may be a leftover
+    // of a copy run by hand, and silently preferring it would aim a mutation
+    // at the wrong directory.
+    if found.iter().any(|p| p.live) && found.iter().any(|p| !p.live) {
+        found.retain(|p| p.live);
+    }
     match found.len() {
         0 => Err(e.label_error.unwrap_or_else(|| {
             HelperError::new(
                 ErrorKind::NotFound,
-                format!("project {name:?} does not exist"),
+                format!(
+                    "project {name:?} does not exist (below a top-level directory, projects \
+                     are found where a {} searches)",
+                    hlctrl::FILE_NAME
+                ),
             )
             .with("target", name.as_str())
         })),
-        1 => Ok(found.remove(0)),
+        1 => Ok((found.remove(0), all)),
         _ => {
             let dirs = found
                 .iter()
-                .map(|p| format!("{}/{}", p.root, p.dir_name))
+                .map(|p| format!("{}/{}", p.root, p.rel))
                 .collect::<Vec<_>>()
                 .join(", ");
             Err(HelperError::new(
@@ -602,9 +919,11 @@ mod tests {
             name: ProjectName::parse("web").unwrap(),
             root: RootName::parse("apps").unwrap(),
             dir_name: LockName::parse("web").unwrap(),
+            rel: RelPath::parse("web").unwrap(),
             abs_dir: NormPath::parse("/apps/web").unwrap(),
             files: files.iter().map(|f| RelPath::parse(f).unwrap()).collect(),
             from: ProjectSource::Label,
+            live: false,
         }
     }
 

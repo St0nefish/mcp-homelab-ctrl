@@ -38,6 +38,8 @@ pub const MAX_LINKS: usize = 8;
 pub const SCAN_BUDGET: usize = 10_000;
 /// The deepest a `secrets/` scan descends.
 pub const SCAN_DEPTH: usize = 16;
+/// Directories queued (each an open fd) at once; more is `TooLarge`.
+pub const SCAN_FDS_MAX: usize = 256;
 
 /// A host path, resolved.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,9 +89,10 @@ pub enum Scan {
     TooLarge,
 }
 
-/// Whether `child` (components) is a projects root, an ancestor of one, or
-/// a project directory `<root>/<dir>`: the only directories a `secrets/`
-/// scan descends into.
+/// Whether `child` (components) is a projects root, an ancestor of one, or a
+/// top-level directory `<root>/<dir>`: where a `secrets/` scan descends
+/// from above a root. Beneath a top-level directory it descends everywhere
+/// ([`is_below_root`]), within [`SCAN_BUDGET`] and [`SCAN_DEPTH`].
 fn toward_projects(child: &[String], roots: &[NormPath]) -> bool {
     roots.iter().any(|r| {
         let r = r.components();
@@ -97,11 +100,13 @@ fn toward_projects(child: &[String], roots: &[NormPath]) -> bool {
     })
 }
 
-/// Whether `dir` (components) is a project directory `<root>/<dir>`.
-fn is_project_dir(dir: &[String], roots: &[NormPath]) -> bool {
+/// Whether `dir` (components) lies strictly beneath a projects root: inside a
+/// top-level directory, at any depth. A project can be anywhere there, so a
+/// `secrets/` directory anywhere there is a project's.
+fn is_below_root(dir: &[String], roots: &[NormPath]) -> bool {
     roots.iter().any(|r| {
         let r = r.components();
-        dir.len() == r.len() + 1 && dir.starts_with(r)
+        dir.len() > r.len() && dir.starts_with(r)
     })
 }
 
@@ -330,22 +335,21 @@ impl HostFs for RealHostFs {
                 return Ok(Scan::TooLarge);
             }
             budget -= entries.entries.len();
-            let project_dir = is_project_dir(&at, roots);
+            let below_root = is_below_root(&at, roots);
             for e in entries.entries {
                 // A name that is not UTF-8 is neither `secrets` nor on the
                 // way to a (UTF-8) projects root.
                 let Ok(name) = e.name else {
                     continue;
                 };
-                if project_dir {
-                    if name.eq_ignore_ascii_case(SECRETS_DIR) {
-                        return Ok(Scan::Found(format!("/{}/{name}", at.join("/"))));
-                    }
-                    continue;
+                // Anywhere below a top-level directory: a project can lie at
+                // any depth, so a `secrets/` at any depth is a project's.
+                if below_root && name.eq_ignore_ascii_case(SECRETS_DIR) {
+                    return Ok(Scan::Found(format!("/{}/{name}", at.join("/"))));
                 }
                 let mut child = at.clone();
                 child.push(name.clone());
-                if !toward_projects(&child, roots) {
+                if !below_root && !toward_projects(&child, roots) {
                     continue;
                 }
                 let is_dir = match e.file_type {
@@ -356,7 +360,7 @@ impl HostFs for RealHostFs {
                     _ => false,
                 };
                 if is_dir {
-                    if depth + 1 > SCAN_DEPTH {
+                    if depth + 1 > SCAN_DEPTH || stack.len() >= SCAN_FDS_MAX {
                         return Ok(Scan::TooLarge);
                     }
                     let fd = open_beneath(dfd.as_fd(), &name, PATH_NOFOLLOW, "directory")
@@ -491,9 +495,9 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(t.path()).unwrap();
         let roots = [np(&root.join("docker"))];
-        // Secret-named files and a `secrets` not directly in a project
-        // directory are not what the scan looks for.
-        std::fs::create_dir_all(root.join("docker/web/data/secrets")).unwrap();
+        // Secret-named files and a `secrets` outside every projects root are
+        // not what the scan looks for.
+        std::fs::create_dir_all(root.join("docker/web/data")).unwrap();
         std::fs::create_dir_all(root.join("other/secrets")).unwrap();
         std::fs::write(root.join("docker/web/data/acme.json"), b"x").unwrap();
         let scan = |p: &str| {
@@ -508,6 +512,13 @@ mod tests {
         assert!(matches!(scan(""), Scan::Found(f) if f.ends_with("docker/db/Secrets")));
         assert!(matches!(scan("docker"), Scan::Found(_)));
         assert_eq!(scan("docker/web/data"), Scan::Clean);
+        // A project can lie at any depth: a `secrets` below the top-level
+        // directory is found wherever it is.
+        std::fs::create_dir(root.join("docker/web/data/secrets")).unwrap();
+        assert!(
+            matches!(scan("docker/web"), Scan::Found(f) if f.ends_with("docker/web/data/secrets"))
+        );
+        assert!(matches!(scan("docker/web/data"), Scan::Found(_)));
         assert!(!RealHostFs.has_secrets_dir(&np(&root.join("p"))).unwrap());
         std::fs::create_dir(root.join("p")).unwrap();
         assert!(!RealHostFs.has_secrets_dir(&np(&root.join("p"))).unwrap());

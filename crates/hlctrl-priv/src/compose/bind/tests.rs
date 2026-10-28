@@ -67,7 +67,7 @@ impl HostFs for FakeFs {
             is_at_or_beneath(&d, dir)
                 && roots
                     .iter()
-                    .any(|r| d.depth() == r.depth() + 1 && is_at_or_beneath(&d, r))
+                    .any(|r| d.depth() > r.depth() && is_at_or_beneath(&d, r))
         });
         Ok(found.map_or(Scan::Clean, |d| Scan::Found(format!("{d}/secrets"))))
     }
@@ -994,6 +994,7 @@ fn scope_check(c: &Case, fs: &FakeFs, bind: &Bind) -> HostPathReport {
         dir: &dir,
         project_files: &files,
         projects_roots: &roots,
+        secrets_dirs: &[],
     };
     let hp = HostPath {
         service: c.service.map(str::to_string),
@@ -1037,6 +1038,7 @@ fn a_build_context_of_the_project_dir_without_secrets_is_local() {
         dir: &dir,
         project_files: &[],
         projects_roots: &roots,
+        secrets_dirs: &[],
     };
     let hp = HostPath {
         service: Some("app".into()),
@@ -1084,6 +1086,7 @@ fn a_dockerfile_resolves_against_its_context() {
         dir: &dir,
         project_files: &[],
         projects_roots: &roots,
+        secrets_dirs: &[],
     };
     let hp = HostPath {
         service: Some("app".into()),
@@ -1312,6 +1315,7 @@ fn web_scope_check(
         dir: &dir,
         project_files: &files,
         projects_roots: &roots,
+        secrets_dirs: &[],
     };
     check_with(&scope, bind, paths, facts, fs)
         .into_iter()
@@ -1613,4 +1617,126 @@ fn each_disqualifier_leaves_the_socket_to_the_profiles() {
     assert_eq!(web_scope_check(&b, &paths, &facts, &fs), ["not_allowed"]);
     // Without facts (the pre-check), no service is a proxy.
     assert_eq!(one(&b, K::VolumeBind, sock, true, &fs), "not_allowed");
+}
+
+/// A project lies at any depth below a projects root: its own `secrets/` is
+/// delivered, a neighbouring top-level project's directory is refused, and a
+/// `secrets/` at any depth is a secrets directory.
+#[test]
+fn a_nested_project_is_judged_by_its_top_level_directory() {
+    let mut fs = fs();
+    fs.files.insert("/fast/docker/games/valheim/compose.yml");
+    fs.files.insert("/fast/docker/games/valheim/secrets/pw");
+    fs.files
+        .insert("/fast/docker/games/valheim/secrets/pw.env");
+    fs.dirs.insert("/fast/docker/games");
+    fs.dirs.insert("/fast/docker/games/valheim");
+    fs.dirs.insert("/fast/docker/games/valheim/config");
+    fs.dirs.insert("/fast/docker/games/valheim/secrets");
+    let project = ProjectName::parse("valheim").unwrap();
+    let dir = NormPath::parse("/fast/docker/games/valheim").unwrap();
+    let roots = [NormPath::parse("/fast/docker").unwrap()];
+    let scope = Scope {
+        project: &project,
+        dir: &dir,
+        project_files: &[],
+        projects_roots: &roots,
+        secrets_dirs: &[],
+    };
+    let run = |kind, path: &str, ro: bool| {
+        let hp = HostPath {
+            service: Some("app".into()),
+            kind,
+            path: path.to_string(),
+            base: None,
+            read_only: ro,
+            raw: false,
+            optional: false,
+        };
+        let r = check(&scope, &bind(), &[hp], &fs).remove(0);
+        if r.allowed {
+            format!("ok:{}", r.rule)
+        } else {
+            r.rule
+        }
+    };
+    assert_eq!(
+        run(
+            K::EnvFile,
+            "/fast/docker/games/valheim/secrets/pw.env",
+            true
+        ),
+        "ok:secrets_delivery"
+    );
+    assert_eq!(
+        run(K::SecretFile, "./secrets/pw", true),
+        "ok:secrets_delivery"
+    );
+    // A secrets directory is no bind source.
+    assert_eq!(
+        run(K::VolumeBind, "/fast/docker/games/valheim/secrets", true),
+        "floor:secret_dir"
+    );
+    // Another top-level directory is another project.
+    assert_eq!(
+        run(K::VolumeBind, "/fast/docker/web", true),
+        "floor:other_project"
+    );
+    // Its own tree is its own.
+    assert_eq!(
+        run(K::VolumeBind, "/fast/docker/games/valheim/config", false),
+        "ok:project_local"
+    );
+}
+
+/// A project that is also a group: its own directory can lie above another
+/// project's `secrets/`, and mounting that directory would carry them along.
+#[test]
+fn a_parent_project_cannot_mount_a_directory_holding_a_nested_projects_secrets() {
+    let mut fs = fs();
+    for d in [
+        "/fast/docker/ctl",
+        "/fast/docker/ctl/boxes",
+        "/fast/docker/ctl/boxes/one",
+        "/fast/docker/ctl/boxes/one/secrets",
+        "/fast/docker/ctl/plain",
+    ] {
+        fs.dirs.insert(d);
+    }
+    fs.files.insert("/fast/docker/ctl/compose.yml");
+    let project = ProjectName::parse("ctl").unwrap();
+    let dir = NormPath::parse("/fast/docker/ctl").unwrap();
+    let roots = [NormPath::parse("/fast/docker").unwrap()];
+    let secrets = [NormPath::parse("/fast/docker/ctl/boxes/one/secrets").unwrap()];
+    let scope = Scope {
+        project: &project,
+        dir: &dir,
+        project_files: &[],
+        projects_roots: &roots,
+        secrets_dirs: &secrets,
+    };
+    let run = |kind, path: &str| {
+        let hp = HostPath {
+            service: Some("app".into()),
+            kind,
+            path: path.to_string(),
+            base: None,
+            read_only: false,
+            raw: false,
+            optional: false,
+        };
+        let r = check(&scope, &bind(), &[hp], &fs).remove(0);
+        if r.allowed {
+            format!("ok:{}", r.rule)
+        } else {
+            r.rule
+        }
+    };
+    // The directory that contains the nested secrets, and the one above it.
+    assert_eq!(run(K::VolumeBind, "./boxes"), "floor:secret_dir");
+    assert_eq!(run(K::VolumeBind, "./boxes/one"), "floor:secret_dir");
+    // A build context is a mount of the tree too.
+    assert_eq!(run(K::BuildContext, "./boxes"), "floor:secret_dir");
+    // A sibling that holds none is still its own.
+    assert_eq!(run(K::VolumeBind, "./plain"), "ok:project_local");
 }

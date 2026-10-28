@@ -19,6 +19,7 @@
 
 pub mod bind;
 pub mod extract;
+pub mod hlctrl;
 pub mod hostfs;
 pub mod project;
 pub mod proxy;
@@ -58,6 +59,8 @@ pub struct Opened<'r> {
     pub project_files: Vec<NormPath>,
     /// Every `projects = true` root.
     pub projects_roots: Vec<NormPath>,
+    /// The `secrets/` directory of every other project the helper knows.
+    pub secrets_dirs: Vec<NormPath>,
 }
 
 impl Opened<'_> {
@@ -67,6 +70,7 @@ impl Opened<'_> {
             dir: &self.project.abs_dir,
             project_files: &self.project_files,
             projects_roots: &self.projects_roots,
+            secrets_dirs: &self.secrets_dirs,
         }
     }
 }
@@ -82,7 +86,7 @@ pub fn open<'r>(
     rt: &'r Runtime,
     name: &crate::proto::types::ProjectName,
 ) -> Result<Opened<'r>, HelperError> {
-    let project = project::locate(&rt.roots, &rt.programs, name)?;
+    let (project, all) = project::locate_all(&rt.roots, &rt.programs, name)?;
     if project.files.is_empty() {
         return Err(HelperError::new(
             ErrorKind::NotFound,
@@ -97,7 +101,7 @@ pub fn open<'r>(
         .ok_or_else(|| HelperError::internal("a project's root is not open"))?;
     let dir = open_beneath(
         root.fd.as_fd(),
-        project.dir_name.as_str(),
+        project.rel.as_str(),
         DIR_RDONLY,
         "project directory",
     )
@@ -113,12 +117,18 @@ pub fn open<'r>(
         .filter(|r| r.projects)
         .map(|r| r.path.clone())
         .collect();
+    let secrets_dirs = all
+        .iter()
+        .filter(|p| p.abs_dir != project.abs_dir)
+        .filter_map(|p| join(&p.abs_dir, crate::floor::SECRETS_DIR).ok())
+        .collect();
     Ok(Opened {
         project,
         root,
         dir,
         project_files,
         projects_roots,
+        secrets_dirs,
     })
 }
 
