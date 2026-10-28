@@ -197,8 +197,8 @@ prompts to operators (§Prompts).
     chain.
   - `git` — a git command outside the retryable changelog push path failed to
     spawn or exited non-zero.
-  - `config` — malformed or incomplete node/compose configuration (e.g. a node
-    missing `docker_root`, or a compose file that fails to parse) —
+  - `config` — malformed or incomplete node/compose configuration (e.g. a compose
+    file that fails to parse) —
     surfaced by the file tools and the compose tools.
   - `ssh` — a remote command ran and failed (non-zero exit or killed by a
     signal); `message` carries the exit code and stderr. See the

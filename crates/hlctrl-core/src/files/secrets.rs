@@ -421,7 +421,7 @@ pub async fn list_secrets(
     // callers entitled to look inside that directory at all.
     check_path_in_secret_area(
         resolved.guard(),
-        &resolved.docker_root,
+        &resolved.project_root,
         &dir,
         Operation::Enumerate,
     )?;
@@ -635,7 +635,7 @@ pub async fn secret_set_matched(
     let path = format!("{}/{name}", secrets_dir(&resolved.service_dir));
     check_path_in_secret_area(
         resolved.guard(),
-        &resolved.docker_root,
+        &resolved.project_root,
         &path,
         Operation::Mutate,
     )?;

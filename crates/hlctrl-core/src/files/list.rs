@@ -51,7 +51,7 @@ pub async fn list_dir(
         let path = format!("{}/{}", resolved.path, e.rel);
         let hidden = target::check_path(
             resolved.guard(),
-            &resolved.docker_root,
+            &resolved.project_root,
             &path,
             Operation::Enumerate,
         )

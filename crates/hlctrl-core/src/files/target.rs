@@ -79,8 +79,8 @@ pub struct ResolvedFile {
     /// The node's policy: its guard evaluates further paths (a listing
     /// filters its entries through it), and its roots name them.
     pub policy: Arc<NodePolicy>,
-    /// The node's `docker_root`, for containment checks on further paths.
-    pub docker_root: String,
+    /// The policy root the project lives in, for containment checks on further paths.
+    pub project_root: String,
     /// The redaction the node policy's `fs.redact` applies to this file, if
     /// any. Always `None` for the secret area, whose files are not served.
     pub redaction: Option<RedactSpec>,
@@ -221,12 +221,6 @@ pub(crate) async fn resolve_matched(
     let entry = inv.get(&matched.node).ok_or_else(|| HlError::UnknownNode {
         node: matched.node.clone(),
     })?;
-    let docker_root = entry
-        .docker_root
-        .as_deref()
-        .filter(|r| !r.is_empty() && *r != "/")
-        .ok_or_else(|| HlError::Config(format!("node {} has no usable docker_root", matched.node)))?
-        .to_string();
     let host = entry.ssh_host.clone();
     let user = cfg.deploy_user.clone();
     let client = runner.priv_client(&host, &user);
@@ -249,6 +243,18 @@ pub(crate) async fn resolve_matched(
                 located.dir.root, matched.node
             ),
         })?;
+    // Containment is the root the helper says the project lives in, not a node-wide
+    // setting: a node has several projects roots and a project may be in any of them.
+    let project_root = policy
+        .policy()
+        .root(&located.dir.root)
+        .map(|r| r.path.to_string())
+        .ok_or_else(|| {
+            HlError::Config(format!(
+                "node {} policy lost root {}",
+                matched.node, located.dir.root
+            ))
+        })?;
 
     let requested = match selector {
         FileSelector::Relative(rel) => join_relative(&service_dir, rel)?,
@@ -266,7 +272,7 @@ pub(crate) async fn resolve_matched(
 
     // Containment and the guard first, on the requested path: a path outside
     // the tree is refused before the node is asked about it.
-    check(&policy, &docker_root, &requested, op, in_secret_area)?;
+    check(&policy, &project_root, &requested, op, in_secret_area)?;
     let path_ref = policy.path_ref_str(&requested)?;
     let resolved = client
         .call::<PathResolve>(&PathResolveParams {
@@ -283,7 +289,7 @@ pub(crate) async fn resolve_matched(
         });
     }
     let path = resolved.abs_path;
-    check(&policy, &docker_root, &path, op, in_secret_area)?;
+    check(&policy, &project_root, &path, op, in_secret_area)?;
 
     // The secret area is never served, masked or otherwise; only a path that
     // cleared `check_path` (and so `read_denied`) can carry a redaction.
@@ -308,22 +314,22 @@ pub(crate) async fn resolve_matched(
         path_ref,
         exists: resolved.exists,
         policy,
-        docker_root,
+        project_root,
         redaction,
     })
 }
 
 fn check(
     policy: &NodePolicy,
-    docker_root: &str,
+    root_path: &str,
     path: &str,
     op: Operation,
     in_secret_area: bool,
 ) -> Result<()> {
     if in_secret_area {
-        check_path_in_secret_area(policy.guard(), docker_root, path, op)
+        check_path_in_secret_area(policy.guard(), root_path, path, op)
     } else {
-        check_path(policy.guard(), docker_root, path, op)
+        check_path(policy.guard(), root_path, path, op)
     }
 }
 
@@ -359,17 +365,17 @@ pub fn dir_selector(rel: Option<&str>) -> FileSelector {
 ///
 /// Public so a caller that has already resolved one path (a listing walking
 /// its entries) can check further paths without re-resolving.
-pub fn check_path(guard: &PathGuard, docker_root: &str, path: &str, op: Operation) -> Result<()> {
+pub fn check_path(guard: &PathGuard, root_path: &str, path: &str, op: Operation) -> Result<()> {
     let norm = NormPath::parse(path).map_err(|e| HlError::InvalidInput {
         message: format!("invalid path {path}: {e}"),
     })?;
-    let root = NormPath::parse(docker_root)
-        .map_err(|e| HlError::Config(format!("invalid docker_root {docker_root}: {e}")))?;
+    let root = NormPath::parse(root_path)
+        .map_err(|e| HlError::Config(format!("invalid root path {root_path}: {e}")))?;
 
     if !is_under(&norm, &root) {
         return Err(HlError::Denied {
             data: Default::default(),
-            message: format!("{path} is outside {docker_root}"),
+            message: format!("{path} is outside {root_path}"),
         });
     }
 
@@ -400,20 +406,20 @@ pub fn check_path(guard: &PathGuard, docker_root: &str, path: &str, op: Operatio
 /// require — is exactly the mistake worth making unrepresentable.
 pub(crate) fn check_path_in_secret_area(
     guard: &PathGuard,
-    docker_root: &str,
+    root_path: &str,
     path: &str,
     op: Operation,
 ) -> Result<()> {
     let norm = NormPath::parse(path).map_err(|e| HlError::InvalidInput {
         message: format!("invalid path {path}: {e}"),
     })?;
-    let root = NormPath::parse(docker_root)
-        .map_err(|e| HlError::Config(format!("invalid docker_root {docker_root}: {e}")))?;
+    let root = NormPath::parse(root_path)
+        .map_err(|e| HlError::Config(format!("invalid root path {root_path}: {e}")))?;
 
     if !is_under(&norm, &root) {
         return Err(HlError::Denied {
             data: Default::default(),
-            message: format!("{path} is outside {docker_root}"),
+            message: format!("{path} is outside {root_path}"),
         });
     }
 
@@ -654,6 +660,31 @@ mod tests {
             Operation::Read,
         )
         .expect_err("sibling must be refused");
+        assert!(matches!(err, HlError::Denied { .. }), "got: {err:?}");
+    }
+
+    /// A node has several projects roots; containment is the project's own root, so
+    /// the inventory `docker_root` (one of them) must not decide it.
+    #[tokio::test]
+    async fn a_project_outside_the_inventory_docker_root_resolves_in_its_own_root() {
+        let h = testing::canned_helper();
+        let inv = testing::inventory("/some/other/root", None);
+        let r = resolve_matched(
+            &h,
+            &inv,
+            &testing::cfg(),
+            testing::matched(),
+            &FileSelector::Relative(".hlctrl.yaml".into()),
+            Operation::Mutate,
+            false,
+        )
+        .await
+        .expect("a project in another policy root resolves");
+        assert_eq!(r.project_root, testing::CANNED_ROOT);
+        assert_eq!(r.path, format!("{}/.hlctrl.yaml", r.service_dir));
+        // The root still bounds it: a path outside that root is refused.
+        let err = check_path(r.guard(), &r.project_root, "/etc/passwd", Operation::Read)
+            .expect_err("outside the project's root");
         assert!(matches!(err, HlError::Denied { .. }), "got: {err:?}");
     }
 
