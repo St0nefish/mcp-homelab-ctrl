@@ -6,7 +6,9 @@
 //!
 //! - **probe** — `<dir>` is a directory whose name is a valid `LockName`,
 //!   does not start with `.` and is not in [`IGNORED_DIRS`]; its project
-//!   name is the one docker compose derives ([`project_name_of_dir`]:
+//!   name is the one docker compose derives: the top-level `name:` of its
+//!   compose files when they declare one (`declared_name`), otherwise the
+//!   directory's ([`project_name_of_dir`]:
 //!   `Nextcloud` is `nextcloud`, `home.assistant` is `homeassistant`); it
 //!   holds one of
 //!   [`COMPOSE_FILENAMES`] as a regular file (the first in that order is the
@@ -216,6 +218,41 @@ pub fn classify_dir_name(name: &str) -> Result<(LockName, ProjectName), SkipReas
     Ok((lock, project))
 }
 
+/// The most bytes read from one compose file to find its `name:`.
+const NAME_FILE_MAX: u64 = 4 * 1024 * 1024;
+
+/// The project name the compose `files` declare: the top-level `name:` of the
+/// last file that has one (a later `-f` file overrides an earlier one). `None`
+/// when no file declares a usable name: a file that cannot be read or parsed,
+/// a `name:` that is not a string, one that interpolates (`$`: its value
+/// depends on an environment this helper does not have) or one that is not a
+/// valid `ProjectName`. The caller then keeps the directory-derived name.
+fn declared_name(dir: &OwnedFd, files: &[RelPath]) -> Option<ProjectName> {
+    let mut name = None;
+    for rel in files {
+        // Not `PATH_NOFOLLOW`: an `O_PATH` fd cannot be read. `NONBLOCK` keeps
+        // a file swapped for a FIFO since it was classified from hanging us.
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+        let Ok(fd) = open_beneath(dir.as_fd(), rel.as_str(), flags, "compose file") else {
+            continue;
+        };
+        let Ok(bytes) = crate::fsops::edit::read_bounded(fd.as_fd(), "compose file", NAME_FILE_MAX)
+        else {
+            continue;
+        };
+        let Ok(doc) = serde_yaml_ng::from_slice::<serde_yaml_ng::Value>(&bytes) else {
+            continue;
+        };
+        if let Some(declared) = doc.get("name").and_then(|v| v.as_str())
+            && !declared.contains('$')
+            && let Ok(p) = ProjectName::parse(declared)
+        {
+            name = Some(p);
+        }
+    }
+    name
+}
+
 /// Every probed project under `root`, and every directory skipped.
 fn probe(root: &RootFd) -> Result<Probe, HelperError> {
     let rd = crate::fsops::fixed::reopen(&root.fd, OFlags::RDONLY | OFlags::DIRECTORY)
@@ -276,6 +313,10 @@ fn probe(root: &RootFd) -> Result<Probe, HelperError> {
             skip(name, SkipReason::BadName);
             continue;
         };
+        // docker compose names the project after the file's top-level `name:`
+        // when it has one, before the directory (`/x/arr` holding `name:
+        // arr-test` is `arr-test`, so it does not contest `arr`).
+        let project = declared_name(&dir, &files).unwrap_or(project);
         found.push(Project {
             dir_name: lock,
             name: project,
@@ -480,11 +521,19 @@ pub fn locate(
             .with("target", name.as_str())
         })),
         1 => Ok(found.remove(0)),
-        _ => Err(HelperError::new(
-            ErrorKind::Conflict,
-            format!("project {name:?} is claimed by more than one directory"),
-        )
-        .with("reason", "ambiguous")),
+        _ => {
+            let dirs = found
+                .iter()
+                .map(|p| format!("{}/{}", p.root, p.dir_name))
+                .collect::<Vec<_>>()
+                .join(", ");
+            Err(HelperError::new(
+                ErrorKind::Conflict,
+                format!("project {name:?} is claimed by more than one directory: {dirs}"),
+            )
+            .with("reason", "ambiguous")
+            .with("directories", dirs))
+        }
     }
 }
 

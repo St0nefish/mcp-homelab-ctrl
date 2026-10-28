@@ -988,7 +988,10 @@ just to *look* at whether an update is pending.
   never silently drops out of `checks`: the other containers' checks are still
   returned, and its error is here.
 - **`is_stale`** — the container is running an older image than the one now
-  present locally; `docker compose up -d` would adopt it.
+  present locally for the reference the container was created from
+  (`.Config.Image`); `docker compose up -d` would adopt it. A pull that moves
+  the tag leaves the container listed by image id in `docker ps`, which is why
+  the reference is read from the container, not from that listing.
 - **`registry`** — `{"state": ...}`, how the registry was asked about this
   container's image:
   - `not_checked` — `registry` was false.

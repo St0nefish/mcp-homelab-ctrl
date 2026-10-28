@@ -1502,7 +1502,10 @@ verbatim.
     and is not one of the built-in ignored names `archive` and `repositories` (whatever the
     policy says); it holds one of `COMPOSE_FILENAMES`
     (`crates/hlctrl-priv/src/ops/project.rs`) as a regular file. Its `ProjectName` is the
-    one docker compose derives from a directory name (compose-go `NormalizeProjectName`):
+    one docker compose derives: the top-level `name:` of its compose files when they declare
+    a usable one (the last file that has one wins, as with repeated `-f`; a `name:` that
+    interpolates `$`, is not a string or is not a valid `ProjectName` is ignored), otherwise
+    the one derived from the directory name (compose-go `NormalizeProjectName`):
     lower-cased, every character outside `[a-z0-9_-]` dropped, leading `_`/`-` trimmed — so
     `Nextcloud` is `nextcloud` and `home.assistant` is `homeassistant`. A directory skipped
     for its name (`hidden`, `ignored`, `not_utf8`, `bad_name`, `no_project_name` when nothing
@@ -1524,7 +1527,8 @@ verbatim.
   (`.CreatedAt`); running containers that still disagree, or a tie at the newest, leave the
   files unknown, and `compose.locate` and every compose op on that project are `conflict`
   (reason `config_files_disagree`) — `compose.discover` leaves it out. Two directories
-  claiming one name is `conflict` (reason `ambiguous`). A label that fails any check is
+  claiming one name is `conflict` (reason `ambiguous`; `data.directories` and the message
+  name them as `<root>/<dir>`). A label that fails any check is
   ignored. The helper then uses **its own** directory fd and file list, never the label's
   strings. When `docker` is absent the enumeration is the probes alone; when `docker ps`
   fails, a name the probes do not find reports that failure rather than `not_found`.

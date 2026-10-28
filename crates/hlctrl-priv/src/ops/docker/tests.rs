@@ -1250,6 +1250,50 @@ fn discover_and_locate() {
 }
 
 #[test]
+fn a_declared_compose_name_decides_the_project_name() {
+    let Some(fx) = Fx::new(true) else { return };
+    // Both directories normalise to `arr`; the second declares `arr-test`,
+    // as docker compose itself names it, so it does not contest `arr`.
+    std::fs::create_dir(fx.path("apps/arr")).unwrap();
+    std::fs::write(fx.path("apps/arr/compose.yml"), "services: {}\n").unwrap();
+    std::fs::create_dir(fx.path("apps/ARR")).unwrap();
+    std::fs::write(
+        fx.path("apps/ARR/compose.yml"),
+        "name: arr-test\nservices: {}\n",
+    )
+    .unwrap();
+    let r = fx.call("compose.locate", json!({"project": "arr"}));
+    assert_eq!(ok(&r)["dir"], json!({"root": "apps", "rel": "arr"}));
+    let r = fx.call("compose.locate", json!({"project": "arr-test"}));
+    assert_eq!(ok(&r)["dir"], json!({"root": "apps", "rel": "ARR"}));
+
+    // A later file's `name:` wins, as with repeated `-f`.
+    std::fs::write(
+        fx.path("apps/ARR/compose.override.yml"),
+        "name: arr-other\n",
+    )
+    .unwrap();
+    let r = fx.call("compose.locate", json!({"project": "arr-other"}));
+    assert_eq!(ok(&r)["dir"], json!({"root": "apps", "rel": "ARR"}));
+    std::fs::remove_file(fx.path("apps/ARR/compose.override.yml")).unwrap();
+
+    // A name that interpolates cannot be known here: the directory's name
+    // stands, and the clash is refused naming both directories.
+    std::fs::write(
+        fx.path("apps/ARR/compose.yml"),
+        "name: ${STACK}\nservices: {}\n",
+    )
+    .unwrap();
+    let r = fx.call("compose.locate", json!({"project": "arr"}));
+    assert_eq!(err_kind(&r), "conflict");
+    let msg = r["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        msg.contains("apps/arr") && msg.contains("apps/ARR"),
+        "{msg}"
+    );
+}
+
+#[test]
 fn a_label_naming_a_file_outside_the_directory_is_ignored() {
     let Some(fx) = Fx::new(true) else { return };
     let r = fx.root.display().to_string();
