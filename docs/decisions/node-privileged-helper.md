@@ -812,7 +812,7 @@ tempdir. `LoadConfig::production()` is the layout above with owner 0.
 ### 5.5 `fs_rules` moves out of `nodes.yaml`
 
 - **Source.** `fs_rules` is not read from `nodes.yaml`. A `nodes.yaml` that still carries the key fails to
-  load, with a message naming `/etc/hlctrl/policy.toml`
+  load, with a message naming `/etc/hlctrl/policy.yaml`
   (`crates/hlctrl-core/src/inventory.rs`, `NodeEntry`). Its typo guard
   (`is_fs_rules_typo`) catches a misspelling too.
 - **Controller guard.** The controller builds its `PathGuard` from `meta.policy_get`'s
@@ -2043,7 +2043,7 @@ The client is `hlctrl_compose::registry`:
 
 ### 10.9 `hlctrl policy audit`
 
-`hlctrl policy audit (--node <n> | --all-nodes)` drafts a node's `[bind]` section from what its
+`hlctrl policy audit (--node <n> | --all-nodes)` drafts a node's `bind:` mapping from what its
 projects mount. It adds no helper op and never writes a policy; it reads the verdicts of the
 one bind check (§10.2) through `compose.config`, so it cannot disagree with enforcement.
 
@@ -2064,7 +2064,7 @@ one bind check (§10.2) through `compose.config`, so it cannot disagree with enf
      `write_proxies`;
    - a read-only, non-device mount refused `floor:docker_system` whose path is docker's
      image or container state (`policy::is_docker_state_path`) is drafted into a
-     `<key>-docker-state` profile (`read_only = true`, `docker_state = true`) granted to that
+     `<key>-docker-state` profile (`read_only: true`, `docker_state: true`) granted to that
      `project/service` only. A read-write one is ungrantable with that reason.
 4. Sorts each remaining refusal. It is **grantable** when its `rule` is `not_allowed`, its path has no
    control character and no `secrets` component (any case), its `project/service` (or bare
@@ -2081,23 +2081,23 @@ one bind check (§10.2) through `compose.config`, so it cannot disagree with enf
    unless it is **bespoke** (a raw block device or the docker socket), which is always
    drafted per key.
    Otherwise each key gets up to three profiles: `<key>` (read-write sources), `<key>-ro`
-   (sources whose every mount is read-only; `read_only = true`) and `<key>-dev` (devices).
+   (sources whose every mount is read-only; `read_only: true`) and `<key>-dev` (devices).
    A device kind goes under `devices`, every other kind under `sources`; a path used as both
    is drafted in both. A top-level secret or config file is granted to the bare `project`
    only, not again to each service that references it.
 6. Marks a bespoke entry (raw block device, docker socket, docker state) with
    `# BESPOKE: … RISKY: <what it exposes>`, and any other known-risky source with a
-   `# RISKY: <what it exposes>` TOML comment on its entry:
+   `# RISKY: <what it exposes>` YAML comment on its entry:
    `/`, `/etc`, `/proc`, `/sys`, `/root`, `/boot`, `/var/lib/docker`, `/dev`, `/dev/mem`,
    `/dev/kmem`, `/home`, `/usr`, `/lib/modules`, `/var/lib/containerd`, the docker, containerd
    and podman sockets, any `*.sock` or `*.socket` under `/run` or `/var/run`, the directories
    containing them (`/run`, `/var/run`, `/var`, `/var/lib`), raw block devices (`/dev/sd*`,
    `nvme*`, `vd*`, `xvd*`, `hd*`, `dm-*`, `md*`, `/dev/disk/**`, `/dev/mapper/**`), and
    anything beneath the subtrees. The flags are judged on the paths as written, not on where
-   symlinks resolve; the TOML header says so.
+   symlinks resolve; the YAML header says so.
 
-**Output.** TOML on stdout (with `--all-nodes`, one `# ===== node <n> =====` section per node;
-each section parses as a `[bind]` on its own, not as one document): a `[bind]` table with
+**Output.** YAML on stdout (with `--all-nodes`, one `# ===== node <n> =====` section per node;
+each section parses as a `bind:` mapping on its own, not as one document): a `bind:` mapping with
 `classes` and `write_proxies` first, then the profiles and grants, then the paths that cannot
 be granted as `#` comments. A summary on stderr, including one `exceptions:` line per node:
 the node-level settings (classes and write proxies), the single-service grants (and how many
@@ -2651,7 +2651,7 @@ status. `--format` (grant rendering) is gone.
 | `uid` | int | (required) | uid of `hlctrl`; also rendered as `peer_uid` |
 | `authorizedKeys` | list of str | `[]` | Each is prefixed with `restrict,from="<allowedSourceRanges>"` |
 | `allowedSourceRanges` | list of str | (required) | Addresses and CIDR ranges the controller connects from, joined into each key's `from=` (§3.1). An assertion refuses an empty list or an entry that is not an address or range |
-| `policy` | TOML attrset (freeform, `pkgs.formats.toml`) | (required) | Rendered to `/etc/hlctrl/policy.toml` with `environment.etc."hlctrl/policy.toml".mode = "0444"`, so it is a regular root-owned file, not a symlink into the store. `peer_uid` is injected from `uid`. The rendered file passes through `hlctrl-priv check-policy --no-owner-check --no-host-check` during the build, so an invalid policy fails it |
+| `policy` | attrset (freeform, `pkgs.formats.yaml`) | (required) | Rendered to `/etc/hlctrl/policy.yaml` with `environment.etc."hlctrl/policy.yaml".mode = "0444"`, so it is a regular root-owned file, not a symlink into the store. `peer_uid` is injected from `uid`. The rendered file passes through `hlctrl-priv check-policy --no-owner-check --no-host-check` during the build, so an invalid policy fails it |
 | `policyPath` | null or str | `null` | An absolute path the helper reads at run time, set as `HLCTRL_POLICY_PATH` on the service; exactly one of `policy` and `policyPath` is set |
 | `configRepoUrl` | null or str | `null` | An `https://`, `ssh://` or `file://` URL, set as `HLCTRL_CONFIG_URL`; the helper's `policy.sync` then clones the config repo itself when no clone exists. An assertion refuses any other URL form, and a value without `policyPath` |
 | `configDir` | null or str (an absolute path) | `null` | Set as `HLCTRL_CONFIG_DIR`; the helper's default is `/var/lib/hlctrl-config`. `policyPath` must be `<configDir>/nodes/<host>/policy.toml` |
@@ -2678,8 +2678,8 @@ The module also creates:
 | `hlctrl_priv_uid` | (required) | |
 | `hlctrl_priv_authorized_keys` | `[]` | Each installed as `restrict,from="<hlctrl_priv_allowed_sources>" <key>` |
 | `hlctrl_priv_allowed_sources` | (required) | Non-empty list of addresses and CIDR ranges the controller connects from (§3.1); the role fails without it |
-| `hlctrl_priv_policy_toml` | (required unless `hlctrl_priv_config_repo_url` is set) | Policy file text |
-| `hlctrl_priv_config_repo_url` | `""` | When set, the policy comes from a root-owned clone of this repo (`homelab-ctrl-config`) at `hlctrl_priv_config_dir`, file `nodes/<hostname>/policy.toml`, instead of `/etc/hlctrl/policy.toml` |
+| `hlctrl_priv_policy` | (required unless `hlctrl_priv_config_repo_url` is set) | Policy file text |
+| `hlctrl_priv_config_repo_url` | `""` | When set, the policy comes from a root-owned clone of this repo (`homelab-ctrl-config`) at `hlctrl_priv_config_dir`, file `nodes/<hostname>/policy.yaml`, instead of `/etc/hlctrl/policy.yaml` |
 | `hlctrl_priv_config_git_credentials` | `/root/.config/git/credentials-hlctrl-config` | git-credentials file (read-only token for the config repo) the operator places on the node; the role does not manage it |
 | `hlctrl_priv_config_dir` | `/var/lib/hlctrl-config` | Where the config repo is cloned |
 | `hlctrl_priv_registry_auth_json` | unset | vaulted; written to `/root/.docker/config.json` with mode 0600 |
@@ -2691,7 +2691,7 @@ Tasks:
    `restrict,from=`.
 2. Download the binary with `get_url` and `checksum: sha256:…`, to
    `/usr/local/libexec/hlctrl-priv` (root:root, 0755).
-3. Template the policy to `/etc/hlctrl/policy.toml` (root:root, 0444), validated with
+3. Template the policy to `/etc/hlctrl/policy.yaml` (root:root, 0444), validated with
    `hlctrl-priv check-policy %s --no-owner-check`. With `hlctrl_priv_config_repo_url` set
    instead: install git, clone the repo as root to `hlctrl_priv_config_dir` (0755) with
    `--depth 1 --filter=blob:none --sparse` and restrict it to

@@ -1,4 +1,4 @@
-//! `hlctrl policy audit`: draft a node's `[bind]` policy from what its
+//! `hlctrl policy audit`: draft a node's `bind:` policy from what its
 //! projects mount today.
 //!
 //! The helper's bind check (`compose::bind::check`, §10.3) is the only judge
@@ -45,11 +45,11 @@ use serde::Serialize;
 /// `hlctrl policy ...`.
 #[derive(Debug, clap::Subcommand)]
 pub enum PolicyCmd {
-    /// Draft a node's `[bind]` policy from what its projects mount today.
+    /// Draft a node's `bind:` policy from what its projects mount today.
     ///
     /// Asks each node's helper to render every project and report which host
     /// paths its bind policy refuses (`compose.config`; nothing is changed).
-    /// Prints a draft `[bind]` TOML on stdout and a summary on stderr. Paths
+    /// Prints a draft `bind:` YAML on stdout and a summary on stderr. Paths
     /// under `secrets/` and paths a hard rule refuses are never drafted: they
     /// are listed as "cannot be granted". The audit never writes a policy.
     ///
@@ -63,7 +63,7 @@ pub enum PolicyCmd {
         /// Audit every enabled node, one section each.
         #[arg(long)]
         all_nodes: bool,
-        /// A structured report on stdout instead of TOML.
+        /// A structured report on stdout instead of YAML.
         #[arg(long)]
         json: bool,
     },
@@ -102,7 +102,7 @@ pub async fn run(
                 if many {
                     println!("# ===== node {} =====", a.node);
                 }
-                print!("{}", render_toml(a));
+                print!("{}", render_yaml(a));
                 if many {
                     println!();
                 }
@@ -204,7 +204,7 @@ pub struct DraftProfile {
     pub docker_state: bool,
 }
 
-/// The drafted `[bind]` section.
+/// The drafted `bind:` mapping.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Draft {
     /// Bind classes that would admit refused paths (`bind.classes`).
@@ -780,40 +780,51 @@ pub fn build_draft(projects: &[ProjectAudit]) -> Draft {
 // Rendering
 // ---------------------------------------------------------------------------
 
-/// A TOML basic string. Control characters never reach it (they make a path
-/// ungrantable); JSON's escapes are a subset of TOML's.
+/// A YAML double-quoted scalar. Control characters never reach it (they make a
+/// path ungrantable); JSON's escapes are a subset of YAML's.
 fn q(s: &str) -> String {
     serde_json::to_string(s).expect("a string always serializes")
 }
 
-fn array(out: &mut String, field: &str, entries: &[DraftEntry]) {
-    let _ = writeln!(out, "{field} = [");
+/// Text for a `#` comment. The policy loader refuses any word that begins with
+/// `&` or `*` (a YAML anchor or alias), comments included, so those characters
+/// are backslash-escaped here: the comment stays readable and the draft loads.
+fn comment(s: &str) -> String {
+    s.replace(['\n', '\r'], " ")
+        .replace('&', "\\&")
+        .replace('*', "\\*")
+}
+
+/// A block list `field:` with one `- "entry"` per path, a trailing comment on
+/// the risky ones.
+fn list(out: &mut String, indent: &str, field: &str, entries: &[DraftEntry]) {
+    let _ = writeln!(out, "{indent}{field}:");
     for e in entries {
         match e.risk {
             Some(why) if e.bespoke => {
                 let _ = writeln!(
                     out,
-                    "    {}, # BESPOKE: a single-service exception, no class covers it. RISKY: {why}",
-                    q(&e.path)
+                    "{indent}  - {} # BESPOKE: a single-service exception, no class covers it. RISKY: {}",
+                    q(&e.path),
+                    comment(why)
                 );
             }
             Some(why) => {
-                let _ = writeln!(out, "    {}, # RISKY: {why}", q(&e.path));
+                let _ = writeln!(out, "{indent}  - {} # RISKY: {}", q(&e.path), comment(why));
             }
             None => {
-                let _ = writeln!(out, "    {},", q(&e.path));
+                let _ = writeln!(out, "{indent}  - {}", q(&e.path));
             }
         }
     }
-    out.push_str("]\n");
 }
 
-/// The node's draft `[bind]` section as TOML, with the paths it cannot grant
-/// as trailing comments.
+/// The node's draft `bind:` mapping as YAML, with the paths it cannot grant as
+/// trailing comments.
 ///
-/// With a `[bind]` already installed, merge by hand: profile names here may
+/// With a `bind:` already installed, merge by hand: profile names here may
 /// clash with existing ones.
-pub fn render_toml(a: &NodeAudit) -> String {
+pub fn render_yaml(a: &NodeAudit) -> String {
     let d = &a.draft;
     let mut out = format!(
         "# hlctrl policy audit: node {}. A DRAFT: review every entry before installing.\n\
@@ -823,42 +834,58 @@ pub fn render_toml(a: &NodeAudit) -> String {
     if d.classes.is_empty() && d.write_proxies.is_empty() && d.profiles.is_empty() {
         out.push_str("# Nothing to grant.\n");
     }
+    let has_bind = !d.classes.is_empty()
+        || !d.write_proxies.is_empty()
+        || !d.profiles.is_empty()
+        || !d.grants.is_empty();
+    if has_bind {
+        out.push_str("\nbind:\n");
+    }
     if !d.classes.is_empty() || !d.write_proxies.is_empty() {
-        out.push_str("\n[bind]\n# Node-level settings: they apply to every project on the node.\n");
-        let list = |set: &BTreeSet<String>| set.iter().map(|s| q(s)).collect::<Vec<_>>().join(", ");
+        out.push_str("  # Node-level settings: they apply to every project on the node.\n");
         if !d.classes.is_empty() {
-            let _ = writeln!(out, "classes = [{}]", list(&d.classes));
+            out.push_str("  classes:\n");
+            for c in &d.classes {
+                let _ = writeln!(out, "    - {}", q(c));
+            }
         }
         if !d.write_proxies.is_empty() {
             out.push_str(
-                "# Vetted socket proxies that forward writes (POST and the like) to the docker socket.\n",
+                "  # Vetted socket proxies that forward writes (POST and the like) to the docker socket.\n  write_proxies:\n",
             );
-            let _ = writeln!(out, "write_proxies = [{}]", list(&d.write_proxies));
+            for w in &d.write_proxies {
+                let _ = writeln!(out, "    - {}", q(w));
+            }
         }
     }
+    if !d.profiles.is_empty() {
+        out.push_str("\n  profiles:\n");
+    }
     for (name, p) in &d.profiles {
-        let _ = writeln!(out, "\n[bind.profiles.{name}]");
+        let _ = writeln!(out, "    {}:", q(name));
         if !p.devices.is_empty() {
-            array(&mut out, "devices", &p.devices);
+            list(&mut out, "      ", "devices", &p.devices);
         }
         if !p.sources.is_empty() {
-            array(&mut out, "sources", &p.sources);
+            list(&mut out, "      ", "sources", &p.sources);
         }
         if p.read_only {
-            out.push_str("read_only = true\n");
+            out.push_str("      read_only: true\n");
         }
         if p.docker_state {
             out.push_str(
-                "# BESPOKE: the only way past the docker_system floor; image and container state only.\n\
-                 docker_state = true\n",
+                "      # BESPOKE: the only way past the docker_system floor; image and container state only.\n\
+                 \x20     docker_state: true\n",
             );
         }
     }
     if !d.grants.is_empty() {
-        out.push_str("\n[bind.grants]\n");
+        out.push_str("\n  grants:\n");
         for (key, profiles) in &d.grants {
-            let list: Vec<String> = profiles.iter().map(|p| q(p)).collect();
-            let _ = writeln!(out, "{} = [{}]", q(key), list.join(", "));
+            let _ = writeln!(out, "    {}:", q(key));
+            for p in profiles {
+                let _ = writeln!(out, "      - {}", q(p));
+            }
         }
     }
     if !d.ungrantable.is_empty() {
@@ -866,12 +893,12 @@ pub fn render_toml(a: &NodeAudit) -> String {
         for u in &d.ungrantable {
             let _ = writeln!(
                 out,
-                "#   {} {} {:?}: {} ({})",
-                u.refusal.key(),
+                "#   {} {} {}: {} ({})",
+                comment(&u.refusal.key()),
                 u.refusal.kind,
-                u.refusal.path,
-                u.refusal.rule,
-                u.reason.replace(['\n', '\r'], " ")
+                comment(&format!("{:?}", u.refusal.path)),
+                comment(&u.refusal.rule),
+                comment(&u.reason)
             );
         }
     }
@@ -1040,7 +1067,7 @@ pub fn exit_code(outcomes: &[NodeOutcome]) -> i32 {
 mod tests {
     use super::*;
     use hlctrl_core::priv_client::testing::FakeHelper;
-    use hlctrl_priv::policy::load::parse_policy_toml;
+    use hlctrl_priv::policy::load::parse_policy;
     use hlctrl_priv::proto::docker_ops::{
         ConfigReport, DiscoverResult, DiscoveredProject, ProjectSource,
     };
@@ -1155,8 +1182,8 @@ mod tests {
     }
 
     fn parse(a: &NodeAudit) -> hlctrl_priv::policy::Policy {
-        let text = format!("version = 1\npeer_uid = 1000\n\n{}", render_toml(a));
-        parse_policy_toml(&text).unwrap_or_else(|e| panic!("draft does not parse: {e}\n{text}"))
+        let text = format!("version: 1\npeer_uid: 1000\n\n{}", render_yaml(a));
+        parse_policy(&text).unwrap_or_else(|e| panic!("draft does not parse: {e}\n{text}"))
     }
 
     #[tokio::test]
@@ -1282,17 +1309,17 @@ mod tests {
         assert_eq!(exit_code(&outcomes), EXIT_UNGRANTABLE);
         let a = outcomes[0].result.as_ref().unwrap();
         assert_eq!(a.draft.ungrantable.len(), 6);
-        let toml = render_toml(a);
+        let yaml = render_yaml(a);
         for forbidden in ["secrets", "other", "/docker/app", "/data/env", "/ro/only"] {
-            let granted: Vec<_> = toml
+            let granted: Vec<_> = yaml
                 .lines()
                 .filter(|l| !l.starts_with('#') && l.contains(forbidden))
                 .collect();
             assert!(granted.is_empty(), "{forbidden} was granted: {granted:?}");
         }
-        assert!(toml.contains("# CANNOT BE GRANTED: change the compose file."));
-        assert!(toml.contains("floor:secret_dir"));
-        assert!(toml.contains("web") && toml.contains("app/web"));
+        assert!(yaml.contains("# CANNOT BE GRANTED: change the compose file."));
+        assert!(yaml.contains("floor:secret_dir"));
+        assert!(yaml.contains("web") && yaml.contains("app/web"));
         // Only the grantable path is drafted, and the draft parses.
         let policy = parse(a);
         assert_eq!(policy.file().bind.profiles.len(), 1);
@@ -1328,7 +1355,7 @@ mod tests {
         )]);
         let outcomes = audit(&h).await;
         let a = outcomes[0].result.as_ref().unwrap();
-        let toml = render_toml(a);
+        let yaml = render_yaml(a);
         for p in [
             "\"/var/run/docker.sock\"",
             "\"/\"",
@@ -1336,13 +1363,13 @@ mod tests {
             "\"/proc/1\"",
             "\"/sys/class\"",
         ] {
-            let line = toml
+            let line = yaml
                 .lines()
-                .find(|l| l.trim_start().starts_with(&format!("{p},")))
-                .unwrap_or_else(|| panic!("{p} missing:\n{toml}"));
+                .find(|l| l.trim_start().starts_with(&format!("- {p}")))
+                .unwrap_or_else(|| panic!("{p} missing:\n{yaml}"));
             assert!(line.contains("RISKY:"), "{line}");
         }
-        let safe = toml.lines().find(|l| l.contains("/fast/safe")).unwrap();
+        let safe = yaml.lines().find(|l| l.contains("/fast/safe")).unwrap();
         assert!(!safe.contains("RISKY"));
         // Comments do not disturb the parse.
         let policy = parse(a);
@@ -1553,7 +1580,7 @@ mod tests {
             skipped: Vec::new(),
             draft: Draft::default(),
         };
-        assert!(render_toml(&a).contains("not on where symlinks resolve"));
+        assert!(render_yaml(&a).contains("not on where symlinks resolve"));
     }
 
     /// Paths a class covers suggest the class, a write-tier proxy suggests
@@ -1682,20 +1709,27 @@ mod tests {
             "{:?}",
             a.draft.profiles.keys()
         );
-        let toml = render_toml(a);
-        let bind_at = toml.find("[bind]\n").expect("a [bind] table");
-        let profiles_at = toml.find("[bind.profiles.").unwrap();
-        assert!(bind_at < profiles_at, "node-level settings first:\n{toml}");
-        assert!(toml.contains("classes = [\"gpu\", \"host-logs\", \"host-metrics\"]"));
-        assert!(toml.contains("write_proxies = [\"monitoring/socket-proxy\"]"));
+        let yaml = render_yaml(a);
+        let bind_at = yaml.find("\nbind:\n").expect("a bind mapping");
+        let profiles_at = yaml.find("  profiles:\n").unwrap();
+        assert!(bind_at < profiles_at, "node-level settings first:\n{yaml}");
+        assert!(
+            yaml.contains(
+                "  classes:\n    - \"gpu\"\n    - \"host-logs\"\n    - \"host-metrics\"\n"
+            )
+        );
+        assert!(yaml.contains("  write_proxies:\n    - \"monitoring/socket-proxy\"\n"));
         for p in ["\"/var/run/docker.sock\"", "\"/dev/sda\""] {
-            for line in toml.lines().filter(|l| l.trim_start().starts_with(p)) {
+            for line in yaml
+                .lines()
+                .filter(|l| l.trim_start().starts_with(&format!("- {p}")))
+            {
                 assert!(line.contains("# BESPOKE"), "{line}");
             }
         }
-        let sys = toml
+        let sys = yaml
             .lines()
-            .find(|l| l.trim_start().starts_with("\"/sys\""))
+            .find(|l| l.trim_start().starts_with("- \"/sys\""))
             .unwrap();
         assert!(!sys.contains("BESPOKE"), "{sys}");
         // The draft round-trips through the helper's own parser.
@@ -1765,9 +1799,9 @@ mod tests {
             .find(|u| u.refusal.path == containers)
             .unwrap();
         assert!(rw.reason.contains("docker_state profile"), "{}", rw.reason);
-        let toml = render_toml(a);
-        assert!(toml.contains("docker_state = true"), "{toml}");
-        for line in toml
+        let yaml = render_yaml(a);
+        assert!(yaml.contains("docker_state: true"), "{yaml}");
+        for line in yaml
             .lines()
             .filter(|l| !l.starts_with('#') && l.contains("/fast/docker/system/image"))
         {
@@ -1783,6 +1817,17 @@ mod tests {
         );
         assert_eq!(exceptions(a).docker_state, 1);
         assert!(render_summary(&outcomes[0]).contains("1 single-service grants (1 docker_state)"));
+    }
+
+    #[test]
+    fn comments_cannot_start_a_word_with_an_anchor_or_alias_character() {
+        let c = comment("a path like *.sock, & more\nnext line");
+        assert_eq!(c, "a path like \\*.sock, \\& more next line");
+        let doc = format!("version: 1\npeer_uid: 1000\n# {c}\n");
+        assert!(
+            hlctrl_priv::yaml_guard::find_anchor_or_alias(&doc).is_none(),
+            "{doc}"
+        );
     }
 
     #[test]
