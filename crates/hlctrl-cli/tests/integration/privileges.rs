@@ -72,7 +72,7 @@ fn test_privileges_check_reports_the_guest_helper() {
     assert_eq!(node["node"], NODE, "{v}");
     assert_eq!(node["status"], "ok", "{v}");
     assert_eq!(node["helper_version"], env!("CARGO_PKG_VERSION"), "{v}");
-    assert_eq!(node["protocol"]["min"], 2, "{v}");
+    assert_eq!(node["protocol"]["min"], 3, "{v}");
     assert!(node["ops"].as_u64().unwrap_or(0) > 0, "{v}");
     let policy = helper::guest_sha256("/etc/hlctrl/policy.toml");
     assert_eq!(node["policy_digest"], format!("sha256:{policy}"), "{v}");
