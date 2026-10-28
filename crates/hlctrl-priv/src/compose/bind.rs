@@ -133,6 +133,10 @@ pub struct Scope<'a> {
     pub project_files: &'a [NormPath],
     /// Every root with `projects = true`.
     pub projects_roots: &'a [NormPath],
+    /// The `secrets/` directory of every OTHER project the helper knows (a
+    /// project can lie inside another one's tree, so a directory of this
+    /// project can contain it). No path may contain one, whatever its depth.
+    pub secrets_dirs: &'a [NormPath],
 }
 
 /// Where a path stands relative to the project directories `<root>/<dir>`,
@@ -161,9 +165,18 @@ fn placement(p: &NormPath, scope: &Scope<'_>) -> Placement {
         if !is_at_or_beneath(p, r) {
             continue;
         }
-        let own = scope.dir.depth() == r.depth() + 1 && is_at_or_beneath(p, scope.dir);
-        let here = match &p.components()[r.depth()..] {
-            [_, s, ..] if s.eq_ignore_ascii_case(SECRETS_DIR) => Placement::Secrets,
+        // A project lies at any depth beneath a root, so its place is its
+        // top-level directory (its lock unit): `p` is "own" when it is in
+        // that directory. Siblings inside one top-level directory are the
+        // same unit and are not told apart from each other here.
+        let comps = &p.components()[r.depth()..];
+        let own_unit = (scope.dir.depth() > r.depth() && is_at_or_beneath(scope.dir, r))
+            .then(|| scope.dir.components()[r.depth()].as_str());
+        let own = own_unit.is_some() && own_unit == comps.first().map(String::as_str);
+        let here = match comps {
+            [_, rest @ ..] if rest.iter().any(|c| c.eq_ignore_ascii_case(SECRETS_DIR)) => {
+                Placement::Secrets
+            }
             [_] if !own => Placement::OtherDir,
             [_, f] if !own && (f == ".env" || COMPOSE_FILENAMES.contains(&f.as_str())) => {
                 Placement::OtherFile
@@ -461,6 +474,22 @@ fn judge(
             Err(HostFsError::Io(_)) => return Err("io".into()),
         },
         Placement::Elsewhere => {}
+    }
+
+    // A directory of this project can lie above another project's `secrets/`
+    // (a project that is also a group): mounting it would carry the secrets
+    // along, exactly as a path above a projects root would. Judged against
+    // the projects the helper knows, not by walking the tree, so a large
+    // data directory costs nothing.
+    if whole.is_none()
+        && both.iter().any(|p| {
+            scope
+                .secrets_dirs
+                .iter()
+                .any(|sd| sd != *p && is_at_or_beneath(sd, p))
+        })
+    {
+        return Err("floor:secret_dir".into());
     }
 
     let local = strictly_beneath(real, scope.dir) || (!kind.is_mount() && real == scope.dir);

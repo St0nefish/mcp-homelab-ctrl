@@ -584,7 +584,7 @@ the real path. Names fold case.
 
 | Rule id | Match | Effect |
 |---|---|---|
-| `secret_dir` | `<root>/<project>/secrets/**` under a root with `projects = true` | **Write-only.** `file.read` refuses; `dir.list` shows name, kind, size and mtime only. Writes go through `secret.set`, `secret.env_set`, `file.remove`, `file.attrs`, `dir.create`; `file.write` refuses |
+| `secret_dir` | `<root>/<dir>/…/secrets/**` under a root with `projects = true`: a `secrets` directory at any depth below a top-level directory | **Write-only.** `file.read` refuses; `dir.list` shows name, kind, size and mtime only. Writes go through `secret.set`, `secret.env_set`, `file.remove`, `file.attrs`, `dir.create`; `file.write` refuses |
 | `secret_name` | `.htpasswd`, `acme.json`; extensions `key`, `pem`, `p12`, `pfx`; prefixes `id_rsa`, `id_ecdsa`, `id_ed25519` | `file.read` refuses; `dir.list` shows metadata only. `file.write` accepts `expect.absent` only; a sha256 expectation is `denied` (it would be a content oracle) |
 | `snapshot_dir` | any component `.zfs` or `.snapshots` | every path operation refuses (`btrfs.subvolume_show` is the one exception, for inspecting a pre-op snapshot) |
 | `docker_system` | `/**/docker/system/**`; datasets `**/docker/system/**` | every operation refuses (the bind check's docker-state exception, §8.5, is the one exception: a read-only mount of image or container state by one granted service) |

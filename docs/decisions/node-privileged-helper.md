@@ -532,13 +532,13 @@ context, source }`, §12.2). It never re-stringifies it.
 `meta.hello` returns:
 
 ```json
-{"protocol":{"min":2,"max":2},"helper_version":"X.Y.Z","platform":"debian|nixos",
+{"protocol":{"min":3,"max":3},"helper_version":"X.Y.Z","platform":"debian|nixos",
  "ops":["meta.hello", "..."],"features":{"zfs":true,"btrfs":false,"docker":true,
  "nfsd_unlock":true},"policy_digest":"sha256:<hex of the policy file bytes>","peer_uid":991,
  "op_digests":{"meta.hello":{"params":"<hex>","result":"<hex>"},"...":{}}}
 ```
 
-- The protocol is one integer, currently `2` (`PROTOCOL` in `hlctrl_priv::proto::version`).
+- The protocol is one integer, currently `3` (`PROTOCOL` in `hlctrl_priv::proto::version`).
   Adding an op or an optional param does not bump it. A breaking change to framing or to an
   existing op's shape does. A helper advertises only its own protocol (`min` = `max` =
   `PROTOCOL`), so a client and a helper built on either side of a bump warn about each other.
@@ -1181,7 +1181,7 @@ resolution, on the real path from §6.1.
 
 | Rule id | Match | Effect |
 |---|---|---|
-| `secret_dir` | `<root>/<project>/secrets/**` under a root with `projects = true`: the `secrets` directory directly inside a project directory (`floor::SECRETS_DIR`). A `secrets` name anywhere else is ordinary | **Write-only.** `file.read` refuses. `dir.list` shows the name, kind, size and mtime only. Writes are allowed through `secret.set`, `secret.env_set`, `file.remove`, `file.attrs` and `dir.create`. `file.write` refuses, because secret content always goes through `secret.*` |
+| `secret_dir` | `<root>/<dir>/…/secrets/**` under a root with `projects = true`: a `secrets` directory at any depth below a top-level directory (`floor::SECRETS_DIR`), because a project can lie at any depth (§10.1). A `secrets` name outside a projects root, or as a top-level directory itself, is ordinary | **Write-only.** `file.read` refuses. `dir.list` shows the name, kind, size and mtime only. Writes are allowed through `secret.set`, `secret.env_set`, `file.remove`, `file.attrs` and `dir.create`. `file.write` refuses, because secret content always goes through `secret.*` |
 | `secret_name` | File name `.htpasswd` or `acme.json`; extension `key`, `pem`, `p12` or `pfx`; name prefix `id_rsa`, `id_ecdsa` or `id_ed25519`, all case-insensitive (`floor::SECRET_FILE_NAMES`, `SECRET_EXTENSIONS`, `SECRET_NAME_PREFIXES`) | `file.read` refuses, and `dir.list` shows the name, kind, size and mtime only. `file.write` creates or replaces the file with `expect.absent` only (a sha256 to compare against would be a content oracle, so `expect.sha256` is `denied`), and its `stale_read.actual` is `present`, never a hash |
 | `snapshot_dir` | Any component `.zfs` or `.snapshots`, case-insensitive (`floor::SNAPSHOT_DIRS`) | Every path op refuses |
 | `docker_system` | Path `/**/docker/system/**`; dataset `**/docker/system/**` (`guard::ALWAYS_BLOCKED`, evaluated with the policy rules, so the `denied` names rule `docker_system`) | Every op refuses. The bind check alone has one exception: a read-only mount of docker's image or container state for the one `project/service` granted a `docker_state` profile (§10.3) |
@@ -1209,12 +1209,14 @@ can widen:
   `configs:` `file:` may name a regular file inside the `secrets/` directory of **any**
   project under a `projects = true` root, reached with no symlink at all.
 - **No interpolation from `secrets/`.** A file compose interpolates the configuration from
-  (an `include[].env_file`, a `.env`) may not lie inside any `<root>/<dir>/secrets`: a value
+  (an `include[].env_file`, a `.env`) may not lie inside any `secrets` directory below a
+  top-level directory (`<root>/<dir>/…/secrets`): a value
   it supplies can be rendered into a host path, and host paths are returned by
   `compose.config` and named in `bind_denied`.
 - **No mount of `secrets/`.** No bind mount, device, `driver_opts` or existing bind volume,
-  build context or other host path may be equal to or inside any `<root>/<dir>/secrets`
-  under a `projects = true` root, nor contain one that exists. Containment is decided by
+  build context or other host path may be equal to or inside any `secrets` directory below
+  a top-level directory (`<root>/<dir>/…/secrets`) of a `projects = true` root, nor contain
+  one that exists. Containment is decided by
   looking: a path at or above a projects root is scanned (the bounded walk of §10.3), and a
   scan that cannot finish refuses. The project's own directory as a build context counts
   when it has a `secrets/` now.
@@ -1495,8 +1497,10 @@ The caller never names a path, a compose file or a container ID that the helper 
 verbatim.
 
 - **Projects.** A `ProjectName` is resolved against the helper's own enumeration
-  (`compose::project`). A project's directory is always a directory directly inside a
-  `projects = true` root, `<root>/<dir>`, opened without a symlink. It is found two ways:
+  (`compose::project`). A project's directory lies beneath a `projects = true` root at any
+  depth and is opened without a symlink: `<root>/<dir>` always, deeper where a
+  `.hlctrl.yaml` search reaches it or a container's working directory names it. It is found
+  three ways:
   - **probe:** `<dir>` is a directory (not a symlink) whose name is a valid `LockName`
     (UTF-8, no `/`, NUL or control character, at most 255 bytes), does not start with `.`,
     and is not one of the built-in ignored names `archive` and `repositories` (whatever the
@@ -1518,22 +1522,65 @@ verbatim.
     `data.reason: no_compose_file`, and the controller's bulk listing
     (`discover_on_node`) leaves it out. When two directories claim one project name and only
     one holds compose files, `compose.locate` resolves to that one;
-  - **label:** a container in `docker ps -a` carries a valid `com.docker.compose.project`,
-    and `…project.working_dir` names such a directory.
+  - **`.hlctrl.yaml` search:** a directory below a top-level directory is a project when it
+    holds one of `COMPOSE_FILENAMES` (its `ProjectName` as above), and only inside what a
+    `.hlctrl.yaml` search reaches. The file (`compose::hlctrl`) is read in every top-level
+    directory under a projects root, and in any directory a search reaches:
 
-  A label entry replaces the probe entry for the same name and directory. When the
+    ```yaml
+    version: 1
+    discover:
+      search:
+        - path: boxes            # default "."; relative to this file's directory
+          depth: 1               # default 1; levels below `path`
+      ignore:                    # relative to this file's directory; every search skips them
+        - boxes/_template
+    ```
+
+    `discover: {}` searches `.` to depth 1; no `discover` key (or a null one) searches
+    nothing. A reached directory's own file replaces the inherited `search` for its subtree,
+    counted from that directory; `ignore` entries accumulate. The search is breadth first,
+    goes at most 8 levels below the top-level directory (`path` components count), reads at
+    most 4096 entries, and skips hidden and built-in ignored directories and every symlink;
+    a `path` that does not exist is skipped without a report. The file is **untrusted**: a
+    regular file of at most 64 KiB reached without a symlink, with no YAML anchor or alias,
+    holding only plain relative `path` and `ignore` entries; one that is not valid applies
+    nothing and is reported as `bad_hlctrl` (name: the file's path beneath the root), a
+    search that hit its limit as `scan_limit` (name: the top-level directory). Unknown keys
+    are ignored. A search also stops after parsing 256 compose files for names (a searched
+    compose file larger than 256 KiB is not read for its `name:`, so the directory name
+    applies) and never enters a directory named `secrets`, a hidden or an ignored one; a
+    `path` or `ignore` entry through such a component makes the file `bad_hlctrl`. The
+    anchor/alias refusal is lexical: a `&` or `*` that begins a word is refused wherever it
+    appears, comments and strings included. The directories a search reaches may be
+    writable by containers, so a container can plant a compose file there; that can only add
+    or collide with a discovery entry (`ambiguous`), and every bind it declares is judged by
+    the bind checks, so it is not a way to widen access. The file carries **discovery hints only**: it is written with the file
+    tools, so it never holds a setting that widens what the helper may do (roots, allowed
+    paths, floors, bind grants stay in the policy), and what it exposes is judged by the same
+    floors and bind checks;
+  - **label:** a container in `docker ps -a` carries a valid `com.docker.compose.project`,
+    and `…project.working_dir` names a directory beneath a projects root, at any depth.
+
+  A label entry replaces the probe entry for the same name and directory. A project backed by
+  a *running* container outranks one that is not (probe-only, or only stopped containers):
+  only when no running container backs the name do two projects of one name make it
+  `ambiguous`. Below a top-level directory a label is only accepted when no component of its
+  directory is hidden, built-in ignored or `secrets`. When the
   containers of one directory carry different `config_files`, running containers win (a
   stale `compose run` container keeps the files of its day), then the newest
   (`.CreatedAt`); running containers that still disagree, or a tie at the newest, leave the
   files unknown, and `compose.locate` and every compose op on that project are `conflict`
   (reason `config_files_disagree`) — `compose.discover` leaves it out. Two directories
   claiming one name is `conflict` (reason `ambiguous`; `data.directories` and the message
-  name them as `<root>/<dir>`). A label that fails any check is
-  ignored. The helper then uses **its own** directory fd and file list, never the label's
+  name them as `<root>/<rel>`). A name nothing finds is `not_found`, and its message says
+  that below a top-level directory projects are found where a `.hlctrl.yaml` searches. A label that
+  fails any check is ignored. The helper then uses **its own** directory fd and file list, never the label's
   strings. When `docker` is absent the enumeration is the probes alone; when `docker ps`
   fails, a name the probes do not find reports that failure rather than `not_found`.
-- **The project lock key** of a compose op is the project directory's name (§9.2), the same
-  key a path mutation under that directory takes.
+- **The project lock key** of a compose op is the name of the project's top-level directory
+  (§9.2), the same key a path mutation under that directory takes. Projects nested below one
+  top-level directory share it.
 - **Compose files.** When a container's `config_files` label lists files, all of them are
   used, in label order. Each must lie inside the project directory, end in `.yml` or
   `.yaml`, be a regular file reached without a symlink, and not be `.env`-named, as the controller's
@@ -1675,7 +1722,8 @@ and the real path are judged.
    `floor:project_dir`; one equal to a `-f` file or the project's `.env` is
    `floor:project_file`.
 3. **Secrets and other projects** (§8). Under each `projects = true` root, for every kind:
-   - a path inside `<root>/<dir>/secrets` (any case), for any `<dir>`, is allowed for
+   - a path inside a `secrets` directory (any case) at any depth below `<root>/<dir>`, for
+     any `<dir>`, is allowed for
      `env_file`, `secret_file` and `config_file` (`secrets_delivery`), the kinds that
      deliver a file into a container, when it is a regular file reached with no symlink at
      all, and otherwise refused (`symlink`, `not_regular_file`) — except that an optional
@@ -1686,13 +1734,19 @@ and the real path are judged.
      `host_paths`, `bind_denied`'s message and `data.violations`, `hlctrl policy audit`);
    - for every other kind, `label_file` included (labels are public), it is
      `floor:secret_dir`;
-   - another project's directory `<root>/<dir>`, or a compose file (the four names of
-     `ops::project::COMPOSE_FILENAMES`) or `.env` directly in it, is `floor:other_project`;
+   - another project's top-level directory `<root>/<dir>`, or a compose file (the four names
+     of `ops::project::COMPOSE_FILENAMES`) or `.env` directly in it, is `floor:other_project`.
+     A project's place is its top-level directory: projects nested below one top-level
+     directory are one unit here and are not told apart from each other;
    - a path at or above the root is scanned through its real path
-     (`HostFs::scan_secrets_dirs`): the walk reads only the directories on the way to a
-     project directory, follows no symlink, and stops past 10 000 entries or 16 levels. A
-     `<root>/<dir>/secrets` entry (any case) found is `floor:secret_dir`; a walk that
-     cannot finish is `floor:scan_limit`.
+     (`HostFs::scan_secrets_dirs`): the walk reads the directories on the way to a top-level
+     directory and everything below one, follows no symlink, and stops past 10 000 entries
+     or 16 levels. A `secrets` entry (any case) at any depth below a top-level directory
+     found is `floor:secret_dir`; a walk that cannot finish is `floor:scan_limit`.
+     The walk also stops when 256 directories are queued (`SCAN_FDS_MAX`);
+   - a path at or above another known project's `secrets/` (a project that is also a group
+     can lie above a nested one) is `floor:secret_dir` unless a `contains_secrets` profile
+     applies; the project's own `secrets/` is not counted;
 
    File names are not judged: a bound directory holding `acme.json` or `*.key` is decided by
    the rules below, as is a path beneath another project's directory and outside its
@@ -1778,7 +1832,7 @@ name: the helper does not verify the image's content.
 or `volume_existing` mount that is read-only and covered by the `sources` of a
 `contains_secrets` profile granted to the scope's own `project/service` key skips two
 checks: the ancestor half of rule 2 (it may contain the project directory, though not equal
-it or one of its files) and the scan of rule 3 (it may contain `<root>/<dir>/secrets`, and
+it or one of its files) and the scan of rule 3 (it may contain a `secrets` directory below `<root>/<dir>`, and
 `scan_limit` does not apply). Rule 1, the rest of rules 2 and 3 (inside a `secrets/`
 directory, another project's directory and files) and rules 4 and 5 still apply. The
 verdict is `profile:<name>`. A read-write mount, a device, a build context or any other kind
@@ -2049,7 +2103,8 @@ error code is in the summary and the JSON), else 2 when anything is ungrantable,
   (§9.4). For a path op, `P` is the raw first component of `rel` under a `projects = true`
   root as a `LockName` (§9.2), case-folded: a mutation under a project directory always
   takes that directory's EX key, whatever its spelling, and a session that holds the project
-  under any spelling of that name covers it.
+  under any spelling of that name covers it. The key is the top-level directory's, so
+  projects nested below one top-level directory (§10.1) share it.
 - **Stream column.** `in`, `out` or `-`, with the stream ids from §4.3.
 - **Argv.** `$ZFS`, `$ZPOOL`, `$BTRFS` and `$DOCKER` are the resolved program paths (§6.5).
   `<fd:X>` is `/proc/self/fd/N` for the helper-resolved object X.

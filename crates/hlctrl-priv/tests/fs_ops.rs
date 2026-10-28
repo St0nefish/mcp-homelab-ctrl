@@ -1745,3 +1745,22 @@ fn attrs_refuses_special_files() {
     let r = fx.call("path.stat", pref("data", "sock"));
     assert_eq!(result(&r)["kind"], "other");
 }
+
+#[test]
+fn a_secrets_dir_of_a_project_below_the_top_level_is_floored() {
+    let Some(fx) = Fx::new() else { return };
+    // A project can lie at any depth below a projects root, so the secrets
+    // floor is not "the second component".
+    mkdir(&fx.path("apps/games"), 0o755);
+    mkdir(&fx.path("apps/games/valheim"), 0o755);
+    mkdir(&fx.path("apps/games/valheim/secrets"), 0o700);
+    let r = fx.write(
+        "apps",
+        "games/valheim/secrets/pw",
+        b"x",
+        json!({"absent": true}),
+    );
+    assert_eq!(kind(&r), "denied", "{r}");
+    assert_eq!(data(&r, "rule"), "secret_dir");
+    assert!(!fx.path("apps/games/valheim/secrets/pw").exists());
+}

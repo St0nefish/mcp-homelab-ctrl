@@ -105,7 +105,14 @@ prompts to operators (§Prompts).
   is empty until then, and the tools that need the file (`homelab_compose`, a
   `target: compose` read) report it `not_found`. That first file is checked for
   YAML syntax only: `compose.config` renders what is on disk, so the render
-  and the bind-policy pre-check first run when the project is started. A name outside the project grammar, or
+  and the bind-policy pre-check first run when the project is started. A
+  project may lie at any depth below a node's projects root: directly in a
+  top-level directory it is found as above, deeper it is found where a
+  `.hlctrl.yaml` in a directory above it says to search (`discover.search`
+  entries with a `path` and a `depth`, and `discover.ignore`; the helper
+  decision doc §10.1 specifies it). The file is written with
+  `homelab_file_write` like any other, and it carries discovery hints only.
+  A name outside the project grammar, or
   a project the helper does not know, matches nothing. A container-backed
   match always wins over this lookup. `homelab_logs` and `homelab_inspect`
   need a container and treat such a match as `not_found`.

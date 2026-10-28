@@ -1120,6 +1120,12 @@ pub enum SkipReason {
     NoProjectName,
     /// A symlink, or not openable as a directory.
     Unopenable,
+    /// A `.hlctrl.yaml` that applies nothing: not valid, or refused. The
+    /// skipped name is the file's path beneath the root.
+    BadHlctrl,
+    /// A `.hlctrl.yaml` search stopped at its entry limit. The skipped name
+    /// is the directory the search began in.
+    ScanLimit,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

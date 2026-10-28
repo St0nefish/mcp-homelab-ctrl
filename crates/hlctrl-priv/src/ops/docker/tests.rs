@@ -1293,6 +1293,196 @@ fn a_declared_compose_name_decides_the_project_name() {
     );
 }
 
+/// Write `apps/<dir>/<file>` (creating the directories).
+fn put(fx: &Fx, rel: &str, content: &str) {
+    let p = fx.path(&format!("apps/{rel}"));
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(p, content).unwrap();
+}
+
+fn located(fx: &Fx, project: &str) -> Value {
+    fx.call("compose.locate", json!({"project": project}))
+}
+
+#[test]
+fn a_hlctrl_search_finds_projects_below_the_top_level() {
+    let Some(fx) = Fx::new(true) else { return };
+    // Nothing below the top level is a project until a `.hlctrl.yaml` says
+    // to search there.
+    put(&fx, "games/valheim/compose.yml", "services: {}\n");
+    assert_eq!(err_kind(&located(&fx, "valheim")), "not_found");
+
+    put(&fx, "games/.hlctrl.yaml", "discover: {}\n");
+    let r = located(&fx, "valheim");
+    assert_eq!(
+        ok(&r)["dir"],
+        json!({"root": "apps", "rel": "games/valheim"})
+    );
+    assert_eq!(ok(&r)["files"], json!(["compose.yml"]));
+    // It is a probe project like any other, and is listed.
+    let list = fx.call("compose.discover", json!({}));
+    assert!(
+        ok(&list)["projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["project"] == "valheim" && p["from"] == "probe")
+    );
+}
+
+#[test]
+fn a_hlctrl_search_goes_as_deep_as_its_depth_and_no_deeper() {
+    let Some(fx) = Fx::new(true) else { return };
+    put(&fx, "g/a/compose.yml", "services: {}\n");
+    put(&fx, "g/b/c/compose.yml", "services: {}\n");
+    put(
+        &fx,
+        "g/.hlctrl.yaml",
+        "discover:\n  search:\n    - depth: 1\n",
+    );
+    assert!(ok(&located(&fx, "a"))["dir"] == json!({"root": "apps", "rel": "g/a"}));
+    assert_eq!(err_kind(&located(&fx, "c")), "not_found");
+    put(
+        &fx,
+        "g/.hlctrl.yaml",
+        "discover:\n  search:\n    - depth: 2\n",
+    );
+    assert!(ok(&located(&fx, "c"))["dir"] == json!({"root": "apps", "rel": "g/b/c"}));
+}
+
+#[test]
+fn a_search_path_starts_below_the_directory_and_each_path_has_its_own_depth() {
+    let Some(fx) = Fx::new(true) else { return };
+    // The directory is itself a project and also a group.
+    put(&fx, "ctl/compose.yml", "services: {}\n");
+    put(&fx, "ctl/boxes/one/compose.yml", "services: {}\n");
+    put(&fx, "ctl/other/x/y/compose.yml", "services: {}\n");
+    put(&fx, "ctl/stray/compose.yml", "services: {}\n");
+    put(
+        &fx,
+        "ctl/.hlctrl.yaml",
+        "discover:\n  search:\n    - path: boxes\n    - path: other\n      depth: 2\n    - path: not/there/yet\n",
+    );
+    assert_eq!(
+        ok(&located(&fx, "one"))["dir"],
+        json!({"root": "apps", "rel": "ctl/boxes/one"})
+    );
+    assert_eq!(
+        ok(&located(&fx, "y"))["dir"],
+        json!({"root": "apps", "rel": "ctl/other/x/y"})
+    );
+    // Outside every `path`, and the directory itself still a project.
+    assert_eq!(err_kind(&located(&fx, "stray")), "not_found");
+    assert_eq!(
+        ok(&located(&fx, "ctl"))["dir"],
+        json!({"root": "apps", "rel": "ctl"})
+    );
+    // A `path` that does not exist yet is not reported.
+    let list = fx.call("compose.discover", json!({}));
+    assert!(ok(&list)["skipped"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn ignored_paths_are_never_searched_and_inner_files_nest() {
+    let Some(fx) = Fx::new(true) else { return };
+    put(&fx, "g/real/compose.yml", "services: {}\n");
+    put(&fx, "g/_template/compose.yml", "name: tmpl\nservices: {}\n");
+    put(&fx, "g/work/a/compose.yml", "services: {}\n");
+    put(
+        &fx,
+        "g/.hlctrl.yaml",
+        "discover:\n  search:\n    - depth: 2\n  ignore:\n    - _template\n    - work\n",
+    );
+    assert_eq!(
+        ok(&located(&fx, "real"))["dir"],
+        json!({"root": "apps", "rel": "g/real"})
+    );
+    assert_eq!(err_kind(&located(&fx, "tmpl")), "not_found");
+    assert_eq!(err_kind(&located(&fx, "a")), "not_found");
+    // A file inside a reached directory replaces the search for its subtree.
+    put(
+        &fx,
+        "g/real/sub/.hlctrl.yaml",
+        "discover:\n  search:\n    - depth: 1\n",
+    );
+    put(&fx, "g/real/sub/deep/compose.yml", "services: {}\n");
+    assert_eq!(
+        ok(&located(&fx, "deep"))["dir"],
+        json!({"root": "apps", "rel": "g/real/sub/deep"})
+    );
+}
+
+#[test]
+fn a_bad_hlctrl_file_applies_nothing_and_is_reported() {
+    let Some(fx) = Fx::new(true) else { return };
+    put(&fx, "g/a/compose.yml", "services: {}\n");
+    for bad in [
+        "discover: [",
+        "base: &x {a: 1}\ndiscover: *x\n",
+        "discover:\n  search:\n    - path: ../x\n",
+    ] {
+        put(&fx, "g/.hlctrl.yaml", bad);
+        assert_eq!(err_kind(&located(&fx, "a")), "not_found", "{bad:?}");
+        let list = fx.call("compose.discover", json!({}));
+        let skipped = ok(&list)["skipped"].as_array().unwrap().clone();
+        assert!(
+            skipped
+                .iter()
+                .any(|s| s["reason"] == "bad_hlctrl" && s["name"] == "g/.hlctrl.yaml"),
+            "{bad:?}: {skipped:?}"
+        );
+    }
+}
+
+#[test]
+fn a_container_backed_project_outranks_a_scanned_one_of_the_same_name() {
+    let Some(fx) = Fx::new(true) else { return };
+    // `apps/web` is the label-backed project the fixture provides; a copy
+    // under a searched group declares the same name.
+    put(&fx, "g/.hlctrl.yaml", "discover: {}\n");
+    put(&fx, "g/copy/compose.yml", "name: web\nservices: {}\n");
+    assert_eq!(
+        ok(&located(&fx, "web"))["dir"],
+        json!({"root": "apps", "rel": "web"})
+    );
+}
+
+#[test]
+fn two_scanned_projects_of_one_name_are_ambiguous_and_named() {
+    let Some(fx) = Fx::new(true) else { return };
+    put(&fx, "g/.hlctrl.yaml", "discover: {}\n");
+    put(&fx, "g/one/compose.yml", "name: twin\nservices: {}\n");
+    put(&fx, "g/two/compose.yml", "name: twin\nservices: {}\n");
+    let r = located(&fx, "twin");
+    assert_eq!(err_kind(&r), "conflict");
+    let msg = r["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        msg.contains("apps/g/one") && msg.contains("apps/g/two"),
+        "{msg}"
+    );
+}
+
+#[test]
+fn a_label_names_a_project_at_any_depth() {
+    let Some(fx) = Fx::new(true) else { return };
+    let r = fx.root.display().to_string();
+    put(&fx, "deep/er/still/compose.yml", "services: {}\n");
+    std::fs::write(
+        fx.path("fx/ps.out"),
+        format!(
+            r#"{{"id":"{a}","names":"x","state":"running","status":"Up","image":"x","ports":"","project":"stilly","service":"x","working_dir":"{r}/apps/deep/er/still","config_files":"{r}/apps/deep/er/still/compose.yml"}}"#,
+            a = id('a')
+        ) + "\n",
+    )
+    .unwrap();
+    let res = located(&fx, "stilly");
+    assert_eq!(
+        ok(&res)["dir"],
+        json!({"root": "apps", "rel": "deep/er/still"})
+    );
+    assert_eq!(ok(&res)["files"], json!(["compose.yml"]));
+}
+
 #[test]
 fn a_label_naming_a_file_outside_the_directory_is_ignored() {
     let Some(fx) = Fx::new(true) else { return };
@@ -1885,4 +2075,75 @@ fn secret_ops_resolve_projects_through_the_enumeration() {
         )
         .unwrap();
     assert_eq!(web.rel.as_str(), "web");
+}
+
+#[test]
+fn a_search_never_enters_secrets_hidden_or_ignored_directories() {
+    let Some(fx) = Fx::new(true) else { return };
+    put(
+        &fx,
+        "g/.hlctrl.yaml",
+        "discover:\n  search:\n    - depth: 2\n",
+    );
+    put(
+        &fx,
+        "g/secrets/x/compose.yml",
+        "name: insecret\nservices: {}\n",
+    );
+    put(
+        &fx,
+        "g/.hid/x/compose.yml",
+        "name: inhidden\nservices: {}\n",
+    );
+    put(
+        &fx,
+        "g/archive/x/compose.yml",
+        "name: inarchive\nservices: {}\n",
+    );
+    put(&fx, "g/ok/x/compose.yml", "name: fine\nservices: {}\n");
+    for hidden in ["insecret", "inhidden", "inarchive"] {
+        assert_eq!(err_kind(&located(&fx, hidden)), "not_found", "{hidden}");
+    }
+    assert_eq!(
+        ok(&located(&fx, "fine"))["dir"],
+        json!({"root": "apps", "rel": "g/ok/x"})
+    );
+    // A `path` through such a directory is refused too.
+    put(
+        &fx,
+        "h/.hlctrl.yaml",
+        "discover:\n  search:\n    - path: secrets\n",
+    );
+    put(
+        &fx,
+        "h/secrets/x/compose.yml",
+        "name: viapath\nservices: {}\n",
+    );
+    assert_eq!(err_kind(&located(&fx, "viapath")), "not_found");
+}
+
+#[test]
+fn a_stopped_containers_label_does_not_outrank_a_scanned_project() {
+    let Some(fx) = Fx::new(true) else { return };
+    let r = fx.root.display().to_string();
+    put(&fx, "g/.hlctrl.yaml", "discover: {}\n");
+    put(&fx, "g/real/compose.yml", "name: dupe\nservices: {}\n");
+    put(&fx, "old/copy/compose.yml", "services: {}\n");
+    let row = |state: &str| {
+        format!(
+            r#"{{"id":"{a}","names":"x","state":"{state}","status":"x","image":"x","ports":"","project":"dupe","service":"x","working_dir":"{r}/apps/old","config_files":"{r}/apps/old/copy/compose.yml"}}"#,
+            a = id('a')
+        ) + "\n"
+    };
+    // A leftover exited container of a copy run by hand: no winner is
+    // picked silently, the two directories are named.
+    std::fs::write(fx.path("fx/ps.out"), row("exited")).unwrap();
+    let res = located(&fx, "dupe");
+    assert_eq!(err_kind(&res), "conflict", "{res}");
+    // The same container running is the project's own place.
+    std::fs::write(fx.path("fx/ps.out"), row("running")).unwrap();
+    assert_eq!(
+        ok(&located(&fx, "dupe"))["dir"],
+        json!({"root": "apps", "rel": "old"})
+    );
 }
