@@ -51,8 +51,9 @@ description-overrides key (§Description overrides). The table is
 than it did, so a former name never relaxes it: `required` under a former
 name carries across, but `not_required` applies only when the former names
 set to it together cover every op of the current tool
-(`ops::FORMER_TOOL_OPS`); otherwise it is dropped, with a warning in the
-server log, and the tool keeps its default. Two keys that meet on one tool
+(the ops column of `ops::TOOL_ALIASES`); otherwise it is dropped, with a
+warning in the server log (once per distinct drop per server process), and
+the tool keeps its default. Two keys that meet on one tool
 and disagree resolve to `required`.
 
 | Former name | Now |
@@ -128,9 +129,12 @@ and disagree resolve to `required`.
   `homelab_changelog_add`. It changes nothing else: a `reason` the policy
   requires (`up`, `down`) is still required (`reason_required`), and a given
   `reason` still names the lock holder and the audit record. `changelog: false`
-  is an operator's alone: a grant principal's call carrying it is refused
-  `invalid_input` before anything runs (and audited as a denial), since a
-  grant cannot be trusted to hide its own changes. The CLI twin of each takes
+  is an operator's alone: a grant principal's call to one of these tools
+  carrying it is refused `invalid_input` before anything runs (and audited as
+  a denial), since a grant cannot be trusted to hide its own changes. Which
+  tools these are is read from each tool's input schema (the tools that
+  declare `changelog`), so a stray `changelog` on any other tool is not this
+  refusal. The CLI twin of each takes
   `--no-changelog`.
 - **Return format:** structured JSON (MCP structured output). Shapes below are
   illustrative.
@@ -181,8 +185,9 @@ and disagree resolve to `required`.
     compose project the node's helper cannot find also carries `probed_roots`,
     `searched` and `rejected_labels` (why each distinct container label for
     that project name was rejected, at most 10, with `rejected_labels_more`
-    counting the rest; each label value cut to 256 characters with control
-    characters escaped), and its message says the same.
+    counting the distinct rest; each label value has its control and
+    invisible format or separator characters escaped and is then cut to 256
+    characters), and its message says the same.
   - `ambiguous` (+`candidates`) — service matched multiple distinct locations
     (or, for `homelab_logs` and `homelab_inspect`, multiple containers with
     no single one named by the query); re-issue with `node`, or a more specific query.
@@ -1185,7 +1190,8 @@ same `fs::report::build_storage_report` builder `hlctrl storage` uses, and — i
         "datasets": [
           { "name": "tank/docker", "used": 1073741824, "avail": 500000000,
             "mountpoint": "/tank/docker",
-            "sharenfs": { "value": "off", "source": "default" } }
+            "sharenfs": { "value": "off", "source": "default" },
+            "sharenfs_error": null }
         ],
         "hidden_datasets": 0 }
     ],
@@ -1199,9 +1205,14 @@ same `fs::report::build_storage_report` builder `hlctrl storage` uses, and — i
 
   `sharenfs` is the dataset's `sharenfs` property and where its value comes
   from (`source`: `local`, `default`, `inherited from <dataset>`, ...), read with
-  one `zfs.get` per listed dataset. It is `null` when it could not be read:
-  the dataset vanished between the listing and that read, or the read failed
-  (logged by the server); the listing itself never fails for it. Set it with `homelab_dataset_set`.
+  one `zfs.get` per listed dataset. It is `null` when it could not be read,
+  and `sharenfs_error` then says why, as an error envelope (`error` code,
+  `message`, and the helper's data): `not_found` for a dataset that vanished
+  between the listing and that read, `denied`, or the failed read's own code;
+  `sharenfs_error` is `null` whenever `sharenfs` was read. One dataset's failed
+  read never fails the listing; a node that becomes unreachable during the
+  reads fails that node's entry, as a failed listing would. Set it with
+  `homelab_dataset_set`.
 
   `hidden_pools` (per node) and `hidden_datasets` (per pool) are the ZFS
   counterparts of btrfs's `hidden_subvolumes` below: a pool or dataset the

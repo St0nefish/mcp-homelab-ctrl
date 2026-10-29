@@ -649,7 +649,7 @@ fn current_approval_keys(approval: BTreeMap<String, Approval>) -> BTreeMap<Strin
             crate::ops::for_tool(&current).is_some_and(|e| e.ops.iter().all(|op| ops.contains(op)));
         if covers {
             merge(&mut out, current, Approval::NotRequired);
-        } else {
+        } else if first_drop_warning(&names, &current) {
             tracing::warn!(
                 former = ?names, current = %current,
                 "grant approval: not_required under a former tool name dropped; \
@@ -658,6 +658,21 @@ fn current_approval_keys(approval: BTreeMap<String, Approval>) -> BTreeMap<Strin
         }
     }
     out
+}
+
+/// Whether the drop of a `not_required` under former names `names` for
+/// `current` is seen for the first time in this process. A stored grant's
+/// spec is re-read on every call it authenticates, so the warning is logged
+/// once per distinct drop rather than on every load.
+fn first_drop_warning(names: &[String], current: &str) -> bool {
+    /// Each drop warned about: the former names, and the current tool.
+    type Warned = std::collections::BTreeSet<(Vec<String>, String)>;
+    static WARNED: std::sync::OnceLock<std::sync::Mutex<Warned>> = std::sync::OnceLock::new();
+    WARNED
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert((names.to_vec(), current.to_string()))
 }
 
 /// How strictly a spec is checked: [`Check::New`] for a spec being created
@@ -2262,6 +2277,16 @@ mod tests {
                 .with_approval([("homelab_compose_down".to_string(), Approval::Required)].into()),
             Err(InvalidGrant::ApprovalForHiddenTool { .. })
         ));
+    }
+
+    /// A dropped former-name `not_required` is warned about once per distinct
+    /// drop, not on every load of the grant.
+    #[test]
+    fn a_dropped_former_name_approval_warns_once() {
+        let names = vec!["homelab_test_only_former".to_string()];
+        assert!(first_drop_warning(&names, "homelab_compose_remove"));
+        assert!(!first_drop_warning(&names, "homelab_compose_remove"));
+        assert!(first_drop_warning(&names, "homelab_file_remove"));
     }
 
     /// A spec stored with approval keys under former tool names loads, each

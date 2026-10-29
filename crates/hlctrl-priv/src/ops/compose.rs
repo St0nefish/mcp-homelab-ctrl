@@ -226,11 +226,21 @@ fn run(rt: &Runtime, ctx: &mut CallContext<'_>, p: &RunParams) -> Result<ExitRes
             // project whose render fails (a missing `env_file`) can still be
             // stopped by service name, as compose itself allows. Its services
             // are then those `config --services` lists, which resolves no
-            // `env_file`; a service it does not list is the render's failure.
+            // `env_file` and enables no profile, so a service behind a
+            // profile cannot be addressed while the project fails to render;
+            // a service it does not list is the render's failure, saying so.
             Err(stderr) if !p.verb.creates_containers() => {
                 let listed = compose::services(rt, &o)?.map_err(|e| refused(&e))?;
                 if let Some(s) = wanted.iter().find(|s| !listed.contains(s.as_str())) {
-                    return Err(refused(&stderr).with("target", s.as_str()));
+                    return Err(validation_failed(
+                        format!(
+                            "docker compose config refused the project, and {s:?} is not among \
+                             the services it lists without a render: while the project fails \
+                             to render, a service behind a profile cannot be addressed"
+                        ),
+                        &stderr,
+                    )
+                    .with("target", s.as_str()));
                 }
                 (Vec::new(), None)
             }
@@ -273,9 +283,11 @@ fn run(rt: &Runtime, ctx: &mut CallContext<'_>, p: &RunParams) -> Result<ExitRes
 /// The profiles a run naming `wanted` enables, each service resolved against
 /// `graph` (every service with its profiles and dependencies): every profile
 /// a named service is gated by, and then, until nothing changes, a profile
-/// of each service that a service the run enables depends on and that is
-/// not yet enabled. Compose refuses a project in which an enabled service
-/// depends on a disabled one, and `--profile` replaces `COMPOSE_PROFILES`
+/// of each service that a service the run enables requires and that is
+/// not yet enabled. Compose refuses the whole project when any enabled
+/// service, named or not, requires a disabled one (a `required: false`
+/// dependency it accepts disabled, so it enables nothing here), and
+/// `--profile` replaces `COMPOSE_PROFILES`
 /// rather than adding to it, so a dependency that compose's default enabled
 /// is enabled here by its own profile. None when no named service is gated:
 /// compose's default then applies unchanged.

@@ -11,7 +11,7 @@ use crate::ssh::{SshOutput, SshRunner};
 
 /// A transport whose node is down: every connection is `unreachable`, as a
 /// powered-off node's is.
-struct Down(String);
+pub(crate) struct Down(pub String);
 
 #[async_trait::async_trait]
 impl PrivTransport for Down {

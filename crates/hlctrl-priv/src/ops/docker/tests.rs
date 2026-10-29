@@ -1875,15 +1875,26 @@ fn a_profiled_run_enables_the_profiles_its_dependencies_need() {
     if !fx.locks_ok {
         return;
     }
-    std::fs::write(fx.path("fx/profiles.out"), "debug\nextra\ntools\n").unwrap();
+    std::fs::write(
+        fx.path("fx/profiles.out"),
+        "debug\nextra\noptional\ntools\n",
+    )
+    .unwrap();
     std::fs::write(
         fx.path("fx/config_profiles.json"),
         json!({"name": "web", "services": {
             // An ungated service whose dependency is gated: compose's
-            // default (`COMPOSE_PROFILES=debug`) enabled it.
-            "web": {"image": "nginx", "depends_on": {"dbg": {"condition": "service_started"}}},
+            // default (`COMPOSE_PROFILES=debug`) enabled it. Compose renders
+            // an implicit dependency (`network_mode: service:dbg`) the same
+            // way, `required: true`.
+            "web": {"image": "nginx", "network_mode": "service:dbg",
+                    "depends_on": {"dbg": {"condition": "service_started", "required": true}}},
             "dbg": {"image": "x", "profiles": ["debug"]},
-            "tool": {"image": "x", "profiles": ["tools"]},
+            // A `required: false` dependency compose accepts disabled: it
+            // enables no profile.
+            "tool": {"image": "x", "profiles": ["tools"],
+                     "depends_on": {"opt": {"condition": "service_started", "required": false}}},
+            "opt": {"image": "x", "profiles": ["optional"]},
             "other": {"image": "x", "profiles": ["extra"]},
         }})
         .to_string(),
@@ -1945,6 +1956,13 @@ fn a_non_creating_run_survives_a_failing_render() {
     );
     assert_eq!(err_kind(&res), "validation_failed", "{res}");
     assert_eq!(res["error"]["data"]["stderr"], "invalid compose file\n");
+    assert_eq!(res["error"]["data"]["target"], "gated", "{res}");
+    assert!(
+        res["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("behind a profile cannot be addressed")),
+        "{res}"
+    );
     let res = fx.call(
         "compose.run",
         json!({"project": "web", "verb": "up", "services": ["db"]}),

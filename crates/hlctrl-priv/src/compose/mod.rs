@@ -561,8 +561,12 @@ pub fn services(
 pub struct ServiceNode {
     /// The profiles that gate it; none: always enabled.
     pub profiles: Vec<ProfileName>,
-    /// The services it depends on, implicit ones (`network_mode:
-    /// service:`, `volumes_from`, `links`) included, as compose renders them.
+    /// The services it requires: the keys of its rendered `depends_on`
+    /// whose `required` is not `false`. Compose folds the implicit
+    /// dependencies (`network_mode: service:`, `volumes_from`, `links`) into
+    /// the rendered `depends_on` as required entries, so they are included;
+    /// a `required: false` dependency is not, since compose accepts a project
+    /// in which it is disabled.
     pub depends_on: Vec<String>,
 }
 
@@ -618,7 +622,7 @@ pub fn service_graph(
 }
 
 /// The `services` of a rendered config, each with its `profiles` and the
-/// keys of its `depends_on`.
+/// keys of its `depends_on` that are required.
 fn parse_service_graph(rendered: &[u8]) -> Result<BTreeMap<String, ServiceNode>, HelperError> {
     let bad = |m: String| HelperError::internal(m).with("reason", "unparsable_output");
     let doc: serde_json::Value =
@@ -641,7 +645,14 @@ fn parse_service_graph(rendered: &[u8]) -> Result<BTreeMap<String, ServiceNode>,
         let depends_on = svc
             .get("depends_on")
             .and_then(serde_json::Value::as_object)
-            .map(|m| m.keys().cloned().collect())
+            .map(|m| {
+                m.iter()
+                    .filter(|(_, d)| {
+                        d.get("required").and_then(serde_json::Value::as_bool) != Some(false)
+                    })
+                    .map(|(k, _)| k.clone())
+                    .collect()
+            })
             .unwrap_or_default();
         out.insert(
             name.clone(),

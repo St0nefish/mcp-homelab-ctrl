@@ -1604,8 +1604,11 @@ verbatim.
   probed), `searched` (where a `.hlctrl.yaml` search started, `<root>/<rel>`, at most 20) and
   `rejected_labels` (`{working_dir, reason, file}` for each distinct label, of a container
   labelled with that project name, that failed a check, at most 10, with
-  `rejected_labels_more` counting the rest; a label value is cut to 256 characters, marked
-  `...`, and its control characters escaped, since whoever creates a container writes it;
+  `rejected_labels_more` counting the distinct rest; a label value has its control
+  characters and its Unicode format and line/paragraph separator characters (`Cf`, `Zl`,
+  `Zp`: bidi overrides, zero-width characters) escaped, and the escaped text is then cut to
+  256 characters, marked `...`, never inside one escape, since whoever creates a container
+  writes it;
   `reason` is `bad_working_dir`,
   `outside_projects_roots`, `hidden_ignored_or_secrets_component`, `bad_name`, `unopenable`,
   `no_compose_file` or `bad_config_file`, the last naming the `file`). A label that fails
@@ -1635,17 +1638,20 @@ verbatim.
   unknown one is `not_found`. When a named service is gated by a profile, the run passes
   `--profile <p>` (a `ProfileName`, `[A-Za-z0-9][A-Za-z0-9_.-]*`, taken only from compose's
   own output) for the profiles the named services are gated by and then, until nothing
-  changes, one profile of each disabled service that a service the run enables depends on
-  (`depends_on` as rendered, so `network_mode: service:`, `volumes_from` and `links` count):
-  `--profile` replaces `COMPOSE_PROFILES` rather than adding to it, and compose refuses a
-  project whose enabled service depends on a disabled one (`needed_profiles`). A run without
+  changes, one profile of each disabled service that a service the run enables requires
+  (`depends_on` as rendered, into which compose folds `network_mode: service:`,
+  `volumes_from` and `links`; an entry with `required: false` does not count):
+  `--profile` replaces `COMPOSE_PROFILES` rather than adding to it, and compose refuses the
+  whole project when any enabled service, named or not, requires a disabled one
+  (`needed_profiles`). A run without
   `services`, or naming only ungated services, passes no `--profile`, so compose's default
   applies. For `up` and `rebuild` the bind check renders the config with the run's profiles,
   reusing the lookup's render when they are every profile. For a verb that creates nothing
   (`stop`, `start`, `restart`, `rm`, `pull`), a failing lookup render (a missing `env_file`)
-  falls back to `docker compose … config --services`, which resolves no `env_file`: a service
-  it lists runs with no `--profile`; one it does not list is `validation_failed` with the
-  render's stderr.
+  falls back to `docker compose … config --services`, which resolves no `env_file` and
+  enables no profile: a service it lists runs with no `--profile`; one it does not list is
+  `validation_failed` with the render's stderr and `target`, its message saying that a
+  service behind a profile cannot be addressed while the project fails to render.
 
 ### 10.2 Bind check
 

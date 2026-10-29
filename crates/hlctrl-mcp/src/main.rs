@@ -3701,17 +3701,31 @@ impl HomelabServer {
 // The MCP handler: the one place a call reaches a tool
 // ---------------------------------------------------------------------------
 
-/// The refusal of a grant principal's call carrying `changelog: false`, if
-/// this one is: a grant's changes are always written to the changelog.
+/// Whether `tool` takes a `changelog` argument: its input schema, derived
+/// from its parameter struct, declares the property. The schema is the one
+/// source, so a tool gaining or losing the field needs no list kept beside it.
+fn declares_changelog(tool: Option<&rmcp::model::Tool>) -> bool {
+    tool.and_then(|t| t.input_schema.get("properties"))
+        .and_then(Value::as_object)
+        .is_some_and(|p| p.contains_key("changelog"))
+}
+
+/// The refusal of a grant principal's call carrying `changelog: false` to
+/// `tool`, a tool that declares that argument ([`declares_changelog`]), if
+/// this one is: a grant's changes are always written to the changelog. A
+/// stray `changelog` on a tool without the argument is not this refusal.
 fn grant_changelog_opt_out(
     principal: &Principal,
+    tool: Option<&rmcp::model::Tool>,
     arguments: Option<&serde_json::Map<String, Value>>,
 ) -> Option<HlError> {
     let opted_out = arguments.and_then(|a| a.get("changelog")) == Some(&Value::Bool(false));
-    (matches!(principal, Principal::Grant(_)) && opted_out).then(|| HlError::InvalidInput {
-        message: "`changelog: false` is reserved to operator principals: a grant's changes \
+    (matches!(principal, Principal::Grant(_)) && opted_out && declares_changelog(tool)).then(|| {
+        HlError::InvalidInput {
+            message: "`changelog: false` is reserved to operator principals: a grant's changes \
                   are always written to the changelog"
-            .to_string(),
+                .to_string(),
+        }
     })
 }
 
@@ -3861,7 +3875,12 @@ impl rmcp::ServerHandler for HomelabServer {
         }
         // A grant cannot hide its own changes: `changelog: false` is an
         // operator's alone, refused for a grant before anything runs.
-        if let Some(refusal) = grant_changelog_opt_out(&principal, request.arguments.as_ref()) {
+        let router = Self::tool_router();
+        if let Some(refusal) = grant_changelog_opt_out(
+            &principal,
+            router.get(&request.name),
+            request.arguments.as_ref(),
+        ) {
             if let Some(audit) = &audit {
                 audit
                     .record(audit::AuditRecord::refused(
@@ -3881,7 +3900,7 @@ impl rmcp::ServerHandler for HomelabServer {
         let call = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
         let (result, notes) = audit::collect(principal::scope(
             principal.clone(),
-            progress::scope(progress, Self::tool_router().call(call)),
+            progress::scope(progress, router.call(call)),
         ))
         .await;
         if let Some(audit) = &audit {
@@ -14431,12 +14450,43 @@ nodes:
                 sub: None,
                 scopes: Vec::new(),
             };
-            assert!(grant_changelog_opt_out(&operator, off.as_object()).is_none());
+            let router = HomelabServer::tool_router();
+            let compose = router.get("homelab_compose");
+            assert!(grant_changelog_opt_out(&operator, compose, off.as_object()).is_none());
             let g = grant(json!({"allow": [{"ops": ["compose.restart"],
                 "target": {"kind": "project", "node": "nodeA", "project": "jellyfin"}}]}));
-            assert!(grant_changelog_opt_out(&g, off.as_object()).is_some());
-            assert!(grant_changelog_opt_out(&g, on.as_object()).is_none());
-            assert!(grant_changelog_opt_out(&g, None).is_none());
+            assert!(grant_changelog_opt_out(&g, compose, off.as_object()).is_some());
+            assert!(grant_changelog_opt_out(&g, compose, on.as_object()).is_none());
+            assert!(grant_changelog_opt_out(&g, compose, None).is_none());
+            // A tool without the argument is not refused for a stray one.
+            assert!(
+                grant_changelog_opt_out(&g, router.get("homelab_status"), off.as_object())
+                    .is_none()
+            );
+            assert!(grant_changelog_opt_out(&g, None, off.as_object()).is_none());
+            // Exactly the tools whose parameters carry the field declare it.
+            let declaring: Vec<String> = router
+                .list_all()
+                .iter()
+                .filter(|t| declares_changelog(Some(t)))
+                .map(|t| t.name.to_string())
+                .collect();
+            for t in [
+                "homelab_compose",
+                "homelab_compose_remove",
+                "homelab_file_edit",
+                "homelab_file_write",
+                "homelab_file_attrs",
+                "homelab_file_remove",
+                "homelab_file_rename",
+                "homelab_secret_set",
+            ] {
+                assert!(declaring.iter().any(|d| d == t), "{t}: {declaring:?}");
+            }
+            assert!(
+                !declaring.iter().any(|d| d == "homelab_status"),
+                "{declaring:?}"
+            );
         }
 
         /// A grant's `approval` map sets or clears the flag in the list

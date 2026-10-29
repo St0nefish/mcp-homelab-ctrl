@@ -619,7 +619,7 @@ fn label_file_ok(rel: &RelPath) -> bool {
 
 /// Why a container's labels name no project. Reported in a `not_found` for
 /// the label's project name ([`locate_all`]), never silently dropped.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LabelReject {
     /// `working_dir` is missing or not a normal absolute path.
     BadWorkingDir,
@@ -964,24 +964,61 @@ const REJECTED_SHOWN: usize = 10;
 const LABEL_VALUE_SHOWN: usize = 256;
 
 /// A container label value as a `not_found` echoes it: anyone who can create
-/// a container sets it, so it is cut to [`LABEL_VALUE_SHOWN`] characters
-/// (marked with a trailing `...`) and every control character is escaped.
+/// a container sets it, so every control character and every invisible
+/// format or separator character ([`is_invisible`]: bidi overrides,
+/// zero-width characters, line and paragraph separators) is escaped, and the
+/// escaped text is then cut to at most [`LABEL_VALUE_SHOWN`] characters
+/// (marked with a trailing `...`), never inside one character's escape.
 fn shown_label_value(v: &str) -> String {
-    let mut out: String = v
-        .chars()
-        .take(LABEL_VALUE_SHOWN)
-        .flat_map(|c| -> Box<dyn Iterator<Item = char>> {
-            if c.is_control() {
-                Box::new(c.escape_default())
-            } else {
-                Box::new(std::iter::once(c))
-            }
-        })
-        .collect();
-    if v.chars().nth(LABEL_VALUE_SHOWN).is_some() {
-        out.push_str("...");
+    let mut out = String::new();
+    let mut len = 0usize;
+    for c in v.chars() {
+        let piece: String = if c.is_control() {
+            c.escape_default().collect()
+        } else if is_invisible(c) {
+            c.escape_unicode().collect()
+        } else {
+            c.to_string()
+        };
+        let n = piece.chars().count();
+        if len + n > LABEL_VALUE_SHOWN {
+            out.push_str("...");
+            return out;
+        }
+        out.push_str(&piece);
+        len += n;
     }
     out
+}
+
+/// A character of Unicode general category `Cf` (format: bidi controls,
+/// zero-width characters, the BOM, tag characters ...), `Zl` or `Zp`: it
+/// renders as nothing, or reorders or breaks the text around it.
+fn is_invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{0600}'..='\u{0605}'
+            | '\u{061C}'
+            | '\u{06DD}'
+            | '\u{070F}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08E2}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{110BD}'
+            | '\u{110CD}'
+            | '\u{13430}'..='\u{1343F}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0001}'
+            | '\u{E0020}'..='\u{E007F}'
+    )
 }
 
 /// The `not_found` for `name`: what was probed, and the container labels for
@@ -1028,7 +1065,10 @@ fn not_found(
     }
     // One entry per distinct label: every container of a project carries
     // the same one.
+    // `seen` holds every distinct entry, shown or not, so `more` counts the
+    // distinct ones beyond the first `REJECTED_SHOWN`.
     let mut mine: Vec<(String, LabelReject, Option<String>)> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     let mut more = 0usize;
     for r in rejected.iter().filter(|r| &r.project == name) {
         let entry = (
@@ -1036,7 +1076,7 @@ fn not_found(
             r.reason,
             r.file.as_deref().map(shown_label_value),
         );
-        if mine.contains(&entry) {
+        if !seen.insert(entry.clone()) {
             continue;
         }
         if mine.len() == REJECTED_SHOWN {
@@ -1246,6 +1286,9 @@ mod tests {
         for i in 0..20 {
             rejected.push(label(format!("/srv/n{i}"), None));
         }
+        // Duplicates of entries past the shown ten count once.
+        rejected.push(label("/srv/n19".into(), None));
+        rejected.push(label("/srv/n19".into(), None));
         let e = not_found(&name, &[], &[], &rejected);
         let labels = e.data["rejected_labels"].as_array().unwrap();
         assert_eq!(labels.len(), REJECTED_SHOWN);
@@ -1262,5 +1305,27 @@ mod tests {
         assert!(!e.message.chars().any(char::is_control), "{}", e.message);
         assert!(e.message.len() < 4 * 1024, "{}", e.message.len());
         assert!(e.message.ends_with(", and 13 more"), "{}", e.message);
+    }
+
+    /// Invisible format and separator characters are escaped like control
+    /// characters, and the bound applies to the escaped text, never cutting
+    /// one character's escape.
+    #[test]
+    fn shown_label_value_escapes_invisible_characters_before_bounding() {
+        assert_eq!(
+            shown_label_value("/srv/\u{202E}x\u{200B}y\u{2028}z\u{FEFF}"),
+            "/srv/\\u{202e}x\\u{200b}y\\u{2028}z\\u{feff}"
+        );
+        assert_eq!(shown_label_value("/srv/caf\u{e9}"), "/srv/caf\u{e9}");
+        // Each escape is 6 characters; the escaped text is what is bounded.
+        let shown = shown_label_value(&"\u{1b}".repeat(LABEL_VALUE_SHOWN));
+        assert!(shown.ends_with("..."), "{shown}");
+        assert!(shown.chars().count() <= LABEL_VALUE_SHOWN + 3, "{shown}");
+        let body = shown.strip_suffix("...").unwrap();
+        assert_eq!(body.len() % "\\u{1b}".len(), 0, "{shown}");
+        assert!(body.split("\\u{1b}").all(str::is_empty), "{shown}");
+        // A value exactly at the bound is shown whole.
+        let exact = "a".repeat(LABEL_VALUE_SHOWN);
+        assert_eq!(shown_label_value(&exact), exact);
     }
 }

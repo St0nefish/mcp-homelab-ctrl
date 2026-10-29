@@ -16,9 +16,11 @@
 //! The forwarder never holds up the run it reports on: the run's events are
 //! read as fast as they come, whatever the client does, and notifications go
 //! through a one-slot queue to a separate sender, each send bounded by
-//! [`Timing::send_timeout`]. A notification that finds the queue full is
-//! dropped (a slow client sees fewer); the progress values it does see still
-//! increase. [`finish`] stops a forwarder within a bounded time.
+//! [`Timing::send_timeout`]. A notification that finds the queue full is not
+//! waited for: it stays pending, and the latest state is offered again after
+//! [`Timing::min_interval`] (a slow client sees fewer, never a stale last
+//! one); the progress values it does see still increase. [`finish`] stops a
+//! forwarder within a bounded time.
 //!
 //! A message carries only closed values: the op key, a [`Phase`], a percent,
 //! a count of progress records and the seconds elapsed. Compose's own words
@@ -221,9 +223,12 @@ pub async fn forward(
     // A record that arrived inside `min_interval` of the last notification:
     // sent when the interval is up, if nothing newer replaced it.
     let mut pending = false;
+    // A notification the full queue refused is retried no sooner than this,
+    // as the latest state.
+    let mut retry_at = begun;
     loop {
         let wake = if pending {
-            last_sent + timing.min_interval
+            (last_sent + timing.min_interval).max(retry_at)
         } else {
             last_sent + timing.heartbeat
         };
@@ -260,12 +265,21 @@ pub async fn forward(
             }
         };
         if let Some(m) = message {
-            sent += 1;
-            // Full: the sender is still on an earlier one; this one is
-            // dropped rather than waited for.
-            let _ = out.try_send((sent as f64, m));
-            last_sent = Instant::now();
-            pending = false;
+            // Full: the sender is still on an earlier one; this one is not
+            // waited for, but stays pending, so the latest state goes out
+            // once the queue has room (no sooner than `min_interval`).
+            match out.try_send(((sent + 1) as f64, m)) {
+                Ok(()) => {
+                    sent += 1;
+                    last_sent = Instant::now();
+                    pending = false;
+                }
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    pending = true;
+                    retry_at = Instant::now() + timing.min_interval;
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => break,
+            }
         }
     }
 }
@@ -461,6 +475,71 @@ mod tests {
         tokio::time::sleep(Duration::from_secs(60)).await;
         assert_eq!(rec.messages().len(), 5);
         drop(tx);
+    }
+
+    /// A sink whose sends wait until `gate` has a permit, then record.
+    struct Gated {
+        gate: tokio::sync::Semaphore,
+        rec: Recorder,
+    }
+
+    impl Sink for Gated {
+        fn send(
+            &self,
+            progress: f64,
+            message: String,
+        ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+            Box::pin(async move {
+                let _permit = self.gate.acquire().await.unwrap();
+                self.rec.0.lock().unwrap().push((progress, message));
+            })
+        }
+    }
+
+    /// A notification the full queue refuses is not lost: it stays pending
+    /// and the latest state goes out once the queue has room, not only at
+    /// the next heartbeat.
+    #[tokio::test(start_paused = true)]
+    async fn a_notification_refused_by_a_full_queue_is_retried() {
+        let (tx, rx) = mpsc::channel(16);
+        let (stop_tx, stop_rx) = oneshot::channel();
+        let sink = Arc::new(Gated {
+            gate: tokio::sync::Semaphore::new(0),
+            rec: Recorder::default(),
+        });
+        let timing = Timing {
+            min_interval: Duration::from_millis(1000),
+            heartbeat: Duration::from_secs(600),
+            send_timeout: Duration::from_secs(600),
+        };
+        let task = tokio::spawn(forward(rx, "compose.up", sink.clone(), timing, stop_rx));
+        tx.send(RunEvent::Started {
+            key: "k".into(),
+            node: "n".into(),
+            project: "p".into(),
+            slot: 0,
+        })
+        .await
+        .unwrap();
+        // `started` is in flight (the sink is stalled), this one queued ...
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        tx.send(progress("Downloading", Some(10))).await.unwrap();
+        // ... and this one finds the queue full.
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        tx.send(progress("Extracting", Some(30))).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        sink.gate.add_permits(1);
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let got = sink.rec.messages();
+        assert_eq!(got.len(), 3, "{got:?}");
+        assert!(
+            got[2].starts_with("compose.up: extracting 30% (2 progress records"),
+            "{got:?}"
+        );
+        let values: Vec<f64> = sink.rec.0.lock().unwrap().iter().map(|(p, _)| *p).collect();
+        assert_eq!(values, vec![1.0, 2.0, 3.0]);
+        stop_tx.send(()).unwrap();
+        task.await.unwrap();
     }
 
     /// A closed channel also ends the forwarder.
