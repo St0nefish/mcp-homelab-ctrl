@@ -1,4 +1,6 @@
-//! `hlctrl privileges --check`: ask each node's helper who it is.
+//! `hlctrl privileges`: `--check` asks each node's helper who it is;
+//! `--update` brings each helper to a release ([`update_nodes`], on the
+//! shared `hlctrl_core::helper_update`).
 //!
 //! Every privileged operation on a node is a call to its `hlctrl-priv`
 //! helper, so "is this node set up for hlctrl" reduces to "does the helper
@@ -26,8 +28,10 @@
 
 use hlctrl_core::HlError;
 use hlctrl_core::error::envelope;
+use hlctrl_core::helper_update::{NodeUpdate, UpdateOpts, update_node};
 use hlctrl_core::inventory::{Inventory, NodeEntry};
 use hlctrl_core::priv_client::HelloInfo;
+use hlctrl_core::priv_client::proto::ops::{HelperVersion, UpdateAction};
 use hlctrl_core::priv_client::proto::version::{BUILD_VERSION, VersionSkew};
 use hlctrl_core::ssh::SshRunner;
 use serde_json::{Value, json};
@@ -85,6 +89,30 @@ pub fn check_passed(reports: &[NodeReport]) -> bool {
     reports.iter().any(NodeReport::answered) && !reports.iter().any(NodeReport::failed)
 }
 
+/// `node` as an enabled inventory entry, or every enabled node when `node` is
+/// `None`.
+///
+/// # Errors
+///
+/// [`HlError::UnknownNode`] when `node` is not an enabled inventory entry.
+fn resolve_targets<'a>(
+    inv: &'a Inventory,
+    node: Option<&'a str>,
+) -> Result<Vec<(&'a str, &'a NodeEntry)>, HlError> {
+    Ok(match node {
+        Some(name) => {
+            let entry =
+                inv.get(name)
+                    .filter(|e| e.enabled)
+                    .ok_or_else(|| HlError::UnknownNode {
+                        node: name.to_string(),
+                    })?;
+            vec![(name, entry)]
+        }
+        None => inv.enabled_nodes().collect(),
+    })
+}
+
 /// `meta.hello` on `node`, or on every enabled node when `node` is `None`.
 ///
 /// A node marked `helper: false` is reported [`NodeCheck::Skipped`] and is
@@ -101,18 +129,7 @@ pub async fn check_nodes(
     user: &str,
     node: Option<&str>,
 ) -> Result<Vec<NodeReport>, HlError> {
-    let targets: Vec<(&str, &NodeEntry)> = match node {
-        Some(name) => {
-            let entry =
-                inv.get(name)
-                    .filter(|e| e.enabled)
-                    .ok_or_else(|| HlError::UnknownNode {
-                        node: name.to_string(),
-                    })?;
-            vec![(name, entry)]
-        }
-        None => inv.enabled_nodes().collect(),
-    };
+    let targets = resolve_targets(inv, node)?;
     let probes = targets.into_iter().map(|(node, entry)| async move {
         let result = if entry.has_helper() {
             match runner.priv_client(&entry.ssh_host, user).hello().await {
@@ -131,6 +148,138 @@ pub async fn check_nodes(
         }
     });
     Ok(futures::future::join_all(probes).await)
+}
+
+/// What `--update` did to one node.
+#[derive(Debug)]
+pub struct UpdateReport {
+    pub node: String,
+    pub host: String,
+    pub result: NodeUpdateResult,
+}
+
+/// The outcome of updating one node.
+#[derive(Debug)]
+pub enum NodeUpdateResult {
+    /// The node was asked; this is what [`update_node`] made of it.
+    Done(NodeUpdate),
+    /// The node was not asked: it carries no helper.
+    Skipped { reason: &'static str },
+}
+
+impl UpdateReport {
+    /// The node was asked to update.
+    pub fn attempted(&self) -> bool {
+        matches!(self.result, NodeUpdateResult::Done(_))
+    }
+
+    /// The node failed or timed out.
+    pub fn failed(&self) -> bool {
+        matches!(&self.result, NodeUpdateResult::Done(u) if u.is_failure())
+    }
+}
+
+/// `helper.update` to `target` on `node`, or on every enabled node when
+/// `node` is `None`, the nodes concurrently. A node marked `helper: false` is
+/// reported skipped and never contacted.
+///
+/// # Errors
+///
+/// [`HlError::UnknownNode`] when `node` is not an enabled inventory entry. A
+/// node that fails is a report, not an error.
+pub async fn update_nodes(
+    runner: &dyn SshRunner,
+    inv: &Inventory,
+    user: &str,
+    node: Option<&str>,
+    target: &HelperVersion,
+    opts: &UpdateOpts,
+) -> Result<Vec<UpdateReport>, HlError> {
+    let targets = resolve_targets(inv, node)?;
+    let runs = targets.into_iter().map(|(node, entry)| async move {
+        let result = if entry.has_helper() {
+            let client = runner.priv_client(&entry.ssh_host, user);
+            NodeUpdateResult::Done(update_node(&client, target, opts).await)
+        } else {
+            NodeUpdateResult::Skipped {
+                reason: SKIPPED_NO_HELPER,
+            }
+        };
+        UpdateReport {
+            node: node.to_string(),
+            host: entry.ssh_host.clone(),
+            result,
+        }
+    });
+    Ok(futures::future::join_all(runs).await)
+}
+
+/// The JSON shape of an [`update_nodes`] result: one object per node with
+/// the tool's fields ([`NodeUpdate::to_json`]), or `status: "skipped"` and
+/// its `reason`.
+pub fn update_json(user: &str, target: &HelperVersion, reports: &[UpdateReport]) -> Value {
+    let nodes: Vec<Value> = reports
+        .iter()
+        .map(|r| {
+            let mut body = match &r.result {
+                NodeUpdateResult::Done(u) => u.to_json(),
+                NodeUpdateResult::Skipped { reason } => {
+                    json!({ "status": "skipped", "reason": reason })
+                }
+            };
+            body["node"] = json!(r.node);
+            body["host"] = json!(r.host);
+            body
+        })
+        .collect();
+    json!({ "user": user, "target_version": target.as_str(), "nodes": nodes })
+}
+
+/// One line per node.
+pub fn render_update_table(reports: &[UpdateReport]) -> String {
+    let mut out = String::new();
+    for r in reports {
+        let line = match &r.result {
+            NodeUpdateResult::Done(NodeUpdate::Unchanged { version }) => {
+                format!("unchanged: helper already {version}")
+            }
+            NodeUpdateResult::Done(NodeUpdate::Updated {
+                action, from, to, ..
+            }) => {
+                let how = match action {
+                    UpdateAction::Installed => "installed",
+                    UpdateAction::Started => "upgraded",
+                    UpdateAction::Unchanged => "unchanged",
+                };
+                format!("{how}: helper {from} -> {to}")
+            }
+            NodeUpdateResult::Done(NodeUpdate::Failed { error }) => {
+                let body = envelope(error);
+                format!(
+                    "{}: {}",
+                    body["error"].as_str().unwrap_or("error"),
+                    body["message"].as_str().unwrap_or_default(),
+                )
+            }
+            NodeUpdateResult::Done(NodeUpdate::Timeout {
+                state,
+                helper_version,
+                detail,
+            }) => format!(
+                "timeout: helper still {}, update {}{}",
+                helper_version.as_deref().unwrap_or("unknown"),
+                state.map_or("state unknown".to_string(), |s| format!("{s:?}")
+                    .to_lowercase()),
+                detail
+                    .as_deref()
+                    .map(|d| format!(" ({d})"))
+                    .unwrap_or_default(),
+            ),
+            NodeUpdateResult::Skipped { reason } => format!("skipped: {reason}"),
+        };
+        out.push_str(&format!("{} ({}): {line}\n", r.node, r.host));
+    }
+    out
 }
 
 /// The JSON shape of a [`check_nodes`] result.
@@ -251,6 +400,7 @@ pub fn render_table(reports: &[NodeReport]) -> String {
 mod tests {
     use super::*;
     use hlctrl_core::SshError;
+    use hlctrl_core::helper_update::parse_target;
     use hlctrl_core::priv_client::testing::FakeHelper;
     use hlctrl_core::priv_client::{HelloCell, PolicyCell, PrivClient, PrivTransport};
 
@@ -274,6 +424,97 @@ mod tests {
              enabled: true\n",
         )
         .expect("inventory parses")
+    }
+
+    #[tokio::test]
+    async fn update_reports_each_node_and_skips_a_helper_less_one() {
+        use hlctrl_core::priv_client::proto::ops::{HelperUpdate, HelperUpdateResult, Platform};
+        let fake = FakeHelper::new();
+        fake.on::<HelperUpdate, _>(|p| {
+            Ok(HelperUpdateResult {
+                platform: Platform::Debian,
+                action: UpdateAction::Installed,
+                from: "0.1.0".into(),
+                to: p.version.to_string(),
+            })
+        });
+        let target = parse_target(Some("0.2.0")).unwrap();
+        let reports = update_nodes(
+            &fake,
+            &inventory_with_firewall(),
+            "admin",
+            None,
+            &target,
+            &UpdateOpts::default(),
+        )
+        .await
+        .expect("runs");
+        assert_eq!(reports.len(), 2);
+        assert!(!reports.iter().any(UpdateReport::failed));
+        let value = update_json("admin", &target, &reports);
+        assert_eq!(value["target_version"], "0.2.0");
+        let by = |n: &str| {
+            value["nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|v| v["node"] == n)
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(by("charlie")["status"], "updated");
+        assert_eq!(by("charlie")["to"], "0.2.0");
+        assert_eq!(by("pfsense")["status"], "skipped");
+        let table = render_update_table(&reports);
+        assert!(
+            table.contains("charlie (charlie-host): installed: helper 0.1.0 -> 0.2.0"),
+            "{table}"
+        );
+        assert!(
+            table.contains("pfsense (gate01): skipped: helper: false"),
+            "{table}"
+        );
+    }
+
+    #[tokio::test]
+    async fn update_failure_carries_the_error_envelope_and_fails() {
+        // No `helper.update` handler: the fake helper refuses the op.
+        let fake = FakeHelper::new();
+        let target = parse_target(None).unwrap();
+        let reports = update_nodes(
+            &fake,
+            &inventory(),
+            "admin",
+            Some("charlie"),
+            &target,
+            &UpdateOpts::default(),
+        )
+        .await
+        .expect("runs");
+        assert!(reports[0].failed());
+        let value = update_json("admin", &target, &reports);
+        assert_eq!(value["nodes"][0]["status"], "failed");
+        assert!(value["nodes"][0]["error"]["error"].is_string());
+        let err = update_nodes(
+            &fake,
+            &inventory(),
+            "admin",
+            Some("nope"),
+            &target,
+            &UpdateOpts::default(),
+        )
+        .await
+        .expect_err("unknown");
+        assert!(matches!(err, HlError::UnknownNode { .. }));
+    }
+
+    #[test]
+    fn a_bad_target_version_is_invalid_input() {
+        assert!(matches!(
+            parse_target(Some("1.2")),
+            Err(HlError::InvalidInput { .. })
+        ));
+        assert_eq!(parse_target(None).unwrap().as_str(), BUILD_VERSION);
     }
 
     #[tokio::test]

@@ -81,8 +81,9 @@
 //!   those names; `dataset.set` and `dataset.inherit` — `homelab_dataset_set`
 //!   with and without a `value`; `snapshot.create` — `homelab_snapshot_create`;
 //!   `snapshot.destroy` — `homelab_snapshot_destroy`;
-//!   `docker.image_prune` — `homelab_docker_image_prune`. None has a project.
-//!   (The read tools `docker.image_ls`, `docker.df` and `lock.status`, and
+//!   `docker.image_prune` — `homelab_docker_image_prune`;
+//!   `helper.update` — `homelab_helper_update`. None has a project.
+//!   (The read tools `docker.image_ls`, `docker.df`, `helper.status` and `lock.status`, and
 //!   the container reads `logs.read` and `container.inspect`, are untracked
 //!   and fall back to the global default.)
 //! - `docker.exec` — `homelab_docker_exec`. Its project is the resolved
@@ -139,7 +140,7 @@
 //! | `dataset.destroy` | `false`          |
 //! | `file.remove`, `dir.create`, `dir.remove`, `file.rename` | `false` |
 //! | `dataset.create`, `.set`, `.inherit`, `.share`, `.rollback` | `false` |
-//! | `snapshot.create`, `snapshot.destroy`, `docker.image_prune` | `false` |
+//! | `snapshot.create`, `snapshot.destroy`, `docker.image_prune`, `helper.update` | `false` |
 //! | `docker.exec`    | `true`            |
 //! | *(everything else)* | `false`        |
 //!
@@ -592,6 +593,7 @@ const BUILTIN_OPS: &[(&str, bool)] = &[
     ("snapshot.create", false),
     ("snapshot.destroy", false),
     ("docker.image_prune", false),
+    ("helper.update", false),
     ("docker.exec", true),
 ];
 

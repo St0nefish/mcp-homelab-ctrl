@@ -54,6 +54,13 @@
 //! next start. A failed pull still reconciles, against the clone as it is.
 //! The nodes it fails on enter the retry set.
 //!
+//! After that reconcile, [`Propagator::update_helpers`] brings each helper
+//! node whose helper is older than this server's version up to it
+//! (`helper_update` steps, appended to the same startup report). A node
+//! that cannot be reached enters the retry set; a refusal only a change on
+//! the node can fix (its policy has no `update` section, a downgrade, a
+//! failed upgrade) does not ([`NOT_RETRIED_UPDATE`]).
+//!
 //! The outcome of each step is logged (structured `tracing` fields:
 //! `delivery`, `old_head`, `new_head`, `action`, `target`, `outcome`),
 //! audited under the system principal, and the last apply (or the startup
@@ -79,9 +86,12 @@ use hlctrl_core::priv_client::PrivClient;
 use hlctrl_core::ssh::SshRunner;
 
 use crate::audit::{
-    AuditLog, AuditRecord, CONFIG_APPLY_TOOL, CONFIG_RECONCILE_TOOL, STATE_PULL_TOOL,
+    AuditLog, AuditRecord, CONFIG_APPLY_TOOL, CONFIG_RECONCILE_TOOL, HELPER_UPDATE_TOOL,
+    STATE_PULL_TOOL,
 };
 use crate::policy::{SERVER_CONFIG_PATH, SharedPolicy};
+use hlctrl_core::helper_update::{NodeUpdate, Plan, UpdateOpts, plan, update_node};
+use hlctrl_core::priv_client::proto::ops::HelperVersion;
 
 /// The delivery an [`ApplyReport`] of the startup reconcile carries.
 pub const STARTUP_DELIVERY: &str = "startup";
@@ -89,6 +99,27 @@ pub const STARTUP_DELIVERY: &str = "startup";
 /// Codes of a node failure that retrying cannot fix: only a push changes
 /// them, and a push that does routes the node itself.
 const NOT_RETRIED: &[&str] = &["unknown_node", "no_policy_file", "invalid_input"];
+
+/// Codes of a `helper_update` failure that retrying cannot fix: the node's
+/// policy has no `update` section (`unavailable`: it did not opt in) or
+/// refuses the release (`validation_failed`: a downgrade, a bad signature, a
+/// missing key), the release cannot be fetched or its upgrade unit failed
+/// (`command_failed`: a 404 stays a 404, a failed rebuild stays failed), the
+/// helper was replaced under the call (`conflict`), the peer is refused
+/// (`denied`, `unauthorized`), an update that ran out of time is left to
+/// finish (`timeout`: starting it again would stack a second upgrade), or the
+/// version cannot be ordered (`unparseable_version`). Each is fixed by a
+/// change on the node or in its policy, not by asking again.
+const NOT_RETRIED_UPDATE: &[&str] = &[
+    "unavailable",
+    "validation_failed",
+    "command_failed",
+    "conflict",
+    "denied",
+    "unauthorized",
+    "timeout",
+    "unparseable_version",
+];
 
 /// How long the pull may take before the write guard is released.
 pub const PULL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -170,9 +201,10 @@ impl Outcome {
 /// hosts; the message is in the audit log and the server log.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct StepReport {
-    /// `pull`, `diff`, `server_config`, `inventory` or `policy_sync`.
+    /// `pull`, `diff`, `server_config`, `inventory`, `policy_sync` or
+    /// `helper_update`.
     pub action: &'static str,
-    /// The node, for `policy_sync`.
+    /// The node, for `policy_sync` and `helper_update`.
     pub target: Option<String>,
     pub outcome: Outcome,
     /// The node policy's digest after a sync.
@@ -309,6 +341,11 @@ pub struct Propagator {
     /// Nodes whose sync failed in the previous apply: contacted again by the
     /// next one, besides the nodes its diff names.
     retry: Arc<Mutex<BTreeSet<String>>>,
+    /// The helper release [`Propagator::update_helpers`] brings nodes to:
+    /// this server's own version; `None` when that is not `X.Y.Z`.
+    helper_target: Option<HelperVersion>,
+    /// How [`Propagator::update_helpers`] waits for a started update.
+    update_opts: UpdateOpts,
 }
 
 /// What a node step works on: the node's name and its helper client.
@@ -337,6 +374,8 @@ impl Propagator {
             last_state_pull: LastApply::default(),
             node_sync: Arc::default(),
             retry: Arc::default(),
+            helper_target: hlctrl_core::helper_update::parse_target(None).ok(),
+            update_opts: UpdateOpts::default(),
         }
     }
 
@@ -425,6 +464,8 @@ impl Propagator {
     /// this one took its snapshot; replacing the set would forget that node
     /// unretried.
     fn remember_failures(&self, steps: &[StepReport]) {
+        // Only a policy sync clears a node: a helper update that reached it
+        // says nothing of whether its policy is in sync.
         let reached: BTreeSet<&str> = steps
             .iter()
             .filter(|s| s.action == "policy_sync")
@@ -438,7 +479,7 @@ impl Propagator {
         retry.extend(
             steps
                 .iter()
-                .filter(|s| s.action == "policy_sync" && retried(s))
+                .filter(|s| matches!(s.action, "policy_sync" | "helper_update") && retried(s))
                 .filter_map(|s| s.target.clone()),
         );
     }
@@ -476,6 +517,102 @@ impl Propagator {
             .await;
         self.last_apply.set(report.clone());
         report
+    }
+
+    /// The update run at startup, after [`reconcile`](Self::reconcile): every
+    /// helper node whose helper is older than this server's version is
+    /// updated to it (`helper.update`; a started NixOS upgrade is polled
+    /// until the helper reports the version). A helper at or past the
+    /// version is left alone, as is one whose version is not `X.Y.Z`. One
+    /// `helper_update` step per node, run concurrently, so one slow node
+    /// does not hold up the others.
+    ///
+    /// Holds neither the data guard nor the node-sync lock while a node
+    /// updates: the inventory is read under the read side of the guard and
+    /// the guard released before any node is contacted. The steps are
+    /// appended to the startup report `/healthz` serves, logged, and audited
+    /// ([`HELPER_UPDATE_TOOL`]); the nodes they failed on, bar the codes in
+    /// [`NOT_RETRIED_UPDATE`], enter the retry set.
+    pub async fn update_helpers(&self) -> ApplyReport {
+        let at = Utc::now();
+        let mut actions = self.update_steps().await;
+        actions.sort_by(|a, b| a.target.cmp(&b.target));
+        self.remember_failures(&actions);
+        self.record(HELPER_UPDATE_TOOL, &actions, None).await;
+        let report = ApplyReport {
+            delivery: STARTUP_DELIVERY.to_string(),
+            at,
+            old_head: None,
+            new_head: None,
+            outcome: ApplyReport::overall(&actions),
+            actions,
+        };
+        // Into the startup report `/healthz` serves, unless a webhook apply
+        // has replaced it since: that one stays.
+        if let Some(mut startup) = self
+            .last_apply
+            .get()
+            .filter(|r| r.delivery == STARTUP_DELIVERY)
+        {
+            startup.actions.extend(report.actions.iter().cloned());
+            startup.outcome = ApplyReport::overall(&startup.actions);
+            self.last_apply.set(startup);
+        }
+        report
+    }
+
+    async fn update_steps(&self) -> Vec<StepReport> {
+        let Some(target) = self.helper_target.clone() else {
+            return vec![
+                StepReport::new("helper_update", None, Outcome::Skipped).because(
+                    "unparseable_version",
+                    "this server's version is not X.Y.Z; no helper is updated",
+                ),
+            ];
+        };
+        let mut tasks = NodeTasks::new("helper_update");
+        {
+            let _guard = self.state_guard.read().await;
+            let inv = match Inventory::load(&self.cfg.inventory_path()) {
+                Ok(inv) => inv,
+                Err(e) => return vec![StepReport::from_error("inventory", None, &e)],
+            };
+            let hosts: Vec<String> = inv.helper_nodes().map(|(n, _)| n.to_string()).collect();
+            for host in hosts {
+                match hlctrl_core::node_ops::node_client(
+                    self.runner.as_ref(),
+                    &inv,
+                    &self.cfg.deploy_user,
+                    &host,
+                ) {
+                    Ok(client) => {
+                        let (target, opts) = (target.clone(), self.update_opts);
+                        let t = NodeTarget {
+                            host: host.clone(),
+                            client,
+                        };
+                        tasks.spawn(&host, async move { update_one(t, &target, &opts).await });
+                    }
+                    Err(e) => {
+                        // Run as a task so the step is reported with the rest.
+                        let name = host.clone();
+                        tasks.spawn(&host, async move {
+                            StepReport::from_error("helper_update", Some(&name), &e)
+                        });
+                    }
+                }
+            }
+        }
+        tasks.joined().await
+    }
+
+    /// Update `target` with `opts` instead of this server's version and the
+    /// default waits (a test shortens the polls).
+    #[cfg(test)]
+    fn with_helper_update(mut self, target: HelperVersion, opts: UpdateOpts) -> Self {
+        self.helper_target = Some(target);
+        self.update_opts = opts;
+        self
     }
 
     /// Append the reconcile of every helper node to `steps`; an inventory
@@ -747,13 +884,16 @@ impl Propagator {
             }
             // A node found in sync changed nothing: logged, not audited, so
             // every startup does not add a row per node.
-            if tool == CONFIG_RECONCILE_TOOL && s.outcome == Outcome::Skipped && s.error.is_none() {
+            if matches!(tool, CONFIG_RECONCILE_TOOL | HELPER_UPDATE_TOOL)
+                && s.outcome == Outcome::Skipped
+                && s.error.is_none()
+            {
                 continue;
             }
-            let kind = if tool == STATE_PULL_TOOL {
-                "state"
-            } else {
-                "config"
+            let kind = match tool {
+                STATE_PULL_TOOL => "state",
+                HELPER_UPDATE_TOOL => "helper",
+                _ => "config",
             };
             let mut t = json!({"kind": kind, "action": s.action, "outcome": s.outcome.as_str()});
             if let Some(node) = &s.target {
@@ -854,9 +994,14 @@ pub fn file_digest(bytes: &[u8]) -> String {
 /// Whether a node step's failure is retried by the next apply: it could not
 /// reach the node, or failed with a code a retry can change.
 fn retried(s: &StepReport) -> bool {
+    let not_retried = if s.action == "helper_update" {
+        NOT_RETRIED_UPDATE
+    } else {
+        NOT_RETRIED
+    };
     match s.outcome {
         Outcome::Unreachable => true,
-        Outcome::Failed => !s.error.as_deref().is_some_and(|c| NOT_RETRIED.contains(&c)),
+        Outcome::Failed => !s.error.as_deref().is_some_and(|c| not_retried.contains(&c)),
         Outcome::Ok | Outcome::Skipped => false,
     }
 }
@@ -864,13 +1009,16 @@ fn retried(s: &StepReport) -> bool {
 /// Node tasks, each spawned with the node it works on, so a task that
 /// panics is still reported against its node.
 struct NodeTasks {
+    /// The step `action` a task that panicked is reported under.
+    action: &'static str,
     set: tokio::task::JoinSet<StepReport>,
     hosts: HashMap<tokio::task::Id, String>,
 }
 
 impl NodeTasks {
-    fn new() -> Self {
+    fn new(action: &'static str) -> Self {
         Self {
+            action,
             set: tokio::task::JoinSet::new(),
             hosts: HashMap::new(),
         }
@@ -891,8 +1039,8 @@ impl NodeTasks {
         while let Some(r) = self.set.join_next().await {
             out.push(r.unwrap_or_else(|e| {
                 let host = self.hosts.get(&e.id()).map(String::as_str);
-                StepReport::new("policy_sync", host, Outcome::Failed)
-                    .because("internal", format!("policy sync task failed: {e}"))
+                StepReport::new(self.action, host, Outcome::Failed)
+                    .because("internal", format!("{} task failed: {e}", self.action))
             }));
         }
         out
@@ -902,7 +1050,7 @@ impl NodeTasks {
 /// `policy.sync` on each node, concurrently; a node that cannot be reached
 /// is reported as such and does not hold up the others.
 async fn sync_all(targets: Vec<NodeTarget>) -> Vec<StepReport> {
-    let mut tasks = NodeTasks::new();
+    let mut tasks = NodeTasks::new("policy_sync");
     for t in targets {
         let host = t.host.clone();
         tasks.spawn(&host, async move {
@@ -923,7 +1071,7 @@ async fn sync_all(targets: Vec<NodeTarget>) -> Vec<StepReport> {
 /// For each `(node, expected digest)`, the node's digest now, and a
 /// `policy.sync` where it differs.
 async fn check_all(checks: Vec<(NodeTarget, String)>) -> Vec<StepReport> {
-    let mut tasks = NodeTasks::new();
+    let mut tasks = NodeTasks::new("policy_sync");
     for (t, expected) in checks {
         let host = t.host.clone();
         tasks.spawn(&host, async move { check_one(t, &expected).await });
@@ -961,6 +1109,67 @@ async fn check_one(t: NodeTarget, expected: &str) -> StepReport {
         },
         Err(e) => StepReport::from_error("policy_sync", Some(host), &e),
     }
+}
+
+/// Bring one node's helper to `target` if it is behind: a `helper_update`
+/// step. No lock is held; a started NixOS upgrade is polled by
+/// [`update_node`] until the helper reports the version.
+async fn update_one(t: NodeTarget, target: &HelperVersion, opts: &UpdateOpts) -> StepReport {
+    let host = t.host.as_str();
+    let hello = match t.client.fresh_hello().await {
+        Ok(h) => h,
+        Err(e) => return update_failure(host, &e),
+    };
+    let version = hello.hello.helper_version.as_str();
+    match plan(version, target) {
+        Plan::Current | Plan::Ahead => {
+            let mut s = StepReport::new("helper_update", Some(host), Outcome::Skipped);
+            s.detail = Some(format!("{host}: helper {version}, target {target}"));
+            s
+        }
+        Plan::Unparseable => StepReport::new("helper_update", Some(host), Outcome::Skipped)
+            .because(
+                "unparseable_version",
+                format!("{host}: helper version {version:?} is not X.Y.Z; not updated"),
+            ),
+        Plan::Behind => match update_node(&t.client, target, opts).await {
+            NodeUpdate::Updated { from, to, .. } => {
+                let mut s = StepReport::new("helper_update", Some(host), Outcome::Ok);
+                s.detail = Some(format!("{host}: helper {from} -> {to}"));
+                s
+            }
+            NodeUpdate::Unchanged { version } => {
+                let mut s = StepReport::new("helper_update", Some(host), Outcome::Skipped);
+                s.detail = Some(format!("{host}: helper already {version}"));
+                s
+            }
+            NodeUpdate::Failed { error } => update_failure(host, &error),
+            NodeUpdate::Timeout {
+                state,
+                helper_version,
+                detail,
+            } => StepReport::new("helper_update", Some(host), Outcome::Failed).because(
+                "timeout",
+                format!(
+                    "{host}: helper still {}, update state {state:?}{}",
+                    helper_version.as_deref().unwrap_or("unknown"),
+                    detail.map(|d| format!(" ({d})")).unwrap_or_default(),
+                ),
+            ),
+        },
+    }
+}
+
+/// The `helper_update` step for a failed call. A helper's own error is
+/// reported under its kind (`unavailable`, `validation_failed`,
+/// `command_failed`, …) rather than the envelope's `helper`, which names
+/// none: [`NOT_RETRIED_UPDATE`] keys on it.
+fn update_failure(host: &str, e: &HlError) -> StepReport {
+    let mut step = StepReport::from_error("helper_update", Some(host), e);
+    if let HlError::Helper { error, .. } = e {
+        step.error = Some(error.kind.as_str().to_string());
+    }
+    step
 }
 
 /// A JSON summary of a step list, for the startup log line.

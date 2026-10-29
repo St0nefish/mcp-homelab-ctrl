@@ -270,14 +270,30 @@ enum Cmd {
     /// every checked node answered. A node marked `helper: false` in the
     /// inventory is not contacted, is listed as `skipped: helper: false`, and
     /// does not affect the exit status.
+    ///
+    /// With `--update`, instead updates each node's helper to `--version`
+    /// (default: this build's version): the helper downloads and verifies the
+    /// signed release (Debian), or starts the node's NixOS upgrade and this
+    /// command waits until the helper reports the version, the upgrade
+    /// fails, or 20 minutes pass. A node whose policy has no `update` section
+    /// reports `unavailable`. The exit status is 1 when any node failed or
+    /// timed out.
     Privileges {
-        /// Required: the only thing `privileges` does is check.
-        #[arg(long, required = true)]
+        /// Check that each helper answers (exactly one of `--check` and
+        /// `--update` is required).
+        #[arg(long, required_unless_present = "update", conflicts_with = "update")]
         check: bool,
-        /// Check only this enabled node.
+        /// Update each helper to `--version`.
+        #[arg(long)]
+        update: bool,
+        /// With `--update`: the helper release to install, `X.Y.Z` (default:
+        /// this build's version).
+        #[arg(long, conflicts_with = "check", value_name = "X.Y.Z")]
+        version: Option<String>,
+        /// Act on only this enabled node.
         #[arg(long, conflicts_with = "all_nodes")]
         node: Option<String>,
-        /// Check every enabled node (the default when `--node` is absent).
+        /// Act on every enabled node (the default when `--node` is absent).
         #[arg(long)]
         all_nodes: bool,
     },
@@ -743,6 +759,37 @@ async fn main() -> Result<()> {
                 policy_audit::run(&runner, &inv, &cfg.deploy_user, &subcommand, json).await?;
             if code != 0 {
                 process::exit(code);
+            }
+        }
+
+        Cmd::Privileges {
+            update: true,
+            version,
+            node,
+            ..
+        } => {
+            let target = hlctrl_core::helper_update::parse_target(version.as_deref())?;
+            let reports = privileges::update_nodes(
+                &runner,
+                &inv,
+                &cfg.deploy_user,
+                node.as_deref(),
+                &target,
+                &hlctrl_core::helper_update::UpdateOpts::default(),
+            )
+            .await?;
+            if !reports.iter().any(privileges::UpdateReport::attempted) {
+                eprintln!("privileges --update: no enabled node with a helper to update");
+            }
+            match out {
+                OutputFormat::Json => {
+                    let value = privileges::update_json(&cfg.deploy_user, &target, &reports);
+                    println!("{}", serde_json::to_string_pretty(&value)?);
+                }
+                OutputFormat::Table => print!("{}", privileges::render_update_table(&reports)),
+            }
+            if reports.iter().any(privileges::UpdateReport::failed) {
+                process::exit(1);
             }
         }
 
@@ -2945,6 +2992,7 @@ mod tests {
                 check,
                 node,
                 all_nodes,
+                ..
             } => {
                 assert!(check);
                 assert_eq!(node.as_deref(), Some("charlie"));
@@ -2952,6 +3000,29 @@ mod tests {
             }
             other => panic!("expected Privileges, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn privileges_update_excludes_check_and_version_needs_update() {
+        assert!(Cli::try_parse_from(["hlctrl", "privileges", "--update"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["hlctrl", "privileges", "--update", "--version", "1.2.3"]).is_ok()
+        );
+        assert!(Cli::try_parse_from(["hlctrl", "privileges", "--check", "--update"]).is_err());
+        assert!(
+            Cli::try_parse_from(["hlctrl", "privileges", "--check", "--version", "1.2.3"]).is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "hlctrl",
+                "privileges",
+                "--update",
+                "--node",
+                "a",
+                "--all-nodes"
+            ])
+            .is_err()
+        );
     }
 
     fn compose_result(

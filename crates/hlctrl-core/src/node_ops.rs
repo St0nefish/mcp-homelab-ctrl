@@ -14,7 +14,8 @@ use hlctrl_priv::proto::docker_ops::{
     ImagePruneResult, ImageRow, PruneHours, PruneMode,
 };
 use hlctrl_priv::proto::ops::{
-    LockHolder, LockKind, LockRef, LockStatus, LockStatusParams, NoParams,
+    HelperVersion, LockHolder, LockKind, LockRef, LockStatus, LockStatusParams, NoParams, Platform,
+    UpdateState,
 };
 use hlctrl_priv::proto::types::LockName;
 use hlctrl_priv::proto::zfs_ops::Dataset;
@@ -22,6 +23,7 @@ use serde::Serialize;
 
 use crate::error::{HlError, Result, holder_age};
 use crate::fs::resolve::reject_wildcard;
+use crate::helper_update::{NodeUpdate, Plan, UpdateOpts, plan, update_node};
 use crate::inventory::Inventory;
 use crate::priv_client::{PrivClient, StreamBuffers};
 use crate::ssh::SshRunner;
@@ -45,6 +47,68 @@ pub fn node_client(
             node: node.to_string(),
         })?;
     Ok(runner.priv_client(&entry.ssh_host, user))
+}
+
+/// `helper.update` to `target` on `node`'s helper, waiting for a started
+/// update to finish ([`update_node`]).
+///
+/// # Errors
+///
+/// [`HlError::UnknownNode`] for a name that is not an enabled node. The
+/// update's own failures are in the returned [`NodeUpdate`].
+pub async fn helper_update(
+    runner: &dyn SshRunner,
+    inv: &Inventory,
+    user: &str,
+    node: &str,
+    target: &HelperVersion,
+    opts: &UpdateOpts,
+) -> Result<NodeUpdate> {
+    let client = node_client(runner, inv, user, node)?;
+    Ok(update_node(&client, target, opts).await)
+}
+
+/// What `node`'s helper is, and whether an update is in progress on it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HelperStatus {
+    /// The version the helper reports now (`meta.hello`, fetched fresh).
+    pub helper_version: String,
+    /// This server's own build version.
+    pub client_version: String,
+    /// The helper's version against this build's: `behind`, `current`,
+    /// `ahead` or `unparseable`.
+    pub plan: Plan,
+    pub platform: Platform,
+    pub state: UpdateState,
+    /// On NixOS, the upgrade unit's `ActiveState`, `SubState` and `Result`.
+    pub detail: Option<String>,
+}
+
+/// `meta.hello` (fresh) and `helper.update_status` on `node`'s helper, set
+/// against `client_version` (this build's).
+///
+/// # Errors
+///
+/// [`HlError::UnknownNode`] for a name that is not an enabled node; the
+/// helper's or the transport's error otherwise.
+pub async fn helper_status(
+    runner: &dyn SshRunner,
+    inv: &Inventory,
+    user: &str,
+    node: &str,
+    client_version: &HelperVersion,
+) -> Result<HelperStatus> {
+    let client = node_client(runner, inv, user, node)?;
+    let hello = client.fresh_hello().await?;
+    let status = client.update_status().await?;
+    Ok(HelperStatus {
+        plan: plan(&hello.hello.helper_version, client_version),
+        helper_version: hello.hello.helper_version.clone(),
+        client_version: client_version.to_string(),
+        platform: status.platform,
+        state: status.state,
+        detail: status.detail,
+    })
 }
 
 /// What `docker.image_prune` removes, from the caller's one optional number:

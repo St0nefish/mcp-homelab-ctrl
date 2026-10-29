@@ -973,6 +973,8 @@ pub struct Server {
     request_deadline: Duration,
     /// What `meta.hello` reports as `op_digests`, when not this build's own.
     op_digests: Option<BTreeMap<String, OpDigest>>,
+    /// What `meta.hello` reports as `helper_version`, when not this build's.
+    helper_version: Option<String>,
     /// The ops served when the policy does not load.
     recovery: Option<Recovery>,
 }
@@ -1021,8 +1023,17 @@ impl Server {
             idle_timeout: limits::SESSION_IDLE,
             request_deadline: limits::REQUEST_DEADLINE,
             op_digests: None,
+            helper_version: None,
             recovery: None,
         }
+    }
+
+    /// Report `version` as `meta.hello`'s `helper_version` in place of this
+    /// build's own, so a test can stand in for a helper of another release.
+    #[must_use]
+    pub fn with_helper_version(mut self, version: String) -> Self {
+        self.helper_version = Some(version);
+        self
     }
 
     /// Serve `dispatcher`'s ops, and `meta.hello`, when the policy does not
@@ -1118,7 +1129,10 @@ impl Server {
         let ops = view.ops();
         HelloResult {
             protocol: PROTOCOL_RANGE,
-            helper_version: BUILD_VERSION.to_string(),
+            helper_version: self
+                .helper_version
+                .clone()
+                .unwrap_or_else(|| BUILD_VERSION.to_string()),
             platform: self.host.platform(),
             ops: ops.iter().map(|m| m.as_str().to_string()).collect(),
             features: self.host.features(),

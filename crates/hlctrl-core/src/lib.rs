@@ -23,6 +23,7 @@ pub mod compose_read;
 pub mod discovery;
 pub mod files;
 pub mod fs;
+pub mod helper_update;
 pub mod infra_issue;
 pub mod inspect;
 pub mod logs;
