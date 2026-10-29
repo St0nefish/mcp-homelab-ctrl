@@ -543,8 +543,8 @@ fn unit_state(text: &str) -> Result<(UpdateState, String), UpdateError> {
     ))
 }
 
-/// `systemctl start --no-block nixos-upgrade.service`, once the unit is
-/// known to be loaded. A fixed argv: no request value reaches it.
+/// `systemctl reset-failed` then `systemctl start --no-block
+/// nixos-upgrade.service`, once the unit is known to be loaded. Fixed argvs: no request value reaches it.
 fn start_nixos_upgrade(programs: &Programs) -> Result<(), UpdateError> {
     let systemctl = programs.get(Program::Systemctl)?;
     let out = Cmd::new(systemctl)
@@ -559,6 +559,11 @@ fn start_nixos_upgrade(programs: &Programs) -> Result<(), UpdateError> {
             load_state: load_state.chars().take(64).collect(),
         });
     }
+    // A failed state left by an earlier run must not be read as this run's.
+    Cmd::new(systemctl)
+        .lits(&["reset-failed", NIXOS_UPGRADE_UNIT])
+        .capture(&CaptureLimits::default())?
+        .success()?;
     Cmd::new(systemctl)
         .lits(&["start", "--no-block", NIXOS_UPGRADE_UNIT])
         .capture(&CaptureLimits::default())?
@@ -865,6 +870,15 @@ fn install(
     check_policy(&program, &cfg.policy_path)?;
 
     keep_previous(dir.as_fd(), bin)?;
+    // The staged bytes reach disk before the rename makes them the helper.
+    // `staged` is an O_PATH fd, which cannot be synced: sync a read-only open.
+    let synced = fixed::reopen(&staged, OFlags::RDONLY).map_err(fs_at(&staged_path))?;
+    rustix::fs::fsync(&synced).map_err(|errno| UpdateError::Io {
+        path: staged_path.clone(),
+        syscall: "fsync",
+        errno,
+    })?;
+    drop(synced);
     rustix::fs::renameat(
         dir.as_fd(),
         staging.binary.0.as_str(),

@@ -615,7 +615,10 @@ mod tests {
     async fn update_reports_each_node_and_skips_a_helper_less_one() {
         use hlctrl_core::priv_client::proto::ops::{HelperUpdate, HelperUpdateResult, Platform};
         let fake = FakeHelper::new();
-        fake.on::<HelperUpdate, _>(|p| {
+        let flip = fake.clone();
+        fake.on::<HelperUpdate, _>(move |p| {
+            // The installed binary reports the requested version.
+            flip.with_helper_version(&p.version.to_string());
             Ok(HelperUpdateResult {
                 platform: Platform::Debian,
                 action: UpdateAction::Installed,
@@ -753,6 +756,33 @@ mod tests {
         let skipped = table.lines().find(|l| l.starts_with("pfsense")).unwrap();
         assert!(
             skipped.contains("skipped") && skipped.contains("helper: false"),
+            "{table}"
+        );
+    }
+
+    #[tokio::test]
+    async fn status_of_a_helper_without_update_status_shows_no_state() {
+        let fake = FakeHelper::new();
+        fake.with_helper_version("0.0.1");
+        let fake = OnlyCharlie(fake);
+        let client = parse_target(None).unwrap();
+        let reports = status_nodes(
+            &fake,
+            &inventory_with_firewall(),
+            "admin",
+            Some("charlie"),
+            &client,
+        )
+        .await
+        .expect("runs");
+        assert!(!reports[0].failed());
+        let value = status_json("admin", &reports);
+        assert_eq!(value["nodes"][0]["plan"], "behind");
+        assert!(value["nodes"][0]["state"].is_null());
+        let table = render_status_table(&reports);
+        let row = table.lines().find(|l| l.starts_with("charlie")).unwrap();
+        assert!(
+            row.contains("behind") && row.trim_end().ends_with(" -"),
             "{table}"
         );
     }

@@ -35,7 +35,9 @@ name: Release
 #               (sign-priv-binary.sh, secrets.HLCTRL_SIGNING_KEY; publish-priv-binary.sh)
 #     nixbump   after binaries: opens the nix-config PR bumping its homelab-ctrl input
 #               (open-nix-config-bump.sh, secrets.NIX_CONFIG_PAT; optional, never gates roll)
-#     deploy    Watchtower poke + /healthz gate (deploy-watchtower.sh)
+#     deploy    after image and binaries (the new server's startup helper update fetches the
+#               published hlctrl-priv/<X.Y.Z>): Watchtower poke + /healthz gate
+#               (deploy-watchtower.sh)
 #   roll      after everything shipped: opens the PR moving master's manifest to the next
 #             patch, as ci-bot (open-roll-pr.sh), which merges itself through ci.yml
 #
@@ -339,7 +341,10 @@ jobs:
 
   # ── module: deploy ──
   deploy:
-    needs: [check, image]
+    # After `binaries`: the freshly deployed server runs helper.update at startup and needs
+    # the signed hlctrl-priv/<X.Y.Z> published. No status function in `if`, so the implicit
+    # success() stops the deploy when image or binaries failed.
+    needs: [check, image, binaries]
     if: needs.check.outputs.initialised == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10

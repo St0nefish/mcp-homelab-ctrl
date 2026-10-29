@@ -102,6 +102,8 @@ struct Inner {
     /// One transport per host, so the hello and policy caches live as long
     /// as the fake, as they live as long as a pooled session.
     transports: Mutex<HashMap<String, Arc<dyn PrivTransport>>>,
+    /// Refuse every new connection (a node that went away).
+    connect_fails: std::sync::atomic::AtomicBool,
     /// The hosts whose policy does not load: served the recovery set only.
     broken_policy: Mutex<std::collections::HashSet<String>>,
 }
@@ -284,6 +286,15 @@ impl FakeHelper {
         self
     }
 
+    /// Refuse (or again accept) every new connection, as a node that went
+    /// away does. Callable from a handler.
+    pub fn fail_connections(&self, fail: bool) -> &Self {
+        self.inner
+            .connect_fails
+            .store(fail, std::sync::atomic::Ordering::SeqCst);
+        self
+    }
+
     /// Every call a canned handler answered, in order.
     pub fn calls(&self) -> Vec<Call> {
         self.inner.calls.lock().unwrap().clone()
@@ -323,6 +334,15 @@ impl FakeHelper {
                     let this = self.clone();
                     let host = host.to_string();
                     Arc::new(ConnectFn::new(move || {
+                        if this
+                            .inner
+                            .connect_fails
+                            .load(std::sync::atomic::Ordering::SeqCst)
+                        {
+                            return Err(std::io::Error::from(
+                                std::io::ErrorKind::ConnectionRefused,
+                            ));
+                        }
                         let (client, srv) = StdUnixStream::pair()?;
                         let server = this.server(&host);
                         std::thread::spawn(move || {

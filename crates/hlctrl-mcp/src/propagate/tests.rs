@@ -1534,7 +1534,21 @@ mod helper_update {
         let repo = Repo::new();
         let h = helper_syncing_to(&file_digest(CHARLIE_POLICY.as_bytes()));
         h.with_helper_version("0.1.0");
-        h.on::<HelperUpdate, _>(|_| Ok(installed(Platform::Debian, UpdateAction::Installed)));
+        let (calls, flip) = (Arc::new(std::sync::atomic::AtomicUsize::new(0)), h.clone());
+        h.on::<HelperUpdate, _>(move |_| {
+            // Both nodes share this fake: the installed binary reports the
+            // target only once both have been asked, so neither node's plan
+            // check sees it early.
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            for _ in 0..400 {
+                if calls.load(std::sync::atomic::Ordering::SeqCst) >= 2 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            flip.with_helper_version("0.2.0");
+            Ok(installed(Platform::Debian, UpdateAction::Installed))
+        });
         let p = updating(&repo, &h);
 
         let startup = p.reconcile().await;
@@ -1644,11 +1658,16 @@ mod helper_update {
     }
 
     #[tokio::test]
-    async fn an_unreachable_node_is_retried_and_does_not_hold_up_the_others() {
+    async fn an_unreachable_node_is_not_retried_and_does_not_hold_up_the_others() {
         let repo = Repo::new();
         let h = FakeHelper::new();
         h.with_helper_version("0.1.0");
-        h.on::<HelperUpdate, _>(|_| Ok(installed(Platform::Debian, UpdateAction::Installed)));
+        let flip = h.clone();
+        h.on::<HelperUpdate, _>(move |_| {
+            // The installed binary reports the target on the next hello.
+            flip.with_helper_version("0.2.0");
+            Ok(installed(Platform::Debian, UpdateAction::Installed))
+        });
         let p = unreachable_propagator(
             &repo,
             &h,
@@ -1665,7 +1684,7 @@ mod helper_update {
             step(&report.actions, "helper_update", Some("vega")).outcome,
             Outcome::Ok
         );
-        assert_eq!(p.retry_set(), BTreeSet::from(["charlie".to_string()]));
+        assert!(p.retry_set().is_empty(), "{:?}", p.retry_set());
     }
 
     #[tokio::test]

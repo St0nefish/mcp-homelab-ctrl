@@ -247,7 +247,9 @@ On every managed node:
   key is in the node policy, which `policy.sync` can change, it is as pinned as write
   access to the config repo. At startup, after the policy reconcile, the server updates each
   helper that is older than its own version, so a server release brings its nodes with it;
-  results are in the startup report of `/healthz`. `packaging/ansible/update-binary.sh`
+  results are in the startup report of `/healthz`. There is no update retry: a node not
+  updated at startup (unreachable, or the update failed) is updated at the next server start
+  or by hand with `hlctrl privileges --update`. `packaging/ansible/update-binary.sh`
   remains the way to update a helper that predates the op.
 - **Which nodes have a helper.** Every inventory node does unless it sets
   `helper: false` (default `true`). Multi-node docker and helper scans

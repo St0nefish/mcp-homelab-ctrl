@@ -520,7 +520,9 @@ retags it `:vX.Y.Z` + `:latest`; `crate` publishes every publishable crate
 signs the `hlctrl-priv` the VM suite tested for that tree (Ed25519,
 `HLCTRL_SIGNING_KEY`) and publishes it with its `.sha256` and `.sig` as generic package
 `hlctrl-priv/<X.Y.Z>`; `nixbump` then opens a bump PR on `St0nefish/nix-config`
-(optional, never gates `roll`); `deploy` pokes Watchtower and gates on `/healthz`; then
+(optional, never gates `roll`); `deploy` (which waits for `image` and `binaries`, so the
+new server's startup helper update finds the published `hlctrl-priv`) pokes Watchtower and
+gates on `/healthz`; then
 **`roll`** opens the **roll PR** as `ci-bot` (`release/roll-v<next>`,
 `release: roll version to <next>`, `cargo release version patch`), which merges
 itself. A roll PR that conflicts with a hand bump is closed by `ci-slow`.

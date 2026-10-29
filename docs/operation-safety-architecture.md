@@ -187,7 +187,7 @@ Every operation falls in one class. The class is a property of the verb:
 |---|---|---|
 | Read-only | Changes nothing | `meta.*`, `helper.update_status`, `lock.status`, `path.*`, `dir.list`, `file.read`, `secret.env_keys`, `zfs.{pools,list,snapshots,holds,get,resolve_path,destroy_keys}`, `btrfs.{filesystems,usage,subvolumes,subvolume_show}`, `proc.*`, `nfsd.clients`, `docker.{ps,container_inspect,container_detail,image_inspect,logs,image_ls,df}`, `compose.{discover,locate,config,ps}` |
 | Reversible | A pre-operation snapshot can undo it (§5) | `file.write`, `file.attrs`, `file.remove`, `file.rename`, `dir.create`, `dir.remove`, `secret.set`, `secret.env_set` (the file tools take the snapshot) |
-| Recoverable by hand | Changes configuration or running state; not snapshotted | `zfs.create`, `zfs.set`, `zfs.inherit`, `zfs.share`, `zfs.snapshot`, `compose.run` (all verbs), `policy.sync`, `helper.update` (Debian: the previous binary is kept as `<binary>.prev` and the new one is renamed over the old atomically; the downloaded file is signature-verified before it runs. NixOS: starts `nixos-upgrade.service`, whose previous system generation stays bootable) |
+| Recoverable by hand | Changes configuration or running state; not snapshotted | `zfs.create`, `zfs.set`, `zfs.inherit`, `zfs.share`, `zfs.snapshot`, `compose.run` (all verbs), `policy.sync`, `helper.update` (Debian: the previous binary is kept as `<binary>.prev` and the new one is synced to disk and renamed over the old atomically; the downloaded file is signature-verified before it runs. NixOS: starts `nixos-upgrade.service`, whose previous system generation stays bootable) |
 | Irreversible | Nothing undoes it | `zfs.destroy`, `zfs.rollback`, `zfs.destroy_snapshot`, `zfs.release`, `zfs.unshare`, `zfs.unmount`, `nfsd.unlock_filesystem`, `docker.image_prune`, `docker.exec` (the command's effects in the container are unknown to the server); `compose.run` `down`/`rm`/`rmi` remove containers or images |
 
 `btrfs.snapshot` takes a read-only snapshot and is recoverable by hand.
@@ -232,8 +232,8 @@ staged file then runs through the same ownership checks as any program, as `--ve
 `check-policy` on the node's own policy; only then is the current binary copied to
 `<binary>.prev` and the new file renamed over it. Any failure removes the staged files and
 leaves the installed binary. A downgrade is refused. The pinned key is in the node policy, so
-it is as protected as write access to the config repo. On NixOS the op runs `systemctl start
---no-block nixos-upgrade.service` and nothing from the request reaches the command.
+it is as protected as write access to the config repo. On NixOS the op runs `systemctl reset-failed nixos-upgrade.service` and `systemctl start
+--no-block nixos-upgrade.service`, and nothing from the request reaches either command.
 
 ### 4.2 Data-flow class
 

@@ -737,10 +737,41 @@ fn on_nixos_the_upgrade_unit_is_started() {
     let log = String::from_utf8(fx.read("systemctl.log")).unwrap();
     assert_eq!(
         log,
-        "show -p LoadState --value nixos-upgrade.service\nstart --no-block nixos-upgrade.service\n"
+        "show -p LoadState --value nixos-upgrade.service\n\
+         reset-failed nixos-upgrade.service\n\
+         start --no-block nixos-upgrade.service\n"
     );
     // The binary is not touched on NixOS.
     fx.assert_untouched();
+}
+
+#[test]
+fn on_nixos_a_failed_reset_starts_nothing() {
+    let fx = Fx::new();
+    let path = fx.path("tools/systemctl");
+    write_script(
+        std::path::Path::new(&path),
+        &format!(
+            r#"#!/bin/sh
+echo "$*" >> '{log}'
+if [ "$1" = show ]; then printf 'loaded\n'; exit 0; fi
+if [ "$1" = reset-failed ]; then echo boom >&2; exit 1; fi
+exit 0
+"#,
+            log = fx.path("systemctl.log"),
+        ),
+    );
+    let cfg = fx.cfg(
+        Programs::for_tests(Platform::Nixos, &[(Program::Systemctl, path.as_str())]),
+        Some(section_for(&signing_key(7).verifying_key().to_bytes())),
+    );
+    let e = update(&cfg, &v(NEW)).unwrap_err();
+    assert_eq!(HelperError::from(e).kind, ErrorKind::CommandFailed);
+    let log = String::from_utf8(fx.read("systemctl.log")).unwrap();
+    assert!(
+        log.contains("reset-failed") && !log.contains("start"),
+        "{log}"
+    );
 }
 
 #[test]

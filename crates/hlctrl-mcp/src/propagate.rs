@@ -56,10 +56,10 @@
 //!
 //! After that reconcile, [`Propagator::update_helpers`] brings each helper
 //! node whose helper is older than this server's version up to it
-//! (`helper_update` steps, appended to the same startup report). A node
-//! that cannot be reached enters the retry set; a refusal only a change on
-//! the node can fix (its policy has no `update` section, a downgrade, a
-//! failed upgrade) does not ([`NOT_RETRIED_UPDATE`]).
+//! (`helper_update` steps, appended to the same startup report). There is no
+//! update retry: a node not updated then (unreachable, or the update failed)
+//! stays as it is until the next server start or `hlctrl privileges
+//! --update`, and a failed update step never enters the retry set.
 //!
 //! The outcome of each step is logged (structured `tracing` fields:
 //! `delivery`, `old_head`, `new_head`, `action`, `target`, `outcome`),
@@ -99,27 +99,6 @@ pub const STARTUP_DELIVERY: &str = "startup";
 /// Codes of a node failure that retrying cannot fix: only a push changes
 /// them, and a push that does routes the node itself.
 const NOT_RETRIED: &[&str] = &["unknown_node", "no_policy_file", "invalid_input"];
-
-/// Codes of a `helper_update` failure that retrying cannot fix: the node's
-/// policy has no `update` section (`unavailable`: it did not opt in) or
-/// refuses the release (`validation_failed`: a downgrade, a bad signature, a
-/// missing key), the release cannot be fetched or its upgrade unit failed
-/// (`command_failed`: a 404 stays a 404, a failed rebuild stays failed), the
-/// helper was replaced under the call (`conflict`), the peer is refused
-/// (`denied`, `unauthorized`), an update that ran out of time is left to
-/// finish (`timeout`: starting it again would stack a second upgrade), or the
-/// version cannot be ordered (`unparseable_version`). Each is fixed by a
-/// change on the node or in its policy, not by asking again.
-const NOT_RETRIED_UPDATE: &[&str] = &[
-    "unavailable",
-    "validation_failed",
-    "command_failed",
-    "conflict",
-    "denied",
-    "unauthorized",
-    "timeout",
-    "unparseable_version",
-];
 
 /// How long the pull may take before the write guard is released.
 pub const PULL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -464,8 +443,6 @@ impl Propagator {
     /// this one took its snapshot; replacing the set would forget that node
     /// unretried.
     fn remember_failures(&self, steps: &[StepReport]) {
-        // Only a policy sync clears a node: a helper update that reached it
-        // says nothing of whether its policy is in sync.
         let reached: BTreeSet<&str> = steps
             .iter()
             .filter(|s| s.action == "policy_sync")
@@ -479,7 +456,7 @@ impl Propagator {
         retry.extend(
             steps
                 .iter()
-                .filter(|s| matches!(s.action, "policy_sync" | "helper_update") && retried(s))
+                .filter(|s| s.action == "policy_sync" && retried(s))
                 .filter_map(|s| s.target.clone()),
         );
     }
@@ -531,13 +508,12 @@ impl Propagator {
     /// updates: the inventory is read under the read side of the guard and
     /// the guard released before any node is contacted. The steps are
     /// appended to the startup report `/healthz` serves, logged, and audited
-    /// ([`HELPER_UPDATE_TOOL`]); the nodes they failed on, bar the codes in
-    /// [`NOT_RETRIED_UPDATE`], enter the retry set.
+    /// ([`HELPER_UPDATE_TOOL`]). A node that failed or was unreachable is not
+    /// retried: it is updated at the next server start or by hand.
     pub async fn update_helpers(&self) -> ApplyReport {
         let at = Utc::now();
         let mut actions = self.update_steps().await;
         actions.sort_by(|a, b| a.target.cmp(&b.target));
-        self.remember_failures(&actions);
         self.record(HELPER_UPDATE_TOOL, &actions, None).await;
         let report = ApplyReport {
             delivery: STARTUP_DELIVERY.to_string(),
@@ -994,14 +970,9 @@ pub fn file_digest(bytes: &[u8]) -> String {
 /// Whether a node step's failure is retried by the next apply: it could not
 /// reach the node, or failed with a code a retry can change.
 fn retried(s: &StepReport) -> bool {
-    let not_retried = if s.action == "helper_update" {
-        NOT_RETRIED_UPDATE
-    } else {
-        NOT_RETRIED
-    };
     match s.outcome {
         Outcome::Unreachable => true,
-        Outcome::Failed => !s.error.as_deref().is_some_and(|c| not_retried.contains(&c)),
+        Outcome::Failed => !s.error.as_deref().is_some_and(|c| NOT_RETRIED.contains(&c)),
         Outcome::Ok | Outcome::Skipped => false,
     }
 }
@@ -1163,7 +1134,7 @@ async fn update_one(t: NodeTarget, target: &HelperVersion, opts: &UpdateOpts) ->
 /// The `helper_update` step for a failed call. A helper's own error is
 /// reported under its kind (`unavailable`, `validation_failed`,
 /// `command_failed`, …) rather than the envelope's `helper`, which names
-/// none: [`NOT_RETRIED_UPDATE`] keys on it.
+/// none.
 fn update_failure(host: &str, e: &HlError) -> StepReport {
     let mut step = StepReport::from_error("helper_update", Some(host), e);
     if let HlError::Helper { error, .. } = e {

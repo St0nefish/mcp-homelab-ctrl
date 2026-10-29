@@ -8,8 +8,8 @@
 #       homelab-ctrl.url = "git+https://github.com/St0nefish/mcp-homelab-ctrl?ref=refs/tags/vX.Y.Z";
 #     now names v<VERSION>;
 #   - flake.lock: `nix flake update homelab-ctrl` only, run in the pinned nixos/nix image
-#     with nix-secrets overridden by the repo's stub (as nix-config's update-flake.yml
-#     does). The run is refused if the lock's root inputs or its nix-secrets node moved.
+#     (it touches no other input and needs no nix-secrets access). The run is refused if
+#     the lock's root inputs or its nix-secrets node moved.
 #
 # Idempotent: an open PR from the branch is reused; main already naming the tag, or a
 # newer one, is a no-op; an existing branch is built on (and rebuilt if it lacks the
@@ -28,7 +28,7 @@
 #                    header file)
 #   NIX_CONFIG_REPO  owner/name (default St0nefish/nix-config)
 #   NIX_BASE_BRANCH  default main
-#   NIX_IMAGE        default nixos/nix:2.34.7 (keep equal to nix-config's update-flake.yml)
+#   NIX_IMAGE        default nixos/nix:2.34.7
 #   BUMP_AUTHOR_NAME / BUMP_AUTHOR_EMAIL  commit identity
 set -euo pipefail
 shopt -s inherit_errexit
@@ -122,9 +122,8 @@ cp "${work}/flake.lock" "${tmp}/flake.lock.before"
 docker create --name "$container" -e NIX_CONFIG="experimental-features = nix-command flakes" \
   "$image" sh -euc 'printf "[safe]\n\tdirectory = *\n" > /root/.gitconfig
                     cd /repo
-                    nix flake update homelab-ctrl --override-input nix-secrets path:/secrets' >/dev/null
+                    nix flake update homelab-ctrl' >/dev/null
 docker cp "${work}/." "${container}:/repo"
-docker cp "${work}/ci/nix-secrets-stub/." "${container}:/secrets"
 docker start -a "$container"
 docker cp "${container}:/repo/flake.lock" "${work}/flake.lock"
 

@@ -2709,22 +2709,26 @@ with an older `--version`).
     `update`, subject `hlctrl-priv <from> -> <to>`).
   - `unchanged`: `{ "node", "status", "version" }`. No changelog entry.
   - `timeout` (a started update had not finished): `{ "node", "status", "state":
-    "idle"|"running"|"failed"|null, "helper_version": string|null, "detail": string|null }`
-    (each `null` when no poll answered). The upgrade may
-    still be running; read `homelab_helper_status`. No changelog entry.
+    "idle"|"running"|"failed"|null, "helper_version": string|null, "detail": string|null,
+    "changelog" }` (each `null` when no poll answered). The upgrade may
+    still be running; read `homelab_helper_status`. One changelog entry is written (category
+    `helper`, action `update`, subject `hlctrl-priv -> <to> started (timeout)`), since the
+    upgrade was started. A `failed` call (the error envelope) and `unchanged` write none.
 - **Errors:** `reason_required`, `invalid_input`, `unknown_node`, `unreachable`, `denied`,
   `helper` with the helper's own `kind`: `unavailable` (no `update` section, feature `update`;
   no upgrade unit, feature `nixos_upgrade_unit`), `validation_failed` (`reason`: `downgrade`,
   `signature`, `public_key`, `version`, `policy`, `registry_token`), `locked` (`helper_update`),
   `conflict` (`binary_replaced`), `denied` (rules `update_dir`, `update_staged`,
-  `registry_token`), `command_failed` (`download`, `unit_state`, or a failed `curl`). A failed
+  `registry_token`), `command_failed` (`download`, `unit_state`, `not_upgraded`, `post_install_version`, or a failed `curl`). A failed
   call changes nothing on the node.
 - **CLI:** `hlctrl privileges --update [--version X.Y.Z] [--node X | --all-nodes]`, which
   updates every enabled helper node by default; its `-o json` body carries this tool's
   fields per node (`node`, `host`, `status`, ...) and a failed node's own error envelope under
   `error`.
 - At startup the server also runs this operation by itself on each node whose helper is older
-  than the server (DESIGN.md, *Helper updates*; audited as `helper/update`).
+  than the server (DESIGN.md, *Helper updates*; audited as `helper/update`). There is no
+  update retry: a node not updated then is updated at the next server start or by hand with
+  `hlctrl privileges --update`.
 
 ### `homelab_helper_status`
 
@@ -2735,7 +2739,9 @@ A node's helper version and update state. Read-only, tier: base. Use it after
 - **Policy key / grant op key:** `helper.status` (target kind node).
 - **Returns:** `{ "node", "helper_version" (fetched now, not from the cache),
   "client_version" (this server's), "plan": "behind"|"current"|"ahead"|"unparseable",
-  "platform", "state": "idle"|"running"|"failed", "detail" }`. `plan` compares the helper
+  "platform", "state": "idle"|"running"|"failed"|null, "detail" }`. `state` is `null` (and
+  `detail` `null`) from a helper that does not list `helper.update_status`, one that predates
+  self-update; its version and `plan` still come back. `plan` compares the helper
   with the server (`unparseable` for a version that is not `X.Y.Z`, a development build);
   `detail` is `null` on Debian and, on NixOS, the upgrade unit's `ActiveState`, `SubState` and
   `Result`. Works on a node whose policy has no `update` section.

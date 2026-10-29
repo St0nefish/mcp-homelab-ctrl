@@ -8,6 +8,7 @@
 
 use std::time::Instant;
 
+use hlctrl_priv::proto::Method;
 use hlctrl_priv::proto::docker_ops::{
     ContainerRef, DfResult, DockerDf, DockerExec, DockerImageLs, DockerImagePrune, EXEC_ARGV_MAX,
     ExecArg, ExecOutputMax, ExecParams, ExecTimeoutSecs, ExecUser, ExecWorkdir, ImagePruneParams,
@@ -78,14 +79,19 @@ pub struct HelperStatus {
     /// The helper's version against this build's: `behind`, `current`,
     /// `ahead` or `unparseable`.
     pub plan: Plan,
+    /// The platform the helper reports in `meta.hello`.
     pub platform: Platform,
-    pub state: UpdateState,
+    /// The update state (`helper.update_status`); `None` from a helper that
+    /// does not serve that op (one that predates self-update).
+    pub state: Option<UpdateState>,
     /// On NixOS, the upgrade unit's `ActiveState`, `SubState` and `Result`.
     pub detail: Option<String>,
 }
 
 /// `meta.hello` (fresh) and `helper.update_status` on `node`'s helper, set
-/// against `client_version` (this build's).
+/// against `client_version` (this build's). A helper that does not list
+/// `helper.update_status` (or whose schema for it differs) still answers with
+/// its version and `plan`; `state` and `detail` are then `None`.
 ///
 /// # Errors
 ///
@@ -100,14 +106,24 @@ pub async fn helper_status(
 ) -> Result<HelperStatus> {
     let client = node_client(runner, inv, user, node)?;
     let hello = client.fresh_hello().await?;
-    let status = client.update_status().await?;
+    let status = if hello.hello.has_op(Method::HelperUpdateStatus) {
+        match client.update_status().await {
+            Ok(s) => Some(s),
+            Err(HlError::UnsupportedOperation { .. } | HlError::HelperSchemaMismatch { .. }) => {
+                None
+            }
+            Err(e) => return Err(e),
+        }
+    } else {
+        None
+    };
     Ok(HelperStatus {
         plan: plan(&hello.hello.helper_version, client_version),
         helper_version: hello.hello.helper_version.clone(),
         client_version: client_version.to_string(),
-        platform: status.platform,
-        state: status.state,
-        detail: status.detail,
+        platform: hello.hello.platform,
+        state: status.as_ref().map(|s| s.state),
+        detail: status.and_then(|s| s.detail),
     })
 }
 
@@ -592,6 +608,36 @@ mod tests {
             created_at: "2026-01-01 00:00:00 +0000 UTC".into(),
             size: "190MB".into(),
         }
+    }
+
+    #[tokio::test]
+    async fn helper_status_of_a_helper_without_update_status_has_no_state() {
+        use hlctrl_priv::proto::ops::{HelperUpdateStatus, HelperUpdateStatusResult, UpdateState};
+        let target = HelperVersion::parse("0.2.0").unwrap();
+        let h = FakeHelper::new();
+        h.with_helper_version("0.1.0");
+        let st = helper_status(&h, &inv(), "hlctrl", "charlie", &target)
+            .await
+            .unwrap();
+        assert_eq!(st.helper_version, "0.1.0");
+        assert_eq!(st.plan, Plan::Behind);
+        assert_eq!(st.state, None);
+        assert_eq!(st.detail, None);
+        assert!(h.calls_of(Method::HelperUpdateStatus).is_empty());
+
+        h.on::<HelperUpdateStatus, _>(|_| {
+            Ok(HelperUpdateStatusResult {
+                platform: hlctrl_priv::proto::ops::Platform::Debian,
+                state: UpdateState::Idle,
+                installed_version: "0.1.0".into(),
+                detail: Some("d".into()),
+            })
+        });
+        let st = helper_status(&h, &inv(), "hlctrl", "charlie", &target)
+            .await
+            .unwrap();
+        assert_eq!(st.state, Some(UpdateState::Idle));
+        assert_eq!(st.detail.as_deref(), Some("d"));
     }
 
     #[tokio::test]

@@ -57,7 +57,7 @@ On Ubuntu the helper can replace its own binary (`helper.update`, when the polic
 - the public key in the policy's `update.public_key`: a release is run only after its
   signature verifies under it.
 
-On NixOS the op runs `systemctl start --no-block nixos-upgrade.service` and needs that unit
+On NixOS the op runs `systemctl reset-failed nixos-upgrade.service` and then `systemctl start --no-block nixos-upgrade.service` and needs that unit
 to be loaded; the binary on NixOS is in the store and is never replaced by the helper.
 
 ### 2.2 Units

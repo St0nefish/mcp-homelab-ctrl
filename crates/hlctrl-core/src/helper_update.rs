@@ -172,6 +172,9 @@ fn transient(e: &HlError) -> bool {
 /// fresh each time) reporting `target` is [`NodeUpdate::Updated`];
 /// `helper.update_status` reporting `failed` is [`NodeUpdate::Failed`] with a
 /// `command_failed` (`reason: unit_state`) error carrying the status detail;
+/// `idle` with the helper still not at `target` on two consecutive polls is
+/// [`NodeUpdate::Failed`] with `reason: not_upgraded` (the unit finished
+/// without moving the helper, as when the node's config pins another release);
 /// a lost transport or a helper not listening is retried; any other error
 /// fails; `opts.timeout` ends the wait as [`NodeUpdate::Timeout`].
 pub async fn update_node(
@@ -191,10 +194,32 @@ pub async fn update_node(
         }
         UpdateAction::Installed => {
             // The swap is already done; the next connection runs the new binary.
-            // Replace the cached hello now so later calls are checked against it.
-            // A failed fetch leaves the stale hello, which the client re-fetches
-            // on its own when it would refuse an op.
-            let _ = client.fresh_hello().await;
+            // Replace the cached hello now so later calls are checked against it,
+            // and confirm the new binary answers as the target.
+            let info = match client.fresh_hello().await {
+                Ok(info) => info,
+                Err(error) => return NodeUpdate::Failed { error },
+            };
+            if info.hello.helper_version != target.as_str() {
+                return NodeUpdate::Failed {
+                    error: HlError::Helper {
+                        node: client.node().to_string(),
+                        error: Box::new(
+                            HelperError::new(
+                                ErrorKind::CommandFailed,
+                                format!(
+                                    "the helper was installed as {target} but reports {}; \
+                                     roll back by hand by moving `<binary>.prev` over the \
+                                     helper binary",
+                                    info.hello.helper_version
+                                ),
+                            )
+                            .with("reason", "post_install_version")
+                            .with("helper_version", info.hello.helper_version.clone()),
+                        ),
+                    },
+                };
+            }
             return NodeUpdate::Updated {
                 platform: started.platform,
                 action: started.action,
@@ -209,6 +234,8 @@ pub async fn update_node(
     let mut state = None;
     let mut seen_version = None;
     let mut detail = None;
+    // Consecutive polls at which the unit was idle and the helper still not at target.
+    let mut idle_mismatches = 0u8;
     loop {
         if Instant::now() >= deadline {
             return NodeUpdate::Timeout {
@@ -238,6 +265,37 @@ pub async fn update_node(
             Ok(s) => {
                 state = Some(s.state);
                 detail = s.detail.clone();
+                // Reaching here means this poll's hello was not at the target.
+                if s.state == UpdateState::Idle {
+                    idle_mismatches += 1;
+                } else {
+                    idle_mismatches = 0;
+                }
+                if idle_mismatches >= 2 {
+                    let error = HelperError::new(
+                        ErrorKind::CommandFailed,
+                        format!(
+                            "the upgrade unit finished but the helper is still at {}; the \
+                             node's config must pin {target}{}",
+                            seen_version.as_deref().unwrap_or("an unknown version"),
+                            s.detail
+                                .as_deref()
+                                .map(|d| format!(" ({d})"))
+                                .unwrap_or_default()
+                        ),
+                    )
+                    .with("reason", "not_upgraded")
+                    .with(
+                        "detail",
+                        s.detail.map_or(serde_json::Value::Null, Into::into),
+                    );
+                    return NodeUpdate::Failed {
+                        error: HlError::Helper {
+                            node: client.node().to_string(),
+                            error: Box::new(error),
+                        },
+                    };
+                }
                 if s.state == UpdateState::Failed {
                     let error = HelperError::new(
                         ErrorKind::CommandFailed,
@@ -325,7 +383,7 @@ mod tests {
     #[tokio::test]
     async fn a_debian_install_is_final_without_polling() {
         let fake = FakeHelper::new();
-        fake.with_helper_version("0.1.0");
+        fake.with_helper_version("0.2.0");
         fake.on::<HelperUpdate, _>(|_| Ok(result(Platform::Debian, UpdateAction::Installed)));
         let out = update_node(&fake.client("n"), &v("0.2.0"), &quick()).await;
         assert!(
@@ -436,5 +494,77 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn an_idle_unit_that_left_the_helper_behind_is_not_upgraded() {
+        let fake = FakeHelper::new();
+        fake.with_helper_version("0.1.0");
+        fake.on::<HelperUpdate, _>(|_| Ok(result(Platform::Nixos, UpdateAction::Started)));
+        let polls = Arc::new(AtomicUsize::new(0));
+        let n = polls.clone();
+        fake.on::<HelperUpdateStatus, _>(move |_| {
+            n.fetch_add(1, Ordering::SeqCst);
+            Ok(status(UpdateState::Idle, Some("inactive/dead")))
+        });
+        match update_node(&fake.client("n"), &v("0.2.0"), &quick()).await {
+            NodeUpdate::Failed {
+                error: HlError::Helper { error, .. },
+            } => {
+                assert_eq!(error.kind, ErrorKind::CommandFailed);
+                assert_eq!(error.data_str("reason"), Some("not_upgraded"));
+                assert_eq!(error.data_str("detail"), Some("inactive/dead"));
+                assert!(error.message.contains("0.1.0"), "{}", error.message);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(polls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn one_idle_poll_is_not_terminal() {
+        let fake = FakeHelper::new();
+        fake.with_helper_version("0.1.0");
+        let flip = fake.clone();
+        fake.on::<HelperUpdate, _>(|_| Ok(result(Platform::Nixos, UpdateAction::Started)));
+        let polls = Arc::new(AtomicUsize::new(0));
+        let n = polls.clone();
+        fake.on::<HelperUpdateStatus, _>(move |_| {
+            n.fetch_add(1, Ordering::SeqCst);
+            flip.with_helper_version("0.2.0");
+            Ok(status(UpdateState::Idle, None))
+        });
+        let out = update_node(&fake.client("n"), &v("0.2.0"), &quick()).await;
+        assert!(matches!(out, NodeUpdate::Updated { .. }), "{out:?}");
+    }
+
+    #[tokio::test]
+    async fn an_install_that_reports_another_version_is_failed() {
+        let fake = FakeHelper::new();
+        fake.with_helper_version("0.1.0");
+        fake.on::<HelperUpdate, _>(|_| Ok(result(Platform::Debian, UpdateAction::Installed)));
+        match update_node(&fake.client("n"), &v("0.2.0"), &quick()).await {
+            NodeUpdate::Failed {
+                error: HlError::Helper { error, .. },
+            } => {
+                assert_eq!(error.data_str("reason"), Some("post_install_version"));
+                assert!(error.message.contains(".prev"), "{}", error.message);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_install_whose_hello_fails_is_failed() {
+        let fake = FakeHelper::new();
+        fake.with_helper_version("0.2.0");
+        // The first (cached) hello is fetched before the install.
+        let gone = fake.clone();
+        fake.on::<HelperUpdate, _>(move |_| {
+            gone.fail_connections(true);
+            Ok(result(Platform::Debian, UpdateAction::Installed))
+        });
+        let out = update_node(&fake.client("n"), &v("0.2.0"), &quick()).await;
+        assert!(matches!(out, NodeUpdate::Failed { .. }), "{out:?}");
     }
 }

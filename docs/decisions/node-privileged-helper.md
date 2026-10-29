@@ -641,11 +641,12 @@ context, source }`, §12.2). It never re-stringifies it.
   (`hlctrl_core::helper_update::plan`) and calls `helper.update` (§11.2) on each node that
   is behind, the nodes concurrently. A node at or ahead of the server's version, or whose
   version is not a strict `X.Y.Z`, is left alone. The steps are logged, audited
-  (`helper/update`) and appended to the startup report `/healthz` serves. A node that cannot
-  be reached enters the retry set. A failure only a change on the node can fix is not
-  retried: `unavailable` (its policy has no `update` section), `validation_failed`,
-  `command_failed`, `conflict`, `denied`, `unauthorized`, `timeout`
-  (`NOT_RETRIED_UPDATE`). Adding `helper.update` and `helper.update_status` added ops and
+  (`helper/update`) and appended to the startup report `/healthz` serves. There is no update
+  retry: a node not updated then (unreachable, or the update failed) is updated at the next
+  server start or by hand with `hlctrl privileges --update`, and a failed `helper_update`
+  step never enters the policy-sync retry set. NixOS nodes are included, so the rebuild is
+  started; a node whose config does not yet pin the target release fails fast with
+  `command_failed`, reason `not_upgraded` (§11.2). Adding `helper.update` and `helper.update_status` added ops and
   changed no existing op's shape, so `PROTOCOL` did not change. A helper that predates the
   op has no `helper.update` in `ops` and is updated with
   `packaging/ansible/update-binary.sh` (§13.2).
@@ -2255,16 +2256,18 @@ in the policy-dependent runtime, so a broken policy makes them unavailable like 
    `update_staged`), as `--version`, which must print `hlctrl-priv <version>` (`validation_failed`,
    reason `version`), and as `check-policy <the policy file this process loaded>`
    (`validation_failed`, reason `policy`, with `stderr`), each with a 60 s timeout.
-6. The installed binary is copied to `<binary>.prev` (its owner, mode 0755), then the staged
-   file is `rename(2)`d over the binary.
+6. The installed binary is copied to `<binary>.prev` (its owner, mode 0755), the staged
+   file is `fsync`ed (through a read-only reopen; the staged fd is `O_PATH`), then
+   `rename(2)`d over the binary, and the directory is `fsync`ed.
 
 Any failure removes both staged files and leaves the installed binary as it was. The
 connection that ran the update keeps running the old binary (a process image is not
 replaced); the next connection runs the new one.
 
 **`helper.update` on NixOS.** `nixos-upgrade.service` must be loaded (`unavailable`, feature
-`nixos_upgrade_unit`, with `load_state`); `systemctl start --no-block nixos-upgrade.service`
-starts it and the result is `started`. The requested version reaches no command: it is
+`nixos_upgrade_unit`, with `load_state`); `systemctl reset-failed nixos-upgrade.service`
+clears a failed state left by an earlier run (any error is `command_failed`), then
+`systemctl start --no-block nixos-upgrade.service` starts it and the result is `started`. The requested version reaches no command: it is
 echoed as `to`. The rebuild runs for minutes and restarts the helper; the controller polls
 (below).
 
@@ -2280,10 +2283,15 @@ registry. The release workflow signs with the private half (§13.3).
 (`Program::StagedHelper`, no compiled-in candidate: only a file the op staged, through the
 same ownership checks) are built with `exec::Cmd` like every other child (§6.5).
 
-**The controller waits for a started update** (`update_node`). `installed` and `unchanged`
-are final. For `started` it polls every 5 s: `meta.hello` fetched fresh (not the cached one)
+**The controller waits for a started update** (`update_node`). `unchanged` is final.
+`installed` is confirmed with a fresh `meta.hello`: an error is the update's failure, and a
+version other than the target is `command_failed`, reason `post_install_version` (the
+message names `<binary>.prev` for a manual rollback). For `started` it polls every 5 s: `meta.hello` fetched fresh (not the cached one)
 reporting the target version is done; `helper.update_status` reporting `failed` ends it as
-a `command_failed` error (reason `unit_state`) carrying the status detail; a lost transport,
+a `command_failed` error (reason `unit_state`) carrying the status detail; `idle` with the
+fresh hello still not at the target on two consecutive polls ends it as `command_failed`,
+reason `not_upgraded` (the upgrade unit finished but the helper is still at the version seen;
+the node's config must pin the target release); a lost transport,
 `busy` or a helper not listening is retried, since a switch restarts the helper; any other
 error ends it. The wait ends after 20 minutes (`hlctrl privileges --update`, the startup
 reconcile) or 10 minutes (`homelab_helper_update`) as `timeout`.
@@ -2763,7 +2771,9 @@ minutes.
 
 `hlctrl privileges --status [--node <n>|--all-nodes]` is the counterpart of
 `homelab_helper_status`: it calls the same `helper_status` (`meta.hello` fetched fresh, then
-`helper.update_status`) on each enabled node with a helper, concurrently. It conflicts with
+`helper.update_status`, called only when the hello lists it) on each enabled node with a
+helper, concurrently. A helper that predates `helper.update_status` still reports its version
+and plan, with `state` and `detail` `null` (shown as `-` in the table). It conflicts with
 `--check`, `--update` and `--version`. A node marked `helper: false` is reported `skipped`
 and not contacted; an unknown node is `unknown_node`. The table has one row per node (node,
 helper version, client version, plan, platform, state, detail); `-o json` prints
