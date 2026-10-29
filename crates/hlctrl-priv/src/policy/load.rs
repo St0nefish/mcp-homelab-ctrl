@@ -34,75 +34,31 @@ pub const DEFAULT_POLICY_PATH: &str = "/etc/hlctrl/policy.yaml";
 /// The environment variable `serve` reads the policy file's path from (§5.1).
 pub const POLICY_PATH_ENV: &str = "HLCTRL_POLICY_PATH";
 
-/// The file names that make a configured policy path a pair of candidates
-/// ([`policy_candidates`]): the `.yaml` one first.
-const POLICY_PAIR: [&str; 2] = ["policy.yaml", "policy.toml"];
-
-/// How a policy file is written, chosen by its extension, never by its
-/// content (§5.1).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PolicyFormat {
-    /// `.yaml` or `.yml`: the node policy's format.
-    Yaml,
-    /// `.toml`: read when no `.yaml` file exists; deprecated.
-    Toml,
-}
-
-impl PolicyFormat {
-    /// The format of the file at `path`, by its extension.
-    ///
-    /// # Errors
-    ///
-    /// [`LoadError::PolicyPath`] when the extension is none of `.yaml`,
-    /// `.yml` and `.toml`.
-    pub fn of_path(path: &str) -> Result<Self, LoadError> {
-        let name = path.rsplit('/').next().unwrap_or(path);
-        match name.rsplit_once('.') {
-            Some((stem, "yaml" | "yml")) if !stem.is_empty() => Ok(Self::Yaml),
-            Some((stem, "toml")) if !stem.is_empty() => Ok(Self::Toml),
-            _ => Err(LoadError::PolicyPath {
-                path: path.to_string(),
-                reason: "has no .yaml, .yml or .toml extension",
-            }),
-        }
-    }
-}
-
-impl fmt::Display for PolicyFormat {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Yaml => "YAML",
-            Self::Toml => "TOML",
-        })
-    }
-}
-
-/// The files the configured policy path `path` names, in the order they are
-/// tried; the first that exists is the policy (§5.1). A path whose file name
-/// is `policy.yaml` or `policy.toml` names both siblings, `policy.yaml`
-/// first; any other path names itself only. Each candidate's format is its
-/// extension ([`PolicyFormat::of_path`]).
+/// Refuse a policy path whose file name does not end in `.yaml` or `.yml`
+/// (§5.1). The node policy is YAML; the path is used exactly as given, and
+/// its file name is the only thing that says so: the content is never
+/// sniffed.
 ///
 /// # Errors
 ///
-/// [`LoadError::PolicyPath`] when `path` has no file name or its extension
-/// is not a policy format.
-pub fn policy_candidates(path: &str) -> Result<Vec<String>, LoadError> {
-    // The directory part, with its trailing `/`, and the file name.
-    let (dir, name) = path.split_at(path.rfind('/').map_or(0, |i| i + 1));
-    if POLICY_PAIR.contains(&name) {
-        return Ok(POLICY_PAIR.iter().map(|n| format!("{dir}{n}")).collect());
+/// [`LoadError::NotYaml`] when the file name has no non-empty stem followed
+/// by `.yaml` or `.yml`.
+pub fn require_yaml_path(path: &str) -> Result<(), LoadError> {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    match name.rsplit_once('.') {
+        Some((stem, "yaml" | "yml")) if !stem.is_empty() => Ok(()),
+        _ => Err(LoadError::NotYaml {
+            path: path.to_string(),
+        }),
     }
-    PolicyFormat::of_path(path)?;
-    Ok(vec![path.to_string()])
 }
 
 /// Where the policy and its guards live, and who must own them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoadConfig {
     /// [`DEFAULT_POLICY_PATH`] unless moved by [`POLICY_PATH_ENV`]: the
-    /// configured path, which names the file or the pair of files read
-    /// ([`policy_candidates`]).
+    /// policy file, read exactly as named; it ends in `.yaml` or `.yml`
+    /// ([`require_yaml_path`]).
     pub policy_path: String,
     /// The uid the policy file and directories must be owned by: 0 in
     /// production, the test's own uid in tests.
@@ -162,10 +118,11 @@ impl LoadConfig {
     /// # Errors
     ///
     /// [`LoadError::PolicyPath`] when `path` is not an absolute, normalized
-    /// path below `/`, or names no policy format ([`policy_candidates`]).
+    /// path below `/`; [`LoadError::NotYaml`] when its file name does not end
+    /// in `.yaml` or `.yml` ([`require_yaml_path`]).
     pub fn with_policy_path(mut self, path: &str) -> Result<Self, LoadError> {
         self.policy_dirs = policy_ancestors(path)?;
-        policy_candidates(path)?;
+        require_yaml_path(path)?;
         self.policy_path = path.to_string();
         Ok(self)
     }
@@ -220,6 +177,10 @@ pub enum LoadError {
     PolicyMode { path: String, mode: u32 },
     #[error("policy path {path:?} {reason}")]
     PolicyPath { path: String, reason: &'static str },
+    /// The configured policy path's file name does not end in `.yaml` or
+    /// `.yml` ([`require_yaml_path`]).
+    #[error("node policies are YAML: {path} must end in .yaml or .yml")]
+    NotYaml { path: String },
     #[error("policy directory {path}: {reason}")]
     PolicyDir { path: String, reason: DirProblem },
     #[error("fs.protected_hardlinks is {value:?}, not 1")]
@@ -236,11 +197,8 @@ pub enum LoadError {
         #[source]
         source: HelperError,
     },
-    #[error("policy file does not parse as {format}: {message}")]
-    Parse {
-        format: PolicyFormat,
-        message: String,
-    },
+    #[error("policy file does not parse as YAML: {message}")]
+    Parse { message: String },
     /// A YAML anchor or alias, refused before the YAML is parsed.
     #[error("policy file is refused: {at}")]
     Anchor { at: AnchorAt },
@@ -308,8 +266,7 @@ pub struct Loaded {
     pub policy: Policy,
     /// `sha256:<hex of the policy file bytes>`.
     pub digest: String,
-    /// The file that was read: the candidate of [`policy_candidates`] that
-    /// existed.
+    /// The file that was read: [`LoadConfig::policy_path`].
     pub path: String,
     pub roots: Roots,
 }
@@ -362,13 +319,10 @@ pub fn parse_policy(text: &str) -> Result<Policy, LoadError> {
     if let Some(at) = find_anchor_or_alias(text) {
         return Err(LoadError::Anchor { at });
     }
-    let parse_error = |message: String| LoadError::Parse {
-        format: PolicyFormat::Yaml,
-        message,
-    };
+    let parse_error = |message: String| LoadError::Parse { message };
     // A typed parse lets a duplicate key in a map (`roots`, `bind.grants`)
     // replace the earlier entry; the untyped pre-pass refuses any duplicate
-    // key (scalar types compared as text), as TOML does. The controller's
+    // key (scalar types compared as text). The controller's
     // `PolicyConfig::from_yaml` runs the same check. The typed parse then
     // reports positions.
     crate::yaml_guard::check_duplicate_keys(text).map_err(|e| parse_error(e.to_string()))?;
@@ -377,59 +331,29 @@ pub fn parse_policy(text: &str) -> Result<Policy, LoadError> {
     Policy::from_file(file).map_err(|source| LoadError::Policy { source })
 }
 
-/// Parse a TOML node policy (deprecated: read only when no `.yaml` file
-/// exists) into a validated [`Policy`].
-///
-/// # Errors
-///
-/// [`LoadError::Parse`] or [`LoadError::Policy`].
-pub fn parse_policy_toml(text: &str) -> Result<Policy, LoadError> {
-    let file: super::schema::PolicyFile = toml::from_str(text).map_err(|e| LoadError::Parse {
-        format: PolicyFormat::Toml,
-        message: e.to_string(),
-    })?;
-    Policy::from_file(file).map_err(|source| LoadError::Policy { source })
-}
-
-/// Step 1 of [`load`]: the first of [`policy_candidates`] that exists, opened
-/// without following a symlink, with kind, owner (unless `skip_owner`), mode
-/// and size checked; the checked fd is read. Returns the file's path and
-/// bytes. Only a candidate that does not exist is passed over: one that
-/// exists and fails a check (a symlink, say) is refused.
+/// Step 1 of [`load`]: the configured policy file, opened without following a
+/// symlink, with kind, owner (unless `skip_owner`), mode and size checked; the
+/// checked fd is read. Returns the file's path and bytes.
 fn read_checked(cfg: &LoadConfig, skip_owner: bool) -> Result<(String, Vec<u8>), LoadError> {
-    let candidates = policy_candidates(&cfg.policy_path)?;
-    let mut opened = None;
-    for path in &candidates {
-        match fixed::open_nofollow(path, rustix::fs::OFlags::RDONLY) {
-            Ok(fd) => {
-                opened = Some((path.clone(), fd));
-                break;
-            }
-            Err(Errno::NOENT) => {}
-            Err(e) => {
-                return Err(LoadError::PolicyFile {
-                    path: path.clone(),
-                    source: match e {
-                        Errno::LOOP => FsOpError::Symlink,
-                        other => FsOpError::syscall("open", other),
-                    },
-                });
-            }
-        }
-    }
-    let Some((path, fd)) = opened else {
-        return Err(LoadError::PolicyFile {
-            path: candidates[0].clone(),
-            source: FsOpError::NotFound {
-                what: "the policy file",
+    let path = cfg.policy_path.clone();
+    require_yaml_path(&path)?;
+    let fd = fixed::open_nofollow(&path, rustix::fs::OFlags::RDONLY).map_err(|e| {
+        LoadError::PolicyFile {
+            path: path.clone(),
+            source: match e {
+                Errno::NOENT => FsOpError::NotFound {
+                    what: "the policy file",
+                },
+                Errno::LOOP => FsOpError::Symlink,
+                other => FsOpError::syscall("open", other),
             },
-        });
-    };
+        }
+    })?;
     let bytes = read_fd_checked(cfg, skip_owner, &path, fd)?;
     Ok((path, bytes))
 }
 
-/// [`read_checked`] for the opened candidate `path`.
+/// [`read_checked`] for the opened policy file `path`.
 fn read_fd_checked(
     cfg: &LoadConfig,
     skip_owner: bool,
@@ -499,8 +423,7 @@ pub struct CheckOpts {
     pub skip_host: bool,
 }
 
-/// Validate the policy file `cfg.policy_path` names ([`policy_candidates`]:
-/// the first that exists) with the startup checks of
+/// Validate the policy file `cfg.policy_path` with the startup checks of
 /// [`load`] that concern the file and its content (§5.4 items 1, 4, 5, 7), and
 /// the host checks unless `opts.skip_host`. Directories, runtime directories
 /// and `protected_hardlinks` are about the installed location and the running
@@ -519,27 +442,25 @@ pub fn check(cfg: &LoadConfig, opts: CheckOpts) -> Result<CheckedPolicy, LoadErr
 
 /// [`check`] for policy bytes that are not (yet) a file on disk: the size
 /// bound, the content checks and the host checks of [`check`], without
-/// reading or statting any file. `path` is the file the bytes are for, one of
-/// the [`policy_candidates`] of `cfg.policy_path`; its extension is their
-/// format. The digest is of `bytes`.
+/// reading or statting any file. `path` is the file the bytes are for, which
+/// must be `cfg.policy_path`. The digest is of `bytes`.
 ///
 /// # Errors
 ///
-/// The first [`LoadError`] found; [`LoadError::PolicyPath`] when `path` is
-/// not a candidate of `cfg.policy_path`.
+/// The first [`LoadError`] found; [`LoadError::NotYaml`] when `path` does not
+/// end in `.yaml` or `.yml`; [`LoadError::PolicyPath`] when `path` is not
+/// `cfg.policy_path`.
 pub fn check_bytes(
     cfg: &LoadConfig,
     opts: CheckOpts,
     path: &str,
     bytes: &[u8],
 ) -> Result<CheckedPolicy, LoadError> {
-    if !policy_candidates(&cfg.policy_path)?
-        .iter()
-        .any(|c| c == path)
-    {
+    require_yaml_path(path)?;
+    if path != cfg.policy_path {
         return Err(LoadError::PolicyPath {
             path: path.to_string(),
-            reason: "is not a file the configured policy path names",
+            reason: "is not the configured policy path",
         });
     }
     let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
@@ -553,7 +474,7 @@ pub fn check_bytes(
             },
         });
     }
-    let policy = policy_from_bytes(PolicyFormat::of_path(path)?, bytes)?;
+    let policy = policy_from_bytes(bytes)?;
     check_unreachable(path, &policy)?;
     if !opts.skip_host {
         check_host(cfg, &policy)?;
@@ -580,16 +501,12 @@ fn digest_of(bytes: &[u8]) -> String {
     format!("sha256:{}", Sha256Hex::of(bytes))
 }
 
-/// Parse the checked file's bytes in `format` (§5.4 items 7, 4, 5).
-fn policy_from_bytes(format: PolicyFormat, bytes: &[u8]) -> Result<Policy, LoadError> {
+/// Parse the checked file's bytes as YAML (§5.4 items 7, 4, 5).
+fn policy_from_bytes(bytes: &[u8]) -> Result<Policy, LoadError> {
     let text = std::str::from_utf8(bytes).map_err(|_| LoadError::Parse {
-        format,
         message: "the file is not UTF-8".to_string(),
     })?;
-    match format {
-        PolicyFormat::Yaml => parse_policy(text),
-        PolicyFormat::Toml => parse_policy_toml(text),
-    }
+    parse_policy(text)
 }
 
 /// No root may contain the directory of the policy file at `path` (§5.4 item
@@ -677,7 +594,7 @@ pub fn load(cfg: &LoadConfig) -> Result<Loaded, LoadError> {
     }
 
     // 7, 4, 5. The policy itself.
-    let policy = policy_from_bytes(PolicyFormat::of_path(&path)?, &bytes)?;
+    let policy = policy_from_bytes(&bytes)?;
     check_unreachable(&path, &policy)?;
     let digest = digest_of(&bytes);
 

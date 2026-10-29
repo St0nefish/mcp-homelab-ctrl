@@ -62,10 +62,7 @@
         hlctrl_update_installed: "{{ (hlctrl_update_before.stdout | trim).split() | last | default('') if hlctrl_update_before.rc == 0 else '' }}"
 
     # The policy the helper reads: HLCTRL_POLICY_PATH from the role's drop-in when it
-    # installed one (config repo mode), else /etc/hlctrl/policy.yaml. The path is only
-    # handed to `check-policy`, which resolves a sibling policy.toml itself when no .yaml
-    # exists, so a drop-in that still names policy.toml and a node without a policy.yaml
-    # both validate the file the helper reads.
+    # installed one (config repo mode), else /etc/hlctrl/policy.yaml.
     - name: Read the helper's policy path drop-in
       ansible.builtin.slurp:
         src: /etc/systemd/system/hlctrl-priv@.service.d/20-policy-path.conf
@@ -79,6 +76,19 @@
               | select('match', 'Environment=HLCTRL_POLICY_PATH=/')
               | map('replace', 'Environment=HLCTRL_POLICY_PATH=', '') | first)
              if hlctrl_update_policy_dropin.content is defined else '/etc/hlctrl/policy.yaml' }}
+
+    # The helper refuses a policy path that does not end .yaml/.yml, so replacing the
+    # binary under such a drop-in would leave the node unbootable.
+    - name: Require the installed policy path to be YAML
+      ansible.builtin.assert:
+        that:
+          - hlctrl_update_policy_path is match('^.*[.](yaml|yml)$')
+        fail_msg: >-
+          {{ inventory_hostname }}: the installed drop-in sets HLCTRL_POLICY_PATH to
+          {{ hlctrl_update_policy_path }}, which does not end in .yaml or .yml; the new helper
+          would refuse to start. Run the hlctrl-priv role (deploy.yml) on this node first, then
+          update the binary. The binary was not replaced.
+      when: hlctrl_update_installed != hlctrl_priv_version
 
     - name: Replace the binary
       when: hlctrl_update_installed != hlctrl_priv_version

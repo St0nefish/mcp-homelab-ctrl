@@ -233,7 +233,7 @@ jobs:
       PUBLISHABLE: ${{ needs.check.outputs.publishable }}
       # Dependency order (each crate's internal dependencies first). Must name exactly the
       # publishable workspace members (check-workspace-version.sh), checked below.
-      CRATES: "hlctrl-priv hlctrl-core hlctrl-compose hlctrl-tui hlctrl-mcp hlctrl-cli"
+      CRATES: "hlctrl-priv hlctrl-validate hlctrl-core hlctrl-compose hlctrl-tui hlctrl-mcp hlctrl-cli"
       TOKEN: ${{ secrets.PACKAGE_REGISTRY_TOKEN }}
     steps:
       - uses: actions/checkout@v4

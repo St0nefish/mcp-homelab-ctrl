@@ -15,15 +15,12 @@
 //! the two. The changed paths are routed by [`route`], which maps only node
 //! directories: `nodes/<host>/**` is `policy.sync` on that host's helper, the
 //! host resolved against the inventory. A node's policy file is
-//! `policy.yaml`, else the deprecated `policy.toml`; renaming one to the other
-//! in a single push is one sync for that node. Every other path asks for nothing.
+//! `policy.yaml`, the only name read. Every other path asks for nothing.
 //!
 //! Two things are checked after every successful pull, whatever changed:
 //!
-//! - `server.yaml` (else the deprecated `server.toml`;
-//!   `Config::server_config_path` picks): its sha256 is compared with that of
-//!   the last successful load; a switch between the two names is a change
-//!   like any other (the digest is of whichever file is loaded). When it differs the file is parsed and the live policy swapped. An
+//! - `server.yaml` (`Config::server_config_path`): its sha256 is compared with that of
+//!   the last successful load. When it differs the file is parsed and the live policy swapped. An
 //!   invalid file, or a missing one once a file has been loaded, keeps the
 //!   previous policy and reports a failed `server_config` step, again at
 //!   every later push until it is fixed (`policy.rs`).
@@ -75,7 +72,7 @@ use tracing::{error, info, warn};
 
 use hlctrl_core::HlError;
 use hlctrl_core::config::Config;
-pub use hlctrl_core::config::{NODE_POLICY_FILE, NODE_POLICY_FILES, NODES_DIR};
+pub use hlctrl_core::config::{NODE_POLICY_FILE, NODES_DIR};
 use hlctrl_core::git::{PullFailureKind, ReadOnlyClone};
 use hlctrl_core::inventory::Inventory;
 use hlctrl_core::priv_client::PrivClient;
@@ -685,7 +682,7 @@ impl Propagator {
                 ),
             );
         };
-        let path = hlctrl_core::config::resolve_policy_file(&dir, &NODE_POLICY_FILES);
+        let path = dir.join(NODE_POLICY_FILE);
         match std::fs::read(&path) {
             Ok(bytes) => Ok(file_digest(&bytes)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(StepReport::new(

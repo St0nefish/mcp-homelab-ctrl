@@ -649,29 +649,24 @@ context, source }`, §12.2). It never re-stringifies it.
   of the `homelab-ctrl-config` repo when `hlctrl_priv_config_repo_url` is set (§13.2). When
   that clone does not exist, `policy.sync` creates it if `HLCTRL_CONFIG_URL` names the repo
   (`HLCTRL_CONFIG_DIR`, default `/var/lib/hlctrl-config`, is the clone directory, and the
-  policy path must be `<dir>/nodes/<host>/policy.yaml` or `<dir>/nodes/<host>/policy.toml`,
-  which name the same pair of files); `docs/filesystem-privileges.md`
-  (First clone) has the steps and refusals. A relative
-  or unnormalized value, or one whose extension is not a policy format, refuses every call
-  like any other load failure (§5.4). The helper never writes the policy.
-- **Which file.** The configured path names the file or files the helper reads
-  (`policy::load::policy_candidates`). A path whose file name is `policy.yaml` or
-  `policy.toml` names both siblings in its directory: `policy.yaml` is read if it exists,
-  else `policy.toml`; when both exist, `policy.toml` is ignored. Only a missing file is
-  passed over: a `policy.yaml` that exists and fails a check (a symlink, a bad mode, a parse
-  error) is refused, and `policy.toml` is not tried. A path with any other file name is read
-  as is. With neither file present the error names the `.yaml` path. `serve`,
-  `hlctrl-priv check-policy <path>` (which prints the file it read) and `policy.sync`
-  (§11.2, which resolves the same pair in the fetched commit) all pick the file this way.
-- **Format.** Chosen by the file's extension, never by its content
-  (`policy::load::PolicyFormat`): `.yaml` or `.yml` is YAML, `.toml` is TOML, and any
-  other extension is refused (`LoadError::PolicyPath`). **TOML is deprecated**: it is read
-  only when no `policy.yaml` exists, so a node whose file has not been converted still
-  loads. `parse_policy` is the YAML parser, `parse_policy_toml` the TOML one; both produce
-  the same `PolicyFile` (`crates/hlctrl-priv/src/policy/schema.rs`).
+  policy path must be `<dir>/nodes/<host>/policy.yaml`); `docs/filesystem-privileges.md`
+  (First clone) has the steps and refusals. A relative or unnormalized value, or one whose
+  file name does not end in `.yaml` or `.yml`, refuses every call like any other load
+  failure (§5.4). The helper never writes the policy.
+- **Which file.** The configured path is the one file the helper reads, exactly as named;
+  no other file in its directory is read in its place. A missing file is
+  `LoadError::PolicyFile` naming that path. `serve`, `hlctrl-priv check-policy <path>`
+  (which prints the file it read) and `policy.sync` (§11.2, which reads the same path in
+  the fetched commit) all read it this way.
+- **Format.** The node policy is YAML. The configured path's file name must end in `.yaml`
+  or `.yml` (`policy::load::require_yaml_path`); any other name, `.toml` included, is
+  refused before the file is opened with `LoadError::NotYaml`, which reads
+  `node policies are YAML: <path> must end in .yaml or .yml`. The content is never
+  sniffed. `parse_policy` is the parser; it produces the `PolicyFile` of
+  `crates/hlctrl-priv/src/policy/schema.rs`.
 - **Reading it.** The controller reads the parsed policy through `meta.policy_get`; the
-  wire shape is `PolicyFile` whichever format the file was written in, and the policy
-  digest (`meta.hello`) is the SHA-256 of the bytes of the file that was read.
+  wire shape is `PolicyFile`, and the policy digest (`meta.hello`) is the SHA-256 of the
+  bytes of the file that was read.
 - **Parsing.** `deny_unknown_fields` on every mapping. An unknown key fails the load: a
   dropped block entry would fail open (the same reasoning as the controller's path guard, `PathGuardBuilder` in
   `crates/hlctrl-core/src/fs/guard.rs`). In YAML:
@@ -681,11 +676,12 @@ context, source }`, §12.2). It never re-stringifies it.
     every YAML file the project reads shares). `a&b` and `a*b` inside a word are data and
     pass; a comment such as `# the *arr stack` is refused. Merge keys (`<<: *base`) need an
     alias and are therefore refused too;
-  - a duplicate key in any mapping fails the load, as it does in TOML;
+  - a duplicate key in any mapping fails the load, keys that differ only in scalar type
+    (`true` and `"true"`) included (`yaml_guard::check_duplicate_keys`);
   - the file is one document holding one mapping; a second document fails the load;
   - a value is typed by the schema: a quoted `"1"` is a string and fails where a number is
     expected.
-  A file that is not UTF-8, or does not parse, is `LoadError::Parse`, which names the format.
+  A file that is not UTF-8, or does not parse, is `LoadError::Parse`.
 
 ### 5.2 Schema
 
@@ -812,7 +808,7 @@ tempdir. `LoadConfig::production()` is the layout above with owner 0.
 ### 5.5 `fs_rules` moves out of `nodes.yaml`
 
 - **Source.** `fs_rules` is not read from `nodes.yaml`. A `nodes.yaml` that still carries the key fails to
-  load, with a message naming `/etc/hlctrl/policy.toml`
+  load, with a message naming `/etc/hlctrl/policy.yaml`
   (`crates/hlctrl-core/src/inventory.rs`, `NodeEntry`). Its typo guard
   (`is_fs_rules_typo`) catches a misspelling too.
 - **Controller guard.** The controller builds its `PathGuard` from `meta.policy_get`'s
@@ -2043,7 +2039,7 @@ The client is `hlctrl_compose::registry`:
 
 ### 10.9 `hlctrl policy audit`
 
-`hlctrl policy audit (--node <n> | --all-nodes)` drafts a node's `[bind]` section from what its
+`hlctrl policy audit (--node <n> | --all-nodes)` drafts a node's `bind:` mapping from what its
 projects mount. It adds no helper op and never writes a policy; it reads the verdicts of the
 one bind check (§10.2) through `compose.config`, so it cannot disagree with enforcement.
 
@@ -2064,7 +2060,7 @@ one bind check (§10.2) through `compose.config`, so it cannot disagree with enf
      `write_proxies`;
    - a read-only, non-device mount refused `floor:docker_system` whose path is docker's
      image or container state (`policy::is_docker_state_path`) is drafted into a
-     `<key>-docker-state` profile (`read_only = true`, `docker_state = true`) granted to that
+     `<key>-docker-state` profile (`read_only: true`, `docker_state: true`) granted to that
      `project/service` only. A read-write one is ungrantable with that reason.
 4. Sorts each remaining refusal. It is **grantable** when its `rule` is `not_allowed`, its path has no
    control character and no `secrets` component (any case), its `project/service` (or bare
@@ -2081,23 +2077,23 @@ one bind check (§10.2) through `compose.config`, so it cannot disagree with enf
    unless it is **bespoke** (a raw block device or the docker socket), which is always
    drafted per key.
    Otherwise each key gets up to three profiles: `<key>` (read-write sources), `<key>-ro`
-   (sources whose every mount is read-only; `read_only = true`) and `<key>-dev` (devices).
+   (sources whose every mount is read-only; `read_only: true`) and `<key>-dev` (devices).
    A device kind goes under `devices`, every other kind under `sources`; a path used as both
    is drafted in both. A top-level secret or config file is granted to the bare `project`
    only, not again to each service that references it.
 6. Marks a bespoke entry (raw block device, docker socket, docker state) with
    `# BESPOKE: … RISKY: <what it exposes>`, and any other known-risky source with a
-   `# RISKY: <what it exposes>` TOML comment on its entry:
+   `# RISKY: <what it exposes>` YAML comment on its entry:
    `/`, `/etc`, `/proc`, `/sys`, `/root`, `/boot`, `/var/lib/docker`, `/dev`, `/dev/mem`,
    `/dev/kmem`, `/home`, `/usr`, `/lib/modules`, `/var/lib/containerd`, the docker, containerd
    and podman sockets, any `*.sock` or `*.socket` under `/run` or `/var/run`, the directories
    containing them (`/run`, `/var/run`, `/var`, `/var/lib`), raw block devices (`/dev/sd*`,
    `nvme*`, `vd*`, `xvd*`, `hd*`, `dm-*`, `md*`, `/dev/disk/**`, `/dev/mapper/**`), and
    anything beneath the subtrees. The flags are judged on the paths as written, not on where
-   symlinks resolve; the TOML header says so.
+   symlinks resolve; the YAML header says so.
 
-**Output.** TOML on stdout (with `--all-nodes`, one `# ===== node <n> =====` section per node;
-each section parses as a `[bind]` on its own, not as one document): a `[bind]` table with
+**Output.** YAML on stdout (with `--all-nodes`, one `# ===== node <n> =====` section per node;
+each section parses as a `bind:` mapping on its own, not as one document): a `bind:` mapping with
 `classes` and `write_proxies` first, then the profiles and grants, then the paths that cannot
 be granted as `#` comments. A summary on stderr, including one `exceptions:` line per node:
 the node-level settings (classes and write proxies), the single-service grants (and how many
@@ -2161,7 +2157,7 @@ repaired by a good one. It is registered outside the policy-dependent runtime, a
 
 | op | params | result | locks | stream | ctrl caller | argv | safety |
 |---|---|---|---|---|---|---|---|
-| `policy.sync` | none | `{digest}` (`sha256:<hex>` of the node's policy file as read back after the checkout) | exclusive `flock` on the clone's `.git` for the whole sync (10 s wait, then `locked`, reason `policy_sync`) | - | the hlctrl-mcp webhook apply and policy reconcile, through `PrivClient` | in the node's config clone: `git fetch origin <branch>`; `git rev-parse --verify FETCH_HEAD^{commit}` once, the pinned commit every later step names; `git merge-base --is-ancestor <installed> <fetched>`; the policy file of the fetched commit picked as the loader picks one on disk (§5.1): `git --literal-pathspecs ls-tree -z --full-tree <fetched> -- <policy.yaml> <policy.toml>` (paths in the clone; the first listed wins, and one listed as anything but a regular file is refused); the `check-policy` validation of its blob in the format of its extension (`git cat-file blob <fetched>:<path in the clone>`); only if it passed `git reset --hard <fetched>`, then the live file is read back as the loader reads it, which must pick the same file (so a `policy.toml` replaced by `policy.yaml` in the commit, or the reverse, syncs to the new file and the old one is gone with the checkout). The credential helper is a get-only wrapper around `git credential-store --file=/root/.config/git/credentials-hlctrl-config get`, passed per command, so git never rewrites or erases the file; no request value reaches argv or the environment | Mutating. The clone path, remote and branch come from the helper's own policy path and the clone's config, never from the request. Refused, with the work tree and live policy left as they were: a fetched file that fails validation (`validation_failed`, reason `policy`); a `peer_uid` other than the connection's policy names (`validation_failed`, reason `peer_uid`; in recovery the `hlctrl` account's uid, nothing when it does not exist), so a sync cannot lock the controller out; a fetched commit that does not descend from the installed one (`conflict`, reason `not_fast_forward`); a git lock file left in `.git` (`conflict`, reason `clone_locked`); a policy file in no git work tree (`unavailable`, feature `config_clone`; with `HLCTRL_CONFIG_URL` set the op first runs `git clone --depth 1 --filter=blob:none --sparse` and `sparse-checkout set --no-cone /nodes/<host>/` into `<dir>.bootstrap` and renames it onto `HLCTRL_CONFIG_DIR`, refusing a non-empty target as `denied`/`config_clone` and an unusable setting as `unavailable`/`config_bootstrap`) or an unsafe work tree, `.git` or `.git/config` (`denied`, rule `config_clone`); a missing credentials file (`unavailable`, feature `config_credentials`) or an unsafe one (`denied`, rule `config_credentials`): not a root-owned regular file at mode 0600 or tighter. A symlink is accepted only when the file it resolves to passes those checks and every directory above it is root-owned and not group- or other-writable; the credential helper then names the resolved path. A fetched commit holding neither file is refused as `validation_failed`, reason `policy`. A checkout that does not read back as the validated blob (a `.gitattributes` conversion), or after which the loader picks another file (an untracked `policy.yaml` shadowing a synced `policy.toml`), is reset to the installed commit and refused (`validation_failed`, reason `checkout_differs`). The policy file is rewritten in place by `git reset`, not renamed over: a `serve` process that starts during the write can read a partial file |
+| `policy.sync` | none | `{digest}` (`sha256:<hex>` of the node's policy file as read back after the checkout) | exclusive `flock` on the clone's `.git` for the whole sync (10 s wait, then `locked`, reason `policy_sync`) | - | the hlctrl-mcp webhook apply and policy reconcile, through `PrivClient` | in the node's config clone: `git fetch origin <branch>`; `git rev-parse --verify FETCH_HEAD^{commit}` once, the pinned commit every later step names; `git merge-base --is-ancestor <installed> <fetched>`; the policy file of the fetched commit is the configured policy path, which must end in `.yaml` or `.yml` (§5.1): `git --literal-pathspecs ls-tree -z --full-tree <fetched> -- <policy path in the clone>` must list it as a regular file (a symlink, a directory or a submodule is refused; no other file is read in its place); the `check-policy` validation of its blob as YAML (`git cat-file blob <fetched>:<path in the clone>`); only if it passed `git reset --hard <fetched>`, then the live file is read back as the loader reads it, which must be the same path with the validated digest. The credential helper is a get-only wrapper around `git credential-store --file=/root/.config/git/credentials-hlctrl-config get`, passed per command, so git never rewrites or erases the file; no request value reaches argv or the environment | Mutating. The clone path, remote and branch come from the helper's own policy path and the clone's config, never from the request. Refused, with the work tree and live policy left as they were: a fetched file that fails validation (`validation_failed`, reason `policy`); a `peer_uid` other than the connection's policy names (`validation_failed`, reason `peer_uid`; in recovery the `hlctrl` account's uid, nothing when it does not exist), so a sync cannot lock the controller out; a fetched commit that does not descend from the installed one (`conflict`, reason `not_fast_forward`); a git lock file left in `.git` (`conflict`, reason `clone_locked`); a policy file in no git work tree (`unavailable`, feature `config_clone`; with `HLCTRL_CONFIG_URL` set the op first runs `git clone --depth 1 --filter=blob:none --sparse` and `sparse-checkout set --no-cone /nodes/<host>/` into `<dir>.bootstrap` and renames it onto `HLCTRL_CONFIG_DIR`, refusing a non-empty target as `denied`/`config_clone` and an unusable setting as `unavailable`/`config_bootstrap`) or an unsafe work tree, `.git` or `.git/config` (`denied`, rule `config_clone`); a missing credentials file (`unavailable`, feature `config_credentials`) or an unsafe one (`denied`, rule `config_credentials`): not a root-owned regular file at mode 0600 or tighter. A symlink is accepted only when the file it resolves to passes those checks and every directory above it is root-owned and not group- or other-writable; the credential helper then names the resolved path. A fetched commit without the policy file, and a policy path that does not end in `.yaml` or `.yml`, are refused as `validation_failed`, reason `policy`. A checkout that does not read back as the validated blob (a `.gitattributes` conversion) is reset to the installed commit and refused (`validation_failed`, reason `checkout_differs`). The policy file is rewritten in place by `git reset`, not renamed over: a `serve` process that starts during the write can read a partial file |
 
 ### 11.3 `lock.*`
 
@@ -2651,10 +2647,10 @@ status. `--format` (grant rendering) is gone.
 | `uid` | int | (required) | uid of `hlctrl`; also rendered as `peer_uid` |
 | `authorizedKeys` | list of str | `[]` | Each is prefixed with `restrict,from="<allowedSourceRanges>"` |
 | `allowedSourceRanges` | list of str | (required) | Addresses and CIDR ranges the controller connects from, joined into each key's `from=` (§3.1). An assertion refuses an empty list or an entry that is not an address or range |
-| `policy` | TOML attrset (freeform, `pkgs.formats.toml`) | (required) | Rendered to `/etc/hlctrl/policy.toml` with `environment.etc."hlctrl/policy.toml".mode = "0444"`, so it is a regular root-owned file, not a symlink into the store. `peer_uid` is injected from `uid`. The rendered file passes through `hlctrl-priv check-policy --no-owner-check --no-host-check` during the build, so an invalid policy fails it |
-| `policyPath` | null or str | `null` | An absolute path the helper reads at run time, set as `HLCTRL_POLICY_PATH` on the service; exactly one of `policy` and `policyPath` is set |
+| `policy` | attrset (freeform, `pkgs.formats.yaml`) | (required) | Rendered to `/etc/hlctrl/policy.yaml` with `environment.etc."hlctrl/policy.yaml".mode = "0444"`, so it is a regular root-owned file, not a symlink into the store. `peer_uid` is injected from `uid`. The rendered file passes through `hlctrl-priv check-policy --no-owner-check --no-host-check` during the build, so an invalid policy fails it |
+| `policyPath` | null or str | `null` | An absolute path to a `.yaml` or `.yml` file (§5.1) the helper reads at run time, set as `HLCTRL_POLICY_PATH` on the service; exactly one of `policy` and `policyPath` is set |
 | `configRepoUrl` | null or str | `null` | An `https://`, `ssh://` or `file://` URL, set as `HLCTRL_CONFIG_URL`; the helper's `policy.sync` then clones the config repo itself when no clone exists. An assertion refuses any other URL form, and a value without `policyPath` |
-| `configDir` | null or str (an absolute path) | `null` | Set as `HLCTRL_CONFIG_DIR`; the helper's default is `/var/lib/hlctrl-config`. `policyPath` must be `<configDir>/nodes/<host>/policy.toml` |
+| `configDir` | null or str (an absolute path) | `null` | Set as `HLCTRL_CONFIG_DIR`; the helper's default is `/var/lib/hlctrl-config`. `policyPath` must be `<configDir>/nodes/<host>/policy.yaml` |
 | `registryAuthFile` | null or str (an absolute runtime path, never a store path) | `null` | `/root/.docker/config.json` links to it (tmpfiles `L+`) |
 
 The module also creates:
@@ -2678,8 +2674,8 @@ The module also creates:
 | `hlctrl_priv_uid` | (required) | |
 | `hlctrl_priv_authorized_keys` | `[]` | Each installed as `restrict,from="<hlctrl_priv_allowed_sources>" <key>` |
 | `hlctrl_priv_allowed_sources` | (required) | Non-empty list of addresses and CIDR ranges the controller connects from (§3.1); the role fails without it |
-| `hlctrl_priv_policy_toml` | (required unless `hlctrl_priv_config_repo_url` is set) | Policy file text |
-| `hlctrl_priv_config_repo_url` | `""` | When set, the policy comes from a root-owned clone of this repo (`homelab-ctrl-config`) at `hlctrl_priv_config_dir`, file `nodes/<hostname>/policy.toml`, instead of `/etc/hlctrl/policy.toml` |
+| `hlctrl_priv_policy` | (required unless `hlctrl_priv_config_repo_url` is set) | Policy file text |
+| `hlctrl_priv_config_repo_url` | `""` | When set, the policy comes from a root-owned clone of this repo (`homelab-ctrl-config`) at `hlctrl_priv_config_dir`, file `nodes/<hostname>/policy.yaml`, instead of `/etc/hlctrl/policy.yaml` |
 | `hlctrl_priv_config_git_credentials` | `/root/.config/git/credentials-hlctrl-config` | git-credentials file (read-only token for the config repo) the operator places on the node; the role does not manage it |
 | `hlctrl_priv_config_dir` | `/var/lib/hlctrl-config` | Where the config repo is cloned |
 | `hlctrl_priv_registry_auth_json` | unset | vaulted; written to `/root/.docker/config.json` with mode 0600 |
@@ -2691,7 +2687,7 @@ Tasks:
    `restrict,from=`.
 2. Download the binary with `get_url` and `checksum: sha256:…`, to
    `/usr/local/libexec/hlctrl-priv` (root:root, 0755).
-3. Template the policy to `/etc/hlctrl/policy.toml` (root:root, 0444), validated with
+3. Template the policy to `/etc/hlctrl/policy.yaml` (root:root, 0444), validated with
    `hlctrl-priv check-policy %s --no-owner-check`. With `hlctrl_priv_config_repo_url` set
    instead: install git, clone the repo as root to `hlctrl_priv_config_dir` (0755) with
    `--depth 1 --filter=blob:none --sparse` and restrict it to

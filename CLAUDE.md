@@ -11,6 +11,9 @@ shell-based `homelab-admin` repo.
   helper: runs as root, socket-activated, and serves a closed set of typed
   JSON-RPC ops. Spec: `docs/decisions/node-privileged-helper.md`. `hlctrl-core`
   depends on its lib, which owns `line` and the path newtypes.
+- `crates/hlctrl-validate` (lib) — file-format syntax checks for the file tools (YAML,
+  JSON, `.env`, and `.toml` files written through them). The only crate that depends on a
+  TOML parser; no other crate may parse TOML. `hlctrl-core` calls it.
 - `crates/hlctrl-core` (lib) — shared logic: inventory, SSH dispatch, service
   discovery, compose-file reads, changelog, the infra-issue Gitea client
   (`infra_issue`, shared by the MCP tools and the CLI), the helper client (`priv_client`),
@@ -389,6 +392,13 @@ detail in `dev/tools/merge-train-pattern.md`).**
   label) -> `ci-slow` (gate over parallel `test`/`vm`/`image`, incl. the VM suite)
   -> merge commit.
   Never push to master; no squash/rebase.
+- **Minimize the number of PRs: one PR per working session or task, however many
+  fixes it holds.** CI is long-running and expensive (a full `ci-slow` with the VM
+  suite is about 15 minutes), so never split work into several PRs. Barely related
+  changes go in as separate **commits** of the one PR, each with its own
+  Conventional Commits message. Do not open a second PR for a follow-up while the
+  first is open: add the commit to the first branch. This is the project owner's
+  rule, not a preference to weigh.
 - A master merge ships images only: `:dev`, `:sha-<commit>`, `:x.y.z-dev.N`, plus a
   `verified` commit status. `:latest` = last release; `:dev` = every code merge.
 - Release is MANUAL, owner-only: `tea releases create --repo stonefish/homelab-ctrl

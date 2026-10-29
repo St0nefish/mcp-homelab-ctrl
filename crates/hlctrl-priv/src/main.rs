@@ -34,12 +34,10 @@ usage: hlctrl-priv serve
        hlctrl-priv --version
        hlctrl-priv check-policy <path> [--no-owner-check] [--no-host-check]
 
-check-policy runs the helper's startup validation of the policy file <path> names,
-picked as serve picks it: a <path> ending in /policy.yaml or /policy.toml names
-both siblings and the .yaml one is read if it exists, else the .toml one; any
-other <path> is read as is. The format is the file's extension: .yaml or .yml is
-YAML (no anchors or aliases), .toml is TOML (deprecated, read only when no .yaml
-exists). The file must be a regular file (no symlink), at most 1 MiB, not group- or
+check-policy runs the helper's startup validation of the policy file <path>, read
+exactly as named. The policy is YAML (no anchors or aliases, no duplicate keys, one
+document): a <path> whose file name does not end in .yaml or .yml is refused.
+The file must be a regular file (no symlink), at most 1 MiB, not group- or
 other-writable and owned by root, and must parse and validate. It never looks at
 the directories above the file, /proc/sys/fs/protected_hardlinks or /run/hlctrl-priv;
 `serve` checks those. It also checks that peer_uid exists in /etc/passwd and that
@@ -52,15 +50,15 @@ exit status: 0 valid (the file read is printed), 1 refused (the typed error is
 printed), 2 usage
 
 serve reads the policy from /etc/hlctrl/policy.yaml, or from the absolute path in
-HLCTRL_POLICY_PATH, picking the file as check-policy does (policy.yaml over
-policy.toml); every directory above that file must be root-owned and not group-
-or other-writable. When the policy does not load, serve answers only meta.hello
+HLCTRL_POLICY_PATH, which must end in .yaml or .yml as check-policy's <path> does;
+every directory above that file must be root-owned and not group- or
+other-writable. When the policy does not load, serve answers only meta.hello
 and policy.sync, and only to root and the hlctrl account.
 
 policy.sync creates the config clone itself when none exists and HLCTRL_CONFIG_URL
 names the repository (https://, ssh:// or file://): it clones shallow and sparse
 into HLCTRL_CONFIG_DIR (default /var/lib/hlctrl-config), which must hold the
-configured policy as <dir>/nodes/<host>/policy.yaml (or policy.toml). An existing
+configured policy as <dir>/nodes/<host>/policy.yaml. An existing
 clone is never touched.
 
 relay copies stdin/stdout to and from /run/hlctrl-priv.sock until the helper

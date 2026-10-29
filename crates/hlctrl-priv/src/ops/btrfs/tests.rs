@@ -21,7 +21,7 @@ use crate::exec::Programs;
 use crate::fsops::accounts::AccountDb;
 use crate::fsops::resolve::Roots;
 use crate::lock::{LockDirs, Locker};
-use crate::policy::load::parse_policy_toml;
+use crate::policy::load::parse_policy;
 use crate::proto::error::ErrorKind;
 use crate::proto::ops::{LockMode, Platform};
 use crate::proto::types::RootName;
@@ -80,27 +80,24 @@ exit 0
         );
 
         let td = t.display();
-        let toml = format!(
+        let yaml = format!(
             r#"
-version = 1
-peer_uid = 4242
-
-[roots.data]
-path = "{td}/data"
-
-[roots.apps]
-path = "{td}/apps"
-projects = true
-
-[roots.other]
-path = "{td}/canned"
-
-[fs]
-allow_paths = ["{td}/data/**", "{td}/apps/**"]
-block_paths = ["{td}/data/mnt/hidden/**", "{td}/data/mnt/blocksnap/.snapshots/**"]
+version: 1
+peer_uid: 4242
+roots:
+  data:
+    path: "{td}/data"
+  apps:
+    path: "{td}/apps"
+    projects: true
+  other:
+    path: "{td}/canned"
+fs:
+  allow_paths: ["{td}/data/**", "{td}/apps/**"]
+  block_paths: ["{td}/data/mnt/hidden/**", "{td}/data/mnt/blocksnap/.snapshots/**"]
 "#
         );
-        let policy = parse_policy_toml(&toml).expect("fixture policy is valid");
+        let policy = parse_policy(&yaml).expect("fixture policy is valid");
         let roots = match Roots::open(&policy) {
             Ok(r) => r,
             Err((name, e)) => {

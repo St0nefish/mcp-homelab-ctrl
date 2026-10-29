@@ -28,12 +28,12 @@ fn route_table() {
         // The server config and the inventory are checked after every pull,
         // not routed.
         (&["server.yaml", "inventory/nodes.yaml"], vec![]),
-        // Both names are the server config; neither is routed.
+        // Only `server.yaml` is the server config; none of these is routed.
         (&["server.yaml", "server.toml", "server.toml.bak"], vec![]),
         (&["server.yaml.bak", "other.toml"], vec![]),
         (&["nodes/charlie/policy.yaml"], vec![sync("charlie")]),
         (&["nodes/charlie/policy.toml"], vec![sync("charlie")]),
-        // A rename between the two names is one sync for the node.
+        // Any file under a node directory is one sync for the node.
         (
             &["nodes/charlie/policy.toml", "nodes/charlie/policy.yaml"],
             vec![sync("charlie")],
@@ -1443,88 +1443,45 @@ async fn the_webhook_routes_each_repository_and_refuses_the_rest() {
     );
     assert!(h.calls().is_empty());
 }
-
 // ---------------------------------------------------------------------------
-// YAML and the deprecated TOML names
+// Only the YAML names are read
 // ---------------------------------------------------------------------------
 
-/// Renaming a node's `policy.toml` to `policy.yaml` in one push is exactly
-/// one sync for that node, of the file now in the clone; the node's policy
-/// file is the YAML one when both exist.
+/// A node directory holding only a `policy.toml` has no policy: the
+/// reconcile reads `policy.yaml` alone, so the step fails with
+/// `no_policy_file` and the helper is never asked to sync.
 #[tokio::test]
-async fn a_policy_rename_between_toml_and_yaml_syncs_the_node_once() {
+async fn a_policy_toml_is_never_read_as_the_node_policy() {
     let repo = Repo::new();
     std::fs::remove_file(repo.origin.join("nodes/charlie/policy.yaml")).unwrap();
-    repo.write("nodes/charlie/policy.toml", "version = 1\n# toml\n");
-    repo.commit("deprecated name");
-    git(&repo.clone, &["pull", "-q", "--ff-only"]);
-    let yaml = "version: 1\n# yaml\n";
-    let h = helper_syncing_to(&file_digest(yaml.as_bytes()));
-    let p = propagator(&repo, &h, None);
-
-    std::fs::remove_file(repo.origin.join("nodes/charlie/policy.toml")).unwrap();
-    repo.write("nodes/charlie/policy.yaml", yaml);
-    repo.commit("rename");
-    let report = p.apply("d-1").await;
-
-    let s = step(&report.actions, "policy_sync", Some("charlie"));
-    assert_eq!(s.outcome, Outcome::Ok, "{s:?}");
-    assert_eq!(
-        s.digest.as_deref(),
-        Some(file_digest(yaml.as_bytes()).as_str())
-    );
-    assert_eq!(hosts_synced(&h), ["charlie-host"], "one sync");
-    assert_eq!(report.outcome, Outcome::Ok, "{report:#?}");
-
-    // Both present: the YAML file is the one synced.
-    repo.write("nodes/charlie/policy.toml", "version = 1\n# stale\n");
-    repo.commit("a leftover");
-    let again = p.apply("d-2").await;
-    let s = step(&again.actions, "policy_sync", Some("charlie"));
-    assert_eq!(
-        s.digest.as_deref(),
-        Some(file_digest(yaml.as_bytes()).as_str())
-    );
-}
-
-/// `server.toml` is read when no `server.yaml` exists, and replacing it by
-/// a `server.yaml` is a normal reload (not `absent`); with both, YAML wins.
-#[tokio::test]
-async fn the_server_config_moves_from_toml_to_yaml_as_a_reload() {
-    let repo = Repo::new();
-    std::fs::remove_file(repo.origin.join("server.yaml")).unwrap();
-    repo.write("server.toml", "[default]\nrequire_reason = true\n");
-    repo.commit("deprecated name");
+    repo.write("nodes/charlie/policy.toml", "version = 1\n");
+    repo.commit("a toml file");
     git(&repo.clone, &["pull", "-q", "--ff-only"]);
     let h = helper_syncing_to("sha256:x");
     let p = propagator(&repo, &h, None);
-    // Loaded from the clone's `server.toml` at construction? The propagator
-    // loads the YAML path, so the first apply picks the TOML file up.
+
+    let report = p.reconcile().await;
+
+    let s = step(&report.actions, "policy_sync", Some("charlie"));
+    assert_eq!(s.outcome, Outcome::Failed, "{s:?}");
+    assert_eq!(s.error.as_deref(), Some("no_policy_file"), "{s:?}");
+    assert!(hosts_synced(&h).is_empty());
+}
+
+/// A `server.toml` in the config clone is never read: with no `server.yaml`
+/// the policy stays at its defaults.
+#[tokio::test]
+async fn a_server_toml_is_never_read_as_the_server_config() {
+    let repo = Repo::new();
+    std::fs::remove_file(repo.origin.join("server.yaml")).unwrap();
+    repo.write("server.toml", "[default]\nrequire_reason = true\n");
+    repo.commit("a toml file");
+    let h = helper_syncing_to("sha256:x");
+    let p = propagator(&repo, &h, None);
+
     repo.write("notes/x.md", "x\n");
     repo.commit("changelog");
-    let report = p.apply("d-1").await;
-    assert_eq!(
-        step(&report.actions, "server_config", None).outcome,
-        Outcome::Ok,
-        "{report:#?}"
-    );
-    assert!(p.policy.current().for_op("file.read", None).require_reason);
+    let _ = p.apply("d-1").await;
 
-    std::fs::remove_file(repo.origin.join("server.toml")).unwrap();
-    repo.write("server.yaml", "default:\n  require_reason: false\n");
-    repo.commit("rename");
-    let report = p.apply("d-2").await;
-    assert_eq!(
-        step(&report.actions, "server_config", None).outcome,
-        Outcome::Ok,
-        "{report:#?}"
-    );
-    assert!(!p.policy.current().for_op("file.read", None).require_reason);
-
-    // Both present: YAML wins, and the stale TOML changes nothing.
-    repo.write("server.toml", "[default]\nrequire_reason = true\n");
-    repo.commit("a leftover");
-    let report = p.apply("d-3").await;
-    assert!(report.actions.iter().all(|s| s.action != "server_config"));
     assert!(!p.policy.current().for_op("file.read", None).require_reason);
 }

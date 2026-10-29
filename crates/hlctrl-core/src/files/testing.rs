@@ -21,7 +21,7 @@ use crate::types::ServiceMatch;
 /// The projects root's directory inside a [`fixture`]'s tempdir.
 pub const APPS: &str = "apps";
 
-/// The `docker_root` a [`canned_helper`] serves.
+/// The policy root a [`canned_helper`] serves.
 pub const CANNED_ROOT: &str = "/fast/docker/data";
 
 /// A helper runtime over `<tmp>/apps`, a `projects = true` root holding the
@@ -35,8 +35,8 @@ pub fn fixture(layout: impl FnOnce(&std::path::Path)) -> Option<RuntimeFixture> 
             std::fs::write(app.join("compose.yaml"), "services: {}\n").unwrap();
             layout(t);
         },
-        "[roots.apps]\npath = \"{root}/apps\"\nprojects = true\n\n\
-         [fs]\nallow_paths = [\"{root}/apps/**\"]\n",
+        "roots:\n  apps:\n    path: \"{root}/apps\"\n    projects: true\n\
+         fs:\n  allow_paths:\n    - \"{root}/apps/**\"\n",
     )
 }
 

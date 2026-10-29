@@ -13,7 +13,7 @@ catalogue, approval, reversibility) and `decisions/node-privileged-helper.md`
 [`decisions/homelab-ctrl-consolidation-plan.md`](decisions/homelab-ctrl-consolidation-plan.md).
 
 MCP tools — the primary surface; CLI parity is optional — to list, read, and edit
-files under each node's `docker_root`: compose files, `.env`, and config that
+files under each project's root on a node (a `projects = true` root of its policy): compose files, `.env`, and config that
 services expect to be managed by file edits (Traefik file provider, homepage).
 Docker secrets are writable by reference and never readable. Config files that
 mix settings with inline secrets are served **masked** instead of denied (§3.5).
@@ -22,13 +22,13 @@ mix settings with inline secrets are served **masked** instead of denied (§3.5)
 
 ## 1. Scope
 
-In scope: any file under a node's `docker_root` that the path guard admits.
+In scope: any file under the root a project lives in (a `projects = true` root of the node policy) that the path guard admits.
 
 Out of scope:
 
 - **Services whose files an external git-driven deploy overwrites.** An on-node
   edit to one is lost at the next deploy. Nothing detects or guards this.
-- Anything outside `docker_root`.
+- Anything outside the project's root.
 
 ---
 
@@ -37,9 +37,9 @@ Out of scope:
 - **Path guard.** Every path passes `PathGuard` (`operation-safety-architecture.md`
   §8) before a command is built: component-wise matching, `..` rejected, floor
   deny → config deny → allow-list → default deny, config narrows only.
-- **Allow-list:** `<docker_root>/**` for each node, from inventory, narrowed by the
-  node policy's `fs` mapping (`allow_paths`).
-- **Config deny list:** the node policy's `block_paths` (`/etc/hlctrl/policy.yaml`, read from the node's helper): operator-configured paths and globs under `docker_root`
+- **Allow-list:** the root the project lives in, as the helper reports it (a node can have
+  several), narrowed by the node policy's `fs` mapping (`allow_paths`).
+- **Config deny list:** the node policy's `block_paths` (`/etc/hlctrl/policy.yaml`, read from the node's helper): operator-configured paths and globs under the project's policy root
   that tools must not touch. Narrows only. Deny entries may glob inside a
   component (`/**/*.env`, `/**/.env.*`, `/**/*.sqlite*`), still matched one
   component at a time; allow entries match whole components only.
@@ -64,7 +64,7 @@ Out of scope:
 
 ### 3.1 Storage pattern
 
-Docker secrets live at a fixed per-service path under `docker_root`, are declared
+Docker secrets live at a fixed per-service path under the project's directory, are declared
 in compose under top-level `secrets:`, and reach the container at
 `/run/secrets/<name>`, consumed through `*_FILE` variables. `.env` holds ordinary
 configuration only.
@@ -514,7 +514,7 @@ provider can observe a partial file. This is accepted — the files are small, m
 changes take effect only after a compose operation, and the pre-write snapshot
 is the recovery path.
 
-**Privileges.** Files under `docker_root` are owned by container UIDs and root. The
+**Privileges.** Files under a project's root are owned by container UIDs and root. The
 helper runs as root and performs every read and write; the controller reaches it
 only as the `hlctrl` SSH account, whose sole command is `hlctrl-priv relay`.
 What the helper will touch is bounded by the node policy

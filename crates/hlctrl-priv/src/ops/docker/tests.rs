@@ -24,7 +24,7 @@ use crate::fsops::accounts::AccountDb;
 use crate::fsops::resolve::Roots;
 use crate::lock::{LockDirs, Locker};
 use crate::ops::{Runtime, RuntimePolicySource, register_all};
-use crate::policy::load::parse_policy_toml;
+use crate::policy::load::parse_policy;
 use crate::proto::ops::{Features, Platform};
 use crate::proto::stream::{STREAM_IN, StreamIn, data_notifications, end_notification};
 use crate::proto::wire::Request;
@@ -200,21 +200,20 @@ impl Fx {
         );
         fx("config.json", config_json(&r, "./data"));
 
-        let toml = format!(
+        let yaml = format!(
             r#"
-version = 1
-peer_uid = {uid}
-exec_into_privileged = {exec_into_privileged}
-
-[roots.apps]
-path = "{r}/apps"
-projects = true
-
-[fs]
-allow_paths = ["{r}/apps/**"]
+version: 1
+peer_uid: {uid}
+exec_into_privileged: {exec_into_privileged}
+roots:
+  apps:
+    path: "{r}/apps"
+    projects: true
+fs:
+  allow_paths: ["{r}/apps/**"]
 "#
         );
-        let policy = parse_policy_toml(&toml).unwrap();
+        let policy = parse_policy(&yaml).unwrap();
         let roots = match Roots::open(&policy) {
             Ok(r) => r,
             Err((name, e)) => {

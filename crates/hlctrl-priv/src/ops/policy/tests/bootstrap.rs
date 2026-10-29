@@ -16,7 +16,7 @@ fn boot_origin(fx: &Fx, policy: &str) -> String {
     for d in ["nodes/node1", "nodes/node2", "changelog"] {
         std::fs::create_dir_all(seed.join(d)).unwrap();
     }
-    std::fs::write(seed.join("nodes/node2/policy.toml"), GOOD).unwrap();
+    std::fs::write(seed.join("nodes/node2/policy.yaml"), GOOD).unwrap();
     std::fs::write(seed.join("changelog/entry.md"), "x").unwrap();
     boot_commit(fx, policy);
     format!("file://{}", fx.path("boot.git").display())
@@ -25,7 +25,7 @@ fn boot_origin(fx: &Fx, policy: &str) -> String {
 /// Commit `policy` as node1's file in the bootstrap origin.
 fn boot_commit(fx: &Fx, policy: &str) {
     let seed = fx.path("bootseed");
-    std::fs::write(seed.join("nodes/node1/policy.toml"), policy).unwrap();
+    std::fs::write(seed.join("nodes/node1/policy.yaml"), policy).unwrap();
     git(&seed, &["add", "."]);
     git(&seed, &["commit", "--quiet", "-m", "policy"]);
     git(
@@ -44,7 +44,7 @@ fn boot_dir(fx: &Fx) -> String {
 }
 
 fn boot_policy_path(fx: &Fx) -> String {
-    format!("{}/nodes/node1/policy.toml", boot_dir(fx))
+    format!("{}/nodes/node1/policy.yaml", boot_dir(fx))
 }
 
 /// A configuration that bootstraps `<tmp>/boot` from `url`.
@@ -66,7 +66,7 @@ fn a_missing_clone_is_cloned_shallow_and_sparse_then_synced() {
         0o755
     );
     assert!(dir.join(".git/shallow").exists(), "not shallow");
-    assert!(dir.join("nodes/node1/policy.toml").exists());
+    assert!(dir.join("nodes/node1/policy.yaml").exists());
     // Sparse: neither the other node nor the changelog is checked out.
     assert!(!dir.join("nodes/node2").exists());
     assert!(!dir.join("changelog").exists());
@@ -203,7 +203,7 @@ fn an_unusable_bootstrap_configuration_is_reported_only_when_a_clone_is_missing(
 
 #[test]
 fn the_bootstrap_environment_is_parsed_strictly() {
-    let policy = "/var/lib/hlctrl-config/nodes/node1/policy.toml";
+    let policy = "/var/lib/hlctrl-config/nodes/node1/policy.yaml";
     let url = OsStr::new("https://git.example.test/stonefish/homelab-ctrl-config.git");
     let parse = |dir: Option<&str>, url: &OsStr, policy: &str| {
         Bootstrap::from_env(dir.map(OsStr::new), Some(url), policy).unwrap()
@@ -217,14 +217,14 @@ fn the_bootstrap_environment_is_parsed_strictly() {
     assert_eq!(b.host.as_str(), "node1");
     assert_eq!(b.split(), ("/var/lib", "hlctrl-config"));
     // An override that agrees with the policy path.
-    let b = parse(Some("/srv/cfg"), url, "/srv/cfg/nodes/h.lan/policy.toml").unwrap();
+    let b = parse(Some("/srv/cfg"), url, "/srv/cfg/nodes/h.lan/policy.yaml").unwrap();
     assert_eq!((b.split(), b.host.as_str()), (("/srv", "cfg"), "h.lan"));
 
-    // A policy path that is not <dir>/nodes/<host>/policy.toml.
-    assert!(parse(None, url, "/etc/hlctrl/policy.toml").is_err());
+    // A policy path that is not <dir>/nodes/<host>/policy.yaml.
+    assert!(parse(None, url, "/etc/hlctrl/policy.yaml").is_err());
     assert!(parse(Some("/srv/cfg"), url, policy).is_err());
-    assert!(parse(None, url, "/var/lib/hlctrl-config/nodes/a/b/policy.toml").is_err());
-    assert!(parse(None, url, "/var/lib/hlctrl-config/nodes/.x/policy.toml").is_err());
+    assert!(parse(None, url, "/var/lib/hlctrl-config/nodes/a/b/policy.yaml").is_err());
+    assert!(parse(None, url, "/var/lib/hlctrl-config/nodes/.x/policy.yaml").is_err());
     // A directory that is not plain, absolute and normalized.
     for dir in [
         "", "/", "rel/dir", "/a/", "/a//b", "/a/../b", "/a b", "/a;b",
@@ -298,16 +298,14 @@ fn a_staging_clone_an_interrupted_bootstrap_left_is_finished() {
 }
 
 #[test]
-fn the_host_is_taken_from_either_policy_file_name() {
+fn the_host_is_taken_only_from_a_policy_yaml_name() {
     let url = OsStr::new("https://git.example.test/stonefish/homelab-ctrl-config.git");
-    for name in ["policy.yaml", "policy.toml"] {
-        let policy = format!("/var/lib/hlctrl-config/nodes/node1/{name}");
-        let b = Bootstrap::from_env(None, Some(url), &policy)
-            .unwrap()
-            .unwrap();
-        assert_eq!(b.host.as_str(), "node1", "{name}");
-    }
-    for bad in ["policy.yml", "node1.yaml", "policy.json"] {
+    let policy = "/var/lib/hlctrl-config/nodes/node1/policy.yaml";
+    let b = Bootstrap::from_env(None, Some(url), policy)
+        .unwrap()
+        .unwrap();
+    assert_eq!(b.host.as_str(), "node1");
+    for bad in ["policy.toml", "policy.yml", "node1.yaml", "policy.json"] {
         let policy = format!("/var/lib/hlctrl-config/nodes/node1/{bad}");
         assert!(
             Bootstrap::from_env(None, Some(url), &policy)
@@ -318,22 +316,43 @@ fn the_host_is_taken_from_either_policy_file_name() {
     }
 }
 
-/// A node configured with the `.yaml` name bootstraps from a repository
-/// that holds either file; the YAML one wins when both are there.
+/// A repository whose node directory holds only a `policy.toml` bootstraps
+/// the clone but refuses the sync: the `.toml` file is not read in place of
+/// the configured `policy.yaml`. Committing the YAML file repairs it.
 #[test]
-fn a_bootstrap_configured_for_yaml_takes_whichever_file_the_repository_holds() {
+fn a_bootstrap_from_a_repository_with_only_policy_toml_is_refused() {
     let Some(fx) = Fx::new() else { return };
     let url = boot_origin(&fx, GOOD);
-    let yaml_path = format!("{}/nodes/node1/policy.yaml", boot_dir(&fx));
-    let cfg = fx
-        .config_at(yaml_path.clone())
-        .with_bootstrap_env(Some(OsStr::new(&boot_dir(&fx))), Some(OsStr::new(&url)));
-    // Only policy.toml in the repository.
-    assert_eq!(sync(&cfg, UID).unwrap().digest, digest(GOOD));
-    // policy.yaml added beside it.
     let seed = fx.path("bootseed");
-    std::fs::write(seed.join("nodes/node1/policy.yaml"), GOOD_YAML).unwrap();
+    git(&seed, &["rm", "--quiet", "--", "nodes/node1/policy.yaml"]);
+    // `git rm` removes the directory it left empty.
+    std::fs::create_dir_all(seed.join("nodes/node1")).unwrap();
+    std::fs::write(seed.join("nodes/node1/policy.toml"), GOOD).unwrap();
+    git(&seed, &["add", "."]);
+    git(&seed, &["commit", "--quiet", "-m", "toml only"]);
+    git(
+        &seed,
+        &[
+            "push",
+            "--quiet",
+            fx.path("boot.git").to_str().unwrap(),
+            "HEAD:refs/heads/master",
+        ],
+    );
+    let cfg = boot_config(&fx, &url);
+    let e = sync(&cfg, UID).unwrap_err();
+    assert!(
+        matches!(&e, SyncError::Policy { path, source }
+            if *path == boot_policy_path(&fx)
+                && matches!(&**source, LoadError::PolicyFile { source: crate::fsops::FsOpError::NotFound { .. }, .. })),
+        "{e}"
+    );
+    assert!(fx.path("boot/.git").exists());
+    assert!(!fx.path("boot/nodes/node1/policy.yaml").exists());
     boot_commit(&fx, GOOD2);
-    assert_eq!(sync(&cfg, UID).unwrap().digest, digest(GOOD_YAML));
-    assert_eq!(std::fs::read_to_string(&yaml_path).unwrap(), GOOD_YAML);
+    assert_eq!(sync(&cfg, UID).unwrap().digest, digest(GOOD2));
+    assert_eq!(
+        std::fs::read_to_string(boot_policy_path(&fx)).unwrap(),
+        GOOD2
+    );
 }

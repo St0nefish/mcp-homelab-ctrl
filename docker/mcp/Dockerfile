@@ -134,6 +134,7 @@ COPY Cargo.toml Cargo.lock ./
 COPY .cargo/config.toml .cargo/config.toml
 COPY crates/hlctrl-priv/Cargo.toml    crates/hlctrl-priv/Cargo.toml
 COPY crates/hlctrl-core/Cargo.toml    crates/hlctrl-core/Cargo.toml
+COPY crates/hlctrl-validate/Cargo.toml crates/hlctrl-validate/Cargo.toml
 COPY crates/hlctrl-compose/Cargo.toml crates/hlctrl-compose/Cargo.toml
 COPY crates/hlctrl-cli/Cargo.toml     crates/hlctrl-cli/Cargo.toml
 COPY crates/hlctrl-mcp/Cargo.toml     crates/hlctrl-mcp/Cargo.toml
@@ -196,7 +197,7 @@ WORKDIR /build
 # stubbed out, so `cargo build` compiles all external crates without the real source.
 # The `gitea` registry in .cargo/config.toml is needed only to PARSE the manifests: path
 # deps build from the local path, so no registry network access or token is required.
-# hlctrl-mcp depends on hlctrl-core and hlctrl-compose; all other members are stubbed too
+# hlctrl-mcp depends on hlctrl-core (which uses hlctrl-validate) and hlctrl-compose; all other members are stubbed too
 # so the workspace resolver doesn't fail.
 COPY --from=manifests /m/ ./
 
@@ -206,6 +207,7 @@ COPY --from=manifests /m/ ./
 RUN mkdir -p \
         crates/hlctrl-priv/src \
         crates/hlctrl-core/src \
+        crates/hlctrl-validate/src \
         crates/hlctrl-compose/src \
         crates/hlctrl-cli/src \
         crates/hlctrl-mcp/src \
@@ -214,6 +216,7 @@ RUN mkdir -p \
     echo 'pub fn _stub() {}' > crates/hlctrl-priv/src/lib.rs && \
     echo 'fn main() {}' > crates/hlctrl-priv/src/main.rs && \
     echo 'pub fn _stub() {}' > crates/hlctrl-core/src/lib.rs && \
+    echo 'pub fn _stub() {}' > crates/hlctrl-validate/src/lib.rs && \
     echo 'pub fn _stub() {}' > crates/hlctrl-compose/src/lib.rs && \
     echo 'fn main() {}' > crates/hlctrl-cli/src/main.rs && \
     echo 'fn main() {}' > crates/hlctrl-mcp/src/main.rs && \
@@ -240,6 +243,7 @@ COPY crates/ crates/
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     touch crates/hlctrl-priv/src/lib.rs \
           crates/hlctrl-core/src/lib.rs \
+          crates/hlctrl-validate/src/lib.rs \
           crates/hlctrl-compose/src/lib.rs \
           crates/hlctrl-mcp/src/main.rs && \
     cargo build --release -p hlctrl-mcp && \

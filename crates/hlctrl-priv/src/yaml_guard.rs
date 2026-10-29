@@ -83,8 +83,8 @@ impl std::error::Error for KeyCheckError {
 }
 
 /// Refuse a YAML text with a duplicate key in any map. A typed parse lets the
-/// later entry replace the earlier one; this untyped pre-pass is the refusal
-/// TOML gives for free. Keys that differ only in scalar type (`true` and
+/// later entry replace the earlier one; this untyped pre-pass refuses it
+/// instead. Keys that differ only in scalar type (`true` and
 /// `"true"`, `123` and `"123"`, `null` and `"null"`) are the same key.
 ///
 /// # Errors

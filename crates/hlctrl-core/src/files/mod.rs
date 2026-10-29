@@ -1,5 +1,5 @@
 //! Service file management: guard-confined read and edit of the files under a
-//! node's `docker_root` — compose files, `.env`, and the config files services
+//! project directory in one of the node's policy roots — compose files, `.env`, and the config files services
 //! expect to be managed by file edits.
 //!
 //! The governing design is `docs/file-management-design.md`; the safety

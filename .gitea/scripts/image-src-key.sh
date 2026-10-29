@@ -25,6 +25,7 @@ shopt -s inherit_errexit
 IMAGE_INPUTS=(
   crates/hlctrl-mcp
   crates/hlctrl-core
+  crates/hlctrl-validate
   crates/hlctrl-compose
   crates/hlctrl-priv
   Cargo.toml

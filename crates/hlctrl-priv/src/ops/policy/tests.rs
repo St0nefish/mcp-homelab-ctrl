@@ -16,17 +16,15 @@ use crate::proto::ops::Platform;
 use crate::proto::stream::Sha256Hex;
 
 const GIT: &str = "/usr/bin/git";
-const NODE: &str = "config/nodes/node1/policy.toml";
-const GOOD: &str = "version = 1\npeer_uid = 990\n\n[roots.srv]\npath = \"/srv\"\nprojects = true\n\n[fs]\nallow_paths = [\"/srv/**\"]\n";
-const GOOD2: &str = "version = 1\npeer_uid = 990\n\n[roots.data]\npath = \"/srv\"\nprojects = true\n\n[fs]\nallow_paths = [\"/srv/**\"]\n";
-const BAD: &str = "version = 1\npeer_uid = 0\n";
-/// [`GOOD2`] in YAML.
-const GOOD_YAML: &str = "version: 1\npeer_uid: 990\nroots:\n  data:\n    path: /srv\n    projects: true\nfs:\n  allow_paths:\n    - \"/srv/**\"\n";
-/// The node's YAML file, beside [`NODE`].
-const NODE_YAML: &str = "config/nodes/node1/policy.yaml";
+const NODE: &str = "config/nodes/node1/policy.yaml";
+const GOOD: &str = "version: 1\npeer_uid: 990\nroots:\n  srv:\n    path: /srv\n    projects: true\nfs:\n  allow_paths:\n    - \"/srv/**\"\n";
+const GOOD2: &str = "version: 1\npeer_uid: 990\nroots:\n  data:\n    path: /srv\n    projects: true\nfs:\n  allow_paths:\n    - \"/srv/**\"\n";
+const BAD: &str = "version: 1\npeer_uid: 0\n";
+/// A `policy.toml` beside [`NODE`], which nothing reads.
+const NODE_TOML: &str = "config/nodes/node1/policy.toml";
 /// Valid, but for another controller account.
 const FOREIGN: &str =
-    "version = 1\npeer_uid = 991\n\n[roots.srv]\npath = \"/srv\"\nprojects = true\n";
+    "version: 1\npeer_uid: 991\nroots:\n  srv:\n    path: /srv\n    projects: true\n";
 /// The `peer_uid` the connection's policy names.
 const UID: u32 = 990;
 
@@ -484,7 +482,7 @@ fn credentials_owned_by_another_uid_are_refused() {
 #[test]
 fn a_policy_outside_a_work_tree_is_refused() {
     let Some(fx) = Fx::new() else { return };
-    let plain = fx.path("plain/policy.toml");
+    let plain = fx.path("plain/policy.yaml");
     std::fs::create_dir_all(plain.parent().unwrap()).unwrap();
     std::fs::write(&plain, GOOD).unwrap();
     let e = sync(&fx.config_at(plain.to_str().unwrap().to_string()), UID).unwrap_err();
@@ -494,7 +492,7 @@ fn a_policy_outside_a_work_tree_is_refused() {
     assert_eq!(h.data["feature"], "config_clone");
     // A relative path is no clone either.
     assert!(matches!(
-        find_clone("relative/policy.toml"),
+        find_clone("relative/policy.yaml"),
         Err(SyncError::NotAClone { .. })
     ));
 }
@@ -808,8 +806,8 @@ fn the_blob_and_the_reset_name_the_pinned_commit() {
             "--"
         ]
     );
-    let blob = FetchedBlob::for_policy(&oid, "/state/config/p.toml", "/state").unwrap();
-    assert_eq!(blob.0, format!("{oid}:config/p.toml"));
+    let blob = FetchedBlob::for_policy(&oid, "/state/config/p.yaml", "/state").unwrap();
+    assert_eq!(blob.0, format!("{oid}:config/p.yaml"));
 }
 
 #[test]
@@ -879,7 +877,7 @@ fn git_never_rewrites_the_credentials_file() {
 }
 
 // ---------------------------------------------------------------------------
-// policy.yaml and policy.toml
+// The configured file only
 // ---------------------------------------------------------------------------
 
 impl Fx {
@@ -904,91 +902,84 @@ impl Fx {
     fn clone_file(&self, rel: &str) -> PathBuf {
         self.path(&format!("clone/{rel}"))
     }
-
-    /// The node configured with the `.yaml` name.
-    fn yaml_config(&self) -> SyncConfig {
-        self.config_at(self.clone_file(NODE_YAML).to_str().unwrap().to_string())
-    }
 }
 
-/// The migration itself: the work tree holds `policy.toml`, the fetched
-/// commit replaces it with `policy.yaml`. Whichever name the node is
-/// configured with, the YAML file is validated, checked out and read back,
-/// and the TOML one is gone.
+/// A `policy.toml` committed beside the configured `policy.yaml` is never
+/// read: the sync validates and reads back the YAML file only.
 #[test]
-fn a_commit_that_replaces_policy_toml_with_policy_yaml_syncs_to_the_yaml() {
-    for yaml_configured in [false, true] {
-        let Some(fx) = Fx::new() else { return };
-        let cfg = if yaml_configured {
-            fx.yaml_config()
-        } else {
-            fx.config()
-        };
-        assert_eq!(sync(&cfg, UID).unwrap().digest, digest(GOOD));
-        fx.commit_files(&[(NODE_YAML, Some(GOOD_YAML)), (NODE, None)]);
-        assert_eq!(sync(&cfg, UID).unwrap().digest, digest(GOOD_YAML));
-        assert!(!fx.clone_file(NODE).exists());
-        let loaded = check(&cfg.load, cfg.check).unwrap();
-        assert_eq!(loaded.path, fx.clone_file(NODE_YAML).to_str().unwrap());
-        assert_eq!(loaded.digest, digest(GOOD_YAML));
-    }
-}
-
-/// A commit that adds `policy.yaml` and keeps `policy.toml`: the YAML file
-/// wins, and a broken TOML file beside it is never read.
-#[test]
-fn a_policy_yaml_beside_policy_toml_in_the_commit_wins() {
+fn a_policy_toml_beside_the_configured_yaml_is_never_read() {
     let Some(fx) = Fx::new() else { return };
-    fx.commit_files(&[(NODE_YAML, Some(GOOD_YAML)), (NODE, Some("not toml ["))]);
-    assert_eq!(sync(&fx.config(), UID).unwrap().digest, digest(GOOD_YAML));
+    let cfg = fx.config();
+    fx.commit_files(&[(NODE, Some(GOOD2)), (NODE_TOML, Some("not a policy ["))]);
+    assert_eq!(sync(&cfg, UID).unwrap().digest, digest(GOOD2));
+    let loaded = check(&cfg.load, cfg.check).unwrap();
+    assert_eq!(loaded.path, fx.policy_path());
+    assert_eq!(loaded.digest, digest(GOOD2));
     assert_eq!(
-        std::fs::read_to_string(fx.clone_file(NODE)).unwrap(),
-        "not toml ["
+        std::fs::read_to_string(fx.clone_file(NODE_TOML)).unwrap(),
+        "not a policy ["
     );
 }
 
-/// The reverse: the work tree holds `policy.yaml`, the fetched commit goes
-/// back to `policy.toml` only. The TOML file is validated and read back; the
-/// YAML one is removed by the checkout and does not linger as the loaded
-/// file.
+/// A commit that replaces `policy.yaml` with a `policy.toml` holding a valid
+/// policy is refused as missing the policy file: the `.toml` file is not
+/// read in its place, and the live file stays.
 #[test]
-fn a_commit_that_goes_back_to_policy_toml_syncs_to_the_toml() {
+fn a_commit_with_only_a_policy_toml_is_refused() {
     let Some(fx) = Fx::new() else { return };
-    let cfg = fx.yaml_config();
-    fx.commit_files(&[(NODE_YAML, Some(GOOD_YAML)), (NODE, None)]);
-    assert_eq!(sync(&cfg, UID).unwrap().digest, digest(GOOD_YAML));
-    fx.commit_files(&[(NODE, Some(GOOD)), (NODE_YAML, None)]);
-    assert_eq!(sync(&cfg, UID).unwrap().digest, digest(GOOD));
-    assert!(!fx.clone_file(NODE_YAML).exists());
-    assert_eq!(
-        check(&cfg.load, cfg.check).unwrap().path,
-        fx.clone_file(NODE).to_str().unwrap()
-    );
-}
-
-/// A refused `policy.yaml` in the commit is refused even with a good
-/// `policy.toml` beside it, and the live file stays.
-#[test]
-fn a_refused_policy_yaml_is_not_passed_over_for_the_toml() {
-    let Some(fx) = Fx::new() else { return };
-    fx.commit_files(&[
-        (NODE_YAML, Some("version: 1\npeer_uid: &u 990\n")),
-        (NODE, Some(GOOD2)),
-    ]);
+    let installed = commit_id(&fx.path("clone"), "HEAD");
+    fx.commit_files(&[(NODE_TOML, Some(GOOD2)), (NODE, None)]);
     let e = sync(&fx.config(), UID).unwrap_err();
     assert!(
         matches!(&e, SyncError::Policy { path, source }
-            if path.ends_with(NODE_YAML) && matches!(**source, LoadError::Anchor { .. })),
+            if path.ends_with(NODE)
+                && matches!(&**source, LoadError::PolicyFile { source: crate::fsops::FsOpError::NotFound { .. }, .. })),
+        "{e}"
+    );
+    assert_eq!(fx.on_disk(), GOOD);
+    assert_eq!(commit_id(&fx.path("clone"), "HEAD"), installed);
+    assert!(!fx.clone_file(NODE_TOML).exists());
+}
+
+/// A node configured with a `.toml` policy path is refused before the work
+/// tree is touched, even when the commit holds a valid policy at that path.
+#[test]
+fn a_toml_policy_path_is_refused_by_sync() {
+    let Some(fx) = Fx::new() else { return };
+    let installed = commit_id(&fx.path("clone"), "HEAD");
+    fx.commit_files(&[(NODE_TOML, Some(GOOD2))]);
+    let toml_path = fx.clone_file(NODE_TOML).to_str().unwrap().to_string();
+    let e = sync(&fx.config_at(toml_path.clone()), UID).unwrap_err();
+    assert!(
+        matches!(&e, SyncError::Policy { path, source }
+            if *path == toml_path
+                && **source == LoadError::NotYaml { path: toml_path.clone() }),
+        "{e}"
+    );
+    assert_eq!(HelperError::from(e).data["reason"], "policy");
+    assert_eq!(commit_id(&fx.path("clone"), "HEAD"), installed);
+    assert!(!fx.clone_file(NODE_TOML).exists());
+}
+
+/// A refused `policy.yaml` in the commit leaves the live file as it was, and
+/// so does a symlink or a directory at its name.
+#[test]
+fn a_refused_policy_file_in_the_commit_leaves_the_live_one() {
+    let Some(fx) = Fx::new() else { return };
+    fx.commit_files(&[(NODE, Some("version: 1\npeer_uid: &u 990\n"))]);
+    let e = sync(&fx.config(), UID).unwrap_err();
+    assert!(
+        matches!(&e, SyncError::Policy { path, source }
+            if path.ends_with(NODE) && matches!(**source, LoadError::Anchor { .. })),
         "{e}"
     );
     assert_eq!(HelperError::from(e).data["reason"], "policy");
     assert_eq!(fx.on_disk(), GOOD);
-    assert!(!fx.clone_file(NODE_YAML).exists());
 
-    // A symlink, or a directory, at the YAML name is refused too.
     let seed = fx.path("seed");
-    git(&seed, &["rm", "--quiet", "--", NODE_YAML]);
-    std::os::unix::fs::symlink("policy.toml", seed.join(NODE_YAML)).unwrap();
+    std::fs::write(seed.join("config/nodes/node1/real.yaml"), GOOD2).unwrap();
+    git(&seed, &["rm", "--quiet", "--", NODE]);
+    std::os::unix::fs::symlink("real.yaml", seed.join(NODE)).unwrap();
     fx.commit_files(&[]);
     let e = sync(&fx.config(), UID).unwrap_err();
     assert!(
@@ -996,9 +987,9 @@ fn a_refused_policy_yaml_is_not_passed_over_for_the_toml() {
             if matches!(&**source, LoadError::PolicyFile { source: crate::fsops::FsOpError::Symlink, .. })),
         "{e}"
     );
-    std::fs::remove_file(seed.join(NODE_YAML)).unwrap();
-    std::fs::create_dir(seed.join(NODE_YAML)).unwrap();
-    std::fs::write(seed.join(NODE_YAML).join("x"), "x").unwrap();
+    std::fs::remove_file(seed.join(NODE)).unwrap();
+    std::fs::create_dir(seed.join(NODE)).unwrap();
+    std::fs::write(seed.join(NODE).join("x"), "x").unwrap();
     fx.commit_files(&[]);
     let e = sync(&fx.config(), UID).unwrap_err();
     assert!(
@@ -1009,7 +1000,7 @@ fn a_refused_policy_yaml_is_not_passed_over_for_the_toml() {
     assert_eq!(fx.on_disk(), GOOD);
 }
 
-/// A commit with neither file is refused and the live file stays.
+/// A commit without the policy file is refused and the live file stays.
 #[test]
 fn a_commit_without_a_policy_file_is_refused() {
     let Some(fx) = Fx::new() else { return };
@@ -1018,35 +1009,15 @@ fn a_commit_without_a_policy_file_is_refused() {
     let e = sync(&fx.config(), UID).unwrap_err();
     assert!(
         matches!(&e, SyncError::Policy { path, source }
-            if path.ends_with(NODE_YAML)
+            if path.ends_with(NODE)
                 && matches!(&**source, LoadError::PolicyFile { source: crate::fsops::FsOpError::NotFound { .. }, .. })),
         "{e}"
     );
     assert_eq!(fx.on_disk(), GOOD);
 }
 
-/// An untracked `policy.yaml` in the work tree survives the checkout of a
-/// commit that holds only `policy.toml` and would be the file loaded: the
-/// read-back names it, the sync fails and the clone is reset.
 #[test]
-fn an_untracked_policy_yaml_shadowing_the_synced_toml_is_rolled_back() {
-    let Some(fx) = Fx::new() else { return };
-    let installed = commit_id(&fx.path("clone"), "HEAD");
-    std::fs::write(fx.clone_file(NODE_YAML), GOOD_YAML).unwrap();
-    chmod(&fx.clone_file(NODE_YAML), 0o644);
-    fx.commit(GOOD2);
-    let e = sync(&fx.config(), UID).unwrap_err();
-    assert!(
-        matches!(&e, SyncError::CheckoutDiffers { path, found_path: Some(found), .. }
-            if path.ends_with(NODE) && found.ends_with(NODE_YAML)),
-        "{e}"
-    );
-    assert_eq!(fx.on_disk(), GOOD);
-    assert_eq!(commit_id(&fx.path("clone"), "HEAD"), installed);
-}
-
-#[test]
-fn candidate_paths_are_made_relative_to_the_clone() {
+fn policy_paths_are_made_relative_to_the_clone() {
     assert_eq!(
         relative_to("/state/nodes/n/policy.yaml", "/state"),
         Some("nodes/n/policy.yaml")

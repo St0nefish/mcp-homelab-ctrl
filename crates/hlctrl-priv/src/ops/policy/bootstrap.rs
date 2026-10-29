@@ -5,8 +5,7 @@
 //! [`CONFIG_URL_ENV`], the directory is [`CONFIG_DIR_ENV`] (default
 //! [`DEFAULT_CONFIG_DIR`]), and the node's directory in the repository is
 //! taken from the configured policy path, which must be
-//! `<dir>/nodes/<host>/policy.yaml` (or `policy.toml`: both name the same
-//! pair of files); the machine's own hostname is not used.
+//! `<dir>/nodes/<host>/policy.yaml`; the machine's own hostname is not used.
 //! Both variables come from the unit's environment, which only root writes.
 //!
 //! The clone has the shape the Ansible role produces: shallow
@@ -207,14 +206,9 @@ impl Bootstrap {
         let host = policy_path
             .strip_prefix(&dir)
             .and_then(|rest| rest.strip_prefix("/nodes/"))
-            .and_then(|rest| {
-                rest.strip_suffix("/policy.yaml")
-                    .or_else(|| rest.strip_suffix("/policy.toml"))
-            })
+            .and_then(|rest| rest.strip_suffix("/policy.yaml"))
             .ok_or_else(|| {
-                format!(
-                    "the policy path {policy_path} is not {dir}/nodes/<host>/policy.yaml (or policy.toml)"
-                )
+                format!("the policy path {policy_path} is not {dir}/nodes/<host>/policy.yaml")
             })?;
         let host = NodeName::parse(host)
             .map_err(|why| format!("the node name {host:?} in the policy path {why}"))?;

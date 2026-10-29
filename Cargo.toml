@@ -3,6 +3,7 @@ resolver = "2"
 # hlctrl-deploy is archived (see archive/hlctrl-deploy/ARCHIVED.md): not built, tested or released.
 exclude = ["archive/hlctrl-deploy"]
 members = [
+    "crates/hlctrl-validate",
     "crates/hlctrl-priv",
     "crates/hlctrl-core",
     "crates/hlctrl-cli",
@@ -27,6 +28,7 @@ repository = "https://github.com/St0nefish/mcp-homelab-ctrl"
 # protocol library only.
 hlctrl-priv         = { path = "crates/hlctrl-priv",    version = "0.3.21", registry = "gitea", default-features = false }
 hlctrl-core         = { path = "crates/hlctrl-core",    version = "0.3.21", registry = "gitea" }
+hlctrl-validate     = { path = "crates/hlctrl-validate", version = "0.3.21", registry = "gitea" }
 hlctrl-compose      = { path = "crates/hlctrl-compose", version = "0.3.21", registry = "gitea" }
 hlctrl-tui          = { path = "crates/hlctrl-tui",     version = "0.3.21", registry = "gitea" }
 hlctrl-test-harness = { path = "crates/hlctrl-test-harness" }
@@ -54,10 +56,8 @@ rustix       = { version = "1", features = ["event", "fs", "net", "process", "st
 libc         = "0.2"
 proptest     = "1"
 shlex        = "1.3"
-# Unified diffs for file-edit responses, and TOML parsing for config-file
-# validation (YAML and JSON are covered by serde_yaml_ng / serde_json).
+# Unified diffs for file-edit responses.
 similar      = "2"
-toml         = "0.8"
 # Secret plaintext held in the MCP server's memory only long enough to stream
 # it to a node: zeroized on drop, never serialized, redacted in Debug.
 zeroize      = { version = "1", features = ["derive"] }
