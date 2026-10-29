@@ -272,6 +272,7 @@ pub async fn run(
                     subject: &out.dataset,
                 },
                 req.reason,
+                hlctrl_core::changelog::EntryMode::Write,
             )
             .await;
             if req.json {

@@ -341,6 +341,32 @@ async fn land_entry(
 // log_change
 // ---------------------------------------------------------------------------
 
+/// Whether a tool's change is written to the changelog: a tool's
+/// `changelog: false` (`--no-changelog` on the CLI) suppresses the entry for
+/// one call, for a change too small to record (a comment, a doc line) or one
+/// the caller records itself in a single summary entry. The `reason` is still
+/// required where the policy requires it, and still names the lock holder and
+/// the audit record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EntryMode {
+    /// Write an entry when a reason was given.
+    #[default]
+    Write,
+    /// Write no entry; the outcome is `{"logged": false, "reason": "suppressed"}`.
+    Suppress,
+}
+
+impl EntryMode {
+    /// The mode a tool's `changelog` flag asks for.
+    pub fn from_flag(changelog: bool) -> Self {
+        if changelog {
+            Self::Write
+        } else {
+            Self::Suppress
+        }
+    }
+}
+
 /// What [`log_change`] records: named fields, because four adjacent string
 /// arguments are easy to swap without the compiler noticing.
 #[derive(Debug, Clone, Copy)]
@@ -361,9 +387,10 @@ pub struct ChangeRecord<'a> {
 /// changelog under the `area` and `op` tags, when a reason was given: the
 /// entry both ingress paths write for a tool's `reason`.
 ///
-/// Returns `{"logged": true, "file"}`; `{"logged": false, "reason": "no
-/// reason"}` for a missing or blank reason; `{"logged": false, "error"}` when
-/// the entry could not be written. **Never fails the change it records**: the
+/// Returns `{"logged": true, "file"}`; `{"logged": false, "reason":
+/// "suppressed"}` when `mode` is [`EntryMode::Suppress`]; `{"logged": false,
+/// "reason": "no reason"}` for a missing or blank reason; `{"logged": false,
+/// "error"}` when the entry could not be written. **Never fails the change it records**: the
 /// change already happened, and reporting a failure would invite a retry that
 /// changes twice.
 ///
@@ -377,6 +404,7 @@ pub async fn log_change(
     guard: &tokio::sync::RwLock<()>,
     change: ChangeRecord<'_>,
     reason: Option<&str>,
+    mode: EntryMode,
 ) -> serde_json::Value {
     let ChangeRecord {
         area,
@@ -389,6 +417,7 @@ pub async fn log_change(
         git,
         guard,
         reason,
+        mode,
         node,
         [area, op],
         Some(format!("`{subject}`")),
@@ -411,23 +440,32 @@ pub async fn log_compose(
     node: &str,
     op: &str,
     reason: Option<&str>,
+    mode: EntryMode,
 ) -> serde_json::Value {
-    record_reason(cfg, git, guard, reason, node, ["docker", op], None).await
+    record_reason(cfg, git, guard, reason, mode, node, ["docker", op], None).await
 }
 
 /// The entry both [`log_change`] and [`log_compose`] write: `reason` as the
-/// summary, one node, the given tags.
+/// summary, one node, the given tags. Nothing under [`EntryMode::Suppress`].
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the two entry points pass their parts through unchanged"
+)]
 async fn record_reason(
     cfg: &Config,
     git: &GitRepo,
     guard: &tokio::sync::RwLock<()>,
     reason: Option<&str>,
+    mode: EntryMode,
     node: &str,
     tags: [&str; 2],
     body: Option<String>,
 ) -> serde_json::Value {
     use serde_json::json;
 
+    if mode == EntryMode::Suppress {
+        return json!({"logged": false, "reason": "suppressed"});
+    }
     let Some(reason) = reason.filter(|r| !r.trim().is_empty()) else {
         return json!({"logged": false, "reason": "no reason"});
     };
@@ -729,14 +767,22 @@ mod tests {
         let git = GitRepo::new(&cfg.state_root);
         let guard = tokio::sync::RwLock::new(());
         for reason in [None, Some(""), Some("  \n")] {
-            let v = log_change(&cfg, &git, &guard, EDIT_RECORD, reason).await;
+            let v = log_change(&cfg, &git, &guard, EDIT_RECORD, reason, EntryMode::Write).await;
             assert_eq!(
                 v,
                 serde_json::json!({"logged": false, "reason": "no reason"})
             );
         }
         // A reason with nowhere to record it is reported, never an error.
-        let v = log_change(&cfg, &git, &guard, EDIT_RECORD, Some("why")).await;
+        let v = log_change(
+            &cfg,
+            &git,
+            &guard,
+            EDIT_RECORD,
+            Some("why"),
+            EntryMode::Write,
+        )
+        .await;
         assert_eq!(v["logged"], false);
         assert!(v.get("error").is_some(), "{v}");
     }
@@ -747,15 +793,73 @@ mod tests {
         let git = GitRepo::new(&cfg.state_root);
         let guard = tokio::sync::RwLock::new(());
         for reason in [None, Some(""), Some("  \n")] {
-            let v = log_compose(&cfg, &git, &guard, "charlie", "pull", reason).await;
+            let v = log_compose(
+                &cfg,
+                &git,
+                &guard,
+                "charlie",
+                "pull",
+                reason,
+                EntryMode::Write,
+            )
+            .await;
             assert_eq!(
                 v,
                 serde_json::json!({"logged": false, "reason": "no reason"})
             );
         }
-        let v = log_compose(&cfg, &git, &guard, "charlie", "pull", Some("why")).await;
+        let v = log_compose(
+            &cfg,
+            &git,
+            &guard,
+            "charlie",
+            "pull",
+            Some("why"),
+            EntryMode::Write,
+        )
+        .await;
         assert_eq!(v["logged"], false);
         assert!(v.get("error").is_some(), "{v}");
+    }
+
+    /// A suppressed entry is never attempted, with or without a reason, and
+    /// says so; nothing lands in the repository.
+    #[tokio::test]
+    async fn a_suppressed_entry_writes_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (bare, work) = setup_git_repo(&tmp);
+        let cfg = Config::with_state_root(&work);
+        std::fs::create_dir_all(cfg.inventory_path().parent().unwrap()).unwrap();
+        std::fs::write(cfg.inventory_path(), INV_YAML).unwrap();
+        let git = GitRepo::new(&work);
+        let guard = tokio::sync::RwLock::new(());
+        let head = || {
+            std::process::Command::new("git")
+                .args(["--git-dir", bare.to_str().unwrap(), "rev-parse", "HEAD"])
+                .output()
+                .unwrap()
+                .stdout
+        };
+        let before = head();
+        let want = serde_json::json!({"logged": false, "reason": "suppressed"});
+        for reason in [None, Some("comment typo")] {
+            let v = log_change(&cfg, &git, &guard, EDIT_RECORD, reason, EntryMode::Suppress).await;
+            assert_eq!(v, want);
+            let v = log_compose(
+                &cfg,
+                &git,
+                &guard,
+                "charlie",
+                "up",
+                reason,
+                EntryMode::Suppress,
+            )
+            .await;
+            assert_eq!(v, want);
+        }
+        assert_eq!(head(), before, "nothing pushed");
+        assert_eq!(EntryMode::from_flag(false), EntryMode::Suppress);
+        assert_eq!(EntryMode::from_flag(true), EntryMode::Write);
     }
 
     // ── Inventory fixture ────────────────────────────────────────────────────
@@ -1362,7 +1466,16 @@ nodes:
         let git = GitRepo::new(&work);
         let guard = tokio::sync::RwLock::new(());
 
-        let v = log_compose(&cfg, &git, &guard, "charlie", "rmi", Some("drop old images")).await;
+        let v = log_compose(
+            &cfg,
+            &git,
+            &guard,
+            "charlie",
+            "rmi",
+            Some("drop old images"),
+            EntryMode::Write,
+        )
+        .await;
         assert_eq!(v["logged"], true, "{v}");
         let file = v["file"].as_str().expect("file");
         let parsed = frontmatter::parse(&read_landed(&bare, file)).expect("should parse");

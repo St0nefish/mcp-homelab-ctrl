@@ -111,6 +111,18 @@ tool and disagree resolve to `required`) and a description-overrides key
   Deployments can override it (§Description overrides).
 - **The `node` parameter** of the service-targeting tools disambiguates a
   service that exists on more than one node; it is needed only then.
+- **`changelog` (opt-out of the automatic entry).** The file tools that change
+  something (`homelab_file_edit`, `homelab_file_write`, `homelab_file_attrs`,
+  `homelab_file_remove`, `homelab_file_rename`, `homelab_secret_set`) and the
+  compose tools (`homelab_compose`, `homelab_compose_remove`) take an optional
+  boolean `changelog`, default `true`. `false` writes no changelog entry for the
+  call, whatever its `reason`, and the response's `changelog` is
+  `{"logged": false, "reason": "suppressed"}`: for a change too small to record
+  (a comment, a doc line) or one the caller records itself, once, with
+  `homelab_changelog_add`. It changes nothing else: a `reason` the policy
+  requires (`up`, `down`) is still required (`reason_required`), and a given
+  `reason` still names the lock holder and the audit record. The CLI twin of
+  each takes `--no-changelog`.
 - **Return format:** structured JSON (MCP structured output). Shapes below are
   illustrative.
 - **Target resolution:** `service` is resolved across nodes via the same logic
@@ -731,8 +743,9 @@ its owner, group and mode.
   described above. `snapshot` is the
   pre-operation snapshot id, or `null` when the node's backend supports none.
   `changelog` is `{"logged": true, "file": "..."}`, `{"logged": false,
-  "error": "..."}`, or `{"logged": false, "reason": "no reason"}` when
-  `reason` was omitted/blank — the same shape `homelab_compose` uses.
+  "error": "..."}`, `{"logged": false, "reason": "no reason"}` when
+  `reason` was omitted/blank, or `{"logged": false, "reason": "suppressed"}`
+  under `changelog: false` (§Conventions) — the same shape `homelab_compose` uses.
 - **Redacted files.** `old` is matched against the **masked** text a read
   returned, never the real one, and the match is mapped back onto the file.
   Every masked value and every alias to one (`*a`, `<<: *a`) is protected:
@@ -1915,6 +1928,9 @@ helper locates the project's compose files and runs `docker compose`).
     `up` requires one by default; `pull` and `rebuild` do not) — when present
     and non-blank, auto-writes a changelog entry (below), whatever the
     operation.
+  - `changelog` (bool, optional, default `true`) — `false` writes no entry for
+    this call; `reason` is still required where the policy requires it
+    (§Conventions).
 - **Reason gate:** resolved through the policy engine (§Configuration) before
   the op ever runs; `reason_required` if missing and required.
 - **Progress:** when the request carries `_meta.progressToken`, the tool sends
@@ -2025,8 +2041,9 @@ helper locates the project's compose files and runs `docker compose`).
     render it for a terminal.
 
   `changelog` is one of: `{"logged": true, "file": "..."}` on a successful
-  auto-changelog write, `{"logged": false, "error": "..."}` if it failed, or
-  `{"logged": false, "reason": "no reason"}` when `reason` was omitted/blank.
+  auto-changelog write, `{"logged": false, "error": "..."}` if it failed,
+  `{"logged": false, "reason": "no reason"}` when `reason` was omitted/blank,
+  or `{"logged": false, "reason": "suppressed"}` under `changelog: false`.
   Apart from `containers` and `image_status`, the result has no `pulled`,
   `built`, `image_before`, `image_after`, or changelog `url` field — none of
   these exist in the implementation.
@@ -2107,6 +2124,7 @@ compose files and runs `docker compose`.
     `compose.up`'s); `compose.rm` and `compose.rmi` default to `false`. When
     present and non-blank, auto-writes a changelog entry on success, tagged
     `["docker", <operation>]`.
+  - `changelog` (bool, optional, default `true`) — as on `homelab_compose`.
 - Carries `_meta["anthropic/requiresUserInteraction"]: true` — see the
   Conventions section and DESIGN.md. Claude Code prompts for it on every
   call, in every permission mode, and no allow rule suppresses that.
@@ -2874,7 +2892,12 @@ subject), only after the change succeeded; the result carries it as
 `changelog`. Without it no entry is written (`changelog` is
 `{"logged": false, "reason": "no reason"}`), `dir-create` of a directory that
 already existed writes none (`changelog` is `null`), and a changelog failure
-never fails the change. The file commands and `dataset-destroy` also hold their
+never fails the change. The file commands that change something (`file-edit`,
+`file-write`, `file-attrs`, `file-remove`, `dir-create`, `dir-remove`,
+`file-rename`, `secret-set`) and `hlctrl compose` also take `--no-changelog`,
+the tools' `changelog: false`: no entry, `changelog` is `{"logged": false,
+"reason": "suppressed"}`, and `--reason` is still required where the policy
+requires it. The file commands and `dataset-destroy` also hold their
 lock under the reason. `docker-exec` requires `--reason` and always writes one.
 The read-only commands, `infra-issue-file` and `infra-issue-search` (Gitea
 only), `hlctrl changelog add`, `state`, `config` and `compose check` take

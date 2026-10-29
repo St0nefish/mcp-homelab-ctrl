@@ -405,6 +405,7 @@ pub async fn run_recorded_exec(
                         subject: &subject,
                     },
                     reason,
+                    crate::changelog::EntryMode::Write,
                 )
                 .await;
             }
@@ -422,6 +423,7 @@ pub async fn run_recorded_exec(
             subject: &subject,
         },
         reason,
+        crate::changelog::EntryMode::Write,
     )
     .await;
     Ok(exec_response_body(m, &out, changelog))

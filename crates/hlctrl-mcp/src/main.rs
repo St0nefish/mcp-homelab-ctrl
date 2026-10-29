@@ -362,8 +362,17 @@ impl HomelabServer {
         node: &str,
         path: &str,
         reason: &Option<String>,
+        changelog: bool,
     ) -> Value {
-        self.log_change("files", op, node, path, reason).await
+        self.log_change_as(
+            "files",
+            op,
+            node,
+            path,
+            reason,
+            hlctrl_core::changelog::EntryMode::from_flag(changelog),
+        )
+        .await
     }
 
     /// Record a change to `subject` (a file path, a dataset) in the changelog
@@ -377,6 +386,28 @@ impl HomelabServer {
         subject: &str,
         reason: &Option<String>,
     ) -> Value {
+        self.log_change_as(
+            area,
+            op,
+            node,
+            subject,
+            reason,
+            hlctrl_core::changelog::EntryMode::Write,
+        )
+        .await
+    }
+
+    /// [`log_change`](Self::log_change) under `mode`: a tool's
+    /// `changelog: false` suppresses the entry.
+    async fn log_change_as(
+        &self,
+        area: &str,
+        op: &str,
+        node: &str,
+        subject: &str,
+        reason: &Option<String>,
+        mode: hlctrl_core::changelog::EntryMode,
+    ) -> Value {
         hlctrl_core::changelog::log_change(
             &self.cfg,
             &self.state_git(),
@@ -388,6 +419,7 @@ impl HomelabServer {
                 subject,
             },
             reason.as_deref(),
+            mode,
         )
         .await
     }
@@ -662,6 +694,10 @@ struct LogsParams {
     since: Option<String>,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 fn default_tail() -> u32 {
     200
 }
@@ -828,6 +864,12 @@ struct FileEditParams {
     /// Why — recorded in the changelog when supplied.
     #[serde(default)]
     reason: Option<String>,
+    /// `false` writes no changelog entry for this call (the response's
+    /// `changelog` is `{"logged": false, "reason": "suppressed"}`); default
+    /// `true`. `reason` is still required where the policy requires one, and
+    /// still names the lock holder and the audit record.
+    #[serde(default = "default_true")]
+    changelog: bool,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -881,6 +923,12 @@ struct FileWriteParams {
     /// Why — recorded in the changelog when supplied.
     #[serde(default)]
     reason: Option<String>,
+    /// `false` writes no changelog entry for this call (the response's
+    /// `changelog` is `{"logged": false, "reason": "suppressed"}`); default
+    /// `true`. `reason` is still required where the policy requires one, and
+    /// still names the lock holder and the audit record.
+    #[serde(default = "default_true")]
+    changelog: bool,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -904,6 +952,12 @@ struct FileAttrsParams {
     /// Why — recorded in the changelog when supplied.
     #[serde(default)]
     reason: Option<String>,
+    /// `false` writes no changelog entry for this call (the response's
+    /// `changelog` is `{"logged": false, "reason": "suppressed"}`); default
+    /// `true`. `reason` is still required where the policy requires one, and
+    /// still names the lock holder and the audit record.
+    #[serde(default = "default_true")]
+    changelog: bool,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -946,6 +1000,12 @@ struct SecretSetParams {
     /// Why — recorded in the changelog when supplied. The value never is.
     #[serde(default)]
     reason: Option<String>,
+    /// `false` writes no changelog entry for this call (the response's
+    /// `changelog` is `{"logged": false, "reason": "suppressed"}`); default
+    /// `true`. `reason` is still required where the policy requires one, and
+    /// still names the lock holder and the audit record.
+    #[serde(default = "default_true")]
+    changelog: bool,
 }
 
 /// What is stored in place of a fetched secret value.
@@ -1072,6 +1132,12 @@ struct FileRemoveParams {
     /// Why — recorded in the changelog when supplied.
     #[serde(default)]
     reason: Option<String>,
+    /// `false` writes no changelog entry for this call (the response's
+    /// `changelog` is `{"logged": false, "reason": "suppressed"}`); default
+    /// `true`. `reason` is still required where the policy requires one, and
+    /// still names the lock holder and the audit record.
+    #[serde(default = "default_true")]
+    changelog: bool,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -1089,6 +1155,12 @@ struct FileRenameParams {
     /// Why — recorded in the changelog when supplied.
     #[serde(default)]
     reason: Option<String>,
+    /// `false` writes no changelog entry for this call (the response's
+    /// `changelog` is `{"logged": false, "reason": "suppressed"}`); default
+    /// `true`. `reason` is still required where the policy requires one, and
+    /// still names the lock holder and the audit record.
+    #[serde(default = "default_true")]
+    changelog: bool,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -1415,6 +1487,8 @@ struct ComposeParams {
     /// Limit the operation to these services of the project; empty is all.
     services: Vec<String>,
     reason: Option<String>,
+    /// Write the changelog entry (`changelog: false` suppresses it).
+    changelog: bool,
 }
 
 /// Parameters for the `homelab_compose` write tool.
@@ -1441,6 +1515,12 @@ struct ComposeLifecycleParams {
     /// operation, a reason is written as a changelog entry on success.
     #[serde(default)]
     reason: Option<String>,
+    /// `false` writes no changelog entry for this call (the response's
+    /// `changelog` is `{"logged": false, "reason": "suppressed"}`); default
+    /// `true`. `reason` is still required where the policy requires one, and
+    /// still names the lock holder and the audit record.
+    #[serde(default = "default_true")]
+    changelog: bool,
 }
 
 /// Parameters for the `homelab_compose_remove` write tool.
@@ -1464,6 +1544,12 @@ struct ComposeRemoveParams {
     /// Required for `down`.
     #[serde(default)]
     reason: Option<String>,
+    /// `false` writes no changelog entry for this call (the response's
+    /// `changelog` is `{"logged": false, "reason": "suppressed"}`); default
+    /// `true`. `reason` is still required where the policy requires one, and
+    /// still names the lock holder and the audit record.
+    #[serde(default = "default_true")]
+    changelog: bool,
 }
 
 /// The policy key for a compose operation, e.g. `compose.up`.
@@ -2143,7 +2229,13 @@ impl HomelabServer {
             Err(e) => return Json(ToolOutput::err(&e)),
         };
         let changelog = self
-            .log_file_change("file.edit", &resolved.node, &resolved.path, &p.reason)
+            .log_file_change(
+                "file.edit",
+                &resolved.node,
+                &resolved.path,
+                &p.reason,
+                p.changelog,
+            )
             .await;
         Json(ToolOutput::ok(change.to_edit_value(changelog)))
     }
@@ -2241,7 +2333,13 @@ impl HomelabServer {
             Err(e) => return Json(ToolOutput::err(&e)),
         };
         let changelog = self
-            .log_file_change("file.write", &resolved.node, &resolved.path, &p.reason)
+            .log_file_change(
+                "file.write",
+                &resolved.node,
+                &resolved.path,
+                &p.reason,
+                p.changelog,
+            )
             .await;
         Json(ToolOutput::ok(change.to_value(changelog)))
     }
@@ -2288,7 +2386,13 @@ impl HomelabServer {
         };
 
         let changelog = self
-            .log_file_change("file.attrs", &resolved.node, &resolved.path, &p.reason)
+            .log_file_change(
+                "file.attrs",
+                &resolved.node,
+                &resolved.path,
+                &p.reason,
+                p.changelog,
+            )
             .await;
         Json(ToolOutput::ok(change.to_value(changelog)))
     }
@@ -2408,6 +2512,7 @@ impl HomelabServer {
                 &written.result.node,
                 &written.changelog_subject(),
                 &p.reason,
+                p.changelog,
             )
             .await;
         Json(ToolOutput::ok(written.to_value(changelog)))
@@ -2502,7 +2607,13 @@ impl HomelabServer {
             Err(e) => return Json(ToolOutput::err(&e)),
         };
         let changelog = self
-            .log_file_change("file.remove", &resolved.node, &resolved.path, &p.reason)
+            .log_file_change(
+                "file.remove",
+                &resolved.node,
+                &resolved.path,
+                &p.reason,
+                p.changelog,
+            )
             .await;
         Json(ToolOutput::ok(change_json(
             &resolved.node,
@@ -2539,8 +2650,14 @@ impl HomelabServer {
         };
         // A directory that was already there changed nothing: no entry.
         let changelog = if created {
-            self.log_file_change("dir.create", &resolved.node, &resolved.path, &p.reason)
-                .await
+            self.log_file_change(
+                "dir.create",
+                &resolved.node,
+                &resolved.path,
+                &p.reason,
+                p.changelog,
+            )
+            .await
         } else {
             Value::Null
         };
@@ -2573,7 +2690,13 @@ impl HomelabServer {
             Err(e) => return Json(ToolOutput::err(&e)),
         };
         let changelog = self
-            .log_file_change("dir.remove", &resolved.node, &resolved.path, &p.reason)
+            .log_file_change(
+                "dir.remove",
+                &resolved.node,
+                &resolved.path,
+                &p.reason,
+                p.changelog,
+            )
             .await;
         Json(ToolOutput::ok(change_json(
             &resolved.node,
@@ -2634,7 +2757,7 @@ impl HomelabServer {
         };
         let subject = format!("{} -> {}", from.path, to.path);
         let changelog = self
-            .log_file_change("file.rename", &from.node, &subject, &p.reason)
+            .log_file_change("file.rename", &from.node, &subject, &p.reason, p.changelog)
             .await;
         Json(ToolOutput::ok(change_json(
             &from.node,
@@ -3126,6 +3249,7 @@ impl HomelabServer {
             operation: p.operation.as_operation(),
             services: p.services,
             reason: p.reason,
+            changelog: p.changelog,
         })
         .await
     }
@@ -3163,6 +3287,7 @@ impl HomelabServer {
             operation: p.operation.as_operation(),
             services: p.services,
             reason: p.reason,
+            changelog: p.changelog,
         })
         .await
     }
@@ -3347,6 +3472,7 @@ impl HomelabServer {
             &target_node,
             op_str,
             p.reason.as_deref(),
+            hlctrl_core::changelog::EntryMode::from_flag(p.changelog),
         )
         .await;
 
@@ -7057,6 +7183,7 @@ mod tests {
 
         let Json(out) = server
             .homelab_compose(Parameters(ComposeLifecycleParams {
+                changelog: true,
                 service: "web".to_string(),
                 node: None,
                 operation: ComposeLifecycleOperation::Start,
@@ -7097,6 +7224,7 @@ mod tests {
         let server = test_server(dir.path(), Arc::new(h));
         let Json(out) = server
             .homelab_compose(Parameters(ComposeLifecycleParams {
+                changelog: true,
                 service: "web".to_string(),
                 node: None,
                 operation: ComposeLifecycleOperation::Restart,
@@ -7174,6 +7302,7 @@ mod tests {
             let server = test_server(dir.path(), Arc::new(h));
             let Json(out) = server
                 .homelab_compose(Parameters(ComposeLifecycleParams {
+                    changelog: true,
                     service: "web".to_string(),
                     node: None,
                     operation: ComposeLifecycleOperation::Restart,
@@ -7211,6 +7340,7 @@ mod tests {
         reason: Option<&str>,
     ) -> Parameters<ComposeLifecycleParams> {
         Parameters(ComposeLifecycleParams {
+            changelog: true,
             service: "web".to_string(),
             node: None,
             operation,
@@ -7225,6 +7355,7 @@ mod tests {
         reason: Option<&str>,
     ) -> Parameters<ComposeRemoveParams> {
         Parameters(ComposeRemoveParams {
+            changelog: true,
             service: "web".to_string(),
             node: None,
             operation,
@@ -7437,6 +7568,7 @@ mod tests {
             );
             let Json(out) = server
                 .homelab_compose(Parameters(ComposeLifecycleParams {
+                    changelog: true,
                     service: "mcp".to_string(),
                     node: None,
                     operation: op,
@@ -7458,6 +7590,7 @@ mod tests {
         );
         let Json(out) = server
             .homelab_compose_remove(Parameters(ComposeRemoveParams {
+                changelog: true,
                 service: "mcp".to_string(),
                 node: None,
                 operation: ComposeRemoveOperation::Down,
@@ -7479,6 +7612,7 @@ mod tests {
             );
             let Json(out) = server
                 .homelab_compose_remove(Parameters(ComposeRemoveParams {
+                    changelog: true,
                     service: "mcp".to_string(),
                     node: None,
                     operation: op,
@@ -7501,6 +7635,7 @@ mod tests {
         );
         let Json(out) = server
             .homelab_compose(Parameters(ComposeLifecycleParams {
+                changelog: true,
                 service: "mcp".to_string(),
                 node: None,
                 operation: ComposeLifecycleOperation::Start,
@@ -7524,6 +7659,7 @@ mod tests {
             self_target_server(dir.path(), &["nodeA"], vec![compose_row("myapp", "web")]);
         let Json(out) = server
             .homelab_compose(Parameters(ComposeLifecycleParams {
+                changelog: true,
                 service: "web".to_string(),
                 node: None,
                 operation: ComposeLifecycleOperation::Start,
@@ -7548,6 +7684,7 @@ mod tests {
         );
         let Json(out) = server
             .homelab_compose(Parameters(ComposeLifecycleParams {
+                changelog: true,
                 service: "app".to_string(),
                 node: None,
                 operation: ComposeLifecycleOperation::Restart,
@@ -9072,6 +9209,7 @@ mod tests {
         let Json(out) = n
             .server
             .homelab_file_write(Parameters(FileWriteParams {
+                changelog: true,
                 service: "myapp".to_string(),
                 node: Some("charlie".to_string()),
                 path: "config.txt".to_string(),
@@ -9104,6 +9242,7 @@ mod tests {
         let Json(out) = n
             .server
             .homelab_file_write(Parameters(FileWriteParams {
+                changelog: true,
                 service: "myapp".to_string(),
                 node: Some("charlie".to_string()),
                 path: "new.txt".to_string(),
@@ -9132,6 +9271,7 @@ mod tests {
         let Json(out) = n
             .server
             .homelab_file_write(Parameters(FileWriteParams {
+                changelog: true,
                 service: "myapp".to_string(),
                 node: Some("charlie".to_string()),
                 path: "new.txt".to_string(),
@@ -9173,6 +9313,7 @@ mod tests {
         n.helper.on::<DockerPs, _>(|_| Ok(vec![]));
         let write = |service: &str| {
             Parameters(FileWriteParams {
+                changelog: true,
                 service: service.to_string(),
                 node: None,
                 path: "compose.yaml".to_string(),
@@ -9210,6 +9351,7 @@ mod tests {
         let Json(out) = n
             .server
             .homelab_file_edit(Parameters(FileEditParams {
+                changelog: true,
                 service: "myapp".to_string(),
                 node: Some("charlie".to_string()),
                 path: Some("compose.yaml".to_string()),
@@ -9252,6 +9394,7 @@ mod tests {
 
         let Json(out) = server
             .homelab_file_attrs(Parameters(FileAttrsParams {
+                changelog: true,
                 service: "myapp".to_string(),
                 node: None,
                 path: "compose.yaml".to_string(),
@@ -9294,6 +9437,7 @@ mod tests {
             let s = |v: Option<&str>| v.map(str::to_string);
             let Json(out) = server
                 .homelab_file_attrs(Parameters(FileAttrsParams {
+                    changelog: true,
                     service: "myapp".to_string(),
                     node: None,
                     path: "compose.yaml".to_string(),
@@ -9310,6 +9454,7 @@ mod tests {
 
             let Json(out) = server
                 .homelab_file_write(Parameters(FileWriteParams {
+                    changelog: true,
                     service: "myapp".to_string(),
                     node: None,
                     path: "x.yaml".to_string(),
@@ -9329,6 +9474,7 @@ mod tests {
 
             let Json(out) = server
                 .homelab_file_edit(Parameters(FileEditParams {
+                    changelog: true,
                     service: "myapp".to_string(),
                     node: None,
                     path: Some("x.yaml".to_string()),
@@ -9350,6 +9496,7 @@ mod tests {
             if mode.is_none() {
                 let Json(out) = server
                     .homelab_secret_set(Parameters(SecretSetParams {
+                        changelog: true,
                         service: "myapp".to_string(),
                         node: None,
                         name: "tok".to_string(),
@@ -9385,6 +9532,7 @@ mod tests {
         for (edits, content) in [(None, None), (Some(vec![]), Some("x".to_string()))] {
             let Json(out) = server
                 .homelab_file_edit(Parameters(FileEditParams {
+                    changelog: true,
                     service: "myapp".to_string(),
                     node: None,
                     path: Some("x.yaml".to_string()),
@@ -9537,6 +9685,7 @@ mod tests {
 
         let Json(out) = server
             .homelab_secret_set(Parameters(SecretSetParams {
+                changelog: true,
                 service: "myapp".to_string(),
                 node: Some("charlie".to_string()),
                 name: "db-password".to_string(),
@@ -9572,6 +9721,7 @@ mod tests {
 
         let Json(out) = server
             .homelab_secret_set(Parameters(SecretSetParams {
+                changelog: true,
                 service: "myapp".to_string(),
                 node: Some("charlie".to_string()),
                 name: "db-password".to_string(),
@@ -9776,6 +9926,7 @@ nodes:
 
         fn rm(path: &str, sha: Option<&str>) -> FileRemoveParams {
             FileRemoveParams {
+                changelog: true,
                 service: "myapp".into(),
                 node: Some("charlie".into()),
                 path: path.into(),
@@ -9794,6 +9945,7 @@ nodes:
 
         fn mv(from: &str, to: &str) -> FileRenameParams {
             FileRenameParams {
+                changelog: true,
                 service: "myapp".into(),
                 node: Some("charlie".into()),
                 from: from.into(),
@@ -9901,6 +10053,7 @@ nodes:
 
         fn mkdir(path: &str, mode: Option<&str>) -> FileWriteParams {
             FileWriteParams {
+                changelog: true,
                 service: "myapp".into(),
                 node: Some("charlie".into()),
                 path: path.into(),
@@ -11022,6 +11175,7 @@ nodes:
             let server = test_server(dir.path(), Arc::new(h.clone()));
             let Json(out) = server
                 .homelab_compose(Parameters(ComposeLifecycleParams {
+                    changelog: true,
                     service: "web".into(),
                     node: None,
                     operation: ComposeLifecycleOperation::Restart,
@@ -11054,6 +11208,7 @@ nodes:
             });
             let server = test_server(dir.path(), Arc::new(h.clone()));
             let call = |services: &[&str]| ComposeLifecycleParams {
+                changelog: true,
                 service: "web".into(),
                 node: None,
                 operation: ComposeLifecycleOperation::Stop,
@@ -11102,6 +11257,7 @@ nodes:
 
         fn params(name: &str, key: Option<&str>) -> SecretSetParams {
             SecretSetParams {
+                changelog: true,
                 service: "myapp".to_string(),
                 node: Some("charlie".to_string()),
                 name: name.to_string(),
@@ -11352,6 +11508,7 @@ nodes:
 
         fn edit_params(n: &FileNode, edits: &[(&str, &str)]) -> FileEditParams {
             FileEditParams {
+                changelog: true,
                 service: "myapp".into(),
                 node: Some("charlie".into()),
                 path: Some("config/configuration.yml".into()),
@@ -11726,6 +11883,7 @@ nodes:
             let Json(out) = n
                 .server
                 .homelab_file_write(Parameters(FileWriteParams {
+                    changelog: true,
                     service: "myapp".into(),
                     node: Some("charlie".into()),
                     path: "config/configuration.yml".into(),
@@ -11930,6 +12088,7 @@ nodes:
 
         fn restart(service: &str) -> Parameters<ComposeLifecycleParams> {
             Parameters(ComposeLifecycleParams {
+                changelog: true,
                 service: service.to_string(),
                 node: None,
                 operation: ComposeLifecycleOperation::Restart,
@@ -11985,6 +12144,30 @@ nodes:
             );
         }
 
+        /// `changelog: false` writes no entry and says so, whatever the
+        /// reason; a reason the policy requires (`up`) is still required
+        /// (#181).
+        #[tokio::test]
+        async fn changelog_false_suppresses_the_entry_but_not_the_reason_gate() {
+            let (_d, server, h) = server_with(vec![compose_row("jellyfin", "jellyfin")]);
+            let mut p = restart("jellyfin");
+            p.0.reason = Some("comment-only tweak".into());
+            p.0.changelog = false;
+            let Json(out) = server.homelab_compose(p).await;
+            assert_eq!(out.0["ok"], true, "{}", out.0);
+            assert_eq!(
+                out.0["changelog"],
+                json!({"logged": false, "reason": "suppressed"})
+            );
+
+            let mut p = restart("jellyfin");
+            p.0.operation = ComposeLifecycleOperation::Up;
+            p.0.changelog = false;
+            let Json(out) = server.homelab_compose(p).await;
+            assert_eq!(out.0["error"], "reason_required", "{}", out.0);
+            assert_eq!(h.calls_of(Method::ComposeRun).len(), 1);
+        }
+
         /// A client that sent a progress token is told the run started
         /// (#255), for homelab_compose and homelab_compose_remove alike; one
         /// that did not is sent nothing.
@@ -12005,6 +12188,7 @@ nodes:
             );
 
             let remove = Parameters(ComposeRemoveParams {
+                changelog: true,
                 service: "jellyfin".into(),
                 node: None,
                 operation: ComposeRemoveOperation::Rm,
@@ -12592,6 +12776,7 @@ nodes:
                 "target": {"kind": "path", "node": "charlie", "path": conf}}]});
             let mv = |from: &str, to: &str| {
                 Parameters(FileRenameParams {
+                    changelog: true,
                     service: "myapp".into(),
                     node: Some("charlie".into()),
                     from: from.into(),
@@ -12762,6 +12947,7 @@ nodes:
             services: &[&str],
         ) -> Parameters<ComposeLifecycleParams> {
             Parameters(ComposeLifecycleParams {
+                changelog: true,
                 service: service.into(),
                 node: None,
                 operation: op,
@@ -13658,6 +13844,7 @@ nodes:
             let Json(out) = principal::scope(
                 grant(container_rule(&["compose.restart"], &["authelia"])),
                 server.homelab_compose_remove(Parameters(ComposeRemoveParams {
+                    changelog: true,
                     service: "authelia".into(),
                     node: None,
                     operation: ComposeRemoveOperation::Down,
@@ -13679,6 +13866,7 @@ nodes:
                 let Json(out) = principal::scope(
                     grant(container_rule(&["compose.restart"], &["authelia"])),
                     server.homelab_compose_remove(Parameters(ComposeRemoveParams {
+                        changelog: true,
                         service: "authelia".into(),
                         node: None,
                         operation,

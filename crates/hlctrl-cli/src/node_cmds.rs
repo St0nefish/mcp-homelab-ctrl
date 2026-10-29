@@ -25,7 +25,10 @@
 //! the changelog entry the MCP twin writes (same area, op, node and subject),
 //! after the change succeeded; without it no entry is written
 //! (`changelog: {"logged": false, "reason": "no reason"}`), and a changelog
-//! failure never fails the change. For the file commands, `--reason` also
+//! failure never fails the change. The file commands also take
+//! `--no-changelog`, the MCP tools' `changelog: false`: no entry
+//! (`changelog: {"logged": false, "reason": "suppressed"}`), `--reason`
+//! unchanged. For the file commands, `--reason` also
 //! names the lock holder. The content arguments are taken byte for byte
 //! (`--content-file -` is stdin).
 //!
@@ -49,7 +52,7 @@ use clap::Subcommand;
 use serde_json::{Value, json};
 
 use hlctrl_core::HlError;
-use hlctrl_core::changelog::ChangeRecord;
+use hlctrl_core::changelog::{ChangeRecord, EntryMode};
 use hlctrl_core::config::Config;
 use hlctrl_core::discovery::{exec_container, resolve_target, which};
 use hlctrl_core::error::envelope;
@@ -214,6 +217,11 @@ pub enum NodeCmd {
         /// Why; recorded in the changelog.
         #[arg(long)]
         reason: Option<String>,
+        /// Write no changelog entry for this change; `--reason` still names
+        /// the lock holder, and is still required where the policy requires
+        /// one.
+        #[arg(long)]
+        no_changelog: bool,
     },
 
     /// Write a file under a service's directory in full, creating it if
@@ -256,6 +264,11 @@ pub enum NodeCmd {
         /// Why; recorded in the changelog.
         #[arg(long)]
         reason: Option<String>,
+        /// Write no changelog entry for this change; `--reason` still names
+        /// the lock holder, and is still required where the policy requires
+        /// one.
+        #[arg(long)]
+        no_changelog: bool,
     },
 
     /// Change the owner, group or mode of an existing file under a service's
@@ -282,6 +295,11 @@ pub enum NodeCmd {
         /// Why; recorded in the changelog.
         #[arg(long)]
         reason: Option<String>,
+        /// Write no changelog entry for this change; `--reason` still names
+        /// the lock holder, and is still required where the policy requires
+        /// one.
+        #[arg(long)]
+        no_changelog: bool,
     },
 
     /// Remove a regular file under a service's directory. IRREVERSIBLE except
@@ -307,6 +325,11 @@ pub enum NodeCmd {
         /// Why; recorded in the changelog.
         #[arg(long)]
         reason: Option<String>,
+        /// Write no changelog entry for this change; `--reason` still names
+        /// the lock holder, and is still required where the policy requires
+        /// one.
+        #[arg(long)]
+        no_changelog: bool,
         /// Skip the typed-path confirmation.
         #[arg(long, short = 'y')]
         yes: bool,
@@ -340,6 +363,11 @@ pub enum NodeCmd {
         /// Why; recorded in the changelog.
         #[arg(long)]
         reason: Option<String>,
+        /// Write no changelog entry for this change; `--reason` still names
+        /// the lock holder, and is still required where the policy requires
+        /// one.
+        #[arg(long)]
+        no_changelog: bool,
     },
 
     /// Remove an EMPTY directory under a service's directory. IRREVERSIBLE
@@ -360,6 +388,11 @@ pub enum NodeCmd {
         /// Why; recorded in the changelog.
         #[arg(long)]
         reason: Option<String>,
+        /// Write no changelog entry for this change; `--reason` still names
+        /// the lock holder, and is still required where the policy requires
+        /// one.
+        #[arg(long)]
+        no_changelog: bool,
         /// Skip the typed-path confirmation.
         #[arg(long, short = 'y')]
         yes: bool,
@@ -383,6 +416,11 @@ pub enum NodeCmd {
         /// Why; recorded in the changelog.
         #[arg(long)]
         reason: Option<String>,
+        /// Write no changelog entry for this change; `--reason` still names
+        /// the lock holder, and is still required where the policy requires
+        /// one.
+        #[arg(long)]
+        no_changelog: bool,
     },
 
     /// List a service's docker secrets by name, size and timestamp, and the
@@ -434,6 +472,11 @@ pub enum NodeCmd {
         /// Why; recorded in the changelog (the reference and value never are).
         #[arg(long)]
         reason: Option<String>,
+        /// Write no changelog entry for this change; `--reason` still names
+        /// the lock holder, and is still required where the policy requires
+        /// one.
+        #[arg(long)]
+        no_changelog: bool,
         /// Skip the typed-name confirmation.
         #[arg(long, short = 'y')]
         yes: bool,
@@ -813,12 +856,23 @@ impl Env<'_> {
     /// guard of its own, because the CLI runs no concurrent pull. The
     /// outcome (`{"logged": ...}`); never fails the change.
     async fn log(&self, record: ChangeRecord<'_>, reason: Option<&str>) -> Value {
+        self.log_as(record, reason, EntryMode::Write).await
+    }
+
+    /// [`log`](Self::log), with the command's `--no-changelog` as `mode`.
+    async fn log_as(
+        &self,
+        record: ChangeRecord<'_>,
+        reason: Option<&str>,
+        mode: EntryMode,
+    ) -> Value {
         hlctrl_core::changelog::log_change(
             self.cfg,
             &GitRepo::new(&self.cfg.state_root),
             &tokio::sync::RwLock::new(()),
             record,
             reason,
+            mode,
         )
         .await
     }
@@ -961,6 +1015,7 @@ pub async fn execute(
             group,
             mode,
             reason,
+            no_changelog,
         } => {
             let selector = change::file_selector(path, target.map(FileTarget::from))?;
             // Exactly one of edits or content, decided before any file or
@@ -988,7 +1043,14 @@ pub async fn execute(
                 holder,
             )
             .await?;
-            let changelog = log_file_change(env, "file.edit", &resolved, reason.as_deref()).await;
+            let changelog = log_file_change(
+                env,
+                "file.edit",
+                &resolved,
+                reason.as_deref(),
+                EntryMode::from_flag(!no_changelog),
+            )
+            .await;
             Ok(changed.to_edit_value(changelog))
         }
 
@@ -1003,6 +1065,7 @@ pub async fn execute(
             group,
             mode,
             reason,
+            no_changelog,
         } => {
             let content = text_arg("content", content, content_file)?
                 .ok_or_else(|| anyhow!("supply --content or --content-file"))?;
@@ -1020,7 +1083,14 @@ pub async fn execute(
                 holder,
             )
             .await?;
-            let changelog = log_file_change(env, "file.write", &resolved, reason.as_deref()).await;
+            let changelog = log_file_change(
+                env,
+                "file.write",
+                &resolved,
+                reason.as_deref(),
+                EntryMode::from_flag(!no_changelog),
+            )
+            .await;
             Ok(changed.to_value(changelog))
         }
 
@@ -1032,12 +1102,20 @@ pub async fn execute(
             group,
             mode,
             reason,
+            no_changelog,
         } => {
             let attrs = AttrRequest::parse(owner.as_deref(), group.as_deref(), mode.as_deref())?;
             change::require_attrs(&attrs)?;
             let resolved = file_target(env, &service, node.as_deref(), &path).await?;
             let changed = change::change_attrs(env.runner.as_ref(), &resolved, &attrs).await?;
-            let changelog = log_file_change(env, "file.attrs", &resolved, reason.as_deref()).await;
+            let changelog = log_file_change(
+                env,
+                "file.attrs",
+                &resolved,
+                reason.as_deref(),
+                EntryMode::from_flag(!no_changelog),
+            )
+            .await;
             Ok(changed.to_value(changelog))
         }
 
@@ -1047,6 +1125,7 @@ pub async fn execute(
             path,
             read_sha256,
             reason,
+            no_changelog,
             yes,
         } => {
             let expect = file_remove::remove_expectation(read_sha256.as_deref())?;
@@ -1060,7 +1139,14 @@ pub async fn execute(
             let change =
                 file_remove::remove_file(env.runner.as_ref(), entry, &resolved, expect, holder)
                     .await?;
-            let changelog = log_file_change(env, "file.remove", &resolved, reason.as_deref()).await;
+            let changelog = log_file_change(
+                env,
+                "file.remove",
+                &resolved,
+                reason.as_deref(),
+                EntryMode::from_flag(!no_changelog),
+            )
+            .await;
             let mut body = change_value(&resolved.node, json!({"path": resolved.path}), &change);
             body["changelog"] = changelog;
             Ok(body)
@@ -1074,6 +1160,7 @@ pub async fn execute(
             group,
             mode,
             reason,
+            no_changelog,
         } => {
             let attrs = AttrRequest::parse(owner.as_deref(), group.as_deref(), mode.as_deref())?;
             let resolved = file_target(env, &service, node.as_deref(), &path).await?;
@@ -1087,7 +1174,14 @@ pub async fn execute(
                     .await?;
             // A directory that was already there changed nothing: no entry.
             let changelog = if created {
-                log_file_change(env, "dir.create", &resolved, reason.as_deref()).await
+                log_file_change(
+                    env,
+                    "dir.create",
+                    &resolved,
+                    reason.as_deref(),
+                    EntryMode::from_flag(!no_changelog),
+                )
+                .await
             } else {
                 Value::Null
             };
@@ -1105,6 +1199,7 @@ pub async fn execute(
             node,
             path,
             reason,
+            no_changelog,
             yes,
         } => {
             let resolved = file_target(env, &service, node.as_deref(), &path).await?;
@@ -1116,7 +1211,14 @@ pub async fn execute(
             let holder = write_holder(HolderTool::Cli, "dir.remove", reason.as_deref());
             let change =
                 file_remove::remove_dir(env.runner.as_ref(), entry, &resolved, holder).await?;
-            let changelog = log_file_change(env, "dir.remove", &resolved, reason.as_deref()).await;
+            let changelog = log_file_change(
+                env,
+                "dir.remove",
+                &resolved,
+                reason.as_deref(),
+                EntryMode::from_flag(!no_changelog),
+            )
+            .await;
             let mut body = change_value(&resolved.node, json!({"path": resolved.path}), &change);
             body["changelog"] = changelog;
             Ok(body)
@@ -1128,6 +1230,7 @@ pub async fn execute(
             from,
             to,
             reason,
+            no_changelog,
         } => {
             let from = file_target(env, &service, node.as_deref(), &from).await?;
             // The destination resolves on the node the source did.
@@ -1140,7 +1243,7 @@ pub async fn execute(
             let change =
                 file_remove::rename_file(env.runner.as_ref(), entry, &from, &to, holder).await?;
             let changelog = env
-                .log(
+                .log_as(
                     ChangeRecord {
                         area: "files",
                         op: "file.rename",
@@ -1148,6 +1251,7 @@ pub async fn execute(
                         subject: &format!("{} -> {}", from.path, to.path),
                     },
                     reason.as_deref(),
+                    EntryMode::from_flag(!no_changelog),
                 )
                 .await;
             let mut body = change_value(
@@ -1181,6 +1285,7 @@ pub async fn execute(
             owner,
             group,
             reason,
+            no_changelog,
             yes,
         } => {
             let op_ref = OpRef::parse(&op_ref)?;
@@ -1227,7 +1332,7 @@ pub async fn execute(
             // The changelog records that a secret (or one env-file key) was
             // set, never which reference it came from or what it contained.
             let changelog = env
-                .log(
+                .log_as(
                     ChangeRecord {
                         area: "files",
                         op: "secret.set",
@@ -1235,6 +1340,7 @@ pub async fn execute(
                         subject: &written.changelog_subject(),
                     },
                     reason.as_deref(),
+                    EntryMode::from_flag(!no_changelog),
                 )
                 .await;
             Ok(written.to_value(changelog))
@@ -1712,8 +1818,9 @@ async fn log_file_change(
     op: &str,
     resolved: &ResolvedFile,
     reason: Option<&str>,
+    mode: EntryMode,
 ) -> Value {
-    env.log(
+    env.log_as(
         ChangeRecord {
             area: "files",
             op,
@@ -1721,6 +1828,7 @@ async fn log_file_change(
             subject: &resolved.path,
         },
         reason,
+        mode,
     )
     .await
 }
@@ -2791,6 +2899,38 @@ mod tests {
         .unwrap();
         assert_eq!(out["changelog"]["reason"], "no reason");
         assert_eq!(out["replacements"], Value::Null);
+    }
+
+    /// `--no-changelog` writes no entry although a reason was given, and the
+    /// output says it was suppressed (#181).
+    #[tokio::test]
+    async fn file_edit_with_no_changelog_writes_no_entry() {
+        let (h, inv, _) = content_helper("x\n", true);
+        let sha = sha_of("x\n");
+        let out = run_file_cmd(
+            &h,
+            &inv,
+            &[
+                "file-edit",
+                "myapp",
+                "--path",
+                "n.txt",
+                "--content",
+                "y\n",
+                "--read-sha256",
+                &sha,
+                "--reason",
+                "comment typo",
+                "--no-changelog",
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            out["changelog"],
+            json!({"logged": false, "reason": "suppressed"})
+        );
     }
 
     #[tokio::test]
