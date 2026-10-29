@@ -280,7 +280,7 @@ means the tool opens a `lock.session` and holds it across the operations listed.
 | `homelab_secret_list` | `dir.list`, `secret.env_keys` | read |
 | `homelab_secret_set` | session: snapshot, `secret.set` or `secret.env_set`, `file.attrs` | reversible; approval |
 | `homelab_dataset_create` | `zfs.create` | recoverable by hand |
-| `homelab_dataset_set` | `zfs.set`, or `zfs.inherit` when no value is given | recoverable by hand; approval |
+| `homelab_dataset_set` | `zfs.set`, or `zfs.inherit` with `inherit: true` | recoverable by hand; approval |
 | `homelab_dataset_share` | `zfs.share` | recoverable by hand |
 | `homelab_snapshot_create` | `zfs.snapshot` (a `pre-` snapshot of one dataset; a pool root is refused by the tool) | recoverable by hand |
 | `homelab_dataset_rollback` | session: `zfs.snapshots`, `zfs.rollback` | irreversible; approval |

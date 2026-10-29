@@ -1391,19 +1391,27 @@ impl HomelabServer {
         let (tx, rx) = tokio::sync::mpsc::channel::<hlctrl_compose::event::RunEvent>(256);
         // The run's events become MCP progress when the client sent a
         // progress token (only closed values; never compose's output), so a
-        // long, quiet pull does not trip the client's idle timeout. Without
-        // a token the events are dropped.
-        let forwarder = crate::progress::current().map(|sink| {
-            let (stop, stopped) = tokio::sync::oneshot::channel();
-            let task = tokio::spawn(crate::progress::forward(
-                rx,
-                auth.op(),
-                sink,
-                crate::progress::Timing::DEFAULT,
-                stopped,
-            ));
-            (stop, task)
-        });
+        // long, quiet pull does not trip the client's idle timeout. The
+        // forwarder reads them without ever waiting on the client, so a slow
+        // one cannot hold up the run. Without a token the receiver is
+        // dropped here, and the run's sends fail and stop at once.
+        let forwarder = match crate::progress::current() {
+            Some(sink) => {
+                let (stop, stopped) = tokio::sync::oneshot::channel();
+                let task = tokio::spawn(crate::progress::forward(
+                    rx,
+                    auth.op(),
+                    sink,
+                    crate::progress::Timing::DEFAULT,
+                    stopped,
+                ));
+                Some((stop, task))
+            }
+            None => {
+                drop(rx);
+                None
+            }
+        };
         let results = self
             .scheduler
             .run(
@@ -1415,8 +1423,7 @@ impl HomelabServer {
             )
             .await;
         if let Some((stop, task)) = forwarder {
-            let _ = stop.send(());
-            let _ = task.await;
+            crate::progress::finish(stop, task).await;
         }
         Ok(ComposeRun { node, key, results })
     }

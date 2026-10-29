@@ -41,7 +41,7 @@
 use std::sync::Arc;
 
 use futures::future::join_all;
-use futures::stream::{self, StreamExt, TryStreamExt};
+use futures::stream::{self, StreamExt};
 use hlctrl_priv::proto::zfs_ops::PropValue;
 use serde::Serialize;
 
@@ -129,7 +129,8 @@ pub struct ZfsDatasetReport {
     pub mountpoint: String,
     /// The `sharenfs` property, value and source as `zfs get` reports them
     /// (`off`/`default`, or the options and `local` / `inherited from …`).
-    /// `None` only when the dataset was gone by the time it was read.
+    /// `None` when it could not be read: the dataset was gone by then, or
+    /// the read failed (logged). The listing never fails for it.
     pub sharenfs: Option<PropValue>,
 }
 
@@ -230,17 +231,19 @@ fn mountpoint_to_string(m: &Mountpoint) -> String {
 /// How many `sharenfs` reads one node's report runs at once.
 const SHARENFS_READS: usize = 8;
 
-/// The `sharenfs` of `dataset`, or `None` when it is gone since it was
-/// listed. Any other failure fails the node's report.
-async fn sharenfs_of(
-    mgr: &ZfsManager,
-    dataset: &str,
-) -> std::result::Result<Option<PropValue>, HlError> {
+/// The `sharenfs` of `dataset`, or `None` when it cannot be read: gone
+/// since it was listed, or the read failed. A `sharenfs` read is a detail of
+/// the listing, so its failure is logged and reported as unavailable for that
+/// dataset, never a failure of the node's report.
+async fn sharenfs_of(mgr: &ZfsManager, dataset: &str) -> Option<PropValue> {
     match mgr.get_properties(dataset, &["sharenfs"]).await {
-        Ok(mut props) => Ok(props.remove("sharenfs")),
+        Ok(mut props) => props.remove("sharenfs"),
         Err(e) => match HlError::from(e) {
-            HlError::NotFound { .. } => Ok(None),
-            e => Err(e),
+            HlError::NotFound { .. } => None,
+            e => {
+                tracing::warn!(dataset, error = %e, "sharenfs read failed; reported as unavailable");
+                None
+            }
         },
     }
 }
@@ -265,10 +268,8 @@ async fn zfs_report(
         // `zfs list` prints no property source, so `sharenfs` is one
         // `zfs.get` per dataset, a few at a time, in listing order.
         let reads: Vec<_> = children.iter().map(|d| sharenfs_of(mgr, &d.name)).collect();
-        let shares: Vec<Option<PropValue>> = stream::iter(reads)
-            .buffered(SHARENFS_READS)
-            .try_collect()
-            .await?;
+        let shares: Vec<Option<PropValue>> =
+            stream::iter(reads).buffered(SHARENFS_READS).collect().await;
         let dataset_reports = children
             .into_iter()
             .zip(shares)
@@ -826,6 +827,57 @@ mod tests {
             panic!("a dataset gone since the listing must not fail the report");
         };
         assert!(pools[0].datasets.iter().all(|d| d.sharenfs.is_none()));
+    }
+
+    /// A `sharenfs` read that fails for another reason than the dataset being
+    /// gone leaves that dataset's `sharenfs` unavailable; the listing stands.
+    #[tokio::test]
+    async fn a_failed_sharenfs_read_does_not_fail_the_listing() {
+        let inv = inv_with(vec![("nodeA", zfs_node("hosta"))]);
+        let cfg = test_cfg();
+        let h = helper(
+            &[],
+            &["tank"],
+            &[
+                ("tank/docker", "/tank/docker"),
+                ("tank/shared", "/tank/shared"),
+            ],
+        );
+        h.on::<ZfsGet, _>(|p| {
+            if p.dataset.to_string().ends_with("/shared") {
+                return Err(hlctrl_priv::proto::HelperError::new(
+                    hlctrl_priv::proto::ErrorKind::Internal,
+                    "zfs get failed",
+                ));
+            }
+            Ok(p.props
+                .iter()
+                .map(|k| {
+                    (
+                        k.to_string(),
+                        PropValue {
+                            value: "off".into(),
+                            source: "default".into(),
+                        },
+                    )
+                })
+                .collect())
+        });
+        let report = build_storage_report(Arc::new(h), &inv, &cfg, None, 1)
+            .await
+            .expect("must succeed");
+        let NodeVolumesResult::Zfs { pools, .. } = &report.volumes[0].result else {
+            panic!("a failed sharenfs read must not fail the report");
+        };
+        assert_eq!(pools[0].datasets.len(), 2);
+        assert_eq!(
+            pools[0].datasets[0]
+                .sharenfs
+                .as_ref()
+                .map(|s| s.value.as_str()),
+            Some("off")
+        );
+        assert!(pools[0].datasets[1].sharenfs.is_none());
     }
 
     // ---- mixed ZFS/btrfs rendering ----

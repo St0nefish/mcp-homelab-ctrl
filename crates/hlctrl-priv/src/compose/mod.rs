@@ -533,17 +533,61 @@ pub fn stream_options() -> crate::exec::RunOptions {
     }
 }
 
-/// Every service of the project, each with the profiles that gate it (none:
-/// always enabled): `config --profiles`, then a render with every one of
-/// them enabled. Profile names are compose's own output, never a caller's.
+/// `compose … config --services`: the services enabled without a
+/// `--profile` (compose's own default, `COMPOSE_PROFILES` included). It
+/// resolves no `env_file`, so it answers for a project whose full render
+/// fails on one.
+///
+/// # Errors
+///
+/// As [`render`]; `internal` for output that is not UTF-8.
+pub fn services(
+    rt: &Runtime,
+    o: &Opened<'_>,
+) -> Result<Result<BTreeSet<String>, String>, HelperError> {
+    let program = docker::docker(&rt.programs)?;
+    let c = compose_cmd(program, o, &Files::Real, false)?.lits(&["config", "--services"]);
+    let out = docker::capture(&c)?;
+    if !out.status().success() {
+        return Ok(Err(redacted_stderr(&out)));
+    }
+    let text = std::str::from_utf8(out.stdout_bytes())
+        .map_err(|e| HelperError::internal(e.to_string()).with("reason", "unparsable_output"))?;
+    Ok(Ok(text.lines().map(str::to_string).collect()))
+}
+
+/// One service of a [`ServiceGraph`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ServiceNode {
+    /// The profiles that gate it; none: always enabled.
+    pub profiles: Vec<ProfileName>,
+    /// The services it depends on, implicit ones (`network_mode:
+    /// service:`, `volumes_from`, `links`) included, as compose renders them.
+    pub depends_on: Vec<String>,
+}
+
+/// Every service of a project with every profile enabled.
+#[derive(Debug, Clone, Default)]
+pub struct ServiceGraph {
+    pub services: BTreeMap<String, ServiceNode>,
+    /// Every profile the project declares, in compose's order.
+    pub profiles: Vec<ProfileName>,
+    /// The render with all of [`Self::profiles`] enabled.
+    pub rendered: Vec<u8>,
+}
+
+/// Every service of the project, each with the profiles that gate it and
+/// the services it depends on: `config --profiles`, then a render with every
+/// one of them enabled. Profile and service names are compose's own output,
+/// never a caller's.
 ///
 /// # Errors
 ///
 /// As [`render`]; `internal` for output that does not parse.
-pub fn service_profiles(
+pub fn service_graph(
     rt: &Runtime,
     o: &Opened<'_>,
-) -> Result<Result<BTreeMap<String, Vec<ProfileName>>, String>, HelperError> {
+) -> Result<Result<ServiceGraph, String>, HelperError> {
     let program = docker::docker(&rt.programs)?;
     let c = compose_cmd(program, o, &Files::Real, false)?.lits(&["config", "--profiles"]);
     let out = docker::capture(&c)?;
@@ -565,13 +609,17 @@ pub fn service_profiles(
         Ok(r) => r,
         Err(stderr) => return Ok(Err(stderr)),
     };
-    parse_service_profiles(&rendered).map(Ok)
+    let services = parse_service_graph(&rendered)?;
+    Ok(Ok(ServiceGraph {
+        services,
+        profiles: all,
+        rendered,
+    }))
 }
 
-/// The `services` of a rendered config, each with its `profiles`.
-fn parse_service_profiles(
-    rendered: &[u8],
-) -> Result<BTreeMap<String, Vec<ProfileName>>, HelperError> {
+/// The `services` of a rendered config, each with its `profiles` and the
+/// keys of its `depends_on`.
+fn parse_service_graph(rendered: &[u8]) -> Result<BTreeMap<String, ServiceNode>, HelperError> {
     let bad = |m: String| HelperError::internal(m).with("reason", "unparsable_output");
     let doc: serde_json::Value =
         serde_json::from_slice(rendered).map_err(|e| bad(e.to_string()))?;
@@ -590,7 +638,18 @@ fn parse_service_profiles(
                 profiles.push(p);
             }
         }
-        out.insert(name.clone(), profiles);
+        let depends_on = svc
+            .get("depends_on")
+            .and_then(serde_json::Value::as_object)
+            .map(|m| m.keys().cloned().collect())
+            .unwrap_or_default();
+        out.insert(
+            name.clone(),
+            ServiceNode {
+                profiles,
+                depends_on,
+            },
+        );
     }
     Ok(out)
 }

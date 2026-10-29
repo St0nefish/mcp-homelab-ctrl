@@ -13,6 +13,13 @@
 //! - a heartbeat when nothing was sent for [`Timing::heartbeat`], so a silent
 //!   pull still keeps the call alive.
 //!
+//! The forwarder never holds up the run it reports on: the run's events are
+//! read as fast as they come, whatever the client does, and notifications go
+//! through a one-slot queue to a separate sender, each send bounded by
+//! [`Timing::send_timeout`]. A notification that finds the queue full is
+//! dropped (a slow client sees fewer); the progress values it does see still
+//! increase. [`finish`] stops a forwarder within a bounded time.
+//!
 //! A message carries only closed values: the op key, a [`Phase`], a percent,
 //! a count of progress records and the seconds elapsed. Compose's own words
 //! (output lines, progress text, image names) are never sent (MC-10).
@@ -92,13 +99,30 @@ pub struct Timing {
     pub min_interval: Duration,
     /// The longest silence: a heartbeat is sent when nothing was for this long.
     pub heartbeat: Duration,
+    /// The longest one notification may take to send; a send that takes
+    /// longer is abandoned.
+    pub send_timeout: Duration,
 }
 
 impl Timing {
     pub const DEFAULT: Timing = Timing {
         min_interval: Duration::from_secs(2),
         heartbeat: Duration::from_secs(15),
+        send_timeout: Duration::from_secs(5),
     };
+}
+
+/// How long [`finish`] waits for a stopped forwarder before aborting it.
+pub const FINISH_WAIT: Duration = Duration::from_secs(1);
+
+/// Stop a forwarder started with [`forward`] and wait for it at most
+/// [`FINISH_WAIT`]; one still running then is aborted. The run is over, so
+/// nothing it would still have said matters.
+pub async fn finish(stop: oneshot::Sender<()>, mut task: tokio::task::JoinHandle<()>) {
+    let _ = stop.send(());
+    if tokio::time::timeout(FINISH_WAIT, &mut task).await.is_err() {
+        task.abort();
+    }
 }
 
 /// What compose is doing, as far as a closed word can say: derived from a
@@ -164,7 +188,9 @@ impl Phase {
 
 /// Forward a run's events to `sink` as progress until `rx` closes or `stop`
 /// fires, whichever is first. Only `Started` and `Progress` events speak;
-/// `Output` lines are never forwarded.
+/// `Output` lines are never forwarded. `rx` is read without ever waiting on
+/// the sink (see the module doc), so the run's sender never blocks on a
+/// slow client.
 pub async fn forward(
     mut rx: mpsc::Receiver<RunEvent>,
     op: &'static str,
@@ -172,6 +198,20 @@ pub async fn forward(
     timing: Timing,
     mut stop: oneshot::Receiver<()>,
 ) {
+    let (out, mut queued) = mpsc::channel::<(f64, String)>(1);
+    // Dropping `out` (this function returning, or being aborted) ends the
+    // sender after at most the one queued notification and the one in
+    // flight, each bounded by `send_timeout`.
+    tokio::spawn(async move {
+        while let Some((progress, message)) = queued.recv().await {
+            if tokio::time::timeout(timing.send_timeout, sink.send(progress, message))
+                .await
+                .is_err()
+            {
+                tracing::debug!("progress notification timed out");
+            }
+        }
+    });
     let begun = Instant::now();
     let mut sent: u64 = 0;
     let mut last_sent = begun;
@@ -196,9 +236,9 @@ pub async fn forward(
                 Some(RunEvent::Progress { status, text, percent: p, .. }) => {
                     records += 1;
                     phase = Some(Phase::of(&status, &text));
-                    if p.is_some() {
-                        percent = p;
-                    }
+                    // The latest record's own percent, or none: a percent
+                    // never carries over into a record (or phase) without one.
+                    percent = p;
                     if last_sent.elapsed() >= timing.min_interval || sent == 0 {
                         Some(describe(op, phase, percent, records, begun))
                     } else {
@@ -221,7 +261,9 @@ pub async fn forward(
         };
         if let Some(m) = message {
             sent += 1;
-            sink.send(sent as f64, m).await;
+            // Full: the sender is still on an earlier one; this one is
+            // dropped rather than waited for.
+            let _ = out.try_send((sent as f64, m));
             last_sent = Instant::now();
             pending = false;
         }
@@ -297,7 +339,45 @@ mod tests {
         Timing {
             min_interval: Duration::from_millis(1000),
             heartbeat: Duration::from_millis(5000),
+            send_timeout: Duration::from_millis(500),
         }
+    }
+
+    /// A sink whose sends never complete: a client that stopped reading.
+    struct Stalled;
+
+    impl Sink for Stalled {
+        fn send(&self, _: f64, _: String) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    /// A stalled client never holds up the run: every event is taken off
+    /// the channel at once, and `finish` returns within its bound.
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_sink_never_blocks_the_run() {
+        let (tx, rx) = mpsc::channel(4);
+        let (stop_tx, stop_rx) = oneshot::channel();
+        let task = tokio::spawn(forward(
+            rx,
+            "compose.pull",
+            Arc::new(Stalled),
+            fast(),
+            stop_rx,
+        ));
+        let sent = async {
+            for i in 0..1000u32 {
+                tx.send(progress("Downloading", Some((i % 100) as u8)))
+                    .await
+                    .unwrap();
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(1), sent)
+            .await
+            .expect("the run's sends never wait on the sink");
+        let begun = Instant::now();
+        finish(stop_tx, task).await;
+        assert!(begun.elapsed() <= FINISH_WAIT, "{:?}", begun.elapsed());
     }
 
     #[test]
@@ -362,14 +442,24 @@ mod tests {
         for m in &got {
             assert!(!m.contains("hunter2") && !m.contains("secret"), "{m}");
         }
-        let progress: Vec<f64> = rec.0.lock().unwrap().iter().map(|(p, _)| *p).collect();
-        assert!(progress.windows(2).all(|w| w[0] < w[1]), "{progress:?}");
+        let values: Vec<f64> = rec.0.lock().unwrap().iter().map(|(p, _)| *p).collect();
+        assert!(values.windows(2).all(|w| w[0] < w[1]), "{values:?}");
+
+        // A record without a percent shows none, not the last one seen.
+        tx.send(progress("Started", None)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let got = rec.messages();
+        assert_eq!(got.len(), 5, "{got:?}");
+        assert!(
+            got[4].starts_with("compose.up: starting (4 progress records"),
+            "{got:?}"
+        );
 
         // The run ends: nothing more, even with the sender still alive.
         stop_tx.send(()).unwrap();
         task.await.unwrap();
         tokio::time::sleep(Duration::from_secs(60)).await;
-        assert_eq!(rec.messages().len(), 4);
+        assert_eq!(rec.messages().len(), 5);
         drop(tx);
     }
 

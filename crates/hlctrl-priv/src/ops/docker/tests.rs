@@ -73,6 +73,7 @@ compose)
     case "$*" in *' --profile '*) if [ -e "$T/fx/config_profiles.json" ]; then cat "$T/fx/config_profiles.json"; exit 0; fi ;; esac
     cat "$T/fx/config.json" ;;
   *" config --profiles"*) if [ -e "$T/fx/profiles.out" ]; then cat "$T/fx/profiles.out"; fi ;;
+  *" config --services"*) cat "$T/fx/services.out" ;;
   *" ps -a --format json"*) if secret; then exit 1; fi; cat "$T/fx/compose_ps.out" ;;
   *) printf '{"status":"ok"}\n'; secret; printf 'progress\n' >&2 ;;
   esac ;;
@@ -1846,6 +1847,109 @@ fn a_named_service_behind_a_profile_runs_with_its_profile() {
         json!({"project": "web", "verb": "start", "services": ["nope"]}),
     );
     assert_eq!(err_kind(&res), "not_found");
+
+    // A creating run that enables every profile the project declares reuses
+    // the lookup's render for the bind check: one render, not two.
+    fx.clear_log();
+    let res = fx.call(
+        "compose.run",
+        json!({"project": "web", "verb": "up", "services": ["dbg", "tool"]}),
+    );
+    assert_eq!(ok(&res)["exit_code"], 0, "{res}");
+    let renders: Vec<Run> = fx
+        .runs()
+        .into_iter()
+        .filter(|r| r.argv.ends_with(&strs(&["config", "--format", "json"])))
+        .collect();
+    assert_eq!(renders.len(), 1, "{renders:?}");
+    assert_eq!(profile_args(&fx.last()), strs(&["debug", "tools"]));
+}
+
+/// `--profile` replaces compose's default (`COMPOSE_PROFILES`), so a run
+/// naming a profiled service also enables the profile of every service that
+/// a service it enables depends on: otherwise compose refuses the project
+/// for a dependency it would have enabled by default.
+#[test]
+fn a_profiled_run_enables_the_profiles_its_dependencies_need() {
+    let Some(fx) = Fx::new(true) else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    std::fs::write(fx.path("fx/profiles.out"), "debug\nextra\ntools\n").unwrap();
+    std::fs::write(
+        fx.path("fx/config_profiles.json"),
+        json!({"name": "web", "services": {
+            // An ungated service whose dependency is gated: compose's
+            // default (`COMPOSE_PROFILES=debug`) enabled it.
+            "web": {"image": "nginx", "depends_on": {"dbg": {"condition": "service_started"}}},
+            "dbg": {"image": "x", "profiles": ["debug"]},
+            "tool": {"image": "x", "profiles": ["tools"]},
+            "other": {"image": "x", "profiles": ["extra"]},
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    let res = fx.call(
+        "compose.run",
+        json!({"project": "web", "verb": "stop", "services": ["tool"]}),
+    );
+    assert_eq!(ok(&res)["exit_code"], 0, "{res}");
+    let mut want = compose_prefix(&["compose.yml"]);
+    want.extend(strs(&[
+        "--profile",
+        "debug",
+        "--profile",
+        "tools",
+        "stop",
+        "--",
+        "tool",
+    ]));
+    assert_eq!(fx.last().argv, want);
+    // Naming only ungated services enables no profile: compose's default
+    // applies as it is.
+    let res = fx.call(
+        "compose.run",
+        json!({"project": "web", "verb": "stop", "services": ["web"]}),
+    );
+    assert_eq!(ok(&res)["exit_code"], 0, "{res}");
+    let mut want = compose_prefix(&["compose.yml"]);
+    want.extend(strs(&["stop", "--", "web"]));
+    assert_eq!(fx.last().argv, want);
+}
+
+/// A verb that creates nothing does not need the full render: when it fails
+/// (a missing `env_file`), a service `config --services` lists can still be
+/// named. A service it does not list, and any creating verb, fail with the
+/// render's refusal.
+#[test]
+fn a_non_creating_run_survives_a_failing_render() {
+    let Some(fx) = Fx::new(true) else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    std::fs::write(fx.path("fx/config.fail"), "").unwrap();
+    std::fs::write(fx.path("fx/services.out"), "web\ndb\n").unwrap();
+    for verb in ["stop", "start", "restart", "rm", "pull"] {
+        let res = fx.call(
+            "compose.run",
+            json!({"project": "web", "verb": verb, "services": ["db"]}),
+        );
+        assert_eq!(ok(&res)["exit_code"], 0, "{verb}: {res}");
+        let argv = fx.last().argv;
+        assert!(argv.ends_with(&strs(&["--", "db"])), "{verb}: {argv:?}");
+        assert!(!argv.contains(&"--profile".to_string()), "{verb}: {argv:?}");
+    }
+    let res = fx.call(
+        "compose.run",
+        json!({"project": "web", "verb": "stop", "services": ["gated"]}),
+    );
+    assert_eq!(err_kind(&res), "validation_failed", "{res}");
+    assert_eq!(res["error"]["data"]["stderr"], "invalid compose file\n");
+    let res = fx.call(
+        "compose.run",
+        json!({"project": "web", "verb": "up", "services": ["db"]}),
+    );
+    assert_eq!(err_kind(&res), "validation_failed", "{res}");
 }
 
 #[test]

@@ -7,7 +7,7 @@
 //! lists each of them, and its handler picks the one a call performs from
 //! the call's arguments before anything is authorized: `homelab_compose`
 //! and `homelab_compose_remove` by `operation`, `homelab_dataset_set` by
-//! whether a `value` is given, `homelab_file_read` by whether the call names
+//! `inherit`, `homelab_file_read` by whether the call names
 //! a directory, `homelab_file_write` and `homelab_file_remove` by `kind`,
 //! `homelab_docker_usage` by `view`, `homelab_changelog_list` by whether an
 //! `id` is given. Every op of one tool shares its approval flag, which is
@@ -277,7 +277,8 @@ pub const TOOL_OPS: &[ToolOps] = &[
         entry("homelab_dataset_create", &["dataset.create"], Dataset, true),
         Mountpoint,
     ),
-    // A property set to a value, or (no value) returned to its inherited one.
+    // A property set to a value, or (`inherit: true`) returned to its
+    // inherited one.
     entry(
         "homelab_dataset_set",
         &["dataset.set", "dataset.inherit"],
@@ -367,6 +368,30 @@ pub const TOOL_ALIASES: &[(&str, &str)] = &[
     ("homelab_docker_df", "homelab_docker_usage"),
     ("homelab_changelog_show", "homelab_changelog_list"),
 ];
+
+/// The ops each former tool performed, a subset of its current tool's.
+/// A grant's `approval` override stored under a former name relaxes the
+/// current tool only where former names cover every op it performs
+/// (`grants::current_approval_keys`).
+pub const FORMER_TOOL_OPS: &[(&str, &[&str])] = &[
+    ("homelab_dataset_inherit", &["dataset.inherit"]),
+    ("homelab_file_list", &["file.list"]),
+    ("homelab_dir_create", &["dir.create"]),
+    ("homelab_dir_remove", &["dir.remove"]),
+    ("homelab_compose_down", &["compose.down"]),
+    ("homelab_docker_image_ls", &["docker.image_ls"]),
+    ("homelab_docker_df", &["docker.df"]),
+    ("homelab_changelog_show", &["changelog.show"]),
+];
+
+/// The ops former tool `tool` performed; empty for a name that is not a
+/// former tool.
+pub fn former_tool_ops(tool: &str) -> &'static [&'static str] {
+    FORMER_TOOL_OPS
+        .iter()
+        .find(|(old, _)| *old == tool)
+        .map_or(&[], |(_, ops)| ops)
+}
 
 /// Parameters a former tool had under another name than its current tool
 /// does: `(former tool, former parameter, current parameter)`. Only a
@@ -572,7 +597,15 @@ mod tests {
             assert!(for_tool(old).is_none(), "{old} is still a tool");
             assert!(for_tool(new).is_some(), "{old} -> {new}, no such tool");
             assert_eq!(current_tool_name(old), *new);
+            let former = former_tool_ops(old);
+            assert!(!former.is_empty(), "{old} has no former ops");
+            let current = for_tool(new).unwrap().ops;
+            assert!(
+                former.iter().all(|op| current.contains(op)),
+                "{old}: {former:?} not all performed by {new}"
+            );
         }
+        assert_eq!(FORMER_TOOL_OPS.len(), TOOL_ALIASES.len());
         assert_eq!(current_tool_name("homelab_compose"), "homelab_compose");
         assert_eq!(current_tool_name("homelab_nope"), "homelab_nope");
         for (tool, _, _) in PARAM_ALIASES {

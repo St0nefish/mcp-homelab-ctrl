@@ -881,7 +881,8 @@ list served to that grant applies (`advertise_approval`): a devbox grant can
 run `homelab_compose_remove` without a prompt, or be prompted for
 `homelab_logs`. Keys must be tools the grant can call; the override is per
 tool, not per operation. A key naming a former tool (TOOLS.md §Tool
-index) is read as the tool that replaced it. Like the flag itself it is advertised, not
+index) is read as the tool that replaced it, and never relaxes it: its
+`not_required` is dropped unless former names cover every op of that tool. Like the flag itself it is advertised, not
 enforced: whether a call is let through never depends on it.
 `require_reason` (`policy.rs`, TOOLS.md §Configuration) is unaffected and
 stays server-enforced: it is a separate mechanism that a call fails before

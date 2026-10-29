@@ -209,23 +209,43 @@ fn run(rt: &Runtime, ctx: &mut CallContext<'_>, p: &RunParams) -> Result<ExitRes
 
     // Each named service is a lookup key into the project's services with
     // every profile enabled, so a service gated by a profile is addressable;
-    // the run then enables exactly the profiles the named services are gated
-    // by. A whole-project run enables none.
-    let profiles = match &p.services {
-        None => Vec::new(),
-        Some(wanted) => {
-            let known = compose::service_profiles(rt, &o)?.map_err(|stderr| {
-                validation_failed("docker compose config refused the project", &stderr)
-            })?;
-            needed_profiles(&o.project.name, &known, wanted)?
-        }
+    // the run then enables the profiles the named services are gated by, and
+    // those that services it enables depend on (`needed_profiles`). A
+    // whole-project run enables none, and a run naming only ungated services
+    // none either: compose's own default (`COMPOSE_PROFILES`) applies.
+    let refused =
+        |stderr: &str| validation_failed("docker compose config refused the project", stderr);
+    let (profiles, graph) = match &p.services {
+        None => (Vec::new(), None),
+        Some(wanted) => match compose::service_graph(rt, &o)? {
+            Ok(graph) => (
+                needed_profiles(&o.project.name, &graph, wanted)?,
+                Some(graph),
+            ),
+            // A verb that creates nothing does not need the full render: a
+            // project whose render fails (a missing `env_file`) can still be
+            // stopped by service name, as compose itself allows. Its services
+            // are then those `config --services` lists, which resolves no
+            // `env_file`; a service it does not list is the render's failure.
+            Err(stderr) if !p.verb.creates_containers() => {
+                let listed = compose::services(rt, &o)?.map_err(|e| refused(&e))?;
+                if let Some(s) = wanted.iter().find(|s| !listed.contains(s.as_str())) {
+                    return Err(refused(&stderr).with("target", s.as_str()));
+                }
+                (Vec::new(), None)
+            }
+            Err(stderr) => return Err(refused(&stderr)),
+        },
     };
     if p.verb.creates_containers() {
         // The bind check judges the config as this run renders it: with the
-        // named services' profiles, so a profiled service's binds are checked.
-        let rendered = compose::render(rt, &o, &Files::Real, &profiles)?.map_err(|stderr| {
-            validation_failed("docker compose config refused the project", &stderr)
-        })?;
+        // run's profiles, so a profiled service's binds are checked. The
+        // lookup's render already is that config when the run enables every
+        // profile.
+        let rendered = match graph {
+            Some(g) if g.profiles == profiles => g.rendered,
+            _ => compose::render(rt, &o, &Files::Real, &profiles)?.map_err(|e| refused(&e))?,
+        };
         let (_, reports) = compose::full_check(rt, &o, &rendered)?;
         let v = bind::violations(&reports);
         if !v.is_empty() {
@@ -250,29 +270,64 @@ fn run(rt: &Runtime, ctx: &mut CallContext<'_>, p: &RunParams) -> Result<ExitRes
     })
 }
 
-/// The profiles `wanted` services are gated by, each service resolved against
-/// `known` (every service with its profiles).
+/// The profiles a run naming `wanted` enables, each service resolved against
+/// `graph` (every service with its profiles and dependencies): every profile
+/// a named service is gated by, and then, until nothing changes, a profile
+/// of each service that a service the run enables depends on and that is
+/// not yet enabled. Compose refuses a project in which an enabled service
+/// depends on a disabled one, and `--profile` replaces `COMPOSE_PROFILES`
+/// rather than adding to it, so a dependency that compose's default enabled
+/// is enabled here by its own profile. None when no named service is gated:
+/// compose's default then applies unchanged.
 ///
 /// # Errors
 ///
 /// `not_found` for a service the project does not have.
 fn needed_profiles(
     project: &crate::proto::types::ProjectName,
-    known: &BTreeMap<String, Vec<ProfileName>>,
+    graph: &compose::ServiceGraph,
     wanted: &[crate::proto::types::ServiceName],
 ) -> Result<Vec<ProfileName>, HelperError> {
+    let known: &BTreeMap<String, compose::ServiceNode> = &graph.services;
     let mut need = BTreeSet::new();
     for s in wanted {
-        let Some(gated_by) = known.get(s.as_str()) else {
+        let Some(node) = known.get(s.as_str()) else {
             return Err(HelperError::new(
                 ErrorKind::NotFound,
                 format!("project {project} has no service {s:?}"),
             )
             .with("target", s.as_str()));
         };
-        need.extend(gated_by.iter().cloned());
+        need.extend(node.profiles.iter().cloned());
     }
-    Ok(need.into_iter().collect())
+    if need.is_empty() {
+        return Ok(Vec::new());
+    }
+    let enabled = |n: &compose::ServiceNode, need: &BTreeSet<ProfileName>| {
+        n.profiles.is_empty() || n.profiles.iter().any(|p| need.contains(p))
+    };
+    loop {
+        let missing: Vec<ProfileName> = known
+            .values()
+            .filter(|n| enabled(n, &need))
+            .flat_map(|n| n.depends_on.iter())
+            .filter_map(|d| known.get(d))
+            .filter(|d| !enabled(d, &need))
+            .filter_map(|d| d.profiles.first().cloned())
+            .collect();
+        if missing.is_empty() {
+            break;
+        }
+        need.extend(missing);
+    }
+    // Compose's order, so the argv is stable and a run enabling every
+    // profile matches the lookup's render.
+    Ok(graph
+        .profiles
+        .iter()
+        .filter(|p| need.contains(*p))
+        .cloned()
+        .collect())
 }
 
 fn ps(rt: &Runtime, p: &ProjectParams) -> Result<Vec<ComposePsRow>, HelperError> {

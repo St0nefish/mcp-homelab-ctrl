@@ -867,7 +867,8 @@ struct FileEditParams {
     /// `false` writes no changelog entry for this call (the response's
     /// `changelog` is `{"logged": false, "reason": "suppressed"}`); default
     /// `true`. `reason` is still required where the policy requires one, and
-    /// still names the lock holder and the audit record.
+    /// still names the lock holder and the audit record. Operators only: a
+    /// grant's call with `false` is refused.
     #[serde(default = "default_true")]
     changelog: bool,
 }
@@ -926,7 +927,8 @@ struct FileWriteParams {
     /// `false` writes no changelog entry for this call (the response's
     /// `changelog` is `{"logged": false, "reason": "suppressed"}`); default
     /// `true`. `reason` is still required where the policy requires one, and
-    /// still names the lock holder and the audit record.
+    /// still names the lock holder and the audit record. Operators only: a
+    /// grant's call with `false` is refused.
     #[serde(default = "default_true")]
     changelog: bool,
 }
@@ -955,7 +957,8 @@ struct FileAttrsParams {
     /// `false` writes no changelog entry for this call (the response's
     /// `changelog` is `{"logged": false, "reason": "suppressed"}`); default
     /// `true`. `reason` is still required where the policy requires one, and
-    /// still names the lock holder and the audit record.
+    /// still names the lock holder and the audit record. Operators only: a
+    /// grant's call with `false` is refused.
     #[serde(default = "default_true")]
     changelog: bool,
 }
@@ -1003,7 +1006,8 @@ struct SecretSetParams {
     /// `false` writes no changelog entry for this call (the response's
     /// `changelog` is `{"logged": false, "reason": "suppressed"}`); default
     /// `true`. `reason` is still required where the policy requires one, and
-    /// still names the lock holder and the audit record.
+    /// still names the lock holder and the audit record. Operators only: a
+    /// grant's call with `false` is refused.
     #[serde(default = "default_true")]
     changelog: bool,
 }
@@ -1135,7 +1139,8 @@ struct FileRemoveParams {
     /// `false` writes no changelog entry for this call (the response's
     /// `changelog` is `{"logged": false, "reason": "suppressed"}`); default
     /// `true`. `reason` is still required where the policy requires one, and
-    /// still names the lock holder and the audit record.
+    /// still names the lock holder and the audit record. Operators only: a
+    /// grant's call with `false` is refused.
     #[serde(default = "default_true")]
     changelog: bool,
 }
@@ -1158,7 +1163,8 @@ struct FileRenameParams {
     /// `false` writes no changelog entry for this call (the response's
     /// `changelog` is `{"logged": false, "reason": "suppressed"}`); default
     /// `true`. `reason` is still required where the policy requires one, and
-    /// still names the lock holder and the audit record.
+    /// still names the lock holder and the audit record. Operators only: a
+    /// grant's call with `false` is refused.
     #[serde(default = "default_true")]
     changelog: bool,
 }
@@ -1209,13 +1215,17 @@ struct DatasetSetParams {
     /// `sharenfs`, or a user property `ns:name`.
     prop: String,
     /// The new value, checked by that property's own rule. Sizes are plain
-    /// decimal bytes (or `none`). `sharenfs`: `off`, `on`, or comma-separated
-    /// NFS options such as `rw=@10.0.0.0/8,no_root_squash` (clients are host
-    /// names or IPv4 addresses, `:`-separated; no wildcards). Omit it (or
-    /// pass null) to return the property to its inherited value instead
-    /// (`zfs inherit`, never `-r`).
+    /// decimal bytes (or `none`). `sharenfs`: `off`, or comma-separated NFS
+    /// options whose every `rw=`/`ro=` names its clients, such as
+    /// `rw=@10.0.0.0/8,no_root_squash` (clients are host names or IPv4
+    /// addresses, `:`-separated; no wildcards). Required unless `inherit`
+    /// is true.
     #[serde(default)]
     value: Option<String>,
+    /// `true` returns the property to its inherited value instead of
+    /// setting it (`zfs inherit`, never `-r`); `value` must then be absent.
+    #[serde(default)]
+    inherit: bool,
     /// Why — recorded in the changelog when supplied.
     #[serde(default)]
     reason: Option<String>,
@@ -1518,7 +1528,8 @@ struct ComposeLifecycleParams {
     /// `false` writes no changelog entry for this call (the response's
     /// `changelog` is `{"logged": false, "reason": "suppressed"}`); default
     /// `true`. `reason` is still required where the policy requires one, and
-    /// still names the lock holder and the audit record.
+    /// still names the lock holder and the audit record. Operators only: a
+    /// grant's call with `false` is refused.
     #[serde(default = "default_true")]
     changelog: bool,
 }
@@ -1547,7 +1558,8 @@ struct ComposeRemoveParams {
     /// `false` writes no changelog entry for this call (the response's
     /// `changelog` is `{"logged": false, "reason": "suppressed"}`); default
     /// `true`. `reason` is still required where the policy requires one, and
-    /// still names the lock holder and the audit record.
+    /// still names the lock holder and the audit record. Operators only: a
+    /// grant's call with `false` is refused.
     #[serde(default = "default_true")]
     changelog: bool,
 }
@@ -1795,8 +1807,8 @@ impl HomelabServer {
         name = "homelab_dataset_list",
         description = "List ZFS datasets or btrfs subvolumes on a node. Each ZFS dataset \
                        carries used, avail, mountpoint and `sharenfs` ({value, source}, as \
-                       `zfs get` reports them; null only for a dataset gone since it was \
-                       listed). Read-only: issues only `zpool list` / `zfs list` / `zfs get` \
+                       `zfs get` reports them; null when it could not be read, such as for a \
+                       dataset gone since it was listed). Read-only: issues only `zpool list` / `zfs list` / `zfs get` \
                        (ZFS) or `btrfs filesystem show` / `btrfs filesystem usage` / `btrfs \
                        subvolume list` (btrfs) — nothing is created, destroyed, snapshotted, \
                        or mounted."
@@ -2821,17 +2833,20 @@ impl HomelabServer {
     #[tool(
         name = "homelab_dataset_set",
         description = "Change one ZFS property of a dataset: set it to `value` (`zfs set`, op \
-                       dataset.set), or with no `value` return it to its inherited value (`zfs \
-                       inherit`, never `-r`, op dataset.inherit). Use it to tune a dataset or \
+                       dataset.set), or with `inherit: true` and no `value` return it to its \
+                       inherited value (`zfs inherit`, never `-r`, op dataset.inherit); a call \
+                       with neither, or both, is `invalid_input`. Use it to tune a dataset or \
                        to NFS-export one: compression, recordsize, atime, relatime, quota, \
                        refquota, reservation, refreservation, xattr, acltype, sharenfs, or a \
                        user property `ns:name`. Not mountpoint, canmount, readonly or \
                        encryption, and nothing in the reserved `dredge:` namespace (`denied`, \
-                       rule `reserved_property`). A sharenfs value is `off`, `on`, or \
-                       comma-separated NFS options (ro, rw, ro=/rw=<clients>, sec=, \
-                       anonuid=, anongid=, sync, no_root_squash, ...) whose clients are host \
-                       names or IPv4 addresses (`@10.0.0.0/8` style allowed), `:`-separated; \
-                       a wildcard or any other character is `invalid_input`. Setting sharenfs \
+                       rule `reserved_property`). A sharenfs value is `off`, or \
+                       comma-separated NFS options with at least one ro=/rw=<clients> \
+                       (plus sec=, anonuid=, anongid=, sync, no_root_squash, ...) whose \
+                       clients are host names or IPv4 addresses (`@10.0.0.0/8` style \
+                       allowed), `:`-separated; `on`, bare ro/rw, a `/0` network, a wildcard \
+                       or any other character is `invalid_input`, so every export names its \
+                       clients. Setting sharenfs \
                        shares the dataset at once; homelab_dataset_share re-shares it under the \
                        value it has. A grant may change only compression, recordsize, atime, \
                        relatime, quota, refquota, xattr and acltype. Returns the property \
@@ -2846,12 +2861,25 @@ impl HomelabServer {
         &self,
         Parameters(p): Parameters<DatasetSetParams>,
     ) -> Json<ToolOutput> {
-        // The op follows from whether a value is given: a set, or a return
-        // to the inherited value. Both change the property, so a grant is
-        // held to the same properties either way.
-        let op: &'static str = match p.value {
-            Some(_) => "dataset.set",
-            None => "dataset.inherit",
+        // The op follows from `inherit`, named explicitly: a set, or a
+        // return to the inherited value. A missing `value` is never read as
+        // an inherit. Both change the property, so a grant is held to the
+        // same properties either way.
+        let op: &'static str = match (p.inherit, &p.value) {
+            (false, Some(_)) => "dataset.set",
+            (true, None) => "dataset.inherit",
+            (false, None) => {
+                return Json(ToolOutput::err(&HlError::InvalidInput {
+                    message: "`value` is required to set a property; pass `inherit: true` \
+                              to return it to its inherited value"
+                        .to_string(),
+                }));
+            }
+            (true, Some(_)) => {
+                return Json(ToolOutput::err(&HlError::InvalidInput {
+                    message: "`value` is not valid with `inherit: true`".to_string(),
+                }));
+            }
         };
         let result = async {
             self.enforce_policy(op, None, p.reason.as_deref())?;
@@ -3673,6 +3701,20 @@ impl HomelabServer {
 // The MCP handler: the one place a call reaches a tool
 // ---------------------------------------------------------------------------
 
+/// The refusal of a grant principal's call carrying `changelog: false`, if
+/// this one is: a grant's changes are always written to the changelog.
+fn grant_changelog_opt_out(
+    principal: &Principal,
+    arguments: Option<&serde_json::Map<String, Value>>,
+) -> Option<HlError> {
+    let opted_out = arguments.and_then(|a| a.get("changelog")) == Some(&Value::Bool(false));
+    (matches!(principal, Principal::Grant(_)) && opted_out).then(|| HlError::InvalidInput {
+        message: "`changelog: false` is reserved to operator principals: a grant's changes \
+                  are always written to the changelog"
+            .to_string(),
+    })
+}
+
 /// The `_meta` key of the client-side approval flag.
 const REQUIRES_USER_INTERACTION: &str = "anthropic/requiresUserInteraction";
 
@@ -3816,6 +3858,22 @@ impl rmcp::ServerHandler for HomelabServer {
                     .await;
             }
             return Err(rmcp::ErrorData::invalid_params("tool not found", None));
+        }
+        // A grant cannot hide its own changes: `changelog: false` is an
+        // operator's alone, refused for a grant before anything runs.
+        if let Some(refusal) = grant_changelog_opt_out(&principal, request.arguments.as_ref()) {
+            if let Some(audit) = &audit {
+                audit
+                    .record(audit::AuditRecord::refused(
+                        &principal,
+                        &request.name,
+                        "changelog opt-out is reserved to operators",
+                    ))
+                    .await;
+            }
+            return rmcp::handler::server::tool::IntoCallToolResult::into_call_tool_result(Json(
+                ToolOutput::err(&refusal),
+            ));
         }
         let tool = request.name.to_string();
         // A long tool reports progress when the client asked for it.
@@ -9635,8 +9693,8 @@ mod tests {
     }
 
     /// Each merged tool's schema offers its closed choices: `kind` for the
-    /// file write and remove, `view` for docker usage, and an optional
-    /// `value` (inherit when absent) for the dataset property change.
+    /// file write and remove, `view` for docker usage, and for the dataset
+    /// property change an optional `value` beside an `inherit` flag.
     #[test]
     fn merged_tools_offer_closed_choices() {
         let tools = HomelabServer::tool_router().list_all();
@@ -9665,6 +9723,7 @@ mod tests {
                 .unwrap()
                 .contains(&json!("value"))
         );
+        assert!(set["properties"].get("inherit").is_some(), "{set}");
         let list = schema("homelab_changelog_list");
         assert!(list["properties"].get("id").is_some(), "{list}");
         let read = schema("homelab_file_read");
@@ -10489,12 +10548,12 @@ nodes:
             assert_eq!(out.0["before"]["value"], "on");
             assert_eq!(out.0["after"]["value"], "off");
             assert_eq!(out.0["node"], "charlie");
-            // No value: the property returns to its inherited value.
+            // `inherit: true`: the property returns to its inherited value.
             let Json(out) = server
                 .homelab_dataset_set(Parameters(set_params("pool/app", "atime", None)))
                 .await;
             assert_eq!(out.0["after"]["value"], "on", "{:?}", out.0);
-            // A value sets, no value inherits.
+            // A value sets, `inherit` inherits.
             assert_eq!(h.calls_of(Method::ZfsSet).len(), 1);
             assert_eq!(h.calls_of(Method::ZfsInherit).len(), 1);
         }
@@ -10505,18 +10564,29 @@ nodes:
                 node: None,
                 prop: prop.into(),
                 value: value.map(str::to_string),
+                inherit: value.is_none(),
                 reason: None,
             }
         }
 
-        /// A JSON `null` value is the same as no value: an inherit.
-        #[test]
-        fn a_null_value_is_an_inherit() {
-            let p: DatasetSetParams = serde_json::from_value(
+        /// An inherit is asked for by name: a call with no `value` and no
+        /// `inherit` (a dropped argument, or a JSON `null`) is
+        /// `invalid_input`, as is one with both; neither reaches the helper.
+        #[tokio::test]
+        async fn dataset_set_needs_a_value_or_an_explicit_inherit() {
+            let h = app_node(&["pool/*"]);
+            let (_dir, server) = zfs_server(&h);
+            for args in [
+                json!({"dataset": "pool/app", "prop": "atime"}),
                 json!({"dataset": "pool/app", "prop": "atime", "value": null}),
-            )
-            .unwrap();
-            assert_eq!(p.value, None);
+                json!({"dataset": "pool/app", "prop": "atime", "inherit": false}),
+                json!({"dataset": "pool/app", "prop": "atime", "value": "off", "inherit": true}),
+            ] {
+                let p: DatasetSetParams = serde_json::from_value(args.clone()).unwrap();
+                let Json(out) = server.homelab_dataset_set(Parameters(p)).await;
+                assert_eq!(out.0["error"], "invalid_input", "{args}: {:?}", out.0);
+            }
+            assert!(h.calls().is_empty(), "{:?}", h.methods());
         }
 
         #[tokio::test]
@@ -10531,6 +10601,10 @@ nodes:
                 ("sharenfs", "rw=*"),
                 ("sharenfs", "rw=@10.0.0.0/8;reboot"),
                 ("sharenfs", "rw=host?"),
+                // An export with no client list is to every host.
+                ("sharenfs", "on"),
+                ("sharenfs", "rw,no_root_squash"),
+                ("sharenfs", "rw=@0.0.0.0/0"),
                 ("atime", "maybe"),
                 ("recordsize", "1000"),
                 ("quota", "10G"),
@@ -10603,6 +10677,7 @@ nodes:
                     node: None,
                     prop: "atime".into(),
                     value: Some("off".into()),
+                    inherit: false,
                     reason: None,
                 }))
                 .await;
@@ -14311,6 +14386,59 @@ nodes:
             assert!(flagged(&granted, "homelab_docker_exec"));
         }
 
+        /// A grant cannot hide its changes: a call carrying `changelog: false`
+        /// is refused `invalid_input` before anything reaches the node. The
+        /// same call with `changelog: true` passes this check.
+        #[tokio::test]
+        async fn a_grant_may_not_opt_out_of_the_changelog() {
+            let (_d, server, h) = server_with(vec![compose_row("jellyfin", "jellyfin")]);
+            let f = GrantFixture::new().await;
+            let spec: grants::GrantSpec = serde_json::from_value(json!({
+                "allow": [{"ops": ["compose.restart"],
+                    "target": {"kind": "project", "node": "nodeA", "project": "jellyfin"}}]
+            }))
+            .unwrap();
+            let minted = f
+                .mint_spec("devbox", spec, chrono::Duration::hours(1))
+                .await;
+            let (_probe, srv) = mcp_app(server, &f, test_auth(Some(TOKEN), None)).await;
+            let args = |changelog: bool| {
+                json!({"service": "jellyfin", "operation": "restart", "reason": "r",
+                       "changelog": changelog})
+            };
+            let answer = rpc(
+                &srv.base,
+                principal::GRANT_PATH,
+                minted.token.expose(),
+                call("homelab_compose", args(false)),
+            )
+            .await;
+            let body = tool_body(&answer);
+            assert_eq!(body["error"], "invalid_input", "{answer}");
+            assert!(
+                body["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("reserved to operator")),
+                "{answer}"
+            );
+            assert!(h.calls().is_empty(), "{:?}", h.methods());
+            // An operator may opt out; a grant naming `changelog: true`, or
+            // nothing, passes.
+            let off = json!({"changelog": false});
+            let on = json!({"changelog": true});
+            let operator = Principal::Operator {
+                credential: principal::OperatorCredential::Unauthenticated,
+                sub: None,
+                scopes: Vec::new(),
+            };
+            assert!(grant_changelog_opt_out(&operator, off.as_object()).is_none());
+            let g = grant(json!({"allow": [{"ops": ["compose.restart"],
+                "target": {"kind": "project", "node": "nodeA", "project": "jellyfin"}}]}));
+            assert!(grant_changelog_opt_out(&g, off.as_object()).is_some());
+            assert!(grant_changelog_opt_out(&g, on.as_object()).is_none());
+            assert!(grant_changelog_opt_out(&g, None).is_none());
+        }
+
         /// A grant's `approval` map sets or clears the flag in the list
         /// served to that grant only; the operator keeps every default. The
         /// administration tools are listed only to an operator holding
@@ -14344,13 +14472,14 @@ nodes:
             .await;
             let mut names = tool_names(&granted);
             names.sort();
-            // The approval key under the former `homelab_compose_down`
-            // applies to the tool that now performs `compose.down`.
+            // `not_required` under the former `homelab_compose_down` does not
+            // relax the tool that now performs `compose.down`, which also
+            // performs `rm` and `rmi`: it keeps its default flag.
             assert_eq!(
                 names,
                 ["homelab_compose", "homelab_compose_remove", "homelab_logs"]
             );
-            assert!(!flagged(&granted, "homelab_compose_remove"));
+            assert!(flagged(&granted, "homelab_compose_remove"));
             assert!(!flagged(&granted, "homelab_compose"));
             assert!(flagged(&granted, "homelab_logs"));
 
@@ -15300,6 +15429,7 @@ nodes:
                     node: None,
                     prop: prop.into(),
                     value: Some(value.into()),
+                    inherit: false,
                     reason: None,
                 })
             };
@@ -15322,6 +15452,7 @@ nodes:
             let inherit = |prop: &str| {
                 Parameters(DatasetSetParams {
                     value: None,
+                    inherit: true,
                     ..set(prop, "").0
                 })
             };
@@ -15355,6 +15486,7 @@ nodes:
                     node: None,
                     prop: "atime".into(),
                     value: value.map(str::to_string),
+                    inherit: value.is_none(),
                     reason: None,
                 })
             };
@@ -16055,6 +16187,7 @@ nodes:
                 node: None,
                 prop: "atime".into(),
                 value: Some("off".into()),
+                inherit: false,
                 reason: None,
             })
         }

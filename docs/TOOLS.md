@@ -37,7 +37,7 @@ which one before anything is authorized: `homelab_compose_remove` by
 `homelab_file_read` by whether it names a directory (`file.read`,
 `file.list`), `homelab_file_write` and `homelab_file_remove` by `kind`
 (`file.write` / `dir.create`, `file.remove` / `dir.remove`),
-`homelab_dataset_set` by whether a `value` is given (`dataset.set`,
+`homelab_dataset_set` by `inherit` (`dataset.set`,
 `dataset.inherit`), `homelab_docker_usage` by `view` (`docker.image_ls`,
 `docker.df`), `homelab_changelog_list` by whether an `id` is given
 (`changelog.list`, `changelog.show`). Only operations with the same approval
@@ -45,13 +45,19 @@ flag share a tool, since the flag is the tool's.
 
 **Former tool names.** These names are no longer tools; a call under one is
 an unknown tool. Data naming one is read as the tool that replaced it: a
-grant's `approval` key, whether in a new spec or a stored one (two keys that meet on one
-tool and disagree resolve to `required`) and a description-overrides key
-(§Description overrides). The table is `ops::TOOL_ALIASES`.
+grant's `approval` key, whether in a new spec or a stored one, and a
+description-overrides key (§Description overrides). The table is
+`ops::TOOL_ALIASES`. The tool that replaced a former one performs more ops
+than it did, so a former name never relaxes it: `required` under a former
+name carries across, but `not_required` applies only when the former names
+set to it together cover every op of the current tool
+(`ops::FORMER_TOOL_OPS`); otherwise it is dropped, with a warning in the
+server log, and the tool keeps its default. Two keys that meet on one tool
+and disagree resolve to `required`.
 
 | Former name | Now |
 | --- | --- |
-| `homelab_dataset_inherit` | `homelab_dataset_set` with no `value` |
+| `homelab_dataset_inherit` | `homelab_dataset_set` with `inherit: true` |
 | `homelab_file_list` | `homelab_file_read` of a directory (its parameter `path` and `depth` keep their names) |
 | `homelab_dir_create` | `homelab_file_write` with `kind: dir` |
 | `homelab_dir_remove` | `homelab_file_remove` with `kind: dir` |
@@ -121,8 +127,11 @@ tool and disagree resolve to `required`) and a description-overrides key
   (a comment, a doc line) or one the caller records itself, once, with
   `homelab_changelog_add`. It changes nothing else: a `reason` the policy
   requires (`up`, `down`) is still required (`reason_required`), and a given
-  `reason` still names the lock holder and the audit record. The CLI twin of
-  each takes `--no-changelog`.
+  `reason` still names the lock holder and the audit record. `changelog: false`
+  is an operator's alone: a grant principal's call carrying it is refused
+  `invalid_input` before anything runs (and audited as a denial), since a
+  grant cannot be trusted to hide its own changes. The CLI twin of each takes
+  `--no-changelog`.
 - **Return format:** structured JSON (MCP structured output). Shapes below are
   illustrative.
 - **Target resolution:** `service` is resolved across nodes via the same logic
@@ -170,8 +179,10 @@ tool and disagree resolve to `required`) and a description-overrides key
   - `not_found` (+`data` when the node's helper reported it, e.g. `target`)
     — no match for the given service/query, or the target does not exist. A
     compose project the node's helper cannot find also carries `probed_roots`,
-    `searched` and `rejected_labels` (why each container label for that project
-    name was rejected), and its message says the same.
+    `searched` and `rejected_labels` (why each distinct container label for
+    that project name was rejected, at most 10, with `rejected_labels_more`
+    counting the rest; each label value cut to 256 characters with control
+    characters escaped), and its message says the same.
   - `ambiguous` (+`candidates`) — service matched multiple distinct locations
     (or, for `homelab_logs` and `homelab_inspect`, multiple containers with
     no single one named by the query); re-issue with `node`, or a more specific query.
@@ -1188,8 +1199,9 @@ same `fs::report::build_storage_report` builder `hlctrl storage` uses, and — i
 
   `sharenfs` is the dataset's `sharenfs` property and where its value comes
   from (`source`: `local`, `default`, `inherited from <dataset>`, ...), read with
-  one `zfs.get` per listed dataset. It is `null` when the dataset vanished
-  between the listing and that read. Set it with `homelab_dataset_set`.
+  one `zfs.get` per listed dataset. It is `null` when it could not be read:
+  the dataset vanished between the listing and that read, or the read failed
+  (logged by the server); the listing itself never fails for it. Set it with `homelab_dataset_set`.
 
   `hidden_pools` (per node) and `hidden_datasets` (per pool) are the ZFS
   counterparts of btrfs's `hidden_subvolumes` below: a pool or dataset the
@@ -2462,23 +2474,31 @@ Create a ZFS dataset (`zfs create`, never `-p`: the parent must exist).
 ### `homelab_dataset_set`
 
 Change one property of a dataset: set it to `value` (`zfs set`, op
-`dataset.set`), or, with `value` omitted or `null`, return it to its inherited
-value (`zfs inherit`, never `-r`, op `dataset.inherit`). The op is picked from
-the arguments before policy and grant are checked.
+`dataset.set`), or, with `inherit: true`, return it to its inherited value
+(`zfs inherit`, never `-r`, op `dataset.inherit`). The op is picked from the
+arguments before policy and grant are checked. An inherit is never inferred
+from a missing `value`: a call with neither `value` nor `inherit: true`
+(including `value: null`), or with both, is `invalid_input` and reaches no
+node.
 
-- **Args:** `dataset`, `node?`, `prop`, `value?`, `reason?` — `prop` one of
-  the properties `homelab_dataset_create` takes (`sharenfs` included), `value`
-  checked by its rule.
-- A `sharenfs` value is `off`, `on`, or comma-separated options, each a flag
-  (`ro`, `rw`, `sync`, `async`, `wdelay`, `no_wdelay`, `root_squash`,
-  `no_root_squash`, `all_squash`, `no_all_squash`, `secure`, `insecure`,
-  `subtree_check`, `no_subtree_check`, `crossmnt`, `hide`, `nohide`,
-  `no_acl`), `ro=`/`rw=` with `:`-separated clients (each a host name, an IPv4
-  address or an IPv4 network `a.b.c.d/0`..`/32`, optionally prefixed `@`),
-  `sec=` with `:`-separated flavors (`sys`, `krb5`, `krb5i`, `krb5p`, `none`),
-  or `anonuid=`/`anongid=` with a decimal id; at most 1024 bytes. Anything
-  else — a wildcard client, a space, a `;` — is `invalid_input`; the value is
-  never rewritten. The node's helper applies the same grammar. Setting
+- **Args:** `dataset`, `node?`, `prop`, `value?`, `inherit?` (default
+  `false`), `reason?` — `prop` one of the properties `homelab_dataset_create`
+  takes (`sharenfs` included), `value` checked by its rule and required
+  unless `inherit` is true.
+- A `sharenfs` value is `off`, or comma-separated options that name their
+  clients: at least one `ro=`/`rw=` with `:`-separated clients (each a host
+  name, an IPv4 address or an IPv4 network `a.b.c.d/1`..`/32`, optionally
+  prefixed `@`), plus any of the flags `sync`, `async`, `wdelay`,
+  `no_wdelay`, `root_squash`, `no_root_squash`, `all_squash`,
+  `no_all_squash`, `secure`, `insecure`, `subtree_check`,
+  `no_subtree_check`, `crossmnt`, `hide`, `nohide`, `no_acl`, `sec=` with
+  `:`-separated flavors (`sys`, `krb5`, `krb5i`, `krb5p`, `none`), or
+  `anonuid=`/`anongid=` with a decimal id; at most 1024 bytes. Every export
+  names who it is for: `on`, a bare `ro` or `rw`, options with no client list
+  and a `/0` network export to every host and are `invalid_input`, as is
+  anything else — a wildcard client, a space, a `;`; the value is never
+  rewritten. `no_root_squash` with an explicit client list (as in
+  `rw=198.18.2.5:198.18.2.10,no_root_squash`) is accepted. The node's helper applies the same grammar. Setting
   `sharenfs` shares (or unshares) the dataset at once.
 - A `dredge:*` property is `denied` (`rule: reserved_property`), as for
   `homelab_dataset_create`.

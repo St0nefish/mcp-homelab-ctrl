@@ -545,10 +545,9 @@ fn size_or_none(v: &str, auto: bool) -> Result<(), &'static str> {
 /// The longest `sharenfs` value accepted.
 pub const MAX_SHARENFS: usize = 1024;
 
-/// The `sharenfs` options that take no value.
+/// The `sharenfs` options that take no value. Bare `ro` and `rw` are not
+/// among them: without a client list they export to every host.
 const SHARENFS_FLAGS: &[&str] = &[
-    "ro",
-    "rw",
     "sync",
     "async",
     "wdelay",
@@ -570,41 +569,56 @@ const SHARENFS_FLAGS: &[&str] = &[
 /// The NFS security flavors `sec=` may list.
 const SHARENFS_SEC: &[&str] = &["sys", "krb5", "krb5i", "krb5p", "none"];
 
-const SHARENFS_RULE: &str = "sharenfs: off, on, or comma-separated NFS options from ro, rw, \
-    ro=<clients>, rw=<clients>, sec=<sys|krb5|krb5i|krb5p|none>[:...], anonuid=<n>, anongid=<n>, \
-    sync, async, wdelay, no_wdelay, root_squash, no_root_squash, all_squash, no_all_squash, \
-    secure, insecure, subtree_check, no_subtree_check, crossmnt, hide, nohide, no_acl; clients \
-    are `:`-separated host names or IPv4 addresses, each optionally `@`-prefixed and with a \
-    `/prefix`; no wildcards, spaces or other characters; at most 1024 bytes";
+const SHARENFS_RULE: &str = "sharenfs: off, or comma-separated NFS options naming their \
+    clients: at least one ro=<clients> or rw=<clients>, plus any of \
+    sec=<sys|krb5|krb5i|krb5p|none>[:...], anonuid=<n>, anongid=<n>, sync, async, wdelay, \
+    no_wdelay, root_squash, no_root_squash, all_squash, no_all_squash, secure, insecure, \
+    subtree_check, no_subtree_check, crossmnt, hide, nohide, no_acl; clients are `:`-separated \
+    host names or IPv4 addresses, each optionally `@`-prefixed and with a `/1`..`/32` prefix; \
+    `on`, bare ro or rw, a `/0` network, wildcards, spaces and other characters are refused; \
+    at most 1024 bytes";
 
-/// Validate a `sharenfs` value: `off`, `on`, or a comma-separated list of
-/// options from a closed set. A client list (`rw=`, `ro=`) is `:`-separated
-/// host names or IPv4 addresses (an `@` prefix and a `/prefix` allowed, as
-/// ZFS on Linux writes networks); a wildcard, an IPv6 address, a quote or any
-/// other character fails the whole value. Nothing is altered.
+/// Validate a `sharenfs` value: `off`, or a comma-separated list of options
+/// from a closed set that names its clients. Every export names who it is
+/// for: at least one `rw=`/`ro=` client list is required, and `on`, bare
+/// `rw`/`ro` and a `/0` network, each an export to every host, are refused.
+/// A client list is `:`-separated host names or IPv4 addresses (an `@`
+/// prefix and a `/1..=32` prefix allowed, as ZFS on Linux writes networks);
+/// a wildcard, an IPv6 address, a quote or any other character fails the
+/// whole value. Nothing is altered.
 fn check_sharenfs(v: &str) -> Result<(), &'static str> {
-    if v == "on" || v == "off" {
+    if v == "off" {
         return Ok(());
     }
     if v.is_empty() || v.len() > MAX_SHARENFS {
         return Err(SHARENFS_RULE);
     }
-    let ok = v.split(',').all(|opt| match opt.split_once('=') {
-        None => SHARENFS_FLAGS.contains(&opt),
-        Some(("rw" | "ro", clients)) => !clients.is_empty() && clients.split(':').all(nfs_client),
-        Some(("sec", flavors)) => flavors.split(':').all(|f| SHARENFS_SEC.contains(&f)),
-        Some(("anonuid" | "anongid", id)) => decimal(id).is_some_and(|n| n <= u64::from(u32::MAX)),
-        Some(_) => false,
-    });
+    let names_clients = v
+        .split(',')
+        .any(|opt| opt.starts_with("rw=") || opt.starts_with("ro="));
+    let ok = names_clients
+        && v.split(',').all(|opt| match opt.split_once('=') {
+            None => SHARENFS_FLAGS.contains(&opt),
+            Some(("rw" | "ro", clients)) => {
+                !clients.is_empty() && clients.split(':').all(nfs_client)
+            }
+            Some(("sec", flavors)) => flavors.split(':').all(|f| SHARENFS_SEC.contains(&f)),
+            Some(("anonuid" | "anongid", id)) => {
+                decimal(id).is_some_and(|n| n <= u64::from(u32::MAX))
+            }
+            Some(_) => false,
+        });
     if ok { Ok(()) } else { Err(SHARENFS_RULE) }
 }
 
 /// One NFS client: a host name or an IPv4 address, either optionally
-/// `@`-prefixed; an address may carry a `/0..=32` prefix length.
+/// `@`-prefixed; an address may carry a `/1..=32` prefix length (`/0` is
+/// every host).
 fn nfs_client(c: &str) -> bool {
     let c = c.strip_prefix('@').unwrap_or(c);
     if let Some((addr, len)) = c.split_once('/') {
-        return addr.parse::<std::net::Ipv4Addr>().is_ok() && decimal(len).is_some_and(|n| n <= 32);
+        return addr.parse::<std::net::Ipv4Addr>().is_ok()
+            && decimal(len).is_some_and(|n| (1..=32).contains(&n));
     }
     if c.parse::<std::net::Ipv4Addr>().is_ok() {
         return true;
@@ -1775,11 +1789,12 @@ mod tests {
     fn sharenfs_takes_a_closed_option_grammar() {
         let ok = |v: &str| SetProp::parse("sharenfs").unwrap().check_value(v).is_ok();
         for good in [
-            "on",
             "off",
-            "ro",
             "rw=@10.0.0.0/8",
             "rw=@10.0.0.0/8,no_root_squash",
+            "rw=198.18.2.5:198.18.2.10,no_root_squash",
+            "rw=10.0.0.5,insecure,all_squash,anonuid=0",
+            "no_root_squash,ro=10.0.0.5",
             "rw=@192.168.1.0/24:@10.0.0.1,ro=nas.lan,sec=sys:krb5p,anonuid=1000,anongid=1000",
             "rw=host-1.example.com:10.1.2.3,sync,no_subtree_check,crossmnt",
         ] {
@@ -1788,6 +1803,19 @@ mod tests {
         for bad in [
             "",
             "ON",
+            // Each of these exports to every host.
+            "on",
+            "ro",
+            "rw",
+            "sync",
+            "no_root_squash",
+            "insecure",
+            "all_squash,anonuid=0",
+            "sec=sys",
+            "rw=10.0.0.5,rw",
+            "ro,rw=10.0.0.5",
+            "rw=@0.0.0.0/0",
+            "rw=10.0.0.5:0.0.0.0/0",
             "rw=*",
             "rw=*.lan",
             "rw=host?",

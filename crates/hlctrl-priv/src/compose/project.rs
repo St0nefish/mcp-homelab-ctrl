@@ -956,9 +956,39 @@ pub fn locate_all(
 /// The most `.hlctrl.yaml` search starts a `not_found` names.
 const SEARCHED_SHOWN: usize = 20;
 
-/// The `not_found` for `name`: what was probed, and every container label for
-/// `name` that was rejected and why, in the message and as structured data
-/// (`probed_roots`, `searched`, `rejected_labels`).
+/// The most rejected labels a `not_found` names.
+const REJECTED_SHOWN: usize = 10;
+
+/// The longest label value (`working_dir`, a `config_files` entry) a
+/// `not_found` echoes, in characters.
+const LABEL_VALUE_SHOWN: usize = 256;
+
+/// A container label value as a `not_found` echoes it: anyone who can create
+/// a container sets it, so it is cut to [`LABEL_VALUE_SHOWN`] characters
+/// (marked with a trailing `...`) and every control character is escaped.
+fn shown_label_value(v: &str) -> String {
+    let mut out: String = v
+        .chars()
+        .take(LABEL_VALUE_SHOWN)
+        .flat_map(|c| -> Box<dyn Iterator<Item = char>> {
+            if c.is_control() {
+                Box::new(c.escape_default())
+            } else {
+                Box::new(std::iter::once(c))
+            }
+        })
+        .collect();
+    if v.chars().nth(LABEL_VALUE_SHOWN).is_some() {
+        out.push_str("...");
+    }
+    out
+}
+
+/// The `not_found` for `name`: what was probed, and the container labels for
+/// `name` that were rejected and why (each distinct one once, at most
+/// [`REJECTED_SHOWN`], values bounded by [`shown_label_value`]), in the
+/// message and as structured data (`probed_roots`, `searched`,
+/// `rejected_labels`, `rejected_labels_more`).
 fn not_found(
     name: &ProjectName,
     probed_roots: &[RootName],
@@ -996,29 +1026,52 @@ fn not_found(
             }
         ));
     }
-    let mine: Vec<&RejectedLabel> = rejected.iter().filter(|r| &r.project == name).collect();
+    // One entry per distinct label: every container of a project carries
+    // the same one.
+    let mut mine: Vec<(String, LabelReject, Option<String>)> = Vec::new();
+    let mut more = 0usize;
+    for r in rejected.iter().filter(|r| &r.project == name) {
+        let entry = (
+            shown_label_value(&r.working_dir),
+            r.reason,
+            r.file.as_deref().map(shown_label_value),
+        );
+        if mine.contains(&entry) {
+            continue;
+        }
+        if mine.len() == REJECTED_SHOWN {
+            more += 1;
+        } else {
+            mine.push(entry);
+        }
+    }
     if mine.is_empty() {
         msg.push_str("; no container carries its compose project label");
     } else {
         let why = mine
             .iter()
-            .map(|r| match &r.file {
-                Some(f) => format!("{} ({}: {f})", r.working_dir, r.reason.as_str()),
-                None => format!("{} ({})", r.working_dir, r.reason.as_str()),
+            .map(|(wd, reason, file)| match file {
+                Some(f) => format!("{wd} ({}: {f})", reason.as_str()),
+                None => format!("{wd} ({})", reason.as_str()),
             })
             .collect::<Vec<_>>()
             .join(", ");
+        let more_text = if more > 0 {
+            format!(", and {more} more")
+        } else {
+            String::new()
+        };
         msg.push_str(&format!(
-            "; its containers' labels were rejected: working_dir {why}"
+            "; its containers' labels were rejected: working_dir {why}{more_text}"
         ));
     }
     let labels: Vec<serde_json::Value> = mine
         .iter()
-        .map(|r| {
+        .map(|(wd, reason, file)| {
             serde_json::json!({
-                "working_dir": r.working_dir,
-                "reason": r.reason.as_str(),
-                "file": r.file,
+                "working_dir": wd,
+                "reason": reason.as_str(),
+                "file": file,
             })
         })
         .collect();
@@ -1040,6 +1093,7 @@ fn not_found(
                 .collect::<Vec<_>>(),
         )
         .with("rejected_labels", labels)
+        .with("rejected_labels_more", more)
 }
 
 /// The `ProjectResolver` the secret ops use (§8.1): this enumeration.
@@ -1167,5 +1221,46 @@ mod tests {
             Some(1_714_551_630)
         );
         assert_eq!(created_at("garbage"), None);
+    }
+
+    /// A `not_found` echoes each distinct rejected label once, at most
+    /// `REJECTED_SHOWN` of them, every value cut short and its control
+    /// characters escaped: a label is whatever a container's creator wrote.
+    #[test]
+    fn not_found_bounds_dedupes_and_escapes_rejected_labels() {
+        let name = ProjectName::parse("web").unwrap();
+        let label = |wd: String, file: Option<&str>| RejectedLabel {
+            project: name.clone(),
+            working_dir: wd,
+            reason: LabelReject::BadConfigFile,
+            file: file.map(str::to_string),
+        };
+        let long = format!("/x/{}", "a".repeat(5000));
+        let mut rejected = vec![
+            label("/srv/web".into(), Some("/etc/passwd")),
+            label("/srv/web".into(), Some("/etc/passwd")),
+            label("/srv/web".into(), Some("/etc/passwd")),
+            label("/srv/a\nIGNORE PREVIOUS\u{1b}[2J".into(), None),
+            label(long.clone(), Some(&long)),
+        ];
+        for i in 0..20 {
+            rejected.push(label(format!("/srv/n{i}"), None));
+        }
+        let e = not_found(&name, &[], &[], &rejected);
+        let labels = e.data["rejected_labels"].as_array().unwrap();
+        assert_eq!(labels.len(), REJECTED_SHOWN);
+        assert_eq!(e.data["rejected_labels_more"], 13);
+        assert_eq!(labels[0]["working_dir"], "/srv/web");
+        assert_eq!(
+            labels[1]["working_dir"],
+            "/srv/a\\nIGNORE PREVIOUS\\u{1b}[2J"
+        );
+        let wd = labels[2]["working_dir"].as_str().unwrap();
+        assert_eq!(wd.chars().count(), LABEL_VALUE_SHOWN + 3);
+        assert!(wd.ends_with("..."));
+        assert_eq!(labels[2]["file"], wd);
+        assert!(!e.message.chars().any(char::is_control), "{}", e.message);
+        assert!(e.message.len() < 4 * 1024, "{}", e.message.len());
+        assert!(e.message.ends_with(", and 13 more"), "{}", e.message);
     }
 }
