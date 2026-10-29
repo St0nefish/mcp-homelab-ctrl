@@ -2835,7 +2835,9 @@ tool: a helper newer than the version is left alone, and rolling back is done on
   node is `failed`, `timeout`, `unverified` or `unparseable_version`.
 - At startup the server also runs this operation by itself on each node whose helper is older
   than the server (DESIGN.md, *Helper updates*; audited as `helper/update`). A node whose
-  policy has no `update` section has not opted in and is skipped there. There is no update
+  policy has no `update` section has not opted in, and a helper that predates `helper.update`
+  (`unsupported_operation`) cannot update itself; both are skipped there, with no error, so
+  `/healthz` stays `ok`. An explicit request still returns the error. There is no update
   retry: a node not updated then is updated at the next server start or by hand with
   `hlctrl privileges --update`.
 

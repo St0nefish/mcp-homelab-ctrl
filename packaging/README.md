@@ -187,8 +187,8 @@ On Ubuntu the helper downloads `hlctrl-priv/<version>/hlctrl-priv-x86_64-unknown
 and its `.sig` with `curl`, verifies the signature against the pinned key before running
 anything, runs the release's `--version` and `check-policy` on the node's policy, keeps
 `<binary>.prev`, and renames the new binary over its own. The next connection runs it; nothing is
-restarted. The download is anonymous unless the root-only file
-`/root/.config/hlctrl/registry-token` (mode 0600) exists, which then supplies a bearer
+restarted. The download is anonymous (the `stonefish` generic packages need no token) unless the root-only file
+`/root/.config/hlctrl/registry-token` (mode 0600) exists, as it may for a registry that requires auth; it then supplies a bearer
 token. Neither the update block nor the token file is placed by the Ansible role: the policy
 text is the role's input, so the block can be part of it (or of the node's policy in the
 config repo), and the token file is placed by the operator. On NixOS the op starts the
