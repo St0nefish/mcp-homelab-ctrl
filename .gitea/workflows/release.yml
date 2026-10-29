@@ -31,7 +31,10 @@ name: Release
 #               run); an already-published version is a tolerated skip
 #     binaries  the node helper hlctrl-priv the VM suite tested for the promoted image's
 #               tree (fetch-tested-priv.sh, never rebuilt) published to the generic package
-#               registry as hlctrl-priv/<X.Y.Z> (publish-priv-binary.sh)
+#               registry as hlctrl-priv/<X.Y.Z>, with its Ed25519 signature
+#               (sign-priv-binary.sh, secrets.HLCTRL_SIGNING_KEY; publish-priv-binary.sh)
+#     nixbump   after binaries: opens the nix-config PR bumping its homelab-ctrl input
+#               (open-nix-config-bump.sh, secrets.NIX_CONFIG_PAT; optional, never gates roll)
 #     deploy    Watchtower poke + /healthz gate (deploy-watchtower.sh)
 #   roll      after everything shipped: opens the PR moving master's manifest to the next
 #             patch, as ci-bot (open-roll-pr.sh), which merges itself through ci.yml
@@ -302,8 +305,36 @@ jobs:
       - name: Fetch the tested hlctrl-priv
         run: .gitea/scripts/fetch-tested-priv.sh "${REVISION}" "${VERSION}"
 
+      # Fails closed on an empty key: once signing exists, a release never ships unsigned.
+      - name: Sign hlctrl-priv (Ed25519)
+        env:
+          SIGNING_KEY: ${{ secrets.HLCTRL_SIGNING_KEY }}
+        run: .gitea/scripts/sign-priv-binary.sh
+
       - name: Publish hlctrl-priv/<version> to the generic package registry
         run: .gitea/scripts/publish-priv-binary.sh
+  # ── end module ──
+
+  # ── module: nixbump ──
+  # Opens a PR on St0nefish/nix-config moving its homelab-ctrl input to this tag. Not a
+  # deliverable: `roll` does not wait for it, and a failure here blocks nothing. Runs only
+  # after the helper binary is published.
+  nixbump:
+    needs: [check, binaries]
+    if: ${{ !cancelled() && needs.check.result == 'success' && needs.binaries.result == 'success' && needs.check.outputs.initialised == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.check.outputs.commit }}
+
+      # Without NIX_CONFIG_PAT the script warns and succeeds.
+      - name: Open the nix-config bump PR
+        env:
+          NIX_CONFIG_PAT: ${{ secrets.NIX_CONFIG_PAT }}
+          VERSION: ${{ needs.check.outputs.version }}
+        run: .gitea/scripts/open-nix-config-bump.sh
   # ── end module ──
 
   # ── module: deploy ──
