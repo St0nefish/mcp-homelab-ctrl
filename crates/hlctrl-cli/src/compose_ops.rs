@@ -507,10 +507,17 @@ pub fn render_event(ev: &RunEvent) -> Option<String> {
                     result.key, result.duration_ms
                 ))
             } else {
-                Some(format!(
+                let mut line = format!(
                     "[{}] FAILED (exit {}): {}",
                     result.key, result.exit_code, result.stderr
-                ))
+                );
+                // A policy refusal's hints, one per line under the failure.
+                if let Some(body) = &result.error {
+                    for hint in crate::node_cmds::render_hints(body).lines() {
+                        line.push_str(&format!("\n[{}] {hint}", result.key));
+                    }
+                }
+                Some(line)
             }
         }
     }
@@ -1244,5 +1251,53 @@ nodes:
         assert!(s.contains("charlie/myapp"));
         assert!(s.contains("FAILED") || s.contains("failed") || s.contains("fail"));
         assert!(s.contains("container crashed"));
+    }
+
+    /// A `bind_denied` failure prints its hints under the failure line.
+    #[test]
+    fn render_completed_bind_denied_event_prints_its_hints() {
+        use hlctrl_compose::event::ComposeResult;
+        let refusal = hlctrl_core::HlError::Helper {
+            node: "charlie".into(),
+            error: Box::new(
+                HelperError::new(ErrorKind::BindDenied, "the bind policy refuses: ...").with(
+                    "violations",
+                    serde_json::json!([
+                        {"service": "app", "kind": "bind", "path": "/etc", "rule": "not_allowed"},
+                        {"service": "app", "kind": "bind", "path": "/srv", "rule": "not_allowed"},
+                    ]),
+                ),
+            ),
+        };
+        let ev = RunEvent::Completed {
+            result: ComposeResult {
+                key: "charlie/myapp".to_string(),
+                node: "charlie".to_string(),
+                project: "myapp".to_string(),
+                success: false,
+                exit_code: -1,
+                stdout: String::new(),
+                stderr: refusal.to_string(),
+                duration_ms: 5,
+                containers: Vec::new(),
+                image_status: None,
+                lock_busy: false,
+                lock_failed: false,
+                error: Some(Box::new(hlctrl_core::error::envelope(&refusal))),
+            },
+        };
+        let s = render_event(&ev).unwrap();
+        let lines: Vec<&str> = s.lines().collect();
+        assert_eq!(lines.len(), 3, "{s}");
+        assert!(lines[0].starts_with("[charlie/myapp] FAILED"), "{s}");
+        assert_eq!(
+            lines[1],
+            format!("[charlie/myapp] {}", hlctrl_core::hints::POLICY_NOTE)
+        );
+        assert!(
+            lines[2].starts_with("[charlie/myapp] hint (not_allowed): ")
+                && lines[2].ends_with("(hlctrl usage --section bind-mounts)"),
+            "{s}"
+        );
     }
 }

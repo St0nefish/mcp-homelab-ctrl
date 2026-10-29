@@ -14,19 +14,20 @@ and never on the host.
 
 ## Tool index
 
-42 tools: 15 base, 20 write, 7 admin. `*` marks
+43 tools: 16 base, 20 write, 7 admin. `*` marks
 `_meta["anthropic/requiresUserInteraction"]: true` by default (the twelve
 tools in Conventions; a grant's `approval` map can override it, §Routes and
 principals). Tier is `base` for reads, `write` for the rest, and `admin` for
 the administration tools. The two infra-issue tools are listed only when a
 Gitea repository is configured (§Configuration, *Infrastructure issues*);
 `homelab_report_status` only to a grant, and only with a state directory
-(§Grant status report). The server also serves three prompts to operators
-(§Prompts).
+(§Grant status report). `homelab_usage` is listed to every caller, every
+grant included (§Service usage). The server also serves three prompts to
+operators (§Prompts).
 
 | Tier | Tools |
 | --- | --- |
-| base | `homelab_which`, `homelab_status`, `homelab_nodes`, `homelab_logs`, `homelab_inspect`, `homelab_check`, `homelab_dataset_list`, `homelab_dataset_destroy_preflight`, `homelab_snapshot_list`, `homelab_file_read`, `homelab_secret_list`, `homelab_docker_usage`, `homelab_lock_status`, `homelab_changelog_list`, `homelab_infra_issue_search` |
+| base | `homelab_which`, `homelab_status`, `homelab_nodes`, `homelab_logs`, `homelab_inspect`, `homelab_check`, `homelab_dataset_list`, `homelab_dataset_destroy_preflight`, `homelab_snapshot_list`, `homelab_file_read`, `homelab_secret_list`, `homelab_docker_usage`, `homelab_lock_status`, `homelab_changelog_list`, `homelab_infra_issue_search`, `homelab_usage` |
 | write | `homelab_compose`, `homelab_compose_remove`\*, `homelab_file_edit`, `homelab_file_write`, `homelab_file_attrs`, `homelab_file_remove`\*, `homelab_file_rename`, `homelab_secret_set`\*, `homelab_dataset_create`, `homelab_dataset_set`\*, `homelab_dataset_share`, `homelab_dataset_rollback`\*, `homelab_snapshot_create`, `homelab_snapshot_destroy`\*, `homelab_dataset_destroy`\*, `homelab_docker_image_prune`\*, `homelab_docker_exec`, `homelab_changelog_add`, `homelab_infra_issue_file`, `homelab_report_status` |
 | admin | `homelab_grant_create`\*, `homelab_grant_list`, `homelab_grant_show`, `homelab_grant_revoke`\*, `homelab_grant_extend`\*, `homelab_grant_update`\*, `homelab_audit_list` |
 
@@ -108,7 +109,8 @@ and disagree resolve to `required`.
     is set. The static token and the unauthenticated mode carry no scope, so
     they can never use them. Never grantable.
 - **Server instructions:** `initialize` carries a short orientation: a service
-  is a compose project name, the `homelab_which` → `homelab_file_read` →
+  is a compose project name, to read `homelab_usage` before writing a compose
+  file and after a bind or path refusal, the `homelab_which` → `homelab_file_read` →
   `homelab_file_edit` → `homelab_compose` loop, the automatic project lock and
   `pre-` snapshot on file writes (the snapshot when one can be taken: the
   response's `snapshot` is null otherwise; a compose operation takes the lock
@@ -268,14 +270,19 @@ and disagree resolve to `required`.
     `[A-Za-z0-9._-]`) is rejected locally, before any SSH command runs, but
     also comes back as `ssh` (wrapping `SshError::Quote`) rather than
     `invalid_input` — despite nothing having executed remotely.
-  - `denied` (+`rule`, `data` when the node's helper refused) — the path
+  - `denied` (+`rule`, `data` when a rule is known) — the path
     guard refused the target: it is outside the policy root the project lives in, a
     secret path, or something the `fs` mapping of the node's policy
     (`/etc/hlctrl/policy.yaml`) blocks. `message` carries the guard's own
     reason; a helper refusal also names its `rule` (e.g. `block_paths`,
-    `allow_paths`, `symlink`) and its `data` (e.g. `target`). A mutation of
-    a path no `allow_paths` entry allows is refused this way too — writes are
-    default-deny.
+    `allow_paths`, `symlink`) and its `data` (e.g. `target`). The server's
+    own refusals name a `rule` too where one applies, with the helper's id
+    for it: `secret_dir`, `secret_name` and `snapshot_dir` (the secret-read
+    floor), `symlink` (a target that is a symbolic link), `validated_name`
+    (a rename onto a compose or env file name) and `redacted` (a write to a
+    redacted file that would overwrite it whole or disturb a masked value).
+    A mutation of a path no `allow_paths` entry allows is refused this way
+    too — writes are default-deny.
   - `stale_read` (+`expected`, `actual`) — the `read_sha256` supplied with an
     edit or overwrite does not match the file's current content, or the file
     changed between that check and the write (the helper's compare-and-swap,
@@ -380,6 +387,41 @@ and disagree resolve to `required`.
     `unreachable` (with the dataset named in `message`), not as `fs`. An agent
     branching on `unreachable` to skip a down node therefore does not have to
     know which layer produced the failure, or parse `message` to find out.
+  - **Refusal hints.** A policy refusal whose rule has a known fix carries,
+    beside its own fields (which are unchanged), `hints` and `hints_note`:
+
+    ```json
+    { "error": "helper", "node": "charlie", "kind": "bind_denied", "code": -32006,
+      "data": { "violations": [ … ] }, "message": "the bind policy refuses: …",
+      "hints": [
+        { "rule": "floor:secret_dir", "usage_section": "secrets",
+          "text": "Deliver secrets with compose `secrets:`, `configs:` or `env_file:`, never a bind mount, and mount no path that contains a `secrets/` directory." },
+        { "rule": "not_allowed", "usage_section": "bind-mounts", "text": "…" } ],
+      "hints_note": "This is a policy refusal, not a tool fault: apply each hint, then retry once; do not try another route to the same path." }
+    ```
+
+    `hints` is computed from the structured rule ids, never from `message`
+    (`hlctrl_core::hints`): for `helper` with `kind` `bind_denied`, one entry
+    per distinct `data.violations[].rule`, in the order the rules first
+    appear; for `denied`, one entry for its `rule`. Each entry's `rule` is
+    the rule as sent (`read_only_required:<class>` whole), `text` one
+    imperative sentence and `usage_section` the `homelab_usage` section that
+    explains it. `hints_note` is said once per error. A rule without a known
+    fix contributes no entry (`io` in a violation is the helper failing to
+    inspect the path, not a policy refusal); with no entry at all, both
+    fields are absent. The same fields travel wherever the envelope does: a
+    compose result's `error`, a dataset destroy's cause. Covered: every
+    `bind_denied` rule (`floor:<project_dir|project_file|secret_dir|other_project|scan_limit|snapshot_dir|docker_system|run_secrets>`,
+    `symlink`, `not_regular_file`, `interpolated`, `secrets_interpolation`,
+    `outside_project`, `container_ref`, `not_allowed`,
+    `socket_proxy_write_not_allowed`, `read_only_required:<class>`,
+    `invalid_path`) and the `denied` rules `secret_dir`, `secret_name`,
+    `snapshot_dir`, `symlink`, `validated_name`, `redacted`,
+    `docker_system`, `run_secrets`, `block_paths` and `allow_paths`. *CLI:*
+    `-o json` prints the same body; the human rendering prints `hints_note`
+    and one `hint (<rule>): <text> (hlctrl usage --section <slug>)` line per
+    hint on stderr after the error, and `hlctrl compose --no-tui` prints them
+    under the target's `FAILED` line.
 - **No generic passthrough:** there is no "run arbitrary docker/compose" verb.
   Only the specific verbs/operations below; args are bounded values, never
   shell-spliced. `homelab_docker_exec` runs a caller-supplied argv, but only
@@ -1462,6 +1504,48 @@ or state rows reach the caller.
   `unresolved` array) and exits 1 only when blockers remain that the requested
   remediation flags do not cover; the remediation flags and the rest of the
   command are under `homelab_dataset_destroy`.
+
+---
+
+## Service usage — tier: base (every caller)
+
+### `homelab_usage`
+
+The service-usage rules: how to lay out a compose project, which bind mounts,
+secrets and env files the node helper accepts, how the file and compose tools
+behave, and what each refusal means. The text is
+`crates/hlctrl-core/docs/service-usage.md`, compiled into the server
+(`hlctrl_core::usage`); it names no node, project or path of the homelab.
+
+- **Visibility:** listed to and callable by every operator and every grant,
+  whether or not a rule of the grant lists its operation key `usage.read`
+  (`ops::ToolOps::every_grant`, honoured by `ops::grant_sees` and
+  `authz::permits` for the global target only). Every call still goes through
+  the authorization and leaves an audit row (`usage.read`, target
+  `{"kind": "global"}`). No approval flag; needs no state directory or other
+  configuration.
+- **Args:** `section` (string, optional) — one section's slug, matched
+  exactly but ignoring ASCII case: `principles`, `layout`, `bind-mounts`,
+  `secrets`, `env-and-interpolation`, `editing-files`, `compose-operations`,
+  `discovery`, `refusals`, `limits`. Omit it for the whole document.
+- **Returns:**
+
+  ```json
+  { "section": "secrets", "content": "- Secret values are files in …\n",
+    "sections": ["principles", "layout", "bind-mounts", "…"] }
+  ```
+
+  Without `section`: `section` is `null` and `content` the whole document,
+  verbatim. With it: `section` is the slug as the document spells it, and
+  `content` that section's body without its `##` heading and surrounding
+  blank lines, ending in one newline. `sections` lists every slug in document
+  order either way.
+- **Errors:** `invalid_input` for an unknown section; the message names the
+  valid slugs.
+- **CLI.** `hlctrl usage [--section <slug>]`: the same core function
+  (`hlctrl_core::usage::usage`). It prints `content` as it is; `-o json`
+  prints the tool's three fields. It loads no configuration, inventory or
+  clone, and refuses an unknown section with the same `invalid_input`.
 
 ---
 
@@ -3343,10 +3427,11 @@ authorization (`crates/hlctrl-mcp/src/authz.rs`):
 
 - **The tool list.** `tools/list` returns only the tools that are grantable
   and have at least one operation key some allow rule of the grant lists
-  (table below). `tools/call` of any other tool is refused as an unknown tool
-  (JSON-RPC `invalid_params`, "tool not found") before anything resolves. The
-  same answer is given to an operator calling an administration tool without
-  `hlctrl:grants`.
+  (table below), plus `homelab_usage`, which every grant sees and may call
+  without a rule listing `usage.read` (§Service usage). `tools/call` of any
+  other tool is refused as an unknown tool (JSON-RPC `invalid_params`, "tool
+  not found") before anything resolves. The same answer is given to an
+  operator calling an administration tool without `hlctrl:grants`.
 - **By name first.** Before any node is asked, the call is checked against
   the names it gives: a node, a dataset or pool, a service is looked up only
   on the nodes some rule listing the operation names, a mountpoint must lie
@@ -3415,8 +3500,8 @@ authorization (`crates/hlctrl-mcp/src/authz.rs`):
   apart. Once a call is authorized, the action's own errors reach the grant
   as they are. Every action of a grantable tool takes the authorization's
   witness (`authz::Authorized`), which only the authorization makes; a test
-  calls every grantable tool as a grant that may not act and checks it gets
-  the one refusal and the node's helper is asked nothing.
+  calls every grantable tool but `homelab_usage` as a grant that may not act
+  and checks it gets the one refusal and the node's helper is asked nothing.
 - **Which rule covers which target.** A rule covers a target when it lists
   the operation and its target covers the resolved one, every name compared
   exactly:
@@ -3658,6 +3743,7 @@ registered tool has no entry or an entry names no tool.
 | `homelab_lock_status` | `lock.status` | node | yes |
 | `homelab_changelog_list` | `changelog.list`, `changelog.show` | global | yes |
 | `homelab_changelog_add` | `changelog.add` | global | yes |
+| `homelab_usage` | `usage.read` | global | yes (every grant, listed or not) |
 | `homelab_infra_issue_file`, `_search` | `issue.infra_file`, `issue.infra_search` | global | yes |
 | `homelab_report_status` | `report.status` | global | yes (grant only) |
 | `homelab_grant_create`, `_list`, `_show`, `_revoke`, `_extend`, `_update` | `grant.create`, `grant.list`, `grant.show`, `grant.revoke`, `grant.extend`, `grant.update` | global | **no** (admin) |

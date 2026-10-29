@@ -23,12 +23,14 @@ pub mod compose_read;
 pub mod discovery;
 pub mod files;
 pub mod fs;
+pub mod hints;
 pub mod infra_issue;
 pub mod inspect;
 pub mod logs;
 pub mod node_ops;
 pub mod op_target;
 pub mod resolver;
+pub mod usage;
 
 pub use error::{HlError, Result, SshError};
 pub use remote_cmd::{RemoteCmd, validate_identifier};

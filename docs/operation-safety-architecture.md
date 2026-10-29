@@ -296,6 +296,7 @@ means the tool opens a `lock.session` and holds it across the operations listed.
 | `homelab_lock_status` | `lock.status` | read |
 | `homelab_changelog_list` | none (controller-local) | read |
 | `homelab_changelog_add` | none (controller-local) | write |
+| `homelab_usage` | none (compiled-in text) | read |
 | `homelab_infra_issue_search` | none (Gitea API) | read |
 | `homelab_infra_issue_file` | none (Gitea API: issue and label create) | write |
 
