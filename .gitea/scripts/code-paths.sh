@@ -8,9 +8,10 @@
 # Code paths: anything compiled into, tested against, or building the artifacts:
 #   crates/** docker/** integration/** packaging/** .cargo/** .gitea/workflows/**
 #   .gitea/scripts/** Cargo.toml Cargo.lock rust-toolchain.toml rustfmt.toml
-# minus documentation: a `*.md` file anywhere is never a code path (archive/ and docs/
-# are not code paths at all; packaging/ is, since tests read its policy files and the VM
-# suite installs its units).
+# minus documentation: a `*.md` file is never a code path (archive/ and docs/ are not code
+# paths at all; packaging/ is, since tests read its policy files and the VM suite installs
+# its units), except under `crates/*/docs/`: those are compiled in with include_str! and
+# pinned by tests (crates/hlctrl-core/docs/service-usage.md), so they are code.
 #
 # One exception: a change to the manifest/lockfile that ONLY moves the workspace's own
 # version (the roll PR, a hand minor/major bump) is not a code change. In Cargo.toml that
@@ -29,6 +30,7 @@ to=${2:?usage: code-paths.sh <from> <to>}
 
 CODE_RE='^(crates/|docker/|integration/|packaging/|\.cargo/|\.gitea/workflows/|\.gitea/scripts/)|^(Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|rustfmt\.toml)$'
 DOCS_RE='\.md$'
+CRATE_DOCS_RE='^crates/[^/]+/docs/'
 
 # Cargo.toml with [workspace.package] version and the internal pins' versions blanked.
 normalize_manifest() {
@@ -66,7 +68,7 @@ version_only() { [[ "$(show "$from" "$1" | "$2")" == "$(show "$to" "$1" | "$2")"
 changed=$(git diff --no-renames --name-only "$from" "$to")
 code=false
 while IFS= read -r path; do
-  [[ -n "$path" && "$path" =~ $CODE_RE && ! "$path" =~ $DOCS_RE ]] || continue
+  [[ -n "$path" && "$path" =~ $CODE_RE && ( ! "$path" =~ $DOCS_RE || "$path" =~ $CRATE_DOCS_RE ) ]] || continue
   case "$path" in
     Cargo.toml) version_only Cargo.toml normalize_manifest && continue ;;
     Cargo.lock) version_only Cargo.lock normalize_lock && continue ;;

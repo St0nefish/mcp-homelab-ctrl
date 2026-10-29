@@ -18,7 +18,8 @@ shell-based `homelab-admin` repo.
   discovery, compose-file reads, changelog, the infra-issue Gitea client
   (`infra_issue`, shared by the MCP tools and the CLI), the helper client (`priv_client`),
   and the filesystem layer (`fs`: path guard, ZFS/btrfs handles, dataset
-  destroy).
+  destroy), the service-usage rules served to agents (`usage`, from
+  `docs/service-usage.md` in the crate, compiled in) and the refusal hints (`hints`).
 - `crates/hlctrl-compose` (lib) — parallel compose engine on top of
   `hlctrl-core`: SSH-first dispatch (`docker compose --progress json -f
   <remote> <op>`), `RunEvent` streaming, two-level concurrency (global +
@@ -280,6 +281,14 @@ behaviour and leaves the docs describing the old behaviour is incomplete.
   any of those change. Its *Implementation status* table must reflect reality.
 - **`docs/filesystem-privileges.md`** — what privileges the tooling needs on a
   node, and why. Update when a helper op's privilege needs change.
+- **`crates/hlctrl-core/docs/service-usage.md`** — the rules agents read through
+  `homelab_usage` / `hlctrl usage`: service layout, bind mounts, secrets, `.env`,
+  file editing, compose ops, refusals. Update in the same commit as any change to the
+  bind policy, the secrets floor, the path guard, file validation, discovery or a
+  refusal rule. A new refusal rule id also needs its entry in `hints`; for bind rules
+  the build enforces it (`BindRule` in `hlctrl_priv::proto::docker_ops` is their one
+  definition, and `hints` matches it exhaustively). The KB points at this tool and
+  does not copy its rules.
 
 Two rules for how, not just whether:
 
@@ -438,7 +447,8 @@ labeled; concurrency `pr-<n>`), three jobs:
   path changed (`.gitea/scripts/code-paths.sh`: `crates/`, `docker/`,
   `integration/`, `packaging/`, `.cargo/`, `.gitea/{workflows,scripts}/`,
   `Cargo.toml`/`Cargo.lock` beyond the workspace's own version,
-  `rust-toolchain.toml`, `rustfmt.toml`; never `*.md`): fmt, clippy, workspace
+  `rust-toolchain.toml`, `rustfmt.toml`; never `*.md`, except under `crates/*/docs/`,
+  which the crates compile in): fmt, clippy, workspace
   tests, a compile of every test target and `cargo publish --workspace --dry-run`.
 - **`prepare`, `test`, `vm`, `image`, `ci-slow`** — start alongside `ci-fast`
   (the heavy stages do not wait for it). `prepare` requires the PR to be

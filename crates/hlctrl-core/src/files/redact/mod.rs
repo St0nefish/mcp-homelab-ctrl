@@ -44,6 +44,9 @@ pub use splice::mask;
 /// What a masked value is replaced with.
 pub const REDACTION_TOKEN: &str = "<redacted>";
 
+/// The `rule` of a `denied` a write to a redacted file is refused with.
+pub const REDACTED_RULE: &str = "redacted";
+
 /// A redact rule that cannot be compiled.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum RedactSpecError {

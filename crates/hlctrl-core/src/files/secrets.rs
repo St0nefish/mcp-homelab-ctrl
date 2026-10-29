@@ -17,6 +17,7 @@
 //! value at a time.
 
 use futures::future::join_all;
+use hlctrl_priv::floor::FloorRule;
 use hlctrl_priv::proto::fs_ops::{
     DirList, DirListParams, FileAttrs, FileAttrsParams, ListDepth, ListOnly, PathResolve,
     PathResolveParams, SecretEnvKeys, SecretEnvKeysParams, SecretEnvSet, SecretEnvSetParams,
@@ -74,41 +75,41 @@ pub(crate) fn snapshot_path_denied(path: &str) -> Option<&'static str> {
         .then_some("inside a filesystem snapshot directory")
 }
 
-/// Why a path is refused for reading, or `None` if it is not secret material.
+/// Why a path is refused for reading — the floor rule (the helper's own id
+/// for it) and the reason as text — or `None` if it is not secret material.
 ///
 /// This is the floor that applies to every read by every tool, and to every
 /// entry a listing shows. The path guard separately blocks `/run/secrets/**`
 /// and whatever the node's `fs_rules` block; this covers the per-service
 /// secret directory, well-known secret file names, and snapshot directories
 /// (`.zfs`, `.snapshots`), which the guard cannot express generically.
-pub fn read_denied(path: &str) -> Option<&'static str> {
+pub fn read_denied(path: &str) -> Option<(FloorRule, &'static str)> {
     if let Some(reason) = snapshot_path_denied(path) {
-        return Some(reason);
+        return Some((FloorRule::SnapshotDir, reason));
     }
     if path.split('/').any(|c| c == SECRETS_DIR) {
-        return Some("in a service secret directory");
+        return Some((FloorRule::SecretDir, "in a service secret directory"));
     }
 
     let name = path.rsplit('/').next().unwrap_or(path);
 
-    if SECRET_FILE_NAMES
+    let reason = if SECRET_FILE_NAMES
         .iter()
         .any(|n| n.eq_ignore_ascii_case(name))
     {
-        return Some("well-known secret file");
-    }
-    if SECRET_NAME_PREFIXES.iter().any(|p| name.starts_with(p)) {
-        return Some("private key");
-    }
-    if let Some(ext) = name.rsplit_once('.').map(|(_, e)| e)
+        "well-known secret file"
+    } else if SECRET_NAME_PREFIXES.iter().any(|p| name.starts_with(p)) {
+        "private key"
+    } else if let Some(ext) = name.rsplit_once('.').map(|(_, e)| e)
         && SECRET_EXTENSIONS
             .iter()
             .any(|s| s.eq_ignore_ascii_case(ext))
     {
-        return Some("private key material");
-    }
-
-    None
+        "private key material"
+    } else {
+        return None;
+    };
+    Some((FloorRule::SecretName, reason))
 }
 
 /// The secret directory for a service directory.
@@ -989,6 +990,31 @@ mod tests {
     fn secret_directory_is_denied_at_any_depth() {
         assert!(read_denied("/fast/docker/data/authentik/secrets/pg-pass").is_some());
         assert!(read_denied("/fast/docker/data/app/secrets/nested/token").is_some());
+    }
+
+    /// Each refusal names the helper's floor rule, so the controller's
+    /// `denied` carries the same `rule` the helper's would.
+    #[test]
+    fn a_read_denial_names_its_floor_rule() {
+        let rule = |p: &str| read_denied(p).map(|(r, _)| r);
+        let d = "/fast/docker/data/app";
+        assert_eq!(rule(&format!("{d}/secrets/x")), Some(FloorRule::SecretDir));
+        assert_eq!(
+            rule(&format!("{d}/.zfs/snapshot/a/x")),
+            Some(FloorRule::SnapshotDir)
+        );
+        assert_eq!(
+            rule(&format!("{d}/secrets/.zfs")),
+            Some(FloorRule::SnapshotDir)
+        );
+        for name in ["acme.json", "id_rsa", "tls.key"] {
+            assert_eq!(
+                rule(&format!("{d}/{name}")),
+                Some(FloorRule::SecretName),
+                "{name}"
+            );
+        }
+        assert_eq!(rule(&format!("{d}/compose.yaml")), None);
     }
 
     #[test]

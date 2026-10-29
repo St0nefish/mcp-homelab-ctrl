@@ -111,7 +111,9 @@ use crate::path::NormPath;
 use crate::policy::classes::BindClass;
 use crate::policy::schema::GrantKey;
 use crate::policy::{Bind, HostPathEntry, Profile, is_at_or_beneath, is_docker_state_path};
-use crate::proto::docker_ops::{BindViolation, HostPathKind, HostPathReport};
+use crate::proto::docker_ops::{
+    BindRule, BindViolation, FixedBindRule as Fixed, HostPathKind, HostPathReport,
+};
 use crate::proto::types::{Kind, ProfileName, ProjectName, ServiceName};
 
 use std::collections::BTreeMap;
@@ -383,28 +385,28 @@ fn judge(
     hp: &HostPath,
     proxy: Option<Tier>,
     fs: &dyn HostFs,
-) -> Result<String, String> {
+) -> Result<String, BindRule> {
     use HostPathKind as K;
     let kind = hp.kind;
 
     // Another container's mounts are outside anything the check can see.
     if kind == K::VolumesFrom {
-        return Err("container_ref".into());
+        return Err(Fixed::ContainerRef.into());
     }
 
     // 1. Resolution.
     if hp.raw && hp.path.contains('$') {
-        return Err("interpolated".into());
+        return Err(Fixed::Interpolated.into());
     }
     let base = match &hp.base {
-        Some(b) => lexical(b, scope.dir).ok_or("invalid_path")?,
+        Some(b) => lexical(b, scope.dir).ok_or(Fixed::InvalidPath)?,
         None => scope.dir.clone(),
     };
-    let lex = lexical(&hp.path, &base).ok_or("invalid_path")?;
+    let lex = lexical(&hp.path, &base).ok_or(Fixed::InvalidPath)?;
     let canon: Canonical = match fs.canonicalize(&lex) {
         Ok(c) => c,
-        Err(HostFsError::Symlink { .. }) => return Err("symlink".into()),
-        Err(HostFsError::Io(_)) => return Err("io".into()),
+        Err(HostFsError::Symlink { .. }) => return Err(Fixed::Symlink.into()),
+        Err(HostFsError::Io(_)) => return Err(Fixed::Io.into()),
     };
     let real = &canon.real;
     let both = [&lex, real];
@@ -422,7 +424,7 @@ fn judge(
             .into_iter()
             .find(|r| !(state.is_some() && *r == FloorRule::DockerSystem))
         {
-            return Err(format!("floor:{}", rule.id()));
+            return Err(BindRule::Floor(rule));
         }
     }
 
@@ -433,13 +435,13 @@ fn judge(
     // 3. The project directory and its own files.
     if kind.is_mount() {
         if both.contains(&scope.dir) {
-            return Err("floor:project_dir".into());
+            return Err(Fixed::ProjectDir.into());
         }
         if whole.is_none() && both.iter().any(|p| is_at_or_beneath(scope.dir, p)) {
-            return Err("floor:project_dir".into());
+            return Err(Fixed::ProjectDir.into());
         }
         if both.iter().any(|p| scope.project_files.contains(p)) {
-            return Err("floor:project_file".into());
+            return Err(Fixed::ProjectFile.into());
         }
     }
 
@@ -453,25 +455,25 @@ fn judge(
     match placement(&lex, scope).max(placement(real, scope)) {
         Placement::Secrets if delivery => {
             if canon.via_symlink {
-                return Err("symlink".into());
+                return Err(Fixed::Symlink.into());
             }
             // An optional env_file that is missing: compose skips it.
             let skipped = hp.optional && !canon.exists;
             if canon.kind != Some(Kind::File) && !skipped {
-                return Err("not_regular_file".into());
+                return Err(Fixed::NotRegularFile.into());
             }
             return Ok("secrets_delivery".into());
         }
-        Placement::Secrets if interpolation => return Err("secrets_interpolation".into()),
-        Placement::Secrets => return Err("floor:secret_dir".into()),
-        Placement::OtherDir | Placement::OtherFile => return Err("floor:other_project".into()),
+        Placement::Secrets if interpolation => return Err(Fixed::SecretsInterpolation.into()),
+        Placement::Secrets => return Err(Fixed::SecretDir.into()),
+        Placement::OtherDir | Placement::OtherFile => return Err(Fixed::OtherProject.into()),
         Placement::Above if whole.is_some() => {}
         Placement::Above => match fs.scan_secrets_dirs(real, scope.projects_roots) {
             Ok(Scan::Clean) => {}
-            Ok(Scan::Found(_)) => return Err("floor:secret_dir".into()),
-            Ok(Scan::TooLarge) => return Err("floor:scan_limit".into()),
-            Err(HostFsError::Symlink { .. }) => return Err("symlink".into()),
-            Err(HostFsError::Io(_)) => return Err("io".into()),
+            Ok(Scan::Found(_)) => return Err(Fixed::SecretDir.into()),
+            Ok(Scan::TooLarge) => return Err(Fixed::ScanLimit.into()),
+            Err(HostFsError::Symlink { .. }) => return Err(Fixed::Symlink.into()),
+            Err(HostFsError::Io(_)) => return Err(Fixed::Io.into()),
         },
         Placement::Elsewhere => {}
     }
@@ -489,7 +491,7 @@ fn judge(
                 .any(|sd| sd != *p && is_at_or_beneath(sd, p))
         })
     {
-        return Err("floor:secret_dir".into());
+        return Err(Fixed::SecretDir.into());
     }
 
     let local = strictly_beneath(real, scope.dir) || (!kind.is_mount() && real == scope.dir);
@@ -498,15 +500,15 @@ fn judge(
     if matches!(kind, K::BuildContext | K::AdditionalContext) && real == scope.dir {
         match fs.has_secrets_dir(scope.dir) {
             Ok(false) => {}
-            Ok(true) => return Err("floor:secret_dir".into()),
-            Err(_) => return Err("io".into()),
+            Ok(true) => return Err(Fixed::SecretDir.into()),
+            Err(_) => return Err(Fixed::Io.into()),
         }
     }
 
     // 6. Files compose reads.
     match kind {
         K::Include | K::Extends if !strictly_beneath(real, scope.dir) => {
-            return Err("outside_project".into());
+            return Err(Fixed::OutsideProject.into());
         }
         K::ComposeFile
         | K::Dotenv
@@ -517,10 +519,10 @@ fn judge(
         | K::Extends
             if canon.via_symlink =>
         {
-            return Err("symlink".into());
+            return Err(Fixed::Symlink.into());
         }
         K::ComposeFile | K::Dotenv if canon.exists && canon.kind != Some(Kind::File) => {
-            return Err("not_regular_file".into());
+            return Err(Fixed::NotRegularFile.into());
         }
         _ => {}
     }
@@ -588,12 +590,12 @@ fn judge(
         return Ok(format!("profile:{name}"));
     }
     if proxy_refused {
-        return Err("socket_proxy_write_not_allowed".into());
+        return Err(Fixed::SocketProxyWriteNotAllowed.into());
     }
     if let Some(name) = ro_needed {
-        return Err(format!("read_only_required:{name}"));
+        return Err(BindRule::ReadOnlyRequired(name));
     }
-    Err("not_allowed".into())
+    Err(Fixed::NotAllowed.into())
 }
 
 /// Judge every host path (§10.3) with no service facts, so no service is a
@@ -635,7 +637,7 @@ pub fn check_with(
             let tier = hp.service.as_deref().and_then(|s| proxies.get(s).copied());
             let (allowed, rule) = match judge(scope, bind, hp, tier, fs) {
                 Ok(r) => (true, r),
-                Err(r) => (false, r),
+                Err(r) => (false, r.id()),
             };
             HostPathReport {
                 service: hp.service.clone(),

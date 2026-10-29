@@ -639,6 +639,8 @@ Homelab control plane. A \"service\" is a compose project name; call homelab_whi
 find the node and containers it runs on, and pass `node` only when the service exists on more \
 than one.
 
+Read homelab_usage before writing a compose file and after a bind or path refusal.
+
 Usual change loop: homelab_file_read (a path ending in `/` lists a directory), \
 homelab_file_edit (it needs the sha256 of your last read), then homelab_compose `up`. \
 homelab_file_write creates a file or (kind `dir`) a directory; homelab_file_remove removes \
@@ -649,8 +651,8 @@ builds from the project's build contexts); homelab_compose_remove (`down`, `rm`,
 project down or deletes its containers or images and needs approval. For why something is \
 down, read homelab_logs, homelab_status and homelab_inspect before changing anything.
 
-A `reason` you pass to a tool is recorded in the changelog; do not also call \
-homelab_changelog_add for it. Use homelab_changelog_add only for a change no tool made.
+A `reason` you pass to a tool is recorded in the changelog; call homelab_changelog_add only \
+for a change no tool made.
 
 Where a tool is flagged as needing approval, the client asks the user; the server has no \
 approval gate of its own. Destructive operations are irreversible: run the matching preflight \
@@ -1105,6 +1107,15 @@ struct ChangelogListParams {
     /// any filter.
     #[serde(default)]
     id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct UsageParams {
+    /// One section only, by slug (case-insensitive): principles, layout, bind-mounts,
+    /// secrets, env-and-interpolation, editing-files, compose-operations, discovery,
+    /// refusals, limits. Omit for the whole document.
+    #[serde(default)]
+    section: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -3364,6 +3375,22 @@ impl HomelabServer {
         reply(result)
     }
 
+    /// Served to every grant without a rule listing `usage.read`
+    /// (`ops::ToolOps::every_grant`): it reads compiled-in text only.
+    #[tool(
+        name = "homelab_usage",
+        description = "The authoritative rules for service layout, bind mounts, secrets and \
+                       compose operations on the homelab, as Markdown. Call it before writing \
+                       or changing a compose file, and after any `bind_denied` or `denied` \
+                       refusal. Read-only."
+    )]
+    async fn homelab_usage(&self, Parameters(p): Parameters<UsageParams>) -> Json<ToolOutput> {
+        let result = Self::caller()
+            .and_then(|principal| self.global(&principal, "usage.read"))
+            .and_then(|auth| self.usage_of(&auth, p.section.as_deref()));
+        reply(result)
+    }
+
     #[tool(
         name = "homelab_compose",
         description = "Run a docker compose operation (up/start/stop/restart/pull/rebuild) on a \
@@ -3886,7 +3913,8 @@ impl HomelabServer {
     /// unauthenticated caller does; an infra-issue tool, the Gitea
     /// configuration; a grant-only tool, a grant. Otherwise an operator sees
     /// every tool, and a grant the tools whose ops one of its allow rules
-    /// lists ([`ops::grant_sees`]).
+    /// lists, and `homelab_usage`, which every grant sees
+    /// ([`ops::grant_sees`]).
     fn tool_visibility(&self, principal: &Principal, tool: &str) -> Result<(), &'static str> {
         let entry = ops::for_tool(tool);
         if entry.is_some_and(|e| e.infra_issue) && self.infra_issues.is_none() {
@@ -14673,7 +14701,7 @@ nodes:
             assert!(!all.iter().any(|t| t == "homelab_report_status"));
             assert_eq!(
                 tool_names(&rpc(&srv.base, grant_path, &token, list).await),
-                ["homelab_compose"]
+                ["homelab_compose", "homelab_usage"]
             );
 
             // A tool the grant does not see is not there for it.
@@ -14827,7 +14855,10 @@ nodes:
                 list,
             )
             .await;
-            assert_eq!(tool_names(&granted), ["homelab_docker_exec"]);
+            assert_eq!(
+                tool_names(&granted),
+                ["homelab_docker_exec", "homelab_usage"]
+            );
             assert!(flagged(&granted, "homelab_docker_exec"));
         }
 
@@ -14954,7 +14985,12 @@ nodes:
             // performs `rm` and `rmi`: it keeps its default flag.
             assert_eq!(
                 names,
-                ["homelab_compose", "homelab_compose_remove", "homelab_logs"]
+                [
+                    "homelab_compose",
+                    "homelab_compose_remove",
+                    "homelab_logs",
+                    "homelab_usage"
+                ]
             );
             assert!(flagged(&granted, "homelab_compose_remove"));
             assert!(!flagged(&granted, "homelab_compose"));
@@ -15162,7 +15198,7 @@ nodes:
 
             // Unconfigured: hidden from everyone, and a direct call says so.
             assert!(infra_tools(&server, &operator).is_empty());
-            assert!(server.tools_for(&grant(file_only.clone())).is_empty());
+            assert!(infra_tools(&server, &grant(file_only.clone())).is_empty());
             let out = settled(server.infra_issue_search(infra_search("disk"))).await;
             assert_eq!(out["error"], "infra_issues_unavailable", "{out}");
 
@@ -15173,7 +15209,7 @@ nodes:
             let seen = server.tools_for(&grant(file_only.clone()));
             assert_eq!(
                 seen.iter().map(|t| t.name.as_ref()).collect::<Vec<_>>(),
-                ["homelab_infra_issue_file"]
+                ["homelab_infra_issue_file", "homelab_usage"]
             );
             assert!(
                 seen[0]
@@ -15696,6 +15732,7 @@ nodes:
                 "homelab_infra_issue_file" => json!({"title": "t", "body": "b"}),
                 "homelab_infra_issue_search" => json!({"query": "q"}),
                 "homelab_report_status" => json!({"status": "done", "message": "m"}),
+                "homelab_usage" => json!({}),
                 other => panic!("no deny-all arguments for {other}: add them"),
             }
         }
@@ -15745,6 +15782,7 @@ nodes:
                 "homelab_infra_issue_file" => server.homelab_infra_issue_file(p(args)).await,
                 "homelab_infra_issue_search" => server.homelab_infra_issue_search(p(args)).await,
                 "homelab_report_status" => server.homelab_report_status(p(args)).await,
+                "homelab_usage" => server.homelab_usage(p(args)).await,
                 other => panic!("no invoker for {other}: add it"),
             };
             out.0
@@ -15770,6 +15808,8 @@ nodes:
         /// the call names, gets the one uniform refusal, and the node's helper
         /// is asked nothing: once by a grant whose rules list none of the
         /// tool's ops, and once by a grant listing them all on another node.
+        /// An `every_grant` tool (`homelab_usage`) is the exception, with its
+        /// own test (`usage_is_served_to_every_grant_and_nothing_more`).
         /// The handlers are called directly, past `call_tool`'s tool-list
         /// filter, so this exercises the authorization layer itself.
         #[tokio::test]
@@ -15778,7 +15818,10 @@ nodes:
             let f = GrantFixture::new().await;
             server.store = Some(Arc::clone(&f.store));
             let mut checked = 0;
-            for e in ops::TOOL_OPS.iter().filter(|e| e.grantable) {
+            for e in ops::TOOL_OPS
+                .iter()
+                .filter(|e| e.grantable && !e.every_grant)
+            {
                 let other_op = if e.ops.contains(&"changelog.list") {
                     json!({"ops": ["node.list"], "target": {"kind": "node", "node": "nodeZ"}})
                 } else {
@@ -16195,6 +16238,197 @@ nodes:
             assert_eq!(status, reqwest::StatusCode::SERVICE_UNAVAILABLE);
         }
 
+        // ---- homelab_usage ---------------------------------------------------
+
+        /// Through the MCP service: a grant none of whose rules lists
+        /// `usage.read` sees and calls `homelab_usage`, and the call is
+        /// audited as allowed on the global scope; it still sees and calls
+        /// nothing else its rules do not list. The operator sees it too.
+        #[tokio::test]
+        async fn usage_is_served_to_every_grant_and_nothing_more() {
+            let (_d, server, h) = server_with(vec![compose_row("jellyfin", "jellyfin")]);
+            let f = GrantFixture::new().await;
+            let silent = f
+                .mint_spec(
+                    "silent",
+                    serde_json::from_value(restart_jellyfin()).unwrap(),
+                    chrono::Duration::hours(1),
+                )
+                .await;
+            let (_probe, srv) = mcp_app(server, &f, test_auth(Some(TOKEN), None)).await;
+            let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
+            let grant_path = principal::GRANT_PATH;
+            let token = silent.token.expose();
+
+            let mut names = tool_names(&rpc(&srv.base, grant_path, token, list.clone()).await);
+            names.sort();
+            assert_eq!(names, ["homelab_compose", "homelab_usage"]);
+            let listed = rpc(&srv.base, grant_path, token, list.clone()).await;
+            assert!(!flagged(&listed, "homelab_usage"));
+            assert!(
+                tool_names(&rpc(&srv.base, "/mcp", TOKEN, list).await)
+                    .contains(&"homelab_usage".to_string())
+            );
+
+            let whole = tool_body(
+                &rpc(
+                    &srv.base,
+                    grant_path,
+                    token,
+                    call("homelab_usage", json!({})),
+                )
+                .await,
+            );
+            assert_eq!(whole["section"], Value::Null, "{whole}");
+            assert_eq!(whole["content"], hlctrl_core::usage::SERVICE_USAGE);
+            let slugs = whole["sections"].as_array().expect("sections").clone();
+            assert!(slugs.contains(&json!("bind-mounts")), "{whole}");
+
+            let one = tool_body(
+                &rpc(
+                    &srv.base,
+                    grant_path,
+                    token,
+                    call("homelab_usage", json!({"section": "SECRETS"})),
+                )
+                .await,
+            );
+            assert_eq!(one["section"], "secrets", "{one}");
+            assert_eq!(
+                one["content"],
+                hlctrl_core::usage::usage(Some("secrets")).unwrap().content
+            );
+            assert_eq!(one["sections"], json!(slugs));
+
+            let bad = tool_body(
+                &rpc(
+                    &srv.base,
+                    grant_path,
+                    token,
+                    call("homelab_usage", json!({"section": "nope"})),
+                )
+                .await,
+            );
+            assert_eq!(bad["error"], "invalid_input", "{bad}");
+            assert!(
+                bad["message"].as_str().unwrap().contains("bind-mounts"),
+                "{bad}"
+            );
+
+            // Nothing else widens: a tool no rule lists is no tool for it.
+            let logs = rpc(
+                &srv.base,
+                grant_path,
+                token,
+                call(
+                    "homelab_logs",
+                    json!({"service": "jellyfin", "node": "nodeA"}),
+                ),
+            )
+            .await;
+            assert!(logs.get("error").is_some(), "{logs}");
+            assert!(h.calls().is_empty(), "asked {:?}", h.methods());
+
+            let rows = f
+                .audit()
+                .list(audit::AuditQuery {
+                    tool: Some("homelab_usage".into()),
+                    limit: 10,
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .entries;
+            let rows: Vec<Value> = rows
+                .iter()
+                .map(|r| serde_json::to_value(r).unwrap())
+                .collect();
+            assert_eq!(rows.len(), 3, "{rows:#?}");
+            for r in &rows {
+                assert_eq!(r["decision"], "allow", "{r}");
+                assert_eq!(r["op"], "usage.read", "{r}");
+                assert_eq!(r["target"], json!({"kind": "global"}), "{r}");
+                assert_eq!(r["grant_id"], json!(silent.grant.id), "{r}");
+            }
+        }
+
+        /// The exception is the `every_grant` op on the global scope only:
+        /// `permits` still refuses that op on any other target, and every
+        /// other op a grant's rules do not list, the global ones included.
+        #[test]
+        fn the_every_grant_exception_covers_its_op_on_the_global_scope_only() {
+            use hlctrl_core::op_target::OpTarget;
+            let g = grant(restart_jellyfin());
+            assert!(authz::permits(&g, "usage.read", &OpTarget::Global));
+            let node = OpTarget::Node {
+                node: "nodeA".into(),
+            };
+            assert!(!authz::permits(&g, "usage.read", &node));
+            for op in ["changelog.list", "changelog.show", "report.status"] {
+                assert!(!authz::permits(&g, op, &OpTarget::Global), "{op}");
+            }
+            let (_d, server, _h) = server_with(vec![]);
+            let seen: Vec<String> = server
+                .tools_for(&g)
+                .into_iter()
+                .map(|t| t.name.to_string())
+                .collect();
+            let mut seen = seen;
+            seen.sort();
+            assert_eq!(seen, ["homelab_compose", "homelab_usage"]);
+        }
+
+        /// The handler, as the operator and as a grant: the shared
+        /// function's answer, field for field, and its refusal of an unknown
+        /// section as `invalid_input`.
+        #[tokio::test]
+        async fn usage_handler_returns_the_shared_document() {
+            let (_d, server, _h) = server_with(vec![]);
+            let params = |section: Option<&str>| {
+                Parameters(UsageParams {
+                    section: section.map(str::to_string),
+                })
+            };
+            let Json(out) = server.homelab_usage(params(Some("layout"))).await;
+            let want = hlctrl_core::usage::usage(Some("layout")).unwrap();
+            assert_eq!(out.0, serde_json::to_value(&want).unwrap());
+
+            let Json(out) = principal::scope(
+                grant(restart_jellyfin()),
+                server.homelab_usage(params(None)),
+            )
+            .await;
+            assert_eq!(
+                out.0,
+                serde_json::to_value(hlctrl_core::usage::usage(None).unwrap()).unwrap()
+            );
+
+            let Json(out) = server.homelab_usage(params(Some("bind"))).await;
+            assert_eq!(out.0["error"], "invalid_input", "{}", out.0);
+        }
+
+        /// The `section` parameter's description names exactly the
+        /// document's sections, so it cannot drift from the embedded text.
+        #[test]
+        fn usage_section_description_lists_every_slug() {
+            let tool = HomelabServer::tool_router()
+                .list_all()
+                .into_iter()
+                .find(|t| t.name == "homelab_usage")
+                .expect("registered");
+            let schema = serde_json::to_value(&*tool.input_schema).unwrap();
+            let desc = schema["properties"]["section"]["description"]
+                .as_str()
+                .unwrap_or_else(|| panic!("no section description in {schema}"));
+            let slugs = hlctrl_core::usage::usage(None).unwrap().sections;
+            let listed: Vec<&str> = desc
+                .split_once(": ")
+                .and_then(|(_, rest)| rest.split_once(". "))
+                .map(|(list, _)| list.split(',').map(str::trim).collect())
+                .unwrap_or_default();
+            assert_eq!(listed, slugs, "{desc}");
+        }
+
         // ---- homelab_report_status ------------------------------------------
 
         /// May report its status and restart jellyfin.
@@ -16245,14 +16479,17 @@ nodes:
                 &rpc(&srv.base, grant_path, reporter.token.expose(), list.clone()).await,
             );
             names.sort();
-            assert_eq!(names, ["homelab_compose", "homelab_report_status"]);
+            assert_eq!(
+                names,
+                ["homelab_compose", "homelab_report_status", "homelab_usage"]
+            );
             let reporter_list =
                 rpc(&srv.base, grant_path, reporter.token.expose(), list.clone()).await;
             assert!(!flagged(&reporter_list, "homelab_report_status"));
-            assert_eq!(
-                tool_names(&rpc(&srv.base, grant_path, silent.token.expose(), list.clone()).await),
-                ["homelab_compose"]
-            );
+            let mut silent_names =
+                tool_names(&rpc(&srv.base, grant_path, silent.token.expose(), list.clone()).await);
+            silent_names.sort();
+            assert_eq!(silent_names, ["homelab_compose", "homelab_usage"]);
             assert!(
                 !tool_names(&rpc(&srv.base, "/mcp", TOKEN, list).await)
                     .contains(&"homelab_report_status".to_string())
@@ -17266,7 +17503,7 @@ nodes:
 
             assert_eq!(
                 tool_names(&rpc(&srv.base, grant_path, &token, list.clone()).await),
-                ["homelab_compose"]
+                ["homelab_compose", "homelab_usage"]
             );
             let admin_list = rpc(&srv.base, "/mcp", &admin_token, list.clone()).await;
             assert!(flagged(&admin_list, "homelab_grant_update"));
@@ -17317,7 +17554,7 @@ nodes:
             // The same token, its next request: the new tool is there.
             let mut names = tool_names(&rpc(&srv.base, grant_path, &token, list).await);
             names.sort();
-            assert_eq!(names, ["homelab_compose", "homelab_logs"]);
+            assert_eq!(names, ["homelab_compose", "homelab_logs", "homelab_usage"]);
 
             // The hash it was made against is stale now.
             let stale = tool_body(
@@ -17567,8 +17804,8 @@ nodes:
             assert_eq!(caps["tools"]["listChanged"], true, "{}", sa.init);
             assert!(caps.get("prompts").is_some(), "{}", sa.init);
 
-            assert_eq!(sa.list_tools().await, ["homelab_compose"]);
-            assert_eq!(sb.list_tools().await, ["homelab_compose"]);
+            assert_eq!(sa.list_tools().await, ["homelab_compose", "homelab_usage"]);
+            assert_eq!(sb.list_tools().await, ["homelab_compose", "homelab_usage"]);
             assert!(so.list_tools().await.len() > 1);
             assert_eq!(server.sessions.count(&a.grant.id), 1);
             assert_eq!(server.sessions.count(&b.grant.id), 1);
@@ -17585,8 +17822,11 @@ nodes:
             assert!(saw_list_changed(&mut a_stream, Duration::from_secs(5)).await);
             assert!(!saw_list_changed(&mut b_stream, Duration::from_millis(300)).await);
             assert!(!saw_list_changed(&mut o_stream, Duration::from_millis(300)).await);
-            assert_eq!(sa.list_tools().await, ["homelab_compose", "homelab_logs"]);
-            assert_eq!(sb.list_tools().await, ["homelab_compose"]);
+            assert_eq!(
+                sa.list_tools().await,
+                ["homelab_compose", "homelab_logs", "homelab_usage"]
+            );
+            assert_eq!(sb.list_tools().await, ["homelab_compose", "homelab_usage"]);
         }
 
         /// A session that has ended is dropped when its grant is next

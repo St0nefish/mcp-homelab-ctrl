@@ -98,14 +98,14 @@ pub fn apply_to(
 }
 
 fn overwrite_redacted(resolved: &ResolvedFile) -> HlError {
-    HlError::Denied {
-        data: Default::default(),
-        message: format!(
+    HlError::denied_by(
+        crate::files::redact::REDACTED_RULE,
+        format!(
             "{} is a redacted file and cannot be written whole; change its configuration with \
              homelab_file_edit replacements and its secrets with homelab_secret_set",
             resolved.path
         ),
-    }
+    )
 }
 
 /// Read `resolved` and check `read_sha256` (the token a read served) against

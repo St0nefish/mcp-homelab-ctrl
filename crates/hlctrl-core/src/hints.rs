@@ -1,0 +1,353 @@
+//! Refusal hints: for a policy refusal, the one-sentence fix and the
+//! `homelab_usage` section (`docs/service-usage.md` in `hlctrl-core`) that explains it.
+//!
+//! A hint is keyed on the refusal's structured rule id — a `denied` error's
+//! `data.rule`, a `bind_denied` violation's `rule` — never on its message.
+//! A rule this module does not know has no hint: an unknown rule is left to
+//! its message rather than given a guess. [`hints_for`] collects them for an
+//! error; [`crate::error::envelope`] adds them to the error body as `hints`
+//! with [`POLICY_NOTE`] once beside them, and the CLI prints the same.
+
+use serde::Serialize;
+use serde_json::Value;
+
+use crate::HlError;
+use hlctrl_priv::floor::FloorRule;
+use hlctrl_priv::proto::docker_ops::{BindRule, FixedBindRule};
+use hlctrl_priv::proto::error::ErrorKind;
+
+/// Said once per error that carries hints, never per hint.
+pub const POLICY_NOTE: &str = "This is a policy refusal, not a tool fault: apply each hint, then \
+     retry once; do not try another route to the same path.";
+
+/// The kind of refusal a rule id belongs to. The two namespaces overlap
+/// (`symlink`) with different fixes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// A `bind_denied` violation: a compose host path the bind policy refused.
+    BindDenied,
+    /// A `denied` error: the path guard or a floor refused a target.
+    Denied,
+}
+
+/// The fix for one rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Hint {
+    /// A section slug of the embedded service-usage document.
+    pub usage_section: &'static str,
+    /// One imperative sentence.
+    pub text: &'static str,
+}
+
+/// A hint with the rule it was found for, as the error body carries it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RuleHint {
+    pub rule: String,
+    pub usage_section: &'static str,
+    pub text: &'static str,
+}
+
+const fn h(usage_section: &'static str, text: &'static str) -> Option<Hint> {
+    Some(Hint {
+        usage_section,
+        text,
+    })
+}
+
+/// The hint for `rule` of a `refusal`, or `None` when the rule has none.
+pub fn hint(refusal: Refusal, rule: &str) -> Option<Hint> {
+    match refusal {
+        Refusal::BindDenied => bind_hint(rule),
+        Refusal::Denied => denied_hint(rule),
+    }
+}
+
+fn bind_hint(rule: &str) -> Option<Hint> {
+    use BindRule as B;
+    use FixedBindRule as F;
+    // Exhaustive, no wildcard: a new `BindRule` (or `FloorRule`) fails the
+    // build here until it is given a hint or an explicit `None`.
+    match BindRule::parse(rule)? {
+        B::ReadOnlyRequired(_) => h("bind-mounts", "Add `:ro` to this mount."),
+        B::Fixed(F::ProjectDir) => h(
+            "bind-mounts",
+            "Mount a subdirectory of the project (`./data`), never the project directory or a \
+             parent of it.",
+        ),
+        B::Fixed(F::ProjectFile) => h(
+            "bind-mounts",
+            "Do not mount the compose file or `.env`; mount a subdirectory that holds only the \
+             service's data.",
+        ),
+        B::Fixed(F::SecretDir) => h(
+            "secrets",
+            "Deliver secrets with compose `secrets:`, `configs:` or `env_file:`, never a bind \
+             mount, and mount no path that contains a `secrets/` directory.",
+        ),
+        B::Fixed(F::OtherProject) => h(
+            "bind-mounts",
+            "Mount only paths inside this project; copy what it needs from the other project.",
+        ),
+        B::Fixed(F::ScanLimit) => h(
+            "bind-mounts",
+            "Mount a narrower path; this one is too large to prove free of `secrets/` \
+             directories.",
+        ),
+        B::Floor(FloorRule::SnapshotDir) => h(
+            "bind-mounts",
+            "Mount the live path, not a `.zfs` or `.snapshots` directory.",
+        ),
+        B::Floor(FloorRule::DockerSystem) => h(
+            "bind-mounts",
+            "Do not mount Docker's own state; only a profile in node policy admits it, so ask \
+             the human admin.",
+        ),
+        B::Floor(FloorRule::RunSecrets) => h(
+            "secrets",
+            "Do not mount the host's `/run/secrets`; deliver the service's secrets with compose \
+             `secrets:`.",
+        ),
+        B::Fixed(F::Symlink) => h(
+            "bind-mounts",
+            "Name the real path; a path with a symlink in it is never checked through.",
+        ),
+        B::Fixed(F::NotRegularFile) => h(
+            "secrets",
+            "Point this entry at a regular file, not a directory or special file.",
+        ),
+        B::Fixed(F::Interpolated) => h("bind-mounts", "Write this path literally, without `$`."),
+        B::Fixed(F::SecretsInterpolation) => h(
+            "secrets",
+            "Keep interpolation variables in the project's `.env`; a file in `secrets/` reaches \
+             a container only through `env_file:`, `secrets:` or `configs:`.",
+        ),
+        B::Fixed(F::OutsideProject) => h(
+            "bind-mounts",
+            "Keep `include:` and `extends:` files inside the project directory.",
+        ),
+        B::Fixed(F::ContainerRef) => h(
+            "bind-mounts",
+            "Replace `volumes_from: container:<x>` with the service's own mounts.",
+        ),
+        B::Fixed(F::NotAllowed) => h(
+            "bind-mounts",
+            "Mount a path inside the project instead; a shared host path is allowed only by \
+             node policy, which the human admin changes.",
+        ),
+        B::Fixed(F::SocketProxyWriteNotAllowed) => h(
+            "bind-mounts",
+            "Use the socket proxy's read tier; the write tier needs node policy, which the \
+             human admin changes.",
+        ),
+        B::Fixed(F::InvalidPath) => h(
+            "bind-mounts",
+            "Write the source as an absolute or `./` path; an empty path or `~user` cannot be \
+             resolved.",
+        ),
+        // Not a policy refusal: the helper failed to inspect the path.
+        B::Fixed(F::Io) => None,
+        // Write-only floors: unreachable by construction, as `BindRule::parse`
+        // yields only refuse-everything floors (a `secrets/` refusal is
+        // `F::SecretDir`). Listed so the match stays wildcard-free.
+        B::Floor(FloorRule::SecretDir | FloorRule::SecretName) => None,
+    }
+}
+
+fn denied_hint(rule: &str) -> Option<Hint> {
+    match rule {
+        "secret_dir" => h(
+            "secrets",
+            "Set secret values with `homelab_secret_set` and list them with \
+             `homelab_secret_list`; the file tools never read `secrets/`.",
+        ),
+        "secret_name" => h(
+            "secrets",
+            "Leave key and credential files to the service; the file tools cannot read, \
+             overwrite or rename them.",
+        ),
+        "snapshot_dir" => h(
+            "limits",
+            "Use the live path; reach a snapshot with the snapshot and rollback tools.",
+        ),
+        "symlink" => h(
+            "layout",
+            "Name the symlink's target; the file tools never follow a symlink.",
+        ),
+        "validated_name" => h(
+            "editing-files",
+            "Write the content to that name with `homelab_file_write` instead of renaming onto \
+             it.",
+        ),
+        "redacted" => h(
+            "secrets",
+            "Edit a redacted file only with `homelab_file_edit` replacements that keep it valid \
+             and leave masked values, their keys and aliases unchanged.",
+        ),
+        "docker_system" => h(
+            "principles",
+            "Leave Docker's own state alone; use the compose and docker tools instead.",
+        ),
+        "run_secrets" => h(
+            "secrets",
+            "Leave the host's `/run/secrets` alone; a project's secrets are in its `secrets/` \
+             and set with `homelab_secret_set`.",
+        ),
+        "block_paths" | "allow_paths" => h(
+            "refusals",
+            "Choose a path inside the project; the node policy that refused this one is changed \
+             only by the human admin.",
+        ),
+        _ => None,
+    }
+}
+
+/// The hints for `e`, in the order its rules appear, one per distinct rule:
+/// a `denied` error's `rule`, or each `bind_denied` violation's. Empty for
+/// any other error and for rules without a hint.
+pub fn hints_for(e: &HlError) -> Vec<RuleHint> {
+    match e {
+        HlError::Denied { data, .. } => data
+            .get("rule")
+            .and_then(Value::as_str)
+            .into_iter()
+            .filter_map(|r| with_rule(Refusal::Denied, r))
+            .collect(),
+        HlError::Helper { error, .. } if error.kind == ErrorKind::BindDenied => {
+            let mut out: Vec<RuleHint> = Vec::new();
+            let rules = error
+                .data
+                .get("violations")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.get("rule").and_then(Value::as_str));
+            for rule in rules {
+                if out.iter().all(|h| h.rule != rule)
+                    && let Some(h) = with_rule(Refusal::BindDenied, rule)
+                {
+                    out.push(h);
+                }
+            }
+            out
+        }
+        HlError::Destroy(d) => d.helper_cause().map(hints_for).unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
+fn with_rule(refusal: Refusal, rule: &str) -> Option<RuleHint> {
+    hint(refusal, rule).map(|h| RuleHint {
+        rule: rule.to_string(),
+        usage_section: h.usage_section,
+        text: h.text,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `denied` rules with a hint: the floor ids, the guard's, and the
+    /// controller's own (`validated_name`, `redacted`).
+    const DENIED_RULES: &[&str] = &[
+        "secret_dir",
+        "secret_name",
+        "snapshot_dir",
+        "symlink",
+        "validated_name",
+        "redacted",
+        "docker_system",
+        "run_secrets",
+        "block_paths",
+        "allow_paths",
+    ];
+
+    /// Every bind rule id the helper emits that has a hint: each
+    /// [`BindRule`] but `io`, which is the helper failing to inspect the path.
+    fn every_bind_rule() -> Vec<String> {
+        let floors = FloorRule::ALL
+            .iter()
+            .filter(|r| r.effect() == hlctrl_priv::floor::FloorEffect::Refuse)
+            .map(|r| BindRule::Floor(*r));
+        FixedBindRule::ALL
+            .iter()
+            .filter(|r| **r != FixedBindRule::Io)
+            .map(|r| BindRule::Fixed(*r))
+            .chain(floors)
+            .chain([BindRule::ReadOnlyRequired("gpu".into())])
+            .map(|r| r.id())
+            .collect()
+    }
+
+    #[test]
+    fn every_bind_rule_the_helper_emits_has_a_hint() {
+        for rule in every_bind_rule() {
+            assert!(hint(Refusal::BindDenied, &rule).is_some(), "{rule}");
+        }
+        assert_eq!(hint(Refusal::BindDenied, FixedBindRule::Io.id()), None);
+        for rule in ["read_only_required:host-metrics", "read_only_required:x"] {
+            assert_eq!(
+                hint(Refusal::BindDenied, rule),
+                hint(Refusal::BindDenied, "read_only_required:gpu")
+            );
+        }
+    }
+
+    #[test]
+    fn every_denied_floor_rule_has_a_hint() {
+        for r in FloorRule::ALL {
+            assert!(hint(Refusal::Denied, r.id()).is_some(), "{r}");
+        }
+        for rule in DENIED_RULES {
+            assert!(hint(Refusal::Denied, rule).is_some(), "{rule}");
+        }
+    }
+
+    #[test]
+    fn every_usage_section_named_exists_and_texts_are_one_short_sentence() {
+        let all = every_bind_rule()
+            .into_iter()
+            .map(|r| hint(Refusal::BindDenied, &r))
+            .chain(DENIED_RULES.iter().map(|r| hint(Refusal::Denied, r)));
+        for h in all.map(Option::unwrap) {
+            let doc = crate::usage::usage(Some(h.usage_section)).expect(h.usage_section);
+            assert_eq!(doc.section.as_deref(), Some(h.usage_section));
+            assert!(h.text.len() <= 160, "{}", h.text);
+            assert!(h.text.ends_with('.'), "{}", h.text);
+            assert_eq!(h.text.matches(". ").count(), 0, "{}", h.text);
+            assert!(!h.text.contains("tool fault"), "{}", h.text);
+        }
+    }
+
+    #[test]
+    fn unknown_rules_have_no_hint() {
+        for rule in [
+            "",
+            "nope",
+            "floor:",
+            "floor:nope",
+            "read_only_required",
+            "read_only_required:",
+            "io",
+        ] {
+            assert_eq!(hint(Refusal::BindDenied, rule), None, "{rule:?}");
+        }
+        for rule in ["", "nope", "hard_block", "floor:secret_dir", "not_allowed"] {
+            assert_eq!(hint(Refusal::Denied, rule), None, "{rule:?}");
+        }
+    }
+
+    #[test]
+    fn other_errors_have_no_hints() {
+        assert!(hints_for(&HlError::denied("no rule")).is_empty());
+        assert!(hints_for(&HlError::not_found("x")).is_empty());
+        let helper = HlError::Helper {
+            node: "n".into(),
+            error: Box::new(hlctrl_priv::proto::HelperError::new(
+                ErrorKind::Conflict,
+                "x",
+            )),
+        };
+        assert!(hints_for(&helper).is_empty());
+    }
+}

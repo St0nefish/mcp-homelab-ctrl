@@ -952,12 +952,12 @@ pub fn op_resolver_for(cmd: &NodeCmd) -> Result<Option<Arc<OpResolver>>> {
 }
 
 /// Run `cmd` and print its result. With `-o json` a failure is printed too,
-/// as [`error_json`], before it is returned.
+/// as [`error_json`], before it is returned (and the [`Failure`] says so).
 ///
 /// # Errors
 ///
 /// Whatever [`execute`] returns.
-pub async fn run(cmd: NodeCmd, env: &Env<'_>, out: OutputFormat) -> Result<()> {
+pub async fn run(cmd: NodeCmd, env: &Env<'_>, out: OutputFormat) -> Result<(), crate::Failure> {
     match execute(cmd, env, &confirm_on_terminal).await {
         Ok(value) => {
             emit(out, &value);
@@ -966,8 +966,9 @@ pub async fn run(cmd: NodeCmd, env: &Env<'_>, out: OutputFormat) -> Result<()> {
         Err(e) => {
             if matches!(out, OutputFormat::Json) {
                 emit(out, &error_json(&e));
+                return Err(crate::Failure::body_printed(e));
             }
-            Err(e)
+            Err(e.into())
         }
     }
 }
@@ -986,6 +987,36 @@ pub fn error_json(e: &anyhow::Error) -> Value {
         Some(hl) => envelope(hl),
         None => json!({"error": "cli", "message": format!("{e:#}")}),
     }
+}
+
+/// The lines a terminal shows after an error whose body (an [`envelope`])
+/// carries `hints`: its `hints_note`, then one `hint (<rule>): <text>`
+/// line per hint naming the `hlctrl usage` section. Empty when it has none.
+pub fn render_hints(body: &Value) -> String {
+    let hints = body
+        .get("hints")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    if hints.is_empty() {
+        return String::new();
+    }
+    let field = |v: &Value, k: &str| {
+        v.get(k)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
+    let mut out = format!("{}\n", field(body, "hints_note"));
+    for h in hints {
+        out.push_str(&format!(
+            "hint ({}): {} (hlctrl usage --section {})\n",
+            field(h, "rule"),
+            field(h, "text"),
+            field(h, "usage_section")
+        ));
+    }
+    out
 }
 
 /// Run `cmd` and return its result; nothing is printed. `confirm` is asked
@@ -2379,6 +2410,30 @@ mod tests {
         assert_eq!(body["rule"], "reserved_property");
         let body = error_json(&anyhow!("declined"));
         assert_eq!(body, json!({"error": "cli", "message": "declined"}));
+    }
+
+    /// A policy refusal prints the tool's `hints_note` once and a line per
+    /// hint; `-o json` carries the tool's own `hints` and `hints_note`.
+    #[test]
+    fn a_refusal_with_hints_renders_them_and_keeps_them_in_json() {
+        use hlctrl_core::hints::{POLICY_NOTE, Refusal, hint};
+        let denied = anyhow::Error::new(HlError::denied_by("secret_dir", "a secret path"))
+            .context("file read failed");
+        let body = error_json(&denied);
+        assert_eq!(body["rule"], "secret_dir");
+        assert_eq!(body["hints"][0]["rule"], "secret_dir");
+        assert_eq!(body["hints_note"], POLICY_NOTE);
+        assert_eq!(
+            body,
+            envelope(&HlError::denied_by("secret_dir", "a secret path"))
+        );
+        let text = hint(Refusal::Denied, "secret_dir").unwrap().text;
+        assert_eq!(
+            render_hints(&body),
+            format!("{POLICY_NOTE}\nhint (secret_dir): {text} (hlctrl usage --section secrets)\n")
+        );
+        assert_eq!(render_hints(&error_json(&anyhow!("declined"))), "");
+        assert_eq!(render_hints(&envelope(&HlError::denied("x"))), "");
     }
 
     #[tokio::test]

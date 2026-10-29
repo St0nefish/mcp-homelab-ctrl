@@ -199,7 +199,10 @@ On every managed node:
   `NotFound`, `Locked`, `StaleRead`, `ValidationFailed`, `Schema`,
   `InvalidInput`, `UnsupportedOperation`, `NodePolicy`); a call the client
   refuses on a schema mismatch is `HelperSchemaMismatch`. It is stringified only
-  at the CLI renderer and the MCP error envelope.
+  at the CLI renderer and the MCP error envelope. The envelope adds a policy
+  refusal's fixes (`hints`, from `hlctrl_core::hints`, keyed on the `denied`
+  rule or each `bind_denied` violation's rule) beside its fields, never in
+  place of them.
 - **Unreachable vs. helper unavailable.** A failure to reach the node or open a
   channel is an SSH error and classifies `unreachable` (a caller may skip the
   node). A channel that ends before the first response byte is
@@ -566,6 +569,9 @@ Gated only by base server auth (§6.1). No approval prompt.
 - `homelab_lock_status` — who holds the helper's locks on a node.
 - `homelab_helper_status` — a node helper's version against the server's, and its update state.
 - `homelab_changelog_list` — list the changelog, or show one entry.
+- `homelab_usage` — the service-usage rules (layout, bind mounts, secrets,
+  compose, refusals), compiled into the server; served to every grant without
+  a rule (§6.1).
 - `homelab_infra_issue_search` — keyword search of the configured
   infrastructure-issue repository on Gitea (listed only when it is
   configured).
@@ -799,7 +805,9 @@ server's hand-written `tools/list` and `tools/call` (`ServerHandler` for
 `HomelabServer`) and in each tool's authorization (`authz.rs`):
 
 - `tools/list` shows a grant only the grantable tools whose operation keys one
-  of its allow rules lists, and `tools/call` refuses any other tool as unknown
+  of its allow rules lists, plus `homelab_usage`, which reads compiled-in
+  text and so is shown to and callable by every grant (`ToolOps::every_grant`,
+  on the global target only), and `tools/call` refuses any other tool as unknown
   before it runs. The list is built per request, and a grant's `approval` map
   sets or clears each listed tool's approval flag (§6.2).
 - `tools/call` runs the tool with the principal in scope. Each tool first
