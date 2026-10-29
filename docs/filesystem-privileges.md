@@ -41,6 +41,25 @@ helper's own startup checks) and `--version`. Install path: `/usr/local/libexec/
 on Ubuntu (`hlctrl_priv_binary_path`), the package's store path on NixOS. Only `x86_64-linux`
 is supported.
 
+On Ubuntu the helper can replace its own binary (`helper.update`, when the policy has an
+`update` section). That needs, beyond the run-time rights above:
+
+- the binary's directory root-owned and not group- or other-writable (otherwise `denied`,
+  rule `update_dir`): the helper creates `<binary>.new`, `<binary>.new.sig` and
+  `<binary>.prev` there and renames `<binary>.new` over the binary, as root;
+- network egress to the registry host named by `update.registry_url` (`https`), which the
+  unit's `RestrictAddressFamilies` already allows (`AF_INET`, `AF_INET6`);
+- optionally `/root/.config/hlctrl/registry-token`, a root-owned regular file with no group or
+  other permission bit holding one registry token, read only when it exists; without it the
+  download is anonymous. A file that exists and is not root-owned or is group- or
+  other-accessible is refused (`denied`, rule `registry_token`) and the update does not
+  proceed;
+- the public key in the policy's `update.public_key`: a release is run only after its
+  signature verifies under it.
+
+On NixOS the op runs `systemctl start --no-block nixos-upgrade.service` and needs that unit
+to be loaded; the binary on NixOS is in the store and is never replaced by the helper.
+
 ### 2.2 Units
 
 The units are `packaging/systemd/hlctrl-priv.socket` and `hlctrl-priv@.service`; the Nix
@@ -229,6 +248,8 @@ policy; the first candidate that passes the trust check is used.
 | `btrfs` | `/usr/bin/btrfs`, `/bin/btrfs`, `/usr/sbin/btrfs` | `/run/current-system/sw/bin/btrfs` |
 | `docker` | `/usr/bin/docker` | `/run/current-system/sw/bin/docker` |
 | `git` | `/usr/bin/git` | `/run/current-system/sw/bin/git` |
+| `curl` (`helper.update`) | `/usr/bin/curl`, `/bin/curl` | `/run/current-system/sw/bin/curl` |
+| `systemctl` (`helper.update`, `helper.update_status`) | `/usr/bin/systemctl`, `/bin/systemctl` | `/run/current-system/sw/bin/systemctl` |
 
 The platform is `nixos` when `/etc/NIXOS` exists, otherwise `debian`. The trust check: a
 root-owned, non-group/other-writable regular executable whose every ancestor directory is
@@ -358,11 +379,22 @@ A host administrator still uses sudo and root for their own work. The `deployer`
 and its grants, where a node still has them, are not part of the ctrl surface and this
 document does not specify them.
 
-## 5. `hlctrl privileges --check`
+## 5. `hlctrl privileges`
 
-`hlctrl privileges --check [--node <n> | --all-nodes]` is the only form (`--check` is
-required, `--node` excludes `--all-nodes`, and with neither every enabled node is checked).
-For each enabled node with a helper it calls `meta.hello` through the pooled SSH session
+`hlctrl privileges` has three forms, exactly one of which is required: `--check`,
+`--update` and `--status` (they conflict). In all, `--node` excludes `--all-nodes` and with
+neither every enabled node is addressed. `--status` reads each helper's version (fetched
+now), its plan against this build (`behind`, `current`, `ahead`, `unparseable`), platform and
+update state (`helper.update_status`), the same as `homelab_helper_status`; it needs no
+`update` section and exits 1 when any node failed. `--update [--version X.Y.Z]` runs `helper.update` on each node
+(`docs/decisions/node-privileged-helper.md` §11.2, §12.5): it needs the node's policy to have
+an `update` section, downloads and installs as in §2.1 (Debian) or starts the upgrade unit
+(NixOS), waits up to 20 minutes for a started update, prints one line per node (or `-o json`)
+and exits 1 when any node failed or timed out.
+
+### 5.1 `--check`
+
+`hlctrl privileges --check [--node <n> | --all-nodes]`: for each enabled node with a helper it calls `meta.hello` through the pooled SSH session
 (one relay channel) as `HL_SSH_USER`. A node's check passes when the helper answers. An
 enabled node marked `helper: false` in the inventory (a firewall) carries no helper: it is
 not contacted and is reported `skipped`. A missing `docker_root` does not skip a node.
