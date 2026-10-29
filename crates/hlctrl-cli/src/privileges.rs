@@ -1,6 +1,9 @@
 //! `hlctrl privileges`: `--check` asks each node's helper who it is;
 //! `--update` brings each helper to a release ([`update_nodes`], on the
-//! shared `hlctrl_core::helper_update`).
+//! shared `hlctrl_core::helper_update`); `--status` reports each helper's
+//! version against this build's and its update state ([`status_nodes`], on
+//! the `hlctrl_core::node_ops::helper_status` that backs
+//! `homelab_helper_status`).
 //!
 //! Every privileged operation on a node is a call to its `hlctrl-priv`
 //! helper, so "is this node set up for hlctrl" reduces to "does the helper
@@ -30,6 +33,7 @@ use hlctrl_core::HlError;
 use hlctrl_core::error::envelope;
 use hlctrl_core::helper_update::{NodeUpdate, UpdateOpts, update_node};
 use hlctrl_core::inventory::{Inventory, NodeEntry};
+use hlctrl_core::node_ops::{HelperStatus, helper_status};
 use hlctrl_core::priv_client::HelloInfo;
 use hlctrl_core::priv_client::proto::ops::{HelperVersion, UpdateAction};
 use hlctrl_core::priv_client::proto::version::{BUILD_VERSION, VersionSkew};
@@ -282,6 +286,187 @@ pub fn render_update_table(reports: &[UpdateReport]) -> String {
     out
 }
 
+/// What `--status` found on one node.
+#[derive(Debug)]
+pub struct StatusReport {
+    pub node: String,
+    pub host: String,
+    pub result: NodeStatusResult,
+}
+
+/// The outcome of asking one node for its helper status.
+#[derive(Debug)]
+pub enum NodeStatusResult {
+    /// The node was asked: its status, or the structured error it failed with.
+    Done(Box<Result<HelperStatus, HlError>>),
+    /// The node was not asked: it carries no helper.
+    Skipped { reason: &'static str },
+}
+
+impl StatusReport {
+    /// The node was asked and did not answer.
+    pub fn failed(&self) -> bool {
+        matches!(&self.result, NodeStatusResult::Done(r) if r.is_err())
+    }
+
+    /// The node was asked.
+    pub fn attempted(&self) -> bool {
+        matches!(self.result, NodeStatusResult::Done(_))
+    }
+}
+
+/// `node_ops::helper_status` (the call behind `homelab_helper_status`) on
+/// `node`, or on every enabled node when `node` is `None`, the nodes
+/// concurrently. A node marked `helper: false` is reported skipped and never
+/// contacted.
+///
+/// # Errors
+///
+/// [`HlError::UnknownNode`] when `node` is not an enabled inventory entry. A
+/// node that fails is a report, not an error.
+pub async fn status_nodes(
+    runner: &dyn SshRunner,
+    inv: &Inventory,
+    user: &str,
+    node: Option<&str>,
+    client_version: &HelperVersion,
+) -> Result<Vec<StatusReport>, HlError> {
+    let targets = resolve_targets(inv, node)?;
+    let runs = targets.into_iter().map(|(node, entry)| async move {
+        let result = if entry.has_helper() {
+            NodeStatusResult::Done(Box::new(
+                helper_status(runner, inv, user, node, client_version).await,
+            ))
+        } else {
+            NodeStatusResult::Skipped {
+                reason: SKIPPED_NO_HELPER,
+            }
+        };
+        StatusReport {
+            node: node.to_string(),
+            host: entry.ssh_host.clone(),
+            result,
+        }
+    });
+    Ok(futures::future::join_all(runs).await)
+}
+
+/// A serialized status (the tool's fields) as a JSON object.
+fn status_value(s: &HelperStatus) -> Value {
+    match serde_json::to_value(s) {
+        Ok(v @ Value::Object(_)) => v,
+        _ => json!({}),
+    }
+}
+
+/// The JSON shape of a [`status_nodes`] result: one object per node with the
+/// tool's fields (`helper_version`, `client_version`, `plan`, `platform`,
+/// `state`, `detail`), a failed node's own error envelope, or
+/// `status: "skipped"` and its `reason`. Each also carries `node` and `host`.
+pub fn status_json(user: &str, reports: &[StatusReport]) -> Value {
+    let nodes: Vec<Value> = reports
+        .iter()
+        .map(|r| {
+            let mut body = match &r.result {
+                NodeStatusResult::Done(res) => match res.as_ref() {
+                    Ok(s) => status_value(s),
+                    Err(e) => envelope(e),
+                },
+                NodeStatusResult::Skipped { reason } => {
+                    json!({ "status": "skipped", "reason": reason })
+                }
+            };
+            body["node"] = json!(r.node);
+            body["host"] = json!(r.host);
+            body
+        })
+        .collect();
+    json!({ "user": user, "nodes": nodes })
+}
+
+/// One field of a serialized status as display text (`-` when null).
+fn field(v: &Value, key: &str) -> String {
+    match &v[key] {
+        Value::Null => "-".to_string(),
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// A table of nodes: node, helper version, client version, plan, platform,
+/// state and detail. A failed node shows `error` as its state and the error
+/// code and message as its detail; a skipped one its reason.
+pub fn render_status_table(reports: &[StatusReport]) -> String {
+    let dash = || "-".to_string();
+    let mut rows: Vec<[String; 7]> = vec![
+        [
+            "NODE", "HELPER", "CLIENT", "PLAN", "PLATFORM", "STATE", "DETAIL",
+        ]
+        .map(String::from),
+    ];
+    for r in reports {
+        let row = match &r.result {
+            NodeStatusResult::Done(res) => match res.as_ref() {
+                Ok(s) => {
+                    let v = status_value(s);
+                    [
+                        r.node.clone(),
+                        field(&v, "helper_version"),
+                        field(&v, "client_version"),
+                        field(&v, "plan"),
+                        field(&v, "platform"),
+                        field(&v, "state"),
+                        field(&v, "detail"),
+                    ]
+                }
+                Err(e) => {
+                    let body = envelope(e);
+                    [
+                        r.node.clone(),
+                        dash(),
+                        dash(),
+                        dash(),
+                        dash(),
+                        "error".to_string(),
+                        format!(
+                            "{}: {}",
+                            body["error"].as_str().unwrap_or("error"),
+                            body["message"].as_str().unwrap_or_default()
+                        ),
+                    ]
+                }
+            },
+            NodeStatusResult::Skipped { reason } => [
+                r.node.clone(),
+                dash(),
+                dash(),
+                dash(),
+                dash(),
+                "skipped".to_string(),
+                (*reason).to_string(),
+            ],
+        };
+        rows.push(row);
+    }
+    let mut widths = [0usize; 7];
+    for row in &rows {
+        for (w, c) in widths.iter_mut().zip(row) {
+            *w = (*w).max(c.chars().count());
+        }
+    }
+    let mut out = String::new();
+    for row in &rows {
+        let cells: Vec<String> = row
+            .iter()
+            .zip(widths)
+            .map(|(c, w)| format!("{c:<w$}"))
+            .collect();
+        out.push_str(cells.join("  ").trim_end());
+        out.push('\n');
+    }
+    out
+}
+
 /// The JSON shape of a [`check_nodes`] result.
 ///
 /// A node that did not answer carries its error's own `error` code
@@ -506,6 +691,101 @@ mod tests {
         .await
         .expect_err("unknown");
         assert!(matches!(err, HlError::UnknownNode { .. }));
+    }
+
+    fn status_fake(version: &str) -> FakeHelper {
+        use hlctrl_core::priv_client::proto::ops::{
+            HelperUpdateStatus, HelperUpdateStatusResult, Platform, UpdateState,
+        };
+        let fake = FakeHelper::new();
+        fake.with_helper_version(version);
+        fake.on::<HelperUpdateStatus, _>(move |_| {
+            Ok(HelperUpdateStatusResult {
+                platform: Platform::Debian,
+                state: UpdateState::Idle,
+                installed_version: "0.0.1".into(),
+                detail: None,
+            })
+        });
+        fake
+    }
+
+    #[tokio::test]
+    async fn status_reports_version_plan_and_state_and_skips_a_helper_less_node() {
+        let fake = OnlyCharlie(status_fake("0.0.1"));
+        let client = parse_target(None).unwrap();
+        let reports = status_nodes(&fake, &inventory_with_firewall(), "admin", None, &client)
+            .await
+            .expect("runs");
+        assert_eq!(reports.len(), 2);
+        assert!(!reports.iter().any(StatusReport::failed));
+        assert!(reports[0].attempted() && !reports[1].attempted());
+        let value = status_json("admin", &reports);
+        let by = |n: &str| {
+            value["nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|v| v["node"] == n)
+                .unwrap()
+                .clone()
+        };
+        let charlie = by("charlie");
+        assert_eq!(charlie["helper_version"], "0.0.1");
+        assert_eq!(charlie["client_version"], BUILD_VERSION);
+        assert_eq!(charlie["plan"], "behind");
+        assert_eq!(charlie["platform"], "debian");
+        assert_eq!(charlie["state"], "idle");
+        assert!(charlie["detail"].is_null());
+        assert_eq!(charlie["host"], "charlie-host");
+        assert_eq!(by("pfsense")["status"], "skipped");
+        assert_eq!(by("pfsense")["reason"], "helper: false");
+        let table = render_status_table(&reports);
+        let first = table.lines().next().unwrap();
+        assert!(first.starts_with("NODE"), "{table}");
+        assert!(
+            first.contains("PLAN") && first.contains("DETAIL"),
+            "{table}"
+        );
+        let charlie_row = table.lines().find(|l| l.starts_with("charlie")).unwrap();
+        assert!(charlie_row.contains("behind"), "{table}");
+        assert!(charlie_row.contains("debian"), "{table}");
+        let skipped = table.lines().find(|l| l.starts_with("pfsense")).unwrap();
+        assert!(
+            skipped.contains("skipped") && skipped.contains("helper: false"),
+            "{table}"
+        );
+    }
+
+    #[tokio::test]
+    async fn status_of_an_unknown_node_is_an_error_before_any_call() {
+        let client = parse_target(None).unwrap();
+        for name in ["nope", "off"] {
+            let err = status_nodes(
+                &FakeHelper::new(),
+                &inventory(),
+                "admin",
+                Some(name),
+                &client,
+            )
+            .await
+            .expect_err("not an enabled node");
+            assert!(matches!(err, HlError::UnknownNode { .. }), "{name}: {err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn status_of_a_node_that_is_down_keeps_its_unreachable_envelope() {
+        let client = parse_target(None).unwrap();
+        let reports = status_nodes(&DownNodes, &inventory(), "admin", Some("charlie"), &client)
+            .await
+            .expect("runs");
+        assert!(reports[0].failed());
+        let value = status_json("admin", &reports);
+        assert_eq!(value["nodes"][0]["error"], "unreachable");
+        assert_eq!(value["nodes"][0]["node"], "charlie");
+        let table = render_status_table(&reports);
+        assert!(table.contains("unreachable: "), "{table}");
     }
 
     #[test]

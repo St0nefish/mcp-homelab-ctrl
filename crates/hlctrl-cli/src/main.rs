@@ -279,16 +279,24 @@ enum Cmd {
     /// reports `unavailable`. The exit status is 1 when any node failed or
     /// timed out.
     Privileges {
-        /// Check that each helper answers (exactly one of `--check` and
-        /// `--update` is required).
-        #[arg(long, required_unless_present = "update", conflicts_with = "update")]
+        /// Check that each helper answers (exactly one of `--check`,
+        /// `--update` and `--status` is required).
+        #[arg(
+            long,
+            required_unless_present_any = ["update", "status"],
+            conflicts_with_all = ["update", "status"]
+        )]
         check: bool,
         /// Update each helper to `--version`.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "status")]
         update: bool,
+        /// Show each helper's version against this build's, and its update
+        /// state (the `homelab_helper_status` tool).
+        #[arg(long)]
+        status: bool,
         /// With `--update`: the helper release to install, `X.Y.Z` (default:
         /// this build's version).
-        #[arg(long, conflicts_with = "check", value_name = "X.Y.Z")]
+        #[arg(long, conflicts_with_all = ["check", "status"], value_name = "X.Y.Z")]
         version: Option<String>,
         /// Act on only this enabled node.
         #[arg(long, conflicts_with = "all_nodes")]
@@ -789,6 +797,33 @@ async fn main() -> Result<()> {
                 OutputFormat::Table => print!("{}", privileges::render_update_table(&reports)),
             }
             if reports.iter().any(privileges::UpdateReport::failed) {
+                process::exit(1);
+            }
+        }
+
+        Cmd::Privileges {
+            status: true, node, ..
+        } => {
+            let client_version = hlctrl_core::helper_update::parse_target(None)?;
+            let reports = privileges::status_nodes(
+                &runner,
+                &inv,
+                &cfg.deploy_user,
+                node.as_deref(),
+                &client_version,
+            )
+            .await?;
+            if !reports.iter().any(privileges::StatusReport::attempted) {
+                eprintln!("privileges --status: no enabled node with a helper to ask");
+            }
+            match out {
+                OutputFormat::Json => {
+                    let value = privileges::status_json(&cfg.deploy_user, &reports);
+                    println!("{}", serde_json::to_string_pretty(&value)?);
+                }
+                OutputFormat::Table => print!("{}", privileges::render_status_table(&reports)),
+            }
+            if reports.iter().any(privileges::StatusReport::failed) {
                 process::exit(1);
             }
         }
@@ -3023,6 +3058,19 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn privileges_status_is_exclusive_with_check_and_update() {
+        assert!(Cli::try_parse_from(["hlctrl", "privileges", "--status"]).is_ok());
+        assert!(Cli::try_parse_from(["hlctrl", "privileges", "--status", "--node", "a"]).is_ok());
+        assert!(Cli::try_parse_from(["hlctrl", "privileges", "--status", "--check"]).is_err());
+        assert!(Cli::try_parse_from(["hlctrl", "privileges", "--status", "--update"]).is_err());
+        assert!(
+            Cli::try_parse_from(["hlctrl", "privileges", "--status", "--version", "1.2.3"])
+                .is_err()
+        );
+        assert!(Cli::try_parse_from(["hlctrl", "privileges"]).is_err());
     }
 
     fn compose_result(
