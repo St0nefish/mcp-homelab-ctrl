@@ -1096,7 +1096,7 @@ async fn a_pull_blocked_by_a_git_lock_is_locked() {
 /// can hold it), and the other tasks' reports are kept.
 #[tokio::test]
 async fn a_panicked_node_task_is_attributed_to_its_node() {
-    let mut tasks = NodeTasks::new();
+    let mut tasks = NodeTasks::new("policy_sync");
     tasks.spawn("vega", async { panic!("a node task panics") });
     tasks.spawn("charlie", async {
         StepReport::new("policy_sync", Some("charlie"), Outcome::Ok)
@@ -1484,4 +1484,342 @@ async fn a_server_toml_is_never_read_as_the_server_config() {
     let _ = p.apply("d-1").await;
 
     assert!(!p.policy.current().for_op("file.read", None).require_reason);
+}
+
+// ---------------------------------------------------------------------------
+// update_helpers: the startup helper update
+// ---------------------------------------------------------------------------
+
+mod helper_update {
+    use super::*;
+    use hlctrl_priv::proto::ops::{
+        HelperUpdate, HelperUpdateResult, HelperUpdateStatus, HelperUpdateStatusResult, Platform,
+        UpdateAction, UpdateState,
+    };
+    use std::time::Duration;
+
+    fn quick() -> UpdateOpts {
+        UpdateOpts {
+            poll_interval: Duration::from_millis(10),
+            timeout: Duration::from_secs(5),
+        }
+    }
+
+    fn updating(repo: &Repo, h: &FakeHelper) -> Propagator {
+        propagator(repo, h, None)
+            .with_helper_update(HelperVersion::parse("0.2.0").unwrap(), quick())
+    }
+
+    fn installed(platform: Platform, action: UpdateAction) -> HelperUpdateResult {
+        HelperUpdateResult {
+            platform,
+            action,
+            from: "0.1.0".into(),
+            to: "0.2.0".into(),
+        }
+    }
+
+    fn update_hosts(h: &FakeHelper) -> Vec<String> {
+        let mut hosts: Vec<String> = h
+            .calls_of(Method::HelperUpdate)
+            .into_iter()
+            .map(|c| c.host)
+            .collect();
+        hosts.sort();
+        hosts
+    }
+
+    #[tokio::test]
+    async fn a_helper_behind_is_updated_and_the_report_joins_the_startup_one() {
+        let repo = Repo::new();
+        let h = helper_syncing_to(&file_digest(CHARLIE_POLICY.as_bytes()));
+        h.with_helper_version("0.1.0");
+        let (calls, flip) = (Arc::new(std::sync::atomic::AtomicUsize::new(0)), h.clone());
+        h.on::<HelperUpdate, _>(move |_| {
+            // Both nodes share this fake: the installed binary reports the
+            // target only once both have been asked, so neither node's plan
+            // check sees it early.
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            for _ in 0..400 {
+                if calls.load(std::sync::atomic::Ordering::SeqCst) >= 2 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            flip.with_helper_version("0.2.0");
+            Ok(installed(Platform::Debian, UpdateAction::Installed))
+        });
+        let p = updating(&repo, &h);
+
+        let startup = p.reconcile().await;
+        let report = p.update_helpers().await;
+
+        let steps: Vec<_> = report
+            .actions
+            .iter()
+            .map(|s| (s.target.clone().unwrap(), s.outcome))
+            .collect();
+        assert_eq!(
+            steps,
+            [
+                ("charlie".to_string(), Outcome::Ok),
+                ("vega".to_string(), Outcome::Ok)
+            ],
+            "the helper-less node is not contacted"
+        );
+        assert_eq!(update_hosts(&h), ["charlie-host", "vega-host"]);
+        assert!(report.actions.iter().all(|s| s.action == "helper_update"));
+        assert!(!p.retry_set().contains("charlie"));
+
+        let last = p.last_apply().get().unwrap();
+        assert_eq!(last.delivery, STARTUP_DELIVERY);
+        assert_eq!(
+            last.actions.len(),
+            startup.actions.len() + report.actions.len()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_helper_at_or_past_the_version_is_left_alone() {
+        for version in ["0.2.0", "0.3.0"] {
+            let repo = Repo::new();
+            let h = FakeHelper::new();
+            h.with_helper_version(version);
+            h.on::<HelperUpdate, _>(|_| panic!("a current helper must not be updated"));
+            let report = updating(&repo, &h).update_helpers().await;
+            assert!(
+                report
+                    .actions
+                    .iter()
+                    .all(|s| s.outcome == Outcome::Skipped && s.error.is_none()),
+                "{version}: {:#?}",
+                report.actions
+            );
+            assert_eq!(report.outcome, Outcome::Ok);
+            assert!(h.calls_of(Method::HelperUpdate).is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_helper_with_a_dev_version_is_skipped_with_a_detail() {
+        let repo = Repo::new();
+        let h = FakeHelper::new();
+        h.with_helper_version("0.1.0-dev.3");
+        let p = updating(&repo, &h);
+        let report = p.update_helpers().await;
+        let s = step(&report.actions, "helper_update", Some("charlie"));
+        assert_eq!(s.outcome, Outcome::Skipped);
+        assert_eq!(s.error.as_deref(), Some("unparseable_version"));
+        assert!(s.detail.as_deref().unwrap().contains("0.1.0-dev.3"));
+        assert!(h.calls_of(Method::HelperUpdate).is_empty());
+        assert!(p.retry_set().is_empty());
+    }
+
+    /// A node whose policy has no `update` section has not opted in: skipped
+    /// without an error, so the startup report stays `ok` and no audit row
+    /// is written each start.
+    #[tokio::test]
+    async fn a_node_that_did_not_opt_in_is_skipped_and_not_retried() {
+        let repo = Repo::new();
+        let h = FakeHelper::new();
+        h.with_helper_version("0.1.0");
+        h.on::<HelperUpdate, _>(|_| {
+            Err(
+                HelperError::new(ErrorKind::Unavailable, "no update section")
+                    .with("feature", "update")
+                    .with("reason", "not_configured"),
+            )
+        });
+        let p = updating(&repo, &h);
+        let report = p.update_helpers().await;
+        let s = step(&report.actions, "helper_update", Some("charlie"));
+        assert_eq!(s.outcome, Outcome::Skipped);
+        assert!(s.error.is_none(), "{s:?}");
+        assert!(s.detail.as_deref().unwrap().contains("no update section"));
+        assert_eq!(report.outcome, Outcome::Ok);
+        assert!(p.retry_set().is_empty(), "{:?}", p.retry_set());
+    }
+
+    /// An opted-in node whose update cannot run (no upgrade unit, an
+    /// unsupported host) is a real fault: failed.
+    #[tokio::test]
+    async fn a_node_that_opted_in_but_cannot_update_is_failed() {
+        let repo = Repo::new();
+        let h = FakeHelper::new();
+        h.with_helper_version("0.1.0");
+        h.on::<HelperUpdate, _>(|_| {
+            Err(
+                HelperError::new(ErrorKind::Unavailable, "no nixos-upgrade.service")
+                    .with("feature", "nixos_upgrade_unit"),
+            )
+        });
+        let p = updating(&repo, &h);
+        let report = p.update_helpers().await;
+        let s = step(&report.actions, "helper_update", Some("charlie"));
+        assert_eq!(s.outcome, Outcome::Failed);
+        assert_eq!(s.error.as_deref(), Some("unavailable"));
+        assert_eq!(report.outcome, Outcome::Failed);
+    }
+
+    #[tokio::test]
+    async fn an_install_that_does_not_answer_as_the_target_is_failed_unverified() {
+        let repo = Repo::new();
+        let h = FakeHelper::new();
+        h.with_helper_version("0.1.0");
+        // Installed, but the helper still reports the old version.
+        h.on::<HelperUpdate, _>(|_| Ok(installed(Platform::Debian, UpdateAction::Installed)));
+        let p = updating(&repo, &h);
+        let report = p.update_helpers().await;
+        let s = step(&report.actions, "helper_update", Some("charlie"));
+        assert_eq!(s.outcome, Outcome::Failed);
+        assert_eq!(s.error.as_deref(), Some("unverified"));
+        assert!(
+            s.detail.as_deref().unwrap().contains("reports 0.1.0"),
+            "{s:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_release_and_a_failed_download_are_not_retried() {
+        let repo = Repo::new();
+        let h = FakeHelper::new();
+        h.with_helper_version("0.1.0");
+        h.on::<HelperUpdate, _>(|_| {
+            Err(HelperError::new(ErrorKind::ValidationFailed, "downgrade")
+                .with("reason", "downgrade"))
+        });
+        let p = updating(&repo, &h);
+        let report = p.update_helpers().await;
+        let s = step(&report.actions, "helper_update", Some("charlie"));
+        assert_eq!(s.error.as_deref(), Some("validation_failed"));
+        h.on::<HelperUpdate, _>(|_| {
+            Err(HelperError::new(ErrorKind::CommandFailed, "404").with("reason", "download"))
+        });
+        let report = p.update_helpers().await;
+        let s = step(&report.actions, "helper_update", Some("charlie"));
+        assert_eq!(s.error.as_deref(), Some("command_failed"));
+        assert!(p.retry_set().is_empty(), "{:?}", p.retry_set());
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_node_is_not_retried_and_does_not_hold_up_the_others() {
+        let repo = Repo::new();
+        let h = FakeHelper::new();
+        h.with_helper_version("0.1.0");
+        let flip = h.clone();
+        h.on::<HelperUpdate, _>(move |_| {
+            // The installed binary reports the target on the next hello.
+            flip.with_helper_version("0.2.0");
+            Ok(installed(Platform::Debian, UpdateAction::Installed))
+        });
+        let p = unreachable_propagator(
+            &repo,
+            &h,
+            "charlie-host",
+            Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        )
+        .with_helper_update(HelperVersion::parse("0.2.0").unwrap(), quick());
+        let report = p.update_helpers().await;
+        assert_eq!(
+            step(&report.actions, "helper_update", Some("charlie")).outcome,
+            Outcome::Unreachable
+        );
+        assert_eq!(
+            step(&report.actions, "helper_update", Some("vega")).outcome,
+            Outcome::Ok
+        );
+        assert!(p.retry_set().is_empty(), "{:?}", p.retry_set());
+    }
+
+    #[tokio::test]
+    async fn a_started_nixos_upgrade_is_polled_to_the_version() {
+        let repo = Repo::new();
+        let h = FakeHelper::new();
+        h.with_platform(Platform::Nixos);
+        h.with_helper_version("0.1.0");
+        h.on::<HelperUpdate, _>(|_| Ok(installed(Platform::Nixos, UpdateAction::Started)));
+        let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (n, flip) = (polls.clone(), h.clone());
+        h.on::<HelperUpdateStatus, _>(move |_| {
+            let i = n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if i >= 2 {
+                flip.with_helper_version("0.2.0");
+            }
+            Ok(HelperUpdateStatusResult {
+                platform: Platform::Nixos,
+                // The unit finishes one poll after the helper switched.
+                state: if i >= 3 {
+                    UpdateState::Idle
+                } else {
+                    UpdateState::Running
+                },
+                installed_version: "0.1.0".into(),
+                detail: None,
+            })
+        });
+        let p = updating(&repo, &h);
+        let report = p.update_helpers().await;
+        assert_eq!(report.outcome, Outcome::Ok, "{:#?}", report.actions);
+        assert_eq!(
+            step(&report.actions, "helper_update", Some("charlie")).outcome,
+            Outcome::Ok
+        );
+        assert!(polls.load(std::sync::atomic::Ordering::SeqCst) >= 3);
+    }
+
+    #[tokio::test]
+    async fn an_upgrade_that_runs_out_of_time_is_a_timeout_and_not_retried() {
+        let repo = Repo::new();
+        let h = FakeHelper::new();
+        h.with_helper_version("0.1.0");
+        h.on::<HelperUpdate, _>(|_| Ok(installed(Platform::Nixos, UpdateAction::Started)));
+        h.on::<HelperUpdateStatus, _>(|_| {
+            Ok(HelperUpdateStatusResult {
+                platform: Platform::Nixos,
+                state: UpdateState::Running,
+                installed_version: "0.1.0".into(),
+                detail: None,
+            })
+        });
+        let p = propagator(&repo, &h, None).with_helper_update(
+            HelperVersion::parse("0.2.0").unwrap(),
+            UpdateOpts {
+                poll_interval: Duration::from_millis(10),
+                timeout: Duration::from_millis(100),
+            },
+        );
+        let report = p.update_helpers().await;
+        let s = step(&report.actions, "helper_update", Some("charlie"));
+        assert_eq!(s.outcome, Outcome::Failed);
+        assert_eq!(s.error.as_deref(), Some("timeout"));
+        assert!(p.retry_set().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_updates_are_audited_under_the_helper_update_tool() {
+        let repo = Repo::new();
+        let h = FakeHelper::new();
+        h.with_helper_version("0.1.0");
+        h.on::<HelperUpdate, _>(|_| Ok(installed(Platform::Debian, UpdateAction::Installed)));
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path()).await.unwrap());
+        let audit = AuditLog::new(store);
+        let p = propagator(&repo, &h, Some(audit.clone()))
+            .with_helper_update(HelperVersion::parse("0.2.0").unwrap(), quick());
+        let _ = p.update_helpers().await;
+        let rows = audit
+            .list(AuditQuery {
+                limit: 50,
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .entries;
+        assert_eq!(rows.len(), 2, "{rows:#?}");
+        assert!(rows.iter().all(|r| {
+            r.record.tool == HELPER_UPDATE_TOOL
+                && r.record.principal_kind == PrincipalKind::System
+                && r.record.target.as_ref().unwrap()["kind"] == "helper"
+        }));
+    }
 }

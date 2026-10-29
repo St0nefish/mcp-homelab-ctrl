@@ -249,6 +249,9 @@ struct HomelabServer {
     /// change (`sessions.rs`). Shared by every clone of the server, so the
     /// administration tools on `/mcp` reach the sessions on `/mcp/grant`.
     sessions: sessions::GrantSessions,
+    /// How `homelab_helper_update` waits for a started update
+    /// ([`TOOL_UPDATE_OPTS`]; tests shorten it).
+    helper_update_opts: hlctrl_core::helper_update::UpdateOpts,
 }
 
 /// The compose project (and the inventory node it runs on) that hosts this
@@ -320,6 +323,7 @@ impl HomelabServer {
             audit: None,
             infra_issues,
             sessions: sessions::GrantSessions::default(),
+            helper_update_opts: TOOL_UPDATE_OPTS,
         })
     }
 
@@ -500,6 +504,16 @@ fn change_json(
     body["changelog"] = changelog;
     body
 }
+
+/// How `homelab_helper_update` waits for a started (NixOS) update: a rebuild
+/// runs for minutes, but a tool call should not outlast a client's patience,
+/// so it gives up after 10 minutes, polling every 5 s. Past it the tool
+/// answers `timeout` and the caller reads `homelab_helper_status`.
+const TOOL_UPDATE_OPTS: hlctrl_core::helper_update::UpdateOpts =
+    hlctrl_core::helper_update::UpdateOpts {
+        timeout: std::time::Duration::from_secs(600),
+        poll_interval: hlctrl_core::helper_update::DEFAULT_POLL_INTERVAL,
+    };
 
 /// A helper result as a tool body: its own fields, the `node` it ran on and,
 /// for a change, the changelog outcome. A result that is not an object
@@ -1333,6 +1347,25 @@ struct DockerImagePruneParams {
     /// Why — recorded in the changelog when supplied.
     #[serde(default)]
     reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct HelperUpdateParams {
+    /// The inventory node whose helper to update.
+    node: String,
+    /// The helper release to install, `X.Y.Z`. Omit for this server's own
+    /// version.
+    #[serde(default)]
+    version: Option<String>,
+    /// Why — recorded in the changelog when supplied.
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct HelperStatusParams {
+    /// The inventory node to ask.
+    node: String,
 }
 
 /// Unknown fields are refused, not ignored: a caller passing `env`, `stdin`,
@@ -3130,6 +3163,84 @@ impl HomelabServer {
                 .log_change("docker", "image.prune", &p.node, &subject, &p.reason)
                 .await;
             Ok(node_body(&p.node, &out, Some(changelog)))
+        }
+        .await;
+        reply(result)
+    }
+
+    #[tool(
+        name = "homelab_helper_update",
+        description = "Update a node's hlctrl-priv helper to release `version` (default: this \
+                       server's own version). Debian nodes: the helper downloads and verifies \
+                       the signed release and swaps its binary (status `updated`, action \
+                       `installed`). NixOS nodes: the helper starts the node's upgrade and \
+                       this tool waits, polling, for the helper to report the version (status \
+                       `updated`, action `started`); a rebuild can take minutes, so on \
+                       `timeout` (the upgrade may still be running) read homelab_helper_status. \
+                       Nothing is sent to a helper that already is the version (`unchanged`), \
+                       is newer (`ahead`; a downgrade is installed by hand) or reports a \
+                       version that is not X.Y.Z (`unparseable_version`). `unverified`: the \
+                       node changed but the new helper did not answer as the version, or the \
+                       NixOS upgrade unit failed after the switch; `error` says which and \
+                       `rollback` how to undo it. The node's policy must opt in with an \
+                       `update` section, else `unavailable`; an unverifiable release is \
+                       `validation_failed`; a node marked `helper: false` is `not_found`. \
+                       Needs approval. The helper restarts: the version is the one to expect \
+                       after.",
+        meta = requires_user_interaction()
+    )]
+    async fn homelab_helper_update(
+        &self,
+        Parameters(p): Parameters<HelperUpdateParams>,
+    ) -> Json<ToolOutput> {
+        const OP: &str = "helper.update";
+        let result = async {
+            let auth = self.node_target(&Self::caller()?, OP, &p.node)?;
+            self.enforce_policy(OP, None, p.reason.as_deref())?;
+            let target = hlctrl_core::helper_update::parse_target(p.version.as_deref())?;
+            let out = self
+                .helper_update_on(&auth, &target, &self.helper_update_opts)
+                .await?;
+            // An outcome that changed the node (or, timed out, may still): a
+            // started upgrade is recorded as started, not as finished.
+            let changelog = match out.changelog_subject(&target) {
+                Some(subject) => Some(
+                    self.log_change("helper", "update", &p.node, &subject, &p.reason)
+                        .await,
+                ),
+                None => None,
+            };
+            match out {
+                // The typed error is the answer: its envelope, not a prose
+                // status.
+                hlctrl_core::helper_update::NodeUpdate::Failed { error } => Err(error),
+                out => Ok(node_body(&p.node, &out.to_json(), changelog)),
+            }
+        }
+        .await;
+        reply(result)
+    }
+
+    #[tool(
+        name = "homelab_helper_status",
+        description = "A node's helper version and update state: helper_version (fetched now), \
+                       client_version (this server's), plan (`behind`, `current`, `ahead` or \
+                       `unparseable` for a development build), platform, and update `state` \
+                       (`idle`, `running` or `failed`; null from a helper too old to serve \
+                       it) with the NixOS upgrade unit's `detail`. \
+                       Use it after homelab_helper_update times out. Read-only."
+    )]
+    async fn homelab_helper_status(
+        &self,
+        Parameters(p): Parameters<HelperStatusParams>,
+    ) -> Json<ToolOutput> {
+        const OP: &str = "helper.status";
+        let result = async {
+            let auth = self.node_target(&Self::caller()?, OP, &p.node)?;
+            self.enforce_policy(OP, None, None)?;
+            let client_version = hlctrl_core::helper_update::parse_target(None)?;
+            let status = self.helper_status_on(&auth, &client_version).await?;
+            Ok(node_body(&p.node, &status, None))
         }
         .await;
         reply(result)
@@ -5112,6 +5223,15 @@ async fn main() -> anyhow::Result<()> {
                 outcome = ?report.outcome,
                 "startup config pull and node policy reconcile done"
             );
+            // After the reconcile: a policy it synced may have given a node
+            // its `update` section. Nodes update concurrently; none holds a
+            // lock while it waits.
+            let report = propagator.update_helpers().await;
+            info!(
+                summary = %propagate::summary(&report.actions),
+                outcome = ?report.outcome,
+                "startup helper update done"
+            );
         });
     }
 
@@ -5513,6 +5633,8 @@ mod tests {
             "docker_df",
             "docker_image_ls",
             "docker_image_prune",
+            "helper_update",
+            "helper_status",
             "docker_exec",
             "lock_status",
             "zfs_manager_for",
@@ -7905,6 +8027,10 @@ mod tests {
             audit: None,
             infra_issues: None,
             sessions: sessions::GrantSessions::default(),
+            helper_update_opts: hlctrl_core::helper_update::UpdateOpts {
+                timeout: std::time::Duration::from_millis(400),
+                poll_interval: std::time::Duration::from_millis(10),
+            },
         }
     }
 
@@ -9701,6 +9827,7 @@ mod tests {
             "homelab_dataset_rollback",
             "homelab_snapshot_destroy",
             "homelab_docker_image_prune",
+            "homelab_helper_update",
             "homelab_file_remove",
             "homelab_dataset_set",
             // Minting, revoking, extending or widening a credential.
@@ -11243,6 +11370,292 @@ nodes:
                 .homelab_docker_image_prune(Parameters(params(None)))
                 .await;
             assert_eq!(out.0["error"], "denied", "{:?}", out.0);
+        }
+
+        fn update_result(
+            platform: hlctrl_priv::proto::ops::Platform,
+            action: hlctrl_priv::proto::ops::UpdateAction,
+        ) -> hlctrl_priv::proto::ops::HelperUpdateResult {
+            hlctrl_priv::proto::ops::HelperUpdateResult {
+                platform,
+                action,
+                from: "0.1.0".into(),
+                to: "0.2.0".into(),
+            }
+        }
+
+        #[tokio::test]
+        async fn helper_update_installs_logs_and_validates() {
+            use hlctrl_priv::proto::ops::{HelperUpdate, Platform, UpdateAction};
+            let h = FakeHelper::new();
+            h.with_helper_version("0.1.0");
+            let flip = h.clone();
+            h.on::<HelperUpdate, _>(move |p| {
+                // The installed binary reports the requested version.
+                flip.with_helper_version(p.version.as_str());
+                Ok(update_result(Platform::Debian, UpdateAction::Installed))
+            });
+            let (_dir, server) = zfs_server(&h);
+            let params = |version: Option<&str>| HelperUpdateParams {
+                node: "charlie".into(),
+                version: version.map(str::to_string),
+                reason: None,
+            };
+            let Json(out) = server
+                .homelab_helper_update(Parameters(params(Some("0.2.0"))))
+                .await;
+            assert_eq!(out.0["status"], "updated", "{:?}", out.0);
+            assert_eq!(out.0["action"], "installed");
+            assert_eq!(out.0["node"], "charlie");
+            assert_eq!(out.0["from"], "0.1.0");
+            assert_eq!(
+                h.calls_of(Method::HelperUpdate)[0].params,
+                json!({"version": "0.2.0"})
+            );
+            // Omitted: this server's own version.
+            let Json(_) = server.homelab_helper_update(Parameters(params(None))).await;
+            assert_eq!(
+                h.calls_of(Method::HelperUpdate)[1].params,
+                json!({"version": hlctrl_core::priv_client::proto::version::BUILD_VERSION})
+            );
+            for bad in ["1.2", "1.2.3-dev", "latest", ""] {
+                let Json(out) = server
+                    .homelab_helper_update(Parameters(params(Some(bad))))
+                    .await;
+                assert_eq!(out.0["error"], "invalid_input", "{bad:?}: {:?}", out.0);
+            }
+            // The helper is now this build's version, newer than 0.2.0: not sent.
+            let Json(out) = server
+                .homelab_helper_update(Parameters(params(Some("0.2.0"))))
+                .await;
+            assert_eq!(out.0["status"], "ahead", "{:?}", out.0);
+            assert_eq!(
+                out.0["version"],
+                hlctrl_core::priv_client::proto::version::BUILD_VERSION
+            );
+            assert!(out.0.get("changelog").is_none(), "{:?}", out.0);
+            assert_eq!(h.calls_of(Method::HelperUpdate).len(), 2);
+
+            let Json(out) = server
+                .homelab_helper_update(Parameters(HelperUpdateParams {
+                    node: "nope".into(),
+                    version: None,
+                    reason: None,
+                }))
+                .await;
+            assert_eq!(out.0["error"], "unknown_node", "{:?}", out.0);
+        }
+
+        #[tokio::test]
+        async fn helper_update_refusal_is_the_helper_error_and_nixos_is_polled() {
+            use hlctrl_priv::proto::ops::{
+                HelperUpdate, HelperUpdateStatus, HelperUpdateStatusResult, Platform, UpdateAction,
+                UpdateState,
+            };
+            let h = FakeHelper::new();
+            h.with_helper_version("0.1.0");
+            h.on::<HelperUpdate, _>(|_| {
+                Err(
+                    HelperError::new(ErrorKind::Unavailable, "no update section")
+                        .with("feature", "update"),
+                )
+            });
+            let (_dir, server) = zfs_server(&h);
+            let params = HelperUpdateParams {
+                node: "charlie".into(),
+                version: Some("0.2.0".into()),
+                reason: Some("r".into()),
+            };
+            let Json(out) = server
+                .homelab_helper_update(Parameters(HelperUpdateParams {
+                    node: "charlie".into(),
+                    version: Some("0.2.0".into()),
+                    reason: None,
+                }))
+                .await;
+            assert_eq!(out.0["error"], "helper", "{:?}", out.0);
+            assert_eq!(out.0["kind"], "unavailable");
+
+            // NixOS: started, then the version flips while the status is polled.
+            h.with_platform(Platform::Nixos);
+            h.with_helper_version("0.1.0");
+            h.on::<HelperUpdate, _>(|_| Ok(update_result(Platform::Nixos, UpdateAction::Started)));
+            let flip = h.clone();
+            let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let n = polls.clone();
+            h.on::<HelperUpdateStatus, _>(move |_| {
+                flip.with_helper_version("0.2.0");
+                // The unit is still running at the first poll after the switch.
+                let first = n.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+                Ok(HelperUpdateStatusResult {
+                    platform: Platform::Nixos,
+                    state: if first {
+                        UpdateState::Running
+                    } else {
+                        UpdateState::Idle
+                    },
+                    installed_version: "0.1.0".into(),
+                    detail: None,
+                })
+            });
+            let Json(out) = server.homelab_helper_update(Parameters(params)).await;
+            assert_eq!(out.0["status"], "updated", "{:?}", out.0);
+            assert_eq!(out.0["action"], "started");
+            assert!(polls.load(std::sync::atomic::Ordering::SeqCst) >= 2);
+        }
+
+        /// The binary was swapped but the new helper does not answer as the
+        /// version: `unverified`, with the rollback hint, and logged.
+        #[tokio::test]
+        async fn helper_update_unverified_install_is_logged_with_its_error() {
+            use hlctrl_priv::proto::ops::{HelperUpdate, Platform, UpdateAction};
+            let h = FakeHelper::new();
+            h.with_helper_version("0.1.0");
+            h.on::<HelperUpdate, _>(|_| {
+                Ok(update_result(Platform::Debian, UpdateAction::Installed))
+            });
+            let (_dir, server) = zfs_server(&h);
+            let Json(out) = server
+                .homelab_helper_update(Parameters(HelperUpdateParams {
+                    node: "charlie".into(),
+                    version: Some("0.2.0".into()),
+                    reason: Some("roll out".into()),
+                }))
+                .await;
+            assert_eq!(out.0["status"], "unverified", "{:?}", out.0);
+            assert_eq!(out.0["error"]["kind"], "command_failed", "{:?}", out.0);
+            assert_eq!(out.0["error"]["data"]["reason"], "post_install_version");
+            assert!(out.0["rollback"].as_str().unwrap().contains(".prev"));
+            assert!(out.0["changelog"].get("logged").is_some(), "{:?}", out.0);
+        }
+
+        /// A node marked `helper: false` is refused before it is contacted,
+        /// by both helper tools, as the CLI refuses it.
+        #[tokio::test]
+        async fn helper_tools_refuse_a_helper_less_node() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            write_inventory(
+                dir.path(),
+                "nodes:\n  pfsense:\n    ssh_host: gate01\n    ssh_user: admin\n    \
+                 context: null\n    docker_root: null\n    helper: false\n    enabled: true\n",
+            );
+            let h = FakeHelper::new();
+            let server = test_server(dir.path(), Arc::new(h.clone()));
+            let Json(out) = server
+                .homelab_helper_update(Parameters(HelperUpdateParams {
+                    node: "pfsense".into(),
+                    version: None,
+                    reason: Some("r".into()),
+                }))
+                .await;
+            assert_eq!(out.0["error"], "not_found", "{:?}", out.0);
+            assert_eq!(out.0["data"]["reason"], "no_helper", "{:?}", out.0);
+            let Json(out) = server
+                .homelab_helper_status(Parameters(HelperStatusParams {
+                    node: "pfsense".into(),
+                }))
+                .await;
+            assert_eq!(out.0["error"], "not_found", "{:?}", out.0);
+            assert!(h.calls().is_empty());
+        }
+
+        #[tokio::test]
+        async fn helper_update_timeout_is_logged_and_failure_is_not() {
+            use hlctrl_priv::proto::ops::{
+                HelperUpdate, HelperUpdateStatus, HelperUpdateStatusResult, Platform, UpdateAction,
+                UpdateState,
+            };
+            let h = FakeHelper::new();
+            h.with_platform(Platform::Nixos);
+            h.with_helper_version("0.1.0");
+            h.on::<HelperUpdate, _>(|_| Ok(update_result(Platform::Nixos, UpdateAction::Started)));
+            h.on::<HelperUpdateStatus, _>(|_| {
+                Ok(HelperUpdateStatusResult {
+                    platform: Platform::Nixos,
+                    state: UpdateState::Running,
+                    installed_version: "0.1.0".into(),
+                    detail: None,
+                })
+            });
+            let (_dir, server) = zfs_server(&h);
+            let params = HelperUpdateParams {
+                node: "charlie".into(),
+                version: Some("0.2.0".into()),
+                reason: Some("roll out".into()),
+            };
+            let Json(out) = server.homelab_helper_update(Parameters(params)).await;
+            assert_eq!(out.0["status"], "timeout", "{:?}", out.0);
+            // The test state root is not a git checkout, so the entry cannot
+            // land; what matters is that it was attempted and is in the body.
+            assert!(out.0["changelog"].get("logged").is_some(), "{:?}", out.0);
+
+            // A failed upgrade is not logged: the error is the whole answer.
+            h.on::<HelperUpdateStatus, _>(|_| {
+                Ok(HelperUpdateStatusResult {
+                    platform: Platform::Nixos,
+                    state: UpdateState::Failed,
+                    installed_version: "0.1.0".into(),
+                    detail: Some("failed".into()),
+                })
+            });
+            let Json(out) = server
+                .homelab_helper_update(Parameters(HelperUpdateParams {
+                    node: "charlie".into(),
+                    version: Some("0.2.0".into()),
+                    reason: Some("roll out".into()),
+                }))
+                .await;
+            assert_eq!(out.0["error"], "helper", "{:?}", out.0);
+            assert!(out.0.get("changelog").is_none(), "{:?}", out.0);
+        }
+
+        #[tokio::test]
+        async fn helper_status_reports_version_plan_and_state() {
+            use hlctrl_priv::proto::ops::{
+                HelperUpdateStatus, HelperUpdateStatusResult, Platform, UpdateState,
+            };
+            let h = FakeHelper::new();
+            h.with_helper_version("0.0.1");
+            h.on::<HelperUpdateStatus, _>(|_| {
+                Ok(HelperUpdateStatusResult {
+                    platform: Platform::Debian,
+                    state: UpdateState::Idle,
+                    installed_version: "0.0.1".into(),
+                    detail: None,
+                })
+            });
+            let (_dir, server) = zfs_server(&h);
+            let Json(out) = server
+                .homelab_helper_status(Parameters(HelperStatusParams {
+                    node: "charlie".into(),
+                }))
+                .await;
+            assert_eq!(out.0["helper_version"], "0.0.1", "{:?}", out.0);
+            assert_eq!(out.0["plan"], "behind");
+            assert_eq!(out.0["state"], "idle");
+            assert_eq!(out.0["node"], "charlie");
+            let Json(out) = server
+                .homelab_helper_status(Parameters(HelperStatusParams {
+                    node: "nope".into(),
+                }))
+                .await;
+            assert_eq!(out.0["error"], "unknown_node", "{:?}", out.0);
+        }
+
+        #[tokio::test]
+        async fn helper_status_of_a_helper_without_update_status_keeps_version_and_plan() {
+            let h = FakeHelper::new();
+            h.with_helper_version("0.0.1");
+            let (_dir, server) = zfs_server(&h);
+            let Json(out) = server
+                .homelab_helper_status(Parameters(HelperStatusParams {
+                    node: "charlie".into(),
+                }))
+                .await;
+            assert_eq!(out.0["helper_version"], "0.0.1", "{:?}", out.0);
+            assert_eq!(out.0["plan"], "behind");
+            assert!(out.0["state"].is_null(), "{:?}", out.0);
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
         }
 
         #[tokio::test]
@@ -15311,6 +15724,8 @@ nodes:
                 "homelab_lock_status" => json!({"node": "nodeA"}),
                 "homelab_docker_usage" => json!({"node": "nodeA", "view": "df"}),
                 "homelab_docker_image_prune" => json!({"node": "nodeA", "reason": "r"}),
+                "homelab_helper_update" => json!({"node": "nodeA", "reason": "r"}),
+                "homelab_helper_status" => json!({"node": "nodeA"}),
                 "homelab_docker_exec" => with(json!({"argv": ["id"]})),
                 "homelab_changelog_list" => json!({}),
                 "homelab_changelog_add" => json!({"summary": "s"}),
@@ -15358,6 +15773,8 @@ nodes:
                 "homelab_snapshot_destroy" => server.homelab_snapshot_destroy(p(args)).await,
                 "homelab_docker_usage" => server.homelab_docker_usage(p(args)).await,
                 "homelab_docker_image_prune" => server.homelab_docker_image_prune(p(args)).await,
+                "homelab_helper_update" => server.homelab_helper_update(p(args)).await,
+                "homelab_helper_status" => server.homelab_helper_status(p(args)).await,
                 "homelab_docker_exec" => server.homelab_docker_exec(p(args)).await,
                 "homelab_lock_status" => server.homelab_lock_status(p(args)).await,
                 "homelab_changelog_list" => server.homelab_changelog_list(p(args)).await,

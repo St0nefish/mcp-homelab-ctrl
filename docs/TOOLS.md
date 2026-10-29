@@ -27,8 +27,8 @@ operators (§Prompts).
 
 | Tier | Tools |
 | --- | --- |
-| base | `homelab_which`, `homelab_status`, `homelab_nodes`, `homelab_logs`, `homelab_inspect`, `homelab_check`, `homelab_dataset_list`, `homelab_dataset_destroy_preflight`, `homelab_snapshot_list`, `homelab_file_read`, `homelab_secret_list`, `homelab_docker_usage`, `homelab_lock_status`, `homelab_changelog_list`, `homelab_infra_issue_search`, `homelab_usage` |
-| write | `homelab_compose`, `homelab_compose_remove`\*, `homelab_file_edit`, `homelab_file_write`, `homelab_file_attrs`, `homelab_file_remove`\*, `homelab_file_rename`, `homelab_secret_set`\*, `homelab_dataset_create`, `homelab_dataset_set`\*, `homelab_dataset_share`, `homelab_dataset_rollback`\*, `homelab_snapshot_create`, `homelab_snapshot_destroy`\*, `homelab_dataset_destroy`\*, `homelab_docker_image_prune`\*, `homelab_docker_exec`, `homelab_changelog_add`, `homelab_infra_issue_file`, `homelab_report_status` |
+| base | `homelab_which`, `homelab_status`, `homelab_nodes`, `homelab_logs`, `homelab_inspect`, `homelab_check`, `homelab_dataset_list`, `homelab_dataset_destroy_preflight`, `homelab_snapshot_list`, `homelab_file_read`, `homelab_secret_list`, `homelab_docker_usage`, `homelab_helper_status`, `homelab_lock_status`, `homelab_changelog_list`, `homelab_infra_issue_search`, `homelab_usage` |
+| write | `homelab_compose`, `homelab_compose_remove`\*, `homelab_file_edit`, `homelab_file_write`, `homelab_file_attrs`, `homelab_file_remove`\*, `homelab_file_rename`, `homelab_secret_set`\*, `homelab_dataset_create`, `homelab_dataset_set`\*, `homelab_dataset_share`, `homelab_dataset_rollback`\*, `homelab_snapshot_create`, `homelab_snapshot_destroy`\*, `homelab_dataset_destroy`\*, `homelab_docker_image_prune`\*, `homelab_helper_update`\*, `homelab_docker_exec`, `homelab_changelog_add`, `homelab_infra_issue_file`, `homelab_report_status` |
 | admin | `homelab_grant_create`\*, `homelab_grant_list`, `homelab_grant_show`, `homelab_grant_revoke`\*, `homelab_grant_extend`\*, `homelab_grant_update`\*, `homelab_audit_list` |
 
 Several tools perform more than one operation, each under its own op key
@@ -79,11 +79,11 @@ and disagree resolve to `required`.
     `/mcp/grant`, a grant token instead; §Routes and principals). All read
     tools.
   - **write** — same base auth, plus `require_reason` where the policy table
-    (§Configuration) sets it for that operation. Eight write tools,
+    (§Configuration) sets it for that operation. Nine write tools,
     `homelab_compose_remove`, `homelab_secret_set`,
     `homelab_dataset_destroy`, `homelab_dataset_rollback`,
     `homelab_snapshot_destroy`, `homelab_docker_image_prune`,
-    `homelab_file_remove` and `homelab_dataset_set`, additionally carry
+    `homelab_helper_update`, `homelab_file_remove` and `homelab_dataset_set`, additionally carry
     `_meta["anthropic/requiresUserInteraction"]: true`, which makes Claude
     Code prompt for approval on every call — see the approval discussion in DESIGN.md for exactly
     what that does and does not guarantee. Of the other tools, only the
@@ -2745,8 +2745,9 @@ serves only that view.
   "created_at", "size" }] }`, each field as docker prints it.
 - **Returns**, `df`: `{ "node", "images", "containers", "volumes", "build_cache" }`,
   each `{ "total", "active", "size", "reclaimable" }` as docker prints them.
-- **Errors:** `unknown_node`, `unreachable`, `denied`, `helper`
-  (`helper_unavailable` when the node has no helper).
+- **Errors:** `unknown_node`, `not_found` (`data.reason: no_helper`: the node
+  is marked `helper: false`; it is not contacted), `unreachable`, `denied`,
+  `helper` (`helper_unavailable` when no helper answers).
 - **CLI:** `hlctrl docker-image-ls <node>` and `hlctrl docker-df <node>`, one
   command per op.
 
@@ -2763,8 +2764,104 @@ volumes or networks.
   Policy key `docker.image_prune`.
 - **Returns:** `{ "node", "deleted": [ids], "untagged": [references],
   "space_reclaimed": "<docker's text>", "changelog" }`.
-- **Errors:** `reason_required`, `invalid_input`, `unknown_node`,
-  `unreachable`, `denied`, `helper`.
+- **Errors:** `reason_required`, `invalid_input`, `unknown_node`, `not_found`
+  (`no_helper`), `unreachable`, `denied`, `helper`.
+
+### `homelab_helper_update`
+
+Update a node's `hlctrl-priv` helper to a release (`helper.update`, `docs/decisions/node-privileged-helper.md`
+§11.2). The tool first fetches the helper's `meta.hello` and compares its version with the
+requested one: only a helper behind it is sent `helper.update`. On a Debian node the helper
+downloads the release from the registry in its own policy, verifies the Ed25519 signature
+against the key pinned there, checks that the new binary runs and accepts the node's policy,
+keeps the old binary as `<binary>.prev` and renames the new one over it; the tool then fetches
+`meta.hello` again and the result is `updated` with action `installed` when the new helper
+reports the version. On a NixOS node the helper starts `nixos-upgrade.service` and this tool
+polls (every 5 s, for up to ten minutes) until the helper reports the version and the unit is
+no longer running: `updated` with action `started`. The registry, package, key and binary path
+are the node's; the request names only a version. The node opts in with an `update` section
+in its policy, else the call is `helper` / `unavailable`. The helper restarts as part of an
+update: its version afterwards is the one to expect. The call is **not undoable** through this
+tool: a helper newer than the version is left alone, and rolling back is done on the node
+(`<binary>.prev`, or `packaging/ansible/update-binary.sh` with an older `--version`).
+
+- **Args:** `node` (required; an enabled inventory node, else `unknown_node`; one marked
+  `helper: false` is `not_found` with `data.reason: no_helper`, and is not contacted),
+  `version?` (`X.Y.Z`, strict numeric; absent means this server's own version; anything else
+  is `invalid_input`), `reason?`.
+- Carries `_meta["anthropic/requiresUserInteraction"]: true`. Tier: write.
+  Policy key `helper.update`; grant op key `helper.update` (target kind node).
+- **Returns**, `status` one of:
+  - `updated`: `{ "node", "status", "platform": "debian"|"nixos", "action": "installed"|"started",
+    "from", "to", "changelog" }`. One changelog entry is written (category `helper`, action
+    `update`, subject `hlctrl-priv <from> -> <to>`).
+  - `unchanged` (the helper already is the version), `ahead` (the helper is newer; a downgrade
+    is installed by hand) or `unparseable_version` (the helper's version is not `X.Y.Z`, a
+    development build, so it cannot be ordered): `{ "node", "status", "version" }`, `version`
+    being the helper's. Nothing is sent to the helper for `ahead` and `unparseable_version`,
+    nor for `unchanged` found by the comparison. No changelog entry.
+  - `unverified` (the node changed but the update did not end clean): `{ "node", "status",
+    "platform", "action", "from", "to", "error", "rollback", "changelog" }`. With action
+    `installed`, the binary was swapped and the new helper did not answer `meta.hello`
+    (`error` is the transport's or helper's envelope) or reported another version (`helper` /
+    `command_failed`, `reason: post_install_version`, `data.helper_version`). With action
+    `started`, the helper reported the version and the upgrade unit then ended `failed`
+    (`command_failed`, `reason: unit_state`, with the unit `detail`) or could not be read.
+    `rollback` names how to undo it (`<binary>.prev` on Debian, the previous NixOS generation
+    on NixOS). One changelog entry is written (subject `hlctrl-priv <from> -> <to>
+    (unverified)`).
+  - `timeout` (a started update had not finished): `{ "node", "status", "state":
+    "idle"|"running"|"failed"|null, "helper_version": string|null, "detail": string|null,
+    "changelog" }` (each `null` when no poll answered; `helper_version` is the version when the
+    helper switched and the unit was still running). The upgrade may still be running; read
+    `homelab_helper_status`. One changelog entry is written (category `helper`, action
+    `update`, subject `hlctrl-priv -> <to> started (timeout)`), since the upgrade was started.
+    A `failed` call (the error envelope) writes none.
+- **Errors:** `reason_required`, `invalid_input`, `unknown_node`, `not_found` (`no_helper`),
+  `unreachable`, `denied`, `helper` with the helper's own `kind`: `unavailable` (no `update`
+  section, feature `update`, `reason: not_configured`; on Debian a host that is not `x86_64`,
+  feature `update`, `arch`; no upgrade unit, feature `nixos_upgrade_unit`),
+  `validation_failed` (`reason`: `downgrade`, `signature`, `public_key`, `version`, `policy`,
+  `registry_token`), `locked` (`helper_update`), `conflict` (`binary_replaced`), `denied`
+  (rules `update_dir`, `update_staged`, `registry_token`), `command_failed` (`download`,
+  `unit_state`, `not_upgraded`, or a failed `curl`). A failed call changes nothing on the
+  node.
+- **CLI:** `hlctrl privileges --update [--version X.Y.Z] [--reason R] [--node X |
+  --all-nodes]`, on the same `node_ops::helper_update`. It updates every enabled helper node
+  by default (a node marked `helper: false` is listed `skipped` in that scan, and refused as
+  here when named with `--node`); `--reason` writes the same changelog entry for each node
+  changed. Its `-o json` body carries this tool's fields per node (`node`, `host`, `status`,
+  ..., `changelog`) and a failed node's own error envelope under `error`; it exits 1 when any
+  node is `failed`, `timeout`, `unverified` or `unparseable_version`.
+- At startup the server also runs this operation by itself on each node whose helper is older
+  than the server (DESIGN.md, *Helper updates*; audited as `helper/update`). A node whose
+  policy has no `update` section has not opted in and is skipped there. There is no update
+  retry: a node not updated then is updated at the next server start or by hand with
+  `hlctrl privileges --update`.
+
+### `homelab_helper_status`
+
+A node's helper version and update state. Read-only, tier: base. Use it after
+`homelab_helper_update` times out.
+
+- **Args:** `node` (required).
+- **Policy key / grant op key:** `helper.status` (target kind node).
+- **Returns:** `{ "node", "helper_version" (fetched now, not from the cache),
+  "client_version" (this server's), "plan": "behind"|"current"|"ahead"|"unparseable",
+  "platform", "state": "idle"|"running"|"failed"|null, "detail" }`. `state` is `null` (and
+  `detail` `null`) from a helper that does not list `helper.update_status`, one that predates
+  self-update; its version and `plan` still come back. `plan` compares the helper
+  with the server (`unparseable` for a version that is not `X.Y.Z`, a development build);
+  `detail` is `null` on Debian and, on NixOS, the upgrade unit's `ActiveState`, `SubState` and
+  `Result`. Works on a node whose policy has no `update` section.
+- **Errors:** `unknown_node`, `not_found` (`no_helper`: the node is marked `helper: false`;
+  it is not contacted), `unreachable`, `denied`, `helper` (`helper_unavailable` when no helper
+  answers).
+- **CLI:** `hlctrl privileges --status [--node X | --all-nodes]`, which asks every enabled
+  helper node by default (a node marked `helper: false` is listed `skipped` in that scan, and
+  refused as here when named with `--node`); its `-o json` body carries this tool's fields per
+  node (`node`, `host`, `helper_version`, ...) and a failed node's own error envelope.
+  `hlctrl privileges --check` also shows the helper's version beside the controller's.
 
 ### `homelab_docker_exec`
 
@@ -2989,7 +3086,8 @@ lock.
   "name" }, "mode": "ex" | "sh", "pid", "peer_uid"?, "holder"?: { "tool":
   "mcp" | "cli", "op", "reason"? }, "since"?, "age"? }] }`. `holder`, `since`
   and `age` (e.g. `3m12s`) are absent for a lock whose holder left no record.
-- **Errors:** `invalid_input`, `unknown_node`, `unreachable`, `helper`.
+- **Errors:** `invalid_input`, `unknown_node`, `not_found` (`no_helper`),
+  `unreachable`, `helper`.
 
 **CLI.** `hlctrl file-edit`, `file-write`, `file-attrs`, `file-remove`, `dir-create`, `dir-remove`, `file-rename`, `secret-list`, `secret-set`, `dataset-create`,
 `dataset-set`, `dataset-inherit`, `dataset-share`, `dataset-rollback`,
@@ -3061,9 +3159,9 @@ operation-key table of §Routes and principals. Defaults:
 | `dataset.destroy` | no |
 | `file.remove`, `dir.create`, `dir.remove`, `file.rename` | no |
 | `dataset.create`, `dataset.set`, `dataset.inherit`, `dataset.share`, `dataset.rollback` | no |
-| `snapshot.create`, `snapshot.destroy`, `docker.image_prune` | no |
+| `snapshot.create`, `snapshot.destroy`, `docker.image_prune`, `helper.update` | no |
 | `docker.exec` | yes |
-| everything else (`file.read`, `file.list`, `secret.list`, `container.inspect`, `docker.image_ls`, `docker.df`, `lock.status`, unknown keys) | no |
+| everything else (`file.read`, `file.list`, `secret.list`, `container.inspect`, `docker.image_ls`, `docker.df`, `helper.status`, `lock.status`, unknown keys) | no |
 
 - **`require_reason`** — when true the op must carry `reason` (→ auto-changelog),
   else `reason_required`. This is the only thing the policy engine governs;
@@ -3739,6 +3837,8 @@ registered tool has no entry or an entry names no tool.
 | `homelab_snapshot_destroy` | `snapshot.destroy` | dataset | yes |
 | `homelab_docker_usage` | `docker.image_ls`, `docker.df` | node | yes |
 | `homelab_docker_image_prune` | `docker.image_prune` | node | yes |
+| `homelab_helper_status` | `helper.status` | node | yes |
+| `homelab_helper_update` | `helper.update` | node | yes |
 | `homelab_docker_exec` | `docker.exec` | container (also project) | yes |
 | `homelab_lock_status` | `lock.status` | node | yes |
 | `homelab_changelog_list` | `changelog.list`, `changelog.show` | global | yes |

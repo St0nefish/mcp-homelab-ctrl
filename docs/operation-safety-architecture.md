@@ -185,9 +185,9 @@ Every operation falls in one class. The class is a property of the verb:
 
 | Class | Meaning | Operations |
 |---|---|---|
-| Read-only | Changes nothing | `meta.*`, `lock.status`, `path.*`, `dir.list`, `file.read`, `secret.env_keys`, `zfs.{pools,list,snapshots,holds,get,resolve_path,destroy_keys}`, `btrfs.{filesystems,usage,subvolumes,subvolume_show}`, `proc.*`, `nfsd.clients`, `docker.{ps,container_inspect,container_detail,image_inspect,logs,image_ls,df}`, `compose.{discover,locate,config,ps}` |
+| Read-only | Changes nothing | `meta.*`, `helper.update_status`, `lock.status`, `path.*`, `dir.list`, `file.read`, `secret.env_keys`, `zfs.{pools,list,snapshots,holds,get,resolve_path,destroy_keys}`, `btrfs.{filesystems,usage,subvolumes,subvolume_show}`, `proc.*`, `nfsd.clients`, `docker.{ps,container_inspect,container_detail,image_inspect,logs,image_ls,df}`, `compose.{discover,locate,config,ps}` |
 | Reversible | A pre-operation snapshot can undo it (§5) | `file.write`, `file.attrs`, `file.remove`, `file.rename`, `dir.create`, `dir.remove`, `secret.set`, `secret.env_set` (the file tools take the snapshot) |
-| Recoverable by hand | Changes configuration or running state; not snapshotted | `zfs.create`, `zfs.set`, `zfs.inherit`, `zfs.share`, `zfs.snapshot`, `compose.run` (all verbs), `policy.sync` |
+| Recoverable by hand | Changes configuration or running state; not snapshotted | `zfs.create`, `zfs.set`, `zfs.inherit`, `zfs.share`, `zfs.snapshot`, `compose.run` (all verbs), `policy.sync`, `helper.update` (Debian: the previous binary is kept as `<binary>.prev` and the new one is synced to disk and renamed over the old atomically; the downloaded file is signature-verified before it runs. NixOS: starts `nixos-upgrade.service`, whose previous system generation stays bootable) |
 | Irreversible | Nothing undoes it | `zfs.destroy`, `zfs.rollback`, `zfs.destroy_snapshot`, `zfs.release`, `zfs.unshare`, `zfs.unmount`, `nfsd.unlock_filesystem`, `docker.image_prune`, `docker.exec` (the command's effects in the container are unknown to the server); `compose.run` `down`/`rm`/`rmi` remove containers or images |
 
 `btrfs.snapshot` takes a read-only snapshot and is recoverable by hand.
@@ -220,6 +220,20 @@ all — its config token is read-only, the server refuses one token for both rep
 state token (which pushes the changelog) must not be authorized on the config repo
 (`docs/filesystem-privileges.md`, clone mode). It takes no
 parameters and is served even when the node policy is broken.
+
+`helper.update` is the one op in which the helper replaces its own binary, and the one that
+fetches over the network. Its request carries a version (`X.Y.Z`) and nothing else: the
+registry URL, package, file name, key and binary path are the node's, and the op exists
+only when the node's policy opts in with an `update` section. On Debian a fixed `curl` argv
+(`https` only, no redirect, a size cap, no `.curlrc`, the registry token from a root-only
+file passed on a pipe) fetches the release and its raw Ed25519 signature; the signature must
+verify against the policy's pinned public key before the downloaded file is executed; the
+staged file then runs through the same ownership checks as any program, as `--version` and
+`check-policy` on the node's own policy; only then is the current binary copied to
+`<binary>.prev` and the new file renamed over it. Any failure removes the staged files and
+leaves the installed binary. A downgrade is refused. The pinned key is in the node policy, so
+it is as protected as write access to the config repo. On NixOS the op runs `systemctl reset-failed nixos-upgrade.service` and `systemctl start
+--no-block nixos-upgrade.service`, and nothing from the request reaches either command.
 
 ### 4.2 Data-flow class
 
@@ -292,6 +306,8 @@ means the tool opens a `lock.session` and holds it across the operations listed.
 | `homelab_compose_remove` | `compose.discover`, `compose.run` (`down`, `rm`, `rmi`) | irreversible (`rmi` removes images; they return by pull or rebuild); approval |
 | `homelab_docker_usage` | `docker.image_ls` or `docker.df` | read |
 | `homelab_docker_image_prune` | `docker.image_prune` | irreversible; approval |
+| `homelab_helper_status` | `meta.hello` (fetched fresh), `helper.update_status` | read |
+| `homelab_helper_update` | `meta.hello` (fetched fresh; only a helper behind the version is sent the update), `helper.update`; on a started (NixOS) update, polls `meta.hello` and `helper.update_status` until the helper reports the version and the unit has finished | recoverable by hand (`<binary>.prev`); approval |
 | `homelab_docker_exec` | `docker.ps` (resolution), `docker.container_detail` (env names for the scrub), `docker.exec` | not undoable; output scrubbed |
 | `homelab_lock_status` | `lock.status` | read |
 | `homelab_changelog_list` | none (controller-local) | read |
@@ -453,7 +469,7 @@ cannot shorten a TTL.
 Approval is **client-enforced**, not a server-side gate. The MCP client keeps
 the operator in the loop by honouring
 `_meta["anthropic/requiresUserInteraction"]: true` on the tools whose effect
-warrants it. By default the set is exactly twelve tools, pinned by the test
+warrants it. By default the set is exactly thirteen tools, pinned by the test
 `only_the_destructive_tools_require_user_interaction`
 (`crates/hlctrl-mcp/src/main.rs`), which asserts the flag on the generated tool
 list:
@@ -466,6 +482,7 @@ list:
 | `homelab_dataset_rollback` | irreversible |
 | `homelab_snapshot_destroy` | irreversible |
 | `homelab_docker_image_prune` | irreversible |
+| `homelab_helper_update` | replaces the root helper's own binary on a node |
 | `homelab_file_remove` | removes a file or a directory |
 | `homelab_dataset_set` | changes dataset properties, NFS exports included |
 | `homelab_grant_create` | mints a credential |
@@ -1195,11 +1212,12 @@ unless marked unverified.
 
 | Item | Status |
 |---|---|
-| Node helper (`hlctrl-priv`) | Done. Socket-activated root helper serving the `Method` enum (`crates/hlctrl-priv/src/proto/method.rs`): `meta`, `lock`, `path`, `dir`, `file`, `secret`, `zfs`, `btrfs`, `proc`, `nfsd`, `docker`, `compose`. Peer check on `SO_PEERCRED`; policy loaded per connection. |
+| Node helper (`hlctrl-priv`) | Done. Socket-activated root helper serving the `Method` enum (`crates/hlctrl-priv/src/proto/method.rs`): `meta`, `lock`, `path`, `dir`, `file`, `secret`, `zfs`, `btrfs`, `proc`, `nfsd`, `docker`, `compose`, `helper`. Peer check on `SO_PEERCRED`; policy loaded per connection. |
 | Relay transport | Done. Forced-command `hlctrl-priv relay`, one SSH session channel per connection through a pooled session, no forwarding (`hlctrl_core::priv_client`, `ssh_pool`). |
 | Controller-side remote shell | None on the ctrl surface: no production code path calls `SshRunner::run_remote*` (only trait definitions and test mocks reference `RemoteCmd`). The trait keeps its `&RemoteCmd` signature, and `frag!` rejects `sudo`. |
 | Node policy | Done. `/etc/hlctrl/policy.yaml` (`roots`, `fs`, `fs.redact`, `bind`, `exec_into_privileged`), fetched with `meta.policy_get`, controller `PathGuard` built from it (`hlctrl_core::node_policy`). `fs_rules` in `nodes.yaml` is no longer read. |
 | Policy propagation (`policy.sync` + reconcile) | In progress. The helper op `policy.sync` creates the node's shallow, sparse clone of the config repo when it is missing (given `HLCTRL_CONFIG_URL`), fetches it, validates the fetched node policy and only then updates the work tree; the server's change-aware webhook requests it for `nodes/<host>/**` pushes to the config repo (a push to the state repo only pulls the server's state clone) and reconciles node policy digests (`meta.hello`'s `policy_digest` against the file in the clone) at startup only; a webhook contacts just the nodes whose own `nodes/<host>/` changed plus those whose sync failed in the previous apply that reached its node phase (a failed diff reconciles every node); there is no reconcile on a node reconnect. `server.yaml` is reloaded after any config-repo push that changes its digest; the server holds the config repo read-only (`ReadOnlyClone`, read-only token). Not yet verified against live nodes. |
+| Helper self-update (`helper.update`, `helper.update_status`) | Done in code; **no VM or live-node test**. Debian: signed release downloaded with `curl` from the policy's `update.registry_url`, Ed25519 verified against the policy's `update.public_key` before anything runs, staged file's `--version` and `check-policy` run, `.prev` kept, atomic rename (`crates/hlctrl-priv/src/ops/update.rs`). NixOS: starts `nixos-upgrade.service`. Opt-in per node by the `update` policy section. Controller: `hlctrl privileges --update`, `hlctrl privileges --status`, `homelab_helper_update`, `homelab_helper_status`, and the server's startup auto-reconcile of helpers older than the server (`Propagator::update_helpers`). Release signing (`HLCTRL_SIGNING_KEY`) is in `release.yml`. **Unverified:** the anonymous download and the `Bearer` token header against the live Gitea registry; the NixOS path on a node. |
 | Path guard | Done. Shared grammar and evaluation in `hlctrl_priv::guard`; helper policy is closed for paths, broad-read for datasets; compiled-in `ALWAYS_BLOCKED`. |
 | Path resolution | Done. `openat2` beneath root fds, no symlinks, no hardlink mutation, a clippy ban on path-taking `std::fs` calls. |
 | Secrets floor | Done. `crates/hlctrl-priv/src/floor.rs`; write-only `secrets/`; `secret.set`/`env_keys`/`env_set`; `homelab_secret_list` returns names, sizes, times and env key names, never content or a hash. |
@@ -1209,7 +1227,7 @@ unless marked unverified.
 | Pre-operation snapshots | Done for the file tools and `homelab_secret_set` (`files::snapshot::capture_pre_write`): fail-closed, `Ok(None)` only when there is nothing to snapshot. Not taken for dataset operations, `homelab_compose` or `homelab_compose_remove`. No `RecoveryProof` type exists. `fs-dredge` lives in a separate repo. |
 | Operation catalogue | Helper side: done, a closed enum with typed params and results. Tools are hand-written over the catalogue (§4.4); there is no generated surface and no `OpClass`/`DataFlow` type: the classes in §4.1 are documentation. `homelab_compose` resolves `service` through discovery and takes `operation` as an enum. |
 | Attribute validation | Done. Owner, group and mode are validated types (`Account`, `ModeBits`); setuid is refused on every kind, setgid and sticky on non-directories; numeric ids and names are accepted. |
-| Approval | Client-enforced only: fifteen tools carry `requiresUserInteraction` by default (§6), pinned by a test; a grant's `approval` map overrides it per tool in the list served to that grant (`advertise_approval`, tested through the MCP service). The server holds no approval credential. `require_reason` is server-enforced (`policy.rs`). `PlanHash` binding and atomic consumption are not implemented. |
+| Approval | Client-enforced only: thirteen tools carry `requiresUserInteraction` by default (§6), pinned by a test; a grant's `approval` map overrides it per tool in the list served to that grant (`advertise_approval`, tested through the MCP service). The server holds no approval credential. `require_reason` is server-enforced (`policy.rs`). `PlanHash` binding and atomic consumption are not implemented. |
 | Dataset destroy | Done for ZFS: preflight (eleven blocker kinds), re-verification under a destroy-set lock session, `-R` never emitted, no pre-operation snapshot. Helper behaviour covered by the VM suite (`integration/`); **unverified against live nodes**: NFS state keeps a superblock busy for `zfs unmount`; what `unlock_filesystem` releases on other kernels; `mount_covered` false-positive behaviour on a real host mount table; that OpenZFS's "not currently mounted" stderr wording is the line the tolerance matches. |
 | Node-helper mutations | Done. `homelab_file_remove` (files and directories), `homelab_file_write` with `kind: dir`, `homelab_file_rename`, `homelab_dataset_create`, `_set` (set and inherit), `_share`, `_rollback`, `homelab_snapshot_create`, `homelab_snapshot_destroy`, `homelab_docker_image_prune`, `homelab_docker_exec` (argv in a running container resolved through exact-name discovery; helper-side timeout and output cap; output scrubbed of known secret values (the project's `secrets/` files and controller-named env values), best-effort; no argv allowlist; unflagged for approval; changelog names the program only; grantable on container and project rules only; no `PlanHash` binding, `docs/decisions/docker-exec-without-plan-binding.md`, proposed), plus read-only `homelab_snapshot_list`, `homelab_docker_usage`, `homelab_lock_status`. Dataset properties are limited to the helper's settable set (`sharenfs` included, with a closed option grammar; grants cannot set it); `dredge:` is reserved. |
 | Container inspect | Done. `homelab_inspect` and `hlctrl inspect` (`hlctrl_core::inspect`) over the helper op `docker.container_detail`, which resolves the container through `docker ps -a` and returns a bounded subset of `docker inspect` (state, health, env, mounts, networks, compose labels, restart policy). The helper withholds (empty value, `withheld: true`) every env value whose name a regular `*.env` file directly inside the `secrets` directory (any letter case) of the container's compose project assigns; keys of other files under `secrets/` are not withheld by name and rely on the controller's masking (§7.3); when it cannot establish those names (no compose project label, the project does not resolve, a secrets directory or file cannot be read or parsed) it withholds every env value and still answers. The other values reach the controller unmasked, and it masks them with `files::redact::mask_env` under the node policy's `fs.redact` rule for `<working_dir>/.env` from the container's compose labels (the built-in tests when none matches or the labels are absent); a value the helper cut is masked whole. That masking is a name and value-shape heuristic. Health-probe `output` is returned unmasked, like logs. Op key `container.inspect`, grantable on `container` and `project` rules. Covered by unit tests against a canned helper; no VM test runs `docker.container_detail` against a real docker. |

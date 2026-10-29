@@ -40,6 +40,18 @@ The retired variables `hlctrl_priv_state_repo_url`, `hlctrl_priv_state_git_crede
 `hlctrl_priv_state_dir` are refused; `docs/decisions/config-repo-split.md` is the migration
 runbook.
 
+## Self-update policy block
+
+The policy may carry an `update` section for the helper's `helper.update` op (`registry_url`,
+`public_key` of the Ed25519 key releases are signed with, `channel`; see
+`packaging/policy.example.yaml`). The role has no variable for it: the template is
+`{{ hlctrl_priv_policy }}` verbatim, and in Config repo mode the policy is the node's file in
+the config repo, so the block is written into that text and nothing else is needed. The role
+also does not place the optional `/root/.config/hlctrl/registry-token` that `helper.update`
+reads when the registry needs a token; `hlctrl_priv_registry_token` is only for the role's own
+download. A helper that predates `helper.update` is updated with
+`packaging/ansible/update-binary.sh`.
+
 ## Config repo mode
 
 With `hlctrl_priv_config_repo_url` set, a push to the config repo (`homelab-ctrl-config`)

@@ -337,6 +337,10 @@ pub const TOOL_OPS: &[ToolOps] = &[
         Node,
         true,
     ),
+    // The node helper's own binary: its version and update state (read), and
+    // the update itself.
+    entry("homelab_helper_status", &["helper.status"], Node, true),
+    entry("homelab_helper_update", &["helper.update"], Node, true),
     // A command in one container: a container rule covers its container, a
     // project rule every container of its project. Never a node rule.
     no_node_rule(also(

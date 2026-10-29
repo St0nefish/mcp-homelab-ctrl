@@ -181,6 +181,7 @@ impl PolicyGetResult {
             roots: self.roots.clone(),
             fs: self.fs.clone(),
             bind: self.bind.clone(),
+            update: None,
         }
     }
 }
@@ -205,6 +206,166 @@ pub struct PolicySyncResult {
     /// `sha256:<hex of the policy file bytes>`, the form of
     /// [`PolicyGetResult::digest`].
     pub digest: String,
+}
+
+// ---------------------------------------------------------------------------
+// helper.* (§11.2): the helper's own binary
+// ---------------------------------------------------------------------------
+
+/// A helper release version: a strict numeric `X.Y.Z` (three decimal
+/// components, no leading zero unless the component is `0`, at most 9
+/// digits each; no pre-release or build suffix). Validated on decode.
+/// Ordered numerically, component by component.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(try_from = "String", into = "String")]
+pub struct HelperVersion(String);
+
+impl HelperVersion {
+    /// Parse a version.
+    ///
+    /// # Errors
+    ///
+    /// [`super::types::NameError`] naming the rule the value broke.
+    pub fn parse(s: &str) -> Result<Self, super::types::NameError> {
+        let refuse = |rule| super::types::NameError {
+            what: "helper version",
+            value: s.chars().take(128).collect(),
+            rule,
+        };
+        let parts: Vec<&str> = s.split('.').collect();
+        if parts.len() != 3 {
+            return Err(refuse("must be X.Y.Z"));
+        }
+        for p in parts {
+            if p.is_empty() || p.len() > 9 || !p.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(refuse("each component must be 1 to 9 decimal digits"));
+            }
+            if p.len() > 1 && p.starts_with('0') {
+                return Err(refuse("a component must not have a leading zero"));
+            }
+        }
+        Ok(Self(s.to_string()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// The three components.
+    fn triple(&self) -> [u32; 3] {
+        let mut out = [0; 3];
+        for (slot, p) in out.iter_mut().zip(self.0.split('.')) {
+            // At most 9 digits, validated on construction.
+            *slot = p.parse().unwrap_or(u32::MAX);
+        }
+        out
+    }
+}
+
+impl Ord for HelperVersion {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.triple().cmp(&other.triple())
+    }
+}
+
+impl PartialOrd for HelperVersion {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl TryFrom<String> for HelperVersion {
+    type Error = super::types::NameError;
+    fn try_from(s: String) -> Result<Self, Self::Error> {
+        Self::parse(&s)
+    }
+}
+
+impl From<HelperVersion> for String {
+    fn from(v: HelperVersion) -> String {
+        v.0
+    }
+}
+
+impl std::fmt::Display for HelperVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// `helper.update` (§11.2): install the signed release `version` of the
+/// helper from the policy's `update.registry_url` (Debian), or start the
+/// node's `nixos-upgrade.service` (NixOS). The request names only the
+/// version: the URL, package, file and key come from the node.
+pub struct HelperUpdate;
+
+impl Op for HelperUpdate {
+    const METHOD: Method = Method::HelperUpdate;
+    type Params = HelperUpdateParams;
+    type Result = HelperUpdateResult;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct HelperUpdateParams {
+    pub version: HelperVersion,
+}
+
+/// What `helper.update` did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum UpdateAction {
+    /// The release was verified and installed over the binary (Debian).
+    Installed,
+    /// `nixos-upgrade.service` was started (NixOS).
+    Started,
+    /// The installed helper already is the requested version.
+    Unchanged,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct HelperUpdateResult {
+    pub platform: Platform,
+    pub action: UpdateAction,
+    /// The version of the helper serving this call.
+    pub from: String,
+    /// The requested version.
+    pub to: String,
+}
+
+/// `helper.update_status` (§11.2): whether an update is in progress on the
+/// node. Read-only.
+pub struct HelperUpdateStatus;
+
+impl Op for HelperUpdateStatus {
+    const METHOD: Method = Method::HelperUpdateStatus;
+    type Params = NoParams;
+    type Result = HelperUpdateStatusResult;
+}
+
+/// The node's update state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum UpdateState {
+    Idle,
+    Running,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct HelperUpdateStatusResult {
+    pub platform: Platform,
+    pub state: UpdateState,
+    /// The version of the helper serving this call.
+    pub installed_version: String,
+    /// On NixOS, the unit's `ActiveState`, `SubState` and `Result`.
+    pub detail: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -366,6 +527,65 @@ mod tests {
         let e = parse_params::<LockSessionParams>(None).unwrap_err();
         assert_eq!(e.kind, ErrorKind::Schema);
         assert_eq!(e.data_str("field"), Some("keys"));
+    }
+
+    #[test]
+    fn helper_versions_are_strict_numeric_triples() {
+        for ok in ["0.0.0", "0.3.22", "1.2.3", "10.0.999999999"] {
+            assert_eq!(HelperVersion::parse(ok).unwrap().as_str(), ok);
+        }
+        for bad in [
+            "",
+            "1",
+            "1.2",
+            "1.2.3.4",
+            "1.2.3-rc.1",
+            "1.2.3+build",
+            "v1.2.3",
+            "01.2.3",
+            "1.02.3",
+            "1.2.03",
+            "1..3",
+            " 1.2.3",
+            "1.2.3 ",
+            "1.2.3\n",
+            "-1.2.3",
+            "1.2.x",
+            "1234567890.0.0",
+            "１.2.3",
+        ] {
+            assert!(HelperVersion::parse(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn helper_versions_order_numerically() {
+        let v = |s| HelperVersion::parse(s).unwrap();
+        assert!(v("0.3.10") > v("0.3.9"));
+        assert!(v("0.10.0") > v("0.9.99"));
+        assert!(v("1.0.0") > v("0.999.999"));
+        assert_eq!(v("0.3.22").cmp(&v("0.3.22")), std::cmp::Ordering::Equal);
+    }
+
+    #[test]
+    fn helper_update_params_validate_on_decode() {
+        let params = |v: Value| parse_params::<HelperUpdateParams>(v.as_object().cloned());
+        assert_eq!(
+            params(serde_json::json!({"version": "0.3.23"}))
+                .unwrap()
+                .version
+                .as_str(),
+            "0.3.23"
+        );
+        for bad in [
+            serde_json::json!({}),
+            serde_json::json!({"version": "0.3"}),
+            serde_json::json!({"version": 3}),
+            serde_json::json!({"version": "0.3.23", "url": "https://x"}),
+        ] {
+            let e = params(bad.clone()).unwrap_err();
+            assert_eq!(e.kind, ErrorKind::Schema, "{bad}");
+        }
     }
 
     #[test]

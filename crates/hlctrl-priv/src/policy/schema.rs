@@ -41,6 +41,36 @@ pub struct PolicyFile {
     pub fs: FsSection,
     #[serde(default)]
     pub bind: BindSection,
+    /// `helper.update` (§11.2): where signed releases of the helper are
+    /// fetched from, and the key they must be signed with. Absent, the op is
+    /// `unavailable`. Not part of `meta.policy_get`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update: Option<UpdateSection>,
+}
+
+/// `update`: the release source of `helper.update`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct UpdateSection {
+    /// The generic package base, `https://<host>/api/packages/<owner>/generic`:
+    /// `https` only, no userinfo, query, fragment or trailing `/`.
+    pub registry_url: String,
+    /// Standard base64 of the raw 32-byte Ed25519 public key every release
+    /// must be signed with.
+    pub public_key: String,
+    #[serde(default)]
+    pub channel: UpdateChannel,
+}
+
+/// Which releases `helper.update` installs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum UpdateChannel {
+    /// The released `hlctrl-priv/<version>` packages.
+    #[default]
+    Release,
 }
 
 /// `roots.<name>`.

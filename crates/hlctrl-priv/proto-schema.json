@@ -3612,6 +3612,100 @@
         "type": "object"
       }
     },
+    "helper.update": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "version": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "version"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "action": {
+            "oneOf": [
+              {
+                "const": "installed",
+                "type": "string"
+              },
+              {
+                "const": "started",
+                "type": "string"
+              },
+              {
+                "const": "unchanged",
+                "type": "string"
+              }
+            ]
+          },
+          "from": {
+            "type": "string"
+          },
+          "platform": {
+            "enum": [
+              "debian",
+              "nixos"
+            ],
+            "type": "string"
+          },
+          "to": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "action",
+          "from",
+          "platform",
+          "to"
+        ],
+        "type": "object"
+      }
+    },
+    "helper.update_status": {
+      "params": {
+        "additionalProperties": false,
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "installed_version": {
+            "type": "string"
+          },
+          "platform": {
+            "enum": [
+              "debian",
+              "nixos"
+            ],
+            "type": "string"
+          },
+          "state": {
+            "enum": [
+              "failed",
+              "idle",
+              "running"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "installed_version",
+          "platform",
+          "state"
+        ],
+        "type": "object"
+      }
+    },
     "lock.session": {
       "params": {
         "additionalProperties": false,

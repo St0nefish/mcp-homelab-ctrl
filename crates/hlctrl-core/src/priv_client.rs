@@ -44,8 +44,9 @@ use tokio::net::UnixStream;
 
 use hlctrl_priv::proto::frame::{FrameError, LineBuffer, limits};
 use hlctrl_priv::proto::ops::{
-    HelloResult, Holder, LockKey, LockSession, LockSessionParams, LockSessionResult, MetaHello,
-    MetaPolicyGet, NoParams, PolicySync,
+    HelloResult, HelperUpdate, HelperUpdateParams, HelperUpdateResult, HelperUpdateStatus,
+    HelperUpdateStatusResult, HelperVersion, Holder, LockKey, LockSession, LockSessionParams,
+    LockSessionResult, MetaHello, MetaPolicyGet, NoParams, PolicySync,
 };
 use hlctrl_priv::proto::stream::{
     STREAM_ERR, STREAM_IN, STREAM_OUT, StreamEvent, data_notifications, decode_stream_event,
@@ -1183,6 +1184,20 @@ impl PrivClient {
         self.fetch_hello(&cell).await
     }
 
+    /// Fetch `meta.hello` from the helper now and make it the session's
+    /// cached hello, however fresh the cached one is. For a caller that waits
+    /// for the helper to change (an update replacing its binary), where
+    /// [`hello`](Self::hello) would keep answering the cached one.
+    ///
+    /// # Errors
+    ///
+    /// As [`call`](Self::call).
+    pub async fn fresh_hello(&self) -> Result<Arc<HelloInfo>, HlError> {
+        let cell = self.transport.hello_cache().await?;
+        let _fetching = cell.fetching.lock().await;
+        self.fetch_hello(&cell).await
+    }
+
     /// Fetch `meta.hello` and store it in `cell`.
     async fn fetch_hello(&self, cell: &HelloCell) -> Result<Arc<HelloInfo>, HlError> {
         let hello = self.call_unchecked::<MetaHello>(&NoParams {}).await?;
@@ -1289,6 +1304,33 @@ impl PrivClient {
         let result = self.call::<PolicySync>(&NoParams {}).await?;
         self.transport.policy_cache().await?.clear();
         Ok(result.digest)
+    }
+
+    /// `helper.update`: install release `version` of the helper (Debian:
+    /// returns once the binary is swapped) or start the node's upgrade unit
+    /// (NixOS: returns `started`; the caller polls
+    /// [`update_status`](Self::update_status) and
+    /// [`fresh_hello`](Self::fresh_hello)).
+    ///
+    /// # Errors
+    ///
+    /// As [`call`](Self::call): `unavailable` (the node's policy has no
+    /// update section, or no upgrade unit), `validation_failed`, `locked`,
+    /// `conflict` and `command_failed` as [`map_helper_error`] maps them.
+    pub async fn update(&self, version: &HelperVersion) -> Result<HelperUpdateResult, HlError> {
+        self.call::<HelperUpdate>(&HelperUpdateParams {
+            version: version.clone(),
+        })
+        .await
+    }
+
+    /// `helper.update_status`: whether an update is in progress on the node.
+    ///
+    /// # Errors
+    ///
+    /// As [`call`](Self::call).
+    pub async fn update_status(&self) -> Result<HelperUpdateStatusResult, HlError> {
+        self.call::<HelperUpdateStatus>(&NoParams {}).await
     }
 }
 

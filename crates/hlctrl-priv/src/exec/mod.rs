@@ -58,7 +58,9 @@ use std::time::Duration;
 use rustix::io::Errno;
 
 pub use cmd::{ArgValue, ArgvError, ArgvSummary, Cmd, EnvExtra};
-pub use program::{Program, Programs, ResolveError, ResolvedProgram, detect_platform};
+pub use program::{
+    Program, Programs, ResolveError, ResolvedProgram, StagingTrust, detect_platform,
+};
 pub use run::{CaptureLimits, Captured, LineFilter, RunOptions, STDERR_LINE_MAX};
 
 use crate::proto::error::{ErrorKind, HelperError};

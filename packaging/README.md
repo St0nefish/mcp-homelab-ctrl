@@ -171,9 +171,34 @@ ansible-playbook -i "$(hlctrl config path)/ansible/inventory" packaging/ansible/
 
 `--limit charlie` deploys one node.
 
-### Updating the helper binary
+### Updating the helper: `helper.update`
 
-`ansible/update-binary.sh` replaces the binary on charlie and alpha and touches nothing else
+A helper that has the `helper.update` op updates itself; no Ansible run is needed.
+`hlctrl privileges --update [--version X.Y.Z] [--node X | --all-nodes]` asks each node's
+helper to move to a release (default: the controller's own version), and `hlctrl-mcp` does
+the same at startup for every helper older than itself. The node opts in with an `update`
+section in its policy (`policy.example.yaml`, commented): `registry_url`, the generic
+package base (`https://git.example.org/api/packages/stonefish/generic`), and `public_key`,
+the base64 of the raw 32-byte Ed25519 public key that releases are signed with (the release
+workflow prints it when it signs; the secret is `HLCTRL_SIGNING_KEY`). Without the section
+the op is `unavailable`. `helper.update_status` works without it.
+
+On Ubuntu the helper downloads `hlctrl-priv/<version>/hlctrl-priv-x86_64-unknown-linux-musl`
+and its `.sig` with `curl`, verifies the signature against the pinned key before running
+anything, runs the release's `--version` and `check-policy` on the node's policy, keeps
+`<binary>.prev`, and renames the new binary over its own. The next connection runs it; nothing is
+restarted. The download is anonymous unless the root-only file
+`/root/.config/hlctrl/registry-token` (mode 0600) exists, which then supplies a bearer
+token. Neither the update block nor the token file is placed by the Ansible role: the policy
+text is the role's input, so the block can be part of it (or of the node's policy in the
+config repo), and the token file is placed by the operator. On NixOS the op starts the
+node's `nixos-upgrade.service`; the controller waits until the helper reports the version.
+Spec: §11.2 of `docs/decisions/node-privileged-helper.md`.
+
+### Updating the helper binary with Ansible
+
+`ansible/update-binary.sh` bootstraps a helper that predates `helper.update` and is the
+break-glass path when `helper.update` cannot run. It replaces the binary on charlie and alpha and touches nothing else
 (no policy, sshd, unit or key changes). It runs `ansible/update-binary.yml`, which reads the
 same 1Password registry token as `deploy.yml`, so the `op` CLI must be signed in. From the
 repository root:
@@ -227,5 +252,8 @@ version. CI's `ci-slow` (or `master.yml`'s fallback) builds it on the merged tre
 it in the VM suite's guest, and after the suite passes keeps that exact file as generic
 package `hlctrl-priv-tree/<tree>` (`.gitea/scripts/stash-tested-priv.sh`). An owner release
 fetches the file tested for the released tree (`fetch-tested-priv.sh`, never a rebuild) and
-publishes it and its `.sha256` as `hlctrl-priv/<X.Y.Z>`
-(`.gitea/scripts/publish-priv-binary.sh`).
+signs it (`.gitea/scripts/sign-priv-binary.sh`: a raw Ed25519 signature with the
+`HLCTRL_SIGNING_KEY` secret) and publishes it with its `.sha256` and `.sig` as
+`hlctrl-priv/<X.Y.Z>` (`.gitea/scripts/publish-priv-binary.sh`). The release workflow's
+`nixbump` job then opens a pull request on `nix-config` that moves its `homelab-ctrl` flake
+input to the tag (secret `NIX_CONFIG_PAT`; skipped with a warning when unset).

@@ -311,9 +311,10 @@ Hardening is therefore limited to `NoNewPrivileges`, the seccomp filter, and
 `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6`. Those apply to child processes too. `@mount` is
 required for `zfs` mount and unmount.
 
-`AF_UNIX` serves every op except `policy.sync`; `AF_INET` and `AF_INET6` are allowed for
-its `git fetch` of the config repo, but the filter is unit-wide, so every child of every op
-may open inet sockets too:
+`AF_UNIX` serves every op except `policy.sync` and `helper.update`; `AF_INET` and `AF_INET6`
+are allowed for the `git fetch` of the config repo and for the `curl` downloads of a Debian
+`helper.update` (§11.2), but the filter is unit-wide, so every child of every op may open
+inet sockets too:
 
 - the docker CLI talks to dockerd over its unix socket;
 - `manifest inspect` runs on the controller (§10.8).
@@ -634,6 +635,24 @@ context, source }`, §12.2). It never re-stringifies it.
 - **A `helper_version` different from the client's is informational.** It is logged at
   debug, never as a warning; `hlctrl privileges --check` shows both versions and does not
   warn about it.
+- **Version skew is reconciled by the server.** At startup, after the policy reconcile,
+  `hlctrl-mcp` (`Propagator::update_helpers`, `crates/hlctrl-mcp/src/propagate.rs`) compares
+  each helper node's `helper_version` with its own build version
+  (`hlctrl_core::helper_update::update_node`, which plans with `plan`) and calls
+  `helper.update` (§11.2) on each node that is behind, the nodes concurrently. A node at or
+  ahead of the server's version, or whose version is not a strict `X.Y.Z`, is left alone. A
+  node whose policy has no `update` section (`unavailable`, feature `update`, reason
+  `not_configured`) has not opted in: its step is `skipped`, not failed, so the startup
+  report stays `ok`. Any other refusal fails the step. The steps are logged, audited
+  (`helper/update`) and appended to the startup report `/healthz` serves. There is no update
+  retry: a node not updated then (unreachable, or the update failed) is updated at the next
+  server start or by hand with `hlctrl privileges --update`, and a failed `helper_update`
+  step never enters the policy-sync retry set. NixOS nodes are included, so the rebuild is
+  started; a node whose config does not yet pin the target release fails fast with
+  `command_failed`, reason `not_upgraded` (§11.2). Adding `helper.update` and `helper.update_status` added ops and
+  changed no existing op's shape, so `PROTOCOL` did not change. A helper that predates the
+  op has no `helper.update` in `ops` and is updated with
+  `packaging/ansible/update-binary.sh` (§13.2).
 - The client caches `hello` per node for the life of the pooled session and fetches it
   before the first call that needs the check (`PrivClient::policy` fills the cache from the
   `meta.hello` it makes anyway). Every incompatibility is logged as a warning when the hello
@@ -734,6 +753,11 @@ bind:
     scrutiny/scrutiny: [raw-disks]
     kopia/kopia: [backup]
     monitoring/alloy: [alloy-docker-state]
+
+update:                          # optional; absent, helper.update is unavailable (§11.2)
+  registry_url: https://git.example.org/api/packages/stonefish/generic   # https only
+  public_key: "<44 characters of standard base64>"   # raw 32-byte Ed25519 public key
+  channel: release               # release (the default and the only value)
 ```
 
 A value that begins with `&` or `*` is refused even when quoted (§5.1); every path and
@@ -756,6 +780,10 @@ pattern in the policy is absolute, so none begins with either. The `fs` mapping 
 | `docker_state` | A profile with `docker_state: true` must also set `read_only: true`, may have no `devices` and not set `contains_secrets`, every `sources` entry must lie in docker's image or container state (`policy::is_docker_state_path`: the path has a `docker/system` pair of components, and every such pair is followed by `image` or `containers`), it may not be in `global_profiles`, and may be granted only to `project/service` keys; the load fails otherwise (`PolicyError::DockerState`). What it admits is §10.3's docker-state exception |
 | `BindClass` | One of the compiled-in class names `gpu`, `host-metrics`, `host-logs` (`policy::classes`, contents in §10.3); any other name fails the load (`PolicyError::UnknownClass`). Duplicates are ignored |
 | `write_proxies` entry | A grant key. Names the `project/service` (or every service of a `project`) whose vetted socket proxy may forward writes (§10.3) |
+| `update` | Optional; absent, `helper.update` is `unavailable` (feature `update`, reason `not_configured`). Unknown members are refused. It is not part of `meta.policy_get`. The section is required on NixOS as well: it is the node's opt-in to remote updates, though NixOS uses neither member |
+| `update.registry_url` | `https://` followed by a host of `[A-Za-z0-9.-]` (no leading or trailing `-` or `.`, no `..`), an optional numeric port of at most five digits and an optional path of non-empty components, none `.`, `..` or containing `:`; only `[A-Za-z0-9._~/:-]` anywhere, so no userinfo, query, fragment or escape; at most 512 bytes; no trailing `/` (`check_registry_url`, `crates/hlctrl-priv/src/policy/mod.rs`). The load fails otherwise (`PolicyError::Update`, field `registry_url`) |
+| `update.public_key` | Standard base64 of exactly 32 bytes, a raw Ed25519 public key (not PEM or DER); the load fails otherwise (`PolicyError::Update`, field `public_key`). A value that is 32 bytes but not a valid Ed25519 point loads and fails at the update (`validation_failed`, reason `public_key`). The key every release must be signed with (§11.2) |
+| `update.channel` | `release`, the default and the only value: the released `hlctrl-priv/<version>` packages (`UpdateChannel`, `crates/hlctrl-priv/src/policy/schema.rs`) |
 
 ### 5.3 Defaults
 
@@ -2191,6 +2219,96 @@ repaired by a good one. It is registered outside the policy-dependent runtime, a
 |---|---|---|---|---|---|---|---|
 | `policy.sync` | none | `{digest}` (`sha256:<hex>` of the node's policy file as read back after the checkout) | exclusive `flock` on the clone's `.git` for the whole sync (10 s wait, then `locked`, reason `policy_sync`) | - | the hlctrl-mcp webhook apply and policy reconcile, through `PrivClient` | in the node's config clone: `git fetch origin <branch>`; `git rev-parse --verify FETCH_HEAD^{commit}` once, the pinned commit every later step names; `git merge-base --is-ancestor <installed> <fetched>`; the policy file of the fetched commit is the configured policy path, which must end in `.yaml` or `.yml` (§5.1): `git --literal-pathspecs ls-tree -z --full-tree <fetched> -- <policy path in the clone>` must list it as a regular file (a symlink, a directory or a submodule is refused; no other file is read in its place); the `check-policy` validation of its blob as YAML (`git cat-file blob <fetched>:<path in the clone>`); only if it passed `git reset --hard <fetched>`, then the live file is read back as the loader reads it, which must be the same path with the validated digest. The credential helper is a get-only wrapper around `git credential-store --file=/root/.config/git/credentials-hlctrl-config get`, passed per command, so git never rewrites or erases the file; no request value reaches argv or the environment | Mutating. The clone path, remote and branch come from the helper's own policy path and the clone's config, never from the request. Refused, with the work tree and live policy left as they were: a fetched file that fails validation (`validation_failed`, reason `policy`); a `peer_uid` other than the connection's policy names (`validation_failed`, reason `peer_uid`; in recovery the `hlctrl` account's uid, nothing when it does not exist), so a sync cannot lock the controller out; a fetched commit that does not descend from the installed one (`conflict`, reason `not_fast_forward`); a git lock file left in `.git` (`conflict`, reason `clone_locked`); a policy file in no git work tree (`unavailable`, feature `config_clone`; with `HLCTRL_CONFIG_URL` set the op first runs `git clone --depth 1 --filter=blob:none --sparse` and `sparse-checkout set --no-cone /nodes/<host>/` into `<dir>.bootstrap` and renames it onto `HLCTRL_CONFIG_DIR`, refusing a non-empty target as `denied`/`config_clone` and an unusable setting as `unavailable`/`config_bootstrap`) or an unsafe work tree, `.git` or `.git/config` (`denied`, rule `config_clone`); a missing credentials file (`unavailable`, feature `config_credentials`) or an unsafe one (`denied`, rule `config_credentials`): not a root-owned regular file at mode 0600 or tighter. A symlink is accepted only when the file it resolves to passes those checks and every directory above it is root-owned and not group- or other-writable; the credential helper then names the resolved path. A fetched commit without the policy file, and a policy path that does not end in `.yaml` or `.yml`, are refused as `validation_failed`, reason `policy`. A checkout that does not read back as the validated blob (a `.gitattributes` conversion) is reset to the installed commit and refused (`validation_failed`, reason `checkout_differs`). The policy file is rewritten in place by `git reset`, not renamed over: a `serve` process that starts during the write can read a partial file |
 
+`helper.update` and `helper.update_status` serve the helper's own binary. Both are registered
+in the policy-dependent runtime, so a broken policy makes them unavailable like any other op.
+
+| op | params | result | locks | stream | ctrl caller | argv | safety |
+|---|---|---|---|---|---|---|---|
+| `helper.update` | `{version}`: a `HelperVersion`, strict numeric `X.Y.Z` (three decimal components of 1 to 9 digits, no leading zero, no pre-release or build suffix; anything else is `schema`). Nothing else comes from the request: the registry, package, file name, key and binary path are the node's | `{platform, action, from, to}`: `platform` is `debian` or `nixos`; `action` is `installed` (Debian: verified and swapped), `started` (NixOS: the upgrade unit was started) or `unchanged`; `from` is the serving helper's version, `to` the requested one. `before`/`after` (§7.8) do not apply | Debian: a non-blocking exclusive `flock` on the binary's directory (`locked`, reason `helper_update`, when another update holds it). No `LockKey` | - | `PrivClient::update` (`crates/hlctrl-core/src/priv_client.rs`), through `update_node` (`crates/hlctrl-core/src/helper_update.rs`) for `hlctrl privileges --update`, `homelab_helper_update`, and the server's startup reconcile (§4.6) | see below | Mutating. Refused, with the installed binary untouched: no `update` section (`unavailable`, feature `update`, reason `not_configured`); a request older than the serving helper (`validation_failed`, reason `downgrade`, with `installed` and `requested`); on Debian a host that is not `x86_64` (`unavailable`, feature `update`, `arch`). A request equal to the serving helper's version is `unchanged` and does nothing (checked before the platform) |
+| `helper.update_status` | none | `{platform, state, installed_version, detail}`: `state` is `idle`, `running` or `failed`; `installed_version` is the serving helper's; `detail` is `null` on Debian and, on NixOS, the unit's `ActiveState`, `SubState` and `Result` | - | - | `PrivClient::update_status`, through `helper_status` (`crates/hlctrl-core/src/node_ops.rs`) for `homelab_helper_status` and the poll of a started update | Debian: none, the state is always `idle`. NixOS: `systemctl show nixos-upgrade.service` for `ActiveState`, `SubState` and `Result` | Read-only. Works without an `update` section |
+
+**`helper.update` on Debian** (`install`, `crates/hlctrl-priv/src/ops/update.rs`), in order:
+
+1. The installed binary is the running helper's own (`/proc/self/exe`, read when the process
+   started); its path must be absolute of `[A-Za-z0-9._/-]` only (`unavailable`, feature
+   `update`, otherwise). Its directory must be root-owned and not group- or other-writable
+   (`denied`, rule `update_dir`), and the file at that path must still be the running inode
+   (`conflict`, reason `binary_replaced`: another connection already replaced it).
+2. The directory `flock` above is taken.
+3. `<binary>.new` and `<binary>.new.sig` are created in that directory with `O_EXCL` (modes
+   0700 and 0600; a leftover of an interrupted update is removed first, under the lock) and
+   `curl` fills them from `{registry_url}/hlctrl-priv/{version}/hlctrl-priv-x86_64-unknown-linux-musl`
+   and the same URL plus `.sig`. The request is `https` only (`--proto =https`); a redirect
+   is not followed (`--max-redirs 0`); curl runs with `--fail`, so an HTTP error status, a
+   redirect or a transfer over the cap (64 MiB for the binary, 1 KiB for the signature,
+   `--max-filesize`) makes curl exit non-zero, which is the failed-child exec error (§4.5)
+   carrying curl's status and stderr; a successful curl whose status is not 200 is
+   `command_failed`, reason `download`, with `target` and `http_status`. A staged file that
+   is over the cap when read back is `limit_exceeded`. The connection times out after 30 s
+   and the transfer after 600 s;
+   `--disable` stops curl reading a `.curlrc`. When `/root/.config/hlctrl/registry-token`
+   exists it must be a root-owned file with no group or other permission bit holding one
+   token (`denied`, rule `registry_token`, or `validation_failed`, reason `registry_token`,
+   otherwise); curl receives it as `Authorization: Bearer <token>` in a config file on a pipe, never in argv. Without the file
+   the download is anonymous.
+4. The signature file must be exactly 64 bytes, the raw Ed25519 (RFC 8032, PureEdDSA)
+   signature over the exact downloaded bytes, under `update.public_key` (`validation_failed`,
+   reason `signature`, with `target` the URL). Nothing downloaded runs before this passes.
+5. The staged file is made 0755 and run, after the trust checks every program passes
+   (`ResolvedProgram::staged`: root-owned, no group or other write bit; `denied`, rule
+   `update_staged`), as `--version`, which must print `hlctrl-priv <version>` (`validation_failed`,
+   reason `version`), and as `check-policy <the policy file this process loaded>`
+   (`validation_failed`, reason `policy`, with `stderr`), each with a 60 s timeout.
+6. The installed binary is copied to `<binary>.prev` (its owner, mode 0755), the staged
+   file is `fsync`ed (through a read-only reopen; the staged fd is `O_PATH`), then
+   `rename(2)`d over the binary, and the directory is `fsync`ed.
+
+Any failure removes both staged files and leaves the installed binary as it was. The
+connection that ran the update keeps running the old binary (a process image is not
+replaced); the next connection runs the new one.
+
+**`helper.update` on NixOS.** `nixos-upgrade.service` must be loaded (`unavailable`, feature
+`nixos_upgrade_unit`, with `load_state`); `systemctl reset-failed nixos-upgrade.service`
+clears a failed state left by an earlier run (any error is `command_failed`), then
+`systemctl start --no-block nixos-upgrade.service` starts it and the result is `started`. The requested version reaches no command: it is
+echoed as `to`. The rebuild runs for minutes and restarts the helper; the controller polls
+(below).
+
+**The pinned key.** The key that releases must be signed with is `update.public_key` in the
+node's policy, and `policy.sync` can change the policy, so the key is exactly as pinned as
+the write access to the config repo (§13.2): only the human admin writes it. The signature
+check proves the binary came from the holder of the signing key; it does not authenticate the
+registry. The release workflow signs with the private half (§13.3).
+
+**Programs and children.** `curl` (Debian: `/usr/bin/curl`, `/bin/curl`; NixOS:
+`/run/current-system/sw/bin/curl`), `systemctl` (Debian: `/usr/bin/systemctl`,
+`/bin/systemctl`; NixOS: `/run/current-system/sw/bin/systemctl`) and the staged release
+(`Program::StagedHelper`, no compiled-in candidate: only a file the op staged, through the
+same ownership checks) are built with `exec::Cmd` like every other child (§6.5).
+
+**The controller plans, then waits for a started update** (`update_node`, the one function
+behind `hlctrl privileges --update`, `homelab_helper_update` and the startup reconcile). It
+first fetches `meta.hello` fresh and compares the helper's version with the target: only a
+helper behind it is sent `helper.update`; one at it is `unchanged`, one newer `ahead`, and
+one whose version is not `X.Y.Z` `unparseable_version`, none of them contacted further.
+`unchanged` from the helper is final. `installed` is confirmed with a fresh `meta.hello`:
+the target version is `updated`; an error, or another version (`command_failed`, reason
+`post_install_version`), is `unverified`, since the binary is already swapped: the outcome
+carries the error and a rollback hint (move `<binary>.prev` over the binary), is logged in
+the changelog like a completed update, and fails the CLI and the startup step. For
+`started` it polls every 5 s. Until `meta.hello` (fetched fresh, not the cached one)
+reports the target, `helper.update_status` reporting `failed` ends it as a `command_failed`
+error (reason `unit_state`) carrying the status detail, and `idle` with the hello still not
+at the target on two consecutive polls ends it as `command_failed`, reason `not_upgraded`
+(the upgrade unit finished but the helper is still at the version seen; the node's config
+must pin the target release). Once the hello reports the target, only
+`helper.update_status` is polled, until the unit is no longer `running`: `idle` is
+`updated`; `failed` (reason `unit_state`), or any other error of that call, is
+`unverified` with the rollback hint of activating the previous NixOS generation. A lost
+transport, `busy` or a helper not listening is retried, since a switch restarts the helper;
+any other error ends it. The wait ends after 20 minutes (`hlctrl privileges --update`, the
+startup reconcile) or 10 minutes (`homelab_helper_update`) as `timeout`.
+
 ### 11.3 `lock.*`
 
 | op | params | result | locks | stream | ctrl caller | argv | safety |
@@ -2651,6 +2769,43 @@ It exits non-zero when a node is unreachable or the helper is unavailable, or wh
 was checked. A warning, a version difference and a skipped node do not affect the exit
 status. `--format` (grant rendering) is gone.
 
+### 12.5 `hlctrl privileges --update`
+
+`hlctrl privileges --update [--version X.Y.Z] [--reason R] [--node <n>|--all-nodes]` runs
+`node_ops::helper_update`, the function behind `homelab_helper_update`, on each enabled node
+with a helper, concurrently, to `--version` (default: this build's version): `update_node`
+(§11.2) plans first, so only a helper behind the version is sent `helper.update`. It
+conflicts with `--check`, and `--version` and `--reason` need `--update`. In a scan of every
+node a node marked `helper: false` is reported `skipped` and not contacted; named with
+`--node`, it is refused as the tool refuses it (`not_found`, `data.reason: no_helper`). Per
+node the result is what `NodeUpdate::to_json` carries (`homelab_helper_update`,
+`docs/TOOLS.md`): `status` `updated`, `unchanged`, `ahead`, `unparseable_version`,
+`unverified` (with the error envelope and a `rollback` hint), `failed` (with the helper's own
+error envelope) or `timeout`. After the updates, `--reason` writes the changelog entry the
+tool writes (`helper`/`update`, `NodeUpdate::changelog_subject`) for each node that is
+`updated`, `unverified` or `timeout`, one after another (`log_updates`); without it none is
+written. `-o json` prints `{user, target_version, nodes: [...]}`, each node also carrying
+`node`, `host` and, for a change, `changelog`; the table is one line per node. The exit
+status is 1 when any node is `failed`, `timeout`, `unverified` or `unparseable_version`; a
+skipped, unchanged or ahead node does not affect it. A started (NixOS) update is waited for
+up to 20 minutes.
+
+`hlctrl privileges --status [--node <n>|--all-nodes]` is the counterpart of
+`homelab_helper_status`: it calls the same `helper_status` (`meta.hello` fetched fresh, then
+`helper.update_status`, called only when the hello lists it) on each enabled node with a
+helper, concurrently. A helper that predates `helper.update_status` still reports its version
+and plan, with `state` and `detail` `null` (shown as `-` in the table). It conflicts with
+`--check`, `--update` and `--version`. In a scan of every node a node marked `helper: false`
+is reported `skipped` and not contacted; named with `--node` it is refused (`not_found`,
+`no_helper`); an unknown node is `unknown_node`. The table has one row per node (node,
+helper version, client version, plan, platform, state, detail); `-o json` prints
+`{user, nodes: [...]}`, each node carrying the tool's fields (`helper_version`,
+`client_version`, `plan`, `platform`, `state`, `detail`) plus `node` and `host`, or a failed
+node's own error envelope. The exit status is 1 when any node failed; a skipped node does not
+affect it.
+
+`--check` also shows the helper's version beside the controller's.
+
 ## 13. Packaging and distribution
 
 **Rust version.** No packaging file names a Rust version. The toolchain comes only from
@@ -2702,7 +2857,7 @@ The module also creates:
 | `hlctrl_priv_version` | (required) | `X.Y.Z` |
 | `hlctrl_priv_sha256` | (required) | Checksum of the binary |
 | `hlctrl_priv_url` | `https://git.example.org/api/packages/stonefish/generic/hlctrl-priv/{{ hlctrl_priv_version }}/hlctrl-priv-x86_64-unknown-linux-musl` | |
-| `hlctrl_priv_registry_token` | unset | Optional bearer token for the download |
+| `hlctrl_priv_registry_token` | unset | Optional token for the role's own download (sent as `Authorization: token <value>`); the helper's `helper.update` reads its own token from `/root/.config/hlctrl/registry-token`, which the role does not place |
 | `hlctrl_priv_uid` | (required) | |
 | `hlctrl_priv_authorized_keys` | `[]` | Each installed as `restrict,from="<hlctrl_priv_allowed_sources>" <key>` |
 | `hlctrl_priv_allowed_sources` | (required) | Non-empty list of addresses and CIDR ranges the controller connects from (§3.1); the role fails without it |
@@ -2750,6 +2905,15 @@ Tasks:
    after the checks pass.
 6. Enable `hlctrl-priv.socket`.
 
+The policy is installed as text (the template is `{{ hlctrl_priv_policy }}`) or comes from the
+config clone, so an `update:` block (§5.2) in it reaches the node unchanged; the role has no
+variable for it and does not place `/root/.config/hlctrl/registry-token`.
+`packaging/ansible/update-binary.{sh,yml}` stays as the way to update a helper that predates
+`helper.update` and as the break-glass path when `helper.update` cannot run (a node whose
+policy has no `update:` block, a registry the node cannot reach); it replaces the binary the
+same way (`.new`, `--version` and `check-policy`, `.prev`, rename) but checks the SHA-256 of
+the release's `.sha256` file and not the signature.
+
 ### 13.3 CI
 
 - **`dev.yaml`** builds `cargo build --release -p hlctrl-priv --target
@@ -2759,11 +2923,29 @@ Tasks:
     executable;
   - `hlctrl-priv --version` prints the workspace version;
   - `hlctrl-priv check-policy <fixture>` validates the repo's example policy.
-- **`release.yaml`**, once its VM suite (`integration-tests`, the only job that exercises the
-  binary) has passed, rebuilds at the tagged commit and uploads two files with
-  `PACKAGE_REGISTRY_TOKEN`:
+- **`release.yml`** (`release: published`; it never builds). Its `binaries` job fetches the
+  `hlctrl-priv` the VM suite tested for the released tree (`fetch-tested-priv.sh`), signs it
+  (`.gitea/scripts/sign-priv-binary.sh`) and uploads three files with
+  `PACKAGE_REGISTRY_TOKEN` (`publish-priv-binary.sh`):
   - `hlctrl-priv-x86_64-unknown-linux-musl`;
-  - `hlctrl-priv-x86_64-unknown-linux-musl.sha256`.
+  - `hlctrl-priv-x86_64-unknown-linux-musl.sha256`;
+  - `hlctrl-priv-x86_64-unknown-linux-musl.sig`, the raw 64-byte Ed25519 (PureEdDSA,
+    RFC 8032) signature over the exact bytes of the binary, made with
+    `openssl pkeyutl -sign -rawin` (OpenSSL 3).
+
+  The private key is the PKCS#8 PEM Ed25519 secret `HLCTRL_SIGNING_KEY`. Signing fails
+  closed: an empty key, OpenSSL older than 3, a signature that does not verify under the
+  key's own public half, or a `.sig` that is not 64 bytes aborts the job, so a release never
+  publishes an unsigned helper. The base64 raw public key is printed as a notice so the
+  operator can see which key signed; that is the value a node's `update.public_key` (§5.2)
+  must hold. The key is written to a 0600 file in a temporary directory, never printed and
+  never in argv.
+- **`nixbump`** runs after `binaries` and opens a pull request on the GitHub repository
+  `St0nefish/nix-config` that moves its `homelab-ctrl` flake input to the new tag
+  (`.gitea/scripts/open-nix-config-bump.sh`, secret `NIX_CONFIG_PAT`). It is optional:
+  without the secret it warns and succeeds, `roll` does not wait for it, and a failure
+  blocks nothing. It is how a NixOS node picks the release up through its normal
+  `nixos-upgrade` flow.
 - **Generic package layout:** `https://git.example.org/api/packages/stonefish/generic/hlctrl-priv/<X.Y.Z>/<file>`.
   A version that is already published is an acceptable skip, as for the crates: the
   published binary is downloaded and the `.sha256` is taken from it, never from the rebuild
@@ -3023,7 +3205,7 @@ every op against a fake `docker`, so these cover what only the real CLI can show
    socket-activated `hlctrl-priv@.service`, `zfs.create`, `zfs.share` (which runs `exportfs`),
    `zfs.unshare` and the destroy of a shared dataset all succeed, and `exportfs -v` on the
    guest shows each export appear and go. These need no address family beyond `AF_UNIX`;
-   `AF_INET` and `AF_INET6` are allowed for `policy.sync`, unit-wide (`helper_zfs_nfs_share_unshare_destroy_under_the_unit`,
+   `AF_INET` and `AF_INET6` are allowed for `policy.sync` and `helper.update`, unit-wide (`helper_zfs_nfs_share_unshare_destroy_under_the_unit`,
    `helper_zfs_create_snapshot_rollback_destroy`).
 5. **No forwarding for `hlctrl`.** On OpenSSH (checked on 9.6, Ubuntu 24.04) a
    stream-local forward needs TCP forwarding allowed as well, so no Match block can grant
@@ -3039,5 +3221,14 @@ every op against a fake `docker`, so these cover what only the real CLI can show
 7. **sshd Match block in a drop-in.** **Unverified:** that a `Match` block in
    `/etc/ssh/sshd_config.d/*.conf` scopes correctly on the Ubuntu nodes' OpenSSH. The
    `sshd -T -C` assertion in §13.2 is the gate.
-8. **Generic package download auth.** **Unverified:** whether the `stonefish` owner's generic
-   packages can be downloaded anonymously, or need `hlctrl_priv_registry_token`.
+8. **Generic package download auth.** `helper.update` tries the download anonymously and
+   sends `Authorization: Bearer <token>` only when `/root/.config/hlctrl/registry-token`
+   exists (§11.2). **Unverified against the live registry:** whether the `stonefish` owner's
+   generic packages download anonymously (so no token file is needed), and whether the Gitea
+   generic-package endpoint accepts the `Bearer` prefix (the Ansible role sends
+   `Authorization: token <value>`).
+9. **`helper.update` has no VM test.** **Unverified:** the Debian install path end to end on
+   a node (download from the registry, signature, swap, the next connection running the new
+   binary) and the NixOS start of `nixos-upgrade.service`; the unit tests of
+   `crates/hlctrl-priv/src/ops/update/tests.rs` and the controller's tests against canned
+   helpers cover the op and its callers.

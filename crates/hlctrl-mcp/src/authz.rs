@@ -1826,6 +1826,44 @@ impl HomelabServer {
         .await
     }
 
+    /// `helper.update` on the authorized node, waiting (up to `opts`) for a
+    /// started update to finish. Holds no lock while it waits.
+    pub(crate) async fn helper_update_on(
+        &self,
+        auth: &Authorized<Node>,
+        target: &hlctrl_core::priv_client::proto::ops::HelperVersion,
+        opts: &hlctrl_core::helper_update::UpdateOpts,
+    ) -> Result<hlctrl_core::helper_update::NodeUpdate, HlError> {
+        auth.require("helper.update")?;
+        let inv = self.load_inventory().await?;
+        node_ops::helper_update(
+            self.runner.as_ref(),
+            &inv,
+            &self.cfg.deploy_user,
+            &auth.0,
+            target,
+            opts,
+        )
+        .await
+    }
+
+    pub(crate) async fn helper_status_on(
+        &self,
+        auth: &Authorized<Node>,
+        client_version: &hlctrl_core::priv_client::proto::ops::HelperVersion,
+    ) -> Result<node_ops::HelperStatus, HlError> {
+        auth.require("helper.status")?;
+        let inv = self.load_inventory().await?;
+        node_ops::helper_status(
+            self.runner.as_ref(),
+            &inv,
+            &self.cfg.deploy_user,
+            &auth.0,
+            client_version,
+        )
+        .await
+    }
+
     pub(crate) async fn lock_status_on(
         &self,
         auth: &Authorized<Node>,

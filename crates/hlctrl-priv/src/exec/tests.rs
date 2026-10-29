@@ -619,8 +619,13 @@ fn the_fixture_override_exists_only_in_test_builds() {
         "#[cfg(test)] must sit directly on for_tests"
     );
     // Nothing outside cfg(test) code builds a ResolvedProgram but the
-    // resolver.
-    assert_eq!(program.matches("Ok(ResolvedProgram {").count(), 2);
+    // resolver and `ResolvedProgram::staged`, which runs the same checks
+    // (`check_path`) on the staged helper release.
+    assert_eq!(program.matches("Ok(ResolvedProgram {").count(), 3);
+    let staged = &program[program.find("pub fn staged(").expect("staged exists")..];
+    let staged = &staged[..staged.find("\n    }\n").expect("staged's body ends")];
+    assert!(staged.contains("check_path(") && staged.contains("Ok(ResolvedProgram {"));
+    assert!(staged.contains("program: Program::StagedHelper"));
 }
 
 // ---------------------------------------------------------------------------

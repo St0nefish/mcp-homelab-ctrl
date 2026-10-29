@@ -94,7 +94,7 @@ controller (hlctrl-mcp / hlctrl)                         node
   `hlctrl-compose` / `hlctrl-tui`. Compose surface in §5.1. Node surface: the
   helper-backed file, dataset, docker-image and lock commands (`file-list`,
   `file-read`, `dataset-destroy`, `lock-status`, ...), `hlctrl policy audit`
-  and `hlctrl privileges --check`.
+  and `hlctrl privileges --check | --update | --status`.
 - **`hlctrl-mcp`** (binary, MCP server) — thin: MCP protocol/transport → the
   *same* `hlctrl-core` calls.
 - **`hlctrl-test-harness`** — shared integration-test harness.
@@ -236,11 +236,38 @@ On every managed node:
   with a helper (a node marked `helper: false` in the inventory, such as the
   firewall, is reported skipped, not contacted) and fails the check on an
   unreachable node or an unavailable helper.
+- **Helper updates.** A node's helper replaces its own binary with the `helper.update` op
+  (§11.2 of `docs/decisions/node-privileged-helper.md`), reached by
+  `hlctrl privileges --update` and `homelab_helper_update`; `homelab_helper_status` and
+  `hlctrl privileges --status` read the version and update state. The node opts in with an `update` section in its policy: the
+  registry URL and the Ed25519 public key that releases must be signed with. On a Debian
+  node the helper downloads `hlctrl-priv/<version>` and its `.sig` from that registry,
+  verifies the signature before executing anything, runs the release's `--version` and
+  `check-policy`, keeps `<binary>.prev` and renames the new binary over its own; the next
+  connection runs it. On a NixOS node it starts `nixos-upgrade.service` and the controller
+  polls until the helper reports the version and the unit has finished. All three callers
+  share `hlctrl_core::helper_update::update_node`: only a helper behind the target is sent
+  the op (one at or past it, or with a version that is not `X.Y.Z`, is left alone), and an
+  update that changed the node without ending clean (the new binary not answering as the
+  version, or the upgrade unit failing after the switch) is reported `unverified` with a
+  rollback hint and logged in the changelog, as a completed one is. The release workflow signs the helper it
+  publishes (`HLCTRL_SIGNING_KEY`) and opens a bump PR on `nix-config`. Because the pinned
+  key is in the node policy, which `policy.sync` can change, it is as pinned as write
+  access to the config repo. At startup, after the policy reconcile, the server updates each
+  helper that is older than its own version, so a server release brings its nodes with it;
+  a node whose policy has no `update` section has not opted in and is skipped. Results are
+  in the startup report of `/healthz`. There is no update retry: a node not
+  updated at startup (unreachable, or the update failed) is updated at the next server start
+  or by hand with `hlctrl privileges --update`. `packaging/ansible/update-binary.sh`
+  remains the way to update a helper that predates the op.
 - **Which nodes have a helper.** Every inventory node does unless it sets
   `helper: false` (default `true`). Multi-node docker and helper scans
   (`which`, `status`, `privileges --check`, `policy audit`) skip such a node
-  and never contact it. `docker_root` is not the signal: it is optional on a
-  docker node and only feeds the compose-path fallback.
+  and never contact it. An operation that names one node
+  (`hlctrl_core::node_ops::node_client`: the docker image and exec tools, the lock status
+  tool, the helper update and status tools, and their `hlctrl` commands) refuses such a node before contacting
+  it, `not_found` with `data.reason: no_helper`. `docker_root` is not the signal: it is
+  optional on a docker node and only feeds the compose-path fallback.
 
 ---
 
@@ -540,6 +567,7 @@ Gated only by base server auth (§6.1). No approval prompt.
   values.
 - `homelab_docker_usage` — a node's docker images or docker disk usage.
 - `homelab_lock_status` — who holds the helper's locks on a node.
+- `homelab_helper_status` — a node helper's version against the server's, and its update state.
 - `homelab_changelog_list` — list the changelog, or show one entry.
 - `homelab_usage` — the service-usage rules (layout, bind mounts, secrets,
   compose, refusals), compiled into the server; served to every grant without
@@ -551,7 +579,7 @@ Gated only by base server auth (§6.1). No approval prompt.
 ### 5.3 MCP write surface
 
 Every mutating tool is server-gated by `require_reason` where configured
-(§6.1's policy engine) and, for eight of them, by a client-enforced approval
+(§6.1's policy engine) and, for nine of them, by a client-enforced approval
 prompt (§6.2):
 
 - `homelab_compose` — a bounded `operation` enum (`up`, `start`, `stop`,
@@ -586,6 +614,8 @@ prompt (§6.2):
   (held snapshots). It withdraws NFS shares and releases NFSv4 client state on
   the hierarchy itself.
 - `homelab_docker_image_prune` — images only.
+- `homelab_helper_update` — update a node's helper to a release (§2.3, *Helper updates*); the
+  signed binary is verified on the node, the previous one kept as `.prev`.
 - `homelab_docker_exec` — an argv array (never a shell string) run inside one
   running container resolved through discovery by exact name, bounded by a
   helper-side timeout and output cap; not undoable. Unflagged: the helper
@@ -609,7 +639,7 @@ prompt (§6.2):
 
 `homelab_compose_remove`, `homelab_secret_set`, `homelab_dataset_destroy`,
 `homelab_dataset_rollback`, `homelab_snapshot_destroy`, `homelab_docker_image_prune`,
-`homelab_file_remove` and `homelab_dataset_set` are the only write tools
+`homelab_helper_update`, `homelab_file_remove` and `homelab_dataset_set` are the only write tools
 that carry `_meta["anthropic/requiresUserInteraction"]`; the four grant
 administration tools carry it too (§6.2).
 
@@ -674,7 +704,7 @@ credential). Everything else is gated: connect, all reads (§5.2), and every
 write (§5.3). The credential is an OAuth access token issued by the identity provider (Authelia) and
 sent as `Authorization: Bearer` (or, transitionally, the static token); the
 write surface additionally carries the client-enforced approval prompt of §6.2
-for eight of its tools, and four administration tools carry it too. Never
+for nine of its tools, and four administration tools carry it too. Never
 per-call, never in the transcript.
 
 **OAuth 2.1 is the primary mechanism; the static token is transitional.**
@@ -874,10 +904,10 @@ write tool.
 
 ### 6.2 Approval — client-enforced
 
-Mutating tools carry no server-side approval gate. Instead, exactly eight tools
+Mutating tools carry no server-side approval gate. Instead, exactly nine tools
 — `homelab_compose_remove`, `homelab_secret_set`, `homelab_dataset_destroy`,
 `homelab_dataset_rollback`, `homelab_snapshot_destroy`, `homelab_docker_image_prune`,
-`homelab_file_remove` and `homelab_dataset_set` — set
+`homelab_helper_update`, `homelab_file_remove` and `homelab_dataset_set` — set
 `_meta["anthropic/requiresUserInteraction"]: true` in the `tools/list`
 response (`crates/hlctrl-mcp/src/main.rs`, `requires_user_interaction()`), as
 do the administration tools `homelab_grant_create`, `homelab_grant_revoke`,

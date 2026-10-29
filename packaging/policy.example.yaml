@@ -60,3 +60,20 @@ bind:
       - backup-src
     monitoring/alloy:
       - alloy-docker-state
+
+# helper.update: where this node's helper fetches its own signed releases from.
+# Absent, helper.update is refused as unavailable. On Debian the helper downloads
+#   <registry_url>/hlctrl-priv/<version>/hlctrl-priv-x86_64-unknown-linux-musl
+# and the same URL plus .sig (the raw 64-byte Ed25519 signature), verifies the
+# signature with public_key, runs the release's --version and check-policy, then
+# installs it beside a .prev copy of the current binary. On NixOS it starts
+# nixos-upgrade.service instead. A registry token, if the packages are private, is
+# read from /root/.config/hlctrl/registry-token (root-owned, mode 0600).
+#update:
+#  # https only; no user:password@, query, fragment or trailing slash.
+#  registry_url: https://git.example.org/api/packages/stonefish/generic
+#  # Standard base64 of the raw 32-byte Ed25519 public key (the last 32 bytes of
+#  # `openssl pkey -pubin -in release.pub.pem -outform DER`).
+#  public_key: REPLACE-WITH-44-CHARACTERS-OF-BASE64=
+#  # The only channel: released versions.
+#  channel: release

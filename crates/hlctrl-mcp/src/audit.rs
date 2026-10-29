@@ -203,6 +203,9 @@ pub const CONFIG_RECONCILE_TOOL: &str = "config/reconcile";
 /// The `tool` of a system row recording a pull of the state clone (a
 /// state-repo push, or startup); it applies nothing.
 pub const STATE_PULL_TOOL: &str = "state/pull";
+/// The `tool` of a system row recording the startup update of a node's
+/// helper to this server's version.
+pub const HELPER_UPDATE_TOOL: &str = "helper/update";
 
 /// One audit row, as written.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -245,8 +248,9 @@ impl AuditRecord {
     }
 
     /// Something the server did on its own: `tool` is [`CONFIG_APPLY_TOOL`],
-    /// [`CONFIG_RECONCILE_TOOL`] or [`STATE_PULL_TOOL`], `op` the action (`server_config`,
-    /// `policy_sync`, `inventory`), `target` what it concerned. `applied`
+    /// [`CONFIG_RECONCILE_TOOL`], [`STATE_PULL_TOOL`] or [`HELPER_UPDATE_TOOL`], `op` the
+    /// action (`server_config`, `policy_sync`, `inventory`, `helper_update`), `target` what it
+    /// concerned. `applied`
     /// false makes the row a `deny`: the change did not take effect, and
     /// `reason` says why.
     pub fn system(

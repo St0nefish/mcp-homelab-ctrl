@@ -81,8 +81,10 @@ pub fn read_regular(path: &str, what: &'static str, max: u64) -> Result<Vec<u8>,
 /// NixOS, which is a symlink chain into `/nix/store` by design. What the
 /// chain reaches is then named by [`fd_real_path`] and checked component by
 /// component with [`lstat`]. `path` is a `&'static str` from
-/// `exec::program`'s candidate table, a test fixture, or the credentials
-/// symlink of `policy.sync`, whose resolution is checked the same way.
+/// `exec::program`'s candidate table, a test fixture, the credentials
+/// symlink of `policy.sync`, whose resolution is checked the same way, a
+/// staged `helper.update` release, or `/proc/self/exe` (`helper.update`'s
+/// installed binary).
 pub fn open_program_candidate(path: &str) -> Result<OwnedFd, Errno> {
     rustix::fs::open(
         path,

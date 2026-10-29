@@ -8,13 +8,15 @@
 
 use std::time::Instant;
 
+use hlctrl_priv::proto::Method;
 use hlctrl_priv::proto::docker_ops::{
     ContainerRef, DfResult, DockerDf, DockerExec, DockerImageLs, DockerImagePrune, EXEC_ARGV_MAX,
     ExecArg, ExecOutputMax, ExecParams, ExecTimeoutSecs, ExecUser, ExecWorkdir, ImagePruneParams,
     ImagePruneResult, ImageRow, PruneHours, PruneMode,
 };
 use hlctrl_priv::proto::ops::{
-    LockHolder, LockKind, LockRef, LockStatus, LockStatusParams, NoParams,
+    HelperVersion, LockHolder, LockKind, LockRef, LockStatus, LockStatusParams, NoParams, Platform,
+    UpdateState,
 };
 use hlctrl_priv::proto::types::LockName;
 use hlctrl_priv::proto::zfs_ops::Dataset;
@@ -22,16 +24,20 @@ use serde::Serialize;
 
 use crate::error::{HlError, Result, holder_age};
 use crate::fs::resolve::reject_wildcard;
+use crate::helper_update::{NodeUpdate, Plan, UpdateOpts, plan, update_node};
 use crate::inventory::Inventory;
 use crate::priv_client::{PrivClient, StreamBuffers};
 use crate::ssh::SshRunner;
 use crate::types::ServiceMatch;
 
-/// The helper client of the enabled inventory node `node`.
+/// The helper client of the enabled inventory node `node`. A node marked
+/// `helper: false` (a firewall) is refused before it is contacted.
 ///
 /// # Errors
 ///
-/// [`HlError::UnknownNode`] for a name that is not an enabled node.
+/// [`HlError::UnknownNode`] for a name that is not an enabled node;
+/// [`HlError::NotFound`] (`data.reason: no_helper`) for a node marked
+/// `helper: false`.
 pub fn node_client(
     runner: &dyn SshRunner,
     inv: &Inventory,
@@ -44,7 +50,99 @@ pub fn node_client(
         .ok_or_else(|| HlError::UnknownNode {
             node: node.to_string(),
         })?;
+    if !entry.has_helper() {
+        return Err(no_helper(node));
+    }
     Ok(runner.priv_client(&entry.ssh_host, user))
+}
+
+/// The refusal of a node marked `helper: false`: `not_found`, with
+/// `data.reason: no_helper` and the `node`.
+pub fn no_helper(node: &str) -> HlError {
+    let mut data = crate::error::ErrorData::new();
+    data.insert("reason".into(), "no_helper".into());
+    data.insert("node".into(), node.into());
+    HlError::NotFound {
+        message: format!("node {node} has no helper (`helper: false` in the inventory)"),
+        data,
+    }
+}
+
+/// `helper.update` to `target` on `node`'s helper, waiting for a started
+/// update to finish ([`update_node`]: a helper at or past the target, or
+/// with a version that is not `X.Y.Z`, is not sent the update).
+///
+/// # Errors
+///
+/// As [`node_client`]. The update's own failures are in the returned
+/// [`NodeUpdate`].
+pub async fn helper_update(
+    runner: &dyn SshRunner,
+    inv: &Inventory,
+    user: &str,
+    node: &str,
+    target: &HelperVersion,
+    opts: &UpdateOpts,
+) -> Result<NodeUpdate> {
+    let client = node_client(runner, inv, user, node)?;
+    Ok(update_node(&client, target, opts).await)
+}
+
+/// What `node`'s helper is, and whether an update is in progress on it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HelperStatus {
+    /// The version the helper reports now (`meta.hello`, fetched fresh).
+    pub helper_version: String,
+    /// This server's own build version.
+    pub client_version: String,
+    /// The helper's version against this build's: `behind`, `current`,
+    /// `ahead` or `unparseable`.
+    pub plan: Plan,
+    /// The platform the helper reports in `meta.hello`.
+    pub platform: Platform,
+    /// The update state (`helper.update_status`); `None` from a helper that
+    /// does not serve that op (one that predates self-update).
+    pub state: Option<UpdateState>,
+    /// On NixOS, the upgrade unit's `ActiveState`, `SubState` and `Result`.
+    pub detail: Option<String>,
+}
+
+/// `meta.hello` (fresh) and `helper.update_status` on `node`'s helper, set
+/// against `client_version` (this build's). A helper that does not list
+/// `helper.update_status` (or whose schema for it differs) still answers with
+/// its version and `plan`; `state` and `detail` are then `None`.
+///
+/// # Errors
+///
+/// As [`node_client`]; the helper's or the transport's error otherwise.
+pub async fn helper_status(
+    runner: &dyn SshRunner,
+    inv: &Inventory,
+    user: &str,
+    node: &str,
+    client_version: &HelperVersion,
+) -> Result<HelperStatus> {
+    let client = node_client(runner, inv, user, node)?;
+    let hello = client.fresh_hello().await?;
+    let status = if hello.hello.has_op(Method::HelperUpdateStatus) {
+        match client.update_status().await {
+            Ok(s) => Some(s),
+            Err(HlError::UnsupportedOperation { .. } | HlError::HelperSchemaMismatch { .. }) => {
+                None
+            }
+            Err(e) => return Err(e),
+        }
+    } else {
+        None
+    };
+    Ok(HelperStatus {
+        plan: plan(&hello.hello.helper_version, client_version),
+        helper_version: hello.hello.helper_version.clone(),
+        client_version: client_version.to_string(),
+        platform: hello.hello.platform,
+        state: status.as_ref().map(|s| s.state),
+        detail: status.and_then(|s| s.detail),
+    })
 }
 
 /// What `docker.image_prune` removes, from the caller's one optional number:
@@ -69,7 +167,7 @@ pub fn prune_mode(unused_older_than_hours: Option<u32>) -> Result<PruneMode> {
 ///
 /// # Errors
 ///
-/// [`HlError::UnknownNode`]; the helper's errors (`unreachable`,
+/// As [`node_client`]; the helper's errors (`unreachable`,
 /// `helper_unavailable`, ...) as they are.
 pub async fn docker_image_ls(
     runner: &dyn SshRunner,
@@ -528,6 +626,79 @@ mod tests {
             created_at: "2026-01-01 00:00:00 +0000 UTC".into(),
             size: "190MB".into(),
         }
+    }
+
+    #[tokio::test]
+    async fn helper_status_of_a_helper_without_update_status_has_no_state() {
+        use hlctrl_priv::proto::ops::{HelperUpdateStatus, HelperUpdateStatusResult, UpdateState};
+        let target = HelperVersion::parse("0.2.0").unwrap();
+        let h = FakeHelper::new();
+        h.with_helper_version("0.1.0");
+        let st = helper_status(&h, &inv(), "hlctrl", "charlie", &target)
+            .await
+            .unwrap();
+        assert_eq!(st.helper_version, "0.1.0");
+        assert_eq!(st.plan, Plan::Behind);
+        assert_eq!(st.state, None);
+        assert_eq!(st.detail, None);
+        assert!(h.calls_of(Method::HelperUpdateStatus).is_empty());
+
+        h.on::<HelperUpdateStatus, _>(|_| {
+            Ok(HelperUpdateStatusResult {
+                platform: hlctrl_priv::proto::ops::Platform::Debian,
+                state: UpdateState::Idle,
+                installed_version: "0.1.0".into(),
+                detail: Some("d".into()),
+            })
+        });
+        let st = helper_status(&h, &inv(), "hlctrl", "charlie", &target)
+            .await
+            .unwrap();
+        assert_eq!(st.state, Some(UpdateState::Idle));
+        assert_eq!(st.detail.as_deref(), Some("d"));
+    }
+
+    /// A node marked `helper: false` is refused by every node op before it
+    /// is contacted, with the same `not_found` / `no_helper` the CLI and the
+    /// tools surface.
+    #[tokio::test]
+    async fn a_helper_less_node_is_refused_before_any_call() {
+        let inv = Inventory::from_str(
+            "nodes:\n  pfsense:\n    ssh_host: gate01\n    ssh_user: admin\n    \
+             context: null\n    docker_root: null\n    helper: false\n    enabled: true\n",
+        )
+        .unwrap();
+        let h = FakeHelper::new();
+        let target = HelperVersion::parse("0.2.0").unwrap();
+        let check = |e: HlError| {
+            let body = crate::error::envelope(&e);
+            assert_eq!(body["error"], "not_found", "{body}");
+            assert_eq!(body["data"]["reason"], "no_helper", "{body}");
+            assert_eq!(body["data"]["node"], "pfsense", "{body}");
+        };
+        check(
+            helper_update(
+                &h,
+                &inv,
+                "hlctrl",
+                "pfsense",
+                &target,
+                &UpdateOpts::default(),
+            )
+            .await
+            .unwrap_err(),
+        );
+        check(
+            helper_status(&h, &inv, "hlctrl", "pfsense", &target)
+                .await
+                .unwrap_err(),
+        );
+        check(
+            docker_image_ls(&h, &inv, "hlctrl", "pfsense")
+                .await
+                .unwrap_err(),
+        );
+        assert!(h.calls().is_empty());
     }
 
     #[tokio::test]

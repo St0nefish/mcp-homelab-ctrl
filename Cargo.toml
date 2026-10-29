@@ -48,6 +48,9 @@ getrandom    = "0.3"
 hex          = "0.4"
 # stream.data chunks of the hlctrl-priv protocol carry base64.
 base64       = "0.22"
+# hlctrl-priv's helper.update: Ed25519 (RFC 8032) verification of a signed
+# release before it is ever executed. Verification only: no std, no rand.
+ed25519-dalek = { version = "2", default-features = false }
 # Syscalls: the hlctrl-priv helper (SO_PEERCRED, recv with MSG_PEEK, *at calls) and
 # hlctrl-core (geteuid, for the SSH control directory check).
 rustix       = { version = "1", features = ["event", "fs", "net", "process", "std"] }

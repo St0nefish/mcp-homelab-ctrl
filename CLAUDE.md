@@ -35,8 +35,14 @@ shell-based `homelab-admin` repo.
   TUI (default) / `--json` (NDJSON) / `--no-tui` rendering. `hlctrl privileges
   --check [--node X | --all-nodes]` calls `meta.hello` on each node's helper and
   lists the ops whose request schema differs from this build's (per-op schema
-  digests; `PrivClient` refuses those ops until the helper is updated with
-  `packaging/ansible/update-binary.sh`).
+  digests; `PrivClient` refuses those ops until the helper is updated).
+  `hlctrl privileges --update [--version X.Y.Z] [--node X | --all-nodes]` runs
+  the helper's `helper.update` op (it verifies a signed release and replaces its own
+  binary; on NixOS it starts `nixos-upgrade.service`); a node opts in with an `update:`
+  policy section. `hlctrl privileges --status [--node X | --all-nodes]` shows each helper's
+  version, plan against this build and update state (`homelab_helper_status`).
+  `packaging/ansible/update-binary.sh` remains for a helper that predates
+  the op.
   The CLI owns two clones under `$XDG_DATA_HOME/hlctrl/`: `homelab-ctrl-config`
   (`HL_CONFIG_REPO`, `HL_CONFIG_URL`, `HL_CONFIG_SYNC`: inventory, `server.yaml`,
   `nodes/<host>/policy.yaml`; read-only to every tool, written only by the
@@ -521,8 +527,12 @@ is the commit's code; `notes` fills an empty body with the first-parent PR
 subjects since the previous release; `image` smoke-tests the pinned digest and
 retags it `:vX.Y.Z` + `:latest`; `crate` publishes every publishable crate
 (`--no-verify`, dependency order) to the Gitea cargo registry; `binaries`
-publishes the `hlctrl-priv` the VM suite tested for that tree as generic package
-`hlctrl-priv/<X.Y.Z>`; `deploy` pokes Watchtower and gates on `/healthz`; then
+signs the `hlctrl-priv` the VM suite tested for that tree (Ed25519,
+`HLCTRL_SIGNING_KEY`) and publishes it with its `.sha256` and `.sig` as generic package
+`hlctrl-priv/<X.Y.Z>`; `nixbump` then opens a bump PR on `St0nefish/nix-config`
+(optional, never gates `roll`); `deploy` (which waits for `image` and `binaries`, so the
+new server's startup helper update finds the published `hlctrl-priv`) pokes Watchtower and
+gates on `/healthz`; then
 **`roll`** opens the **roll PR** as `ci-bot` (`release/roll-v<next>`,
 `release: roll version to <next>`, `cargo release version patch`), which merges
 itself. A roll PR that conflicts with a hand bump is closed by `ci-slow`.
@@ -545,6 +555,8 @@ protection `master` with `enable_push=false`, the two required checks,
 |------|------|---------|
 | `GIT_PUSH_TOKEN` | secret (repo) | `ci-bot` token (`write:repository`, `write:package`): merges PRs, posts `verified`, fills release notes, opens the roll PR |
 | `PACKAGE_REGISTRY_TOKEN` | secret (user-level) | owner token: images, cargo registry (`Bearer` prefix), generic packages |
+| `HLCTRL_SIGNING_KEY` | secret | PKCS#8 PEM Ed25519 private key: the release signs `hlctrl-priv` with it; the public half is the `update.public_key` in node policies. An empty key fails the release |
+| `NIX_CONFIG_PAT` | secret (optional) | GitHub PAT that can push branches and open PRs on `St0nefish/nix-config`, for the `nixbump` bump PR; unset, the job warns and skips |
 | `VM_HOST_SSH_KEY` | secret | `deployer@charlie`, for the VM suite and the base-image build |
 | `VM_IMAGE_DIR`, `VM_RUN_DIR` (+ optional `VM_HOST_ADDR`, `VM_HOST_USER`, `VM_EXTRA_SSH_KEY`, `VM_DEBUG`) | variables | VM host paths and overrides |
 | `WATCHTOWER_ALPHA_URL` | variable (user-level, shared) | Full URL of Watchtower's `/v1/update` endpoint |

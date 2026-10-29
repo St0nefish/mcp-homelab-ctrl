@@ -95,9 +95,15 @@ struct Inner {
     policy_digest: Mutex<Option<String>>,
     /// What `meta.hello` reports as `op_digests`, when not this build's own.
     op_digests: Mutex<Option<BTreeMap<String, OpDigest>>>,
+    /// The `helper_version` `meta.hello` reports, when not this build's.
+    helper_version: Mutex<Option<String>>,
+    /// The platform `meta.hello` reports, when not Debian.
+    platform: Mutex<Option<Platform>>,
     /// One transport per host, so the hello and policy caches live as long
     /// as the fake, as they live as long as a pooled session.
     transports: Mutex<HashMap<String, Arc<dyn PrivTransport>>>,
+    /// Refuse every new connection (a node that went away).
+    connect_fails: std::sync::atomic::AtomicBool,
     /// The hosts whose policy does not load: served the recovery set only.
     broken_policy: Mutex<std::collections::HashSet<String>>,
 }
@@ -243,6 +249,22 @@ impl FakeHelper {
         self
     }
 
+    /// Report `version` as `meta.hello`'s `helper_version`. Callable from a
+    /// canned handler (a clone of the fake shares it) to stand in for an
+    /// update that replaces the binary: every connection opened after the
+    /// call reports the new version, and a client sees it when it fetches
+    /// `meta.hello` again.
+    pub fn with_helper_version(&self, version: &str) -> &Self {
+        *self.inner.helper_version.lock().unwrap() = Some(version.to_string());
+        self
+    }
+
+    /// Report `platform` as `meta.hello`'s `platform` (default Debian).
+    pub fn with_platform(&self, platform: Platform) -> &Self {
+        *self.inner.platform.lock().unwrap() = Some(platform);
+        self
+    }
+
     /// Serve `host` as a helper whose policy does not load (`broken`) or
     /// does (`!broken`). A broken host answers as the real helper does: only
     /// `meta.hello` (with an empty `policy_digest`) and the recovery op
@@ -261,6 +283,15 @@ impl FakeHelper {
     /// Refuse every `lock.session` with `e` (e.g. `locked`).
     pub fn fail_sessions(&self, e: HelperError) -> &Self {
         *self.inner.session_error.lock().unwrap() = Some(e);
+        self
+    }
+
+    /// Refuse (or again accept) every new connection, as a node that went
+    /// away does. Callable from a handler.
+    pub fn fail_connections(&self, fail: bool) -> &Self {
+        self.inner
+            .connect_fails
+            .store(fail, std::sync::atomic::Ordering::SeqCst);
         self
     }
 
@@ -303,6 +334,15 @@ impl FakeHelper {
                     let this = self.clone();
                     let host = host.to_string();
                     Arc::new(ConnectFn::new(move || {
+                        if this
+                            .inner
+                            .connect_fails
+                            .load(std::sync::atomic::Ordering::SeqCst)
+                        {
+                            return Err(std::io::Error::from(
+                                std::io::ErrorKind::ConnectionRefused,
+                            ));
+                        }
                         let (client, srv) = StdUnixStream::pair()?;
                         let server = this.server(&host);
                         std::thread::spawn(move || {
@@ -360,7 +400,7 @@ impl FakeHelper {
         let server = Server::new(
             policy,
             Box::new(StaticHost {
-                platform: Platform::Debian,
+                platform: (*self.inner.platform.lock().unwrap()).unwrap_or(Platform::Debian),
                 features,
             }),
             d,
@@ -371,8 +411,12 @@ impl FakeHelper {
         }))
         .with_log(Box::new(Log(rec)))
         .with_recovery(recovery, Some(own_uid()));
-        match op_digests {
+        let server = match op_digests {
             Some(d) => server.with_op_digests(d),
+            None => server,
+        };
+        match self.inner.helper_version.lock().unwrap().clone() {
+            Some(v) => server.with_helper_version(v),
             None => server,
         }
     }
@@ -610,6 +654,7 @@ impl RuntimeFixture {
         let rt = Arc::new(Runtime {
             policy,
             digest: format!("sha256:{}", Sha256Hex::of(yaml.as_bytes())),
+            policy_path: "/etc/hlctrl/policy.yaml".to_string(),
             roots,
             accounts: AccountDb::system(),
             projects: Box::new(ComposeProjectResolver::new(programs.clone())),
