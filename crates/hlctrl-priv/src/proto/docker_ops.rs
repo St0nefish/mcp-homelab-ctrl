@@ -11,6 +11,8 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+use crate::floor::{FloorEffect, FloorRule};
+
 use super::frame::limits;
 use super::method::Method;
 use super::ops::{NoParams, Op};
@@ -1289,6 +1291,100 @@ pub struct BindViolation {
     pub rule: String,
 }
 
+/// A bind-policy refusal (§10.3): the one definition of every rule id a
+/// [`HostPathReport`] or [`BindViolation`] carries when it refuses. On the
+/// wire the rule stays its id string ([`BindRule::id`]); the controller reads
+/// it back with [`BindRule::parse`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum BindRule {
+    /// A refuse-everything floor (`floor:<id>`): only a [`FloorRule`] whose
+    /// effect is [`FloorEffect::Refuse`]. The write-only floors are never a
+    /// bind refusal of their own; a path holding a `secrets/` directory is
+    /// [`FixedBindRule::SecretDir`].
+    Floor(FloorRule),
+    /// `read_only_required:<name>`: the class or profile `name` admits the
+    /// path only read-only. The name is never empty.
+    ReadOnlyRequired(String),
+    /// A refusal whose id is fixed.
+    Fixed(FixedBindRule),
+}
+
+crate::floor::id_enum! {
+    /// A bind refusal whose id carries no data.
+    pub enum FixedBindRule {
+        /// The project directory or a parent of it.
+        ProjectDir => "floor:project_dir",
+        /// One of the project's compose files or its `.env`.
+        ProjectFile => "floor:project_file",
+        /// A `secrets/` directory, a path in one, or a path that contains one.
+        SecretDir => "floor:secret_dir",
+        /// Another project's directory, compose file or `.env`.
+        OtherProject => "floor:other_project",
+        /// Too large to prove free of `secrets/` directories.
+        ScanLimit => "floor:scan_limit",
+        /// A symlink on the path.
+        Symlink => "symlink",
+        /// A file compose reads that is not a regular file.
+        NotRegularFile => "not_regular_file",
+        /// A raw path that still holds `$`.
+        Interpolated => "interpolated",
+        /// A file in `secrets/` compose interpolates from.
+        SecretsInterpolation => "secrets_interpolation",
+        /// An `include` or `extends` file outside the project.
+        OutsideProject => "outside_project",
+        /// `volumes_from` another container.
+        ContainerRef => "container_ref",
+        /// No rule admits the path.
+        NotAllowed => "not_allowed",
+        /// A write-tier socket proxy the policy does not opt in.
+        SocketProxyWriteNotAllowed => "socket_proxy_write_not_allowed",
+        /// The path cannot be resolved (empty, `~user`).
+        InvalidPath => "invalid_path",
+        /// The helper failed to inspect the path; not a policy refusal.
+        Io => "io",
+    }
+}
+
+impl From<FixedBindRule> for BindRule {
+    fn from(r: FixedBindRule) -> Self {
+        BindRule::Fixed(r)
+    }
+}
+
+impl BindRule {
+    const FLOOR: &'static str = "floor:";
+    const READ_ONLY_REQUIRED: &'static str = "read_only_required:";
+
+    /// The rule id as the wire carries it.
+    pub fn id(&self) -> String {
+        self.to_string()
+    }
+
+    /// The rule a wire id names, or `None` for an id no variant produces.
+    pub fn parse(id: &str) -> Option<BindRule> {
+        if let Some(name) = id.strip_prefix(Self::READ_ONLY_REQUIRED) {
+            return (!name.is_empty()).then(|| BindRule::ReadOnlyRequired(name.to_string()));
+        }
+        if let Some(r) = FixedBindRule::ALL.iter().find(|r| r.id() == id) {
+            return Some(BindRule::Fixed(*r));
+        }
+        let floor = id.strip_prefix(Self::FLOOR)?;
+        FloorRule::ALL
+            .iter()
+            .find(|r| r.effect() == FloorEffect::Refuse && r.id() == floor)
+            .map(|r| BindRule::Floor(*r))
+    }
+}
+
+impl fmt::Display for BindRule {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            BindRule::Floor(r) => write!(f, "{}{}", Self::FLOOR, r.id()),
+            BindRule::ReadOnlyRequired(name) => write!(f, "{}{name}", Self::READ_ONLY_REQUIRED),
+            BindRule::Fixed(r) => f.write_str(r.id()),
+        }
+    }
+}
 /// `compose.config`: reports, never refuses; never returns the rendered
 /// config.
 pub struct ComposeConfig;
@@ -1423,6 +1519,107 @@ pub struct ComposePsRow {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// One of every rule: each fixed rule, each refuse-everything floor, and
+    /// one `read_only_required:<name>`.
+    fn bind_rule_examples() -> Vec<BindRule> {
+        FixedBindRule::ALL
+            .iter()
+            .map(|r| BindRule::Fixed(*r))
+            .chain(
+                FloorRule::ALL
+                    .iter()
+                    .filter(|r| r.effect() == FloorEffect::Refuse)
+                    .map(|r| BindRule::Floor(*r)),
+            )
+            .chain([BindRule::ReadOnlyRequired("gpu".into())])
+            .collect()
+    }
+
+    #[test]
+    fn bind_rule_ids_round_trip_and_are_distinct() {
+        let all = bind_rule_examples();
+        let mut ids: Vec<String> = all.iter().map(BindRule::id).collect();
+        for (r, id) in all.iter().zip(&ids) {
+            assert_eq!(BindRule::parse(id).as_ref(), Some(r), "{id}");
+        }
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), all.len(), "two rules share an id");
+    }
+
+    #[test]
+    fn every_bind_rule_wire_id_is_unchanged() {
+        use FixedBindRule as F;
+        let table = [
+            ("floor:project_dir", BindRule::Fixed(F::ProjectDir)),
+            ("floor:project_file", BindRule::Fixed(F::ProjectFile)),
+            ("floor:secret_dir", BindRule::Fixed(F::SecretDir)),
+            ("floor:other_project", BindRule::Fixed(F::OtherProject)),
+            ("floor:scan_limit", BindRule::Fixed(F::ScanLimit)),
+            (
+                "floor:snapshot_dir",
+                BindRule::Floor(FloorRule::SnapshotDir),
+            ),
+            (
+                "floor:docker_system",
+                BindRule::Floor(FloorRule::DockerSystem),
+            ),
+            ("floor:run_secrets", BindRule::Floor(FloorRule::RunSecrets)),
+            ("symlink", BindRule::Fixed(F::Symlink)),
+            ("not_regular_file", BindRule::Fixed(F::NotRegularFile)),
+            ("interpolated", BindRule::Fixed(F::Interpolated)),
+            (
+                "secrets_interpolation",
+                BindRule::Fixed(F::SecretsInterpolation),
+            ),
+            ("outside_project", BindRule::Fixed(F::OutsideProject)),
+            ("container_ref", BindRule::Fixed(F::ContainerRef)),
+            ("not_allowed", BindRule::Fixed(F::NotAllowed)),
+            (
+                "socket_proxy_write_not_allowed",
+                BindRule::Fixed(F::SocketProxyWriteNotAllowed),
+            ),
+            ("invalid_path", BindRule::Fixed(F::InvalidPath)),
+            ("io", BindRule::Fixed(F::Io)),
+            (
+                "read_only_required:gpu",
+                BindRule::ReadOnlyRequired("gpu".into()),
+            ),
+            (
+                "read_only_required:host-metrics",
+                BindRule::ReadOnlyRequired("host-metrics".into()),
+            ),
+        ];
+        for (id, want) in &table {
+            assert_eq!(BindRule::parse(id).as_ref(), Some(want), "{id}");
+            assert_eq!(want.id(), *id);
+        }
+        // The table covers every rule there is.
+        for r in bind_rule_examples() {
+            assert!(
+                table.iter().any(|(_, want)| *want == r),
+                "{r} is missing from the table"
+            );
+        }
+    }
+    #[test]
+    fn unknown_bind_rule_ids_do_not_parse() {
+        for id in [
+            "",
+            "nope",
+            "floor:",
+            "floor:nope",
+            "floor:secret_name",
+            "read_only_required",
+            "read_only_required:",
+            "secret_dir",
+            "secrets_delivery",
+            "project_local",
+        ] {
+            assert_eq!(BindRule::parse(id), None, "{id:?}");
+        }
+    }
 
     #[test]
     fn container_ref_grammar_and_prefix() {

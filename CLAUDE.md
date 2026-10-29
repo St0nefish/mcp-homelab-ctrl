@@ -279,8 +279,10 @@ behaviour and leaves the docs describing the old behaviour is incomplete.
   `homelab_usage` / `hlctrl usage`: service layout, bind mounts, secrets, `.env`,
   file editing, compose ops, refusals. Update in the same commit as any change to the
   bind policy, the secrets floor, the path guard, file validation, discovery or a
-  refusal rule. A new refusal rule id also needs its entry in `hints`. The KB points
-  at this tool and does not copy its rules.
+  refusal rule. A new refusal rule id also needs its entry in `hints`; for bind rules
+  the build enforces it (`BindRule` in `hlctrl_priv::proto::docker_ops` is their one
+  definition, and `hints` matches it exhaustively). The KB points at this tool and
+  does not copy its rules.
 
 Two rules for how, not just whether:
 

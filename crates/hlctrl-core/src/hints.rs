@@ -12,6 +12,8 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::HlError;
+use hlctrl_priv::floor::FloorRule;
+use hlctrl_priv::proto::docker_ops::{BindRule, FixedBindRule};
 use hlctrl_priv::proto::error::ErrorKind;
 
 /// Said once per error that carries hints, never per hint.
@@ -61,89 +63,93 @@ pub fn hint(refusal: Refusal, rule: &str) -> Option<Hint> {
 }
 
 fn bind_hint(rule: &str) -> Option<Hint> {
-    // `read_only_required:<profile>`: the suffix names the profile and is never empty.
-    if let Some(profile) = rule.strip_prefix("read_only_required:")
-        && !profile.is_empty()
-    {
-        return h("bind-mounts", "Add `:ro` to this mount.");
-    }
-    match rule {
-        "floor:project_dir" => h(
+    use BindRule as B;
+    use FixedBindRule as F;
+    // Exhaustive, no wildcard: a new `BindRule` (or `FloorRule`) fails the
+    // build here until it is given a hint or an explicit `None`.
+    match BindRule::parse(rule)? {
+        B::ReadOnlyRequired(_) => h("bind-mounts", "Add `:ro` to this mount."),
+        B::Fixed(F::ProjectDir) => h(
             "bind-mounts",
             "Mount a subdirectory of the project (`./data`), never the project directory or a \
              parent of it.",
         ),
-        "floor:project_file" => h(
+        B::Fixed(F::ProjectFile) => h(
             "bind-mounts",
             "Do not mount the compose file or `.env`; mount a subdirectory that holds only the \
              service's data.",
         ),
-        "floor:secret_dir" => h(
+        B::Fixed(F::SecretDir) => h(
             "secrets",
             "Deliver secrets with compose `secrets:`, `configs:` or `env_file:`, never a bind \
              mount, and mount no path that contains a `secrets/` directory.",
         ),
-        "floor:other_project" => h(
+        B::Fixed(F::OtherProject) => h(
             "bind-mounts",
             "Mount only paths inside this project; copy what it needs from the other project.",
         ),
-        "floor:scan_limit" => h(
+        B::Fixed(F::ScanLimit) => h(
             "bind-mounts",
             "Mount a narrower path; this one is too large to prove free of `secrets/` \
              directories.",
         ),
-        "floor:snapshot_dir" => h(
+        B::Floor(FloorRule::SnapshotDir) => h(
             "bind-mounts",
             "Mount the live path, not a `.zfs` or `.snapshots` directory.",
         ),
-        "floor:docker_system" => h(
+        B::Floor(FloorRule::DockerSystem) => h(
             "bind-mounts",
             "Do not mount Docker's own state; only a profile in node policy admits it, so ask \
              the human admin.",
         ),
-        "floor:run_secrets" => h(
+        B::Floor(FloorRule::RunSecrets) => h(
             "secrets",
             "Do not mount the host's `/run/secrets`; deliver the service's secrets with compose \
              `secrets:`.",
         ),
-        "symlink" => h(
+        B::Fixed(F::Symlink) => h(
             "bind-mounts",
             "Name the real path; a path with a symlink in it is never checked through.",
         ),
-        "not_regular_file" => h(
+        B::Fixed(F::NotRegularFile) => h(
             "secrets",
             "Point this entry at a regular file, not a directory or special file.",
         ),
-        "interpolated" => h("bind-mounts", "Write this path literally, without `$`."),
-        "secrets_interpolation" => h(
+        B::Fixed(F::Interpolated) => h("bind-mounts", "Write this path literally, without `$`."),
+        B::Fixed(F::SecretsInterpolation) => h(
             "secrets",
             "Keep interpolation variables in the project's `.env`; a file in `secrets/` reaches \
              a container only through `env_file:`, `secrets:` or `configs:`.",
         ),
-        "outside_project" => h(
+        B::Fixed(F::OutsideProject) => h(
             "bind-mounts",
             "Keep `include:` and `extends:` files inside the project directory.",
         ),
-        "container_ref" => h(
+        B::Fixed(F::ContainerRef) => h(
             "bind-mounts",
             "Replace `volumes_from: container:<x>` with the service's own mounts.",
         ),
-        "not_allowed" => h(
+        B::Fixed(F::NotAllowed) => h(
             "bind-mounts",
             "Mount a path inside the project instead; a shared host path is allowed only by \
              node policy, which the human admin changes.",
         ),
-        "socket_proxy_write_not_allowed" => h(
+        B::Fixed(F::SocketProxyWriteNotAllowed) => h(
             "bind-mounts",
             "Use the socket proxy's read tier; the write tier needs node policy, which the \
              human admin changes.",
         ),
-        "invalid_path" => h(
+        B::Fixed(F::InvalidPath) => h(
             "bind-mounts",
             "Write the source as an absolute or `./` path; an empty path or `~user` cannot be \
              resolved.",
         ),
-        _ => None,
+        // Not a policy refusal: the helper failed to inspect the path.
+        B::Fixed(F::Io) => None,
+        // Write-only floors: unreachable by construction, as `BindRule::parse`
+        // yields only refuse-everything floors (a `secrets/` refusal is
+        // `F::SecretDir`). Listed so the match stays wildcard-free.
+        B::Floor(FloorRule::SecretDir | FloorRule::SecretName) => None,
     }
 }
 
@@ -240,47 +246,6 @@ fn with_rule(refusal: Refusal, rule: &str) -> Option<RuleHint> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hlctrl_priv::floor::FloorRule;
-
-    /// Every `floor:<id>` the bind check can emit: each [`FloorRule`]. The
-    /// match is exhaustive, so a new floor rule fails the build here until
-    /// it is listed (and given a hint).
-    fn floor_rules() -> Vec<FloorRule> {
-        use FloorRule::*;
-        let all = [SecretDir, SecretName, SnapshotDir, DockerSystem, RunSecrets];
-        for r in all {
-            match r {
-                SecretDir | SecretName | SnapshotDir | DockerSystem | RunSecrets => {}
-            }
-        }
-        all.to_vec()
-    }
-
-    /// The bind rule ids that refuse, besides `floor:<FloorRule>`. Source of
-    /// truth: the `Err(..)` literals of `judge` and its callees in
-    /// `hlctrl-priv/src/compose/bind.rs`, which are string literals the
-    /// helper does not export; keep this list in step with them.
-    const BIND_RULES: &[&str] = &[
-        "floor:project_dir",
-        "floor:project_file",
-        "floor:secret_dir",
-        "floor:other_project",
-        "floor:scan_limit",
-        "symlink",
-        "not_regular_file",
-        "interpolated",
-        "secrets_interpolation",
-        "outside_project",
-        "container_ref",
-        "not_allowed",
-        "socket_proxy_write_not_allowed",
-        "read_only_required:gpu",
-        "invalid_path",
-    ];
-
-    /// Bind rule ids that are not a policy refusal and so have no hint:
-    /// `io` is the helper failing to inspect the path.
-    const BIND_RULES_WITHOUT_HINT: &[&str] = &["io"];
 
     /// `denied` rules with a hint: the floor ids, the guard's, and the
     /// controller's own (`validated_name`, `redacted`).
@@ -297,17 +262,20 @@ mod tests {
         "allow_paths",
     ];
 
+    /// Every bind rule id the helper emits that has a hint: each
+    /// [`BindRule`] but `io`, which is the helper failing to inspect the path.
     fn every_bind_rule() -> Vec<String> {
-        let floors = floor_rules()
-            .into_iter()
-            // `secret_name` is write-only, not refuse-everything: the bind
-            // check never emits it as a floor (`floor::refusing_rules`).
-            .filter(|r| *r != FloorRule::SecretName)
-            .map(|r| format!("floor:{}", r.id()));
-        BIND_RULES
+        let floors = FloorRule::ALL
             .iter()
-            .map(|r| r.to_string())
+            .filter(|r| r.effect() == hlctrl_priv::floor::FloorEffect::Refuse)
+            .map(|r| BindRule::Floor(*r));
+        FixedBindRule::ALL
+            .iter()
+            .filter(|r| **r != FixedBindRule::Io)
+            .map(|r| BindRule::Fixed(*r))
             .chain(floors)
+            .chain([BindRule::ReadOnlyRequired("gpu".into())])
+            .map(|r| r.id())
             .collect()
     }
 
@@ -316,9 +284,7 @@ mod tests {
         for rule in every_bind_rule() {
             assert!(hint(Refusal::BindDenied, &rule).is_some(), "{rule}");
         }
-        for rule in BIND_RULES_WITHOUT_HINT {
-            assert_eq!(hint(Refusal::BindDenied, rule), None, "{rule}");
-        }
+        assert_eq!(hint(Refusal::BindDenied, FixedBindRule::Io.id()), None);
         for rule in ["read_only_required:host-metrics", "read_only_required:x"] {
             assert_eq!(
                 hint(Refusal::BindDenied, rule),
@@ -329,7 +295,7 @@ mod tests {
 
     #[test]
     fn every_denied_floor_rule_has_a_hint() {
-        for r in floor_rules() {
+        for r in FloorRule::ALL {
             assert!(hint(Refusal::Denied, r.id()).is_some(), "{r}");
         }
         for rule in DENIED_RULES {
