@@ -307,7 +307,7 @@ means the tool opens a `lock.session` and holds it across the operations listed.
 | `homelab_docker_usage` | `docker.image_ls` or `docker.df` | read |
 | `homelab_docker_image_prune` | `docker.image_prune` | irreversible; approval |
 | `homelab_helper_status` | `meta.hello` (fetched fresh), `helper.update_status` | read |
-| `homelab_helper_update` | `helper.update`; on a started (NixOS) update, polls `meta.hello` and `helper.update_status` | recoverable by hand (`<binary>.prev`); approval |
+| `homelab_helper_update` | `meta.hello` (fetched fresh; only a helper behind the version is sent the update), `helper.update`; on a started (NixOS) update, polls `meta.hello` and `helper.update_status` until the helper reports the version and the unit has finished | recoverable by hand (`<binary>.prev`); approval |
 | `homelab_docker_exec` | `docker.ps` (resolution), `docker.container_detail` (env names for the scrub), `docker.exec` | not undoable; output scrubbed |
 | `homelab_lock_status` | `lock.status` | read |
 | `homelab_changelog_list` | none (controller-local) | read |

@@ -420,6 +420,7 @@ fn without_an_update_section_the_op_is_unavailable() {
     let h = HelperError::from(e);
     assert_eq!(h.kind, ErrorKind::Unavailable);
     assert_eq!(h.data_str("feature"), Some("update"));
+    assert_eq!(h.data_str("reason"), Some("not_configured"));
     assert!(fx.curl_calls().is_empty());
 }
 

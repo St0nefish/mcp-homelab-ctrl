@@ -386,11 +386,13 @@ document does not specify them.
 neither every enabled node is addressed. `--status` reads each helper's version (fetched
 now), its plan against this build (`behind`, `current`, `ahead`, `unparseable`), platform and
 update state (`helper.update_status`), the same as `homelab_helper_status`; it needs no
-`update` section and exits 1 when any node failed. `--update [--version X.Y.Z]` runs `helper.update` on each node
-(`docs/decisions/node-privileged-helper.md` §11.2, §12.5): it needs the node's policy to have
+`update` section and exits 1 when any node failed. `--update [--version X.Y.Z] [--reason R]` runs `helper.update` on each node
+whose helper is behind the version (`docs/decisions/node-privileged-helper.md` §11.2, §12.5): it needs the node's policy to have
 an `update` section, downloads and installs as in §2.1 (Debian) or starts the upgrade unit
-(NixOS), waits up to 20 minutes for a started update, prints one line per node (or `-o json`)
-and exits 1 when any node failed or timed out.
+(NixOS), waits up to 20 minutes for a started update, writes the changelog entry of each
+node changed when `--reason` is given, prints one line per node (or `-o json`) and exits 1
+when any node failed, timed out, was left unverified or reports a version that is not
+`X.Y.Z`.
 
 ### 5.1 `--check`
 

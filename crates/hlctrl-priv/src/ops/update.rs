@@ -3,8 +3,9 @@
 //!
 //! The request names one value, the version (a [`HelperVersion`]). Nothing
 //! else comes from it: the registry, the package, the file name, the key and
-//! the binary path are the node's. The op is `unavailable` (feature `update`)
-//! unless the policy has an `update` section ([`crate::policy::Update`]).
+//! the binary path are the node's. The op is `unavailable` (feature `update`,
+//! reason `not_configured`) unless the policy has an `update` section
+//! ([`crate::policy::Update`]).
 //!
 //! Both platforms first compare the request with the version of the helper
 //! serving the call ([`BUILD_VERSION`]): the same version is `unchanged`,
@@ -355,7 +356,7 @@ impl From<UpdateError> for HelperError {
             HelperError::new(ErrorKind::ValidationFailed, message.clone()).with("reason", reason)
         };
         match e {
-            UpdateError::NotConfigured => unavailable("update"),
+            UpdateError::NotConfigured => unavailable("update").with("reason", "not_configured"),
             UpdateError::InstalledVersion { .. } => HelperError::internal(message),
             UpdateError::Downgrade {
                 installed,

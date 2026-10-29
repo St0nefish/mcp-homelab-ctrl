@@ -242,20 +242,29 @@ On every managed node:
   verifies the signature before executing anything, runs the release's `--version` and
   `check-policy`, keeps `<binary>.prev` and renames the new binary over its own; the next
   connection runs it. On a NixOS node it starts `nixos-upgrade.service` and the controller
-  polls until the helper reports the version. The release workflow signs the helper it
+  polls until the helper reports the version and the unit has finished. All three callers
+  share `hlctrl_core::helper_update::update_node`: only a helper behind the target is sent
+  the op (one at or past it, or with a version that is not `X.Y.Z`, is left alone), and an
+  update that changed the node without ending clean (the new binary not answering as the
+  version, or the upgrade unit failing after the switch) is reported `unverified` with a
+  rollback hint and logged in the changelog, as a completed one is. The release workflow signs the helper it
   publishes (`HLCTRL_SIGNING_KEY`) and opens a bump PR on `nix-config`. Because the pinned
   key is in the node policy, which `policy.sync` can change, it is as pinned as write
   access to the config repo. At startup, after the policy reconcile, the server updates each
   helper that is older than its own version, so a server release brings its nodes with it;
-  results are in the startup report of `/healthz`. There is no update retry: a node not
+  a node whose policy has no `update` section has not opted in and is skipped. Results are
+  in the startup report of `/healthz`. There is no update retry: a node not
   updated at startup (unreachable, or the update failed) is updated at the next server start
   or by hand with `hlctrl privileges --update`. `packaging/ansible/update-binary.sh`
   remains the way to update a helper that predates the op.
 - **Which nodes have a helper.** Every inventory node does unless it sets
   `helper: false` (default `true`). Multi-node docker and helper scans
   (`which`, `status`, `privileges --check`, `policy audit`) skip such a node
-  and never contact it. `docker_root` is not the signal: it is optional on a
-  docker node and only feeds the compose-path fallback.
+  and never contact it. An operation that names one node
+  (`hlctrl_core::node_ops::node_client`: the docker image and exec tools, the lock status
+  tool, the helper update and status tools, and their `hlctrl` commands) refuses such a node before contacting
+  it, `not_found` with `data.reason: no_helper`. `docker_root` is not the signal: it is
+  optional on a docker node and only feeds the compose-path fallback.
 
 ---
 

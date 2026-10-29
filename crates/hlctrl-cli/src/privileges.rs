@@ -1,6 +1,8 @@
 //! `hlctrl privileges`: `--check` asks each node's helper who it is;
 //! `--update` brings each helper to a release ([`update_nodes`], on the
-//! shared `hlctrl_core::helper_update`); `--status` reports each helper's
+//! `hlctrl_core::node_ops::helper_update` that backs `homelab_helper_update`,
+//! and [`log_updates`], the changelog entry the tool writes for `--reason`);
+//! `--status` reports each helper's
 //! version against this build's and its update state ([`status_nodes`], on
 //! the `hlctrl_core::node_ops::helper_status` that backs
 //! `homelab_helper_status`).
@@ -15,7 +17,9 @@
 //! A node marked `helper: false` in the inventory (a firewall) carries no
 //! helper and is not contacted: it is reported `skipped` with the reason
 //! `helper: false`, and it neither passes nor fails the check. A missing
-//! `docker_root` does not skip a node.
+//! `docker_root` does not skip a node. `--update` and `--status` skip it the
+//! same way in a scan of every node, but refuse it when it is named with
+//! `--node`, as their MCP tools do.
 //!
 //! A real incompatibility between this client and a helper (the client's
 //! protocol outside the helper's range, ops of this client's catalogue the
@@ -30,10 +34,13 @@
 //! has no helper listening (`helper_unavailable`) fails the check.
 
 use hlctrl_core::HlError;
+use hlctrl_core::changelog::{ChangeRecord, EntryMode, log_change};
+use hlctrl_core::config::Config;
 use hlctrl_core::error::envelope;
-use hlctrl_core::helper_update::{NodeUpdate, UpdateOpts, update_node};
+use hlctrl_core::git::GitRepo;
+use hlctrl_core::helper_update::{NodeUpdate, UpdateOpts};
 use hlctrl_core::inventory::{Inventory, NodeEntry};
-use hlctrl_core::node_ops::{HelperStatus, helper_status};
+use hlctrl_core::node_ops::{HelperStatus, helper_status, helper_update};
 use hlctrl_core::priv_client::HelloInfo;
 use hlctrl_core::priv_client::proto::ops::{HelperVersion, UpdateAction};
 use hlctrl_core::priv_client::proto::version::{BUILD_VERSION, VersionSkew};
@@ -160,14 +167,19 @@ pub struct UpdateReport {
     pub node: String,
     pub host: String,
     pub result: NodeUpdateResult,
+    /// The changelog outcome ([`log_updates`]) of a result that changed the
+    /// node; `None` before logging and for one that changed nothing.
+    pub changelog: Option<Value>,
 }
 
 /// The outcome of updating one node.
 #[derive(Debug)]
 pub enum NodeUpdateResult {
-    /// The node was asked; this is what [`update_node`] made of it.
+    /// What `node_ops::helper_update` made of the node, a refusal of it (a
+    /// `--node` marked `helper: false`) included as [`NodeUpdate::Failed`].
     Done(NodeUpdate),
-    /// The node was not asked: it carries no helper.
+    /// The node was not asked: a scan of every node skips one that carries
+    /// no helper.
     Skipped { reason: &'static str },
 }
 
@@ -183,9 +195,12 @@ impl UpdateReport {
     }
 }
 
-/// `helper.update` to `target` on `node`, or on every enabled node when
-/// `node` is `None`, the nodes concurrently. A node marked `helper: false` is
-/// reported skipped and never contacted.
+/// `node_ops::helper_update` (the call behind `homelab_helper_update`) to
+/// `target` on `node`, or on every enabled node when `node` is `None`, the
+/// nodes concurrently. A helper at or past the target is not sent the update.
+/// A scan of every node skips one marked `helper: false` without contacting
+/// it; a `--node` marked so is refused as the tool refuses it (`not_found`,
+/// `data.reason: no_helper`).
 ///
 /// # Errors
 ///
@@ -199,11 +214,16 @@ pub async fn update_nodes(
     target: &HelperVersion,
     opts: &UpdateOpts,
 ) -> Result<Vec<UpdateReport>, HlError> {
+    let named = node.is_some();
     let targets = resolve_targets(inv, node)?;
     let runs = targets.into_iter().map(|(node, entry)| async move {
-        let result = if entry.has_helper() {
-            let client = runner.priv_client(&entry.ssh_host, user);
-            NodeUpdateResult::Done(update_node(&client, target, opts).await)
+        let result = if named || entry.has_helper() {
+            NodeUpdateResult::Done(
+                match helper_update(runner, inv, user, node, target, opts).await {
+                    Ok(u) => u,
+                    Err(error) => NodeUpdate::Failed { error },
+                },
+            )
         } else {
             NodeUpdateResult::Skipped {
                 reason: SKIPPED_NO_HELPER,
@@ -213,14 +233,54 @@ pub async fn update_nodes(
             node: node.to_string(),
             host: entry.ssh_host.clone(),
             result,
+            changelog: None,
         }
     });
     Ok(futures::future::join_all(runs).await)
 }
 
+/// Record each update that changed a node in the changelog under `reason`,
+/// the entry `homelab_helper_update` writes (area `helper`, op `update`, the
+/// subject of [`NodeUpdate::changelog_subject`]), one node after another.
+/// Without a reason no entry is written (`{"logged": false, "reason": "no
+/// reason"}`); a changelog failure never fails the update.
+pub async fn log_updates(
+    cfg: &Config,
+    target: &HelperVersion,
+    reason: Option<&str>,
+    reports: &mut [UpdateReport],
+) {
+    let git = GitRepo::new(&cfg.state_root);
+    let guard = tokio::sync::RwLock::new(());
+    for r in reports.iter_mut() {
+        let NodeUpdateResult::Done(u) = &r.result else {
+            continue;
+        };
+        let Some(subject) = u.changelog_subject(target) else {
+            continue;
+        };
+        r.changelog = Some(
+            log_change(
+                cfg,
+                &git,
+                &guard,
+                ChangeRecord {
+                    area: "helper",
+                    op: "update",
+                    node: &r.node,
+                    subject: &subject,
+                },
+                reason,
+                EntryMode::Write,
+            )
+            .await,
+        );
+    }
+}
+
 /// The JSON shape of an [`update_nodes`] result: one object per node with
-/// the tool's fields ([`NodeUpdate::to_json`]), or `status: "skipped"` and
-/// its `reason`.
+/// the tool's fields ([`NodeUpdate::to_json`], and `changelog` for a change),
+/// or `status: "skipped"` and its `reason`.
 pub fn update_json(user: &str, target: &HelperVersion, reports: &[UpdateReport]) -> Value {
     let nodes: Vec<Value> = reports
         .iter()
@@ -233,6 +293,9 @@ pub fn update_json(user: &str, target: &HelperVersion, reports: &[UpdateReport])
             };
             body["node"] = json!(r.node);
             body["host"] = json!(r.host);
+            if let Some(c) = &r.changelog {
+                body["changelog"] = c.clone();
+            }
             body
         })
         .collect();
@@ -246,6 +309,26 @@ pub fn render_update_table(reports: &[UpdateReport]) -> String {
         let line = match &r.result {
             NodeUpdateResult::Done(NodeUpdate::Unchanged { version }) => {
                 format!("unchanged: helper already {version}")
+            }
+            NodeUpdateResult::Done(NodeUpdate::Ahead { version }) => format!(
+                "ahead: helper {version} is newer; not updated (a downgrade is installed by hand)"
+            ),
+            NodeUpdateResult::Done(NodeUpdate::Unparseable { version }) => {
+                format!("unparseable_version: helper version {version:?} is not X.Y.Z; not updated")
+            }
+            NodeUpdateResult::Done(
+                u @ NodeUpdate::Unverified {
+                    from, to, error, ..
+                },
+            ) => {
+                let body = envelope(error);
+                format!(
+                    "unverified: helper {from} -> {to} installed but not verified ({}: {}); \
+                     to roll back, {}",
+                    body["error"].as_str().unwrap_or("error"),
+                    body["message"].as_str().unwrap_or_default(),
+                    u.to_json()["rollback"].as_str().unwrap_or_default(),
+                )
             }
             NodeUpdateResult::Done(NodeUpdate::Updated {
                 action, from, to, ..
@@ -317,8 +400,9 @@ impl StatusReport {
 
 /// `node_ops::helper_status` (the call behind `homelab_helper_status`) on
 /// `node`, or on every enabled node when `node` is `None`, the nodes
-/// concurrently. A node marked `helper: false` is reported skipped and never
-/// contacted.
+/// concurrently. A scan of every node skips one marked `helper: false`
+/// without contacting it; a `--node` marked so is refused as the tool
+/// refuses it (`not_found`, `data.reason: no_helper`).
 ///
 /// # Errors
 ///
@@ -331,9 +415,10 @@ pub async fn status_nodes(
     node: Option<&str>,
     client_version: &HelperVersion,
 ) -> Result<Vec<StatusReport>, HlError> {
+    let named = node.is_some();
     let targets = resolve_targets(inv, node)?;
     let runs = targets.into_iter().map(|(node, entry)| async move {
-        let result = if entry.has_helper() {
+        let result = if named || entry.has_helper() {
             NodeStatusResult::Done(Box::new(
                 helper_status(runner, inv, user, node, client_version).await,
             ))
@@ -615,6 +700,7 @@ mod tests {
     async fn update_reports_each_node_and_skips_a_helper_less_one() {
         use hlctrl_core::priv_client::proto::ops::{HelperUpdate, HelperUpdateResult, Platform};
         let fake = FakeHelper::new();
+        fake.with_helper_version("0.1.0");
         let flip = fake.clone();
         fake.on::<HelperUpdate, _>(move |p| {
             // The installed binary reports the requested version.
@@ -668,6 +754,7 @@ mod tests {
     async fn update_failure_carries_the_error_envelope_and_fails() {
         // No `helper.update` handler: the fake helper refuses the op.
         let fake = FakeHelper::new();
+        fake.with_helper_version("0.0.1");
         let target = parse_target(None).unwrap();
         let reports = update_nodes(
             &fake,
@@ -694,6 +781,122 @@ mod tests {
         .await
         .expect_err("unknown");
         assert!(matches!(err, HlError::UnknownNode { .. }));
+    }
+
+    /// The same plan as the tool: a helper newer than the target is not sent
+    /// the update (no `downgrade` refusal, no failure), and is not logged.
+    #[tokio::test]
+    async fn update_of_a_helper_ahead_is_not_sent_and_does_not_fail() {
+        use hlctrl_core::priv_client::proto::ops::HelperUpdate;
+        let fake = FakeHelper::new();
+        fake.with_helper_version("0.3.0");
+        fake.on::<HelperUpdate, _>(|_| panic!("a helper ahead must not be sent the update"));
+        let target = parse_target(Some("0.2.0")).unwrap();
+        let mut reports = update_nodes(
+            &fake,
+            &inventory(),
+            "admin",
+            Some("charlie"),
+            &target,
+            &UpdateOpts::default(),
+        )
+        .await
+        .expect("runs");
+        assert!(!reports[0].failed());
+        let dir = tempfile::tempdir().unwrap();
+        log_updates(
+            &Config::with_state_root(dir.path()),
+            &target,
+            Some("r"),
+            &mut reports,
+        )
+        .await;
+        assert!(reports[0].changelog.is_none());
+        let value = update_json("admin", &target, &reports);
+        assert_eq!(value["nodes"][0]["status"], "ahead");
+        assert_eq!(value["nodes"][0]["version"], "0.3.0");
+        assert!(render_update_table(&reports).contains("ahead: helper 0.3.0"));
+    }
+
+    /// A named `helper: false` node is refused by the shared function with the
+    /// tool's `not_found` / `no_helper`, and fails the command.
+    #[tokio::test]
+    async fn update_and_status_of_a_named_helper_less_node_are_refused() {
+        let fake = FakeHelper::new();
+        let target = parse_target(None).unwrap();
+        let reports = update_nodes(
+            &fake,
+            &inventory_with_firewall(),
+            "admin",
+            Some("pfsense"),
+            &target,
+            &UpdateOpts::default(),
+        )
+        .await
+        .expect("runs");
+        assert!(reports[0].failed());
+        let value = update_json("admin", &target, &reports);
+        assert_eq!(value["nodes"][0]["error"]["error"], "not_found");
+        assert_eq!(value["nodes"][0]["error"]["data"]["reason"], "no_helper");
+        let reports = status_nodes(
+            &fake,
+            &inventory_with_firewall(),
+            "admin",
+            Some("pfsense"),
+            &target,
+        )
+        .await
+        .expect("runs");
+        assert!(reports[0].failed());
+        assert_eq!(
+            status_json("admin", &reports)["nodes"][0]["error"],
+            "not_found"
+        );
+        assert!(fake.calls().is_empty());
+    }
+
+    /// `--reason` writes the entry the tool writes for an update that changed
+    /// the node; without it none is written.
+    #[tokio::test]
+    async fn an_update_that_changed_a_node_is_logged_under_the_reason() {
+        use hlctrl_core::priv_client::proto::ops::{HelperUpdate, HelperUpdateResult, Platform};
+        let fake = FakeHelper::new();
+        fake.with_helper_version("0.1.0");
+        let flip = fake.clone();
+        fake.on::<HelperUpdate, _>(move |p| {
+            flip.with_helper_version(p.version.as_str());
+            Ok(HelperUpdateResult {
+                platform: Platform::Debian,
+                action: UpdateAction::Installed,
+                from: "0.1.0".into(),
+                to: p.version.to_string(),
+            })
+        });
+        let target = parse_target(Some("0.2.0")).unwrap();
+        let (inv, opts) = (inventory(), UpdateOpts::default());
+        let run = || update_nodes(&fake, &inv, "admin", Some("charlie"), &target, &opts);
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config::with_state_root(dir.path());
+        let mut reports = run().await.expect("runs");
+        log_updates(&cfg, &target, None, &mut reports).await;
+        assert_eq!(
+            reports[0].changelog,
+            Some(json!({"logged": false, "reason": "no reason"}))
+        );
+        fake.with_helper_version("0.1.0");
+        let mut reports = run().await.expect("runs");
+        log_updates(&cfg, &target, Some("roll out"), &mut reports).await;
+        // The state root is not a git checkout, so the entry cannot land;
+        // what matters is that it was attempted and is in the body.
+        let value = update_json("admin", &target, &reports);
+        assert!(
+            value["nodes"][0]["changelog"].get("logged").is_some(),
+            "{value}"
+        );
+        assert_ne!(
+            value["nodes"][0]["changelog"]["reason"], "no reason",
+            "{value}"
+        );
     }
 
     fn status_fake(version: &str) -> FakeHelper {

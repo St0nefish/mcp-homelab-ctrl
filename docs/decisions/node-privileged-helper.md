@@ -638,9 +638,12 @@ context, source }`, §12.2). It never re-stringifies it.
 - **Version skew is reconciled by the server.** At startup, after the policy reconcile,
   `hlctrl-mcp` (`Propagator::update_helpers`, `crates/hlctrl-mcp/src/propagate.rs`) compares
   each helper node's `helper_version` with its own build version
-  (`hlctrl_core::helper_update::plan`) and calls `helper.update` (§11.2) on each node that
-  is behind, the nodes concurrently. A node at or ahead of the server's version, or whose
-  version is not a strict `X.Y.Z`, is left alone. The steps are logged, audited
+  (`hlctrl_core::helper_update::update_node`, which plans with `plan`) and calls
+  `helper.update` (§11.2) on each node that is behind, the nodes concurrently. A node at or
+  ahead of the server's version, or whose version is not a strict `X.Y.Z`, is left alone. A
+  node whose policy has no `update` section (`unavailable`, feature `update`, reason
+  `not_configured`) has not opted in: its step is `skipped`, not failed, so the startup
+  report stays `ok`. Any other refusal fails the step. The steps are logged, audited
   (`helper/update`) and appended to the startup report `/healthz` serves. There is no update
   retry: a node not updated then (unreachable, or the update failed) is updated at the next
   server start or by hand with `hlctrl privileges --update`, and a failed `helper_update`
@@ -777,7 +780,7 @@ pattern in the policy is absolute, so none begins with either. The `fs` mapping 
 | `docker_state` | A profile with `docker_state: true` must also set `read_only: true`, may have no `devices` and not set `contains_secrets`, every `sources` entry must lie in docker's image or container state (`policy::is_docker_state_path`: the path has a `docker/system` pair of components, and every such pair is followed by `image` or `containers`), it may not be in `global_profiles`, and may be granted only to `project/service` keys; the load fails otherwise (`PolicyError::DockerState`). What it admits is §10.3's docker-state exception |
 | `BindClass` | One of the compiled-in class names `gpu`, `host-metrics`, `host-logs` (`policy::classes`, contents in §10.3); any other name fails the load (`PolicyError::UnknownClass`). Duplicates are ignored |
 | `write_proxies` entry | A grant key. Names the `project/service` (or every service of a `project`) whose vetted socket proxy may forward writes (§10.3) |
-| `update` | Optional; absent, `helper.update` is `unavailable` (feature `update`). Unknown members are refused. It is not part of `meta.policy_get`. The section is required on NixOS as well: it is the node's opt-in to remote updates, though NixOS uses neither member |
+| `update` | Optional; absent, `helper.update` is `unavailable` (feature `update`, reason `not_configured`). Unknown members are refused. It is not part of `meta.policy_get`. The section is required on NixOS as well: it is the node's opt-in to remote updates, though NixOS uses neither member |
 | `update.registry_url` | `https://` followed by a host of `[A-Za-z0-9.-]` (no leading or trailing `-` or `.`, no `..`), an optional numeric port of at most five digits and an optional path of non-empty components, none `.`, `..` or containing `:`; only `[A-Za-z0-9._~/:-]` anywhere, so no userinfo, query, fragment or escape; at most 512 bytes; no trailing `/` (`check_registry_url`, `crates/hlctrl-priv/src/policy/mod.rs`). The load fails otherwise (`PolicyError::Update`, field `registry_url`) |
 | `update.public_key` | Standard base64 of exactly 32 bytes, a raw Ed25519 public key (not PEM or DER); the load fails otherwise (`PolicyError::Update`, field `public_key`). A value that is 32 bytes but not a valid Ed25519 point loads and fails at the update (`validation_failed`, reason `public_key`). The key every release must be signed with (§11.2) |
 | `update.channel` | `release`, the default and the only value: the released `hlctrl-priv/<version>` packages (`UpdateChannel`, `crates/hlctrl-priv/src/policy/schema.rs`) |
@@ -2221,7 +2224,7 @@ in the policy-dependent runtime, so a broken policy makes them unavailable like 
 
 | op | params | result | locks | stream | ctrl caller | argv | safety |
 |---|---|---|---|---|---|---|---|
-| `helper.update` | `{version}`: a `HelperVersion`, strict numeric `X.Y.Z` (three decimal components of 1 to 9 digits, no leading zero, no pre-release or build suffix; anything else is `schema`). Nothing else comes from the request: the registry, package, file name, key and binary path are the node's | `{platform, action, from, to}`: `platform` is `debian` or `nixos`; `action` is `installed` (Debian: verified and swapped), `started` (NixOS: the upgrade unit was started) or `unchanged`; `from` is the serving helper's version, `to` the requested one. `before`/`after` (§7.8) do not apply | Debian: a non-blocking exclusive `flock` on the binary's directory (`locked`, reason `helper_update`, when another update holds it). No `LockKey` | - | `PrivClient::update` (`crates/hlctrl-core/src/priv_client.rs`), through `update_node` (`crates/hlctrl-core/src/helper_update.rs`) for `hlctrl privileges --update`, `homelab_helper_update`, and the server's startup reconcile (§4.6) | see below | Mutating. Refused, with the installed binary untouched: no `update` section (`unavailable`, feature `update`); a request older than the serving helper (`validation_failed`, reason `downgrade`, with `installed` and `requested`); on Debian a host that is not `x86_64` (`unavailable`, feature `update`, `arch`). A request equal to the serving helper's version is `unchanged` and does nothing (checked before the platform) |
+| `helper.update` | `{version}`: a `HelperVersion`, strict numeric `X.Y.Z` (three decimal components of 1 to 9 digits, no leading zero, no pre-release or build suffix; anything else is `schema`). Nothing else comes from the request: the registry, package, file name, key and binary path are the node's | `{platform, action, from, to}`: `platform` is `debian` or `nixos`; `action` is `installed` (Debian: verified and swapped), `started` (NixOS: the upgrade unit was started) or `unchanged`; `from` is the serving helper's version, `to` the requested one. `before`/`after` (§7.8) do not apply | Debian: a non-blocking exclusive `flock` on the binary's directory (`locked`, reason `helper_update`, when another update holds it). No `LockKey` | - | `PrivClient::update` (`crates/hlctrl-core/src/priv_client.rs`), through `update_node` (`crates/hlctrl-core/src/helper_update.rs`) for `hlctrl privileges --update`, `homelab_helper_update`, and the server's startup reconcile (§4.6) | see below | Mutating. Refused, with the installed binary untouched: no `update` section (`unavailable`, feature `update`, reason `not_configured`); a request older than the serving helper (`validation_failed`, reason `downgrade`, with `installed` and `requested`); on Debian a host that is not `x86_64` (`unavailable`, feature `update`, `arch`). A request equal to the serving helper's version is `unchanged` and does nothing (checked before the platform) |
 | `helper.update_status` | none | `{platform, state, installed_version, detail}`: `state` is `idle`, `running` or `failed`; `installed_version` is the serving helper's; `detail` is `null` on Debian and, on NixOS, the unit's `ActiveState`, `SubState` and `Result` | - | - | `PrivClient::update_status`, through `helper_status` (`crates/hlctrl-core/src/node_ops.rs`) for `homelab_helper_status` and the poll of a started update | Debian: none, the state is always `idle`. NixOS: `systemctl show nixos-upgrade.service` for `ActiveState`, `SubState` and `Result` | Read-only. Works without an `update` section |
 
 **`helper.update` on Debian** (`install`, `crates/hlctrl-priv/src/ops/update.rs`), in order:
@@ -2283,18 +2286,28 @@ registry. The release workflow signs with the private half (§13.3).
 (`Program::StagedHelper`, no compiled-in candidate: only a file the op staged, through the
 same ownership checks) are built with `exec::Cmd` like every other child (§6.5).
 
-**The controller waits for a started update** (`update_node`). `unchanged` is final.
-`installed` is confirmed with a fresh `meta.hello`: an error is the update's failure, and a
-version other than the target is `command_failed`, reason `post_install_version` (the
-message names `<binary>.prev` for a manual rollback). For `started` it polls every 5 s: `meta.hello` fetched fresh (not the cached one)
-reporting the target version is done; `helper.update_status` reporting `failed` ends it as
-a `command_failed` error (reason `unit_state`) carrying the status detail; `idle` with the
-fresh hello still not at the target on two consecutive polls ends it as `command_failed`,
-reason `not_upgraded` (the upgrade unit finished but the helper is still at the version seen;
-the node's config must pin the target release); a lost transport,
-`busy` or a helper not listening is retried, since a switch restarts the helper; any other
-error ends it. The wait ends after 20 minutes (`hlctrl privileges --update`, the startup
-reconcile) or 10 minutes (`homelab_helper_update`) as `timeout`.
+**The controller plans, then waits for a started update** (`update_node`, the one function
+behind `hlctrl privileges --update`, `homelab_helper_update` and the startup reconcile). It
+first fetches `meta.hello` fresh and compares the helper's version with the target: only a
+helper behind it is sent `helper.update`; one at it is `unchanged`, one newer `ahead`, and
+one whose version is not `X.Y.Z` `unparseable_version`, none of them contacted further.
+`unchanged` from the helper is final. `installed` is confirmed with a fresh `meta.hello`:
+the target version is `updated`; an error, or another version (`command_failed`, reason
+`post_install_version`), is `unverified`, since the binary is already swapped: the outcome
+carries the error and a rollback hint (move `<binary>.prev` over the binary), is logged in
+the changelog like a completed update, and fails the CLI and the startup step. For
+`started` it polls every 5 s. Until `meta.hello` (fetched fresh, not the cached one)
+reports the target, `helper.update_status` reporting `failed` ends it as a `command_failed`
+error (reason `unit_state`) carrying the status detail, and `idle` with the hello still not
+at the target on two consecutive polls ends it as `command_failed`, reason `not_upgraded`
+(the upgrade unit finished but the helper is still at the version seen; the node's config
+must pin the target release). Once the hello reports the target, only
+`helper.update_status` is polled, until the unit is no longer `running`: `idle` is
+`updated`; `failed` (reason `unit_state`), or any other error of that call, is
+`unverified` with the rollback hint of activating the previous NixOS generation. A lost
+transport, `busy` or a helper not listening is retried, since a switch restarts the helper;
+any other error ends it. The wait ends after 20 minutes (`hlctrl privileges --update`, the
+startup reconcile) or 10 minutes (`homelab_helper_update`) as `timeout`.
 
 ### 11.3 `lock.*`
 
@@ -2758,24 +2771,33 @@ status. `--format` (grant rendering) is gone.
 
 ### 12.5 `hlctrl privileges --update`
 
-`hlctrl privileges --update [--version X.Y.Z] [--node <n>|--all-nodes]` runs `helper.update`
-(§11.2) on each enabled node with a helper, concurrently, to `--version` (default: this
-build's version). It conflicts with `--check`, and `--version` needs `--update`. A node
-marked `helper: false` is reported `skipped` and not contacted. Per node the result is what
-`NodeUpdate::to_json` carries (`homelab_helper_update`, `docs/TOOLS.md`): `status` `updated`,
-`unchanged`, `failed` (with the helper's own error envelope) or `timeout`. `-o json` prints
-`{user, target_version, nodes: [...]}`, each node also carrying `node` and `host`; the table
-is one line per node. The exit status is 1 when any node failed or timed out, and a skipped
-or unchanged node does not affect it. A started (NixOS) update is waited for up to 20
-minutes.
+`hlctrl privileges --update [--version X.Y.Z] [--reason R] [--node <n>|--all-nodes]` runs
+`node_ops::helper_update`, the function behind `homelab_helper_update`, on each enabled node
+with a helper, concurrently, to `--version` (default: this build's version): `update_node`
+(§11.2) plans first, so only a helper behind the version is sent `helper.update`. It
+conflicts with `--check`, and `--version` and `--reason` need `--update`. In a scan of every
+node a node marked `helper: false` is reported `skipped` and not contacted; named with
+`--node`, it is refused as the tool refuses it (`not_found`, `data.reason: no_helper`). Per
+node the result is what `NodeUpdate::to_json` carries (`homelab_helper_update`,
+`docs/TOOLS.md`): `status` `updated`, `unchanged`, `ahead`, `unparseable_version`,
+`unverified` (with the error envelope and a `rollback` hint), `failed` (with the helper's own
+error envelope) or `timeout`. After the updates, `--reason` writes the changelog entry the
+tool writes (`helper`/`update`, `NodeUpdate::changelog_subject`) for each node that is
+`updated`, `unverified` or `timeout`, one after another (`log_updates`); without it none is
+written. `-o json` prints `{user, target_version, nodes: [...]}`, each node also carrying
+`node`, `host` and, for a change, `changelog`; the table is one line per node. The exit
+status is 1 when any node is `failed`, `timeout`, `unverified` or `unparseable_version`; a
+skipped, unchanged or ahead node does not affect it. A started (NixOS) update is waited for
+up to 20 minutes.
 
 `hlctrl privileges --status [--node <n>|--all-nodes]` is the counterpart of
 `homelab_helper_status`: it calls the same `helper_status` (`meta.hello` fetched fresh, then
 `helper.update_status`, called only when the hello lists it) on each enabled node with a
 helper, concurrently. A helper that predates `helper.update_status` still reports its version
 and plan, with `state` and `detail` `null` (shown as `-` in the table). It conflicts with
-`--check`, `--update` and `--version`. A node marked `helper: false` is reported `skipped`
-and not contacted; an unknown node is `unknown_node`. The table has one row per node (node,
+`--check`, `--update` and `--version`. In a scan of every node a node marked `helper: false`
+is reported `skipped` and not contacted; named with `--node` it is refused (`not_found`,
+`no_helper`); an unknown node is `unknown_node`. The table has one row per node (node,
 helper version, client version, plan, platform, state, detail); `-o json` prints
 `{user, nodes: [...]}`, each node carrying the tool's fields (`helper_version`,
 `client_version`, `plan`, `platform`, `state`, `detail`) plus `node` and `host`, or a failed

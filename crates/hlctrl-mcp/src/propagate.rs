@@ -56,7 +56,8 @@
 //!
 //! After that reconcile, [`Propagator::update_helpers`] brings each helper
 //! node whose helper is older than this server's version up to it
-//! (`helper_update` steps, appended to the same startup report). There is no
+//! (`helper_update` steps, appended to the same startup report). A node whose
+//! policy has no `update` section has not opted in and is skipped. There is no
 //! update retry: a node not updated then (unreachable, or the update failed)
 //! stays as it is until the next server start or `hlctrl privileges
 //! --update`, and a failed update step never enters the retry set.
@@ -90,7 +91,7 @@ use crate::audit::{
     STATE_PULL_TOOL,
 };
 use crate::policy::{SERVER_CONFIG_PATH, SharedPolicy};
-use hlctrl_core::helper_update::{NodeUpdate, Plan, UpdateOpts, plan, update_node};
+use hlctrl_core::helper_update::{NodeUpdate, UpdateOpts, update_node};
 use hlctrl_core::priv_client::proto::ops::HelperVersion;
 
 /// The delivery an [`ApplyReport`] of the startup reconcile carries.
@@ -499,8 +500,9 @@ impl Propagator {
     /// The update run at startup, after [`reconcile`](Self::reconcile): every
     /// helper node whose helper is older than this server's version is
     /// updated to it (`helper.update`; a started NixOS upgrade is polled
-    /// until the helper reports the version). A helper at or past the
-    /// version is left alone, as is one whose version is not `X.Y.Z`. One
+    /// until the helper reports the version and the unit has finished). A
+    /// helper at or past the version is left alone, as is one whose version
+    /// is not `X.Y.Z` and one whose policy has no `update` section. One
     /// `helper_update` step per node, run concurrently, so one slow node
     /// does not hold up the others.
     ///
@@ -1083,52 +1085,68 @@ async fn check_one(t: NodeTarget, expected: &str) -> StepReport {
 }
 
 /// Bring one node's helper to `target` if it is behind: a `helper_update`
-/// step. No lock is held; a started NixOS upgrade is polled by
-/// [`update_node`] until the helper reports the version.
+/// step. No lock is held; [`update_node`] plans (a helper at or past the
+/// target is not sent the update) and polls a started NixOS upgrade until it
+/// has finished.
+///
+/// A node whose policy has no `update` section (`unavailable`, feature
+/// `update`, reason `not_configured`) has not opted in to remote updates:
+/// it is skipped, with a detail and no error, so the startup report of a
+/// fleet that has not opted in stays `ok`. Every other failure fails the
+/// step.
 async fn update_one(t: NodeTarget, target: &HelperVersion, opts: &UpdateOpts) -> StepReport {
     let host = t.host.as_str();
-    let hello = match t.client.fresh_hello().await {
-        Ok(h) => h,
-        Err(e) => return update_failure(host, &e),
+    let skipped = |detail: String| {
+        let mut s = StepReport::new("helper_update", Some(host), Outcome::Skipped);
+        s.detail = Some(detail);
+        s
     };
-    let version = hello.hello.helper_version.as_str();
-    match plan(version, target) {
-        Plan::Current | Plan::Ahead => {
-            let mut s = StepReport::new("helper_update", Some(host), Outcome::Skipped);
-            s.detail = Some(format!("{host}: helper {version}, target {target}"));
+    match update_node(&t.client, target, opts).await {
+        NodeUpdate::Updated { from, to, .. } => {
+            let mut s = StepReport::new("helper_update", Some(host), Outcome::Ok);
+            s.detail = Some(format!("{host}: helper {from} -> {to}"));
             s
         }
-        Plan::Unparseable => StepReport::new("helper_update", Some(host), Outcome::Skipped)
-            .because(
+        NodeUpdate::Unchanged { version } | NodeUpdate::Ahead { version } => {
+            skipped(format!("{host}: helper {version}, target {target}"))
+        }
+        NodeUpdate::Unparseable { version } => {
+            StepReport::new("helper_update", Some(host), Outcome::Skipped).because(
                 "unparseable_version",
                 format!("{host}: helper version {version:?} is not X.Y.Z; not updated"),
+            )
+        }
+        NodeUpdate::Failed { error } if not_opted_in(&error) => skipped(format!(
+            "{host}: the node's policy has no update section; not updated"
+        )),
+        NodeUpdate::Failed { error } => update_failure(host, &error),
+        NodeUpdate::Unverified {
+            from, to, error, ..
+        } => StepReport::new("helper_update", Some(host), Outcome::Failed).because(
+            "unverified",
+            format!("{host}: helper {from} -> {to} installed but not verified: {error}"),
+        ),
+        NodeUpdate::Timeout {
+            state,
+            helper_version,
+            detail,
+        } => StepReport::new("helper_update", Some(host), Outcome::Failed).because(
+            "timeout",
+            format!(
+                "{host}: helper {}, update state {state:?}{}",
+                helper_version.as_deref().unwrap_or("unknown"),
+                detail.map(|d| format!(" ({d})")).unwrap_or_default(),
             ),
-        Plan::Behind => match update_node(&t.client, target, opts).await {
-            NodeUpdate::Updated { from, to, .. } => {
-                let mut s = StepReport::new("helper_update", Some(host), Outcome::Ok);
-                s.detail = Some(format!("{host}: helper {from} -> {to}"));
-                s
-            }
-            NodeUpdate::Unchanged { version } => {
-                let mut s = StepReport::new("helper_update", Some(host), Outcome::Skipped);
-                s.detail = Some(format!("{host}: helper already {version}"));
-                s
-            }
-            NodeUpdate::Failed { error } => update_failure(host, &error),
-            NodeUpdate::Timeout {
-                state,
-                helper_version,
-                detail,
-            } => StepReport::new("helper_update", Some(host), Outcome::Failed).because(
-                "timeout",
-                format!(
-                    "{host}: helper still {}, update state {state:?}{}",
-                    helper_version.as_deref().unwrap_or("unknown"),
-                    detail.map(|d| format!(" ({d})")).unwrap_or_default(),
-                ),
-            ),
-        },
+        ),
     }
+}
+
+/// The helper's refusal of a node whose policy has no `update` section.
+fn not_opted_in(e: &HlError) -> bool {
+    matches!(e, HlError::Helper { error, .. }
+        if error.kind == hlctrl_priv::proto::ErrorKind::Unavailable
+            && error.data_str("feature") == Some("update")
+            && error.data_str("reason") == Some("not_configured"))
 }
 
 /// The `helper_update` step for a failed call. A helper's own error is

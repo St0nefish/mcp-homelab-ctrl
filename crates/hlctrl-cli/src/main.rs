@@ -275,9 +275,13 @@ enum Cmd {
     /// (default: this build's version): the helper downloads and verifies the
     /// signed release (Debian), or starts the node's NixOS upgrade and this
     /// command waits until the helper reports the version, the upgrade
-    /// fails, or 20 minutes pass. A node whose policy has no `update` section
-    /// reports `unavailable`. The exit status is 1 when any node failed or
-    /// timed out.
+    /// fails, or 20 minutes pass. A helper already at the version
+    /// (`unchanged`), newer (`ahead`) or with a version that is not `X.Y.Z`
+    /// (`unparseable_version`) is not sent the update. A node whose policy
+    /// has no `update` section reports `unavailable`; a `--node` marked
+    /// `helper: false` is refused (`not_found`). `--reason` writes the
+    /// changelog entry of each node changed. The exit status is 1 when any
+    /// node failed, timed out, was left `unverified` or `unparseable_version`.
     Privileges {
         /// Check that each helper answers (exactly one of `--check`,
         /// `--update` and `--status` is required).
@@ -298,6 +302,11 @@ enum Cmd {
         /// this build's version).
         #[arg(long, conflicts_with_all = ["check", "status"], value_name = "X.Y.Z")]
         version: Option<String>,
+        /// With `--update`: why; recorded in the changelog for each node the
+        /// update changed (the entry `homelab_helper_update` writes). Without
+        /// it no entry is written.
+        #[arg(long, conflicts_with_all = ["check", "status"])]
+        reason: Option<String>,
         /// Act on only this enabled node.
         #[arg(long, conflicts_with = "all_nodes")]
         node: Option<String>,
@@ -774,10 +783,11 @@ async fn main() -> Result<()> {
             update: true,
             version,
             node,
+            reason,
             ..
         } => {
             let target = hlctrl_core::helper_update::parse_target(version.as_deref())?;
-            let reports = privileges::update_nodes(
+            let mut reports = privileges::update_nodes(
                 &runner,
                 &inv,
                 &cfg.deploy_user,
@@ -786,6 +796,7 @@ async fn main() -> Result<()> {
                 &hlctrl_core::helper_update::UpdateOpts::default(),
             )
             .await?;
+            privileges::log_updates(&cfg, &target, reason.as_deref(), &mut reports).await;
             if !reports.iter().any(privileges::UpdateReport::attempted) {
                 eprintln!("privileges --update: no enabled node with a helper to update");
             }
@@ -794,7 +805,17 @@ async fn main() -> Result<()> {
                     let value = privileges::update_json(&cfg.deploy_user, &target, &reports);
                     println!("{}", serde_json::to_string_pretty(&value)?);
                 }
-                OutputFormat::Table => print!("{}", privileges::render_update_table(&reports)),
+                OutputFormat::Table => {
+                    print!("{}", privileges::render_update_table(&reports));
+                    for r in &reports {
+                        if let Some(error) = r.changelog.as_ref().and_then(|c| c.get("error")) {
+                            eprintln!(
+                                "warning: changelog entry for {} not written: {error}",
+                                r.node
+                            );
+                        }
+                    }
+                }
             }
             if reports.iter().any(privileges::UpdateReport::failed) {
                 process::exit(1);
