@@ -3704,10 +3704,18 @@ impl HomelabServer {
 /// Whether `tool` takes a `changelog` argument: its input schema, derived
 /// from its parameter struct, declares the property. The schema is the one
 /// source, so a tool gaining or losing the field needs no list kept beside it.
+/// Fails closed: the schema is searched at any depth (flattened, `allOf` and
+/// `$ref`-ed parameter structs nest the property), and a tool that did not
+/// resolve is treated as declaring it.
 fn declares_changelog(tool: Option<&rmcp::model::Tool>) -> bool {
-    tool.and_then(|t| t.input_schema.get("properties"))
-        .and_then(Value::as_object)
-        .is_some_and(|p| p.contains_key("changelog"))
+    fn mentions(v: &Value) -> bool {
+        match v {
+            Value::Object(m) => m.contains_key("changelog") || m.values().any(mentions),
+            Value::Array(a) => a.iter().any(mentions),
+            _ => false,
+        }
+    }
+    tool.is_none_or(|t| t.input_schema.values().any(mentions))
 }
 
 /// The refusal of a grant principal's call carrying `changelog: false` to
@@ -14463,7 +14471,8 @@ nodes:
                 grant_changelog_opt_out(&g, router.get("homelab_status"), off.as_object())
                     .is_none()
             );
-            assert!(grant_changelog_opt_out(&g, None, off.as_object()).is_none());
+            // A tool that did not resolve fails closed: the opt-out is refused.
+            assert!(grant_changelog_opt_out(&g, None, off.as_object()).is_some());
             // Exactly the tools whose parameters carry the field declare it.
             let declaring: Vec<String> = router
                 .list_all()
