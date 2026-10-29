@@ -62,7 +62,7 @@ Break-glass and the accepted residual risk are in `DESIGN.md` §6.1.
   its `sub` and its scopes (the union of the `SCOPE_CLAIMS` claims) in the
   request's extensions, where an MCP tool call can read them. A static-token
   caller is an operator principal with no subject and no scope, so it satisfies
-  no per-tool scope requirement (the one there is, `hlctrl:admin`, is §6).
+  no per-tool scope requirement (the one there is, `hlctrl:grants`, is §6).
   OAuth applies to `/mcp` only: `/mcp/grant` and the sandbox-sidecar
   endpoints beneath it (`/mcp/grant/sandbox-agent/liveness`,
   `/mcp/grant/sandbox-agent/log`)
@@ -143,7 +143,7 @@ pre-registered client avoids this.
 - **Traefik forward-auth** (#52): whether any forward-auth layer remains in front
   of the server once it validates tokens itself.
 
-## 6. Per-tool restriction and `hlctrl:admin`
+## 6. Per-tool restriction and `hlctrl:grants`
 
 Per-tool restriction is by principal, with one OAuth scope. An operator token
 (any valid OAuth access token, or the static token) is full access to every
@@ -156,19 +156,23 @@ operations its spec lists and, per call, to the resolved targets its rules
 cover (`DESIGN.md` §6.1, TOOLS.md *Routes and principals*).
 
 The administration tools are listed and callable only by an operator whose
-OAuth access token carries the scope **`hlctrl:admin`** (in a `SCOPE_CLAIMS`
+OAuth access token carries the scope **`hlctrl:grants`** (in a `SCOPE_CLAIMS`
 claim, `scp` for Authelia). The static token carries no scope, so it can never
 mint, revoke or read grants or the audit log. The scope is checked by the
 server per tool, on top of the required scope; it is not itself a required
 scope, so a token without it is an ordinary operator token.
 
-**Required configuration** for anyone who administers grants:
+The scope is meant for the client that mints grants, not for a personal
+operator session: a session whose token lacks it keeps every other tool. No
+other scope (`hlctrl:admin` included) unlocks the administration tools.
 
-- The Authelia client (`mcp-hl-ctrl`) must list `hlctrl:admin` in its
+**Required configuration** for the client that administers grants:
+
+- The Authelia client (`mcp-hl-ctrl`) must list `hlctrl:grants` in its
   `scopes`, so Authelia will issue it.
-- The administering client must request it: add `hlctrl:admin` to the
+- The administering client, and only it, must request it: add `hlctrl:grants` to the
   `scopes` of its `oauth` block (§3), e.g. `"openid offline_access mcp:read
-  mcp:write hlctrl:admin"`. A client that does not request it never sees the
+  mcp:write hlctrl:grants"`. A client that does not request it never sees the
   administration tools.
 - Add it to `HOMELAB_MCP_OAUTH_SCOPES_SUPPORTED` so the RFC 9728 metadata
   advertises it.

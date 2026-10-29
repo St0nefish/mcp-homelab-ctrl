@@ -27,7 +27,7 @@
 //! target before acting.
 //!
 //! The administration tools (grants, the audit log; `admin.rs`) are served
-//! only to an operator whose OAuth token carries `hlctrl:admin`, and every
+//! only to an operator whose OAuth token carries `hlctrl:grants`, and every
 //! tool call is written to the audit log (`audit.rs`) when the state
 //! directory is configured.
 //!
@@ -3448,7 +3448,7 @@ impl HomelabServer {
         settle(self.report_status(p).await)
     }
 
-    // ---- administration (operator with hlctrl:admin only; see admin.rs) ----
+    // ---- administration (operator with hlctrl:grants only; see admin.rs) ----
 
     #[tool(
         name = "homelab_grant_create",
@@ -3458,7 +3458,7 @@ impl HomelabServer {
                        node, project, container and dataset it names must exist now. Give \
                        exactly one of ttl_minutes (1-10080) or no_expiry: true (the grant \
                        then lasts until it is revoked). Requires an operator OAuth token \
-                       with scope hlctrl:admin.",
+                       with scope hlctrl:grants.",
         meta = requires_user_interaction()
     )]
     async fn homelab_grant_create(
@@ -3472,7 +3472,7 @@ impl HomelabServer {
         name = "homelab_grant_list",
         description = "List grants, newest first: active ones, or all with include_inactive, \
                        each with its latest status report. Never returns token material. \
-                       Requires scope hlctrl:admin."
+                       Requires scope hlctrl:grants."
     )]
     async fn homelab_grant_list(
         &self,
@@ -3484,7 +3484,7 @@ impl HomelabServer {
     #[tool(
         name = "homelab_grant_show",
         description = "Show one grant by id, whatever its status, with its last 20 status \
-                       reports. Never returns token material. Requires scope hlctrl:admin."
+                       reports. Never returns token material. Requires scope hlctrl:grants."
     )]
     async fn homelab_grant_show(
         &self,
@@ -3496,7 +3496,7 @@ impl HomelabServer {
     #[tool(
         name = "homelab_grant_revoke",
         description = "Revoke a grant; its token stops working on the next request. Revoking \
-                       a revoked grant changes nothing. Requires scope hlctrl:admin.",
+                       a revoked grant changes nothing. Requires scope hlctrl:grants.",
         meta = requires_user_interaction()
     )]
     async fn homelab_grant_revoke(
@@ -3510,7 +3510,7 @@ impl HomelabServer {
         name = "homelab_grant_extend",
         description = "Move an active grant's expiry later by by_minutes (the new expiry at \
                        most 7 days from now). A grant without an expiry has none to move \
-                       (no_expiry). Requires scope hlctrl:admin.",
+                       (no_expiry). Requires scope hlctrl:grants.",
         meta = requires_user_interaction()
     )]
     async fn homelab_grant_extend(
@@ -3527,7 +3527,7 @@ impl HomelabServer {
                        from the grant's next request. Pass expected_spec_hash, the spec_hash \
                        homelab_grant_show returned: a grant whose spec has changed since is \
                        refused (spec_changed). The spec is validated and checked as for \
-                       homelab_grant_create. Requires scope hlctrl:admin.",
+                       homelab_grant_create. Requires scope hlctrl:grants.",
         meta = requires_user_interaction()
     )]
     async fn homelab_grant_update(
@@ -3542,7 +3542,7 @@ impl HomelabServer {
         description = "Read the audit log, newest first: one row per tool call (principal, \
                        tool, op, resolved target, allow/deny, reason) and per forge request \
                        a sandbox sidecar reported. Filters: principal, tool, since; paged by \
-                       before_id. Requires scope hlctrl:admin."
+                       before_id. Requires scope hlctrl:grants."
     )]
     async fn homelab_audit_list(
         &self,
@@ -3588,8 +3588,10 @@ fn advertise_approval(tool: &mut rmcp::model::Tool, principal: &Principal) {
 impl HomelabServer {
     /// Whether `principal` sees `tool` in its tool list and may call it,
     /// and if not, why. A tool that needs the state database needs the
-    /// state directory; an administration tool, an operator holding
-    /// [`principal::ADMIN_SCOPE`]; an infra-issue tool, the Gitea
+    /// state directory; a tool with a required scope ([`ops::ToolOps::scope`],
+    /// the administration tools' [`principal::GRANT_SCOPE`]), an operator
+    /// whose OAuth token carries it, which no grant, static token or
+    /// unauthenticated caller does; an infra-issue tool, the Gitea
     /// configuration; a grant-only tool, a grant. Otherwise an operator sees
     /// every tool, and a grant the tools whose ops one of its allow rules
     /// lists ([`ops::grant_sees`]).
@@ -3601,12 +3603,10 @@ impl HomelabServer {
         if entry.is_some_and(|e| e.needs_store) && self.store.is_none() {
             return Err("the state directory is not configured");
         }
-        if entry.is_some_and(|e| e.admin) {
-            return if principal.is_admin() {
-                Ok(())
-            } else {
-                Err("needs an operator holding scope hlctrl:admin")
-            };
+        if let Some(scope) = entry.and_then(|e| e.scope)
+            && !principal.has_scope(scope)
+        {
+            return Err(principal::scope_refusal(scope));
         }
         match principal {
             Principal::Operator { .. } if entry.is_some_and(|e| e.grant_only) => {
@@ -3962,7 +3962,8 @@ fn file_edit(
 /// Prefix of the OAuth resource-server variables, read by the
 /// `oauth-resource-server` crate's `env` loader as `<PREFIX><FIELD>` (and
 /// `<PREFIX><FIELD>_FILE`): `HOMELAB_MCP_OAUTH_ISSUER`, `_JWKS_URI`,
-/// `_AUDIENCE`, `_RESOURCE`, `_REQUIRED_SCOPE`, `_SCOPES_SUPPORTED`, and the
+/// `_AUDIENCE`, `_RESOURCE`, `_REQUIRED_SCOPE`, `_SCOPES_SUPPORTED`,
+/// `_ALLOWED_CLIENT_IDS` (the OAuth clients whose tokens are admitted), and the
 /// crate's other settings.
 const OAUTH_ENV_PREFIX: &str = "HOMELAB_MCP_OAUTH_";
 
@@ -4542,6 +4543,7 @@ async fn main() -> anyhow::Result<()> {
                 issuer = %resolved.issuer,
                 resource = %resolved.resource,
                 required_scopes = ?resolved.required_scopes,
+                allowed_client_ids = ?resolved.allowed_client_ids,
                 "OAuth resource-server validation enabled"
             );
             Some(validator)
@@ -6621,6 +6623,26 @@ mod tests {
         vars.push(("HOMELAB_MCP_OAUTH_REQUIRED_SCOPES", "homelab:a homelab:b"));
         let resolved = load_from(&vars, &[]).unwrap().unwrap();
         assert_eq!(resolved.required_scopes, ["homelab:a", "homelab:b"]);
+    }
+
+    #[test]
+    fn allowed_client_ids_load_whitespace_separated() {
+        let base = [
+            ("HOMELAB_MCP_OAUTH_ISSUER", ENV_ISSUER),
+            ("HOMELAB_MCP_OAUTH_AUDIENCE", "homelab-mcp-client"),
+            ("HOMELAB_MCP_OAUTH_RESOURCE", ENV_RESOURCE),
+        ];
+        // Unset: no client check.
+        let resolved = load_from(&base, &[]).unwrap().unwrap();
+        assert!(resolved.allowed_client_ids.is_empty());
+
+        let mut vars = base.to_vec();
+        vars.push((
+            "HOMELAB_MCP_OAUTH_ALLOWED_CLIENT_IDS",
+            "claude-code  devbox",
+        ));
+        let resolved = load_from(&vars, &[]).unwrap().unwrap();
+        assert_eq!(resolved.allowed_client_ids, ["claude-code", "devbox"]);
     }
 
     #[test]
@@ -13435,7 +13457,7 @@ nodes:
         }
 
         fn admin_tool_count() -> usize {
-            ops::TOOL_OPS.iter().filter(|e| e.admin).count()
+            ops::TOOL_OPS.iter().filter(|e| e.is_admin()).count()
         }
 
         /// The infra-issue tools, hidden by the test servers, which configure
@@ -13468,7 +13490,7 @@ nodes:
             let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
             let grant_path = principal::GRANT_PATH;
 
-            // The static token is an operator without hlctrl:admin: every
+            // The static token is an operator without hlctrl:grants: every
             // tool except the administration tools, the grant-only tools
             // (and the infra-issue tools, with no Gitea repository
             // configured).
@@ -13640,7 +13662,7 @@ nodes:
         /// A grant's `approval` map sets or clears the flag in the list
         /// served to that grant only; the operator keeps every default. The
         /// administration tools are listed only to an operator holding
-        /// `hlctrl:admin`, with their own defaults.
+        /// `hlctrl:grants`, with their own defaults.
         #[tokio::test]
         async fn approval_overrides_and_admin_scope_shape_the_tool_list() {
             let (_d, server, _h) = server_with(vec![compose_row("jellyfin", "jellyfin")]);
@@ -13685,12 +13707,24 @@ nodes:
             assert!(!flagged(&operator, "homelab_logs"));
             assert!(!tool_names(&operator).contains(&"homelab_grant_create".to_string()));
 
-            // An OAuth operator without the admin scope sees no admin tool;
-            // with it, all of them, with their defaults.
+            // An OAuth operator without the grant scope sees no admin tool,
+            // `hlctrl:admin` included; with it, all of them, with their
+            // defaults.
+            let admin_tools: Vec<&str> = ops::TOOL_OPS
+                .iter()
+                .filter(|e| e.is_admin())
+                .map(|e| e.tool)
+                .collect();
+            assert_eq!(admin_tools.len(), 7);
             let plain = oauth_token("user-1", "mcp:read mcp:write");
-            let listed = rpc(&srv.base, "/mcp", &plain, list.clone()).await;
-            assert!(!tool_names(&listed).contains(&"homelab_audit_list".to_string()));
-            let admin = oauth_token("admin-1", "mcp:read hlctrl:admin");
+            let legacy = oauth_token("user-2", "mcp:read mcp:write hlctrl:admin");
+            for (token, who) in [(&plain, "plain"), (&legacy, "hlctrl:admin")] {
+                let names = tool_names(&rpc(&srv.base, "/mcp", token, list.clone()).await);
+                for tool in &admin_tools {
+                    assert!(!names.iter().any(|n| n == tool), "{who} sees {tool}");
+                }
+            }
+            let admin = oauth_token("admin-1", "mcp:read hlctrl:grants");
             let listed = rpc(&srv.base, "/mcp", &admin, list).await;
             assert_eq!(
                 tool_names(&listed).len(),
@@ -13698,45 +13732,104 @@ nodes:
                     - infra_tool_count()
                     - grant_only_tool_count()
             );
+            let names = tool_names(&listed);
+            for tool in &admin_tools {
+                assert!(names.iter().any(|n| n == tool), "grant scope misses {tool}");
+            }
             assert!(flagged(&listed, "homelab_grant_create"));
             assert!(flagged(&listed, "homelab_grant_revoke"));
             assert!(flagged(&listed, "homelab_grant_extend"));
             assert!(!flagged(&listed, "homelab_grant_list"));
             assert!(!flagged(&listed, "homelab_audit_list"));
 
-            // Calling an admin tool without the scope: not there, and
-            // audited as refused.
-            let answer = rpc(
-                &srv.base,
-                "/mcp",
-                &plain,
-                call("homelab_audit_list", json!({})),
-            )
-            .await;
-            assert!(answer.get("error").is_some(), "{answer}");
-            let answer = rpc(
-                &srv.base,
-                "/mcp",
-                &admin,
-                call("homelab_audit_list", json!({"principal": "oauth:user-1"})),
-            )
-            .await;
-            let body = tool_body(&answer);
-            let entries = body["entries"].as_array().expect("entries");
-            assert_eq!(entries.len(), 1, "{body}");
-            assert_eq!(entries[0]["tool"], "homelab_audit_list");
-            assert_eq!(entries[0]["decision"], "deny");
-            assert_eq!(
-                entries[0]["reason"],
-                "needs an operator holding scope hlctrl:admin"
+            // Calling an admin tool without the grant scope, `hlctrl:admin`
+            // included: not there, and audited as refused.
+            for (token, sub) in [(&plain, "oauth:user-1"), (&legacy, "oauth:user-2")] {
+                let answer = rpc(
+                    &srv.base,
+                    "/mcp",
+                    token,
+                    call("homelab_audit_list", json!({})),
+                )
+                .await;
+                assert!(answer.get("error").is_some(), "{answer}");
+                let answer = rpc(
+                    &srv.base,
+                    "/mcp",
+                    token,
+                    call(
+                        "homelab_grant_create",
+                        json!({"label": "x", "spec": {"allow": []}, "ttl_minutes": 5}),
+                    ),
+                )
+                .await;
+                assert!(answer.get("error").is_some(), "{answer}");
+                let answer = rpc(
+                    &srv.base,
+                    "/mcp",
+                    &admin,
+                    call("homelab_audit_list", json!({"principal": sub})),
+                )
+                .await;
+                let body = tool_body(&answer);
+                let entries = body["entries"].as_array().expect("entries");
+                assert_eq!(entries.len(), 2, "{body}");
+                for entry in entries {
+                    assert_eq!(entry["decision"], "deny", "{body}");
+                    assert_eq!(
+                        entry["reason"], "needs an operator holding scope hlctrl:grants",
+                        "{body}"
+                    );
+                }
+            }
+        }
+
+        /// With `HOMELAB_MCP_OAUTH_ALLOWED_CLIENT_IDS` set, a valid token
+        /// from a listed client is admitted on `/mcp` and one from any other
+        /// client is refused before any tool runs.
+        #[tokio::test]
+        async fn allowed_client_ids_refuse_an_unlisted_oauth_client() {
+            let (_d, server, _h) = server_with(vec![]);
+            let f = GrantFixture::new().await;
+            let jwks = oauth_testing::spawn_jwks_server("200 OK", oauth_testing::jwks_body()).await;
+            let mut config = oauth_testing::resolved_config(&jwks.url);
+            config.allowed_client_ids = vec![oauth_testing::AUDIENCE.to_string()];
+            let (_probe, srv) = mcp_app(server, &f, test_auth(None, Some(config))).await;
+            let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
+
+            // `oauth_token` names the listed client in `azp`.
+            let listed = oauth_token("user-1", "mcp:read");
+            assert!(!tool_names(&rpc(&srv.base, "/mcp", &listed, list.clone()).await).is_empty());
+
+            let unlisted = oauth_testing::mint(
+                oauth_testing::KEY_A_PEM,
+                oauth_testing::KID_A,
+                &json!({
+                    "iss": oauth_testing::ISSUER,
+                    "aud": oauth_testing::AUDIENCE,
+                    "azp": "some-other-client",
+                    "sub": "user-1",
+                    "exp": oauth_testing::now() + 3600,
+                    "scope": "mcp:read hlctrl:grants",
+                }),
             );
+            let resp = reqwest::Client::new()
+                .post(format!("{}/mcp", srv.base))
+                .header("Authorization", format!("Bearer {unlisted}"))
+                .header("Accept", "application/json, text/event-stream")
+                .header("Content-Type", "application/json")
+                .body(list.to_string())
+                .send()
+                .await
+                .expect("POST");
+            assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
         }
 
         fn admin() -> Principal {
             Principal::Operator {
                 credential: principal::OperatorCredential::OAuth,
                 sub: Some("admin-1".into()),
-                scopes: vec!["mcp:read".into(), principal::ADMIN_SCOPE.into()],
+                scopes: vec!["mcp:read".into(), principal::GRANT_SCOPE.into()],
             }
         }
 
@@ -15817,7 +15910,7 @@ nodes:
         /// Through the MCP service: an update widens what the same grant
         /// token sees and may call, from its next request; the hash it was
         /// made against is then stale; the audit row carries both specs; an
-        /// operator without `hlctrl:admin` neither sees nor can call the tool.
+        /// operator without `hlctrl:grants` neither sees nor can call the tool.
         #[tokio::test]
         async fn grant_update_widens_the_same_token_on_its_next_request() {
             let (_d, server, _h) = server_with(vec![compose_row("jellyfin", "jellyfin")]);
@@ -15834,7 +15927,7 @@ nodes:
             let auth = test_auth(Some(TOKEN), Some(oauth_testing::resolved_config(&jwks.url)));
             let (_probe, srv) = mcp_app(server, &f, auth).await;
             let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
-            let admin_token = oauth_token("admin-1", "mcp:read hlctrl:admin");
+            let admin_token = oauth_token("admin-1", "mcp:read hlctrl:grants");
             let plain = oauth_token("user-1", "mcp:read mcp:write");
             let grant_path = principal::GRANT_PATH;
 

@@ -40,7 +40,8 @@
 //! An ungrantable op is reserved to operator principals: secret writes, and
 //! (as `grants.rs` also refuses whole categories) the administration of
 //! grants and the audit log. An administration tool is further reserved to an
-//! operator holding the `hlctrl:admin` scope. The other way round, a
+//! operator holding the `hlctrl:grants` OAuth scope ([`ToolOps::scope`]).
+//! The other way round, a
 //! grant-only tool (`homelab_report_status`, about the calling grant itself)
 //! is served to grant principals only. [`TOOL_OPS`] is the one place a tool
 //! is assigned its ops; the tests hold it to the registered tool list and to
@@ -74,10 +75,13 @@ pub struct ToolOps {
     /// Whether a grant may carry these ops. `false` reserves the tool to
     /// operator principals.
     pub grantable: bool,
-    /// An administration tool (grants, the audit log): served only to an
-    /// operator holding [`crate::principal::ADMIN_SCOPE`], and only when the
-    /// state directory is configured. Never grantable.
-    pub admin: bool,
+    /// The OAuth scope a caller must hold to see and call the tool, if any:
+    /// only an operator whose OAuth access token carries it qualifies (never
+    /// a grant, the static token or an unauthenticated caller). The
+    /// administration tools (grants, the audit log) require
+    /// [`crate::principal::GRANT_SCOPE`]; they also need the state directory
+    /// and are never grantable.
+    pub scope: Option<&'static str>,
     /// An infrastructure-issue tool: served only when the Gitea instance,
     /// token and repository are configured (`infra_issue.rs`).
     pub infra_issue: bool,
@@ -92,6 +96,15 @@ pub struct ToolOps {
     pub node_rule: bool,
 }
 
+#[cfg(test)]
+impl ToolOps {
+    /// An administration tool: one that requires
+    /// [`crate::principal::GRANT_SCOPE`].
+    pub fn is_admin(&self) -> bool {
+        self.scope == Some(crate::principal::GRANT_SCOPE)
+    }
+}
+
 const fn entry(
     tool: &'static str,
     ops: &'static [&'static str],
@@ -104,7 +117,7 @@ const fn entry(
         target,
         also: None,
         grantable,
-        admin: false,
+        scope: None,
         infra_issue: false,
         grant_only: false,
         needs_store: false,
@@ -119,7 +132,7 @@ const fn admin(tool: &'static str, ops: &'static [&'static str]) -> ToolOps {
         target: TargetKind::Global,
         also: None,
         grantable: false,
-        admin: true,
+        scope: Some(crate::principal::GRANT_SCOPE),
         infra_issue: false,
         grant_only: false,
         needs_store: true,
@@ -134,7 +147,7 @@ const fn infra(tool: &'static str, ops: &'static [&'static str]) -> ToolOps {
         target: TargetKind::Global,
         also: None,
         grantable: true,
-        admin: false,
+        scope: None,
         infra_issue: true,
         grant_only: false,
         needs_store: false,
@@ -150,7 +163,7 @@ const fn own_grant(tool: &'static str, ops: &'static [&'static str]) -> ToolOps 
         target: TargetKind::Global,
         also: None,
         grantable: true,
-        admin: false,
+        scope: None,
         infra_issue: false,
         grant_only: true,
         needs_store: true,
@@ -302,7 +315,7 @@ pub const TOOL_OPS: &[ToolOps] = &[
     infra("homelab_infra_issue_search", &["issue.infra_search"]),
     // The calling grant's own status report: grant principals only.
     own_grant("homelab_report_status", &[crate::grant_report::REPORT_OP]),
-    // Administration: operator principals with the admin scope only.
+    // Administration: operator principals holding the grant scope only.
     admin("homelab_grant_create", &["grant.create"]),
     admin("homelab_grant_list", &["grant.list"]),
     admin("homelab_grant_show", &["grant.show"]),
@@ -457,7 +470,7 @@ mod tests {
         assert_eq!(r.ops, ["compose.rm", "compose.rmi"]);
         assert!(r.grantable);
         assert!(!for_tool("homelab_secret_set").unwrap().grantable);
-        assert!(!for_tool("homelab_secret_set").unwrap().admin);
+        assert!(!for_tool("homelab_secret_set").unwrap().is_admin());
         assert!(for_tool("homelab_nope").is_none());
     }
 
@@ -551,7 +564,7 @@ mod tests {
         let e = for_tool("homelab_docker_exec").expect("entry");
         assert_eq!(e.target, TargetKind::Container);
         assert_eq!(e.also, Some(TargetKind::Project));
-        assert!(e.grantable && !e.admin && !e.node_rule);
+        assert!(e.grantable && !e.is_admin() && !e.node_rule);
     }
 
     /// `homelab_docker_exec` is the one tool a node rule may not carry.
@@ -593,8 +606,8 @@ mod tests {
                 .ops
                 .iter()
                 .any(|op| op.starts_with("grant.") || op.starts_with("audit."));
-            assert_eq!(e.admin, admin_ops, "{}", e.tool);
-            if e.admin {
+            assert_eq!(e.is_admin(), admin_ops, "{}", e.tool);
+            if e.is_admin() {
                 assert!(!e.grantable, "{} is an admin tool", e.tool);
             }
         }
@@ -605,6 +618,30 @@ mod tests {
         assert!(!grant_sees("homelab_grant_list", &spec));
     }
 
+    /// The grant-minting and audit tools, exactly, require the grant scope,
+    /// and no tool requires any other scope.
+    #[test]
+    fn exactly_the_admin_tools_require_the_grant_scope() {
+        let scoped: Vec<(&str, &str)> = TOOL_OPS
+            .iter()
+            .filter_map(|e| e.scope.map(|s| (e.tool, s)))
+            .collect();
+        let grant_scope = crate::principal::GRANT_SCOPE;
+        assert_eq!(grant_scope, "hlctrl:grants");
+        assert_eq!(
+            scoped,
+            [
+                ("homelab_grant_create", grant_scope),
+                ("homelab_grant_list", grant_scope),
+                ("homelab_grant_show", grant_scope),
+                ("homelab_grant_revoke", grant_scope),
+                ("homelab_grant_extend", grant_scope),
+                ("homelab_grant_update", grant_scope),
+                ("homelab_audit_list", grant_scope),
+            ]
+        );
+    }
+
     /// The infra-issue tools are exactly the `issue.*` ops, global and
     /// grantable, and a grant sees each by its own op only.
     #[test]
@@ -613,7 +650,7 @@ mod tests {
             let issue_ops = e.ops.iter().any(|op| op.starts_with("issue."));
             assert_eq!(e.infra_issue, issue_ops, "{}", e.tool);
             if e.infra_issue {
-                assert!(e.grantable && !e.admin, "{}", e.tool);
+                assert!(e.grantable && !e.is_admin(), "{}", e.tool);
                 assert_eq!(e.target, TargetKind::Global, "{}", e.tool);
             }
         }
@@ -637,10 +674,10 @@ mod tests {
         assert_eq!(grant_only, ["homelab_report_status"]);
         for e in TOOL_OPS {
             if e.grant_only {
-                assert!(e.grantable && !e.admin && e.needs_store, "{}", e.tool);
+                assert!(e.grantable && !e.is_admin() && e.needs_store, "{}", e.tool);
                 assert_eq!(e.target, TargetKind::Global, "{}", e.tool);
             }
-            if e.admin {
+            if e.is_admin() {
                 assert!(e.needs_store, "{}", e.tool);
             }
         }

@@ -43,9 +43,20 @@ use crate::grants::{Grant, GrantError, GrantStore, TOKEN_PREFIX};
 pub const GRANT_PATH: &str = "/mcp/grant";
 
 /// The OAuth scope that admits an operator to the administration tools
-/// (grants, the audit log). Only an OAuth access token carries scopes, so
-/// the static token and the unauthenticated mode never hold it.
-pub const ADMIN_SCOPE: &str = "hlctrl:admin";
+/// (minting and managing grants, the audit log). Only an OAuth access token
+/// carries scopes, so the static token and the unauthenticated mode never
+/// hold it, and a grant principal has no scopes at all. It is issued to the
+/// clients meant to mint grants, not to a personal operator session.
+pub const GRANT_SCOPE: &str = "hlctrl:grants";
+
+/// The reason `tools/list` and `tools/call` give, and the audit row records,
+/// when a caller lacks the OAuth scope a tool requires (`ops::ToolOps::scope`).
+pub fn scope_refusal(scope: &str) -> &'static str {
+    match scope {
+        GRANT_SCOPE => "needs an operator holding scope hlctrl:grants",
+        _ => "needs an operator holding the OAuth scope this tool requires",
+    }
+}
 
 /// How an operator principal authenticated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,11 +96,11 @@ impl Principal {
         }
     }
 
-    /// Whether this caller may use the administration tools: an operator
-    /// whose OAuth access token carries [`ADMIN_SCOPE`].
-    pub fn is_admin(&self) -> bool {
+    /// Whether this caller holds the OAuth scope `scope`: an operator whose
+    /// OAuth access token carries it. A grant principal holds no scope.
+    pub fn has_scope(&self, scope: &str) -> bool {
         match self {
-            Principal::Operator { scopes, .. } => scopes.iter().any(|s| s == ADMIN_SCOPE),
+            Principal::Operator { scopes, .. } => scopes.iter().any(|s| s == scope),
             Principal::Grant(_) => false,
         }
     }

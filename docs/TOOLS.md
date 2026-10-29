@@ -67,7 +67,7 @@ prompts to operators (§Prompts).
     flag, and is served to grant principals only (§Grant status report).
   - **admin** — the grant and audit tools (§Administration tools). Listed
     and callable only on `/mcp` by an operator whose OAuth access token
-    carries the scope `hlctrl:admin`, and only when `HOMELAB_MCP_STATE_DIR`
+    carries the scope `hlctrl:grants`, and only when `HOMELAB_MCP_STATE_DIR`
     is set. The static token and the unauthenticated mode carry no scope, so
     they can never use them. Never grantable.
 - **Server instructions:** `initialize` carries a short orientation: a service
@@ -1587,7 +1587,7 @@ gets "tool not found" calling it. Not flagged
 
 Grants and the audit log (`crates/hlctrl-mcp/src/admin.rs`). Each is listed
 and callable only on `/mcp`, by an operator whose OAuth access token carries
-`hlctrl:admin`, with `HOMELAB_MCP_STATE_DIR` set (§Conventions, *admin*). Any
+`hlctrl:grants`, with `HOMELAB_MCP_STATE_DIR` set (§Conventions, *admin*). Any
 other caller gets "tool not found", and each handler checks the scope again
 (`denied`). No tool returns token material except `homelab_grant_create`,
 once. A grant, as every tool shows it:
@@ -3190,11 +3190,11 @@ Each admitted request carries its **principal**:
 
 A static-token or unauthenticated operator holds no scope, so it satisfies no
 per-tool scope requirement; only an OAuth access token carrying a scope does.
-The one per-tool scope is `hlctrl:admin`, which the administration tools
+The one per-tool scope is `hlctrl:grants`, which the administration tools
 require (§Administration tools).
 
 **Grant enforcement.** An operator principal sees and calls every tool except
-the administration tools, which need `hlctrl:admin`, and
+the administration tools, which need `hlctrl:grants`, and
 `homelab_report_status`, which only a grant can call. A grant's spec is a
 whitelist: what no rule names is neither allowed nor discoverable. It is
 enforced at the tool list (`tools/list`, `tools/call` in `ServerHandler` for
@@ -3206,7 +3206,7 @@ authorization (`crates/hlctrl-mcp/src/authz.rs`):
   (table below). `tools/call` of any other tool is refused as an unknown tool
   (JSON-RPC `invalid_params`, "tool not found") before anything resolves. The
   same answer is given to an operator calling an administration tool without
-  `hlctrl:admin`.
+  `hlctrl:grants`.
 - **By name first.** Before any node is asked, the call is checked against
   the names it gives: a node, a dataset or pool, a service is looked up only
   on the nodes some rule listing the operation names, a mountpoint must lie
@@ -3555,6 +3555,7 @@ Gitea access tokens; DESIGN.md §11).
 | `HOMELAB_MCP_OAUTH_SCOPES_SUPPORTED` | no | Whitespace-separated. Declarative only: advertised in the metadata document's `scopes_supported` and the 401 challenge. Defaults to the required scope. If set without the required scope the server still starts but logs a warning, and clients requesting exactly the advertised scopes get 403 `insufficient_scope`. |
 | `HOMELAB_MCP_OAUTH_ENABLED` | no | `true` forces OAuth on, `false` forces it off; unset infers it (below). |
 | `HOMELAB_MCP_OAUTH_ACCEPT_STATIC_BEARER` | no | Default `true`. `false` makes `HOMELAB_MCP_TOKEN` ignored: only OAuth access tokens are accepted. |
+| `HOMELAB_MCP_OAUTH_ALLOWED_CLIENT_IDS` | no | Whitespace-separated OAuth client IDs whose tokens are admitted (the token's `client_id`, else `azp`); any other client, or none, is refused with 401. Unset: no client check. See below. |
 
 Further settings of the `oauth-resource-server` crate are read under the same
 prefix with the crate's defaults: `REQUIRED_SCOPES`, `ALGORITHMS`,
@@ -3569,12 +3570,22 @@ opaque and refused), grant the required scope (`mcp:read` by default) and
 which the crate's default `SCOPE_CLAIMS` reads. Provider detail:
 [`mcp-oauth-design.md`](mcp-oauth-design.md).
 
-**`hlctrl:admin`.** The administration tools (§Administration tools) need an
-access token carrying the scope `hlctrl:admin`, checked by the server on top
-of the required scope. The identity provider's client must be allowed to
-grant it, and the operator's client must request it; list it in
+**`hlctrl:grants`.** The administration tools (§Administration tools) need an
+access token carrying the scope `hlctrl:grants`, checked by the server on top
+of the required scope. Issue it only to the OAuth client meant to mint grants,
+never to a personal operator session's client: the identity provider's client
+must be allowed to grant it, and that client must request it; list it in
 `HOMELAB_MCP_OAUTH_SCOPES_SUPPORTED` so the metadata advertises it. Do not
 make it a required scope: a token without it is an ordinary operator token.
+No other scope (`hlctrl:admin` included) unlocks the administration tools.
+
+**`HOMELAB_MCP_OAUTH_ALLOWED_CLIENT_IDS`.** Whitespace-separated OAuth client
+IDs whose tokens are admitted. A token's client is its `client_id` claim, else
+its `azp`; a token naming no client, or one not listed, is refused with 401
+before any tool runs. Unset (the default) means no client check: every client
+the identity provider issues a token with the right audience to is admitted.
+Set it where the audience is shared by several clients so an unknown client
+is denied.
 
 `ISSUER`, `RESOURCE` and `JWKS_URI` must be `https` unless the host is loopback
 or `HOMELAB_MCP_OAUTH_ALLOW_INSECURE_HTTP=true`.
