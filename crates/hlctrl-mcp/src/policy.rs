@@ -62,22 +62,24 @@
 //!
 //! # Operation key scheme
 //!
-//! Keys are `"<category>.<action>"`, matching the tool-name suffix after the
-//! `homelab_` prefix, category-first for readability. The full set of keys,
-//! every tool's assignment and the target kind each resolves to are in
+//! Keys are `"<category>.<action>"`, category-first for readability; one
+//! tool may perform several (its arguments pick which). The full set of
+//! keys, every tool's assignment and the target kind each resolves to are in
 //! `ops.rs` (`TOOL_OPS`); a key this module has no default for falls back to
 //! the global default. The keys with built-in defaults:
 //!
 //! - `compose.{up,start,stop,restart,pull,rebuild}` — `homelab_compose` with
-//!   that `operation`; `compose.down` — `homelab_compose_down`;
-//!   `compose.{rm,rmi}` — `homelab_compose_remove` with that `operation`.
-//! - `file.{list,read,edit,write,attrs,remove,rename}` and `dir.{create,remove}` — the
-//!   `homelab_file_*` and `homelab_dir_*` tools.
+//!   that `operation`; `compose.{down,rm,rmi}` — `homelab_compose_remove`
+//!   with that `operation`.
+//! - `file.{edit,write,attrs,remove,rename}` and `dir.{create,remove}` — the
+//!   `homelab_file_*` tools (`dir.create` is `homelab_file_write` and
+//!   `dir.remove` `homelab_file_remove` with kind `dir`).
 //! - `secret.{list,set}` — the `homelab_secret_*` tools.
 //! - `dataset.destroy` — `homelab_dataset_destroy`. It has no project, so
 //!   only the global `ops` overrides apply.
-//! - `dataset.{create,set,inherit,share,rollback}` — the `homelab_dataset_*`
-//!   tools of those names; `snapshot.create` — `homelab_snapshot_create`;
+//! - `dataset.{create,share,rollback}` — the `homelab_dataset_*` tools of
+//!   those names; `dataset.set` and `dataset.inherit` — `homelab_dataset_set`
+//!   with and without a `value`; `snapshot.create` — `homelab_snapshot_create`;
 //!   `snapshot.destroy` — `homelab_snapshot_destroy`;
 //!   `docker.image_prune` — `homelab_docker_image_prune`. None has a project.
 //!   (The read tools `docker.image_ls`, `docker.df` and `lock.status`, and

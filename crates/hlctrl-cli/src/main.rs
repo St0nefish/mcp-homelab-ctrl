@@ -32,7 +32,7 @@ use hlctrl_compose::deps::ProjectGraph;
 use hlctrl_compose::event::RunEvent;
 use hlctrl_compose::scheduler::{Scheduler, SchedulerConfig};
 use hlctrl_core::changelog::{
-    ChangelogAddParams, ChangelogFilter, changelog_add, changelog_list, changelog_show,
+    ChangelogAddParams, ChangelogFilter, EntryMode, changelog_add, changelog_list, changelog_show,
     changelog_validate,
 };
 use hlctrl_core::compose_read::{ComposeTarget as CoreComposeTarget, compose_read};
@@ -368,6 +368,11 @@ enum Cmd {
         /// which changes nothing.
         #[arg(long)]
         reason: Option<String>,
+
+        /// Write no changelog entry for this run; `--reason` is still
+        /// required where the policy requires one.
+        #[arg(long)]
+        no_changelog: bool,
     },
 }
 
@@ -870,6 +875,7 @@ async fn main() -> Result<()> {
             registry,
             services,
             reason,
+            no_changelog,
         } => {
             let selection = TargetSelection::validate(service, node, all_nodes, include, exclude)
                 .and_then(|s| s.with_services(op, services))
@@ -893,6 +899,7 @@ async fn main() -> Result<()> {
                 out,
                 registry,
                 reason.as_deref(),
+                EntryMode::from_flag(!no_changelog),
             )
             .await?;
         }
@@ -953,10 +960,11 @@ async fn record_compose_runs(
     op: ComposeOp,
     results: &[hlctrl_compose::event::ComposeResult],
     reason: Option<&str>,
+    mode: EntryMode,
 ) {
     let git = GitRepo::new(&cfg.state_root);
     let guard = tokio::sync::RwLock::new(());
-    for (key, outcome) in log_compose_runs(cfg, &git, &guard, op, results, reason).await {
+    for (key, outcome) in log_compose_runs(cfg, &git, &guard, op, results, reason, mode).await {
         if let Some(error) = outcome.get("error") {
             eprintln!("warning: changelog entry for {key} not written: {error}");
         }
@@ -967,7 +975,8 @@ async fn record_compose_runs(
 /// result's `node/project`: [`hlctrl_core::changelog::log_compose`] with the
 /// result's node and the operation's name, as the MCP tool writes it. Empty
 /// when no reason was given (no entry is attempted) and for `check`, which
-/// changes nothing. A failed result gets none.
+/// changes nothing. A failed result gets none. Under `--no-changelog`
+/// (`EntryMode::Suppress`) each attempt is the suppressed outcome.
 async fn log_compose_runs(
     cfg: &Config,
     git: &GitRepo,
@@ -975,15 +984,23 @@ async fn log_compose_runs(
     op: ComposeOp,
     results: &[hlctrl_compose::event::ComposeResult],
     reason: Option<&str>,
+    mode: EntryMode,
 ) -> Vec<(String, serde_json::Value)> {
     let mut attempts = Vec::new();
     if op == ComposeOp::Check || reason.is_none_or(|r| r.trim().is_empty()) {
         return attempts;
     }
     for result in results.iter().filter(|r| r.success) {
-        let outcome =
-            hlctrl_core::changelog::log_compose(cfg, git, guard, &result.node, op_name(op), reason)
-                .await;
+        let outcome = hlctrl_core::changelog::log_compose(
+            cfg,
+            git,
+            guard,
+            &result.node,
+            op_name(op),
+            reason,
+            mode,
+        )
+        .await;
         attempts.push((result.key.clone(), outcome));
     }
     attempts
@@ -1003,6 +1020,7 @@ async fn run_compose_cmd(
     out: OutputFormat,
     check_registry: bool,
     reason: Option<&str>,
+    mode: EntryMode,
 ) -> Result<()> {
     // ------------------------------------------------------------------
     // Step 1: Build targets
@@ -1117,7 +1135,7 @@ async fn run_compose_cmd(
             }
         };
 
-        record_compose_runs(cfg, op, &sched_results, reason).await;
+        record_compose_runs(cfg, op, &sched_results, reason, mode).await;
         let any_failed = sched_results.iter().any(|r| !r.success) || tui_failed;
         if any_failed {
             process::exit(1);
@@ -1139,7 +1157,7 @@ async fn run_compose_cmd(
             drain_future
         );
 
-        record_compose_runs(cfg, op, &sched_results, reason).await;
+        record_compose_runs(cfg, op, &sched_results, reason, mode).await;
         let any_failed = sched_results.iter().any(|r| !r.success);
         if any_failed {
             process::exit(1);
@@ -1161,7 +1179,7 @@ async fn run_compose_cmd(
             drain_future
         );
 
-        record_compose_runs(cfg, op, &sched_results, reason).await;
+        record_compose_runs(cfg, op, &sched_results, reason, mode).await;
 
         // Print a short summary.
         let failed: Vec<&hlctrl_compose::event::ComposeResult> =
@@ -2966,8 +2984,16 @@ mod tests {
             compose_result("node4", "c", true),
         ];
 
-        let attempts =
-            log_compose_runs(&cfg, &git, &guard, ComposeOp::Up, &results, Some("why")).await;
+        let attempts = log_compose_runs(
+            &cfg,
+            &git,
+            &guard,
+            ComposeOp::Up,
+            &results,
+            Some("why"),
+            EntryMode::Write,
+        )
+        .await;
         let keys: Vec<&str> = attempts.iter().map(|(k, _)| k.as_str()).collect();
         assert_eq!(keys, ["charlie/a", "node4/c"]);
         for (_, outcome) in &attempts {
@@ -2977,12 +3003,47 @@ mod tests {
         }
 
         for reason in [None, Some(""), Some("  ")] {
-            let none = log_compose_runs(&cfg, &git, &guard, ComposeOp::Up, &results, reason).await;
+            let none = log_compose_runs(
+                &cfg,
+                &git,
+                &guard,
+                ComposeOp::Up,
+                &results,
+                reason,
+                EntryMode::Write,
+            )
+            .await;
             assert!(none.is_empty(), "{reason:?}");
         }
-        let check =
-            log_compose_runs(&cfg, &git, &guard, ComposeOp::Check, &results, Some("why")).await;
+        let check = log_compose_runs(
+            &cfg,
+            &git,
+            &guard,
+            ComposeOp::Check,
+            &results,
+            Some("why"),
+            EntryMode::Write,
+        )
+        .await;
         assert!(check.is_empty(), "check changes nothing");
+        // `--no-changelog`: every success says it was suppressed; none was attempted.
+        let suppressed = log_compose_runs(
+            &cfg,
+            &git,
+            &guard,
+            ComposeOp::Up,
+            &results,
+            Some("why"),
+            EntryMode::Suppress,
+        )
+        .await;
+        assert_eq!(suppressed.len(), 2);
+        for (_, outcome) in &suppressed {
+            assert_eq!(
+                outcome,
+                &serde_json::json!({"logged": false, "reason": "suppressed"})
+            );
+        }
     }
 
     #[test]
@@ -2991,8 +3052,32 @@ mod tests {
             Cli::try_parse_from(["hlctrl", "compose", "pull", "myapp", "--reason", "refresh"])
                 .expect("parses");
         match cli.command {
-            Cmd::Compose { reason, .. } => assert_eq!(reason.as_deref(), Some("refresh")),
+            Cmd::Compose {
+                reason,
+                no_changelog,
+                ..
+            } => {
+                assert_eq!(reason.as_deref(), Some("refresh"));
+                assert!(!no_changelog);
+            }
             other => panic!("expected Compose, got {other:?}"),
         }
+        let cli = Cli::try_parse_from([
+            "hlctrl",
+            "compose",
+            "up",
+            "myapp",
+            "--reason",
+            "x",
+            "--no-changelog",
+        ])
+        .expect("parses");
+        assert!(matches!(
+            cli.command,
+            Cmd::Compose {
+                no_changelog: true,
+                ..
+            }
+        ));
     }
 }

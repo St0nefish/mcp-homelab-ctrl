@@ -78,8 +78,8 @@ pub fn parse_slug(slug: &str) -> Result<ProtoSlug> {
 /// # Errors
 ///
 /// [`HlError::InvalidInput`] for a property the helper cannot set
-/// (`mountpoint`, `sharenfs`, `canmount`, `readonly`, `encryption`, ...) or a
-/// value it refuses.
+/// (`mountpoint`, `canmount`, `readonly`, `encryption`, ...) or a value it
+/// refuses (for `sharenfs`, anything outside its option grammar).
 pub fn parse_set(prop: &str, value: &str) -> Result<(SetProp, String)> {
     let prop = parse_prop(prop)?;
     prop.check_value(value)
@@ -400,7 +400,7 @@ mod tests {
             ("tank/app", None, Some("-evil"), None, vec![]),
             ("tank/app", None, None, Some("4755"), vec![]),
             ("tank/app", None, None, None, vec![("mountpoint", "/x")]),
-            ("tank/app", None, None, None, vec![("sharenfs", "on")]),
+            ("tank/app", None, None, None, vec![("sharenfs", "rw=*")]),
             ("tank/app", None, None, None, vec![("compression", "bogus")]),
         ] {
             let e = CreateRequest::parse(dataset, mountpoint, owner, None, mode, &props(&p))
@@ -415,7 +415,12 @@ mod tests {
     #[test]
     fn set_values_are_checked_by_the_helpers_rule() {
         assert!(parse_set("recordsize", "131072").is_ok());
+        assert!(parse_set("sharenfs", "rw=@10.0.0.0/8,no_root_squash").is_ok());
         for (prop, value) in [
+            ("sharenfs", "rw=*.lan"),
+            ("sharenfs", "rw=a b"),
+            ("sharesmb", "on"),
+            ("mountpoint", "/x"),
             ("recordsize", "1000"),
             ("atime", "maybe"),
             ("quota", "10G"),

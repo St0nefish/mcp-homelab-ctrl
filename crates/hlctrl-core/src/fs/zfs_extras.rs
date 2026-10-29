@@ -36,9 +36,9 @@ use async_trait::async_trait;
 use hlctrl_priv::proto::ops::NoParams;
 use hlctrl_priv::proto::types::NameError;
 use hlctrl_priv::proto::zfs_ops::{
-    Dataset, DatasetRow, HOLDS_MAX, ListDepth, ListView, PropName, SnapshotName, ZfsDepthN, ZfsGet,
-    ZfsGetParams, ZfsHolds, ZfsHoldsParams, ZfsList, ZfsListParams, ZfsPools, ZfsResolvePath,
-    ZfsResolvePathParams, ZfsSnapshots, ZfsSnapshotsParams,
+    Dataset, DatasetRow, HOLDS_MAX, ListDepth, ListView, PropName, PropValue, SnapshotName,
+    ZfsDepthN, ZfsGet, ZfsGetParams, ZfsHolds, ZfsHoldsParams, ZfsList, ZfsListParams, ZfsPools,
+    ZfsResolvePath, ZfsResolvePathParams, ZfsSnapshots, ZfsSnapshotsParams,
 };
 
 use crate::error::HlError;
@@ -355,7 +355,7 @@ impl ZfsExtras for ZfsManager {
         &self,
         target: &str,
         keys: &[&str],
-    ) -> Result<HashMap<String, String>, FsError> {
+    ) -> Result<HashMap<String, PropValue>, FsError> {
         if target.contains('@') {
             return Err(FsError::NotSupported(format!(
                 "properties of the snapshot {target}: the node helper reads dataset properties \
@@ -379,7 +379,7 @@ impl ZfsExtras for ZfsManager {
             .call::<ZfsGet>(&ZfsGetParams { dataset: ds, props })
             .await
             .map_err(|e| FsError::zfs_call(format!("Failed to get properties for {target}"), e))?;
-        Ok(r.into_iter().map(|(k, v)| (k, v.value)).collect())
+        Ok(r.into_iter().collect())
     }
 
     /// `zfs.holds` of one snapshot. A missing snapshot is `not_found`; an
@@ -796,7 +796,8 @@ mod tests {
         });
         let m = mgr(Arc::new(h)).await;
         let props = m.get_properties("tank/app", &["dredge:ttl"]).await.unwrap();
-        assert_eq!(props.get("dredge:ttl").map(String::as_str), Some("7d "));
+        let ttl = props.get("dredge:ttl").expect("dredge:ttl read");
+        assert_eq!((ttl.value.as_str(), ttl.source.as_str()), ("7d ", "local"));
     }
 
     #[tokio::test]

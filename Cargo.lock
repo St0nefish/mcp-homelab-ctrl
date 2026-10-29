@@ -1056,6 +1056,7 @@ dependencies = [
  "getrandom 0.3.4",
  "libc",
  "proptest",
+ "regex",
  "rustix 1.1.4",
  "schemars",
  "serde",

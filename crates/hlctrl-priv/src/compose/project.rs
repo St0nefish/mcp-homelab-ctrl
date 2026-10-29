@@ -28,7 +28,8 @@
 //!   any depth. Its
 //!   `…project.config_files`, when set, are used in label order; each must be
 //!   a `.yml`/`.yaml` regular file inside the directory, reached without a
-//!   symlink, and not `.env`-named. A label that fails any check is ignored.
+//!   symlink, and not `.env`-named. A label that fails any check names no
+//!   project; a `not_found` for its project name says why ([`LabelReject`]).
 //!   When the containers of one directory disagree on the files, running
 //!   containers win, then the newest ([`choose`]); running containers that
 //!   still disagree make the project a `conflict`.
@@ -222,6 +223,8 @@ pub struct Skipped {
 pub struct Probe {
     pub projects: Vec<Project>,
     pub skipped: Vec<Skipped>,
+    /// Where a `.hlctrl.yaml` search started, beneath the root.
+    pub searched: Vec<RelPath>,
 }
 
 /// Classify one directory name under a projects root: its lock name and
@@ -392,6 +395,7 @@ fn apply_marker(
         // A `path` that does not exist (yet) is skipped without a report:
         // it is checked when the search reaches it.
         if seen.insert(start.as_str().to_string()) {
+            out.searched.push(start.clone());
             queue.push_back(Pending {
                 rel: start,
                 levels,
@@ -613,43 +617,125 @@ fn label_file_ok(rel: &RelPath) -> bool {
         && (lower.ends_with(".yml") || lower.ends_with(".yaml"))
 }
 
-/// The project a container's labels describe, if every check passes.
-fn from_labels(roots: &Roots, row: &crate::proto::docker_ops::ContainerRow) -> Option<Project> {
+/// Why a container's labels name no project. Reported in a `not_found` for
+/// the label's project name ([`locate_all`]), never silently dropped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LabelReject {
+    /// `working_dir` is missing or not a normal absolute path.
+    BadWorkingDir,
+    /// `working_dir` is not beneath any `projects = true` root.
+    OutsideRoots,
+    /// A component below the top-level directory is hidden, built-in
+    /// ignored or `secrets`.
+    Unsearchable,
+    /// The top-level directory's name is not a valid lock name.
+    BadName,
+    /// The directory could not be opened (missing, a symlink on the way, or
+    /// not a directory).
+    Unopenable,
+    /// No `config_files` label, and the directory holds no default compose file.
+    NoComposeFile,
+    /// A `config_files` entry is outside the directory, not a `.yml`/`.yaml`
+    /// name, `.env`-named, or not a regular file reached without a symlink.
+    BadConfigFile,
+}
+
+impl LabelReject {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::BadWorkingDir => "bad_working_dir",
+            Self::OutsideRoots => "outside_projects_roots",
+            Self::Unsearchable => "hidden_ignored_or_secrets_component",
+            Self::BadName => "bad_name",
+            Self::Unopenable => "unopenable",
+            Self::NoComposeFile => "no_compose_file",
+            Self::BadConfigFile => "bad_config_file",
+        }
+    }
+}
+
+/// A container label for a valid project name that named no project, and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RejectedLabel {
+    pub project: ProjectName,
+    /// The label's `working_dir`, as docker reports it.
+    pub working_dir: String,
+    pub reason: LabelReject,
+    /// The `config_files` entry that failed, for [`LabelReject::BadConfigFile`].
+    pub file: Option<String>,
+}
+
+/// The project a container's labels describe, or why they name none. `None`
+/// when the row carries no valid project label at all (not a compose project).
+fn from_labels(
+    roots: &Roots,
+    row: &crate::proto::docker_ops::ContainerRow,
+) -> Option<Result<Project, RejectedLabel>> {
     let name = ProjectName::parse(row.project.as_deref()?).ok()?;
-    let wd = NormPath::parse(row.working_dir.as_deref()?).ok()?;
+    let working_dir = row.working_dir.clone().unwrap_or_default();
+    let reject = |reason, file: Option<&str>| RejectedLabel {
+        project: name.clone(),
+        working_dir: working_dir.clone(),
+        reason,
+        file: file.map(str::to_string),
+    };
+    let Some(wd) = row
+        .working_dir
+        .as_deref()
+        .and_then(|w| NormPath::parse(w).ok())
+    else {
+        return Some(Err(reject(LabelReject::BadWorkingDir, None)));
+    };
     // Any depth beneath a projects root: a container's own working directory
     // is the one fact docker holds about where its project lives.
-    let root = roots
+    let Some(root) = roots
         .iter()
         .filter(|r| r.projects)
-        .find(|r| wd.depth() > r.path.depth() && crate::policy::is_at_or_beneath(&wd, &r.path))?;
-    let rel = RelPath::parse(&wd.components()[root.path.depth()..].join("/")).ok()?;
+        .find(|r| wd.depth() > r.path.depth() && crate::policy::is_at_or_beneath(&wd, &r.path))
+    else {
+        return Some(Err(reject(LabelReject::OutsideRoots, None)));
+    };
+    let Ok(rel) = RelPath::parse(&wd.components()[root.path.depth()..].join("/")) else {
+        return Some(Err(reject(LabelReject::BadWorkingDir, None)));
+    };
     // Below the top-level directory, never a hidden, built-in ignored or
     // `secrets` directory: a label is no way to name one a search skips.
     if !rel.components().skip(1).all(searchable) {
-        return None;
+        return Some(Err(reject(LabelReject::Unsearchable, None)));
     }
-    let lock = LockName::parse(rel.first()).ok()?;
-    let dir = open_dir(root, rel.as_str())?;
+    let Ok(lock) = LockName::parse(rel.first()) else {
+        return Some(Err(reject(LabelReject::BadName, None)));
+    };
+    let Some(dir) = open_dir(root, rel.as_str()) else {
+        return Some(Err(reject(LabelReject::Unopenable, None)));
+    };
     let files = match &row.config_files {
-        None => default_compose_files(&dir)?,
+        None => match default_compose_files(&dir) {
+            Some(f) => f,
+            None => return Some(Err(reject(LabelReject::NoComposeFile, None))),
+        },
         Some(list) => {
             let mut files = Vec::new();
             for f in list {
-                let abs = NormPath::parse(f).ok()?;
+                let bad = || Some(Err(reject(LabelReject::BadConfigFile, Some(f))));
+                let Ok(abs) = NormPath::parse(f) else {
+                    return bad();
+                };
                 if abs.depth() <= wd.depth() || !crate::policy::is_at_or_beneath(&abs, &wd) {
-                    return None;
+                    return bad();
                 }
-                let rel = RelPath::parse(&abs.components()[wd.depth()..].join("/")).ok()?;
+                let Ok(rel) = RelPath::parse(&abs.components()[wd.depth()..].join("/")) else {
+                    return bad();
+                };
                 if !label_file_ok(&rel) || kind_at(&dir, rel.as_str()) != Some(Kind::File) {
-                    return None;
+                    return bad();
                 }
                 files.push(rel);
             }
             files
         }
     };
-    Some(Project {
+    Some(Ok(Project {
         name,
         root: root.name.clone(),
         dir_name: lock,
@@ -658,7 +744,7 @@ fn from_labels(roots: &Roots, row: &crate::proto::docker_ops::ContainerRow) -> O
         files,
         from: ProjectSource::Label,
         live: false,
-    })
+    }))
 }
 
 /// The enumeration, and why the label half is missing if it is.
@@ -671,6 +757,12 @@ pub struct Enumeration {
     pub conflicts: Vec<ProjectName>,
     /// Directories under a projects root the probe skipped, and why.
     pub skipped: Vec<Skipped>,
+    /// Labels of a valid project name that named no project, and why.
+    pub rejected: Vec<RejectedLabel>,
+    /// The projects roots probed.
+    pub probed_roots: Vec<RootName>,
+    /// Where a `.hlctrl.yaml` search started (`<root>/<rel>`).
+    pub searched: Vec<String>,
 }
 
 /// Enumerate every project (§10.1): probes of each `projects = true` root
@@ -688,12 +780,16 @@ pub fn enumerate(
 ) -> Result<Enumeration, HelperError> {
     let mut by_key: BTreeMap<(ProjectName, RootName, String), Project> = BTreeMap::new();
     let mut skipped = Vec::new();
+    let mut probed_roots = Vec::new();
+    let mut searched = Vec::new();
     for root in roots
         .iter()
         .filter(|r| r.projects && only.is_none_or(|o| o == &r.name))
     {
         let found = probe(root)?;
+        probed_roots.push(root.name.clone());
         skipped.extend(found.skipped);
+        searched.extend(found.searched.iter().map(|s| format!("{}/{s}", root.name)));
         for p in found.projects {
             by_key.insert(
                 (p.name.clone(), p.root.clone(), p.rel.as_str().to_string()),
@@ -703,13 +799,20 @@ pub fn enumerate(
     }
     let mut label_error = None;
     let mut conflicts = Vec::new();
+    let mut rejected = Vec::new();
     match docker::ps(programs, None, true) {
         Ok(rows) => {
             let mut claims: BTreeMap<(ProjectName, RootName, String), Vec<Claim>> = BTreeMap::new();
             for row in rows {
-                if let Some(p) = from_labels(roots, &row.row)
-                    && only.is_none_or(|o| o == &p.root)
-                {
+                let p = match from_labels(roots, &row.row) {
+                    None => continue,
+                    Some(Err(r)) => {
+                        rejected.push(r);
+                        continue;
+                    }
+                    Some(Ok(p)) => p,
+                };
+                if only.is_none_or(|o| o == &p.root) {
                     claims
                         .entry((p.name.clone(), p.root.clone(), p.rel.as_str().to_string()))
                         .or_default()
@@ -742,6 +845,9 @@ pub fn enumerate(
         label_error,
         conflicts,
         skipped,
+        rejected,
+        probed_roots,
+        searched,
     })
 }
 
@@ -826,17 +932,10 @@ pub fn locate_all(
         found.retain(|p| p.live);
     }
     match found.len() {
-        0 => Err(e.label_error.unwrap_or_else(|| {
-            HelperError::new(
-                ErrorKind::NotFound,
-                format!(
-                    "project {name:?} does not exist (below a top-level directory, projects \
-                     are found where a {} searches)",
-                    hlctrl::FILE_NAME
-                ),
-            )
-            .with("target", name.as_str())
-        })),
+        0 => Err(match e.label_error {
+            Some(err) => err,
+            None => not_found(name, &e.probed_roots, &e.searched, &e.rejected),
+        }),
         1 => Ok((found.remove(0), all)),
         _ => {
             let dirs = found
@@ -852,6 +951,194 @@ pub fn locate_all(
             .with("directories", dirs))
         }
     }
+}
+
+/// The most `.hlctrl.yaml` search starts a `not_found` names.
+const SEARCHED_SHOWN: usize = 20;
+
+/// The most rejected labels a `not_found` names.
+const REJECTED_SHOWN: usize = 10;
+
+/// The longest label value (`working_dir`, a `config_files` entry) a
+/// `not_found` echoes, in characters.
+const LABEL_VALUE_SHOWN: usize = 256;
+
+/// A container label value as a `not_found` echoes it: anyone who can create
+/// a container sets it, so every control character and every invisible
+/// format or separator character ([`is_invisible`]: bidi overrides,
+/// zero-width characters, line and paragraph separators) is escaped, and the
+/// escaped text is then cut to at most [`LABEL_VALUE_SHOWN`] characters
+/// (marked with a trailing `...`), never inside one character's escape.
+fn shown_label_value(v: &str) -> String {
+    let mut out = String::new();
+    let mut len = 0usize;
+    for c in v.chars() {
+        let piece: String = if c.is_control() {
+            c.escape_default().collect()
+        } else if is_invisible(c) {
+            c.escape_unicode().collect()
+        } else {
+            c.to_string()
+        };
+        let n = piece.chars().count();
+        if len + n > LABEL_VALUE_SHOWN {
+            out.push_str("...");
+            return out;
+        }
+        out.push_str(&piece);
+        len += n;
+    }
+    out
+}
+
+/// A character of Unicode general category `Cf` (format: bidi controls,
+/// zero-width characters, the BOM, tag characters ...), `Zl` or `Zp`: it
+/// renders as nothing, or reorders or breaks the text around it.
+///
+/// `std` has no general-category API, so the ranges are kept here; the test
+/// `is_invisible_matches_unicode_cf_zl_zp` compares every code point with
+/// the `regex` crate's `\p{Cf}`, `\p{Zl}` and `\p{Zp}` tables and fails when
+/// a Unicode update adds or moves one.
+fn is_invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{0600}'..='\u{0605}'
+            | '\u{061C}'
+            | '\u{06DD}'
+            | '\u{070F}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08E2}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{110BD}'
+            | '\u{110CD}'
+            | '\u{13430}'..='\u{1343F}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0001}'
+            | '\u{E0020}'..='\u{E007F}'
+    )
+}
+
+/// The `not_found` for `name`: what was probed, and the container labels for
+/// `name` that were rejected and why (each distinct one once, at most
+/// [`REJECTED_SHOWN`], values bounded by [`shown_label_value`]), in the
+/// message and as structured data (`probed_roots`, `searched`,
+/// `rejected_labels`, `rejected_labels_more`).
+fn not_found(
+    name: &ProjectName,
+    probed_roots: &[RootName],
+    searched: &[String],
+    rejected: &[RejectedLabel],
+) -> HelperError {
+    let roots = probed_roots
+        .iter()
+        .map(RootName::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut msg = format!(
+        "project {name:?} does not exist: probed the top-level directories of projects roots [{roots}]"
+    );
+    if searched.is_empty() {
+        msg.push_str(&format!(
+            "; no {} asked for a search below a top-level directory",
+            hlctrl::FILE_NAME
+        ));
+    } else {
+        let shown = searched
+            .iter()
+            .take(SEARCHED_SHOWN)
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let more = searched.len().saturating_sub(SEARCHED_SHOWN);
+        msg.push_str(&format!(
+            "; searched below a top-level directory only where a {} asks: [{shown}{}]",
+            hlctrl::FILE_NAME,
+            if more > 0 {
+                format!(", and {more} more")
+            } else {
+                String::new()
+            }
+        ));
+    }
+    // One entry per distinct label: every container of a project carries
+    // the same one.
+    // `seen` holds every distinct entry, shown or not, so `more` counts the
+    // distinct ones beyond the first `REJECTED_SHOWN`.
+    let mut mine: Vec<(String, LabelReject, Option<String>)> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut more = 0usize;
+    for r in rejected.iter().filter(|r| &r.project == name) {
+        let entry = (
+            shown_label_value(&r.working_dir),
+            r.reason,
+            r.file.as_deref().map(shown_label_value),
+        );
+        if !seen.insert(entry.clone()) {
+            continue;
+        }
+        if mine.len() == REJECTED_SHOWN {
+            more += 1;
+        } else {
+            mine.push(entry);
+        }
+    }
+    if mine.is_empty() {
+        msg.push_str("; no container carries its compose project label");
+    } else {
+        let why = mine
+            .iter()
+            .map(|(wd, reason, file)| match file {
+                Some(f) => format!("{wd} ({}: {f})", reason.as_str()),
+                None => format!("{wd} ({})", reason.as_str()),
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let more_text = if more > 0 {
+            format!(", and {more} more")
+        } else {
+            String::new()
+        };
+        msg.push_str(&format!(
+            "; its containers' labels were rejected: working_dir {why}{more_text}"
+        ));
+    }
+    let labels: Vec<serde_json::Value> = mine
+        .iter()
+        .map(|(wd, reason, file)| {
+            serde_json::json!({
+                "working_dir": wd,
+                "reason": reason.as_str(),
+                "file": file,
+            })
+        })
+        .collect();
+    HelperError::new(ErrorKind::NotFound, msg)
+        .with("target", name.as_str())
+        .with(
+            "probed_roots",
+            probed_roots
+                .iter()
+                .map(|r| serde_json::Value::from(r.as_str()))
+                .collect::<Vec<_>>(),
+        )
+        .with(
+            "searched",
+            searched
+                .iter()
+                .take(SEARCHED_SHOWN)
+                .map(|s| serde_json::Value::from(s.as_str()))
+                .collect::<Vec<_>>(),
+        )
+        .with("rejected_labels", labels)
+        .with("rejected_labels_more", more)
 }
 
 /// The `ProjectResolver` the secret ops use (§8.1): this enumeration.
@@ -874,6 +1161,20 @@ impl crate::ops::project::ProjectResolver for ComposeProjectResolver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The hand-kept table agrees with Unicode's `Cf`, `Zl` and `Zp` on every
+    /// code point, as the `regex` crate's tables define them.
+    #[test]
+    fn is_invisible_matches_unicode_cf_zl_zp() {
+        let re = regex::Regex::new(r"^[\p{Cf}\p{Zl}\p{Zp}]$").unwrap();
+        let mut buf = [0u8; 4];
+        let wrong: Vec<String> = (0..=u32::from(char::MAX))
+            .filter_map(char::from_u32)
+            .filter(|&c| is_invisible(c) != re.is_match(c.encode_utf8(&mut buf)))
+            .map(|c| format!("U+{:04X} (table {})", u32::from(c), is_invisible(c)))
+            .collect();
+        assert!(wrong.is_empty(), "{wrong:?}");
+    }
 
     #[test]
     fn directory_names_map_to_compose_project_names() {
@@ -979,5 +1280,71 @@ mod tests {
             Some(1_714_551_630)
         );
         assert_eq!(created_at("garbage"), None);
+    }
+
+    /// A `not_found` echoes each distinct rejected label once, at most
+    /// `REJECTED_SHOWN` of them, every value cut short and its control
+    /// characters escaped: a label is whatever a container's creator wrote.
+    #[test]
+    fn not_found_bounds_dedupes_and_escapes_rejected_labels() {
+        let name = ProjectName::parse("web").unwrap();
+        let label = |wd: String, file: Option<&str>| RejectedLabel {
+            project: name.clone(),
+            working_dir: wd,
+            reason: LabelReject::BadConfigFile,
+            file: file.map(str::to_string),
+        };
+        let long = format!("/x/{}", "a".repeat(5000));
+        let mut rejected = vec![
+            label("/srv/web".into(), Some("/etc/passwd")),
+            label("/srv/web".into(), Some("/etc/passwd")),
+            label("/srv/web".into(), Some("/etc/passwd")),
+            label("/srv/a\nIGNORE PREVIOUS\u{1b}[2J".into(), None),
+            label(long.clone(), Some(&long)),
+        ];
+        for i in 0..20 {
+            rejected.push(label(format!("/srv/n{i}"), None));
+        }
+        // Duplicates of entries past the shown ten count once.
+        rejected.push(label("/srv/n19".into(), None));
+        rejected.push(label("/srv/n19".into(), None));
+        let e = not_found(&name, &[], &[], &rejected);
+        let labels = e.data["rejected_labels"].as_array().unwrap();
+        assert_eq!(labels.len(), REJECTED_SHOWN);
+        assert_eq!(e.data["rejected_labels_more"], 13);
+        assert_eq!(labels[0]["working_dir"], "/srv/web");
+        assert_eq!(
+            labels[1]["working_dir"],
+            "/srv/a\\nIGNORE PREVIOUS\\u{1b}[2J"
+        );
+        let wd = labels[2]["working_dir"].as_str().unwrap();
+        assert_eq!(wd.chars().count(), LABEL_VALUE_SHOWN + 3);
+        assert!(wd.ends_with("..."));
+        assert_eq!(labels[2]["file"], wd);
+        assert!(!e.message.chars().any(char::is_control), "{}", e.message);
+        assert!(e.message.len() < 4 * 1024, "{}", e.message.len());
+        assert!(e.message.ends_with(", and 13 more"), "{}", e.message);
+    }
+
+    /// Invisible format and separator characters are escaped like control
+    /// characters, and the bound applies to the escaped text, never cutting
+    /// one character's escape.
+    #[test]
+    fn shown_label_value_escapes_invisible_characters_before_bounding() {
+        assert_eq!(
+            shown_label_value("/srv/\u{202E}x\u{200B}y\u{2028}z\u{FEFF}"),
+            "/srv/\\u{202e}x\\u{200b}y\\u{2028}z\\u{feff}"
+        );
+        assert_eq!(shown_label_value("/srv/caf\u{e9}"), "/srv/caf\u{e9}");
+        // Each escape is 6 characters; the escaped text is what is bounded.
+        let shown = shown_label_value(&"\u{1b}".repeat(LABEL_VALUE_SHOWN));
+        assert!(shown.ends_with("..."), "{shown}");
+        assert!(shown.chars().count() <= LABEL_VALUE_SHOWN + 3, "{shown}");
+        let body = shown.strip_suffix("...").unwrap();
+        assert_eq!(body.len() % "\\u{1b}".len(), 0, "{shown}");
+        assert!(body.split("\\u{1b}").all(str::is_empty), "{shown}");
+        // A value exactly at the bound is shown whole.
+        let exact = "a".repeat(LABEL_VALUE_SHOWN);
+        assert_eq!(shown_label_value(&exact), exact);
     }
 }
