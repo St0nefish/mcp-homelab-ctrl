@@ -25,13 +25,17 @@ pub mod project;
 pub mod proxy;
 pub mod redact;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::Path;
 
 use rustix::fs::{AtFlags, Mode, OFlags};
 
-use crate::docker::{self, args::ComposeFileArg, argv_err};
+use crate::docker::{
+    self,
+    args::{ComposeFileArg, ProfileName},
+    argv_err,
+};
 use crate::exec::{Cmd, ResolvedProgram};
 use crate::fsops::edit::Verified;
 use crate::fsops::resolve::{DIR_RDONLY, PATH_NOFOLLOW, RootFd, fstat, open_beneath};
@@ -462,8 +466,25 @@ pub fn compose_cmd<'a>(
     Ok(c.cwd(o.dir.as_fd()))
 }
 
-/// `compose … config --format json`: the rendered bytes, or compose's
-/// stderr when it refused the project.
+/// `cmd` with `--profile <p>` for each of `profiles`: compose's global
+/// option, so `cmd` must not have its subcommand yet.
+///
+/// # Errors
+///
+/// `schema` for a value the argv builder refuses.
+pub fn with_profiles<'a>(
+    mut c: Cmd<'a>,
+    profiles: &'a [ProfileName],
+) -> Result<Cmd<'a>, HelperError> {
+    for p in profiles {
+        c = c.opt("--profile", p).map_err(argv_err)?;
+    }
+    Ok(c)
+}
+
+/// `compose … [--profile <p>…] config --format json`: the rendered bytes,
+/// or compose's stderr when it refused the project. `profiles` are enabled;
+/// with none, a service gated by a profile is not in the render.
 ///
 /// # Errors
 ///
@@ -472,9 +493,11 @@ pub fn render(
     rt: &Runtime,
     o: &Opened<'_>,
     files: &Files<'_>,
+    profiles: &[ProfileName],
 ) -> Result<Result<Vec<u8>, String>, HelperError> {
     let program = docker::docker(&rt.programs)?;
-    let c = compose_cmd(program, o, files, false)?.lits(&["config", "--format", "json"]);
+    let c = with_profiles(compose_cmd(program, o, files, false)?, profiles)?
+        .lits(&["config", "--format", "json"]);
     let out = docker::capture(&c)?;
     if out.status().success() {
         Ok(Ok(out.stdout_bytes().to_vec()))
@@ -510,11 +533,14 @@ pub fn stream_options() -> crate::exec::RunOptions {
     }
 }
 
-/// `compose … config --services`.
+/// `compose … config --services`: the services enabled without a
+/// `--profile` (compose's own default, `COMPOSE_PROFILES` included). It
+/// resolves no `env_file`, so it answers for a project whose full render
+/// fails on one.
 ///
 /// # Errors
 ///
-/// As [`render`].
+/// As [`render`]; `internal` for output that is not UTF-8.
 pub fn services(
     rt: &Runtime,
     o: &Opened<'_>,
@@ -526,8 +552,120 @@ pub fn services(
         return Ok(Err(redacted_stderr(&out)));
     }
     let text = std::str::from_utf8(out.stdout_bytes())
-        .map_err(|e| HelperError::internal(e.to_string()))?;
+        .map_err(|e| HelperError::internal(e.to_string()).with("reason", "unparsable_output"))?;
     Ok(Ok(text.lines().map(str::to_string).collect()))
+}
+
+/// One service of a [`ServiceGraph`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ServiceNode {
+    /// The profiles that gate it; none: always enabled.
+    pub profiles: Vec<ProfileName>,
+    /// The services it requires: the keys of its rendered `depends_on`
+    /// whose `required` is not `false`. Compose folds the implicit
+    /// dependencies (`network_mode: service:`, `volumes_from`, `links`) into
+    /// the rendered `depends_on` as required entries, so they are included;
+    /// a `required: false` dependency is in [`Self::optional`] instead.
+    pub depends_on: Vec<String>,
+    /// The services it depends on with `required: false`: compose accepts
+    /// a project in which they are disabled, so they force no profile on;
+    /// one compose's default enabled stays enabled by keeping the default's
+    /// profiles, not by this edge.
+    pub optional: Vec<String>,
+}
+
+/// Every service of a project with every profile enabled.
+#[derive(Debug, Clone, Default)]
+pub struct ServiceGraph {
+    pub services: BTreeMap<String, ServiceNode>,
+    /// Every profile the project declares, in compose's order.
+    pub profiles: Vec<ProfileName>,
+    /// The render with all of [`Self::profiles`] enabled.
+    pub rendered: Vec<u8>,
+}
+
+/// Every service of the project, each with the profiles that gate it and
+/// the services it depends on: `config --profiles`, then a render with every
+/// one of them enabled. Profile and service names are compose's own output,
+/// never a caller's.
+///
+/// # Errors
+///
+/// As [`render`]; `internal` for output that does not parse.
+pub fn service_graph(
+    rt: &Runtime,
+    o: &Opened<'_>,
+) -> Result<Result<ServiceGraph, String>, HelperError> {
+    let program = docker::docker(&rt.programs)?;
+    let c = compose_cmd(program, o, &Files::Real, false)?.lits(&["config", "--profiles"]);
+    let out = docker::capture(&c)?;
+    if !out.status().success() {
+        return Ok(Err(redacted_stderr(&out)));
+    }
+    let text = std::str::from_utf8(out.stdout_bytes())
+        .map_err(|e| HelperError::internal(e.to_string()).with("reason", "unparsable_output"))?;
+    let all = text
+        .lines()
+        .map(|l| {
+            ProfileName::parse(l).ok_or_else(|| {
+                HelperError::internal(format!("compose listed a profile name {l:?}"))
+                    .with("reason", "unparsable_output")
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let rendered = match render(rt, o, &Files::Real, &all)? {
+        Ok(r) => r,
+        Err(stderr) => return Ok(Err(stderr)),
+    };
+    let services = parse_service_graph(&rendered)?;
+    Ok(Ok(ServiceGraph {
+        services,
+        profiles: all,
+        rendered,
+    }))
+}
+
+/// The `services` of a rendered config, each with its `profiles` and the
+/// keys of its `depends_on`, split into required and optional.
+fn parse_service_graph(rendered: &[u8]) -> Result<BTreeMap<String, ServiceNode>, HelperError> {
+    let bad = |m: String| HelperError::internal(m).with("reason", "unparsable_output");
+    let doc: serde_json::Value =
+        serde_json::from_slice(rendered).map_err(|e| bad(e.to_string()))?;
+    let Some(services) = doc.get("services").and_then(serde_json::Value::as_object) else {
+        return Ok(BTreeMap::new());
+    };
+    let mut out = BTreeMap::new();
+    for (name, svc) in services {
+        let mut profiles = Vec::new();
+        if let Some(list) = svc.get("profiles").and_then(serde_json::Value::as_array) {
+            for p in list {
+                let p = p
+                    .as_str()
+                    .and_then(ProfileName::parse)
+                    .ok_or_else(|| bad(format!("service {name:?} has a profile {p}")))?;
+                profiles.push(p);
+            }
+        }
+        let (mut depends_on, mut optional) = (Vec::new(), Vec::new());
+        if let Some(m) = svc.get("depends_on").and_then(serde_json::Value::as_object) {
+            for (k, d) in m {
+                if d.get("required").and_then(serde_json::Value::as_bool) == Some(false) {
+                    optional.push(k.clone());
+                } else {
+                    depends_on.push(k.clone());
+                }
+            }
+        }
+        out.insert(
+            name.clone(),
+            ServiceNode {
+                profiles,
+                depends_on,
+                optional,
+            },
+        );
+    }
+    Ok(out)
 }
 
 /// The rendered config's services and every host path's verdict, including
@@ -664,6 +802,26 @@ mod tests {
                 "missing {want:?} in {got:#?}"
             );
         }
+    }
+
+    /// `required: false` edges are kept, apart from the required ones (an
+    /// implicit dependency renders as required).
+    #[test]
+    fn the_service_graph_keeps_optional_edges_apart() {
+        let g = parse_service_graph(
+            br#"{"services": {
+                "tool": {"profiles": ["tools"], "depends_on": {
+                    "opt": {"condition": "service_started", "required": false},
+                    "db": {"condition": "service_started", "required": true},
+                    "net": {"condition": "service_started"}}},
+                "opt": {"profiles": ["optional"]}, "db": {}, "net": {}}}"#,
+        )
+        .unwrap();
+        let tool = &g["tool"];
+        assert_eq!(tool.depends_on, ["db", "net"]);
+        assert_eq!(tool.optional, ["opt"]);
+        assert_eq!(tool.profiles, [ProfileName::parse("tools").unwrap()]);
+        assert!(g["opt"].optional.is_empty() && g["opt"].depends_on.is_empty());
     }
 
     /// An unknown YAML tag in an included file stops the check.

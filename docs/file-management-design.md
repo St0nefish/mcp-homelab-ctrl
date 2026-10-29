@@ -328,9 +328,9 @@ and referenced from the file with a `{{ … }}` reference through
 
 Names use the current `homelab_` prefix and follow the project rename.
 
-### `homelab_file_list`
+### `homelab_file_read` of a directory
 
-List a service directory or a subdirectory of it.
+List a service directory or a subdirectory of it (op `file.list`).
 
 - **Args:** `service` (string, required), `node` (string, optional —
   disambiguates), `path` (string, optional — relative to the service directory),
@@ -585,9 +585,10 @@ zeroizing buffer; the operator keeps one 1Password item. A hashing failure is
 
 Approval is enforced by the MCP client, not the server, through the per-tool
 `_meta["anthropic/requiresUserInteraction"]` flag, set on exactly
-`homelab_compose_down`, `homelab_secret_set`, `homelab_dataset_destroy`,
+`homelab_compose_remove`, `homelab_secret_set`, `homelab_dataset_destroy`,
 `homelab_dataset_rollback`, `homelab_snapshot_destroy`, `homelab_docker_image_prune`,
-`homelab_file_remove` and `homelab_dir_remove`.
+`homelab_file_remove` and `homelab_dataset_set` (and the four grant
+administration tools; TOOLS.md §Conventions).
 
 - **Claude Code v2.1.199+** prompts for a flagged tool on every call, in every
   permission mode including `bypassPermissions`, offers no "don't ask again",

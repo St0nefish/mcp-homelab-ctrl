@@ -375,14 +375,16 @@ fn test_compose_down_e2e() {
     let session_id = client.initialize();
     eprintln!("[test] session_id: {session_id}");
 
-    // Step 3: call homelab_compose_down. `down` has its own tool so it can
-    // carry `requiresUserInteraction` independently of the lifecycle ops;
-    // `homelab_compose`'s schema no longer accepts it.
+    // Step 3: call homelab_compose_remove with operation `down`. It is
+    // apart from `homelab_compose` so it can carry `requiresUserInteraction`
+    // independently of the lifecycle ops; `homelab_compose`'s schema does
+    // not accept `down`.
     let response = client.call_tool(
-        "homelab_compose_down",
+        "homelab_compose_remove",
         json!({
             "service": SERVICE_NAME,
             "node": NODE_NAME,
+            "operation": "down",
             "reason": "integration test down"
         }),
         &session_id,
@@ -396,7 +398,7 @@ fn test_compose_down_e2e() {
     assert_eq!(
         result.get("ok").and_then(|v| v.as_bool()),
         Some(true),
-        "homelab_compose_down must return ok:true; got: {result:#}"
+        "homelab_compose_remove down must return ok:true; got: {result:#}"
     );
     assert_eq!(
         result.get("operation").and_then(|v| v.as_str()),

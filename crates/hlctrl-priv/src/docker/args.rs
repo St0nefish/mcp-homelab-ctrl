@@ -125,9 +125,43 @@ impl ArgValue for ComposeFileArg {
     }
 }
 
+/// A compose profile name as compose itself reported it
+/// (`config --profiles`, or a service's `profiles` in the rendered config):
+/// `[A-Za-z0-9][A-Za-z0-9_.-]*`, at most 255 bytes, so never `*` and never
+/// a flag. Only built from compose's own output (§10.1 rule 3), never from a
+/// request.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ProfileName(String);
+
+impl ProfileName {
+    pub fn parse(s: &str) -> Option<Self> {
+        let mut chars = s.chars();
+        let ok = chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
+            && s.len() <= 255
+            && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'));
+        ok.then(|| Self(s.to_string()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+str_value!(ProfileName);
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profile_names() {
+        for good in ["debug", "a", "tools.v2", "x_y-z"] {
+            assert!(ProfileName::parse(good).is_some(), "{good:?}");
+        }
+        for bad in ["", "*", "-x", "--profile", "a b", "_x", "a/b"] {
+            assert!(ProfileName::parse(bad).is_none(), "{bad:?}");
+        }
+    }
 
     #[test]
     fn composite_elements() {

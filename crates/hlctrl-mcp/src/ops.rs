@@ -4,7 +4,14 @@
 //! Op keys are the `category.action` namespace of `policy.rs` (whose
 //! `require_reason` table is keyed on the same strings) and of grant specs
 //! (`grants::OpKey`). A tool whose call performs one of several operations
-//! (`homelab_compose`, by its `operation` argument) lists each of them.
+//! lists each of them, and its handler picks the one a call performs from
+//! the call's arguments before anything is authorized: `homelab_compose`
+//! and `homelab_compose_remove` by `operation`, `homelab_dataset_set` by
+//! `inherit`, `homelab_file_read` by whether the call names
+//! a directory, `homelab_file_write` and `homelab_file_remove` by `kind`,
+//! `homelab_docker_usage` by `view`, `homelab_changelog_list` by whether an
+//! `id` is given. Every op of one tool shares its approval flag, which is
+//! static per tool. Former tool names are [`TOOL_ALIASES`].
 //!
 //! The target kind names what a call's arguments resolve to before anything
 //! runs, and so which kind of grant rule can cover it:
@@ -40,7 +47,8 @@
 //! An ungrantable op is reserved to operator principals: secret writes, and
 //! (as `grants.rs` also refuses whole categories) the administration of
 //! grants and the audit log. An administration tool is further reserved to an
-//! operator holding the `hlctrl:admin` scope. The other way round, a
+//! operator holding the `hlctrl:grants` OAuth scope ([`ToolOps::scope`]).
+//! The other way round, a
 //! grant-only tool (`homelab_report_status`, about the calling grant itself)
 //! is served to grant principals only. One tool is served to every grant,
 //! whether or not a rule lists its op ([`ToolOps::every_grant`]):
@@ -77,10 +85,13 @@ pub struct ToolOps {
     /// Whether a grant may carry these ops. `false` reserves the tool to
     /// operator principals.
     pub grantable: bool,
-    /// An administration tool (grants, the audit log): served only to an
-    /// operator holding [`crate::principal::ADMIN_SCOPE`], and only when the
-    /// state directory is configured. Never grantable.
-    pub admin: bool,
+    /// The OAuth scope a caller must hold to see and call the tool, if any:
+    /// only an operator whose OAuth access token carries it qualifies (never
+    /// a grant, the static token or an unauthenticated caller). The
+    /// administration tools (grants, the audit log) require
+    /// [`crate::principal::GRANT_SCOPE`]; they also need the state directory
+    /// and are never grantable.
+    pub scope: Option<&'static str>,
     /// An infrastructure-issue tool: served only when the Gitea instance,
     /// token and repository are configured (`infra_issue.rs`).
     pub infra_issue: bool,
@@ -99,6 +110,15 @@ pub struct ToolOps {
     pub every_grant: bool,
 }
 
+#[cfg(test)]
+impl ToolOps {
+    /// An administration tool: one that requires
+    /// [`crate::principal::GRANT_SCOPE`].
+    pub fn is_admin(&self) -> bool {
+        self.scope == Some(crate::principal::GRANT_SCOPE)
+    }
+}
+
 const fn entry(
     tool: &'static str,
     ops: &'static [&'static str],
@@ -111,7 +131,7 @@ const fn entry(
         target,
         also: None,
         grantable,
-        admin: false,
+        scope: None,
         infra_issue: false,
         grant_only: false,
         needs_store: false,
@@ -127,7 +147,7 @@ const fn admin(tool: &'static str, ops: &'static [&'static str]) -> ToolOps {
         target: TargetKind::Global,
         also: None,
         grantable: false,
-        admin: true,
+        scope: Some(crate::principal::GRANT_SCOPE),
         infra_issue: false,
         grant_only: false,
         needs_store: true,
@@ -143,7 +163,7 @@ const fn infra(tool: &'static str, ops: &'static [&'static str]) -> ToolOps {
         target: TargetKind::Global,
         also: None,
         grantable: true,
-        admin: false,
+        scope: None,
         infra_issue: true,
         grant_only: false,
         needs_store: false,
@@ -160,7 +180,7 @@ const fn own_grant(tool: &'static str, ops: &'static [&'static str]) -> ToolOps 
         target: TargetKind::Global,
         also: None,
         grantable: true,
-        admin: false,
+        scope: None,
         infra_issue: false,
         grant_only: true,
         needs_store: true,
@@ -231,22 +251,29 @@ pub const TOOL_OPS: &[ToolOps] = &[
         ),
         Container,
     ),
-    entry("homelab_compose_down", &["compose.down"], Project, true),
     entry(
         "homelab_compose_remove",
-        &["compose.rm", "compose.rmi"],
+        &["compose.down", "compose.rm", "compose.rmi"],
         Project,
         true,
     ),
-    // Files.
-    entry("homelab_file_list", &["file.list"], Path, true),
-    entry("homelab_file_read", &["file.read"], Path, true),
+    // Files. A read of a directory lists it; a write or a removal names
+    // the kind of entry it acts on.
+    entry("homelab_file_read", &["file.read", "file.list"], Path, true),
     entry("homelab_file_edit", &["file.edit"], Path, true),
-    entry("homelab_file_write", &["file.write"], Path, true),
+    entry(
+        "homelab_file_write",
+        &["file.write", "dir.create"],
+        Path,
+        true,
+    ),
     entry("homelab_file_attrs", &["file.attrs"], Path, true),
-    entry("homelab_file_remove", &["file.remove"], Path, true),
-    entry("homelab_dir_create", &["dir.create"], Path, true),
-    entry("homelab_dir_remove", &["dir.remove"], Path, true),
+    entry(
+        "homelab_file_remove",
+        &["file.remove", "dir.remove"],
+        Path,
+        true,
+    ),
     entry("homelab_file_rename", &["file.rename"], Path, true),
     // Secrets: listing names is grantable, writing a value is not.
     entry("homelab_secret_list", &["secret.list"], Project, true),
@@ -269,10 +296,11 @@ pub const TOOL_OPS: &[ToolOps] = &[
         entry("homelab_dataset_create", &["dataset.create"], Dataset, true),
         Mountpoint,
     ),
-    entry("homelab_dataset_set", &["dataset.set"], Dataset, true),
+    // A property set to a value, or (`inherit: true`) returned to its
+    // inherited one.
     entry(
-        "homelab_dataset_inherit",
-        &["dataset.inherit"],
+        "homelab_dataset_set",
+        &["dataset.set", "dataset.inherit"],
         Dataset,
         true,
     ),
@@ -297,8 +325,12 @@ pub const TOOL_OPS: &[ToolOps] = &[
         true,
     ),
     // Docker and locks.
-    entry("homelab_docker_image_ls", &["docker.image_ls"], Node, true),
-    entry("homelab_docker_df", &["docker.df"], Node, true),
+    entry(
+        "homelab_docker_usage",
+        &["docker.image_ls", "docker.df"],
+        Node,
+        true,
+    ),
     entry(
         "homelab_docker_image_prune",
         &["docker.image_prune"],
@@ -313,8 +345,12 @@ pub const TOOL_OPS: &[ToolOps] = &[
     )),
     entry("homelab_lock_status", &["lock.status"], Node, true),
     // Changelog.
-    entry("homelab_changelog_list", &["changelog.list"], Global, true),
-    entry("homelab_changelog_show", &["changelog.show"], Global, true),
+    entry(
+        "homelab_changelog_list",
+        &["changelog.list", "changelog.show"],
+        Global,
+        true,
+    ),
     entry("homelab_changelog_add", &["changelog.add"], Global, true),
     // The service-usage rules: every grant, listed or not.
     every_grant("homelab_usage", &["usage.read"]),
@@ -323,7 +359,7 @@ pub const TOOL_OPS: &[ToolOps] = &[
     infra("homelab_infra_issue_search", &["issue.infra_search"]),
     // The calling grant's own status report: grant principals only.
     own_grant("homelab_report_status", &[crate::grant_report::REPORT_OP]),
-    // Administration: operator principals with the admin scope only.
+    // Administration: operator principals holding the grant scope only.
     admin("homelab_grant_create", &["grant.create"]),
     admin("homelab_grant_list", &["grant.list"]),
     admin("homelab_grant_show", &["grant.show"]),
@@ -336,6 +372,101 @@ pub const TOOL_OPS: &[ToolOps] = &[
 /// The table entry for `tool`, if it has one.
 pub fn for_tool(tool: &str) -> Option<&'static ToolOps> {
     TOOL_OPS.iter().find(|e| e.tool == tool)
+}
+
+/// Former tool names, each with the tool that now performs its ops. Stored
+/// data written under a former name keeps loading: a grant's `approval`
+/// key ([`crate::grants::GrantSpec`]) and a descriptions-file key
+/// (`descriptions.rs`) are read as the current name. A call under a former
+/// name is an unknown tool.
+///
+/// A grant's `approval` override stored under a former name relaxes the
+/// current tool only where former names cover every op it performs
+/// (`grants::current_approval_keys`).
+pub const TOOL_ALIASES: &[Alias] = &[
+    Alias {
+        former: "homelab_dataset_inherit",
+        current: "homelab_dataset_set",
+        ops: &["dataset.inherit"],
+    },
+    Alias {
+        former: "homelab_file_list",
+        current: "homelab_file_read",
+        ops: &["file.list"],
+    },
+    Alias {
+        former: "homelab_dir_create",
+        current: "homelab_file_write",
+        ops: &["dir.create"],
+    },
+    Alias {
+        former: "homelab_dir_remove",
+        current: "homelab_file_remove",
+        ops: &["dir.remove"],
+    },
+    Alias {
+        former: "homelab_compose_down",
+        current: "homelab_compose_remove",
+        ops: &["compose.down"],
+    },
+    Alias {
+        former: "homelab_docker_image_ls",
+        current: "homelab_docker_usage",
+        ops: &["docker.image_ls"],
+    },
+    Alias {
+        former: "homelab_docker_df",
+        current: "homelab_docker_usage",
+        ops: &["docker.df"],
+    },
+    Alias {
+        former: "homelab_changelog_show",
+        current: "homelab_changelog_list",
+        ops: &["changelog.show"],
+    },
+];
+
+/// One [`TOOL_ALIASES`] row.
+#[derive(Debug, Clone, Copy)]
+pub struct Alias {
+    /// The former tool name.
+    pub former: &'static str,
+    /// The tool that now performs its ops.
+    pub current: &'static str,
+    /// The ops the former tool performed, a subset of `current`'s.
+    pub ops: &'static [&'static str],
+}
+
+/// The ops former tool `tool` performed ([`TOOL_ALIASES`]); empty for a
+/// name that is not a former tool.
+pub fn former_tool_ops(tool: &str) -> &'static [&'static str] {
+    TOOL_ALIASES
+        .iter()
+        .find(|a| a.former == tool)
+        .map_or(&[], |a| a.ops)
+}
+
+/// Parameters a former tool had under another name than its current tool
+/// does: `(former tool, former parameter, current parameter)`. Only a
+/// descriptions-file key uses it.
+pub const PARAM_ALIASES: &[(&str, &str, &str)] = &[("homelab_changelog_show", "file", "id")];
+
+/// The current name of `tool`: its [`TOOL_ALIASES`] target when it is a
+/// former name, else `tool` itself.
+pub fn current_tool_name(tool: &str) -> &str {
+    TOOL_ALIASES
+        .iter()
+        .find(|a| a.former == tool)
+        .map_or(tool, |a| a.current)
+}
+
+/// The current name of parameter `param` of `tool` (current or former):
+/// its [`PARAM_ALIASES`] rename, else `param` itself.
+pub fn current_param_name<'a>(tool: &str, param: &'a str) -> &'a str {
+    PARAM_ALIASES
+        .iter()
+        .find(|(t, old, _)| *t == tool && *old == param)
+        .map_or(param, |(_, _, new)| new)
 }
 
 /// The table entry of the tool performing `op`, if any tool does.
@@ -483,11 +614,72 @@ mod tests {
         let r = for_tool("homelab_compose_remove").expect("entry");
         assert_eq!(r.target, TargetKind::Project);
         assert_eq!(r.also, None);
-        assert_eq!(r.ops, ["compose.rm", "compose.rmi"]);
+        assert_eq!(r.ops, ["compose.down", "compose.rm", "compose.rmi"]);
         assert!(r.grantable);
         assert!(!for_tool("homelab_secret_set").unwrap().grantable);
-        assert!(!for_tool("homelab_secret_set").unwrap().admin);
+        assert!(!for_tool("homelab_secret_set").unwrap().is_admin());
         assert!(for_tool("homelab_nope").is_none());
+    }
+
+    /// Each merged tool performs the ops of the tools it replaced, under
+    /// their own keys.
+    #[test]
+    fn merged_tools_keep_every_former_op_key() {
+        for (tool, ops) in [
+            (
+                "homelab_dataset_set",
+                &["dataset.set", "dataset.inherit"][..],
+            ),
+            ("homelab_file_read", &["file.read", "file.list"]),
+            ("homelab_file_write", &["file.write", "dir.create"]),
+            ("homelab_file_remove", &["file.remove", "dir.remove"]),
+            (
+                "homelab_compose_remove",
+                &["compose.down", "compose.rm", "compose.rmi"],
+            ),
+            ("homelab_docker_usage", &["docker.image_ls", "docker.df"]),
+            (
+                "homelab_changelog_list",
+                &["changelog.list", "changelog.show"],
+            ),
+        ] {
+            assert_eq!(for_tool(tool).expect(tool).ops, ops, "{tool}");
+            for op in ops {
+                assert_eq!(for_op(op).unwrap().tool, tool, "{op}");
+            }
+        }
+    }
+
+    /// Every former name maps to a registered tool and is not itself one;
+    /// a current name maps to itself.
+    #[test]
+    fn tool_aliases_name_current_tools() {
+        for &Alias {
+            former: old,
+            current: new,
+            ops,
+        } in TOOL_ALIASES
+        {
+            assert!(for_tool(old).is_none(), "{old} is still a tool");
+            assert!(for_tool(new).is_some(), "{old} -> {new}, no such tool");
+            assert_eq!(current_tool_name(old), new);
+            let former = former_tool_ops(old);
+            assert_eq!(former, ops);
+            assert!(!former.is_empty(), "{old} has no former ops");
+            let current = for_tool(new).unwrap().ops;
+            assert!(
+                former.iter().all(|op| current.contains(op)),
+                "{old}: {former:?} not all performed by {new}"
+            );
+        }
+        assert_eq!(current_tool_name("homelab_compose"), "homelab_compose");
+        assert_eq!(current_tool_name("homelab_nope"), "homelab_nope");
+        for (tool, _, _) in PARAM_ALIASES {
+            assert!(TOOL_ALIASES.iter().any(|a| a.former == *tool), "{tool}");
+        }
+        assert_eq!(current_param_name("homelab_changelog_show", "file"), "id");
+        assert_eq!(current_param_name("homelab_changelog_show", "node"), "node");
+        assert_eq!(current_param_name("homelab_changelog_list", "file"), "file");
     }
 
     /// The compose lifecycle ops may be granted on a container rule; `down`,
@@ -532,7 +724,6 @@ mod tests {
         ]))
         .expect("compose lifecycle ops on a container rule");
         assert!(grant_sees("homelab_compose", &spec));
-        assert!(!grant_sees("homelab_compose_down", &spec));
         assert!(!grant_sees("homelab_compose_remove", &spec));
         for op in ["compose.down", "compose.rm", "compose.rmi"] {
             let err = on_container(serde_json::json!([op])).unwrap_err();
@@ -545,6 +736,12 @@ mod tests {
         .expect("rm and rmi on a project rule");
         assert!(grant_sees("homelab_compose_remove", &project));
         assert!(!grant_sees("homelab_compose", &project));
+        let down: crate::grants::GrantSpec = serde_json::from_value(serde_json::json!({
+            "allow": [{"ops": ["compose.down"],
+                       "target": {"kind": "project", "node": "alpha", "project": "authelia"}}]
+        }))
+        .expect("down on a project rule");
+        assert!(grant_sees("homelab_compose_remove", &down));
     }
 
     /// `docker.exec` may be granted on a container or a project rule only:
@@ -580,7 +777,7 @@ mod tests {
         let e = for_tool("homelab_docker_exec").expect("entry");
         assert_eq!(e.target, TargetKind::Container);
         assert_eq!(e.also, Some(TargetKind::Project));
-        assert!(e.grantable && !e.admin && !e.node_rule);
+        assert!(e.grantable && !e.is_admin() && !e.node_rule);
     }
 
     /// `homelab_docker_exec` is the one tool a node rule may not carry.
@@ -622,8 +819,8 @@ mod tests {
                 .ops
                 .iter()
                 .any(|op| op.starts_with("grant.") || op.starts_with("audit."));
-            assert_eq!(e.admin, admin_ops, "{}", e.tool);
-            if e.admin {
+            assert_eq!(e.is_admin(), admin_ops, "{}", e.tool);
+            if e.is_admin() {
                 assert!(!e.grantable, "{} is an admin tool", e.tool);
             }
         }
@@ -634,6 +831,30 @@ mod tests {
         assert!(!grant_sees("homelab_grant_list", &spec));
     }
 
+    /// The grant-minting and audit tools, exactly, require the grant scope,
+    /// and no tool requires any other scope.
+    #[test]
+    fn exactly_the_admin_tools_require_the_grant_scope() {
+        let scoped: Vec<(&str, &str)> = TOOL_OPS
+            .iter()
+            .filter_map(|e| e.scope.map(|s| (e.tool, s)))
+            .collect();
+        let grant_scope = crate::principal::GRANT_SCOPE;
+        assert_eq!(grant_scope, "hlctrl:grants");
+        assert_eq!(
+            scoped,
+            [
+                ("homelab_grant_create", grant_scope),
+                ("homelab_grant_list", grant_scope),
+                ("homelab_grant_show", grant_scope),
+                ("homelab_grant_revoke", grant_scope),
+                ("homelab_grant_extend", grant_scope),
+                ("homelab_grant_update", grant_scope),
+                ("homelab_audit_list", grant_scope),
+            ]
+        );
+    }
+
     /// The infra-issue tools are exactly the `issue.*` ops, global and
     /// grantable, and a grant sees each by its own op only.
     #[test]
@@ -642,7 +863,7 @@ mod tests {
             let issue_ops = e.ops.iter().any(|op| op.starts_with("issue."));
             assert_eq!(e.infra_issue, issue_ops, "{}", e.tool);
             if e.infra_issue {
-                assert!(e.grantable && !e.admin, "{}", e.tool);
+                assert!(e.grantable && !e.is_admin(), "{}", e.tool);
                 assert_eq!(e.target, TargetKind::Global, "{}", e.tool);
             }
         }
@@ -670,7 +891,7 @@ mod tests {
             assert_eq!(e.also, None, "{}", e.tool);
             assert!(e.grantable, "{}", e.tool);
             assert!(
-                !e.admin && !e.infra_issue && !e.grant_only && !e.needs_store,
+                e.scope.is_none() && !e.infra_issue && !e.grant_only && !e.needs_store,
                 "{}",
                 e.tool
             );
@@ -688,7 +909,7 @@ mod tests {
             .map(|e| e.tool)
             .filter(|t| grant_sees(t, &spec))
             .collect();
-        assert_eq!(seen, ["homelab_docker_df", "homelab_usage"]);
+        assert_eq!(seen, ["homelab_docker_usage", "homelab_usage"]);
     }
 
     /// A grant-only tool is grantable, global, stored, and no admin tool;
@@ -703,10 +924,10 @@ mod tests {
         assert_eq!(grant_only, ["homelab_report_status"]);
         for e in TOOL_OPS {
             if e.grant_only {
-                assert!(e.grantable && !e.admin && e.needs_store, "{}", e.tool);
+                assert!(e.grantable && !e.is_admin() && e.needs_store, "{}", e.tool);
                 assert_eq!(e.target, TargetKind::Global, "{}", e.tool);
             }
-            if e.admin {
+            if e.is_admin() {
                 assert!(e.needs_store, "{}", e.tool);
             }
         }

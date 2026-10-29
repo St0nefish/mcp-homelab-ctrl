@@ -151,12 +151,11 @@ File names inside a bound directory are not judged, only the mount source.
 
 - `homelab_compose` runs `up`, `pull`, `start`, `stop`, `restart` and `rebuild`.
   `up` neither pulls nor builds; use `pull` first, and `rebuild` for `build:` services.
-  `homelab_compose_down` and `homelab_compose_remove` (`rm`, `rmi`) are destructive and
-  need approval.
+  `homelab_compose_remove` (`down`, `rm`, `rmi`) is destructive and needs approval.
 - To update images: `homelab_check`, `pull`, then `up`.
 - Compose operations take the project lock but no snapshot.
 - Pass `services` to target part of a project; each name must exist in the rendered
-  config.
+  config, a service gated by `profiles:` included.
 - A failed compose command returns a generic failure; read `homelab_logs`,
   `homelab_status` and `homelab_inspect` for the cause. Render and bind errors come
   back with their reason.

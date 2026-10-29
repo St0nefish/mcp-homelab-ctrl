@@ -345,8 +345,9 @@ native_props!(
 
 native_props!(
     /// The native properties `zfs.create`, `zfs.set` and `zfs.inherit` may
-    /// change (§11.6). `mountpoint`, `sharenfs`, `canmount`, `readonly` and
-    /// `encryption` are not representable.
+    /// change (§11.6). `mountpoint`, `canmount`, `readonly` and `encryption`
+    /// are not representable. A `sharenfs` value takes the closed grammar of
+    /// [`check_sharenfs`].
     SetNative {
         Compression => "compression",
         Recordsize => "recordsize",
@@ -358,6 +359,7 @@ native_props!(
         Refreservation => "refreservation",
         Xattr => "xattr",
         Acltype => "acltype",
+        Sharenfs => "sharenfs",
     }
 );
 
@@ -496,6 +498,7 @@ impl SetProp {
                 &["off", "noacl", "posix", "posixacl", "nfsv4"],
                 "acltype: off, noacl, posix, posixacl or nfsv4",
             ),
+            SetProp::Native(SetNative::Sharenfs) => check_sharenfs(value),
             SetProp::User(_) => {
                 if value.len() > MAX_USER_PROP_VALUE {
                     Err("a user property value is at most 8191 bytes")
@@ -537,6 +540,101 @@ fn size_or_none(v: &str, auto: bool) -> Result<(), &'static str> {
         _ if auto => Err("none, auto, or a positive size in bytes"),
         _ => Err("none, or a positive size in bytes"),
     }
+}
+
+/// The longest `sharenfs` value accepted.
+pub const MAX_SHARENFS: usize = 1024;
+
+/// The `sharenfs` options that take no value. Bare `ro` and `rw` are not
+/// among them: without a client list they export to every host.
+const SHARENFS_FLAGS: &[&str] = &[
+    "sync",
+    "async",
+    "wdelay",
+    "no_wdelay",
+    "root_squash",
+    "no_root_squash",
+    "all_squash",
+    "no_all_squash",
+    "secure",
+    "insecure",
+    "subtree_check",
+    "no_subtree_check",
+    "crossmnt",
+    "hide",
+    "nohide",
+    "no_acl",
+];
+
+/// The NFS security flavors `sec=` may list.
+const SHARENFS_SEC: &[&str] = &["sys", "krb5", "krb5i", "krb5p", "none"];
+
+const SHARENFS_RULE: &str = "sharenfs: off, or comma-separated NFS options naming their \
+    clients: at least one ro=<clients> or rw=<clients>, plus any of \
+    sec=<sys|krb5|krb5i|krb5p|none>[:...], anonuid=<n>, anongid=<n>, sync, async, wdelay, \
+    no_wdelay, root_squash, no_root_squash, all_squash, no_all_squash, secure, insecure, \
+    subtree_check, no_subtree_check, crossmnt, hide, nohide, no_acl; clients are `:`-separated \
+    host names or IPv4 addresses, each optionally `@`-prefixed and with a `/1`..`/32` prefix; \
+    `on`, bare ro or rw, a `/0` network, wildcards, spaces and other characters are refused; \
+    at most 1024 bytes";
+
+/// Validate a `sharenfs` value: `off`, or a comma-separated list of options
+/// from a closed set that names its clients. Every export names who it is
+/// for: at least one `rw=`/`ro=` client list is required, and `on`, bare
+/// `rw`/`ro` and a `/0` network, each an export to every host, are refused.
+/// A client list is `:`-separated host names or IPv4 addresses (an `@`
+/// prefix and a `/1..=32` prefix allowed, as ZFS on Linux writes networks);
+/// a wildcard, an IPv6 address, a quote or any other character fails the
+/// whole value. Nothing is altered.
+fn check_sharenfs(v: &str) -> Result<(), &'static str> {
+    if v == "off" {
+        return Ok(());
+    }
+    if v.is_empty() || v.len() > MAX_SHARENFS {
+        return Err(SHARENFS_RULE);
+    }
+    let names_clients = v
+        .split(',')
+        .any(|opt| opt.starts_with("rw=") || opt.starts_with("ro="));
+    let ok = names_clients
+        && v.split(',').all(|opt| match opt.split_once('=') {
+            None => SHARENFS_FLAGS.contains(&opt),
+            Some(("rw" | "ro", clients)) => {
+                !clients.is_empty() && clients.split(':').all(nfs_client)
+            }
+            Some(("sec", flavors)) => flavors.split(':').all(|f| SHARENFS_SEC.contains(&f)),
+            Some(("anonuid" | "anongid", id)) => {
+                decimal(id).is_some_and(|n| n <= u64::from(u32::MAX))
+            }
+            Some(_) => false,
+        });
+    if ok { Ok(()) } else { Err(SHARENFS_RULE) }
+}
+
+/// One NFS client: a host name or an IPv4 address, either optionally
+/// `@`-prefixed; an address may carry a `/1..=32` prefix length (`/0` is
+/// every host).
+fn nfs_client(c: &str) -> bool {
+    let c = c.strip_prefix('@').unwrap_or(c);
+    if let Some((addr, len)) = c.split_once('/') {
+        return addr.parse::<std::net::Ipv4Addr>().is_ok()
+            && decimal(len).is_some_and(|n| (1..=32).contains(&n));
+    }
+    if c.parse::<std::net::Ipv4Addr>().is_ok() {
+        return true;
+    }
+    // A host name: dot-separated labels of letters, digits and `-`, none
+    // empty or starting or ending with `-`, with at least one letter, so a
+    // malformed IPv4 address is refused rather than looked up as a name.
+    c.len() <= 253
+        && c.bytes().any(|b| b.is_ascii_alphabetic())
+        && c.split('.').all(|l| {
+            !l.is_empty()
+                && l.len() <= 63
+                && !l.starts_with('-')
+                && !l.ends_with('-')
+                && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
 }
 
 fn is_compression(v: &str) -> bool {
@@ -1631,13 +1729,17 @@ mod tests {
         }
         for bad in [
             "mountpoint",
-            "sharenfs",
             "canmount",
             "readonly",
             "encryption",
+            "sharesmb",
         ] {
             assert!(SetProp::parse(bad).is_err(), "{bad:?}");
         }
+        assert_eq!(
+            SetProp::parse("sharenfs").unwrap(),
+            SetProp::Native(SetNative::Sharenfs)
+        );
         for p in SetNative::ALL {
             // Every settable native prop is readable (set reports before/after).
             let _ = SetProp::Native(*p).read_name();
@@ -1681,6 +1783,72 @@ mod tests {
         assert!(ok("dredge:ttl", "7d"));
         assert!(!ok("dredge:ttl", "a\nb"));
         assert!(!ok("dredge:ttl", "-x"));
+    }
+
+    #[test]
+    fn sharenfs_takes_a_closed_option_grammar() {
+        let ok = |v: &str| SetProp::parse("sharenfs").unwrap().check_value(v).is_ok();
+        for good in [
+            "off",
+            "rw=@10.0.0.0/8",
+            "rw=@10.0.0.0/8,no_root_squash",
+            "rw=198.18.2.5:198.18.2.10,no_root_squash",
+            "rw=10.0.0.5,insecure,all_squash,anonuid=0",
+            "no_root_squash,ro=10.0.0.5",
+            "rw=@192.168.1.0/24:@10.0.0.1,ro=nas.lan,sec=sys:krb5p,anonuid=1000,anongid=1000",
+            "rw=host-1.example.com:10.1.2.3,sync,no_subtree_check,crossmnt",
+        ] {
+            assert!(ok(good), "{good:?}");
+        }
+        for bad in [
+            "",
+            "ON",
+            // Each of these exports to every host.
+            "on",
+            "ro",
+            "rw",
+            "sync",
+            "no_root_squash",
+            "insecure",
+            "all_squash,anonuid=0",
+            "sec=sys",
+            "rw=10.0.0.5,rw",
+            "ro,rw=10.0.0.5",
+            "rw=@0.0.0.0/0",
+            "rw=10.0.0.5:0.0.0.0/0",
+            "rw=*",
+            "rw=*.lan",
+            "rw=host?",
+            "rw=[ab]",
+            "rw=",
+            "rw=@10.0.0.0/33",
+            "rw=10.0.0.0/",
+            "rw=999.1.1.1",
+            "rw=-host",
+            "rw=host-",
+            "rw=a..b",
+            "rw=fe80::1",
+            "rw=a b",
+            "rw=a;b",
+            "rw=$(id)",
+            "rw='a'",
+            "rw=a\nb",
+            "rw=@10.0.0.0/8,",
+            ",ro",
+            "ro,,rw",
+            "-o",
+            "fsid=0",
+            "unknown",
+            "sec=",
+            "sec=bogus",
+            "anonuid=-1",
+            "anonuid=4294967296",
+            "anonuid=01",
+            "ro=host=x",
+        ] {
+            assert!(!ok(bad), "{bad:?}");
+        }
+        assert!(!ok(&format!("rw={}", "a".repeat(MAX_SHARENFS))));
     }
 
     #[test]

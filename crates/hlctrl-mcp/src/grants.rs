@@ -16,7 +16,10 @@
 //! A spec may also carry an `approval` map, tool name to [`Approval`], that
 //! overrides whether `tools/list` advertises the tool to this grant with
 //! `_meta["anthropic/requiresUserInteraction"]`. Every key must be a tool of
-//! `ops::TOOL_OPS` the grant can call; anything else fails the whole spec.
+//! `ops::TOOL_OPS` the grant can call; anything else fails the whole spec. A
+//! former tool name (`ops::TOOL_ALIASES`) is read as the tool that replaced
+//! it, so a spec stored under it keeps loading; the stored text, and so its
+//! `spec_hash`, is left as written until the spec is next replaced.
 //!
 //! A token is `hlg_` followed by 32 random bytes in lowercase hex. Only its
 //! SHA-256 is stored; the token itself exists once, in the [`MintedGrant`]
@@ -607,6 +610,87 @@ impl TryFrom<RawSpec> for GrantSpec {
     }
 }
 
+/// `approval` keyed by current tool names: a former name
+/// ([`crate::ops::TOOL_ALIASES`]) is read as the tool that replaced it, so a
+/// grant stored under it keeps loading. The merged tool performs more ops
+/// than the former one did, so a former name never relaxes it on its own:
+/// its [`Approval::Required`] carries across, and its
+/// [`Approval::NotRequired`] applies only when the former names set to it
+/// together cover every op of the merged tool
+/// ([`crate::ops::former_tool_ops`]); otherwise it is dropped, leaving the
+/// tool's default, and returned as a [`DroppedApproval`]. Where two keys land
+/// on one tool and disagree, [`Approval::Required`] wins: the flag is the
+/// tool's.
+fn current_approval_keys(
+    approval: BTreeMap<String, Approval>,
+) -> (BTreeMap<String, Approval>, Vec<DroppedApproval>) {
+    let mut out: BTreeMap<String, Approval> = BTreeMap::new();
+    // Per current tool: the ops its former names set to `not_required`
+    // cover, and those names.
+    let mut relaxed: BTreeMap<String, (Vec<&'static str>, Vec<String>)> = BTreeMap::new();
+    let merge = |out: &mut BTreeMap<String, Approval>, current: String, a: Approval| {
+        out.entry(current)
+            .and_modify(|held| {
+                if a == Approval::Required {
+                    *held = Approval::Required;
+                }
+            })
+            .or_insert(a);
+    };
+    for (tool, a) in approval {
+        let current = crate::ops::current_tool_name(&tool).to_string();
+        if current == tool || a == Approval::Required {
+            merge(&mut out, current, a);
+        } else {
+            let (ops, names) = relaxed.entry(current).or_default();
+            ops.extend_from_slice(crate::ops::former_tool_ops(&tool));
+            names.push(tool);
+        }
+    }
+    let mut dropped = Vec::new();
+    for (current, (ops, former)) in relaxed {
+        let covers =
+            crate::ops::for_tool(&current).is_some_and(|e| e.ops.iter().all(|op| ops.contains(op)));
+        if covers {
+            merge(&mut out, current, Approval::NotRequired);
+        } else {
+            dropped.push(DroppedApproval { former, current });
+        }
+    }
+    (out, dropped)
+}
+
+/// A `not_required` under former tool names that [`current_approval_keys`]
+/// dropped: the merged tool `current` performs ops `former` did not, so it
+/// keeps its default.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DroppedApproval {
+    former: Vec<String>,
+    current: String,
+}
+
+impl DroppedApproval {
+    /// Log the drop: at warn where a person is told once (a spec being
+    /// written, and every stored grant at startup,
+    /// [`GrantStore::warn_dropped_approvals`]), at debug where a stored spec
+    /// is re-read on every call it authenticates.
+    fn log(&self, warn: bool, grant: Option<&str>) {
+        let (former, current) = (&self.former, &self.current);
+        if warn {
+            tracing::warn!(
+                grant, ?former, %current,
+                "grant approval: not_required under a former tool name dropped; \
+                 {current} performs ops the former name did not, so it keeps its default"
+            );
+        } else {
+            tracing::debug!(
+                grant, ?former, %current,
+                "grant approval: not_required under a former tool name dropped"
+            );
+        }
+    }
+}
+
 /// How strictly a spec is checked: [`Check::New`] for a spec being created
 /// or replaced, [`Check::Stored`] for one read back from the store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -674,7 +758,14 @@ impl GrantSpec {
         approval: BTreeMap<String, Approval>,
         check: Check,
     ) -> Result<Self, InvalidGrant> {
-        for tool in approval.keys() {
+        // Every key is checked, under its current name, before any is
+        // dropped: a `not_required` under a former name that does not apply
+        // must still name a tool this grant can call.
+        let named_tools: std::collections::BTreeSet<String> = approval
+            .keys()
+            .map(|k| crate::ops::current_tool_name(k).to_string())
+            .collect();
+        for tool in &named_tools {
             if crate::ops::for_tool(tool).is_none() {
                 return Err(InvalidGrant::UnknownTool { tool: tool.clone() });
             }
@@ -687,7 +778,11 @@ impl GrantSpec {
                 return Err(InvalidGrant::ApprovalForHiddenTool { tool: tool.clone() });
             }
         }
-        self.approval = approval;
+        let (keys, dropped) = current_approval_keys(approval);
+        for d in &dropped {
+            d.log(check == Check::New, None);
+        }
+        self.approval = keys;
         Ok(self)
     }
 
@@ -1277,6 +1372,35 @@ impl GrantStore {
                 .collect(),
             corrupt,
         })
+    }
+
+    /// Warn, once, about every not-revoked stored grant whose `approval`
+    /// sets `not_required` under a former tool name that no longer applies
+    /// ([`current_approval_keys`]); called when the server opens the store.
+    /// Returns how many drops were logged. A spec that does not parse is
+    /// left to the calls that read it, which report it as corrupt.
+    pub async fn warn_dropped_approvals(&self) -> Result<usize, GrantError> {
+        let specs: Vec<(String, String)> = self
+            .store
+            .call(|c| {
+                let mut stmt = c.prepare("SELECT id, spec FROM grants WHERE revoked_at IS NULL")?;
+                let rows = stmt
+                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok::<_, GrantError>(rows)
+            })
+            .await?;
+        let mut n = 0;
+        for (id, text) in specs {
+            let Ok(raw) = serde_json::from_str::<RawSpec>(&text) else {
+                continue;
+            };
+            for d in current_approval_keys(raw.approval).1 {
+                d.log(true, Some(&id));
+                n += 1;
+            }
+        }
+        Ok(n)
     }
 
     /// One grant, whatever its status.
@@ -2177,7 +2301,7 @@ mod tests {
         for (approval, why) in [
             (json!({"homelab_nope": "required"}), "not a tool"),
             // A real tool, but no rule of the spec lists its op.
-            (json!({"homelab_compose_down": "required"}), "cannot call"),
+            (json!({"homelab_compose_remove": "required"}), "cannot call"),
             // Never grantable, whatever the rules say.
             (json!({"homelab_secret_set": "not_required"}), "cannot call"),
             (
@@ -2202,6 +2326,129 @@ mod tests {
                 .with_approval([("homelab_compose_down".to_string(), Approval::Required)].into()),
             Err(InvalidGrant::ApprovalForHiddenTool { .. })
         ));
+    }
+
+    /// A former-name `not_required` that does not cover the merged tool is
+    /// returned as dropped (the caller decides how loudly to log it); one
+    /// whose former names cover it is applied and not dropped.
+    #[test]
+    fn a_dropped_former_name_approval_is_reported() {
+        let nr = |k: &str| (k.to_string(), Approval::NotRequired);
+        // `compose.down` alone does not cover `homelab_compose_remove`.
+        let (keys, dropped) = current_approval_keys([nr("homelab_compose_down")].into());
+        assert!(keys.is_empty(), "{keys:?}");
+        assert_eq!(
+            dropped,
+            [DroppedApproval {
+                former: vec!["homelab_compose_down".to_string()],
+                current: "homelab_compose_remove".to_string(),
+            }]
+        );
+        // Both former names of `homelab_docker_usage` cover it: applied.
+        let (keys, dropped) =
+            current_approval_keys([nr("homelab_docker_df"), nr("homelab_docker_image_ls")].into());
+        assert_eq!(
+            keys.get("homelab_docker_usage"),
+            Some(&Approval::NotRequired)
+        );
+        assert!(dropped.is_empty(), "{dropped:?}");
+    }
+
+    /// At startup every not-revoked stored grant with a dropped override is
+    /// counted (and warned about); a revoked one is not.
+    #[tokio::test]
+    async fn warn_dropped_approvals_scans_the_stored_grants() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path()).await.unwrap());
+        let grants = GrantStore::new(Arc::clone(&store));
+        assert_eq!(grants.warn_dropped_approvals().await.unwrap(), 0);
+        let stored = r#"{"allow":[{"ops":["compose.down","compose.rm"],"target":{"kind":"node","node":"charlie"}}],"approval":{"homelab_compose_down":"not_required"}}"#;
+        store
+            .call(move |c| {
+                for (id, revoked) in [("g1", None), ("g2", Some(1_i64))] {
+                    c.execute(
+                        "INSERT INTO grants (id, label, token_sha256, spec, created_at, \
+                         created_by, revoked_at) VALUES (?1, 'l', ?1, ?2, 0, 'op', ?3)",
+                        params![id, stored, revoked],
+                    )?;
+                }
+                Ok::<_, GrantError>(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(grants.warn_dropped_approvals().await.unwrap(), 1);
+    }
+
+    /// A spec stored with approval keys under former tool names loads, each
+    /// key read as the tool that replaced it; two keys that meet on one
+    /// tool and disagree resolve to `required`. The stored text is what is
+    /// hashed, so its `spec_hash` does not move.
+    #[test]
+    fn approval_under_former_tool_names_loads_as_the_current_tool() {
+        let stored = r#"{"allow":[{"ops":["compose.down","compose.rm","docker.df","docker.image_ls"],"target":{"kind":"node","node":"charlie"}}],"approval":{"homelab_compose_down":"not_required","homelab_compose_remove":"required","homelab_docker_df":"not_required","homelab_docker_image_ls":"not_required"}}"#;
+        let spec = GrantSpec::from_stored(stored).expect("a spec under former names loads");
+        assert_eq!(
+            spec.approval("homelab_compose_remove"),
+            Some(Approval::Required)
+        );
+        assert_eq!(
+            spec.approval("homelab_docker_usage"),
+            Some(Approval::NotRequired)
+        );
+        assert_eq!(spec.approval("homelab_compose_down"), None);
+        assert_eq!(spec.approval("homelab_docker_df"), None);
+        // A new spec may name a former tool too; it is stored under the
+        // current name.
+        let new: GrantSpec = serde_json::from_value(json!({
+            "allow": [{"ops": ["changelog.show"], "target": {"kind": "global"}}],
+            "approval": {"homelab_changelog_show": "required"}
+        }))
+        .expect("a former name in a new spec");
+        assert!(spec_text(&new).contains("\"homelab_changelog_list\":\"required\""));
+    }
+
+    /// A `not_required` under a former name never relaxes the merged tool's
+    /// other ops: it is dropped unless former names cover every op the
+    /// merged tool performs. `required` always carries across.
+    #[test]
+    fn former_name_not_required_does_not_widen_to_sibling_ops() {
+        for (ops, former, current) in [
+            (
+                json!(["compose.down", "compose.rm", "compose.rmi"]),
+                "homelab_compose_down",
+                "homelab_compose_remove",
+            ),
+            (
+                json!(["dir.remove", "file.remove"]),
+                "homelab_dir_remove",
+                "homelab_file_remove",
+            ),
+            (
+                json!(["dataset.inherit", "dataset.set"]),
+                "homelab_dataset_inherit",
+                "homelab_dataset_set",
+            ),
+            (
+                json!(["docker.df", "docker.image_ls"]),
+                "homelab_docker_df",
+                "homelab_docker_usage",
+            ),
+        ] {
+            let stored = json!({
+                "allow": [{"ops": ops, "target": {"kind": "node", "node": "charlie"}}],
+                "approval": {former: "not_required"}
+            })
+            .to_string();
+            let spec = GrantSpec::from_stored(&stored).expect(former);
+            assert_eq!(spec.approval(current), None, "{former} relaxed {current}");
+            let stored = json!({
+                "allow": [{"ops": ops, "target": {"kind": "node", "node": "charlie"}}],
+                "approval": {former: "required"}
+            })
+            .to_string();
+            let spec = GrantSpec::from_stored(&stored).expect(former);
+            assert_eq!(spec.approval(current), Some(Approval::Required), "{former}");
+        }
     }
 
     #[tokio::test]
@@ -2814,7 +3061,7 @@ mod tests {
         assert_eq!(
             described(json!({"allow": [{"ops": ["docker.df"],
                 "target": {"kind": "node", "node": "charlie"}}]})),
-            "Rule 1: may `docker.df` (tool `homelab_docker_df`) on everything on node \
+            "Rule 1: may `docker.df` (tool `homelab_docker_usage`) on everything on node \
              `charlie`, every dataset included."
         );
     }
@@ -2880,20 +3127,22 @@ mod tests {
         ));
         assert!(GrantSpec::new(vec![rule("changelog.list")]).is_ok());
     }
+    /// The approval key is given under a former tool name and is shown, as
+    /// it applies, under the tool that replaced it.
     #[test]
     fn describe_approval_overrides() {
         assert_eq!(
             described(json!({
                 "allow": [{"ops": ["compose.down", "logs.read"],
                     "target": {"kind": "project", "node": "charlie", "project": "app"}}],
-                "approval": {"homelab_compose_down": "not_required",
+                "approval": {"homelab_compose_down": "required",
                              "homelab_logs": "required"}})),
-            "Rule 1: may `compose.down` (tool `homelab_compose_down`) on compose project `app` \
+            "Rule 1: may `compose.down` (tool `homelab_compose_remove`) on compose project `app` \
              on node `charlie`, its containers and the paths inside its directory.\n\
              Rule 1: may `logs.read` (tool `homelab_logs`) on compose project `app` on node \
              `charlie`, its containers and the paths inside its directory.\n\
-             Approval: `homelab_compose_down` is listed to this grant without the approval \
-             flag, so the client runs it without asking, whatever the tool's default.\n\
+             Approval: `homelab_compose_remove` is listed to this grant as needing the user's \
+             approval, so the client asks before every call, whatever the tool's default.\n\
              Approval: `homelab_logs` is listed to this grant as needing the user's approval, \
              so the client asks before every call, whatever the tool's default."
         );

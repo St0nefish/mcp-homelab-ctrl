@@ -4,7 +4,7 @@
 //! until it is revoked, and `homelab_grant_extend` refuses it (`no_expiry`).
 //!
 //! Each is served only to an operator principal holding
-//! [`ADMIN_SCOPE`](crate::principal::ADMIN_SCOPE), and only when the state
+//! [`GRANT_SCOPE`](crate::principal::GRANT_SCOPE), and only when the state
 //! directory is configured: `call_tool` refuses everyone else before the tool
 //! runs, and each handler checks the scope again itself. Their bodies live
 //! here; `main.rs` registers them.
@@ -37,7 +37,7 @@ use crate::grants::{
     Grant, GrantError, GrantId, GrantLabel, GrantSpec, GrantStatus, GrantStore, NewGrant, SpecHash,
     Target,
 };
-use crate::principal::{self, ADMIN_SCOPE, Principal};
+use crate::principal::{self, GRANT_SCOPE, Principal};
 use crate::{HomelabServer, err_json};
 
 /// Longest lifetime a grant may be created with, or extended to from now.
@@ -265,12 +265,12 @@ fn lifetime(ttl_minutes: Option<u32>, no_expiry: bool) -> Result<Option<Duration
 // ---------------------------------------------------------------------------
 
 impl HomelabServer {
-    /// The caller, when it is an operator holding [`ADMIN_SCOPE`].
+    /// The caller, when it is an operator holding [`GRANT_SCOPE`].
     fn admin_caller() -> Result<Principal, Value> {
         let p = Self::caller().map_err(|e| err_json(&e))?;
-        if !p.is_admin() {
+        if !p.has_scope(GRANT_SCOPE) {
             return Err(err_json(&HlError::denied(format!(
-                "administration tools need an operator OAuth token with scope {ADMIN_SCOPE}"
+                "administration tools need an operator OAuth token with scope {GRANT_SCOPE}"
             ))));
         }
         Ok(p)
