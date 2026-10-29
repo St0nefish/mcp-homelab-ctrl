@@ -618,9 +618,12 @@ impl TryFrom<RawSpec> for GrantSpec {
 /// [`Approval::NotRequired`] applies only when the former names set to it
 /// together cover every op of the merged tool
 /// ([`crate::ops::former_tool_ops`]); otherwise it is dropped, leaving the
-/// tool's default, with a warning. Where two keys land on one tool and
-/// disagree, [`Approval::Required`] wins: the flag is the tool's.
-fn current_approval_keys(approval: BTreeMap<String, Approval>) -> BTreeMap<String, Approval> {
+/// tool's default, and returned as a [`DroppedApproval`]. Where two keys land
+/// on one tool and disagree, [`Approval::Required`] wins: the flag is the
+/// tool's.
+fn current_approval_keys(
+    approval: BTreeMap<String, Approval>,
+) -> (BTreeMap<String, Approval>, Vec<DroppedApproval>) {
     let mut out: BTreeMap<String, Approval> = BTreeMap::new();
     // Per current tool: the ops its former names set to `not_required`
     // cover, and those names.
@@ -644,35 +647,48 @@ fn current_approval_keys(approval: BTreeMap<String, Approval>) -> BTreeMap<Strin
             names.push(tool);
         }
     }
-    for (current, (ops, names)) in relaxed {
+    let mut dropped = Vec::new();
+    for (current, (ops, former)) in relaxed {
         let covers =
             crate::ops::for_tool(&current).is_some_and(|e| e.ops.iter().all(|op| ops.contains(op)));
         if covers {
             merge(&mut out, current, Approval::NotRequired);
-        } else if first_drop_warning(&names, &current) {
+        } else {
+            dropped.push(DroppedApproval { former, current });
+        }
+    }
+    (out, dropped)
+}
+
+/// A `not_required` under former tool names that [`current_approval_keys`]
+/// dropped: the merged tool `current` performs ops `former` did not, so it
+/// keeps its default.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DroppedApproval {
+    former: Vec<String>,
+    current: String,
+}
+
+impl DroppedApproval {
+    /// Log the drop: at warn where a person is told once (a spec being
+    /// written, and every stored grant at startup,
+    /// [`GrantStore::warn_dropped_approvals`]), at debug where a stored spec
+    /// is re-read on every call it authenticates.
+    fn log(&self, warn: bool, grant: Option<&str>) {
+        let (former, current) = (&self.former, &self.current);
+        if warn {
             tracing::warn!(
-                former = ?names, current = %current,
+                grant, ?former, %current,
                 "grant approval: not_required under a former tool name dropped; \
                  {current} performs ops the former name did not, so it keeps its default"
             );
+        } else {
+            tracing::debug!(
+                grant, ?former, %current,
+                "grant approval: not_required under a former tool name dropped"
+            );
         }
     }
-    out
-}
-
-/// Whether the drop of a `not_required` under former names `names` for
-/// `current` is seen for the first time in this process. A stored grant's
-/// spec is re-read on every call it authenticates, so the warning is logged
-/// once per distinct drop rather than on every load.
-fn first_drop_warning(names: &[String], current: &str) -> bool {
-    /// Each drop warned about: the former names, and the current tool.
-    type Warned = std::collections::BTreeSet<(Vec<String>, String)>;
-    static WARNED: std::sync::OnceLock<std::sync::Mutex<Warned>> = std::sync::OnceLock::new();
-    WARNED
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert((names.to_vec(), current.to_string()))
 }
 
 /// How strictly a spec is checked: [`Check::New`] for a spec being created
@@ -762,7 +778,11 @@ impl GrantSpec {
                 return Err(InvalidGrant::ApprovalForHiddenTool { tool: tool.clone() });
             }
         }
-        self.approval = current_approval_keys(approval);
+        let (keys, dropped) = current_approval_keys(approval);
+        for d in &dropped {
+            d.log(check == Check::New, None);
+        }
+        self.approval = keys;
         Ok(self)
     }
 
@@ -1352,6 +1372,35 @@ impl GrantStore {
                 .collect(),
             corrupt,
         })
+    }
+
+    /// Warn, once, about every not-revoked stored grant whose `approval`
+    /// sets `not_required` under a former tool name that no longer applies
+    /// ([`current_approval_keys`]); called when the server opens the store.
+    /// Returns how many drops were logged. A spec that does not parse is
+    /// left to the calls that read it, which report it as corrupt.
+    pub async fn warn_dropped_approvals(&self) -> Result<usize, GrantError> {
+        let specs: Vec<(String, String)> = self
+            .store
+            .call(|c| {
+                let mut stmt = c.prepare("SELECT id, spec FROM grants WHERE revoked_at IS NULL")?;
+                let rows = stmt
+                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok::<_, GrantError>(rows)
+            })
+            .await?;
+        let mut n = 0;
+        for (id, text) in specs {
+            let Ok(raw) = serde_json::from_str::<RawSpec>(&text) else {
+                continue;
+            };
+            for d in current_approval_keys(raw.approval).1 {
+                d.log(true, Some(&id));
+                n += 1;
+            }
+        }
+        Ok(n)
     }
 
     /// One grant, whatever its status.
@@ -2279,14 +2328,55 @@ mod tests {
         ));
     }
 
-    /// A dropped former-name `not_required` is warned about once per distinct
-    /// drop, not on every load of the grant.
+    /// A former-name `not_required` that does not cover the merged tool is
+    /// returned as dropped (the caller decides how loudly to log it); one
+    /// whose former names cover it is applied and not dropped.
     #[test]
-    fn a_dropped_former_name_approval_warns_once() {
-        let names = vec!["homelab_test_only_former".to_string()];
-        assert!(first_drop_warning(&names, "homelab_compose_remove"));
-        assert!(!first_drop_warning(&names, "homelab_compose_remove"));
-        assert!(first_drop_warning(&names, "homelab_file_remove"));
+    fn a_dropped_former_name_approval_is_reported() {
+        let nr = |k: &str| (k.to_string(), Approval::NotRequired);
+        // `compose.down` alone does not cover `homelab_compose_remove`.
+        let (keys, dropped) = current_approval_keys([nr("homelab_compose_down")].into());
+        assert!(keys.is_empty(), "{keys:?}");
+        assert_eq!(
+            dropped,
+            [DroppedApproval {
+                former: vec!["homelab_compose_down".to_string()],
+                current: "homelab_compose_remove".to_string(),
+            }]
+        );
+        // Both former names of `homelab_docker_usage` cover it: applied.
+        let (keys, dropped) =
+            current_approval_keys([nr("homelab_docker_df"), nr("homelab_docker_image_ls")].into());
+        assert_eq!(
+            keys.get("homelab_docker_usage"),
+            Some(&Approval::NotRequired)
+        );
+        assert!(dropped.is_empty(), "{dropped:?}");
+    }
+
+    /// At startup every not-revoked stored grant with a dropped override is
+    /// counted (and warned about); a revoked one is not.
+    #[tokio::test]
+    async fn warn_dropped_approvals_scans_the_stored_grants() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path()).await.unwrap());
+        let grants = GrantStore::new(Arc::clone(&store));
+        assert_eq!(grants.warn_dropped_approvals().await.unwrap(), 0);
+        let stored = r#"{"allow":[{"ops":["compose.down","compose.rm"],"target":{"kind":"node","node":"charlie"}}],"approval":{"homelab_compose_down":"not_required"}}"#;
+        store
+            .call(move |c| {
+                for (id, revoked) in [("g1", None), ("g2", Some(1_i64))] {
+                    c.execute(
+                        "INSERT INTO grants (id, label, token_sha256, spec, created_at, \
+                         created_by, revoked_at) VALUES (?1, 'l', ?1, ?2, 0, 'op', ?3)",
+                        params![id, stored, revoked],
+                    )?;
+                }
+                Ok::<_, GrantError>(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(grants.warn_dropped_approvals().await.unwrap(), 1);
     }
 
     /// A spec stored with approval keys under former tool names loads, each

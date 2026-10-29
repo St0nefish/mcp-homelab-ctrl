@@ -209,34 +209,40 @@ fn run(rt: &Runtime, ctx: &mut CallContext<'_>, p: &RunParams) -> Result<ExitRes
 
     // Each named service is a lookup key into the project's services with
     // every profile enabled, so a service gated by a profile is addressable;
-    // the run then enables the profiles the named services are gated by, and
-    // those that services it enables depend on (`needed_profiles`). A
-    // whole-project run enables none, and a run naming only ungated services
-    // none either: compose's own default (`COMPOSE_PROFILES`) applies.
+    // the run then enables the profiles the named services are gated by, the
+    // profiles compose's default already enabled, and those that services it
+    // enables require (`needed_profiles`). A whole-project run enables none,
+    // and a run naming only ungated services none either: compose's own
+    // default (`COMPOSE_PROFILES`) applies.
     let refused =
         |stderr: &str| validation_failed("docker compose config refused the project", stderr);
     let (profiles, graph) = match &p.services {
         None => (Vec::new(), None),
         Some(wanted) => match compose::service_graph(rt, &o)? {
-            Ok(graph) => (
-                needed_profiles(&o.project.name, &graph, wanted)?,
-                Some(graph),
-            ),
+            Ok(graph) => {
+                let default_enabled = || compose::services(rt, &o)?.map_err(|e| refused(&e));
+                (
+                    needed_profiles(&o.project.name, &graph, wanted, default_enabled)?,
+                    Some(graph),
+                )
+            }
             // A verb that creates nothing does not need the full render: a
             // project whose render fails (a missing `env_file`) can still be
             // stopped by service name, as compose itself allows. Its services
             // are then those `config --services` lists, which resolves no
-            // `env_file` and enables no profile, so a service behind a
-            // profile cannot be addressed while the project fails to render;
-            // a service it does not list is the render's failure, saying so.
+            // `env_file` and enables no profile beyond compose's default, so
+            // a service behind a profile cannot be addressed while the
+            // project fails to render; a service it does not list (gated, or
+            // not the project's at all) is the render's failure, saying so.
             Err(stderr) if !p.verb.creates_containers() => {
                 let listed = compose::services(rt, &o)?.map_err(|e| refused(&e))?;
                 if let Some(s) = wanted.iter().find(|s| !listed.contains(s.as_str())) {
                     return Err(validation_failed(
                         format!(
-                            "docker compose config refused the project, and {s:?} is not among \
-                             the services it lists without a render: while the project fails \
-                             to render, a service behind a profile cannot be addressed"
+                            "docker compose config refused the project, and {:?} is not a \
+                             default-enabled service of this project; services behind a \
+                             profile cannot be addressed while the project fails to render",
+                            s.as_str()
                         ),
                         &stderr,
                     )
@@ -281,24 +287,30 @@ fn run(rt: &Runtime, ctx: &mut CallContext<'_>, p: &RunParams) -> Result<ExitRes
 }
 
 /// The profiles a run naming `wanted` enables, each service resolved against
-/// `graph` (every service with its profiles and dependencies): every profile
-/// a named service is gated by, and then, until nothing changes, a profile
-/// of each service that a service the run enables requires and that is
-/// not yet enabled. Compose refuses the whole project when any enabled
-/// service, named or not, requires a disabled one (a `required: false`
-/// dependency it accepts disabled, so it enables nothing here), and
-/// `--profile` replaces `COMPOSE_PROFILES`
-/// rather than adding to it, so a dependency that compose's default enabled
-/// is enabled here by its own profile. None when no named service is gated:
-/// compose's default then applies unchanged.
+/// `graph` (every service with its profiles and dependencies). None when no
+/// named service is gated: compose's default then applies unchanged.
+/// Otherwise:
+///
+/// - every profile a named service is gated by;
+/// - every profile compose's default already enabled ([`default_profiles`]
+///   of the services `default_enabled` lists, `config --services`):
+///   `--profile` replaces `COMPOSE_PROFILES` rather than adding to it, so
+///   without them a service the default enabled, an optional (`required:
+///   false`) dependency included, would silently be disabled;
+/// - then, until nothing changes, a profile of each service that a service
+///   the run enables requires and that is not yet enabled, since compose
+///   refuses the whole project when any enabled service requires a disabled
+///   one. An optional dependency compose accepts disabled, so it enables
+///   nothing it was not enabled by already.
 ///
 /// # Errors
 ///
-/// `not_found` for a service the project does not have.
+/// `not_found` for a service the project does not have; `default_enabled`'s.
 fn needed_profiles(
     project: &crate::proto::types::ProjectName,
     graph: &compose::ServiceGraph,
     wanted: &[crate::proto::types::ServiceName],
+    default_enabled: impl FnOnce() -> Result<BTreeSet<String>, HelperError>,
 ) -> Result<Vec<ProfileName>, HelperError> {
     let known: &BTreeMap<String, compose::ServiceNode> = &graph.services;
     let mut need = BTreeSet::new();
@@ -306,7 +318,7 @@ fn needed_profiles(
         let Some(node) = known.get(s.as_str()) else {
             return Err(HelperError::new(
                 ErrorKind::NotFound,
-                format!("project {project} has no service {s:?}"),
+                format!("project {project} has no service {:?}", s.as_str()),
             )
             .with("target", s.as_str()));
         };
@@ -315,6 +327,7 @@ fn needed_profiles(
     if need.is_empty() {
         return Ok(Vec::new());
     }
+    need.extend(default_profiles(known, &default_enabled()?));
     let enabled = |n: &compose::ServiceNode, need: &BTreeSet<ProfileName>| {
         n.profiles.is_empty() || n.profiles.iter().any(|p| need.contains(p))
     };
@@ -340,6 +353,30 @@ fn needed_profiles(
         .filter(|p| need.contains(*p))
         .cloned()
         .collect())
+}
+
+/// The profiles compose's default enables, from the services it enables
+/// (`listed`): every profile all of whose services are listed. A profile
+/// that is active has all its services listed, so each listed gated service
+/// keeps a profile here; and a profile here enables only listed services, so
+/// enabling exactly these reproduces the default's set of services, whether
+/// it came from `COMPOSE_PROFILES` in the project's `.env` or elsewhere.
+fn default_profiles(
+    known: &BTreeMap<String, compose::ServiceNode>,
+    listed: &BTreeSet<String>,
+) -> BTreeSet<ProfileName> {
+    let mut out = BTreeSet::new();
+    let mut unlisted = BTreeSet::new();
+    for (name, node) in known {
+        let set = if listed.contains(name) {
+            &mut out
+        } else {
+            &mut unlisted
+        };
+        set.extend(node.profiles.iter().cloned());
+    }
+    out.retain(|p| !unlisted.contains(p));
+    out
 }
 
 fn ps(rt: &Runtime, p: &ProjectParams) -> Result<Vec<ComposePsRow>, HelperError> {

@@ -178,7 +178,7 @@ fn alias_order<V>(map: &BTreeMap<String, V>) -> Vec<&String> {
         .filter(|k| crate::ops::current_tool_name(k) == k.as_str());
     let former = crate::ops::TOOL_ALIASES
         .iter()
-        .filter_map(|(old, _, _)| map.get_key_value(*old).map(|(k, _)| k));
+        .filter_map(|a| map.get_key_value(a.former).map(|(k, _)| k));
     current.chain(former).collect()
 }
 

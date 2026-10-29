@@ -17,10 +17,12 @@
 //! read as fast as they come, whatever the client does, and notifications go
 //! through a one-slot queue to a separate sender, each send bounded by
 //! [`Timing::send_timeout`]. A notification that finds the queue full is not
-//! waited for: it stays pending, and the latest state is offered again after
-//! [`Timing::min_interval`] (a slow client sees fewer, never a stale last
-//! one); the progress values it does see still increase. [`finish`] stops a
-//! forwarder within a bounded time.
+//! waited for: it stays pending and is offered again [`Timing::min_interval`]
+//! after the refusal, a progress record as the latest state then (a slow
+//! client sees fewer, never a stale last one), the `started` message or a
+//! heartbeat as itself; the progress values it does see still increase. When
+//! the run ends, what is still pending gets one last offer, never waited for.
+//! [`finish`] stops a forwarder within a bounded time.
 //!
 //! A message carries only closed values: the op key, a [`Phase`], a percent,
 //! a count of progress records and the seconds elapsed. Compose's own words
@@ -215,71 +217,135 @@ pub async fn forward(
         }
     });
     let begun = Instant::now();
-    let mut sent: u64 = 0;
-    let mut last_sent = begun;
-    let mut records: u64 = 0;
-    let mut phase: Option<Phase> = None;
-    let mut percent: Option<u8> = None;
-    // A record that arrived inside `min_interval` of the last notification:
-    // sent when the interval is up, if nothing newer replaced it.
-    let mut pending = false;
-    // A notification the full queue refused is retried no sooner than this,
-    // as the latest state.
-    let mut retry_at = begun;
+    let mut s = State {
+        op,
+        begun,
+        sent: 0,
+        last_sent: begun,
+        records: 0,
+        phase: None,
+        percent: None,
+        record_pending: false,
+        held: None,
+        retry_at: None,
+    };
     loop {
-        let wake = if pending {
-            (last_sent + timing.min_interval).max(retry_at)
-        } else {
-            last_sent + timing.heartbeat
+        let wake = match s.retry_at {
+            Some(at) => at,
+            None if s.record_pending => s.last_sent + timing.min_interval,
+            None => s.last_sent + timing.heartbeat,
         };
-        let message = tokio::select! {
+        let attempt = tokio::select! {
             biased;
             _ = &mut stop => break,
             ev = rx.recv() => match ev {
                 None => break,
-                Some(RunEvent::Started { .. }) => Some(format!("{op}: started")),
+                Some(RunEvent::Started { .. }) => {
+                    s.hold(format!("{op}: started"));
+                    s.retry_at.is_none()
+                }
                 Some(RunEvent::Progress { status, text, percent: p, .. }) => {
-                    records += 1;
-                    phase = Some(Phase::of(&status, &text));
+                    s.records += 1;
+                    s.phase = Some(Phase::of(&status, &text));
                     // The latest record's own percent, or none: a percent
                     // never carries over into a record (or phase) without one.
-                    percent = p;
-                    if last_sent.elapsed() >= timing.min_interval || sent == 0 {
-                        Some(describe(op, phase, percent, records, begun))
-                    } else {
-                        pending = true;
-                        None
-                    }
+                    s.percent = p;
+                    s.record_pending = true;
+                    // While a refusal stands, the retry's wake sends it.
+                    s.retry_at.is_none()
+                        && (s.last_sent.elapsed() >= timing.min_interval || s.sent == 0)
                 }
-                Some(_) => None,
+                Some(_) => false,
             },
             _ = tokio::time::sleep_until(wake) => {
-                if pending {
-                    Some(describe(op, phase, percent, records, begun))
-                } else {
-                    Some(format!(
-                        "{op}: still running ({}s, {records} progress records)",
-                        begun.elapsed().as_secs()
-                    ))
+                if s.held.is_none() && !s.record_pending {
+                    s.hold(format!(
+                        "{op}: still running ({}s, {} progress records)",
+                        begun.elapsed().as_secs(),
+                        s.records
+                    ));
                 }
+                true
             }
         };
-        if let Some(m) = message {
-            // Full: the sender is still on an earlier one; this one is not
-            // waited for, but stays pending, so the latest state goes out
-            // once the queue has room (no sooner than `min_interval`).
-            match out.try_send(((sent + 1) as f64, m)) {
-                Ok(()) => {
-                    sent += 1;
-                    last_sent = Instant::now();
-                    pending = false;
+        if attempt {
+            match s.try_send(&out) {
+                Sent::Ok => s.retry_at = None,
+                // Full: the sender is still on an earlier one; this one is
+                // not waited for but kept, and retried one `min_interval`
+                // after the refusal (a later refusal moves it on from that
+                // retry, never from each new record).
+                Sent::Full => {
+                    s.retry_at =
+                        Some(s.retry_at.unwrap_or_else(Instant::now) + timing.min_interval);
                 }
-                Err(mpsc::error::TrySendError::Full(_)) => {
-                    pending = true;
-                    retry_at = Instant::now() + timing.min_interval;
-                }
-                Err(mpsc::error::TrySendError::Closed(_)) => break,
+                Sent::Closed => return,
             }
+        }
+    }
+    // The run is over: what is still pending gets one last offer, never
+    // waited for.
+    while s.has_pending() {
+        if !matches!(s.try_send(&out), Sent::Ok) {
+            break;
+        }
+    }
+}
+
+/// [`forward`]'s bookkeeping.
+struct State {
+    op: &'static str,
+    begun: Instant,
+    sent: u64,
+    last_sent: Instant,
+    records: u64,
+    phase: Option<Phase>,
+    percent: Option<u8>,
+    /// A record not yet described in a notification: the latest state is
+    /// sent when the interval is up.
+    record_pending: bool,
+    /// A fixed message (`started`, a heartbeat) not yet sent: it goes out as
+    /// it was, ahead of any record.
+    held: Option<String>,
+    /// Set while a refusal by the full queue stands: when to try again.
+    retry_at: Option<Instant>,
+}
+
+enum Sent {
+    Ok,
+    Full,
+    Closed,
+}
+
+impl State {
+    /// Keep `m` to send; one already held (the same `started`, or a
+    /// heartbeat that is still the news) is kept instead.
+    fn hold(&mut self, m: String) {
+        self.held.get_or_insert(m);
+    }
+
+    fn has_pending(&self) -> bool {
+        self.held.is_some() || self.record_pending
+    }
+
+    /// Offer the next pending notification: the held message, else the
+    /// latest record's state.
+    fn try_send(&mut self, out: &mpsc::Sender<(f64, String)>) -> Sent {
+        let m = match &self.held {
+            Some(m) => m.clone(),
+            None => describe(self.op, self.phase, self.percent, self.records, self.begun),
+        };
+        match out.try_send(((self.sent + 1) as f64, m)) {
+            Ok(()) => {
+                self.sent += 1;
+                self.last_sent = Instant::now();
+                if self.held.take().is_none() {
+                    self.record_pending = false;
+                }
+                Sent::Ok
+            }
+            Err(mpsc::error::TrySendError::Full(_)) => Sent::Full,
+            Err(mpsc::error::TrySendError::Closed(_)) => Sent::Closed,
         }
     }
 }
@@ -540,6 +606,99 @@ mod tests {
         assert_eq!(values, vec![1.0, 2.0, 3.0]);
         stop_tx.send(()).unwrap();
         task.await.unwrap();
+    }
+
+    fn gated() -> Arc<Gated> {
+        Arc::new(Gated {
+            gate: tokio::sync::Semaphore::new(0),
+            rec: Recorder::default(),
+        })
+    }
+
+    /// A refused heartbeat is retried as itself, not as the latest record's
+    /// state, one `min_interval` after the refusal however many records
+    /// arrive meanwhile.
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_heartbeat_is_retried_as_itself_on_time() {
+        let (tx, rx) = mpsc::channel(16);
+        let (stop_tx, stop_rx) = oneshot::channel();
+        let sink = gated();
+        let timing = Timing {
+            min_interval: Duration::from_millis(1000),
+            heartbeat: Duration::from_millis(5000),
+            send_timeout: Duration::from_secs(600),
+        };
+        let task = tokio::spawn(forward(rx, "compose.up", sink.clone(), timing, stop_rx));
+        // 5s: in flight (stalled); 10s: queued; 15s: refused, retried at 16s
+        // (refused again) and 17s.
+        tokio::time::sleep(Duration::from_millis(15_500)).await;
+        tx.send(progress("Downloading", Some(10))).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        tx.send(progress("Downloading", Some(20))).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        tx.send(progress("Extracting", Some(30))).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        sink.gate.add_permits(10);
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert_eq!(sink.rec.messages().len(), 2, "the retry is not due yet");
+        // 16.7s: the queue is empty again; the retry is due at 17s, not one
+        // `min_interval` after the last record (17.6s).
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        let got = sink.rec.messages();
+        assert_eq!(got.len(), 3, "{got:?}");
+        assert_eq!(
+            got[2],
+            "compose.up: still running (15s, 0 progress records)"
+        );
+        // The records' state follows one `min_interval` later.
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        let got = sink.rec.messages();
+        assert_eq!(got.len(), 4, "{got:?}");
+        assert!(
+            got[3].starts_with("compose.up: extracting 30% (3 progress records"),
+            "{got:?}"
+        );
+        stop_tx.send(()).unwrap();
+        task.await.unwrap();
+    }
+
+    /// A notification still refused when the run ends gets one last offer.
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_notification_is_offered_once_more_at_the_end() {
+        let (tx, rx) = mpsc::channel(16);
+        let (stop_tx, stop_rx) = oneshot::channel();
+        let sink = gated();
+        let timing = Timing {
+            min_interval: Duration::from_millis(1000),
+            heartbeat: Duration::from_secs(600),
+            send_timeout: Duration::from_secs(600),
+        };
+        let task = tokio::spawn(forward(rx, "compose.up", sink.clone(), timing, stop_rx));
+        tx.send(RunEvent::Started {
+            key: "k".into(),
+            node: "n".into(),
+            project: "p".into(),
+            slot: 0,
+        })
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        tx.send(progress("Downloading", Some(10))).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        // Refused: the retry would be at 3.2s.
+        tx.send(progress("Extracting", Some(30))).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        sink.gate.add_permits(3);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        stop_tx.send(()).unwrap();
+        task.await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let got = sink.rec.messages();
+        assert_eq!(got.len(), 3, "{got:?}");
+        assert!(
+            got[2].starts_with("compose.up: extracting 30% (2 progress records"),
+            "{got:?}"
+        );
     }
 
     /// A closed channel also ends the forwarder.

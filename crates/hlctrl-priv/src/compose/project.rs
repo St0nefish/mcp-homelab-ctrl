@@ -994,6 +994,11 @@ fn shown_label_value(v: &str) -> String {
 /// A character of Unicode general category `Cf` (format: bidi controls,
 /// zero-width characters, the BOM, tag characters ...), `Zl` or `Zp`: it
 /// renders as nothing, or reorders or breaks the text around it.
+///
+/// `std` has no general-category API, so the ranges are kept here; the test
+/// `is_invisible_matches_unicode_cf_zl_zp` compares every code point with
+/// the `regex` crate's `\p{Cf}`, `\p{Zl}` and `\p{Zp}` tables and fails when
+/// a Unicode update adds or moves one.
 fn is_invisible(c: char) -> bool {
     matches!(
         c,
@@ -1156,6 +1161,20 @@ impl crate::ops::project::ProjectResolver for ComposeProjectResolver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The hand-kept table agrees with Unicode's `Cf`, `Zl` and `Zp` on every
+    /// code point, as the `regex` crate's tables define them.
+    #[test]
+    fn is_invisible_matches_unicode_cf_zl_zp() {
+        let re = regex::Regex::new(r"^[\p{Cf}\p{Zl}\p{Zp}]$").unwrap();
+        let mut buf = [0u8; 4];
+        let wrong: Vec<String> = (0..=u32::from(char::MAX))
+            .filter_map(char::from_u32)
+            .filter(|&c| is_invisible(c) != re.is_match(c.encode_utf8(&mut buf)))
+            .map(|c| format!("U+{:04X} (table {})", u32::from(c), is_invisible(c)))
+            .collect();
+        assert!(wrong.is_empty(), "{wrong:?}");
+    }
 
     #[test]
     fn directory_names_map_to_compose_project_names() {

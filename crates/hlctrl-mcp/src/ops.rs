@@ -359,45 +359,70 @@ pub fn for_tool(tool: &str) -> Option<&'static ToolOps> {
 /// (`descriptions.rs`) are read as the current name. A call under a former
 /// name is an unknown tool.
 ///
-/// Each row is `(former name, current name, the ops the former tool
-/// performed)`, the ops a subset of its current tool's. A grant's
-/// `approval` override stored under a former name relaxes the current tool
-/// only where former names cover every op it performs
+/// A grant's `approval` override stored under a former name relaxes the
+/// current tool only where former names cover every op it performs
 /// (`grants::current_approval_keys`).
-pub const TOOL_ALIASES: &[(&str, &str, &[&str])] = &[
-    (
-        "homelab_dataset_inherit",
-        "homelab_dataset_set",
-        &["dataset.inherit"],
-    ),
-    ("homelab_file_list", "homelab_file_read", &["file.list"]),
-    ("homelab_dir_create", "homelab_file_write", &["dir.create"]),
-    ("homelab_dir_remove", "homelab_file_remove", &["dir.remove"]),
-    (
-        "homelab_compose_down",
-        "homelab_compose_remove",
-        &["compose.down"],
-    ),
-    (
-        "homelab_docker_image_ls",
-        "homelab_docker_usage",
-        &["docker.image_ls"],
-    ),
-    ("homelab_docker_df", "homelab_docker_usage", &["docker.df"]),
-    (
-        "homelab_changelog_show",
-        "homelab_changelog_list",
-        &["changelog.show"],
-    ),
+pub const TOOL_ALIASES: &[Alias] = &[
+    Alias {
+        former: "homelab_dataset_inherit",
+        current: "homelab_dataset_set",
+        ops: &["dataset.inherit"],
+    },
+    Alias {
+        former: "homelab_file_list",
+        current: "homelab_file_read",
+        ops: &["file.list"],
+    },
+    Alias {
+        former: "homelab_dir_create",
+        current: "homelab_file_write",
+        ops: &["dir.create"],
+    },
+    Alias {
+        former: "homelab_dir_remove",
+        current: "homelab_file_remove",
+        ops: &["dir.remove"],
+    },
+    Alias {
+        former: "homelab_compose_down",
+        current: "homelab_compose_remove",
+        ops: &["compose.down"],
+    },
+    Alias {
+        former: "homelab_docker_image_ls",
+        current: "homelab_docker_usage",
+        ops: &["docker.image_ls"],
+    },
+    Alias {
+        former: "homelab_docker_df",
+        current: "homelab_docker_usage",
+        ops: &["docker.df"],
+    },
+    Alias {
+        former: "homelab_changelog_show",
+        current: "homelab_changelog_list",
+        ops: &["changelog.show"],
+    },
 ];
+
+/// One [`TOOL_ALIASES`] row.
+#[derive(Debug, Clone, Copy)]
+pub struct Alias {
+    /// The former tool name.
+    pub former: &'static str,
+    /// The tool that now performs its ops.
+    pub current: &'static str,
+    /// The ops the former tool performed, a subset of `current`'s.
+    pub ops: &'static [&'static str],
+}
 
 /// The ops former tool `tool` performed ([`TOOL_ALIASES`]); empty for a
 /// name that is not a former tool.
 pub fn former_tool_ops(tool: &str) -> &'static [&'static str] {
     TOOL_ALIASES
         .iter()
-        .find(|(old, _, _)| *old == tool)
-        .map_or(&[], |(_, _, ops)| ops)
+        .find(|a| a.former == tool)
+        .map_or(&[], |a| a.ops)
 }
 
 /// Parameters a former tool had under another name than its current tool
@@ -410,8 +435,8 @@ pub const PARAM_ALIASES: &[(&str, &str, &str)] = &[("homelab_changelog_show", "f
 pub fn current_tool_name(tool: &str) -> &str {
     TOOL_ALIASES
         .iter()
-        .find(|(old, _, _)| *old == tool)
-        .map_or(tool, |(_, new, _)| new)
+        .find(|a| a.former == tool)
+        .map_or(tool, |a| a.current)
 }
 
 /// The current name of parameter `param` of `tool` (current or former):
@@ -600,11 +625,17 @@ mod tests {
     /// a current name maps to itself.
     #[test]
     fn tool_aliases_name_current_tools() {
-        for (old, new, _) in TOOL_ALIASES {
+        for &Alias {
+            former: old,
+            current: new,
+            ops,
+        } in TOOL_ALIASES
+        {
             assert!(for_tool(old).is_none(), "{old} is still a tool");
             assert!(for_tool(new).is_some(), "{old} -> {new}, no such tool");
-            assert_eq!(current_tool_name(old), *new);
+            assert_eq!(current_tool_name(old), new);
             let former = former_tool_ops(old);
+            assert_eq!(former, ops);
             assert!(!former.is_empty(), "{old} has no former ops");
             let current = for_tool(new).unwrap().ops;
             assert!(
@@ -615,7 +646,7 @@ mod tests {
         assert_eq!(current_tool_name("homelab_compose"), "homelab_compose");
         assert_eq!(current_tool_name("homelab_nope"), "homelab_nope");
         for (tool, _, _) in PARAM_ALIASES {
-            assert!(TOOL_ALIASES.iter().any(|(old, _, _)| old == tool), "{tool}");
+            assert!(TOOL_ALIASES.iter().any(|a| a.former == *tool), "{tool}");
         }
         assert_eq!(current_param_name("homelab_changelog_show", "file"), "id");
         assert_eq!(current_param_name("homelab_changelog_show", "node"), "node");

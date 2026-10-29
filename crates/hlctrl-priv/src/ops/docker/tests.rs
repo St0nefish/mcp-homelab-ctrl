@@ -1774,6 +1774,8 @@ fn a_named_service_behind_a_profile_runs_with_its_profile() {
     }
     let r = fx.root.display().to_string();
     std::fs::write(fx.path("fx/profiles.out"), "debug\ntools\n").unwrap();
+    // Compose's default enables no profile.
+    std::fs::write(fx.path("fx/services.out"), "web\n").unwrap();
     let svc = |profiles: &[&str]| {
         json!({"image": "x", "profiles": profiles,
                "volumes": [{"type": "bind", "source": format!("{r}/apps/web/data"), "target": "/d"}]})
@@ -1866,9 +1868,11 @@ fn a_named_service_behind_a_profile_runs_with_its_profile() {
 }
 
 /// `--profile` replaces compose's default (`COMPOSE_PROFILES`), so a run
-/// naming a profiled service also enables the profile of every service that
-/// a service it enables depends on: otherwise compose refuses the project
-/// for a dependency it would have enabled by default.
+/// naming a profiled service keeps the profiles the default enabled, and
+/// enables the profile of every service that a service it enables requires:
+/// otherwise compose refuses the project, or silently disables an optional
+/// dependency the default had enabled. An optional dependency the default
+/// did not enable stays disabled.
 #[test]
 fn a_profiled_run_enables_the_profiles_its_dependencies_need() {
     let Some(fx) = Fx::new(true) else { return };
@@ -1891,15 +1895,43 @@ fn a_profiled_run_enables_the_profiles_its_dependencies_need() {
                     "depends_on": {"dbg": {"condition": "service_started", "required": true}}},
             "dbg": {"image": "x", "profiles": ["debug"]},
             // A `required: false` dependency compose accepts disabled: it
-            // enables no profile.
+            // enables no profile the default did not.
             "tool": {"image": "x", "profiles": ["tools"],
                      "depends_on": {"opt": {"condition": "service_started", "required": false}}},
             "opt": {"image": "x", "profiles": ["optional"]},
+            // Gated by `optional` and `extra`: listed whenever `optional` is
+            // active, so it does not show `extra` to be active.
+            "both": {"image": "x", "profiles": ["optional", "extra"]},
             "other": {"image": "x", "profiles": ["extra"]},
         }})
         .to_string(),
     )
     .unwrap();
+    // The default (`COMPOSE_PROFILES=debug,optional`) enabled `opt`: the
+    // run keeps `optional` rather than disabling it.
+    std::fs::write(fx.path("fx/services.out"), "web\ndbg\nopt\nboth\n").unwrap();
+    let res = fx.call(
+        "compose.run",
+        json!({"project": "web", "verb": "up", "services": ["tool"]}),
+    );
+    assert_eq!(ok(&res)["exit_code"], 0, "{res}");
+    let mut want = compose_prefix(&["compose.yml"]);
+    want.extend(strs(&[
+        "--profile",
+        "debug",
+        "--profile",
+        "optional",
+        "--profile",
+        "tools",
+        "up",
+        "-d",
+        "--",
+        "tool",
+    ]));
+    assert_eq!(fx.last().argv, want);
+    // The default (`COMPOSE_PROFILES=debug`) did not enable `opt`: the run
+    // does not enable it either.
+    std::fs::write(fx.path("fx/services.out"), "web\ndbg\n").unwrap();
     let res = fx.call(
         "compose.run",
         json!({"project": "web", "verb": "stop", "services": ["tool"]}),
@@ -1960,7 +1992,8 @@ fn a_non_creating_run_survives_a_failing_render() {
     assert!(
         res["error"]["message"]
             .as_str()
-            .is_some_and(|m| m.contains("behind a profile cannot be addressed")),
+            .is_some_and(|m| m.contains("\"gated\" is not a default-enabled service")
+                && m.contains("services behind a profile cannot be addressed")),
         "{res}"
     );
     let res = fx.call(

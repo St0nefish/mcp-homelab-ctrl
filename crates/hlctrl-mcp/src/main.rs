@@ -4996,6 +4996,11 @@ async fn main() -> anyhow::Result<()> {
         .as_ref()
         .zip(audit_log.clone())
         .map(|(s, log)| (grants::GrantStore::new(Arc::clone(s)), log));
+    if let Some((g, _)) = &grant_state
+        && let Err(e) = g.warn_dropped_approvals().await
+    {
+        warn!(error = %e, "could not check the stored grants' approval overrides");
+    }
 
     // Infrastructure issues: a Gitea instance, token and repository. All
     // three or the tools are hidden; a value that is set but invalid aborts

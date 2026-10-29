@@ -40,6 +40,9 @@ proptest = { workspace = true }
 tempfile = { workspace = true }
 # The protocol schema snapshot check (`proto::schema`), test builds only.
 schemars = { workspace = true }
+# Its Unicode general-category tables check `compose::project`'s hand-kept
+# `is_invisible` table, test builds only (already a workspace dependency).
+regex    = { workspace = true }
 
 [lib]
 name = "hlctrl_priv"

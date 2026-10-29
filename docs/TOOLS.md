@@ -1208,8 +1208,10 @@ same `fs::report::build_storage_report` builder `hlctrl storage` uses, and — i
   one `zfs.get` per listed dataset. It is `null` when it could not be read,
   and `sharenfs_error` then says why, as an error envelope (`error` code,
   `message`, and the helper's data): `not_found` for a dataset that vanished
-  between the listing and that read, `denied`, or the failed read's own code;
-  `sharenfs_error` is `null` whenever `sharenfs` was read. One dataset's failed
+  between the listing and that read, `denied`, or the failed read's own code.
+  `sharenfs_error` is `null` whenever `sharenfs` was read, and also when
+  `zfs get` answered without a `sharenfs` entry (the property does not apply),
+  where `sharenfs` is `null` too. One dataset's failed
   read never fails the listing; a node that becomes unreachable during the
   reads fails that node's entry, as a failed listing would. Set it with
   `homelab_dataset_set`.
@@ -1939,9 +1941,13 @@ helper locates the project's compose files and runs `docker compose`).
     resolves it against the project's own compose config with every profile
     enabled, so a service gated by `profiles:` is addressable: a name the
     project does not have is `not_found` (`data.target` the name) and nothing
-    runs. The run enables exactly the profiles the named services are gated by
-    (`--profile`); a call without `services` enables none, so profiled services
-    stay out of a whole-project run. `restart` with `services` runs `restart
+    runs. When a named service is gated by a profile, the run enables
+    (`--profile`) the profiles the named services are gated by, the profiles
+    the project's default (`COMPOSE_PROFILES`) already enables, and those of
+    services an enabled service requires; an optional (`required: false`)
+    dependency is enabled only when the default enabled it. A call without
+    `services`, or naming only ungated services, enables none beyond the
+    project's default, so profiled services stay out of a whole-project run. `restart` with `services` runs `restart
     --no-deps`: only the named services restart. The response echoes
     `services` when given. A grant whose rules cover the
     project's containers rather than the project must name its services

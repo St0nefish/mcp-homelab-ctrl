@@ -1637,21 +1637,25 @@ verbatim.
   `docker compose … --profile <p>… config --format json` with each profile it listed. An
   unknown one is `not_found`. When a named service is gated by a profile, the run passes
   `--profile <p>` (a `ProfileName`, `[A-Za-z0-9][A-Za-z0-9_.-]*`, taken only from compose's
-  own output) for the profiles the named services are gated by and then, until nothing
-  changes, one profile of each disabled service that a service the run enables requires
-  (`depends_on` as rendered, into which compose folds `network_mode: service:`,
-  `volumes_from` and `links`; an entry with `required: false` does not count):
-  `--profile` replaces `COMPOSE_PROFILES` rather than adding to it, and compose refuses the
-  whole project when any enabled service, named or not, requires a disabled one
-  (`needed_profiles`). A run without
+  own output) for the profiles the named services are gated by, the profiles compose's
+  default already enables, and then, until nothing changes, one profile of each disabled
+  service that a service the run enables requires (`depends_on` as rendered, into which
+  compose folds `network_mode: service:`, `volumes_from` and `links`; an entry with
+  `required: false` forces no profile on): `--profile` replaces `COMPOSE_PROFILES` rather
+  than adding to it, and compose refuses the whole project when any enabled service, named
+  or not, requires a disabled one (`needed_profiles`). The default's profiles are those all
+  of whose services `docker compose … config --services` lists (`default_profiles`);
+  enabling exactly them reproduces the default's services, so an optional dependency the
+  default enabled stays enabled and one it did not stays disabled. A run without
   `services`, or naming only ungated services, passes no `--profile`, so compose's default
   applies. For `up` and `rebuild` the bind check renders the config with the run's profiles,
   reusing the lookup's render when they are every profile. For a verb that creates nothing
   (`stop`, `start`, `restart`, `rm`, `pull`), a failing lookup render (a missing `env_file`)
   falls back to `docker compose … config --services`, which resolves no `env_file` and
-  enables no profile: a service it lists runs with no `--profile`; one it does not list is
-  `validation_failed` with the render's stderr and `target`, its message saying that a
-  service behind a profile cannot be addressed while the project fails to render.
+  enables no profile beyond compose's default: a service it lists runs with no `--profile`;
+  one it does not list is `validation_failed` with the render's stderr and `target`, its
+  message saying that the name is not a default-enabled service of the project and that
+  services behind a profile cannot be addressed while the project fails to render.
 
 ### 10.2 Bind check
 

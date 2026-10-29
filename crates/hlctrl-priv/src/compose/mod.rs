@@ -565,9 +565,13 @@ pub struct ServiceNode {
     /// whose `required` is not `false`. Compose folds the implicit
     /// dependencies (`network_mode: service:`, `volumes_from`, `links`) into
     /// the rendered `depends_on` as required entries, so they are included;
-    /// a `required: false` dependency is not, since compose accepts a project
-    /// in which it is disabled.
+    /// a `required: false` dependency is in [`Self::optional`] instead.
     pub depends_on: Vec<String>,
+    /// The services it depends on with `required: false`: compose accepts
+    /// a project in which they are disabled, so they force no profile on;
+    /// one compose's default enabled stays enabled by keeping the default's
+    /// profiles, not by this edge.
+    pub optional: Vec<String>,
 }
 
 /// Every service of a project with every profile enabled.
@@ -622,7 +626,7 @@ pub fn service_graph(
 }
 
 /// The `services` of a rendered config, each with its `profiles` and the
-/// keys of its `depends_on` that are required.
+/// keys of its `depends_on`, split into required and optional.
 fn parse_service_graph(rendered: &[u8]) -> Result<BTreeMap<String, ServiceNode>, HelperError> {
     let bad = |m: String| HelperError::internal(m).with("reason", "unparsable_output");
     let doc: serde_json::Value =
@@ -642,23 +646,22 @@ fn parse_service_graph(rendered: &[u8]) -> Result<BTreeMap<String, ServiceNode>,
                 profiles.push(p);
             }
         }
-        let depends_on = svc
-            .get("depends_on")
-            .and_then(serde_json::Value::as_object)
-            .map(|m| {
-                m.iter()
-                    .filter(|(_, d)| {
-                        d.get("required").and_then(serde_json::Value::as_bool) != Some(false)
-                    })
-                    .map(|(k, _)| k.clone())
-                    .collect()
-            })
-            .unwrap_or_default();
+        let (mut depends_on, mut optional) = (Vec::new(), Vec::new());
+        if let Some(m) = svc.get("depends_on").and_then(serde_json::Value::as_object) {
+            for (k, d) in m {
+                if d.get("required").and_then(serde_json::Value::as_bool) == Some(false) {
+                    optional.push(k.clone());
+                } else {
+                    depends_on.push(k.clone());
+                }
+            }
+        }
         out.insert(
             name.clone(),
             ServiceNode {
                 profiles,
                 depends_on,
+                optional,
             },
         );
     }
@@ -799,6 +802,26 @@ mod tests {
                 "missing {want:?} in {got:#?}"
             );
         }
+    }
+
+    /// `required: false` edges are kept, apart from the required ones (an
+    /// implicit dependency renders as required).
+    #[test]
+    fn the_service_graph_keeps_optional_edges_apart() {
+        let g = parse_service_graph(
+            br#"{"services": {
+                "tool": {"profiles": ["tools"], "depends_on": {
+                    "opt": {"condition": "service_started", "required": false},
+                    "db": {"condition": "service_started", "required": true},
+                    "net": {"condition": "service_started"}}},
+                "opt": {"profiles": ["optional"]}, "db": {}, "net": {}}}"#,
+        )
+        .unwrap();
+        let tool = &g["tool"];
+        assert_eq!(tool.depends_on, ["db", "net"]);
+        assert_eq!(tool.optional, ["opt"]);
+        assert_eq!(tool.profiles, [ProfileName::parse("tools").unwrap()]);
+        assert!(g["opt"].optional.is_empty() && g["opt"].depends_on.is_empty());
     }
 
     /// An unknown YAML tag in an included file stops the check.
