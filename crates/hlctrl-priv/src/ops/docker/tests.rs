@@ -1482,6 +1482,43 @@ fn a_label_names_a_project_at_any_depth() {
     assert_eq!(ok(&res)["files"], json!(["compose.yml"]));
 }
 
+/// #274: a project known only from its containers' labels, one level below a
+/// grouping directory that holds no compose file and no `.hlctrl.yaml`, with
+/// a `docker-compose.yml` that declares its own `name:` and a file secret.
+#[test]
+fn a_label_only_project_under_a_grouping_directory_resolves() {
+    let Some(fx) = Fx::new(true) else { return };
+    let r = fx.root.display().to_string();
+    put(
+        &fx,
+        "games/valheim-coop/docker-compose.yml",
+        "name: valheim-coop\nservices:\n  valheim:\n    image: x\n    container_name: valheim-coop\n    \
+         secrets: [server_pass]\nsecrets:\n  server_pass:\n    file: ./secrets/server_pass\n\
+         networks:\n  default:\n    name: net-games\n    external: true\n",
+    );
+    put(&fx, "games/valheim-coop/secrets/server_pass", "pw\n");
+    std::fs::write(
+        fx.path("fx/ps.out"),
+        format!(
+            r#"{{"id":"{a}","names":"valheim-coop","state":"running","status":"Up","image":"x","ports":"","project":"valheim-coop","service":"valheim","working_dir":"{r}/apps/games/valheim-coop","config_files":"{r}/apps/games/valheim-coop/docker-compose.yml"}}"#,
+            a = id('a')
+        ) + "\n",
+    )
+    .unwrap();
+    let res = located(&fx, "valheim-coop");
+    assert_eq!(
+        ok(&res)["dir"],
+        json!({"root": "apps", "rel": "games/valheim-coop"})
+    );
+    assert_eq!(ok(&res)["files"], json!(["docker-compose.yml"]));
+    // The grouping directory is a project of its own name, with no files, and
+    // does not contest the nested one.
+    assert_eq!(
+        ok(&located(&fx, "games"))["dir"],
+        json!({"root": "apps", "rel": "games"})
+    );
+}
+
 #[test]
 fn a_label_naming_a_file_outside_the_directory_is_ignored() {
     let Some(fx) = Fx::new(true) else { return };
@@ -1496,6 +1533,49 @@ fn a_label_naming_a_file_outside_the_directory_is_ignored() {
     .unwrap();
     let res = fx.call("compose.locate", json!({"project": "evil"}));
     assert_eq!(err_kind(&res), "not_found");
+    // The not_found says why the label was rejected, in the message and data.
+    let data = &res["error"]["data"];
+    assert_eq!(
+        data["rejected_labels"],
+        json!([{"working_dir": format!("{r}/apps/web"), "reason": "bad_config_file", "file": "/etc/passwd"}])
+    );
+    assert_eq!(data["probed_roots"], json!(["apps"]));
+    let msg = res["error"]["message"].as_str().unwrap();
+    assert!(msg.contains("bad_config_file: /etc/passwd"), "{msg}");
+}
+
+/// A `not_found` names the roots probed, the `.hlctrl.yaml` searches, and a
+/// label rejected for a `secrets` component.
+#[test]
+fn a_not_found_project_says_what_was_probed_and_why_labels_were_rejected() {
+    let Some(fx) = Fx::new(true) else { return };
+    let r = fx.root.display().to_string();
+    put(&fx, "g/.hlctrl.yaml", "discover: {}\n");
+    put(&fx, "g/secrets/x/compose.yml", "services: {}\n");
+    std::fs::write(
+        fx.path("fx/ps.out"),
+        format!(
+            r#"{{"id":"{a}","names":"x","state":"running","status":"Up","image":"x","ports":"","project":"hid","service":"x","working_dir":"{r}/apps/g/secrets/x","config_files":"{r}/apps/g/secrets/x/compose.yml"}}"#,
+            a = id('a')
+        ) + "\n",
+    )
+    .unwrap();
+    let res = located(&fx, "hid");
+    assert_eq!(err_kind(&res), "not_found");
+    let data = &res["error"]["data"];
+    assert_eq!(data["searched"], json!(["apps/g"]));
+    assert_eq!(
+        data["rejected_labels"][0]["reason"],
+        "hidden_ignored_or_secrets_component"
+    );
+    // A name no label carries says so.
+    let res = located(&fx, "nobody");
+    assert_eq!(res["error"]["data"]["rejected_labels"], json!([]));
+    let msg = res["error"]["message"].as_str().unwrap();
+    assert!(
+        msg.contains("[apps]") && msg.contains("[apps/g]") && msg.contains("no container"),
+        "{msg}"
+    );
 }
 
 fn compose_prefix(files: &[&str]) -> Vec<String> {

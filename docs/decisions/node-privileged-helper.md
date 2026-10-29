@@ -1599,9 +1599,14 @@ verbatim.
   files unknown, and `compose.locate` and every compose op on that project are `conflict`
   (reason `config_files_disagree`) — `compose.discover` leaves it out. Two directories
   claiming one name is `conflict` (reason `ambiguous`; `data.directories` and the message
-  name them as `<root>/<rel>`). A name nothing finds is `not_found`, and its message says
-  that below a top-level directory projects are found where a `.hlctrl.yaml` searches. A label that
-  fails any check is ignored. The helper then uses **its own** directory fd and file list, never the label's
+  name them as `<root>/<rel>`). A name nothing finds is `not_found`; its message and data
+  say what was tried: `probed_roots` (the projects roots whose top-level directories were
+  probed), `searched` (where a `.hlctrl.yaml` search started, `<root>/<rel>`, at most 20) and
+  `rejected_labels` (`{working_dir, reason, file}` for each container labelled with that
+  project name whose labels failed a check; `reason` is `bad_working_dir`,
+  `outside_projects_roots`, `hidden_ignored_or_secrets_component`, `bad_name`, `unopenable`,
+  `no_compose_file` or `bad_config_file`, the last naming the `file`). A label that fails
+  any check names no project. The helper then uses **its own** directory fd and file list, never the label's
   strings. When `docker` is absent the enumeration is the probes alone; when `docker ps`
   fails, a name the probes do not find reports that failure rather than `not_found`.
 - **The project lock key** of a compose op is the name of the project's top-level directory

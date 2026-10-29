@@ -156,7 +156,10 @@ tool and disagree resolve to `required`) and a description-overrides key
 - **Error model:** failures return `{ "error": "<code>", "message": "...", ... }`.
   Codes emitted by the error mapper (`err_json`):
   - `not_found` (+`data` when the node's helper reported it, e.g. `target`)
-    — no match for the given service/query, or the target does not exist.
+    — no match for the given service/query, or the target does not exist. A
+    compose project the node's helper cannot find also carries `probed_roots`,
+    `searched` and `rejected_labels` (why each container label for that project
+    name was rejected), and its message says the same.
   - `ambiguous` (+`candidates`) — service matched multiple distinct locations
     (or, for `homelab_logs` and `homelab_inspect`, multiple containers with
     no single one named by the query); re-issue with `node`, or a more specific query.
