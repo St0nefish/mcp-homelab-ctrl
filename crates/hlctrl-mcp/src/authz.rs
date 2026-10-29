@@ -1388,7 +1388,22 @@ impl HomelabServer {
         .with_services(services);
         let (node, key) = (target.node.clone(), target.key.clone());
         let graph = crate::single_target_graph(&key);
-        let (tx, _rx) = tokio::sync::mpsc::channel::<hlctrl_compose::event::RunEvent>(256);
+        let (tx, rx) = tokio::sync::mpsc::channel::<hlctrl_compose::event::RunEvent>(256);
+        // The run's events become MCP progress when the client sent a
+        // progress token (only closed values; never compose's output), so a
+        // long, quiet pull does not trip the client's idle timeout. Without
+        // a token the events are dropped.
+        let forwarder = crate::progress::current().map(|sink| {
+            let (stop, stopped) = tokio::sync::oneshot::channel();
+            let task = tokio::spawn(crate::progress::forward(
+                rx,
+                auth.op(),
+                sink,
+                crate::progress::Timing::DEFAULT,
+                stopped,
+            ));
+            (stop, task)
+        });
         let results = self
             .scheduler
             .run(
@@ -1399,6 +1414,10 @@ impl HomelabServer {
                 tx,
             )
             .await;
+        if let Some((stop, task)) = forwarder {
+            let _ = stop.send(());
+            let _ = task.await;
+        }
         Ok(ComposeRun { node, key, results })
     }
 

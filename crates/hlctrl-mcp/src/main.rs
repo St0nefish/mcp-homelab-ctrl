@@ -77,6 +77,7 @@ mod liveness;
 mod ops;
 mod policy;
 mod principal;
+mod progress;
 mod prompts;
 mod propagate;
 mod sessions;
@@ -3110,7 +3111,10 @@ impl HomelabServer {
                        with the layer cache, and recreates changed containers). `up` \
                        requires a reason; a reason given for any operation is auto-logged as \
                        a changelog entry on success. To bring a service down or remove its \
-                       containers or images, use homelab_compose_remove."
+                       containers or images, use homelab_compose_remove. Sends MCP progress \
+                       notifications while it runs when the request carries a progress token. A \
+                       client-side timeout does not mean the operation failed: it may still be \
+                       running or have succeeded, so check homelab_status before retrying."
     )]
     async fn homelab_compose(
         &self,
@@ -3143,7 +3147,10 @@ impl HomelabServer {
                        the project's containers, networks AND all images of its services (a \
                        superset of `down`); named volumes are kept; `services` is not accepted. \
                        Images come back only by a later pull or rebuild. A reason is \
-                       auto-logged as a changelog entry on success.",
+                       auto-logged as a changelog entry on success. Sends MCP progress \
+                       notifications while it runs when the request carries a progress token. A \
+                       client-side timeout does not mean the operation failed: check \
+                       homelab_status before retrying.",
         meta = requires_user_interaction()
     )]
     async fn homelab_compose_remove(
@@ -3685,10 +3692,12 @@ impl rmcp::ServerHandler for HomelabServer {
             return Err(rmcp::ErrorData::invalid_params("tool not found", None));
         }
         let tool = request.name.to_string();
+        // A long tool reports progress when the client asked for it.
+        let progress = progress::from_context(&context);
         let call = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
         let (result, notes) = audit::collect(principal::scope(
             principal.clone(),
-            Self::tool_router().call(call),
+            progress::scope(progress, Self::tool_router().call(call)),
         ))
         .await;
         if let Some(audit) = &audit {
@@ -11974,6 +11983,48 @@ nodes:
                 "{}",
                 runs[1].params
             );
+        }
+
+        /// A client that sent a progress token is told the run started
+        /// (#255), for homelab_compose and homelab_compose_remove alike; one
+        /// that did not is sent nothing.
+        #[tokio::test]
+        async fn a_compose_run_reports_progress_when_asked() {
+            let (_d, server, h) = server_with(vec![compose_row("jellyfin", "jellyfin")]);
+            let rec = Arc::new(progress::testing::Recorder::default());
+            let sink: Arc<dyn progress::Sink> = rec.clone();
+            let Json(out) = progress::scope(
+                Some(sink.clone()),
+                server.homelab_compose(restart("jellyfin")),
+            )
+            .await;
+            assert_eq!(out.0["ok"], true, "{}", out.0);
+            assert_eq!(
+                rec.messages().first().map(String::as_str),
+                Some("compose.restart: started")
+            );
+
+            let remove = Parameters(ComposeRemoveParams {
+                service: "jellyfin".into(),
+                node: None,
+                operation: ComposeRemoveOperation::Rm,
+                services: vec![],
+                reason: None,
+            });
+            let Json(out) =
+                progress::scope(Some(sink), server.homelab_compose_remove(remove)).await;
+            assert_eq!(out.0["ok"], true, "{}", out.0);
+            assert!(
+                rec.messages().iter().any(|m| m == "compose.rm: started"),
+                "{:?}",
+                rec.messages()
+            );
+            assert_eq!(h.calls_of(Method::ComposeRun).len(), 2);
+            // Without a token: nothing to report to, and the run is the same.
+            let before = rec.messages().len();
+            let Json(out) = server.homelab_compose(restart("jellyfin")).await;
+            assert_eq!(out.0["ok"], true, "{}", out.0);
+            assert_eq!(rec.messages().len(), before);
         }
 
         /// `jellyfin2` is another project, whatever its name shares with

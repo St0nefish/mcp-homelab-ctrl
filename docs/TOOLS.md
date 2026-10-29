@@ -1917,6 +1917,20 @@ helper locates the project's compose files and runs `docker compose`).
     operation.
 - **Reason gate:** resolved through the policy engine (§Configuration) before
   the op ever runs; `reason_required` if missing and required.
+- **Progress:** when the request carries `_meta.progressToken`, the tool sends
+  `notifications/progress` for that token while compose runs: one when the run
+  starts (`compose.<op>: started`), one per compose progress record at most
+  every 2 s (`compose.<op>: <phase>[ <percent>%] (<n> progress records,
+  <secs>s)`, `phase` one of `pulling`, `downloading`, `extracting`,
+  `building`, `creating`, `recreating`, `starting`, `restarting`, `stopping`,
+  `removing`, `waiting`, `working`), and a heartbeat (`compose.<op>: still
+  running (<secs>s, <n> progress records)`) after 15 s with nothing sent, so a
+  long, quiet pull keeps resetting the client's idle timer. `progress` counts
+  the notifications; there is no `total`. A message never carries compose's
+  own output, progress text or image names. Notifications stop when the run
+  ends; without a token none are sent. A client that times out the call has
+  not cancelled it: the operation goes on, and may succeed, so check
+  `homelab_status` before retrying.
 - **Auto-changelog:** if `reason` is supplied and non-blank, after a
   *successful* op the tool calls the same `changelog_add` core function
   `homelab_changelog_add` uses with `summary: reason`, `nodes: [node]`,
@@ -2064,7 +2078,7 @@ helper locates the project's compose files and runs `docker compose`).
 
 Take down a service's compose project, or remove its containers or its
 containers and images, through its node's helper. Shares its implementation with `homelab_compose`
-(same target resolution, lock handling, auto-changelog and error shapes above)
+(same target resolution, lock handling, progress notifications, auto-changelog and error shapes above)
 except for its verbs and its approval flag. The helper locates the project's
 compose files and runs `docker compose`.
 

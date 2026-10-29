@@ -1,0 +1,394 @@
+//! MCP progress for long tool calls: a compose `up` or `pull` can run for
+//! minutes with nothing to say, and a client that sees no traffic for its idle
+//! timeout gives up on the call although the operation carries on.
+//!
+//! When the client sent a progress token (`_meta.progressToken`),
+//! [`HomelabServer::call_tool`](crate::HomelabServer) puts a [`Sink`] for it in
+//! scope ([`scope`]); a tool that runs a long operation takes it with
+//! [`current`] and feeds its `RunEvent`s to [`forward`], which sends:
+//!
+//! - one notification when the run starts;
+//! - one per compose progress record, at most every
+//!   [`Timing::min_interval`];
+//! - a heartbeat when nothing was sent for [`Timing::heartbeat`], so a silent
+//!   pull still keeps the call alive.
+//!
+//! A message carries only closed values: the op key, a [`Phase`], a percent,
+//! a count of progress records and the seconds elapsed. Compose's own words
+//! (output lines, progress text, image names) are never sent (MC-10).
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+
+use hlctrl_compose::event::RunEvent;
+use rmcp::model::{ProgressNotificationParam, ProgressToken};
+use rmcp::service::{Peer, RequestContext, RoleServer};
+use tokio::sync::{mpsc, oneshot};
+use tokio::time::Instant;
+
+/// Where progress for the call being served goes.
+pub trait Sink: Send + Sync {
+    /// Send one notification. `progress` increases with every call.
+    fn send(&self, progress: f64, message: String)
+    -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
+}
+
+/// The client that sent the progress token.
+struct PeerSink {
+    peer: Peer<RoleServer>,
+    token: ProgressToken,
+}
+
+impl Sink for PeerSink {
+    fn send(
+        &self,
+        progress: f64,
+        message: String,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            let mut p = ProgressNotificationParam::new(self.token.clone(), progress);
+            p.message = Some(message);
+            // A client that went away cannot be told; the operation goes on.
+            if let Err(e) = self.peer.notify_progress(p).await {
+                tracing::debug!(error = %e, "progress notification not delivered");
+            }
+        })
+    }
+}
+
+/// The sink for a request that carries a progress token; `None` without one.
+pub fn from_context(ctx: &RequestContext<RoleServer>) -> Option<Arc<dyn Sink>> {
+    let token = ctx.meta.get_progress_token()?;
+    Some(Arc::new(PeerSink {
+        peer: ctx.peer.clone(),
+        token,
+    }))
+}
+
+tokio::task_local! {
+    static CURRENT: Arc<dyn Sink>;
+}
+
+/// Run `fut` with `sink` as [`current`]'s answer (none: `current` is `None`).
+pub async fn scope<F: Future>(sink: Option<Arc<dyn Sink>>, fut: F) -> F::Output {
+    match sink {
+        Some(s) => CURRENT.scope(s, fut).await,
+        None => fut.await,
+    }
+}
+
+/// The progress sink of the tool call being served, if its client asked for
+/// progress.
+pub fn current() -> Option<Arc<dyn Sink>> {
+    CURRENT.try_with(Arc::clone).ok()
+}
+
+/// How often [`forward`] speaks.
+#[derive(Debug, Clone, Copy)]
+pub struct Timing {
+    /// The least time between two progress-record notifications.
+    pub min_interval: Duration,
+    /// The longest silence: a heartbeat is sent when nothing was for this long.
+    pub heartbeat: Duration,
+}
+
+impl Timing {
+    pub const DEFAULT: Timing = Timing {
+        min_interval: Duration::from_secs(2),
+        heartbeat: Duration::from_secs(15),
+    };
+}
+
+/// What compose is doing, as far as a closed word can say: derived from a
+/// progress record, never a copy of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    Pulling,
+    Downloading,
+    Extracting,
+    Building,
+    Creating,
+    Recreating,
+    Starting,
+    Restarting,
+    Stopping,
+    Removing,
+    Waiting,
+    Working,
+}
+
+impl Phase {
+    /// The phase a progress record's status and text name.
+    pub fn of(status: &str, text: &str) -> Phase {
+        let s = format!("{status} {text}").to_ascii_lowercase();
+        // Most specific first: `recreat` before `creat`, `restart` before `start`.
+        const WORDS: &[(&str, Phase)] = &[
+            ("download", Phase::Downloading),
+            ("extract", Phase::Extracting),
+            ("pull", Phase::Pulling),
+            ("build", Phase::Building),
+            ("recreat", Phase::Recreating),
+            ("creat", Phase::Creating),
+            ("restart", Phase::Restarting),
+            ("start", Phase::Starting),
+            ("stop", Phase::Stopping),
+            ("remov", Phase::Removing),
+            ("wait", Phase::Waiting),
+            ("health", Phase::Waiting),
+        ];
+        WORDS
+            .iter()
+            .find(|(w, _)| s.contains(w))
+            .map_or(Phase::Working, |(_, p)| *p)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Phase::Pulling => "pulling",
+            Phase::Downloading => "downloading",
+            Phase::Extracting => "extracting",
+            Phase::Building => "building",
+            Phase::Creating => "creating",
+            Phase::Recreating => "recreating",
+            Phase::Starting => "starting",
+            Phase::Restarting => "restarting",
+            Phase::Stopping => "stopping",
+            Phase::Removing => "removing",
+            Phase::Waiting => "waiting",
+            Phase::Working => "working",
+        }
+    }
+}
+
+/// Forward a run's events to `sink` as progress until `rx` closes or `stop`
+/// fires, whichever is first. Only `Started` and `Progress` events speak;
+/// `Output` lines are never forwarded.
+pub async fn forward(
+    mut rx: mpsc::Receiver<RunEvent>,
+    op: &'static str,
+    sink: Arc<dyn Sink>,
+    timing: Timing,
+    mut stop: oneshot::Receiver<()>,
+) {
+    let begun = Instant::now();
+    let mut sent: u64 = 0;
+    let mut last_sent = begun;
+    let mut records: u64 = 0;
+    let mut phase: Option<Phase> = None;
+    let mut percent: Option<u8> = None;
+    // A record that arrived inside `min_interval` of the last notification:
+    // sent when the interval is up, if nothing newer replaced it.
+    let mut pending = false;
+    loop {
+        let wake = if pending {
+            last_sent + timing.min_interval
+        } else {
+            last_sent + timing.heartbeat
+        };
+        let message = tokio::select! {
+            biased;
+            _ = &mut stop => break,
+            ev = rx.recv() => match ev {
+                None => break,
+                Some(RunEvent::Started { .. }) => Some(format!("{op}: started")),
+                Some(RunEvent::Progress { status, text, percent: p, .. }) => {
+                    records += 1;
+                    phase = Some(Phase::of(&status, &text));
+                    if p.is_some() {
+                        percent = p;
+                    }
+                    if last_sent.elapsed() >= timing.min_interval || sent == 0 {
+                        Some(describe(op, phase, percent, records, begun))
+                    } else {
+                        pending = true;
+                        None
+                    }
+                }
+                Some(_) => None,
+            },
+            _ = tokio::time::sleep_until(wake) => {
+                if pending {
+                    Some(describe(op, phase, percent, records, begun))
+                } else {
+                    Some(format!(
+                        "{op}: still running ({}s, {records} progress records)",
+                        begun.elapsed().as_secs()
+                    ))
+                }
+            }
+        };
+        if let Some(m) = message {
+            sent += 1;
+            sink.send(sent as f64, m).await;
+            last_sent = Instant::now();
+            pending = false;
+        }
+    }
+}
+
+fn describe(
+    op: &str,
+    phase: Option<Phase>,
+    percent: Option<u8>,
+    records: u64,
+    begun: Instant,
+) -> String {
+    let phase = phase.unwrap_or(Phase::Working).as_str();
+    let pct = percent.map(|p| format!(" {p}%")).unwrap_or_default();
+    format!(
+        "{op}: {phase}{pct} ({records} progress records, {}s)",
+        begun.elapsed().as_secs()
+    )
+}
+
+/// What a test sink received.
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::*;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    pub(crate) struct Recorder(pub Mutex<Vec<(f64, String)>>);
+
+    impl Sink for Recorder {
+        fn send(
+            &self,
+            progress: f64,
+            message: String,
+        ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+            self.0.lock().unwrap().push((progress, message));
+            Box::pin(async {})
+        }
+    }
+
+    impl Recorder {
+        pub(crate) fn messages(&self) -> Vec<String> {
+            self.0
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(_, m)| m.clone())
+                .collect()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::testing::Recorder;
+    use super::*;
+
+    fn progress(text: &str, percent: Option<u8>) -> RunEvent {
+        RunEvent::Progress {
+            key: "k".into(),
+            id: "registry.example/secret-image:tag".into(),
+            parent_id: None,
+            status: "Working".into(),
+            text: text.into(),
+            current: None,
+            total: None,
+            percent,
+        }
+    }
+
+    fn fast() -> Timing {
+        Timing {
+            min_interval: Duration::from_millis(1000),
+            heartbeat: Duration::from_millis(5000),
+        }
+    }
+
+    #[test]
+    fn phases_are_closed_words() {
+        assert_eq!(Phase::of("Working", "Pulling fs layer"), Phase::Pulling);
+        assert_eq!(Phase::of("Working", "Downloading"), Phase::Downloading);
+        assert_eq!(Phase::of("Done", "Recreated"), Phase::Recreating);
+        assert_eq!(Phase::of("Working", "Restarting"), Phase::Restarting);
+        assert_eq!(Phase::of("Working", "Starting"), Phase::Starting);
+        assert_eq!(Phase::of("Working", "anything else"), Phase::Working);
+    }
+
+    /// Progress is throttled, never carries compose's words, increases, and
+    /// a silent stretch gets a heartbeat; the forwarder stops with the run.
+    #[tokio::test(start_paused = true)]
+    async fn throttled_progress_and_heartbeats_without_compose_words() {
+        let (tx, rx) = mpsc::channel(16);
+        let (stop_tx, stop_rx) = oneshot::channel();
+        let rec = Arc::new(Recorder::default());
+        let task = tokio::spawn(forward(rx, "compose.up", rec.clone(), fast(), stop_rx));
+
+        tx.send(RunEvent::Started {
+            key: "k".into(),
+            node: "n".into(),
+            project: "p".into(),
+            slot: 0,
+        })
+        .await
+        .unwrap();
+        tx.send(RunEvent::Output {
+            key: "k".into(),
+            line: "hunter2 secret output".into(),
+            is_stderr: true,
+        })
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        // Three records inside one interval: one notification now, the
+        // latest state when the interval is up.
+        tx.send(progress("Downloading", Some(10))).await.unwrap();
+        tx.send(progress("Downloading", Some(20))).await.unwrap();
+        tx.send(progress("Extracting", Some(30))).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let got = rec.messages();
+        assert_eq!(got.len(), 3, "{got:?}");
+        assert_eq!(got[0], "compose.up: started");
+        assert!(
+            got[1].starts_with("compose.up: downloading 10% (1 progress records"),
+            "{got:?}"
+        );
+        assert!(
+            got[2].starts_with("compose.up: extracting 30% (3 progress records"),
+            "{got:?}"
+        );
+
+        // Silence: a heartbeat after `heartbeat`.
+        tokio::time::sleep(Duration::from_millis(5100)).await;
+        let got = rec.messages();
+        assert_eq!(got.len(), 4, "{got:?}");
+        assert!(got[3].starts_with("compose.up: still running ("), "{got:?}");
+
+        for m in &got {
+            assert!(!m.contains("hunter2") && !m.contains("secret"), "{m}");
+        }
+        let progress: Vec<f64> = rec.0.lock().unwrap().iter().map(|(p, _)| *p).collect();
+        assert!(progress.windows(2).all(|w| w[0] < w[1]), "{progress:?}");
+
+        // The run ends: nothing more, even with the sender still alive.
+        stop_tx.send(()).unwrap();
+        task.await.unwrap();
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!(rec.messages().len(), 4);
+        drop(tx);
+    }
+
+    /// A closed channel also ends the forwarder.
+    #[tokio::test(start_paused = true)]
+    async fn a_closed_channel_ends_the_forwarder() {
+        let (tx, rx) = mpsc::channel(1);
+        let (_stop_tx, stop_rx) = oneshot::channel();
+        let rec = Arc::new(Recorder::default());
+        drop(tx);
+        forward(rx, "compose.pull", rec.clone(), fast(), stop_rx).await;
+        assert!(rec.messages().is_empty());
+    }
+
+    #[tokio::test]
+    async fn scope_sets_and_clears_the_current_sink() {
+        assert!(current().is_none());
+        let rec: Arc<dyn Sink> = Arc::new(Recorder::default());
+        assert!(scope(Some(rec), async { current().is_some() }).await);
+        assert!(!scope(None, async { current().is_some() }).await);
+    }
+}
