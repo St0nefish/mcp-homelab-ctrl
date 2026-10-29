@@ -130,7 +130,12 @@ pub fn base_env(program: Program, platform: Platform) -> Vec<(&'static str, &'st
     match program {
         Program::Docker => env.push(("DOCKER_CONFIG", "/root/.docker")),
         Program::Git => env.extend_from_slice(&GIT_ENV),
-        Program::Zfs | Program::Zpool | Program::Btrfs => {}
+        Program::Zfs
+        | Program::Zpool
+        | Program::Btrfs
+        | Program::Curl
+        | Program::Systemctl
+        | Program::StagedHelper => {}
     }
     env
 }

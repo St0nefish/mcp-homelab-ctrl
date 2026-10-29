@@ -18,6 +18,7 @@ pub mod policy;
 pub mod proc;
 pub mod project;
 pub mod secret;
+pub mod update;
 pub mod zfs;
 
 use std::sync::Arc;
@@ -45,6 +46,9 @@ use project::ProjectResolver;
 pub struct Runtime {
     pub policy: Policy,
     pub digest: String,
+    /// The policy file this process loaded: what `helper.update` runs a
+    /// staged release's `check-policy` against.
+    pub policy_path: String,
     pub roots: Roots,
     pub accounts: AccountDb,
     pub projects: Box<dyn ProjectResolver>,
@@ -60,6 +64,7 @@ impl Runtime {
         Self {
             policy: loaded.policy,
             digest: loaded.digest,
+            policy_path: loaded.path,
             roots: loaded.roots,
             accounts: AccountDb::system(),
             projects: Box::new(crate::compose::project::ComposeProjectResolver::new(
@@ -101,6 +106,7 @@ pub fn register_all(d: &mut Dispatcher, rt: &Arc<Runtime>) {
     proc::register(d, rt);
     docker::register(d, rt);
     compose::register(d, rt);
+    update::register(d, rt);
 }
 
 // ---------------------------------------------------------------------------

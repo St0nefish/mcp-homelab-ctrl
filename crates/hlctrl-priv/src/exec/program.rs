@@ -45,15 +45,32 @@ pub enum Program {
     /// ([`super::cmd::base_env`]). `git` is no `meta.hello` feature: an op
     /// that needs it reports its absence when called.
     Git,
+    /// `curl`, for `helper.update` (§11.2) on Debian: the signed release and
+    /// its signature, from the policy's registry only. Like `git`, no
+    /// `meta.hello` feature.
+    Curl,
+    /// `systemctl`, for `helper.update` and `helper.update_status` on NixOS:
+    /// `nixos-upgrade.service` only. No `meta.hello` feature.
+    Systemctl,
+    /// A downloaded helper release staged next to the installed binary, run
+    /// by `helper.update` (`--version`, `check-policy`) after its signature
+    /// verified and before it is installed. It has no candidates, so
+    /// [`Programs::probe`] never resolves it: the only way to run one is
+    /// [`ResolvedProgram::staged`], which applies the same trust rules to the
+    /// staged file.
+    StagedHelper,
 }
 
 impl Program {
-    pub const ALL: [Program; 5] = [
+    pub const ALL: [Program; 8] = [
         Program::Zfs,
         Program::Zpool,
         Program::Btrfs,
         Program::Docker,
         Program::Git,
+        Program::Curl,
+        Program::Systemctl,
+        Program::StagedHelper,
     ];
 
     /// The program's name, as error data names it.
@@ -64,17 +81,24 @@ impl Program {
             Program::Btrfs => "btrfs",
             Program::Docker => "docker",
             Program::Git => "git",
+            Program::Curl => "curl",
+            Program::Systemctl => "systemctl",
+            Program::StagedHelper => "hlctrl-priv (staged)",
         }
     }
 
     /// The `meta.hello` feature (§4.6) and `unavailable.data.feature` this
-    /// program serves. `git` names only an `unavailable.data.feature`.
+    /// program serves. `git`, `curl`, `systemctl` and the staged helper name
+    /// only an `unavailable.data.feature`.
     pub const fn feature(self) -> &'static str {
         match self {
             Program::Zfs | Program::Zpool => "zfs",
             Program::Btrfs => "btrfs",
             Program::Docker => "docker",
             Program::Git => "git",
+            Program::Curl => "curl",
+            Program::Systemctl => "systemctl",
+            Program::StagedHelper => "update",
         }
     }
 
@@ -93,6 +117,11 @@ impl Program {
             (Program::Docker, Platform::Nixos) => &["/run/current-system/sw/bin/docker"],
             (Program::Git, Platform::Debian) => &["/usr/bin/git"],
             (Program::Git, Platform::Nixos) => &["/run/current-system/sw/bin/git"],
+            (Program::Curl, Platform::Debian) => &["/usr/bin/curl", "/bin/curl"],
+            (Program::Curl, Platform::Nixos) => &["/run/current-system/sw/bin/curl"],
+            (Program::Systemctl, Platform::Debian) => &["/usr/bin/systemctl", "/bin/systemctl"],
+            (Program::Systemctl, Platform::Nixos) => &["/run/current-system/sw/bin/systemctl"],
+            (Program::StagedHelper, _) => &[],
         }
     }
 
@@ -103,6 +132,9 @@ impl Program {
             Program::Btrfs => 2,
             Program::Docker => 3,
             Program::Git => 4,
+            Program::Curl => 5,
+            Program::Systemctl => 6,
+            Program::StagedHelper => 7,
         }
     }
 }
@@ -304,7 +336,7 @@ const DOCKER_PATHS: DockerPaths<'static> = DockerPaths {
 #[derive(Debug, Clone)]
 pub struct Programs {
     platform: Platform,
-    entries: [Result<ResolvedProgram, ResolveError>; 5],
+    entries: [Result<ResolvedProgram, ResolveError>; Program::ALL.len()],
 }
 
 impl Programs {
@@ -411,6 +443,84 @@ impl Programs {
             });
         }
         p
+    }
+}
+
+/// Who may own a staged helper release ([`ResolvedProgram::staged`]) and
+/// every directory above it. In production only root, with no sticky
+/// exception; only tests can build another.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagingTrust {
+    owner: u32,
+    sticky: Vec<String>,
+}
+
+impl StagingTrust {
+    /// Root only, no sticky directory accepted.
+    pub fn root() -> Self {
+        Self {
+            owner: 0,
+            sticky: Vec::new(),
+        }
+    }
+
+    /// The uid trusted besides root (0 in production).
+    pub fn owner(&self) -> u32 {
+        self.owner
+    }
+
+    /// A test's own uid, and sticky directories (the temp root) accepted as
+    /// `/nix/store` is for programs. Test builds only.
+    #[cfg(test)]
+    pub(crate) fn for_tests(owner: u32, sticky: Vec<String>) -> Self {
+        Self { owner, sticky }
+    }
+}
+
+impl ResolvedProgram {
+    /// The staged helper release at `path`, as [`Program::StagedHelper`]: a
+    /// regular executable file that passes the §6.5 rules a program does
+    /// (owned by root, not group- or other-writable, every ancestor directory
+    /// owned by root and not group- or other-writable, no symlink appearing
+    /// after the open), and whose inode is `expect` (`st_dev`, `st_ino`): the
+    /// file whose bytes the caller verified. The child execs the checked fd,
+    /// as for every program.
+    ///
+    /// Only `helper.update` calls this, with a path it built from the
+    /// installed binary's own path; nothing from a request reaches it.
+    ///
+    /// # Errors
+    ///
+    /// The [`CandidateRefusal`]; [`CandidateRefusal::Changed`] when the
+    /// inode is not `expect`.
+    pub fn staged(
+        path: &str,
+        platform: Platform,
+        expect: (u64, u64),
+        trust: &StagingTrust,
+    ) -> Result<Self, CandidateRefusal> {
+        let sticky: Vec<&str> = trust.sticky.iter().map(String::as_str).collect();
+        let (fd, real) = check_path(
+            path,
+            Expect::Executable,
+            Trust {
+                owner: trust.owner,
+                sticky: &sticky,
+            },
+        )?;
+        let st = rustix::fs::fstat(&fd).map_err(|errno| CandidateRefusal::Syscall {
+            syscall: "fstat",
+            errno,
+        })?;
+        if (st.st_dev, st.st_ino) != expect {
+            return Err(CandidateRefusal::Changed { path: real });
+        }
+        Ok(ResolvedProgram {
+            program: Program::StagedHelper,
+            platform,
+            path: real,
+            fd: Arc::new(fd),
+        })
     }
 }
 
@@ -1120,6 +1230,129 @@ mod tests {
         let f = p.features();
         assert_eq!(f.docker, p.get(Program::Docker).is_ok());
         assert!(!f.nfsd_unlock);
+    }
+
+    #[test]
+    fn update_programs_have_fixed_candidates_and_the_staged_helper_none() {
+        assert_eq!(
+            Program::Curl.candidates(Platform::Debian),
+            ["/usr/bin/curl", "/bin/curl"]
+        );
+        assert_eq!(
+            Program::Curl.candidates(Platform::Nixos),
+            ["/run/current-system/sw/bin/curl"]
+        );
+        assert_eq!(
+            Program::Systemctl.candidates(Platform::Debian),
+            ["/usr/bin/systemctl", "/bin/systemctl"]
+        );
+        assert_eq!(
+            Program::Systemctl.candidates(Platform::Nixos),
+            ["/run/current-system/sw/bin/systemctl"]
+        );
+        for platform in [Platform::Debian, Platform::Nixos] {
+            assert!(Program::StagedHelper.candidates(platform).is_empty());
+            // So the probe never resolves one: a staged release is reachable
+            // only through `ResolvedProgram::staged`.
+            assert!(
+                Programs::probe(platform)
+                    .get(Program::StagedHelper)
+                    .is_err()
+            );
+        }
+        // Every program has its own slot, names and feature.
+        let mut seen = std::collections::BTreeSet::new();
+        for p in Program::ALL {
+            assert!(seen.insert(p.index()), "{p} shares a slot");
+            assert_eq!(Program::ALL[p.index()], p);
+            assert!(!p.as_str().is_empty() && !p.feature().is_empty());
+        }
+        let f = Programs::for_tests(
+            Platform::Debian,
+            &[(Program::Curl, "/bin/sh"), (Program::Systemctl, "/bin/sh")],
+        )
+        .features();
+        assert_eq!(f, Features::default(), "curl and systemctl are no feature");
+    }
+
+    /// A staged file at `bin/prog` and its inode.
+    fn staged_fx() -> Option<(Fx, (u64, u64), StagingTrust)> {
+        use std::os::unix::fs::MetadataExt as _;
+        let fx = Fx::new();
+        if !usable(&fx) {
+            return None;
+        }
+        let m = std::fs::metadata(fx.path("bin/prog")).unwrap();
+        let trust = StagingTrust::for_tests(own_uid(), vec![fx.tmp_root.clone()]);
+        Some((fx, (m.dev(), m.ino()), trust))
+    }
+
+    #[test]
+    fn a_staged_release_passing_the_rules_resolves_as_the_staged_helper() {
+        let Some((fx, inode, trust)) = staged_fx() else {
+            return;
+        };
+        let r =
+            ResolvedProgram::staged(&fx.path("bin/prog"), Platform::Debian, inode, &trust).unwrap();
+        assert_eq!(r.program(), Program::StagedHelper);
+        assert_eq!(r.path(), fx.path("bin/prog"));
+        let st = rustix::fs::fstat(r.fd()).unwrap();
+        assert_eq!((st.st_dev, st.st_ino), inode);
+    }
+
+    #[test]
+    fn a_staged_release_that_is_not_the_verified_inode_is_refused() {
+        let Some((fx, inode, trust)) = staged_fx() else {
+            return;
+        };
+        let e = ResolvedProgram::staged(
+            &fx.path("bin/prog"),
+            Platform::Debian,
+            (inode.0, inode.1 + 1),
+            &trust,
+        )
+        .unwrap_err();
+        assert!(matches!(e, CandidateRefusal::Changed { .. }), "{e}");
+        // A symlink to it names the same inode, but resolves to its real
+        // path; a symlink to anything else is another inode.
+        std::os::unix::fs::symlink(fx.path("bin/prog"), fx.path("bin/link")).unwrap();
+        let r =
+            ResolvedProgram::staged(&fx.path("bin/link"), Platform::Debian, inode, &trust).unwrap();
+        assert_eq!(r.path(), fx.path("bin/prog"));
+    }
+
+    #[test]
+    fn a_staged_release_failing_the_program_rules_is_refused() {
+        let Some((fx, inode, trust)) = staged_fx() else {
+            return;
+        };
+        let staged =
+            || ResolvedProgram::staged(&fx.path("bin/prog"), Platform::Debian, inode, &trust);
+        fx.chmod("bin/prog", 0o700 | 0o020);
+        assert!(matches!(staged(), Err(CandidateRefusal::Writable { .. })));
+        fx.chmod("bin/prog", 0o644);
+        assert!(matches!(
+            staged(),
+            Err(CandidateRefusal::NotExecutable { .. })
+        ));
+        fx.chmod("bin/prog", 0o755);
+        fx.chmod("bin", 0o777);
+        assert!(
+            matches!(staged(), Err(CandidateRefusal::Writable { path, .. }) if path.ends_with("/bin"))
+        );
+        fx.chmod("bin", 0o755);
+        // Root-only trust refuses a file the test's uid owns.
+        if own_uid() != 0 {
+            let e = ResolvedProgram::staged(
+                &fx.path("bin/prog"),
+                Platform::Debian,
+                inode,
+                &StagingTrust::root(),
+            )
+            .unwrap_err();
+            assert!(matches!(e, CandidateRefusal::Owner { .. }), "{e}");
+        }
+        assert!(staged().is_ok());
     }
 
     #[test]

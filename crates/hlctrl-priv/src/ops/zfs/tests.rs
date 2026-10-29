@@ -211,6 +211,7 @@ fs:
         let rt = Arc::new(Runtime {
             policy,
             digest: "sha256:test".to_string(),
+            policy_path: "/etc/hlctrl/policy.yaml".to_string(),
             roots,
             accounts: AccountDb::system(),
             projects: Box::new(ComposeProjectResolver::new(Arc::new(Programs::none(

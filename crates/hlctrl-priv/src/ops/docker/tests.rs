@@ -233,6 +233,7 @@ fs:
         let rt = Arc::new(Runtime {
             policy,
             digest: "sha256:00".into(),
+            policy_path: "/etc/hlctrl/policy.yaml".into(),
             roots,
             accounts: AccountDb::system(),
             projects: Box::new(ComposeProjectResolver::new(programs.clone())),

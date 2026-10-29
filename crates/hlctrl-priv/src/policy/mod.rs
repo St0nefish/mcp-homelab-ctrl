@@ -114,6 +114,118 @@ pub enum PolicyError {
         #[source]
         source: NameError,
     },
+    /// The `update` section: `field` is `registry_url` or `public_key`.
+    #[error("update.{field} {rule}")]
+    Update {
+        field: &'static str,
+        rule: &'static str,
+    },
+}
+
+/// The validated `update` section (§11.2, `helper.update`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Update {
+    registry_url: String,
+    public_key: [u8; 32],
+    channel: schema::UpdateChannel,
+}
+
+impl Update {
+    /// Validate the section.
+    ///
+    /// # Errors
+    ///
+    /// [`PolicyError::Update`] naming the field and the rule it broke.
+    pub fn from_section(s: &schema::UpdateSection) -> Result<Self, PolicyError> {
+        check_registry_url(&s.registry_url).map_err(|rule| PolicyError::Update {
+            field: "registry_url",
+            rule,
+        })?;
+        Ok(Self {
+            registry_url: s.registry_url.clone(),
+            public_key: decode_public_key(&s.public_key).map_err(|rule| PolicyError::Update {
+                field: "public_key",
+                rule,
+            })?,
+            channel: s.channel,
+        })
+    }
+
+    /// The generic package base: `https://`, no trailing `/`.
+    pub fn registry_url(&self) -> &str {
+        &self.registry_url
+    }
+
+    /// The raw Ed25519 public key.
+    pub fn public_key(&self) -> &[u8; 32] {
+        &self.public_key
+    }
+
+    pub fn channel(&self) -> schema::UpdateChannel {
+        self.channel
+    }
+}
+
+/// Whether `url` is an `https://` URL of `[A-Za-z0-9._~/:-]` only (so no
+/// userinfo `@`, query `?`, fragment `#`, escape `%` or space), at most 512
+/// bytes, with a host, an optional numeric port, and a path of non-empty
+/// components none of which is `.` or `..`, and no trailing `/`.
+fn check_registry_url(url: &str) -> Result<(), &'static str> {
+    if url.len() > 512 {
+        return Err("must be at most 512 bytes");
+    }
+    let rest = url
+        .strip_prefix("https://")
+        .ok_or("must start with https://")?;
+    if !rest
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'/' | b':' | b'-'))
+    {
+        return Err("must be of [A-Za-z0-9._~/:-] only (no userinfo, query, fragment or escapes)");
+    }
+    let (authority, path) = match rest.split_once('/') {
+        Some((a, p)) => (a, Some(p)),
+        None => (rest, None),
+    };
+    let (host, port) = match authority.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (authority, None),
+    };
+    if host.is_empty()
+        || host.starts_with(['-', '.'])
+        || host.ends_with(['-', '.'])
+        || host.contains("..")
+        || host.contains(['_', '~'])
+    {
+        return Err("must name a host of [A-Za-z0-9.-]");
+    }
+    if let Some(port) = port
+        && (port.is_empty() || port.len() > 5 || !port.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Err("must have a numeric port, if any");
+    }
+    if let Some(path) = path {
+        if path.is_empty() || path.ends_with('/') {
+            return Err("must not end in /");
+        }
+        if path
+            .split('/')
+            .any(|c| c.is_empty() || c == "." || c == ".." || c.contains(':'))
+        {
+            return Err("must have a path of non-empty components, none `.`, `..` or with `:`");
+        }
+    }
+    Ok(())
+}
+
+/// The raw 32-byte key from its standard (padded) base64.
+fn decode_public_key(s: &str) -> Result<[u8; 32], &'static str> {
+    use base64::Engine as _;
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(s)
+        .map_err(|_| "must be standard base64")?;
+    <[u8; 32]>::try_from(raw.as_slice())
+        .map_err(|_| "must decode to exactly 32 bytes (a raw Ed25519 public key)")
 }
 
 /// One root, validated.
@@ -252,6 +364,7 @@ pub struct Policy {
     dataset_rules: RuleSet,
     redact: Vec<(Pattern, RedactRule)>,
     bind: Bind,
+    update: Option<Update>,
 }
 
 impl Policy {
@@ -314,6 +427,7 @@ impl Policy {
         let (path_rules, dataset_rules, redact) = compile_fs(&file.fs, &roots)?;
 
         let bind = validate_bind(&file.bind)?;
+        let update = file.update.as_ref().map(Update::from_section).transpose()?;
 
         Ok(Self {
             file,
@@ -322,7 +436,14 @@ impl Policy {
             dataset_rules,
             redact,
             bind,
+            update,
         })
+    }
+
+    /// The `update` section, when the policy has one: `helper.update` is
+    /// `unavailable` without it.
+    pub fn update(&self) -> Option<&Update> {
+        self.update.as_ref()
     }
 
     pub fn peer_uid(&self) -> u32 {
@@ -1100,5 +1221,166 @@ pub(crate) mod tests {
         for bad in ["dev", "/dev/", "/dev//x", "/dev/../x", "/dev/**/x", "//**"] {
             assert!(HostPathEntry::parse(bad).is_err(), "{bad:?}");
         }
+    }
+
+    /// 32 zero bytes, base64.
+    const KEY: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+
+    fn with_update(update: serde_json::Value) -> Result<Policy, PolicyError> {
+        let mut v = base();
+        v["update"] = update;
+        policy(v)
+    }
+
+    #[test]
+    fn the_update_section_is_optional_and_validated() {
+        assert!(policy(base()).unwrap().update().is_none());
+        let p = with_update(serde_json::json!({
+            "registry_url": "https://git.example.org/api/packages/stonefish/generic",
+            "public_key": KEY,
+        }))
+        .unwrap();
+        let u = p.update().unwrap();
+        assert_eq!(
+            u.registry_url(),
+            "https://git.example.org/api/packages/stonefish/generic"
+        );
+        assert_eq!(u.public_key(), &[0; 32]);
+        assert_eq!(u.channel(), schema::UpdateChannel::Release);
+        // A port, and an explicit channel.
+        with_update(serde_json::json!({
+            "registry_url": "https://git.example.test:8443/api/packages/o/generic",
+            "public_key": KEY,
+            "channel": "release",
+        }))
+        .unwrap();
+    }
+
+    #[test]
+    fn the_registry_url_must_be_a_plain_https_url() {
+        for bad in [
+            "http://git.example.test/api/packages/o/generic",
+            "ftp://git.example.test/x",
+            "git.example.test/x",
+            "https://",
+            "https:///x",
+            "https://git.example.test/api/packages/o/generic/",
+            "https://git.example.test/",
+            "https://user:pw@git.example.test/x",
+            "https://user@git.example.test/x",
+            "https://git.example.test/x?y=1",
+            "https://git.example.test/x#y",
+            "https://git.example.test/x%2e",
+            "https://git.example.test/a b",
+            "https://git.example.test/a//b",
+            "https://git.example.test/a/../b",
+            "https://git.example.test/a/./b",
+            "https://git.example.test:/x",
+            "https://git.example.test:44a/x",
+            "https://-git.example.test/x",
+            "https://git..example.test/x",
+            "https://git_example.test/x",
+            "HTTPS://git.example.test/x",
+            "https://git.example.test/x\n",
+        ] {
+            let e = with_update(serde_json::json!({"registry_url": bad, "public_key": KEY}))
+                .unwrap_err();
+            assert!(
+                matches!(
+                    e,
+                    PolicyError::Update {
+                        field: "registry_url",
+                        ..
+                    }
+                ),
+                "{bad:?}: {e}"
+            );
+        }
+        let long = format!("https://git.example.test/{}", "a".repeat(600));
+        assert!(matches!(
+            with_update(serde_json::json!({"registry_url": long, "public_key": KEY})),
+            Err(PolicyError::Update {
+                field: "registry_url",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn the_public_key_must_be_32_raw_bytes_of_standard_base64() {
+        use base64::Engine as _;
+        let b64 = |n: usize| base64::engine::general_purpose::STANDARD.encode(vec![1u8; n]);
+        for bad in [
+            b64(31),
+            b64(33),
+            b64(64),
+            String::new(),
+            "not base64!".into(),
+            // URL-safe alphabet and unpadded forms are refused.
+            KEY.trim_end_matches('=').to_string(),
+            base64::engine::general_purpose::URL_SAFE.encode([0xfb; 32]),
+            // A PEM or DER SubjectPublicKeyInfo is not the raw key.
+            "MCowBQYDK2VwAyEA1CtOuIo/D/Sq3B73w7v+MuXJsE8D+gx0pqlz5D4fMjY=".into(),
+        ] {
+            let e = with_update(serde_json::json!({
+                "registry_url": "https://git.example.test/x",
+                "public_key": bad,
+            }))
+            .unwrap_err();
+            assert!(
+                matches!(
+                    e,
+                    PolicyError::Update {
+                        field: "public_key",
+                        ..
+                    }
+                ),
+                "{bad:?}: {e}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_update_section_refuses_unknown_keys_and_channels() {
+        for bad in [
+            serde_json::json!({"registry_url": "https://g/x", "public_key": KEY, "url": "x"}),
+            serde_json::json!({"registry_url": "https://g/x", "public_key": KEY, "channel": "dev"}),
+            serde_json::json!({"registry_url": "https://g/x"}),
+            serde_json::json!({"public_key": KEY}),
+        ] {
+            let mut v = base();
+            v["update"] = bad.clone();
+            assert!(
+                serde_json::from_value::<PolicyFile>(v).is_err(),
+                "{bad} should not parse"
+            );
+        }
+    }
+
+    #[test]
+    fn policy_get_never_carries_the_update_section() {
+        let p = with_update(serde_json::json!({
+            "registry_url": "https://git.example.test/x",
+            "public_key": KEY,
+        }))
+        .unwrap();
+        let get = crate::proto::ops::PolicyGetResult {
+            digest: "sha256:00".into(),
+            peer_uid: p.peer_uid(),
+            exec_into_privileged: p.exec_into_privileged(),
+            roots: p.file().roots.clone(),
+            fs: p.file().fs.clone(),
+            bind: p.file().bind.clone(),
+        };
+        let file = get.to_file();
+        assert!(file.update.is_none());
+        assert!(
+            !serde_json::to_value(&file)
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .contains_key("update")
+        );
+        assert!(Policy::from_file(file).unwrap().update().is_none());
     }
 }

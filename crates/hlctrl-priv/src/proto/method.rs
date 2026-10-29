@@ -42,6 +42,8 @@ methods! {
     MetaHello => "meta.hello",
     MetaPolicyGet => "meta.policy_get",
     PolicySync => "policy.sync",
+    HelperUpdate => "helper.update",
+    HelperUpdateStatus => "helper.update_status",
     // §11.3
     LockSession => "lock.session",
     LockStatus => "lock.status",
@@ -121,6 +123,7 @@ impl Method {
         match self {
             Method::MetaHello
             | Method::MetaPolicyGet
+            | Method::HelperUpdateStatus
             | Method::LockSession
             | Method::LockStatus
             | Method::PathResolve
@@ -154,6 +157,7 @@ impl Method {
             | Method::ComposeConfig
             | Method::ComposePs => false,
             Method::PolicySync
+            | Method::HelperUpdate
             | Method::DirCreate
             | Method::DirRemove
             | Method::FileWrite
@@ -227,6 +231,7 @@ mod tests {
     fn mutating_ops_are_classified() {
         for m in [
             Method::MetaHello,
+            Method::HelperUpdateStatus,
             Method::LockSession,
             Method::PathStat,
             Method::FileRead,
@@ -242,6 +247,7 @@ mod tests {
         }
         for m in [
             Method::PolicySync,
+            Method::HelperUpdate,
             Method::FileWrite,
             Method::FileAttrs,
             Method::SecretSet,

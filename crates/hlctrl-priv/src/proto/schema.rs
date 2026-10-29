@@ -78,7 +78,8 @@ macro_rules! op_schemas {
 
 fn op_schema(m: Method) -> Value {
     op_schemas! { m;
-        ops::MetaHello, ops::MetaPolicyGet, ops::PolicySync, ops::LockSession, ops::LockStatus,
+        ops::MetaHello, ops::MetaPolicyGet, ops::PolicySync, ops::HelperUpdate,
+        ops::HelperUpdateStatus, ops::LockSession, ops::LockStatus,
         fs_ops::PathResolve, fs_ops::PathStat, fs_ops::DirList, fs_ops::DirCreate,
         fs_ops::DirRemove, fs_ops::FileRead, fs_ops::FileWrite, fs_ops::FileAttrs,
         fs_ops::FileRemove, fs_ops::FileRename, fs_ops::SecretSet, fs_ops::SecretEnvKeys,

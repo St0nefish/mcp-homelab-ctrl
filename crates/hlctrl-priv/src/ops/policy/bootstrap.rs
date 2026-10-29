@@ -262,7 +262,18 @@ pub(super) fn bootstrap_clone(cfg: &SyncConfig, b: &Bootstrap) -> Result<String,
         .and_then(|fd| trusted(fd, Kind::Dir, owner, 0o022))
         .map_err(unsafe_at(parent_path))?;
     // Held until this function returns, with the parent fd.
-    lock_dir(&parent, &b.dir, parent_path, cfg.lock_wait)?;
+    lock_dir(&parent, cfg.lock_wait).map_err(|e| match e {
+        DirLockError::Busy => SyncError::Busy {
+            path: b.dir.clone(),
+        },
+        DirLockError::Flock(errno) => SyncError::CloneUnsafe {
+            path: parent_path.to_string(),
+            problem: Problem::Syscall {
+                syscall: "flock",
+                errno,
+            },
+        },
+    })?;
 
     // Another bootstrap may have finished while this one waited.
     if let Ok(found) = find_clone(&cfg.load.policy_path) {

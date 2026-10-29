@@ -174,7 +174,7 @@ impl SyncConfig {
 
 /// Whether `path` is absolute and of `[A-Za-z0-9._/-]` only: safe to place
 /// in a credential helper, which git runs through the shell.
-fn is_plain_path(path: &str) -> bool {
+pub(crate) fn is_plain_path(path: &str) -> bool {
     path.starts_with('/')
         && path
             .bytes()
@@ -890,18 +890,32 @@ fn open_clone(path: &str, owner: u32) -> Result<ConfigClone, SyncError> {
 /// passed. Released when `clone` is dropped (its fds are `O_CLOEXEC`, so no
 /// git child holds it).
 fn lock_clone(clone: &ConfigClone, clone_path: &str, wait: Duration) -> Result<(), SyncError> {
-    lock_dir(&clone.git, clone_path, &format!("{clone_path}/.git"), wait)
+    lock_dir(&clone.git, wait).map_err(|e| match e {
+        DirLockError::Busy => SyncError::Busy {
+            path: clone_path.to_string(),
+        },
+        DirLockError::Flock(errno) => SyncError::CloneUnsafe {
+            path: format!("{clone_path}/.git"),
+            problem: Problem::Syscall {
+                syscall: "flock",
+                errno,
+            },
+        },
+    })
+}
+
+/// Why [`lock_dir`] did not take its lock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirLockError {
+    /// Another holder kept it for the whole wait.
+    Busy,
+    /// `flock` itself failed.
+    Flock(Errno),
 }
 
 /// An exclusive `flock` on the directory `dir`, retried until `wait` has
-/// passed: [`SyncError::Busy`] for `busy_path` then, and a failure of the
-/// lock itself is reported against `dir_path`.
-fn lock_dir(
-    dir: &impl AsFd,
-    busy_path: &str,
-    dir_path: &str,
-    wait: Duration,
-) -> Result<(), SyncError> {
+/// passed (one attempt when `wait` is zero). Released when `dir` is closed.
+pub(crate) fn lock_dir(dir: &impl AsFd, wait: Duration) -> Result<(), DirLockError> {
     let deadline = Instant::now() + wait;
     loop {
         match rustix::fs::flock(dir, FlockOperation::NonBlockingLockExclusive) {
@@ -910,21 +924,11 @@ fn lock_dir(
             Err(Errno::WOULDBLOCK) => {
                 let left = deadline.saturating_duration_since(Instant::now());
                 if left.is_zero() {
-                    return Err(SyncError::Busy {
-                        path: busy_path.to_string(),
-                    });
+                    return Err(DirLockError::Busy);
                 }
                 std::thread::sleep(left.min(SYNC_LOCK_POLL));
             }
-            Err(errno) => {
-                return Err(SyncError::CloneUnsafe {
-                    path: dir_path.to_string(),
-                    problem: Problem::Syscall {
-                        syscall: "flock",
-                        errno,
-                    },
-                });
-            }
+            Err(errno) => return Err(DirLockError::Flock(errno)),
         }
     }
 }
@@ -975,8 +979,65 @@ fn check_credentials(
     owner: u32,
     anchor: &str,
 ) -> Result<CredentialHelper, SyncError> {
+    let (target, _fd) = check_secret_file(path, owner, anchor).map_err(SyncError::from)?;
+    CredentialHelper::for_file(git, &target).map_err(|problem| SyncError::CredentialsUnsafe {
+        path: git.to_string(),
+        problem,
+    })
+}
+
+/// Why a root-only secret file ([`check_secret_file`]) is refused.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SecretFileError {
+    /// Neither the file nor, for a symlink, its target exists.
+    #[error("{path} does not exist")]
+    Missing { path: String },
+    /// The file at `path` (not a symlink) fails the checks.
+    #[error("{path} {problem}")]
+    Unsafe { path: String, problem: Problem },
+    /// `path` is a symlink, and `target` (what it resolves to, or a directory
+    /// above that) fails the checks.
+    #[error("{path} resolves to {target}, which {problem}")]
+    TargetUnsafe {
+        path: String,
+        target: String,
+        problem: Problem,
+    },
+}
+
+impl From<SecretFileError> for SyncError {
+    fn from(e: SecretFileError) -> Self {
+        match e {
+            SecretFileError::Missing { path } => SyncError::CredentialsMissing { path },
+            SecretFileError::Unsafe { path, problem } => {
+                SyncError::CredentialsUnsafe { path, problem }
+            }
+            SecretFileError::TargetUnsafe {
+                path,
+                target,
+                problem,
+            } => SyncError::CredentialsTargetUnsafe {
+                path,
+                target,
+                problem,
+            },
+        }
+    }
+}
+
+/// A root-only secret file: a plain absolute path to a regular file owned
+/// by `owner`, with no group or other permission bit. If `path` is a
+/// symlink it is resolved first ([`resolve_credentials_link`]) and the
+/// checks apply to what it resolves to. Returns the resolved path and the
+/// file, opened for reading. `policy.sync`'s credentials and
+/// `helper.update`'s registry token are both read this way.
+pub(crate) fn check_secret_file(
+    path: &str,
+    owner: u32,
+    anchor: &str,
+) -> Result<(String, OwnedFd), SecretFileError> {
     if !is_plain_path(path) {
-        return Err(SyncError::CredentialsUnsafe {
+        return Err(SecretFileError::Unsafe {
             path: path.to_string(),
             problem: Problem::NotAPlainPath,
         });
@@ -992,35 +1053,29 @@ fn check_credentials(
     // A problem with the file itself, named by its link when there is one.
     let refuse = |problem| {
         if target == path {
-            SyncError::CredentialsUnsafe {
+            SecretFileError::Unsafe {
                 path: path.to_string(),
                 problem,
             }
         } else {
-            SyncError::CredentialsTargetUnsafe {
+            SecretFileError::TargetUnsafe {
                 path: path.to_string(),
                 target: target.to_string(),
                 problem,
             }
         }
     };
-    let helper = CredentialHelper::for_file(git, target).map_err(|problem| {
-        SyncError::CredentialsUnsafe {
-            path: git.to_string(),
-            problem,
-        }
-    })?;
     let fd = match fixed::open_nofollow(target, OFlags::RDONLY) {
         Ok(fd) => fd,
         Err(Errno::NOENT) => {
-            return Err(SyncError::CredentialsMissing {
+            return Err(SecretFileError::Missing {
                 path: path.to_string(),
             });
         }
         Err(e) => return Err(refuse(open_problem(e, "regular file"))),
     };
-    trusted(fd, Kind::File, owner, 0o077).map_err(refuse)?;
-    Ok(helper)
+    let fd = trusted(fd, Kind::File, owner, 0o077).map_err(refuse)?;
+    Ok((resolved, fd))
 }
 
 /// Run `op` with `helper`. If it fails and the credentials now resolve
@@ -1054,8 +1109,12 @@ fn with_current_credentials<T>(
 /// result, so it has no symlink component left and the open that follows
 /// needs no further walk. The target file's own kind, owner and mode are
 /// checked by the caller on the fd it opens.
-fn resolve_credentials_link(path: &str, owner: u32, anchor: &str) -> Result<String, SyncError> {
-    let unsafe_at = |target: &str, problem| SyncError::CredentialsTargetUnsafe {
+fn resolve_credentials_link(
+    path: &str,
+    owner: u32,
+    anchor: &str,
+) -> Result<String, SecretFileError> {
+    let unsafe_at = |target: &str, problem| SecretFileError::TargetUnsafe {
         path: path.to_string(),
         target: target.to_string(),
         problem,
@@ -1064,12 +1123,12 @@ fn resolve_credentials_link(path: &str, owner: u32, anchor: &str) -> Result<Stri
         Ok(fd) => fd,
         // A dangling link.
         Err(Errno::NOENT) => {
-            return Err(SyncError::CredentialsMissing {
+            return Err(SecretFileError::Missing {
                 path: path.to_string(),
             });
         }
         Err(errno) => {
-            return Err(SyncError::CredentialsUnsafe {
+            return Err(SecretFileError::Unsafe {
                 path: path.to_string(),
                 problem: Problem::Syscall {
                     syscall: "open",
@@ -1078,7 +1137,7 @@ fn resolve_credentials_link(path: &str, owner: u32, anchor: &str) -> Result<Stri
             });
         }
     };
-    let real = fixed::fd_real_path(&fd).map_err(|errno| SyncError::CredentialsUnsafe {
+    let real = fixed::fd_real_path(&fd).map_err(|errno| SecretFileError::Unsafe {
         path: path.to_string(),
         problem: Problem::Syscall {
             syscall: "readlink",
@@ -1120,7 +1179,7 @@ fn open_beneath(dir: BorrowedFd<'_>, name: &str, flags: OFlags) -> Result<OwnedF
     )
 }
 
-fn open_problem(errno: Errno, expected: &'static str) -> Problem {
+pub(crate) fn open_problem(errno: Errno, expected: &'static str) -> Problem {
     match errno {
         Errno::LOOP => Problem::Symlink,
         Errno::NOTDIR => Problem::WrongKind {
@@ -1135,7 +1194,12 @@ fn open_problem(errno: Errno, expected: &'static str) -> Problem {
 }
 
 /// `fd` if it is a `kind`, owned by `owner`, with none of `forbidden` set.
-fn trusted(fd: OwnedFd, kind: Kind, owner: u32, forbidden: u32) -> Result<OwnedFd, Problem> {
+pub(crate) fn trusted(
+    fd: OwnedFd,
+    kind: Kind,
+    owner: u32,
+    forbidden: u32,
+) -> Result<OwnedFd, Problem> {
     let st = rustix::fs::fstat(&fd).map_err(|errno| Problem::Syscall {
         syscall: "fstat",
         errno,

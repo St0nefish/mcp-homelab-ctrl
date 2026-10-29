@@ -10,7 +10,7 @@ publish     = ["gitea"]
 # `server` builds the helper itself (the bin). Dependents take the protocol
 # library only, with `default-features = false` (see the workspace manifest).
 default = ["server"]
-server  = ["dep:rustix", "dep:getrandom", "dep:libc"]
+server  = ["dep:rustix", "dep:getrandom", "dep:libc", "dep:ed25519-dalek"]
 
 [dependencies]
 serde      = { workspace = true }
@@ -23,6 +23,9 @@ rustix     = { workspace = true, optional = true }
 getrandom  = { workspace = true, optional = true }
 # The exec module (§6.5): close_range and fcntl between fork and exec.
 libc       = { workspace = true, optional = true }
+# helper.update (§11.2): a downloaded release's signature is verified
+# in-process before the file is ever executed.
+ed25519-dalek = { workspace = true, optional = true }
 # The compose bind check (§10.2) reads `include` and `extends` from the raw
 # compose YAML, which the rendered config no longer shows; the policy file (§5)
 # is YAML. Not optional: `yaml_guard::check_duplicate_keys` is shared with the
@@ -43,6 +46,8 @@ schemars = { workspace = true }
 # Its Unicode general-category tables check `compose::project`'s hand-kept
 # `is_invisible` table, test builds only (already a workspace dependency).
 regex    = { workspace = true }
+# helper.update's tests sign fixtures (signing needs no extra feature).
+ed25519-dalek = { workspace = true }
 
 [lib]
 name = "hlctrl_priv"

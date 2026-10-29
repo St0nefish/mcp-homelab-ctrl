@@ -610,6 +610,7 @@ impl RuntimeFixture {
         let rt = Arc::new(Runtime {
             policy,
             digest: format!("sha256:{}", Sha256Hex::of(yaml.as_bytes())),
+            policy_path: "/etc/hlctrl/policy.yaml".to_string(),
             roots,
             accounts: AccountDb::system(),
             projects: Box::new(ComposeProjectResolver::new(programs.clone())),
