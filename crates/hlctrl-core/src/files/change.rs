@@ -285,15 +285,15 @@ pub async fn write_whole(
     holder: Holder,
 ) -> Result<FileChange> {
     if resolved.redaction.is_some() {
-        return Err(HlError::Denied {
-            data: Default::default(),
-            message: format!(
+        return Err(HlError::denied_by(
+            crate::files::redact::REDACTED_RULE,
+            format!(
                 "{} is a redacted file and cannot be written whole; change its \
                  configuration with homelab_file_edit and its secrets with \
                  homelab_secret_set",
                 resolved.path
             ),
-        });
+        ));
     }
     let before = if resolved.exists {
         let Some(expected) = read_sha256 else {

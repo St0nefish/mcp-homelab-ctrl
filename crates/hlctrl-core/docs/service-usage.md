@@ -1,0 +1,205 @@
+# Homelab service usage
+
+How to lay out and operate a Docker Compose service through the homelab tools.
+Every rule here is enforced by the node helper or the controller; a refusal is the
+tool working as designed. Fix the compose file. Do not retry variants of a refused
+mount, and do not ask for a guard to be relaxed: bind policy and path policy are
+changed only by the human admin, in the config repo.
+
+## principles
+
+- A **service** is a compose project name. `homelab_which` resolves it to a node and a
+  project directory; pass `node` only when the project exists on more than one.
+- Everything on a node is done by the node helper as typed operations. There is no
+  shell, no `docker` CLI and no way to run an arbitrary command on a host. Files are
+  read and written with the file tools, compose is run with the compose tools, and
+  secrets are set with `homelab_secret_set`.
+- Compose never sees your environment. Interpolation (`${VAR}`) sees only the project's
+  own `.env` and its `env_file` entries.
+- A refusal lists every violation at once and runs nothing. Read all of them, fix all of
+  them, then retry once.
+
+## layout
+
+- A project is one directory directly under a node's projects root:
+  `<projects root>/<project>/`. It holds the compose file, `.env`, `secrets/` and the
+  service's bind-mounted data. Nothing outside that directory belongs to the project.
+- Compose file names recognised, first match wins: `docker-compose.yml`,
+  `docker-compose.yaml`, `compose.yml`, `compose.yaml`. A matching
+  `compose.override.yml|yaml` (or `docker-compose.override.*`) is read with it. One set
+  of compose files per directory.
+- The directory must be a real directory (not a symlink), must not start with `.`, and
+  must not be named `archive` or `repositories`.
+- A compose file nested deeper than the top-level directory is found only through a
+  `.hlctrl.yaml` in the top-level directory (`discover.search`) or a running container's
+  compose labels. Prefer one project per top-level directory.
+- The project name is the top-level `name:` in the compose file if it is a plain string,
+  else the directory name normalised like compose does (lowercase, characters outside
+  `[a-z0-9_-]` dropped). `Nextcloud` becomes `nextcloud`; `home.assistant` becomes
+  `homeassistant`. Two directories that resolve to the same name are `ambiguous`.
+- Never create symlinks or hard links in a project: any symlink component in a path is
+  refused, and a hard-linked file cannot be modified.
+- Do not leave `.bak`, `.orig` or timestamped copies in the project. The directory is the
+  deployed state; a write takes a `pre-` snapshot you can roll back to when the path is on
+  a dataset that can be snapshotted.
+
+## bind-mounts
+
+Bind mounts, `volumes` with bind `driver_opts`, existing bind-backed volumes, build
+contexts, `device`, `env_file`, `secrets:` and `configs:` sources, `include`, `extends`
+and `label_file` are all checked as host paths. The check runs on `up` and `rebuild`
+and a lighter pre-check runs on every compose verb. Relative paths resolve against the
+project directory.
+
+Allowed:
+
+- Any path **strictly inside** the project directory (`./data`, `./config/app.conf`).
+- Paths under a `bind.allow` subtree in the node policy (shared media, models, and so
+  on). Ask the human for the list if you need a shared path.
+- Classes and profiles the node policy grants the project or service: GPU devices,
+  read-only `host-metrics` and `host-logs`, and a vetted docker socket proxy.
+
+Refused:
+
+| You wrote | Rule | Why |
+|---|---|---|
+| `- .:/app`, `- ../:/x`, any mount of the project directory or an ancestor of it | `floor:project_dir` | A writable mount lets the container rewrite `compose.yaml`/`.env`, which root reads, and read `secrets/`. Mount a subdirectory instead. |
+| `- ./compose.yaml:/x`, `- ./.env:/x` | `floor:project_file` | Same reason. |
+| `- ./secrets:/run/secrets`, any bind of a `secrets/` directory or a file inside it | `floor:secret_dir` | Secrets are delivered by `secrets:`, `configs:` or `env_file:`, never by bind mount. |
+| A host pool or parent directory that contains any project's `secrets/` | `floor:secret_dir` or `floor:scan_limit` | The mount would expose them. Mount a narrower path. |
+| Another project's directory | `floor:other_project` | Projects are isolated from each other. |
+| `build: .` (or `additional_contexts`) pointing at the project directory when the project has `secrets/` | `floor:secret_dir` | The build context would include the secrets. Use a subdirectory as the context. |
+| `/etc`, `/home/...`, `/mnt/...` or any other arbitrary host path | `not_allowed` | Not under the project, a `bind.allow` subtree, a class or a granted profile. |
+| `/var/run/docker.sock` | `not_allowed` | Only a vetted socket proxy image is allowed, and the write tier needs node policy. |
+| `volumes_from: container:<x>` | `container_ref` | Another container's mounts are not part of the project. |
+| `include:` or `extends:` of a file outside the project | `outside_project` | |
+| A symlink anywhere in a mount source, `env_file`, `include`, compose file or `.env` | `symlink` | |
+| `$` in an `env_file`, `include` or `extends` path | `interpolated` | Paths that feed the check cannot depend on variables. |
+| A mount that is not read-only where policy requires `:ro` | `read_only_required:<class>` | Add `:ro`. |
+
+File names inside a bound directory are not judged, only the mount source.
+
+## secrets
+
+- Secret values are files in `<project>/secrets/`. The directory is mode `0700`; files
+  are `0400` (`*.env` files `0600`).
+- `secrets/` is write-only for the file tools: it cannot be read, listed beyond name,
+  size and mtime, written with `homelab_file_write`, or renamed. Set values with
+  `homelab_secret_set` (an `op://vault/item/field` reference; the value never passes
+  through you) and list names with `homelab_secret_list`. There is no way to read a
+  value back, so verify a secret by checking that the service authenticates.
+- Deliver a secret to a container with, in order of preference:
+  1. A top-level `secrets:` entry with `file: ./secrets/<name>`, mounted at
+     `/run/secrets/<name>`, and the image's `*_FILE` variable pointing at it
+     (`POSTGRES_PASSWORD_FILE=/run/secrets/db_password`).
+  2. A `configs:` entry with `file: ./secrets/<name>` for a file the app reads whole.
+  3. `env_file: ./secrets/secrets.env` when the image has no file support. This still
+     exposes the value as a container environment variable.
+- Only `env_file`, `secrets:` `file:` and `configs:` `file:` may reference `secrets/`, and
+  only as a regular file with no symlink.
+- `.env` and every other env file beside the compose hold configuration only: hostnames,
+  ports, UIDs, feature flags. Never put a secret in `.env` and never interpolate one
+  with `${X}` in the compose file. An env file in `secrets/` cannot be used for
+  interpolation (`secrets_interpolation`).
+- A `*.env` secret file needs a `key` on `homelab_secret_set`; it is stored as
+  `KEY='value'` and the value may not contain `'`, `\`, CR, LF or NUL.
+- Never set both `X` and `X_FILE`; images differ on which one wins.
+- Files named `*.key`, `*.pem`, `*.p12`, `*.pfx`, `id_rsa*`, `id_ecdsa*`, `id_ed25519*`,
+  `acme.json` and `.htpasswd` are read-denied everywhere under a projects root, not only
+  in `secrets/`.
+- A compose `secrets:` file kept outside `secrets/` works but is neither protected nor
+  scrubbed from `homelab_docker_exec` output. Keep every secret in `secrets/`.
+- A config file that mixes settings and credentials may be marked redacted by node
+  policy: it reads with values replaced by `<redacted>`, cannot be written whole, and
+  takes secrets as `{{ secret "..." }}` references.
+
+## env-and-interpolation
+
+- `.env` beside the compose file is read by compose on the node. It is an ordinary
+  file: readable and editable with the file tools, unless a redaction rule covers it.
+- Each non-blank, non-comment line must be `KEY=VALUE` (optional leading `export `);
+  anything else is `validation_failed`. This applies to `.env`, `.env.*` and `*.env`.
+- No global or per-node environment is injected. A compose file that expects a variable
+  must get it from its own `.env` or `env_file`, or give it a default
+  (`${VAR:-default}`).
+- `env_file` content is container environment only; it is not available for `${...}`
+  substitution.
+
+## editing-files
+
+- The loop is `homelab_file_read`, then `homelab_file_edit` with that read's `sha256`
+  as `read_sha256`, then `homelab_compose` `up`.
+- `homelab_file_write` needs `read_sha256` when the file exists and rejects it when
+  the file is new. A mismatch is `stale_read`: read again and redo the edit.
+- In `homelab_file_edit` each `old` string must match exactly once, or set
+  `replace_all`.
+- Every write takes the project lock (waits up to 5 s, else `locked`) and, when one
+  can be taken, a `pre-` snapshot of the dataset that owns the path (the response's
+  `snapshot` is null when none was). A snapshot that is attempted and fails stops the
+  write. The lock is per top-level project directory.
+- Compose files (`compose.y*ml`, `docker-compose.y*ml`) are validated on write: YAML
+  parse plus `docker compose config` on the node. `*.yml`/`*.yaml`, `*.json` and `*.toml`
+  are syntax-checked by name. A failure is `validation_failed` and the file is
+  unchanged. A brand-new first compose file is checked as YAML only; the render and
+  bind checks happen at its first `up`.
+- Content is limited to 1 MiB of UTF-8 with no NUL.
+- You cannot rename onto a validated name (`compose.yaml`, `.env`, `*.env`); write it.
+- Pass `reason` where the tool accepts it; it is recorded in the changelog and some
+  operations require it.
+
+## compose-operations
+
+- `homelab_compose` runs `up`, `pull`, `start`, `stop`, `restart` and `rebuild`.
+  `up` neither pulls nor builds; use `pull` first, and `rebuild` for `build:` services.
+  `homelab_compose_down` and `homelab_compose_remove` (`rm`, `rmi`) are destructive and
+  need approval.
+- To update images: `homelab_check`, `pull`, then `up`.
+- Compose operations take the project lock but no snapshot.
+- Pass `services` to target part of a project; each name must exist in the rendered
+  config.
+- A failed compose command returns a generic failure; read `homelab_logs`,
+  `homelab_status` and `homelab_inspect` for the cause. Render and bind errors come
+  back with their reason.
+- The MCP server's own project cannot be operated on (`self_target`).
+- For why something is down, look before changing anything.
+
+## discovery
+
+- `homelab_which` resolves a service to its node, project directory and containers.
+- A directory with no compose file is still a project, so the first compose file can be
+  written into it; compose operations there return `not_found` (`no_compose_file`).
+- A project that is not found is usually in a hidden directory, in `archive` or
+  `repositories`, nested below a top-level directory without `.hlctrl.yaml`, or not
+  a regular compose file name.
+- Service-name arguments use `[A-Za-z0-9._-]`, at most 64 characters, no leading `-`,
+  no wildcards.
+
+## refusals
+
+Errors are `{"error": "<code>", "message": "..."}` plus per-code fields.
+A `denied` or `bind_denied` refusal whose rule has a known fix also carries `hints`:
+the fix and the section of this document that explains it.
+
+| Code | Meaning | What to do |
+|---|---|---|
+| `helper` / `bind_denied` | The bind policy refused the compose file. `data.violations` lists `service`, `kind`, `path`, `rule`. | Fix every listed mount per **bind-mounts**. |
+| `denied` | The path guard or secrets floor refused the path. `rule` says which. | Use the tool the rule names (`homelab_secret_set` for `secrets/`); do not try another route to the same path. |
+| `validation_failed` | Syntax or `docker compose config` failure; file unchanged. | Fix the content named in the message. |
+| `stale_read` | The file changed since your read. | Read again, redo the edit. |
+| `locked` | Another operation holds the project lock. `holders` names it. | Wait and retry. |
+| `ambiguous` | The project exists on several nodes or directories. | Pass `node`, or fix the duplicate name. |
+| `not_found` | No such project, service or file; `reason` may say `no_compose_file`. | Check **discovery**. |
+| `invalid_input` | A malformed argument. | Fix the argument; the message names it. |
+| `limit_exceeded` | Content over 1 MiB. | Split the file. |
+| `reason_required` | Server policy requires a `reason`. | Pass one. |
+| `unreachable` | The node is down or unreachable. | Skip it; do not retry in a loop. |
+
+## limits
+
+- File content: 1 MiB, UTF-8, no NUL. A listing shows at most 10,000 entries, depth 1 to
+  8; `truncated: true` means it hit the cap. Entries the guard hides are counted in
+  `hidden_count`, never named.
+- Paths: 4096 bytes, 64 components.
+- Modes: 3 to 4 octal digits up to `2777`; no setuid or sticky. Owner and group are
+  `[A-Za-z0-9._-]{1,32}` or numeric ids.
+- `.zfs` and `.snapshots` paths are refused by every file operation.

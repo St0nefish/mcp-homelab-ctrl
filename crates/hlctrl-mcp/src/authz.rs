@@ -430,10 +430,18 @@ impl Drop for ListGate {
 }
 
 /// Whether `principal` may perform `op` on `target`: an operator always, a
-/// grant when one of its rules covers it.
+/// grant when one of its rules covers it. The one exception to the
+/// whitelist: an op of an `every_grant` tool (`crate::ops::every_grant_op`, the
+/// service-usage rules) on the global scope, which every grant may perform
+/// because it reads compiled-in text and reaches nothing a rule could scope.
 pub(crate) fn permits(principal: &Principal, op: &str, target: &OpTarget) -> bool {
     match principal {
         Principal::Operator { .. } => true,
+        Principal::Grant(_)
+            if matches!(target, OpTarget::Global) && crate::ops::every_grant_op(op) =>
+        {
+            true
+        }
         Principal::Grant(g) => g.spec.allows(op, target),
     }
 }
@@ -1827,6 +1835,17 @@ impl HomelabServer {
         auth.require("changelog.show")?;
         let _guard = self.state_guard.read().await;
         changelog_show(&self.cfg, file)
+    }
+
+    // ---- the service-usage rules -------------------------------------------
+
+    pub(crate) fn usage_of(
+        &self,
+        auth: &Authorized<Global>,
+        section: Option<&str>,
+    ) -> Result<hlctrl_core::usage::UsageDoc, HlError> {
+        auth.require("usage.read")?;
+        hlctrl_core::usage::usage(section)
     }
 
     pub(crate) async fn changelog_add_of(

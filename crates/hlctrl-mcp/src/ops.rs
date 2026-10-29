@@ -42,7 +42,10 @@
 //! grants and the audit log. An administration tool is further reserved to an
 //! operator holding the `hlctrl:admin` scope. The other way round, a
 //! grant-only tool (`homelab_report_status`, about the calling grant itself)
-//! is served to grant principals only. [`TOOL_OPS`] is the one place a tool
+//! is served to grant principals only. One tool is served to every grant,
+//! whether or not a rule lists its op ([`ToolOps::every_grant`]):
+//! `homelab_usage`, which reads compiled-in text and reaches nothing a rule
+//! could scope. [`TOOL_OPS`] is the one place a tool
 //! is assigned its ops; the tests hold it to the registered tool list and to
 //! the op-key rules of `grants.rs`.
 
@@ -90,6 +93,10 @@ pub struct ToolOps {
     /// Whether a `node` rule may list these ops. `false` restricts a grant
     /// to the narrower targets the tool's kinds name.
     pub node_rule: bool,
+    /// Served to every grant, whether or not a rule lists its op: a global
+    /// read of compiled-in text that names nothing of the homelab
+    /// (`homelab_usage`). [`grant_sees`] and `authz::permits` both honour it.
+    pub every_grant: bool,
 }
 
 const fn entry(
@@ -109,6 +116,7 @@ const fn entry(
         grant_only: false,
         needs_store: false,
         node_rule: true,
+        every_grant: false,
     }
 }
 
@@ -124,6 +132,7 @@ const fn admin(tool: &'static str, ops: &'static [&'static str]) -> ToolOps {
         grant_only: false,
         needs_store: true,
         node_rule: true,
+        every_grant: false,
     }
 }
 
@@ -139,6 +148,7 @@ const fn infra(tool: &'static str, ops: &'static [&'static str]) -> ToolOps {
         grant_only: false,
         needs_store: false,
         node_rule: true,
+        every_grant: false,
     }
 }
 
@@ -155,6 +165,15 @@ const fn own_grant(tool: &'static str, ops: &'static [&'static str]) -> ToolOps 
         grant_only: true,
         needs_store: true,
         node_rule: true,
+        every_grant: false,
+    }
+}
+
+/// A global read every grant may call without a rule listing its op.
+const fn every_grant(tool: &'static str, ops: &'static [&'static str]) -> ToolOps {
+    ToolOps {
+        every_grant: true,
+        ..entry(tool, ops, TargetKind::Global, true)
     }
 }
 
@@ -297,6 +316,8 @@ pub const TOOL_OPS: &[ToolOps] = &[
     entry("homelab_changelog_list", &["changelog.list"], Global, true),
     entry("homelab_changelog_show", &["changelog.show"], Global, true),
     entry("homelab_changelog_add", &["changelog.add"], Global, true),
+    // The service-usage rules: every grant, listed or not.
+    every_grant("homelab_usage", &["usage.read"]),
     // Infrastructure issues in the configured Gitea repository.
     infra("homelab_infra_issue_file", &["issue.infra_file"]),
     infra("homelab_infra_issue_search", &["issue.infra_search"]),
@@ -333,10 +354,18 @@ pub fn container_scopable(op: &str) -> bool {
 
 /// Whether a grant with `spec` sees `tool` in its tool list and may call it:
 /// the tool has an entry, is grantable, and some allow rule lists one of its
-/// ops. Which target a call may act on is decided per call, once the target
-/// is resolved ([`crate::grants::GrantSpec::allows`]).
+/// ops, or it is a [`ToolOps::every_grant`] tool, which every grant sees.
+/// Which target a call may act on is decided per call, once the target is
+/// resolved ([`crate::grants::GrantSpec::allows`], or [`every_grant_op`]).
 pub fn grant_sees(tool: &str, spec: &crate::grants::GrantSpec) -> bool {
-    for_tool(tool).is_some_and(|e| e.grantable && e.ops.iter().any(|op| spec.has_op(op)))
+    for_tool(tool)
+        .is_some_and(|e| e.grantable && (e.every_grant || e.ops.iter().any(|op| spec.has_op(op))))
+}
+
+/// Whether `op` is an op of a [`ToolOps::every_grant`] tool, which every
+/// grant may perform on the global scope without a rule listing it.
+pub fn every_grant_op(op: &str) -> bool {
+    for_op(op).is_some_and(|e| e.every_grant)
 }
 
 #[cfg(test)]
@@ -425,7 +454,7 @@ mod tests {
             .map(|e| e.tool)
             .filter(|t| grant_sees(t, &spec))
             .collect();
-        assert_eq!(seen, ["homelab_logs", "homelab_compose"]);
+        assert_eq!(seen, ["homelab_logs", "homelab_compose", "homelab_usage"]);
         // `container.inspect` is its own op: `logs.read` does not carry it.
         assert!(!grant_sees("homelab_inspect", &spec));
         let inspect: crate::grants::GrantSpec = serde_json::from_value(serde_json::json!({
@@ -438,7 +467,7 @@ mod tests {
             .map(|e| e.tool)
             .filter(|t| grant_sees(t, &inspect))
             .collect();
-        assert_eq!(seen, ["homelab_inspect"]);
+        assert_eq!(seen, ["homelab_inspect", "homelab_usage"]);
         assert!(!grant_sees("homelab_secret_set", &spec));
         assert!(!grant_sees("homelab_nope", &spec));
     }
@@ -623,6 +652,43 @@ mod tests {
         .unwrap();
         assert!(grant_sees("homelab_infra_issue_file", &spec));
         assert!(!grant_sees("homelab_infra_issue_search", &spec));
+    }
+
+    /// `homelab_usage` is the one tool every grant sees: global, grantable
+    /// and needing nothing configured. A grant whose rules list none of its
+    /// ops sees it and nothing more than its rules list.
+    #[test]
+    fn only_usage_is_served_to_every_grant() {
+        let every: Vec<&str> = TOOL_OPS
+            .iter()
+            .filter(|e| e.every_grant)
+            .map(|e| e.tool)
+            .collect();
+        assert_eq!(every, ["homelab_usage"]);
+        for e in TOOL_OPS.iter().filter(|e| e.every_grant) {
+            assert_eq!(e.target, TargetKind::Global, "{}", e.tool);
+            assert_eq!(e.also, None, "{}", e.tool);
+            assert!(e.grantable, "{}", e.tool);
+            assert!(
+                !e.admin && !e.infra_issue && !e.grant_only && !e.needs_store,
+                "{}",
+                e.tool
+            );
+            for op in e.ops {
+                assert!(every_grant_op(op), "{op}");
+            }
+        }
+        assert!(!every_grant_op("changelog.list") && !every_grant_op("no.such"));
+        let spec: crate::grants::GrantSpec = serde_json::from_value(serde_json::json!({
+            "allow": [{"ops": ["docker.df"], "target": {"kind": "node", "node": "charlie"}}]
+        }))
+        .unwrap();
+        let seen: Vec<&str> = TOOL_OPS
+            .iter()
+            .map(|e| e.tool)
+            .filter(|t| grant_sees(t, &spec))
+            .collect();
+        assert_eq!(seen, ["homelab_docker_df", "homelab_usage"]);
     }
 
     /// A grant-only tool is grantable, global, stored, and no admin tool;

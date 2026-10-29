@@ -280,13 +280,13 @@ pub(crate) async fn resolve_matched(
         })
         .await?;
     if resolved.kind == Some(Kind::Symlink) {
-        return Err(HlError::Denied {
-            data: Default::default(),
-            message: format!(
+        return Err(HlError::denied_by(
+            "symlink",
+            format!(
                 "{} is a symbolic link; file tools never follow one, so name its target",
                 resolved.abs_path
             ),
-        });
+        ));
     }
     let path = resolved.abs_path;
     check(&policy, &project_root, &path, op, in_secret_area)?;
@@ -379,11 +379,11 @@ pub fn check_path(guard: &PathGuard, root_path: &str, path: &str, op: Operation)
         });
     }
 
-    if let Some(reason) = crate::files::secrets::read_denied(path) {
-        return Err(HlError::Denied {
-            data: Default::default(),
-            message: format!("{path} is a secret path ({reason})"),
-        });
+    if let Some((rule, reason)) = crate::files::secrets::read_denied(path) {
+        return Err(HlError::denied_by(
+            rule.id(),
+            format!("{path} is a secret path ({reason})"),
+        ));
     }
 
     check_contained(guard, &norm, op)
@@ -426,10 +426,10 @@ pub(crate) fn check_path_in_secret_area(
     // The secret area skips the secret-directory floor, never the snapshot
     // one: a snapshot is a copy of a path no rule was written for.
     if let Some(reason) = crate::files::secrets::snapshot_path_denied(path) {
-        return Err(HlError::Denied {
-            data: Default::default(),
-            message: format!("{path} is refused ({reason})"),
-        });
+        return Err(HlError::denied_by(
+            hlctrl_priv::floor::FloorRule::SnapshotDir.id(),
+            format!("{path} is refused ({reason})"),
+        ));
     }
 
     check_contained(guard, &norm, op)

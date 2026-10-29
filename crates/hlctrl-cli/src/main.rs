@@ -5,7 +5,8 @@
 //!
 //! Every operation loads `Config::from_env()`, the inventory, and an SSH
 //! runner once at startup then dispatches to the appropriate `hlctrl-core`
-//! function.
+//! function. `hlctrl usage` is the exception: it prints compiled-in text and
+//! loads nothing.
 //!
 //! The `homelab-ctrl-config` clone (`HL_CONFIG_REPO`: inventory) and the
 //! `homelab-state` clone (`HL_STATE_REPO`: changelog) are cloned/refreshed
@@ -295,6 +296,15 @@ enum Cmd {
         subcommand: ConfigCmd,
     },
 
+    /// The service-usage rules (layout, bind mounts, secrets, compose): the
+    /// whole document, or one section of it.
+    Usage {
+        /// Only this section, by slug (case-insensitive); omit for the whole
+        /// document. The slugs are listed in `-o json` output.
+        #[arg(long)]
+        section: Option<String>,
+    },
+
     /// Changelog operations.
     Changelog {
         #[command(subcommand)]
@@ -474,9 +484,64 @@ fn sync_failed(repo: &str, e: hlctrl_core::state::SyncError) -> anyhow::Error {
 }
 
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn main() -> process::ExitCode {
     let cli = Cli::parse();
+    match run_cli(cli).await {
+        Ok(()) => process::ExitCode::SUCCESS,
+        Err(f) => {
+            eprint!("{}", render_failure(&f));
+            process::ExitCode::FAILURE
+        }
+    }
+}
+
+/// A failed command: the error, and whether the command already printed its
+/// JSON error body (which carries the refusal's `hints`) on stdout.
+pub struct Failure {
+    error: anyhow::Error,
+    body_printed: bool,
+}
+
+impl Failure {
+    /// A failure whose JSON error body was printed before it was returned.
+    pub fn body_printed(error: anyhow::Error) -> Self {
+        Self {
+            error,
+            body_printed: true,
+        }
+    }
+}
+
+/// Any error without a printed body: `?` in [`run_cli`] lands here.
+impl<E: Into<anyhow::Error>> From<E> for Failure {
+    fn from(e: E) -> Self {
+        Self {
+            error: e.into(),
+            body_printed: false,
+        }
+    }
+}
+
+/// What a failed command prints on stderr: the error as anyhow's own
+/// `main` would (`Error: {e:?}`), then the hint lines of a policy refusal,
+/// unless the command already printed the JSON body that carries them.
+fn render_failure(f: &Failure) -> String {
+    let mut text = format!("Error: {:?}\n", f.error);
+    if !f.body_printed {
+        text.push_str(&node_cmds::render_hints(&node_cmds::error_json(&f.error)));
+    }
+    text
+}
+
+async fn run_cli(cli: Cli) -> Result<(), Failure> {
     let out = cli.output;
+
+    // Compiled-in text: needs no configuration, clone or inventory.
+    if let Cmd::Usage { section } = &cli.command {
+        let doc = hlctrl_core::usage::usage(section.as_deref())?;
+        print!("{}", render_usage(out, &doc)?);
+        return Ok(());
+    }
 
     let cfg = Config::from_env().context("failed to load configuration from environment")?;
 
@@ -708,8 +773,9 @@ async fn main() -> Result<()> {
                 Err(e) => {
                     if matches!(out, OutputFormat::Json) {
                         emit(out, &node_cmds::error_json(&e));
+                        return Err(Failure::body_printed(e));
                     }
-                    return Err(e);
+                    return Err(e.into());
                 }
             };
             let (infra_issues, infra_missing) = match node_cmds::infra_issues_for(&cmd) {
@@ -717,8 +783,9 @@ async fn main() -> Result<()> {
                 Err(e) => {
                     if matches!(out, OutputFormat::Json) {
                         emit(out, &node_cmds::error_json(&e));
+                        return Err(Failure::body_printed(e));
                     }
-                    return Err(e);
+                    return Err(e.into());
                 }
             };
             let env = node_cmds::Env {
@@ -763,7 +830,7 @@ async fn main() -> Result<()> {
         }
 
         // Handled before the inventory loads, above.
-        Cmd::State { .. } | Cmd::Config { .. } => {}
+        Cmd::State { .. } | Cmd::Config { .. } | Cmd::Usage { .. } => {}
 
         Cmd::Changelog { subcommand } => match subcommand {
             ChangelogCmd::List {
@@ -1117,6 +1184,14 @@ async fn run_compose_cmd(
             }
         };
 
+        // The TUI shows no failure reason, so print each failed target's FAILED
+        // line and refusal hints the way the headless path does.
+        for r in sched_results.iter().filter(|r| !r.success) {
+            if let Some(line) = render_event(&RunEvent::Completed { result: r.clone() }) {
+                eprintln!("{line}");
+            }
+        }
+
         record_compose_runs(cfg, op, &sched_results, reason).await;
         let any_failed = sched_results.iter().any(|r| !r.success) || tui_failed;
         if any_failed {
@@ -1238,6 +1313,15 @@ fn parse_line_range(s: &str) -> Result<(u32, u32)> {
 // ---------------------------------------------------------------------------
 // Output helper
 // ---------------------------------------------------------------------------
+
+/// `hlctrl usage`'s output: the Markdown as it is for a human, or the tool's
+/// fields (`section`, `content`, `sections`) with `-o json`.
+fn render_usage(out: OutputFormat, doc: &hlctrl_core::usage::UsageDoc) -> Result<String> {
+    Ok(match out {
+        OutputFormat::Json => format!("{}\n", serde_json::to_string_pretty(doc)?),
+        OutputFormat::Table => doc.content.clone(),
+    })
+}
 
 fn emit<T: Serialize>(out: OutputFormat, value: &T) {
     match out {
@@ -2994,5 +3078,78 @@ mod tests {
             Cmd::Compose { reason, .. } => assert_eq!(reason.as_deref(), Some("refresh")),
             other => panic!("expected Compose, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn usage_parses_its_section() {
+        for (args, want) in [
+            (&["hlctrl", "usage"][..], None),
+            (
+                &["hlctrl", "usage", "--section", "secrets"][..],
+                Some("secrets"),
+            ),
+        ] {
+            match Cli::try_parse_from(args).expect("parses").command {
+                Cmd::Usage { section } => assert_eq!(section.as_deref(), want),
+                other => panic!("expected Usage, got {other:?}"),
+            }
+        }
+    }
+
+    /// The human rendering is the shared function's Markdown as it is; the
+    /// JSON one carries the tool's fields; an unknown section is the same
+    /// `invalid_input` the tool answers.
+    #[test]
+    fn usage_renders_the_shared_document() {
+        use hlctrl_core::usage::{SERVICE_USAGE, usage};
+
+        let whole = usage(None).unwrap();
+        assert_eq!(
+            render_usage(OutputFormat::Table, &whole).unwrap(),
+            SERVICE_USAGE
+        );
+
+        let one = usage(Some("Refusals")).unwrap();
+        assert_eq!(
+            render_usage(OutputFormat::Table, &one).unwrap(),
+            one.content
+        );
+        let json: serde_json::Value =
+            serde_json::from_str(&render_usage(OutputFormat::Json, &one).unwrap()).unwrap();
+        assert_eq!(json["section"], "refusals");
+        assert_eq!(json["content"], one.content);
+        assert_eq!(json["sections"], serde_json::json!(whole.sections));
+
+        let err = usage(Some("nope")).unwrap_err();
+        assert_eq!(hlctrl_core::error::envelope(&err)["error"], "invalid_input");
+    }
+
+    /// A failed command prints the error as anyhow's `main` would, then the
+    /// refusal's hint lines, in both output modes; only a command that
+    /// already printed its JSON body (which carries them) skips the lines.
+    #[test]
+    fn a_failure_prints_its_hints_after_the_error() {
+        let e = || anyhow::Error::new(hlctrl_core::HlError::denied_by("symlink", "a symlink"));
+        // A non-node command under `-o json` prints no body: the hints are
+        // the only place they reach the user.
+        let unprinted = render_failure(&Failure::from(e()));
+        let mut lines = unprinted.lines();
+        assert_eq!(lines.next(), Some("Error: denied: a symlink"));
+        assert_eq!(lines.next(), Some(hlctrl_core::hints::POLICY_NOTE));
+        let hint = lines.next().unwrap();
+        assert!(
+            hint.starts_with("hint (symlink): ")
+                && hint.ends_with("(hlctrl usage --section layout)"),
+            "{unprinted}"
+        );
+        assert_eq!(lines.next(), None);
+        assert_eq!(
+            render_failure(&Failure::body_printed(e())),
+            "Error: denied: a symlink\n"
+        );
+        assert_eq!(
+            render_failure(&Failure::from(anyhow!("declined"))),
+            "Error: declined\n"
+        );
     }
 }

@@ -315,6 +315,17 @@ impl HlError {
         }
     }
 
+    /// `denied` raised on the controller by the rule whose wire id is
+    /// `rule` (`data.rule`, as a helper's denial carries it).
+    pub fn denied_by(rule: &str, message: impl Into<String>) -> Self {
+        let mut data = ErrorData::new();
+        data.insert("rule".into(), rule.into());
+        HlError::Denied {
+            message: message.into(),
+            data,
+        }
+    }
+
     /// `locked` with no holder report.
     pub fn locked(message: impl Into<String>) -> Self {
         HlError::Locked {
@@ -575,7 +586,21 @@ pub fn with_context(context: &str, e: HlError) -> HlError {
 /// - The message carries the whole chain.
 /// - A helper's data travels: a `denied`'s `rule` (and `data`), a `locked`'s
 ///   `holders` (each with its `age`), an `unreachable`'s `outcome_unknown`.
+/// - A policy refusal whose rule has a hint ([`crate::hints`]) carries
+///   `hints` (`[{rule, usage_section, text}]`, one per distinct rule, in the
+///   order the rules appear) and `hints_note`, beside its own fields.
 pub fn envelope(e: &HlError) -> Value {
+    let mut body = body(e);
+    let hints = crate::hints::hints_for(e);
+    if !hints.is_empty() {
+        body["hints"] = serde_json::to_value(&hints).unwrap_or(Value::Null);
+        body["hints_note"] = Value::String(crate::hints::POLICY_NOTE.to_string());
+    }
+    body
+}
+
+/// [`envelope`] without the hints.
+fn body(e: &HlError) -> Value {
     match e {
         HlError::NotFound { message, data } => with_data(
             json!({
@@ -799,7 +824,7 @@ pub fn envelope(e: &HlError) -> Value {
         // (what completed, what may be gone) in place of the cause's.
         HlError::Destroy(d) => {
             let mut body = match d.helper_cause() {
-                Some(cause) => envelope(cause),
+                Some(cause) => body(cause),
                 None => json!({ "error": "fs" }),
             };
             body["message"] = Value::String(d.to_string());
@@ -1040,6 +1065,102 @@ mod tests {
         });
         assert_eq!(body["data"]["target"], "/srv/x");
         assert!(envelope(&HlError::denied("x")).get("data").is_none());
+    }
+
+    // ---- refusal hints ------------------------------------------------------
+
+    fn bind_denied(rules: &[&str]) -> HlError {
+        let violations: Vec<Value> = rules
+            .iter()
+            .enumerate()
+            .map(|(i, r)| json!({"service": "app", "kind": "bind", "path": format!("/p{i}"), "rule": r}))
+            .collect();
+        HlError::Helper {
+            node: "charlie".into(),
+            error: Box::new(
+                hlctrl_priv::proto::HelperError::new(
+                    hlctrl_priv::proto::error::ErrorKind::BindDenied,
+                    "the bind policy refuses: ...",
+                )
+                .with("violations", Value::Array(violations)),
+            ),
+        }
+    }
+
+    #[test]
+    fn bind_denied_carries_one_hint_per_distinct_rule_in_order() {
+        let e = bind_denied(&[
+            "floor:secret_dir",
+            "not_allowed",
+            "floor:secret_dir",
+            "io",
+            "read_only_required:gpu",
+            "not_allowed",
+        ]);
+        let body = envelope(&e);
+        // The helper's own fields are untouched.
+        assert_eq!(body["error"], "helper");
+        assert_eq!(body["kind"], "bind_denied");
+        assert_eq!(body["data"]["violations"].as_array().unwrap().len(), 6);
+        assert_eq!(body["message"], "the bind policy refuses: ...");
+        let rules: Vec<&str> = body["hints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["rule"].as_str().unwrap())
+            .collect();
+        // `io` has no hint; repeats collapse onto their first appearance.
+        assert_eq!(
+            rules,
+            ["floor:secret_dir", "not_allowed", "read_only_required:gpu"]
+        );
+        assert_eq!(body["hints"][0]["usage_section"], "secrets");
+        assert_eq!(
+            body["hints"][0]["text"],
+            crate::hints::hint(crate::hints::Refusal::BindDenied, "floor:secret_dir")
+                .unwrap()
+                .text
+        );
+        assert_eq!(body["hints_note"], crate::hints::POLICY_NOTE);
+    }
+
+    #[test]
+    fn denied_secret_dir_carries_its_hint_beside_its_rule_and_data() {
+        let mut data = ErrorData::new();
+        data.insert("rule".into(), "secret_dir".into());
+        data.insert("target".into(), "/srv/app/secrets/x".into());
+        let body = envelope(&HlError::Denied {
+            message: "secret".into(),
+            data,
+        });
+        assert_eq!(body["rule"], "secret_dir");
+        assert_eq!(body["data"]["target"], "/srv/app/secrets/x");
+        assert_eq!(body["message"], "secret");
+        assert_eq!(
+            body["hints"],
+            json!([{
+                "rule": "secret_dir",
+                "usage_section": "secrets",
+                "text": crate::hints::hint(crate::hints::Refusal::Denied, "secret_dir")
+                    .unwrap()
+                    .text,
+            }])
+        );
+        assert_eq!(body["hints_note"], crate::hints::POLICY_NOTE);
+    }
+
+    #[test]
+    fn refusals_without_a_known_rule_carry_no_hints() {
+        for e in [
+            HlError::denied("x"),
+            HlError::denied_by("hard_block", "x"),
+            bind_denied(&["io", "something_new"]),
+            HlError::not_found("x"),
+        ] {
+            let body = envelope(&e);
+            assert!(body.get("hints").is_none(), "{body}");
+            assert!(body.get("hints_note").is_none(), "{body}");
+        }
     }
 
     // ---- FsError::Helper keeps its cause's class ----------------------------

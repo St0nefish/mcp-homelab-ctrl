@@ -13,7 +13,9 @@ use std::ops::Range;
 
 use crate::error::{HlError, Result};
 use crate::files::model::content_hash;
-use crate::files::redact::{self, Class, PathPart, REDACTION_TOKEN, RedactSpec, Region};
+use crate::files::redact::{
+    self, Class, PathPart, REDACTED_RULE, REDACTION_TOKEN, RedactSpec, Region,
+};
 use crate::inventory::InlineSecrets;
 
 /// One exact search/replace pair.
@@ -554,14 +556,14 @@ pub fn apply_edits_redacted(
         };
         let masked_range = at..at + edit.old.len();
         if let Some(protected) = view.conflict(&masked_range) {
-            return Err(HlError::Denied {
-                data: Default::default(),
-                message: format!(
+            return Err(HlError::denied_by(
+                REDACTED_RULE,
+                format!(
                     "edit {i}: the text overlaps or touches the protected value at {protected}; \
                      leave it out of `old`; a secret held in the file \
                      changes only by an out-of-band edit on the node"
                 ),
-            });
+            ));
         }
         let real = view.to_real(&masked_range).ok_or_else(internal_error)?;
         current.replace_range(real.clone(), &edit.new);
@@ -569,12 +571,14 @@ pub fn apply_edits_redacted(
             p.shift(&real, edit.new.len())?;
         }
 
-        analysis = redact::analyze(path, &current, spec).map_err(|_| HlError::Denied {
-            data: Default::default(),
-            message: format!(
-                "edit {i}: the edited file no longer parses as a redacted document; every edit \
-                 must leave it valid"
-            ),
+        analysis = redact::analyze(path, &current, spec).map_err(|_| {
+            HlError::denied_by(
+                REDACTED_RULE,
+                format!(
+                    "edit {i}: the edited file no longer parses as a redacted document; every \
+                     edit must leave it valid"
+                ),
+            )
         })?;
         // Checked after every edit, not only at the end: the next edit is
         // matched against this state's masked view, which must still mask
@@ -583,15 +587,15 @@ pub fn apply_edits_redacted(
             .iter()
             .find(|p| !p.kept(&current, &analysis, spec))
         {
-            return Err(HlError::Denied {
-                data: Default::default(),
-                message: format!(
+            return Err(HlError::denied_by(
+                REDACTED_RULE,
+                format!(
                     "edit {i}: the edit would move or reclassify the protected value at {}; \
                      leave masked values, their keys, anchors, tags and aliases as they are; a \
                      secret held in the file changes only by an out-of-band edit on the node",
                     p.at
                 ),
-            });
+            ));
         }
     }
 
@@ -604,29 +608,29 @@ pub fn apply_edits_redacted(
                     .any(|p| p.is_at(n.node.region.as_ref(), None))
         })
     {
-        return Err(HlError::Denied {
-            data: Default::default(),
-            message: format!(
+        return Err(HlError::denied_by(
+            REDACTED_RULE,
+            format!(
                 "the edits would add an inline secret at {}; this file does not accept inline \
                  secrets — store the value with homelab_secret_set and reference it here with a \
                  {{{{ … }}}} template",
                 redact::format_path(&n.node.path)
             ),
-        });
+        ));
     }
     if let Some(a) = analysis
         .aliases()
         .iter()
         .find(|a| a.masked && !protected.iter().any(|p| p.is_at(None, Some(&a.alias.span))))
     {
-        return Err(HlError::Denied {
-            data: Default::default(),
-            message: format!(
+        return Err(HlError::denied_by(
+            REDACTED_RULE,
+            format!(
                 "the edits would add an alias to a protected value at {}; an alias copies the \
                  secret to wherever it is placed",
                 redact::format_path(&a.alias.path)
             ),
-        });
+        ));
     }
 
     // Templates that pull external data belong in secret slots only, unless
@@ -648,16 +652,16 @@ pub fn apply_edits_redacted(
             .iter()
             .any(|(bs, bt)| *bs == s && *bt == text)
         {
-            return Err(HlError::Denied {
-                data: Default::default(),
-                message: format!(
+            return Err(HlError::denied_by(
+                REDACTED_RULE,
+                format!(
                     "the edits would place a template at {}, whose key does not name a secret; a \
                      template that reads a secret, file or environment variable renders it \
                      wherever it is placed — put it under a secret-named key (or one listed in \
                      the redact rule's mask_keys or mask_paths)",
                     redact::format_path(&n.node.path)
                 ),
-            });
+            ));
         }
     }
     let mut before_loose = loose_templates(content, &original);
@@ -667,13 +671,11 @@ pub fn apply_edits_redacted(
                 before_loose.swap_remove(k);
             }
             None => {
-                return Err(HlError::Denied {
-                    data: Default::default(),
-                    message: "the edits would add a template outside a value (in a comment, a \
-                              key, or across values); the file's template filter renders it \
-                              there too"
-                        .into(),
-                });
+                return Err(HlError::denied_by(
+                    REDACTED_RULE,
+                    "the edits would add a template outside a value (in a comment, a key, or \
+                     across values); the file's template filter renders it there too",
+                ));
             }
         }
     }
@@ -681,13 +683,13 @@ pub fn apply_edits_redacted(
     // The token can be assembled around a gap (`<redac` + `ted>`); a file
     // holding it would make the masked view ambiguous.
     if current.contains(REDACTION_TOKEN) {
-        return Err(HlError::Denied {
-            data: Default::default(),
-            message: format!(
+        return Err(HlError::denied_by(
+            REDACTED_RULE,
+            format!(
                 "the edits would leave the text {REDACTION_TOKEN} in the file; it is reserved \
                  for masked values"
             ),
-        });
+        ));
     }
 
     Ok(current)
