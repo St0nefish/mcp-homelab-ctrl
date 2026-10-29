@@ -643,7 +643,9 @@ context, source }`, §12.2). It never re-stringifies it.
   ahead of the server's version, or whose version is not a strict `X.Y.Z`, is left alone. A
   node whose policy has no `update` section (`unavailable`, feature `update`, reason
   `not_configured`) has not opted in: its step is `skipped`, not failed, so the startup
-  report stays `ok`. Any other refusal fails the step. The steps are logged, audited
+  report stays `ok`. A helper that does not serve `helper.update` (every helper before 0.3.24;
+  `unsupported_operation` for that op) is likewise `skipped`, with a detail naming
+  `packaging/ansible/update-binary.sh`, and no error. Any other refusal fails the step. The steps are logged, audited
   (`helper/update`) and appended to the startup report `/healthz` serves. There is no update
   retry: a node not updated then (unreachable, or the update failed) is updated at the next
   server start or by hand with `hlctrl privileges --update`, and a failed `helper_update`
@@ -3221,12 +3223,12 @@ every op against a fake `docker`, so these cover what only the real CLI can show
 7. **sshd Match block in a drop-in.** **Unverified:** that a `Match` block in
    `/etc/ssh/sshd_config.d/*.conf` scopes correctly on the Ubuntu nodes' OpenSSH. The
    `sshd -T -C` assertion in §13.2 is the gate.
-8. **Generic package download auth.** `helper.update` tries the download anonymously and
-   sends `Authorization: Bearer <token>` only when `/root/.config/hlctrl/registry-token`
-   exists (§11.2). **Unverified against the live registry:** whether the `stonefish` owner's
-   generic packages download anonymously (so no token file is needed), and whether the Gitea
-   generic-package endpoint accepts the `Bearer` prefix (the Ansible role sends
-   `Authorization: token <value>`).
+8. **Generic package download auth (resolved).** The `stonefish` owner's generic packages are
+   served anonymously: the binary and its `.sha256` download with HTTP 200 and no token.
+   `helper.update` therefore needs no token file; it sends `Authorization: Bearer <token>`
+   only when `/root/.config/hlctrl/registry-token` exists (§11.2), for a registry that
+   requires auth. Not verified: that the Gitea generic-package endpoint accepts the `Bearer`
+   prefix with a token (the Ansible role sends `Authorization: token <value>`).
 9. **`helper.update` has no VM test.** **Unverified:** the Debian install path end to end on
    a node (download from the registry, signature, swap, the next connection running the new
    binary) and the NixOS start of `nixos-upgrade.service`; the unit tests of

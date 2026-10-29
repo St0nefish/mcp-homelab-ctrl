@@ -49,7 +49,7 @@ On Ubuntu the helper can replace its own binary (`helper.update`, when the polic
   `<binary>.prev` there and renames `<binary>.new` over the binary, as root;
 - network egress to the registry host named by `update.registry_url` (`https`), which the
   unit's `RestrictAddressFamilies` already allows (`AF_INET`, `AF_INET6`);
-- optionally `/root/.config/hlctrl/registry-token`, a root-owned regular file with no group or
+- optionally `/root/.config/hlctrl/registry-token` (not needed for the `stonefish` registry, whose generic packages download anonymously; only for a registry that requires auth), a root-owned regular file with no group or
   other permission bit holding one registry token, read only when it exists; without it the
   download is anonymous. A file that exists and is not root-owned or is group- or
   other-accessible is refused (`denied`, rule `registry_token`) and the update does not

@@ -1640,6 +1640,29 @@ mod helper_update {
         assert!(p.retry_set().is_empty(), "{:?}", p.retry_set());
     }
 
+    /// A helper that does not serve `helper.update` (before 0.3.24) cannot
+    /// update itself: skipped without an error, not retried.
+    #[tokio::test]
+    async fn a_helper_that_predates_helper_update_is_skipped_and_not_retried() {
+        let repo = Repo::new();
+        let h = FakeHelper::new();
+        h.with_helper_version("0.1.0");
+        h.on::<HelperUpdate, _>(|_| Err(HelperError::unsupported_operation("helper.update")));
+        let p = updating(&repo, &h);
+        let report = p.update_helpers().await;
+        let s = step(&report.actions, "helper_update", Some("charlie"));
+        assert_eq!(s.outcome, Outcome::Skipped);
+        assert!(s.error.is_none(), "{s:?}");
+        assert!(
+            s.detail
+                .as_deref()
+                .unwrap()
+                .contains("predates helper.update")
+        );
+        assert_eq!(report.outcome, Outcome::Ok);
+        assert!(p.retry_set().is_empty(), "{:?}", p.retry_set());
+    }
+
     /// An opted-in node whose update cannot run (no upgrade unit, an
     /// unsupported host) is a real fault: failed.
     #[tokio::test]

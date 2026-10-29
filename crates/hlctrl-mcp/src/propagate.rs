@@ -92,6 +92,7 @@ use crate::audit::{
 };
 use crate::policy::{SERVER_CONFIG_PATH, SharedPolicy};
 use hlctrl_core::helper_update::{NodeUpdate, UpdateOpts, update_node};
+use hlctrl_core::priv_client::proto::method::Method;
 use hlctrl_core::priv_client::proto::ops::HelperVersion;
 
 /// The delivery an [`ApplyReport`] of the startup reconcile carries.
@@ -1092,8 +1093,10 @@ async fn check_one(t: NodeTarget, expected: &str) -> StepReport {
 /// A node whose policy has no `update` section (`unavailable`, feature
 /// `update`, reason `not_configured`) has not opted in to remote updates:
 /// it is skipped, with a detail and no error, so the startup report of a
-/// fleet that has not opted in stays `ok`. Every other failure fails the
-/// step.
+/// fleet that has not opted in stays `ok`. A helper that predates
+/// `helper.update` (`unsupported_operation` for that op) is skipped the same
+/// way, so a fleet being bootstrapped stays `ok`. Every other failure fails
+/// the step.
 async fn update_one(t: NodeTarget, target: &HelperVersion, opts: &UpdateOpts) -> StepReport {
     let host = t.host.as_str();
     let skipped = |detail: String| {
@@ -1119,6 +1122,10 @@ async fn update_one(t: NodeTarget, target: &HelperVersion, opts: &UpdateOpts) ->
         NodeUpdate::Failed { error } if not_opted_in(&error) => skipped(format!(
             "{host}: the node's policy has no update section; not updated"
         )),
+        NodeUpdate::Failed { error } if predates_update(&error) => skipped(format!(
+            "{host}: the node's helper predates helper.update; bootstrap it with \
+             packaging/ansible/update-binary.sh"
+        )),
         NodeUpdate::Failed { error } => update_failure(host, &error),
         NodeUpdate::Unverified {
             from, to, error, ..
@@ -1139,6 +1146,13 @@ async fn update_one(t: NodeTarget, target: &HelperVersion, opts: &UpdateOpts) ->
             ),
         ),
     }
+}
+
+/// A helper that does not serve `helper.update` at all (every helper before
+/// 0.3.24) answers it `unsupported_operation`. It cannot update itself, so it
+/// is bootstrapped by hand rather than failed.
+fn predates_update(e: &HlError) -> bool {
+    matches!(e, HlError::UnsupportedOperation { op, .. } if op == Method::HelperUpdate.as_str())
 }
 
 /// The helper's refusal of a node whose policy has no `update` section.

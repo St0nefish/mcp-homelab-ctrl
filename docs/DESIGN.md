@@ -255,7 +255,8 @@ On every managed node:
   key is in the node policy, which `policy.sync` can change, it is as pinned as write
   access to the config repo. At startup, after the policy reconcile, the server updates each
   helper that is older than its own version, so a server release brings its nodes with it;
-  a node whose policy has no `update` section has not opted in and is skipped. Results are
+  a node whose policy has no `update` section has not opted in and is skipped, as is a
+  helper that predates `helper.update` (bootstrapped with `update-binary.sh`). Results are
   in the startup report of `/healthz`. There is no update retry: a node not
   updated at startup (unreachable, or the update failed) is updated at the next server start
   or by hand with `hlctrl privileges --update`. `packaging/ansible/update-binary.sh`
