@@ -901,13 +901,17 @@ mountable. It exists for a log collector (alloy) tailing the per-container
 log files under `containers/`, and for a container-metrics collector reading
 image and container metadata there on the ZFS graph driver; both only read.
 
-**Whole-pool exception.** A profile with `contains_secrets = true` (which
-requires `read_only = true`, may not be global, and may be granted only to a
-`project/service` key) admits a read-only mount that contains `secrets/`
-directories or the project directory. It cannot reach into a `secrets/`
-directory, another project's directory or files, or the project's own files, and
-the rest of the floor still applies. A backup service reading `/fast` read-only
-is the intended use.
+**Whole-pool exception.** A profile with `contains_secrets = true` (which may
+not be global, and may be granted only to a `project/service` key) admits a
+mount that contains `secrets/` directories or the project directory: read-only
+when the profile sets `read_only = true`, read-only or read-write when it does
+not. It cannot reach into a `secrets/` directory, another project's directory
+or files, or the project's own files, and the rest of the floor still applies.
+A backup service reading `/fast` read-only is the intended use of a read-only
+one. A read-write one lets that service write anywhere under the covered path,
+other projects' directories and the `secrets/` directories inside it included,
+so it is for a service whose handling of secrets has been reviewed (a box
+manager writing the directories of the projects it creates).
 
 A symlink component is a violation unless only root could have made it (the link
 is root-owned and every directory above it is root-owned and not group- or

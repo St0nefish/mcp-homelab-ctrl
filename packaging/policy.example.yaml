@@ -38,8 +38,11 @@ bind:
 
   profiles:
     # A whole pool, read-only, for a backup service: the only way to mount a tree
-    # that holds secrets/ directories or project directories. Read-only, and
-    # granted only to a "project/service".
+    # that holds secrets/ directories or project directories. Granted only to a
+    # "project/service". Without read_only it admits read-write mounts too, which
+    # lets that service write anywhere under its sources, other projects'
+    # directories included: only for a service whose handling of secrets has
+    # been reviewed.
     backup-src:
       sources:
         - /srv

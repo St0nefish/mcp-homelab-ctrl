@@ -91,8 +91,8 @@ pub enum PolicyError {
     },
     #[error("bind.{location}: profile {name} is not defined")]
     UndefinedProfile { location: String, name: ProfileName },
-    /// A `contains_secrets` profile without `read_only`, in
-    /// `global_profiles`, or granted to a bare project.
+    /// A `contains_secrets` profile in `global_profiles`, or granted to a
+    /// bare project.
     #[error("bind: contains_secrets profile {name} {rule}")]
     ContainsSecrets {
         name: ProfileName,
@@ -292,8 +292,9 @@ pub struct Profile {
     pub devices: Vec<HostPathEntry>,
     pub sources: Vec<HostPathEntry>,
     pub read_only: bool,
-    /// What it admits may contain `secrets/` directories. Always
-    /// `read_only`, never global, granted only to `project/service`.
+    /// What it admits may contain `secrets/` directories and other projects'
+    /// directories. Read-only or read-write as `read_only` says; never
+    /// global, granted only to `project/service`.
     pub contains_secrets: bool,
     /// Its sources are docker's image or container state
     /// ([`is_docker_state_path`]), mountable read-only despite the
@@ -620,12 +621,6 @@ fn validate_bind(bind: &BindSection) -> Result<Bind, PolicyError> {
             }
         }
         let sources = parse("sources", &profile.sources)?;
-        if profile.contains_secrets && !profile.read_only {
-            return Err(PolicyError::ContainsSecrets {
-                name: name.clone(),
-                rule: "must also set read_only = true",
-            });
-        }
         if profile.docker_state {
             let refuse = |rule| PolicyError::DockerState {
                 name: name.clone(),
@@ -984,11 +979,31 @@ pub(crate) mod tests {
         }))
         .unwrap();
         assert!(p.bind().profiles[&ProfileName::parse("backup").unwrap()].contains_secrets);
+        // Read-write is accepted, granted to a project/service.
+        let p = with_bind(serde_json::json!({
+            "profiles": {"backup": backup(false)},
+            "grants": {"kopia/kopia": ["backup"]}
+        }))
+        .unwrap();
+        let rw = &p.bind().profiles[&ProfileName::parse("backup").unwrap()];
+        assert!(rw.contains_secrets && !rw.read_only);
+        // So is one that omits read_only.
+        let p = with_bind(serde_json::json!({
+            "profiles": {"backup": {"sources": ["/fast"], "contains_secrets": true}},
+            "grants": {"kopia/kopia": ["backup"]}
+        }))
+        .unwrap();
+        assert!(!p.bind().profiles[&ProfileName::parse("backup").unwrap()].read_only);
         let refused = [
-            // Without read_only.
+            // Global, read-only or not.
+            serde_json::json!({
+                "global_profiles": ["backup"],
+                "profiles": {"backup": backup(false)}
+            }),
+            // Granted to a bare project, read-only or not.
             serde_json::json!({
                 "profiles": {"backup": backup(false)},
-                "grants": {"kopia/kopia": ["backup"]}
+                "grants": {"kopia": ["backup"]}
             }),
             // Global.
             serde_json::json!({

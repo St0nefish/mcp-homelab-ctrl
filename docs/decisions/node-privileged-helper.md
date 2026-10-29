@@ -745,7 +745,7 @@ bind:
     backup:
       sources: [/fast, /bulk, /scratch]
       read_only: true
-      contains_secrets: true               # bool, default false; requires read_only
+      contains_secrets: true               # bool, default false; project/service grants only
     alloy-docker-state:
       sources: [/fast/docker/system/containers]
       read_only: true
@@ -776,7 +776,7 @@ pattern in the policy is absolute, so none begins with either. The `fs` mapping 
 | `bind.allow` entry | Absolute, normalized; passes the same forbidden-path test as a root (§5.4, with `/` equality-only). Paths outside it go through profiles |
 | `ProfileName` | `[a-z0-9][a-z0-9_-]{0,63}`. Every name in `global_profiles` and `grants` must be defined |
 | `HostPathEntry` | Absolute, normalized; matches **exactly**, or matches the whole subtree when it ends in `/**`. No other component may contain `*`. `devices` entries must be under `/dev` |
-| `contains_secrets` | A profile with `contains_secrets: true` must also set `read_only: true`, may not be in `global_profiles`, and may be granted only to `project/service` keys, never to a bare project; the load fails otherwise (`PolicyError::ContainsSecrets`). What it admits is §10.3's whole-pool exception |
+| `contains_secrets` | A profile with `contains_secrets: true` may not be in `global_profiles`, and may be granted only to `project/service` keys, never to a bare project; the load fails otherwise (`PolicyError::ContainsSecrets`). It may be `read_only` or not: what it admits is §10.3's whole-pool exception, read-only mounts only when `read_only: true`, read-write mounts too otherwise. A read-write one lets that service write anywhere under its sources, other projects' directories and the `secrets/` directories inside them included, so grant it only to a service whose handling of secrets has been reviewed |
 | `fs.redact` entry | Carried verbatim to `meta.policy_get`. Its globs are validated by the controller, which is the only place they are evaluated (§5.5) |
 | grant key | A `ProjectName` (`[a-z0-9][a-z0-9_-]*`, at most 64 bytes), or `ProjectName/ServiceName` (a service is `[A-Za-z0-9][A-Za-z0-9_.-]*`, at most 64 bytes) |
 | `docker_state` | A profile with `docker_state: true` must also set `read_only: true`, may have no `devices` and not set `contains_secrets`, every `sources` entry must lie in docker's image or container state (`policy::is_docker_state_path`: the path has a `docker/system` pair of components, and every such pair is followed by `image` or `containers`), it may not be in `global_profiles`, and may be granted only to `project/service` keys; the load fails otherwise (`PolicyError::DockerState`). What it admits is §10.3's docker-state exception |
@@ -1284,11 +1284,14 @@ can widen:
   the project directory or an ancestor of it, nor one of the project's `-f` compose files
   or its `.env`. Bound directories are strict children of the project directory.
 
-One exception is written in the node's policy and nowhere else: a read-only mount admitted
-by a `contains_secrets` profile granted to a specific `project/service` (a backup service
-reading whole pools) may contain `secrets/` directories and the project directory. It may
-still not be inside a `secrets/` directory, another project's directory or files, or the
-project's own directory or files, and every other floor applies (§10.3).
+One exception is written in the node's policy and nowhere else: a mount admitted by a
+`contains_secrets` profile granted to a specific `project/service` (a backup service reading
+whole pools; a box manager writing the directories of the projects it creates) may contain
+`secrets/` directories and the project directory. It is read-only when the profile is
+`read_only`, and may be read-write when it is not; a read-write one lets that service write
+anywhere under the covered path, other projects' directories included. It may still not be
+inside a `secrets/` directory, another project's directory or files, or the project's own
+directory or files, and every other floor applies (§10.3).
 
 File names are not part of the bind check. `secret_name` governs what the helper itself
 returns (`file.read`, `dir.list`, hashes); an `acme.json`, `*.key` or `.htpasswd` inside a
@@ -1917,15 +1920,25 @@ socket is judged by rules 6.1, 6.2, 6.4 and 6.5 like any path. The image is matc
 name: the helper does not verify the image's content.
 
 **Whole-pool exception** (`contains_secrets`, §5.2). A `volume_bind`, `volume_driver_opts`
-or `volume_existing` mount that is read-only and covered by the `sources` of a
-`contains_secrets` profile granted to the scope's own `project/service` key skips two
-checks: the ancestor half of rule 2 (it may contain the project directory, though not equal
-it or one of its files) and the scan of rule 3 (it may contain a `secrets` directory below `<root>/<dir>`, and
-`scan_limit` does not apply). Rule 1, the rest of rules 2 and 3 (inside a `secrets/`
+or `volume_existing` mount covered by the `sources` of a `contains_secrets` profile granted
+to the scope's own `project/service` key, and read-only unless that profile is not
+`read_only`, skips three checks: the ancestor half of rule 2 (it may contain the project
+directory, though not equal it or one of its files), the scan of rule 3 (it may contain a
+`secrets` directory below `<root>/<dir>`, and `scan_limit` does not apply) and rule 3's
+check against other known projects' `secrets/` (it may lie above a nested project's
+`secrets/`, existing or not). Rule 1, the rest of rules 2 and 3 (inside a `secrets/`
 directory, another project's directory and files) and rules 4 and 5 still apply. The
-verdict is `profile:<name>`. A read-write mount, a device, a build context or any other kind
-gets no exception. With `kopia/kopia: [backup]`, `kopia` may bind `/fast:ro`; the same
-bind read-write, or `/fast:ro` from any other service, is refused.
+verdict is `profile:<name>`. A device, a build context or any other kind gets no exception,
+nor does a read-write mount under a `read_only` profile: that mount is judged by the rules
+as if the profile were not there, so a floor refuses it first and otherwise it is
+`read_only_required:<name>`. With `kopia/kopia: [backup]` (`read_only`), `kopia` may bind
+`/fast:ro`; the same bind read-write, or `/fast:ro` from any other service, is refused.
+With `ctl/manager: [boxes]` (not `read_only`, sources `<data>/boxes/**`), `manager` may bind
+`<data>/boxes` read-write although each box below it is a discovered project with a nominal
+`secrets/`; any other service, or the same profile granted to the bare project, may not. A
+read-write grant lets that service write anywhere under its sources, other projects'
+directories and the `secrets/` directories inside them included: it is for a service whose
+handling of secrets has been reviewed.
 
 **Docker-state exception** (`docker_state`, §5.2). Rule 1's `docker_system` floor
 (`/**/docker/system/**`, docker's own data root) is set aside for one path when all of these

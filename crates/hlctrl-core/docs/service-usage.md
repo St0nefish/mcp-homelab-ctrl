@@ -66,7 +66,7 @@ Refused:
 | `- .:/app`, `- ../:/x`, any mount of the project directory or an ancestor of it | `floor:project_dir` | A writable mount lets the container rewrite `compose.yaml`/`.env`, which root reads, and read `secrets/`. Mount a subdirectory instead. |
 | `- ./compose.yaml:/x`, `- ./.env:/x` | `floor:project_file` | Same reason. |
 | `- ./secrets:/run/secrets`, any bind of a `secrets/` directory or a file inside it | `floor:secret_dir` | Secrets are delivered by `secrets:`, `configs:` or `env_file:`, never by bind mount. |
-| A host pool or parent directory that contains any project's `secrets/` | `floor:secret_dir` or `floor:scan_limit` | The mount would expose them. Mount a narrower path. |
+| A host pool or parent directory that contains any project's `secrets/` | `floor:secret_dir` or `floor:scan_limit` | The mount would expose them. Mount a narrower path. Only a `contains_secrets` profile in node policy, granted to one `project/service`, admits such a mount: read-only, or read-write when that profile is not `read_only`. |
 | Another project's directory | `floor:other_project` | Projects are isolated from each other. |
 | `build: .` (or `additional_contexts`) pointing at the project directory when the project has `secrets/` | `floor:secret_dir` | The build context would include the secrets. Use a subdirectory as the context. |
 | `/etc`, `/home/...`, `/mnt/...` or any other arbitrary host path | `not_allowed` | Not under the project, a `bind.allow` subtree, a class or a granted profile. |
