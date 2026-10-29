@@ -221,14 +221,6 @@
         path: "{{ hlctrl_priv_policy_path }}"
       register: hlctrl_priv_config_policy
 
-    # A node whose config repo still holds policy.toml (deprecated, read when no .yaml
-    # exists) is validated through the configured path, which check-policy resolves to its
-    # sibling itself; the peer_uid check reads whichever of the two the helper will read.
-    - name: Look up the node's deprecated TOML policy in the clone
-      ansible.builtin.stat:
-        path: "{{ hlctrl_priv_policy_path | regex_replace('[.]yaml$', '.toml') }}"
-      register: hlctrl_priv_config_policy_toml
-
     # In check mode on a first run the clone is not made, so there is nothing to check.
     - name: Validate the node's policy
       ansible.builtin.command: "{{ hlctrl_priv_binary_path }} check-policy {{ hlctrl_priv_policy_path }}"
@@ -238,10 +230,7 @@
 
     - name: Read the node's policy
       ansible.builtin.slurp:
-        src: >-
-          {{ hlctrl_priv_policy_path
-             if hlctrl_priv_config_policy.stat.exists or not hlctrl_priv_config_policy_toml.stat.exists
-             else hlctrl_priv_policy_path | regex_replace('[.]yaml$', '.toml') }}
+        src: "{{ hlctrl_priv_policy_path }}"
       register: hlctrl_priv_config_policy_text
       when: not ansible_check_mode or hlctrl_priv_config_policy.stat.exists
 

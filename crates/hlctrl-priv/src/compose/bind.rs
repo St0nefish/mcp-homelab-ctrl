@@ -1,5 +1,5 @@
 //! The bind check (§10.3): one verdict per host path, against the
-//! compiled-in floors and the node's `[bind]` policy.
+//! compiled-in floors and the node's `bind` policy.
 //!
 //! [`check`] is the one function every caller uses: `compose.run` refuses on
 //! any violation (`bind_denied`), `compose.config` reports every verdict

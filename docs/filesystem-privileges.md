@@ -90,7 +90,7 @@ short-lived candidate copies, which is why it stays root-only. No policy root ma
 
 ### 2.4 The policy file
 
-`/etc/hlctrl/policy.yaml` (YAML, no anchors or aliases; the deprecated `/etc/hlctrl/policy.toml` is read only when no `policy.yaml` exists, and the format is the extension's, never sniffed): written by the NixOS module (`services.hlctrl-priv.policy`) or the
+`/etc/hlctrl/policy.yaml` (YAML, no anchors or aliases): written by the NixOS module (`services.hlctrl-priv.policy`) or the
 Ansible role (`hlctrl_priv_policy`), never by the helper. It must be a regular file
 (not a symlink) owned by root, not group- or other-writable, at most 1 MiB, in directories
 (`/etc/hlctrl`, `/etc`) that are root-owned, not group/other-writable and not symlinks. Both

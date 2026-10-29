@@ -14,7 +14,7 @@
 //! 1. **Resolution.** `compose.locate` names the project directory and its
 //!    compose files; `path.resolve` reports whether the target exists and
 //!    what it is. A symlink is refused, never followed.
-//! 2. **Containment.** The path must sit under the node's `docker_root`,
+//! 2. **Containment.** The path must sit under the policy root the project lives in (as `compose.locate` reports it),
 //!    matched component-wise — `/fast/docker/data` must not admit
 //!    `/fast/docker/data-old`.
 //! 3. **The guard.** [`PathGuard::evaluate`] applies the hardcoded floor, the

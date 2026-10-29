@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::*;
 use crate::compose::hostfs::Canonical;
-use crate::policy::load::{parse_policy, parse_policy_toml};
+use crate::policy::load::parse_policy;
 
 /// A filesystem described by tables. Every path is absolute.
 #[derive(Default)]
@@ -127,42 +127,34 @@ fn fs() -> FakeFs {
 }
 
 fn bind() -> Bind {
-    let toml = r#"
-version = 1
-peer_uid = 991
-
-[roots.docker]
-path = "/fast/docker"
-projects = true
-
-[bind]
-allow = ["/fast", "/scratch"]
-global_profiles = ["hw-transcode"]
-
-[bind.profiles.hw-transcode]
-devices = ["/dev/dri/**"]
-
-[bind.profiles.host-metrics]
-sources = ["/proc", "/sys"]
-read_only = true
-
-[bind.profiles.docker-socket]
-sources = ["/var/run/docker.sock"]
-
-[bind.profiles.backup]
-sources = ["/fast", "/bulk", "/scratch"]
-read_only = true
-contains_secrets = true
-
-[bind.grants]
-web = ["host-metrics"]
-"web/agent" = ["docker-socket"]
-"web/kopia" = ["backup"]
+    let yaml = r#"
+version: 1
+peer_uid: 991
+roots:
+  docker:
+    path: /fast/docker
+    projects: true
+bind:
+  allow: [/fast, /scratch]
+  global_profiles: [hw-transcode]
+  profiles:
+    hw-transcode:
+      devices: ["/dev/dri/**"]
+    host-metrics:
+      sources: [/proc, /sys]
+      read_only: true
+    docker-socket:
+      sources: [/var/run/docker.sock]
+    backup:
+      sources: [/fast, /bulk, /scratch]
+      read_only: true
+      contains_secrets: true
+  grants:
+    web: [host-metrics]
+    web/agent: [docker-socket]
+    web/kopia: [backup]
 "#;
-    parse_policy_toml(toml)
-        .expect("fixture policy")
-        .bind()
-        .clone()
+    parse_policy(yaml).expect("fixture policy").bind().clone()
 }
 
 struct Case {
@@ -1147,29 +1139,24 @@ fn lexical_normalization() {
 /// A node with every class enabled, one write-tier proxy opted in by
 /// service, and a socket profile granted to two services.
 fn class_bind() -> Bind {
-    let toml = r#"
-version = 1
-peer_uid = 991
-
-[roots.docker]
-path = "/fast/docker"
-projects = true
-
-[bind]
-classes = ["gpu", "host-metrics", "host-logs"]
-write_proxies = ["web/rw-proxy"]
-
-[bind.profiles.docker-socket]
-sources = ["/var/run/docker.sock"]
-
-[bind.grants]
-"web/agent" = ["docker-socket"]
-"web/granted-proxy" = ["docker-socket"]
+    let yaml = r#"
+version: 1
+peer_uid: 991
+roots:
+  docker:
+    path: /fast/docker
+    projects: true
+bind:
+  classes: [gpu, host-metrics, host-logs]
+  write_proxies: [web/rw-proxy]
+  profiles:
+    docker-socket:
+      sources: [/var/run/docker.sock]
+  grants:
+    web/agent: [docker-socket]
+    web/granted-proxy: [docker-socket]
 "#;
-    parse_policy_toml(toml)
-        .expect("fixture policy")
-        .bind()
-        .clone()
+    parse_policy(yaml).expect("fixture policy").bind().clone()
 }
 
 /// `docker_state`: read-only image and container state, for the one
@@ -1177,29 +1164,26 @@ sources = ["/var/run/docker.sock"]
 /// behind the floor, and every other rule still applies.
 #[test]
 fn docker_state_sets_only_the_docker_system_floor_aside() {
-    let toml = r#"
-version = 1
-peer_uid = 991
-
-[roots.docker]
-path = "/fast/docker"
-projects = true
-
-[bind]
-global_profiles = ["anything"]
-
-[bind.profiles.anything]
-sources = ["/fast/docker/system/**"]
-
-[bind.profiles.docker-state]
-sources = ["/fast/docker/system/image/**", "/fast/docker/system/containers/**"]
-read_only = true
-docker_state = true
-
-[bind.grants]
-"web/cadvisor" = ["docker-state"]
+    let yaml = r#"
+version: 1
+peer_uid: 991
+roots:
+  docker:
+    path: /fast/docker
+    projects: true
+bind:
+  global_profiles: [anything]
+  profiles:
+    anything:
+      sources: ["/fast/docker/system/**"]
+    docker-state:
+      sources: ["/fast/docker/system/image/**", "/fast/docker/system/containers/**"]
+      read_only: true
+      docker_state: true
+  grants:
+    web/cadvisor: [docker-state]
 "#;
-    let b = parse_policy_toml(toml).expect("policy").bind().clone();
+    let b = parse_policy(yaml).expect("policy").bind().clone();
     let mut fs = fs();
     fs.untrusted.insert("/fast/docker/system/image/link");
     fs.trusted.insert(

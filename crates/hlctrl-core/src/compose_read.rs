@@ -301,7 +301,7 @@ fn refuse_env_path(path: &str) -> Result<()> {
 /// Returns `(extracted_string, label)`.
 ///
 /// Public so a caller that has the content in hand — `files::read`, which
-/// reads any file under `docker_root` through the path guard — can offer the
+/// reads any file under the project's policy root through the path guard — can offer the
 /// same extraction modes without re-reading the file.
 pub fn extract(content: &str, target: &ComposeTarget) -> Result<(String, Option<String>)> {
     match target {
@@ -455,7 +455,7 @@ volumes:
     const SECRET_COMPOSE: &str = "services:\n  db:\n    image: postgres:15\n    environment:\n      POSTGRES_PASSWORD: CANARY-pg-Zq9\n";
 
     /// A helper over `<tmp>/apps/myapp/compose.yaml` holding `content`, with
-    /// `extra_fs` appended to the policy's `[fs]` table.
+    /// `extra_fs` appended to the policy's `fs:` mapping.
     fn fixture(content: &'static str, extra_fs: &str) -> Option<RuntimeFixture> {
         RuntimeFixture::new(
             |t| {
@@ -464,8 +464,8 @@ volumes:
                 std::fs::write(app.join("compose.yaml"), content).unwrap();
             },
             &format!(
-                "[roots.apps]\npath = \"{{root}}/apps\"\nprojects = true\n\n\
-                 [fs]\nallow_paths = [\"{{root}}/apps/**\"]\n{extra_fs}"
+                "roots:\n  apps:\n    path: \"{{root}}/apps\"\n    projects: true\n\
+                 fs:\n  allow_paths:\n    - \"{{root}}/apps/**\"\n{extra_fs}"
             ),
         )
     }
@@ -508,7 +508,7 @@ volumes:
     async fn a_redacted_compose_file_is_served_masked() {
         let Some(fx) = fixture(
             SECRET_COMPOSE,
-            "\n[[fs.redact]]\npath = \"{root}/apps/myapp/compose.yaml\"\n",
+            "  redact:\n    - path: \"{root}/apps/myapp/compose.yaml\"\n",
         ) else {
             return;
         };

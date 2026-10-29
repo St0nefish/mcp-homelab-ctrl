@@ -44,39 +44,16 @@ pub const DEFAULT_STATE_URL: &str = "ssh://git@git.example.org:222/stonefish/hom
 pub const DEFAULT_CONFIG_URL: &str =
     "ssh://git@git.example.org:222/stonefish/homelab-ctrl-config.git";
 
-/// The server policy file names in the config clone, in precedence order. The
-/// format is the extension's, never sniffed: `.yaml` is the format; `.toml`
-/// is deprecated and read only when no `.yaml` exists. This list and
-/// [`NODE_POLICY_FILES`] are the only place the candidate names are written.
-pub const SERVER_CONFIG_FILES: [&str; 2] = ["server.yaml", "server.toml"];
-
-/// Where the server's policy lives, relative to the config clone, when no
-/// file exists yet (the preferred name).
-pub const SERVER_CONFIG_FILE: &str = SERVER_CONFIG_FILES[0];
+/// Where the server's policy lives, relative to the config clone. YAML is the
+/// only format; no other file name is read.
+pub const SERVER_CONFIG_FILE: &str = "server.yaml";
 
 /// The directory of the node policies in the config repo; a node's file is
 /// `<NODES_DIR>/<host>/<NODE_POLICY_FILE>`.
 pub const NODES_DIR: &str = "nodes";
 
-/// A node's policy file names within its directory, in precedence order
-/// (the same rule as [`SERVER_CONFIG_FILES`]).
-pub const NODE_POLICY_FILES: [&str; 2] = ["policy.yaml", "policy.toml"];
-
-/// A node's preferred policy file name within its directory.
-pub const NODE_POLICY_FILE: &str = NODE_POLICY_FILES[0];
-
-/// The first of `names` that exists in `dir` by `symlink_metadata` (a
-/// symlink, directory or any other kind counts, as in the helper's rule);
-/// `names[0]` joined to `dir` when none does. A candidate that is not a
-/// regular file is then an error for the loader, never skipped for a stale
-/// later name.
-pub fn resolve_policy_file(dir: &std::path::Path, names: &[&str; 2]) -> PathBuf {
-    names
-        .iter()
-        .map(|n| dir.join(n))
-        .find(|p| std::fs::symlink_metadata(p).is_ok())
-        .unwrap_or_else(|| dir.join(names[0]))
-}
+/// A node's policy file name within its directory.
+pub const NODE_POLICY_FILE: &str = "policy.yaml";
 
 // ---------------------------------------------------------------------------
 // Config
@@ -310,10 +287,9 @@ impl Config {
         self.config_root.join("inventory").join("nodes.yaml")
     }
 
-    /// Path to the server policy: `<config_root>/server.yaml`, else
-    /// `server.toml` when only that exists.
+    /// Path to the server policy: `<config_root>/server.yaml`.
     pub fn server_config_path(&self) -> PathBuf {
-        resolve_policy_file(&self.config_root, &SERVER_CONFIG_FILES)
+        self.config_root.join(SERVER_CONFIG_FILE)
     }
 
     /// Path to the changes directory: `<state_root>/changes`.
@@ -443,29 +419,6 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
-
-    #[test]
-    fn resolve_policy_file_prefers_any_existing_candidate() {
-        let dir = tempfile::tempdir().unwrap();
-        let names = ["server.yaml", "server.toml"];
-        assert_eq!(
-            resolve_policy_file(dir.path(), &names),
-            dir.path().join("server.yaml")
-        );
-        std::fs::write(dir.path().join("server.toml"), "").unwrap();
-        assert_eq!(
-            resolve_policy_file(dir.path(), &names),
-            dir.path().join("server.toml")
-        );
-        // A directory named server.yaml wins over the stale toml, so the
-        // loader reports it instead of the stale file being used.
-        std::fs::create_dir(dir.path().join("server.yaml")).unwrap();
-        assert_eq!(
-            resolve_policy_file(dir.path(), &names),
-            dir.path().join("server.yaml")
-        );
-        assert!(std::fs::read(resolve_policy_file(dir.path(), &names)).is_err());
-    }
 
     // ── Helpers ───────────────────────────────────────────────────────────────
 

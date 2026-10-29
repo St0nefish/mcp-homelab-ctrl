@@ -18,10 +18,8 @@
 //!
 //! The policy is `server.yaml` in the config clone
 //! ([`SERVER_CONFIG_PATH`]), parsed as **YAML** by [`PolicyConfig::from_yaml`]
-//! (anchors and aliases refused) and read by [`SharedPolicy::load`]. The
-//! deprecated `server.toml` is read, as TOML ([`PolicyConfig::from_toml`]),
-//! only when no `server.yaml` exists; the format is the extension's, never
-//! sniffed, and `server.yaml` wins when both exist.
+//! (anchors and aliases refused) and read by [`SharedPolicy::load`]. YAML is the
+//! only format: no other file name is read.
 //!
 //! ```yaml
 //! default:
@@ -45,9 +43,8 @@
 //!
 //! Absence means the same at startup and at a reload: once a file has been
 //! loaded, its policy stays in force until a file that parses replaces it.
-//! Every successful load copies the file to its format's [`last_good_file`] in
-//! `HOMELAB_MCP_STATE_DIR` (replacing the other format's copy; a startup
-//! honours either); a startup that finds the file absent loads that
+//! Every successful load copies the file to the [`last_good_file`] in
+//! `HOMELAB_MCP_STATE_DIR`; a startup that finds the file absent loads that
 //! copy, and a reload that finds it absent keeps the policy in memory and
 //! fails (`absent`). Only when no file was ever loaded (no copy) are the
 //! built-in defaults in force, and then absence is their steady state, not
@@ -226,7 +223,6 @@ pub struct PolicyConfig {
 /// Why a policy file did not parse; the typed cause of [`PolicyError::Parse`].
 #[derive(Debug)]
 pub enum ParseCause {
-    Toml(toml::de::Error),
     Yaml(serde_yaml_ng::Error),
     /// An anchor or alias, refused before the YAML parser sees it.
     Anchor(hlctrl_priv::yaml_guard::AnchorAt),
@@ -237,7 +233,6 @@ pub enum ParseCause {
 impl fmt::Display for ParseCause {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            ParseCause::Toml(e) => e.fmt(f),
             ParseCause::Yaml(e) => e.fmt(f),
             ParseCause::Anchor(a) => a.fmt(f),
             ParseCause::DuplicateKey(k) => write!(f, "duplicate map key `{k}`"),
@@ -248,7 +243,6 @@ impl fmt::Display for ParseCause {
 impl std::error::Error for ParseCause {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            ParseCause::Toml(e) => Some(e),
             ParseCause::Yaml(e) => Some(e),
             ParseCause::Anchor(_) | ParseCause::DuplicateKey(_) => None,
         }
@@ -336,56 +330,22 @@ pub struct SharedPolicy {
     state_dir: Option<Arc<PathBuf>>,
 }
 
-/// The format of a policy file: its extension's, never sniffed. `.toml` is
-/// the deprecated format; anything else is YAML.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PolicyFormat {
-    Yaml,
-    Toml,
+/// The last-good copy's file name in the state directory.
+pub const fn last_good_file() -> &'static str {
+    "server.yaml.last-good"
 }
 
-impl PolicyFormat {
-    /// The format of the file at `path`.
-    pub fn of(path: &Path) -> Self {
-        if path.extension().is_some_and(|e| e == "toml") {
-            Self::Toml
-        } else {
-            Self::Yaml
-        }
+/// The last-good copy in `state_dir`, if any: its path and text.
+fn read_last_good(state_dir: &Path) -> Result<Option<(PathBuf, String)>, PolicyError> {
+    let p = state_dir.join(last_good_file());
+    match fs::read_to_string(&p) {
+        Ok(text) => Ok(Some((p, text))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(PolicyError::LastGood {
+            path: p,
+            source: Box::new(PolicyError::Io(e)),
+        }),
     }
-}
-
-/// The last-good copy's file name in the state directory for a policy in
-/// `format`. Each format has its own, so a copy is always parsed as what it
-/// is, and the `server.toml.last-good` of a server that ran before YAML is
-/// still honoured.
-pub const fn last_good_file(format: PolicyFormat) -> &'static str {
-    match format {
-        PolicyFormat::Yaml => "server.yaml.last-good",
-        PolicyFormat::Toml => "server.toml.last-good",
-    }
-}
-
-/// The last-good copy in `state_dir`, if any: its path, format and text. The
-/// YAML copy is preferred; a TOML copy is kept beside it (never removed) so a
-/// rollback to an image that reads only TOML still finds its last good policy.
-fn read_last_good(
-    state_dir: &Path,
-) -> Result<Option<(PathBuf, PolicyFormat, String)>, PolicyError> {
-    for format in [PolicyFormat::Yaml, PolicyFormat::Toml] {
-        let p = state_dir.join(last_good_file(format));
-        match fs::read_to_string(&p) {
-            Ok(text) => return Ok(Some((p, format, text))),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
-                return Err(PolicyError::LastGood {
-                    path: p,
-                    source: Box::new(PolicyError::Io(e)),
-                });
-            }
-        }
-    }
-    Ok(None)
 }
 
 impl SharedPolicy {
@@ -403,7 +363,7 @@ impl SharedPolicy {
         }
     }
 
-    /// Read and parse the file at `path` (its format is its extension's);
+    /// Read and parse the file at `path`;
     /// when it loads, copy it to the last-good file in `state_dir`. When the
     /// file is absent, the last-good copy is in force if there is one
     /// ([`PolicySource::LastGood`]: a file was loaded before and has since
@@ -417,14 +377,13 @@ impl SharedPolicy {
         };
         match fs::read_to_string(path) {
             Ok(text) => {
-                let format = PolicyFormat::of(path);
-                let policy = PolicyConfig::from_text(&text, format)?;
+                let policy = PolicyConfig::from_yaml(&text)?;
                 let this = shared(Loaded {
                     policy: Arc::new(policy),
                     digest: Some(file_digest(text.as_bytes())),
                     source: PolicySource::File,
                 });
-                this.save_last_good(&text, format);
+                this.save_last_good(&text);
                 Ok(this)
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -433,13 +392,12 @@ impl SharedPolicy {
                     None => None,
                 };
                 match copy {
-                    Some((p, format, text)) => {
-                        let policy = PolicyConfig::from_text(&text, format).map_err(|e| {
-                            PolicyError::LastGood {
+                    Some((p, text)) => {
+                        let policy =
+                            PolicyConfig::from_yaml(&text).map_err(|e| PolicyError::LastGood {
                                 path: p.clone(),
                                 source: Box::new(e),
-                            }
-                        })?;
+                            })?;
                         tracing::error!(
                             path = %path.display(),
                             last_good = %p.display(),
@@ -534,8 +492,7 @@ impl SharedPolicy {
                 return Ok(false);
             }
         }
-        let format = PolicyFormat::of(path);
-        let policy = PolicyConfig::from_text(&text, format)?;
+        let policy = PolicyConfig::from_yaml(&text)?;
         *self
             .loaded
             .write()
@@ -544,18 +501,18 @@ impl SharedPolicy {
             digest: Some(digest),
             source: PolicySource::File,
         };
-        self.save_last_good(&text, format);
+        self.save_last_good(&text);
         Ok(true)
     }
 
     /// Copy a file that loaded to the last-good file, replacing it whole
     /// (written beside it, then renamed). A failure is logged: the policy is
     /// in force either way, only a restart without the file would miss it.
-    fn save_last_good(&self, text: &str, format: PolicyFormat) {
+    fn save_last_good(&self, text: &str) {
         let Some(dir) = &self.state_dir else {
             return;
         };
-        let path = dir.join(last_good_file(format));
+        let path = dir.join(last_good_file());
         let tmp = path.with_extension("tmp");
         let result = fs::write(&tmp, text).and_then(|()| fs::rename(&tmp, &path));
         if let Err(e) = result {
@@ -674,14 +631,6 @@ impl PolicyConfig {
         }
     }
 
-    /// Parse a policy config in `format`.
-    pub fn from_text(text: &str, format: PolicyFormat) -> Result<Self, PolicyError> {
-        match format {
-            PolicyFormat::Yaml => Self::from_yaml(text),
-            PolicyFormat::Toml => Self::from_toml(text),
-        }
-    }
-
     /// Parse a policy config from YAML, merged onto [`Self::defaults`].
     /// Anchors, aliases and duplicate map keys are refused; an empty (or comment-only) document
     /// is the defaults.
@@ -701,13 +650,6 @@ impl PolicyConfig {
         let raw: Option<RawPolicyConfig> =
             serde_yaml_ng::from_str(text).map_err(|e| PolicyError::Parse(ParseCause::Yaml(e)))?;
         Ok(Self::from_raw(raw.unwrap_or_default()))
-    }
-
-    /// Parse a policy config from TOML (the deprecated format).
-    pub fn from_toml(text: &str) -> Result<Self, PolicyError> {
-        let raw: RawPolicyConfig =
-            toml::from_str(text).map_err(|e| PolicyError::Parse(ParseCause::Toml(e)))?;
-        Ok(Self::from_raw(raw))
     }
 
     /// Merge a parsed file onto [`Self::defaults`].
@@ -858,10 +800,11 @@ mod tests {
     /// read op ("everything is gateable").
     #[test]
     fn global_per_op_override_applies_even_to_a_read() {
-        let cfg = PolicyConfig::from_toml(
+        let cfg = PolicyConfig::from_yaml(
             r#"
-            [ops."file.read"]
-            require_reason = true
+            ops:
+              file.read:
+                require_reason: true
             "#,
         )
         .expect("valid config");
@@ -872,10 +815,13 @@ mod tests {
     /// that same op.
     #[test]
     fn per_project_op_override_beats_global_per_op() {
-        let cfg = PolicyConfig::from_toml(
+        let cfg = PolicyConfig::from_yaml(
             r#"
-            [projects.sandbox.ops."compose.up"]
-            require_reason = false
+            projects:
+              sandbox:
+                ops:
+                  compose.up:
+                    require_reason: false
             "#,
         )
         .expect("valid config");
@@ -892,12 +838,15 @@ mod tests {
     /// step 3) — but loses to that project's own per-op override (step 1).
     #[test]
     fn project_default_beats_global_per_op() {
-        let cfg = PolicyConfig::from_toml(
+        let cfg = PolicyConfig::from_yaml(
             r#"
-            [projects.hlctrl-mcp.default]
-            require_reason = true
-            [projects.hlctrl-mcp.ops."compose.up"]
-            require_reason = false
+            projects:
+              hlctrl-mcp:
+                default:
+                  require_reason: true
+                ops:
+                  compose.up:
+                    require_reason: false
             "#,
         )
         .expect("valid config");
@@ -918,10 +867,12 @@ mod tests {
     /// included, with zero per-op entries.
     #[test]
     fn whole_project_default_covers_every_op() {
-        let cfg = PolicyConfig::from_toml(
+        let cfg = PolicyConfig::from_yaml(
             r#"
-            [projects.hlctrl-mcp.default]
-            require_reason = true
+            projects:
+              hlctrl-mcp:
+                default:
+                  require_reason: true
             "#,
         )
         .expect("valid config");
@@ -962,14 +913,17 @@ mod tests {
     /// `require_reason` resolution walks the documented precedence chain.
     #[test]
     fn require_reason_resolution() {
-        let cfg = PolicyConfig::from_toml(
+        let cfg = PolicyConfig::from_yaml(
             r#"
-            [default]
-            require_reason = true
-            [ops."file.write"]
-            require_reason = false
-            [projects.audited.default]
-            require_reason = true
+            default:
+              require_reason: true
+            ops:
+              file.write:
+                require_reason: false
+            projects:
+              audited:
+                default:
+                  require_reason: true
             "#,
         )
         .expect("valid config");
@@ -987,18 +941,18 @@ mod tests {
         assert!(cfg.for_op("compose.up", None).require_reason);
     }
 
-    /// Malformed TOML, and a well-formed file whose value has the wrong
+    /// Malformed YAML, and a well-formed file whose value has the wrong
     /// type, are parse errors — never the defaults.
     #[test]
-    fn invalid_toml_is_a_parse_error() {
+    fn invalid_yaml_is_a_parse_error() {
         for bad in [
-            "[ops.\"compose.up\"\nrequire_reason = true",
-            "[ops.\"compose.up\"]\nrequire_reason = \"yes\"",
-            "default = 3",
-            "ops:\n  compose.up:\n    require_reason: true\n",
+            "ops: [",
+            "ops:\n  compose.up:\n    require_reason: \"yes\"",
+            "default: 3",
+            "ops:\n  compose.up: 3\n",
         ] {
             assert!(
-                matches!(PolicyConfig::from_toml(bad), Err(PolicyError::Parse(_))),
+                matches!(PolicyConfig::from_yaml(bad), Err(PolicyError::Parse(_))),
                 "{bad:?} must not parse"
             );
         }
@@ -1008,15 +962,15 @@ mod tests {
     #[test]
     fn unknown_keys_are_parse_errors() {
         for bad in [
-            "require_resaon = true",
-            "[default]\nrequire_resaon = true",
-            "[ops.\"compose.up\"]\nrequire_resaon = true",
-            "[projects.p]\nrequire_resaon = true",
-            "[projects.p.default]\nrequire_resaon = true",
-            "[projects.p.ops.\"compose.up\"]\nrequire_resaon = true",
+            "require_resaon: true",
+            "default:\n  require_resaon: true",
+            "ops:\n  compose.up:\n    require_resaon: true",
+            "projects:\n  p:\n    require_resaon: true",
+            "projects:\n  p:\n    default:\n      require_resaon: true",
+            "projects:\n  p:\n    ops:\n      compose.up:\n        require_resaon: true",
         ] {
             assert!(
-                matches!(PolicyConfig::from_toml(bad), Err(PolicyError::Parse(_))),
+                matches!(PolicyConfig::from_yaml(bad), Err(PolicyError::Parse(_))),
                 "{bad:?} must not parse"
             );
         }
@@ -1024,8 +978,8 @@ mod tests {
 
     /// An empty file is the built-in defaults.
     #[test]
-    fn empty_toml_reproduces_defaults() {
-        let cfg = PolicyConfig::from_toml("").expect("empty is valid");
+    fn empty_yaml_reproduces_defaults() {
+        let cfg = PolicyConfig::from_yaml("").expect("empty is valid");
         assert!(cfg.for_op("compose.down", None).require_reason);
         assert!(!cfg.for_op("file.read", None).require_reason);
     }
@@ -1056,7 +1010,7 @@ mod tests {
         assert!(shared.current().for_op("file.read", None).require_reason);
         assert_eq!(shared.source(), PolicySource::File);
         assert!(
-            last_good.join(last_good_file(PolicyFormat::Yaml)).exists(),
+            last_good.join(last_good_file()).exists(),
             "a load writes the last-good copy"
         );
 
@@ -1122,11 +1076,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("server.yaml");
         let last_good = dir.path();
-        std::fs::write(
-            last_good.join(last_good_file(PolicyFormat::Yaml)),
-            "ops: [\n",
-        )
-        .unwrap();
+        std::fs::write(last_good.join(last_good_file()), "ops: [\n").unwrap();
         let err = SharedPolicy::load(&path, Some(last_good)).expect_err("invalid copy");
         assert!(matches!(err, PolicyError::LastGood { .. }), "{err:?}");
     }
@@ -1171,7 +1121,7 @@ mod tests {
         );
     }
 
-    /// YAML parses to the same policy TOML does; a comment-only document is
+    /// YAML parses; a comment-only document is
     /// the defaults; an anchor or alias is refused with its position.
     #[test]
     fn yaml_refuses_duplicate_keys() {
@@ -1220,80 +1170,35 @@ mod tests {
         assert!(err.to_string().contains("line 1, column 4"), "{err}");
     }
 
-    /// The format is the extension's: `.toml` text parses as TOML, anything
-    /// else as YAML, and each is refused as the other.
+    /// A `server.toml` is never read: with no `server.yaml` the policy is the
+    /// defaults, and a stale `server.toml.last-good` is not a last-good copy.
     #[test]
-    fn the_format_follows_the_extension() {
+    fn toml_files_are_never_read() {
         let dir = tempfile::tempdir().unwrap();
-        let toml = dir.path().join("server.toml");
-        std::fs::write(&toml, "[ops.\"file.read\"]\nrequire_reason = true\n").unwrap();
-        let shared = SharedPolicy::load(&toml, Some(dir.path())).expect("toml loads");
-        assert!(shared.current().for_op("file.read", None).require_reason);
-        assert!(
-            dir.path()
-                .join(last_good_file(PolicyFormat::Toml))
-                .is_file()
-        );
-
-        let yaml_named = dir.path().join("server.yaml");
-        std::fs::write(&yaml_named, "[ops.\"file.read\"]\nrequire_reason = true\n").unwrap();
-        assert!(matches!(
-            SharedPolicy::load(&yaml_named, None),
-            Err(PolicyError::Parse(_))
-        ));
-    }
-
-    /// Switching `server.toml` to `server.yaml` is a normal reload, never an
-    /// `absent`, writes a YAML last-good copy beside the TOML one.
-    #[test]
-    fn switching_from_toml_to_yaml_is_a_reload() {
-        let dir = tempfile::tempdir().unwrap();
-        let toml = dir.path().join("server.toml");
-        let yaml = dir.path().join("server.yaml");
-        std::fs::write(&toml, "[ops.\"file.read\"]\nrequire_reason = true\n").unwrap();
-        let shared = SharedPolicy::load(&toml, Some(dir.path())).unwrap();
-
-        std::fs::remove_file(&toml).unwrap();
-        std::fs::write(&yaml, "ops:\n  file.write:\n    require_reason: true\n").unwrap();
-        assert!(shared.reload_if_changed(&yaml).expect("a normal reload"));
-        assert!(shared.current().for_op("file.write", None).require_reason);
-        assert!(!shared.current().for_op("file.read", None).require_reason);
-        assert_eq!(shared.source(), PolicySource::File);
-        assert!(
-            dir.path()
-                .join(last_good_file(PolicyFormat::Yaml))
-                .is_file()
-        );
-        // The TOML copy stays for a rollback to a pre-YAML image.
-        assert!(
-            dir.path()
-                .join(last_good_file(PolicyFormat::Toml))
-                .is_file()
-        );
-        assert!(!shared.reload_if_changed(&yaml).unwrap(), "unchanged");
-    }
-
-    /// A `server.toml.last-good` left by a server that ran before YAML is
-    /// still honoured when the file is absent, parsed as TOML.
-    #[test]
-    fn an_existing_toml_last_good_copy_is_honoured() {
-        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("server.toml"),
+            "[default]\nrequire_reason = true\n",
+        )
+        .unwrap();
         std::fs::write(
             dir.path().join("server.toml.last-good"),
             "[default]\nrequire_reason = true\n",
         )
         .unwrap();
         let shared = SharedPolicy::load(&dir.path().join("server.yaml"), Some(dir.path())).unwrap();
-        assert_eq!(shared.source(), PolicySource::LastGood);
-        assert!(shared.current().for_op("file.read", None).require_reason);
-        // The YAML file appearing takes over.
-        let yaml = dir.path().join("server.yaml");
-        std::fs::write(&yaml, "default:\n  require_reason: false\n").unwrap();
-        assert!(shared.reload_if_changed(&yaml).unwrap());
+        assert_eq!(shared.source(), PolicySource::Defaults);
         assert!(!shared.current().for_op("file.read", None).require_reason);
-        // The TOML copy stays for a rollback to a pre-YAML image; the YAML
-        // copy is preferred.
-        assert!(dir.path().join("server.toml.last-good").is_file());
-        assert!(dir.path().join("server.yaml.last-good").is_file());
+    }
+
+    /// TOML text under the YAML name is a parse error, never the defaults.
+    #[test]
+    fn toml_text_is_refused_as_yaml() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("server.yaml");
+        std::fs::write(&path, "[ops.\"file.read\"]\nrequire_reason = true\n").unwrap();
+        assert!(matches!(
+            SharedPolicy::load(&path, None),
+            Err(PolicyError::Parse(_))
+        ));
     }
 }

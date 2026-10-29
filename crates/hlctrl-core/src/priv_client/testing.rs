@@ -554,7 +554,7 @@ pub struct RuntimeFixture {
 pub const LOCK_TMPFS: &str = "/dev/shm";
 
 impl RuntimeFixture {
-    /// Build a runtime from `policy_toml`, in which every `{root}` is
+    /// Build a runtime from `policy_yaml`, in which every `{root}` is
     /// replaced by the tempdir's path. `layout` runs first, with that path, to
     /// create the roots and their contents. `version` and `peer_uid` are
     /// supplied; the text must not set them.
@@ -566,13 +566,13 @@ impl RuntimeFixture {
     ///
     /// When [`LOCK_TMPFS`] cannot hold the lock directories: every op that
     /// locks would fail, and skipping would read as a pass.
-    pub fn new(layout: impl FnOnce(&std::path::Path), policy_toml: &str) -> Option<Self> {
+    pub fn new(layout: impl FnOnce(&std::path::Path), policy_yaml: &str) -> Option<Self> {
         use hlctrl_priv::compose::project::ComposeProjectResolver;
         use hlctrl_priv::exec::Programs;
         use hlctrl_priv::fsops::accounts::AccountDb;
         use hlctrl_priv::fsops::resolve::Roots;
         use hlctrl_priv::lock::{LockDirs, Locker};
-        use hlctrl_priv::policy::load::parse_policy_toml;
+        use hlctrl_priv::policy::load::parse_policy;
         use hlctrl_priv::proto::stream::Sha256Hex;
         use std::os::unix::fs::DirBuilderExt;
 
@@ -588,12 +588,12 @@ impl RuntimeFixture {
                 .unwrap();
         }
         layout(t);
-        let toml = format!(
-            "version = 1\npeer_uid = {}\n{}",
+        let yaml = format!(
+            "version: 1\npeer_uid: {}\n{}",
             policy_peer_uid(uid),
-            policy_toml.replace("{root}", &t.display().to_string())
+            policy_yaml.replace("{root}", &t.display().to_string())
         );
-        let policy = parse_policy_toml(&toml).expect("fixture policy is valid");
+        let policy = parse_policy(&yaml).expect("fixture policy is valid");
         let roots = match Roots::open(&policy) {
             Ok(r) => r,
             Err((name, e)) => {
@@ -609,7 +609,7 @@ impl RuntimeFixture {
         let programs = Arc::new(Programs::none(Platform::Debian));
         let rt = Arc::new(Runtime {
             policy,
-            digest: format!("sha256:{}", Sha256Hex::of(toml.as_bytes())),
+            digest: format!("sha256:{}", Sha256Hex::of(yaml.as_bytes())),
             roots,
             accounts: AccountDb::system(),
             projects: Box::new(ComposeProjectResolver::new(programs.clone())),
@@ -984,8 +984,8 @@ mod tests {
         assert_eq!(policy_peer_uid(0), ROOT_RUN_PEER_UID);
         assert_ne!(ROOT_RUN_PEER_UID, 0);
         // Production validation is unchanged: 0 is still refused.
-        let toml = "version = 1\npeer_uid = 0\n";
-        assert!(hlctrl_priv::policy::load::parse_policy_toml(toml).is_err());
+        let yaml = "version: 1\npeer_uid: 0\n";
+        assert!(hlctrl_priv::policy::load::parse_policy(yaml).is_err());
     }
 
     #[tokio::test]

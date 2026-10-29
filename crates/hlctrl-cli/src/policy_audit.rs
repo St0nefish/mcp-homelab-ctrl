@@ -782,8 +782,16 @@ pub fn build_draft(projects: &[ProjectAudit]) -> Draft {
 
 /// A YAML double-quoted scalar. Control characters never reach it (they make a
 /// path ungrantable); JSON's escapes are a subset of YAML's.
+///
+/// `&` and `*` are written as `\u0026` and `\u002A`: the policy loader refuses a
+/// word that begins with either (a YAML anchor or alias), strings included, and a
+/// path such as `/srv/Q &A` is a valid bind source. The escapes decode to the
+/// same characters.
 fn q(s: &str) -> String {
-    serde_json::to_string(s).expect("a string always serializes")
+    serde_json::to_string(s)
+        .expect("a string always serializes")
+        .replace('&', "\\u0026")
+        .replace('*', "\\u002A")
 }
 
 /// Text for a `#` comment. The policy loader refuses any word that begins with
@@ -1817,6 +1825,24 @@ mod tests {
         );
         assert_eq!(exceptions(a).docker_state, 1);
         assert!(render_summary(&outcomes[0]).contains("1 single-service grants (1 docker_state)"));
+    }
+
+    #[test]
+    fn a_path_with_an_ampersand_is_quoted_so_the_policy_loads() {
+        let doc = format!(
+            "version: 1\npeer_uid: 1000\nbind:\n  allow:\n    - {}\n",
+            q("/srv/Q &A")
+        );
+        assert!(
+            hlctrl_priv::yaml_guard::find_anchor_or_alias(&doc).is_none(),
+            "{doc}"
+        );
+        let policy = hlctrl_priv::policy::load::parse_policy(&doc).expect("the draft loads");
+        assert!(
+            format!("{:?}", policy.file().bind.allow).contains("/srv/Q &A"),
+            "{:?}",
+            policy.file().bind.allow
+        );
     }
 
     #[test]

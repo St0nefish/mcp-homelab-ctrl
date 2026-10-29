@@ -29,7 +29,7 @@ use crate::fsops::resolve::Roots;
 use crate::lock::{DatasetTopology, LockDirs, Locker};
 use crate::ops::{Runtime, RuntimePolicySource};
 use crate::path::DatasetName;
-use crate::policy::load::parse_policy_toml;
+use crate::policy::load::parse_policy;
 use crate::proto::ops::{Features, Platform};
 use crate::proto::wire::Request;
 use crate::server::{Dispatcher, NoLog, Server, StaticHost, peer_cred};
@@ -170,25 +170,23 @@ impl Fx {
         crate::exec::testing::write_script(&bin, &script);
 
         let td = t.display();
-        let toml = format!(
+        let yaml = format!(
             r#"
-version = 1
-peer_uid = {uid}
-
-[roots.apps]
-path = "{td}/apps"
-projects = true
-
-[roots.data]
-path = "{td}/data"
-
-[fs]
-allow_paths = ["{td}/apps/**", "{td}/data/**"]
-allow_datasets = ["tank/apps", "tank/data"]
-block_datasets = ["tank/data/blocked"]
+version: 1
+peer_uid: {uid}
+roots:
+  apps:
+    path: "{td}/apps"
+    projects: true
+  data:
+    path: "{td}/data"
+fs:
+  allow_paths: ["{td}/apps/**", "{td}/data/**"]
+  allow_datasets: ["tank/apps", "tank/data"]
+  block_datasets: ["tank/data/blocked"]
 "#
         );
-        let policy = parse_policy_toml(&toml).expect("fixture policy is valid");
+        let policy = parse_policy(&yaml).expect("fixture policy is valid");
         let roots = match Roots::open(&policy) {
             Ok(r) => r,
             Err((name, e)) => {

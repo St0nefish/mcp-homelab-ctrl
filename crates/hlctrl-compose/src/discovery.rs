@@ -364,7 +364,7 @@ mod tests {
                 std::fs::write(t.join("apps/web/compose.yaml"), YAML).unwrap();
                 std::fs::write(t.join("apps/web/other.yaml"), "x: 1\n").unwrap();
             },
-            "[roots.apps]\npath = \"{root}/apps\"\nprojects = true\n\n[fs]\nallow_paths = [\"{root}/apps/**\"]\n",
+            "roots:\n  apps:\n    path: \"{root}/apps\"\n    projects: true\nfs:\n  allow_paths:\n    - \"{root}/apps/**\"\n",
         )
     }
 

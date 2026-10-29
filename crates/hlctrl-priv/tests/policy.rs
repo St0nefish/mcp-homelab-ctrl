@@ -16,8 +16,7 @@ use std::path::{Path, PathBuf};
 use hlctrl_priv::fsops::accounts::AccountDb;
 use hlctrl_priv::lock::LockDirs;
 use hlctrl_priv::policy::load::{
-    DirProblem, LoadConfig, LoadError, PolicyFormat, load, parse_policy, parse_policy_toml,
-    policy_ancestors, policy_candidates,
+    DirProblem, LoadConfig, LoadError, load, parse_policy, policy_ancestors, require_yaml_path,
 };
 use hlctrl_priv::policy::{FORBIDDEN_ROOTS, PolicyError};
 use hlctrl_priv::server::{PolicyLoadError, PolicySource, peer_cred};
@@ -42,7 +41,7 @@ struct Fx {
 }
 
 impl Fx {
-    /// `etc/hlctrl/policy.toml` (0600) under `etc/` (0755), a root at
+    /// `etc/hlctrl/policy.yaml` (0600) under `etc/` (0755), a root at
     /// `srv/`, lock dirs at `run/{locks,holders}` (0700), passwd/group
     /// fixtures with uid 1000 and the test's own uid, and
     /// `protected_hardlinks` reading `1`.
@@ -69,7 +68,7 @@ impl Fx {
         std::fs::write(t.join("group"), "root:x:0:\n").unwrap();
         let fx = Fx {
             cfg: LoadConfig {
-                policy_path: t.join("etc/hlctrl/policy.toml").to_str().unwrap().into(),
+                policy_path: t.join("etc/hlctrl/policy.yaml").to_str().unwrap().into(),
                 expected_owner: uid,
                 policy_dirs: vec![
                     t.join("etc/hlctrl").to_str().unwrap().into(),
@@ -94,14 +93,14 @@ impl Fx {
 
     fn good_policy(&self) -> String {
         format!(
-            "version = 1\npeer_uid = 1000\n\n[roots.srv]\npath = \"{}\"\nprojects = true\n\n[fs]\nallow_paths = [\"{}/**\"]\n",
+            "version: 1\npeer_uid: 1000\nroots:\n  srv:\n    path: \"{}\"\n    projects: true\nfs:\n  allow_paths:\n    - \"{}/**\"\n",
             self.path("srv").display(),
             self.path("srv").display(),
         )
     }
 
     fn write_policy(&self, text: &str) {
-        let p = self.path("etc/hlctrl/policy.toml");
+        let p = self.path("etc/hlctrl/policy.yaml");
         std::fs::write(&p, text).unwrap();
         chmod(&p, 0o600);
     }
@@ -143,7 +142,7 @@ fn a_valid_layout_loads_with_the_file_digest_and_open_roots() {
     assert_eq!(loaded.peer_policy().peer_uid, 1000);
     assert_eq!(loaded.peer_policy().digest, expected);
     // A 0640 policy file is fine: only group/other write bits are refused.
-    chmod(&fx.path("etc/hlctrl/policy.toml"), 0o640);
+    chmod(&fx.path("etc/hlctrl/policy.yaml"), 0o640);
     assert!(fx.load().is_ok());
 }
 
@@ -175,12 +174,12 @@ fn an_unset_policy_path_variable_keeps_the_production_layout() {
 #[test]
 fn a_policy_path_override_guards_every_ancestor_up_to_the_root() {
     let p = LoadConfig::from_env_value(Some(OsStr::new(
-        "/var/lib/hlctrl-config/nodes/charlie/policy.toml",
+        "/var/lib/hlctrl-config/nodes/charlie/policy.yaml",
     )))
     .unwrap();
     assert_eq!(
         p.policy_path,
-        "/var/lib/hlctrl-config/nodes/charlie/policy.toml"
+        "/var/lib/hlctrl-config/nodes/charlie/policy.yaml"
     );
     assert_eq!(
         p.policy_dirs,
@@ -199,21 +198,21 @@ fn a_policy_path_override_guards_every_ancestor_up_to_the_root() {
         ..LoadConfig::production()
     };
     assert_eq!(p, rest, "only the path and its directories move");
-    assert_eq!(policy_ancestors("/policy.toml").unwrap(), ["/"]);
+    assert_eq!(policy_ancestors("/policy.yaml").unwrap(), ["/"]);
 }
 
 #[test]
 fn a_policy_path_override_must_be_absolute_and_normalized() {
     for bad in [
         "",
-        "policy.toml",
-        "etc/hlctrl/policy.toml",
-        "./policy.toml",
+        "policy.yaml",
+        "etc/hlctrl/policy.yaml",
+        "./policy.yaml",
         "/",
         "/etc/hlctrl/",
-        "/etc//hlctrl/policy.toml",
-        "/etc/./hlctrl/policy.toml",
-        "/etc/../etc/hlctrl/policy.toml",
+        "/etc//hlctrl/policy.yaml",
+        "/etc/./hlctrl/policy.yaml",
+        "/etc/../etc/hlctrl/policy.yaml",
     ] {
         assert!(
             matches!(
@@ -223,7 +222,7 @@ fn a_policy_path_override_must_be_absolute_and_normalized() {
             "{bad:?}"
         );
     }
-    let not_utf8 = OsStr::from_bytes(b"/etc/\xff/policy.toml");
+    let not_utf8 = OsStr::from_bytes(b"/etc/\xff/policy.yaml");
     assert!(matches!(
         LoadConfig::from_env_value(Some(not_utf8)),
         Err(LoadError::PolicyPath { .. })
@@ -231,7 +230,7 @@ fn a_policy_path_override_must_be_absolute_and_normalized() {
 }
 
 impl Fx {
-    /// The fixture's policy moved to `var/lib/state/config/nodes/n/policy.toml`
+    /// The fixture's policy moved to `var/lib/state/config/nodes/n/policy.yaml`
     /// with [`LoadConfig::with_policy_path`]: every ancestor is guarded,
     /// including those above the tempdir.
     fn moved(&self) -> LoadConfig {
@@ -241,7 +240,7 @@ impl Fx {
             .mode(0o755)
             .create(&dir)
             .unwrap();
-        let file = dir.join("policy.toml");
+        let file = dir.join("policy.yaml");
         std::fs::write(&file, self.good_policy()).unwrap();
         chmod(&file, 0o644);
         self.cfg
@@ -276,7 +275,7 @@ fn an_overridden_policy_path_is_read_and_its_ancestors_checked() {
         "{e}"
     );
     // The file read is the moved one: the default location is gone.
-    std::fs::remove_file(fx.path("etc/hlctrl/policy.toml")).unwrap();
+    std::fs::remove_file(fx.path("etc/hlctrl/policy.yaml")).unwrap();
     if !on_tmpfs(&fx) {
         return;
     }
@@ -307,10 +306,10 @@ fn a_root_containing_the_policy_file_is_refused() {
     let cfg = fx.inside_tempdir(fx.moved());
     let var = fx.path("var");
     let text = format!(
-        "version = 1\npeer_uid = 1000\n\n[roots.var]\npath = \"{}\"\n",
+        "version: 1\npeer_uid: 1000\nroots:\n  var:\n    path: \"{}\"\n",
         var.display()
     );
-    let file = fx.path("var/lib/state/config/nodes/n/policy.toml");
+    let file = fx.path("var/lib/state/config/nodes/n/policy.yaml");
     std::fs::write(&file, text).unwrap();
     let e = load(&cfg).unwrap_err();
     assert!(
@@ -332,7 +331,7 @@ fn a_root_containing_the_policy_file_is_refused() {
 #[test]
 fn policy_file_must_be_a_regular_owned_unwritable_file() {
     let Some(fx) = Fx::new() else { return };
-    let p = fx.path("etc/hlctrl/policy.toml");
+    let p = fx.path("etc/hlctrl/policy.yaml");
 
     chmod(&p, 0o620);
     assert!(matches!(
@@ -348,8 +347,8 @@ fn policy_file_must_be_a_regular_owned_unwritable_file() {
 
     std::fs::remove_file(&p).unwrap();
     assert!(matches!(fx.load(), Err(LoadError::PolicyFile { .. })));
-    std::fs::write(fx.path("real.toml"), fx.good_policy()).unwrap();
-    std::os::unix::fs::symlink(fx.path("real.toml"), &p).unwrap();
+    std::fs::write(fx.path("real.yaml"), fx.good_policy()).unwrap();
+    std::os::unix::fs::symlink(fx.path("real.yaml"), &p).unwrap();
     let e = fx.load().unwrap_err();
     assert!(
         matches!(
@@ -514,50 +513,44 @@ fn the_policy_text_is_validated_after_the_filesystem_checks() {
     if !on_tmpfs(&fx) {
         return;
     }
-    fx.write_policy("version = 1\npeer_uid = 1000\nextra = 1\n");
+    fx.write_policy("version: 1\npeer_uid: 1000\nextra: 1\n");
     assert!(matches!(fx.load(), Err(LoadError::Parse { .. })));
-    fx.write_policy("version = 1\npeer_uid = [\n");
+    fx.write_policy("version: 1\npeer_uid: [\n");
     assert!(matches!(fx.load(), Err(LoadError::Parse { .. })));
-    fx.write_policy(
-        b"version = 1\npeer_uid = 1000 # \xff\n"
-            .escape_ascii()
-            .to_string()
-            .as_str(),
-    );
-    // (escape_ascii made it valid UTF-8; write the raw bytes instead)
+    // Bytes that are not UTF-8 are refused before they are parsed.
     std::fs::write(
-        fx.path("etc/hlctrl/policy.toml"),
-        b"version = 1\npeer_uid = 1000 # \xff\n",
+        fx.path("etc/hlctrl/policy.yaml"),
+        b"version: 1\npeer_uid: 1000 # \xff\n",
     )
     .unwrap();
     assert!(matches!(fx.load(), Err(LoadError::Parse { .. })));
 
-    fx.write_policy("version = 2\npeer_uid = 1000\n");
+    fx.write_policy("version: 2\npeer_uid: 1000\n");
     assert!(matches!(
         fx.load(),
         Err(LoadError::Policy {
             source: PolicyError::Version { found: 2 }
         })
     ));
-    fx.write_policy("version = 1\npeer_uid = 0\n");
+    fx.write_policy("version: 1\npeer_uid: 0\n");
     assert!(matches!(
         fx.load(),
         Err(LoadError::Policy {
             source: PolicyError::PeerUidZero
         })
     ));
-    fx.write_policy("version = 1\npeer_uid = 4242\n");
+    fx.write_policy("version: 1\npeer_uid: 4242\n");
     assert!(matches!(
         fx.load(),
         Err(LoadError::PeerUidUnknown { uid: 4242 })
     ));
-    fx.write_policy(&format!("version = 1\npeer_uid = {}\n", own_uid()));
+    fx.write_policy(&format!("version: 1\npeer_uid: {}\n", own_uid()));
     assert!(
         fx.load().is_ok(),
         "an existing peer_uid with no roots loads"
     );
 
-    fx.write_policy("version = 1\npeer_uid = 1000\n[roots.etc]\npath = \"/etc/hlctrl\"\n");
+    fx.write_policy("version: 1\npeer_uid: 1000\nroots:\n  etc:\n    path: /etc/hlctrl\n");
     assert!(matches!(
         fx.load(),
         Err(LoadError::Policy {
@@ -574,7 +567,7 @@ fn every_root_must_open_as_a_directory_without_symlinks() {
     }
     let policy = |path: &Path| {
         format!(
-            "version = 1\npeer_uid = 1000\n[roots.r]\npath = \"{}\"\n",
+            "version: 1\npeer_uid: 1000\nroots:\n  r:\n    path: \"{}\"\n",
             path.display()
         )
     };
@@ -626,7 +619,7 @@ fn every_root_must_open_as_a_directory_without_symlinks() {
 #[test]
 fn a_failed_load_refuses_every_connection_with_its_cause() {
     let Some(fx) = Fx::new() else { return };
-    fx.write_policy("version = 7\npeer_uid = 1000\n");
+    fx.write_policy("version: 7\npeer_uid: 1000\n");
     let e = fx.load().unwrap_err();
     let src = hlctrl_priv::policy::load::FailedPolicySource(e.clone());
     match src.load() {
@@ -658,14 +651,14 @@ proptest! {
             path.push('/');
             path.push_str(c);
         }
-        let toml = format!("version = 1\npeer_uid = 1000\n[roots.r]\npath = \"{path}\"\n");
+        let yaml = format!("version: 1\npeer_uid: 1000\nroots:\n  r:\n    path: \"{path}\"\n");
         prop_assert!(matches!(
-            parse_policy_toml(&toml),
+            parse_policy(&yaml),
             Err(LoadError::Policy { source: PolicyError::RootForbidden { .. } })
         ), "{path}");
-        let toml = "version = 1\npeer_uid = 1000\n[roots.r]\npath = \"/\"\n";
+        let yaml = "version: 1\npeer_uid: 1000\nroots:\n  r:\n    path: /\n";
         prop_assert!(matches!(
-            parse_policy_toml(toml),
+            parse_policy(yaml),
             Err(LoadError::Policy { source: PolicyError::RootForbidden { .. } })
         ), "/ is refused");
     }
@@ -676,25 +669,25 @@ proptest! {
         a in component(),
         b in component(),
     ) {
-        let toml = format!(
-            "version = 1\npeer_uid = 1000\n[roots.x]\npath = \"/srv/{a}\"\n[roots.y]\npath = \"/srv/{a}/{b}\"\n"
+        let yaml = format!(
+            "version: 1\npeer_uid: 1000\nroots:\n  x:\n    path: \"/srv/{a}\"\n  y:\n    path: \"/srv/{a}/{b}\"\n"
         );
         prop_assert!(matches!(
-            parse_policy_toml(&toml),
+            parse_policy(&yaml),
             Err(LoadError::Policy { source: PolicyError::RootsOverlap { .. } })
-        ), "{toml}");
-        let toml = format!(
-            "version = 1\npeer_uid = 1000\n[roots.x]\npath = \"/srv/{a}\"\n[roots.y]\npath = \"/srv/{a}\"\n"
+        ), "{yaml}");
+        let yaml = format!(
+            "version: 1\npeer_uid: 1000\nroots:\n  x:\n    path: \"/srv/{a}\"\n  y:\n    path: \"/srv/{a}\"\n"
         );
         prop_assert!(matches!(
-            parse_policy_toml(&toml),
+            parse_policy(&yaml),
             Err(LoadError::Policy { source: PolicyError::RootsOverlap { .. } })
-        ), "{toml}");
+        ), "{yaml}");
         // Siblings are fine.
-        let toml = format!(
-            "version = 1\npeer_uid = 1000\n[roots.x]\npath = \"/srv/{a}\"\n[roots.y]\npath = \"/srv/{a}-sibling\"\n"
+        let yaml = format!(
+            "version: 1\npeer_uid: 1000\nroots:\n  x:\n    path: \"/srv/{a}\"\n  y:\n    path: \"/srv/{a}-sibling\"\n"
         );
-        prop_assert!(parse_policy_toml(&toml).is_ok(), "{toml}");
+        prop_assert!(parse_policy(&yaml).is_ok(), "{yaml}");
     }
 
     /// An allow rule outside every root is refused; one under a root is not.
@@ -703,46 +696,39 @@ proptest! {
         a in component(),
         b in component(),
     ) {
-        let toml = format!(
-            "version = 1\npeer_uid = 1000\n[roots.x]\npath = \"/srv/{a}\"\n[fs]\nallow_paths = [\"/srv/{a}/{b}/**\"]\n"
+        let yaml = format!(
+            "version: 1\npeer_uid: 1000\nroots:\n  x:\n    path: \"/srv/{a}\"\nfs:\n  allow_paths: [\"/srv/{a}/{b}/**\"]\n"
         );
-        prop_assert!(parse_policy_toml(&toml).is_ok(), "{toml}");
-        let toml = format!(
-            "version = 1\npeer_uid = 1000\n[roots.x]\npath = \"/srv/{a}\"\n[fs]\nallow_paths = [\"/opt/{b}/**\"]\n"
+        prop_assert!(parse_policy(&yaml).is_ok(), "{yaml}");
+        let yaml = format!(
+            "version: 1\npeer_uid: 1000\nroots:\n  x:\n    path: \"/srv/{a}\"\nfs:\n  allow_paths: [\"/opt/{b}/**\"]\n"
         );
         prop_assert!(matches!(
-            parse_policy_toml(&toml),
+            parse_policy(&yaml),
             Err(LoadError::Policy { source: PolicyError::AllowPathOutsideRoots { .. } })
-        ), "{toml}");
+        ), "{yaml}");
     }
 
-    /// Unknown keys anywhere are a parse error, never ignored.
+    /// Unknown keys in the `fs` and `bind` sections are a parse error, never
+    /// ignored (the top level and `roots` are `unknown_yaml_fields_are_refused`).
     #[test]
-    fn unknown_fields_are_refused(key in "[a-z_]{1,10}") {
-        prop_assume!(!["version", "peer_uid", "exec_into_privileged", "roots", "fs", "bind"].contains(&key.as_str()));
-        let toml = format!("version = 1\npeer_uid = 1000\n{key} = 1\n");
-        prop_assert!(matches!(parse_policy_toml(&toml), Err(LoadError::Parse { .. })), "{toml}");
-        prop_assume!(!["path", "projects"].contains(&key.as_str()));
-        let toml = format!("version = 1\npeer_uid = 1000\n[roots.r]\npath = \"/srv/x\"\n{key} = 1\n");
-        prop_assert!(matches!(parse_policy_toml(&toml), Err(LoadError::Parse { .. })), "{toml}");
+    fn unknown_section_fields_are_refused(key in "[a-z_]{1,14}") {
+        prop_assume!(!["allow_paths", "block_paths", "allow_datasets", "block_datasets", "redact"].contains(&key.as_str()));
+        let yaml = format!("version: 1\npeer_uid: 1000\nfs:\n  {key}: 1\n");
+        prop_assert!(matches!(parse_policy(&yaml), Err(LoadError::Parse { .. })), "{yaml}");
+        prop_assume!(!["allow", "global_profiles", "profiles", "grants", "classes", "write_proxies"].contains(&key.as_str()));
+        let yaml = format!("version: 1\npeer_uid: 1000\nbind:\n  {key}: 1\n");
+        prop_assert!(matches!(parse_policy(&yaml), Err(LoadError::Parse { .. })), "{yaml}");
     }
 }
 
 // ---------------------------------------------------------------------------
-// The file format: YAML, with TOML read when no .yaml exists
+// The file format: YAML only, read from the configured path as given
 // ---------------------------------------------------------------------------
 
 impl Fx {
-    fn good_yaml(&self) -> String {
-        format!(
-            "version: 1\npeer_uid: 1000\nroots:\n  srv:\n    path: \"{}\"\n    projects: true\nfs:\n  allow_paths:\n    - \"{}/**\"\n",
-            self.path("srv").display(),
-            self.path("srv").display(),
-        )
-    }
-
-    fn write_yaml(&self, text: &str) {
-        let p = self.path("etc/hlctrl/policy.yaml");
+    fn write_named(&self, rel: &str, text: &str) {
+        let p = self.path(rel);
         let _ = std::fs::remove_file(&p);
         std::fs::write(&p, text).unwrap();
         chmod(&p, 0o600);
@@ -757,54 +743,81 @@ fn sha(text: &str) -> String {
 }
 
 #[test]
-fn a_policy_yaml_beside_policy_toml_is_the_one_loaded() {
+fn only_the_configured_yaml_file_is_loaded() {
     let Some(fx) = Fx::new() else { return };
     if !on_tmpfs(&fx) {
         return;
     }
-    let toml_path = fx.path("etc/hlctrl/policy.toml");
     let yaml_path = fx.path("etc/hlctrl/policy.yaml");
-    // Only the TOML file: loaded through the .toml name and the .yaml one.
-    let mut by_yaml = fx.cfg.clone();
-    by_yaml.policy_path = yaml_path.to_str().unwrap().into();
-    for cfg in [&fx.cfg, &by_yaml] {
-        let l = load(cfg).unwrap();
-        assert_eq!(l.path, toml_path.to_str().unwrap());
-        assert_eq!(l.digest, sha(&fx.good_policy()));
-    }
-    // A YAML file beside it wins; the TOML file is not read at all.
-    fx.write_yaml(&fx.good_yaml());
-    fx.write_policy("not toml [");
-    for cfg in [&fx.cfg, &by_yaml] {
-        let l = load(cfg).unwrap();
-        assert_eq!(l.path, yaml_path.to_str().unwrap());
-        assert_eq!(l.digest, sha(&fx.good_yaml()));
-    }
-    // A YAML file that exists and fails is refused, never passed over for
-    // the TOML one.
-    fx.write_policy(&fx.good_policy());
-    fx.write_yaml("version: 1\npeer_uid: 1000\nextra: 1\n");
-    assert!(matches!(
-        fx.load(),
-        Err(LoadError::Parse {
-            format: PolicyFormat::Yaml,
-            ..
-        })
-    ));
+    let toml_path = fx.path("etc/hlctrl/policy.toml");
+    let l = load(&fx.cfg).unwrap();
+    assert_eq!(l.path, yaml_path.to_str().unwrap());
+    assert_eq!(l.digest, sha(&fx.good_policy()));
+    // A policy.toml beside it is never read, whatever it holds.
+    fx.write_named("etc/hlctrl/policy.toml", "not a policy [");
+    let l = load(&fx.cfg).unwrap();
+    assert_eq!(l.path, yaml_path.to_str().unwrap());
+    // Nor in place of a missing policy.yaml: the error names the .yaml file.
+    fx.write_named("etc/hlctrl/policy.toml", &fx.good_policy());
+    std::fs::remove_file(&yaml_path).unwrap();
+    let e = fx.load().unwrap_err();
+    assert!(
+        matches!(
+            &e,
+            LoadError::PolicyFile {
+                path,
+                source: hlctrl_priv::fsops::FsOpError::NotFound { .. }
+            } if path == yaml_path.to_str().unwrap()
+        ),
+        "{e}"
+    );
+    // A YAML file that exists and fails is refused.
+    fx.write_policy("version: 1\npeer_uid: 1000\nextra: 1\n");
+    assert!(matches!(fx.load(), Err(LoadError::Parse { .. })));
+    // A symlink at the configured path is refused, even to a good file.
     std::fs::remove_file(&yaml_path).unwrap();
     std::os::unix::fs::symlink(&toml_path, &yaml_path).unwrap();
     let e = fx.load().unwrap_err();
     assert!(
-        matches!(&e, LoadError::PolicyFile { path, .. } if path == yaml_path.to_str().unwrap()),
+        matches!(
+            &e,
+            LoadError::PolicyFile {
+                path,
+                source: hlctrl_priv::fsops::FsOpError::Symlink
+            } if path == yaml_path.to_str().unwrap()
+        ),
         "{e}"
     );
-    // Neither file: the error names the .yaml one.
-    std::fs::remove_file(&yaml_path).unwrap();
-    std::fs::remove_file(&toml_path).unwrap();
-    let e = fx.load().unwrap_err();
-    assert!(
-        matches!(&e, LoadError::PolicyFile { path, .. } if path == yaml_path.to_str().unwrap()),
-        "{e}"
+}
+
+#[test]
+fn a_toml_policy_path_is_refused_at_load() {
+    let Some(fx) = Fx::new() else { return };
+    // The .toml file exists and holds a valid policy; its name alone refuses
+    // it, before it is opened.
+    fx.write_named("etc/hlctrl/policy.toml", &fx.good_policy());
+    let toml_path = fx.path("etc/hlctrl/policy.toml");
+    let mut cfg = fx.cfg.clone();
+    cfg.policy_path = toml_path.to_str().unwrap().into();
+    let e = load(&cfg).unwrap_err();
+    assert_eq!(
+        e,
+        LoadError::NotYaml {
+            path: toml_path.to_str().unwrap().into()
+        }
+    );
+    assert_eq!(
+        e.to_string(),
+        format!(
+            "node policies are YAML: {} must end in .yaml or .yml",
+            toml_path.display()
+        )
+    );
+    // HLCTRL_POLICY_PATH naming a .toml file is refused the same way.
+    let e = LoadConfig::from_env_value(Some(OsStr::new("/etc/hlctrl/policy.toml"))).unwrap_err();
+    assert_eq!(
+        e.to_string(),
+        "node policies are YAML: /etc/hlctrl/policy.toml must end in .yaml or .yml"
     );
 }
 
@@ -814,7 +827,7 @@ fn a_yaml_anchor_or_alias_fails_the_load_with_its_position() {
     if !on_tmpfs(&fx) {
         return;
     }
-    fx.write_yaml(&format!("{}x: *srv\n", fx.good_yaml()));
+    fx.write_policy(&format!("{}x: *srv\n", fx.good_policy()));
     let e = fx.load().unwrap_err();
     assert!(
         matches!(e, LoadError::Anchor { at } if at.line == 10 && at.mark == '*'),
@@ -824,74 +837,42 @@ fn a_yaml_anchor_or_alias_fails_the_load_with_its_position() {
 }
 
 #[test]
-fn policy_candidates_pair_only_the_policy_names() {
-    for configured in ["/etc/hlctrl/policy.yaml", "/etc/hlctrl/policy.toml"] {
-        assert_eq!(
-            policy_candidates(configured).unwrap(),
-            ["/etc/hlctrl/policy.yaml", "/etc/hlctrl/policy.toml"]
-        );
+fn only_yaml_file_names_are_policy_paths() {
+    for good in [
+        "/etc/hlctrl/policy.yaml",
+        "/n/node.yml",
+        "/n/policy.yml",
+        "/n/a.b.yaml",
+    ] {
+        assert_eq!(require_yaml_path(good), Ok(()), "{good}");
     }
-    assert_eq!(policy_candidates("/n/node.yml").unwrap(), ["/n/node.yml"]);
-    assert_eq!(
-        policy_candidates("/n/policy.yml").unwrap(),
-        ["/n/policy.yml"]
-    );
-    assert_eq!(policy_candidates("/n/a.toml").unwrap(), ["/n/a.toml"]);
-    for bad in ["/n/policy", "/n/policy.json", "/n/.yaml", "/n/policy.YAML"] {
-        assert!(
-            matches!(policy_candidates(bad), Err(LoadError::PolicyPath { .. })),
+    for bad in [
+        "/etc/hlctrl/policy.toml",
+        "/n/a.toml",
+        "/n/policy",
+        "/n/policy.json",
+        "/n/.yaml",
+        "/n/policy.YAML",
+        "/n/policy.yaml.toml",
+        "/n/policy.yaml/",
+    ] {
+        assert_eq!(
+            require_yaml_path(bad),
+            Err(LoadError::NotYaml { path: bad.into() }),
             "{bad}"
         );
     }
-    assert_eq!(
-        PolicyFormat::of_path("/a/b.yaml").unwrap(),
-        PolicyFormat::Yaml
-    );
-    assert_eq!(
-        PolicyFormat::of_path("/a/b.toml").unwrap(),
-        PolicyFormat::Toml
-    );
-    // HLCTRL_POLICY_PATH must name a policy format.
+    // HLCTRL_POLICY_PATH must name a YAML file.
     assert!(matches!(
         LoadConfig::from_env_value(Some(OsStr::new("/etc/hlctrl/policy.json"))),
-        Err(LoadError::PolicyPath { .. })
+        Err(LoadError::NotYaml { .. })
     ));
     assert!(LoadConfig::from_env_value(Some(OsStr::new("/etc/hlctrl/policy.yaml"))).is_ok());
 }
 
-/// The same policy in both formats is the same policy.
+/// Every section of the schema is read from YAML.
 #[test]
-fn yaml_and_toml_spell_the_same_policy() {
-    let toml = r#"
-version = 1
-peer_uid = 1000
-exec_into_privileged = false
-
-[roots.srv]
-path = "/srv"
-projects = true
-
-[roots.data]
-path = "/data"
-
-[fs]
-allow_paths = ["/srv/**", "/data/**"]
-block_paths = ["/srv/**/secrets/**"]
-allow_datasets = ["tank/srv"]
-block_datasets = ["tank/srv/keep"]
-
-[bind]
-classes = ["gpu"]
-allow = ["/data/media"]
-
-[bind.profiles.backup-src]
-sources = ["/srv", "/data"]
-read_only = true
-contains_secrets = true
-
-[bind.grants]
-"backup/restic" = ["backup-src"]
-"#;
+fn a_policy_using_every_section_parses() {
     let yaml = r#"
 version: 1
 peer_uid: 1000
@@ -919,15 +900,20 @@ bind:
   grants:
     backup/restic: [backup-src]
 "#;
-    let t = parse_policy_toml(toml).unwrap();
     let y = parse_policy(yaml).unwrap();
-    assert_eq!(t.file(), y.file());
+    assert_eq!(y.peer_uid(), 1000);
+    let file = y.file();
+    assert_eq!(file.roots.len(), 2);
+    assert_eq!(file.fs.block_paths, ["/srv/**/secrets/**"]);
+    assert_eq!(file.fs.block_datasets, ["tank/srv/keep"]);
+    assert_eq!(file.bind.classes, ["gpu"]);
+    assert_eq!(file.bind.profiles.len(), 1);
+    assert_eq!(file.bind.grants.len(), 1);
 }
 
-/// The repository's YAML policies parse, and say the same in TOML: each is
-/// written back as TOML and read again.
+/// The repository's YAML policies parse.
 #[test]
-fn the_repository_yaml_policies_parse_and_round_trip_through_toml() {
+fn the_repository_yaml_policies_parse() {
     for (name, text) in [
         (
             "packaging/policy.example.yaml",
@@ -938,10 +924,7 @@ fn the_repository_yaml_policies_parse_and_round_trip_through_toml() {
             include_str!("../../../integration/helper/policy.yaml"),
         ),
     ] {
-        let y = parse_policy(text).unwrap_or_else(|e| panic!("{name}: {e}"));
-        let as_toml = toml::to_string(y.file()).unwrap();
-        let t = parse_policy_toml(&as_toml).unwrap_or_else(|e| panic!("{name}: {e}\n{as_toml}"));
-        assert_eq!(y.file(), t.file(), "{name}");
+        parse_policy(text).unwrap_or_else(|e| panic!("{name}: {e}"));
     }
 }
 
@@ -962,13 +945,7 @@ fn yaml_that_is_not_one_policy_mapping_is_refused() {
         "",
     ] {
         assert!(
-            matches!(
-                parse_policy(bad),
-                Err(LoadError::Parse {
-                    format: PolicyFormat::Yaml,
-                    ..
-                })
-            ),
+            matches!(parse_policy(bad), Err(LoadError::Parse { .. })),
             "{bad:?}: {:?}",
             parse_policy(bad).map(|_| ())
         );
@@ -988,9 +965,9 @@ proptest! {
     fn unknown_yaml_fields_are_refused(key in "[a-z_]{1,10}") {
         prop_assume!(!["version", "peer_uid", "exec_into_privileged", "roots", "fs", "bind"].contains(&key.as_str()));
         let yaml = format!("version: 1\npeer_uid: 1000\n{key}: 1\n");
-        prop_assert!(matches!(parse_policy(&yaml), Err(LoadError::Parse { format: PolicyFormat::Yaml, .. })), "{yaml}");
+        prop_assert!(matches!(parse_policy(&yaml), Err(LoadError::Parse { .. })), "{yaml}");
         prop_assume!(!["path", "projects"].contains(&key.as_str()));
         let yaml = format!("version: 1\npeer_uid: 1000\nroots:\n  r:\n    path: /srv/x\n    {key}: 1\n");
-        prop_assert!(matches!(parse_policy(&yaml), Err(LoadError::Parse { format: PolicyFormat::Yaml, .. })), "{yaml}");
+        prop_assert!(matches!(parse_policy(&yaml), Err(LoadError::Parse { .. })), "{yaml}");
     }
 }

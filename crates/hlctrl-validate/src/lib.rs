@@ -1,0 +1,230 @@
+//! Format checks run against candidate content before the file tools write it.
+//!
+//! The checks are syntax only and decided from the file's name. Validation
+//! happens on the candidate, not on the file: a failure leaves the file
+//! untouched. Compose files additionally face `docker compose config` on the
+//! node (in `hlctrl-core`), which catches what a YAML parse cannot.
+//!
+//! This is the one crate that depends on a TOML parser; `.toml` files written
+//! through the file tools are syntax-checked here and nowhere else in the
+//! workspace is TOML parsed.
+
+/// What kind of content a path holds, decided from its name alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContentKind {
+    Yaml,
+    Json,
+    Toml,
+    Env,
+    /// A Docker Compose file specifically: a [`Yaml`][Self::Yaml] superset
+    /// that additionally faces `docker compose config` on the node.
+    Compose,
+    /// Anything else. [`validate`] always accepts it: this layer has no
+    /// opinion on a format it does not recognise.
+    Unknown,
+}
+
+/// A candidate that failed its syntax check, with the parser's own message.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{message}")]
+pub struct ValidationError {
+    pub message: String,
+}
+
+impl ValidationError {
+    fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+        }
+    }
+}
+
+/// The compose file names Docker Compose itself looks for, checked
+/// case-sensitively against the final path component.
+const COMPOSE_FILE_NAMES: &[&str] = &[
+    "compose.yaml",
+    "compose.yml",
+    "docker-compose.yaml",
+    "docker-compose.yml",
+];
+
+/// Decide a path's [`ContentKind`] from its name.
+///
+/// Compose file names win over the general `.yaml`/`.yml` mapping, checked
+/// first, since every compose file is also valid YAML but needs the extra
+/// remote check. Matching is on the final path component: `.env`, `.env.local`,
+/// `prod.env` (a name that is `.env`, starts with `.env.` or ends with `.env`) count as
+/// [`ContentKind::Env`].
+#[must_use]
+pub fn kind_for(path: &str) -> ContentKind {
+    let name = path.rsplit('/').next().unwrap_or(path);
+
+    if COMPOSE_FILE_NAMES.contains(&name) {
+        return ContentKind::Compose;
+    }
+    if name.ends_with(".yaml") || name.ends_with(".yml") {
+        return ContentKind::Yaml;
+    }
+    if name.ends_with(".json") {
+        return ContentKind::Json;
+    }
+    if name.ends_with(".toml") {
+        return ContentKind::Toml;
+    }
+    if name == ".env" || name.starts_with(".env.") || name.ends_with(".env") {
+        return ContentKind::Env;
+    }
+    ContentKind::Unknown
+}
+
+/// Parse `content` as `kind` and report a parse failure as a
+/// [`ValidationError`], with the parser's own message preserved.
+///
+/// [`ContentKind::Unknown`] always succeeds: this layer has no format opinion
+/// once the name doesn't match anything it recognises. [`ContentKind::Compose`]
+/// is checked as YAML here.
+///
+/// # Errors
+///
+/// [`ValidationError`] when `content` does not parse as `kind`.
+pub fn validate(kind: ContentKind, content: &str) -> Result<(), ValidationError> {
+    match kind {
+        ContentKind::Yaml | ContentKind::Compose => {
+            serde_yaml_ng::from_str::<serde_yaml_ng::Value>(content)
+                .map_err(|e| ValidationError::new(e.to_string()))?;
+        }
+        ContentKind::Json => {
+            serde_json::from_str::<serde_json::Value>(content)
+                .map_err(|e| ValidationError::new(e.to_string()))?;
+        }
+        ContentKind::Toml => {
+            toml::from_str::<toml::Value>(content)
+                .map_err(|e| ValidationError::new(e.to_string()))?;
+        }
+        ContentKind::Env => validate_env(content)?,
+        ContentKind::Unknown => {}
+    }
+    Ok(())
+}
+
+/// `.env` syntax rules enforced here (deliberately permissive beyond this):
+///
+/// - A blank or whitespace-only line is allowed anywhere.
+/// - A line whose first non-whitespace character is `#` is a comment.
+/// - Every other line must be `KEY=VALUE`: `KEY` is non-empty and contains no
+///   `=`; `VALUE` is everything after the first `=`, taken verbatim:
+///   whatever quoting or escaping it contains is the value, not this
+///   function's concern. Leading `export ` on a line is stripped before the
+///   `KEY=VALUE` check, matching the common shell-sourced `.env` convention.
+/// - A line with no `=` at all (and that isn't blank or a comment) is
+///   rejected: it cannot be a variable assignment.
+///
+/// What this does **not** enforce: quoting style, escape sequences, or a
+/// charset restriction on `KEY` beyond "no `=`". A stricter check would reject
+/// real-world `.env` files this layer has no business rewriting.
+fn validate_env(content: &str) -> Result<(), ValidationError> {
+    for (i, raw_line) in content.lines().enumerate() {
+        let trimmed_start = raw_line.trim_start();
+        if trimmed_start.is_empty() || trimmed_start.starts_with('#') {
+            continue;
+        }
+        let stripped = trimmed_start
+            .strip_prefix("export ")
+            .unwrap_or(trimmed_start);
+        match stripped.split_once('=') {
+            Some((key, _)) if !key.is_empty() => {}
+            _ => {
+                return Err(ValidationError::new(format!(
+                    "line {}: not a KEY=VALUE assignment: {raw_line:?}",
+                    i + 1
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kind_for_maps_compose_names() {
+        for name in [
+            "compose.yaml",
+            "compose.yml",
+            "docker-compose.yaml",
+            "docker-compose.yml",
+        ] {
+            assert_eq!(
+                kind_for(&format!("/srv/app/{name}")),
+                ContentKind::Compose,
+                "{name} must map to Compose"
+            );
+        }
+    }
+
+    #[test]
+    fn kind_for_maps_yaml_json_and_toml() {
+        assert_eq!(kind_for("/srv/app/routers.yaml"), ContentKind::Yaml);
+        assert_eq!(kind_for("/srv/app/routers.yml"), ContentKind::Yaml);
+        assert_eq!(kind_for("/srv/app/config.json"), ContentKind::Json);
+        assert_eq!(kind_for("/srv/app/Cargo.toml"), ContentKind::Toml);
+    }
+
+    #[test]
+    fn kind_for_maps_env_variants() {
+        assert_eq!(kind_for("/srv/app/.env"), ContentKind::Env);
+        assert_eq!(kind_for("/srv/app/.env.local"), ContentKind::Env);
+        assert_eq!(kind_for("/srv/app/prod.env"), ContentKind::Env);
+    }
+
+    #[test]
+    fn kind_for_defaults_to_unknown() {
+        assert_eq!(kind_for("/srv/app/README.md"), ContentKind::Unknown);
+        assert_eq!(kind_for("/srv/app/data.db"), ContentKind::Unknown);
+    }
+
+    #[test]
+    fn accepts_valid_yaml_json_and_toml() {
+        validate(ContentKind::Yaml, "a: 1\nb:\n  - 2\n").expect("valid yaml");
+        validate(ContentKind::Compose, "services: {}\n").expect("valid compose yaml");
+        validate(ContentKind::Json, r#"{"a": 1}"#).expect("valid json");
+        validate(ContentKind::Toml, "[a]\nb = 1\n").expect("valid toml");
+    }
+
+    #[test]
+    fn rejects_invalid_content_and_preserves_the_message() {
+        for (kind, bad) in [
+            (ContentKind::Yaml, "a: [1, 2\n"),
+            (ContentKind::Json, "{a: 1,}"),
+            (ContentKind::Toml, "[a\nb = 1\n"),
+        ] {
+            let err = validate(kind, bad).unwrap_err();
+            assert!(!err.message.is_empty(), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn accepts_an_ordinary_env_file() {
+        let content =
+            "# a comment\n\nFOO=bar\nBAZ=\nQUOTED=\"hello world\"\nexport WITH_EXPORT=1\n";
+        validate(ContentKind::Env, content).expect("valid env");
+    }
+
+    #[test]
+    fn rejects_an_env_line_without_equals() {
+        let err = validate(ContentKind::Env, "FOO=bar\nnotanassignment\n").unwrap_err();
+        assert!(err.message.contains("line 2"), "got: {}", err.message);
+    }
+
+    #[test]
+    fn rejects_an_env_line_with_an_empty_key() {
+        assert!(validate(ContentKind::Env, "=novalue\n").is_err());
+    }
+
+    #[test]
+    fn unknown_always_passes() {
+        validate(ContentKind::Unknown, "whatever garbage $$$ {{{ this is").unwrap();
+    }
+}

@@ -169,7 +169,7 @@ enum Cmd {
         lines: Option<String>,
     },
 
-    /// List files in a service's directory under the node's docker_root.
+    /// List files in a service's directory in its policy root.
     /// Entries the path guard denies are hidden and only counted.
     #[command(name = "file-list")]
     FileList {

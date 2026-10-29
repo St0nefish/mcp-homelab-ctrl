@@ -1982,7 +1982,7 @@ impl HomelabServer {
 
     #[tool(
         name = "homelab_file_list",
-        description = "List files in a service's directory under the node's docker_root. \
+        description = "List files in a service's directory in its policy root. \
                        Entries the path guard denies are hidden and only counted."
     )]
     async fn homelab_file_list(
@@ -8672,7 +8672,7 @@ mod tests {
     /// `projects = true` root and the inventory's `docker_root`, holding the
     /// project `myapp` with `compose.yaml` (`services: {}\n`); every path
     /// under it is allowed. `layout` runs after that, with
-    /// `<tmp>/apps/myapp`; `extra_policy` is appended to the policy, with
+    /// `<tmp>/apps/myapp`; `extra_policy` is appended to the policy's `fs:` mapping, with
     /// `{root}` standing for the tempdir.
     struct FileNode {
         fx: RuntimeFixture,
@@ -8694,8 +8694,8 @@ mod tests {
                     layout(&app);
                 },
                 &format!(
-                    "[roots.apps]\npath = \"{{root}}/apps\"\nprojects = true\n\n\
-                     [fs]\nallow_paths = [\"{{root}}/apps/**\"]\n{extra_policy}"
+                    "roots:\n  apps:\n    path: \"{{root}}/apps\"\n    projects: true\n\
+                     fs:\n  allow_paths:\n    - \"{{root}}/apps/**\"\n{extra_policy}"
                 ),
             )?;
             let data = tempfile::tempdir().unwrap();
@@ -8845,7 +8845,7 @@ mod tests {
         );
     }
 
-    /// A path that leads outside `docker_root` through a symlink is refused,
+    /// A path that leads outside the project's root through a symlink is refused,
     /// and the error envelope is the `denied` shape, not a generic failure.
     #[tokio::test]
     async fn file_read_through_a_symlink_out_of_the_tree_is_denied_envelope() {
@@ -10944,10 +10944,14 @@ nodes:
                     std::fs::set_permissions(&yml, std::fs::Permissions::from_mode(0o644)).unwrap();
                 },
                 &format!(
-                    "\n[[fs.redact]]\npath = \"{{root}}/apps/myapp/config/configuration.yml\"\n\
-                     inline_secrets = \"{inline}\"\n\n\
-                     [[fs.redact]]\npath = \"{{root}}/apps/myapp/settings.json\"\n\
-                     inline_secrets = \"{inline}\"\n"
+                    concat!(
+                        "  redact:\n",
+                        "    - path: \"{{root}}/apps/myapp/config/configuration.yml\"\n",
+                        "      inline_secrets: \"{inline}\"\n",
+                        "    - path: \"{{root}}/apps/myapp/settings.json\"\n",
+                        "      inline_secrets: \"{inline}\"\n",
+                    ),
+                    inline = inline
                 ),
             )
         }
@@ -12245,8 +12249,8 @@ nodes:
                         std::fs::write(dir.join("compose.yaml"), AUTHELIA_COMPOSE).unwrap();
                     }
                 },
-                "[roots.apps]\npath = \"{root}/apps\"\nprojects = true\n\n\
-                 [fs]\nallow_paths = [\"{root}/apps/**\"]\n",
+                "roots:\n  apps:\n    path: \"{root}/apps\"\n    projects: true\n\
+                 fs:\n  allow_paths:\n    - \"{root}/apps/**\"\n",
             )?;
             let root = fx.path().join("apps").display().to_string();
             let (dir, server, h) = authelia_server(fx.helper(), &root);

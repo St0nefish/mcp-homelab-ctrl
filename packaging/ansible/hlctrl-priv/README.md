@@ -74,16 +74,16 @@ push does not reach it.
 
 The helper requires the file and every directory above it, up to `/`, to be root-owned and
 not group- or other-writable, so the clone must stay root's; never edit it by hand. An
-existing `/etc/hlctrl/policy.toml` is left alone and no longer read. Setting the variable
-back to empty removes the drop-in, so the helper reads `/etc/hlctrl/policy.yaml` (or, when
-that does not exist, the deprecated `/etc/hlctrl/policy.toml`) again; the
-clone stays until removed by hand.
+Setting the variable back to empty removes the drop-in, so the helper reads
+`/etc/hlctrl/policy.yaml` again; the clone stays until removed by hand.
 
-The templated policy is installed as `/etc/hlctrl/policy.yaml`. An existing `/etc/hlctrl/policy.toml`
-is never removed or overwritten; TOML is deprecated and still read only when no `.yaml` exists,
-so once the role installs the `.yaml` it wins and the old `.toml` can be deleted by hand.
+The templated policy is installed as `/etc/hlctrl/policy.yaml`. The helper reads policy only
+from a path ending `.yaml` or `.yml`.
 
-Upgrade the `hlctrl-priv` binary before (or together with) applying this role version: the role writes `HLCTRL_POLICY_PATH` to `policy.yaml`, which a pre-YAML helper reads as TOML.
+Rollout order: a node whose installed systemd drop-in still sets `HLCTRL_POLICY_PATH=.../policy.toml`
+refuses to start under the current helper binary. Apply this role (which rewrites the drop-in to
+`policy.yaml`) before, or together with, the binary update. `update-binary.yml` stops before replacing
+the binary when the installed drop-in does not name a `.yaml`/`.yml` policy.
 
 ## Handlers
 

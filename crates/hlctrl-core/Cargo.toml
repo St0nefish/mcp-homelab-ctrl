@@ -16,6 +16,7 @@ test-support = ["hlctrl-priv/server", "dep:axum"]
 # The protocol library only (`default-features = false` in the workspace pin):
 # the node helper's wire types, and the shared `line` / `path` primitives.
 hlctrl-priv   = { workspace = true }
+hlctrl-validate = { workspace = true }
 rustix        = { workspace = true }
 serde         = { workspace = true }
 serde_json    = { workspace = true }
@@ -35,7 +36,6 @@ hmac          = { workspace = true }
 getrandom     = { workspace = true }
 hex           = { workspace = true }
 similar       = { workspace = true }
-toml          = { workspace = true }
 zeroize       = { workspace = true }
 # The `Authorization: Basic` header of an authenticated state-repo clone (`git::GitAuth`).
 base64        = { workspace = true }

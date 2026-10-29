@@ -208,7 +208,7 @@ prompts to operators (§Prompts).
     also comes back as `ssh` (wrapping `SshError::Quote`) rather than
     `invalid_input` — despite nothing having executed remotely.
   - `denied` (+`rule`, `data` when the node's helper refused) — the path
-    guard refused the target: it is outside the node's `docker_root`, a
+    guard refused the target: it is outside the policy root the project lives in, a
     secret path, or something the `fs` mapping of the node's policy
     (`/etc/hlctrl/policy.yaml`) blocks. `message` carries the guard's own
     reason; a helper refusal also names its `rule` (e.g. `block_paths`,
@@ -542,7 +542,7 @@ Never `docker exec`.
 
 ## File tools — tier: base (reads) / write (edits) — phase: v3
 
-Guarded read and edit of files under a node's `docker_root`: compose files,
+Guarded read and edit of files in a project's directory, within one of the node's policy roots: compose files,
 `.env`, and the config files services expect to be managed by file edits.
 Confinement, the secret floor and the approval gate are described in
 `file-management-design.md`; the guard itself in
@@ -599,7 +599,7 @@ return `created` (bool), `attrs` and `attr_warnings`:
 
 ### `homelab_file_list`
 
-List a service's directory under the node's `docker_root`.
+List a service's directory in its policy root.
 
 - **Args:** `service` (required), `node` (optional), `path` (string, optional —
   relative to the service directory; defaults to it), `depth` (int, optional —
@@ -2858,9 +2858,8 @@ operation-key table of §Routes and principals. Defaults:
   config clone can set `require_reason` on any op, including `file.read`.
 - **`server.yaml`** (at the root of `homelab-ctrl-config`) is YAML (no anchors
   or aliases) with the mappings `default`, `ops` (keyed by op) and `projects`
-  (keyed by project, each with `default` and `ops`), as resolved below. A
-  `server.toml` (TOML, same keys) is read only when no `server.yaml` exists;
-  it is deprecated, and the format is the extension's, never sniffed. It is read at startup and again after every
+  (keyed by project, each with `default` and `ops`), as resolved below. It is
+  the only server config file: no other name is read. It is read at startup and again after every
   config-repo push whose file digest
   (sha256) differs from the last successful load: the new file is parsed and
   validated first and only then swapped in, so an invalid file keeps the
@@ -2869,8 +2868,8 @@ operation-key table of §Routes and principals. Defaults:
   that is unreadable or does not parse at startup stops the server. Absence
   means the same on a running server and after a restart: once a file has
   been loaded, its policy stays in force until a file that parses replaces
-  it. Every successful load copies the file to `server.yaml.last-good` (`server.toml.last-good` for a
-  `server.toml`) in `HOMELAB_MCP_STATE_DIR`, replacing the other's copy; a start that finds the file absent loads that copy
+  it. Every successful load copies the file to `server.yaml.last-good` in
+  `HOMELAB_MCP_STATE_DIR`; a start that finds the file absent loads that copy
   (logged at `error`; `/healthz` `checks.server_config` is `last_good` and
   `status` is `degraded`), and a reload that finds it absent keeps the policy
   in force and fails with `absent`. Only when no file was ever loaded (no
@@ -3077,7 +3076,7 @@ handled in the background: a config-repo push is applied (§Health,
   `main()`). The server keeps one SQLite database there, `hlctrl-mcp.sqlite3`
   (`crates/hlctrl-mcp/src/store.rs`), with tables for grants, the status
   reports grants make, and the audit log, and the last-good copy of
-  `server.yaml` (`server.toml` while that is the policy), the last-good copy `server.yaml.last-good` or `server.toml.last-good` (§Per-operation policy). The
+  `server.yaml`, the last-good copy `server.yaml.last-good` (§Per-operation policy). The
   directory is created mode 0700
   when absent; the schema (version 1, tracked in `PRAGMA user_version`) is
   created on first open, and a database whose schema is newer than the
@@ -3730,8 +3729,8 @@ the sections above so the shipped tool contract stays unambiguous.
 - Targeting a file by an **absolute** path (bypassing service discovery) — not
   implemented, and deliberately so. The file tools take `path` only as a
   location *relative to the service directory*, which is itself resolved
-  through `service` (+`node`); the resolved path is then confined to the node's
-  `docker_root` by the guard. `homelab_which` and `homelab_compose` take no
+  through `service` (+`node`); the resolved path is then confined to
+  the project's policy root by the guard. `homelab_which` and `homelab_compose` take no
   path at all. Handing a tool an absolute path would move the confinement
   decision from the server to the caller.
 - Rolling back a single file, or a btrfs subvolume, from a pre-operation

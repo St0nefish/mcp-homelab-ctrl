@@ -1055,7 +1055,7 @@ nodes:
                     std::fs::write(t.join("apps").join(p).join("docker-compose.yml"), y).unwrap();
                 }
             },
-            "[roots.apps]\npath = \"{root}/apps\"\nprojects = true\n\n[fs]\nallow_paths = [\"{root}/apps/**\"]\n",
+            "roots:\n  apps:\n    path: \"{root}/apps\"\n    projects: true\nfs:\n  allow_paths:\n    - \"{root}/apps/**\"\n",
         ) else {
             return;
         };

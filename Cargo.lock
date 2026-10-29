@@ -989,6 +989,7 @@ dependencies = [
  "hex",
  "hlctrl-priv",
  "hlctrl-test-harness",
+ "hlctrl-validate",
  "hmac",
  "indexmap",
  "insta",
@@ -1011,7 +1012,6 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
- "toml 0.8.23",
  "tracing",
  "zeroize",
 ]
@@ -1044,7 +1044,6 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
- "toml 0.8.23",
  "tracing",
  "tracing-subscriber",
 ]
@@ -1065,7 +1064,6 @@ dependencies = [
  "sha2",
  "tempfile",
  "thiserror",
- "toml 0.8.23",
 ]
 
 [[package]]
@@ -1089,6 +1087,16 @@ dependencies = [
  "hlctrl-compose",
  "ratatui",
  "tokio",
+]
+
+[[package]]
+name = "hlctrl-validate"
+version = "0.3.20"
+dependencies = [
+ "serde_json",
+ "serde_yaml_ng",
+ "thiserror",
+ "toml 0.8.23",
 ]
 
 [[package]]

@@ -20,8 +20,6 @@ serde        = { workspace = true }
 serde_json   = { workspace = true }
 serde_yaml_ng = { workspace = true }
 hlctrl-priv = { workspace = true }
-# `server.yaml` (and the deprecated `server.toml`), the server policy in the config clone.
-toml         = { workspace = true }
 anyhow       = { workspace = true }
 tracing      = { workspace = true }
 tracing-subscriber = { workspace = true }

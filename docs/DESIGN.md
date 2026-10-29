@@ -85,6 +85,9 @@ controller (hlctrl-mcp / hlctrl)                         node
   Image-staleness checker (`check` op) and the registry client it uses (§3.2).
   Modules: `event`, `model`, `dispatch`, `deps`, `discovery`, `filter`,
   `scheduler`, `checker`, `registry`.
+- **`hlctrl-validate`** (library) — file-format syntax checks for the file tools (YAML, JSON,
+  `.env`, and `.toml` files written through them); the only crate that depends on a TOML
+  parser. `hlctrl-core` calls it.
 - **`hlctrl-tui`** (library) — ratatui TUI driven by the `RunEvent` channel from
   `hlctrl-compose`. Decoupled from the engine; the CLI wires them.
 - **`hlctrl-cli`** (binary `hlctrl`) — thin: arg parsing → `hlctrl-core` /
@@ -347,7 +350,7 @@ the apply stops at its failed `pull` step and the policy in force stays.
 A missing `server.yaml` means the same on a running server and after a
 restart: once a file has been loaded, its policy stays in force until a file
 that parses replaces it. Every successful load copies the file to
-`server.yaml.last-good` (`server.toml.last-good` for the deprecated `server.toml`, read only when no `server.yaml` exists) in `HOMELAB_MCP_STATE_DIR`; a start that finds the
+`server.yaml.last-good` in `HOMELAB_MCP_STATE_DIR`; a start that finds the
 file absent loads that copy (and `/healthz` reports `server_config:
 last_good`, degraded), and a pull that finds it absent keeps the policy in
 memory and reports a failed `server_config` step (`absent`). The built-in

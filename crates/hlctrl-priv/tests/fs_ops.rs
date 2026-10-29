@@ -25,7 +25,7 @@ use hlctrl_priv::fsops::accounts::AccountDb;
 use hlctrl_priv::fsops::resolve::Roots;
 use hlctrl_priv::lock::{LockDirs, Locker};
 use hlctrl_priv::ops::{Runtime, RuntimePolicySource, register_all};
-use hlctrl_priv::policy::load::parse_policy_toml;
+use hlctrl_priv::policy::load::parse_policy;
 use hlctrl_priv::proto::ops::{Features, Platform};
 use hlctrl_priv::proto::stream::{
     STREAM_IN, Sha256Hex, StreamIn, data_notifications, end_notification,
@@ -81,27 +81,24 @@ impl Fx {
         mkdir(&t.join("locks"), 0o700);
         mkdir(&t.join("holders"), 0o700);
         let td = t.display();
-        let toml = format!(
+        let yaml = format!(
             r#"
-version = 1
-peer_uid = {uid}
-
-[roots.data]
-path = "{td}/data"
-
-[roots.apps]
-path = "{td}/apps"
-projects = true
-
-[roots.other]
-path = "{td}/other"
-
-[fs]
-allow_paths = ["{td}/data/**", "{td}/apps/**"]
-block_paths = ["{td}/data/blocked/**"]
+version: 1
+peer_uid: {uid}
+roots:
+  data:
+    path: "{td}/data"
+  apps:
+    path: "{td}/apps"
+    projects: true
+  other:
+    path: "{td}/other"
+fs:
+  allow_paths: ["{td}/data/**", "{td}/apps/**"]
+  block_paths: ["{td}/data/blocked/**"]
 "#
         );
-        let policy = parse_policy_toml(&toml).expect("fixture policy is valid");
+        let policy = parse_policy(&yaml).expect("fixture policy is valid");
         let roots = match Roots::open(&policy) {
             Ok(r) => r,
             Err((name, e)) => {
@@ -122,7 +119,7 @@ block_paths = ["{td}/data/blocked/**"]
         let locker = Locker::new(dirs);
         let rt = Arc::new(Runtime {
             policy,
-            digest: format!("sha256:{}", Sha256Hex::of(toml.as_bytes())),
+            digest: format!("sha256:{}", Sha256Hex::of(yaml.as_bytes())),
             roots,
             accounts: AccountDb::system(),
             projects: Box::new(ComposeProjectResolver::new(Arc::new(Programs::none(

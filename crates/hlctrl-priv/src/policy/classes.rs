@@ -1,5 +1,5 @@
 //! Bind classes (§10.3): compiled-in, node-level allowances a policy enables
-//! by name (`[bind] classes = [...]`). A class applies to every project and
+//! by name (`bind.classes`). A class applies to every project and
 //! service on the node.
 //!
 //! A class is a closed list of host paths, matched component by component in

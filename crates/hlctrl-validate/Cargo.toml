@@ -1,0 +1,15 @@
+[package]
+name        = "hlctrl-validate"
+version.workspace = true
+edition.workspace = true
+description = "File-format syntax checks for homelab-ctrl's file tools (the only crate that parses TOML)"
+license.workspace = true
+publish     = ["gitea"]
+
+[dependencies]
+serde_json    = { workspace = true }
+serde_yaml_ng = { workspace = true }
+thiserror     = { workspace = true }
+# Syntax check of `.toml` files written through the file tools. Declared here and
+# nowhere else: no other crate in the workspace may parse TOML.
+toml          = "0.8"

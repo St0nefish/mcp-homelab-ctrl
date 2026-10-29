@@ -79,7 +79,7 @@ The policy comes from exactly one of two options; the module asserts that one is
   `configDir` (`HLCTRL_CONFIG_DIR`, default `/var/lib/hlctrl-config`) moves the clone;
   `policyPath` must then be `<configDir>/nodes/<host>/policy.yaml`, since the host is read
   from it; an assertion refuses any other `policyPath` at build time. An existing clone is
-  never touched. A `policy.toml` there (or at `policyPath`) is still read when no `policy.yaml` exists; TOML is deprecated.
+  never touched.
 - `policy`: the policy as a Nix attrset, rendered to `/etc/hlctrl/policy.yaml` (root-owned
   regular file, 0444, `peer_uid` set from `uid`) and validated with `hlctrl-priv
   check-policy` at build time, so an invalid policy fails the build.

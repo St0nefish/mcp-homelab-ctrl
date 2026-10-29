@@ -154,7 +154,7 @@
                 `nodes/<host>/`, root-owned) into `configDir`, using the git
                 credentials file /root/.config/git/credentials-hlctrl-config, which the
                 operator provisions (agenix and sops-nix symlinks are accepted).
-                `policyPath` must be `<configDir>/nodes/<host>/policy.yaml` (or the deprecated policy.toml); the host is
+                `policyPath` must be `<configDir>/nodes/<host>/policy.yaml`; the host is
                 taken from it. An existing clone is never touched. Requires `policyPath`.
               '';
             };
@@ -229,9 +229,9 @@
                 # first clone, or an existing clone elsewhere, when it is not here.
                 assertion = cfg.configRepoUrl == null || cfg.policyPath == null
                   || builtins.match
-                    "${lib.escapeRegex (if cfg.configDir != null then cfg.configDir else "/var/lib/hlctrl-config")}/nodes/[A-Za-z0-9_-][A-Za-z0-9._-]*/policy[.](yaml|toml)"
+                    "${lib.escapeRegex (if cfg.configDir != null then cfg.configDir else "/var/lib/hlctrl-config")}/nodes/[A-Za-z0-9_-][A-Za-z0-9._-]*/policy[.]yaml"
                     cfg.policyPath != null;
-                message = "services.hlctrl-priv.policyPath must be <configDir>/nodes/<host>/policy.yaml, or the deprecated policy.toml (configDir defaults to /var/lib/hlctrl-config) when configRepoUrl is set.";
+                message = "services.hlctrl-priv.policyPath must be <configDir>/nodes/<host>/policy.yaml (configDir defaults to /var/lib/hlctrl-config) when configRepoUrl is set.";
               }
               {
                 assertion = (cfg.configRepoUrl == null && cfg.configDir == null)
@@ -345,8 +345,10 @@
                 failed (eval { policyPath = path; configRepoUrl = url; configDir = "/srv/cfg"; }) != [ ];
               "bootstrap: policyPath not under nodes/<host>: refused" =
                 failed (eval { policyPath = "/var/lib/hlctrl-config/policy.yaml"; configRepoUrl = url; }) != [ ];
-              "bootstrap: deprecated policy.toml name accepted" =
-                failed (eval { policyPath = "/var/lib/hlctrl-config/nodes/test/policy.toml"; configRepoUrl = url; }) == [ ];
+              "bootstrap: policy.yml name: refused" =
+                failed (eval { policyPath = "/var/lib/hlctrl-config/nodes/test/policy.yml"; configRepoUrl = url; }) != [ ];
+              "bootstrap: non-YAML policy name: refused" =
+                failed (eval { policyPath = "/var/lib/hlctrl-config/nodes/test/policy.conf"; configRepoUrl = url; }) != [ ];
               "bootstrap: custom configDir accepted" =
                 failed (eval { policyPath = "/srv/cfg/nodes/a.b/policy.yaml"; configRepoUrl = url; configDir = "/srv/cfg"; }) == [ ];
               "no bootstrap: no HLCTRL_CONFIG_" = !(lib.hasInfix "HLCTRL_CONFIG_"
