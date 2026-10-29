@@ -97,13 +97,18 @@
 //! rule 7 like any path. The proxy and class allowances are rule 7: every
 //! refusal of rules 0–6 (symlinks, floors) still wins over them.
 //!
-//! **Whole-pool exception.** A read-only mount (not a device) covered by a
-//! `contains_secrets` profile granted to this `project/service` skips two
-//! checks: the ancestor half of rule 3 (it may contain the project
-//! directory, though not be it or one of its files) and the scan of rule 4
-//! (it may contain `secrets/` directories). Every other rule still applies,
-//! and the verdict is `profile:<name>`. The policy load guarantees such a
-//! profile is `read_only`, never global, and never granted to a bare project.
+//! **Whole-pool exception.** A mount (not a device) covered by a
+//! `contains_secrets` profile granted to this `project/service` skips
+//! three checks: the ancestor half of rule 3 (it may contain the project
+//! directory, though not be it or one of its files), the scan of rule 4 and
+//! the check against other projects' `secrets/` directories beneath a
+//! directory of this project (it may contain `secrets/` directories). A
+//! `read_only` profile does this for a read-only mount only; a profile that
+//! is not `read_only` does it for a read-write mount too, which lets that
+//! service write anywhere beneath the source, other projects' directories
+//! included. Every other rule still applies, and the verdict is
+//! `profile:<name>`. The policy load guarantees such a profile is never
+//! global and never granted to a bare project.
 
 use crate::floor::{FloorRule, SECRETS_DIR, refusing_rules};
 use crate::ops::project::COMPOSE_FILENAMES;
@@ -346,9 +351,11 @@ fn vetted_proxies<'f>(
 }
 
 /// The profile of the kind `which` picks (`contains_secrets`,
-/// `docker_state`) that admits this read-only, non-device mount, granted to
-/// the scope's `project/service` (never global, never a bare project: the
-/// policy load refuses those, and this looks at service grants only).
+/// `docker_state`) that admits this non-device mount, granted to the scope's
+/// `project/service` (never global, never a bare project: the policy load
+/// refuses those, and this looks at service grants only). A `read_only`
+/// profile admits a read-only mount only; a profile that is not admits
+/// either (the policy load makes every `docker_state` profile `read_only`).
 fn service_profile<'b>(
     scope: &Scope<'_>,
     bind: &'b Bind,
@@ -357,7 +364,7 @@ fn service_profile<'b>(
     fs: &dyn HostFs,
     which: fn(&Profile) -> bool,
 ) -> Option<&'b ProfileName> {
-    if !(hp.kind.is_mount() && hp.kind != HostPathKind::Device && hp.read_only) {
+    if !(hp.kind.is_mount() && hp.kind != HostPathKind::Device) {
         return None;
     }
     let service = hp
@@ -372,7 +379,9 @@ fn service_profile<'b>(
         .flat_map(|(_, names)| names)
         .find(|n| {
             bind.profiles.get(*n).is_some_and(|p| {
-                which(p) && p.read_only && p.sources.iter().any(|e| entry_matches(e, lex, real, fs))
+                which(p)
+                    && (hp.read_only || !p.read_only)
+                    && p.sources.iter().any(|e| entry_matches(e, lex, real, fs))
             })
         })
 }
@@ -428,8 +437,9 @@ fn judge(
         }
     }
 
-    // A read-only mount admitted by a `contains_secrets` profile may hold
-    // `secrets/` directories and the project directory (rules 3 and 4).
+    // A mount admitted by a `contains_secrets` profile (read-only, unless
+    // the profile is not) may hold `secrets/` directories and the project
+    // directory (rules 3 and 4).
     let whole = service_profile(scope, bind, hp, (&lex, real), fs, |p| p.contains_secrets);
 
     // 3. The project directory and its own files.

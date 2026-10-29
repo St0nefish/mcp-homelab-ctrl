@@ -1730,3 +1730,419 @@ fn a_parent_project_cannot_mount_a_directory_holding_a_nested_projects_secrets()
     // A sibling that holds none is still its own.
     assert_eq!(run(K::VolumeBind, "./plain"), "ok:project_local");
 }
+
+/// A policy granting `web/writer` a read-write `contains_secrets` profile
+/// over `/fast` and `/bulk`, and `web/reader` a read-only one over the
+/// same sources.
+fn writer_bind() -> Bind {
+    let yaml = r#"
+version: 1
+peer_uid: 991
+roots:
+  docker:
+    path: /fast/docker
+    projects: true
+bind:
+  profiles:
+    pools-rw:
+      sources: ["/fast/**", "/bulk/**"]
+      contains_secrets: true
+    pools-ro:
+      sources: ["/fast/**", "/bulk/**"]
+      read_only: true
+      contains_secrets: true
+  grants:
+    web/writer: [pools-rw]
+    web/reader: [pools-ro]
+"#;
+    parse_policy(yaml).expect("fixture policy").bind().clone()
+}
+
+/// A read-write `contains_secrets` profile admits a read-write mount above
+/// `secrets/` directories and the project directory for the one service it
+/// is granted to; every floor that is not the whole-pool exception's still
+/// refuses.
+#[test]
+fn a_read_write_contains_secrets_profile_admits_read_write_mounts() {
+    let fs = fs();
+    let b = writer_bind();
+    let verdict = |service: &str, kind: HostPathKind, path: &str, ro: bool| {
+        let hp = HostPath::new(Some(service), kind, path, ro);
+        let project = ProjectName::parse("web").unwrap();
+        let dir = NormPath::parse("/fast/docker/web").unwrap();
+        let files = [
+            NormPath::parse("/fast/docker/web/compose.yml").unwrap(),
+            NormPath::parse("/fast/docker/web/.env").unwrap(),
+        ];
+        let roots = [
+            NormPath::parse("/fast/docker").unwrap(),
+            NormPath::parse("/bulk/apps").unwrap(),
+        ];
+        let secrets = [
+            NormPath::parse("/fast/docker/db/secrets").unwrap(),
+            NormPath::parse("/fast/docker/nosec/secrets").unwrap(),
+            NormPath::parse("/bulk/apps/vault/secrets").unwrap(),
+        ];
+        let scope = Scope {
+            project: &project,
+            dir: &dir,
+            project_files: &files,
+            projects_roots: &roots,
+            secrets_dirs: &secrets,
+        };
+        let r = check(&scope, &b, &[hp], &fs).remove(0);
+        if r.allowed {
+            format!("ok:{}", r.rule)
+        } else {
+            r.rule
+        }
+    };
+    for (service, kind, path, ro, want) in [
+        // The exception, read-write and read-only.
+        (
+            "writer",
+            K::VolumeBind,
+            "/fast",
+            false,
+            "ok:profile:pools-rw",
+        ),
+        (
+            "writer",
+            K::VolumeBind,
+            "/fast",
+            true,
+            "ok:profile:pools-rw",
+        ),
+        (
+            "writer",
+            K::VolumeBind,
+            "/bulk",
+            false,
+            "ok:profile:pools-rw",
+        ),
+        (
+            "writer",
+            K::VolumeDriverOpts,
+            "/fast/docker",
+            false,
+            "ok:profile:pools-rw",
+        ),
+        // Beneath another project's directory: its data, read-write.
+        (
+            "writer",
+            K::VolumeBind,
+            "/fast/docker/db/data",
+            false,
+            "ok:profile:pools-rw",
+        ),
+        // A read_only profile: a read-write mount gets no exception.
+        (
+            "reader",
+            K::VolumeBind,
+            "/fast",
+            true,
+            "ok:profile:pools-ro",
+        ),
+        (
+            "reader",
+            K::VolumeBind,
+            "/fast",
+            false,
+            "floor:project_dir",
+        ),
+        ("reader", K::VolumeBind, "/bulk", false, "floor:secret_dir"),
+        (
+            "reader",
+            K::VolumeBind,
+            "/bulk/media",
+            false,
+            "read_only_required:pools-ro",
+        ),
+        // Secrets directories, at any depth.
+        (
+            "writer",
+            K::VolumeBind,
+            "/fast/docker/db/secrets",
+            false,
+            "floor:secret_dir",
+        ),
+        (
+            "writer",
+            K::VolumeBind,
+            "/fast/docker/web/secrets",
+            false,
+            "floor:secret_dir",
+        ),
+        (
+            "writer",
+            K::VolumeBind,
+            "/bulk/apps/vault/secrets/x",
+            false,
+            "floor:secret_dir",
+        ),
+        // Another project's directory and files themselves.
+        (
+            "writer",
+            K::VolumeBind,
+            "/fast/docker/db",
+            false,
+            "floor:other_project",
+        ),
+        (
+            "writer",
+            K::VolumeBind,
+            "/fast/docker/db/compose.yml",
+            false,
+            "floor:other_project",
+        ),
+        (
+            "writer",
+            K::VolumeBind,
+            "/fast/docker/db/.env",
+            false,
+            "floor:other_project",
+        ),
+        // The project's own directory and files.
+        (
+            "writer",
+            K::VolumeBind,
+            "/fast/docker/web",
+            false,
+            "floor:project_dir",
+        ),
+        (
+            "writer",
+            K::VolumeBind,
+            "/fast/docker/web/compose.yml",
+            false,
+            "floor:project_file",
+        ),
+        (
+            "writer",
+            K::VolumeBind,
+            "/fast/docker/web/.env",
+            false,
+            "floor:project_file",
+        ),
+        // Symlinks, devices, build contexts, other floors.
+        (
+            "writer",
+            K::VolumeBind,
+            "/fast/docker/web/link/x",
+            false,
+            "symlink",
+        ),
+        ("writer", K::Device, "/fast", false, "floor:project_dir"),
+        ("writer", K::Device, "/bulk", false, "floor:secret_dir"),
+        (
+            "writer",
+            K::BuildContext,
+            "/bulk",
+            false,
+            "floor:secret_dir",
+        ),
+        (
+            "writer",
+            K::BuildContext,
+            "/fast/docker",
+            false,
+            "floor:secret_dir",
+        ),
+        (
+            "writer",
+            K::VolumeBind,
+            "/fast/docker/system/x",
+            false,
+            "floor:docker_system",
+        ),
+        (
+            "writer",
+            K::VolumeBind,
+            "/fast/x/.zfs/snapshot",
+            false,
+            "floor:snapshot_dir",
+        ),
+        // Another service of the project.
+        ("app", K::VolumeBind, "/fast", false, "floor:project_dir"),
+        ("app", K::VolumeBind, "/bulk", false, "floor:secret_dir"),
+        ("app", K::VolumeBind, "/bulk", true, "floor:secret_dir"),
+    ] {
+        assert_eq!(
+            verdict(service, kind, path, ro),
+            want,
+            "{service} {kind} {path} ro={ro}"
+        );
+    }
+}
+
+/// The box-manager shape: a project that is also a group, its nested
+/// projects' `secrets/` directories nominal (none exists). By default a
+/// directory above them is refused; a read-write `contains_secrets` profile
+/// granted to one `project/service` admits it for that service only, and
+/// never through a bare-project grant.
+#[test]
+fn a_read_write_contains_secrets_profile_admits_a_group_of_nested_projects() {
+    let mut fs = fs();
+    for d in [
+        "/fast/docker/ctl",
+        "/fast/docker/ctl/boxes",
+        "/fast/docker/ctl/boxes/one",
+        "/fast/docker/ctl/boxes/two",
+        "/fast/docker/ctl/plain",
+    ] {
+        fs.dirs.insert(d);
+    }
+    fs.files.insert("/fast/docker/ctl/compose.yml");
+    fs.untrusted.insert("/fast/docker/ctl/boxes/two/link");
+    let project = ProjectName::parse("ctl").unwrap();
+    let dir = NormPath::parse("/fast/docker/ctl").unwrap();
+    let files = [NormPath::parse("/fast/docker/ctl/compose.yml").unwrap()];
+    let roots = [NormPath::parse("/fast/docker").unwrap()];
+    // Nominal: neither exists on the filesystem.
+    let secrets = [
+        NormPath::parse("/fast/docker/ctl/boxes/one/secrets").unwrap(),
+        NormPath::parse("/fast/docker/ctl/boxes/two/secrets").unwrap(),
+    ];
+    let scope = Scope {
+        project: &project,
+        dir: &dir,
+        project_files: &files,
+        projects_roots: &roots,
+        secrets_dirs: &secrets,
+    };
+    let policy = |profile: &str, grant: &str| {
+        let yaml = format!(
+            r#"
+version: 1
+peer_uid: 991
+roots:
+  docker:
+    path: /fast/docker
+    projects: true
+bind:
+  profiles:
+    boxes:
+      sources: ["/fast/docker/ctl/boxes/**"]
+      contains_secrets: true
+{profile}
+  grants:
+    {grant}: [boxes]
+"#
+        );
+        parse_policy(&yaml).expect("fixture policy").bind().clone()
+    };
+    let rw = policy("", "ctl/manager");
+    let ro = policy("      read_only: true", "ctl/manager");
+    let run = |b: &Bind, service: &str, kind, path: &str, ro: bool| {
+        let hp = HostPath {
+            service: Some(service.into()),
+            kind,
+            path: path.to_string(),
+            base: None,
+            read_only: ro,
+            raw: false,
+            optional: false,
+        };
+        let r = check(&scope, b, &[hp], &fs).remove(0);
+        if r.allowed {
+            format!("ok:{}", r.rule)
+        } else {
+            r.rule
+        }
+    };
+
+    // The default, no profile: the nominal secrets refuse the group.
+    let none = Bind::default();
+    assert_eq!(
+        run(&none, "manager", K::VolumeBind, "./boxes", false),
+        "floor:secret_dir"
+    );
+    assert_eq!(
+        run(&none, "manager", K::VolumeBind, "./boxes", true),
+        "floor:secret_dir"
+    );
+    assert_eq!(
+        run(&none, "manager", K::VolumeBind, "./boxes/one", false),
+        "floor:secret_dir"
+    );
+    assert_eq!(
+        run(&none, "manager", K::VolumeBind, "./plain", false),
+        "ok:project_local"
+    );
+
+    // Read-write profile, the granted service: admitted, either way.
+    assert_eq!(
+        run(&rw, "manager", K::VolumeBind, "./boxes", false),
+        "ok:profile:boxes"
+    );
+    assert_eq!(
+        run(&rw, "manager", K::VolumeBind, "./boxes", true),
+        "ok:profile:boxes"
+    );
+    assert_eq!(
+        run(&rw, "manager", K::VolumeDriverOpts, "./boxes/one", false),
+        "ok:profile:boxes"
+    );
+    // ...but not a secrets directory, a symlink, a device or a build context.
+    assert_eq!(
+        run(&rw, "manager", K::VolumeBind, "./boxes/one/secrets", false),
+        "floor:secret_dir"
+    );
+    assert_eq!(
+        run(&rw, "manager", K::VolumeBind, "./boxes/two/link/x", false),
+        "symlink"
+    );
+    assert_eq!(
+        run(&rw, "manager", K::Device, "./boxes", false),
+        "floor:secret_dir"
+    );
+    assert_eq!(
+        run(&rw, "manager", K::BuildContext, "./boxes", false),
+        "floor:secret_dir"
+    );
+    // Its own directory and files stay refused: the profile does not cover
+    // them, and the floor would refuse them anyway.
+    assert_eq!(
+        run(&rw, "manager", K::VolumeBind, ".", false),
+        "floor:project_dir"
+    );
+    assert_eq!(
+        run(&rw, "manager", K::VolumeBind, "./compose.yml", false),
+        "floor:project_file"
+    );
+    // Another service of the project: the default.
+    assert_eq!(
+        run(&rw, "app", K::VolumeBind, "./boxes", false),
+        "floor:secret_dir"
+    );
+
+    // Read-only profile: a read-only mount is admitted, a read-write one
+    // gets no exception.
+    assert_eq!(
+        run(&ro, "manager", K::VolumeBind, "./boxes", true),
+        "ok:profile:boxes"
+    );
+    assert_eq!(
+        run(&ro, "manager", K::VolumeBind, "./boxes", false),
+        "floor:secret_dir"
+    );
+
+    // The same profile granted to another project's service, or (past the
+    // policy load, which refuses it) to the bare project: the default.
+    let elsewhere = policy("", "web/manager");
+    assert_eq!(
+        run(&elsewhere, "manager", K::VolumeBind, "./boxes", false),
+        "floor:secret_dir"
+    );
+    let mut bare = rw.clone();
+    let names = bare.grants.pop_first().expect("one grant").1;
+    bare.grants.insert(GrantKey::parse("ctl").unwrap(), names);
+    assert_eq!(
+        run(&bare, "manager", K::VolumeBind, "./boxes", false),
+        "floor:secret_dir"
+    );
+    assert_eq!(
+        run(&bare, "manager", K::VolumeBind, "./boxes", true),
+        "floor:secret_dir"
+    );
+}

@@ -183,9 +183,11 @@ pub struct BindProfile {
     /// A `volume_bind` of a source must be `read_only: true`.
     #[serde(default)]
     pub read_only: bool,
-    /// A source this profile admits may contain `secrets/` directories
-    /// (a backup service reading whole pools). Requires `read_only`, and may
-    /// be granted only to `project/service` keys.
+    /// A source this profile admits may contain `secrets/` directories and
+    /// other projects' directories (a backup service reading whole pools).
+    /// Read-only or read-write as `read_only` says: read-write lets the
+    /// service write anywhere under the source. May be granted only to
+    /// `project/service` keys, never in `global_profiles`.
     #[serde(default)]
     pub contains_secrets: bool,
     /// The sources are docker's own image or container state (beneath
