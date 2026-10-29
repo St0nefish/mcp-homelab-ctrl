@@ -37,28 +37,49 @@ pub const SECRET_NAME_PREFIXES: &[&str] = &["id_rsa", "id_ecdsa", "id_ed25519"];
 /// Path components that open a filesystem's snapshot namespace.
 pub const SNAPSHOT_DIRS: &[&str] = &[".zfs", ".snapshots"];
 
-/// One floor rule, by its wire id.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum FloorRule {
-    SecretDir,
-    SecretName,
-    SnapshotDir,
-    DockerSystem,
-    RunSecrets,
+/// Declare a fieldless enum whose every variant has a fixed wire id. It
+/// generates the enum, a total `id()` and `ALL`, which lists every variant
+/// in declaration order and so cannot miss one.
+macro_rules! id_enum {
+    (
+        $(#[$meta:meta])*
+        $vis:vis enum $name:ident {
+            $($(#[$vmeta:meta])* $variant:ident => $id:literal,)+
+        }
+    ) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        $vis enum $name {
+            $($(#[$vmeta])* $variant,)+
+        }
+
+        impl $name {
+            /// Every variant, in declaration order.
+            pub const ALL: &'static [$name] = &[$($name::$variant,)+];
+
+            /// The wire id.
+            pub const fn id(self) -> &'static str {
+                match self {
+                    $($name::$variant => $id,)+
+                }
+            }
+        }
+    };
+}
+pub(crate) use id_enum;
+
+id_enum! {
+    /// One floor rule, by its wire id (the `rule` id in a `denied` error).
+    pub enum FloorRule {
+        SecretDir => "secret_dir",
+        SecretName => "secret_name",
+        SnapshotDir => "snapshot_dir",
+        DockerSystem => "docker_system",
+        RunSecrets => "run_secrets",
+    }
 }
 
 impl FloorRule {
-    /// The `rule` id in a `denied` error.
-    pub const fn id(self) -> &'static str {
-        match self {
-            FloorRule::SecretDir => "secret_dir",
-            FloorRule::SecretName => "secret_name",
-            FloorRule::SnapshotDir => "snapshot_dir",
-            FloorRule::DockerSystem => "docker_system",
-            FloorRule::RunSecrets => "run_secrets",
-        }
-    }
-
     /// The floor entry a compiled-in [`crate::guard::ALWAYS_BLOCKED`] pattern
     /// belongs to, by the pattern's text.
     pub fn for_hard_block(pattern: &str) -> FloorRule {
@@ -200,6 +221,14 @@ mod tests {
 
     fn p(s: &str) -> NormPath {
         NormPath::parse(s).unwrap()
+    }
+
+    #[test]
+    fn floor_ids_are_distinct() {
+        let mut ids: Vec<_> = FloorRule::ALL.iter().map(|r| r.id()).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), FloorRule::ALL.len());
     }
 
     #[test]
