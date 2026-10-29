@@ -984,7 +984,7 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "hlctrl-cli"
-version = "0.3.25"
+version = "0.3.26"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1005,7 +1005,7 @@ dependencies = [
 
 [[package]]
 name = "hlctrl-compose"
-version = "0.3.25"
+version = "0.3.26"
 dependencies = [
  "async-trait",
  "axum",
@@ -1029,7 +1029,7 @@ dependencies = [
 
 [[package]]
 name = "hlctrl-core"
-version = "0.3.25"
+version = "0.3.26"
 dependencies = [
  "argon2",
  "async-trait",
@@ -1071,7 +1071,7 @@ dependencies = [
 
 [[package]]
 name = "hlctrl-mcp"
-version = "0.3.25"
+version = "0.3.26"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1103,7 +1103,7 @@ dependencies = [
 
 [[package]]
 name = "hlctrl-priv"
-version = "0.3.25"
+version = "0.3.26"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
@@ -1123,7 +1123,7 @@ dependencies = [
 
 [[package]]
 name = "hlctrl-test-harness"
-version = "0.3.25"
+version = "0.3.26"
 dependencies = [
  "base64 0.22.1",
  "hlctrl-compose",
@@ -1135,7 +1135,7 @@ dependencies = [
 
 [[package]]
 name = "hlctrl-tui"
-version = "0.3.25"
+version = "0.3.26"
 dependencies = [
  "crossterm",
  "futures",
@@ -1146,7 +1146,7 @@ dependencies = [
 
 [[package]]
 name = "hlctrl-validate"
-version = "0.3.25"
+version = "0.3.26"
 dependencies = [
  "serde_json",
  "serde_yaml_ng",
