@@ -1428,10 +1428,12 @@ struct ComposeLifecycleParams {
     operation: ComposeLifecycleOperation,
     /// Limit the operation to these services of the service's compose project
     /// (optional; default every service of the project). Each is resolved
-    /// against the project's own compose config on the node; a name it does
-    /// not have is `not_found`. At most 64; no wildcards. A grant scoped to
-    /// containers rather than the project must name the services of its
-    /// containers here.
+    /// against the project's own compose config on the node, profiled
+    /// services included; a name it does not have is `not_found`. Naming a
+    /// service gated by `profiles:` enables its profiles for this run only.
+    /// `restart` with services restarts only those. At most 64; no
+    /// wildcards. A grant scoped to containers rather than the project must
+    /// name the services of its containers here.
     #[serde(default)]
     services: Vec<String>,
     /// Human-readable reason for the operation.  Required for `up`; for any
@@ -11946,6 +11948,32 @@ nodes:
             let runs = h.calls_of(Method::ComposeRun);
             assert_eq!(runs.len(), 1);
             assert_eq!(runs[0].params["project"], "jellyfin");
+        }
+
+        /// A restart naming services sends exactly those to the helper,
+        /// never the whole project (#257); without services it sends none.
+        #[tokio::test]
+        async fn a_restart_naming_services_sends_only_those() {
+            let (_d, server, h) = server_with(vec![compose_row("jellyfin", "jellyfin")]);
+            let mut p = restart("jellyfin");
+            p.0.services = vec!["jellyfin".into(), "transcoder".into()];
+            let Json(out) = server.homelab_compose(p).await;
+            assert_eq!(out.0["ok"], true, "{}", out.0);
+            assert_eq!(out.0["services"], json!(["jellyfin", "transcoder"]));
+            let Json(out) = server.homelab_compose(restart("jellyfin")).await;
+            assert_eq!(out.0["ok"], true, "{}", out.0);
+            let runs = h.calls_of(Method::ComposeRun);
+            assert_eq!(runs.len(), 2);
+            assert_eq!(runs[0].params["verb"], "restart");
+            assert_eq!(
+                runs[0].params["services"],
+                json!(["jellyfin", "transcoder"])
+            );
+            assert!(
+                runs[1].params.get("services").is_none_or(Value::is_null),
+                "{}",
+                runs[1].params
+            );
         }
 
         /// `jellyfin2` is another project, whatever its name shares with

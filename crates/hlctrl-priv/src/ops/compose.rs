@@ -8,17 +8,17 @@
 //! then runs on the **real** files (never the rendered config on stdin, so
 //! the `config_files` label keeps naming them).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use super::Runtime;
 use crate::compose::{self, CandidateDir, Files, bind, validation_failed};
-use crate::docker::{self, argv_err, bad_output, parse};
+use crate::docker::{self, args::ProfileName, argv_err, bad_output, parse};
 use crate::lock::KeySet;
 use crate::proto::docker_ops::{
     ComposeConfig, ComposeDiscover, ComposeLocate, ComposePs, ComposePsRow, ComposeRun,
-    ConfigParams, ConfigReport, DiscoverParams, DiscoverResult, ExitResult, LocateResult,
-    ProjectParams, RUN_SERVICES_MAX, RunParams, SkippedDir,
+    ComposeVerb, ConfigParams, ConfigReport, DiscoverParams, DiscoverResult, ExitResult,
+    LocateResult, ProjectParams, RUN_SERVICES_MAX, RunParams, SkippedDir,
 };
 use crate::proto::error::{ErrorKind, HelperError};
 use crate::proto::ops::LockMode;
@@ -141,7 +141,7 @@ fn config(
         Some(cd) => Files::Copy(cd),
         None => Files::Real,
     };
-    match compose::render(rt, &o, &files)? {
+    match compose::render(rt, &o, &files, &[])? {
         Err(stderr) => Ok(ConfigReport {
             ok: false,
             error: Some(stderr),
@@ -207,56 +207,72 @@ fn run(rt: &Runtime, ctx: &mut CallContext<'_>, p: &RunParams) -> Result<ExitRes
 
     compose::precheck(rt, &o, None)?.into_result()?;
 
-    let known: Option<BTreeSet<String>> = if p.verb.creates_containers() {
-        let rendered = match compose::render(rt, &o, &Files::Real)? {
-            Ok(r) => r,
-            Err(stderr) => {
-                return Err(validation_failed(
-                    "docker compose config refused the project",
-                    &stderr,
-                ));
-            }
-        };
-        let (services, reports) = compose::full_check(rt, &o, &rendered)?;
+    // Each named service is a lookup key into the project's services with
+    // every profile enabled, so a service gated by a profile is addressable;
+    // the run then enables exactly the profiles the named services are gated
+    // by. A whole-project run enables none.
+    let profiles = match &p.services {
+        None => Vec::new(),
+        Some(wanted) => {
+            let known = compose::service_profiles(rt, &o)?.map_err(|stderr| {
+                validation_failed("docker compose config refused the project", &stderr)
+            })?;
+            needed_profiles(&o.project.name, &known, wanted)?
+        }
+    };
+    if p.verb.creates_containers() {
+        // The bind check judges the config as this run renders it: with the
+        // named services' profiles, so a profiled service's binds are checked.
+        let rendered = compose::render(rt, &o, &Files::Real, &profiles)?.map_err(|stderr| {
+            validation_failed("docker compose config refused the project", &stderr)
+        })?;
+        let (_, reports) = compose::full_check(rt, &o, &rendered)?;
         let v = bind::violations(&reports);
         if !v.is_empty() {
             return Err(bind::denied(v));
         }
-        Some(services.into_iter().collect())
-    } else if p.services.is_some() {
-        match compose::services(rt, &o)? {
-            Ok(s) => Some(s),
-            Err(stderr) => {
-                return Err(validation_failed(
-                    "docker compose config refused the project",
-                    &stderr,
-                ));
-            }
-        }
-    } else {
-        None
-    };
-    if let (Some(known), Some(wanted)) = (&known, &p.services) {
-        for s in wanted {
-            if !known.contains(s.as_str()) {
-                return Err(HelperError::new(
-                    ErrorKind::NotFound,
-                    format!("project {} has no service {s:?}", o.project.name),
-                )
-                .with("target", s.as_str()));
-            }
-        }
     }
 
     let program = docker::docker(&rt.programs)?;
-    let mut c = compose::compose_cmd(program, &o, &Files::Real, true)?.lits(p.verb.words());
+    let c = compose::compose_cmd(program, &o, &Files::Real, true)?;
+    let mut c = compose::with_profiles(c, &profiles)?.lits(p.verb.words());
     if let Some(s) = &p.services {
+        // `restart <service>` also restarts the services it depends on;
+        // naming services means only those.
+        if p.verb == ComposeVerb::Restart {
+            c = c.lit("--no-deps");
+        }
         c = c.end_of_options().args(s.iter()).map_err(argv_err)?;
     }
     let status = c.stream(ctx, &compose::stream_options())?;
     Ok(ExitResult {
         exit_code: status.exit_code(),
     })
+}
+
+/// The profiles `wanted` services are gated by, each service resolved against
+/// `known` (every service with its profiles).
+///
+/// # Errors
+///
+/// `not_found` for a service the project does not have.
+fn needed_profiles(
+    project: &crate::proto::types::ProjectName,
+    known: &BTreeMap<String, Vec<ProfileName>>,
+    wanted: &[crate::proto::types::ServiceName],
+) -> Result<Vec<ProfileName>, HelperError> {
+    let mut need = BTreeSet::new();
+    for s in wanted {
+        let Some(gated_by) = known.get(s.as_str()) else {
+            return Err(HelperError::new(
+                ErrorKind::NotFound,
+                format!("project {project} has no service {s:?}"),
+            )
+            .with("target", s.as_str()));
+        };
+        need.extend(gated_by.iter().cloned());
+    }
+    Ok(need.into_iter().collect())
 }
 
 fn ps(rt: &Runtime, p: &ProjectParams) -> Result<Vec<ComposePsRow>, HelperError> {

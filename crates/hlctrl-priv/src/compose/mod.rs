@@ -25,13 +25,17 @@ pub mod project;
 pub mod proxy;
 pub mod redact;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::Path;
 
 use rustix::fs::{AtFlags, Mode, OFlags};
 
-use crate::docker::{self, args::ComposeFileArg, argv_err};
+use crate::docker::{
+    self,
+    args::{ComposeFileArg, ProfileName},
+    argv_err,
+};
 use crate::exec::{Cmd, ResolvedProgram};
 use crate::fsops::edit::Verified;
 use crate::fsops::resolve::{DIR_RDONLY, PATH_NOFOLLOW, RootFd, fstat, open_beneath};
@@ -462,8 +466,25 @@ pub fn compose_cmd<'a>(
     Ok(c.cwd(o.dir.as_fd()))
 }
 
-/// `compose … config --format json`: the rendered bytes, or compose's
-/// stderr when it refused the project.
+/// `cmd` with `--profile <p>` for each of `profiles`: compose's global
+/// option, so `cmd` must not have its subcommand yet.
+///
+/// # Errors
+///
+/// `schema` for a value the argv builder refuses.
+pub fn with_profiles<'a>(
+    mut c: Cmd<'a>,
+    profiles: &'a [ProfileName],
+) -> Result<Cmd<'a>, HelperError> {
+    for p in profiles {
+        c = c.opt("--profile", p).map_err(argv_err)?;
+    }
+    Ok(c)
+}
+
+/// `compose … [--profile <p>…] config --format json`: the rendered bytes,
+/// or compose's stderr when it refused the project. `profiles` are enabled;
+/// with none, a service gated by a profile is not in the render.
 ///
 /// # Errors
 ///
@@ -472,9 +493,11 @@ pub fn render(
     rt: &Runtime,
     o: &Opened<'_>,
     files: &Files<'_>,
+    profiles: &[ProfileName],
 ) -> Result<Result<Vec<u8>, String>, HelperError> {
     let program = docker::docker(&rt.programs)?;
-    let c = compose_cmd(program, o, files, false)?.lits(&["config", "--format", "json"]);
+    let c = with_profiles(compose_cmd(program, o, files, false)?, profiles)?
+        .lits(&["config", "--format", "json"]);
     let out = docker::capture(&c)?;
     if out.status().success() {
         Ok(Ok(out.stdout_bytes().to_vec()))
@@ -510,24 +533,66 @@ pub fn stream_options() -> crate::exec::RunOptions {
     }
 }
 
-/// `compose … config --services`.
+/// Every service of the project, each with the profiles that gate it (none:
+/// always enabled): `config --profiles`, then a render with every one of
+/// them enabled. Profile names are compose's own output, never a caller's.
 ///
 /// # Errors
 ///
-/// As [`render`].
-pub fn services(
+/// As [`render`]; `internal` for output that does not parse.
+pub fn service_profiles(
     rt: &Runtime,
     o: &Opened<'_>,
-) -> Result<Result<BTreeSet<String>, String>, HelperError> {
+) -> Result<Result<BTreeMap<String, Vec<ProfileName>>, String>, HelperError> {
     let program = docker::docker(&rt.programs)?;
-    let c = compose_cmd(program, o, &Files::Real, false)?.lits(&["config", "--services"]);
+    let c = compose_cmd(program, o, &Files::Real, false)?.lits(&["config", "--profiles"]);
     let out = docker::capture(&c)?;
     if !out.status().success() {
         return Ok(Err(redacted_stderr(&out)));
     }
     let text = std::str::from_utf8(out.stdout_bytes())
-        .map_err(|e| HelperError::internal(e.to_string()))?;
-    Ok(Ok(text.lines().map(str::to_string).collect()))
+        .map_err(|e| HelperError::internal(e.to_string()).with("reason", "unparsable_output"))?;
+    let all = text
+        .lines()
+        .map(|l| {
+            ProfileName::parse(l).ok_or_else(|| {
+                HelperError::internal(format!("compose listed a profile name {l:?}"))
+                    .with("reason", "unparsable_output")
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let rendered = match render(rt, o, &Files::Real, &all)? {
+        Ok(r) => r,
+        Err(stderr) => return Ok(Err(stderr)),
+    };
+    parse_service_profiles(&rendered).map(Ok)
+}
+
+/// The `services` of a rendered config, each with its `profiles`.
+fn parse_service_profiles(
+    rendered: &[u8],
+) -> Result<BTreeMap<String, Vec<ProfileName>>, HelperError> {
+    let bad = |m: String| HelperError::internal(m).with("reason", "unparsable_output");
+    let doc: serde_json::Value =
+        serde_json::from_slice(rendered).map_err(|e| bad(e.to_string()))?;
+    let Some(services) = doc.get("services").and_then(serde_json::Value::as_object) else {
+        return Ok(BTreeMap::new());
+    };
+    let mut out = BTreeMap::new();
+    for (name, svc) in services {
+        let mut profiles = Vec::new();
+        if let Some(list) = svc.get("profiles").and_then(serde_json::Value::as_array) {
+            for p in list {
+                let p = p
+                    .as_str()
+                    .and_then(ProfileName::parse)
+                    .ok_or_else(|| bad(format!("service {name:?} has a profile {p}")))?;
+                profiles.push(p);
+            }
+        }
+        out.insert(name.clone(), profiles);
+    }
+    Ok(out)
 }
 
 /// The rendered config's services and every host path's verdict, including

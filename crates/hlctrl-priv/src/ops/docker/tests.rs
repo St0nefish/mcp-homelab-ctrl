@@ -70,8 +70,9 @@ compose)
   *" config --format json"*)
     if secret; then exit 15; fi
     if [ -e "$T/fx/config.fail" ]; then echo 'invalid compose file' >&2; exit 15; fi
+    case "$*" in *' --profile '*) if [ -e "$T/fx/config_profiles.json" ]; then cat "$T/fx/config_profiles.json"; exit 0; fi ;; esac
     cat "$T/fx/config.json" ;;
-  *" config --services"*) printf 'web\ndb\n' ;;
+  *" config --profiles"*) if [ -e "$T/fx/profiles.out" ]; then cat "$T/fx/profiles.out"; fi ;;
   *" ps -a --format json"*) if secret; then exit 1; fi; cat "$T/fx/compose_ps.out" ;;
   *) printf '{"status":"ok"}\n'; secret; printf 'progress\n' >&2 ;;
   esac ;;
@@ -1712,6 +1713,10 @@ fn run_per_service_verbs() {
     if !fx.locks_ok {
         return;
     }
+    fx.set_config(
+        json!({"name": "web", "services": {"web": {"image": "nginx"}, "db": {"image": "pg"}}})
+            .to_string(),
+    );
     let r = fx.call(
         "compose.run",
         json!({"project": "web", "verb": "stop", "services": ["db"]}),
@@ -1719,6 +1724,22 @@ fn run_per_service_verbs() {
     assert_eq!(ok(&r)["exit_code"], 0);
     let mut want = compose_prefix(&["compose.yml"]);
     want.extend(strs(&["stop", "--", "db"]));
+    assert_eq!(fx.last().argv, want);
+    // A restart naming services restarts only those, not their dependencies
+    // (#257).
+    let r = fx.call(
+        "compose.run",
+        json!({"project": "web", "verb": "restart", "services": ["web"]}),
+    );
+    assert_eq!(ok(&r)["exit_code"], 0);
+    let mut want = compose_prefix(&["compose.yml"]);
+    want.extend(strs(&["restart", "--no-deps", "--", "web"]));
+    assert_eq!(fx.last().argv, want);
+    // A whole-project restart is plain.
+    let r = fx.call("compose.run", json!({"project": "web", "verb": "restart"}));
+    assert_eq!(ok(&r)["exit_code"], 0);
+    let mut want = compose_prefix(&["compose.yml"]);
+    want.push("restart".into());
     assert_eq!(fx.last().argv, want);
     let r = fx.call(
         "compose.run",
@@ -1739,6 +1760,92 @@ fn run_per_service_verbs() {
     assert_eq!(fx.last().argv, want);
     let r = fx.call("compose.run", json!({"project": "web", "verb": "exec"}));
     assert_eq!(err_kind(&r), "schema");
+}
+
+/// #257: a service gated by a profile is addressable by name; the run enables
+/// exactly the profiles the named services need, and a whole-project run
+/// enables none.
+#[test]
+fn a_named_service_behind_a_profile_runs_with_its_profile() {
+    let Some(fx) = Fx::new(true) else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    let r = fx.root.display().to_string();
+    std::fs::write(fx.path("fx/profiles.out"), "debug\ntools\n").unwrap();
+    let svc = |profiles: &[&str]| {
+        json!({"image": "x", "profiles": profiles,
+               "volumes": [{"type": "bind", "source": format!("{r}/apps/web/data"), "target": "/d"}]})
+    };
+    std::fs::write(
+        fx.path("fx/config_profiles.json"),
+        json!({"name": "web", "services": {
+            "web": {"image": "nginx"},
+            "dbg": svc(&["debug"]),
+            "tool": svc(&["tools", "debug"]),
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    let profile_args = |run: &Run| -> Vec<String> {
+        run.argv
+            .windows(2)
+            .filter(|w| w[0] == "--profile")
+            .map(|w| w[1].clone())
+            .collect()
+    };
+
+    for (verb, words) in [
+        ("restart", vec!["restart", "--no-deps"]),
+        ("stop", vec!["stop"]),
+        ("up", vec!["up", "-d"]),
+    ] {
+        fx.clear_log();
+        let res = fx.call(
+            "compose.run",
+            json!({"project": "web", "verb": verb, "services": ["dbg"]}),
+        );
+        assert_eq!(ok(&res)["exit_code"], 0, "{verb}: {res}");
+        let runs = fx.runs();
+        // The lookup renders with every profile the project declares.
+        let lookup = runs
+            .iter()
+            .find(|r| r.argv.ends_with(&strs(&["config", "--format", "json"])))
+            .expect("rendered");
+        assert_eq!(profile_args(lookup), strs(&["debug", "tools"]), "{verb}");
+        // The verb runs with only the named service's profile.
+        let mut want = compose_prefix(&["compose.yml"]);
+        want.extend(strs(&["--profile", "debug"]));
+        want.extend(strs(&words));
+        want.extend(strs(&["--", "dbg"]));
+        assert_eq!(fx.last().argv, want, "{verb}");
+        if verb == "up" {
+            // The bind check rendered the config this run uses.
+            let check = &runs[runs.len() - 2];
+            assert!(check.argv.ends_with(&strs(&["config", "--format", "json"])));
+            assert_eq!(profile_args(check), strs(&["debug"]));
+        }
+    }
+
+    // Two services: the union of their profiles, each once.
+    let res = fx.call(
+        "compose.run",
+        json!({"project": "web", "verb": "stop", "services": ["dbg", "tool", "web"]}),
+    );
+    assert_eq!(ok(&res)["exit_code"], 0);
+    assert_eq!(profile_args(&fx.last()), strs(&["debug", "tools"]));
+
+    // A whole-project run enables no profile.
+    fx.clear_log();
+    let res = fx.call("compose.run", json!({"project": "web", "verb": "up"}));
+    assert_eq!(ok(&res)["exit_code"], 0);
+    assert!(fx.runs().iter().all(|r| profile_args(r).is_empty()));
+
+    let res = fx.call(
+        "compose.run",
+        json!({"project": "web", "verb": "start", "services": ["nope"]}),
+    );
+    assert_eq!(err_kind(&res), "not_found");
 }
 
 #[test]

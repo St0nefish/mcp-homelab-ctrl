@@ -1900,9 +1900,14 @@ helper locates the project's compose files and runs `docker compose`).
     project `service` resolves to (`compose.run`'s `services`; at most 64).
     Each is checked before any node is asked — a wildcard, or a name outside
     `[A-Za-z0-9._-]` or starting with `-`, is `invalid_input` — and the helper
-    resolves it against the project's own compose config: a name the project
-    does not have is `not_found` (`data.target` the name) and nothing runs. The
-    response echoes `services` when given. A grant whose rules cover the
+    resolves it against the project's own compose config with every profile
+    enabled, so a service gated by `profiles:` is addressable: a name the
+    project does not have is `not_found` (`data.target` the name) and nothing
+    runs. The run enables exactly the profiles the named services are gated by
+    (`--profile`); a call without `services` enables none, so profiled services
+    stay out of a whole-project run. `restart` with `services` runs `restart
+    --no-deps`: only the named services restart. The response echoes
+    `services` when given. A grant whose rules cover the
     project's containers rather than the project must name its services
     here (§Grant principals, *Compose: a project or its services*); for it a
     service with no container is `forbidden_by_grant`.
@@ -3320,9 +3325,9 @@ authorization (`crates/hlctrl-mcp/src/authz.rs`):
   `forbidden_by_grant`. An empty `services` (the whole project) is never
   allowed by `container` rules, whatever they cover. `pull`, `stop` and
   `restart` act on the named services only: with a plain `depends_on`, Compose 5.5.1
-  leaves the dependents of the named service running and unrestarted. A
-  dependent that declares `depends_on: {restart: true}` on the named service
-  is not covered by this check. Here the name locates the project: in
+  leaves the dependents of the named service running and unrestarted, and
+  `restart` with services runs `restart --no-deps`, which restarts no other
+  service. Here the name locates the project: in
   scope per match is its project covered, its container covered, or (when
   the name is the project's own) a container of the project covered.
   `homelab_compose_remove` acts on the whole project and needs a `project` or `node` rule; no `container` rule grants
