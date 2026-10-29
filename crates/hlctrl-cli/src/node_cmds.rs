@@ -496,7 +496,8 @@ pub enum NodeCmd {
         mode: Option<String>,
         /// A property to create it with, `name=value` (repeatable, at most
         /// 16): compression, recordsize, atime, relatime, quota, refquota,
-        /// reservation, refreservation, xattr, acltype, or `ns:name`.
+        /// reservation, refreservation, xattr, acltype, sharenfs, or
+        /// `ns:name`.
         #[arg(long = "prop")]
         props: Vec<String>,
         /// Why; recorded in the changelog.
@@ -514,9 +515,11 @@ pub enum NodeCmd {
         /// Dataset, e.g. `tank/app`. Wildcards are rejected.
         dataset: String,
         /// Property: compression, recordsize, atime, relatime, quota,
-        /// refquota, reservation, refreservation, xattr, acltype, or `ns:name`.
+        /// refquota, reservation, refreservation, xattr, acltype, sharenfs,
+        /// or `ns:name`.
         prop: String,
-        /// New value (sizes in plain decimal bytes, or `none`).
+        /// New value (sizes in plain decimal bytes, or `none`; sharenfs `off`,
+        /// `on` or NFS options such as `rw=@10.0.0.0/8,no_root_squash`).
         value: String,
         /// Node hosting the pool [default: the one node hosting it].
         #[arg(long)]
@@ -2202,7 +2205,8 @@ mod tests {
             &["dataset-create", "pool/x", "--prop", "noequals"],
             &["dataset-create", "pool/x", "--mode", "4755"],
             &["dataset-set", "pool/x", "atime", "maybe"],
-            &["dataset-set", "pool/x", "sharenfs", "on"],
+            &["dataset-set", "pool/x", "sharenfs", "rw=*"],
+            &["dataset-set", "pool/x", "mountpoint", "/x"],
             &["dataset-inherit", "pool/x", "canmount"],
             &["dataset-share", "pool//x"],
             &["dataset-rollback", "pool/x@", "--yes"],

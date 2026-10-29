@@ -16,7 +16,10 @@
 //! A spec may also carry an `approval` map, tool name to [`Approval`], that
 //! overrides whether `tools/list` advertises the tool to this grant with
 //! `_meta["anthropic/requiresUserInteraction"]`. Every key must be a tool of
-//! `ops::TOOL_OPS` the grant can call; anything else fails the whole spec.
+//! `ops::TOOL_OPS` the grant can call; anything else fails the whole spec. A
+//! former tool name (`ops::TOOL_ALIASES`) is read as the tool that replaced
+//! it, so a spec stored under it keeps loading; the stored text, and so its
+//! `spec_hash`, is left as written until the spec is next replaced.
 //!
 //! A token is `hlg_` followed by 32 random bytes in lowercase hex. Only its
 //! SHA-256 is stored; the token itself exists once, in the [`MintedGrant`]
@@ -607,6 +610,26 @@ impl TryFrom<RawSpec> for GrantSpec {
     }
 }
 
+/// `approval` keyed by current tool names: a former name
+/// ([`crate::ops::TOOL_ALIASES`]) is read as the tool that replaced it, so a
+/// grant stored under it keeps loading. Where two keys land on one tool and
+/// disagree, [`Approval::Required`] wins: the merged tool performs both ops,
+/// and the flag is the tool's.
+fn current_approval_keys(approval: BTreeMap<String, Approval>) -> BTreeMap<String, Approval> {
+    let mut out: BTreeMap<String, Approval> = BTreeMap::new();
+    for (tool, a) in approval {
+        let current = crate::ops::current_tool_name(&tool).to_string();
+        out.entry(current)
+            .and_modify(|held| {
+                if a == Approval::Required {
+                    *held = Approval::Required;
+                }
+            })
+            .or_insert(a);
+    }
+    out
+}
+
 /// How strictly a spec is checked: [`Check::New`] for a spec being created
 /// or replaced, [`Check::Stored`] for one read back from the store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -674,6 +697,7 @@ impl GrantSpec {
         approval: BTreeMap<String, Approval>,
         check: Check,
     ) -> Result<Self, InvalidGrant> {
+        let approval = current_approval_keys(approval);
         for tool in approval.keys() {
             if crate::ops::for_tool(tool).is_none() {
                 return Err(InvalidGrant::UnknownTool { tool: tool.clone() });
@@ -2177,7 +2201,7 @@ mod tests {
         for (approval, why) in [
             (json!({"homelab_nope": "required"}), "not a tool"),
             // A real tool, but no rule of the spec lists its op.
-            (json!({"homelab_compose_down": "required"}), "cannot call"),
+            (json!({"homelab_compose_remove": "required"}), "cannot call"),
             // Never grantable, whatever the rules say.
             (json!({"homelab_secret_set": "not_required"}), "cannot call"),
             (
@@ -2202,6 +2226,34 @@ mod tests {
                 .with_approval([("homelab_compose_down".to_string(), Approval::Required)].into()),
             Err(InvalidGrant::ApprovalForHiddenTool { .. })
         ));
+    }
+
+    /// A spec stored with approval keys under former tool names loads, each
+    /// key read as the tool that replaced it; two keys that meet on one
+    /// tool and disagree resolve to `required`. The stored text is what is
+    /// hashed, so its `spec_hash` does not move.
+    #[test]
+    fn approval_under_former_tool_names_loads_as_the_current_tool() {
+        let stored = r#"{"allow":[{"ops":["compose.down","compose.rm","docker.df","docker.image_ls"],"target":{"kind":"node","node":"charlie"}}],"approval":{"homelab_compose_down":"not_required","homelab_compose_remove":"required","homelab_docker_df":"not_required"}}"#;
+        let spec = GrantSpec::from_stored(stored).expect("a spec under former names loads");
+        assert_eq!(
+            spec.approval("homelab_compose_remove"),
+            Some(Approval::Required)
+        );
+        assert_eq!(
+            spec.approval("homelab_docker_usage"),
+            Some(Approval::NotRequired)
+        );
+        assert_eq!(spec.approval("homelab_compose_down"), None);
+        assert_eq!(spec.approval("homelab_docker_df"), None);
+        // A new spec may name a former tool too; it is stored under the
+        // current name.
+        let new: GrantSpec = serde_json::from_value(json!({
+            "allow": [{"ops": ["changelog.show"], "target": {"kind": "global"}}],
+            "approval": {"homelab_changelog_show": "required"}
+        }))
+        .expect("a former name in a new spec");
+        assert!(spec_text(&new).contains("\"homelab_changelog_list\":\"required\""));
     }
 
     #[tokio::test]
@@ -2814,7 +2866,7 @@ mod tests {
         assert_eq!(
             described(json!({"allow": [{"ops": ["docker.df"],
                 "target": {"kind": "node", "node": "charlie"}}]})),
-            "Rule 1: may `docker.df` (tool `homelab_docker_df`) on everything on node \
+            "Rule 1: may `docker.df` (tool `homelab_docker_usage`) on everything on node \
              `charlie`, every dataset included."
         );
     }
@@ -2880,6 +2932,8 @@ mod tests {
         ));
         assert!(GrantSpec::new(vec![rule("changelog.list")]).is_ok());
     }
+    /// The approval key is given under a former tool name and is shown, as
+    /// it applies, under the tool that replaced it.
     #[test]
     fn describe_approval_overrides() {
         assert_eq!(
@@ -2888,11 +2942,11 @@ mod tests {
                     "target": {"kind": "project", "node": "charlie", "project": "app"}}],
                 "approval": {"homelab_compose_down": "not_required",
                              "homelab_logs": "required"}})),
-            "Rule 1: may `compose.down` (tool `homelab_compose_down`) on compose project `app` \
+            "Rule 1: may `compose.down` (tool `homelab_compose_remove`) on compose project `app` \
              on node `charlie`, its containers and the paths inside its directory.\n\
              Rule 1: may `logs.read` (tool `homelab_logs`) on compose project `app` on node \
              `charlie`, its containers and the paths inside its directory.\n\
-             Approval: `homelab_compose_down` is listed to this grant without the approval \
+             Approval: `homelab_compose_remove` is listed to this grant without the approval \
              flag, so the client runs it without asking, whatever the tool's default.\n\
              Approval: `homelab_logs` is listed to this grant as needing the user's approval, \
              so the client asks before every call, whatever the tool's default."

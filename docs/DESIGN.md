@@ -530,14 +530,14 @@ Gated only by base server auth (§6.1). No approval prompt.
   re-verifies.
 - `homelab_snapshot_list` — a dataset's snapshots (optionally its descendants')
   with age, transaction group and user holds.
-- `homelab_file_list` / `homelab_file_read` — list a service's directory, or
-  read one file under it; content is masked by the node's redaction rules.
+- `homelab_file_read` — read one file under a service's directory, or list a
+  directory; content is masked by the node's redaction rules.
 - `homelab_secret_list` — names, sizes and timestamps of a service's docker
   secrets; never content. For an env file it also lists the key names, never
   values.
-- `homelab_docker_image_ls` / `homelab_docker_df` — image and disk-usage reads.
+- `homelab_docker_usage` — a node's docker images or docker disk usage.
 - `homelab_lock_status` — who holds the helper's locks on a node.
-- `homelab_changelog_list` / `homelab_changelog_show` — read the changelog.
+- `homelab_changelog_list` — list the changelog, or show one entry.
 - `homelab_infra_issue_search` — keyword search of the configured
   infrastructure-issue repository on Gitea (listed only when it is
   configured).
@@ -545,7 +545,7 @@ Gated only by base server auth (§6.1). No approval prompt.
 ### 5.3 MCP write surface
 
 Every mutating tool is server-gated by `require_reason` where configured
-(§6.1's policy engine) and, for eleven of them, by a client-enforced approval
+(§6.1's policy engine) and, for eight of them, by a client-enforced approval
 prompt (§6.2):
 
 - `homelab_compose` — a bounded `operation` enum (`up`, `start`, `stop`,
@@ -553,25 +553,24 @@ prompt (§6.2):
   per-container verbs, no generic passthrough — the enum is the allowlist,
   args are bounded values. `up` requires a `reason`; a `reason` given for any
   operation auto-writes a changelog entry (§7).
-- `homelab_compose_down` — `docker compose down` on a service, split out from
-  `homelab_compose` so it can carry the approval flag independently (§6.2).
-  Requires a `reason`.
-- `homelab_compose_remove` — `rm` (stopped containers) or `rmi` (containers,
-  networks and all images of the project's services), split out for the same
-  reason; whole-project, so it is never grantable on a `container` rule. A
-  `reason` is optional.
+- `homelab_compose_remove` — `down`, `rm` (stopped containers) or `rmi`
+  (containers, networks and all images of the project's services), split out
+  from `homelab_compose` so it can carry the approval flag independently
+  (§6.2); `down` and `rmi` act on the whole project, and the tool is never
+  grantable on a `container` rule. `down` requires a `reason`.
 - `homelab_file_edit` / `homelab_file_write` / `homelab_file_attrs` /
-  `homelab_file_rename` / `homelab_file_remove` / `homelab_dir_create` /
-  `homelab_dir_remove` —
-  guarded edit, whole-file write or create, owner/group/mode change, rename,
+  `homelab_file_rename` / `homelab_file_remove` —
+  guarded edit, whole-file write or create (or, `kind: dir`, a directory), owner/group/mode change, rename,
   directory creation and removal under a node's policy roots. Writes are in place and keep the
   file's owner, group and mode unless explicitly changed.
 - `homelab_secret_set` — write a docker secret by `op://` reference, resolved
   by the server's own 1Password service account. With `key`, sets a single
   variable of an env file; a `.env` name requires `key`, so an env file is
   never replaced whole.
-- `homelab_dataset_create` / `_set` / `_inherit` / `_share` — dataset changes
-  from a closed property set.
+- `homelab_dataset_create` / `_set` / `_share` — dataset changes from a
+  closed property set (`_set` also returns a property to its inherited value);
+  `sharenfs` is in the set, with a closed option grammar, for the operator
+  only.
 - `homelab_snapshot_create` — a `pre-<slug>-<timestamp>` snapshot of one
   dataset (non-recursive; not a pool root).
 - `homelab_dataset_rollback` / `homelab_snapshot_destroy` — irreversible,
@@ -602,11 +601,9 @@ prompt (§6.2):
   or question), stored in the state database against the calling grant.
   Served to grant principals only (§6.1); no approval flag.
 
-`homelab_compose_down`, `homelab_compose_remove`, `homelab_secret_set`,
-`homelab_dataset_destroy`,
+`homelab_compose_remove`, `homelab_secret_set`, `homelab_dataset_destroy`,
 `homelab_dataset_rollback`, `homelab_snapshot_destroy`, `homelab_docker_image_prune`,
-`homelab_file_remove`, `homelab_dir_remove`,
-`homelab_dataset_set` and `homelab_dataset_inherit` are the only write tools
+`homelab_file_remove` and `homelab_dataset_set` are the only write tools
 that carry `_meta["anthropic/requiresUserInteraction"]`; the four grant
 administration tools carry it too (§6.2).
 
@@ -636,7 +633,7 @@ checklist, not a server guarantee.
 
 What the read surface (§5.2) exposes, to check before granting a read op:
 
-- [ ] `homelab_file_read`, `homelab_file_list`: file contents and names under
+- [ ] `homelab_file_read` (`file.read`, `file.list`): file contents and names under
   the policy roots; content is masked by the node's redaction rules only.
 - [ ] `homelab_inspect`: container env, with `secrets/*.env` values withheld
   by the helper and the rest masked by the controller.
@@ -671,7 +668,7 @@ credential). Everything else is gated: connect, all reads (§5.2), and every
 write (§5.3). The credential is an OAuth access token issued by the identity provider (Authelia) and
 sent as `Authorization: Bearer` (or, transitionally, the static token); the
 write surface additionally carries the client-enforced approval prompt of §6.2
-for eleven of its tools, and four administration tools carry it too. Never
+for eight of its tools, and four administration tools carry it too. Never
 per-call, never in the transcript.
 
 **OAuth 2.1 is the primary mechanism; the static token is transitional.**
@@ -803,7 +800,7 @@ server's hand-written `tools/list` and `tools/call` (`ServerHandler` for
   they cover, with, for `up`, `start` and `rebuild`, the containers of every
   service the named ones depend on (read from the project's compose file,
   `compose_read::ServiceGraph`; a file it cannot follow refuses the call).
-  `homelab_compose_down` and `homelab_compose_remove` need a `project` rule.
+  `homelab_compose_remove` needs a `project` rule.
 - Every refusal of a grant, and every failure before authorization that
   would tell whether something exists (not found, unknown node, refused by
   the path guard: `HomelabServer::conceal`), is the same
@@ -869,11 +866,10 @@ write tool.
 
 ### 6.2 Approval — client-enforced
 
-Mutating tools carry no server-side approval gate. Instead, exactly eleven tools
-— `homelab_compose_down`, `homelab_compose_remove`, `homelab_secret_set`,
-`homelab_dataset_destroy`, `homelab_dataset_rollback`, `homelab_snapshot_destroy`, `homelab_docker_image_prune`,
-`homelab_file_remove`, `homelab_dir_remove`, `homelab_dataset_set` and
-`homelab_dataset_inherit` — set
+Mutating tools carry no server-side approval gate. Instead, exactly eight tools
+— `homelab_compose_remove`, `homelab_secret_set`, `homelab_dataset_destroy`,
+`homelab_dataset_rollback`, `homelab_snapshot_destroy`, `homelab_docker_image_prune`,
+`homelab_file_remove` and `homelab_dataset_set` — set
 `_meta["anthropic/requiresUserInteraction"]: true` in the `tools/list`
 response (`crates/hlctrl-mcp/src/main.rs`, `requires_user_interaction()`), as
 do the administration tools `homelab_grant_create`, `homelab_grant_revoke`,
@@ -882,9 +878,10 @@ do the administration tools `homelab_grant_create`, `homelab_grant_revoke`,
 These are defaults, and the operator always gets them. A grant's spec may
 carry an `approval` map, tool name to `required` or `not_required`, which the
 list served to that grant applies (`advertise_approval`): a devbox grant can
-run `homelab_compose_down` without a prompt, or be prompted for
+run `homelab_compose_remove` without a prompt, or be prompted for
 `homelab_logs`. Keys must be tools the grant can call; the override is per
-tool, not per operation. Like the flag itself it is advertised, not
+tool, not per operation. A key naming a former tool (TOOLS.md §Tool
+index) is read as the tool that replaced it. Like the flag itself it is advertised, not
 enforced: whether a call is let through never depends on it.
 `require_reason` (`policy.rs`, TOOLS.md §Configuration) is unaffected and
 stays server-enforced: it is a separate mechanism that a call fails before
@@ -915,9 +912,8 @@ these are distinguishable from a legitimate, approved call. MCP's own
 `readOnlyHint` / `destructiveHint` annotations buy nothing here either —
 Claude Code does not read them for this purpose.
 
-`homelab_compose`'s destructive operations are split into their own tools
-(`homelab_compose_down`; `homelab_compose_remove` for `rm` and `rmi`)
-specifically because Claude Code's permission rules match on tool name only,
+`homelab_compose`'s destructive operations are split into their own tool
+(`homelab_compose_remove`: `down`, `rm`, `rmi`) specifically because Claude Code's permission rules match on tool name only,
 with no argument-pattern form — `down` and `restart` sharing one tool would
 mean they could not carry different approval treatments.
 
@@ -1124,7 +1120,7 @@ node it meant to reach.
    (base-auth only).
 2. **v2 (shipped)** — `hlctrl-compose` parallel compose engine + `hlctrl-tui`
    ratatui TUI + `hlctrl compose` CLI surface, plus the MCP write path
-   (`homelab_compose`, `homelab_compose_down`, `homelab_compose_remove`,
+   (`homelab_compose`, `homelab_compose_remove`,
    `homelab_changelog_add`), gated
    by `require_reason` and client-enforced approval (§6.2).
 3. **Node helper (implemented in this workspace).** `hlctrl-priv` with the typed

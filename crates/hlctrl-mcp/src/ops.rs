@@ -4,7 +4,14 @@
 //! Op keys are the `category.action` namespace of `policy.rs` (whose
 //! `require_reason` table is keyed on the same strings) and of grant specs
 //! (`grants::OpKey`). A tool whose call performs one of several operations
-//! (`homelab_compose`, by its `operation` argument) lists each of them.
+//! lists each of them, and its handler picks the one a call performs from
+//! the call's arguments before anything is authorized: `homelab_compose`
+//! and `homelab_compose_remove` by `operation`, `homelab_dataset_set` by
+//! whether a `value` is given, `homelab_file_read` by whether the call names
+//! a directory, `homelab_file_write` and `homelab_file_remove` by `kind`,
+//! `homelab_docker_usage` by `view`, `homelab_changelog_list` by whether an
+//! `id` is given. Every op of one tool shares its approval flag, which is
+//! static per tool. Former tool names are [`TOOL_ALIASES`].
 //!
 //! The target kind names what a call's arguments resolve to before anything
 //! runs, and so which kind of grant rule can cover it:
@@ -225,22 +232,29 @@ pub const TOOL_OPS: &[ToolOps] = &[
         ),
         Container,
     ),
-    entry("homelab_compose_down", &["compose.down"], Project, true),
     entry(
         "homelab_compose_remove",
-        &["compose.rm", "compose.rmi"],
+        &["compose.down", "compose.rm", "compose.rmi"],
         Project,
         true,
     ),
-    // Files.
-    entry("homelab_file_list", &["file.list"], Path, true),
-    entry("homelab_file_read", &["file.read"], Path, true),
+    // Files. A read of a directory lists it; a write or a removal names
+    // the kind of entry it acts on.
+    entry("homelab_file_read", &["file.read", "file.list"], Path, true),
     entry("homelab_file_edit", &["file.edit"], Path, true),
-    entry("homelab_file_write", &["file.write"], Path, true),
+    entry(
+        "homelab_file_write",
+        &["file.write", "dir.create"],
+        Path,
+        true,
+    ),
     entry("homelab_file_attrs", &["file.attrs"], Path, true),
-    entry("homelab_file_remove", &["file.remove"], Path, true),
-    entry("homelab_dir_create", &["dir.create"], Path, true),
-    entry("homelab_dir_remove", &["dir.remove"], Path, true),
+    entry(
+        "homelab_file_remove",
+        &["file.remove", "dir.remove"],
+        Path,
+        true,
+    ),
     entry("homelab_file_rename", &["file.rename"], Path, true),
     // Secrets: listing names is grantable, writing a value is not.
     entry("homelab_secret_list", &["secret.list"], Project, true),
@@ -263,10 +277,10 @@ pub const TOOL_OPS: &[ToolOps] = &[
         entry("homelab_dataset_create", &["dataset.create"], Dataset, true),
         Mountpoint,
     ),
-    entry("homelab_dataset_set", &["dataset.set"], Dataset, true),
+    // A property set to a value, or (no value) returned to its inherited one.
     entry(
-        "homelab_dataset_inherit",
-        &["dataset.inherit"],
+        "homelab_dataset_set",
+        &["dataset.set", "dataset.inherit"],
         Dataset,
         true,
     ),
@@ -291,8 +305,12 @@ pub const TOOL_OPS: &[ToolOps] = &[
         true,
     ),
     // Docker and locks.
-    entry("homelab_docker_image_ls", &["docker.image_ls"], Node, true),
-    entry("homelab_docker_df", &["docker.df"], Node, true),
+    entry(
+        "homelab_docker_usage",
+        &["docker.image_ls", "docker.df"],
+        Node,
+        true,
+    ),
     entry(
         "homelab_docker_image_prune",
         &["docker.image_prune"],
@@ -307,8 +325,12 @@ pub const TOOL_OPS: &[ToolOps] = &[
     )),
     entry("homelab_lock_status", &["lock.status"], Node, true),
     // Changelog.
-    entry("homelab_changelog_list", &["changelog.list"], Global, true),
-    entry("homelab_changelog_show", &["changelog.show"], Global, true),
+    entry(
+        "homelab_changelog_list",
+        &["changelog.list", "changelog.show"],
+        Global,
+        true,
+    ),
     entry("homelab_changelog_add", &["changelog.add"], Global, true),
     // Infrastructure issues in the configured Gitea repository.
     infra("homelab_infra_issue_file", &["issue.infra_file"]),
@@ -328,6 +350,45 @@ pub const TOOL_OPS: &[ToolOps] = &[
 /// The table entry for `tool`, if it has one.
 pub fn for_tool(tool: &str) -> Option<&'static ToolOps> {
     TOOL_OPS.iter().find(|e| e.tool == tool)
+}
+
+/// Former tool names, each with the tool that now performs its ops. Stored
+/// data written under a former name keeps loading: a grant's `approval`
+/// key ([`crate::grants::GrantSpec`]) and a descriptions-file key
+/// (`descriptions.rs`) are read as the current name. A call under a former
+/// name is an unknown tool.
+pub const TOOL_ALIASES: &[(&str, &str)] = &[
+    ("homelab_dataset_inherit", "homelab_dataset_set"),
+    ("homelab_file_list", "homelab_file_read"),
+    ("homelab_dir_create", "homelab_file_write"),
+    ("homelab_dir_remove", "homelab_file_remove"),
+    ("homelab_compose_down", "homelab_compose_remove"),
+    ("homelab_docker_image_ls", "homelab_docker_usage"),
+    ("homelab_docker_df", "homelab_docker_usage"),
+    ("homelab_changelog_show", "homelab_changelog_list"),
+];
+
+/// Parameters a former tool had under another name than its current tool
+/// does: `(former tool, former parameter, current parameter)`. Only a
+/// descriptions-file key uses it.
+pub const PARAM_ALIASES: &[(&str, &str, &str)] = &[("homelab_changelog_show", "file", "id")];
+
+/// The current name of `tool`: its [`TOOL_ALIASES`] target when it is a
+/// former name, else `tool` itself.
+pub fn current_tool_name(tool: &str) -> &str {
+    TOOL_ALIASES
+        .iter()
+        .find(|(old, _)| *old == tool)
+        .map_or(tool, |(_, new)| new)
+}
+
+/// The current name of parameter `param` of `tool` (current or former):
+/// its [`PARAM_ALIASES`] rename, else `param` itself.
+pub fn current_param_name<'a>(tool: &str, param: &'a str) -> &'a str {
+    PARAM_ALIASES
+        .iter()
+        .find(|(t, old, _)| *t == tool && *old == param)
+        .map_or(param, |(_, _, new)| new)
 }
 
 /// The table entry of the tool performing `op`, if any tool does.
@@ -467,11 +528,59 @@ mod tests {
         let r = for_tool("homelab_compose_remove").expect("entry");
         assert_eq!(r.target, TargetKind::Project);
         assert_eq!(r.also, None);
-        assert_eq!(r.ops, ["compose.rm", "compose.rmi"]);
+        assert_eq!(r.ops, ["compose.down", "compose.rm", "compose.rmi"]);
         assert!(r.grantable);
         assert!(!for_tool("homelab_secret_set").unwrap().grantable);
         assert!(!for_tool("homelab_secret_set").unwrap().is_admin());
         assert!(for_tool("homelab_nope").is_none());
+    }
+
+    /// Each merged tool performs the ops of the tools it replaced, under
+    /// their own keys.
+    #[test]
+    fn merged_tools_keep_every_former_op_key() {
+        for (tool, ops) in [
+            (
+                "homelab_dataset_set",
+                &["dataset.set", "dataset.inherit"][..],
+            ),
+            ("homelab_file_read", &["file.read", "file.list"]),
+            ("homelab_file_write", &["file.write", "dir.create"]),
+            ("homelab_file_remove", &["file.remove", "dir.remove"]),
+            (
+                "homelab_compose_remove",
+                &["compose.down", "compose.rm", "compose.rmi"],
+            ),
+            ("homelab_docker_usage", &["docker.image_ls", "docker.df"]),
+            (
+                "homelab_changelog_list",
+                &["changelog.list", "changelog.show"],
+            ),
+        ] {
+            assert_eq!(for_tool(tool).expect(tool).ops, ops, "{tool}");
+            for op in ops {
+                assert_eq!(for_op(op).unwrap().tool, tool, "{op}");
+            }
+        }
+    }
+
+    /// Every former name maps to a registered tool and is not itself one;
+    /// a current name maps to itself.
+    #[test]
+    fn tool_aliases_name_current_tools() {
+        for (old, new) in TOOL_ALIASES {
+            assert!(for_tool(old).is_none(), "{old} is still a tool");
+            assert!(for_tool(new).is_some(), "{old} -> {new}, no such tool");
+            assert_eq!(current_tool_name(old), *new);
+        }
+        assert_eq!(current_tool_name("homelab_compose"), "homelab_compose");
+        assert_eq!(current_tool_name("homelab_nope"), "homelab_nope");
+        for (tool, _, _) in PARAM_ALIASES {
+            assert!(TOOL_ALIASES.iter().any(|(old, _)| old == tool), "{tool}");
+        }
+        assert_eq!(current_param_name("homelab_changelog_show", "file"), "id");
+        assert_eq!(current_param_name("homelab_changelog_show", "node"), "node");
+        assert_eq!(current_param_name("homelab_changelog_list", "file"), "file");
     }
 
     /// The compose lifecycle ops may be granted on a container rule; `down`,
@@ -516,7 +625,6 @@ mod tests {
         ]))
         .expect("compose lifecycle ops on a container rule");
         assert!(grant_sees("homelab_compose", &spec));
-        assert!(!grant_sees("homelab_compose_down", &spec));
         assert!(!grant_sees("homelab_compose_remove", &spec));
         for op in ["compose.down", "compose.rm", "compose.rmi"] {
             let err = on_container(serde_json::json!([op])).unwrap_err();
@@ -529,6 +637,12 @@ mod tests {
         .expect("rm and rmi on a project rule");
         assert!(grant_sees("homelab_compose_remove", &project));
         assert!(!grant_sees("homelab_compose", &project));
+        let down: crate::grants::GrantSpec = serde_json::from_value(serde_json::json!({
+            "allow": [{"ops": ["compose.down"],
+                       "target": {"kind": "project", "node": "alpha", "project": "authelia"}}]
+        }))
+        .expect("down on a project rule");
+        assert!(grant_sees("homelab_compose_remove", &down));
     }
 
     /// `docker.exec` may be granted on a container or a project rule only:

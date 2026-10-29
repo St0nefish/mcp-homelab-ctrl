@@ -78,7 +78,8 @@ pub trait ZfsExtras: FsBase {
     async fn list_snapshots(&self, dataset: &str) -> Result<SnapshotList, FsError>;
 
     /// The named properties of the dataset `target` (`zfs.get`): native ones
-    /// on the helper's read allow-list, and user properties.
+    /// on the helper's read allow-list, and user properties, each with its
+    /// value and source.
     ///
     /// The guard is evaluated once, up front, with `Operation::Read`: the
     /// caller named one specific object, so a denial is `Err`, never a
@@ -91,7 +92,7 @@ pub trait ZfsExtras: FsBase {
         &self,
         target: &str,
         keys: &[&str],
-    ) -> Result<HashMap<String, String>, FsError>;
+    ) -> Result<HashMap<String, hlctrl_priv::proto::zfs_ops::PropValue>, FsError>;
 
     /// The user holds on `snapshot` (`zfs.holds`).
     ///

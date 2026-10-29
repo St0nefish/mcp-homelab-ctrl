@@ -1283,12 +1283,14 @@ impl HomelabServer {
     }
 }
 
-/// The properties a grant may set, on a create or with `homelab_dataset_set`:
-/// those that change only how the dataset itself stores data or what it may
-/// take. Never a reservation (space taken from everything else in the pool),
-/// a user property (which other tooling acts on), or anything that places or
-/// shares the dataset (`mountpoint` is its own argument, checked against the
-/// grant's rules; `sharenfs`/`sharesmb` are not settable at all).
+/// The properties a grant may set or inherit, on a create or with
+/// `homelab_dataset_set`: those that change only how the dataset itself
+/// stores data or what it may take. Never a reservation (space taken from
+/// everything else in the pool), a user property (which other tooling acts
+/// on), or anything that places or shares the dataset (`mountpoint` is its
+/// own argument, checked against the grant's rules; `sharenfs`, which exports
+/// the dataset to the network, is an operator's alone; `sharesmb` is not
+/// settable at all).
 pub(crate) const GRANT_SETTABLE_PROPS: &[&str] = &[
     "compression",
     "recordsize",

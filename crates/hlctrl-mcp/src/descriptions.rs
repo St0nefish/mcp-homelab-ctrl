@@ -29,6 +29,13 @@
 //! a top-level property of the tool's input schema, is an error, so an
 //! override cannot silently stop applying after a rename.
 //!
+//! A former tool name ([`crate::ops::TOOL_ALIASES`]: a tool merged into
+//! another) is accepted as a key and read as the tool that replaced it, with
+//! a startup warning; a parameter the former tool named otherwise is renamed
+//! too ([`crate::ops::PARAM_ALIASES`]). Several overrides that land on one
+//! tool or parameter are applied in turn, the one under the current name
+//! first.
+//!
 //! Overrides change only text. Which tools a principal sees and the approval
 //! flags advertised to it are decided elsewhere and are untouched.
 
@@ -125,10 +132,10 @@ impl Text {
     }
 }
 
-/// The overrides in force. [`Descriptions::default`] overrides nothing.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+/// The file as written: tools and parameters keyed as the file names them.
+#[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Descriptions {
+struct RawDescriptions {
     #[serde(default)]
     instructions: Option<Text>,
     #[serde(default)]
@@ -137,8 +144,99 @@ pub struct Descriptions {
     params: BTreeMap<String, BTreeMap<String, Text>>,
 }
 
+/// The overrides in force, keyed by current tool and parameter names. A key
+/// the file gives under a former tool name ([`crate::ops::TOOL_ALIASES`], and
+/// for a parameter [`crate::ops::PARAM_ALIASES`]) is read as the current
+/// name; when that leaves one tool or parameter with several overrides, they
+/// are applied in turn: the one under the current name first, then those
+/// under former names in the alias table's order.
+/// [`Descriptions::default`] overrides nothing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Descriptions {
+    instructions: Option<Text>,
+    tools: BTreeMap<String, Vec<Text>>,
+    params: BTreeMap<String, BTreeMap<String, Vec<Text>>>,
+}
+
 const INSTRUCTIONS_SEP: &str = "\n\n";
 const DESCRIPTION_SEP: &str = " ";
+
+/// `shipped` with each of `texts` applied in turn.
+fn apply_all(texts: &[Text], shipped: Option<&str>) -> String {
+    let mut out = shipped.map(str::to_string);
+    for t in texts {
+        out = Some(t.apply(out.as_deref(), DESCRIPTION_SEP));
+    }
+    out.unwrap_or_default()
+}
+
+/// The keys of `map` in the order their overrides apply: those that are
+/// current names (in key order), then former names in alias-table order.
+fn alias_order<V>(map: &BTreeMap<String, V>) -> Vec<&String> {
+    let current = map
+        .keys()
+        .filter(|k| crate::ops::current_tool_name(k) == k.as_str());
+    let former = crate::ops::TOOL_ALIASES
+        .iter()
+        .filter_map(|(old, _)| map.get_key_value(*old).map(|(k, _)| k));
+    current.chain(former).collect()
+}
+
+impl RawDescriptions {
+    fn check(&self) -> Result<(), DescriptionsError> {
+        if let Some(t) = &self.instructions {
+            t.check("instructions")?;
+        }
+        for (tool, t) in &self.tools {
+            t.check(&format!("tools.{tool}"))?;
+        }
+        for (tool, params) in &self.params {
+            for (param, t) in params {
+                t.check(&format!("params.{tool}.{param}"))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Key every override by the current tool and parameter name.
+    fn into_current(self) -> Descriptions {
+        let mut tools: BTreeMap<String, Vec<Text>> = BTreeMap::new();
+        for key in alias_order(&self.tools) {
+            let current = crate::ops::current_tool_name(key);
+            if current != key {
+                tracing::warn!(
+                    former = %key, current,
+                    "descriptions file: tools.{key} names a former tool; applied to {current}"
+                );
+            }
+            tools
+                .entry(current.to_string())
+                .or_default()
+                .push(self.tools[key].clone());
+        }
+        let mut params: BTreeMap<String, BTreeMap<String, Vec<Text>>> = BTreeMap::new();
+        for key in alias_order(&self.params) {
+            let current = crate::ops::current_tool_name(key);
+            if current != key {
+                tracing::warn!(
+                    former = %key, current,
+                    "descriptions file: params.{key} names a former tool; applied to {current}"
+                );
+            }
+            let into = params.entry(current.to_string()).or_default();
+            for (param, t) in &self.params[key] {
+                into.entry(crate::ops::current_param_name(key, param).to_string())
+                    .or_default()
+                    .push(t.clone());
+            }
+        }
+        Descriptions {
+            instructions: self.instructions,
+            tools,
+            params,
+        }
+    }
+}
 
 impl Descriptions {
     /// Load the file at `path`, or no overrides when `path` is `None`.
@@ -159,24 +257,10 @@ impl Descriptions {
         if text.trim().is_empty() {
             return Ok(Self::default());
         }
-        let parsed: Self = serde_yaml_ng::from_str(text).map_err(DescriptionsError::Parse)?;
+        let parsed: RawDescriptions =
+            serde_yaml_ng::from_str(text).map_err(DescriptionsError::Parse)?;
         parsed.check()?;
-        Ok(parsed)
-    }
-
-    fn check(&self) -> Result<(), DescriptionsError> {
-        if let Some(t) = &self.instructions {
-            t.check("instructions")?;
-        }
-        for (tool, t) in &self.tools {
-            t.check(&format!("tools.{tool}"))?;
-        }
-        for (tool, params) in &self.params {
-            for (param, t) in params {
-                t.check(&format!("params.{tool}.{param}"))?;
-            }
-        }
-        Ok(())
+        Ok(parsed.into_current())
     }
 
     /// Check every key against the registered `tools`: each tool must exist
@@ -215,8 +299,13 @@ impl Descriptions {
     /// How many texts are overridden (instructions, tools and parameters).
     pub fn len(&self) -> usize {
         usize::from(self.instructions.is_some())
-            + self.tools.len()
-            + self.params.values().map(BTreeMap::len).sum::<usize>()
+            + self.tools.values().map(Vec::len).sum::<usize>()
+            + self
+                .params
+                .values()
+                .flat_map(BTreeMap::values)
+                .map(Vec::len)
+                .sum::<usize>()
     }
 
     /// Whether nothing is overridden.
@@ -238,8 +327,8 @@ impl Descriptions {
     /// schema change. A parameter the schema does not have is left alone; the
     /// startup [`Self::validate`] has already refused such a key.
     pub fn apply_tool(&self, tool: &mut rmcp::model::Tool) {
-        if let Some(t) = self.tools.get(tool.name.as_ref()) {
-            let text = t.apply(tool.description.as_deref(), DESCRIPTION_SEP);
+        if let Some(texts) = self.tools.get(tool.name.as_ref()) {
+            let text = apply_all(texts, tool.description.as_deref());
             tool.description = Some(text.into());
         }
         let Some(params) = self.params.get(tool.name.as_ref()) else {
@@ -252,12 +341,12 @@ impl Descriptions {
         else {
             return;
         };
-        for (param, t) in params {
+        for (param, texts) in params {
             let Some(prop) = props.get_mut(param).and_then(|p| p.as_object_mut()) else {
                 continue;
             };
             let shipped = prop.get("description").and_then(|d| d.as_str());
-            let text = t.apply(shipped, DESCRIPTION_SEP);
+            let text = apply_all(texts, shipped);
             prop.insert("description".into(), text.into());
         }
     }
@@ -419,6 +508,47 @@ mod tests {
             parse("params:\n  t:\n    nope: \"x\"\n").validate(&tools),
             Err(DescriptionsError::UnknownParam { .. })
         ));
+    }
+
+    /// A file written for the former tools keeps loading: each former name
+    /// is read as the tool that replaced it (and a renamed parameter as its
+    /// new name), and the overrides that meet on one tool apply in turn,
+    /// the current name's first.
+    #[test]
+    fn former_tool_names_are_read_as_the_current_tool() {
+        let d = parse(
+            "tools:\n  homelab_changelog_show: {append: \"Show note.\"}\n  \
+             homelab_changelog_list: {append: \"List note.\"}\n  \
+             homelab_docker_df: \"Replaced.\"\n\
+             params:\n  homelab_changelog_show:\n    file: \"Entry slug.\"\n",
+        );
+        assert_eq!(d.len(), 4);
+        let schema = json!({
+            "type": "object",
+            "properties": {"id": {"type": "string", "description": "Shipped id."}}
+        });
+        let serde_json::Value::Object(schema) = schema else {
+            unreachable!()
+        };
+        let mut list =
+            rmcp::model::Tool::new("homelab_changelog_list", "Shipped.", Arc::new(schema));
+        d.validate(std::slice::from_ref(&list))
+            .expect_err("homelab_docker_usage is not in this tool list");
+        let usage = tool("homelab_docker_usage", "Shipped.");
+        d.validate(&[list.clone(), usage.clone()])
+            .expect("former names validate against the current tools");
+        d.apply_tool(&mut list);
+        assert_eq!(
+            list.description.as_deref(),
+            Some("Shipped. List note. Show note.")
+        );
+        assert_eq!(
+            prop_description(&list, "id").as_deref(),
+            Some("Entry slug.")
+        );
+        let mut usage = usage;
+        d.apply_tool(&mut usage);
+        assert_eq!(usage.description.as_deref(), Some("Replaced."));
     }
 
     #[test]
