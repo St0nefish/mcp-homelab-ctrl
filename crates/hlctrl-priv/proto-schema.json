@@ -4656,6 +4656,83 @@
             },
             "type": "array"
           },
+          "overlays": {
+            "items": {
+              "properties": {
+                "containers": {
+                  "items": {
+                    "properties": {
+                      "id": {
+                        "type": "string"
+                      },
+                      "name": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "id",
+                      "name"
+                    ],
+                    "type": "object"
+                  },
+                  "type": "array"
+                },
+                "dirs": {
+                  "items": {
+                    "properties": {
+                      "option": {
+                        "oneOf": [
+                          {
+                            "enum": [
+                              "upperdir",
+                              "workdir"
+                            ],
+                            "type": "string"
+                          },
+                          {
+                            "const": "lowerdir",
+                            "type": "string"
+                          },
+                          {
+                            "const": "datadir",
+                            "type": "string"
+                          }
+                        ]
+                      },
+                      "path": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "option",
+                      "path"
+                    ],
+                    "type": "object"
+                  },
+                  "type": "array"
+                },
+                "host": {
+                  "type": "boolean"
+                },
+                "mount_point": {
+                  "type": "string"
+                },
+                "ns": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "dirs",
+                "host",
+                "mount_point",
+                "ns"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
           "truncated": {
             "type": "boolean"
           }

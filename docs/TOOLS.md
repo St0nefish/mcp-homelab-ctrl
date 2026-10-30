@@ -1381,6 +1381,7 @@ or state rows reach the caller.
           "namespace_mount": true, "independent_mount": true,
           "open_reference": false }
       ],
+      "overlays": [],
       "containers_known": true,
       "truncated": false
     },
@@ -1430,6 +1431,22 @@ or state rows reach the caller.
     containers, so none is attributed to one; `truncated` is `true` when the
     helper's walk of `/proc` stopped at its bound and the list may be
     incomplete. Open file descriptors and memory maps are not inspected.
+    `overlays` lists every overlay mount, in the host's mount table or a
+    namespace's, with a directory on the hierarchy (empty when none):
+    `mount_point` is where it is mounted, in the namespace it was found in;
+    `mnt_ns` that namespace and `host_namespace` whether it is the host's;
+    `dirs` the overlay's directories on the hierarchy, each `{ option, path }`
+    with `option` one of `upperdir`, `workdir`, `lowerdir`, `datadir` (one
+    entry per lower layer) and `path` as the mount table shows it;
+    `containers` the running containers, `{ name, id }`, that have the
+    overlay or a directory of it mounted (empty when none does, or when
+    containers cannot be known). A directory is on the hierarchy when it is,
+    component-wise, at or beneath where a dataset of the hierarchy is mounted
+    (in the host's table, or in the overlay's own namespace's) or where its
+    `mountpoint` property would mount it; a directory that is not a plain
+    absolute path (relative, with `..`, not UTF-8) cannot be placed and
+    counts. One overlay filesystem is listed once, from the host's table when
+    it is there.
   - A dataset name the guard hides appears nowhere in the report. A hidden
     member of the hierarchy is left out of `datasets` and `snapshots` and only
     counted, in a single `guard_denied` blocker; a mount, dry-run row or holder
@@ -1448,6 +1465,7 @@ or state rows reach the caller.
   | `host_mount` | `source`, `mount_point` | A ZFS mount of the hierarchy in the host's mount namespace that `zfs unmount` of the dataset would not remove: a second (bind) mount of a dataset, or a snapshot mounted by hand. ZFS's own `.zfs/snapshot` automounts are not counted. Unmount it with `umount(8)`. |
   | `container_holder` | `container`, `container_id`, `pid`, `comm`, `mnt_ns`, `namespace_mount`, `independent_mount`, `open_reference` | A running container holds the dataset. Stop it. |
   | `namespace_holder` | `class` (`open_proc` or `ns_only`), `pid`, `comm`, `mnt_ns`, `namespace_mount`, `independent_mount`, `open_reference` | A process, or a mount namespace that is not a container's, holds the dataset. |
+  | `overlay_mount` | `mount_point`, `mnt_ns`, `host_namespace`, `dirs`, `containers` | An overlay mount has a directory on the hierarchy (as in `holders.overlays`). overlayfs keeps its own reference to its directories, so the dataset stays busy after its own mounts are unmounted and `zfs destroy -r` would fail busy part-way. Never cleared by a remediation: stop the `containers` that use it and unmount the overlay. |
   | `holder_scan_truncated` | — | The node's scan of mount namespaces stopped at its bound (`holders.truncated`), so a holder may be missing: the destroy is refused. Never cleared by a remediation. |
   | `mount_covered` | `dataset`, `mount_point` | A filesystem NFS clients hold state on is mounted, and every one of its mounts has another mount stacked over it, so nfsd's `unlock_filesystem` (which takes a path), which the destroy uses to release NFS state, would act on the covering filesystem. Never cleared by a remediation: unmount what is stacked over it. |
   | `dry_run_failed` | `error` | The helper refused or failed the dry run; `error` is its message. |
@@ -1497,11 +1515,12 @@ or state rows reach the caller.
   steps through the node helper (the VM suite does not reach them); that NFS
   state keeps a superblock busy for `zfs unmount`; what `unlock_filesystem`
   releases on other kernels; that a holder the scan misses makes `zfs unmount`
-  fail; and how `mount_covered` behaves (false positives and negatives) on a
-  real host mount table.
+  fail; how `mount_covered` behaves (false positives and negatives) on a
+  real host mount table; and overlay detection against a real overlay mount
+  (its mountinfo options are exercised from fixtures only).
 - **CLI:** `hlctrl dataset-destroy <dataset> --dry-run [--node <name>]` prints
-  the same preflight (`-o json` emits this shape, `node` included, plus an
-  `unresolved` array) and exits 1 only when blockers remain that the requested
+  the same preflight, overlays listed with their directories and containers
+  (`-o json` emits this shape, `node` included, plus an `unresolved` array) and exits 1 only when blockers remain that the requested
   remediation flags do not cover; the remediation flags and the rest of the
   command are under `homelab_dataset_destroy`.
 
@@ -2349,6 +2368,8 @@ emitted.
   8. Re-read the host's mounts (`proc.mounts`) and the mount holders
      (`proc.mount_holders`). Anything of the hierarchy still mounted, in the
      host namespace or another (ZFS's own `.zfs/snapshot` automounts aside),
+     or an overlay with a directory on it (placed by the `mountpoint`
+     properties too, so it is still found once the hierarchy is unmounted),
      aborts the run here with nothing destroyed, and the survivors are
      returned as `blockers`.
   9. Release the named holds (`zfs.release`, `released_hold`).
@@ -2377,6 +2398,10 @@ emitted.
     holding one is found by the unmount, after the requested remediations have
     run; the unmount then fails and nothing is destroyed (unverified against a
     live node).
+  - An overlay is placed by the paths its mount options show. One whose
+    directory reaches the dataset by another path (through a symlink, or a
+    mount the helper does not attribute to the dataset) is not seen, and
+    `zfs destroy -r` fails busy after it has destroyed snapshots.
   - The lock session keeps every other helper operation off the hierarchy and
     its project directories, and the helper re-checks holds and mounts before
     destroying; a change made on the node outside the helper (a `zfs` command
@@ -2446,7 +2471,8 @@ emitted.
     succeeded but left part of the hierarchy mounted carries what is still
     mounted: `host_mount`, `container_holder` and `namespace_holder` entries for
     every namespace that still mounts the hierarchy, whether or not the
-    preflight judged it blocking. A surviving mount of a dataset the guard hides
+    preflight judged it blocking, and an `overlay_mount` entry for every
+    overlay with a directory on it. A surviving mount of a dataset the guard hides
     reads `(hidden by the guard)` in both `source` and `mount_point`.
 
   | Code | When | Anything changed? |
@@ -2461,7 +2487,7 @@ emitted.
   | `fs` | NFS clients still hold state on the hierarchy after the unshare and the unlock: the message gives how many states and clients are left and whether the unlock was written or skipped | the steps already done are in `completed_steps`; **nothing was unmounted or destroyed** |
   | `fs` | the unmount step succeeded but part of the hierarchy is still mounted | `completed_steps` lists the unmount; **nothing was destroyed**; `blockers` carries what is still mounted |
   | the helper's own code | the helper refused `zfs.destroy` before destroying anything (a key of the hierarchy or a project directory not held, a hold or mount it found, a hierarchy that changed) | the steps already done are in `completed_steps`; **nothing was destroyed** |
-  | the helper's own code | `zfs destroy -r` failed after the pre-destroy checks passed | snapshots or descendants **may already be gone**; `message` says to check `zfs list -t all -r <dataset>` before retrying |
+  | the helper's own code | `zfs destroy -r` failed after the pre-destroy checks passed | snapshots or descendants **may already be gone**; `message` says to check `zfs list -t all -r <dataset>` before retrying, and names the first suspects for a dataset `zfs` reports busy: an overlay mount using a directory on it and the containers binding that overlay, a volume in use, a mount namespace with no process in it |
   | `fs` | the dataset is still listed after `zfs destroy -r` succeeded | the destroy ran; check by hand |
   | the helper's own code | the check that the dataset is gone could not be made | the destroy ran; check by hand |
 

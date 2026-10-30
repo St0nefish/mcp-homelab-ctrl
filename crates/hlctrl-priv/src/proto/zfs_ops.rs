@@ -1438,7 +1438,7 @@ pub enum HolderRef {
     Mount,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct ContainerId {
     /// The full 64-hex id.
@@ -1507,6 +1507,64 @@ impl MountPropagation {
     }
 }
 
+/// Which overlay option names a directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum OverlayOption {
+    Upperdir,
+    Workdir,
+    /// One layer of `lowerdir` (or a `lowerdir+`).
+    Lowerdir,
+    /// A `datadir+` layer.
+    Datadir,
+}
+
+impl std::fmt::Display for OverlayOption {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            OverlayOption::Upperdir => "upperdir",
+            OverlayOption::Workdir => "workdir",
+            OverlayOption::Lowerdir => "lowerdir",
+            OverlayOption::Datadir => "datadir",
+        })
+    }
+}
+
+/// One directory of an overlay that lies on the dataset.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct OverlayDir {
+    pub option: OverlayOption,
+    /// As the mount table shows it (escapes decoded; may be lossily
+    /// decoded).
+    pub path: String,
+}
+
+/// An overlay mount with a directory on the dataset. The overlay keeps the
+/// dataset's filesystem in use (it holds its own private reference to each
+/// directory), so `zfs destroy` fails busy for as long as it is mounted, even
+/// after the dataset's own mounts are gone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct OverlayHolder {
+    /// Where the overlay is mounted, in the table it was found in.
+    pub mount_point: String,
+    /// The mount namespace whose table it was found in (the host's when
+    /// `host`).
+    pub ns: u64,
+    /// Found in the helper's (the host's) own table.
+    pub host: bool,
+    /// The overlay's directories that lie on the dataset, in option order.
+    pub dirs: Vec<OverlayDir>,
+    /// The running containers whose mount namespace has the overlay (or a
+    /// part of it) mounted: a bind of it into a container, or the
+    /// container's own namespace when it was found there. Empty when none
+    /// does, or when containers cannot be known.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub containers: Vec<ContainerId>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct MountHoldersResult {
@@ -1517,6 +1575,10 @@ pub struct MountHoldersResult {
     /// pids): `holders` is incomplete, and a caller deciding whether the
     /// dataset is free must refuse rather than proceed. Always present.
     pub truncated: bool,
+    /// Overlay mounts, in the host's table or a namespace's, with a
+    /// directory on the dataset; one per overlay filesystem.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub overlays: Vec<OverlayHolder>,
 }
 
 impl Op for ProcMountHolders {

@@ -2515,7 +2515,7 @@ These ops depend on the host mount namespace (§3.3). `/proc` is opened once per
 | op | params | result | locks | stream | ctrl caller | argv | safety |
 |---|---|---|---|---|---|---|---|
 | `proc.mounts` | `fs_type?: zfs\|btrfs\|any` (default `any`) | `{mounts: [{mount_id, dev, root, mount_point, fs_type, source, covered}], hidden}`; `dev` is decimal `major:minor` | - | - | `ZfsManager::host_mounts` (`crates/hlctrl-core/src/fs/destroy.rs`) | native | Read. mountinfo escapes are decoded. A ZFS mount of a dataset the policy hides is counted in `hidden`. `covered`: another mount sits on the mount point or a directory above it and is not one of the row's ancestors |
-| `proc.mount_holders` | `dataset` | `{holders: [{pid, comm, class: container\|open_proc\|ns_only, ns, container?: {id, name}, refs: [cwd\|root\|exe\|mount], mounts?: [{shared?: u64, master?: u64, propagate_from?: u64, unbindable?: true}]}], containers_known, truncated}`; `mounts` (present with a `mount` ref) is the propagation of each mount of the dataset in that namespace, in table order, from mountinfo's optional fields; `{}` is a private mount | SH `D`+anc (or the session's keys) | - | `ZfsManager::holders` (`crates/hlctrl-core/src/fs/destroy.rs`), reduced by `HolderScan::from_result` (`crates/hlctrl-core/src/fs/holders.rs`) | native `/proc` walk; containers through `zfs::holders::ContainerLookup` | Read. Pids, `comm`s and namespace ids only, never a path. At most 2^20 (1 048 576) pids, in pid order; past that `truncated: true` (always present) and `holders` is incomplete, so a caller deciding whether the dataset is free must refuse, never proceed. No helper op consumes the scan itself. See below |
+| `proc.mount_holders` | `dataset` | `{holders: [{pid, comm, class: container\|open_proc\|ns_only, ns, container?: {id, name}, refs: [cwd\|root\|exe\|mount], mounts?: [{shared?: u64, master?: u64, propagate_from?: u64, unbindable?: true}]}], containers_known, truncated, overlays?: [{mount_point, ns, host, dirs: [{option: upperdir\|workdir\|lowerdir\|datadir, path}], containers?: [{id, name}]}]}`; `mounts` (present with a `mount` ref) is the propagation of each mount of the dataset in that namespace, in table order, from mountinfo's optional fields; `{}` is a private mount; `overlays` (absent when empty) are the overlay mounts with a directory on the tree | SH `D`+anc (or the session's keys) | - | `ZfsManager::holders` (`crates/hlctrl-core/src/fs/destroy.rs`), reduced by `HolderScan::from_result` (`crates/hlctrl-core/src/fs/holders.rs`) | native `/proc` walk; `zfs list -r -o name` and `zfs get mountpoint,canmount` of the tree (the overlay anchors); containers through `zfs::holders::ContainerLookup` | Read. A process holder names pids, `comm`s and namespace ids only, never a path; an overlay names its mount point and its directories on the tree. At most 2^20 (1 048 576) pids, in pid order; past that `truncated: true` (always present) and `holders` is incomplete, so a caller deciding whether the dataset is free must refuse, never proceed. No helper op consumes the scan itself. See below |
 | `nfsd.clients` | `devs: [DevNumber]`, 1..=1024, each decimal `major:minor` (two `u32`s; anything else is `schema`) | `{available, clients: [{id: u64, clientid?, held: u64}]}`: only the clients holding state on one of `devs`, `held` (≥ 1) counting those states; no state rows, no name or address | - | - | `ZfsManager::nfs_holding` (`crates/hlctrl-core/src/fs/destroy.rs`), via `clients_params` and `NfsHeld::from_results` (`crates/hlctrl-core/src/fs/nfsd.rs`) | native read of `/proc/fs/nfsd/clients/<id>/info` (at most 64 KiB) and `states`, the latter streamed a row at a time with no bound on the file | Read. Every `states` row is parsed, whatever its device, and counted when its superblock is one of `devs`. A client that disappears while being read is left out. More than 4096 clients, a `states` row over 64 KiB, or a row that is not UTF-8 or whose kernel-generated head names a superblock in an unknown shape fails the whole call (`internal`, or the row bound's error) |
 | `nfsd.unlock_filesystem` | `dataset`: the destroy tree's root | `{unlocked: [mount_point]}` | Sess: the whole destroy set of `D` (`Locker::session_only_destroy`) | - | `ZfsManager::destroy_dataset` (`crates/hlctrl-core/src/fs/destroy.rs`) | native: write the escaped mountpoint + `\n` to `/proc/fs/nfsd/unlock_filesystem` | The helper derives the mountpoints from the host mount table: for every mounted dataset of the tree rooted at `dataset` (snapshot automounts excluded), the first of its ZFS mounts that is not covered and whose path is UTF-8, one write per device, in mount-table order. No mount: `{unlocked: []}`; a mounted dataset with no usable mount: `conflict` (`covered`, `data.dataset`) before anything is written. Missing file → `unavailable` (`nfsd_unlock`) |
 
@@ -2537,6 +2537,24 @@ The running containers come from `ContainerLookup`; S4 registers `NoContainers`
 (`containers_known: false`), and the docker segment (S6) supplies the docker-backed lookup.
 Open file descriptors and memory maps are not inspected (an open file makes `zfs unmount` fail,
 which aborts the destroy before `zfs destroy -r`).
+
+Overlays: mountinfo's super options (field 11) are read for `overlay` mounts only
+(`zfs::mountinfo`): `upperdir`, `workdir`, each `lowerdir` layer (`:`-separated, `::` before
+data-only layers, overlay's `\:` escape honoured) and the `lowerdir+`/`datadir+` forms, each
+value octal-decoded like any other field. overlayfs keeps its own reference to each of those
+directories, so a dataset holding one stays busy after its own mounts are gone. The anchors of
+`D` are the mount points of its mounts in the host's table and the `mountpoint` property of
+each dataset of the tree with `canmount` not `off` and an absolute mountpoint (these hold after
+an unmount, when the table no longer names `D`); for an overlay found in another namespace's
+table, that table's own mounts of `D` as well. An overlay is reported when any of its
+directories is, component-wise, at or beneath an anchor, or cannot be placed (not exactly
+decoded, relative, or with a `..` component), which fails closed; with no anchor at all
+nothing is reported. Paths are not translated between namespaces, only checked against both
+views. One overlay filesystem (device) is reported once, from the host's table when it is
+there, with `dirs` the matching directories in option order. `containers` are the running
+containers whose namespace's table has a mount of the overlay's device (a bind of it, or of a
+directory in it) or, for an overlay found in a namespace's table, the container of that
+namespace. The controller reports every overlay as a blocker.
 
 `meta.hello`'s `features.nfsd_unlock` is whether `/proc/fs/nfsd/unlock_filesystem` exists.
 
@@ -2656,14 +2674,15 @@ a node.
       again with the devices whose every mount is covered, and with each of those alone
       when there are several and state was found on them),
       `proc.mount_holders`. A `proc.mount_holders` answer with `truncated: true` stops the
-      destroy: its holder list is incomplete.
+      destroy: its holder list is incomplete. An overlay it reports stops the destroy.
    3. `zfs.unshare` for each shared, mounted dataset, always.
    4. `nfsd.clients{devs}` on the tree's devices, read after the unshare; this reading, not
       the preflight's, decides whether to unlock. When it finds state:
       `nfsd.unlock_filesystem{dataset: root}` (one call unlocks every mounted dataset of the
       tree), then `nfsd.clients{devs}` (rescan). State still held stops the destroy before
       anything is unmounted. No client is expired.
-   5. `zfs.unmount`, children first, then `proc.mounts` and `proc.mount_holders` again.
+   5. `zfs.unmount`, children first, then `proc.mounts` and `proc.mount_holders` again;
+      a mount of the tree or an overlay still reported stops the destroy.
    6. `zfs.release` for each requested hold.
    7. `zfs.destroy`.
    8. `zfs.list{names}` to verify the dataset is gone: `not_found` is the answer that

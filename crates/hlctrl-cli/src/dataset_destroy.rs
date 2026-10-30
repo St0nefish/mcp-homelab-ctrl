@@ -139,6 +139,37 @@ pub fn render_preflight(pre: &DestroyPreflight, node: &str) -> String {
         "\nMount-holding processes: {}",
         pre.holders.holders.len()
     );
+    if !pre.holders.overlays.is_empty() {
+        let _ = writeln!(
+            s,
+            "\nOverlay mounts on the dataset ({}):",
+            pre.holders.overlays.len()
+        );
+        for o in &pre.holders.overlays {
+            let ns = if o.host_namespace {
+                "host namespace".to_string()
+            } else {
+                format!("mount namespace {}", o.mnt_ns)
+            };
+            let dirs: Vec<String> = o
+                .dirs
+                .iter()
+                .map(|d| format!("{}={}", d.option, d.path))
+                .collect();
+            let containers = if o.containers.is_empty() {
+                String::new()
+            } else {
+                let names: Vec<&str> = o.containers.iter().map(|c| c.name.as_str()).collect();
+                format!("; containers: {}", names.join(", "))
+            };
+            let _ = writeln!(
+                s,
+                "  {} ({ns}): {}{containers}",
+                o.mount_point,
+                dirs.join(", ")
+            );
+        }
+    }
     if pre.blockers.is_empty() {
         let _ = writeln!(s, "\nBlockers: none");
     } else {
@@ -379,6 +410,49 @@ mod tests {
         assert!(text.contains("tank/app@s1"));
         assert!(!text.contains("NFS"), "{text}");
         assert!(text.contains("Blockers: none"));
+    }
+
+    #[test]
+    fn overlays_are_listed_with_their_directories_and_containers() {
+        use hlctrl_core::fs::holders::{ContainerRef, OverlayDir, OverlayMount, OverlayOption};
+        let mut pre = preflight();
+        let overlay = OverlayMount {
+            mount_point: "/srv/merged".into(),
+            mnt_ns: 4026531841,
+            host_namespace: true,
+            dirs: vec![OverlayDir {
+                option: OverlayOption::Upperdir,
+                path: "/tank/app/up".into(),
+            }],
+            containers: vec![ContainerRef {
+                name: "web".into(),
+                id: "w".repeat(64),
+            }],
+        };
+        pre.holders.overlays = vec![overlay.clone()];
+        pre.blockers = vec![Blocker::OverlayMount {
+            mount_point: overlay.mount_point.clone(),
+            mnt_ns: overlay.mnt_ns,
+            host_namespace: true,
+            dirs: overlay.dirs.clone(),
+            containers: overlay.containers.clone(),
+        }];
+        let text = render_preflight(&pre, "charlie");
+        assert!(
+            text.contains(
+                "Overlay mounts on the dataset (1):\n  /srv/merged (host namespace): \
+                 upperdir=/tank/app/up; containers: web\n"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("  - overlay mounted at /srv/merged (host namespace) keeps"),
+            "{text}"
+        );
+        let v = preflight_json(&pre, "charlie", &pre.unresolved(&DestroyOptions::default()));
+        assert_eq!(v["unresolved"][0]["kind"], "overlay_mount");
+        assert_eq!(v["unresolved"][0]["dirs"][0]["option"], "upperdir");
+        assert_eq!(v["holders"]["overlays"][0]["containers"][0]["name"], "web");
     }
 
     #[test]

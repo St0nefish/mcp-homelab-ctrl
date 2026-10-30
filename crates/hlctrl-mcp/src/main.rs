@@ -8830,6 +8830,7 @@ mod tests {
                 holders: vec![],
                 containers_known: true,
                 truncated: false,
+                overlays: vec![],
             })
         });
         h.on::<ZfsDestroy, _>(move |p| {

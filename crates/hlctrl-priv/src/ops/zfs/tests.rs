@@ -1640,10 +1640,14 @@ fn fake_pid(fx: &Fx, pid: u32, ns_of: Option<&str>, cwd: &Path, comm: &str) {
     std::fs::write(base.join("comm"), format!("{comm}\n")).unwrap();
 }
 
+/// `zfs list -r` of `tank/data`, which `proc.mount_holders` reads for the
+/// tree's mountpoints.
+const TREE_DATA: &str = "list -Hp -t filesystem,volume -r -o name -- tank/data";
+
 #[test]
 fn mount_holders_walk_proc_and_name_containers() {
     let Some(fx) = Fx::with_containers(
-        vec![],
+        vec![ok(TREE_DATA, "tank/data\n")],
         Some(vec![ContainerInit {
             id: "a".repeat(64),
             name: "db".to_string(),
@@ -1697,13 +1701,139 @@ fn mount_holders_walk_proc_and_name_containers() {
     );
     // A process holding only a reference lists no mounts.
     assert!(h[0].get("mounts").is_none());
-    // No paths in the result.
+    // No paths in the result, and no overlay: the namespace's own root
+    // overlay names no directory.
     assert!(!res.to_string().contains(&fx.td()));
+    assert!(res.get("overlays").is_none());
+}
+
+/// Overlays whose directories lie on the dataset, by the host's mounts, by
+/// a mountpoint property and by a namespace's own mounts; a sibling path is
+/// not one, a path that cannot be placed is.
+#[test]
+fn mount_holders_report_overlays_on_the_dataset_and_who_binds_them() {
+    let Some(fx) = Fx::with_containers(
+        vec![
+            ok(TREE_DATA, "tank/data\ntank/data/x\n"),
+            ok(
+                "get -Hp -o name,property,value -- mountpoint,canmount tank/data tank/data/x",
+                "tank/data\tmountpoint\t/srv/tank-data\ntank/data\tcanmount\ton\n\
+                 tank/data/x\tmountpoint\t/mnt/x\ntank/data/x\tcanmount\ton\n",
+            ),
+        ],
+        Some(vec![
+            ContainerInit {
+                id: "a".repeat(64),
+                name: "db".to_string(),
+                pid: 200,
+            },
+            ContainerInit {
+                id: "b".repeat(64),
+                name: "web".to_string(),
+                pid: 400,
+            },
+        ]),
+    ) else {
+        return;
+    };
+    let data = format!("{}/data", fx.td());
+    let enc = crate::zfs::mountinfo::encode_octal;
+    let mut table = String::from("1 0 0:1 / / rw shared:1 - ext4 /dev/sda1 rw\n");
+    table.push_str(&format!(
+        "10 1 {} / {} rw shared:10 - zfs tank/data rw,xattr\n",
+        fx.dev,
+        enc(&data)
+    ));
+    // A: upper and work on the mounted dataset (a space in the path).
+    table.push_str(&format!(
+        "20 1 0:91 / /srv/merged rw - overlay overlay rw,lowerdir=/l,upperdir={}/my\\040up,workdir={}/work\n",
+        enc(&data),
+        enc(&data)
+    ));
+    // B: a sibling path, not within the dataset.
+    table.push_str(&format!(
+        "21 1 0:92 / /srv/sib rw - overlay overlay rw,lowerdir=/l,upperdir={}-2/up,workdir={}-2/w\n",
+        enc(&data),
+        enc(&data)
+    ));
+    // C: a relative upperdir cannot be placed: it counts.
+    table.push_str("22 1 0:93 / /srv/rel rw - overlay overlay rw,lowerdir=/l,upperdir=rel/up\n");
+    // D: a lower layer under tank/data/x's mountpoint property (not mounted).
+    table.push_str("23 1 0:94 / /srv/prop rw - overlay overlay rw,lowerdir=/l:/mnt/x/layer\n");
+    // A bind of A elsewhere on the host: the same overlay, reported once.
+    table.push_str(&format!(
+        "24 1 0:91 /sub /srv/again rw - overlay overlay rw,lowerdir=/l,upperdir={}/my\\040up,workdir={}/work\n",
+        enc(&data),
+        enc(&data)
+    ));
+    std::fs::write(fx.path("proc/self/mountinfo"), table).unwrap();
+    // db binds a directory of overlay A.
+    fake_pid(&fx, 200, None, Path::new("/proc"), "postgres");
+    std::fs::write(
+        fx.path("proc/200/mountinfo"),
+        "1 0 0:77 / / rw - overlay overlay rw,lowerdir=/var/lib/docker/l\n\
+         2 1 0:91 /sub /data rw - overlay overlay rw,lowerdir=/l\n",
+    )
+    .unwrap();
+    // web mounts the dataset at /inner and has its own overlay on it, at a
+    // path only its own table places on the dataset.
+    fake_pid(&fx, 400, None, Path::new("/proc"), "nginx");
+    std::fs::write(
+        fx.path("proc/400/mountinfo"),
+        "1 0 0:78 / / rw - overlay overlay rw,lowerdir=/var/lib/docker/l2\n\
+         2 1 0:99 / /inner rw - zfs tank/data rw\n\
+         3 1 0:95 / /merged rw - overlay overlay rw,lowerdir=/inner/lo,upperdir=/elsewhere/up\n",
+    )
+    .unwrap();
+
+    let r = fx.call("proc.mount_holders", json!({"dataset": "tank/data"}));
+    let res = result(&r);
+    let o = res["overlays"].as_array().unwrap();
+    let points: Vec<&str> = o
+        .iter()
+        .map(|o| o["mount_point"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        points,
+        ["/srv/merged", "/srv/rel", "/srv/prop", "/merged"],
+        "{res}"
+    );
+    assert_eq!(o[0]["host"], true);
+    assert_eq!(
+        o[0]["dirs"],
+        json!([
+            {"option": "upperdir", "path": format!("{data}/my up")},
+            {"option": "workdir", "path": format!("{data}/work")},
+        ])
+    );
+    assert_eq!(
+        o[0]["containers"],
+        json!([{"id": "a".repeat(64), "name": "db"}])
+    );
+    assert_eq!(
+        o[1]["dirs"],
+        json!([{"option": "upperdir", "path": "rel/up"}])
+    );
+    assert!(o[1].get("containers").is_none());
+    assert_eq!(
+        o[2]["dirs"],
+        json!([{"option": "lowerdir", "path": "/mnt/x/layer"}])
+    );
+    assert_eq!(o[3]["host"], false);
+    assert_eq!(
+        o[3]["dirs"],
+        json!([{"option": "lowerdir", "path": "/inner/lo"}])
+    );
+    assert_eq!(
+        o[3]["containers"],
+        json!([{"id": "b".repeat(64), "name": "web"}])
+    );
+    assert_ne!(o[3]["ns"], o[0]["ns"]);
 }
 
 #[test]
 fn mount_holders_without_container_knowledge() {
-    let Some(fx) = Fx::new(vec![]) else {
+    let Some(fx) = Fx::new(vec![ok(TREE_DATA, "tank/data\n")]) else {
         return;
     };
     fx.mounts(&[("tank/data", &format!("{}/data", fx.td()), fx.dev)]);
@@ -2478,10 +2608,10 @@ fn a_truncated_holder_scan_says_so() {
         fake_pid(&fx, pid, Some("proc/self/ns/mnt"), &fx.path("data"), "w");
     }
     let proc = ProcRoot::open(&fx.env.proc_base).unwrap();
-    let all = crate::zfs::holders::scan(&proc, &ds("tank/data"), None).unwrap();
+    let all = crate::zfs::holders::scan(&proc, &ds("tank/data"), &[], None).unwrap();
     assert!(!all.truncated);
     assert_eq!(all.holders.len(), 3);
-    let cut = crate::zfs::holders::scan_bounded(&proc, &ds("tank/data"), None, 2).unwrap();
+    let cut = crate::zfs::holders::scan_bounded(&proc, &ds("tank/data"), &[], None, 2).unwrap();
     assert!(cut.truncated);
     assert_eq!(cut.holders.len(), 2);
     // The bound is far above a real node's process count.

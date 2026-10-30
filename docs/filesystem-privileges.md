@@ -276,8 +276,10 @@ nodes and on NixOS.
   A node without `/proc/fs/nfsd/unlock_filesystem` reports `nfsd_unlock: false` in
   `meta.hello`, and the operations that need it answer `unavailable`.
 - **Holder scan.** `proc.mount_holders` reads `/proc/<pid>/ns/mnt`, `cwd`, `root`, `exe` and
-  each foreign namespace's mount table, which needs root and the host's `/proc`. It does not
-  inspect open file descriptors or memory maps, nor a mount namespace with no process in it.
+  each foreign namespace's mount table, which needs root and the host's `/proc`; it also runs
+  `zfs list` and `zfs get mountpoint,canmount` on the tree (read-only) to place overlay
+  mounts by the tree's mountpoints. It does not inspect open file descriptors or memory maps,
+  nor a mount namespace with no process in it.
 
 ### 2.9 Registry authentication
 
