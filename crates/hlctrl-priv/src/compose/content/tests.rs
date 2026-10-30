@@ -251,12 +251,10 @@ fn sharing_another_containers_namespace_needs_the_host_grant() {
     let side = json!({
         "image": "x",
         "network_mode": "container:vpn",
-        "pid": "service:db",
         "ipc": "container:db"
     });
     let want = |rule: &str, net: &str| {
         vec![
-            v("side", "pid:service:db", rule),
             v("side", "network_mode:container:vpn", net),
             v("side", "ipc:container:db", rule),
         ]
@@ -271,17 +269,78 @@ fn sharing_another_containers_namespace_needs_the_host_grant() {
         verdicts("ns", json!({"side": side.clone()})),
         want(GRANTED, GRANTED)
     );
-    // `service:` on `network_mode` is judged the same way.
-    assert_eq!(
-        verdicts(
-            "web",
-            json!({"side": {"image": "x", "network_mode": "service:vpn"}})
-        ),
-        [v(
+}
+
+#[test]
+fn sharing_a_service_of_the_same_project_is_no_capability() {
+    let got = verdicts(
+        "web",
+        json!({
+            "vpn": {"image": "x"},
+            "db": {"image": "x"},
+            "side": {
+                "image": "x",
+                "network_mode": "service:vpn",
+                "pid": "service:db",
+                "ipc": "service:db",
+                "uts": "service:db",
+                "cgroup": "service:db",
+                "userns_mode": "service:db"
+            }
+        }),
+    );
+    assert!(got.is_empty(), "{got:?}");
+}
+
+#[test]
+fn sharing_a_service_the_project_does_not_have_is_refused_whatever_the_grant() {
+    let side = json!({
+        "image": "x",
+        "network_mode": "service:vpn",
+        "pid": "service:db"
+    });
+    let want = vec![
+        v("side", "pid:service:db", "capability:host_namespace"),
+        v(
             "side",
             "network_mode:service:vpn",
+            "capability:host_network",
+        ),
+    ];
+    assert_eq!(verdicts("web", json!({"side": side.clone()})), want);
+    // `ns/side` grants host_network and host_pid: still refused.
+    assert_eq!(verdicts("ns", json!({"side": side})), want);
+}
+
+#[test]
+fn a_service_share_chain_is_judged_at_its_host_namespaced_end() {
+    // side -> service:relay -> service:vpn, and vpn shares the host's
+    // network: only vpn is reported, and refused without its own grant.
+    let services = |vpn_mode: &str| {
+        json!({
+            "vpn": {"image": "x", "network_mode": vpn_mode},
+            "relay": {"image": "x", "network_mode": "service:vpn"},
+            "side": {"image": "x", "network_mode": "service:relay"}
+        })
+    };
+    assert_eq!(
+        verdicts("web", services("host")),
+        [v("vpn", "network_mode:host", "capability:host_network")]
+    );
+    assert_eq!(
+        verdicts("web", services("container:other")),
+        [v(
+            "vpn",
+            "network_mode:container:other",
             "capability:host_network"
         )]
+    );
+    // The consumers add nothing when the end is not host-namespaced.
+    assert!(verdicts("web", services("bridge")).is_empty());
+    // Granting the end (`net/vpn` has host_network) admits the chain.
+    assert_eq!(
+        verdicts("net", services("host")),
+        [v("vpn", "network_mode:host", GRANTED)]
     );
 }
 

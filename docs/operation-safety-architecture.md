@@ -993,8 +993,9 @@ and `compose.config` give one verdict). Each capability is a report of kind
 |---|---|---|
 | `privileged: true` | `capability:privileged` | `privileged` |
 | a `cap_add` entry | `capability:cap_add` | that name in `cap_add` |
-| `network_mode`: `host`, `container:<name>`, `service:<name>` | `capability:host_network` | `host_network` |
-| `pid`, `ipc`, `uts`, `cgroup`, `userns_mode`: `host`, `container:<name>`, `service:<name>` | `capability:host_namespace` | `host_pid`, `host_ipc`, `host_uts`, `host_cgroup`, `host_userns` |
+| `network_mode`: `host`, `container:<name>` | `capability:host_network` | `host_network` |
+| `pid`, `ipc`, `uts`, `cgroup`, `userns_mode`: `host`, `container:<name>` | `capability:host_namespace` | `host_pid`, `host_ipc`, `host_uts`, `host_cgroup`, `host_userns` |
+| any of those keys: `service:<name>` naming no service of the rendered project | `capability:host_network` / `capability:host_namespace` | none admits it |
 | an unconfining `security_opt` | `capability:unconfined` | `unconfined` |
 | a `device_cgroup_rules` entry | `capability:device_cgroup_rules` | `device_cgroup_rules` |
 | `gpus`, `deploy.resources.reservations.devices`, a `runtime` other than `runc` | `capability:gpu` | `gpu` |

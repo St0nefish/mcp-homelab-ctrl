@@ -128,8 +128,10 @@ pub const HOST_MODE_KEYS: &[&str] = &["pid", "network_mode", "ipc", "userns_mode
 /// Whether a [`HOST_MODE_KEYS`] value shares a namespace the service does
 /// not own: `host`, `container:<name>` (another container's) or
 /// `service:<name>` (another service's, which compose resolves to its
-/// container). Sharing another container's or service's namespace is judged
-/// as sharing the host's: that container may itself be in the host's.
+/// container). The content check (§10.10) judges `host` and `container:`
+/// like the host's and admits a `service:` naming a service of the same
+/// rendered project, which it judges by its own facts; the proxy profile
+/// (§10.3) is disqualified by any of the three.
 pub fn shares_namespace(value: &str) -> bool {
     value == "host" || value.starts_with("container:") || value.starts_with("service:")
 }

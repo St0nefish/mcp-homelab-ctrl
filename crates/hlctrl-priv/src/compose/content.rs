@@ -11,8 +11,9 @@
 //! |---|---|---|---|
 //! | `privileged: true` | `privileged` | `privileged` | `capability:privileged` |
 //! | a `cap_add` entry | `cap_add:<entry>` | that name in `cap_add` | `capability:cap_add` |
-//! | `network_mode: host`, `container:<name>` or `service:<name>` | `network_mode:<value>` | `host_network` | `capability:host_network` |
-//! | `pid`/`ipc`/`uts`/`cgroup`/`userns_mode: host`, `container:<name>` or `service:<name>` | `<key>:<value>` | `host_pid`/`host_ipc`/`host_uts`/`host_cgroup`/`host_userns` | `capability:host_namespace` |
+//! | `network_mode: host` or `container:<name>` | `network_mode:<value>` | `host_network` | `capability:host_network` |
+//! | `pid`/`ipc`/`uts`/`cgroup`/`userns_mode: host` or `container:<name>` | `<key>:<value>` | `host_pid`/`host_ipc`/`host_uts`/`host_cgroup`/`host_userns` | `capability:host_namespace` |
+//! | any of those keys: `service:<name>` naming no service of the project | `<key>:<value>` | nothing | `capability:host_network` (`network_mode`) / `capability:host_namespace` |
 //! | an unconfining `security_opt` | `security_opt:<entry>` | `unconfined` | `capability:unconfined` |
 //! | a `device_cgroup_rules` entry | `device_cgroup_rules:<entry>` | `device_cgroup_rules` | `capability:device_cgroup_rules` |
 //! | `gpus`, `deploy.resources.reservations.devices` | the field | `gpu` | `capability:gpu` |
@@ -23,8 +24,14 @@
 //! exactly this `project/service`; there is no project-wide or global grant.
 //! A `cap_add` entry matches a granted name as docker reads it (any case,
 //! with or without `CAP_`); `ALL` matches none. Sharing another container's
-//! or service's namespace (`container:`, `service:`) needs the same grant as
-//! sharing the host's, since that container may itself share the host's. A grant that pins `image`
+//! namespace (`container:<name>`, any container on the node) needs the same
+//! grant as sharing the host's, since that container may itself share the
+//! host's. Sharing the namespace of another service of the same rendered
+//! project (`service:<name>`) is no capability and gets no report: that
+//! service is judged by its own facts, so a chain of `service:` shares
+//! ending at a `host` or `container:` share is refused at its end. A
+//! `service:` naming a service the rendered project does not have is refused
+//! whatever the grant. A grant that pins `image`
 //! admits nothing unless the rendered `image` equals the pin and the service
 //! has no `build` section: each capability it would admit is then
 //! `capability:image_mismatch`. A service that sets none of these gets no
@@ -51,7 +58,8 @@ struct Item {
     refusal: Fixed,
 }
 
-fn items(f: &ServiceFacts, g: &CapGrant) -> Vec<Item> {
+/// `in_project` says whether a name is a service of the rendered project.
+fn items(f: &ServiceFacts, g: &CapGrant, in_project: impl Fn(&str) -> bool) -> Vec<Item> {
     let mut out = Vec::new();
     let mut push = |path: String, covered: bool, refusal: Fixed| {
         out.push(Item {
@@ -80,6 +88,13 @@ fn items(f: &ServiceFacts, g: &CapGrant) -> Vec<Item> {
             "cgroup" => (g.host_cgroup, Fixed::CapHostNamespace),
             "userns_mode" => (g.host_userns, Fixed::CapHostNamespace),
             _ => (false, Fixed::CapHostNamespace),
+        };
+        // Another service of this project is judged by its own facts; one
+        // the project does not have is refused whatever the grant.
+        let covered = match value.strip_prefix("service:") {
+            Some(target) if in_project(target) => continue,
+            Some(_) => false,
+            None => covered,
         };
         push(format!("{key}:{value}"), covered, refusal);
     }
@@ -126,7 +141,7 @@ pub fn check(
         let image_ok = grant
             .and_then(|g| g.image.as_deref())
             .is_none_or(|pin| !f.build && f.image.as_deref() == Some(pin));
-        for item in items(f, grant.unwrap_or(&none)) {
+        for item in items(f, grant.unwrap_or(&none), |s| facts.contains_key(s)) {
             let (allowed, rule) = match (item.covered, image_ok) {
                 (true, true) => (true, GRANTED.to_string()),
                 (true, false) => (false, Fixed::CapImageMismatch.id().to_string()),

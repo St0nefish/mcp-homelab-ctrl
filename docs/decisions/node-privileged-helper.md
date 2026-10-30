@@ -767,7 +767,7 @@ compose:                                   # §10.10; absent, no service may set
       group_add: [video]                   # [group name or id], matched exactly
     net/vpn:
       cap_add: [NET_ADMIN]                 # [capability name, upper case, no CAP_, not ALL]
-      host_network: true                   # network_mode: host, container:<name>, service:<name>
+      host_network: true                   # network_mode: host, container:<name>
     # also: privileged, host_pid, host_ipc, host_uts, host_cgroup, host_userns,
     # unconfined, device_cgroup_rules (bool, default false)
 
@@ -2225,18 +2225,23 @@ false, allowed, rule}`; a service that sets none gets no report:
 |---|---|---|---|
 | `privileged: true` | `privileged` | `privileged` | `capability:privileged` |
 | a `cap_add` entry | `cap_add:<entry>` | that name in `cap_add` | `capability:cap_add` |
-| `network_mode`: `host`, `container:<name>` or `service:<name>` | `network_mode:<value>` | `host_network` | `capability:host_network` |
-| `pid`, `ipc`, `uts`, `cgroup` or `userns_mode`: `host`, `container:<name>` or `service:<name>` | `<key>:<value>` | `host_pid`, `host_ipc`, `host_uts`, `host_cgroup`, `host_userns` | `capability:host_namespace` |
+| `network_mode`: `host` or `container:<name>` | `network_mode:<value>` | `host_network` | `capability:host_network` |
+| `pid`, `ipc`, `uts`, `cgroup` or `userns_mode`: `host` or `container:<name>` | `<key>:<value>` | `host_pid`, `host_ipc`, `host_uts`, `host_cgroup`, `host_userns` | `capability:host_namespace` |
+| any of those keys: `service:<name>` naming no service of the rendered project | `<key>:<value>` | nothing | `capability:host_network` (`network_mode`), `capability:host_namespace` (the others) |
 | a `security_opt` entry holding `unconfined`, or `label=disable` / `label:disable` | `security_opt:<entry>` | `unconfined` | `capability:unconfined` |
 | a `device_cgroup_rules` entry | `device_cgroup_rules:<entry>` | `device_cgroup_rules` | `capability:device_cgroup_rules` |
 | `gpus`, `deploy.resources.reservations.devices` | the field name | `gpu` | `capability:gpu` |
 | a `runtime` other than `runc` (`nvidia`, ...) | `runtime:<value>` | `gpu` | `capability:gpu` |
 | a `group_add` entry | `group_add:<entry>` | that entry in `group_add` | `capability:group_add` |
 
-Sharing another container's or another service's namespace (`container:<name>`,
-`service:<name>`, as compose renders them) is judged exactly as sharing the host's, with the
-same grant field and rule: the content check does not follow the other container, which may
-itself share the host's. An empty or `runc` `runtime` is the default and is not reported.
+Sharing another container's namespace (`container:<name>`, any container on the node) is
+judged exactly as sharing the host's, with the same grant field and rule: the content check
+does not follow that container, which may itself share the host's. Sharing the namespace of
+another service of the same rendered project (`service:<name>`, as compose renders it) is no
+capability and gets no report: that service is in the same rendered config and is judged by
+its own facts, so a chain of `service:` shares that ends at a `host` or `container:` share is
+refused at its end unless that service's own grant admits it. A `service:<name>` naming a
+service the rendered project does not have is refused whatever the grant. An empty or `runc` `runtime` is the default and is not reported.
 A list entry that is not a string is reported as its JSON text, and a field that is not a
 list counts as one entry, so an unexpected shape is still refused. `devices` is not here:
 each device is a host path the bind check judges (§10.3, the `gpu` class and profile
