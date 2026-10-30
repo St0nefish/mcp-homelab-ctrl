@@ -14,7 +14,7 @@ and never on the host.
 
 ## Tool index
 
-47 tools: 18 base, 22 write, 7 admin. `*` marks
+46 tools: 18 base, 21 write, 7 admin. `*` marks
 `_meta["anthropic/requiresUserInteraction"]: true` by default (the twelve
 tools in Conventions; a grant's `approval` map can override it, §Routes and
 principals). Tier is `base` for reads, `write` for the rest, and `admin` for
@@ -27,8 +27,8 @@ operators (§Prompts).
 
 | Tier | Tools |
 | --- | --- |
-| base | `homelab_which`, `homelab_status`, `homelab_nodes`, `homelab_logs`, `homelab_inspect`, `homelab_check`, `homelab_dataset_list`, `homelab_dataset_destroy_preflight`, `homelab_dataset_diff`, `homelab_snapshot_list`, `homelab_file_read`, `homelab_secret_list`, `homelab_docker_usage`, `homelab_helper_status`, `homelab_lock_status`, `homelab_changelog_list`, `homelab_infra_issue_search`, `homelab_usage` |
-| write | `homelab_compose`, `homelab_compose_remove`\*, `homelab_file_edit`, `homelab_file_write`, `homelab_file_attrs`, `homelab_file_remove`\*, `homelab_file_rename`, `homelab_secret_set`\*, `homelab_dataset_create`, `homelab_dataset_set`\*, `homelab_dataset_share`, `homelab_dataset_rollback`\*, `homelab_snapshot_create`, `homelab_snapshot_hold`, `homelab_snapshot_destroy`\*, `homelab_dataset_destroy`\*, `homelab_docker_image_prune`\*, `homelab_helper_update`\*, `homelab_docker_exec`, `homelab_changelog_add`, `homelab_infra_issue_file`, `homelab_report_status` |
+| base | `homelab_which`, `homelab_status`, `homelab_nodes`, `homelab_logs`, `homelab_inspect`, `homelab_check`, `homelab_dataset_list`, `homelab_dataset_destroy_preflight`, `homelab_snapshot_list`, `homelab_dataset_diff`, `homelab_file_read`, `homelab_secret_list`, `homelab_docker_usage`, `homelab_helper_status`, `homelab_lock_status`, `homelab_changelog_list`, `homelab_infra_issue_search`, `homelab_usage` |
+| write | `homelab_compose`, `homelab_compose_remove`\*, `homelab_file_edit`, `homelab_file_write`, `homelab_file_attrs`, `homelab_file_remove`\*, `homelab_file_rename`, `homelab_secret_set`\*, `homelab_dataset_create`, `homelab_dataset_set`\*, `homelab_dataset_share`, `homelab_dataset_rollback`\*, `homelab_snapshot_create`, `homelab_snapshot_destroy`\*, `homelab_dataset_destroy`\*, `homelab_docker_image_prune`\*, `homelab_helper_update`\*, `homelab_docker_exec`, `homelab_changelog_add`, `homelab_infra_issue_file`, `homelab_report_status` |
 | admin | `homelab_grant_create`\*, `homelab_grant_list`, `homelab_grant_show`, `homelab_grant_revoke`\*, `homelab_grant_extend`\*, `homelab_grant_update`\*, `homelab_audit_list` |
 
 Several tools perform more than one operation, each under its own op key
@@ -1383,6 +1383,7 @@ or state rows reach the caller.
           "namespace_mount": true, "independent_mount": true,
           "open_reference": false }
       ],
+      "overlays": [],
       "containers_known": true,
       "truncated": false
     },
@@ -1432,6 +1433,22 @@ or state rows reach the caller.
     containers, so none is attributed to one; `truncated` is `true` when the
     helper's walk of `/proc` stopped at its bound and the list may be
     incomplete. Open file descriptors and memory maps are not inspected.
+    `overlays` lists every overlay mount, in the host's mount table or a
+    namespace's, with a directory on the hierarchy (empty when none):
+    `mount_point` is where it is mounted, in the namespace it was found in;
+    `mnt_ns` that namespace and `host_namespace` whether it is the host's;
+    `dirs` the overlay's directories on the hierarchy, each `{ option, path }`
+    with `option` one of `upperdir`, `workdir`, `lowerdir`, `datadir` (one
+    entry per lower layer) and `path` as the mount table shows it;
+    `containers` the running containers, `{ name, id }`, that have the
+    overlay or a directory of it mounted (empty when none does, or when
+    containers cannot be known). A directory is on the hierarchy when it is,
+    component-wise, at or beneath where a dataset of the hierarchy is mounted
+    (in the host's table, or in the overlay's own namespace's) or where its
+    `mountpoint` property would mount it; a directory that is not a plain
+    absolute path (relative, with `..`, not UTF-8) cannot be placed and
+    counts. One overlay filesystem is listed once, from the host's table when
+    it is there.
   - A dataset name the guard hides appears nowhere in the report. A hidden
     member of the hierarchy is left out of `datasets` and `snapshots` and only
     counted, in a single `guard_denied` blocker; a mount, dry-run row or holder
@@ -1450,6 +1467,7 @@ or state rows reach the caller.
   | `host_mount` | `source`, `mount_point` | A ZFS mount of the hierarchy in the host's mount namespace that `zfs unmount` of the dataset would not remove: a second (bind) mount of a dataset, or a snapshot mounted by hand. ZFS's own `.zfs/snapshot` automounts are not counted. Unmount it with `umount(8)`. |
   | `container_holder` | `container`, `container_id`, `pid`, `comm`, `mnt_ns`, `namespace_mount`, `independent_mount`, `open_reference` | A running container holds the dataset. Stop it. |
   | `namespace_holder` | `class` (`open_proc` or `ns_only`), `pid`, `comm`, `mnt_ns`, `namespace_mount`, `independent_mount`, `open_reference` | A process, or a mount namespace that is not a container's, holds the dataset. |
+  | `overlay_mount` | `mount_point`, `mnt_ns`, `host_namespace`, `dirs`, `containers` | An overlay mount has a directory on the hierarchy (as in `holders.overlays`). overlayfs keeps its own reference to its directories, so the dataset stays busy after its own mounts are unmounted and `zfs destroy -r` would fail busy part-way. Never cleared by a remediation: stop the `containers` that use it and unmount the overlay. |
   | `holder_scan_truncated` | — | The node's scan of mount namespaces stopped at its bound (`holders.truncated`), so a holder may be missing: the destroy is refused. Never cleared by a remediation. |
   | `mount_covered` | `dataset`, `mount_point` | A filesystem NFS clients hold state on is mounted, and every one of its mounts has another mount stacked over it, so nfsd's `unlock_filesystem` (which takes a path), which the destroy uses to release NFS state, would act on the covering filesystem. Never cleared by a remediation: unmount what is stacked over it. |
   | `dry_run_failed` | `error` | The helper refused or failed the dry run; `error` is its message. |
@@ -1499,11 +1517,12 @@ or state rows reach the caller.
   steps through the node helper (the VM suite does not reach them); that NFS
   state keeps a superblock busy for `zfs unmount`; what `unlock_filesystem`
   releases on other kernels; that a holder the scan misses makes `zfs unmount`
-  fail; and how `mount_covered` behaves (false positives and negatives) on a
-  real host mount table.
+  fail; how `mount_covered` behaves (false positives and negatives) on a
+  real host mount table; and overlay detection against a real overlay mount
+  (its mountinfo options are exercised from fixtures only).
 - **CLI:** `hlctrl dataset-destroy <dataset> --dry-run [--node <name>]` prints
-  the same preflight (`-o json` emits this shape, `node` included, plus an
-  `unresolved` array) and exits 1 only when blockers remain that the requested
+  the same preflight, overlays listed with their directories and containers
+  (`-o json` emits this shape, `node` included, plus an `unresolved` array) and exits 1 only when blockers remain that the requested
   remediation flags do not cover; the remediation flags and the rest of the
   command are under `homelab_dataset_destroy`.
 
@@ -2361,6 +2380,8 @@ emitted.
   8. Re-read the host's mounts (`proc.mounts`) and the mount holders
      (`proc.mount_holders`). Anything of the hierarchy still mounted, in the
      host namespace or another (ZFS's own `.zfs/snapshot` automounts aside),
+     or an overlay with a directory on it (placed by the `mountpoint`
+     properties too, so it is still found once the hierarchy is unmounted),
      aborts the run here with nothing destroyed, and the survivors are
      returned as `blockers`.
   9. Release the named holds (`zfs.release`, `released_hold`).
@@ -2389,6 +2410,10 @@ emitted.
     holding one is found by the unmount, after the requested remediations have
     run; the unmount then fails and nothing is destroyed (unverified against a
     live node).
+  - An overlay is placed by the paths its mount options show. One whose
+    directory reaches the dataset by another path (through a symlink, or a
+    mount the helper does not attribute to the dataset) is not seen, and
+    `zfs destroy -r` fails busy after it has destroyed snapshots.
   - The lock session keeps every other helper operation off the hierarchy and
     its project directories, and the helper re-checks holds and mounts before
     destroying; a change made on the node outside the helper (a `zfs` command
@@ -2458,7 +2483,8 @@ emitted.
     succeeded but left part of the hierarchy mounted carries what is still
     mounted: `host_mount`, `container_holder` and `namespace_holder` entries for
     every namespace that still mounts the hierarchy, whether or not the
-    preflight judged it blocking. A surviving mount of a dataset the guard hides
+    preflight judged it blocking, and an `overlay_mount` entry for every
+    overlay with a directory on it. A surviving mount of a dataset the guard hides
     reads `(hidden by the guard)` in both `source` and `mount_point`.
 
   | Code | When | Anything changed? |
@@ -2473,7 +2499,7 @@ emitted.
   | `fs` | NFS clients still hold state on the hierarchy after the unshare and the unlock: the message gives how many states and clients are left and whether the unlock was written or skipped | the steps already done are in `completed_steps`; **nothing was unmounted or destroyed** |
   | `fs` | the unmount step succeeded but part of the hierarchy is still mounted | `completed_steps` lists the unmount; **nothing was destroyed**; `blockers` carries what is still mounted |
   | the helper's own code | the helper refused `zfs.destroy` before destroying anything (a key of the hierarchy or a project directory not held, a hold or mount it found, a hierarchy that changed) | the steps already done are in `completed_steps`; **nothing was destroyed** |
-  | the helper's own code | `zfs destroy -r` failed after the pre-destroy checks passed | snapshots or descendants **may already be gone**; `message` says to check `zfs list -t all -r <dataset>` before retrying |
+  | the helper's own code | `zfs destroy -r` failed after the pre-destroy checks passed | snapshots or descendants **may already be gone**; `message` says to check `zfs list -t all -r <dataset>` before retrying, and names the first suspects for a dataset `zfs` reports busy: an overlay mount using a directory on it and the containers binding that overlay, a volume in use, a mount namespace with no process in it |
   | `fs` | the dataset is still listed after `zfs destroy -r` succeeded | the destroy ran; check by hand |
   | the helper's own code | the check that the dataset is gone could not be made | the destroy ran; check by hand |
 
@@ -2528,7 +2554,7 @@ any node is asked. Snapshot names are `pool/ds@name`; a `%` range, a `,` list,
 `#` bookmark or `@` in the name cannot be expressed.
 
 Every changing dataset tool, `homelab_dataset_destroy`,
-`homelab_dataset_destroy_preflight`, `homelab_dataset_diff`, `homelab_snapshot_list`, `homelab_snapshot_create` and `homelab_snapshot_hold` then resolve
+`homelab_dataset_destroy_preflight`, `homelab_snapshot_list`, `homelab_dataset_diff` and `homelab_snapshot_create` then resolve
 the dataset (a snapshot's dataset, for `homelab_dataset_rollback` and
 `homelab_snapshot_destroy`)
 against the datasets the node lists: the helper is asked for it (`zfs.list`
@@ -2565,8 +2591,8 @@ Create a ZFS dataset (`zfs create`, never `-p`: the parent must exist).
 - A property outside that set (`mountpoint`, `canmount`,
   `readonly`, `encryption`, …) is `invalid_input`. A user property in the
   reserved `dredge:` namespace is `denied` with `rule: reserved_property`
-  (`fs-dredge` reaps `pre-` snapshots by `dredge:ttl`; only the node
-  helper writes it, on a snapshot it creates). A mountpoint that already exists must be an empty
+  (`fs-dredge` reaps `pre-` snapshots by `dredge:ttl`; the operator sets a
+  dataset's with `zfs` directly). A mountpoint that already exists must be an empty
   directory, otherwise `helper` with `kind: conflict`, `data.reason:
   mountpoint_not_empty` and `data.path`; the check runs under the lock of the
   project the mountpoint lies in, if any. If a step after the create
@@ -2661,81 +2687,6 @@ stopped or restarted; that is the caller's decision.
 - **Returns:** `{ "node", "rolled_back_to", "destroyed": ["pool/ds@…", …],
   "changelog" }`.
 
-### `homelab_dataset_diff`
-
-What changed in one dataset since a snapshot: against a newer snapshot of the
-same dataset, or the live filesystem (`zfs diff`). Never recursive: the
-dataset's descendants are not compared. **Read-only**: the node-helper op
-`zfs.diff`, which lists the dataset's snapshots (`zfs.snapshots`' listing),
-reads its `mountpoint` and runs `zfs diff -H -F -- <from> <to>`. Carries no
-approval flag and needs no `reason`. Tier: base.
-
-- **Args:**
-  - `dataset` (string, required) — resolved as the other dataset tools
-    resolve it (the intro of "Dataset, snapshot, docker and lock tools").
-  - `from` (string, required) — a snapshot of `dataset`: the full
-    `pool/ds@name` or just `name`. A full name of another dataset, a wildcard
-    or a name the snapshot grammar refuses (a leading `-`, `%`, `,`, `#`) is
-    `invalid_input` before any node is asked.
-  - `to` (string, optional) — a snapshot of `dataset` newer than `from`, in
-    either form. Omitted: the live filesystem.
-  - `node` (string, optional) — as for `homelab_dataset_destroy_preflight`.
-
-  The helper resolves `from` and `to` against the dataset's own snapshot
-  listing and passes `zfs diff` the names it listed: a snapshot the dataset
-  does not have is `not_found`. A diff against the live filesystem leaves no
-  snapshot behind (the VM suite asserts it); libzfs takes a temporary
-  snapshot for the duration of the run and removes it itself (OpenZFS
-  behaviour, not verified against the node's ZFS version beyond that
-  assertion).
-- **Returns:**
-
-  ```json
-  {
-    "node": "charlie",
-    "from": "tank/corpus@golden",
-    "mountpoint": "/tank/corpus",
-    "entries": [
-      { "change": "modified", "file_type": "dir", "path": "." },
-      { "change": "added", "file_type": "file", "path": "in/new file" },
-      { "change": "renamed", "file_type": "file", "path": "a.mkv",
-        "new_path": "b.mkv" },
-      { "change": "modified", "file_type": "file", "path": "c", "link_delta": 1 }
-    ],
-    "total": 5,
-    "truncated": false,
-    "withheld": 1
-  }
-  ```
-
-  `to` is present when one was given. `change` is `added`, `removed`,
-  `modified` or `renamed`; `file_type` is `file`, `dir`, `symlink`,
-  `block_device`, `char_device`, `fifo`, `socket`, `door`, `event_port` or
-  `unknown` (`zfs diff -F`'s classification). `path` (and a rename's
-  `new_path`) is relative to `mountpoint`; `.` is the mountpoint itself.
-  `link_delta` is set when `zfs diff` reported a link-count change. Paths are
-  the names the filesystem holds: `zfs diff`'s octal escapes are decoded, so a
-  name keeps its spaces and non-ASCII characters. At most 1000 entries are
-  returned, in `zfs diff`'s order; `truncated` is then true. `total` counts
-  every change `zfs diff` reported, withheld ones included. `withheld` counts
-  the changes not shown: a path (either side of a rename) under the secrets
-  floor (a `secrets/` directory of a project, a secret file name, `.zfs`), not
-  under an `fs.allow_paths` entry, under a `block_paths` rule, or a name the node cannot evaluate against its policy
-  (not UTF-8, a control character such as a newline). An unchanged dataset is
-  `total: 0`; a non-zero `withheld` means `entries` is a partial view.
-- **Errors:** `invalid_input`, `unknown_node`, `not_found` (the dataset, or a
-  snapshot it does not have), `ambiguous`, `denied`, `unreachable`, and
-  `helper` for a failed node-helper op: `kind: conflict` with `data.reason`
-  `snapshot_order` (`to` is not newer than `from`) or `no_mountpoint` (the
-  dataset's mountpoint is `legacy`, `none` or `-`); `command_failed` when
-  `zfs diff` itself fails (an unmounted dataset); `limit_exceeded` when its
-  output passes the helper's 4 MiB capture cap, or (`data.limit: child_timeout_ms`)
-  when it runs past 120 s.
-  `forbidden_by_grant` for a grant that does not cover the dataset.
-- Policy key `dataset.diff`; grantable, on a `dataset` or `node` rule.
-- **CLI:** `hlctrl dataset-diff <dataset> --from S [--to S] [--node N]`, the
-  same arguments and refusals; `-o json` prints the fields above.
-
 ### `homelab_snapshot_list`
 
 List a dataset's snapshots with their age, transaction group and user holds.
@@ -2780,103 +2731,195 @@ Tier: base.
   `forbidden_by_grant` for a grant that does not cover the dataset.
 - Policy key `snapshot.list`; grantable, on a `dataset` or `node` rule.
 
+### `homelab_dataset_diff`
+
+List what changed in one dataset between two of its snapshots (`zfs diff`).
+**Read-only**: the node-helper ops `zfs.snapshots` and `zfs.diff`. Carries no
+approval flag and needs no `reason`. Tier: base. Its use is proving a dataset
+unchanged since a kept snapshot (a held `@golden`, say): diff that snapshot
+against a newer one taken now.
+
+- **Args:**
+  - `dataset` (string, required) — the dataset both snapshots belong to,
+    resolved as the other dataset tools resolve it: a wildcard is
+    `invalid_input`, a dataset the node does not list is `not_found`.
+  - `from` (string, required) — the older snapshot: the part after `@`
+    (`golden`) or the full name (`tank/app@golden`), which must then be of
+    `dataset` (otherwise `invalid_input`). A wildcard is `invalid_input`.
+  - `to` (string, required) — the newer snapshot, named as `from`. Always a
+    snapshot: there is no form of this tool that diffs against the live
+    filesystem. To compare with the current state, take a snapshot first
+    (`homelab_snapshot_create`) and diff against it. (`zfs diff` against the
+    live filesystem may have libzfs take a temporary snapshot of its own;
+    that is unverified here, and a read-only tool must not create one.)
+  - `node` (string, optional) — as for `homelab_dataset_destroy_preflight`.
+  - `limit` (integer, optional, 1 to 10000, default 1000) — the most entries
+    returned; outside that range is `invalid_input`.
+- **Resolution:** both snapshots are lookup keys against the dataset's own
+  snapshot listing (`zfs.snapshots`); a name it does not list is `not_found`,
+  `from` and `to` naming the same snapshot is `invalid_input`, and `from` not
+  older than `to` (by `createtxg`) is `invalid_input`. The listed names are
+  what the helper is sent. The helper checks the same again: both are
+  snapshots of `dataset`, listed, and in order.
+- **Returns:**
+
+  ```json
+  {
+    "node": "charlie",
+    "dataset": "tank/app",
+    "from": "tank/app@golden",
+    "to": "tank/app@now",
+    "entries": [
+      { "change": "modified", "kind": "file", "path": "/tank/app/config.yml" },
+      { "change": "renamed", "kind": "file", "path": "/tank/app/a",
+        "new_path": "/tank/app/b" },
+      { "change": "modified", "kind": "file", "path": "/tank/app/data",
+        "link_delta": 1 }
+    ],
+    "truncated": false,
+    "hidden": 0
+  }
+  ```
+
+  `entries` is in `zfs diff`'s order. `change` is `modified`, `added`,
+  `removed` or `renamed`; `kind` is the file type `zfs diff -F` prints
+  (`file`, `dir`, `symlink`, `block`, `char`, `fifo`, `socket`, `door`,
+  `port`, `unknown`). `path` is absolute, where the dataset is mounted on the
+  node; `new_path` is present for `renamed` only; `link_delta` is present on
+  a `modified` row that records a link-count change. `hidden` counts the
+  changed paths the node's path policy does not show for reading: denied
+  by `fs.allow_paths` / `fs.block_paths`, under a write-only floor
+  (`secrets/` of a project, secret file names), outside every policy root,
+  or not representable (not UTF-8, a control character). A path is hidden
+  whole: a rename with either side hidden is hidden. `truncated` is `true`
+  when more entries existed past `limit` (or past the helper's 8 MiB bound
+  on the paths returned), or when 100 000 rows were hidden; the helper then
+  stopped `zfs diff`, and `hidden` counts only the rows read before the
+  stop (so at most 100 000). Empty `entries` with
+  `hidden: 0` and `truncated: false` means nothing changed between the two
+  snapshots.
+- **Errors:** `invalid_input`, `unknown_node`, `not_found`, `ambiguous`,
+  `denied`, `unreachable`, `config`/`io`, and `helper` or `fs` for a failed
+  node-helper op (`command_failed` when `zfs diff` itself fails, e.g. for an
+  unmounted dataset; `internal` with `reason: unexpected_output` for a row
+  in a shape the helper does not know), all as for
+  `homelab_dataset_destroy_preflight`; `forbidden_by_grant` for a grant that
+  does not cover the dataset.
+- Policy key `dataset.diff`; grantable, on a `dataset` or `node` rule.
+- **CLI.** `hlctrl dataset-diff <dataset> --from S --to S [--node N]
+  [--limit N]`: the same core function (`ZfsManager::dataset_diff`, request
+  parsed by `DiffRequest::parse`) with the same refusals. `-o json` prints
+  the tool's fields; the table prints one row per entry (`M`/`+`/`-`/`R`,
+  kind, path, `-> new_path`), then the hidden count and the truncation.
+
 ### `homelab_snapshot_create`
 
 Take a snapshot of one dataset (`zfs snapshot`, never `-r`). The node-helper
 op `zfs.snapshot` names it `pre-<slug>-<UTC YYYYmmddTHHMMSS>`: only the `pre-`
 form can be made, so every snapshot this tool takes is a target for
-`homelab_dataset_rollback`, removable with `homelab_snapshot_destroy`, and a
-candidate for `fs-dredge` to reap. The node stamps `dredge:ttl` on the snapshot at creation
-(`ttl`, default `14d`). An `fs-dredge` that supports snapshot-level ttl
-(stonefish/fs-dredge#1) reaps it by that value; one that does not (0.2.0 reads `dredge:ttl`
-only from filesystems and volumes) applies the dataset's `dredge:ttl`, or its own default when
-the dataset has none, and skips a held snapshot, so `hold` is then the only per-snapshot
-exemption. Not destructive.
+`homelab_dataset_rollback`, removable with `homelab_snapshot_destroy`, and
+given a `dredge:ttl` user property, after which `fs-dredge` reaps it: the
+dataset's own when the dataset sets or inherits one (the snapshot inherits
+it), otherwise one stamped on the snapshot (the node policy's
+`snapshots.pre_ttl`, default `14d`; also when the helper cannot read the
+dataset's). No argument sets it. The stamp takes effect only if `fs-dredge`
+reads the per-snapshot property (its contract; not verified here). A held
+snapshot is not reaped. Not destructive.
 
-- **Args:** `dataset`, `slug`, `hold?`, `ttl?`, `node?`, `reason?`. `ttl` (string,
-  default `14d`) is the `dredge:ttl` stamped on the snapshot: `<N>d` or `<N>w` with N an integer from 1
-  to 3650 (no sign, no leading zero, no whitespace), or `never`; anything else (`0d`, `14`,
-  `2h`, `14D`, `14d`) is `invalid_input` and is never altered. `hold` (bool, default false)
-  also places a `zfs hold` (tag `hlctrl`) on the snapshot, so
-  `homelab_snapshot_destroy` refuses it (`conflict`, `held`) and `fs-dredge` skips it
-  whatever its ttl; `homelab_snapshot_hold` releases it (or a dataset-destroy session does).
-  CLI: `hlctrl snapshot-create <dataset> --slug S [--hold] [--ttl VALUE] [--node N] [--reason R]`
-  (`--ttl` takes the same values and is refused for the same reasons).
-  `slug` is 1 to 64 bytes of
-  `[A-Za-z0-9_.-]`, not starting with `-`, and not `.` or `..`; anything else
-  is `invalid_input` and is never altered. `dataset` is resolved and
-  authorized as for the other dataset tools (the intro of "Dataset, snapshot,
-  docker and lock tools"). A pool root (a dataset with no parent, e.g. `tank`)
-  is then `invalid_input` and no snapshot is requested; a dataset beneath one
-  is allowed. A
-  second snapshot of the same dataset with the same slug within the same
-  second is `helper`, `kind: conflict`, `data.reason: exists`.
-- Carries no approval flag. Tier: write. Policy key `snapshot.create`.
-- **Returns:** `{ "node", "snapshot": "pool/ds@pre-<slug>-<timestamp>",
-  "ttl": "<value applied>", "held": bool, "changelog" }`. If the hold fails after the snapshot was
-  created, the `helper` error carries `data.snapshot` and `data.created: true`,
-  and with a `reason` the snapshot is recorded in the changelog before the error
-  is returned, its entry noting that the hold failed (`hlctrl snapshot-create`
-  does the same).
+It also places user holds (`zfs hold`, never `-r`). A held snapshot cannot be
+destroyed — not by `homelab_snapshot_destroy`, a rollback past it, a dataset
+destroy, nor `fs-dredge` — until every hold on it is released
+(`homelab_snapshot_destroy` with `release_hold`). A hold has no expiry.
+
+- **Args:** `dataset?`, `slug?`, `hold?`, `snapshot?`, `node?`, `reason?`.
+  The call is one of two, picked from the arguments before policy and grant
+  are checked:
+  - **Take a snapshot** (op `snapshot.create`): `dataset` and `slug`
+    required, `snapshot` absent. `slug` is 1 to 64 bytes of `[A-Za-z0-9_.-]`,
+    not starting with `-`, and not `.` or `..`; anything else is
+    `invalid_input` and is never altered. `dataset` is resolved and
+    authorized as for the other dataset tools (the intro of "Dataset,
+    snapshot, docker and lock tools"). A pool root (a dataset with no parent,
+    e.g. `tank`) is then `invalid_input` and no snapshot is requested; a
+    dataset beneath one is allowed. A second snapshot of the same dataset with
+    the same slug within the same second is `helper`, `kind: conflict`,
+    `data.reason: exists`. With `hold`, the node-helper places a hold with
+    that tag on the new snapshot in the same call (`zfs.snapshot` with
+    `hold`); absent, no hold is placed. A hold that fails after the snapshot
+    was taken is `helper` with the hold's own `kind`, a message saying the
+    snapshot was created but is not held, `data.snapshot` naming it and
+    `data.unheld: true`; the snapshot stays, so it is recorded in the
+    changelog (op `snapshot.create`, subject the bare snapshot name) and the
+    error carries that result as `data.changelog`.
+  - **Hold an existing snapshot** (op `snapshot.hold`): `snapshot` and `hold`
+    required, `dataset` and `slug` absent. `snapshot` is `pool/ds@name`, any
+    snapshot (not only `pre-*`); its dataset is resolved and authorized as
+    for the other dataset tools, and the snapshot is looked up in that
+    dataset's own listing (`zfs.snapshots`): one it does not list is
+    `not_found`. A tag the snapshot already carries is `helper`,
+    `kind: conflict`, `data.reason: already_held`.
+
+  `hold` is a tag of 1 to 255 bytes, no control character, no leading `-` and
+  no wildcard (`*`, `?`, `[`); anything else is `invalid_input`. Any other
+  combination (`snapshot` without `hold`, `snapshot` with `dataset` or `slug`,
+  a take without `dataset` or `slug`) is `invalid_input`, and nothing is
+  asked.
+- Carries no approval flag. Tier: write. Policy keys `snapshot.create` and
+  `snapshot.hold`.
+- **Returns:** take: `{ "node", "snapshot": "pool/ds@pre-<slug>-<timestamp>",
+  "hold"?, "changelog" }` (`hold`, the tag, only when one was placed); hold:
+  `{ "node", "snapshot", "hold", "changelog" }`. The changelog subject is the
+  snapshot, or `<snapshot> hold=<tag>` when a hold was placed.
 - **Errors:** `invalid_input`, `unknown_node`, `not_found`, `ambiguous`,
   `denied`, `locked`, `unreachable`, and `helper` for a failed node-helper op;
-  `forbidden_by_grant` for a grant that does not cover the dataset.
-- Grantable, on a `dataset` or `node` rule. With `hold: true` the call also
-  performs `snapshot.hold` (§`homelab_snapshot_hold`): a grant must list both
-  `snapshot.create` and `snapshot.hold` on rules covering the dataset, or the
-  call is `forbidden_by_grant` and nothing is created; `hold` false or omitted
-  needs only `snapshot.create`, and `ttl` needs nothing more. With `hold: true`
-  the `require_reason` of `snapshot.hold` applies as well as that of
-  `snapshot.create`. An operator is not affected.
-
-### `homelab_snapshot_hold`
-
-Place (`hold: true`) or release (`hold: false`) the helper's own `zfs hold` on
-one snapshot of a dataset: node-helper op `zfs.hold_place` (`zfs hold -- hlctrl
-<snap>`) or `zfs.hold_release` (`zfs release -- hlctrl <snap>`), never `-r`. The
-tag is always `hlctrl`, the helper's constant: the caller cannot name one, so a
-hold with any other tag (another tool's, an operator's) is never placed or
-released here. A held snapshot is refused by `homelab_snapshot_destroy`
-(`conflict`, `held`), by `homelab_dataset_rollback` as a newer snapshot, and is
-skipped by `fs-dredge`. Not destructive: releasing a hold destroys nothing.
-
-- **Args:** `dataset`, `snapshot`, `hold` (bool, required, no default), `node?`,
-  `reason?`. `snapshot` is `pool/ds@name` or just `name`, and must be a snapshot
-  of `dataset` (a full name of another dataset is `invalid_input`); any name,
-  not only `pre-*` (`@golden` is eligible). Wildcards (`* ? [`), `%`, `,` and a
-  leading `-` are `invalid_input` before any node is asked. `dataset` is
-  resolved and authorized as for the other dataset tools; the helper then
-  resolves `snapshot` against the dataset's own snapshot listing (`not_found`
-  when it is not there), checks the dataset against `allow_datasets` /
-  `block_datasets` (`denied`), and takes the dataset's shared lock.
-  CLI: `hlctrl snapshot-hold <dataset> <snapshot> --hold <true|false> [--node N] [--reason R]`
-  (`--hold` takes a value and is required; `-o json` carries the tool's fields).
-- Carries no approval flag. Tier: write. Policy key `snapshot.hold`.
-- **Returns:** `{ "node", "dataset", "snapshot", "held", "changed", "changelog" }`.
-  `held` is whether the `hlctrl` hold is on the snapshot afterwards; `changed`
-  is false when it already was as asked (placing an existing hold, releasing
-  an absent one), which is success. The changelog entry (tag `zfs`, op
-  `snapshot.hold` for a placement or `snapshot.release` for a release,
-  subject the snapshot) is written only when `changed` and a `reason` is
-  given; unchanged, `changelog` is `{"logged": false, "reason": "unchanged"}`.
-- **Errors:** `invalid_input`, `unknown_node`, `not_found`, `ambiguous`,
-  `denied`, `locked`, `unreachable`, `helper` (a failed `zfs hold`/`zfs release`
-  carries `data.snapshot`); `forbidden_by_grant` for a grant that does not list
-  `snapshot.hold` on a rule covering the dataset.
-- Grantable, on a `dataset` or `node` rule, under its own op `snapshot.hold`:
-  `snapshot.create` does not grant it.
+  `forbidden_by_grant` for a grant that does not cover the dataset for the
+  call's op.
+- Grantable, on a `dataset` or `node` rule. A grant listing only
+  `snapshot.create` cannot place a hold on an existing snapshot, and one
+  listing only `snapshot.hold` cannot take a snapshot.
+- **CLI.** `hlctrl snapshot-create DATASET --slug SLUG [--hold[=TAG]]`, or
+  `hlctrl snapshot-create --snapshot NAME --hold[=TAG]`. `--hold` alone uses
+  the tag `hlctrl` (`zfs_mutate::DEFAULT_HOLD_TAG`); a tag is given as
+  `--hold=TAG`. The arguments go through the same parser as the tool's
+  (`zfs_mutate::SnapshotCreateRequest`), with the same refusals. A failed
+  hold on a new snapshot is recorded and reported as for the tool
+  (`zfs_mutate::unheld_snapshot`, `zfs_mutate::with_changelog`).
 
 ### `homelab_snapshot_destroy`
 
 Destroy one `pre-*` snapshot (`zfs destroy pool/ds@snap`, never `-r`, `-R` or
 `-d`). **IRREVERSIBLE**.
 
-- **Args:** `snapshot`, `node?`, `reason?`. A snapshot that is not `pre-*` is
-  `invalid_input`; one with a user hold is `helper`, `kind: conflict`,
-  `data.reason: held`; one with clones `data.reason: cloned`.
-- Carries `_meta["anthropic/requiresUserInteraction"]: true`. Tier: write.
-  Policy key `snapshot.destroy`.
-- **Returns:** `{ "node", "snapshot", "destroyed": true, "changelog" }`.
+With `release_hold` it destroys nothing: it releases one user hold from the
+snapshot (`zfs release`, never `-r`), so a snapshot with no other hold can then
+be destroyed, and reaped by `fs-dredge`.
+
+- **Args:** `snapshot`, `release_hold?`, `node?`, `reason?`. The op is picked
+  from `release_hold` before policy and grant are checked: absent,
+  `snapshot.destroy`; present, `snapshot.release`.
+  - Destroy: a snapshot that is not `pre-*` is `invalid_input`; one with a
+    user hold is `helper`, `kind: conflict`, `data.reason: held`; one with
+    clones `data.reason: cloned`.
+  - Release: `release_hold` is the tag to release, with the rules of
+    `homelab_snapshot_create`'s `hold` (`invalid_input` otherwise).
+    `snapshot` may be any snapshot, not only `pre-*`; its dataset is resolved
+    and authorized as for the other dataset tools, and the snapshot is looked
+    up in that dataset's listing (`not_found` when absent). A tag the
+    snapshot does not carry is `not_found`.
+- Carries `_meta["anthropic/requiresUserInteraction"]: true`, for a release
+  too. Tier: write. Policy keys `snapshot.destroy` and `snapshot.release`.
+- **Returns:** destroy: `{ "node", "snapshot", "destroyed": true,
+  "changelog" }`; release: `{ "node", "snapshot", "hold", "released": true,
+  "changelog" }`, with changelog subject `<snapshot> hold=<tag>`.
+- **Errors:** `invalid_input`, `unknown_node`, `not_found`, `ambiguous`,
+  `denied`, `locked`, `unreachable`, and `helper` for a failed node-helper op;
+  `forbidden_by_grant` for a grant that does not cover the dataset for the
+  call's op.
+- Grantable, on a `dataset` or `node` rule; `snapshot.destroy` and
+  `snapshot.release` are granted separately.
+- **CLI.** `hlctrl snapshot-destroy SNAPSHOT [--release-hold TAG]`, with the
+  snapshot name retyped to confirm (or `--yes`) for a release as for a
+  destroy.
 
 ### `homelab_docker_usage`
 
@@ -3241,7 +3284,7 @@ lock.
 
 **CLI.** `hlctrl file-edit`, `file-write`, `file-attrs`, `file-remove`, `dir-create`, `dir-remove`, `file-rename`, `secret-list`, `secret-set`, `dataset-create`,
 `dataset-set`, `dataset-inherit`, `dataset-share`, `dataset-rollback`,
-`snapshot-list`, `snapshot-create`, `snapshot-hold`, `snapshot-destroy`, `docker-image-ls`,
+`snapshot-list`, `dataset-diff`, `snapshot-create`, `snapshot-destroy`, `docker-image-ls`,
 `docker-df`, `docker-image-prune`, `docker-exec`,
 `lock-status`, `infra-issue-file` and `infra-issue-search` run the same operations with the same argument rules (`hlctrl
 <command> --help`). The irreversible ones (`file-remove`, `dir-remove`,
@@ -3254,7 +3297,7 @@ on stdout as the tool error envelope (`error`, and for a helper error `kind`,
 changes something takes `--reason` (`file-edit`, `file-write`, `file-attrs`,
 `file-remove`, `dir-create`, `dir-remove`, `file-rename`, `secret-set`,
 `dataset-create`, `dataset-set`, `dataset-inherit`, `dataset-share`,
-`dataset-rollback`, `dataset-destroy`, `snapshot-create`, `snapshot-hold`, `snapshot-destroy`,
+`dataset-rollback`, `dataset-destroy`, `snapshot-create`, `snapshot-destroy`,
 `docker-image-prune` and `hlctrl compose`) and, when it is given, writes the
 changelog entry the tool of the same name writes (same area, op, node and
 subject), only after the change succeeded; the result carries it as
@@ -3312,7 +3355,7 @@ operation-key table of §Routes and principals. Defaults:
 | `dataset.destroy` | no |
 | `file.remove`, `dir.create`, `dir.remove`, `file.rename` | no |
 | `dataset.create`, `dataset.set`, `dataset.inherit`, `dataset.share`, `dataset.rollback` | no |
-| `snapshot.create`, `snapshot.hold`, `snapshot.destroy`, `docker.image_prune`, `helper.update` | no |
+| `snapshot.create`, `snapshot.hold`, `snapshot.destroy`, `snapshot.release`, `docker.image_prune`, `helper.update` | no |
 | `docker.exec` | yes |
 | everything else (`file.read`, `file.list`, `secret.list`, `container.inspect`, `docker.image_ls`, `docker.df`, `helper.status`, `lock.status`, unknown keys) | no |
 
@@ -3778,7 +3821,7 @@ authorization (`crates/hlctrl-mcp/src/authz.rs`):
   | `global` | the global target (the changelog, infrastructure issues) only |  |
 
   The dataset tools (`homelab_dataset_*`, `homelab_snapshot_list`,
-  `homelab_snapshot_create`, `homelab_snapshot_hold`,
+  `homelab_snapshot_create`,
   `homelab_snapshot_destroy`)
   resolve to a dataset, so a `dataset` rule scopes every one of them,
   destructive ones included; a `node` rule grants them on every dataset of
@@ -3985,11 +4028,10 @@ registered tool has no entry or an entry names no tool.
 | `homelab_dataset_set` | `dataset.set`, `dataset.inherit` | dataset | yes |
 | `homelab_dataset_destroy`, `_share`, `_rollback` | `dataset.destroy`, `dataset.share`, `dataset.rollback` | dataset | yes |
 | `homelab_dataset_create` | `dataset.create` | dataset, and the mountpoint as a path | yes |
-| `homelab_dataset_diff` | `dataset.diff` | dataset | yes |
 | `homelab_snapshot_list` | `snapshot.list` | dataset | yes |
-| `homelab_snapshot_create` | `snapshot.create` (and, with `hold: true`, `snapshot.hold` too) | dataset | yes |
-| `homelab_snapshot_hold` | `snapshot.hold` | dataset | yes |
-| `homelab_snapshot_destroy` | `snapshot.destroy` | dataset | yes |
+| `homelab_dataset_diff` | `dataset.diff` | dataset | yes |
+| `homelab_snapshot_create` | `snapshot.create`, `snapshot.hold` | dataset | yes |
+| `homelab_snapshot_destroy` | `snapshot.destroy`, `snapshot.release` | dataset | yes |
 | `homelab_docker_usage` | `docker.image_ls`, `docker.df` | node | yes |
 | `homelab_docker_image_prune` | `docker.image_prune` | node | yes |
 | `homelab_helper_status` | `helper.status` | node | yes |

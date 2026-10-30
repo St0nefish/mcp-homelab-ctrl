@@ -332,12 +332,71 @@ impl Captured {
     }
 }
 
+/// What a [`Cmd::capture_lines`] consumer wants after a line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineFlow {
+    /// Keep reading.
+    More,
+    /// Stop: the child's group is killed and reaped, and the run is not a
+    /// failure.
+    Enough,
+}
+
+/// A run whose stdout went to a line consumer ([`Cmd::capture_lines`]).
+/// Like [`Captured`], minus the stdout: the consumer saw it.
+#[derive(Debug, Clone)]
+pub struct LinesRun {
+    status: ChildStatus,
+    stderr: StderrExcerpt,
+    failure: Option<Box<ExecError>>,
+    stopped: bool,
+}
+
+impl LinesRun {
+    /// How the child ended (killed, when [`stopped`](Self::stopped)).
+    pub fn status(&self) -> ChildStatus {
+        self.status
+    }
+
+    /// As [`Captured::stderr`].
+    pub fn stderr(&self) -> &StderrExcerpt {
+        &self.stderr
+    }
+
+    /// The consumer answered [`LineFlow::Enough`]: the child was stopped
+    /// before it finished, on purpose.
+    pub fn stopped(&self) -> bool {
+        self.stopped
+    }
+
+    /// `self` if the child exited 0 or was stopped by the consumer.
+    ///
+    /// # Errors
+    ///
+    /// As [`Captured::success`].
+    pub fn success(self) -> Result<Self, ExecError> {
+        match self.failure {
+            None => Ok(self),
+            Some(e) => Err(*e),
+        }
+    }
+}
+
 /// Where output goes, and where input comes from.
 enum Mode<'c, 'a> {
     Capture {
         limits: CaptureLimits,
         out: Vec<u8>,
         err: Vec<u8>,
+    },
+    /// Stdout split into lines for a consumer; stderr captured.
+    Lines {
+        limits: CaptureLimits,
+        on_line: &'c mut dyn FnMut(&[u8]) -> LineFlow,
+        /// The line read so far (bounded by `limits.stdout_max`).
+        partial: Vec<u8>,
+        err: Vec<u8>,
+        stopped: bool,
     },
     Stream {
         ctx: &'c mut CallContext<'a>,
@@ -365,6 +424,8 @@ const INPUT_HIGH_WATER: usize = 1024 * 1024;
 
 /// What ended the loop early.
 enum Stop {
+    /// A line consumer has what it needs ([`LineFlow::Enough`]).
+    Enough,
     Timeout,
     Output {
         stream: OutStream,
@@ -421,6 +482,72 @@ impl<'a> Cmd<'a> {
             stdout: out,
             stderr: excerpt,
             failure,
+        })
+    }
+
+    /// As [`capture`](Self::capture), but stdout is never held whole: each
+    /// line (split on `\n`, one line ending stripped by the
+    /// [`line`](crate::line) rule; an unterminated last line included) goes
+    /// to `on_line` as it arrives. `on_line` answering [`LineFlow::Enough`]
+    /// kills the child's group, reaps it, and ends the run without a
+    /// failure ([`LinesRun::stopped`]). Memory is bounded by one line:
+    /// a line longer than `limits.stdout_max` is `OutputLimit`.
+    ///
+    /// # Errors
+    ///
+    /// As [`capture`](Self::capture).
+    pub fn capture_lines(
+        &self,
+        limits: &CaptureLimits,
+        on_line: &mut dyn FnMut(&[u8]) -> LineFlow,
+    ) -> Result<LinesRun, ExecError> {
+        let running = spawn(self, StdinMode::Null)?;
+        let mut mode = Mode::Lines {
+            limits: *limits,
+            on_line,
+            partial: Vec::new(),
+            err: Vec::new(),
+            stopped: false,
+        };
+        let status = drive(
+            self,
+            running,
+            &mut mode,
+            Some(limits.timeout),
+            limits.kill_grace,
+            limits.drain_grace,
+        )?;
+        let Mode::Lines {
+            on_line,
+            partial,
+            err,
+            mut stopped,
+            ..
+        } = mode
+        else {
+            unreachable!("the mode is not changed by the loop")
+        };
+        // Only a stop during the run excuses a non-zero end: the group was
+        // killed on the consumer's word.
+        let killed = stopped;
+        if !stopped && !partial.is_empty() {
+            stopped = on_line(&partial) == LineFlow::Enough;
+        }
+        let excerpt = StderrExcerpt::of(&err, &self.sensitive_values());
+        drop(err);
+        let failure = (!status.success() && !killed).then(|| {
+            Box::new(ExecError::Failed {
+                program: self.program(),
+                argv: self.summary(),
+                status,
+                stderr: excerpt.clone(),
+            })
+        });
+        Ok(LinesRun {
+            status,
+            stderr: excerpt,
+            failure,
+            stopped,
         })
     }
 
@@ -588,6 +715,9 @@ fn drive(
     };
     let status = running.terminate(kill_grace);
     Err(match stop {
+        // Not an error: the consumer stopped the run. `reap` is idempotent;
+        // it returns the status `terminate` collected, or why it could not.
+        Stop::Enough => return running.reap(),
         Stop::Timeout => ExecError::Timeout {
             program,
             argv: cmd.summary(),
@@ -645,7 +775,7 @@ fn pump(
 
         // Which sources to watch this round.
         let (watch_socket, want_stdin) = match mode {
-            Mode::Capture { .. } => (false, false),
+            Mode::Capture { .. } | Mode::Lines { .. } => (false, false),
             Mode::Stream { .. } => (exited_at.is_none(), false),
             Mode::Interactive { pending, .. } => (
                 exited_at.is_none() && pending.len() < INPUT_HIGH_WATER,
@@ -787,6 +917,49 @@ fn pipe_out(
             sink.extend_from_slice(bytes);
             Ok(())
         }
+        Mode::Lines {
+            limits, err: sink, ..
+        } if which == OutStream::Stderr => {
+            let max = limits.stderr_max;
+            let value = sink.len() + n;
+            if value > max {
+                return Err(Stop::Output {
+                    stream: which,
+                    max,
+                    value,
+                });
+            }
+            sink.extend_from_slice(bytes);
+            Ok(())
+        }
+        Mode::Lines {
+            limits,
+            on_line,
+            partial,
+            stopped,
+            ..
+        } => {
+            for piece in bytes.split_inclusive(|b| *b == b'\n') {
+                partial.extend_from_slice(piece);
+                if partial.len() > limits.stdout_max {
+                    return Err(Stop::Output {
+                        stream: which,
+                        max: limits.stdout_max,
+                        value: partial.len(),
+                    });
+                }
+                if partial.last() != Some(&b'\n') {
+                    continue;
+                }
+                let flow = on_line(crate::line::strip_line_ending_bytes(partial));
+                partial.clear();
+                if flow == LineFlow::Enough {
+                    *stopped = true;
+                    return Err(Stop::Enough);
+                }
+            }
+            Ok(())
+        }
         Mode::Stream {
             ctx,
             err_lines: Some(lines),
@@ -808,7 +981,7 @@ fn pipe_out(
 /// The socket reported `events`.
 fn socket_in(mode: &mut Mode<'_, '_>, events: PollFlags) -> Result<(), Stop> {
     match mode {
-        Mode::Capture { .. } => Ok(()),
+        Mode::Capture { .. } | Mode::Lines { .. } => Ok(()),
         Mode::Stream { ctx, early, .. } => {
             // A hang-up ends the run even with early bytes unread: a quiet
             // `docker logs --follow` must not outlive its client.

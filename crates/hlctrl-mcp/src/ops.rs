@@ -7,16 +7,13 @@
 //! lists each of them, and its handler picks the one a call performs from
 //! the call's arguments before anything is authorized: `homelab_compose`
 //! and `homelab_compose_remove` by `operation`, `homelab_dataset_set` by
-//! `inherit`, `homelab_file_read` by whether the call names
+//! `inherit`, `homelab_snapshot_create` by whether the call names an existing
+//! `snapshot` (`snapshot.hold`), `homelab_snapshot_destroy` by whether it names
+//! a `release_hold` tag (`snapshot.release`), `homelab_file_read` by whether the call names
 //! a directory, `homelab_file_write` and `homelab_file_remove` by `kind`,
 //! `homelab_docker_usage` by `view`, `homelab_changelog_list` by whether an
 //! `id` is given. Every op of one tool shares its approval flag, which is
 //! static per tool. Former tool names are [`TOOL_ALIASES`].
-//!
-//! Each op belongs to exactly one tool, but a call may need a second tool's
-//! op as well: `homelab_snapshot_create` with `hold: true` is authorized for
-//! `snapshot.create` and also for `snapshot.hold` (`homelab_snapshot_hold`'s
-//! op) on the same dataset, so a grant must list both.
 //!
 //! The target kind names what a call's arguments resolve to before anything
 //! runs, and so which kind of grant rule can cover it:
@@ -317,21 +314,19 @@ pub const TOOL_OPS: &[ToolOps] = &[
         Dataset,
         true,
     ),
-    entry("homelab_dataset_diff", &["dataset.diff"], Dataset, true),
     entry("homelab_snapshot_list", &["snapshot.list"], Dataset, true),
-    // A create with `hold: true` is also authorized for `snapshot.hold` on
-    // the same dataset (`HomelabServer::also_on_dataset`); the op belongs to
-    // `homelab_snapshot_hold`.
+    entry("homelab_dataset_diff", &["dataset.diff"], Dataset, true),
+    // A new snapshot, or (`snapshot` named) a hold on an existing one.
     entry(
         "homelab_snapshot_create",
-        &["snapshot.create"],
+        &["snapshot.create", "snapshot.hold"],
         Dataset,
         true,
     ),
-    entry("homelab_snapshot_hold", &["snapshot.hold"], Dataset, true),
+    // A snapshot destroyed, or (`release_hold`) one hold released from it.
     entry(
         "homelab_snapshot_destroy",
-        &["snapshot.destroy"],
+        &["snapshot.destroy", "snapshot.release"],
         Dataset,
         true,
     ),
@@ -618,32 +613,6 @@ mod tests {
         assert!(!grant_sees("homelab_nope", &spec));
     }
 
-    /// `dataset.diff` is its own op on a dataset rule: it shows the diff
-    /// tool and nothing else, and no other dataset op carries it.
-    #[test]
-    fn a_dataset_diff_grant_sees_the_diff_tool_only() {
-        let spec = |ops: serde_json::Value| -> crate::grants::GrantSpec {
-            serde_json::from_value(serde_json::json!({
-                "allow": [{"ops": ops,
-                           "target": {"kind": "dataset", "node": "charlie", "prefix": "scratch/test"}}]
-            }))
-            .unwrap()
-        };
-        let seen: Vec<&str> = TOOL_OPS
-            .iter()
-            .map(|e| e.tool)
-            .filter(|t| grant_sees(t, &spec(serde_json::json!(["dataset.diff"]))))
-            .collect();
-        assert_eq!(seen, ["homelab_dataset_diff", "homelab_usage"]);
-        assert!(!grant_sees(
-            "homelab_dataset_diff",
-            &spec(serde_json::json!(["snapshot.list"]))
-        ));
-        let e = for_tool("homelab_dataset_diff").expect("entry");
-        assert_eq!(e.target, TargetKind::Dataset);
-        assert!(e.grantable);
-    }
-
     #[test]
     fn lookup_by_tool_name() {
         let e = for_tool("homelab_compose").expect("entry");
@@ -672,6 +641,14 @@ mod tests {
                 &["dataset.set", "dataset.inherit"][..],
             ),
             ("homelab_file_read", &["file.read", "file.list"]),
+            (
+                "homelab_snapshot_create",
+                &["snapshot.create", "snapshot.hold"],
+            ),
+            (
+                "homelab_snapshot_destroy",
+                &["snapshot.destroy", "snapshot.release"],
+            ),
             ("homelab_file_write", &["file.write", "dir.create"]),
             ("homelab_file_remove", &["file.remove", "dir.remove"]),
             (

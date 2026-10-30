@@ -1,6 +1,6 @@
 //! The dataset-changing ops the helper serves besides destroy: `zfs.snapshot`,
-//! `zfs.create`, `zfs.set`, `zfs.inherit`, `zfs.share`, `zfs.rollback`,
-//! `zfs.destroy_snapshot`, `zfs.hold_place` and `zfs.hold_release`.
+//! `zfs.hold`, `zfs.release_hold`, `zfs.create`, `zfs.set`, `zfs.inherit`,
+//! `zfs.share`, `zfs.rollback` and `zfs.destroy_snapshot`.
 //!
 //! Each is one helper call: the helper takes the dataset's locks itself, so
 //! no session is opened here. A caller's strings become the helper's own
@@ -17,19 +17,17 @@ use std::collections::BTreeMap;
 
 use hlctrl_priv::proto::types::PreOpSlug as ProtoSlug;
 use hlctrl_priv::proto::zfs_ops::{
-    Dataset, DatasetParams, MountpointPath, PropChangeResult, SetProp, SnapshotName,
-    SnapshotParams, SnapshotTtl, ZfsCreate, ZfsCreateParams, ZfsCreateResult, ZfsDestroySnapshot,
-    ZfsHoldParams, ZfsHoldPlace, ZfsHoldRelease, ZfsHoldResult, ZfsInherit, ZfsInheritParams,
-    ZfsRollback, ZfsRollbackParams, ZfsRollbackResult, ZfsSet, ZfsSetParams, ZfsShare,
-    ZfsShareResult, ZfsSnapshot, ZfsSnapshotParams, ZfsSnapshotResult, ZfsSnapshots,
-    ZfsSnapshotsParams,
+    Dataset, DatasetParams, HoldTag, MountpointPath, PropChangeResult, SetProp, SnapshotName,
+    SnapshotParams, ZfsCreate, ZfsCreateParams, ZfsCreateResult, ZfsDestroySnapshot, ZfsHold,
+    ZfsInherit, ZfsInheritParams, ZfsReleaseHold, ZfsReleaseParams, ZfsRollback, ZfsRollbackParams,
+    ZfsRollbackResult, ZfsSet, ZfsSetParams, ZfsShare, ZfsShareResult, ZfsSnapshot,
+    ZfsSnapshotParams, ZfsSnapshotResult, ZfsSnapshots, ZfsSnapshotsParams,
 };
 
 use hlctrl_priv::proto::{ErrorKind, HelperError};
 
 use crate::error::{HlError, Result};
 use crate::files::attrs::AttrRequest;
-use crate::fs::diff::snapshot_of;
 use crate::fs::preop::PreOpSlug;
 use crate::fs::resolve::reject_wildcard;
 use crate::fs::zfs::ZfsManager;
@@ -74,46 +72,127 @@ pub fn parse_slug(slug: &str) -> Result<ProtoSlug> {
         .map_err(|e| invalid(e.to_string()))
 }
 
-/// The retention of a snapshot to take, from a caller: `<N>d`, `<N>w` (N in
-/// 1..=3650) or `never`, exactly the helper's rule.
+/// The hold tag the CLI's `--hold` places when it is given no tag.
+pub const DEFAULT_HOLD_TAG: &str = "hlctrl";
+
+/// A `zfs hold` tag from a caller: no wildcard, and the helper's own rule
+/// ([`HoldTag::parse`]: 1 to 255 bytes, no control character, no leading
+/// `-`).
 ///
 /// # Errors
 ///
-/// [`HlError::InvalidInput`]; a bad value is rejected, never altered.
-pub fn parse_ttl(ttl: &str) -> Result<SnapshotTtl> {
-    SnapshotTtl::parse(ttl).map_err(|e| invalid(e.to_string()))
+/// [`HlError::InvalidInput`]; a bad tag is rejected, never altered.
+pub fn parse_hold_tag(tag: &str) -> Result<HoldTag> {
+    reject_wildcard("hold tag", tag)?;
+    HoldTag::parse(tag).map_err(|e| invalid(e.to_string()))
 }
 
-/// The snapshot a failed [`ZfsManager::create_snapshot`] left in place: the
-/// helper created it and then failed to place the hold, and says so with
-/// `data.created: true` and `data.snapshot`. `None` for any other error,
-/// after which no snapshot exists.
-#[must_use]
-pub fn snapshot_left_by(e: &HlError) -> Option<SnapshotName> {
+/// The changelog subject of a hold placed on or released from `snapshot`:
+/// `<snapshot> hold=<tag>`.
+pub fn hold_subject(snapshot: &SnapshotName, tag: &HoldTag) -> String {
+    format!("{snapshot} hold={}", tag.as_str())
+}
+
+/// The snapshot of `dataset` a [`ZfsManager::create_snapshot`] error says
+/// was taken although its hold failed (`data.unheld: true`,
+/// `data.snapshot`): it exists, so the change is recorded. `None` for any
+/// other error, or a `data.snapshot` that is not a snapshot of `dataset`.
+pub fn unheld_snapshot(e: &HlError, dataset: &Dataset) -> Option<SnapshotName> {
     let HlError::Helper { error, .. } = e else {
         return None;
     };
     if error
         .data
-        .get("created")
+        .get("unheld")
         .and_then(serde_json::Value::as_bool)
         != Some(true)
     {
         return None;
     }
-    error
-        .data_str("snapshot")
-        .and_then(|s| SnapshotName::parse(s).ok())
+    let s = SnapshotName::parse(error.data_str("snapshot")?).ok()?;
+    (s.dataset() == dataset.name()).then_some(s)
 }
 
-/// The changelog reason for a snapshot [`snapshot_left_by`] names: the
-/// caller's reason, noting that the hold failed. `None` without a reason,
-/// as for a snapshot that was created and held.
-#[must_use]
-pub fn hold_failed_reason(reason: Option<&str>) -> Option<String> {
-    reason
-        .filter(|r| !r.trim().is_empty())
-        .map(|r| format!("{r} (the snapshot was created but the hold failed: it is not held)"))
+/// `e`, an [`unheld_snapshot`] error, carrying the changelog result of
+/// recording that snapshot as `data.changelog`; the error is otherwise kept.
+pub fn with_changelog(e: HlError, changelog: serde_json::Value) -> HlError {
+    match e {
+        HlError::Helper { node, error } => HlError::Helper {
+            node,
+            error: Box::new(error.with("changelog", changelog)),
+        },
+        other => other,
+    }
+}
+
+/// What one `homelab_snapshot_create` / `hlctrl snapshot-create` call
+/// does, every value parsed: take a new snapshot (optionally holding it),
+/// or place a hold on an existing one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SnapshotCreateRequest {
+    /// `zfs.snapshot` of `dataset`, with `hold` placed on the new snapshot
+    /// when given. Op key `snapshot.create`.
+    Create {
+        dataset: Dataset,
+        slug: ProtoSlug,
+        hold: Option<HoldTag>,
+    },
+    /// `zfs.hold` of an existing snapshot. Op key `snapshot.hold`.
+    Hold {
+        snapshot: SnapshotName,
+        tag: HoldTag,
+    },
+}
+
+impl SnapshotCreateRequest {
+    /// Parse a caller's arguments. Without `snapshot`, `dataset` and `slug`
+    /// are required and `hold` is optional; with `snapshot`, `hold` is
+    /// required and `dataset` and `slug` must be absent (the snapshot names
+    /// its dataset, and nothing is created).
+    ///
+    /// # Errors
+    ///
+    /// [`HlError::InvalidInput`] for any other combination or a bad value.
+    pub fn parse(
+        dataset: Option<&str>,
+        slug: Option<&str>,
+        hold: Option<&str>,
+        snapshot: Option<&str>,
+    ) -> Result<Self> {
+        match (snapshot, dataset, slug) {
+            (Some(snapshot), None, None) => {
+                let tag = hold.ok_or_else(|| {
+                    invalid("`hold` is required with `snapshot`: it names the tag to place")
+                })?;
+                Ok(Self::Hold {
+                    snapshot: parse_snapshot(snapshot)?,
+                    tag: parse_hold_tag(tag)?,
+                })
+            }
+            (Some(_), _, _) => Err(invalid(
+                "`dataset` and `slug` are not valid with `snapshot`: a hold on an existing \
+                 snapshot creates nothing",
+            )),
+            (None, Some(dataset), Some(slug)) => Ok(Self::Create {
+                dataset: parse_dataset(dataset)?,
+                slug: parse_slug(slug)?,
+                hold: hold.map(parse_hold_tag).transpose()?,
+            }),
+            (None, None, _) => Err(invalid(
+                "`dataset` is required to take a snapshot; name an existing `snapshot` to hold \
+                 it instead",
+            )),
+            (None, Some(_), None) => Err(invalid("`slug` is required to take a snapshot")),
+        }
+    }
+
+    /// The op key the call performs.
+    pub fn op(&self) -> &'static str {
+        match self {
+            Self::Create { .. } => "snapshot.create",
+            Self::Hold { .. } => "snapshot.hold",
+        }
+    }
 }
 
 /// A settable property with its value checked: the helper's own rule for
@@ -138,54 +217,6 @@ pub fn parse_set(prop: &str, value: &str) -> Result<(SetProp, String)> {
 /// [`HlError::InvalidInput`].
 pub fn parse_prop(prop: &str) -> Result<SetProp> {
     SetProp::parse(prop).map_err(|e| invalid(e.to_string()))
-}
-
-/// A `zfs.hold_place` / `zfs.hold_release` request, every value parsed:
-/// both `homelab_snapshot_hold` and `hlctrl snapshot-hold` build it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HoldRequest {
-    pub dataset: Dataset,
-    pub snapshot: SnapshotName,
-    /// `true` places the hold, `false` releases it.
-    pub hold: bool,
-}
-
-impl HoldRequest {
-    /// Parse a caller's hold request. `snapshot` is a snapshot of `dataset`,
-    /// the full `<dataset>@<name>` or the name after `@` (any name, not only
-    /// `pre-*`); a full name of another dataset is refused.
-    ///
-    /// # Errors
-    ///
-    /// [`HlError::InvalidInput`], before anything is sent.
-    pub fn parse(dataset: &str, snapshot: &str, hold: bool) -> Result<Self> {
-        let dataset = parse_dataset(dataset)?;
-        let snapshot = snapshot_of(&dataset, "snapshot", snapshot)?;
-        Ok(Self {
-            dataset,
-            snapshot,
-            hold,
-        })
-    }
-
-    /// The changelog's operation tag for this request: `snapshot.hold` to
-    /// place, `snapshot.release` to release. Both edges record a change
-    /// only when the result is `changed`.
-    #[must_use]
-    pub fn changelog_op(&self) -> &'static str {
-        if self.hold {
-            "snapshot.hold"
-        } else {
-            "snapshot.release"
-        }
-    }
-
-    fn params(&self) -> ZfsHoldParams {
-        ZfsHoldParams {
-            dataset: self.dataset.clone(),
-            snapshot: self.snapshot.clone(),
-        }
-    }
 }
 
 /// A `zfs.create` request, every value parsed.
@@ -254,53 +285,106 @@ impl ZfsManager {
 
     /// Take a `pre-<slug>-<timestamp>` snapshot of one dataset
     /// (`zfs.snapshot`), non-recursive. The helper names it and takes the
-    /// dataset's lock. The helper also sets
-    /// `dredge:ttl` on the snapshot (`ttl`, or its 14-day default), and with
-    /// `hold` places a `zfs hold` on it.
-    /// A held snapshot is released inside a dataset-destroy session.
+    /// dataset's lock.
     ///
     /// # Errors
     ///
     /// As [`create_dataset`](Self::create_dataset); a second snapshot with the
     /// same slug in the same second is `conflict`. A pool root is
-    /// `invalid_input`, refused before anything is sent.
+    /// `invalid_input`, refused before anything is sent. With `hold`, the
+    /// helper places that hold on the new snapshot in the same call; a hold
+    /// that fails after the snapshot was taken keeps the hold's own error,
+    /// with `data.snapshot` naming the snapshot (which exists, unheld) and
+    /// `data.unheld: true`.
     pub async fn create_snapshot(
         &self,
         dataset: &Dataset,
         slug: &ProtoSlug,
-        hold: bool,
-        ttl: Option<&SnapshotTtl>,
+        hold: Option<&HoldTag>,
     ) -> Result<ZfsSnapshotResult> {
         Self::require_not_pool_root(dataset)?;
         self.client()
             .call::<ZfsSnapshot>(&ZfsSnapshotParams {
                 dataset: dataset.clone(),
                 slug: slug.clone(),
-                hold,
-                ttl: ttl.cloned(),
+                hold: hold.cloned(),
             })
             .await
     }
 
-    /// Place (`req.hold`) or release the helper's own `hlctrl` hold on one
-    /// snapshot (`zfs.hold_place` / `zfs.hold_release`). The helper resolves
-    /// the snapshot against the dataset's listing, takes the dataset's SH
-    /// key, and never names another tag; already as asked is success with
-    /// `changed: false`.
+    /// The snapshot `snapshot` names, as its dataset's listing
+    /// (`zfs.snapshots`) has it: the caller's name is a lookup key, and the
+    /// helper is sent the listed one.
     ///
     /// # Errors
     ///
-    /// The helper's refusals: `denied` for a dataset this node's policy does
-    /// not allow, `not_found` for a snapshot the
-    /// dataset does not have, `locked`, `command_failed` when `zfs
-    /// hold`/`zfs release` fails.
-    pub async fn set_snapshot_hold(&self, req: &HoldRequest) -> Result<ZfsHoldResult> {
-        let params = req.params();
-        if req.hold {
-            self.client().call::<ZfsHoldPlace>(&params).await
-        } else {
-            self.client().call::<ZfsHoldRelease>(&params).await
-        }
+    /// [`HlError::NotFound`] for a snapshot the dataset does not have; the
+    /// listing's own errors.
+    async fn listed_snapshot(&self, snapshot: &SnapshotName) -> Result<SnapshotName> {
+        let listed = self
+            .client()
+            .call::<ZfsSnapshots>(&ZfsSnapshotsParams {
+                root: Dataset::from(snapshot.dataset().clone()),
+                recursive: false,
+                prefix: None,
+            })
+            .await?;
+        listed
+            .snapshots
+            .into_iter()
+            .map(|r| r.name)
+            .find(|n| n == snapshot)
+            .ok_or_else(|| HlError::NotFound {
+                data: Default::default(),
+                message: format!("snapshot {snapshot} does not exist"),
+            })
+    }
+
+    /// Place a user hold tagged `tag` on an existing snapshot (`zfs.hold`).
+    /// A held snapshot cannot be destroyed until the hold is released.
+    /// Returns the snapshot held.
+    ///
+    /// # Errors
+    ///
+    /// [`HlError::NotFound`] for a snapshot the dataset does not have;
+    /// the helper's refusals, among them `conflict` (`already_held`) for a tag
+    /// the snapshot already carries.
+    pub async fn hold_snapshot(
+        &self,
+        snapshot: &SnapshotName,
+        tag: &HoldTag,
+    ) -> Result<SnapshotName> {
+        let snapshot = self.listed_snapshot(snapshot).await?;
+        self.client()
+            .call::<ZfsHold>(&ZfsReleaseParams {
+                snapshot: snapshot.clone(),
+                tag: tag.clone(),
+            })
+            .await?;
+        Ok(snapshot)
+    }
+
+    /// Release the user hold tagged `tag` from a snapshot
+    /// (`zfs.release_hold`). Once its last hold is released the snapshot
+    /// can be destroyed. Returns the snapshot released.
+    ///
+    /// # Errors
+    ///
+    /// [`HlError::NotFound`] for a snapshot the dataset does not have, or a
+    /// tag it does not carry; the helper's other refusals.
+    pub async fn release_hold(
+        &self,
+        snapshot: &SnapshotName,
+        tag: &HoldTag,
+    ) -> Result<SnapshotName> {
+        let snapshot = self.listed_snapshot(snapshot).await?;
+        self.client()
+            .call::<ZfsReleaseHold>(&ZfsReleaseParams {
+                snapshot: snapshot.clone(),
+                tag: tag.clone(),
+            })
+            .await?;
+        Ok(snapshot)
     }
 
     /// Set one property (`zfs.set`); the result carries it before and after.
@@ -613,41 +697,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_failed_hold_names_the_snapshot_it_left_and_nothing_else_does() {
-        let h = FakeHelper::new();
-        h.on::<ZfsSnapshot, _>(|p| {
-            let e = HelperError::new(ErrorKind::CommandFailed, "zfs hold failed");
-            Err(if p.hold {
-                e.with("snapshot", "tank/app@pre-x-20260101T000000")
-                    .with("created", true)
-            } else {
-                e
-            })
-        });
-        let m = manager(&h);
-        let d = parse_dataset("tank/app").unwrap();
-        let slug = parse_slug("x").unwrap();
-        let e = m.create_snapshot(&d, &slug, true, None).await.unwrap_err();
-        // The typed error reaches the caller whole.
-        assert!(matches!(e, HlError::Helper { .. }), "{e:?}");
-        assert_eq!(
-            snapshot_left_by(&e).unwrap().to_string(),
-            "tank/app@pre-x-20260101T000000"
-        );
-        let e = m.create_snapshot(&d, &slug, false, None).await.unwrap_err();
-        assert_eq!(snapshot_left_by(&e), None);
-        assert_eq!(snapshot_left_by(&invalid("x")), None);
-
-        assert_eq!(hold_failed_reason(None), None);
-        assert_eq!(hold_failed_reason(Some("  ")), None);
-        let r = hold_failed_reason(Some("before upgrade")).unwrap();
-        assert!(
-            r.starts_with("before upgrade") && r.contains("hold failed"),
-            "{r}"
-        );
-    }
-
-    #[tokio::test]
     async fn create_snapshot_sends_the_dataset_and_slug_and_keeps_a_conflict() {
         let h = FakeHelper::new();
         h.on::<ZfsSnapshot, _>(|p| {
@@ -656,103 +705,151 @@ mod tests {
             Ok(ZfsSnapshotResult {
                 snapshot: SnapshotName::parse("tank/app@pre-before-upgrade-20260101T000000")
                     .unwrap(),
-                ttl: p.ttl.map_or_else(|| "14d".into(), |t| t.to_string()),
-                held: p.hold,
             })
         });
         let m = manager(&h);
         let d = parse_dataset("tank/app").unwrap();
         let slug = parse_slug("before-upgrade").unwrap();
-        let out = m.create_snapshot(&d, &slug, false, None).await.unwrap();
+        let out = m.create_snapshot(&d, &slug, None).await.unwrap();
         assert_eq!(
             out.snapshot.to_string(),
             "tank/app@pre-before-upgrade-20260101T000000"
         );
-        assert!(!out.held);
-        let out = m.create_snapshot(&d, &slug, true, None).await.unwrap();
-        assert!(out.held);
-        assert_eq!(out.ttl, "14d");
-        let keep = parse_ttl("never").unwrap();
-        let out = m
-            .create_snapshot(&d, &slug, false, Some(&keep))
-            .await
-            .unwrap();
-        assert_eq!(out.ttl, "never");
-        for bad in ["0d", "14", "14D", " 14d", "14d ", ""] {
-            assert!(
-                matches!(parse_ttl(bad), Err(HlError::InvalidInput { .. })),
-                "{bad:?}"
-            );
-        }
 
         h.on::<ZfsSnapshot, _>(|_| {
             Err(HelperError::new(ErrorKind::Conflict, "snapshot exists").with("reason", "exists"))
         });
-        let e = m.create_snapshot(&d, &slug, false, None).await.unwrap_err();
+        let e = m.create_snapshot(&d, &slug, None).await.unwrap_err();
         assert!(matches!(e, HlError::Helper { .. }), "{e:?}");
+        assert!(unheld_snapshot(&e, &d).is_none());
     }
 
     #[tokio::test]
-    async fn a_hold_request_picks_the_op_by_direction_and_keeps_the_result() {
+    async fn create_snapshot_sends_the_hold_and_keeps_an_unheld_failure() {
         let h = FakeHelper::new();
-        h.on::<ZfsHoldPlace, _>(|p| {
-            assert_eq!(p.dataset.to_string(), "tank/app");
-            assert_eq!(p.snapshot.to_string(), "tank/app@golden");
-            Ok(ZfsHoldResult {
-                dataset: p.dataset,
-                snapshot: p.snapshot,
-                held: true,
-                changed: true,
-            })
-        });
-        h.on::<ZfsHoldRelease, _>(|p| {
-            Ok(ZfsHoldResult {
-                dataset: p.dataset,
-                snapshot: p.snapshot,
-                held: false,
-                changed: false,
+        h.on::<ZfsSnapshot, _>(|p| {
+            assert_eq!(p.hold.as_ref().map(HoldTag::as_str), Some("keep"));
+            Ok(ZfsSnapshotResult {
+                snapshot: SnapshotName::parse("tank/app@pre-x-20260101T000000").unwrap(),
             })
         });
         let m = manager(&h);
-        let req = HoldRequest::parse("tank/app", "golden", true).unwrap();
-        let out = m.set_snapshot_hold(&req).await.unwrap();
-        assert!(out.held && out.changed);
-        let req = HoldRequest::parse("tank/app", "tank/app@golden", false).unwrap();
-        let out = m.set_snapshot_hold(&req).await.unwrap();
-        assert!(!out.held && !out.changed);
-        assert_eq!(h.calls_of(Method::ZfsHoldPlace).len(), 1);
-        assert_eq!(h.calls_of(Method::ZfsHoldRelease).len(), 1);
+        let d = parse_dataset("tank/app").unwrap();
+        let slug = parse_slug("x").unwrap();
+        let tag = parse_hold_tag("keep").unwrap();
+        m.create_snapshot(&d, &slug, Some(&tag)).await.unwrap();
 
-        h.on::<ZfsHoldPlace, _>(|_| {
-            Err(HelperError::new(
-                ErrorKind::NotFound,
-                "snapshot tank/app@nope does not exist",
-            ))
+        h.on::<ZfsSnapshot, _>(|_| {
+            Err(
+                HelperError::new(ErrorKind::CommandFailed, "created but not held")
+                    .with("snapshot", "tank/app@pre-x-20260101T000000")
+                    .with("unheld", true),
+            )
         });
-        let req = HoldRequest::parse("tank/app", "nope", true).unwrap();
-        let e = m.set_snapshot_hold(&req).await.unwrap_err();
-        assert!(matches!(e, HlError::NotFound { .. }), "{e:?}");
+        let e = m.create_snapshot(&d, &slug, Some(&tag)).await.unwrap_err();
+        assert_eq!(
+            unheld_snapshot(&e, &d).map(|s| s.to_string()).as_deref(),
+            Some("tank/app@pre-x-20260101T000000")
+        );
+        // Another dataset's snapshot is never taken for this one's.
+        assert!(unheld_snapshot(&e, &parse_dataset("tank/other").unwrap()).is_none());
+        match e {
+            HlError::Helper { error, .. } => {
+                assert_eq!(error.kind, ErrorKind::CommandFailed);
+                assert_eq!(
+                    error.data_str("snapshot"),
+                    Some("tank/app@pre-x-20260101T000000")
+                );
+                assert_eq!(error.data["unheld"], true);
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
-    fn a_hold_request_refuses_wildcards_and_other_datasets() {
-        for (dataset, snapshot) in [
-            ("tank/*", "golden"),
-            ("tank/app", "gold*"),
-            ("tank/app", "g?lden"),
-            ("tank/app", "[g]olden"),
-            ("tank/app", "tank/other@golden"),
-            ("tank/app", "-r"),
-            ("tank/app", ""),
-            ("tank/app", "a@b@c"),
-            ("tank/app", "a%b"),
+    fn snapshot_create_request_combinations() {
+        let r = SnapshotCreateRequest::parse(Some("tank/app"), Some("x"), None, None).unwrap();
+        assert_eq!(r.op(), "snapshot.create");
+        let r =
+            SnapshotCreateRequest::parse(Some("tank/app"), Some("x"), Some("keep"), None).unwrap();
+        assert!(matches!(
+            r,
+            SnapshotCreateRequest::Create { hold: Some(_), .. }
+        ));
+        let r =
+            SnapshotCreateRequest::parse(None, None, Some("keep"), Some("tank/app@daily")).unwrap();
+        assert_eq!(r.op(), "snapshot.hold");
+        for (dataset, slug, hold, snapshot) in [
+            (None, None, None, Some("tank/app@daily")),
+            (Some("tank/app"), None, Some("keep"), Some("tank/app@daily")),
+            (None, Some("x"), Some("keep"), Some("tank/app@daily")),
+            (None, Some("x"), None, None),
+            (Some("tank/app"), None, None, None),
+            (None, None, None, None),
+            (Some("tank/app"), Some("x"), Some(""), None),
+            (Some("tank/app"), Some("x"), Some("-r"), None),
+            (Some("tank/app"), Some("x"), Some("a*"), None),
+            (Some("tank/app"), Some("x"), Some("a\tb"), None),
+            (None, None, Some("keep"), Some("tank/*@x")),
         ] {
-            let e = HoldRequest::parse(dataset, snapshot, true).unwrap_err();
+            let e = SnapshotCreateRequest::parse(dataset, slug, hold, snapshot).unwrap_err();
             assert!(
                 matches!(e, HlError::InvalidInput { .. }),
-                "{dataset} {snapshot}: {e:?}"
+                "{dataset:?} {slug:?} {hold:?} {snapshot:?}: {e:?}"
             );
         }
+        assert_eq!(parse_hold_tag(DEFAULT_HOLD_TAG).unwrap().as_str(), "hlctrl");
+    }
+
+    #[tokio::test]
+    async fn hold_and_release_resolve_the_snapshot_against_the_listing() {
+        let h = snapshots_helper(vec![row("tank/app@daily", 1), row("tank/app@pre-a", 2)]);
+        h.on::<ZfsHold, _>(|p| {
+            assert_eq!(p.snapshot.to_string(), "tank/app@daily");
+            assert_eq!(p.tag.as_str(), "keep");
+            Ok(Default::default())
+        });
+        h.on::<ZfsReleaseHold, _>(|p| {
+            assert_eq!(p.snapshot.to_string(), "tank/app@daily");
+            Ok(Default::default())
+        });
+        let m = manager(&h);
+        let tag = parse_hold_tag("keep").unwrap();
+        let s = parse_snapshot("tank/app@daily").unwrap();
+        assert_eq!(m.hold_snapshot(&s, &tag).await.unwrap(), s);
+        assert_eq!(m.release_hold(&s, &tag).await.unwrap(), s);
+
+        // A snapshot the dataset does not list is not_found, and nothing is
+        // sent to hold or release.
+        let missing = parse_snapshot("tank/app@gone").unwrap();
+        let e = m.hold_snapshot(&missing, &tag).await.unwrap_err();
+        assert!(matches!(e, HlError::NotFound { .. }), "{e:?}");
+        let e = m.release_hold(&missing, &tag).await.unwrap_err();
+        assert!(matches!(e, HlError::NotFound { .. }), "{e:?}");
+        assert_eq!(h.calls_of(Method::ZfsHold).len(), 1);
+        assert_eq!(h.calls_of(Method::ZfsReleaseHold).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn hold_conflict_and_absent_tag_keep_their_kinds() {
+        let h = snapshots_helper(vec![row("tank/app@daily", 1)]);
+        h.on::<ZfsHold, _>(|_| {
+            Err(HelperError::new(ErrorKind::Conflict, "already held")
+                .with("reason", "already_held"))
+        });
+        h.on::<ZfsReleaseHold, _>(|_| Err(HelperError::new(ErrorKind::NotFound, "no such hold")));
+        let m = manager(&h);
+        let tag = parse_hold_tag("keep").unwrap();
+        let s = parse_snapshot("tank/app@daily").unwrap();
+        match m.hold_snapshot(&s, &tag).await.unwrap_err() {
+            HlError::Helper { error, .. } => {
+                assert_eq!(error.kind, ErrorKind::Conflict);
+                assert_eq!(error.data_str("reason"), Some("already_held"));
+            }
+            other => panic!("{other:?}"),
+        }
+        let e = m.release_hold(&s, &tag).await.unwrap_err();
+        assert!(matches!(e, HlError::NotFound { .. }), "{e:?}");
     }
 
     #[test]

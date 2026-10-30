@@ -7,8 +7,9 @@
 //!
 //! - ZFS: `zfs.resolve_path` names the dataset mounted where the file lives
 //!   (by device, so a nested dataset is found), then `zfs.snapshot` takes
-//!   `<dataset>@pre-<slug>-<timestamp>`; the helper sets `dredge:ttl` on the
-//!   snapshot itself (see [`crate::fs::preop`]) and no hold is placed.
+//!   `<dataset>@pre-<slug>-<timestamp>`, which inherits the dataset's
+//!   `dredge:ttl` or, when it has none, the helper stamps with one from the
+//!   node policy (see [`crate::fs::preop`]).
 //! - btrfs: `btrfs.subvolume_show` on the project directory, then
 //!   `btrfs.snapshot` of it. A project directory that is not a subvolume
 //!   cannot be snapshotted, and the write is refused.
@@ -121,8 +122,7 @@ pub(crate) async fn capture(
                 .call::<ZfsSnapshot>(&ZfsSnapshotParams {
                     dataset,
                     slug,
-                    hold: false,
-                    ttl: None,
+                    hold: None,
                 })
                 .await?;
             Ok(Some(vec![taken.snapshot.to_string()]))
@@ -244,8 +244,9 @@ mod tests {
         assert!(h.calls_of(Method::ZfsSnapshot).is_empty());
     }
 
-    /// Resolve, then snapshot — all inside the session, the snapshot named
-    /// for the service, no hold asked for, and no property read.
+    /// Resolve, then snapshot, both inside the session, the snapshot named
+    /// for the service. Nothing reads or sets the dataset's `dredge:ttl`: the
+    /// helper stamps the snapshot itself.
     #[tokio::test]
     async fn zfs_resolves_the_path_and_snapshots_the_owning_dataset() {
         let h = testing::canned_helper();
@@ -258,8 +259,6 @@ mod tests {
                     p.slug.as_str()
                 ))
                 .unwrap(),
-                ttl: "14d".into(),
-                held: p.hold,
             })
         });
         let ids = run(&h, Some("zfs")).await.unwrap().expect("captured");
@@ -270,7 +269,7 @@ mod tests {
                 Method::ComposeLocate,
                 Method::PathResolve,
                 Method::ZfsResolvePath,
-                Method::ZfsSnapshot,
+                Method::ZfsSnapshot
             ]
         );
         let resolve = &h.calls_of(Method::ZfsResolvePath)[0];
@@ -278,7 +277,11 @@ mod tests {
         assert_eq!(resolve.params["path"]["rel"], "myapp/config.yml");
         let snap = &h.calls_of(Method::ZfsSnapshot)[0];
         assert!(snap.in_session);
-        assert_eq!(snap.params["hold"], false);
+        // The request carries no retention: the TTL is the helper's policy.
+        assert_eq!(
+            snap.params,
+            serde_json::json!({"dataset": "pool/app", "slug": "myapp"})
+        );
     }
 
     #[tokio::test]

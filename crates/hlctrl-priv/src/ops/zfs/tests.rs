@@ -32,6 +32,7 @@ use crate::path::DatasetName;
 use crate::policy::load::parse_policy;
 use crate::proto::ops::{Features, Platform};
 use crate::proto::wire::Request;
+use crate::proto::zfs_ops::DIFF_HIDDEN_MAX;
 use crate::server::{Dispatcher, NoLog, Server, StaticHost, peer_cred};
 use crate::zfs::Zfs;
 use crate::zfs::holders::{ContainerInit, ContainerLookup};
@@ -118,6 +119,15 @@ impl Fx {
     }
 
     fn with_containers(cases: Vec<Case>, containers: Option<Vec<ContainerInit>>) -> Option<Fx> {
+        Self::build(cases, containers, "")
+    }
+
+    /// [`Fx::new`] with `extra` appended to the fixture policy's YAML.
+    fn with_policy(cases: Vec<Case>, extra: &str) -> Option<Fx> {
+        Self::build(cases, None, extra)
+    }
+
+    fn build(cases: Vec<Case>, containers: Option<Vec<ContainerInit>>, extra: &str) -> Option<Fx> {
         let uid = own_uid();
         if uid == 0 {
             eprintln!("skipping: the fixture policy's peer_uid must not be 0");
@@ -184,7 +194,7 @@ fs:
   allow_paths: ["{td}/apps/**", "{td}/data/**"]
   allow_datasets: ["tank/apps", "tank/data"]
   block_datasets: ["tank/data/blocked"]
-"#
+{extra}"#
         );
         let policy = parse_policy(&yaml).expect("fixture policy is valid");
         let roots = match Roots::open(&policy) {
@@ -562,219 +572,191 @@ fn holds_and_get_validate_their_lists() {
     }
 }
 
-const APPS_SNAPSHOTS: &str = "list -Hp -t snapshot -o name,userrefs,clones,creation,createtxg -s createtxg -d 1 -- tank/apps";
+const DIFF_LIST: &str = "list -Hp -t snapshot -o name,userrefs,clones,creation,createtxg -s createtxg -d 1 -- tank/data";
+const DIFF_ARGV: &str = "diff -H -F -- tank/data@golden tank/data@now";
 
-/// `tank/apps` with snapshots `@golden` (txg 5) and `@later` (txg 9),
-/// mounted at the `apps` root; `diff` answers `zfs diff -H -F` of
-/// `@golden` against the live filesystem.
-fn diff_cases(td: &str, diff: &str) -> Vec<Case> {
+/// `tank/data@golden` (txg 5) and `tank/data@now` (txg 9), and `zfs diff`
+/// answering `rows` (`{td}` replaced by the fixture's tempdir).
+fn diff_cases(fx: &Fx, rows: &str) -> Vec<Case> {
     vec![
         ok(
-            APPS_SNAPSHOTS,
-            "tank/apps@golden\t1\t-\t1\t5\ntank/apps@later\t0\t-\t2\t9\n",
+            DIFF_LIST,
+            "tank/data@golden\t1\t-\t1\t5\ntank/data@now\t0\t-\t2\t9\n",
         ),
-        ok(
-            "get -Hp -o property,value,source -- mountpoint tank/apps",
-            &format!("mountpoint\t{td}/apps\tlocal\n"),
-        ),
-        ok("diff -H -F -- tank/apps@golden tank/apps", diff),
+        ok(DIFF_ARGV, &rows.replace("{td}", &fx.td())),
     ]
 }
 
 #[test]
-fn diff_reports_paths_relative_to_the_mountpoint_and_withholds_the_floor() {
+fn diff_reports_changes_and_hides_what_the_policy_hides() {
     let Some(fx) = Fx::new(vec![]) else {
         return;
     };
-    let td = fx.td();
-    let out = format!(
-        "M\t/\t{td}/apps/\n\
-+\tF\t{td}/apps/web/new\\0040file\n\
--\tF\t{td}/apps/web/old\n\
-M\tF\t{td}/apps/web/compose.yaml\n\
-R\tF\t{td}/apps/web/a\t{td}/apps/web/b\n\
-M\tF\t{td}/apps/web/linked\t(+1)\n\
-+\tF\t{td}/apps/web/secrets/db_password\n\
-R\tF\t{td}/apps/web/tmp\t{td}/apps/web/secrets/tmp\n\
-M\tF\t{td}/apps/web/.htpasswd\n\
-+\tF\t{td}/apps/web/ctl\\0012name\n"
+    rewrite_script(
+        &fx,
+        &diff_cases(
+            &fx,
+            "M\t/\t{td}/data/\n\
++\tF\t{td}/data/new\\0040file\n\
+-\t@\t{td}/data/link\n\
+R\tF\t{td}/data/old\t{td}/data/renamed\n\
+M\tF\t{td}/data/hard\t(+1)\n\
+M\tF\t{td}/apps/web/secrets/db\n\
++\tF\t/elsewhere/file\n\
+R\tF\t{td}/data/x\t{td}/apps/web/secrets/x\n\
++\tF\t{td}/data/\\0377\n",
+        ),
     );
-    rewrite_script(&fx, &diff_cases(&td, &out));
     let r = fx.call(
         "zfs.diff",
-        json!({"dataset": "tank/apps", "from": "tank/apps@golden"}),
+        json!({"dataset": "tank/data", "from": "tank/data@golden", "to": "tank/data@now"}),
     );
     let res = result(&r);
-    assert_eq!(res["from"], "tank/apps@golden");
-    assert!(res.get("to").is_none(), "{res}");
-    assert_eq!(res["mountpoint"], format!("{td}/apps"));
-    assert_eq!(res["total"], 10);
-    assert_eq!(res["withheld"], 4);
+    let td = fx.td();
+    let e = res["entries"].as_array().unwrap();
+    let paths: Vec<&str> = e.iter().map(|x| x["path"].as_str().unwrap()).collect();
+    assert!(
+        paths.contains(&format!("{td}/data/new file").as_str()),
+        "{paths:?}"
+    );
+    let renamed = e.iter().find(|x| x["change"] == "renamed").unwrap();
+    assert_eq!(renamed["path"], format!("{td}/data/old"));
+    assert_eq!(renamed["new_path"], format!("{td}/data/renamed"));
+    assert_eq!(renamed["kind"], "file");
+    let link = e.iter().find(|x| x["change"] == "removed").unwrap();
+    assert_eq!(link["kind"], "symlink");
+    let hard = e
+        .iter()
+        .find(|x| x["path"] == format!("{td}/data/hard"))
+        .unwrap();
+    assert_eq!(hard["link_delta"], 1);
+    // Hidden: the secret, the path outside every root, the rename into the
+    // secrets directory, the non-UTF-8 name (and the root row only if the
+    // policy does not show the root itself).
+    let root_shown = paths.contains(&format!("{td}/data").as_str());
+    assert_eq!(res["hidden"], if root_shown { 4 } else { 5 });
+    assert!(
+        !paths
+            .iter()
+            .any(|p| p.contains("secrets") || p.starts_with("/elsewhere"))
+    );
     assert_eq!(res["truncated"], false);
-    assert_eq!(
-        res["entries"],
-        json!([
-            {"change": "modified", "file_type": "dir", "path": "."},
-            {"change": "added", "file_type": "file", "path": "web/new file"},
-            {"change": "removed", "file_type": "file", "path": "web/old"},
-            {"change": "modified", "file_type": "file", "path": "web/compose.yaml"},
-            {"change": "renamed", "file_type": "file", "path": "web/a", "new_path": "web/b"},
-            {"change": "modified", "file_type": "file", "path": "web/linked", "link_delta": 1},
-        ])
-    );
-    // Nothing but the listing, the mountpoint and the diff ran.
-    let verbs: Vec<String> = fx.argvs().iter().map(|a| a[0].clone()).collect();
-    assert_eq!(verbs, ["list", "get", "diff"]);
+    assert_eq!(fx.argvs().last().unwrap().join(" "), DIFF_ARGV);
 }
 
 #[test]
-fn diff_truncates_at_its_cap_and_counts_the_rest() {
+fn diff_stops_at_the_limit_and_says_so() {
     let Some(fx) = Fx::new(vec![]) else {
         return;
     };
-    let td = fx.td();
-    let n = crate::proto::zfs_ops::DIFF_MAX + 5;
-    let out: String = (0..n)
-        .map(|i| format!("+\tF\t{td}/apps/web/f{i}\n"))
+    let rows: String = (0..50)
+        .map(|i| format!("+\tF\t{{td}}/data/f{i}\n"))
         .collect();
-    rewrite_script(&fx, &diff_cases(&td, &out));
+    rewrite_script(&fx, &diff_cases(&fx, &rows));
     let r = fx.call(
         "zfs.diff",
-        json!({"dataset": "tank/apps", "from": "tank/apps@golden"}),
+        json!({"dataset": "tank/data", "from": "tank/data@golden", "to": "tank/data@now", "limit": 3}),
     );
     let res = result(&r);
-    assert_eq!(
-        res["entries"].as_array().unwrap().len(),
-        crate::proto::zfs_ops::DIFF_MAX
-    );
+    assert_eq!(res["entries"].as_array().unwrap().len(), 3);
+    assert_eq!(res["entries"][2]["path"], format!("{}/data/f2", fx.td()));
     assert_eq!(res["truncated"], true);
-    assert_eq!(res["total"], n);
-    assert_eq!(res["withheld"], 0);
+    // Exactly the limit: not truncated.
+    let r = fx.call(
+        "zfs.diff",
+        json!({"dataset": "tank/data", "from": "tank/data@golden", "to": "tank/data@now", "limit": 50}),
+    );
+    assert_eq!(result(&r)["truncated"], false);
+    assert_eq!(result(&r)["entries"].as_array().unwrap().len(), 50);
 }
 
 #[test]
-fn diff_between_two_snapshots_resolves_both_against_the_listing() {
+fn diff_stops_after_too_many_hidden_rows() {
     let Some(fx) = Fx::new(vec![]) else {
         return;
     };
-    let td = fx.td();
-    let mut cases = diff_cases(&td, "");
-    cases.push(ok(
-        "diff -H -F -- tank/apps@golden tank/apps@later",
-        &format!("-\tF\t{td}/apps/web/gone\n"),
-    ));
+    // More hidden rows (outside every root) than the bound, then one the
+    // policy shows: the read stops at the bound, before it.
+    let over = DIFF_HIDDEN_MAX + 5;
+    let mut cases = diff_cases(&fx, "+\tF\t{td}/data/after\n");
+    cases[1].run = format!(
+        "i=0; while [ $i -lt {over} ]; do printf '+\\tF\\t/elsewhere/f%s\\n' $i; i=$((i+1)); done"
+    );
     rewrite_script(&fx, &cases);
     let r = fx.call(
         "zfs.diff",
-        json!({"dataset": "tank/apps", "from": "tank/apps@golden", "to": "tank/apps@later"}),
+        json!({"dataset": "tank/data", "from": "tank/data@golden", "to": "tank/data@now"}),
     );
     let res = result(&r);
-    assert_eq!(res["to"], "tank/apps@later");
-    assert_eq!(res["entries"][0]["path"], "web/gone");
-
-    // `to` must be newer than `from`.
-    let r = fx.call(
-        "zfs.diff",
-        json!({"dataset": "tank/apps", "from": "tank/apps@later", "to": "tank/apps@golden"}),
-    );
-    assert_eq!(kind(&r), "conflict", "{r}");
-    assert_eq!(data(&r, "reason"), "snapshot_order");
-    // A snapshot the node did not list is not found; nothing is diffed.
-    let r = fx.call(
-        "zfs.diff",
-        json!({"dataset": "tank/apps", "from": "tank/apps@nope"}),
-    );
-    assert_eq!(kind(&r), "not_found", "{r}");
-    // A snapshot of another dataset, a flag-like name, a wildcard: schema.
-    for (from, to) in [
-        ("tank/data@golden", None),
-        ("tank/apps@golden", Some("tank/data@later")),
-        ("tank/apps@-r", None),
-        ("tank/apps@g*", None),
-    ] {
-        let mut p = json!({"dataset": "tank/apps", "from": from});
-        if let Some(to) = to {
-            p["to"] = json!(to);
-        }
-        let r = fx.call("zfs.diff", p);
-        assert_eq!(kind(&r), "schema", "{from} {to:?}: {r}");
-    }
-    let diffs = fx
-        .argvs()
-        .iter()
-        .filter(|a| a.first().is_some_and(|v| v == "diff"))
-        .count();
-    assert_eq!(diffs, 1);
+    assert_eq!(res["truncated"], true, "{r}");
+    assert_eq!(res["hidden"], DIFF_HIDDEN_MAX);
+    assert_eq!(res["entries"], json!([]));
 }
 
 #[test]
-fn diff_withholds_paths_outside_every_allow_paths_entry() {
+fn diff_refusals() {
     let Some(fx) = Fx::new(vec![]) else {
         return;
     };
-    let td = fx.td();
-    // `tank/data` mounted at the fixture root: only `data/**` is under an
-    // `fs.allow_paths` entry.
-    rewrite_script(
-        &fx,
-        &[
-            ok(
-                "list -Hp -t snapshot -o name,userrefs,clones,creation,createtxg -s createtxg -d 1 -- tank/data",
-                "tank/data@golden\t0\t-\t1\t5\n",
-            ),
-            ok(
-                "get -Hp -o property,value,source -- mountpoint tank/data",
-                &format!("mountpoint\t{td}\tlocal\n"),
-            ),
-            ok(
-                "diff -H -F -- tank/data@golden tank/data",
-                &format!(
-                    "+\tF\t{td}/data/inside\n\
-+\tF\t{td}/elsewhere/outside\n\
-R\tF\t{td}/data/moved\t{td}/elsewhere/moved\n"
-                ),
-            ),
-        ],
+    rewrite_script(&fx, &diff_cases(&fx, "+\tF\t{td}/data/a\n"));
+    let call = |p: Value| fx.call("zfs.diff", p);
+    // A snapshot the dataset does not list.
+    let r = call(json!({"dataset": "tank/data", "from": "tank/data@gone", "to": "tank/data@now"}));
+    assert_eq!(kind(&r), "not_found");
+    assert_eq!(data(&r, "target"), "tank/data@gone");
+    // Newer first.
+    let r =
+        call(json!({"dataset": "tank/data", "from": "tank/data@now", "to": "tank/data@golden"}));
+    assert_eq!(kind(&r), "invalid_input");
+    // The same snapshot twice; another dataset's snapshot.
+    for p in [
+        json!({"dataset": "tank/data", "from": "tank/data@now", "to": "tank/data@now"}),
+        json!({"dataset": "tank/data", "from": "tank/apps@golden", "to": "tank/data@now"}),
+        json!({"dataset": "tank/data", "from": "tank/data@golden", "to": "tank/data@now", "limit": 0}),
+        json!({"dataset": "tank/data", "from": "tank/data@golden", "to": "tank/data@now", "limit": 10_001}),
+    ] {
+        assert_eq!(kind(&call(p.clone())), "schema", "{p}");
+    }
+    // Flag-like, wildcard, live (`to` must be a snapshot) and bookmark names
+    // never parse.
+    for (from, to) in [
+        ("tank/data@-r", "tank/data@now"),
+        ("tank/data@*", "tank/data@now"),
+        ("tank/data@golden", "tank/data"),
+        ("tank/data#golden", "tank/data@now"),
+        ("-tank/data@golden", "tank/data@now"),
+    ] {
+        let r = call(json!({"dataset": "tank/data", "from": from, "to": to}));
+        assert_eq!(kind(&r), "schema", "{from} {to}");
+    }
+    // A blocked dataset.
+    let r = call(
+        json!({"dataset": "tank/data/blocked", "from": "tank/data/blocked@a", "to": "tank/data/blocked@b"}),
     );
-    let r = fx.call(
-        "zfs.diff",
-        json!({"dataset": "tank/data", "from": "tank/data@golden"}),
-    );
-    let res = result(&r);
-    assert_eq!(res["total"], 3);
-    assert_eq!(res["withheld"], 2);
-    assert_eq!(
-        res["entries"],
-        json!([{"change": "added", "file_type": "file", "path": "data/inside"}])
+    assert_eq!(kind(&r), "denied");
+    // None of the refusals ran `zfs diff`.
+    assert!(
+        !fx.argvs()
+            .iter()
+            .any(|a| a.first().is_some_and(|v| v == "diff"))
     );
 }
 
 #[test]
-fn diff_is_refused_outside_the_dataset_policy_and_without_a_mountpoint() {
-    let Some(fx) = Fx::new(vec![
-        ok(
-            "list -Hp -t snapshot -o name,userrefs,clones,creation,createtxg -s createtxg -d 1 -- tank/data",
-            "tank/data@golden\t0\t-\t1\t5\n",
-        ),
-        ok(
-            "get -Hp -o property,value,source -- mountpoint tank/data",
-            "mountpoint\tlegacy\tlocal\n",
-        ),
-    ]) else {
+fn diff_fails_closed_on_an_unknown_row() {
+    let Some(fx) = Fx::new(vec![]) else {
         return;
     };
+    rewrite_script(
+        &fx,
+        &diff_cases(&fx, "+\tF\t{td}/data/a\nQ\tF\t{td}/data/b\n"),
+    );
     let r = fx.call(
         "zfs.diff",
-        json!({"dataset": "tank/data/blocked", "from": "tank/data/blocked@golden"}),
+        json!({"dataset": "tank/data", "from": "tank/data@golden", "to": "tank/data@now"}),
     );
-    assert_eq!(kind(&r), "denied", "{r}");
-    let r = fx.call(
-        "zfs.diff",
-        json!({"dataset": "tank/data", "from": "tank/data@golden"}),
-    );
-    assert_eq!(kind(&r), "conflict", "{r}");
-    assert_eq!(data(&r, "reason"), "no_mountpoint");
-    assert!(!fx.ran("diff"));
+    assert_eq!(kind(&r), "internal");
+    assert_eq!(data(&r, "reason"), "unexpected_output");
 }
 
 #[test]
@@ -812,13 +794,25 @@ fn resolve_path_matches_the_device_in_mountinfo() {
 // zfs.snapshot
 // ---------------------------------------------------------------------------
 
+const TTL_GET: &str = "get -Hp -o property,value,source -- dredge:ttl tank/data";
+
+/// `zfs get dredge:ttl` of `tank/data`: unset.
+fn ttl_unset() -> Case {
+    ok(TTL_GET, "dredge:ttl\t-\t-\n")
+}
+
+/// The argv of [`TTL_GET`], as the fixture logs it.
+fn ttl_get_argv() -> Vec<&'static str> {
+    TTL_GET.split(' ').collect()
+}
+
 #[test]
 fn snapshot_composes_the_name_and_respects_policy() {
     let name = format!("tank/data@pre-file.write-{TS}");
-    let Some(fx) = Fx::new(vec![ok(
-        &format!("snapshot -o dredge:ttl=14d -- {name}"),
-        "",
-    )]) else {
+    let Some(fx) = Fx::new(vec![
+        ttl_unset(),
+        ok(&format!("snapshot -o dredge:ttl=14d -- {name}"), ""),
+    ]) else {
         return;
     };
     let r = fx.call(
@@ -826,17 +820,12 @@ fn snapshot_composes_the_name_and_respects_policy() {
         json!({"dataset": "tank/data", "slug": "file.write"}),
     );
     assert_eq!(result(&r)["snapshot"], name);
-    assert_eq!(result(&r)["ttl"], "14d");
-    assert_eq!(result(&r)["held"], false);
     assert_eq!(
         fx.argvs(),
-        [vec![
-            "snapshot",
-            "-o",
-            "dredge:ttl=14d",
-            "--",
-            name.as_str()
-        ]]
+        [
+            ttl_get_argv(),
+            vec!["snapshot", "-o", "dredge:ttl=14d", "--", name.as_str()]
+        ]
     );
 
     for (dataset, rule) in [
@@ -853,16 +842,91 @@ fn snapshot_composes_the_name_and_respects_policy() {
         json!({"dataset": "tank/data", "slug": "-r"}),
     );
     assert_eq!(kind(&r), "schema");
-    assert_eq!(fx.argvs().len(), 1);
+    assert_eq!(fx.argvs().len(), 2);
+}
+
+#[test]
+fn snapshot_stamps_the_policys_ttl_never_a_callers() {
+    let name = format!("tank/data@pre-x-{TS}");
+    let Some(fx) = Fx::with_policy(
+        vec![
+            ttl_unset(),
+            ok(&format!("snapshot -o dredge:ttl=36h -- {name}"), ""),
+        ],
+        "snapshots:\n  pre_ttl: 36h\n",
+    ) else {
+        return;
+    };
+    let r = fx.call("zfs.snapshot", json!({"dataset": "tank/data", "slug": "x"}));
+    assert_eq!(result(&r)["snapshot"], name);
+    assert_eq!(
+        fx.argvs(),
+        [
+            ttl_get_argv(),
+            vec!["snapshot", "-o", "dredge:ttl=36h", "--", name.as_str()]
+        ]
+    );
+    // The request has no TTL field: an unknown param is refused before
+    // anything runs.
+    let r = fx.call(
+        "zfs.snapshot",
+        json!({"dataset": "tank/data", "slug": "x", "ttl": "1s"}),
+    );
+    assert_eq!(kind(&r), "schema", "{r}");
+    assert_eq!(fx.argvs().len(), 2);
+}
+
+#[test]
+fn snapshot_inherits_a_ttl_the_dataset_sets_or_inherits() {
+    let name = format!("tank/data@pre-x-{TS}");
+    let bare = format!("snapshot -- {name}");
+    for answer in [
+        "dredge:ttl\t3d\tlocal\n",
+        "dredge:ttl\t30d\tinherited from tank\n",
+        "dredge:ttl\t-\treceived\n",
+    ] {
+        let Some(fx) = Fx::new(vec![ok(TTL_GET, answer), ok(&bare, "")]) else {
+            return;
+        };
+        let r = fx.call("zfs.snapshot", json!({"dataset": "tank/data", "slug": "x"}));
+        assert_eq!(result(&r)["snapshot"], name, "{answer:?}");
+        assert_eq!(
+            fx.argvs(),
+            [ttl_get_argv(), vec!["snapshot", "--", name.as_str()]],
+            "{answer:?}"
+        );
+    }
+}
+
+#[test]
+fn snapshot_whose_ttl_read_fails_still_stamps() {
+    let name = format!("tank/data@pre-x-{TS}");
+    for get in [
+        fail(TTL_GET, "cannot get: I/O error"),
+        ok(TTL_GET, "garbage\n"),
+    ] {
+        let Some(fx) = Fx::new(vec![
+            get,
+            ok(&format!("snapshot -o dredge:ttl=14d -- {name}"), ""),
+        ]) else {
+            return;
+        };
+        let r = fx.call("zfs.snapshot", json!({"dataset": "tank/data", "slug": "x"}));
+        assert_eq!(result(&r)["snapshot"], name, "{r}");
+        assert_eq!(
+            fx.argvs().last().unwrap(),
+            &["snapshot", "-o", "dredge:ttl=14d", "--", name.as_str()]
+        );
+    }
 }
 
 #[test]
 fn snapshot_in_a_session_holding_the_dataset_sh_reuses_it() {
     let name = format!("tank/data@pre-x-{TS}");
-    let Some(fx) = Fx::new(vec![ok(
-        &format!("snapshot -o dredge:ttl=14d -- {name}"),
-        "",
-    )]) else {
+    let Some(fx) = Fx::new(vec![
+        ttl_unset(),
+        ok(&format!("snapshot -o dredge:ttl=14d -- {name}"), ""),
+    ]) else {
         return;
     };
     let mut c = fx.conn();
@@ -874,71 +938,159 @@ fn snapshot_in_a_session_holding_the_dataset_sh_reuses_it() {
 }
 
 #[test]
-fn snapshot_with_hold_places_the_fixed_tag_after_creating() {
+fn snapshot_with_a_hold_holds_the_new_snapshot() {
     let name = format!("tank/data@pre-x-{TS}");
     let Some(fx) = Fx::new(vec![
+        ttl_unset(),
         ok(&format!("snapshot -o dredge:ttl=14d -- {name}"), ""),
-        ok(&format!("hold -- hlctrl {name}"), ""),
+        ok(&format!("hold -- keep {name}"), ""),
     ]) else {
         return;
     };
     let r = fx.call(
         "zfs.snapshot",
-        json!({"dataset": "tank/data", "slug": "x", "hold": true}),
+        json!({"dataset": "tank/data", "slug": "x", "hold": "keep"}),
     );
     assert_eq!(result(&r)["snapshot"], name);
-    assert_eq!(result(&r)["held"], true);
-    assert!(fx.ran("hold"));
-}
-
-#[test]
-fn snapshot_with_a_ttl_sets_it_and_reports_it() {
-    let name = format!("tank/data@pre-x-{TS}");
-    let Some(fx) = Fx::new(vec![ok(
-        &format!("snapshot -o dredge:ttl=90d -- {name}"),
-        "",
-    )]) else {
-        return;
-    };
+    assert_eq!(
+        fx.argvs(),
+        [
+            ttl_get_argv(),
+            vec!["snapshot", "-o", "dredge:ttl=14d", "--", name.as_str()],
+            vec!["hold", "--", "keep", name.as_str()],
+        ]
+    );
+    // A tag that could be a flag is refused before anything runs.
     let r = fx.call(
         "zfs.snapshot",
-        json!({"dataset": "tank/data", "slug": "x", "ttl": "90d"}),
+        json!({"dataset": "tank/data", "slug": "x", "hold": "-r"}),
     );
-    assert_eq!(result(&r)["ttl"], "90d");
-    assert_eq!(result(&r)["held"], false);
+    assert_eq!(kind(&r), "schema");
+    assert_eq!(fx.argvs().len(), 3);
 }
 
 #[test]
-fn snapshot_refuses_a_malformed_ttl_before_running_anything() {
-    let Some(fx) = Fx::new(vec![]) else {
-        return;
-    };
-    for bad in ["0d", "14", "14D", " 14d", "14d ", "-1d", "3651d", ""] {
-        let r = fx.call(
-            "zfs.snapshot",
-            json!({"dataset": "tank/data", "slug": "x", "ttl": bad}),
-        );
-        assert!(r.get("error").is_some(), "{bad:?}: {r}");
-    }
-    assert!(fx.argvs().is_empty());
-}
-
-#[test]
-fn snapshot_hold_failure_names_the_created_snapshot() {
+fn snapshot_whose_hold_fails_says_the_snapshot_is_unheld() {
     let name = format!("tank/data@pre-x-{TS}");
     let Some(fx) = Fx::new(vec![
+        ttl_unset(),
         ok(&format!("snapshot -o dredge:ttl=14d -- {name}"), ""),
-        fail(&format!("hold -- hlctrl {name}"), "cannot hold"),
+        fail(&format!("hold -- keep {name}"), "cannot hold: out of space"),
     ]) else {
         return;
     };
     let r = fx.call(
         "zfs.snapshot",
-        json!({"dataset": "tank/data", "slug": "x", "hold": true}),
+        json!({"dataset": "tank/data", "slug": "x", "hold": "keep"}),
     );
-    assert!(r.get("error").is_some(), "{r}");
+    assert_eq!(kind(&r), "command_failed", "{r}");
     assert_eq!(data(&r, "snapshot"), name.as_str());
-    assert_eq!(data(&r, "created"), true);
+    assert_eq!(data(&r, "unheld"), true);
+    let msg = r["error"]["message"].as_str().unwrap();
+    assert!(msg.contains("was created but is not held"), "{msg}");
+}
+
+// ---------------------------------------------------------------------------
+// zfs.hold, zfs.release_hold
+// ---------------------------------------------------------------------------
+
+const HELD: &str = "tank/data@daily 1";
+
+#[test]
+fn hold_places_a_tag_and_refuses_a_duplicate() {
+    let Some(fx) = Fx::new(vec![
+        ok(
+            &format!("holds -H -- {HELD}"),
+            &format!("{HELD}\tother\tt\n"),
+        ),
+        ok(&format!("hold -- keep {HELD}"), ""),
+        fail(
+            "holds -H -- tank/data@gone",
+            "cannot open 'tank/data@gone': dataset does not exist",
+        ),
+    ]) else {
+        return;
+    };
+    let r = fx.call("zfs.hold", json!({"snapshot": HELD, "tag": "keep"}));
+    assert_eq!(result(&r), &json!({}));
+    assert_eq!(fx.argvs().last().unwrap(), &["hold", "--", "keep", HELD]);
+
+    // The tag it already carries: conflict, and no `zfs hold` runs.
+    let r = fx.call("zfs.hold", json!({"snapshot": HELD, "tag": "other"}));
+    assert_eq!(kind(&r), "conflict");
+    assert_eq!(data(&r, "reason"), "already_held");
+    assert_eq!(fx.argvs().iter().filter(|a| a[0] == "hold").count(), 1);
+
+    let r = fx.call(
+        "zfs.hold",
+        json!({"snapshot": "tank/data@gone", "tag": "keep"}),
+    );
+    assert_eq!(kind(&r), "not_found");
+
+    // Policy: a hold is a snapshot-class mutation.
+    for (snap, rule) in [
+        ("tank/data/blocked@x", "block_datasets"),
+        ("tank/other@x", "allow_datasets"),
+    ] {
+        let r = fx.call("zfs.hold", json!({"snapshot": snap, "tag": "keep"}));
+        assert_eq!(kind(&r), "denied", "{snap}");
+        assert_eq!(data(&r, "rule"), rule, "{snap}");
+    }
+    for (snap, tag) in [
+        ("tank/data@a,b", "keep"),
+        ("tank/data@a%b", "keep"),
+        ("tank/data", "keep"),
+        (HELD, "-r"),
+        (HELD, ""),
+        (HELD, "a\tb"),
+    ] {
+        let r = fx.call("zfs.hold", json!({"snapshot": snap, "tag": tag}));
+        assert_eq!(kind(&r), "schema", "{snap} {tag:?}");
+    }
+}
+
+#[test]
+fn hold_racing_a_duplicate_maps_zfs_answer_to_conflict() {
+    let Some(fx) = Fx::new(vec![
+        ok(&format!("holds -H -- {HELD}"), ""),
+        fail(
+            &format!("hold -- keep {HELD}"),
+            &format!("cannot hold snapshot '{HELD}': tag already exists on this dataset"),
+        ),
+    ]) else {
+        return;
+    };
+    let r = fx.call("zfs.hold", json!({"snapshot": HELD, "tag": "keep"}));
+    assert_eq!(kind(&r), "conflict");
+    assert_eq!(data(&r, "reason"), "already_held");
+}
+
+#[test]
+fn release_hold_runs_outside_a_session_and_refuses_an_absent_tag() {
+    let Some(fx) = Fx::new(vec![
+        ok(
+            &format!("holds -H -- {HELD}"),
+            &format!("{HELD}\tkeep\tt\n"),
+        ),
+        ok(&format!("release -- keep {HELD}"), ""),
+    ]) else {
+        return;
+    };
+    let r = fx.call(
+        "zfs.release_hold",
+        json!({"snapshot": HELD, "tag": "other"}),
+    );
+    assert_eq!(kind(&r), "not_found");
+    assert!(!fx.ran("release"));
+    let r = fx.call("zfs.release_hold", json!({"snapshot": HELD, "tag": "keep"}));
+    assert_eq!(result(&r), &json!({}));
+    assert_eq!(fx.argvs().last().unwrap(), &["release", "--", "keep", HELD]);
+    // Release is a destroy-class mutation: the policy must allow destroy.
+    let r = fx.call(
+        "zfs.release_hold",
+        json!({"snapshot": "tank/data/blocked@x", "tag": "keep"}),
+    );
+    assert_eq!(kind(&r), "denied");
 }
 
 // ---------------------------------------------------------------------------
@@ -1430,157 +1582,6 @@ fn destroy_snapshot_prechecks_holds_and_clones() {
 }
 
 // ---------------------------------------------------------------------------
-// zfs.hold_place, zfs.hold_release
-// ---------------------------------------------------------------------------
-
-const DATA_SNAPSHOTS: &str = "list -Hp -t snapshot -o name,userrefs,clones,creation,createtxg -s createtxg -d 1 -- tank/data";
-
-/// `tank/data` with `@golden` (holds: `holds`) and `@pre-a` (unheld).
-fn hold_cases(holds: &str) -> Vec<Case> {
-    vec![
-        ok(
-            DATA_SNAPSHOTS,
-            "tank/data@golden\t1\t-\t1\t5\ntank/data@pre-a\t0\t-\t2\t9\n",
-        ),
-        ok("holds -H -- tank/data@golden", holds),
-        ok("holds -H -- tank/data@pre-a", ""),
-        ok("hold -- hlctrl tank/data@golden", ""),
-        ok("hold -- hlctrl tank/data@pre-a", ""),
-        ok("release -- hlctrl tank/data@golden", ""),
-        ok("release -- hlctrl tank/data@pre-a", ""),
-    ]
-}
-
-fn hold_params(snap: &str) -> Value {
-    json!({"dataset": "tank/data", "snapshot": snap})
-}
-
-fn ran_argv(fx: &Fx, argv: &[&str]) -> bool {
-    fx.argvs().iter().any(|a| a == argv)
-}
-
-#[test]
-fn hold_place_places_the_fixed_tag_on_any_snapshot_of_the_dataset() {
-    let Some(fx) = Fx::new(hold_cases(
-        "tank/data@golden\tkeep\tTue Oct  6 12:00 2026\n",
-    )) else {
-        return;
-    };
-    // Not only pre-*: a `@golden` with another tool's hold gets ours too.
-    let r = fx.call("zfs.hold_place", hold_params("tank/data@golden"));
-    assert_eq!(
-        result(&r),
-        &json!({"dataset": "tank/data", "snapshot": "tank/data@golden", "held": true, "changed": true})
-    );
-    assert!(ran_argv(&fx, &["hold", "--", "hlctrl", "tank/data@golden"]));
-    let r = fx.call("zfs.hold_place", hold_params("tank/data@pre-a"));
-    assert_eq!(result(&r)["changed"], true);
-}
-
-#[test]
-fn hold_place_is_idempotent_and_release_removes_only_the_fixed_tag() {
-    let Some(fx) = Fx::new(hold_cases(
-        "tank/data@golden\tkeep\tTue Oct  6 12:00 2026\ntank/data@golden\thlctrl\tTue Oct  6 12:01 2026\n",
-    )) else {
-        return;
-    };
-    let r = fx.call("zfs.hold_place", hold_params("tank/data@golden"));
-    assert_eq!(result(&r)["held"], true);
-    assert_eq!(result(&r)["changed"], false);
-    assert!(!fx.ran("hold"), "already held: nothing placed");
-
-    let r = fx.call("zfs.hold_release", hold_params("tank/data@golden"));
-    assert_eq!(
-        result(&r),
-        &json!({"dataset": "tank/data", "snapshot": "tank/data@golden", "held": false, "changed": true})
-    );
-    assert!(ran_argv(
-        &fx,
-        &["release", "--", "hlctrl", "tank/data@golden"]
-    ));
-    // The other tag is never named.
-    assert!(
-        !fx.argvs()
-            .iter()
-            .any(|a| a.first().is_some_and(|v| v == "release") && a.iter().any(|x| x == "keep"))
-    );
-}
-
-#[test]
-fn hold_release_without_the_fixed_tag_changes_nothing() {
-    // Only another tool's hold: release is a no-op and touches nothing.
-    let Some(fx) = Fx::new(hold_cases(
-        "tank/data@golden\tkeep\tTue Oct  6 12:00 2026\n",
-    )) else {
-        return;
-    };
-    let r = fx.call("zfs.hold_release", hold_params("tank/data@golden"));
-    assert_eq!(result(&r)["held"], false);
-    assert_eq!(result(&r)["changed"], false);
-    let r = fx.call("zfs.hold_release", hold_params("tank/data@pre-a"));
-    assert_eq!(result(&r)["changed"], false);
-    assert!(!fx.ran("release"));
-}
-
-#[test]
-fn hold_ops_resolve_the_snapshot_against_the_dataset_listing() {
-    let Some(fx) = Fx::new(hold_cases("")) else {
-        return;
-    };
-    for m in ["zfs.hold_place", "zfs.hold_release"] {
-        let r = fx.call(m, hold_params("tank/data@nope"));
-        assert_eq!(kind(&r), "not_found", "{m}");
-        // A snapshot of another dataset than `dataset`.
-        let r = fx.call(
-            m,
-            json!({"dataset": "tank/data", "snapshot": "tank/apps@golden"}),
-        );
-        assert_eq!(kind(&r), "schema", "{m}");
-        for bad in [
-            "tank/data@gold*",
-            "tank/data@pre-a%pre-b",
-            "tank/data@a,b",
-            "tank/data@-r",
-            "tank/data",
-            "golden",
-        ] {
-            let r = fx.call(m, hold_params(bad));
-            assert_eq!(kind(&r), "schema", "{m} {bad}");
-        }
-        // The caller cannot name a tag.
-        let r = fx.call(
-            m,
-            json!({"dataset": "tank/data", "snapshot": "tank/data@golden", "tag": "keep"}),
-        );
-        assert_eq!(kind(&r), "schema", "{m}");
-        for (dataset, rule) in [
-            ("tank/data/blocked", "block_datasets"),
-            ("tank/other", "allow_datasets"),
-        ] {
-            let r = fx.call(
-                m,
-                json!({"dataset": dataset, "snapshot": format!("{dataset}@golden")}),
-            );
-            assert_eq!(kind(&r), "denied", "{m} {dataset}");
-            assert_eq!(data(&r, "rule"), rule, "{m} {dataset}");
-        }
-    }
-    assert!(!fx.ran("hold") && !fx.ran("release"));
-}
-
-#[test]
-fn a_failed_hold_that_did_not_take_is_an_error_naming_the_snapshot() {
-    let mut cases = vec![fail("hold -- hlctrl tank/data@pre-a", "cannot hold")];
-    cases.extend(hold_cases(""));
-    let Some(fx) = Fx::new(cases) else {
-        return;
-    };
-    let r = fx.call("zfs.hold_place", hold_params("tank/data@pre-a"));
-    assert!(r.get("error").is_some(), "{r}");
-    assert_eq!(data(&r, "snapshot"), "tank/data@pre-a");
-}
-
-// ---------------------------------------------------------------------------
 // The destroy session
 // ---------------------------------------------------------------------------
 
@@ -1883,10 +1884,14 @@ fn fake_pid(fx: &Fx, pid: u32, ns_of: Option<&str>, cwd: &Path, comm: &str) {
     std::fs::write(base.join("comm"), format!("{comm}\n")).unwrap();
 }
 
+/// `zfs list -r` of `tank/data`, which `proc.mount_holders` reads for the
+/// tree's mountpoints.
+const TREE_DATA: &str = "list -Hp -t filesystem,volume -r -o name -- tank/data";
+
 #[test]
 fn mount_holders_walk_proc_and_name_containers() {
     let Some(fx) = Fx::with_containers(
-        vec![],
+        vec![ok(TREE_DATA, "tank/data\n")],
         Some(vec![ContainerInit {
             id: "a".repeat(64),
             name: "db".to_string(),
@@ -1940,13 +1945,139 @@ fn mount_holders_walk_proc_and_name_containers() {
     );
     // A process holding only a reference lists no mounts.
     assert!(h[0].get("mounts").is_none());
-    // No paths in the result.
+    // No paths in the result, and no overlay: the namespace's own root
+    // overlay names no directory.
     assert!(!res.to_string().contains(&fx.td()));
+    assert!(res.get("overlays").is_none());
+}
+
+/// Overlays whose directories lie on the dataset, by the host's mounts, by
+/// a mountpoint property and by a namespace's own mounts; a sibling path is
+/// not one, a path that cannot be placed is.
+#[test]
+fn mount_holders_report_overlays_on_the_dataset_and_who_binds_them() {
+    let Some(fx) = Fx::with_containers(
+        vec![
+            ok(TREE_DATA, "tank/data\ntank/data/x\n"),
+            ok(
+                "get -Hp -o name,property,value -- mountpoint,canmount tank/data tank/data/x",
+                "tank/data\tmountpoint\t/srv/tank-data\ntank/data\tcanmount\ton\n\
+                 tank/data/x\tmountpoint\t/mnt/x\ntank/data/x\tcanmount\ton\n",
+            ),
+        ],
+        Some(vec![
+            ContainerInit {
+                id: "a".repeat(64),
+                name: "db".to_string(),
+                pid: 200,
+            },
+            ContainerInit {
+                id: "b".repeat(64),
+                name: "web".to_string(),
+                pid: 400,
+            },
+        ]),
+    ) else {
+        return;
+    };
+    let data = format!("{}/data", fx.td());
+    let enc = crate::zfs::mountinfo::encode_octal;
+    let mut table = String::from("1 0 0:1 / / rw shared:1 - ext4 /dev/sda1 rw\n");
+    table.push_str(&format!(
+        "10 1 {} / {} rw shared:10 - zfs tank/data rw,xattr\n",
+        fx.dev,
+        enc(&data)
+    ));
+    // A: upper and work on the mounted dataset (a space in the path).
+    table.push_str(&format!(
+        "20 1 0:91 / /srv/merged rw - overlay overlay rw,lowerdir=/l,upperdir={}/my\\040up,workdir={}/work\n",
+        enc(&data),
+        enc(&data)
+    ));
+    // B: a sibling path, not within the dataset.
+    table.push_str(&format!(
+        "21 1 0:92 / /srv/sib rw - overlay overlay rw,lowerdir=/l,upperdir={}-2/up,workdir={}-2/w\n",
+        enc(&data),
+        enc(&data)
+    ));
+    // C: a relative upperdir cannot be placed: it counts.
+    table.push_str("22 1 0:93 / /srv/rel rw - overlay overlay rw,lowerdir=/l,upperdir=rel/up\n");
+    // D: a lower layer under tank/data/x's mountpoint property (not mounted).
+    table.push_str("23 1 0:94 / /srv/prop rw - overlay overlay rw,lowerdir=/l:/mnt/x/layer\n");
+    // A bind of A elsewhere on the host: the same overlay, reported once.
+    table.push_str(&format!(
+        "24 1 0:91 /sub /srv/again rw - overlay overlay rw,lowerdir=/l,upperdir={}/my\\040up,workdir={}/work\n",
+        enc(&data),
+        enc(&data)
+    ));
+    std::fs::write(fx.path("proc/self/mountinfo"), table).unwrap();
+    // db binds a directory of overlay A.
+    fake_pid(&fx, 200, None, Path::new("/proc"), "postgres");
+    std::fs::write(
+        fx.path("proc/200/mountinfo"),
+        "1 0 0:77 / / rw - overlay overlay rw,lowerdir=/var/lib/docker/l\n\
+         2 1 0:91 /sub /data rw - overlay overlay rw,lowerdir=/l\n",
+    )
+    .unwrap();
+    // web mounts the dataset at /inner and has its own overlay on it, at a
+    // path only its own table places on the dataset.
+    fake_pid(&fx, 400, None, Path::new("/proc"), "nginx");
+    std::fs::write(
+        fx.path("proc/400/mountinfo"),
+        "1 0 0:78 / / rw - overlay overlay rw,lowerdir=/var/lib/docker/l2\n\
+         2 1 0:99 / /inner rw - zfs tank/data rw\n\
+         3 1 0:95 / /merged rw - overlay overlay rw,lowerdir=/inner/lo,upperdir=/elsewhere/up\n",
+    )
+    .unwrap();
+
+    let r = fx.call("proc.mount_holders", json!({"dataset": "tank/data"}));
+    let res = result(&r);
+    let o = res["overlays"].as_array().unwrap();
+    let points: Vec<&str> = o
+        .iter()
+        .map(|o| o["mount_point"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        points,
+        ["/srv/merged", "/srv/rel", "/srv/prop", "/merged"],
+        "{res}"
+    );
+    assert_eq!(o[0]["host"], true);
+    assert_eq!(
+        o[0]["dirs"],
+        json!([
+            {"option": "upperdir", "path": format!("{data}/my up")},
+            {"option": "workdir", "path": format!("{data}/work")},
+        ])
+    );
+    assert_eq!(
+        o[0]["containers"],
+        json!([{"id": "a".repeat(64), "name": "db"}])
+    );
+    assert_eq!(
+        o[1]["dirs"],
+        json!([{"option": "upperdir", "path": "rel/up"}])
+    );
+    assert!(o[1].get("containers").is_none());
+    assert_eq!(
+        o[2]["dirs"],
+        json!([{"option": "lowerdir", "path": "/mnt/x/layer"}])
+    );
+    assert_eq!(o[3]["host"], false);
+    assert_eq!(
+        o[3]["dirs"],
+        json!([{"option": "lowerdir", "path": "/inner/lo"}])
+    );
+    assert_eq!(
+        o[3]["containers"],
+        json!([{"id": "b".repeat(64), "name": "web"}])
+    );
+    assert_ne!(o[3]["ns"], o[0]["ns"]);
 }
 
 #[test]
 fn mount_holders_without_container_knowledge() {
-    let Some(fx) = Fx::new(vec![]) else {
+    let Some(fx) = Fx::new(vec![ok(TREE_DATA, "tank/data\n")]) else {
         return;
     };
     fx.mounts(&[("tank/data", &format!("{}/data", fx.td()), fx.dev)]);
@@ -2721,10 +2852,10 @@ fn a_truncated_holder_scan_says_so() {
         fake_pid(&fx, pid, Some("proc/self/ns/mnt"), &fx.path("data"), "w");
     }
     let proc = ProcRoot::open(&fx.env.proc_base).unwrap();
-    let all = crate::zfs::holders::scan(&proc, &ds("tank/data"), None).unwrap();
+    let all = crate::zfs::holders::scan(&proc, &ds("tank/data"), &[], None).unwrap();
     assert!(!all.truncated);
     assert_eq!(all.holders.len(), 3);
-    let cut = crate::zfs::holders::scan_bounded(&proc, &ds("tank/data"), None, 2).unwrap();
+    let cut = crate::zfs::holders::scan_bounded(&proc, &ds("tank/data"), &[], None, 2).unwrap();
     assert!(cut.truncated);
     assert_eq!(cut.holders.len(), 2);
     // The bound is far above a real node's process count.

@@ -561,6 +561,8 @@ Gated only by base server auth (§6.1). No approval prompt.
   re-verifies.
 - `homelab_snapshot_list` — a dataset's snapshots (optionally its descendants')
   with age, transaction group and user holds.
+- `homelab_dataset_diff` — what changed in a dataset between two of its
+  snapshots (`zfs diff`); never against the live filesystem.
 - `homelab_file_read` — read one file under a service's directory, or list a
   directory; content is masked by the node's redaction rules.
 - `homelab_secret_list` — names, sizes and timestamps of a service's docker
@@ -607,10 +609,7 @@ prompt (§6.2):
   `sharenfs` is in the set, with a closed option grammar, for the operator
   only.
 - `homelab_snapshot_create` — a `pre-<slug>-<timestamp>` snapshot of one
-  dataset (non-recursive; not a pool root), with an optional `ttl` and `hold`.
-- `homelab_snapshot_hold` — place or release the helper's own `hlctrl` hold on
-  any snapshot of a dataset, under its own grant op `snapshot.hold` (which a
-  create with `hold` needs too); other tags' holds are never touched.
+  dataset (non-recursive; not a pool root).
 - `homelab_dataset_rollback` / `homelab_snapshot_destroy` — irreversible,
   `pre-*` snapshots only.
 - `homelab_dataset_destroy` — `zfs destroy -r` of a dataset, its snapshots and
@@ -684,6 +683,9 @@ What the read surface (§5.2) exposes, to check before granting a read op:
 - [ ] `homelab_changelog_list`, `_show`: every recorded change and its reason.
 - [ ] `homelab_dataset_list`, `homelab_snapshot_list`,
   `homelab_dataset_destroy_preflight`: dataset layout, mountpoints and holds.
+- [ ] `homelab_dataset_diff` (`dataset.diff`): the names of files changed
+  between two snapshots of a dataset, as far as the node's path policy shows
+  them for reading (others are counted, not named); never file content.
 - [ ] `homelab_infra_issue_search`: the infrastructure-issue repository's
   issues.
 

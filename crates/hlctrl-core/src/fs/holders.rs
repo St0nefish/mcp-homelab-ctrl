@@ -42,6 +42,20 @@
 //! the hierarchy. A `mount` row that carries no propagation at all (a helper
 //! that does not report it) counts as independent: that fails closed.
 //!
+//! # Overlays
+//!
+//! The helper also reports every overlay mount whose `upperdir`, `workdir`
+//! or a lower or data layer lies on the dataset ([`OverlayMount`]), in the
+//! host's mount table or a namespace's. overlayfs keeps its own reference to
+//! each of those directories, so the dataset stays busy after all its own
+//! mounts are gone: an overlay always blocks a destroy. The helper places a
+//! directory by path against where the tree is mounted and where its
+//! `mountpoint` properties say it would be (so the check still holds after the
+//! destroy's unmount step); a directory it cannot place (relative, with `..`,
+//! not UTF-8) counts as on the dataset. It names the running containers that
+//! have the overlay, or a directory of it, mounted — the usual way such an
+//! overlay is used.
+//!
 //! # Limits
 //!
 //! Open file descriptors and memory maps are not inspected. A host process
@@ -59,6 +73,8 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 
 use hlctrl_priv::proto::zfs_ops::{self as wire, HolderRef, MountHoldersResult};
+
+pub use hlctrl_priv::proto::zfs_ops::OverlayOption;
 
 /// What kind of holder a namespace is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -116,10 +132,35 @@ impl MountHolder {
     }
 }
 
+/// One directory of an overlay that lies on the dataset.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OverlayDir {
+    /// `upperdir`, `workdir`, `lowerdir` or `datadir`.
+    pub option: OverlayOption,
+    pub path: String,
+}
+
+/// An overlay mount with a directory on the dataset (see the module docs,
+/// *Overlays*). It always blocks a destroy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OverlayMount {
+    /// Where the overlay is mounted, in the namespace it was found in.
+    pub mount_point: String,
+    pub mnt_ns: u64,
+    /// Found in the host's mount table (otherwise only in `mnt_ns`'s).
+    pub host_namespace: bool,
+    pub dirs: Vec<OverlayDir>,
+    /// The running containers that have the overlay, or a directory of it,
+    /// mounted; empty when none does or containers cannot be known.
+    pub containers: Vec<ContainerRef>,
+}
+
 /// The scan result.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct HolderScan {
     pub holders: Vec<MountHolder>,
+    /// Overlay mounts with a directory on the dataset.
+    pub overlays: Vec<OverlayMount>,
     /// `false` when the node could not match namespaces to containers, so
     /// every namespace is classified as if it were not one.
     pub containers_known: bool,
@@ -178,8 +219,34 @@ impl HolderScan {
                 })
             })
             .collect();
+        let overlays = r
+            .overlays
+            .into_iter()
+            .map(|o| OverlayMount {
+                mount_point: o.mount_point,
+                mnt_ns: o.ns,
+                host_namespace: o.host,
+                dirs: o
+                    .dirs
+                    .into_iter()
+                    .map(|d| OverlayDir {
+                        option: d.option,
+                        path: d.path,
+                    })
+                    .collect(),
+                containers: o
+                    .containers
+                    .into_iter()
+                    .map(|c| ContainerRef {
+                        name: c.name,
+                        id: c.id,
+                    })
+                    .collect(),
+            })
+            .collect();
         Self {
             holders,
+            overlays,
             containers_known: r.containers_known,
             truncated: r.truncated,
         }
@@ -267,6 +334,7 @@ mod tests {
             holders,
             containers_known: true,
             truncated: false,
+            overlays: Vec::new(),
         })
     }
 
@@ -325,7 +393,47 @@ mod tests {
             holders: vec![],
             containers_known: false,
             truncated: true,
+            overlays: vec![],
         });
         assert!(s.holders.is_empty() && !s.containers_known && s.truncated);
+        assert!(s.overlays.is_empty());
+    }
+
+    #[test]
+    fn overlays_are_carried_with_their_dirs_and_containers() {
+        let s = HolderScan::from_result(MountHoldersResult {
+            holders: vec![],
+            containers_known: true,
+            truncated: false,
+            overlays: vec![wire::OverlayHolder {
+                mount_point: "/srv/merged".into(),
+                ns: 7,
+                host: false,
+                dirs: vec![wire::OverlayDir {
+                    option: OverlayOption::Lowerdir,
+                    path: "/pool/app/l".into(),
+                }],
+                containers: vec![ContainerId {
+                    id: "web-id".into(),
+                    name: "web".into(),
+                }],
+            }],
+        });
+        assert_eq!(
+            s.overlays,
+            [OverlayMount {
+                mount_point: "/srv/merged".into(),
+                mnt_ns: 7,
+                host_namespace: false,
+                dirs: vec![OverlayDir {
+                    option: OverlayOption::Lowerdir,
+                    path: "/pool/app/l".into(),
+                }],
+                containers: vec![ContainerRef {
+                    name: "web".into(),
+                    id: "web-id".into(),
+                }],
+            }]
+        );
     }
 }

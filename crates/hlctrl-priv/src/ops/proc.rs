@@ -23,7 +23,7 @@ use crate::zfs::holders;
 use crate::zfs::mountinfo::{DevId, MountEntry, covered_flags};
 use crate::zfs::nfsd::{self, parse_info, parse_state_row};
 use crate::zfs::procfs::{LineBuf, LinesError, ProcRoot};
-use crate::zfs::topology::host_table;
+use crate::zfs::topology::{host_table, mount_props, tree};
 
 /// `/proc/fs/nfsd/clients`, relative to `/proc`.
 const CLIENTS: &str = "fs/nfsd/clients";
@@ -113,9 +113,17 @@ fn mount_holders(
         .rt
         .locker
         .scope(ctx, &KeySet::dataset(d, LockMode::Sh))?;
+    // The overlay anchors that outlive an unmount: where each dataset of the
+    // tree would be mounted.
+    let zfs = env.zfs();
+    let anchors: Vec<String> = mount_props(&zfs, &tree(&zfs, d)?)?
+        .into_values()
+        .filter(|p| p.canmount != "off" && p.mountpoint.starts_with('/'))
+        .map(|p| p.mountpoint)
+        .collect();
     let containers = env.containers.containers()?;
     let proc = env.proc()?;
-    holders::scan(&proc, d, containers.as_deref()).map_err(|e| match e {
+    holders::scan(&proc, d, &anchors, containers.as_deref()).map_err(|e| match e {
         holders::ScanError::Fs(e) => helper_error(e, "/proc"),
         holders::ScanError::Output(e) => e.into(),
     })

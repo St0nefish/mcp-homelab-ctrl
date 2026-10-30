@@ -17,6 +17,7 @@ use std::ffi::{OsStr, OsString};
 
 use crate::exec::cmd::{ArgValue, ArgvError, Cmd, sealed};
 use crate::path::DatasetName;
+use crate::policy::SnapshotTtl;
 use crate::proto::zfs_ops::{
     Dataset, HoldTag, ListDepth, ListView, MountpointPath, PropName, SetProp, SnapshotName,
 };
@@ -221,28 +222,23 @@ pub fn holds<'a>(zfs: Cmd<'a>, snaps: &[SnapshotName]) -> Result<Cmd<'a>, ArgvEr
     zfs.lits(&["holds", "-H"]).end_of_options().args(snaps)
 }
 
-/// What `zfs diff` compares a snapshot with.
-#[derive(Debug, Clone, Copy)]
-pub enum DiffTo<'v> {
-    /// A later snapshot of the same dataset.
-    Snapshot(&'v SnapshotName),
-    /// The live filesystem.
-    Live(&'v DatasetName),
-}
-
-/// `$ZFS diff -H -F -- <from> <to>`: tab-separated rows with a file-type
-/// column, every path octal-escaped. Never `-h` (unescaped names could hold
-/// a tab or newline) and never `-t`.
+/// `$ZFS diff -H -F -- <from> <to>`: tab-separated rows, no header, with
+/// the file type column (`-F` classifies here; it is not a force flag).
+/// Both operands are snapshots: there is no builder for a diff against the
+/// live filesystem.
 ///
 /// # Errors
 ///
 /// [`ArgvError`].
-pub fn diff<'a>(zfs: Cmd<'a>, from: &SnapshotName, to: DiffTo<'_>) -> Result<Cmd<'a>, ArgvError> {
-    let c = zfs.lits(&["diff", "-H", "-F"]).end_of_options().arg(from)?;
-    match to {
-        DiffTo::Snapshot(s) => c.arg(s),
-        DiffTo::Live(d) => c.arg(d),
-    }
+pub fn diff<'a>(
+    zfs: Cmd<'a>,
+    from: &SnapshotName,
+    to: &SnapshotName,
+) -> Result<Cmd<'a>, ArgvError> {
+    zfs.lits(&["diff", "-H", "-F"])
+        .end_of_options()
+        .arg(from)?
+        .arg(to)
 }
 
 /// `$ZFS get -Hp -o property,value,source -- <csv> <ds>`.
@@ -271,29 +267,41 @@ pub fn mount_props<'a>(zfs: Cmd<'a>, datasets: &[DatasetName]) -> Result<Cmd<'a>
         .args(datasets)
 }
 
-/// `$ZFS snapshot -o <ttl> -- <ds>@<name>`. Never `-r`.
+/// The user property a pre-op snapshot's retention is stamped in
+/// (`fs-dredge`'s; in [`RESERVED_PROP_NS`](crate::proto::zfs_ops::RESERVED_PROP_NS)).
+pub const DREDGE_TTL_PROP: &str = "dredge:ttl";
+
+/// `dredge:ttl=<ttl>` for `zfs snapshot -o`, built only from a policy-validated
+/// [`SnapshotTtl`].
+#[derive(Debug, Clone, Copy)]
+pub struct TtlStamp<'t>(pub &'t SnapshotTtl);
+
+impl sealed::Sealed for TtlStamp<'_> {}
+impl ArgValue for TtlStamp<'_> {
+    fn to_arg(&self) -> Cow<'_, OsStr> {
+        let mut s = OsString::from(DREDGE_TTL_PROP);
+        s.push("=");
+        s.push(self.0.as_str());
+        Cow::Owned(s)
+    }
+}
+
+/// `$ZFS snapshot [-o dredge:ttl=<ttl>] -- <ds>@<name>`. Never `-r`.
+/// Without `ttl` the snapshot inherits its dataset's `dredge:ttl`.
 ///
 /// # Errors
 ///
 /// [`ArgvError`].
 pub fn snapshot<'a>(
     zfs: Cmd<'a>,
-    ttl: &PropAssign,
     snap: &SnapshotName,
+    ttl: Option<&SnapshotTtl>,
 ) -> Result<Cmd<'a>, ArgvError> {
-    zfs.lit("snapshot")
-        .opt("-o", ttl)?
-        .end_of_options()
-        .arg(snap)
-}
-
-/// `$ZFS hold -- <tag> <snap>`. Never `-r`.
-///
-/// # Errors
-///
-/// [`ArgvError`].
-pub fn hold<'a>(zfs: Cmd<'a>, tag: &HoldTag, snap: &SnapshotName) -> Result<Cmd<'a>, ArgvError> {
-    zfs.lit("hold").end_of_options().arg(tag)?.arg(snap)
+    let mut c = zfs.lit("snapshot");
+    if let Some(ttl) = ttl {
+        c = c.opt("-o", &TtlStamp(ttl))?;
+    }
+    c.end_of_options().arg(snap)
 }
 
 /// `$ZFS create [-o <k>=<v>]… [-o mountpoint=<mp>] -- <ds>`. Never `-p`.
@@ -425,6 +433,15 @@ pub fn destroy_tree<'a>(
     c.end_of_options().arg(ds)
 }
 
+/// `$ZFS hold -- <tag> <snap>`. Never `-r`: one snapshot, one tag.
+///
+/// # Errors
+///
+/// [`ArgvError`].
+pub fn hold<'a>(zfs: Cmd<'a>, tag: &HoldTag, snap: &SnapshotName) -> Result<Cmd<'a>, ArgvError> {
+    zfs.lit("hold").end_of_options().arg(tag)?.arg(snap)
+}
+
 /// `$ZFS release -- <tag> <snap>`. Never `-r`.
 ///
 /// # Errors
@@ -460,6 +477,13 @@ mod tests {
     fn read_argvs() {
         let p = sh_programs();
         let z = || Cmd::new(p.get(Program::Zfs).unwrap());
+        assert_eq!(
+            argv(&diff(z(), &snap("tank/a b@golden"), &snap("tank/a b@now")).unwrap()),
+            ["diff", "-H", "-F", "--", "tank/a b@golden", "tank/a b@now"]
+        );
+        // A name that could be a flag never parses as a snapshot.
+        assert!(SnapshotName::parse("-tank@x").is_err());
+        assert!(SnapshotName::parse("tank@-x").is_err());
         assert_eq!(
             argv(&pools(Cmd::new(p.get(Program::Zpool).unwrap()))),
             [
@@ -531,21 +555,6 @@ mod tests {
             argv(&holds(z(), &[snap("tank/a@x"), snap("tank/a@y z")]).unwrap()),
             ["holds", "-H", "--", "tank/a@x", "tank/a@y z"]
         );
-        assert_eq!(
-            argv(&diff(z(), &snap("tank/a@golden"), DiffTo::Live(&ds("tank/a"))).unwrap()),
-            ["diff", "-H", "-F", "--", "tank/a@golden", "tank/a"]
-        );
-        assert_eq!(
-            argv(
-                &diff(
-                    z(),
-                    &snap("tank/a b@x"),
-                    DiffTo::Snapshot(&snap("tank/a b@y z"))
-                )
-                .unwrap()
-            ),
-            ["diff", "-H", "-F", "--", "tank/a b@x", "tank/a b@y z"]
-        );
         let props = PropList::new(vec![
             PropName::Native(ReadProp::Used),
             PropName::User(UserProp::parse("dredge:ttl").unwrap()),
@@ -612,9 +621,9 @@ mod tests {
         let z = || Cmd::new(p.get(Program::Zfs).unwrap());
         let a = ds("tank/a");
         let s = snap("tank/a@pre-x-20260101T000000");
-        let keep = PropAssign::new(SetProp::parse("dredge:ttl").unwrap(), "14d").unwrap();
+        let ttl14 = crate::policy::SnapshotTtl::parse("14d").unwrap();
         assert_eq!(
-            argv(&snapshot(z(), &keep, &s).unwrap()),
+            argv(&snapshot(z(), &s, Some(&ttl14)).unwrap()),
             [
                 "snapshot",
                 "-o",
@@ -624,19 +633,8 @@ mod tests {
             ]
         );
         assert_eq!(
-            argv(&hold(z(), &HoldTag::parse("hlctrl").unwrap(), &s).unwrap()),
-            ["hold", "--", "hlctrl", "tank/a@pre-x-20260101T000000"]
-        );
-        let weeks = PropAssign::new(SetProp::parse("dredge:ttl").unwrap(), "30w").unwrap();
-        assert_eq!(
-            argv(&snapshot(z(), &weeks, &s).unwrap()),
-            [
-                "snapshot",
-                "-o",
-                "dredge:ttl=30w",
-                "--",
-                "tank/a@pre-x-20260101T000000"
-            ]
+            argv(&snapshot(z(), &s, None).unwrap()),
+            ["snapshot", "--", "tank/a@pre-x-20260101T000000"]
         );
         let lz4 = PropAssign::new(SetProp::parse("compression").unwrap(), "lz4").unwrap();
         let ttl = PropAssign::new(SetProp::parse("dredge:ttl").unwrap(), "7d").unwrap();
@@ -705,20 +703,21 @@ mod tests {
             argv(&release(z(), &HoldTag::parse("keep").unwrap(), &s).unwrap()),
             ["release", "--", "keep", "tank/a@pre-x-20260101T000000"]
         );
-        // `zfs.hold_place` / `zfs.hold_release`: any snapshot name, the fixed
-        // tag, never `-r`; a name with a space stays one operand.
-        let tag = HoldTag::parse("hlctrl").unwrap();
-        for name in ["tank/a@golden", "tank/a@my snap"] {
-            let g = snap(name);
-            assert_eq!(
-                argv(&hold(z(), &tag, &g).unwrap()),
-                ["hold", "--", "hlctrl", name]
-            );
-            assert_eq!(
-                argv(&release(z(), &tag, &g).unwrap()),
-                ["release", "--", "hlctrl", name]
-            );
-        }
+        assert_eq!(
+            argv(&hold(z(), &HoldTag::parse("keep me").unwrap(), &s).unwrap()),
+            ["hold", "--", "keep me", "tank/a@pre-x-20260101T000000"]
+        );
+        assert_eq!(
+            argv(
+                &hold(
+                    z(),
+                    &HoldTag::parse("hlctrl").unwrap(),
+                    &snap("tank/a@daily 1")
+                )
+                .unwrap()
+            ),
+            ["hold", "--", "hlctrl", "tank/a@daily 1"]
+        );
     }
 
     /// A value that reaches a pre-`--` position is refused if it could be a
@@ -732,9 +731,8 @@ mod tests {
 
     /// `-R`, `-f`, `-p` (outside `-Hp`) and `-d` (outside `list`) appear
     /// nowhere in this file's non-test source, so no builder can emit them;
-    /// `-r` appears only in `destroy_tree` and `rollback`; `-F` (force, for
-    /// `rollback` and `receive`) only in `diff`, where it is the file-type
-    /// column.
+    /// `-F` (force, for `rollback`/`receive`) appears only in `diff`, where
+    /// it classifies; `-r` appears only in `destroy_tree` and `rollback`.
     #[test]
     fn forbidden_flags_are_not_written() {
         let src = std::fs::read_to_string(
@@ -747,8 +745,12 @@ mod tests {
         }
         // `-d` only in the list builders (depth), never next to destroy.
         let fns: Vec<&str> = code.split("\npub fn ").skip(1).collect();
+        assert!(fns.iter().any(|f| f.starts_with("diff<")));
         for f in &fns {
             let name = f.split('<').next().unwrap();
+            if f.contains("\"-F\"") {
+                assert_eq!(name, "diff", "-F in {name}");
+            }
             if f.contains("\"-d\"") {
                 assert!(
                     ["list", "snapshots", "bookmarks"].contains(&name),
@@ -761,13 +763,6 @@ mod tests {
                     "-r in {name}"
                 );
             }
-            if f.contains("\"-F\"") {
-                assert_eq!(name, "diff", "-F in {name}");
-            }
         }
-        assert!(
-            fns.iter().any(|f| f.starts_with("diff<")),
-            "the diff builder is checked"
-        );
     }
 }

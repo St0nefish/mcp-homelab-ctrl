@@ -14,7 +14,7 @@ use super::OutputError;
 use super::mountinfo::source_within;
 use crate::path::DatasetName;
 use crate::proto::zfs_ops::{
-    DatasetRow, DatasetType, DiffChange, DiffFileType, ListView, Pool, PropName, PropValue,
+    DatasetRow, DatasetType, DiffChange, DiffKind, ListView, Pool, PropName, PropValue,
     SnapshotName,
 };
 
@@ -450,133 +450,175 @@ pub fn dry_run(bytes: &[u8], root: &DatasetName) -> Result<DryRun, OutputError> 
     Ok(dry)
 }
 
-/// One `zfs diff -H -F` row, its paths decoded into the bytes the
-/// filesystem holds (absolute: the mountpoint is part of them).
+/// One `zfs diff -H -F` row, paths decoded to their bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiffRow {
     pub change: DiffChange,
-    pub file_type: DiffFileType,
+    pub kind: DiffKind,
     pub path: Vec<u8>,
-    /// A rename's new path.
+    /// `R` rows only.
     pub new_path: Option<Vec<u8>>,
-    /// `M` with a link-count change: the `(+N)` / `(-N)` column.
+    /// `M` rows for a link-count change only (`(+1)`, `(-2)`).
     pub link_delta: Option<i64>,
 }
 
-/// Decode one `zfs diff` path. libzfs writes every byte that is not
-/// printable ASCII other than space (`0x21..=0x7e`), and `\` itself, as `\`
-/// plus exactly four octal digits (`\0040` for a space); every other byte is
-/// written as itself. Anything else (a raw space, tab or non-ASCII byte, a
-/// short or out-of-range escape) is not this format and fails.
-fn diff_path(source: &'static str, field: &str) -> Result<Vec<u8>, OutputError> {
-    let bad = |why: &str| OutputError::new(source, format!("path {field:?}: {why}"));
-    let b = field.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        match b[i] {
-            b'\\' => {
-                let digits = b.get(i + 1..i + 5).ok_or_else(|| bad("short escape"))?;
-                if !digits.iter().all(|d| (b'0'..=b'7').contains(d)) {
-                    return Err(bad("escape is not four octal digits"));
-                }
-                let v = digits
-                    .iter()
-                    .fold(0u32, |acc, d| acc * 8 + u32::from(d - b'0'));
-                out.push(u8::try_from(v).map_err(|_| bad("escape above \\0377"))?);
-                i += 5;
-            }
-            0x21..=0x7e => {
-                out.push(b[i]);
-                i += 1;
-            }
-            _ => return Err(bad("unescaped byte")),
-        }
-    }
-    if out.first() != Some(&b'/') {
+/// A `zfs diff` path field: every byte that is not printable ASCII, a
+/// space or a backslash is written `\` and four octal digits (`\0040` for a
+/// space, `\0134` for `\`), so a raw field holds only `!`..`~`. Anything else
+/// (a raw space or control byte, a short or out-of-range escape, a relative
+/// path) fails the row.
+fn diff_path(field: &str) -> Result<Vec<u8>, OutputError> {
+    const S: &str = "zfs diff";
+    let bad = |why: &str| OutputError::new(S, format!("path {field:?}: {why}"));
+    if !field.starts_with('/') {
         return Err(bad("not absolute"));
+    }
+    let raw = field.as_bytes();
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        let b = raw[i];
+        if !(b'!'..=b'~').contains(&b) {
+            return Err(bad("an unescaped byte"));
+        }
+        if b != b'\\' {
+            out.push(b);
+            i += 1;
+            continue;
+        }
+        let digits = raw
+            .get(i + 1..i + 5)
+            .filter(|d| d[0] == b'0' && d.iter().all(|c| (b'0'..=b'7').contains(c)))
+            .ok_or_else(|| bad("a malformed escape"))?;
+        let value = digits.iter().fold(0u32, |v, c| v * 8 + u32::from(c - b'0'));
+        out.push(u8::try_from(value).map_err(|_| bad("an escape past 0377"))?);
+        i += 5;
     }
     Ok(out)
 }
 
-fn diff_type(source: &'static str, field: &str) -> Result<DiffFileType, OutputError> {
-    Ok(match field {
-        "F" => DiffFileType::File,
-        "/" => DiffFileType::Dir,
-        "@" => DiffFileType::Symlink,
-        "B" => DiffFileType::BlockDevice,
-        "C" => DiffFileType::CharDevice,
-        "|" => DiffFileType::Fifo,
-        "=" => DiffFileType::Socket,
-        ">" => DiffFileType::Door,
-        "P" => DiffFileType::EventPort,
-        "?" => DiffFileType::Unknown,
-        _ => {
-            return Err(OutputError::new(source, format!("file type {field:?}")));
-        }
-    })
-}
-
-/// `(+N)` / `(-N)`: a link-count change.
-fn link_delta(source: &'static str, field: &str) -> Result<i64, OutputError> {
-    let bad = || OutputError::new(source, format!("link count change {field:?}"));
-    let inner = field
-        .strip_prefix('(')
-        .and_then(|f| f.strip_suffix(')'))
-        .ok_or_else(bad)?;
-    let (neg, digits) = match inner.split_at_checked(1) {
-        Some(("+", d)) => (false, d),
-        Some(("-", d)) => (true, d),
-        _ => return Err(bad()),
-    };
-    let n = i64::try_from(num(source, digits, "link count change")?).map_err(|_| bad())?;
-    Ok(if neg { -n } else { n })
-}
-
-/// `zfs diff -H -F`: `<change>\t<type>\t<path>`, plus `\t<new path>` for a
-/// rename (`R`) and `\t(<+|->N)` for a link-count change (`M`). Paths are
-/// decoded ([`diff_path`]); an unknown change or type character, a wrong
-/// field count, or a malformed path fails the whole parse.
+/// `zfs diff -H -F <from> <to>`: `<change>\t<type>\t<path>`, a rename
+/// `R\t<type>\t<old>\t<new>`, a link-count change `M\t<type>\t<path>\t(+N)`.
+/// One row; the caller splits the output (`Cmd::capture_lines`) and drops
+/// empty rows.
 ///
 /// # Errors
 ///
-/// [`OutputError`].
-pub fn diff(bytes: &[u8]) -> Result<Vec<DiffRow>, OutputError> {
+/// [`OutputError`] for any other shape.
+pub fn diff_row(line: &[u8]) -> Result<DiffRow, OutputError> {
     const S: &str = "zfs diff";
-    text(S, bytes)?
-        .lines()
-        .filter(|l| !l.is_empty())
-        .map(|line| {
-            let f: Vec<&str> = line.split('\t').collect();
-            let bad = || OutputError::new(S, format!("row {line:?}"));
-            if f.len() < 3 {
-                return Err(bad());
-            }
-            let file_type = diff_type(S, f[1])?;
-            let path = diff_path(S, f[2])?;
-            let (change, new_path, link) = match (f[0], f.len()) {
-                ("+", 3) => (DiffChange::Added, None, None),
-                ("-", 3) => (DiffChange::Removed, None, None),
-                ("M", 3) => (DiffChange::Modified, None, None),
-                ("M", 4) => (DiffChange::Modified, None, Some(link_delta(S, f[3])?)),
-                ("R", 4) => (DiffChange::Renamed, Some(diff_path(S, f[3])?), None),
-                _ => return Err(bad()),
-            };
-            Ok(DiffRow {
-                change,
-                file_type,
-                path,
-                new_path,
-                link_delta: link,
-            })
-        })
-        .collect()
+    let line = text(S, line)?;
+    let bad = || OutputError::new(S, format!("row {line:?}"));
+    let f: Vec<&str> = line.split('\t').collect();
+    if f.len() < 3 || f.len() > 4 {
+        return Err(bad());
+    }
+    let change = match f[0] {
+        "M" => DiffChange::Modified,
+        "+" => DiffChange::Added,
+        "-" => DiffChange::Removed,
+        "R" => DiffChange::Renamed,
+        _ => return Err(bad()),
+    };
+    let kind = match f[1] {
+        "F" => DiffKind::File,
+        "/" => DiffKind::Dir,
+        "@" => DiffKind::Symlink,
+        "B" => DiffKind::Block,
+        "C" => DiffKind::Char,
+        "|" => DiffKind::Fifo,
+        "=" => DiffKind::Socket,
+        ">" => DiffKind::Door,
+        "P" => DiffKind::Port,
+        "?" => DiffKind::Unknown,
+        _ => return Err(bad()),
+    };
+    let path = diff_path(f[2])?;
+    let (new_path, link_delta) = match (change, f.get(3)) {
+        (DiffChange::Renamed, Some(new)) => (Some(diff_path(new)?), None),
+        (DiffChange::Renamed, None) => return Err(bad()),
+        (DiffChange::Modified, Some(delta)) => (None, Some(link_delta(delta).ok_or_else(bad)?)),
+        (_, Some(_)) => return Err(bad()),
+        (_, None) => (None, None),
+    };
+    Ok(DiffRow {
+        change,
+        kind,
+        path,
+        new_path,
+        link_delta,
+    })
+}
+
+/// `(+N)` / `(-N)`, a signed decimal (`%+d`).
+fn link_delta(field: &str) -> Option<i64> {
+    let inner = field.strip_prefix('(')?.strip_suffix(')')?;
+    let (sign, digits) = inner.split_at_checked(1)?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n: i64 = digits.parse().ok()?;
+    match sign {
+        "+" => Some(n),
+        "-" => Some(-n),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::proto::zfs_ops::{ReadProp, UserProp};
+
+    #[test]
+    fn diff_rows_decode_escapes_and_renames() {
+        let r = diff_row(b"M\t/\t/tank/data/").unwrap();
+        assert_eq!((r.change, r.kind), (DiffChange::Modified, DiffKind::Dir));
+        assert_eq!(r.path, b"/tank/data/");
+        let r = diff_row(b"+\tF\t/tank/data/a\\0040b\\0134c\\0011d").unwrap();
+        assert_eq!(r.change, DiffChange::Added);
+        assert_eq!(r.path, b"/tank/data/a b\\c\td");
+        let r = diff_row(b"-\t@\t/tank/data/link").unwrap();
+        assert_eq!((r.change, r.kind), (DiffChange::Removed, DiffKind::Symlink));
+        let r = diff_row(b"R\tF\t/tank/data/old\\0040name\t/tank/data/new").unwrap();
+        assert_eq!(r.change, DiffChange::Renamed);
+        assert_eq!(r.path, b"/tank/data/old name");
+        assert_eq!(r.new_path.as_deref(), Some(&b"/tank/data/new"[..]));
+        let r = diff_row(b"M\tF\t/tank/data/hard\t(+1)").unwrap();
+        assert_eq!(r.link_delta, Some(1));
+        assert_eq!(
+            diff_row(b"M\tF\t/tank/data/hard\t(-2)").unwrap().link_delta,
+            Some(-2)
+        );
+        // UTF-8 bytes arrive escaped and decode to themselves.
+        let r = diff_row(b"+\tF\t/tank/data/\\0303\\0251").unwrap();
+        assert_eq!(r.path, "/tank/data/é".as_bytes());
+        // A non-UTF-8 name decodes; the op decides what to do with it.
+        assert_eq!(diff_row(b"+\tF\t/t/\\0377").unwrap().path, b"/t/\xff");
+    }
+
+    #[test]
+    fn diff_rows_fail_closed_on_any_other_shape() {
+        for bad in [
+            &b"M\tF"[..],
+            b"X\tF\t/a",
+            b"M\tZ\t/a",
+            b"M\tF\trelative",
+            b"M\tF\t/a b",
+            b"M\tF\t/a\\040",
+            b"M\tF\t/a\\0400",
+            b"M\tF\t/a\\",
+            b"M\tF\t/a\\0x41",
+            b"R\tF\t/a",
+            b"+\tF\t/a\t/b",
+            b"M\tF\t/a\t(1)",
+            b"M\tF\t/a\t(+)",
+            b"M\tF\t/a\t/b\t/c",
+            b"M\tF\t/a\xff",
+        ] {
+            assert!(diff_row(bad).is_err(), "{:?}", String::from_utf8_lossy(bad));
+        }
+    }
 
     fn ds(s: &str) -> DatasetName {
         DatasetName::parse(s).unwrap()
@@ -739,65 +781,6 @@ dredge:ttl\t7d\twith\ttab\tlocal\n";
             b"tank/a mountpoint /a\n",
         ] {
             assert!(mount_props(bad, &asked).is_err(), "{bad:?}");
-        }
-    }
-
-    #[test]
-    fn diff_rows_decode_each_change_kind() {
-        // `zfs diff -H -F`: a space is `\0040`, a tab `\0011`, a newline
-        // `\0012`, a backslash `\0134`, each UTF-8 byte its own escape.
-        let out = b"M\t/\t/tank/data/\n\
-+\tF\t/tank/data/new\\0040file\n\
--\tF\t/tank/data/old\\0011tab\n\
-M\tF\t/tank/data/a\\0012b\n\
-R\tF\t/tank/data/x\\0134y\t/tank/data/\\0303\\0251t\\0303\\0251\n\
-M\tF\t/tank/data/linked\t(+1)\n\
-M\t/\t/tank/data/dir\t(-2)\n\
-+\t@\t/tank/data/link\n";
-        let rows = diff(out).unwrap();
-        assert_eq!(rows.len(), 8);
-        assert_eq!(rows[0].change, DiffChange::Modified);
-        assert_eq!(rows[0].file_type, DiffFileType::Dir);
-        assert_eq!(rows[0].path, b"/tank/data/");
-        assert_eq!(rows[1].change, DiffChange::Added);
-        assert_eq!(rows[1].path, b"/tank/data/new file");
-        assert_eq!(rows[2].change, DiffChange::Removed);
-        assert_eq!(rows[2].path, b"/tank/data/old\ttab");
-        assert_eq!(rows[3].path, b"/tank/data/a\nb");
-        assert_eq!(rows[4].change, DiffChange::Renamed);
-        assert_eq!(rows[4].path, b"/tank/data/x\\y");
-        assert_eq!(
-            rows[4].new_path.as_deref(),
-            Some("/tank/data/\u{e9}t\u{e9}".as_bytes())
-        );
-        assert_eq!(rows[5].link_delta, Some(1));
-        assert_eq!(rows[6].link_delta, Some(-2));
-        assert_eq!(rows[6].file_type, DiffFileType::Dir);
-        assert_eq!(rows[7].file_type, DiffFileType::Symlink);
-        assert!(diff(b"").unwrap().is_empty());
-    }
-
-    #[test]
-    fn diff_rows_fail_closed_on_any_other_shape() {
-        for bad in [
-            &b"+\tF\t/a b\n"[..],
-            b"+\tF\t/a\\040b\n",
-            b"+\tF\t/a\\0400\n",
-            b"+\tF\t/a\\0089\n",
-            b"+\tF\t/a\\\n",
-            b"+\tF\trelative\n",
-            b"+\tF\t/a\t/b\n",
-            b"R\tF\t/a\n",
-            b"M\tF\t/a\t(1)\n",
-            b"M\tF\t/a\t+1\n",
-            b"M\tF\t/a\t(+x)\n",
-            b"X\tF\t/a\n",
-            b"+\tZ\t/a\n",
-            b"+\t/a\n",
-            b"M /tank/data/a\n",
-            b"+\tF\t/caf\xc3\xa9\n",
-        ] {
-            assert!(diff(bad).is_err(), "{:?}", String::from_utf8_lossy(bad));
         }
     }
 }

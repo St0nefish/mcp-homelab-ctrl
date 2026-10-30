@@ -11,10 +11,10 @@
 //!
 //! | op | keys |
 //! |---|---|
-//! | `pools`, `list`, `snapshots`, `holds`, `get`, `diff`, `resolve_path` | none: a read inside a destroy session runs under the session's keys |
-//! | `snapshot`, `hold_place`, `hold_release` | SH `D` + SH ancestors |
+//! | `pools`, `list`, `snapshots`, `holds`, `diff`, `get`, `resolve_path` | none: a read inside a destroy session runs under the session's keys |
+//! | `snapshot`, `hold` | SH `D` + SH ancestors |
 //! | `create` | EX P (the project its mountpoint lies in, if any) + EX `D` + SH ancestors, re-checked after locking |
-//! | `set`, `inherit`, `share`, `destroy_snapshot` | EX `D` + SH ancestors |
+//! | `set`, `inherit`, `share`, `destroy_snapshot`, `release_hold` | EX `D` + SH ancestors |
 //! | `rollback` | [`Locker::scope_rollback`](crate::lock::Locker::scope_rollback) |
 //! | `destroy` dry run | SH `D` + SH ancestors |
 //! | `destroy` | session only: [`Locker::session_only_destroy`](crate::lock::Locker::session_only_destroy) |
@@ -29,7 +29,7 @@ use rustix::fs::{Gid, Mode, Uid};
 use serde_json::Value;
 
 use super::{Runtime, check_abs, denied, helper_error, schema};
-use crate::exec::{CaptureLimits, ExecError};
+use crate::exec::{CaptureLimits, ExecError, LineFlow};
 use crate::fsops::FsOpError;
 use crate::fsops::attrs::{Requested, default_mode_for, new_object_attrs, validate_mode};
 use crate::fsops::dir::read_entries;
@@ -43,18 +43,18 @@ use crate::proto::error::{ErrorKind, HelperError};
 use crate::proto::ops::LockMode;
 use crate::proto::types::Kind;
 use crate::proto::zfs_ops::{
-    CREATE_PROPS_MAX, CreateWarning, DIFF_MAX, Dataset, DatasetParams, DiffEntry, Empty, GET_MAX,
-    HOLDS_MAX, HoldRow, HoldTag, ListDepth, PoolsResult, PropChangeResult, PropName, PropValue,
-    ReadProp, SNAPSHOT_HOLD_TAG, SNAPSHOT_TTL_PROP, SetProp, SnapshotName, SnapshotParams,
-    SnapshotPrefix, SnapshotRow, SnapshotTtl, ZfsCreate, ZfsCreateParams, ZfsCreateResult,
-    ZfsDestroy, ZfsDestroyKeys, ZfsDestroyKeysResult, ZfsDestroyParams, ZfsDestroyResult,
-    ZfsDestroySnapshot, ZfsDiff, ZfsDiffParams, ZfsDiffResult, ZfsGet, ZfsGetParams, ZfsHoldParams,
-    ZfsHoldPlace, ZfsHoldRelease, ZfsHoldResult, ZfsHolds, ZfsHoldsParams, ZfsInherit,
-    ZfsInheritParams, ZfsList, ZfsListParams, ZfsListResult, ZfsPools, ZfsRelease,
-    ZfsReleaseParams, ZfsResolvePath, ZfsResolvePathParams, ZfsResolvePathResult, ZfsRollback,
-    ZfsRollbackParams, ZfsRollbackResult, ZfsSet, ZfsSetParams, ZfsShare, ZfsShareResult,
-    ZfsSnapshot, ZfsSnapshotParams, ZfsSnapshotResult, ZfsSnapshots, ZfsSnapshotsParams,
-    ZfsSnapshotsResult, ZfsUnmount, ZfsUnshare, ZfsUnshareResult,
+    CREATE_PROPS_MAX, CreateWarning, DIFF_HIDDEN_MAX, DIFF_LIMIT_DEFAULT, DIFF_LIMIT_MAX,
+    DIFF_PATH_BYTES_MAX, Dataset, DatasetParams, DiffEntry, Empty, GET_MAX, HOLDS_MAX, HoldRow,
+    HoldTag, ListDepth, PoolsResult, PropChangeResult, PropName, PropValue, ReadProp, SetProp,
+    SnapshotName, SnapshotParams, SnapshotPrefix, SnapshotRow, UserProp, ZfsCreate,
+    ZfsCreateParams, ZfsCreateResult, ZfsDestroy, ZfsDestroyKeys, ZfsDestroyKeysResult,
+    ZfsDestroyParams, ZfsDestroyResult, ZfsDestroySnapshot, ZfsDiff, ZfsDiffParams, ZfsDiffResult,
+    ZfsGet, ZfsGetParams, ZfsHold, ZfsHolds, ZfsHoldsParams, ZfsInherit, ZfsInheritParams, ZfsList,
+    ZfsListParams, ZfsListResult, ZfsPools, ZfsRelease, ZfsReleaseHold, ZfsReleaseParams,
+    ZfsResolvePath, ZfsResolvePathParams, ZfsResolvePathResult, ZfsRollback, ZfsRollbackParams,
+    ZfsRollbackResult, ZfsSet, ZfsSetParams, ZfsShare, ZfsShareResult, ZfsSnapshot,
+    ZfsSnapshotParams, ZfsSnapshotResult, ZfsSnapshots, ZfsSnapshotsParams, ZfsSnapshotsResult,
+    ZfsUnmount, ZfsUnshare, ZfsUnshareResult,
 };
 use crate::server::{CallContext, Dispatcher};
 use crate::zfs::args::{self, MountpointAssign, PropAssign, PropList};
@@ -136,18 +136,18 @@ pub fn register_with(d: &mut Dispatcher, env: &Arc<ZfsEnv>) {
     reg!(ZfsList, list);
     reg!(ZfsSnapshots, snapshots);
     reg!(ZfsHolds, holds);
-    reg!(ZfsGet, get);
     reg!(ZfsDiff, diff);
+    reg!(ZfsGet, get);
     reg!(ZfsResolvePath, resolve_path);
     reg!(ZfsSnapshot, snapshot);
+    reg!(ZfsHold, hold);
     reg!(ZfsCreate, create);
     reg!(ZfsSet, set);
     reg!(ZfsInherit, inherit);
     reg!(ZfsShare, share);
     reg!(ZfsRollback, rollback);
     reg!(ZfsDestroySnapshot, destroy_snapshot);
-    reg!(ZfsHoldPlace, hold_place);
-    reg!(ZfsHoldRelease, hold_release);
+    reg!(ZfsReleaseHold, release_hold);
     reg!(ZfsRelease, release);
     reg!(ZfsUnshare, unshare);
     reg!(ZfsUnmount, unmount);
@@ -393,6 +393,137 @@ fn holds(
         .collect())
 }
 
+// ---------------------------------------------------------------------------
+// zfs.diff
+// ---------------------------------------------------------------------------
+
+/// A `zfs diff` path as the caller may see it: UTF-8, a valid absolute
+/// path, at or beneath a policy root, allowed for reading by the path policy
+/// and outside every floor that hides content (`SnapshotDir` refuses,
+/// the secret floors are write-only). `None` hides the row.
+fn diff_visible(rt: &Runtime, raw: &[u8]) -> Option<String> {
+    let abs = NormPath::parse(std::str::from_utf8(raw).ok()?).ok()?;
+    let (root, rel) = rt.roots.iter().find_map(|r| {
+        is_at_or_beneath(&abs, &r.path).then(|| (r, abs.components()[r.path.depth()..].to_vec()))
+    })?;
+    let comps: Vec<&str> = rel.iter().map(String::as_str).collect();
+    let c = check_abs(rt, root, abs, &comps, Operation::Read).ok()?;
+    (!c.write_only()).then(|| c.target())
+}
+
+/// `from` and `to` as listed snapshots of `d`, `from` the older
+/// (`createtxg`).
+fn diff_pair(
+    zfs: &Zfs<'_>,
+    d: &DatasetName,
+    from: &SnapshotName,
+    to: &SnapshotName,
+) -> Result<(), HelperError> {
+    let cmd = argv(args::snapshots(zfs.zfs()?, d, false))?;
+    let out = run_on(zfs, &cmd, "dataset", &d.to_string())?;
+    let listed = parse::snapshots(out.stdout_bytes(), d, false)?;
+    let txg = |s: &SnapshotName| {
+        listed
+            .iter()
+            .find(|r| r.name == *s)
+            .map(|r| r.createtxg)
+            .ok_or_else(|| not_found("snapshot", &s.to_string()))
+    };
+    let (f, t) = (txg(from)?, txg(to)?);
+    if f >= t {
+        return Err(HelperError::invalid_input(format!(
+            "{from} is not older than {to}: `from` must be the earlier snapshot"
+        ))
+        .with("field", "from"));
+    }
+    Ok(())
+}
+
+fn diff(
+    env: &ZfsEnv,
+    _ctx: &mut CallContext<'_>,
+    p: ZfsDiffParams,
+) -> Result<ZfsDiffResult, HelperError> {
+    let d = p.dataset.name();
+    for (field, s) in [("from", &p.from), ("to", &p.to)] {
+        if s.dataset() != d {
+            return Err(schema(field, format!("{s} is not a snapshot of {d}")));
+        }
+    }
+    if p.from == p.to {
+        return Err(schema("to", "`from` and `to` name the same snapshot"));
+    }
+    let limit = p.limit.unwrap_or(DIFF_LIMIT_DEFAULT);
+    if limit == 0 || limit > DIFF_LIMIT_MAX {
+        return Err(schema(
+            "limit",
+            format!("{limit} entries; 1..={DIFF_LIMIT_MAX} are allowed"),
+        ));
+    }
+    let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+    dataset_check(&env.rt, d, Operation::Read)?;
+    let zfs = env.zfs();
+    diff_pair(&zfs, d, &p.from, &p.to)?;
+    let cmd = argv(args::diff(zfs.zfs()?, &p.from, &p.to))?;
+    let mut entries = Vec::new();
+    let mut hidden = 0u64;
+    let mut path_bytes = 0usize;
+    let mut truncated = false;
+    let mut bad: Option<z::OutputError> = None;
+    let run = zfs.capture_lines(&cmd, &mut |line| {
+        if line.is_empty() {
+            return LineFlow::More;
+        }
+        let row = match parse::diff_row(line) {
+            Ok(r) => r,
+            Err(e) => {
+                bad = Some(e);
+                return LineFlow::Enough;
+            }
+        };
+        let path = diff_visible(&env.rt, &row.path);
+        let new_path = match &row.new_path {
+            Some(n) => diff_visible(&env.rt, n).map(Some),
+            None => Some(None),
+        };
+        let (Some(path), Some(new_path)) = (path, new_path) else {
+            hidden += 1;
+            // Hidden rows are read too: a diff the policy hides almost
+            // entirely is bounded like one it shows.
+            if hidden >= DIFF_HIDDEN_MAX {
+                truncated = true;
+                return LineFlow::Enough;
+            }
+            return LineFlow::More;
+        };
+        let size = path.len() + new_path.as_ref().map_or(0, String::len);
+        if entries.len() >= limit || path_bytes + size > DIFF_PATH_BYTES_MAX {
+            truncated = true;
+            return LineFlow::Enough;
+        }
+        path_bytes += size;
+        entries.push(DiffEntry {
+            change: row.change,
+            kind: row.kind,
+            path,
+            new_path,
+            link_delta: row.link_delta,
+        });
+        LineFlow::More
+    })?;
+    // A row in a shape the parser does not know fails the whole call: no
+    // partial reading becomes an answer.
+    if let Some(e) = bad {
+        return Err(e.into());
+    }
+    run.success()?;
+    Ok(ZfsDiffResult {
+        entries,
+        truncated,
+        hidden,
+    })
+}
+
 fn get(
     env: &ZfsEnv,
     _ctx: &mut CallContext<'_>,
@@ -410,153 +541,6 @@ fn get(
     let d = p.dataset.name();
     dataset_check(&env.rt, d, Operation::Read)?;
     get_props(&env.zfs(), d, p.props)
-}
-
-/// Whether a `zfs diff` path must be withheld: it is not a name the policy
-/// can be evaluated on (not UTF-8, a control character), it is not under an
-/// `fs.allow_paths` entry, a `block_paths` rule or a compiled-in block covers
-/// it, or it lies under the secrets floor (either effect: a name under
-/// `secrets/` is not shown either).
-fn diff_withheld(rt: &Runtime, abs: &[u8]) -> bool {
-    let Some(abs) = std::str::from_utf8(abs)
-        .ok()
-        .and_then(|s| NormPath::parse(s).ok())
-    else {
-        return true;
-    };
-    if let Decision::Deny(_) = rt
-        .policy
-        .path_rules()
-        .evaluate_closed(Target::Path(&abs), Operation::Enumerate)
-    {
-        return true;
-    }
-    let root = rt
-        .roots
-        .iter()
-        .find(|r| r.projects && is_at_or_beneath(&abs, &r.path));
-    let rel: Option<Vec<&str>> = root.map(|r| {
-        abs.components()[r.path.depth()..]
-            .iter()
-            .map(String::as_str)
-            .collect()
-    });
-    crate::floor::floor_for(&abs, rel.as_deref()).is_some()
-}
-
-/// A `zfs diff` path relative to `mountpoint`: `.` for the mountpoint
-/// itself (which `zfs diff` prints with a trailing `/`).
-fn diff_rel(mountpoint: &str, abs: &[u8]) -> Result<String, HelperError> {
-    let outside = || {
-        HelperError::from(z::OutputError::new(
-            "zfs diff",
-            format!("a path is not under the mountpoint {mountpoint}"),
-        ))
-    };
-    let mp = mountpoint.as_bytes();
-    let rest = if mp == b"/" {
-        abs
-    } else {
-        abs.strip_prefix(mp).ok_or_else(outside)?
-    };
-    let rel = match rest {
-        [] | [b'/'] => b".".as_slice(),
-        [b'/', rel @ ..] => rel,
-        _ => return Err(outside()),
-    };
-    String::from_utf8(rel.to_vec()).map_err(|_| HelperError::internal("a shown path is not UTF-8"))
-}
-
-fn diff(
-    env: &ZfsEnv,
-    _ctx: &mut CallContext<'_>,
-    p: ZfsDiffParams,
-) -> Result<ZfsDiffResult, HelperError> {
-    let d = p.dataset.name();
-    if p.from.dataset() != d {
-        return Err(schema(
-            "from",
-            format!("{} is not a snapshot of {d}", p.from),
-        ));
-    }
-    if let Some(to) = &p.to
-        && to.dataset() != d
-    {
-        return Err(schema("to", format!("{to} is not a snapshot of {d}")));
-    }
-    dataset_check(&env.rt, d, Operation::Read)?;
-    let zfs = env.zfs();
-    // Both snapshots are lookup keys into the dataset's own listing: the
-    // names `zfs diff` is given are the ones the node listed.
-    let cmd = argv(args::snapshots(zfs.zfs()?, d, false))?;
-    let out = run_on(&zfs, &cmd, "dataset", &d.to_string())?;
-    let listed = parse::snapshots(out.stdout_bytes(), d, false)?;
-    let find = |s: &SnapshotName| {
-        listed
-            .iter()
-            .find(|r| r.name == *s)
-            .ok_or_else(|| not_found("snapshot", &s.to_string()))
-    };
-    let from = find(&p.from)?;
-    let to = p.to.as_ref().map(find).transpose()?;
-    if let Some(to) = to
-        && to.createtxg <= from.createtxg
-    {
-        return Err(conflict(
-            "snapshot_order",
-            format!("{} is not newer than {}", to.name, from.name),
-        ));
-    }
-    let mountpoint = get_one(&zfs, d, PropName::Native(ReadProp::Mountpoint))?.value;
-    if !mountpoint.starts_with('/') {
-        return Err(conflict(
-            "no_mountpoint",
-            format!("{d} has mountpoint {mountpoint:?}; zfs diff needs a mounted filesystem"),
-        ));
-    }
-    let target = match to {
-        Some(t) => args::DiffTo::Snapshot(&t.name),
-        None => args::DiffTo::Live(d),
-    };
-    let out = zfs.run(&argv(args::diff(zfs.zfs()?, &from.name, target))?)?;
-    let rows = parse::diff(out.stdout_bytes())?;
-    let mut entries = Vec::new();
-    let mut withheld = 0u64;
-    let mut truncated = false;
-    for r in &rows {
-        if diff_withheld(&env.rt, &r.path)
-            || r.new_path
-                .as_ref()
-                .is_some_and(|n| diff_withheld(&env.rt, n))
-        {
-            withheld += 1;
-            continue;
-        }
-        if entries.len() >= DIFF_MAX {
-            truncated = true;
-            continue;
-        }
-        entries.push(DiffEntry {
-            change: r.change,
-            file_type: r.file_type,
-            path: diff_rel(&mountpoint, &r.path)?,
-            new_path: r
-                .new_path
-                .as_ref()
-                .map(|n| diff_rel(&mountpoint, n))
-                .transpose()?,
-            link_delta: r.link_delta,
-        });
-    }
-    Ok(ZfsDiffResult {
-        from: from.name.clone(),
-        to: to.map(|t| t.name.clone()),
-        mountpoint,
-        entries,
-        total: u64::try_from(rows.len()).unwrap_or(u64::MAX),
-        truncated,
-        withheld,
-    })
 }
 
 /// The root a mountpoint lies strictly beneath, and its path relative to
@@ -641,6 +625,17 @@ pub(crate) fn preop_name(
         .map_err(|e| schema("slug", e.to_string()))
 }
 
+/// Whether `d` sets or inherits `dredge:ttl` (any source but `-`). A failed
+/// read answers `false`, so the snapshot is stamped: a policy TTL is safer
+/// than a snapshot whose expiry nobody chose, and the read never fails the
+/// snapshot.
+fn dataset_has_ttl(zfs: &Zfs<'_>, d: &DatasetName) -> bool {
+    let Ok(prop) = UserProp::parse(args::DREDGE_TTL_PROP) else {
+        return false;
+    };
+    get_one(zfs, d, PropName::User(prop)).is_ok_and(|v| v.source != "-")
+}
+
 fn snapshot(
     env: &ZfsEnv,
     ctx: &mut CallContext<'_>,
@@ -651,13 +646,11 @@ fn snapshot(
     let name = preop_name(d, &p.slug, (env.now)())?;
     let _scope = env.rt.locker.scope(ctx, &keys(d, LockMode::Sh))?;
     let zfs = env.zfs();
-    let ttl_value = p.ttl.clone().unwrap_or_else(SnapshotTtl::default_ttl);
-    let ttl = PropAssign::new(
-        SetProp::parse(SNAPSHOT_TTL_PROP).map_err(|e| schema("ttl", e.to_string()))?,
-        ttl_value.as_str(),
-    )
-    .map_err(|e| schema("ttl", e))?;
-    let cmd = argv(args::snapshot(zfs.zfs()?, &ttl, &name))?;
+    // A `dredge:ttl` the dataset sets or inherits is the operator's override:
+    // the snapshot inherits it. Otherwise the snapshot carries its own expiry,
+    // from the policy; the caller chooses neither.
+    let stamp = (!dataset_has_ttl(&zfs, d)).then(|| env.rt.policy.pre_snapshot_ttl());
+    let cmd = argv(args::snapshot(zfs.zfs()?, &name, stamp))?;
     let out = zfs.capture(&cmd)?;
     if failed_with_exactly(&out, &does_not_exist(&d.to_string())) {
         return Err(not_found("dataset", &d.to_string()));
@@ -669,22 +662,102 @@ fn snapshot(
         return Err(conflict("exists", format!("{name} already exists")));
     }
     out.success()?;
-    if p.hold {
-        let tag = HoldTag::parse(SNAPSHOT_HOLD_TAG).map_err(|e| schema("tag", e.to_string()))?;
-        // The snapshot exists by now: a failed hold keeps its cause and names
-        // the snapshot so the caller does not lose track of it.
-        zfs.run(&argv(args::hold(zfs.zfs()?, &tag, &name))?)
-            .map_err(|e| {
-                HelperError::from(e)
-                    .with("snapshot", name.to_string())
-                    .with("created", true)
-            })?;
+    if let Some(tag) = &p.hold {
+        // The snapshot exists now whatever the hold does: a failed hold
+        // keeps its own kind and says so, naming the unheld snapshot.
+        if let Err(e) = run_hold(&zfs, &name, tag) {
+            return Err(HelperError {
+                message: format!("{name} was created but is not held: {}", e.message),
+                ..e
+            }
+            .with("snapshot", name.to_string())
+            .with("unheld", true));
+        }
     }
-    Ok(ZfsSnapshotResult {
-        snapshot: name,
-        ttl: ttl_value.to_string(),
-        held: p.hold,
-    })
+    Ok(ZfsSnapshotResult { snapshot: name })
+}
+
+// ---------------------------------------------------------------------------
+// zfs.hold, zfs.release_hold
+// ---------------------------------------------------------------------------
+
+/// `conflict` (`already_held`): `s` already carries a hold tagged `tag`.
+fn already_held(s: &SnapshotName, tag: &HoldTag) -> HelperError {
+    conflict(
+        "already_held",
+        format!("{s} already has a hold tagged {:?}", tag.as_str()),
+    )
+    .with("snapshot", s.to_string())
+    .with("tag", tag.as_str())
+}
+
+/// `zfs hold -- <tag> <s>`, with zfs's answers for a missing snapshot and a
+/// tag it already carries mapped to `not_found` and `conflict`.
+fn run_hold(zfs: &Zfs<'_>, s: &SnapshotName, tag: &HoldTag) -> Result<(), HelperError> {
+    let out = zfs.capture(&argv(args::hold(zfs.zfs()?, tag, s))?)?;
+    let name = s.to_string();
+    if failed_with_exactly(&out, &does_not_exist(&name)) {
+        return Err(not_found("snapshot", &name));
+    }
+    if failed_with_exactly(
+        &out,
+        &format!("cannot hold snapshot '{name}': tag already exists on this dataset"),
+    ) {
+        return Err(already_held(s, tag));
+    }
+    out.success()?;
+    Ok(())
+}
+
+/// Whether `s` carries a hold tagged `tag` (`not_found` when `s` does not
+/// exist).
+fn has_hold(zfs: &Zfs<'_>, s: &SnapshotName, tag: &HoldTag) -> Result<bool, HelperError> {
+    Ok(holds_of(zfs, std::slice::from_ref(s))?
+        .into_iter()
+        .any(|h| h.snapshot == *s && h.tag == tag.as_str()))
+}
+
+fn hold(
+    env: &ZfsEnv,
+    ctx: &mut CallContext<'_>,
+    p: ZfsReleaseParams,
+) -> Result<Empty, HelperError> {
+    let s = &p.snapshot;
+    let d = s.dataset();
+    dataset_check(&env.rt, d, Operation::Snapshot)?;
+    let _scope = env.rt.locker.scope(ctx, &keys(d, LockMode::Sh))?;
+    let zfs = env.zfs();
+    if has_hold(&zfs, s, &p.tag)? {
+        return Err(already_held(s, &p.tag));
+    }
+    run_hold(&zfs, s, &p.tag)?;
+    Ok(Empty {})
+}
+
+/// `not_found` for a hold tag `s` does not carry.
+fn no_such_hold(s: &SnapshotName, tag: &HoldTag) -> HelperError {
+    HelperError::new(
+        ErrorKind::NotFound,
+        format!("{s} has no hold tagged {:?}", tag.as_str()),
+    )
+    .with("target", s.to_string())
+}
+
+fn release_hold(
+    env: &ZfsEnv,
+    ctx: &mut CallContext<'_>,
+    p: ZfsReleaseParams,
+) -> Result<Empty, HelperError> {
+    let s = &p.snapshot;
+    let d = s.dataset();
+    dataset_check(&env.rt, d, Operation::Destroy)?;
+    let _scope = env.rt.locker.scope(ctx, &keys(d, LockMode::Ex))?;
+    let zfs = env.zfs();
+    if !has_hold(&zfs, s, &p.tag)? {
+        return Err(no_such_hold(s, &p.tag));
+    }
+    zfs.run(&argv(args::release(zfs.zfs()?, &p.tag, s))?)?;
+    Ok(Empty {})
 }
 
 // ---------------------------------------------------------------------------
@@ -1304,100 +1377,6 @@ fn destroy_snapshot(
 }
 
 // ---------------------------------------------------------------------------
-// zfs.hold_place, zfs.hold_release
-// ---------------------------------------------------------------------------
-
-/// Whether `s` carries the helper's own hold.
-fn has_own_hold(zfs: &Zfs<'_>, s: &SnapshotName, tag: &HoldTag) -> Result<bool, HelperError> {
-    Ok(holds_of(zfs, std::slice::from_ref(s))?
-        .into_iter()
-        .any(|h| h.snapshot == *s && h.tag == tag.as_str()))
-}
-
-/// Place (`place`) or release the [`SNAPSHOT_HOLD_TAG`] hold on one
-/// snapshot of `p.dataset`. The snapshot is a lookup key into the dataset's
-/// own listing: the name `zfs` is given is the one the node listed. Already
-/// as asked is success with `changed: false`; a `zfs hold`/`zfs release` that
-/// fails is re-read once, so a concurrent call that got there first is also
-/// `changed: false` rather than an error. Only the fixed tag is ever named,
-/// so a hold with any other tag is never touched.
-fn hold_toggle(
-    env: &ZfsEnv,
-    ctx: &mut CallContext<'_>,
-    p: ZfsHoldParams,
-    place: bool,
-) -> Result<ZfsHoldResult, HelperError> {
-    let d = p.dataset.name();
-    if p.snapshot.dataset() != d {
-        return Err(schema(
-            "snapshot",
-            format!("{} is not a snapshot of {d}", p.snapshot),
-        ));
-    }
-    // Placing a hold only protects (the class of `zfs.snapshot`, which may
-    // place the same hold); releasing one changes the snapshot's state and
-    // removes that protection but destroys nothing, so it is `Mutate`, not
-    // `Destroy`: a later destroy is its own op under its own check.
-    let class = if place {
-        Operation::Snapshot
-    } else {
-        Operation::Mutate
-    };
-    dataset_check(&env.rt, d, class)?;
-    let _scope = env.rt.locker.scope(ctx, &keys(d, LockMode::Sh))?;
-    let zfs = env.zfs();
-    let cmd = argv(args::snapshots(zfs.zfs()?, d, false))?;
-    let out = run_on(&zfs, &cmd, "dataset", &d.to_string())?;
-    let listed = parse::snapshots(out.stdout_bytes(), d, false)?;
-    let snap = listed
-        .into_iter()
-        .find(|r| r.name == p.snapshot)
-        .ok_or_else(|| not_found("snapshot", &p.snapshot.to_string()))?
-        .name;
-    let tag = HoldTag::parse(SNAPSHOT_HOLD_TAG).map_err(|e| schema("tag", e.to_string()))?;
-    let done = |changed| ZfsHoldResult {
-        dataset: p.dataset.clone(),
-        snapshot: snap.clone(),
-        held: place,
-        changed,
-    };
-    if has_own_hold(&zfs, &snap, &tag)? == place {
-        return Ok(done(false));
-    }
-    let cmd = if place {
-        args::hold(zfs.zfs()?, &tag, &snap)
-    } else {
-        args::release(zfs.zfs()?, &tag, &snap)
-    };
-    match zfs.run(&argv(cmd)?) {
-        Ok(_) => Ok(done(true)),
-        Err(e) => {
-            if has_own_hold(&zfs, &snap, &tag)? == place {
-                Ok(done(false))
-            } else {
-                Err(HelperError::from(e).with("snapshot", snap.to_string()))
-            }
-        }
-    }
-}
-
-fn hold_place(
-    env: &ZfsEnv,
-    ctx: &mut CallContext<'_>,
-    p: ZfsHoldParams,
-) -> Result<ZfsHoldResult, HelperError> {
-    hold_toggle(env, ctx, p, true)
-}
-
-fn hold_release(
-    env: &ZfsEnv,
-    ctx: &mut CallContext<'_>,
-    p: ZfsHoldParams,
-) -> Result<ZfsHoldResult, HelperError> {
-    hold_toggle(env, ctx, p, false)
-}
-
-// ---------------------------------------------------------------------------
 // The destroy session: zfs.release, zfs.unshare, zfs.unmount, zfs.destroy
 // ---------------------------------------------------------------------------
 
@@ -1424,15 +1403,8 @@ fn release(
     dataset_check(&env.rt, d, Operation::Destroy)?;
     in_session(ctx, d)?;
     let zfs = env.zfs();
-    let found = holds_of(&zfs, std::slice::from_ref(s))?
-        .into_iter()
-        .any(|h| h.snapshot == *s && h.tag == p.tag.as_str());
-    if !found {
-        return Err(HelperError::new(
-            ErrorKind::NotFound,
-            format!("{s} has no hold tagged {:?}", p.tag.as_str()),
-        )
-        .with("target", s.to_string()));
+    if !has_hold(&zfs, s, &p.tag)? {
+        return Err(no_such_hold(s, &p.tag));
     }
     zfs.run(&argv(args::release(zfs.zfs()?, &p.tag, s))?)?;
     Ok(Empty {})

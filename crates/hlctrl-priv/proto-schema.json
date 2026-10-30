@@ -4749,6 +4749,83 @@
             },
             "type": "array"
           },
+          "overlays": {
+            "items": {
+              "properties": {
+                "containers": {
+                  "items": {
+                    "properties": {
+                      "id": {
+                        "type": "string"
+                      },
+                      "name": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "id",
+                      "name"
+                    ],
+                    "type": "object"
+                  },
+                  "type": "array"
+                },
+                "dirs": {
+                  "items": {
+                    "properties": {
+                      "option": {
+                        "oneOf": [
+                          {
+                            "enum": [
+                              "upperdir",
+                              "workdir"
+                            ],
+                            "type": "string"
+                          },
+                          {
+                            "const": "lowerdir",
+                            "type": "string"
+                          },
+                          {
+                            "const": "datadir",
+                            "type": "string"
+                          }
+                        ]
+                      },
+                      "path": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "option",
+                      "path"
+                    ],
+                    "type": "object"
+                  },
+                  "type": "array"
+                },
+                "host": {
+                  "type": "boolean"
+                },
+                "mount_point": {
+                  "type": "string"
+                },
+                "ns": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "dirs",
+                "host",
+                "mount_point",
+                "ns"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
           "truncated": {
             "type": "boolean"
           }
@@ -5727,16 +5804,22 @@
           "from": {
             "type": "string"
           },
-          "to": {
+          "limit": {
+            "format": "uint32",
+            "minimum": 0,
             "type": [
-              "string",
+              "integer",
               "null"
             ]
+          },
+          "to": {
+            "type": "string"
           }
         },
         "required": [
           "dataset",
-          "from"
+          "from",
+          "to"
         ],
         "type": "object"
       },
@@ -5748,6 +5831,10 @@
                 "change": {
                   "oneOf": [
                     {
+                      "const": "modified",
+                      "type": "string"
+                    },
+                    {
                       "const": "added",
                       "type": "string"
                     },
@@ -5756,29 +5843,54 @@
                       "type": "string"
                     },
                     {
-                      "const": "modified",
-                      "type": "string"
-                    },
-                    {
                       "const": "renamed",
                       "type": "string"
                     }
                   ]
                 },
-                "file_type": {
-                  "enum": [
-                    "block_device",
-                    "char_device",
-                    "dir",
-                    "door",
-                    "event_port",
-                    "fifo",
-                    "file",
-                    "socket",
-                    "symlink",
-                    "unknown"
-                  ],
-                  "type": "string"
+                "kind": {
+                  "oneOf": [
+                    {
+                      "const": "file",
+                      "type": "string"
+                    },
+                    {
+                      "const": "dir",
+                      "type": "string"
+                    },
+                    {
+                      "const": "symlink",
+                      "type": "string"
+                    },
+                    {
+                      "const": "block",
+                      "type": "string"
+                    },
+                    {
+                      "const": "char",
+                      "type": "string"
+                    },
+                    {
+                      "const": "fifo",
+                      "type": "string"
+                    },
+                    {
+                      "const": "socket",
+                      "type": "string"
+                    },
+                    {
+                      "const": "door",
+                      "type": "string"
+                    },
+                    {
+                      "const": "port",
+                      "type": "string"
+                    },
+                    {
+                      "const": "unknown",
+                      "type": "string"
+                    }
+                  ]
                 },
                 "link_delta": {
                   "format": "int64",
@@ -5799,46 +5911,26 @@
               },
               "required": [
                 "change",
-                "file_type",
+                "kind",
                 "path"
               ],
               "type": "object"
             },
             "type": "array"
           },
-          "from": {
-            "type": "string"
-          },
-          "mountpoint": {
-            "type": "string"
-          },
-          "to": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "total": {
+          "hidden": {
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
           },
           "truncated": {
             "type": "boolean"
-          },
-          "withheld": {
-            "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
           }
         },
         "required": [
           "entries",
-          "from",
-          "mountpoint",
-          "total",
-          "truncated",
-          "withheld"
+          "hidden",
+          "truncated"
         ],
         "type": "object"
       }
@@ -5882,85 +5974,25 @@
         "type": "object"
       }
     },
-    "zfs.hold_place": {
+    "zfs.hold": {
       "params": {
         "additionalProperties": false,
         "properties": {
-          "dataset": {
+          "snapshot": {
             "type": "string"
           },
-          "snapshot": {
+          "tag": {
             "type": "string"
           }
         },
         "required": [
-          "dataset",
-          "snapshot"
+          "snapshot",
+          "tag"
         ],
         "type": "object"
       },
       "result": {
-        "properties": {
-          "changed": {
-            "type": "boolean"
-          },
-          "dataset": {
-            "type": "string"
-          },
-          "held": {
-            "type": "boolean"
-          },
-          "snapshot": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "changed",
-          "dataset",
-          "held",
-          "snapshot"
-        ],
-        "type": "object"
-      }
-    },
-    "zfs.hold_release": {
-      "params": {
         "additionalProperties": false,
-        "properties": {
-          "dataset": {
-            "type": "string"
-          },
-          "snapshot": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "dataset",
-          "snapshot"
-        ],
-        "type": "object"
-      },
-      "result": {
-        "properties": {
-          "changed": {
-            "type": "boolean"
-          },
-          "dataset": {
-            "type": "string"
-          },
-          "held": {
-            "type": "boolean"
-          },
-          "snapshot": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "changed",
-          "dataset",
-          "held",
-          "snapshot"
-        ],
         "type": "object"
       }
     },
@@ -6314,6 +6346,28 @@
         "type": "object"
       }
     },
+    "zfs.release_hold": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "snapshot": {
+            "type": "string"
+          },
+          "tag": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "snapshot",
+          "tag"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "additionalProperties": false,
+        "type": "object"
+      }
+    },
     "zfs.resolve_path": {
       "params": {
         "additionalProperties": false,
@@ -6501,17 +6555,13 @@
             "type": "string"
           },
           "hold": {
-            "default": false,
-            "type": "boolean"
-          },
-          "slug": {
-            "type": "string"
-          },
-          "ttl": {
             "type": [
               "string",
               "null"
             ]
+          },
+          "slug": {
+            "type": "string"
           }
         },
         "required": [
@@ -6522,20 +6572,12 @@
       },
       "result": {
         "properties": {
-          "held": {
-            "type": "boolean"
-          },
           "snapshot": {
-            "type": "string"
-          },
-          "ttl": {
             "type": "string"
           }
         },
         "required": [
-          "held",
-          "snapshot",
-          "ttl"
+          "snapshot"
         ],
         "type": "object"
       }
@@ -6671,5 +6713,5 @@
       }
     }
   },
-  "protocol": 5
+  "protocol": 4
 }

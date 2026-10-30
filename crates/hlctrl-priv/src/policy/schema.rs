@@ -50,6 +50,23 @@ pub struct PolicyFile {
     /// `unavailable`. Not part of `meta.policy_get`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update: Option<UpdateSection>,
+    /// How the helper stamps the pre-op snapshots `zfs.snapshot` takes.
+    /// Absent, the built-in defaults. Not part of `meta.policy_get`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshots: Option<SnapshotsSection>,
+}
+
+/// `snapshots`: the pre-op snapshot stamp.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotsSection {
+    /// The `dredge:ttl` each pre-op ZFS snapshot is created with when its
+    /// dataset sets or inherits none ([`super::SnapshotTtl`]: `<n><unit>`,
+    /// unit one of `s m h d w y`).
+    /// Absent, [`super::DEFAULT_PRE_SNAPSHOT_TTL`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_ttl: Option<String>,
 }
 
 /// `update`: the release source of `helper.update`.

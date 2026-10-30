@@ -26,8 +26,7 @@ use hlctrl_core::priv_client::proto::fs_ops::{
 };
 use hlctrl_core::priv_client::proto::ops::{Holder, HolderTool, LockKey, LockKind, LockMode};
 use hlctrl_core::priv_client::proto::zfs_ops::{
-    ZfsCreate, ZfsDestroyKeys, ZfsHoldPlace, ZfsHoldRelease, ZfsRollback, ZfsShare, ZfsSnapshot,
-    ZfsUnshare,
+    ZfsCreate, ZfsDestroyKeys, ZfsRollback, ZfsShare, ZfsSnapshot, ZfsUnshare,
 };
 use hlctrl_core::ssh::SshRunner;
 use serde_json::json;
@@ -427,15 +426,6 @@ async fn helper_zfs_create_snapshot_rollback_destroy() {
         snap.to_string().starts_with(&format!("{ds}@pre-itest-")),
         "{snap}"
     );
-    // The helper stamps the retention on the snapshot itself; no hold unless asked.
-    assert_eq!(
-        guest_root_ok(&format!("zfs get -H -o value dredge:ttl '{snap}'")).trim(),
-        "14d"
-    );
-    assert_eq!(
-        guest_root_ok(&format!("zfs get -H -o value userrefs '{snap}'")).trim(),
-        "0"
-    );
     write_file(
         &client,
         "files",
@@ -452,104 +442,6 @@ async fn helper_zfs_create_snapshot_rollback_destroy() {
     let (content, _) = read_file(&client, "files", &data).await.expect("read");
     assert_eq!(content, b"before\n", "rollback restored the content");
 
-    // With `hold`, the snapshot also carries the helper's hold. Released
-    // here so the tree destroy below is not blocked by it.
-    let held = call::<ZfsSnapshot>(
-        &client,
-        json!({"dataset": ds, "slug": "itest-hold", "hold": true}),
-    )
-    .await
-    .expect("zfs.snapshot with hold")
-    .snapshot;
-    assert_eq!(
-        guest_root_ok(&format!("zfs get -H -o value dredge:ttl '{held}'")).trim(),
-        "14d"
-    );
-    assert_eq!(
-        guest_root_ok(&format!("zfs get -H -o value userrefs '{held}'")).trim(),
-        "1"
-    );
-    guest_root_ok(&format!("zfs release hlctrl '{held}'"));
-
-    // A caller-chosen ttl is the property's value and is reported back.
-    let custom = call::<ZfsSnapshot>(
-        &client,
-        json!({"dataset": ds, "slug": "itest-ttl", "ttl": "90d"}),
-    )
-    .await
-    .expect("zfs.snapshot with ttl");
-    assert_eq!(custom.ttl, "90d");
-    assert_eq!(
-        guest_root_ok(&format!(
-            "zfs get -H -o value dredge:ttl '{}'",
-            custom.snapshot
-        ))
-        .trim(),
-        "90d"
-    );
-    // `never` together with a hold.
-    let keep = call::<ZfsSnapshot>(
-        &client,
-        json!({"dataset": ds, "slug": "itest-never", "ttl": "never", "hold": true}),
-    )
-    .await
-    .expect("zfs.snapshot with ttl never and hold");
-    assert_eq!(keep.ttl, "never");
-    assert!(keep.held);
-    let keep = keep.snapshot;
-    assert_eq!(
-        guest_root_ok(&format!("zfs get -H -o value dredge:ttl '{keep}'")).trim(),
-        "never"
-    );
-    assert_eq!(
-        guest_root_ok(&format!("zfs get -H -o value userrefs '{keep}'")).trim(),
-        "1"
-    );
-    guest_root_ok(&format!("zfs release hlctrl '{keep}'"));
-
-    // zfs.hold_place / zfs.hold_release toggle the helper's own hold on an
-    // existing snapshot, idempotently, and never touch another tag's hold.
-    let target = custom.snapshot.to_string();
-    let hold_params = json!({"dataset": ds, "snapshot": target});
-    let placed = call::<ZfsHoldPlace>(&client, hold_params.clone())
-        .await
-        .expect("zfs.hold_place");
-    assert!(placed.held && placed.changed, "{placed:?}");
-    assert_eq!(
-        guest_root_ok(&format!("zfs get -H -o value userrefs '{target}'")).trim(),
-        "1"
-    );
-    let again = call::<ZfsHoldPlace>(&client, hold_params.clone())
-        .await
-        .expect("zfs.hold_place again");
-    assert!(again.held && !again.changed, "{again:?}");
-    guest_root_ok(&format!("zfs hold itest-other '{target}'"));
-    let released = call::<ZfsHoldRelease>(&client, hold_params.clone())
-        .await
-        .expect("zfs.hold_release");
-    assert!(!released.held && released.changed, "{released:?}");
-    assert_eq!(
-        guest_root_ok(&format!("zfs get -H -o value userrefs '{target}'")).trim(),
-        "1",
-        "the other tag's hold stays"
-    );
-    let again = call::<ZfsHoldRelease>(&client, hold_params.clone())
-        .await
-        .expect("zfs.hold_release again");
-    assert!(!again.held && !again.changed, "{again:?}");
-    guest_root_ok(&format!("zfs release itest-other '{target}'"));
-    assert_eq!(
-        guest_root_ok(&format!("zfs get -H -o value userrefs '{target}'")).trim(),
-        "0"
-    );
-    let e = call::<ZfsHoldPlace>(
-        &client,
-        json!({"dataset": ds, "snapshot": format!("{ds}@itest-missing")}),
-    )
-    .await
-    .expect_err("a snapshot the dataset does not have");
-    expect_kind(&e, "not_found");
-
     // A child, so the destroy is of a tree.
     call::<ZfsCreate>(&client, json!({"dataset": format!("{ds}/child")}))
         .await
@@ -557,97 +449,6 @@ async fn helper_zfs_create_snapshot_rollback_destroy() {
 
     destroy_with_controller(&client, &ds).await;
     assert!(!guest_exists(&mnt), "the mountpoint went with the dataset");
-}
-
-/// `zfs.diff` of a snapshot against the live filesystem and against a later
-/// snapshot: each change kind comes back relative to the mountpoint, a
-/// floor-named file is withheld and counted, and no snapshot is left behind.
-#[tokio::test]
-#[ignore]
-#[serial]
-async fn helper_zfs_diff_reports_changes_since_a_snapshot() {
-    use hlctrl_core::priv_client::proto::zfs_ops::{DiffChange, DiffFileType, ZfsDiff};
-
-    let client = helper::client();
-    let leaf = unique("diff");
-    let ds = format!("testpool/hl/files/{leaf}");
-    let mnt = format!("/testpool/hl/files/{leaf}");
-    call::<ZfsCreate>(&client, json!({"dataset": ds}))
-        .await
-        .expect("zfs.create");
-    guest_root_ok(&format!(
-        "cd '{mnt}' && echo keep > keep.txt && echo old > old.txt && echo mod > mod.txt \
-         && echo ren > ren.txt && zfs snapshot '{ds}@golden'"
-    ));
-    guest_root_ok(&format!(
-        "cd '{mnt}' && echo more >> mod.txt && rm old.txt && mv ren.txt 'ren two.txt' \
-         && echo new > 'new file' && echo x > .htpasswd"
-    ));
-    let snapshots = || guest_root_ok(&format!("zfs list -H -t snapshot -o name -d 1 '{ds}'"));
-    let before = snapshots();
-
-    let r = call::<ZfsDiff>(
-        &client,
-        json!({"dataset": ds, "from": format!("{ds}@golden")}),
-    )
-    .await
-    .expect("zfs.diff against the live filesystem");
-    assert_eq!(r.mountpoint, mnt);
-    assert!(r.to.is_none());
-    assert!(!r.truncated);
-    assert_eq!(r.withheld, 1, "{r:?}");
-    let has = |change: DiffChange, path: &str, new_path: Option<&str>| {
-        r.entries.iter().any(|e| {
-            e.change == change
-                && e.file_type == DiffFileType::File
-                && e.path == path
-                && e.new_path.as_deref() == new_path
-        })
-    };
-    assert!(has(DiffChange::Added, "new file", None), "{r:?}");
-    assert!(has(DiffChange::Removed, "old.txt", None), "{r:?}");
-    assert!(has(DiffChange::Modified, "mod.txt", None), "{r:?}");
-    assert!(
-        has(DiffChange::Renamed, "ren.txt", Some("ren two.txt")),
-        "{r:?}"
-    );
-    assert!(r.entries.iter().all(|e| e.path != "keep.txt"), "{r:?}");
-    assert!(r.entries.iter().all(|e| e.path != ".htpasswd"), "{r:?}");
-    assert_eq!(
-        u64::try_from(r.entries.len()).unwrap() + r.withheld,
-        r.total
-    );
-    // The diff against the live filesystem leaves no snapshot behind.
-    assert_eq!(snapshots(), before);
-
-    // Between two snapshots: the same changes; then nothing since `@later`.
-    guest_root_ok(&format!("zfs snapshot '{ds}@later'"));
-    let r2 = call::<ZfsDiff>(
-        &client,
-        json!({"dataset": ds, "from": format!("{ds}@golden"), "to": format!("{ds}@later")}),
-    )
-    .await
-    .expect("zfs.diff between snapshots");
-    assert_eq!(r2.total, r.total, "{r2:?}");
-    let r3 = call::<ZfsDiff>(
-        &client,
-        json!({"dataset": ds, "from": format!("{ds}@later")}),
-    )
-    .await
-    .expect("zfs.diff with no change");
-    assert_eq!((r3.total, r3.withheld), (0, 0), "{r3:?}");
-    let e = call::<ZfsDiff>(
-        &client,
-        json!({"dataset": ds, "from": format!("{ds}@nope")}),
-    )
-    .await
-    .expect_err("an unknown snapshot");
-    expect_kind(&e, "not_found");
-
-    guest_root_ok(&format!(
-        "zfs destroy '{ds}@later' && zfs destroy '{ds}@golden'"
-    ));
-    destroy_with_controller(&client, &ds).await;
 }
 
 /// The destroy flow of the controller for `ds` (which unshares an NFS-shared

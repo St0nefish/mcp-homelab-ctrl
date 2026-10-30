@@ -269,17 +269,6 @@ nodes and on NixOS.
 - **ZFS** is the primary backend. The helper runs `zfs`/`zpool` as root, so no ZFS delegation
   is needed. Which datasets it may change is `fs.allow_datasets` minus `fs.block_datasets`
   in the policy, outside the compiled-in floor.
-- **`zfs diff`** (`zfs.diff`) needs the `diff` permission, which an unprivileged user lacks
-  without `zfs allow`; the helper runs it as root, so no delegation is needed here either.
-  Against the live filesystem libzfs takes a temporary snapshot for the run (which needs
-  root too) and removes it itself (OpenZFS behaviour, not verified per ZFS version; the VM
-  suite asserts that no snapshot remains). The dataset must be mounted.
-- **`zfs hold` / `zfs release`** (`zfs.hold_place`, `zfs.hold_release`, and `zfs.snapshot`
-  with `hold`) need the `hold` / `release` permissions, which an unprivileged user lacks
-  without `zfs allow`; the helper runs them as root, so no delegation is needed. The tag is
-  the helper's constant `hlctrl` outside a destroy session, and the dataset must pass the
-  same `fs.allow_datasets` / `fs.block_datasets` check as a snapshot. `zfs.release` inside a
-  destroy session releases any tag the caller named.
 - **btrfs** is the secondary backend: `filesystem show`, `usage`, `subvolume list/show` and
   read-only snapshots, all as root. `btrfs filesystem show` needs root to see anything.
 - **NFS.** The dataset-destroy sequence needs `/proc/fs/nfsd` (`nfsd.clients`,
@@ -287,8 +276,10 @@ nodes and on NixOS.
   A node without `/proc/fs/nfsd/unlock_filesystem` reports `nfsd_unlock: false` in
   `meta.hello`, and the operations that need it answer `unavailable`.
 - **Holder scan.** `proc.mount_holders` reads `/proc/<pid>/ns/mnt`, `cwd`, `root`, `exe` and
-  each foreign namespace's mount table, which needs root and the host's `/proc`. It does not
-  inspect open file descriptors or memory maps, nor a mount namespace with no process in it.
+  each foreign namespace's mount table, which needs root and the host's `/proc`; it also runs
+  `zfs list` and `zfs get mountpoint,canmount` on the tree (read-only) to place overlay
+  mounts by the tree's mountpoints. It does not inspect open file descriptors or memory maps,
+  nor a mount namespace with no process in it.
 
 ### 2.9 Registry authentication
 

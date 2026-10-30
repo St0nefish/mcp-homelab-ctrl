@@ -407,7 +407,9 @@ string_serde!(PropName);
 /// property in it (`denied`, rule `reserved_property`): a short TTL makes
 /// `fs-dredge` reap every `pre-` recovery point of the dataset and its
 /// children, a snapshot destroy without `zfs.destroy_snapshot`'s approval.
-/// The operator sets it with `zfs` directly.
+/// The operator sets it on a dataset with `zfs` directly; the only value the
+/// helper writes in it is the policy's TTL on each pre-op snapshot it creates
+/// (`zfs.snapshot`), never a caller's.
 pub const RESERVED_PROP_NS: &str = "dredge:";
 
 /// A property `zfs.create`, `zfs.set` and `zfs.inherit` may name; one in
@@ -978,6 +980,123 @@ impl Op for ZfsHolds {
     type Result = Vec<HoldRow>;
 }
 
+// ---------------------------------------------------------------------------
+// zfs.diff
+// ---------------------------------------------------------------------------
+
+/// `zfs.diff`: what changed in one dataset between two of its snapshots
+/// (`zfs diff -H -F <from> <to>`). Never against the live filesystem.
+pub struct ZfsDiff;
+
+/// The entries one `zfs.diff` returns when the caller names no `limit`.
+pub const DIFF_LIMIT_DEFAULT: u32 = 1000;
+/// The most entries one `zfs.diff` returns.
+pub const DIFF_LIMIT_MAX: u32 = 10_000;
+/// The most path bytes one `zfs.diff` result carries (`path` plus
+/// `new_path`, every entry): the result stays well inside a response line.
+pub const DIFF_PATH_BYTES_MAX: usize = 8 * 1024 * 1024;
+/// The most hidden rows one `zfs.diff` reads past: a diff the policy hides
+/// almost entirely stops there, `truncated`, rather than reading on without
+/// bound.
+pub const DIFF_HIDDEN_MAX: u64 = 10 * DIFF_LIMIT_MAX as u64;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ZfsDiffParams {
+    /// The dataset both snapshots belong to.
+    pub dataset: Dataset,
+    /// The older snapshot.
+    pub from: SnapshotName,
+    /// The newer snapshot. Always a snapshot: the live filesystem is not
+    /// diffed.
+    pub to: SnapshotName,
+    /// The most entries returned: 1..=[`DIFF_LIMIT_MAX`], default
+    /// [`DIFF_LIMIT_DEFAULT`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+/// How a path changed (`zfs diff`'s first column).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum DiffChange {
+    /// `M`: contents, metadata or link count changed.
+    Modified,
+    /// `+`.
+    Added,
+    /// `-`.
+    Removed,
+    /// `R`: `path` is the old name, `new_path` the new one.
+    Renamed,
+}
+
+/// What the changed path is (`zfs diff -F`'s type column).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum DiffKind {
+    /// `F`.
+    File,
+    /// `/`.
+    Dir,
+    /// `@`.
+    Symlink,
+    /// `B`.
+    Block,
+    /// `C`.
+    Char,
+    /// `|`.
+    Fifo,
+    /// `=`.
+    Socket,
+    /// `>` (illumos).
+    Door,
+    /// `P` (illumos).
+    Port,
+    /// `?`: a type `zfs diff` does not name.
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct DiffEntry {
+    pub change: DiffChange,
+    pub kind: DiffKind,
+    /// Absolute, as mounted on the node.
+    pub path: String,
+    /// `renamed` only: the new name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_path: Option<String>,
+    /// `modified` only, when the change was to the link count: by how much.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_delta: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct ZfsDiffResult {
+    /// In `zfs diff`'s order.
+    pub entries: Vec<DiffEntry>,
+    /// `zfs diff` was stopped before its end: more entries existed past
+    /// `limit` (or the path-byte bound), or [`DIFF_HIDDEN_MAX`] rows were
+    /// hidden.
+    pub truncated: bool,
+    /// Rows not returned because the path policy or the compiled-in floor
+    /// does not show them for reading (denied, write-only, outside every
+    /// root, or a path the helper cannot represent). When `truncated`, only
+    /// the rows read before the stop are counted; at most
+    /// [`DIFF_HIDDEN_MAX`].
+    pub hidden: u64,
+}
+
+impl Op for ZfsDiff {
+    const METHOD: Method = Method::ZfsDiff;
+    type Params = ZfsDiffParams;
+    type Result = ZfsDiffResult;
+}
+
 /// `zfs.get`.
 pub struct ZfsGet;
 
@@ -996,110 +1115,6 @@ impl Op for ZfsGet {
     const METHOD: Method = Method::ZfsGet;
     type Params = ZfsGetParams;
     type Result = BTreeMap<String, PropValue>;
-}
-
-// ---------------------------------------------------------------------------
-// zfs.diff
-// ---------------------------------------------------------------------------
-
-/// `zfs.diff`.
-pub struct ZfsDiff;
-
-/// The most entries one `zfs.diff` returns; the rest are counted in
-/// [`ZfsDiffResult::total`] and the result is `truncated`.
-pub const DIFF_MAX: usize = 1000;
-
-/// What changed between `from` and `to` (a later snapshot of the same
-/// dataset, or the live filesystem when absent). Never recursive.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema))]
-#[serde(deny_unknown_fields)]
-pub struct ZfsDiffParams {
-    pub dataset: Dataset,
-    /// A snapshot of `dataset`.
-    pub from: SnapshotName,
-    /// A snapshot of `dataset` newer than `from`; absent compares `from`
-    /// with the live filesystem.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub to: Option<SnapshotName>,
-}
-
-/// One `zfs diff` change type.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum DiffChange {
-    /// `+`: created.
-    Added,
-    /// `-`: removed.
-    Removed,
-    /// `M`: contents, metadata or link count changed.
-    Modified,
-    /// `R`: renamed (`new_path` is set).
-    Renamed,
-}
-
-/// What a changed path is, as `zfs diff -F` classifies it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum DiffFileType {
-    File,
-    Dir,
-    Symlink,
-    BlockDevice,
-    CharDevice,
-    Fifo,
-    Socket,
-    Door,
-    EventPort,
-    Unknown,
-}
-
-/// One change `zfs.diff` reports.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema))]
-pub struct DiffEntry {
-    pub change: DiffChange,
-    pub file_type: DiffFileType,
-    /// Relative to the dataset's mountpoint; `.` is the mountpoint itself.
-    /// For a rename, the old path.
-    pub path: String,
-    /// A rename's new path, relative to the mountpoint.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub new_path: Option<String>,
-    /// A modification that changed only the link count: by how much.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub link_delta: Option<i64>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema))]
-pub struct ZfsDiffResult {
-    /// The snapshot compared from, as the node listed it.
-    pub from: SnapshotName,
-    /// The snapshot compared to; absent for the live filesystem.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub to: Option<SnapshotName>,
-    /// The dataset's mountpoint, which every `path` is relative to.
-    pub mountpoint: String,
-    /// At most [`DIFF_MAX`], in `zfs diff`'s order.
-    pub entries: Vec<DiffEntry>,
-    /// Every change `zfs diff` reported, withheld ones included.
-    pub total: u64,
-    /// `entries` stopped at [`DIFF_MAX`].
-    pub truncated: bool,
-    /// Changes not shown because a path lies under the secrets floor or a
-    /// `block_paths` rule, or is not a name the helper can evaluate (not
-    /// UTF-8, a control character). Non-zero means `entries` is a partial
-    /// view.
-    pub withheld: u64,
-}
-
-impl Op for ZfsDiff {
-    const METHOD: Method = Method::ZfsDiff;
-    type Params = ZfsDiffParams;
-    type Result = ZfsDiffResult;
 }
 
 // ---------------------------------------------------------------------------
@@ -1149,100 +1164,32 @@ pub struct ZfsSnapshot;
 pub struct ZfsSnapshotParams {
     pub dataset: Dataset,
     pub slug: PreOpSlug,
-    /// Also place a `zfs hold` tagged [`SNAPSHOT_HOLD_TAG`] on the new
-    /// snapshot. The caller chooses whether, never the tag.
-    #[serde(default)]
-    pub hold: bool,
-    /// The [`SNAPSHOT_TTL_PROP`] to set; [`SNAPSHOT_TTL`] when absent.
+    /// A hold to place on the new snapshot (`zfs hold`) once it exists.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ttl: Option<SnapshotTtl>,
+    pub hold: Option<HoldTag>,
 }
-
-/// The user property the helper sets on every snapshot it creates. Only
-/// `zfs.snapshot` writes it. An `fs-dredge` with snapshot-level ttl
-/// (stonefish/fs-dredge#1) reaps the snapshot by it; one without applies the
-/// dataset's value or its own default and skips only a held snapshot.
-pub const SNAPSHOT_TTL_PROP: &str = "dredge:ttl";
-
-/// The value of [`SNAPSHOT_TTL_PROP`] on a new snapshot when the caller
-/// chooses none, in the duration syntax `fs-dredge` parses.
-pub const SNAPSHOT_TTL: &str = "14d";
-
-/// The largest count of a [`SnapshotTtl`] (days or weeks).
-pub const SNAPSHOT_TTL_MAX: u32 = 3650;
-
-/// The retention a caller may ask for on a new snapshot, the value of
-/// [`SNAPSHOT_TTL_PROP`]: `<N>d` or `<N>w` with `N` a decimal integer in
-/// `1..=3650` (no sign, no leading zero, no whitespace), or the literal
-/// `never`. Anything else is refused whole; nothing is trimmed or
-/// normalised.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema))]
-#[serde(try_from = "String", into = "String")]
-pub struct SnapshotTtl(String);
-
-impl SnapshotTtl {
-    /// # Errors
-    ///
-    /// [`NameError`].
-    pub fn parse(s: &str) -> Result<Self, NameError> {
-        let rule = "`<N>d` or `<N>w` with N in 1..=3650 (no sign, no leading zero), or `never`";
-        let bad = || refuse("snapshot ttl", s, rule);
-        if s == "never" {
-            return Ok(Self(s.to_string()));
-        }
-        let Some(digits) = s.strip_suffix(['d', 'w']) else {
-            return Err(bad());
-        };
-        if digits.is_empty()
-            || digits.starts_with('0')
-            || !digits.bytes().all(|b| b.is_ascii_digit())
-        {
-            return Err(bad());
-        }
-        match digits.parse::<u32>() {
-            Ok(n) if (1..=SNAPSHOT_TTL_MAX).contains(&n) => Ok(Self(s.to_string())),
-            _ => Err(bad()),
-        }
-    }
-
-    /// The default, [`SNAPSHOT_TTL`].
-    pub fn default_ttl() -> Self {
-        Self(SNAPSHOT_TTL.to_string())
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl fmt::Display for SnapshotTtl {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-string_serde!(SnapshotTtl);
-
-/// The tag of the hold `zfs.snapshot` places when asked, and the only tag
-/// `zfs.hold_place` places and `zfs.hold_release` releases.
-pub const SNAPSHOT_HOLD_TAG: &str = "hlctrl";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct ZfsSnapshotResult {
     /// `<ds>@pre-<slug>-<YYYYmmddTHHMMSS>`, UTC.
     pub snapshot: SnapshotName,
-    /// The [`SNAPSHOT_TTL_PROP`] value set on the snapshot.
-    pub ttl: String,
-    /// Whether a [`SNAPSHOT_HOLD_TAG`] hold was placed on it.
-    pub held: bool,
 }
 
 impl Op for ZfsSnapshot {
     const METHOD: Method = Method::ZfsSnapshot;
     type Params = ZfsSnapshotParams;
     type Result = ZfsSnapshotResult;
+}
+
+/// `zfs.hold`: place one user hold on one existing snapshot. A held
+/// snapshot cannot be destroyed until every hold on it is released.
+pub struct ZfsHold;
+
+impl Op for ZfsHold {
+    const METHOD: Method = Method::ZfsHold;
+    type Params = ZfsReleaseParams;
+    type Result = Empty;
 }
 
 /// `zfs.create`.
@@ -1415,55 +1362,14 @@ impl Op for ZfsDestroySnapshot {
     type Result = Empty;
 }
 
-// ---------------------------------------------------------------------------
-// zfs.hold_place, zfs.hold_release
-// ---------------------------------------------------------------------------
+/// `zfs.release_hold`: release one user hold from one snapshot, outside a
+/// destroy session (`zfs.release` is the session's).
+pub struct ZfsReleaseHold;
 
-/// `zfs.hold_place`: place the helper's own hold ([`SNAPSHOT_HOLD_TAG`]) on
-/// one snapshot. Not `zfs.holds` (which lists holds) and not `zfs.release`
-/// (which releases any tag, inside a destroy session).
-pub struct ZfsHoldPlace;
-
-/// `zfs.hold_release`: release the helper's own hold ([`SNAPSHOT_HOLD_TAG`])
-/// from one snapshot, outside any destroy session. A hold with any other
-/// tag is never touched.
-pub struct ZfsHoldRelease;
-
-/// The params of [`ZfsHoldPlace`] and [`ZfsHoldRelease`]. The caller names
-/// the snapshot, never the tag.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema))]
-#[serde(deny_unknown_fields)]
-pub struct ZfsHoldParams {
-    pub dataset: Dataset,
-    /// A snapshot of `dataset` (any name, not only `pre-*`).
-    pub snapshot: SnapshotName,
-}
-
-/// The result of [`ZfsHoldPlace`] and [`ZfsHoldRelease`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema))]
-pub struct ZfsHoldResult {
-    pub dataset: Dataset,
-    /// The snapshot as the dataset's listing names it.
-    pub snapshot: SnapshotName,
-    /// Whether the [`SNAPSHOT_HOLD_TAG`] hold is on the snapshot afterwards.
-    pub held: bool,
-    /// Whether this call placed or released it (false: it already was as
-    /// asked).
-    pub changed: bool,
-}
-
-impl Op for ZfsHoldPlace {
-    const METHOD: Method = Method::ZfsHoldPlace;
-    type Params = ZfsHoldParams;
-    type Result = ZfsHoldResult;
-}
-
-impl Op for ZfsHoldRelease {
-    const METHOD: Method = Method::ZfsHoldRelease;
-    type Params = ZfsHoldParams;
-    type Result = ZfsHoldResult;
+impl Op for ZfsReleaseHold {
+    const METHOD: Method = Method::ZfsReleaseHold;
+    type Params = ZfsReleaseParams;
+    type Result = Empty;
 }
 
 // ---------------------------------------------------------------------------
@@ -1477,6 +1383,8 @@ pub struct ZfsRelease;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
+/// One snapshot and one hold tag (`zfs.hold`, `zfs.release_hold`,
+/// `zfs.release`).
 pub struct ZfsReleaseParams {
     pub snapshot: SnapshotName,
     pub tag: HoldTag,
@@ -1647,7 +1555,7 @@ pub enum HolderRef {
     Mount,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct ContainerId {
     /// The full 64-hex id.
@@ -1716,6 +1624,64 @@ impl MountPropagation {
     }
 }
 
+/// Which overlay option names a directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum OverlayOption {
+    Upperdir,
+    Workdir,
+    /// One layer of `lowerdir` (or a `lowerdir+`).
+    Lowerdir,
+    /// A `datadir+` layer.
+    Datadir,
+}
+
+impl std::fmt::Display for OverlayOption {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            OverlayOption::Upperdir => "upperdir",
+            OverlayOption::Workdir => "workdir",
+            OverlayOption::Lowerdir => "lowerdir",
+            OverlayOption::Datadir => "datadir",
+        })
+    }
+}
+
+/// One directory of an overlay that lies on the dataset.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct OverlayDir {
+    pub option: OverlayOption,
+    /// As the mount table shows it (escapes decoded; may be lossily
+    /// decoded).
+    pub path: String,
+}
+
+/// An overlay mount with a directory on the dataset. The overlay keeps the
+/// dataset's filesystem in use (it holds its own private reference to each
+/// directory), so `zfs destroy` fails busy for as long as it is mounted, even
+/// after the dataset's own mounts are gone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct OverlayHolder {
+    /// Where the overlay is mounted, in the table it was found in.
+    pub mount_point: String,
+    /// The mount namespace whose table it was found in (the host's when
+    /// `host`).
+    pub ns: u64,
+    /// Found in the helper's (the host's) own table.
+    pub host: bool,
+    /// The overlay's directories that lie on the dataset, in option order.
+    pub dirs: Vec<OverlayDir>,
+    /// The running containers whose mount namespace has the overlay (or a
+    /// part of it) mounted: a bind of it into a container, or the
+    /// container's own namespace when it was found there. Empty when none
+    /// does, or when containers cannot be known.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub containers: Vec<ContainerId>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct MountHoldersResult {
@@ -1726,6 +1692,10 @@ pub struct MountHoldersResult {
     /// pids): `holders` is incomplete, and a caller deciding whether the
     /// dataset is free must refuse rather than proceed. Always present.
     pub truncated: bool,
+    /// Overlay mounts, in the host's table or a namespace's, with a
+    /// directory on the dataset; one per overlay filesystem.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub overlays: Vec<OverlayHolder>,
 }
 
 impl Op for ProcMountHolders {
@@ -1855,47 +1825,6 @@ impl Op for NfsdUnlockFilesystem {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn snapshot_ttl_grammar() {
-        for ok in ["1d", "14d", "3650d", "1w", "52w", "3650w", "never"] {
-            assert_eq!(SnapshotTtl::parse(ok).unwrap().as_str(), ok, "{ok:?}");
-        }
-        for bad in [
-            "",
-            "0d",
-            "0w",
-            "-1d",
-            "+1d",
-            "14",
-            "2h",
-            "14D",
-            "14W",
-            "Never",
-            "NEVER",
-            " 14d",
-            "14d ",
-            "1e3d",
-            "01d",
-            "3651d",
-            "3651w",
-            "99999999999d",
-            "d",
-            "w",
-            "1.5d",
-            "1 d",
-            "never ",
-            "14dd",
-            "14d\n",
-            "٣d",
-        ] {
-            assert!(SnapshotTtl::parse(bad).is_err(), "{bad:?}");
-        }
-        assert_eq!(SnapshotTtl::default_ttl().as_str(), SNAPSHOT_TTL);
-        let t: SnapshotTtl = serde_json::from_value(serde_json::json!("90d")).unwrap();
-        assert_eq!(serde_json::to_value(&t).unwrap(), "90d");
-        assert!(serde_json::from_value::<SnapshotTtl>(serde_json::json!("14")).is_err());
-    }
 
     #[test]
     fn dataset_must_be_canonical() {

@@ -189,6 +189,7 @@ impl PolicyGetResult {
             bind: self.bind.clone(),
             compose: self.compose.clone(),
             update: None,
+            snapshots: None,
         }
     }
 }

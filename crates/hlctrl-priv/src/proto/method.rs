@@ -67,18 +67,18 @@ methods! {
     ZfsList => "zfs.list",
     ZfsSnapshots => "zfs.snapshots",
     ZfsHolds => "zfs.holds",
-    ZfsGet => "zfs.get",
     ZfsDiff => "zfs.diff",
+    ZfsGet => "zfs.get",
     ZfsResolvePath => "zfs.resolve_path",
     ZfsSnapshot => "zfs.snapshot",
+    ZfsHold => "zfs.hold",
     ZfsCreate => "zfs.create",
     ZfsSet => "zfs.set",
     ZfsInherit => "zfs.inherit",
     ZfsShare => "zfs.share",
     ZfsRollback => "zfs.rollback",
     ZfsDestroySnapshot => "zfs.destroy_snapshot",
-    ZfsHoldPlace => "zfs.hold_place",
-    ZfsHoldRelease => "zfs.hold_release",
+    ZfsReleaseHold => "zfs.release_hold",
     ZfsRelease => "zfs.release",
     ZfsUnshare => "zfs.unshare",
     ZfsUnmount => "zfs.unmount",
@@ -138,8 +138,8 @@ impl Method {
             | Method::ZfsList
             | Method::ZfsSnapshots
             | Method::ZfsHolds
-            | Method::ZfsGet
             | Method::ZfsDiff
+            | Method::ZfsGet
             | Method::ZfsResolvePath
             | Method::ZfsDestroyKeys
             | Method::BtrfsFilesystems
@@ -171,14 +171,14 @@ impl Method {
             | Method::SecretSet
             | Method::SecretEnvSet
             | Method::ZfsSnapshot
+            | Method::ZfsHold
             | Method::ZfsCreate
             | Method::ZfsSet
             | Method::ZfsInherit
             | Method::ZfsShare
             | Method::ZfsRollback
             | Method::ZfsDestroySnapshot
-            | Method::ZfsHoldPlace
-            | Method::ZfsHoldRelease
+            | Method::ZfsReleaseHold
             | Method::ZfsRelease
             | Method::ZfsUnshare
             | Method::ZfsUnmount
@@ -259,8 +259,8 @@ mod tests {
             Method::FileAttrs,
             Method::SecretSet,
             Method::ZfsSnapshot,
-            Method::ZfsHoldPlace,
-            Method::ZfsHoldRelease,
+            Method::ZfsHold,
+            Method::ZfsReleaseHold,
             Method::ZfsDestroy,
             Method::BtrfsSnapshot,
             Method::NfsdUnlockFilesystem,
