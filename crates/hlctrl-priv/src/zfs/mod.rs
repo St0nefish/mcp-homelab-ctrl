@@ -5,7 +5,7 @@
 //!   static fragments and typed values only. Each builder is a pure
 //!   function, so the exact argv of every op is unit-tested. No builder can
 //!   emit `-R`, `-f`, `create -p` or `destroy -d`; only the destroy and
-//!   rollback builders emit `-r`.
+//!   rollback builders emit `-r`; `-F` appears only in `diff` (classify).
 //! - [`parse`] — the `-H -p` tab-separated row parsers. Rows are split by
 //!   `str::lines()` and fields by `\t`, never trimmed (the `line` rule), and
 //!   any unexpected shape fails the whole parse ([`OutputError`]).
@@ -24,7 +24,9 @@ pub mod parse;
 pub mod procfs;
 pub mod topology;
 
-use crate::exec::{CaptureLimits, Captured, ChildStatus, Cmd, ExecError, Program, Programs};
+use crate::exec::{
+    CaptureLimits, Captured, ChildStatus, Cmd, ExecError, LineFlow, LinesRun, Program, Programs,
+};
 use crate::proto::error::{ErrorKind, HelperError};
 
 /// A child's output, or a `/proc` file, was not in the shape the parser
@@ -101,6 +103,20 @@ impl<'p> Zfs<'p> {
     /// As [`Cmd::capture`].
     pub fn capture(&self, cmd: &Cmd<'_>) -> Result<Captured, ExecError> {
         cmd.capture(&self.limits)
+    }
+
+    /// Run `cmd`, its stdout to `on_line` a line at a time, which may stop
+    /// it ([`Cmd::capture_lines`]). A non-zero exit is not an error here.
+    ///
+    /// # Errors
+    ///
+    /// As [`Cmd::capture_lines`].
+    pub fn capture_lines(
+        &self,
+        cmd: &Cmd<'_>,
+        on_line: &mut dyn FnMut(&[u8]) -> LineFlow,
+    ) -> Result<LinesRun, ExecError> {
+        cmd.capture_lines(&self.limits, on_line)
     }
 
     /// Run `cmd`; a non-zero exit is `command_failed`.

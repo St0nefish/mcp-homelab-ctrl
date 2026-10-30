@@ -314,6 +314,7 @@ pub const TOOL_OPS: &[ToolOps] = &[
         true,
     ),
     entry("homelab_snapshot_list", &["snapshot.list"], Dataset, true),
+    entry("homelab_dataset_diff", &["dataset.diff"], Dataset, true),
     // A new snapshot, or (`snapshot` named) a hold on an existing one.
     entry(
         "homelab_snapshot_create",

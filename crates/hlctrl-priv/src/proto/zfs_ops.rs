@@ -980,6 +980,117 @@ impl Op for ZfsHolds {
     type Result = Vec<HoldRow>;
 }
 
+// ---------------------------------------------------------------------------
+// zfs.diff
+// ---------------------------------------------------------------------------
+
+/// `zfs.diff`: what changed in one dataset between two of its snapshots
+/// (`zfs diff -H -F <from> <to>`). Never against the live filesystem.
+pub struct ZfsDiff;
+
+/// The entries one `zfs.diff` returns when the caller names no `limit`.
+pub const DIFF_LIMIT_DEFAULT: u32 = 1000;
+/// The most entries one `zfs.diff` returns.
+pub const DIFF_LIMIT_MAX: u32 = 10_000;
+/// The most path bytes one `zfs.diff` result carries (`path` plus
+/// `new_path`, every entry): the result stays well inside a response line.
+pub const DIFF_PATH_BYTES_MAX: usize = 8 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ZfsDiffParams {
+    /// The dataset both snapshots belong to.
+    pub dataset: Dataset,
+    /// The older snapshot.
+    pub from: SnapshotName,
+    /// The newer snapshot. Always a snapshot: the live filesystem is not
+    /// diffed.
+    pub to: SnapshotName,
+    /// The most entries returned: 1..=[`DIFF_LIMIT_MAX`], default
+    /// [`DIFF_LIMIT_DEFAULT`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+/// How a path changed (`zfs diff`'s first column).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum DiffChange {
+    /// `M`: contents, metadata or link count changed.
+    Modified,
+    /// `+`.
+    Added,
+    /// `-`.
+    Removed,
+    /// `R`: `path` is the old name, `new_path` the new one.
+    Renamed,
+}
+
+/// What the changed path is (`zfs diff -F`'s type column).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum DiffKind {
+    /// `F`.
+    File,
+    /// `/`.
+    Dir,
+    /// `@`.
+    Symlink,
+    /// `B`.
+    Block,
+    /// `C`.
+    Char,
+    /// `|`.
+    Fifo,
+    /// `=`.
+    Socket,
+    /// `>` (illumos).
+    Door,
+    /// `P` (illumos).
+    Port,
+    /// `?`: a type `zfs diff` does not name.
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct DiffEntry {
+    pub change: DiffChange,
+    pub kind: DiffKind,
+    /// Absolute, as mounted on the node.
+    pub path: String,
+    /// `renamed` only: the new name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_path: Option<String>,
+    /// `modified` only, when the change was to the link count: by how much.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_delta: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct ZfsDiffResult {
+    /// In `zfs diff`'s order.
+    pub entries: Vec<DiffEntry>,
+    /// More entries existed past `limit` (or the path-byte bound); `zfs
+    /// diff` was stopped there.
+    pub truncated: bool,
+    /// Rows not returned because the path policy or the compiled-in floor
+    /// does not show them for reading (denied, write-only, outside every
+    /// root, or a path the helper cannot represent). When `truncated`, only
+    /// the rows read before the stop are counted.
+    pub hidden: u64,
+}
+
+impl Op for ZfsDiff {
+    const METHOD: Method = Method::ZfsDiff;
+    type Params = ZfsDiffParams;
+    type Result = ZfsDiffResult;
+}
+
 /// `zfs.get`.
 pub struct ZfsGet;
 

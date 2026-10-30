@@ -571,6 +571,170 @@ fn holds_and_get_validate_their_lists() {
     }
 }
 
+const DIFF_LIST: &str = "list -Hp -t snapshot -o name,userrefs,clones,creation,createtxg -s createtxg -d 1 -- tank/data";
+const DIFF_ARGV: &str = "diff -H -F -- tank/data@golden tank/data@now";
+
+/// `tank/data@golden` (txg 5) and `tank/data@now` (txg 9), and `zfs diff`
+/// answering `rows` (`{td}` replaced by the fixture's tempdir).
+fn diff_cases(fx: &Fx, rows: &str) -> Vec<Case> {
+    vec![
+        ok(
+            DIFF_LIST,
+            "tank/data@golden\t1\t-\t1\t5\ntank/data@now\t0\t-\t2\t9\n",
+        ),
+        ok(DIFF_ARGV, &rows.replace("{td}", &fx.td())),
+    ]
+}
+
+#[test]
+fn diff_reports_changes_and_hides_what_the_policy_hides() {
+    let Some(fx) = Fx::new(vec![]) else {
+        return;
+    };
+    rewrite_script(
+        &fx,
+        &diff_cases(
+            &fx,
+            "M\t/\t{td}/data/\n\
++\tF\t{td}/data/new\\0040file\n\
+-\t@\t{td}/data/link\n\
+R\tF\t{td}/data/old\t{td}/data/renamed\n\
+M\tF\t{td}/data/hard\t(+1)\n\
+M\tF\t{td}/apps/web/secrets/db\n\
++\tF\t/elsewhere/file\n\
+R\tF\t{td}/data/x\t{td}/apps/web/secrets/x\n\
++\tF\t{td}/data/\\0377\n",
+        ),
+    );
+    let r = fx.call(
+        "zfs.diff",
+        json!({"dataset": "tank/data", "from": "tank/data@golden", "to": "tank/data@now"}),
+    );
+    let res = result(&r);
+    let td = fx.td();
+    let e = res["entries"].as_array().unwrap();
+    let paths: Vec<&str> = e.iter().map(|x| x["path"].as_str().unwrap()).collect();
+    assert!(
+        paths.contains(&format!("{td}/data/new file").as_str()),
+        "{paths:?}"
+    );
+    let renamed = e.iter().find(|x| x["change"] == "renamed").unwrap();
+    assert_eq!(renamed["path"], format!("{td}/data/old"));
+    assert_eq!(renamed["new_path"], format!("{td}/data/renamed"));
+    assert_eq!(renamed["kind"], "file");
+    let link = e.iter().find(|x| x["change"] == "removed").unwrap();
+    assert_eq!(link["kind"], "symlink");
+    let hard = e
+        .iter()
+        .find(|x| x["path"] == format!("{td}/data/hard"))
+        .unwrap();
+    assert_eq!(hard["link_delta"], 1);
+    // Hidden: the secret, the path outside every root, the rename into the
+    // secrets directory, the non-UTF-8 name (and the root row only if the
+    // policy does not show the root itself).
+    let root_shown = paths.contains(&format!("{td}/data").as_str());
+    assert_eq!(res["hidden"], if root_shown { 4 } else { 5 });
+    assert!(
+        !paths
+            .iter()
+            .any(|p| p.contains("secrets") || p.starts_with("/elsewhere"))
+    );
+    assert_eq!(res["truncated"], false);
+    assert_eq!(fx.argvs().last().unwrap().join(" "), DIFF_ARGV);
+}
+
+#[test]
+fn diff_stops_at_the_limit_and_says_so() {
+    let Some(fx) = Fx::new(vec![]) else {
+        return;
+    };
+    let rows: String = (0..50)
+        .map(|i| format!("+\tF\t{{td}}/data/f{i}\n"))
+        .collect();
+    rewrite_script(&fx, &diff_cases(&fx, &rows));
+    let r = fx.call(
+        "zfs.diff",
+        json!({"dataset": "tank/data", "from": "tank/data@golden", "to": "tank/data@now", "limit": 3}),
+    );
+    let res = result(&r);
+    assert_eq!(res["entries"].as_array().unwrap().len(), 3);
+    assert_eq!(res["entries"][2]["path"], format!("{}/data/f2", fx.td()));
+    assert_eq!(res["truncated"], true);
+    // Exactly the limit: not truncated.
+    let r = fx.call(
+        "zfs.diff",
+        json!({"dataset": "tank/data", "from": "tank/data@golden", "to": "tank/data@now", "limit": 50}),
+    );
+    assert_eq!(result(&r)["truncated"], false);
+    assert_eq!(result(&r)["entries"].as_array().unwrap().len(), 50);
+}
+
+#[test]
+fn diff_refusals() {
+    let Some(fx) = Fx::new(vec![]) else {
+        return;
+    };
+    rewrite_script(&fx, &diff_cases(&fx, "+\tF\t{td}/data/a\n"));
+    let call = |p: Value| fx.call("zfs.diff", p);
+    // A snapshot the dataset does not list.
+    let r = call(json!({"dataset": "tank/data", "from": "tank/data@gone", "to": "tank/data@now"}));
+    assert_eq!(kind(&r), "not_found");
+    assert_eq!(data(&r, "target"), "tank/data@gone");
+    // Newer first.
+    let r =
+        call(json!({"dataset": "tank/data", "from": "tank/data@now", "to": "tank/data@golden"}));
+    assert_eq!(kind(&r), "invalid_input");
+    // The same snapshot twice; another dataset's snapshot.
+    for p in [
+        json!({"dataset": "tank/data", "from": "tank/data@now", "to": "tank/data@now"}),
+        json!({"dataset": "tank/data", "from": "tank/apps@golden", "to": "tank/data@now"}),
+        json!({"dataset": "tank/data", "from": "tank/data@golden", "to": "tank/data@now", "limit": 0}),
+        json!({"dataset": "tank/data", "from": "tank/data@golden", "to": "tank/data@now", "limit": 10_001}),
+    ] {
+        assert_eq!(kind(&call(p.clone())), "schema", "{p}");
+    }
+    // Flag-like, wildcard, live (`to` must be a snapshot) and bookmark names
+    // never parse.
+    for (from, to) in [
+        ("tank/data@-r", "tank/data@now"),
+        ("tank/data@*", "tank/data@now"),
+        ("tank/data@golden", "tank/data"),
+        ("tank/data#golden", "tank/data@now"),
+        ("-tank/data@golden", "tank/data@now"),
+    ] {
+        let r = call(json!({"dataset": "tank/data", "from": from, "to": to}));
+        assert_eq!(kind(&r), "schema", "{from} {to}");
+    }
+    // A blocked dataset.
+    let r = call(
+        json!({"dataset": "tank/data/blocked", "from": "tank/data/blocked@a", "to": "tank/data/blocked@b"}),
+    );
+    assert_eq!(kind(&r), "denied");
+    // None of the refusals ran `zfs diff`.
+    assert!(
+        !fx.argvs()
+            .iter()
+            .any(|a| a.first().is_some_and(|v| v == "diff"))
+    );
+}
+
+#[test]
+fn diff_fails_closed_on_an_unknown_row() {
+    let Some(fx) = Fx::new(vec![]) else {
+        return;
+    };
+    rewrite_script(
+        &fx,
+        &diff_cases(&fx, "+\tF\t{td}/data/a\nQ\tF\t{td}/data/b\n"),
+    );
+    let r = fx.call(
+        "zfs.diff",
+        json!({"dataset": "tank/data", "from": "tank/data@golden", "to": "tank/data@now"}),
+    );
+    assert_eq!(kind(&r), "internal");
+    assert_eq!(data(&r, "reason"), "unexpected_output");
+}
+
 #[test]
 fn resolve_path_matches_the_device_in_mountinfo() {
     let Some(fx) = Fx::new(vec![]) else {

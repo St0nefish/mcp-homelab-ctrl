@@ -561,6 +561,8 @@ Gated only by base server auth (§6.1). No approval prompt.
   re-verifies.
 - `homelab_snapshot_list` — a dataset's snapshots (optionally its descendants')
   with age, transaction group and user holds.
+- `homelab_dataset_diff` — what changed in a dataset between two of its
+  snapshots (`zfs diff`); never against the live filesystem.
 - `homelab_file_read` — read one file under a service's directory, or list a
   directory; content is masked by the node's redaction rules.
 - `homelab_secret_list` — names, sizes and timestamps of a service's docker
@@ -681,6 +683,9 @@ What the read surface (§5.2) exposes, to check before granting a read op:
 - [ ] `homelab_changelog_list`, `_show`: every recorded change and its reason.
 - [ ] `homelab_dataset_list`, `homelab_snapshot_list`,
   `homelab_dataset_destroy_preflight`: dataset layout, mountpoints and holds.
+- [ ] `homelab_dataset_diff` (`dataset.diff`): the names of files changed
+  between two snapshots of a dataset, as far as the node's path policy shows
+  them for reading (others are counted, not named); never file content.
 - [ ] `homelab_infra_issue_search`: the infrastructure-issue repository's
   issues.
 

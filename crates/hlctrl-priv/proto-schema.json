@@ -5701,6 +5701,147 @@
         "type": "object"
       }
     },
+    "zfs.diff": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "dataset": {
+            "type": "string"
+          },
+          "from": {
+            "type": "string"
+          },
+          "limit": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "to": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "dataset",
+          "from",
+          "to"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "entries": {
+            "items": {
+              "properties": {
+                "change": {
+                  "oneOf": [
+                    {
+                      "const": "modified",
+                      "type": "string"
+                    },
+                    {
+                      "const": "added",
+                      "type": "string"
+                    },
+                    {
+                      "const": "removed",
+                      "type": "string"
+                    },
+                    {
+                      "const": "renamed",
+                      "type": "string"
+                    }
+                  ]
+                },
+                "kind": {
+                  "oneOf": [
+                    {
+                      "const": "file",
+                      "type": "string"
+                    },
+                    {
+                      "const": "dir",
+                      "type": "string"
+                    },
+                    {
+                      "const": "symlink",
+                      "type": "string"
+                    },
+                    {
+                      "const": "block",
+                      "type": "string"
+                    },
+                    {
+                      "const": "char",
+                      "type": "string"
+                    },
+                    {
+                      "const": "fifo",
+                      "type": "string"
+                    },
+                    {
+                      "const": "socket",
+                      "type": "string"
+                    },
+                    {
+                      "const": "door",
+                      "type": "string"
+                    },
+                    {
+                      "const": "port",
+                      "type": "string"
+                    },
+                    {
+                      "const": "unknown",
+                      "type": "string"
+                    }
+                  ]
+                },
+                "link_delta": {
+                  "format": "int64",
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "new_path": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "path": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "change",
+                "kind",
+                "path"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "hidden": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "entries",
+          "hidden",
+          "truncated"
+        ],
+        "type": "object"
+      }
+    },
     "zfs.get": {
       "params": {
         "additionalProperties": false,

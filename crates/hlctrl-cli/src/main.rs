@@ -1712,6 +1712,50 @@ fn format_table_value(v: &serde_json::Value) -> String {
         return out;
     }
 
+    // DatasetDiff (dataset-diff) — `entries` with `from`, `to` and
+    // `truncated`, checked ahead of the file listing and the changelog below,
+    // which also carry `entries`.
+    if let (Some(entries), Some(from), Some(to)) = (
+        v.get("entries").and_then(|e| e.as_array()),
+        v.get("from").and_then(|f| f.as_str()),
+        v.get("to").and_then(|t| t.as_str()),
+    ) && v.get("truncated").is_some()
+    {
+        let node = str_field(v, "node");
+        let _ = writeln!(out, "{from} -> {to} @ {node}");
+        if entries.is_empty() {
+            out.push_str("  (no changes shown)\n");
+        }
+        for e in entries {
+            let change = match str_field(e, "change") {
+                "modified" => "M",
+                "added" => "+",
+                "removed" => "-",
+                "renamed" => "R",
+                _ => "?",
+            };
+            let kind = str_field(e, "kind");
+            let path = str_field(e, "path");
+            match e.get("new_path").and_then(|n| n.as_str()) {
+                Some(new) => {
+                    let _ = writeln!(out, "  {change} {kind:<7} {path} -> {new}");
+                }
+                None => {
+                    let _ = writeln!(out, "  {change} {kind:<7} {path}");
+                }
+            }
+        }
+        write_hidden_note(&mut out, v, "hidden", 2, "changed path");
+        if v.get("truncated").and_then(|t| t.as_bool()) == Some(true) {
+            let _ = writeln!(
+                out,
+                "  (truncated at {} entries; raise --limit to see more)",
+                entries.len()
+            );
+        }
+        return out;
+    }
+
     // ListResult (file-list) — has `entries` + `hidden_count`, checked ahead
     // of ChangelogListResult below (which also has an `entries` array, but
     // no `hidden_count`) so a file listing can never render as a changelog.
@@ -2706,6 +2750,50 @@ mod tests {
             !rendered.contains("of 0 B"),
             "must not fabricate a zero device total: {rendered:?}"
         );
+    }
+
+    /// A dataset diff renders one compact row per change, the hidden count
+    /// and the truncation, never as a changelog.
+    #[test]
+    fn dataset_diff_renders_compact_rows() {
+        let v = serde_json::json!({
+            "node": "charlie",
+            "dataset": "tank/app",
+            "from": "tank/app@golden",
+            "to": "tank/app@now",
+            "entries": [
+                {"change": "modified", "kind": "file", "path": "/tank/app/a"},
+                {"change": "renamed", "kind": "dir", "path": "/tank/app/b",
+                 "new_path": "/tank/app/c"}
+            ],
+            "truncated": true,
+            "hidden": 3
+        });
+        let rendered = format_table_value(&v);
+        assert!(
+            rendered.starts_with("tank/app@golden -> tank/app@now @ charlie\n"),
+            "{rendered:?}"
+        );
+        assert!(
+            rendered.contains("  M file    /tank/app/a\n"),
+            "{rendered:?}"
+        );
+        assert!(
+            rendered.contains("  R dir     /tank/app/b -> /tank/app/c\n"),
+            "{rendered:?}"
+        );
+        assert!(
+            rendered.contains("(3 changed paths hidden by filesystem rules)"),
+            "{rendered:?}"
+        );
+        assert!(rendered.contains("truncated at 2 entries"), "{rendered:?}");
+        let empty = serde_json::json!({
+            "node": "charlie", "dataset": "tank/app", "from": "tank/app@a", "to": "tank/app@b",
+            "entries": [], "truncated": false, "hidden": 0
+        });
+        let rendered = format_table_value(&empty);
+        assert!(rendered.contains("(no changes shown)"), "{rendered:?}");
+        assert!(!rendered.contains("hidden"), "{rendered:?}");
     }
 
     /// The guard hides a denied entry and **counts** it; the count has to

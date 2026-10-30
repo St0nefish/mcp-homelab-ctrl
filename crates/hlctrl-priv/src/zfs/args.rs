@@ -222,6 +222,25 @@ pub fn holds<'a>(zfs: Cmd<'a>, snaps: &[SnapshotName]) -> Result<Cmd<'a>, ArgvEr
     zfs.lits(&["holds", "-H"]).end_of_options().args(snaps)
 }
 
+/// `$ZFS diff -H -F -- <from> <to>`: tab-separated rows, no header, with
+/// the file type column (`-F` classifies here; it is not a force flag).
+/// Both operands are snapshots: there is no builder for a diff against the
+/// live filesystem.
+///
+/// # Errors
+///
+/// [`ArgvError`].
+pub fn diff<'a>(
+    zfs: Cmd<'a>,
+    from: &SnapshotName,
+    to: &SnapshotName,
+) -> Result<Cmd<'a>, ArgvError> {
+    zfs.lits(&["diff", "-H", "-F"])
+        .end_of_options()
+        .arg(from)?
+        .arg(to)
+}
+
 /// `$ZFS get -Hp -o property,value,source -- <csv> <ds>`.
 ///
 /// # Errors
@@ -456,6 +475,13 @@ mod tests {
     fn read_argvs() {
         let p = sh_programs();
         let z = || Cmd::new(p.get(Program::Zfs).unwrap());
+        assert_eq!(
+            argv(&diff(z(), &snap("tank/a b@golden"), &snap("tank/a b@now")).unwrap()),
+            ["diff", "-H", "-F", "--", "tank/a b@golden", "tank/a b@now"]
+        );
+        // A name that could be a flag never parses as a snapshot.
+        assert!(SnapshotName::parse("-tank@x").is_err());
+        assert!(SnapshotName::parse("tank@-x").is_err());
         assert_eq!(
             argv(&pools(Cmd::new(p.get(Program::Zpool).unwrap()))),
             [
@@ -697,9 +723,10 @@ mod tests {
         assert!(HoldTag::parse("-r").is_err());
     }
 
-    /// `-R`, `-f`, `-F`, `-p` (outside `-Hp`) and `-d` (outside `list`)
-    /// appear nowhere in this file's non-test source, so no builder can
-    /// emit them; `-r` appears only in `destroy_tree` and `rollback`.
+    /// `-R`, `-f`, `-p` (outside `-Hp`) and `-d` (outside `list`) appear
+    /// nowhere in this file's non-test source, so no builder can emit them;
+    /// `-F` (force, for `rollback`/`receive`) appears only in `diff`, where
+    /// it classifies; `-r` appears only in `destroy_tree` and `rollback`.
     #[test]
     fn forbidden_flags_are_not_written() {
         let src = std::fs::read_to_string(
@@ -707,13 +734,17 @@ mod tests {
         )
         .unwrap();
         let code = src.split("#[cfg(test)]").next().unwrap();
-        for flag in ["\"-R\"", "\"-f\"", "\"-F\"", "\"-p\"", "\"-Rf\"", "\"-rf\""] {
+        for flag in ["\"-R\"", "\"-f\"", "\"-p\"", "\"-Rf\"", "\"-rf\""] {
             assert!(!code.contains(flag), "{flag} is written in args.rs");
         }
         // `-d` only in the list builders (depth), never next to destroy.
         let fns: Vec<&str> = code.split("\npub fn ").skip(1).collect();
+        assert!(fns.iter().any(|f| f.starts_with("diff<")));
         for f in &fns {
             let name = f.split('<').next().unwrap();
+            if f.contains("\"-F\"") {
+                assert_eq!(name, "diff", "-F in {name}");
+            }
             if f.contains("\"-d\"") {
                 assert!(
                     ["list", "snapshots", "bookmarks"].contains(&name),

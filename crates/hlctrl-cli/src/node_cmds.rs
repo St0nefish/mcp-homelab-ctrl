@@ -66,6 +66,7 @@ use hlctrl_core::files::secrets::{
     validate_secret_set_target,
 };
 use hlctrl_core::files::target::{FileSelector, ResolvedFile, resolve_file};
+use hlctrl_core::fs::dataset_diff::DiffRequest;
 use hlctrl_core::fs::guard::Operation;
 use hlctrl_core::fs::{resolve, zfs_mutate};
 use hlctrl_core::git::GitRepo;
@@ -494,6 +495,32 @@ pub enum NodeCmd {
         /// Include the snapshots of descendant datasets.
         #[arg(long)]
         recursive: bool,
+    },
+
+    /// List what changed in a ZFS dataset between two of its snapshots
+    /// (`zfs diff`), read-only.
+    ///
+    /// Name each snapshot by the part after `@` (`golden`) or in full
+    /// (`tank/app@golden`); `--from` must be the older. Only snapshots are
+    /// compared, never the live filesystem. Changed paths the node's policy
+    /// does not show are counted as hidden; past `--limit` entries the diff
+    /// stops and says it was truncated.
+    #[command(name = "dataset-diff")]
+    DatasetDiff {
+        /// Dataset, e.g. `tank/app`. Wildcards are rejected.
+        dataset: String,
+        /// The older snapshot.
+        #[arg(long)]
+        from: String,
+        /// The newer snapshot.
+        #[arg(long)]
+        to: String,
+        /// Node hosting the pool [default: the one node hosting it].
+        #[arg(long)]
+        node: Option<String>,
+        /// The most entries returned, 1 to 10000 [default: 1000].
+        #[arg(long)]
+        limit: Option<u32>,
     },
 
     /// Take a ZFS snapshot of one dataset (`zfs snapshot`, never recursive).
@@ -1416,6 +1443,20 @@ pub async fn execute(
             Ok(with_node(&node, &listing))
         }
 
+        NodeCmd::DatasetDiff {
+            dataset,
+            from,
+            to,
+            node,
+            limit,
+        } => {
+            let req = DiffRequest::parse(&dataset, &from, &to, limit)?;
+            let (name, mgr, node) =
+                dataset_target(env, &req.dataset.to_string(), node.as_deref()).await?;
+            let diff = mgr.dataset_diff(&name, &req).await?;
+            Ok(with_node(&node, &diff))
+        }
+
         NodeCmd::SnapshotCreate {
             dataset,
             slug,
@@ -2217,6 +2258,16 @@ mod tests {
                 "--recursive",
                 "--node",
                 "charlie",
+            ],
+            &[
+                "dataset-diff",
+                "tank/app",
+                "--from",
+                "golden",
+                "--to",
+                "tank/app@now",
+                "--limit",
+                "10",
             ],
             &[
                 "snapshot-create",
@@ -3666,6 +3717,102 @@ mod tests {
             .map(|s| s["name"].as_str().unwrap())
             .collect();
         assert_eq!(names, ["pool/app@pre-a", "pool/app/sub@pre-a"]);
+    }
+
+    #[tokio::test]
+    async fn dataset_diff_resolves_both_snapshots_and_carries_the_tools_fields() {
+        use hlctrl_core::priv_client::proto::zfs_ops::{
+            DiffChange, DiffEntry, DiffKind, ZfsDiff, ZfsDiffResult,
+        };
+        let h = zfs_helper();
+        h.on::<ZfsSnapshots, _>(|_| {
+            Ok(ZfsSnapshotsResult {
+                snapshots: vec![row("pool/app@golden", 1), row("pool/app@now", 2)],
+                hidden: 0,
+            })
+        });
+        h.on::<ZfsDiff, _>(|p| {
+            assert_eq!(p.limit, Some(5));
+            Ok(ZfsDiffResult {
+                entries: vec![DiffEntry {
+                    change: DiffChange::Added,
+                    kind: DiffKind::File,
+                    path: "/pool/app/new".into(),
+                    new_path: None,
+                    link_delta: None,
+                }],
+                truncated: false,
+                hidden: 0,
+            })
+        });
+        let out = run_cmd(
+            &h,
+            &[
+                "dataset-diff",
+                "pool/app",
+                "--from",
+                "golden",
+                "--to",
+                "now",
+                "--limit",
+                "5",
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["node"], "charlie");
+        assert_eq!(out["from"], "pool/app@golden");
+        assert_eq!(out["to"], "pool/app@now");
+        assert_eq!(out["entries"][0]["change"], "added");
+        assert_eq!(out["truncated"], false);
+        assert_eq!(out["hidden"], 0);
+        assert_eq!(
+            h.calls_of(Method::ZfsDiff)[0].params["from"],
+            "pool/app@golden"
+        );
+
+        // The same refusals as the tool, before anything is asked.
+        for args in [
+            &[
+                "dataset-diff",
+                "pool/app",
+                "--from",
+                "now",
+                "--to",
+                "golden",
+            ][..],
+            &["dataset-diff", "pool/app", "--from", "g*", "--to", "now"],
+            &[
+                "dataset-diff",
+                "pool/app",
+                "--from",
+                "pool/x@a",
+                "--to",
+                "now",
+            ],
+        ] {
+            let e = run_cmd(&h, args, &never_asked).await.unwrap_err();
+            assert!(
+                matches!(
+                    e.downcast_ref::<HlError>(),
+                    Some(HlError::InvalidInput { .. })
+                ),
+                "{args:?}: {e:#}"
+            );
+        }
+        let e = run_cmd(
+            &h,
+            &["dataset-diff", "pool/app", "--from", "gone", "--to", "now"],
+            &never_asked,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(e.downcast_ref::<HlError>(), Some(HlError::NotFound { .. })),
+            "{e:#}"
+        );
+        assert_eq!(h.calls_of(Method::ZfsDiff).len(), 1);
     }
 
     #[tokio::test]

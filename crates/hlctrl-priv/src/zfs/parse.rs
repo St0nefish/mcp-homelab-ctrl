@@ -14,7 +14,8 @@ use super::OutputError;
 use super::mountinfo::source_within;
 use crate::path::DatasetName;
 use crate::proto::zfs_ops::{
-    DatasetRow, DatasetType, ListView, Pool, PropName, PropValue, SnapshotName,
+    DatasetRow, DatasetType, DiffChange, DiffKind, ListView, Pool, PropName, PropValue,
+    SnapshotName,
 };
 
 fn text<'a>(source: &'static str, bytes: &'a [u8]) -> Result<&'a str, OutputError> {
@@ -449,10 +450,175 @@ pub fn dry_run(bytes: &[u8], root: &DatasetName) -> Result<DryRun, OutputError> 
     Ok(dry)
 }
 
+/// One `zfs diff -H -F` row, paths decoded to their bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffRow {
+    pub change: DiffChange,
+    pub kind: DiffKind,
+    pub path: Vec<u8>,
+    /// `R` rows only.
+    pub new_path: Option<Vec<u8>>,
+    /// `M` rows for a link-count change only (`(+1)`, `(-2)`).
+    pub link_delta: Option<i64>,
+}
+
+/// A `zfs diff` path field: every byte that is not printable ASCII, a
+/// space or a backslash is written `\` and four octal digits (`\0040` for a
+/// space, `\0134` for `\`), so a raw field holds only `!`..`~`. Anything else
+/// (a raw space or control byte, a short or out-of-range escape, a relative
+/// path) fails the row.
+fn diff_path(field: &str) -> Result<Vec<u8>, OutputError> {
+    const S: &str = "zfs diff";
+    let bad = |why: &str| OutputError::new(S, format!("path {field:?}: {why}"));
+    if !field.starts_with('/') {
+        return Err(bad("not absolute"));
+    }
+    let raw = field.as_bytes();
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        let b = raw[i];
+        if !(b'!'..=b'~').contains(&b) {
+            return Err(bad("an unescaped byte"));
+        }
+        if b != b'\\' {
+            out.push(b);
+            i += 1;
+            continue;
+        }
+        let digits = raw
+            .get(i + 1..i + 5)
+            .filter(|d| d[0] == b'0' && d.iter().all(|c| (b'0'..=b'7').contains(c)))
+            .ok_or_else(|| bad("a malformed escape"))?;
+        let value = digits.iter().fold(0u32, |v, c| v * 8 + u32::from(c - b'0'));
+        out.push(u8::try_from(value).map_err(|_| bad("an escape past 0377"))?);
+        i += 5;
+    }
+    Ok(out)
+}
+
+/// `zfs diff -H -F <from> <to>`: `<change>\t<type>\t<path>`, a rename
+/// `R\t<type>\t<old>\t<new>`, a link-count change `M\t<type>\t<path>\t(+N)`.
+/// One row; the caller splits the output (`Cmd::capture_lines`) and drops
+/// empty rows.
+///
+/// # Errors
+///
+/// [`OutputError`] for any other shape.
+pub fn diff_row(line: &[u8]) -> Result<DiffRow, OutputError> {
+    const S: &str = "zfs diff";
+    let line = text(S, line)?;
+    let bad = || OutputError::new(S, format!("row {line:?}"));
+    let f: Vec<&str> = line.split('\t').collect();
+    if f.len() < 3 || f.len() > 4 {
+        return Err(bad());
+    }
+    let change = match f[0] {
+        "M" => DiffChange::Modified,
+        "+" => DiffChange::Added,
+        "-" => DiffChange::Removed,
+        "R" => DiffChange::Renamed,
+        _ => return Err(bad()),
+    };
+    let kind = match f[1] {
+        "F" => DiffKind::File,
+        "/" => DiffKind::Dir,
+        "@" => DiffKind::Symlink,
+        "B" => DiffKind::Block,
+        "C" => DiffKind::Char,
+        "|" => DiffKind::Fifo,
+        "=" => DiffKind::Socket,
+        ">" => DiffKind::Door,
+        "P" => DiffKind::Port,
+        "?" => DiffKind::Unknown,
+        _ => return Err(bad()),
+    };
+    let path = diff_path(f[2])?;
+    let (new_path, link_delta) = match (change, f.get(3)) {
+        (DiffChange::Renamed, Some(new)) => (Some(diff_path(new)?), None),
+        (DiffChange::Renamed, None) => return Err(bad()),
+        (DiffChange::Modified, Some(delta)) => (None, Some(link_delta(delta).ok_or_else(bad)?)),
+        (_, Some(_)) => return Err(bad()),
+        (_, None) => (None, None),
+    };
+    Ok(DiffRow {
+        change,
+        kind,
+        path,
+        new_path,
+        link_delta,
+    })
+}
+
+/// `(+N)` / `(-N)`, a signed decimal (`%+d`).
+fn link_delta(field: &str) -> Option<i64> {
+    let inner = field.strip_prefix('(')?.strip_suffix(')')?;
+    let (sign, digits) = inner.split_at_checked(1)?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n: i64 = digits.parse().ok()?;
+    match sign {
+        "+" => Some(n),
+        "-" => Some(-n),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::proto::zfs_ops::{ReadProp, UserProp};
+
+    #[test]
+    fn diff_rows_decode_escapes_and_renames() {
+        let r = diff_row(b"M\t/\t/tank/data/").unwrap();
+        assert_eq!((r.change, r.kind), (DiffChange::Modified, DiffKind::Dir));
+        assert_eq!(r.path, b"/tank/data/");
+        let r = diff_row(b"+\tF\t/tank/data/a\\0040b\\0134c\\0011d").unwrap();
+        assert_eq!(r.change, DiffChange::Added);
+        assert_eq!(r.path, b"/tank/data/a b\\c\td");
+        let r = diff_row(b"-\t@\t/tank/data/link").unwrap();
+        assert_eq!((r.change, r.kind), (DiffChange::Removed, DiffKind::Symlink));
+        let r = diff_row(b"R\tF\t/tank/data/old\\0040name\t/tank/data/new").unwrap();
+        assert_eq!(r.change, DiffChange::Renamed);
+        assert_eq!(r.path, b"/tank/data/old name");
+        assert_eq!(r.new_path.as_deref(), Some(&b"/tank/data/new"[..]));
+        let r = diff_row(b"M\tF\t/tank/data/hard\t(+1)").unwrap();
+        assert_eq!(r.link_delta, Some(1));
+        assert_eq!(
+            diff_row(b"M\tF\t/tank/data/hard\t(-2)").unwrap().link_delta,
+            Some(-2)
+        );
+        // UTF-8 bytes arrive escaped and decode to themselves.
+        let r = diff_row(b"+\tF\t/tank/data/\\0303\\0251").unwrap();
+        assert_eq!(r.path, "/tank/data/é".as_bytes());
+        // A non-UTF-8 name decodes; the op decides what to do with it.
+        assert_eq!(diff_row(b"+\tF\t/t/\\0377").unwrap().path, b"/t/\xff");
+    }
+
+    #[test]
+    fn diff_rows_fail_closed_on_any_other_shape() {
+        for bad in [
+            &b"M\tF"[..],
+            b"X\tF\t/a",
+            b"M\tZ\t/a",
+            b"M\tF\trelative",
+            b"M\tF\t/a b",
+            b"M\tF\t/a\\040",
+            b"M\tF\t/a\\0400",
+            b"M\tF\t/a\\",
+            b"M\tF\t/a\\0x41",
+            b"R\tF\t/a",
+            b"+\tF\t/a\t/b",
+            b"M\tF\t/a\t(1)",
+            b"M\tF\t/a\t(+)",
+            b"M\tF\t/a\t/b\t/c",
+            b"M\tF\t/a\xff",
+        ] {
+            assert!(diff_row(bad).is_err(), "{:?}", String::from_utf8_lossy(bad));
+        }
+    }
 
     fn ds(s: &str) -> DatasetName {
         DatasetName::parse(s).unwrap()

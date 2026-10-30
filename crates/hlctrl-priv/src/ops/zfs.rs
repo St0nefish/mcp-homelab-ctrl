@@ -11,7 +11,7 @@
 //!
 //! | op | keys |
 //! |---|---|
-//! | `pools`, `list`, `snapshots`, `holds`, `get`, `resolve_path` | none: a read inside a destroy session runs under the session's keys |
+//! | `pools`, `list`, `snapshots`, `holds`, `diff`, `get`, `resolve_path` | none: a read inside a destroy session runs under the session's keys |
 //! | `snapshot`, `hold` | SH `D` + SH ancestors |
 //! | `create` | EX P (the project its mountpoint lies in, if any) + EX `D` + SH ancestors, re-checked after locking |
 //! | `set`, `inherit`, `share`, `destroy_snapshot`, `release_hold` | EX `D` + SH ancestors |
@@ -29,7 +29,7 @@ use rustix::fs::{Gid, Mode, Uid};
 use serde_json::Value;
 
 use super::{Runtime, check_abs, denied, helper_error, schema};
-use crate::exec::{CaptureLimits, ExecError};
+use crate::exec::{CaptureLimits, ExecError, LineFlow};
 use crate::fsops::FsOpError;
 use crate::fsops::attrs::{Requested, default_mode_for, new_object_attrs, validate_mode};
 use crate::fsops::dir::read_entries;
@@ -43,15 +43,16 @@ use crate::proto::error::{ErrorKind, HelperError};
 use crate::proto::ops::LockMode;
 use crate::proto::types::Kind;
 use crate::proto::zfs_ops::{
-    CREATE_PROPS_MAX, CreateWarning, Dataset, DatasetParams, Empty, GET_MAX, HOLDS_MAX, HoldRow,
-    HoldTag, ListDepth, PoolsResult, PropChangeResult, PropName, PropValue, ReadProp, SetProp,
-    SnapshotName, SnapshotParams, SnapshotPrefix, SnapshotRow, ZfsCreate, ZfsCreateParams,
-    ZfsCreateResult, ZfsDestroy, ZfsDestroyKeys, ZfsDestroyKeysResult, ZfsDestroyParams,
-    ZfsDestroyResult, ZfsDestroySnapshot, ZfsGet, ZfsGetParams, ZfsHold, ZfsHolds, ZfsHoldsParams,
-    ZfsInherit, ZfsInheritParams, ZfsList, ZfsListParams, ZfsListResult, ZfsPools, ZfsRelease,
-    ZfsReleaseHold, ZfsReleaseParams, ZfsResolvePath, ZfsResolvePathParams, ZfsResolvePathResult,
-    ZfsRollback, ZfsRollbackParams, ZfsRollbackResult, ZfsSet, ZfsSetParams, ZfsShare,
-    ZfsShareResult, ZfsSnapshot, ZfsSnapshotParams, ZfsSnapshotResult, ZfsSnapshots,
+    CREATE_PROPS_MAX, CreateWarning, DIFF_LIMIT_DEFAULT, DIFF_LIMIT_MAX, DIFF_PATH_BYTES_MAX,
+    Dataset, DatasetParams, DiffEntry, Empty, GET_MAX, HOLDS_MAX, HoldRow, HoldTag, ListDepth,
+    PoolsResult, PropChangeResult, PropName, PropValue, ReadProp, SetProp, SnapshotName,
+    SnapshotParams, SnapshotPrefix, SnapshotRow, ZfsCreate, ZfsCreateParams, ZfsCreateResult,
+    ZfsDestroy, ZfsDestroyKeys, ZfsDestroyKeysResult, ZfsDestroyParams, ZfsDestroyResult,
+    ZfsDestroySnapshot, ZfsDiff, ZfsDiffParams, ZfsDiffResult, ZfsGet, ZfsGetParams, ZfsHold,
+    ZfsHolds, ZfsHoldsParams, ZfsInherit, ZfsInheritParams, ZfsList, ZfsListParams, ZfsListResult,
+    ZfsPools, ZfsRelease, ZfsReleaseHold, ZfsReleaseParams, ZfsResolvePath, ZfsResolvePathParams,
+    ZfsResolvePathResult, ZfsRollback, ZfsRollbackParams, ZfsRollbackResult, ZfsSet, ZfsSetParams,
+    ZfsShare, ZfsShareResult, ZfsSnapshot, ZfsSnapshotParams, ZfsSnapshotResult, ZfsSnapshots,
     ZfsSnapshotsParams, ZfsSnapshotsResult, ZfsUnmount, ZfsUnshare, ZfsUnshareResult,
 };
 use crate::server::{CallContext, Dispatcher};
@@ -134,6 +135,7 @@ pub fn register_with(d: &mut Dispatcher, env: &Arc<ZfsEnv>) {
     reg!(ZfsList, list);
     reg!(ZfsSnapshots, snapshots);
     reg!(ZfsHolds, holds);
+    reg!(ZfsDiff, diff);
     reg!(ZfsGet, get);
     reg!(ZfsResolvePath, resolve_path);
     reg!(ZfsSnapshot, snapshot);
@@ -388,6 +390,131 @@ fn holds(
             timestamp: h.timestamp,
         })
         .collect())
+}
+
+// ---------------------------------------------------------------------------
+// zfs.diff
+// ---------------------------------------------------------------------------
+
+/// A `zfs diff` path as the caller may see it: UTF-8, a valid absolute
+/// path, at or beneath a policy root, allowed for reading by the path policy
+/// and outside every floor that hides content (`SnapshotDir` refuses,
+/// the secret floors are write-only). `None` hides the row.
+fn diff_visible(rt: &Runtime, raw: &[u8]) -> Option<String> {
+    let abs = NormPath::parse(std::str::from_utf8(raw).ok()?).ok()?;
+    let (root, rel) = rt.roots.iter().find_map(|r| {
+        is_at_or_beneath(&abs, &r.path).then(|| (r, abs.components()[r.path.depth()..].to_vec()))
+    })?;
+    let comps: Vec<&str> = rel.iter().map(String::as_str).collect();
+    let c = check_abs(rt, root, abs, &comps, Operation::Read).ok()?;
+    (!c.write_only()).then(|| c.target())
+}
+
+/// `from` and `to` as listed snapshots of `d`, `from` the older
+/// (`createtxg`).
+fn diff_pair(
+    zfs: &Zfs<'_>,
+    d: &DatasetName,
+    from: &SnapshotName,
+    to: &SnapshotName,
+) -> Result<(), HelperError> {
+    let cmd = argv(args::snapshots(zfs.zfs()?, d, false))?;
+    let out = run_on(zfs, &cmd, "dataset", &d.to_string())?;
+    let listed = parse::snapshots(out.stdout_bytes(), d, false)?;
+    let txg = |s: &SnapshotName| {
+        listed
+            .iter()
+            .find(|r| r.name == *s)
+            .map(|r| r.createtxg)
+            .ok_or_else(|| not_found("snapshot", &s.to_string()))
+    };
+    let (f, t) = (txg(from)?, txg(to)?);
+    if f >= t {
+        return Err(HelperError::invalid_input(format!(
+            "{from} is not older than {to}: `from` must be the earlier snapshot"
+        ))
+        .with("field", "from"));
+    }
+    Ok(())
+}
+
+fn diff(
+    env: &ZfsEnv,
+    _ctx: &mut CallContext<'_>,
+    p: ZfsDiffParams,
+) -> Result<ZfsDiffResult, HelperError> {
+    let d = p.dataset.name();
+    for (field, s) in [("from", &p.from), ("to", &p.to)] {
+        if s.dataset() != d {
+            return Err(schema(field, format!("{s} is not a snapshot of {d}")));
+        }
+    }
+    if p.from == p.to {
+        return Err(schema("to", "`from` and `to` name the same snapshot"));
+    }
+    let limit = p.limit.unwrap_or(DIFF_LIMIT_DEFAULT);
+    if limit == 0 || limit > DIFF_LIMIT_MAX {
+        return Err(schema(
+            "limit",
+            format!("{limit} entries; 1..={DIFF_LIMIT_MAX} are allowed"),
+        ));
+    }
+    let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+    dataset_check(&env.rt, d, Operation::Read)?;
+    let zfs = env.zfs();
+    diff_pair(&zfs, d, &p.from, &p.to)?;
+    let cmd = argv(args::diff(zfs.zfs()?, &p.from, &p.to))?;
+    let mut entries = Vec::new();
+    let mut hidden = 0u64;
+    let mut path_bytes = 0usize;
+    let mut truncated = false;
+    let mut bad: Option<z::OutputError> = None;
+    let run = zfs.capture_lines(&cmd, &mut |line| {
+        if line.is_empty() {
+            return LineFlow::More;
+        }
+        let row = match parse::diff_row(line) {
+            Ok(r) => r,
+            Err(e) => {
+                bad = Some(e);
+                return LineFlow::Enough;
+            }
+        };
+        let path = diff_visible(&env.rt, &row.path);
+        let new_path = match &row.new_path {
+            Some(n) => diff_visible(&env.rt, n).map(Some),
+            None => Some(None),
+        };
+        let (Some(path), Some(new_path)) = (path, new_path) else {
+            hidden += 1;
+            return LineFlow::More;
+        };
+        let size = path.len() + new_path.as_ref().map_or(0, String::len);
+        if entries.len() >= limit || path_bytes + size > DIFF_PATH_BYTES_MAX {
+            truncated = true;
+            return LineFlow::Enough;
+        }
+        path_bytes += size;
+        entries.push(DiffEntry {
+            change: row.change,
+            kind: row.kind,
+            path,
+            new_path,
+            link_delta: row.link_delta,
+        });
+        LineFlow::More
+    })?;
+    // A row in a shape the parser does not know fails the whole call: no
+    // partial reading becomes an answer.
+    if let Some(e) = bad {
+        return Err(e.into());
+    }
+    run.success()?;
+    Ok(ZfsDiffResult {
+        entries,
+        truncated,
+        hidden,
+    })
 }
 
 fn get(

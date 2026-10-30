@@ -1703,6 +1703,18 @@ impl HomelabServer {
             .await
     }
 
+    /// What changed in the authorized dataset between two of its snapshots.
+    /// The request's snapshots are resolved against that dataset's own
+    /// listing, so a grant scoped to the dataset reads nothing outside it.
+    pub(crate) async fn dataset_diff_of(
+        &self,
+        auth: &Authorized<ZfsDataset>,
+        req: &hlctrl_core::fs::dataset_diff::DiffRequest,
+    ) -> Result<hlctrl_core::fs::dataset_diff::DatasetDiff, HlError> {
+        auth.require("dataset.diff")?;
+        auth.mgr.dataset_diff(&auth.name, req).await
+    }
+
     pub(crate) async fn dataset_destroy_of(
         &self,
         auth: Authorized<ZfsDataset>,
