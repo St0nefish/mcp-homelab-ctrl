@@ -120,6 +120,64 @@ pub enum PolicyError {
         field: &'static str,
         rule: &'static str,
     },
+    /// `snapshots.pre_ttl` is not a [`SnapshotTtl`].
+    #[error("snapshots.pre_ttl {value:?} {rule}")]
+    PreTtl { value: String, rule: &'static str },
+}
+
+/// The `dredge:ttl` stamped on a pre-op snapshot when the policy has no
+/// `snapshots.pre_ttl`.
+pub const DEFAULT_PRE_SNAPSHOT_TTL: &str = "14d";
+
+/// The most digits a [`SnapshotTtl`]'s number may have.
+const SNAPSHOT_TTL_MAX_DIGITS: usize = 6;
+
+/// A `dredge:ttl` value the helper stamps on each pre-op ZFS snapshot it
+/// takes (`zfs snapshot -o dredge:ttl=<ttl>`), so every `pre-` snapshot
+/// carries its own expiry.
+///
+/// The grammar is `fs-dredge`'s duration (`parse_duration` in its `dredge`
+/// script): a number with a unit `s`, `m`, `h`, `d`, `w` or `y`. This type
+/// accepts a strict subset of it: 1 to 6 digits with no leading zero, and a
+/// unit always. `never` and a bare number, both of which `fs-dredge` accepts,
+/// are refused: a pre-op snapshot must expire, and its unit must be readable
+/// on the snapshot. The grammar is `fs-dredge`'s contract, not this crate's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotTtl(String);
+
+impl SnapshotTtl {
+    /// Parse `s`; fails closed, never rewrites.
+    ///
+    /// # Errors
+    ///
+    /// The rule `s` broke.
+    pub fn parse(s: &str) -> Result<Self, &'static str> {
+        const RULE: &str = "must be 1 to 6 digits (no leading 0) followed by one unit of \
+                            s, m, h, d, w or y, e.g. 14d";
+        let Some(unit) = s.chars().last() else {
+            return Err(RULE);
+        };
+        let digits = &s[..s.len() - unit.len_utf8()];
+        if !matches!(unit, 's' | 'm' | 'h' | 'd' | 'w' | 'y')
+            || digits.is_empty()
+            || digits.len() > SNAPSHOT_TTL_MAX_DIGITS
+            || digits.starts_with('0')
+            || !digits.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Err(RULE);
+        }
+        Ok(Self(s.to_string()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for SnapshotTtl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
 }
 
 /// The validated `update` section (§11.2, `helper.update`).
@@ -366,6 +424,7 @@ pub struct Policy {
     redact: Vec<(Pattern, RedactRule)>,
     bind: Bind,
     update: Option<Update>,
+    pre_snapshot_ttl: SnapshotTtl,
 }
 
 impl Policy {
@@ -429,6 +488,15 @@ impl Policy {
 
         let bind = validate_bind(&file.bind)?;
         let update = file.update.as_ref().map(Update::from_section).transpose()?;
+        let raw_ttl = file
+            .snapshots
+            .as_ref()
+            .and_then(|s| s.pre_ttl.as_deref())
+            .unwrap_or(DEFAULT_PRE_SNAPSHOT_TTL);
+        let pre_snapshot_ttl = SnapshotTtl::parse(raw_ttl).map_err(|rule| PolicyError::PreTtl {
+            value: raw_ttl.to_string(),
+            rule,
+        })?;
 
         Ok(Self {
             file,
@@ -438,7 +506,14 @@ impl Policy {
             redact,
             bind,
             update,
+            pre_snapshot_ttl,
         })
+    }
+
+    /// The `dredge:ttl` `zfs.snapshot` stamps on each pre-op snapshot:
+    /// `snapshots.pre_ttl`, or [`DEFAULT_PRE_SNAPSHOT_TTL`].
+    pub fn pre_snapshot_ttl(&self) -> &SnapshotTtl {
+        &self.pre_snapshot_ttl
     }
 
     /// The `update` section, when the policy has one: `helper.update` is
@@ -1397,5 +1472,59 @@ pub(crate) mod tests {
                 .contains_key("update")
         );
         assert!(Policy::from_file(file).unwrap().update().is_none());
+    }
+
+    #[test]
+    fn the_pre_snapshot_ttl_defaults_and_is_overridable() {
+        assert_eq!(
+            policy(base()).unwrap().pre_snapshot_ttl().as_str(),
+            DEFAULT_PRE_SNAPSHOT_TTL
+        );
+        let mut v = base();
+        v["snapshots"] = serde_json::json!({});
+        assert_eq!(
+            policy(v).unwrap().pre_snapshot_ttl().as_str(),
+            DEFAULT_PRE_SNAPSHOT_TTL
+        );
+        for good in ["30d", "2w", "36h", "1y", "999999s"] {
+            let mut v = base();
+            v["snapshots"] = serde_json::json!({"pre_ttl": good});
+            assert_eq!(policy(v).unwrap().pre_snapshot_ttl().as_str(), good);
+        }
+    }
+
+    #[test]
+    fn a_bad_pre_snapshot_ttl_fails_the_load() {
+        for bad in [
+            "", "never", "14", "d", "0d", "014d", "14D", "14 d", " 14d", "14d ", "1d2h", "-1d",
+            "14days", "1000000d", "١٤d", "14d\n",
+        ] {
+            let mut v = base();
+            v["snapshots"] = serde_json::json!({"pre_ttl": bad});
+            let e = policy(v).unwrap_err();
+            assert!(
+                matches!(&e, PolicyError::PreTtl { value, .. } if value == bad),
+                "{bad:?}: {e}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_snapshots_section_refuses_unknown_keys_and_stays_off_the_wire() {
+        let mut v = base();
+        v["snapshots"] = serde_json::json!({"pre_ttl": "7d", "ttl": "7d"});
+        assert!(serde_json::from_value::<PolicyFile>(v).is_err());
+        let mut v = base();
+        v["snapshots"] = serde_json::json!({"pre_ttl": "7d"});
+        let p = policy(v).unwrap();
+        let get = crate::proto::ops::PolicyGetResult {
+            digest: "sha256:00".into(),
+            peer_uid: p.peer_uid(),
+            exec_into_privileged: p.exec_into_privileged(),
+            roots: p.file().roots.clone(),
+            fs: p.file().fs.clone(),
+            bind: p.file().bind.clone(),
+        };
+        assert!(get.to_file().snapshots.is_none());
     }
 }

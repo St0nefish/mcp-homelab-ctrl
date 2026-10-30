@@ -501,7 +501,13 @@ fn snapshot(
     let name = preop_name(d, &p.slug, (env.now)())?;
     let _scope = env.rt.locker.scope(ctx, &keys(d, LockMode::Sh))?;
     let zfs = env.zfs();
-    let cmd = argv(args::snapshot(zfs.zfs()?, &name))?;
+    // Every pre-op snapshot carries its own expiry, from the policy: the
+    // caller cannot choose it, and no dataset property need exist.
+    let cmd = argv(args::snapshot(
+        zfs.zfs()?,
+        &name,
+        env.rt.policy.pre_snapshot_ttl(),
+    ))?;
     let out = zfs.capture(&cmd)?;
     if failed_with_exactly(&out, &does_not_exist(&d.to_string())) {
         return Err(not_found("dataset", &d.to_string()));

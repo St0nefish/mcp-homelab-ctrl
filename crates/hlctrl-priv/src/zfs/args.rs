@@ -17,6 +17,7 @@ use std::ffi::{OsStr, OsString};
 
 use crate::exec::cmd::{ArgValue, ArgvError, Cmd, sealed};
 use crate::path::DatasetName;
+use crate::policy::SnapshotTtl;
 use crate::proto::zfs_ops::{
     Dataset, HoldTag, ListDepth, ListView, MountpointPath, PropName, SetProp, SnapshotName,
 };
@@ -247,13 +248,39 @@ pub fn mount_props<'a>(zfs: Cmd<'a>, datasets: &[DatasetName]) -> Result<Cmd<'a>
         .args(datasets)
 }
 
-/// `$ZFS snapshot -- <ds>@<name>`. Never `-r`.
+/// The user property a pre-op snapshot's retention is stamped in
+/// (`fs-dredge`'s; in [`RESERVED_PROP_NS`](crate::proto::zfs_ops::RESERVED_PROP_NS)).
+pub const DREDGE_TTL_PROP: &str = "dredge:ttl";
+
+/// `dredge:ttl=<ttl>` for `zfs snapshot -o`, built only from a policy-validated
+/// [`SnapshotTtl`].
+#[derive(Debug, Clone, Copy)]
+pub struct TtlStamp<'t>(pub &'t SnapshotTtl);
+
+impl sealed::Sealed for TtlStamp<'_> {}
+impl ArgValue for TtlStamp<'_> {
+    fn to_arg(&self) -> Cow<'_, OsStr> {
+        let mut s = OsString::from(DREDGE_TTL_PROP);
+        s.push("=");
+        s.push(self.0.as_str());
+        Cow::Owned(s)
+    }
+}
+
+/// `$ZFS snapshot -o dredge:ttl=<ttl> -- <ds>@<name>`. Never `-r`.
 ///
 /// # Errors
 ///
 /// [`ArgvError`].
-pub fn snapshot<'a>(zfs: Cmd<'a>, snap: &SnapshotName) -> Result<Cmd<'a>, ArgvError> {
-    zfs.lit("snapshot").end_of_options().arg(snap)
+pub fn snapshot<'a>(
+    zfs: Cmd<'a>,
+    snap: &SnapshotName,
+    ttl: &SnapshotTtl,
+) -> Result<Cmd<'a>, ArgvError> {
+    zfs.lit("snapshot")
+        .opt("-o", &TtlStamp(ttl))?
+        .end_of_options()
+        .arg(snap)
 }
 
 /// `$ZFS create [-o <k>=<v>]… [-o mountpoint=<mp>] -- <ds>`. Never `-p`.
@@ -566,9 +593,16 @@ mod tests {
         let z = || Cmd::new(p.get(Program::Zfs).unwrap());
         let a = ds("tank/a");
         let s = snap("tank/a@pre-x-20260101T000000");
+        let ttl14 = crate::policy::SnapshotTtl::parse("14d").unwrap();
         assert_eq!(
-            argv(&snapshot(z(), &s).unwrap()),
-            ["snapshot", "--", "tank/a@pre-x-20260101T000000"]
+            argv(&snapshot(z(), &s, &ttl14).unwrap()),
+            [
+                "snapshot",
+                "-o",
+                "dredge:ttl=14d",
+                "--",
+                "tank/a@pre-x-20260101T000000"
+            ]
         );
         let lz4 = PropAssign::new(SetProp::parse("compression").unwrap(), "lz4").unwrap();
         let ttl = PropAssign::new(SetProp::parse("dredge:ttl").unwrap(), "7d").unwrap();

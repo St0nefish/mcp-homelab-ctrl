@@ -407,7 +407,9 @@ string_serde!(PropName);
 /// property in it (`denied`, rule `reserved_property`): a short TTL makes
 /// `fs-dredge` reap every `pre-` recovery point of the dataset and its
 /// children, a snapshot destroy without `zfs.destroy_snapshot`'s approval.
-/// The operator sets it with `zfs` directly.
+/// The operator sets it on a dataset with `zfs` directly; the only value the
+/// helper writes in it is the policy's TTL on each pre-op snapshot it creates
+/// (`zfs.snapshot`), never a caller's.
 pub const RESERVED_PROP_NS: &str = "dredge:";
 
 /// A property `zfs.create`, `zfs.set` and `zfs.inherit` may name; one in

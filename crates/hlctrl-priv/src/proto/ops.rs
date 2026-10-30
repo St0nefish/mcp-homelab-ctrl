@@ -182,6 +182,7 @@ impl PolicyGetResult {
             fs: self.fs.clone(),
             bind: self.bind.clone(),
             update: None,
+            snapshots: None,
         }
     }
 }

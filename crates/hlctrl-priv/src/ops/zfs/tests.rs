@@ -118,6 +118,15 @@ impl Fx {
     }
 
     fn with_containers(cases: Vec<Case>, containers: Option<Vec<ContainerInit>>) -> Option<Fx> {
+        Self::build(cases, containers, "")
+    }
+
+    /// [`Fx::new`] with `extra` appended to the fixture policy's YAML.
+    fn with_policy(cases: Vec<Case>, extra: &str) -> Option<Fx> {
+        Self::build(cases, None, extra)
+    }
+
+    fn build(cases: Vec<Case>, containers: Option<Vec<ContainerInit>>, extra: &str) -> Option<Fx> {
         let uid = own_uid();
         if uid == 0 {
             eprintln!("skipping: the fixture policy's peer_uid must not be 0");
@@ -184,7 +193,7 @@ fs:
   allow_paths: ["{td}/apps/**", "{td}/data/**"]
   allow_datasets: ["tank/apps", "tank/data"]
   block_datasets: ["tank/data/blocked"]
-"#
+{extra}"#
         );
         let policy = parse_policy(&yaml).expect("fixture policy is valid");
         let roots = match Roots::open(&policy) {
@@ -600,7 +609,10 @@ fn resolve_path_matches_the_device_in_mountinfo() {
 #[test]
 fn snapshot_composes_the_name_and_respects_policy() {
     let name = format!("tank/data@pre-file.write-{TS}");
-    let Some(fx) = Fx::new(vec![ok(&format!("snapshot -- {name}"), "")]) else {
+    let Some(fx) = Fx::new(vec![ok(
+        &format!("snapshot -o dredge:ttl=14d -- {name}"),
+        "",
+    )]) else {
         return;
     };
     let r = fx.call(
@@ -608,7 +620,16 @@ fn snapshot_composes_the_name_and_respects_policy() {
         json!({"dataset": "tank/data", "slug": "file.write"}),
     );
     assert_eq!(result(&r)["snapshot"], name);
-    assert_eq!(fx.argvs(), [vec!["snapshot", "--", name.as_str()]]);
+    assert_eq!(
+        fx.argvs(),
+        [vec![
+            "snapshot",
+            "-o",
+            "dredge:ttl=14d",
+            "--",
+            name.as_str()
+        ]]
+    );
 
     for (dataset, rule) in [
         ("tank/data/blocked", "block_datasets"),
@@ -628,9 +649,43 @@ fn snapshot_composes_the_name_and_respects_policy() {
 }
 
 #[test]
+fn snapshot_stamps_the_policys_ttl_never_a_callers() {
+    let name = format!("tank/data@pre-x-{TS}");
+    let Some(fx) = Fx::with_policy(
+        vec![ok(&format!("snapshot -o dredge:ttl=36h -- {name}"), "")],
+        "snapshots:\n  pre_ttl: 36h\n",
+    ) else {
+        return;
+    };
+    let r = fx.call("zfs.snapshot", json!({"dataset": "tank/data", "slug": "x"}));
+    assert_eq!(result(&r)["snapshot"], name);
+    assert_eq!(
+        fx.argvs(),
+        [vec![
+            "snapshot",
+            "-o",
+            "dredge:ttl=36h",
+            "--",
+            name.as_str()
+        ]]
+    );
+    // The request has no TTL field: an unknown param is refused before
+    // anything runs.
+    let r = fx.call(
+        "zfs.snapshot",
+        json!({"dataset": "tank/data", "slug": "x", "ttl": "1s"}),
+    );
+    assert_eq!(kind(&r), "schema", "{r}");
+    assert_eq!(fx.argvs().len(), 1);
+}
+
+#[test]
 fn snapshot_in_a_session_holding_the_dataset_sh_reuses_it() {
     let name = format!("tank/data@pre-x-{TS}");
-    let Some(fx) = Fx::new(vec![ok(&format!("snapshot -- {name}"), "")]) else {
+    let Some(fx) = Fx::new(vec![ok(
+        &format!("snapshot -o dredge:ttl=14d -- {name}"),
+        "",
+    )]) else {
         return;
     };
     let mut c = fx.conn();
@@ -645,7 +700,7 @@ fn snapshot_in_a_session_holding_the_dataset_sh_reuses_it() {
 fn snapshot_with_a_hold_holds_the_new_snapshot() {
     let name = format!("tank/data@pre-x-{TS}");
     let Some(fx) = Fx::new(vec![
-        ok(&format!("snapshot -- {name}"), ""),
+        ok(&format!("snapshot -o dredge:ttl=14d -- {name}"), ""),
         ok(&format!("hold -- keep {name}"), ""),
     ]) else {
         return;
@@ -658,7 +713,7 @@ fn snapshot_with_a_hold_holds_the_new_snapshot() {
     assert_eq!(
         fx.argvs(),
         [
-            vec!["snapshot", "--", name.as_str()],
+            vec!["snapshot", "-o", "dredge:ttl=14d", "--", name.as_str()],
             vec!["hold", "--", "keep", name.as_str()],
         ]
     );
@@ -675,7 +730,7 @@ fn snapshot_with_a_hold_holds_the_new_snapshot() {
 fn snapshot_whose_hold_fails_says_the_snapshot_is_unheld() {
     let name = format!("tank/data@pre-x-{TS}");
     let Some(fx) = Fx::new(vec![
-        ok(&format!("snapshot -- {name}"), ""),
+        ok(&format!("snapshot -o dredge:ttl=14d -- {name}"), ""),
         fail(&format!("hold -- keep {name}"), "cannot hold: out of space"),
     ]) else {
         return;

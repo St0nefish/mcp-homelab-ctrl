@@ -2553,8 +2553,8 @@ Create a ZFS dataset (`zfs create`, never `-p`: the parent must exist).
 - A property outside that set (`mountpoint`, `canmount`,
   `readonly`, `encryption`, …) is `invalid_input`. A user property in the
   reserved `dredge:` namespace is `denied` with `rule: reserved_property`
-  (`fs-dredge` reaps `pre-` snapshots by `dredge:ttl`; the operator sets it
-  with `zfs` directly). A mountpoint that already exists must be an empty
+  (`fs-dredge` reaps `pre-` snapshots by `dredge:ttl`; the operator sets a
+  dataset's with `zfs` directly). A mountpoint that already exists must be an empty
   directory, otherwise `helper` with `kind: conflict`, `data.reason:
   mountpoint_not_empty` and `data.path`; the check runs under the lock of the
   project the mountpoint lies in, if any. If a step after the create
@@ -2699,7 +2699,9 @@ Take a snapshot of one dataset (`zfs snapshot`, never `-r`). The node-helper
 op `zfs.snapshot` names it `pre-<slug>-<UTC YYYYmmddTHHMMSS>`: only the `pre-`
 form can be made, so every snapshot this tool takes is a target for
 `homelab_dataset_rollback`, removable with `homelab_snapshot_destroy`, and
-reaped per the dataset's `dredge:ttl` by `fs-dredge`. Not destructive.
+created with its own `dredge:ttl` user property (the node policy's
+`snapshots.pre_ttl`, default `14d`; no argument sets it), after which
+`fs-dredge` reaps it. A held snapshot is not reaped. Not destructive.
 
 It also places user holds (`zfs hold`, never `-r`). A held snapshot cannot be
 destroyed — not by `homelab_snapshot_destroy`, a rollback past it, a dataset
