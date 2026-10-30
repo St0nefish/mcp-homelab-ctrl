@@ -48,3 +48,17 @@ bind:
     - host-metrics
   write_proxies:
     - bindclass/optedin
+
+compose:
+  grants:
+    capdeny/granted:
+      cap_add: [NET_ADMIN]
+      group_add: [video]
+    capdeny/wrongcap:
+      cap_add: [NET_ADMIN]
+    capdeny/pinned:
+      image: alpine:3.21
+      host_network: true
+    capok/app:
+      image: alpine:3.21
+      cap_add: [NET_ADMIN]

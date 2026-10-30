@@ -187,6 +187,12 @@ fn compose_file_bytes(
 }
 
 fn run(rt: &Runtime, ctx: &mut CallContext<'_>, p: &RunParams) -> Result<ExitResult, HelperError> {
+    if p.services.is_none() && p.verb.requires_services() {
+        return Err(HelperError::schema(
+            "services",
+            "kill signals named services only; services must be given",
+        ));
+    }
     if let Some(s) = &p.services {
         if !p.verb.takes_services() {
             return Err(HelperError::schema(

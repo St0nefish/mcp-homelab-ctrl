@@ -103,6 +103,9 @@ pub enum ContainerAction {
     Started,
     Stopped,
     Removed,
+    /// Sent a signal by `kill`. Whether it still runs (a signal it handles,
+    /// `STOP`, `CONT`) is the outcome's `state`.
+    Killed,
     /// Already running; compose left it alone.
     Unchanged,
     Unknown,

@@ -247,6 +247,7 @@ pub const TOOL_OPS: &[ToolOps] = &[
                 "compose.restart",
                 "compose.pull",
                 "compose.rebuild",
+                "compose.kill",
             ],
             Project,
             true,
@@ -710,6 +711,7 @@ mod tests {
             "compose.restart",
             "compose.pull",
             "compose.rebuild",
+            "compose.kill",
         ] {
             assert!(container_scopable(op), "{op}");
             assert_eq!(for_op(op).unwrap().tool, "homelab_compose", "{op}");

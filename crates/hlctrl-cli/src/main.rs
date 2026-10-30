@@ -344,7 +344,7 @@ enum Cmd {
         subcommand: ChangelogCmd,
     },
 
-    /// Run compose operations (up/down/pull/start/restart/stop/rebuild/rm/rmi/check)
+    /// Run compose operations (up/down/pull/start/restart/stop/rebuild/rm/rmi/kill/check)
     /// against one or more projects.
     Compose {
         /// Operation to run.
@@ -400,10 +400,16 @@ enum Cmd {
 
         /// Limit `up`, `pull`, `start`, `restart`, `stop`, `rebuild` and `rm` to these
         /// services of the project <SERVICE> resolves to (comma-separated or
-        /// repeated; default every service). Each is resolved against the
-        /// project's own compose config on the node.
+        /// repeated; default every service; `kill` requires at least one).
+        /// Each is resolved against the project's own compose config on the
+        /// node.
         #[arg(long, value_delimiter = ',')]
         services: Vec<String>,
+
+        /// `kill` only: the signal to send, one of KILL, TERM, HUP, INT, USR1,
+        /// USR2, STOP, CONT [default: KILL]. Refused for any other operation.
+        #[arg(long, value_parser = compose_ops::parse_signal)]
+        signal: Option<hlctrl_core::priv_client::proto::docker_ops::Signal>,
 
         /// Why; recorded in the changelog for every project the operation
         /// succeeded on (one entry per successful project, naming its node).
@@ -1044,9 +1050,11 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
             json,
             registry,
             services,
+            signal,
             reason,
             no_changelog,
         } => {
+            let signal = hlctrl_compose::model::signal_for(op_name(op), signal)?;
             let selection = TargetSelection::validate(service, node, all_nodes, include, exclude)
                 .and_then(|s| s.with_services(op, services))
                 .context("invalid target selection")?;
@@ -1061,6 +1069,7 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
                 &inv,
                 &cfg,
                 op,
+                signal,
                 selection,
                 concurrency,
                 node_concurrency,
@@ -1182,6 +1191,7 @@ async fn run_compose_cmd(
     inv: &Inventory,
     cfg: &Config,
     op: ComposeOp,
+    signal: Option<hlctrl_core::priv_client::proto::docker_ops::Signal>,
     selection: TargetSelection,
     concurrency: usize,
     node_concurrency: usize,
@@ -1239,7 +1249,8 @@ async fn run_compose_cmd(
     // ------------------------------------------------------------------
     // Step 4: Run the scheduler + consume events
     // ------------------------------------------------------------------
-    let cmd = op_to_cmd(op).expect("check op handled above; remaining ops map to ComposeCmd");
+    let cmd =
+        op_to_cmd(op, signal).expect("check op handled above; remaining ops map to ComposeCmd");
 
     let project_keys: Vec<String> = targets.iter().map(|t| t.key.clone()).collect();
     let op_label = format!("{op:?}").to_lowercase();
@@ -3391,6 +3402,72 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    /// #229: `compose kill` takes `--signal` by its plain name only; a kill
+    /// without services, or a signal on another operation, is refused by the
+    /// shared rules before anything is resolved.
+    #[test]
+    fn compose_kill_parses_its_signal_and_refuses_what_the_tool_refuses() {
+        use hlctrl_core::priv_client::proto::docker_ops::Signal;
+        let cli = Cli::try_parse_from([
+            "hlctrl",
+            "compose",
+            "kill",
+            "myapp",
+            "--services",
+            "worker",
+            "--signal",
+            "TERM",
+            "--reason",
+            "crash test",
+        ])
+        .expect("parses");
+        match cli.command {
+            Cmd::Compose {
+                op,
+                signal,
+                services,
+                ..
+            } => {
+                assert_eq!(op, ComposeOp::Kill);
+                assert_eq!(signal, Some(Signal::Term));
+                assert_eq!(services, ["worker"]);
+                assert_eq!(
+                    hlctrl_compose::model::signal_for(op_name(op), signal).unwrap(),
+                    Some(Signal::Term)
+                );
+            }
+            other => panic!("expected Compose, got {other:?}"),
+        }
+        for bad in ["SIGTERM", "term", "9", "SEGV"] {
+            assert!(
+                Cli::try_parse_from([
+                    "hlctrl",
+                    "compose",
+                    "kill",
+                    "myapp",
+                    "--services",
+                    "w",
+                    "--signal",
+                    bad
+                ])
+                .is_err(),
+                "{bad}"
+            );
+        }
+        // Default KILL; a signal on another operation is invalid input.
+        assert_eq!(
+            hlctrl_compose::model::signal_for(op_name(ComposeOp::Kill), None).unwrap(),
+            Some(Signal::Kill)
+        );
+        assert!(
+            hlctrl_compose::model::signal_for(op_name(ComposeOp::Stop), Some(Signal::Kill))
+                .is_err()
+        );
+        let sel =
+            TargetSelection::validate(Some("myapp".into()), None, false, vec![], vec![]).unwrap();
+        assert!(sel.with_services(ComposeOp::Kill, vec![]).is_err());
     }
 
     #[test]

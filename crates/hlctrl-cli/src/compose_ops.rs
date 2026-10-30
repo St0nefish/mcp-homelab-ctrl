@@ -21,10 +21,11 @@ use futures::future::join_all;
 use hlctrl_compose::discovery::{discover_on_node, fetch_compose_yaml};
 use hlctrl_compose::event::RunEvent;
 use hlctrl_compose::filter::filter_targets;
-use hlctrl_compose::model::{ComposeCmd, ComposeTarget};
+use hlctrl_compose::model::{ComposeCmd, ComposeTarget, DEFAULT_KILL_SIGNAL};
 use hlctrl_core::config::Config;
 use hlctrl_core::discovery;
 use hlctrl_core::inventory::Inventory;
+use hlctrl_core::priv_client::proto::docker_ops::Signal;
 use hlctrl_core::ssh::SshRunner;
 
 // ---------------------------------------------------------------------------
@@ -43,14 +44,32 @@ pub enum ComposeOp {
     Rebuild,
     Rm,
     Rmi,
+    /// Send `--signal` (default KILL) to the `--services` named; nothing is
+    /// removed.
+    Kill,
     /// Staleness / image freshness check (does NOT use the scheduler).
     Check,
 }
 
-/// Map a `ComposeOp` to the engine's `ComposeCmd`.
+/// `--signal`: one of the helper's closed set, by its plain name (`KILL`).
+///
+/// # Errors
+///
+/// Any other spelling (`SIGKILL`, `kill`, `9`).
+pub fn parse_signal(s: &str) -> std::result::Result<Signal, String> {
+    Signal::parse(s).ok_or_else(|| {
+        let names: Vec<&str> = Signal::ALL.iter().map(|g| g.as_str()).collect();
+        format!("not a signal kill can send; one of {}", names.join(", "))
+    })
+}
+
+/// Map a `ComposeOp` to the engine's `ComposeCmd`; `signal` is a kill's,
+/// already resolved by [`hlctrl_compose::model::signal_for`] (absent: the
+/// default).
 /// Returns `None` for `Check` (it has its own path).
-pub fn op_to_cmd(op: ComposeOp) -> Option<ComposeCmd> {
+pub fn op_to_cmd(op: ComposeOp, signal: Option<Signal>) -> Option<ComposeCmd> {
     match op {
+        ComposeOp::Kill => Some(ComposeCmd::Kill(signal.unwrap_or(DEFAULT_KILL_SIGNAL))),
         ComposeOp::Up => Some(ComposeCmd::Up),
         ComposeOp::Down => Some(ComposeCmd::Down),
         ComposeOp::Pull => Some(ComposeCmd::Pull),
@@ -78,6 +97,7 @@ pub fn op_name(op: ComposeOp) -> &'static str {
         ComposeOp::Rebuild => "rebuild",
         ComposeOp::Rm => "rm",
         ComposeOp::Rmi => "rmi",
+        ComposeOp::Kill => "kill",
         ComposeOp::Check => "check",
     }
 }
@@ -167,8 +187,11 @@ impl TargetSelection {
     ///
     /// For services without a `<SERVICE>` selector (a node or all nodes is a
     /// set of projects, not one), or for an op that acts on a whole project
-    /// (`down`, `rmi`) or on images (`check`).
+    /// (`down`, `rmi`) or on images (`check`); and for a `kill` naming none.
     pub fn with_services(mut self, op: ComposeOp, services: Vec<String>) -> Result<Self> {
+        if let Some(cmd) = op_to_cmd(op, None) {
+            hlctrl_compose::model::require_services(cmd, &services)?;
+        }
         if services.is_empty() {
             return Ok(self);
         }
@@ -546,52 +569,75 @@ pub mod tests {
 
     #[test]
     fn test_op_to_cmd_up() {
-        assert_eq!(op_to_cmd(ComposeOp::Up), Some(ComposeCmd::Up));
+        assert_eq!(op_to_cmd(ComposeOp::Up, None), Some(ComposeCmd::Up));
     }
 
     #[test]
     fn test_op_to_cmd_down() {
-        assert_eq!(op_to_cmd(ComposeOp::Down), Some(ComposeCmd::Down));
+        assert_eq!(op_to_cmd(ComposeOp::Down, None), Some(ComposeCmd::Down));
     }
 
     #[test]
     fn test_op_to_cmd_pull() {
-        assert_eq!(op_to_cmd(ComposeOp::Pull), Some(ComposeCmd::Pull));
+        assert_eq!(op_to_cmd(ComposeOp::Pull, None), Some(ComposeCmd::Pull));
     }
 
     #[test]
     fn test_op_to_cmd_start() {
-        assert_eq!(op_to_cmd(ComposeOp::Start), Some(ComposeCmd::Start));
+        assert_eq!(op_to_cmd(ComposeOp::Start, None), Some(ComposeCmd::Start));
     }
 
     #[test]
     fn test_op_to_cmd_restart() {
-        assert_eq!(op_to_cmd(ComposeOp::Restart), Some(ComposeCmd::Restart));
+        assert_eq!(
+            op_to_cmd(ComposeOp::Restart, None),
+            Some(ComposeCmd::Restart)
+        );
     }
 
     #[test]
     fn test_op_to_cmd_stop() {
-        assert_eq!(op_to_cmd(ComposeOp::Stop), Some(ComposeCmd::Stop));
+        assert_eq!(op_to_cmd(ComposeOp::Stop, None), Some(ComposeCmd::Stop));
     }
 
     #[test]
     fn test_op_to_cmd_rebuild() {
-        assert_eq!(op_to_cmd(ComposeOp::Rebuild), Some(ComposeCmd::Rebuild));
+        assert_eq!(
+            op_to_cmd(ComposeOp::Rebuild, None),
+            Some(ComposeCmd::Rebuild)
+        );
     }
 
     #[test]
     fn test_op_to_cmd_rm() {
-        assert_eq!(op_to_cmd(ComposeOp::Rm), Some(ComposeCmd::Rm));
+        assert_eq!(op_to_cmd(ComposeOp::Rm, None), Some(ComposeCmd::Rm));
     }
 
     #[test]
     fn test_op_to_cmd_rmi() {
-        assert_eq!(op_to_cmd(ComposeOp::Rmi), Some(ComposeCmd::Rmi));
+        assert_eq!(op_to_cmd(ComposeOp::Rmi, None), Some(ComposeCmd::Rmi));
     }
 
     #[test]
     fn test_op_to_cmd_check_is_none() {
-        assert_eq!(op_to_cmd(ComposeOp::Check), None);
+        assert_eq!(op_to_cmd(ComposeOp::Check, None), None);
+    }
+
+    #[test]
+    fn test_op_to_cmd_kill_carries_its_signal_or_the_default() {
+        assert_eq!(
+            op_to_cmd(ComposeOp::Kill, Some(Signal::Hup)),
+            Some(ComposeCmd::Kill(Signal::Hup))
+        );
+        assert_eq!(
+            op_to_cmd(ComposeOp::Kill, None),
+            Some(ComposeCmd::Kill(Signal::Kill))
+        );
+        assert_eq!(op_name(ComposeOp::Kill), "kill");
+        assert_eq!(parse_signal("USR2"), Ok(Signal::Usr2));
+        for bad in ["SIGUSR2", "usr2", "12", ""] {
+            assert!(parse_signal(bad).is_err(), "{bad:?}");
+        }
     }
 
     // -----------------------------------------------------------------------

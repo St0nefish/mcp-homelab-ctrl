@@ -1362,26 +1362,29 @@ impl HomelabServer {
     /// Run the authorized op on the authorized project, on exactly the
     /// services it was authorized for (none: the whole project): the
     /// project's one result, keyed as the scheduler keys it, with the node
-    /// it ran on.
+    /// it ran on. `signal` is the signal of a `compose.kill` and `None` for
+    /// every other op; any other pairing is refused.
     pub(crate) async fn compose_run(
         &self,
         inv: &Inventory,
         auth: &Authorized<Compose>,
+        signal: Option<hlctrl_core::priv_client::proto::docker_ops::Signal>,
     ) -> Result<ComposeRun, HlError> {
         use hlctrl_compose::model::ComposeCmd;
-        let cmd = match auth.op() {
-            "compose.up" => ComposeCmd::Up,
-            "compose.start" => ComposeCmd::Start,
-            "compose.stop" => ComposeCmd::Stop,
-            "compose.restart" => ComposeCmd::Restart,
-            "compose.down" => ComposeCmd::Down,
-            "compose.pull" => ComposeCmd::Pull,
-            "compose.rebuild" => ComposeCmd::Rebuild,
-            "compose.rm" => ComposeCmd::Rm,
-            "compose.rmi" => ComposeCmd::Rmi,
-            other => {
+        let cmd = match (auth.op(), signal) {
+            ("compose.up", None) => ComposeCmd::Up,
+            ("compose.start", None) => ComposeCmd::Start,
+            ("compose.stop", None) => ComposeCmd::Stop,
+            ("compose.restart", None) => ComposeCmd::Restart,
+            ("compose.down", None) => ComposeCmd::Down,
+            ("compose.pull", None) => ComposeCmd::Pull,
+            ("compose.rebuild", None) => ComposeCmd::Rebuild,
+            ("compose.rm", None) => ComposeCmd::Rm,
+            ("compose.rmi", None) => ComposeCmd::Rmi,
+            ("compose.kill", Some(s)) => ComposeCmd::Kill(s),
+            (other, _) => {
                 return Err(HlError::denied(format!(
-                    "internal: an authorization for {other} cannot run a compose operation"
+                    "internal: an authorization for {other} cannot run this compose operation"
                 )));
             }
         };

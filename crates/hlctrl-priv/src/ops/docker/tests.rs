@@ -1764,6 +1764,67 @@ fn run_per_service_verbs() {
     assert_eq!(err_kind(&r), "schema");
 }
 
+/// #229: `kill` sends one signal of the closed set to named services, with
+/// static words only; it needs services, and nothing outside the set is a
+/// verb.
+#[test]
+fn run_kill_signals_named_services_only() {
+    let Some(fx) = Fx::new(true) else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    fx.set_config(
+        json!({"name": "web", "services": {"web": {"image": "nginx"}, "db": {"image": "pg"}}})
+            .to_string(),
+    );
+    for (signal, word) in [
+        ("KILL", "SIGKILL"),
+        ("TERM", "SIGTERM"),
+        ("USR1", "SIGUSR1"),
+    ] {
+        let r = fx.call(
+            "compose.run",
+            json!({"project": "web", "verb": {"kill": signal}, "services": ["db", "web"]}),
+        );
+        assert_eq!(ok(&r)["exit_code"], 0, "{signal}: {r}");
+        let mut want = compose_prefix(&["compose.yml"]);
+        want.extend(strs(&["kill", "-s", word, "--", "db", "web"]));
+        assert_eq!(fx.last().argv, want, "{signal}");
+    }
+    fx.clear_log();
+    // A whole-project kill is refused before anything runs.
+    let r = fx.call(
+        "compose.run",
+        json!({"project": "web", "verb": {"kill": "KILL"}}),
+    );
+    assert_eq!(err_kind(&r), "schema", "{r}");
+    // A service the project does not have.
+    let r = fx.call(
+        "compose.run",
+        json!({"project": "web", "verb": {"kill": "KILL"}, "services": ["nope"]}),
+    );
+    assert_eq!(err_kind(&r), "not_found", "{r}");
+    // No other spelling of a signal, and no bare `kill`.
+    for verb in [
+        json!({"kill": "SIGKILL"}),
+        json!({"kill": "kill"}),
+        json!({"kill": 9}),
+        json!({"kill": "KILL; rm"}),
+        json!("kill"),
+    ] {
+        let r = fx.call(
+            "compose.run",
+            json!({"project": "web", "verb": verb, "services": ["web"]}),
+        );
+        assert_eq!(err_kind(&r), "schema", "{verb}: {r}");
+    }
+    assert!(
+        !fx.runs()
+            .iter()
+            .any(|r| r.argv.contains(&"kill".to_string()))
+    );
+}
+
 /// #257: a service gated by a profile is addressable by name; the run enables
 /// exactly the profiles the named services need, and a whole-project run
 /// enables none.
@@ -1890,9 +1951,10 @@ fn a_profiled_run_enables_the_profiles_its_dependencies_need() {
         json!({"name": "web", "services": {
             // An ungated service whose dependency is gated: compose's
             // default (`COMPOSE_PROFILES=debug`) enabled it. Compose renders
-            // an implicit dependency (`network_mode: service:dbg`) the same
-            // way, `required: true`.
-            "web": {"image": "nginx", "network_mode": "service:dbg",
+            // an implicit dependency (`network_mode: service:dbg`, which the
+            // content check refuses without a grant) the same way,
+            // `required: true`.
+            "web": {"image": "nginx",
                     "depends_on": {"dbg": {"condition": "service_started", "required": true}}},
             "dbg": {"image": "x", "profiles": ["debug"]},
             // A `required: false` dependency compose accepts disabled: it

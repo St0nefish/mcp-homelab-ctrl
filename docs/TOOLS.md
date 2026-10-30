@@ -415,7 +415,9 @@ and disagree resolve to `required`.
     `symlink`, `not_regular_file`, `interpolated`, `secrets_interpolation`,
     `outside_project`, `container_ref`, `not_allowed`,
     `socket_proxy_write_not_allowed`, `read_only_required:<class>`,
-    `invalid_path`) and the `denied` rules `secret_dir`, `secret_name`,
+    `invalid_path`, and the compose capability refusals
+    `capability:<privileged|cap_add|host_network|host_namespace|unconfined|device_cgroup_rules|gpu|group_add|image_mismatch>`,
+    whose violations have `kind` `capability`) and the `denied` rules `secret_dir`, `secret_name`,
     `snapshot_dir`, `symlink`, `validated_name`, `redacted`,
     `docker_system`, `run_secrets`, `block_paths` and `allow_paths`. *CLI:*
     `-o json` prints the same body; the human rendering prints `hints_note`
@@ -1545,7 +1547,7 @@ behave, and what each refusal means. The text is
   configuration.
 - **Args:** `section` (string, optional) — one section's slug, matched
   exactly but ignoring ASCII case: `principles`, `layout`, `bind-mounts`,
-  `secrets`, `env-and-interpolation`, `editing-files`, `compose-operations`,
+  `capabilities`, `secrets`, `env-and-interpolation`, `editing-files`, `compose-operations`,
   `discovery`, `refusals`, `limits`. Omit it for the whole document.
 - **Returns:**
 
@@ -2024,7 +2026,13 @@ helper locates the project's compose files and runs `docker compose`).
 
 - **Args:**
   - `operation` (enum, required) — `up | start | stop | restart | pull |
-    rebuild`. `pull` runs `docker compose pull` (images only; no container is
+    rebuild | kill`. `kill` runs `docker compose kill -s SIG<signal>` on the
+    named `services`, which it requires (`invalid_input` without them, before
+    anything is resolved): it signals their containers and removes nothing,
+    with no dependency order and no `--remove-orphans`; it takes the project
+    lock like every verb, and each container's state afterwards is reported
+    (`action: killed`; `state` says whether it still runs, e.g. after `HUP`,
+    `STOP` or a handled `TERM`). `pull` runs `docker compose pull` (images only; no container is
     recreated) and acts on exactly the named `services`, or every service when
     none is named. `rebuild` runs `docker compose up -d --build`: it rebuilds
     the images of services with a `build` section (layer cache in use, base
@@ -2056,8 +2064,12 @@ helper locates the project's compose files and runs `docker compose`).
     project's containers rather than the project must name its services
     here (§Grant principals, *Compose: a project or its services*); for it a
     service with no container is `forbidden_by_grant`.
+  - `signal` (enum, optional, `kill` only) — `KILL | TERM | HUP | INT | USR1 |
+    USR2 | STOP | CONT`, default `KILL`. No number, `SIG` prefix or other name
+    is accepted. Given with any other operation it is `invalid_input`. The
+    response echoes it for a kill.
   - `reason` (string, optional unless `require_reason` is set for the op —
-    `up` requires one by default; `pull` and `rebuild` do not) — when present
+    `up` requires one by default; `pull`, `rebuild` and `kill` do not) — when present
     and non-blank, auto-writes a changelog entry (below), whatever the
     operation.
   - `changelog` (bool, optional, default `true`) — `false` writes no entry for
@@ -2110,7 +2122,7 @@ helper locates the project's compose files and runs `docker compose`).
   appear unless compose reported on it.
 
   - `action` is `created`, `recreated`, `restarted`, `started`, `stopped`,
-    `removed`, `unchanged` (already running; compose left it alone) or
+    `removed`, `killed` (sent a signal by `kill`), `unchanged` (already running; compose left it alone) or
     `unknown`. It is derived from the *set* of progress records compose
     emitted for the container (`hlctrl_compose::outcome::action_of`), not the
     last one: a recreate and a plain start both end in `Started`. After
@@ -3309,6 +3321,9 @@ reference with the same `HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN[_FILE]` and
 fails `secret_backend_unavailable` before touching a node; neither the
 reference nor the value is printed or recorded. `hlctrl compose <op> <service> --services a,b` limits the
 operation to those services, as `homelab_compose`'s `services`.
+`hlctrl compose kill <service> --services a,b [--signal SIG]` is
+`homelab_compose`'s `kill`: the same signal names and default, `--services`
+required, and `--signal` refused for any other operation.
 `hlctrl compose <op> ... --reason R` writes one entry per project the
 operation succeeded on (tags `docker` and the operation, node of that project,
 summary `R`, as `homelab_compose` does), after the run and in every output
@@ -3331,7 +3346,7 @@ operation-key table of §Routes and principals. Defaults:
 | `compose.up` | yes (structural → changelog-worthy) |
 | `compose.down` | yes |
 | `compose.restart` / `.start` / `.stop` | no |
-| `compose.pull`, `compose.rebuild`, `compose.rm`, `compose.rmi` | no |
+| `compose.pull`, `compose.rebuild`, `compose.kill`, `compose.rm`, `compose.rmi` | no |
 | `changelog.add` | no |
 | `file.edit` | no |
 | `file.write` | no |
@@ -3745,7 +3760,7 @@ authorization (`crates/hlctrl-mcp/src/authz.rs`):
   exception: only the container the name resolves to, and the candidates of
   an ambiguity, must be in scope (§`homelab_docker_exec`).
 - **Compose: a project or its services.** `homelab_compose`
-  (`up`/`start`/`stop`/`restart`/`pull`/`rebuild`) may be granted on a `project` rule or on
+  (`up`/`start`/`stop`/`restart`/`pull`/`rebuild`/`kill`) may be granted on a `project` rule or on
   `container` rules. A `project` rule (or a `node` rule) covering the
   resolved project allows the whole project and any of its `services`.
   Otherwise the call must name `services`, and the containers it would act
@@ -3873,7 +3888,7 @@ whose spec's `approval` map names the tool: `required` sets the flag,
 `not_required` removes it. A grant can be given `homelab_compose_remove` with
 no prompt, or `homelab_logs` with one, while the operator's list keeps the
 defaults. Overrides are per tool, not per operation (`homelab_compose` covers
-`up`, `start`, `stop`, `restart`, `pull` and `rebuild` alike), and are validated when the grant
+`up`, `start`, `stop`, `restart`, `pull`, `rebuild` and `kill` alike), and are validated when the grant
 is created (§Administration tools, `homelab_grant_create`). The flag is
 honoured by the client; whether a call is let through never depends on it.
 
@@ -4000,7 +4015,7 @@ registered tool has no entry or an entry names no tool.
 | `homelab_check` | `compose.check` | project | yes |
 | `homelab_logs` | `logs.read` | container | yes |
 | `homelab_inspect` | `container.inspect` | container | yes |
-| `homelab_compose` | `compose.up`, `compose.start`, `compose.stop`, `compose.restart`, `compose.pull`, `compose.rebuild` | project | yes |
+| `homelab_compose` | `compose.up`, `compose.start`, `compose.stop`, `compose.restart`, `compose.pull`, `compose.rebuild`, `compose.kill` | project | yes |
 | `homelab_compose_remove` | `compose.down`, `compose.rm`, `compose.rmi` | project | yes |
 | `homelab_file_read` | `file.read`, `file.list` | path | yes |
 | `homelab_file_write` | `file.write`, `dir.create` | path | yes |

@@ -139,6 +139,7 @@ use hlctrl_compose::{
     model::ComposeTarget as SchedulerTarget,
     scheduler::{Scheduler, SchedulerConfig},
 };
+use hlctrl_core::priv_client::proto::docker_ops::Signal;
 
 // ---------------------------------------------------------------------------
 // Output wrapper
@@ -1134,7 +1135,7 @@ struct ChangelogListParams {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct UsageParams {
     /// One section only, by slug (case-insensitive): principles, layout, bind-mounts,
-    /// secrets, env-and-interpolation, editing-files, compose-operations, discovery,
+    /// capabilities, secrets, env-and-interpolation, editing-files, compose-operations, discovery,
     /// refusals, limits. Omit for the whole document.
     #[serde(default)]
     section: Option<String>,
@@ -1521,6 +1522,7 @@ enum ComposeOperation {
     Rebuild,
     Rm,
     Rmi,
+    Kill,
 }
 
 /// The operations `homelab_compose` accepts — the non-destructive ones.
@@ -1533,6 +1535,8 @@ enum ComposeLifecycleOperation {
     Restart,
     Pull,
     Rebuild,
+    /// Send `signal` to the named `services`; nothing is removed.
+    Kill,
 }
 
 impl ComposeLifecycleOperation {
@@ -1544,6 +1548,37 @@ impl ComposeLifecycleOperation {
             Self::Restart => ComposeOperation::Restart,
             Self::Pull => ComposeOperation::Pull,
             Self::Rebuild => ComposeOperation::Rebuild,
+            Self::Kill => ComposeOperation::Kill,
+        }
+    }
+}
+
+/// The signal `homelab_compose` `kill` sends: the helper's closed set
+/// ([`Signal`]), by name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "UPPERCASE")]
+enum ComposeSignal {
+    Kill,
+    Term,
+    Hup,
+    Int,
+    Usr1,
+    Usr2,
+    Stop,
+    Cont,
+}
+
+impl ComposeSignal {
+    fn to_proto(self) -> Signal {
+        match self {
+            Self::Kill => Signal::Kill,
+            Self::Term => Signal::Term,
+            Self::Hup => Signal::Hup,
+            Self::Int => Signal::Int,
+            Self::Usr1 => Signal::Usr1,
+            Self::Usr2 => Signal::Usr2,
+            Self::Stop => Signal::Stop,
+            Self::Cont => Signal::Cont,
         }
     }
 }
@@ -1580,6 +1615,9 @@ struct ComposeParams {
     operation: ComposeOperation,
     /// Limit the operation to these services of the project; empty is all.
     services: Vec<String>,
+    /// The signal a `kill` sends (`hlctrl_compose::model::signal_for`
+    /// resolved it); `None` for every other operation.
+    signal: Option<Signal>,
     reason: Option<String>,
     /// Write the changelog entry (`changelog: false` suppresses it).
     changelog: bool,
@@ -1596,7 +1634,8 @@ struct ComposeLifecycleParams {
     /// Compose operation to run.
     operation: ComposeLifecycleOperation,
     /// Limit the operation to these services of the service's compose project
-    /// (optional; default every service of the project). Each is resolved
+    /// (optional; default every service of the project, except for `kill`,
+    /// which requires at least one). Each is resolved
     /// against the project's own compose config on the node, profiled
     /// services included; a name it does not have is `not_found`. Naming a
     /// service gated by `profiles:` enables its profiles for this run only.
@@ -1605,6 +1644,10 @@ struct ComposeLifecycleParams {
     /// name the services of its containers here.
     #[serde(default)]
     services: Vec<String>,
+    /// `kill` only: the signal to send, one of KILL, TERM, HUP, INT, USR1,
+    /// USR2, STOP, CONT (default KILL). Refused for any other operation.
+    #[serde(default)]
+    signal: Option<ComposeSignal>,
     /// Human-readable reason for the operation.  Required for `up`; for any
     /// operation, a reason is written as a changelog entry on success.
     #[serde(default)]
@@ -1663,6 +1706,7 @@ fn compose_op_key(op: &ComposeOperation) -> &'static str {
         ComposeOperation::Rebuild => "compose.rebuild",
         ComposeOperation::Rm => "compose.rm",
         ComposeOperation::Rmi => "compose.rmi",
+        ComposeOperation::Kill => "compose.kill",
     }
 }
 
@@ -1682,6 +1726,7 @@ fn op_str(op: &ComposeOperation) -> &'static str {
         ComposeOperation::Rebuild => "rebuild",
         ComposeOperation::Rm => "rm",
         ComposeOperation::Rmi => "rmi",
+        ComposeOperation::Kill => "kill",
     }
 }
 
@@ -3572,11 +3617,15 @@ impl HomelabServer {
 
     #[tool(
         name = "homelab_compose",
-        description = "Run a docker compose operation (up/start/stop/restart/pull/rebuild) on a \
-                       service's compose project, or only on the named `services` of it. \
+        description = "Run a docker compose operation (up/start/stop/restart/pull/rebuild/kill) \
+                       on a service's compose project, or only on the named `services` of it. \
                        `pull` pulls images without recreating containers; `rebuild` is \
                        `up -d --build` (rebuilds images from the project's build contexts, \
-                       with the layer cache, and recreates changed containers). `up` \
+                       with the layer cache, and recreates changed containers). `kill` sends \
+                       `signal` (KILL, TERM, HUP, INT, USR1, USR2, STOP or CONT; default \
+                       KILL) to the named `services`, which it requires; nothing is removed, \
+                       and each container's state afterwards is reported; `signal` is \
+                       refused for any other operation. `up` \
                        requires a reason; a reason given for any operation is auto-logged as \
                        a changelog entry on success. To bring a service down or remove its \
                        containers or images, use homelab_compose_remove. Sends MCP progress \
@@ -3588,11 +3637,20 @@ impl HomelabServer {
         &self,
         Parameters(p): Parameters<ComposeLifecycleParams>,
     ) -> Json<ToolOutput> {
+        let operation = p.operation.as_operation();
+        let signal = match hlctrl_compose::model::signal_for(
+            op_str(&operation),
+            p.signal.map(ComposeSignal::to_proto),
+        ) {
+            Ok(s) => s,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
         self.run_compose(ComposeParams {
             service: p.service,
             node: p.node,
-            operation: p.operation.as_operation(),
+            operation,
             services: p.services,
+            signal,
             reason: p.reason,
             changelog: p.changelog,
         })
@@ -3631,6 +3689,7 @@ impl HomelabServer {
             node: p.node,
             operation: p.operation.as_operation(),
             services: p.services,
+            signal: None,
             reason: p.reason,
             changelog: p.changelog,
         })
@@ -3659,6 +3718,15 @@ impl HomelabServer {
                     op_str(&p.operation)
                 ),
             }));
+        }
+        // `kill` signals named services only, never a whole project.
+        if let Some(s) = p.signal
+            && let Err(e) = hlctrl_compose::model::require_services(
+                hlctrl_compose::model::ComposeCmd::Kill(s),
+                &p.services,
+            )
+        {
+            return Json(ToolOutput::err(&e));
         }
 
         // ---- Step 1: the services, as the helper's own newtype ----
@@ -3710,7 +3778,7 @@ impl HomelabServer {
         };
 
         // ---- Step 4: run the compose operation ----
-        let run = match self.compose_run(&inv, &auth).await {
+        let run = match self.compose_run(&inv, &auth, p.signal).await {
             Ok(r) => r,
             Err(e) => return Json(ToolOutput::err(&e)),
         };
@@ -3825,6 +3893,9 @@ impl HomelabServer {
             build_compose_success(op_str, &p.service, &target_node, &result, changelog_result);
         if !p.services.is_empty() {
             body["services"] = json!(p.services);
+        }
+        if let Some(s) = p.signal {
+            body["signal"] = json!(s);
         }
         Json(ToolOutput::ok(body))
     }
@@ -7602,6 +7673,7 @@ mod tests {
 
         let Json(out) = server
             .homelab_compose(Parameters(ComposeLifecycleParams {
+                signal: None,
                 changelog: true,
                 service: "web".to_string(),
                 node: None,
@@ -7643,6 +7715,7 @@ mod tests {
         let server = test_server(dir.path(), Arc::new(h));
         let Json(out) = server
             .homelab_compose(Parameters(ComposeLifecycleParams {
+                signal: None,
                 changelog: true,
                 service: "web".to_string(),
                 node: None,
@@ -7659,6 +7732,76 @@ mod tests {
             "got: {}",
             out.0
         );
+    }
+
+    /// #229: `kill` sends its signal (KILL when none is named) to the named
+    /// services only; it needs services, and `signal` is refused for any
+    /// other operation, both before anything is discovered or run.
+    #[tokio::test]
+    async fn homelab_compose_kill_signals_named_services_only() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_inventory(
+            dir.path(),
+            &format!("nodes:\n{}", zfs_node_yaml("nodeA", "nodea-host")),
+        );
+        let h = compose_helper(vec![compose_row("myapp", "web")]);
+        let server = test_server(dir.path(), Arc::new(h.clone()));
+        let call = |services: &[&str], signal: Option<ComposeSignal>, op| {
+            Parameters(ComposeLifecycleParams {
+                signal,
+                changelog: true,
+                service: "web".to_string(),
+                node: None,
+                operation: op,
+                services: services.iter().map(|s| s.to_string()).collect(),
+                reason: None,
+            })
+        };
+        let Json(out) = server
+            .homelab_compose(call(&["web"], None, ComposeLifecycleOperation::Kill))
+            .await;
+        assert_eq!(out.0["ok"], true, "got: {}", out.0);
+        assert_eq!(out.0["operation"], "kill");
+        assert_eq!(out.0["signal"], "KILL");
+        let Json(out) = server
+            .homelab_compose(call(
+                &["web"],
+                Some(ComposeSignal::Usr1),
+                ComposeLifecycleOperation::Kill,
+            ))
+            .await;
+        assert_eq!(out.0["signal"], "USR1", "got: {}", out.0);
+        let runs = h.calls_of(Method::ComposeRun);
+        assert_eq!(
+            runs.iter().map(|r| r.params.clone()).collect::<Vec<_>>(),
+            [
+                json!({"project": "myapp", "verb": {"kill": "KILL"}, "services": ["web"]}),
+                json!({"project": "myapp", "verb": {"kill": "USR1"}, "services": ["web"]}),
+            ]
+        );
+
+        let Json(out) = server
+            .homelab_compose(call(&[], None, ComposeLifecycleOperation::Kill))
+            .await;
+        assert_eq!(out.0["error"], "invalid_input", "got: {}", out.0);
+        for op in [
+            ComposeLifecycleOperation::Stop,
+            ComposeLifecycleOperation::Restart,
+            ComposeLifecycleOperation::Up,
+        ] {
+            let Json(out) = server
+                .homelab_compose(call(&["web"], Some(ComposeSignal::Term), op))
+                .await;
+            assert_eq!(out.0["error"], "invalid_input", "{op:?}: {}", out.0);
+        }
+        assert_eq!(h.calls_of(Method::ComposeRun).len(), 2);
+        // The schema's signal set is exactly the helper's.
+        for s in Signal::ALL {
+            let parsed: ComposeSignal = serde_json::from_value(json!(s.as_str())).unwrap();
+            assert_eq!(parsed.to_proto(), *s);
+        }
+        assert!(serde_json::from_value::<ComposeSignal>(json!("SIGKILL")).is_err());
+        assert!(serde_json::from_value::<ComposeSignal>(json!(9)).is_err());
     }
 
     /// Every helper-call failure of `compose.run` reaches the agent with its
@@ -7721,6 +7864,7 @@ mod tests {
             let server = test_server(dir.path(), Arc::new(h));
             let Json(out) = server
                 .homelab_compose(Parameters(ComposeLifecycleParams {
+                    signal: None,
                     changelog: true,
                     service: "web".to_string(),
                     node: None,
@@ -7759,6 +7903,7 @@ mod tests {
         reason: Option<&str>,
     ) -> Parameters<ComposeLifecycleParams> {
         Parameters(ComposeLifecycleParams {
+            signal: None,
             changelog: true,
             service: "web".to_string(),
             node: None,
@@ -7987,6 +8132,7 @@ mod tests {
             );
             let Json(out) = server
                 .homelab_compose(Parameters(ComposeLifecycleParams {
+                    signal: None,
                     changelog: true,
                     service: "mcp".to_string(),
                     node: None,
@@ -8054,6 +8200,7 @@ mod tests {
         );
         let Json(out) = server
             .homelab_compose(Parameters(ComposeLifecycleParams {
+                signal: None,
                 changelog: true,
                 service: "mcp".to_string(),
                 node: None,
@@ -8078,6 +8225,7 @@ mod tests {
             self_target_server(dir.path(), &["nodeA"], vec![compose_row("myapp", "web")]);
         let Json(out) = server
             .homelab_compose(Parameters(ComposeLifecycleParams {
+                signal: None,
                 changelog: true,
                 service: "web".to_string(),
                 node: None,
@@ -8103,6 +8251,7 @@ mod tests {
         );
         let Json(out) = server
             .homelab_compose(Parameters(ComposeLifecycleParams {
+                signal: None,
                 changelog: true,
                 service: "app".to_string(),
                 node: None,
@@ -12164,6 +12313,7 @@ nodes:
             let server = test_server(dir.path(), Arc::new(h.clone()));
             let Json(out) = server
                 .homelab_compose(Parameters(ComposeLifecycleParams {
+                    signal: None,
                     changelog: true,
                     service: "web".into(),
                     node: None,
@@ -12197,6 +12347,7 @@ nodes:
             });
             let server = test_server(dir.path(), Arc::new(h.clone()));
             let call = |services: &[&str]| ComposeLifecycleParams {
+                signal: None,
                 changelog: true,
                 service: "web".into(),
                 node: None,
@@ -13077,6 +13228,7 @@ nodes:
 
         fn restart(service: &str) -> Parameters<ComposeLifecycleParams> {
             Parameters(ComposeLifecycleParams {
+                signal: None,
                 changelog: true,
                 service: service.to_string(),
                 node: None,
@@ -13936,6 +14088,7 @@ nodes:
             services: &[&str],
         ) -> Parameters<ComposeLifecycleParams> {
             Parameters(ComposeLifecycleParams {
+                signal: None,
                 changelog: true,
                 service: service.into(),
                 node: None,
@@ -14896,6 +15049,69 @@ nodes:
                 assert_eq!(out["error"], "forbidden_by_grant", "{services:?}: {out}");
             }
             assert_eq!(runs(&h).len(), 1);
+        }
+
+        /// #229: `compose.kill` is its own op. A project rule kills any named
+        /// service of its project; a container rule only its own service;
+        /// another op's rule, another project, or a whole-project kill
+        /// never; nothing runs for a refused call.
+        #[tokio::test]
+        async fn kill_is_granted_by_its_own_op_on_a_project_or_its_containers() {
+            use ComposeLifecycleOperation::Kill;
+            let (_d, server, h) = authelia();
+            let call = |spec: Value, services: &'static [&'static str]| {
+                let server = server.clone();
+                async move {
+                    let Json(out) = principal::scope(
+                        grant(spec),
+                        server.homelab_compose(Parameters(ComposeLifecycleParams {
+                            signal: Some(ComposeSignal::Term),
+                            changelog: true,
+                            service: "authelia".into(),
+                            node: None,
+                            operation: Kill,
+                            services: services.iter().map(|s| s.to_string()).collect(),
+                            reason: Some("test".into()),
+                        })),
+                    )
+                    .await;
+                    out.0
+                }
+            };
+            let out = call(project_rule(&["compose.kill"], "authelia"), &["redis"]).await;
+            assert_eq!(out["ok"], true, "{out}");
+            let out = call(
+                container_rule(&["compose.kill"], &["authelia"]),
+                &["authelia"],
+            )
+            .await;
+            assert_eq!(out["ok"], true, "{out}");
+            assert_eq!(
+                runs(&h),
+                [
+                    json!(["authelia", {"kill": "TERM"}, ["redis"]]),
+                    json!(["authelia", {"kill": "TERM"}, ["authelia"]]),
+                ]
+            );
+            for (spec, services) in [
+                (
+                    container_rule(&["compose.kill"], &["authelia"]),
+                    &["redis"][..],
+                ),
+                (
+                    container_rule(&["compose.stop"], &["authelia"]),
+                    &["authelia"],
+                ),
+                (project_rule(&["compose.stop"], "authelia"), &["authelia"]),
+                (project_rule(&["compose.kill"], "other"), &["authelia"]),
+            ] {
+                let out = call(spec, services).await;
+                assert_eq!(out["error"], "forbidden_by_grant", "{services:?}: {out}");
+            }
+            // A whole-project kill is refused before any rule is consulted.
+            let out = call(project_rule(&["compose.kill"], "authelia"), &[]).await;
+            assert_eq!(out["error"], "invalid_input", "{out}");
+            assert_eq!(runs(&h).len(), 2);
         }
 
         /// `rebuild` creates containers like `up`, so a container rule must

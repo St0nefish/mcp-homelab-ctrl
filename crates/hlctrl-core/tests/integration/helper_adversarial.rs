@@ -11,7 +11,7 @@
 
 use hlctrl_core::priv_client::StreamBuffers;
 use hlctrl_core::priv_client::proto::HELPER_SOCKET_PATH;
-use hlctrl_core::priv_client::proto::docker_ops::{ComposeConfig, ComposeRun};
+use hlctrl_core::priv_client::proto::docker_ops::{ComposeConfig, ComposeRun, HostPathKind};
 use hlctrl_core::priv_client::proto::frame::limits;
 use hlctrl_core::priv_client::proto::fs_ops::{
     FileAttrs, FileRemove, FileRename, PathStat, SecretSet,
@@ -517,6 +517,7 @@ async fn helper_judges_bind_classes_and_socket_proxies() {
         refused,
         [
             "plain not_allowed",
+            "privproxy capability:privileged",
             "privproxy not_allowed",
             "rwmetrics read_only_required:host-metrics",
             "writeproxy socket_proxy_write_not_allowed",
@@ -524,6 +525,106 @@ async fn helper_judges_bind_classes_and_socket_proxies() {
     );
     let ps = guest_root_ok("docker ps -a -q --filter label=com.docker.compose.project=bindclass");
     assert_eq!(ps.trim(), "", "no container created");
+}
+
+/// Compose capabilities (§10.10) on the real compose renderer, against the
+/// suite policy's `compose.grants`: a granted service is admitted exactly
+/// what its grant lists, another capability of a granted service, a grant
+/// whose pinned image differs and a service with no grant are refused.
+/// `compose.run up` refuses `capdeny` with exactly those refusals and creates
+/// no container; `capok`, granted all it sets, comes up and goes down.
+#[tokio::test]
+#[ignore]
+#[serial]
+async fn helper_judges_compose_capabilities() {
+    let client = helper::client();
+    let report = call::<ComposeConfig>(&client, json!({"project": "capdeny"}))
+        .await
+        .expect("compose.config");
+    assert!(report.ok, "{:?}", report.error);
+    let mut verdicts: Vec<String> = report
+        .host_paths
+        .iter()
+        .filter(|h| h.kind == HostPathKind::Capability)
+        .map(|h| {
+            format!(
+                "{} {} {}",
+                h.service.as_deref().unwrap_or_default(),
+                h.path,
+                if h.allowed { "ok" } else { h.rule.as_str() }
+            )
+        })
+        .collect();
+    verdicts.sort();
+    assert_eq!(
+        verdicts,
+        [
+            "granted cap_add:NET_ADMIN ok",
+            "granted group_add:video ok",
+            "pinned network_mode:host capability:image_mismatch",
+            "ungranted network_mode:host capability:host_network",
+            "ungranted privileged capability:privileged",
+            "wrongcap cap_add:NET_ADMIN ok",
+            "wrongcap cap_add:SYS_ADMIN capability:cap_add",
+        ]
+    );
+
+    let mut sink = StreamBuffers::default();
+    let e = client
+        .call_streaming::<ComposeRun>(
+            &params(json!({"project": "capdeny", "verb": "up"})),
+            None,
+            &mut sink,
+        )
+        .await
+        .expect_err("refused capabilities");
+    let d = expect_kind(&e, "bind_denied");
+    let mut refused: Vec<String> = d
+        .get("violations")
+        .and_then(Value::as_array)
+        .unwrap_or_else(|| panic!("violations: {e:?}"))
+        .iter()
+        .map(|v| {
+            format!(
+                "{} {} {}",
+                v["service"].as_str().unwrap_or_default(),
+                v["kind"].as_str().unwrap_or_default(),
+                v["rule"].as_str().unwrap_or_default()
+            )
+        })
+        .collect();
+    refused.sort();
+    assert_eq!(
+        refused,
+        [
+            "pinned capability capability:image_mismatch",
+            "ungranted capability capability:host_network",
+            "ungranted capability capability:privileged",
+            "wrongcap capability capability:cap_add",
+        ]
+    );
+    let ps = guest_root_ok("docker ps -a -q --filter label=com.docker.compose.project=capdeny");
+    assert_eq!(ps.trim(), "", "no container created");
+
+    for verb in ["up", "down"] {
+        let mut sink = StreamBuffers::default();
+        let r = client
+            .call_streaming::<ComposeRun>(
+                &params(json!({"project": "capok", "verb": verb})),
+                None,
+                &mut sink,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("compose.run {verb}: {e:?}"));
+        assert_eq!(
+            r.exit_code,
+            0,
+            "{verb} stderr: {}",
+            String::from_utf8_lossy(&sink.err)
+        );
+    }
+    let ps = guest_root_ok("docker ps -a -q --filter label=com.docker.compose.project=capok");
+    assert_eq!(ps.trim(), "", "capok is down");
 }
 
 /// No op reaches `/etc/hlctrl/policy.yaml`: no root resolves it, a link to
@@ -673,7 +774,7 @@ async fn helper_refuses_oversized_payloads() {
     assert!(!guest_exists(&format!("/testpool/hl/files/{rel}")));
 }
 
-/// Versioning (§4.6): a client of protocol 4 is warned, not refused; an op
+/// Versioning (§4.6): a client one protocol ahead of the helper is warned, not refused; an op
 /// the helper does not know is `unsupported_operation`; a request that is
 /// not JSON-RPC 2.0 is `invalid_request`.
 #[tokio::test]
@@ -682,10 +783,11 @@ async fn helper_refuses_oversized_payloads() {
 async fn helper_version_mismatch() {
     let client = helper::client();
     let info = client.hello().await.expect("meta.hello");
-    let warned = skew(4, Method::ALL, &info.hello);
+    let newer = hlctrl_core::priv_client::proto::version::PROTOCOL + 1;
+    let warned = skew(newer, Method::ALL, &info.hello);
     assert!(
         !warned.is_empty(),
-        "protocol 4 against {:?}",
+        "protocol {newer} against {:?}",
         info.hello.protocol
     );
 

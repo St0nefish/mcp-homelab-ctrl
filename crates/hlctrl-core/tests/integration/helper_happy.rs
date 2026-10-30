@@ -328,6 +328,44 @@ async fn helper_compose_up_down() {
     );
     assert_eq!(wd.trim(), "/testpool/hl/apps/web");
 
+    // `kill` of the named service: the container is stopped by the signal
+    // and kept (nothing is removed); a whole-project kill is refused.
+    let mut sink = StreamBuffers::default();
+    let r = client
+        .call_streaming::<ComposeRun>(
+            &crate::helper_util::params(
+                json!({"project": "web", "verb": {"kill": "KILL"}, "services": ["app"]}),
+            ),
+            None,
+            &mut sink,
+        )
+        .await
+        .expect("compose.run kill");
+    assert_eq!(
+        r.exit_code,
+        0,
+        "stderr: {}",
+        String::from_utf8_lossy(&sink.err)
+    );
+    let ps = call::<ComposePs>(&client, json!({"project": "web"}))
+        .await
+        .expect("compose.ps after kill");
+    assert!(
+        ps.iter().any(|c| c.service == "app" && c.state == "exited"),
+        "{ps:?}"
+    );
+    assert!(compose_containers("web").contains("exited"));
+    let mut sink = StreamBuffers::default();
+    let e = client
+        .call_streaming::<ComposeRun>(
+            &crate::helper_util::params(json!({"project": "web", "verb": {"kill": "KILL"}})),
+            None,
+            &mut sink,
+        )
+        .await
+        .expect_err("a whole-project kill");
+    expect_kind(&e, "schema");
+
     let mut sink = StreamBuffers::default();
     let r = client
         .call_streaming::<ComposeRun>(

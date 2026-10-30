@@ -3,8 +3,8 @@
 How to lay out and operate a Docker Compose service through the homelab tools.
 Every rule here is enforced by the node helper or the controller; a refusal is the
 tool working as designed. Fix the compose file. Do not retry variants of a refused
-mount, and do not ask for a guard to be relaxed: bind policy and path policy are
-changed only by the human admin, in the config repo.
+mount, and do not ask for a guard to be relaxed: bind policy, compose grants and path
+policy are changed only by the human admin, in the config repo.
 
 ## principles
 
@@ -79,6 +79,47 @@ Refused:
 
 File names inside a bound directory are not judged, only the mount source.
 
+## capabilities
+
+On `up` and `rebuild` (and in `compose.config`'s report) every service is also checked
+for what it sets that widens the container itself. By default each of these is refused:
+
+| You wrote | Rule |
+|---|---|
+| `privileged: true` | `capability:privileged` |
+| any `cap_add` entry | `capability:cap_add` |
+| `network_mode`: `host`, `container:<name>`, or `service:<name>` whose network is (directly or through a chain) `host` or `container:` | `capability:host_network` |
+| `network_mode`: `service:<name>` naming a service this project does not have, or a chain that loops | `capability:host_network`, whatever the grant |
+| `pid`, `ipc`, `uts`, `cgroup` or `userns_mode`: `host`, `container:<name>` or `service:<name>` | `capability:host_namespace` |
+| a `security_opt` with `unconfined`, or `label=disable` | `capability:unconfined` |
+| any `device_cgroup_rules` entry | `capability:device_cgroup_rules` |
+| `gpus:`, or `deploy.resources.reservations.devices` (GPU or CDI) | `capability:gpu` |
+| a `runtime` other than `runc` (`nvidia`, ...) | `capability:gpu` |
+| any `group_add` entry | `capability:group_add` |
+
+The violation's `kind` is `capability` and its `path` names what was set
+(`cap_add:NET_ADMIN`, `network_mode:host`, `network_mode:container:vpn`, `gpus`,
+`runtime:nvidia`, `network_mode:service:vpn`). `network_mode: service:vpn` needs no grant
+when `vpn` has an ordinary network of its own. When `vpn`'s network is the host's or a
+container's (`host`, `container:<name>`, or a `service:` chain ending at one), the service
+sharing it needs its own `host_network` grant: the grant on `vpn` admits `vpn` only, never
+the services that share its network. Any `service:` share of `pid`, `ipc`, `uts`, `cgroup`
+or `userns_mode` needs the sharing service's own matching grant (`host_pid`, ...), whatever
+the target. Sharing an existing container's namespace (`container:<name>`) needs the same
+grant as sharing the host's.
+
+- Only a node-policy grant (`compose.grants`) admits one, and only for the one
+  `project/service` it names: never a whole project, never every service. It admits exactly
+  what it lists. Granting `NET_ADMIN` does not admit `SYS_ADMIN`, and a grant for `whisper`
+  does not cover `api` in the same project.
+- A grant may pin `image`. Then the service's `image` must be exactly that string and the
+  service may not have `build:`, or every granted capability is refused as
+  `capability:image_mismatch`. Do not change the image of a granted service; ask the human.
+- No tool argument or MCP grant can add or widen these grants. If a service needs one, say
+  so to the human admin: remove the setting, or ask for the grant.
+- Plain `devices:` entries are host paths, judged under **bind-mounts** (the `gpu` class and
+  profiles), not here.
+
 ## secrets
 
 - Secret values are files in `<project>/secrets/`. The directory is mode `0700`; files
@@ -152,8 +193,12 @@ File names inside a bound directory are not judged, only the mount source.
 
 ## compose-operations
 
-- `homelab_compose` runs `up`, `pull`, `start`, `stop`, `restart` and `rebuild`.
+- `homelab_compose` runs `up`, `pull`, `start`, `stop`, `restart`, `rebuild` and `kill`.
   `up` neither pulls nor builds; use `pull` first, and `rebuild` for `build:` services.
+- `kill` sends `signal` (`KILL`, the default, or `TERM`, `HUP`, `INT`, `USR1`, `USR2`,
+  `STOP`, `CONT`) to the named `services`, which it requires. It removes nothing: a
+  killed container stays for `start` or `up`. Each container's state afterwards is in
+  the result.
   `homelab_compose_remove` (`down`, `rm`, `rmi`) is destructive and needs approval.
 - To update images: `homelab_check`, `pull`, then `up`.
 - Compose operations take the project lock but no snapshot.
@@ -184,7 +229,7 @@ the fix and the section of this document that explains it.
 
 | Code | Meaning | What to do |
 |---|---|---|
-| `helper` / `bind_denied` | The bind policy refused the compose file. `data.violations` lists `service`, `kind`, `path`, `rule`. | Fix every listed mount per **bind-mounts**. |
+| `helper` / `bind_denied` | The bind policy or the capability check refused the compose file. `data.violations` lists `service`, `kind`, `path`, `rule`. | Fix every listed mount per **bind-mounts**, and every `capability` entry per **capabilities**. |
 | `denied` | The path guard or secrets floor refused the path. `rule` says which. | Use the tool the rule names (`homelab_secret_set` for `secrets/`); do not try another route to the same path. |
 | `validation_failed` | Syntax or `docker compose config` failure; file unchanged. | Fix the content named in the message. |
 | `stale_read` | The file changed since your read. | Read again, redo the edit. |

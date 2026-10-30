@@ -258,6 +258,36 @@ project bindclass 'services:
       - /var/run/docker.sock:/var/run/docker.sock:ro
 '
 
+# Compose capabilities (§10.10), against the policy's compose.grants. capdeny
+# is only rendered and refused; capok, whose only service is granted exactly
+# what it sets, is brought up and down (alpine:3.21, as `web` uses).
+project capdeny 'services:
+  granted:
+    image: alpine:3.21
+    command: ["sleep", "600"]
+    cap_add: [NET_ADMIN]
+    group_add: [video]
+  wrongcap:
+    image: alpine:3.21
+    command: ["sleep", "600"]
+    cap_add: [NET_ADMIN, SYS_ADMIN]
+  pinned:
+    image: alpine:3.20
+    command: ["sleep", "600"]
+    network_mode: host
+  ungranted:
+    image: alpine:3.21
+    command: ["sleep", "600"]
+    network_mode: host
+    privileged: true
+'
+project capok 'services:
+  app:
+    image: alpine:3.21
+    command: ["sleep", "600"]
+    cap_add: [NET_ADMIN]
+'
+
 # ---------------------------------------------------------------------------
 # A second local user for the peer-uid case (§14.4 case 10)
 # ---------------------------------------------------------------------------

@@ -1292,7 +1292,8 @@ mod tests {
         assert_eq!(
             r.op.as_deref(),
             Some(
-                "compose.up,compose.start,compose.stop,compose.restart,compose.pull,compose.rebuild"
+                "compose.up,compose.start,compose.stop,compose.restart,compose.pull,compose.rebuild,\
+                 compose.kill"
             )
         );
         assert_eq!(r.target, None);

@@ -130,6 +130,8 @@ pub(crate) fn action_of(done: &[String], reported: &[String]) -> ContainerAction
         ContainerAction::Started
     } else if did("Stopped") {
         ContainerAction::Stopped
+    } else if did("Killed") {
+        ContainerAction::Killed
     } else if did("Running") {
         ContainerAction::Unchanged
     } else {
@@ -273,7 +275,7 @@ mod tests {
     fn action_is_read_from_the_whole_set_of_records_not_the_last_one() {
         // Compose's real wording (5.5.1). A recreate and a plain start both
         // end in `Started`.
-        let cases: [(&[&str], &[&str], ContainerAction); 9] = [
+        let cases: [(&[&str], &[&str], ContainerAction); 10] = [
             (
                 &["Created", "Started"],
                 &["Creating", "Created", "Starting", "Started"],
@@ -310,6 +312,7 @@ mod tests {
                 ContainerAction::Removed,
             ),
             (&["Running"], &["Running"], ContainerAction::Unchanged),
+            (&["Killed"], &["Killing", "Killed"], ContainerAction::Killed),
             (
                 &["Healthy"],
                 &["Waiting", "Healthy"],

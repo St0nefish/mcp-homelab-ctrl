@@ -65,12 +65,14 @@ struct DockerWarning {
 ///
 /// Returns `Err(HlError::InvalidInput)` when the project name or a service
 /// name is outside the helper's grammar, or when services are named for a
-/// verb that takes none (`down`, `rmi`); nothing is sent.
+/// verb that takes none (`down`, `rmi`) or none for one that needs them
+/// (`kill`); nothing is sent.
 pub fn run_params(target: &ComposeTarget, cmd: ComposeCmd) -> Result<RunParams> {
     let project = ProjectName::parse(&target.project).map_err(|e| HlError::InvalidInput {
         message: format!("project '{}': {e}", target.project),
     })?;
     let verb = cmd.verb();
+    crate::model::require_services(cmd, &target.services)?;
     let services = if target.services.is_empty() {
         None
     } else if !verb.takes_services() {
@@ -958,6 +960,51 @@ mod tests {
                 .iter()
                 .any(|(l, _)| l.contains("no such file"))
         );
+    }
+
+    /// `docker compose kill --progress json` on one service.
+    const KILL_ERR: &str = concat!(
+        r#"{"id":"Container myapp-web-1","status":"Working","text":"Killing"}"#,
+        "\n",
+        r#"{"id":"Container myapp-web-1","status":"Done","text":"Killed"}"#,
+        "\n",
+    );
+
+    #[tokio::test]
+    async fn a_kill_sends_its_signal_for_the_named_services_and_reports_the_state_after() {
+        use hlctrl_priv::proto::docker_ops::Signal;
+        let h = with_containers(
+            helper("", KILL_ERR, 0),
+            vec![("myapp-web-1", "web", "exited", 137, None)],
+        );
+        let (tx, rx) = mpsc::channel(64);
+        let t = make_target().with_services(vec!["web".into()]);
+        let r = run_compose_streaming(&h, &t, ComposeCmd::Kill(Signal::Kill), tx)
+            .await
+            .unwrap();
+        drain(rx).await;
+        assert_eq!(
+            h.calls_of(Method::ComposeRun)[0].params,
+            serde_json::json!({"project": "myapp", "verb": {"kill": "KILL"}, "services": ["web"]})
+        );
+        assert_eq!(r.containers.len(), 1);
+        let c = &r.containers[0];
+        assert_eq!(c.action, ContainerAction::Killed);
+        assert_eq!(c.completion, Completion::Done);
+        let s = c.state.as_ref().expect("state is read after the kill");
+        assert_eq!((s.status.as_str(), s.exit_code), ("exited", 137));
+        assert_eq!(r.containers_changed(), 1);
+    }
+
+    #[test]
+    fn run_params_refuses_a_kill_of_the_whole_project() {
+        use hlctrl_priv::proto::docker_ops::Signal;
+        let r = run_params(&make_target(), ComposeCmd::Kill(Signal::Term));
+        assert!(matches!(r, Err(HlError::InvalidInput { .. })), "{r:?}");
+        let t = make_target().with_services(vec!["web".into()]);
+        let p = run_params(&t, ComposeCmd::Kill(Signal::Term)).unwrap();
+        assert_eq!(p.verb, ComposeVerb::Kill(Signal::Term));
+        assert_eq!(p.verb.words(), ["kill", "-s", "SIGTERM"]);
     }
 
     #[tokio::test]

@@ -80,7 +80,7 @@ integration/
 | Helper binary | `/usr/local/libexec/hlctrl-priv` (static musl build; `HLCTRL_PRIV_BIN`, or built by the script) |
 | Units, tmpfiles, sshd `Match User hlctrl` block | installed unchanged from `packaging/systemd/` and `packaging/sshd/` (socket `/run/hlctrl-priv.sock`; `ForceCommand /usr/local/libexec/hlctrl-priv relay`) |
 | `hlctrl` account | uid/gid 970 (`peer_uid` in the policy), shell `/bin/sh`, the test key with `restrict,from="<this host's address as the guest sees it>/32"` |
-| Policy roots | `apps` (`testpool/hl/apps`, projects `web`, `db`, `etcbind`, `secbind`, `bindclass`), `files` (`testpool/hl/files`), `bt` (btrfs `/testbtrfs/hl`), `local` (`/srv/hlctrl-itest`, on the root filesystem, holding a hardlink to `/etc/shadow`), `itest` (`/srv/hlctrl-compose-itest`, the projects root of the compose, cli and mcp suites) |
+| Policy roots | `apps` (`testpool/hl/apps`, projects `web`, `db`, `etcbind`, `secbind`, `bindclass`, `capdeny`, `capok`), `files` (`testpool/hl/files`), `bt` (btrfs `/testbtrfs/hl`), `local` (`/srv/hlctrl-itest`, on the root filesystem, holding a hardlink to `/etc/shadow`), `itest` (`/srv/hlctrl-compose-itest`, the projects root of the compose, cli and mcp suites) |
 | `hlpeer` | a second local user in group `hlctrl`, for the wrong-peer-uid case |
 | `fs.protected_hardlinks` | `1` |
 | NFS server | from the base image; `guest-setup.sh` installs it when an older image lacks it |

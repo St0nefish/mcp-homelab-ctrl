@@ -70,11 +70,13 @@ pub struct Rendered {
     pub host_paths: Vec<HostPath>,
     pub named_volumes: Vec<NamedVolumeUse>,
     /// Per service, what the bind check needs to recognize a vetted
-    /// docker-socket proxy (§10.3).
+    /// docker-socket proxy (§10.3) and what the content check judges
+    /// (§10.10).
     pub facts: BTreeMap<String, ServiceFacts>,
 }
 
-/// The service-level facts of one rendered service the bind check reads.
+/// The service-level facts of one rendered service the bind and content
+/// checks read.
 /// Never leaves the helper: `environment` can hold interpolated secrets.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ServiceFacts {
@@ -92,18 +94,61 @@ pub struct ServiceFacts {
     /// `entrypoint` is set.
     pub entrypoint: bool,
     pub privileged: bool,
-    /// `cap_add` is non-empty.
-    pub cap_add: bool,
+    /// `cap_add`, each entry as rendered (a non-string as its JSON text).
+    pub cap_add: Vec<String>,
     /// `devices` or `device_cgroup_rules` is non-empty.
     pub devices: bool,
-    /// A host namespace or mode: `pid`, `network_mode`, `ipc`, `userns_mode`,
-    /// `uts` or `cgroup` is `host`.
+    /// `device_cgroup_rules`, each entry as rendered.
+    pub device_cgroup_rules: Vec<String>,
+    /// A namespace or mode is shared: one of [`HOST_MODE_KEYS`] is
+    /// [`shares_namespace`].
     pub host_namespace: bool,
+    /// Each of [`HOST_MODE_KEYS`] that is [`shares_namespace`], in that
+    /// order, with its value as rendered.
+    pub host_modes: Vec<(&'static str, String)>,
     /// A `security_opt` disables confinement (`unconfined`, `label=disable`,
     /// `label:disable`).
     pub unconfined: bool,
+    /// The `security_opt` entries that disable confinement, as rendered.
+    pub unconfined_opts: Vec<String>,
+    /// `group_add`, each entry as rendered.
+    pub group_add: Vec<String>,
+    /// The device requests that are set: `gpus`,
+    /// `deploy.resources.reservations.devices`, and `runtime:<value>` for a
+    /// `runtime` other than `runc`.
+    pub device_requests: Vec<String>,
     /// `volumes_from` is non-empty.
     pub volumes_from: bool,
+}
+
+/// The service keys whose value can share a namespace the service does not
+/// own (see [`shares_namespace`]).
+pub const HOST_MODE_KEYS: &[&str] = &["pid", "network_mode", "ipc", "userns_mode", "uts", "cgroup"];
+
+/// Whether a [`HOST_MODE_KEYS`] value shares a namespace the service does
+/// not own: `host`, `container:<name>` (another container's) or
+/// `service:<name>` (another service's, which compose resolves to its
+/// container). The content check (§10.10) judges `host`, `container:` and
+/// any `service:` like the host's, except a `network_mode: service:` whose
+/// chain ends at a service with a network of its own; the proxy profile
+/// (§10.3) is disqualified by any of the three.
+pub fn shares_namespace(value: &str) -> bool {
+    value == "host" || value.starts_with("container:") || value.starts_with("service:")
+}
+
+/// `def[key]` as a list of strings: a string entry as is, any other as its
+/// JSON text. Absent or null is empty; any other value that is not a list
+/// is one entry, so a shape this module does not expect is still judged.
+fn string_list(def: &Json, key: &str) -> Vec<String> {
+    match def.get(key) {
+        None | Some(Json::Null) => Vec::new(),
+        Some(Json::Array(a)) => a
+            .iter()
+            .map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_string))
+            .collect(),
+        Some(Json::String(s)) => vec![s.clone()],
+        Some(other) => vec![other.to_string()],
+    }
 }
 
 /// `def[key]` holds anything other than null, false, an empty list or an
@@ -124,25 +169,55 @@ fn service_facts(def: &Json) -> ServiceFacts {
         build: def.get("build").is_some_and(|b| !b.is_null()),
         entrypoint: non_empty(def, "entrypoint"),
         privileged: def.get("privileged").and_then(Json::as_bool) == Some(true),
-        cap_add: non_empty(def, "cap_add"),
+        cap_add: string_list(def, "cap_add"),
         devices: non_empty(def, "devices") || non_empty(def, "device_cgroup_rules"),
+        device_cgroup_rules: string_list(def, "device_cgroup_rules"),
+        group_add: string_list(def, "group_add"),
         volumes_from: non_empty(def, "volumes_from"),
         ..ServiceFacts::default()
     };
-    f.host_namespace = ["pid", "network_mode", "ipc", "userns_mode", "uts", "cgroup"]
+    f.host_modes = HOST_MODE_KEYS
         .iter()
-        .any(|k| def.get(*k).and_then(as_str) == Some("host"));
-    f.unconfined = def
+        .copied()
+        .filter_map(|k| {
+            let v = def.get(k).and_then(as_str)?;
+            shares_namespace(v).then(|| (k, v.to_string()))
+        })
+        .collect();
+    f.host_namespace = !f.host_modes.is_empty();
+    f.unconfined_opts = def
         .get("security_opt")
         .and_then(Json::as_array)
         .into_iter()
         .flatten()
-        .any(|o| {
+        .filter(|o| {
             o.as_str().is_none_or(|s| {
                 let s = s.to_ascii_lowercase();
                 s.contains("unconfined") || s == "label=disable" || s == "label:disable"
             })
-        });
+        })
+        .map(|o| o.as_str().map_or_else(|| o.to_string(), str::to_string))
+        .collect();
+    f.unconfined = !f.unconfined_opts.is_empty();
+    if non_empty(def, "gpus") {
+        f.device_requests.push("gpus".into());
+    }
+    let reserved = def
+        .get("deploy")
+        .and_then(|d| d.get("resources"))
+        .and_then(|r| r.get("reservations"));
+    if reserved.is_some_and(|r| non_empty(r, "devices")) {
+        f.device_requests
+            .push("deploy.resources.reservations.devices".into());
+    }
+    // A runtime other than the default (`nvidia`, ...) is judged as a device
+    // request; a value that is not a string is judged by its JSON text.
+    match def.get("runtime") {
+        None | Some(Json::Null) => {}
+        Some(Json::String(r)) if r.is_empty() || r == "runc" => {}
+        Some(Json::String(r)) => f.device_requests.push(format!("runtime:{r}")),
+        Some(other) => f.device_requests.push(format!("runtime:{other}")),
+    }
     match def.get("environment") {
         None | Some(Json::Null) => {}
         Some(Json::Object(m)) => {
@@ -823,16 +898,30 @@ mod tests {
                     "cap_add": ["SYS_ADMIN"],
                     "device_cgroup_rules": ["c 1:3 mr"],
                     "network_mode": "host",
-                    "security_opt": ["seccomp=unconfined"],
-                    "volumes_from": ["db"]
+                    "security_opt": ["no-new-privileges:true", "seccomp=unconfined", "label=disable"],
+                    "volumes_from": ["db"],
+                    "pid": "host",
+                    "ipc": "container:db",
+                    "cgroup": "host",
+                    "uts": "service:db",
+                    "runtime": "nvidia",
+                    "group_add": ["video", 44],
+                    "gpus": [{"driver": "nvidia", "count": -1}],
+                    "deploy": {"resources": {"reservations": {"devices": [
+                        {"driver": "nvidia", "capabilities": ["gpu"]}
+                    ]}}}
                 },
                 "quiet": {
                     "image": "x",
                     "cap_add": [],
-                    "pid": "service:other",
+                    "pid": "private",
+                    "runtime": "runc",
+                    "network_mode": "bridge",
                     "security_opt": ["no-new-privileges:true"],
+                    "deploy": {"resources": {"reservations": {"devices": []}, "limits": {"cpus": "1"}}},
                     "command": "serve --port 80"
-                }
+                },
+                "odd": {"image": "x", "cap_add": "NET_ADMIN", "group_add": {"x": 1}}
             }
         });
         let r = rendered(cfg.to_string().as_bytes(), "web").unwrap();
@@ -856,15 +945,46 @@ mod tests {
             wide.build
                 && wide.entrypoint
                 && wide.privileged
-                && wide.cap_add
                 && wide.devices
                 && wide.host_namespace
                 && wide.unconfined
                 && wide.volumes_from
         );
+        assert_eq!(wide.cap_add, ["SYS_ADMIN"]);
+        assert_eq!(wide.device_cgroup_rules, ["c 1:3 mr"]);
+        assert_eq!(
+            wide.host_modes,
+            [
+                ("pid", "host".to_string()),
+                ("network_mode", "host".to_string()),
+                ("ipc", "container:db".to_string()),
+                ("uts", "service:db".to_string()),
+                ("cgroup", "host".to_string()),
+            ]
+        );
+        assert_eq!(
+            wide.unconfined_opts,
+            ["seccomp=unconfined", "label=disable"]
+        );
+        assert_eq!(wide.group_add, ["video", "44"]);
+        assert_eq!(
+            wide.device_requests,
+            [
+                "gpus",
+                "deploy.resources.reservations.devices",
+                "runtime:nvidia"
+            ]
+        );
         let q = &r.facts["quiet"];
-        assert!(!q.cap_add && !q.host_namespace && !q.unconfined);
+        assert!(q.cap_add.is_empty() && !q.host_namespace && !q.unconfined);
+        assert!(q.host_modes.is_empty() && q.unconfined_opts.is_empty());
+        assert!(q.group_add.is_empty() && q.device_requests.is_empty());
+        assert!(q.device_cgroup_rules.is_empty());
         assert_eq!(q.command.as_deref().unwrap(), ["serve", "--port", "80"]);
+        // A shape the module does not expect is still an entry.
+        let o = &r.facts["odd"];
+        assert_eq!(o.cap_add, ["NET_ADMIN"]);
+        assert_eq!(o.group_add, [r#"{"x":1}"#]);
     }
 
     #[test]

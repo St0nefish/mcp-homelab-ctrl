@@ -64,6 +64,29 @@ bind:
     monitoring/alloy:
       - alloy-docker-state
 
+# Container capabilities a service's compose definition may set. Absent, every
+# service is refused privileged, cap_add, host namespaces (network_mode, pid,
+# ipc, uts, cgroup, userns_mode: host), an unconfined security_opt,
+# device_cgroup_rules, group_add, and GPU/CDI device requests (gpus,
+# deploy.resources.reservations.devices). Each key is one "project/service" (a
+# bare project fails the load); a grant admits exactly what it lists:
+#   privileged, host_network, host_pid, host_ipc, host_uts, host_cgroup,
+#   host_userns, unconfined, device_cgroup_rules, gpu   bool, default false
+#   cap_add     capability names, upper case, no CAP_ (ALL is refused)
+#   group_add   group names or ids, matched exactly
+#   image       optional pin: the service's image must equal it and it may not
+#               build, else each granted capability is refused. The compose file
+#               is writable through the file tools, so pin a digest: it stops a
+#               granted service's image being swapped for one that abuses the
+#               grant.
+compose:
+  grants:
+    media-curator/whisper:
+      image: ghcr.io/example/whisper-asr:1.4@sha256:REPLACE-WITH-THE-DIGEST
+      gpu: true
+      group_add:
+        - video
+
 # helper.update: where this node's helper fetches its own signed releases from.
 # Absent, helper.update is refused as unavailable. On Debian the helper downloads
 #   <registry_url>/hlctrl-priv/<version>/hlctrl-priv-x86_64-unknown-linux-musl

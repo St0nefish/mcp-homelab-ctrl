@@ -1,6 +1,7 @@
 //! Compose command vocabulary and the target an operation runs against.
 
-use hlctrl_priv::proto::docker_ops::ComposeVerb;
+use hlctrl_core::error::HlError;
+use hlctrl_priv::proto::docker_ops::{ComposeVerb, Signal};
 
 /// A `docker compose` subcommand the engine knows how to run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -14,6 +15,45 @@ pub enum ComposeCmd {
     Restart,
     Rm,
     Rmi,
+    /// Send `Signal` to named services; nothing is removed.
+    Kill(Signal),
+}
+
+/// The signal a `kill` sends when the caller names none.
+pub const DEFAULT_KILL_SIGNAL: Signal = Signal::Kill;
+
+/// The signal argument of the compose operation `op` (the tools' spelling,
+/// `kill`, `stop`, ...), the one rule both edges apply: `kill` sends the
+/// given signal, [`DEFAULT_KILL_SIGNAL`] when none is given; every other
+/// operation refuses one.
+///
+/// # Errors
+///
+/// [`HlError::InvalidInput`] for a signal given to an operation other than
+/// `kill`.
+pub fn signal_for(op: &str, signal: Option<Signal>) -> Result<Option<Signal>, HlError> {
+    match (op, signal) {
+        ("kill", s) => Ok(Some(s.unwrap_or(DEFAULT_KILL_SIGNAL))),
+        (_, None) => Ok(None),
+        (op, Some(_)) => Err(HlError::InvalidInput {
+            message: format!("`signal` is valid for operation kill only, not {op}"),
+        }),
+    }
+}
+
+/// The refusal of a `kill` that names no services: it signals named services
+/// only, never a whole project.
+///
+/// # Errors
+///
+/// [`HlError::InvalidInput`] when `cmd` is a kill and `services` is empty.
+pub fn require_services(cmd: ComposeCmd, services: &[String]) -> Result<(), HlError> {
+    if cmd.verb().requires_services() && services.is_empty() {
+        return Err(HlError::InvalidInput {
+            message: "kill signals named services only: name at least one service".to_string(),
+        });
+    }
+    Ok(())
 }
 
 impl ComposeCmd {
@@ -31,6 +71,7 @@ impl ComposeCmd {
             ComposeCmd::Restart => ComposeVerb::Restart,
             ComposeCmd::Rm => ComposeVerb::Rm,
             ComposeCmd::Rmi => ComposeVerb::Rmi,
+            ComposeCmd::Kill(s) => ComposeVerb::Kill(*s),
         }
     }
     /// Ops that must run AFTER their dependencies (start order).
@@ -124,9 +165,38 @@ mod tests {
             (ComposeCmd::Restart, "restart"),
             (ComposeCmd::Rm, "rm -f"),
             (ComposeCmd::Rmi, "down --rmi all"),
+            (ComposeCmd::Kill(Signal::Kill), "kill -s SIGKILL"),
+            (ComposeCmd::Kill(Signal::Hup), "kill -s SIGHUP"),
         ] {
             assert_eq!(cmd.verb().words().join(" "), words, "{cmd:?}");
         }
+    }
+
+    #[test]
+    fn a_signal_is_for_kill_only_and_kill_defaults_to_sigkill() {
+        assert_eq!(signal_for("kill", None).unwrap(), Some(Signal::Kill));
+        assert_eq!(
+            signal_for("kill", Some(Signal::Term)).unwrap(),
+            Some(Signal::Term)
+        );
+        assert_eq!(signal_for("stop", None).unwrap(), None);
+        for op in ["stop", "restart", "up", "down", "rm"] {
+            let e = signal_for(op, Some(Signal::Kill)).unwrap_err();
+            assert!(matches!(e, HlError::InvalidInput { .. }), "{op}: {e:?}");
+        }
+    }
+
+    #[test]
+    fn kill_needs_named_services_and_no_other_op_does() {
+        let kill = ComposeCmd::Kill(Signal::Kill);
+        assert!(matches!(
+            require_services(kill, &[]),
+            Err(HlError::InvalidInput { .. })
+        ));
+        assert!(require_services(kill, &["web".to_string()]).is_ok());
+        assert!(require_services(ComposeCmd::Stop, &[]).is_ok());
+        // A kill has no dependency order: only the named services.
+        assert!(!kill.needs_forward_deps() && !kill.needs_reverse_deps());
     }
 
     // --- needs_forward_deps ---
@@ -209,6 +279,7 @@ mod tests {
             ComposeCmd::Restart,
             ComposeCmd::Rm,
             ComposeCmd::Rmi,
+            ComposeCmd::Kill(Signal::Kill),
         ];
         for cmd in cmds {
             assert!(

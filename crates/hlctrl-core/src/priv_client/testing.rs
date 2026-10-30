@@ -574,6 +574,7 @@ pub fn policy(roots: &[(&str, &str, bool)], fs: FsSection) -> PolicyGetResult {
             .collect(),
         fs,
         bind: Default::default(),
+        compose: Default::default(),
     }
 }
 

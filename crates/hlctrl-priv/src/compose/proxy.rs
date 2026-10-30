@@ -6,7 +6,7 @@
 //! from Docker Hub or `ghcr.io`, it is not built here, and nothing about it
 //! widens what the container can reach: not `privileged`, no `cap_add`, no
 //! `devices`, no host namespace, no unconfined `security_opt`, no
-//! `volumes_from`. Its tier says whether the proxy forwards writes; a tier
+//! `group_add`, no device request, no `volumes_from`. Its tier says whether the proxy forwards writes; a tier
 //! that cannot be read from the rendered service is [`Tier::Write`].
 
 use super::extract::ServiceFacts;
@@ -90,10 +90,12 @@ pub fn candidate(f: &ServiceFacts) -> Option<ProxyImage> {
     let kind = image_kind(f.image.as_deref()?)?;
     let widened = f.build
         || f.privileged
-        || f.cap_add
+        || !f.cap_add.is_empty()
         || f.devices
         || f.host_namespace
         || f.unconfined
+        || !f.group_add.is_empty()
+        || !f.device_requests.is_empty()
         || f.volumes_from;
     (!widened).then_some(kind)
 }
@@ -221,10 +223,12 @@ mod tests {
         for set in [
             |f: &mut ServiceFacts| f.build = true,
             |f: &mut ServiceFacts| f.privileged = true,
-            |f: &mut ServiceFacts| f.cap_add = true,
+            |f: &mut ServiceFacts| f.cap_add = vec!["NET_ADMIN".into()],
             |f: &mut ServiceFacts| f.devices = true,
             |f: &mut ServiceFacts| f.host_namespace = true,
             |f: &mut ServiceFacts| f.unconfined = true,
+            |f: &mut ServiceFacts| f.group_add = vec!["video".into()],
+            |f: &mut ServiceFacts| f.device_requests = vec!["gpus".into()],
             |f: &mut ServiceFacts| f.volumes_from = true,
             |f: &mut ServiceFacts| f.image = None,
             |f: &mut ServiceFacts| f.image = Some("alpine".into()),

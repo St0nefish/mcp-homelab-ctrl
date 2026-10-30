@@ -1217,6 +1217,11 @@ pub enum HostPathKind {
     /// `services.*.volumes_from[]` naming `container:<name>`: every mount of
     /// a container outside the project. Always refused (`container_ref`).
     VolumesFrom,
+    /// Not a path: a container capability a service sets (§10.10). The
+    /// report's `path` names it (`privileged`, `cap_add:NET_ADMIN`,
+    /// `network_mode:host`, `gpus`, ...), and only the `compose.grants`
+    /// entry for that `project/service` admits it.
+    Capability,
 }
 
 impl HostPathKind {
@@ -1240,6 +1245,7 @@ impl HostPathKind {
             HostPathKind::Dotenv => "dotenv",
             HostPathKind::LabelFile => "label_file",
             HostPathKind::VolumesFrom => "volumes_from",
+            HostPathKind::Capability => "capability",
         }
     }
 
@@ -1276,7 +1282,8 @@ pub struct HostPathReport {
     pub allowed: bool,
     /// The rule that allowed (`project_local`, `bind_allow`,
     /// `socket_proxy:<read|write>`, `class:<name>`, `profile:<name>`,
-    /// `secrets_delivery`) or refused it (§10.3).
+    /// `secrets_delivery`; `compose_grant` for a [`HostPathKind::Capability`])
+    /// or refused it (§10.3, §10.10).
     pub rule: String,
 }
 
@@ -1342,6 +1349,26 @@ crate::floor::id_enum! {
         InvalidPath => "invalid_path",
         /// The helper failed to inspect the path; not a policy refusal.
         Io => "io",
+        /// `privileged: true`, not granted (§10.10).
+        CapPrivileged => "capability:privileged",
+        /// A `cap_add` entry not granted.
+        CapAdd => "capability:cap_add",
+        /// `network_mode: host`, not granted.
+        CapHostNetwork => "capability:host_network",
+        /// `pid`, `ipc`, `uts`, `cgroup` or `userns_mode: host`, not granted.
+        CapHostNamespace => "capability:host_namespace",
+        /// A `security_opt` that disables confinement, not granted.
+        CapUnconfined => "capability:unconfined",
+        /// A `device_cgroup_rules` entry, not granted.
+        CapDeviceCgroupRules => "capability:device_cgroup_rules",
+        /// A device request (`gpus`, `deploy.resources.reservations.devices`),
+        /// not granted.
+        CapGpu => "capability:gpu",
+        /// A `group_add` entry not granted.
+        CapGroupAdd => "capability:group_add",
+        /// The grant pins an `image` the service does not run as written,
+        /// or the service builds its image.
+        CapImageMismatch => "capability:image_mismatch",
     }
 }
 
@@ -1431,6 +1458,77 @@ pub struct ConfigReport {
     pub host_paths: Vec<HostPathReport>,
 }
 
+/// The signal a `kill` sends: a closed set, named without the `SIG` prefix
+/// on the wire (`"KILL"`). No number and no other name is representable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "UPPERCASE")]
+pub enum Signal {
+    Kill,
+    Term,
+    Hup,
+    Int,
+    Usr1,
+    Usr2,
+    Stop,
+    Cont,
+}
+
+impl Signal {
+    /// Every signal, in declaration order.
+    pub const ALL: &'static [Signal] = &[
+        Signal::Kill,
+        Signal::Term,
+        Signal::Hup,
+        Signal::Int,
+        Signal::Usr1,
+        Signal::Usr2,
+        Signal::Stop,
+        Signal::Cont,
+    ];
+
+    /// The wire name (`KILL`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Signal::Kill => "KILL",
+            Signal::Term => "TERM",
+            Signal::Hup => "HUP",
+            Signal::Int => "INT",
+            Signal::Usr1 => "USR1",
+            Signal::Usr2 => "USR2",
+            Signal::Stop => "STOP",
+            Signal::Cont => "CONT",
+        }
+    }
+
+    /// Look a wire name up. Exact match only: no `SIG` prefix, no case
+    /// folding, no number.
+    pub fn parse(s: &str) -> Option<Signal> {
+        Signal::ALL.iter().copied().find(|g| g.as_str() == s)
+    }
+
+    /// `kill -s SIG<name>`: static words, so the signal never reaches argv
+    /// as a value.
+    const fn kill_words(self) -> &'static [&'static str] {
+        match self {
+            Signal::Kill => &["kill", "-s", "SIGKILL"],
+            Signal::Term => &["kill", "-s", "SIGTERM"],
+            Signal::Hup => &["kill", "-s", "SIGHUP"],
+            Signal::Int => &["kill", "-s", "SIGINT"],
+            Signal::Usr1 => &["kill", "-s", "SIGUSR1"],
+            Signal::Usr2 => &["kill", "-s", "SIGUSR2"],
+            Signal::Stop => &["kill", "-s", "SIGSTOP"],
+            Signal::Cont => &["kill", "-s", "SIGCONT"],
+        }
+    }
+}
+
+impl fmt::Display for Signal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// A `compose.run` verb (§11.10).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
@@ -1445,6 +1543,9 @@ pub enum ComposeVerb {
     Rm,
     Rmi,
     Pull,
+    /// `kill -s <signal>` of named services: nothing is removed. On the
+    /// wire `{"kill": "<SIGNAL>"}`.
+    Kill(Signal),
 }
 
 impl ComposeVerb {
@@ -1460,6 +1561,7 @@ impl ComposeVerb {
             ComposeVerb::Rm => &["rm", "-f"],
             ComposeVerb::Rmi => &["down", "--rmi", "all"],
             ComposeVerb::Pull => &["pull"],
+            ComposeVerb::Kill(s) => s.kill_words(),
         }
     }
 
@@ -1471,6 +1573,12 @@ impl ComposeVerb {
     /// Whether `services` may be given.
     pub const fn takes_services(self) -> bool {
         !matches!(self, ComposeVerb::Down | ComposeVerb::Rmi)
+    }
+
+    /// Whether `services` must be given: a `kill` signals named services
+    /// only, never a whole project.
+    pub const fn requires_services(self) -> bool {
+        matches!(self, ComposeVerb::Kill(_))
     }
 }
 
@@ -1582,6 +1690,27 @@ mod tests {
             ),
             ("invalid_path", BindRule::Fixed(F::InvalidPath)),
             ("io", BindRule::Fixed(F::Io)),
+            ("capability:privileged", BindRule::Fixed(F::CapPrivileged)),
+            ("capability:cap_add", BindRule::Fixed(F::CapAdd)),
+            (
+                "capability:host_network",
+                BindRule::Fixed(F::CapHostNetwork),
+            ),
+            (
+                "capability:host_namespace",
+                BindRule::Fixed(F::CapHostNamespace),
+            ),
+            ("capability:unconfined", BindRule::Fixed(F::CapUnconfined)),
+            (
+                "capability:device_cgroup_rules",
+                BindRule::Fixed(F::CapDeviceCgroupRules),
+            ),
+            ("capability:gpu", BindRule::Fixed(F::CapGpu)),
+            ("capability:group_add", BindRule::Fixed(F::CapGroupAdd)),
+            (
+                "capability:image_mismatch",
+                BindRule::Fixed(F::CapImageMismatch),
+            ),
             (
                 "read_only_required:gpu",
                 BindRule::ReadOnlyRequired("gpu".into()),
@@ -1798,5 +1927,50 @@ mod tests {
         assert!(v.creates_containers());
         assert!(!ComposeVerb::Down.takes_services());
         assert!(serde_json::from_value::<ComposeVerb>(json!("exec")).is_err());
+    }
+
+    #[test]
+    fn signals_are_a_closed_set_of_plain_names() {
+        for s in Signal::ALL {
+            assert_eq!(Signal::parse(s.as_str()), Some(*s));
+            assert_eq!(serde_json::to_value(s).unwrap(), json!(s.as_str()));
+            assert_eq!(
+                serde_json::from_value::<Signal>(json!(s.as_str())).unwrap(),
+                *s
+            );
+            let words = ComposeVerb::Kill(*s).words();
+            assert_eq!(words[..2], ["kill", "-s"]);
+            assert_eq!(words[2], format!("SIG{s}"));
+        }
+        let names: Vec<&str> = Signal::ALL.iter().map(|s| s.as_str()).collect();
+        assert_eq!(
+            names,
+            ["KILL", "TERM", "HUP", "INT", "USR1", "USR2", "STOP", "CONT"]
+        );
+        for bad in ["SIGKILL", "kill", "Kill", "9", " KILL", "KILL ", "SEGV", ""] {
+            assert_eq!(Signal::parse(bad), None, "{bad:?}");
+            assert!(
+                serde_json::from_value::<Signal>(json!(bad)).is_err(),
+                "{bad:?}"
+            );
+        }
+        assert!(serde_json::from_value::<Signal>(json!(9)).is_err());
+    }
+
+    #[test]
+    fn kill_is_a_verb_carrying_its_signal_and_needing_services() {
+        let v: ComposeVerb = serde_json::from_value(json!({"kill": "TERM"})).unwrap();
+        assert_eq!(v, ComposeVerb::Kill(Signal::Term));
+        assert_eq!(v.words(), ["kill", "-s", "SIGTERM"]);
+        assert_eq!(serde_json::to_value(v).unwrap(), json!({"kill": "TERM"}));
+        assert!(v.takes_services() && v.requires_services());
+        assert!(!v.creates_containers());
+        assert!(!ComposeVerb::Stop.requires_services());
+        for bad in [json!("kill"), json!({"kill": null}), json!({"kill": "9"})] {
+            assert!(
+                serde_json::from_value::<ComposeVerb>(bad.clone()).is_err(),
+                "{bad}"
+            );
+        }
     }
 }

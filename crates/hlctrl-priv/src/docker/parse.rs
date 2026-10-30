@@ -288,28 +288,10 @@ struct InspectLine {
 /// daemon's socket is the default one.
 pub const DOCKER_SOCKETS: &[&str] = &["/var/run/docker.sock", "/run/docker.sock"];
 
-/// Added capabilities that make a container privileged (§10.6), without
-/// docker's `CAP_` prefix. Each is a known route from inside the container
-/// to the host or past its file permissions: mounts and namespaces
-/// (`SYS_ADMIN`), tracing host-visible processes (`SYS_PTRACE`), loading
-/// kernel modules (`SYS_MODULE`), raw device and I/O-port access
-/// (`SYS_RAWIO`), rebooting the host or loading a new kernel (`SYS_BOOT`),
-/// reading any file by handle (`DAC_READ_SEARCH`), ignoring file permission
-/// checks on whatever is mounted (`DAC_OVERRIDE`), and kernel BPF programs
-/// (`BPF`). `ALL` counts too. A capability that only reconfigures the
-/// container's own namespaces (`NET_ADMIN`, `NET_RAW`) or its own clock and
-/// ownership bookkeeping (`SYS_TIME`, `CHOWN`) is not listed.
-pub const PRIVILEGED_CAPS: &[&str] = &[
-    "SYS_ADMIN",
-    "SYS_PTRACE",
-    "SYS_MODULE",
-    "SYS_RAWIO",
-    "SYS_BOOT",
-    "DAC_READ_SEARCH",
-    "DAC_OVERRIDE",
-    "BPF",
-    "ALL",
-];
+/// The privileged capabilities and their matcher (§10.6) live with the
+/// policy's capability vocabulary, which the compose content check (§10.4)
+/// reads too.
+pub use crate::policy::caps::{PRIVILEGED_CAPS, is_privileged_cap};
 
 /// Host directories a writable bind at, beneath or above which makes a
 /// container privileged (§10.6): the host's configuration and boot files
@@ -334,14 +316,6 @@ pub const PRIVILEGED_HOST_DIRS: &[&str] = &[
 /// The directory whose children are users' home directories: a writable
 /// bind of it, or of one home directory, reaches that user's `.ssh`.
 const HOME_DIR: &str = "/home";
-
-/// Whether an added capability as docker reports it (`CAP_SYS_ADMIN` or
-/// `SYS_ADMIN`, any case) is one of [`PRIVILEGED_CAPS`].
-pub fn is_privileged_cap(cap: &str) -> bool {
-    let up = cap.to_ascii_uppercase();
-    let bare = up.strip_prefix("CAP_").unwrap_or(&up);
-    PRIVILEGED_CAPS.contains(&bare)
-}
 
 /// Whether a writable bind of `source`, as written, reaches a sensitive host
 /// directory: `source` is one of [`PRIVILEGED_HOST_DIRS`], beneath one or
