@@ -12,6 +12,7 @@
 //!   runtime directories, `protected_hardlinks`, that `peer_uid` exists and
 //!   that every root is a real directory reached without a symlink.
 
+pub mod caps;
 pub mod classes;
 pub mod schema;
 
@@ -24,7 +25,7 @@ use crate::guard::{Namespace, Pattern, PatternError, Rule, RuleSet, Segment};
 use crate::path::NormPath;
 use crate::proto::types::{NameError, ProfileName, ProjectName, RootName, ServiceName};
 use classes::BindClass;
-use schema::{BindSection, FsSection, GrantKey, PolicyFile, RedactRule};
+use schema::{BindSection, CapGrant, ComposeSection, FsSection, GrantKey, PolicyFile, RedactRule};
 
 pub use schema::POLICY_VERSION;
 
@@ -108,6 +109,15 @@ pub enum PolicyError {
     },
     #[error("bind.classes: {name:?} is not a bind class (known: gpu, host-logs, host-metrics)")]
     UnknownClass { name: String },
+    /// A `compose.grants` entry: a bare-project key, or an allowance that is
+    /// not well formed (`field` names it).
+    #[error("compose.grants[{key}]{field}: {rule}")]
+    ComposeGrant {
+        key: GrantKey,
+        /// `""` for the key itself, else `.<field>` or `.<field> entry "<v>"`.
+        field: String,
+        rule: &'static str,
+    },
     #[error("{what}: {source}")]
     Name {
         what: &'static str,
@@ -356,6 +366,85 @@ impl Bind {
     }
 }
 
+/// The `compose` section, validated (§10.10): every key names a
+/// `project/service`, every capability is a known name, every image and
+/// group is well formed. Enforcement is the compose segment's.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Compose {
+    grants: BTreeMap<(ProjectName, ServiceName), CapGrant>,
+}
+
+impl Compose {
+    /// The grant for exactly this `project/service`, if any. Nothing else
+    /// applies to a service: there is no project-wide or global grant.
+    pub fn grant(&self, project: &ProjectName, service: &ServiceName) -> Option<&CapGrant> {
+        self.grants.get(&(project.clone(), service.clone()))
+    }
+}
+
+/// The longest pinned `image` a grant may name.
+const GRANT_IMAGE_MAX: usize = 512;
+
+fn validate_compose(compose: &ComposeSection) -> Result<Compose, PolicyError> {
+    let mut grants = BTreeMap::new();
+    for (key, g) in &compose.grants {
+        let refuse = |field: String, rule| PolicyError::ComposeGrant {
+            key: key.clone(),
+            field,
+            rule,
+        };
+        let GrantKey::Service(project, service) = key else {
+            return Err(refuse(
+                String::new(),
+                "a compose grant names one project/service, never a whole project",
+            ));
+        };
+        if let Some(image) = &g.image
+            && (image.is_empty()
+                || image.len() > GRANT_IMAGE_MAX
+                || image.starts_with('-')
+                || image
+                    .chars()
+                    .any(|c| c.is_whitespace() || c.is_control() || c == '$'))
+        {
+            return Err(refuse(
+                ".image".into(),
+                "must be 1 to 512 bytes with no whitespace, control character or `$`, not starting with `-`",
+            ));
+        }
+        for cap in &g.cap_add {
+            if cap == "ALL" {
+                return Err(refuse(
+                    format!(".cap_add entry {cap:?}"),
+                    "is every capability: grant privileged instead",
+                ));
+            }
+            if !caps::CAPABILITIES.contains(&cap.as_str()) {
+                return Err(refuse(
+                    format!(".cap_add entry {cap:?}"),
+                    "is not a capability name (upper case, without CAP_, e.g. NET_ADMIN)",
+                ));
+            }
+        }
+        for group in &g.group_add {
+            let ok = !group.is_empty()
+                && group.len() <= 32
+                && !group.starts_with('-')
+                && group
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'));
+            if !ok {
+                return Err(refuse(
+                    format!(".group_add entry {group:?}"),
+                    "must be a group name or id: 1 to 32 of [A-Za-z0-9_.-], not starting with `-`",
+                ));
+            }
+        }
+        grants.insert((project.clone(), service.clone()), g.clone());
+    }
+    Ok(Compose { grants })
+}
+
 /// A validated policy.
 #[derive(Debug, Clone)]
 pub struct Policy {
@@ -365,6 +454,7 @@ pub struct Policy {
     dataset_rules: RuleSet,
     redact: Vec<(Pattern, RedactRule)>,
     bind: Bind,
+    compose: Compose,
     update: Option<Update>,
 }
 
@@ -428,6 +518,7 @@ impl Policy {
         let (path_rules, dataset_rules, redact) = compile_fs(&file.fs, &roots)?;
 
         let bind = validate_bind(&file.bind)?;
+        let compose = validate_compose(&file.compose)?;
         let update = file.update.as_ref().map(Update::from_section).transpose()?;
 
         Ok(Self {
@@ -437,6 +528,7 @@ impl Policy {
             dataset_rules,
             redact,
             bind,
+            compose,
             update,
         })
     }
@@ -481,6 +573,11 @@ impl Policy {
 
     pub fn bind(&self) -> &Bind {
         &self.bind
+    }
+
+    /// The `compose` section's grants (§10.10).
+    pub fn compose(&self) -> &Compose {
+        &self.compose
     }
 
     /// The validated file, as `meta.policy_get` returns it.
@@ -1222,6 +1319,90 @@ pub(crate) mod tests {
         assert!(v.get("classes").is_none() && v.get("write_proxies").is_none());
     }
 
+    fn with_compose(compose: serde_json::Value) -> Result<Policy, PolicyError> {
+        let mut v = base();
+        v["compose"] = compose;
+        policy(v)
+    }
+
+    #[test]
+    fn compose_grants() {
+        let p = with_compose(serde_json::json!({"grants": {
+            "media-curator/whisper": {
+                "image": "ghcr.io/x/whisper@sha256:00",
+                "gpu": true,
+                "group_add": ["video", "44"]
+            },
+            "net/vpn": {"cap_add": ["NET_ADMIN"], "host_network": true}
+        }}))
+        .unwrap();
+        let proj = |s| ProjectName::parse(s).unwrap();
+        let svc = |s| ServiceName::parse(s).unwrap();
+        let c = p.compose();
+        let w = c.grant(&proj("media-curator"), &svc("whisper")).unwrap();
+        assert!(w.gpu && !w.privileged && w.cap_add.is_empty());
+        assert_eq!(w.group_add, ["video", "44"]);
+        assert_eq!(
+            c.grant(&proj("net"), &svc("vpn")).unwrap().cap_add,
+            ["NET_ADMIN"]
+        );
+        assert!(c.grant(&proj("media-curator"), &svc("api")).is_none());
+        assert!(c.grant(&proj("other"), &svc("whisper")).is_none());
+        // Absent, the section is empty and not serialized.
+        let p = policy(base()).unwrap();
+        assert_eq!(p.compose(), &Compose::default());
+        let v = serde_json::to_value(p.file()).unwrap();
+        assert!(v.get("compose").is_none());
+
+        let refused = [
+            // A bare project.
+            (serde_json::json!({"media-curator": {"gpu": true}}), ""),
+            (
+                serde_json::json!({"a/b": {"cap_add": ["ALL"]}}),
+                ".cap_add entry \"ALL\"",
+            ),
+            (
+                serde_json::json!({"a/b": {"cap_add": ["CAP_NET_ADMIN"]}}),
+                ".cap_add entry \"CAP_NET_ADMIN\"",
+            ),
+            (
+                serde_json::json!({"a/b": {"cap_add": ["net_admin"]}}),
+                ".cap_add entry \"net_admin\"",
+            ),
+            (serde_json::json!({"a/b": {"image": ""}}), ".image"),
+            (serde_json::json!({"a/b": {"image": "x:$TAG"}}), ".image"),
+            (serde_json::json!({"a/b": {"image": "x y"}}), ".image"),
+            (
+                serde_json::json!({"a/b": {"group_add": ["-x"]}}),
+                ".group_add entry \"-x\"",
+            ),
+            (
+                serde_json::json!({"a/b": {"group_add": ["a b"]}}),
+                ".group_add entry \"a b\"",
+            ),
+        ];
+        for (grants, want) in refused {
+            let e = with_compose(serde_json::json!({"grants": grants})).unwrap_err();
+            assert!(
+                matches!(&e, PolicyError::ComposeGrant { field, .. } if field == want),
+                "{grants}: {e:?}"
+            );
+        }
+        // No wildcard or global key parses, and no unknown allowance.
+        for bad in [
+            serde_json::json!({"grants": {"*/x": {}}}),
+            serde_json::json!({"grants": {"a/*": {}}}),
+            serde_json::json!({"grants": {"*": {}}}),
+            serde_json::json!({"grants": {"": {}}}),
+            serde_json::json!({"global": {"privileged": true}}),
+            serde_json::json!({"grants": {"a/b": {"everything": true}}}),
+        ] {
+            let mut v = base();
+            v["compose"] = bad.clone();
+            assert!(serde_json::from_value::<PolicyFile>(v).is_err(), "{bad}");
+        }
+    }
+
     #[test]
     fn host_path_entries() {
         assert_eq!(
@@ -1386,6 +1567,7 @@ pub(crate) mod tests {
             roots: p.file().roots.clone(),
             fs: p.file().fs.clone(),
             bind: p.file().bind.clone(),
+            compose: p.file().compose.clone(),
         };
         let file = get.to_file();
         assert!(file.update.is_none());

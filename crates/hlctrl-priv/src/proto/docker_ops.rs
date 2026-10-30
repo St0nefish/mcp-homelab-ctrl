@@ -1217,6 +1217,11 @@ pub enum HostPathKind {
     /// `services.*.volumes_from[]` naming `container:<name>`: every mount of
     /// a container outside the project. Always refused (`container_ref`).
     VolumesFrom,
+    /// Not a path: a container capability a service sets (§10.10). The
+    /// report's `path` names it (`privileged`, `cap_add:NET_ADMIN`,
+    /// `network_mode:host`, `gpus`, ...), and only the `compose.grants`
+    /// entry for that `project/service` admits it.
+    Capability,
 }
 
 impl HostPathKind {
@@ -1240,6 +1245,7 @@ impl HostPathKind {
             HostPathKind::Dotenv => "dotenv",
             HostPathKind::LabelFile => "label_file",
             HostPathKind::VolumesFrom => "volumes_from",
+            HostPathKind::Capability => "capability",
         }
     }
 
@@ -1276,7 +1282,8 @@ pub struct HostPathReport {
     pub allowed: bool,
     /// The rule that allowed (`project_local`, `bind_allow`,
     /// `socket_proxy:<read|write>`, `class:<name>`, `profile:<name>`,
-    /// `secrets_delivery`) or refused it (§10.3).
+    /// `secrets_delivery`; `compose_grant` for a [`HostPathKind::Capability`])
+    /// or refused it (§10.3, §10.10).
     pub rule: String,
 }
 
@@ -1342,6 +1349,26 @@ crate::floor::id_enum! {
         InvalidPath => "invalid_path",
         /// The helper failed to inspect the path; not a policy refusal.
         Io => "io",
+        /// `privileged: true`, not granted (§10.10).
+        CapPrivileged => "capability:privileged",
+        /// A `cap_add` entry not granted.
+        CapAdd => "capability:cap_add",
+        /// `network_mode: host`, not granted.
+        CapHostNetwork => "capability:host_network",
+        /// `pid`, `ipc`, `uts`, `cgroup` or `userns_mode: host`, not granted.
+        CapHostNamespace => "capability:host_namespace",
+        /// A `security_opt` that disables confinement, not granted.
+        CapUnconfined => "capability:unconfined",
+        /// A `device_cgroup_rules` entry, not granted.
+        CapDeviceCgroupRules => "capability:device_cgroup_rules",
+        /// A device request (`gpus`, `deploy.resources.reservations.devices`),
+        /// not granted.
+        CapGpu => "capability:gpu",
+        /// A `group_add` entry not granted.
+        CapGroupAdd => "capability:group_add",
+        /// The grant pins an `image` the service does not run as written,
+        /// or the service builds its image.
+        CapImageMismatch => "capability:image_mismatch",
     }
 }
 
@@ -1582,6 +1609,27 @@ mod tests {
             ),
             ("invalid_path", BindRule::Fixed(F::InvalidPath)),
             ("io", BindRule::Fixed(F::Io)),
+            ("capability:privileged", BindRule::Fixed(F::CapPrivileged)),
+            ("capability:cap_add", BindRule::Fixed(F::CapAdd)),
+            (
+                "capability:host_network",
+                BindRule::Fixed(F::CapHostNetwork),
+            ),
+            (
+                "capability:host_namespace",
+                BindRule::Fixed(F::CapHostNamespace),
+            ),
+            ("capability:unconfined", BindRule::Fixed(F::CapUnconfined)),
+            (
+                "capability:device_cgroup_rules",
+                BindRule::Fixed(F::CapDeviceCgroupRules),
+            ),
+            ("capability:gpu", BindRule::Fixed(F::CapGpu)),
+            ("capability:group_add", BindRule::Fixed(F::CapGroupAdd)),
+            (
+                "capability:image_mismatch",
+                BindRule::Fixed(F::CapImageMismatch),
+            ),
             (
                 "read_only_required:gpu",
                 BindRule::ReadOnlyRequired("gpu".into()),

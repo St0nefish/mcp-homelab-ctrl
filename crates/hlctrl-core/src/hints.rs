@@ -144,6 +144,51 @@ fn bind_hint(rule: &str) -> Option<Hint> {
             "Write the source as an absolute or `./` path; an empty path or `~user` cannot be \
              resolved.",
         ),
+        B::Fixed(F::CapPrivileged) => h(
+            "capabilities",
+            "Remove `privileged: true`; only a node-policy grant for this service admits it, so \
+             ask the human admin.",
+        ),
+        B::Fixed(F::CapAdd) => h(
+            "capabilities",
+            "Remove this `cap_add` entry; only a node-policy grant naming it for this service \
+             admits it.",
+        ),
+        B::Fixed(F::CapHostNetwork) => h(
+            "capabilities",
+            "Remove `network_mode: host` and publish ports instead; only node policy grants \
+             host networking.",
+        ),
+        B::Fixed(F::CapHostNamespace) => h(
+            "capabilities",
+            "Remove the `host` namespace setting; only a node-policy grant for this service \
+             admits it.",
+        ),
+        B::Fixed(F::CapUnconfined) => h(
+            "capabilities",
+            "Remove the unconfined `security_opt`; only a node-policy grant for this service \
+             admits it.",
+        ),
+        B::Fixed(F::CapDeviceCgroupRules) => h(
+            "capabilities",
+            "Remove `device_cgroup_rules`; only a node-policy grant for this service admits \
+             them.",
+        ),
+        B::Fixed(F::CapGpu) => h(
+            "capabilities",
+            "Remove the GPU or device request; only a node-policy grant for this service \
+             admits one, so ask the human admin.",
+        ),
+        B::Fixed(F::CapGroupAdd) => h(
+            "capabilities",
+            "Remove this `group_add` entry; only a node-policy grant naming it for this service \
+             admits it.",
+        ),
+        B::Fixed(F::CapImageMismatch) => h(
+            "capabilities",
+            "Set `image` to exactly the one this service's node-policy grant pins, with no \
+             `build`.",
+        ),
         // Not a policy refusal: the helper failed to inspect the path.
         B::Fixed(F::Io) => None,
         // Write-only floors: unreachable by construction, as `BindRule::parse`

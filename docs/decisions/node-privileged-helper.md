@@ -96,14 +96,17 @@ The helper trusts:
 
 ### 2.3 Non-goals
 
-- **Compose content is not policed beyond host paths.** The helper checks every host path a
-  container receives (§10.2). It does not check `privileged: true`, `cap_add`,
-  `network_mode: host`, `pid: host`, `device_cgroup_rules`, `security_opt` or images. A
-  caller who may write a compose file and run `compose.run up` can therefore start a
-  privileged container, and a privileged container is root on the host. Writing compose files
-  and running compose are both inside the op set on purpose. The bind check stops a
-  **path-only** escape, such as binding `/etc` or `/root/.ssh`. It does not stop a
-  capability-based escape.
+- **Compose content is policed for host paths and container capabilities only.** The helper
+  checks every host path a container receives (§10.2) and every capability a service sets
+  (`privileged`, `cap_add`, host namespaces, unconfined `security_opt`,
+  `device_cgroup_rules`, `group_add`, device requests; §10.10). A capability is refused unless
+  node policy grants it to that one `project/service`; the controller cannot write node policy,
+  so a compromised controller cannot widen those grants. It does not judge images in general,
+  environment, commands or anything else a service sets. **Residual risk:** compose files are
+  writable through the file ops, so a compromised controller can add content under a
+  `project/service` that already holds a grant: change its command, or swap its image for
+  one that abuses the granted capability. Pinning `image` in the grant (§10.10) limits the
+  second; nothing limits the first beyond what the grant itself allows.
 - **`deployer`, `hlctrl-deploy` and homelab-deployer are out of scope.** They keep their
   account, sudo grants, docker group, SSH shell, the mkdir deploy lock and their code paths.
   §15 lists where they touch this design.
@@ -492,7 +495,7 @@ prose below the CLI/MCP edge.
 | -32003 | `locked` | A lock was not acquired within `wait_ms` | `key: {kind, name, mode}` (the busy key, with the mode this acquisition needed); `holders: [{key: {kind, name}, mode, pid, peer_uid?, holder?: {tool, op, reason?}, since?}]` (§9.5, every holder of that key); `holders_known: bool` (false when the holders could not be read: `holders` is then `[]` and `holders_error: {kind, message}` says why). A re-checked acquisition whose key set kept growing (§9.3) has no `key`, `reason: "keys_grew"`, `holders: []`, `holders_known: false` | `Locked { message }` |
 | -32004 | `stale_read` | The CAS precondition failed | `expected`, `actual` (`"absent"` or a sha256) | `StaleRead { message, expected, actual }` |
 | -32005 | `validation_failed` | `compose config` rejected the project or the candidate | `stderr` (bounded) | `ValidationFailed { message }` |
-| -32006 | `bind_denied` | A container-creating verb was refused by the bind policy | `violations: [BindViolation]` | `Helper` |
+| -32006 | `bind_denied` | A container-creating verb was refused by the bind policy or the compose content check (§10.10) | `violations: [BindViolation]` | `Helper` |
 | -32007 | `conflict` | Exists, not empty, busy, hardlinked (`nlink>1`), is a mountpoint | `reason` | `Helper` |
 | -32008 | `unavailable` | A node feature is absent (zfs, btrfs, `unlock_filesystem`, docker) | `feature` | `Helper` |
 | -32009 | `limit_exceeded` | A size or count limit from §4.4 | `limit` (the limit's name), `max`, `value` | `Helper` |
@@ -533,13 +536,13 @@ context, source }`, §12.2). It never re-stringifies it.
 `meta.hello` returns:
 
 ```json
-{"protocol":{"min":3,"max":3},"helper_version":"X.Y.Z","platform":"debian|nixos",
+{"protocol":{"min":4,"max":4},"helper_version":"X.Y.Z","platform":"debian|nixos",
  "ops":["meta.hello", "..."],"features":{"zfs":true,"btrfs":false,"docker":true,
  "nfsd_unlock":true},"policy_digest":"sha256:<hex of the policy file bytes>","peer_uid":991,
  "op_digests":{"meta.hello":{"params":"<hex>","result":"<hex>"},"...":{}}}
 ```
 
-- The protocol is one integer, currently `3` (`PROTOCOL` in `hlctrl_priv::proto::version`).
+- The protocol is one integer, currently `4` (`PROTOCOL` in `hlctrl_priv::proto::version`).
   Adding an op or an optional param does not bump it. A breaking change to framing or to an
   existing op's shape does. A helper advertises only its own protocol (`min` = `max` =
   `PROTOCOL`), so a client and a helper built on either side of a bump warn about each other.
@@ -756,6 +759,18 @@ bind:
     kopia/kopia: [backup]
     monitoring/alloy: [alloy-docker-state]
 
+compose:                                   # §10.10; absent, no service may set a capability
+  grants:                                  # key: "project/service" only
+    media-curator/whisper:
+      image: ghcr.io/example/whisper:1.4@sha256:<hex>  # optional pin; exact match, no build
+      gpu: true                            # gpus, deploy.resources.reservations.devices
+      group_add: [video]                   # [group name or id], matched exactly
+    net/vpn:
+      cap_add: [NET_ADMIN]                 # [capability name, upper case, no CAP_, not ALL]
+      host_network: true                   # network_mode: host
+    # also: privileged, host_pid, host_ipc, host_uts, host_cgroup, host_userns,
+    # unconfined, device_cgroup_rules (bool, default false)
+
 update:                          # optional; absent, helper.update is unavailable (§11.2)
   registry_url: https://git.example.org/api/packages/stonefish/generic   # https only
   public_key: "<44 characters of standard base64>"   # raw 32-byte Ed25519 public key
@@ -782,6 +797,10 @@ pattern in the policy is absolute, so none begins with either. The `fs` mapping 
 | `docker_state` | A profile with `docker_state: true` must also set `read_only: true`, may have no `devices` and not set `contains_secrets`, every `sources` entry must lie in docker's image or container state (`policy::is_docker_state_path`: the path has a `docker/system` pair of components, and every such pair is followed by `image` or `containers`), it may not be in `global_profiles`, and may be granted only to `project/service` keys; the load fails otherwise (`PolicyError::DockerState`). What it admits is §10.3's docker-state exception |
 | `BindClass` | One of the compiled-in class names `gpu`, `host-metrics`, `host-logs` (`policy::classes`, contents in §10.3); any other name fails the load (`PolicyError::UnknownClass`). Duplicates are ignored |
 | `write_proxies` entry | A grant key. Names the `project/service` (or every service of a `project`) whose vetted socket proxy may forward writes (§10.3) |
+| `compose.grants` key | A `project/service` grant key; a bare `project` fails the load (`PolicyError::ComposeGrant`). The grant key grammar admits no wildcard and there is no global entry. Unknown members of a grant are refused |
+| `compose.grants` `cap_add` entry | One of the Linux capability names (`policy::caps::CAPABILITIES`), upper case, without `CAP_`; `ALL` is refused (grant `privileged` instead). The load fails otherwise (`PolicyError::ComposeGrant`) |
+| `compose.grants` `group_add` entry | 1 to 32 of `[A-Za-z0-9_.-]`, not starting with `-` |
+| `compose.grants` `image` | 1 to 512 bytes, no whitespace, control character or `$`, not starting with `-`. Pin a digest (`name:tag@sha256:<hex>`): a tag alone can be repushed |
 | `update` | Optional; absent, `helper.update` is `unavailable` (feature `update`, reason `not_configured`). Unknown members are refused. It is not part of `meta.policy_get`. The section is required on NixOS as well: it is the node's opt-in to remote updates, though NixOS uses neither member |
 | `update.registry_url` | `https://` followed by a host of `[A-Za-z0-9.-]` (no leading or trailing `-` or `.`, no `..`), an optional numeric port of at most five digits and an optional path of non-empty components, none `.`, `..` or containing `:`; only `[A-Za-z0-9._~/:-]` anywhere, so no userinfo, query, fragment or escape; at most 512 bytes; no trailing `/` (`check_registry_url`, `crates/hlctrl-priv/src/policy/mod.rs`). The load fails otherwise (`PolicyError::Update`, field `registry_url`) |
 | `update.public_key` | Standard base64 of exactly 32 bytes, a raw Ed25519 public key (not PEM or DER); the load fails otherwise (`PolicyError::Update`, field `public_key`). A value that is 32 bytes but not a valid Ed25519 point loads and fails at the update (`validation_failed`, reason `public_key`). The key every release must be signed with (§11.2) |
@@ -792,6 +811,7 @@ pattern in the policy is absolute, so none begins with either. The `fs` mapping 
 - **No `fs` mapping:** nothing is readable or writable, because reads and writes both
   require `allow_paths`.
 - **No `bind` mapping:** only project-local host paths are allowed (§10.3).
+- **No `compose` mapping:** no service may set any capability §10.10 polices.
 - **Path semantics are deliberate.** `allow_paths` minus `block_paths` governs **both**
   reads and writes, and every path must also lie beneath a root. Root ownership of a file
   does not stop a read.
@@ -1724,7 +1744,8 @@ With the op's project lock held (EX for `compose.run`, SH for `compose.config`):
 3. Collect each `HostPath {service?, kind, path, read_only}` below from the rendered JSON,
    and for each named volume a service mounts that already exists in docker (`docker volume
    ls`, then `docker volume inspect -- <names docker listed>`), its bound device.
-4. Check each one (§10.3) and collect violations.
+4. Check each one (§10.3), then each service's capabilities (§10.10), and collect
+   violations.
 5. If there are any violations, fail with `bind_denied` and the full list. Otherwise run the
    verb on the **same real files**, still under the same lock.
 
@@ -1760,8 +1781,8 @@ form (a source starting with `/`, `.` or `~` is a bind; `ro` among the options i
 read-only). A relative path is joined to the project directory (to the context for a
 `dockerfile`, to the naming file's directory in the pre-check); `~` is `/root`.
 
-`deploy.resources.reservations.devices` (CDI and runtime GPUs) carries no host path and is
-not checked.
+`deploy.resources.reservations.devices` and `gpus` (CDI and runtime GPUs) carry no host
+path; they are judged as capabilities (§10.10), not here.
 
 **Service scope.** A top-level secret, config or include entry is checked with `service =
 null` against the project-level rules. It is also checked once per service that references
@@ -1897,7 +1918,8 @@ rendered config is one when all of these hold:
   is `tecnativa/docker-socket-proxy` or `wollomatic/socket-proxy`, and its registry is
   none (Docker Hub), `docker.io`, `index.docker.io`, `registry-1.docker.io` or `ghcr.io`;
 - it has no `build` section, is not `privileged`, and has no `cap_add`, `devices`,
-  `device_cgroup_rules` or `volumes_from`; none of `pid`, `network_mode`, `ipc`,
+  `device_cgroup_rules`, `group_add`, `gpus`, `deploy.resources.reservations.devices` or
+  `volumes_from`; none of `pid`, `network_mode`, `ipc`,
   `userns_mode`, `uts`, `cgroup` is `host`; no `security_opt` holds `unconfined` or is
   `label=disable` / `label:disable`;
 - its host paths are the docker socket, mounted at least once, and nothing else besides
@@ -1971,8 +1993,9 @@ Each verdict is `{service?, kind, path, read_only, allowed, rule}` (`compose.con
 `container_ref`, `invalid_path`, `io`, `read_only_required:<class or profile>`,
 `socket_proxy_write_not_allowed` or `floor:<id>` (`snapshot_dir`, `docker_system`,
 `run_secrets`, `secret_dir`, `other_project`, `scan_limit`, `project_dir`,
-`project_file`). The `bind_denied` message names the service, the kind, the path and the rule
-for every violation.
+`project_file`). The capability verdicts of §10.10 share this shape (kind `capability`,
+allowed rule `compose_grant`, refusals `capability:<class>`) and the same list. The
+`bind_denied` message names the service, the kind, the path and the rule for every violation.
 
 **The race.** `config` and the verb read the files separately. Every writer that goes
 through the helper is excluded by the project lock. A root shell, or `hlctrl-deploy` acting
@@ -2060,7 +2083,7 @@ For the exec toggle, a container is privileged when **any** of these holds in
 - `HostConfig.Privileged == true`;
 - `HostConfig.PidMode == "host"`, or `HostConfig.NetworkMode == "host"`;
 - `HostConfig.CapAdd` holds `SYS_ADMIN`, `SYS_PTRACE`, `SYS_MODULE`, `SYS_RAWIO`, `SYS_BOOT`, `DAC_READ_SEARCH`, `DAC_OVERRIDE`, `BPF` or `ALL`, with or without
-  the `CAP_` prefix, in any case (`docker::parse::PRIVILEGED_CAPS`);
+  the `CAP_` prefix, in any case (`policy::caps::PRIVILEGED_CAPS`, re-exported by `docker::parse`);
 - `HostConfig.Devices` maps any device;
 - a writable bind mount (`Mounts[].RW` true, or absent; `Mounts[].Type` anything but
   `volume`, or absent) whose `Source`, as written, is at,
@@ -2144,7 +2167,8 @@ one bind check (§10.2) through `compose.config`, so it cannot disagree with enf
    `/dev`). Every other refusal is **ungrantable**: a `floor:*` rule, `symlink`,
    `not_regular_file`, `interpolated`, `secrets_interpolation`, `outside_project`,
    `container_ref`, `invalid_path`, `io`, `read_only_required:<profile>` (the mount needs to be read-only, or a read-write
-   profile granted explicitly), or the exclusions above. Ungrantable entries are listed with service, kind, path, rule and reason, and never
+   profile granted explicitly), a `capability` refusal (§10.10: only a `compose.grants`
+   entry admits it, and the audit drafts none), or the exclusions above. Ungrantable entries are listed with service, kind, path, rule and reason, and never
    appear in a profile.
 5. Drafts the grantable ones as the narrowest policy: no `bind.allow`; exact-path entries
    (never `/**`); a grant to the `project/service` that mounts the path. A path needed by
@@ -2184,6 +2208,56 @@ names can clash.
 
 **Exit status.** 1 when a node, a project or a skipped directory was not audited (the typed
 error code is in the summary and the JSON), else 2 when anything is ungrantable, else 0.
+
+### 10.10 Compose capabilities
+
+The bind check judges what a container can reach through host paths. The content check
+(`compose::content::check`) judges what a service sets that widens the container itself.
+It runs in `compose::full_check` right after the bind check, on the same rendered config,
+so `compose.run` (`up`, `rebuild`) and `compose.config` give the same verdict. Its reports
+join the bind check's: `compose.config` lists them in `host_paths`, `compose.run` refuses
+with `bind_denied` for any of them, and `hlctrl policy audit` lists them as ungrantable.
+
+Each capability a service sets is one report `{service, kind: capability, path, read_only:
+false, allowed, rule}`; a service that sets none gets no report:
+
+| Service sets | `path` | Admitted by grant field | Refused as |
+|---|---|---|---|
+| `privileged: true` | `privileged` | `privileged` | `capability:privileged` |
+| a `cap_add` entry | `cap_add:<entry>` | that name in `cap_add` | `capability:cap_add` |
+| `network_mode: host` | `network_mode:host` | `host_network` | `capability:host_network` |
+| `pid`, `ipc`, `uts`, `cgroup` or `userns_mode`: `host` | `<key>:host` | `host_pid`, `host_ipc`, `host_uts`, `host_cgroup`, `host_userns` | `capability:host_namespace` |
+| a `security_opt` entry holding `unconfined`, or `label=disable` / `label:disable` | `security_opt:<entry>` | `unconfined` | `capability:unconfined` |
+| a `device_cgroup_rules` entry | `device_cgroup_rules:<entry>` | `device_cgroup_rules` | `capability:device_cgroup_rules` |
+| `gpus`, `deploy.resources.reservations.devices` | the field name | `gpu` | `capability:gpu` |
+| a `group_add` entry | `group_add:<entry>` | that entry in `group_add` | `capability:group_add` |
+
+A list entry that is not a string is reported as its JSON text, and a field that is not a
+list counts as one entry, so an unexpected shape is still refused. `devices` is not here:
+each device is a host path the bind check judges (§10.3, the `gpu` class and profile
+`devices`).
+
+**Grants.** Only `compose.grants` in node policy (§5.2) admits a capability, and only for
+the exact `project/service` its key names. There is no project-wide grant (the load refuses
+a bare-project key), no global grant, no wildcard and no flag that admits everything. An
+allowed capability's rule is `compose_grant`. A grant admits exactly what it lists: a
+`cap_add` entry matches a granted name as docker reads it (any case, with or without
+`CAP_`), so granting `NET_ADMIN` admits `cap_net_admin` but not `SYS_ADMIN`, and `ALL`
+matches no grant; a `group_add` entry must equal a granted one. The grant lives in the node
+policy the controller cannot write: no MCP grant token or tool argument carries or widens it.
+
+**Pinned image.** A grant with `image` admits nothing unless the service's rendered `image`
+equals it exactly and the service has no `build` section; every capability the grant would
+otherwise admit is then `capability:image_mismatch`. Capabilities the grant does not list
+keep their own refusal.
+
+**Residual risk.** The compose file is writable through the file ops, so whoever drives the
+controller can change a granted service's command, environment or mounts (the mounts are
+still bind-checked), or point its image elsewhere. The pinned `image` is the mitigation for
+the last: pin a digest (`name:tag@sha256:<hex>`), since a tag can be repushed. A granted
+capability in `PRIVILEGED_CAPS` (`policy::caps`, the set §10.6 reads), or `privileged`, a
+host PID or network namespace, makes the running container privileged for §10.6, so
+`docker.exec` into it follows `exec_into_privileged`.
 
 ## 11. Operation catalogue
 
@@ -2570,7 +2644,7 @@ container that exits between the two is left out; docker being absent is
 | `compose.discover` | `root?: RootName` | `{projects: [{project, root, dir: PathRef, files: [rel], from: probe\|label}], skipped: [{root: RootName, name, reason: hidden\|ignored\|not_utf8\|bad_name\|no_project_name\|unopenable}]}`; a `name` that is not UTF-8 is decoded lossily (U+FFFD) | - | - | `discover_on_node` (`crates/hlctrl-compose/src/discovery.rs`), via `build_targets_for_node` and `build_targets_all_nodes` (`crates/hlctrl-cli/src/compose_ops.rs`) | native | Read. This is the enumeration that projects resolve against (§10.1) |
 | `compose.locate` | `project: ProjectName` | `{dir: PathRef, files: [rel], from}` | - | - | `resolve_matched` (`crates/hlctrl-core/src/files/target.rs`) and `fetch_compose_yaml` (`crates/hlctrl-compose/src/discovery.rs`) | native | §10.1 |
 | `compose.config` | `project`; `candidate?: {file: rel, content: {stream, length ≤ 1 MiB, sha256}}` | `{ok, error?, services: [ServiceName], host_paths: [{service?, kind, path, read_only, allowed, rule}]}`; `rule` is the rule that allowed or refused the path (§10.3). When the pre-check refuses, compose is not run: `ok` is false and `host_paths` holds the pre-check's verdicts | SH P | in (0) | `validate_compose` and `validate_compose_in` (`crates/hlctrl-core/src/files/validate.rs`), via `write_validated` (`crates/hlctrl-mcp/src/main.rs`) | `$DOCKER compose -p <p> --project-directory . -f <file>… config --format json`, cwd `<fd:dir>` (§6.5). With a candidate (`candidate.file` must be one of the project's files, else `schema`), the project files are copied into a fresh directory `/run/hlctrl-priv/compose-<16 hex>` (mode 0700; the parent must be owned by the helper's uid with no group or other bits), named `<index>-<file name>`, with `candidate.file`'s content replaced; each `-f` is then `<fd:copy dir>/<index>-<file name>`, and the cwd (so `--project-directory`) is still the real directory. The copy directory is removed when the op ends. An `include` or `extends.file` path relative to a compose file resolves against the copy directory and fails validation | Reports and never refuses. **The rendered config is never returned**, because interpolation can expand secrets: only services, host paths and the error text (bounded) leave the helper |
-| `compose.run` | `project`; `verb: up\|rebuild\|start\|stop\|restart\|down\|rm\|rmi\|pull`; `services?: [ServiceName]` (1..=64; refused for `down` and `rmi`) | streams 1/2; final `{exit_code}` | EX P (session or own) | out (1, 2) | `run_compose_streaming` (`crates/hlctrl-compose/src/dispatch.rs`), via `Scheduler::run` (`crates/hlctrl-compose/src/scheduler.rs`), `homelab_compose`, `homelab_compose_remove` and `run_compose` (`crates/hlctrl-mcp/src/main.rs`) and `run_compose_cmd` (`crates/hlctrl-cli/src/main.rs`) | `$DOCKER compose --progress json -p <p> --project-directory . -f <file>… [--profile <profile>…] <verb words> [--no-deps] [-- <svc>…]`, cwd `<fd:dir>` (§6.5). Verb words as `ComposeVerb::words` (`crates/hlctrl-priv/src/proto/docker_ops.rs`): `up -d`, `up -d --build`, `start`, `stop`, `restart`, `down`, `rm -f`, `down --rmi all`, `pull`. `--profile` only with `services`, for the profiles they are gated by (§10.1 "Services"); `--no-deps` only for `restart` with `services` | The pre-check (§10.2 step 1) runs for every verb, and the full bind check for `up` and `rebuild`; a refusal is `bind_denied`, a config compose refuses is `validation_failed`. Services are resolved per §10.1. The final `{exit_code}` is compose's (or 128 + signal); a non-zero exit is not an error. The self-target refusal stays on the controller (`run_compose`, `crates/hlctrl-mcp/src/main.rs`) |
+| `compose.run` | `project`; `verb: up\|rebuild\|start\|stop\|restart\|down\|rm\|rmi\|pull`; `services?: [ServiceName]` (1..=64; refused for `down` and `rmi`) | streams 1/2; final `{exit_code}` | EX P (session or own) | out (1, 2) | `run_compose_streaming` (`crates/hlctrl-compose/src/dispatch.rs`), via `Scheduler::run` (`crates/hlctrl-compose/src/scheduler.rs`), `homelab_compose`, `homelab_compose_remove` and `run_compose` (`crates/hlctrl-mcp/src/main.rs`) and `run_compose_cmd` (`crates/hlctrl-cli/src/main.rs`) | `$DOCKER compose --progress json -p <p> --project-directory . -f <file>… [--profile <profile>…] <verb words> [--no-deps] [-- <svc>…]`, cwd `<fd:dir>` (§6.5). Verb words as `ComposeVerb::words` (`crates/hlctrl-priv/src/proto/docker_ops.rs`): `up -d`, `up -d --build`, `start`, `stop`, `restart`, `down`, `rm -f`, `down --rmi all`, `pull`. `--profile` only with `services`, for the profiles they are gated by (§10.1 "Services"); `--no-deps` only for `restart` with `services` | The pre-check (§10.2 step 1) runs for every verb, and the full bind check and the capability check (§10.10) for `up` and `rebuild`; a refusal is `bind_denied`, a config compose refuses is `validation_failed`. Services are resolved per §10.1. The final `{exit_code}` is compose's (or 128 + signal); a non-zero exit is not an error. The self-target refusal stays on the controller (`run_compose`, `crates/hlctrl-mcp/src/main.rs`) |
 | `compose.ps` | `project` | `[{name, service, state, image}]` | - | - | `check_project_with` (`crates/hlctrl-compose/src/checker.rs`), via `homelab_check` and `hlctrl compose check` (`check_report`, `crates/hlctrl-cli/src/main.rs`) | `$DOCKER compose -p <p> --project-directory . -f <file>… ps -a --format json`, cwd `<fd:dir>` (§6.5) | Read. The pre-check (§10.2 step 1) runs first. Both output shapes are read: one JSON array (older compose) or one object per line |
 
 **Compose's stderr is redacted** (`compose::redact`). compose reads every `env_file` itself,
@@ -3050,7 +3124,7 @@ below runs through the real relay channel, as `hlctrl`.
    not root-owned, or a symlink stops the helper from serving.
 8. Oversized payloads: a request line over 2 MiB, a stream over its op limit, a `stream.data`
    chunk over 64 KiB, and a stream whose length or sha256 does not match.
-9. Wrong version: a client with protocol 3 gets a warning, and a call to an unknown op returns
+9. Wrong version: a client with protocol 4 gets a warning, and a call to an unknown op returns
    `unsupported_operation`.
 10. Wrong peer uid: connecting to the socket as another non-root user (added to group
     `hlctrl` for the test) returns `unauthorized`; a user outside group `hlctrl` cannot
@@ -3176,7 +3250,16 @@ every op against a fake `docker`, so these cover what only the real CLI can show
   refused `read_only_required:host-metrics`; a tecnativa proxy mounting only the socket
   admitted `socket_proxy:read`, one with `POST=1` refused `socket_proxy_write_not_allowed`
   and admitted `socket_proxy:write` when in `write_proxies`, a `privileged` one and a plain
-  service refused `not_allowed`; `compose.run up` refuses with exactly those refusals.
+  service refused `not_allowed` (the `privileged` one also `capability:privileged`);
+  `compose.run up` refuses with exactly those refusals.
+- Compose capabilities (`helper_judges_compose_capabilities`, projects `capdeny` and
+  `capok`, §10.10): a service granted `cap_add: [NET_ADMIN]` and `group_add: [video]` is
+  admitted both (`compose_grant`); a service granted only `NET_ADMIN` is refused its
+  `SYS_ADMIN` (`capability:cap_add`); a grant pinning `alpine:3.21` refuses
+  `network_mode: host` on `alpine:3.20` (`capability:image_mismatch`); a service with no
+  grant is refused `privileged` and `network_mode: host`. `compose.run up` refuses
+  `capdeny` with exactly those and creates no container; `capok`, granted all it sets, comes
+  up and goes down.
 - `docker.exec` with `stdin` into a running container round-trips bytes and returns the exit
   code; with `exec_into_privileged = false` it is refused for a `privileged: true`
   container, a `pid: host` one and one binding `/var/run/docker.sock`, and allowed for a

@@ -853,6 +853,10 @@
                     {
                       "const": "volumes_from",
                       "type": "string"
+                    },
+                    {
+                      "const": "capability",
+                      "type": "string"
                     }
                   ]
                 },
@@ -4135,6 +4139,69 @@
             },
             "type": "object"
           },
+          "compose": {
+            "additionalProperties": false,
+            "properties": {
+              "grants": {
+                "additionalProperties": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "cap_add": {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    "device_cgroup_rules": {
+                      "type": "boolean"
+                    },
+                    "gpu": {
+                      "type": "boolean"
+                    },
+                    "group_add": {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    "host_cgroup": {
+                      "type": "boolean"
+                    },
+                    "host_ipc": {
+                      "type": "boolean"
+                    },
+                    "host_network": {
+                      "type": "boolean"
+                    },
+                    "host_pid": {
+                      "type": "boolean"
+                    },
+                    "host_userns": {
+                      "type": "boolean"
+                    },
+                    "host_uts": {
+                      "type": "boolean"
+                    },
+                    "image": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "privileged": {
+                      "type": "boolean"
+                    },
+                    "unconfined": {
+                      "type": "boolean"
+                    }
+                  },
+                  "type": "object"
+                },
+                "type": "object"
+              }
+            },
+            "type": "object"
+          },
           "digest": {
             "type": "string"
           },
@@ -6352,5 +6419,5 @@
       }
     }
   },
-  "protocol": 3
+  "protocol": 4
 }

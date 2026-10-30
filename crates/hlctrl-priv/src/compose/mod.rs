@@ -9,15 +9,18 @@
 //!   `compose.config` and `hlctrl policy audit`.
 //! - [`proxy`] — the service-level half of recognizing a vetted
 //!   docker-socket proxy.
+//! - [`content`] — the compose content check (§10.10): container
+//!   capabilities a service sets, against the node's `compose.grants`.
 //!
 //! Every compose invocation, whatever the verb, is preceded by
 //! [`precheck`]: compose runs as root and opens `.env`, every `-f` file,
 //! every `env_file`, `include` and `extends` file itself, following symlinks,
 //! before it does anything else (§10.2 "What compose itself reads"). The
 //! container-creating verbs then also render the config and judge every
-//! host path in it ([`full_check`]).
+//! host path and every service's capabilities in it ([`full_check`]).
 
 pub mod bind;
+pub mod content;
 pub mod extract;
 pub mod hlctrl;
 pub mod hostfs;
@@ -669,7 +672,8 @@ fn parse_service_graph(rendered: &[u8]) -> Result<BTreeMap<String, ServiceNode>,
 }
 
 /// The rendered config's services and every host path's verdict, including
-/// named volumes that already exist with bind options (`volume_existing`).
+/// named volumes that already exist with bind options (`volume_existing`),
+/// followed by every service capability's verdict ([`content::check`]).
 ///
 /// # Errors
 ///
@@ -703,14 +707,13 @@ pub fn full_check(
             }
         }
     }
-    let reports = dedup(bind::check_with(
-        &o.scope(),
-        rt.policy.bind(),
-        &paths,
+    let mut reports = bind::check_with(&o.scope(), rt.policy.bind(), &paths, &r.facts, &RealHostFs);
+    reports.extend(content::check(
+        &o.project.name,
+        rt.policy.compose(),
         &r.facts,
-        &RealHostFs,
     ));
-    Ok((r.services, reports))
+    Ok((r.services, dedup(reports)))
 }
 
 #[cfg(test)]

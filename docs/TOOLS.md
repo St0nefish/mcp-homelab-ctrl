@@ -415,7 +415,9 @@ and disagree resolve to `required`.
     `symlink`, `not_regular_file`, `interpolated`, `secrets_interpolation`,
     `outside_project`, `container_ref`, `not_allowed`,
     `socket_proxy_write_not_allowed`, `read_only_required:<class>`,
-    `invalid_path`) and the `denied` rules `secret_dir`, `secret_name`,
+    `invalid_path`, and the compose capability refusals
+    `capability:<privileged|cap_add|host_network|host_namespace|unconfined|device_cgroup_rules|gpu|group_add|image_mismatch>`,
+    whose violations have `kind` `capability`) and the `denied` rules `secret_dir`, `secret_name`,
     `snapshot_dir`, `symlink`, `validated_name`, `redacted`,
     `docker_system`, `run_secrets`, `block_paths` and `allow_paths`. *CLI:*
     `-o json` prints the same body; the human rendering prints `hints_note`
@@ -1526,7 +1528,7 @@ behave, and what each refusal means. The text is
   configuration.
 - **Args:** `section` (string, optional) — one section's slug, matched
   exactly but ignoring ASCII case: `principles`, `layout`, `bind-mounts`,
-  `secrets`, `env-and-interpolation`, `editing-files`, `compose-operations`,
+  `capabilities`, `secrets`, `env-and-interpolation`, `editing-files`, `compose-operations`,
   `discovery`, `refusals`, `limits`. Omit it for the whole document.
 - **Returns:**
 

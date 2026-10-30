@@ -73,11 +73,16 @@ for that grant.
 
 **Not defended against:**
 
-- A compose file the caller may write and run. The bind policy (§8.5) stops a
-  host-path escape, such as binding `/etc`. It does not police `privileged:
-  true`, `cap_add`, `network_mode: host`, `pid: host` or images, so a caller who
-  may write a compose file and run `compose.run up` can start a privileged
-  container. That is inside the operation set on purpose.
+- What a granted service does with its grant. The bind policy (§8.5) stops a
+  host-path escape, such as binding `/etc`, and the compose capability check
+  (§8.6) refuses `privileged: true`, `cap_add`, host namespaces, unconfined
+  `security_opt`, `device_cgroup_rules`, `group_add` and GPU device requests
+  unless node policy grants them to that one `project/service`. The compose
+  file is writable through the file tools, so a caller who may write it can
+  change a granted service's command or image and use the granted capability:
+  pinning `image` in the grant (with a digest) limits the image swap, and
+  nothing limits the command beyond the grant itself. Images, environment and
+  commands are not otherwise judged.
 - A secret deliberately given to a container (`env_file`, compose `secrets:`):
   it can be revealed through `homelab_docker_exec` (whose output scrub covers the
   project's `secrets/` files and controller-named env values, best-effort) or the
@@ -965,6 +970,38 @@ This judgement is the node helper's: a node keeps the rule of the `hlctrl-priv` 
 helper are excluded by the project lock. A root shell on the node could change a
 file between the two reads; that race is accepted.
 
+### 8.6 Compose capabilities
+
+The same rendered config the bind check reads is judged for what each service
+sets that widens the container itself (`compose::content::check`, run in
+`compose::full_check` right after the bind check, so `compose.run up`/`rebuild`
+and `compose.config` give one verdict). Each capability is a report of kind
+`capability` in the same list as the bind verdicts, and a refusal is
+`bind_denied`:
+
+| Service sets | Refused as | Grant field |
+|---|---|---|
+| `privileged: true` | `capability:privileged` | `privileged` |
+| a `cap_add` entry | `capability:cap_add` | that name in `cap_add` |
+| `network_mode: host` | `capability:host_network` | `host_network` |
+| `pid`, `ipc`, `uts`, `cgroup`, `userns_mode`: `host` | `capability:host_namespace` | `host_pid`, `host_ipc`, `host_uts`, `host_cgroup`, `host_userns` |
+| an unconfining `security_opt` | `capability:unconfined` | `unconfined` |
+| a `device_cgroup_rules` entry | `capability:device_cgroup_rules` | `device_cgroup_rules` |
+| `gpus`, `deploy.resources.reservations.devices` | `capability:gpu` | `gpu` |
+| a `group_add` entry | `capability:group_add` | that entry in `group_add` |
+
+By default every one is refused. Node policy's `compose.grants` admits a
+listed allowance for exactly one `project/service` (a bare-project key fails
+the load; there is no global grant, wildcard or allow-everything flag); an
+admitted capability's rule is `compose_grant`, and anything the grant does not
+list is still refused. A grant may pin `image`: the service's rendered image
+must then equal it and the service may not `build`, or each capability the
+grant would admit is `capability:image_mismatch`. The grants live only in node
+policy, which the controller cannot write; no MCP grant token or tool argument
+carries or widens them. Residual risk: the compose file is writable through the
+file tools, so a compromised controller can change what an already-granted
+service runs (§1); pin a digest in `image` to keep its image fixed.
+
 ---
 
 ## 9. Filesystem backends
@@ -1219,7 +1256,7 @@ unless marked unverified.
 | Node helper (`hlctrl-priv`) | Done. Socket-activated root helper serving the `Method` enum (`crates/hlctrl-priv/src/proto/method.rs`): `meta`, `lock`, `path`, `dir`, `file`, `secret`, `zfs`, `btrfs`, `proc`, `nfsd`, `docker`, `compose`, `helper`. Peer check on `SO_PEERCRED`; policy loaded per connection. |
 | Relay transport | Done. Forced-command `hlctrl-priv relay`, one SSH session channel per connection through a pooled session, no forwarding (`hlctrl_core::priv_client`, `ssh_pool`). |
 | Controller-side remote shell | None on the ctrl surface: no production code path calls `SshRunner::run_remote*` (only trait definitions and test mocks reference `RemoteCmd`). The trait keeps its `&RemoteCmd` signature, and `frag!` rejects `sudo`. |
-| Node policy | Done. `/etc/hlctrl/policy.yaml` (`roots`, `fs`, `fs.redact`, `bind`, `exec_into_privileged`), fetched with `meta.policy_get`, controller `PathGuard` built from it (`hlctrl_core::node_policy`). `fs_rules` in `nodes.yaml` is no longer read. |
+| Node policy | Done. `/etc/hlctrl/policy.yaml` (`roots`, `fs`, `fs.redact`, `bind`, `compose`, `exec_into_privileged`), fetched with `meta.policy_get`, controller `PathGuard` built from it (`hlctrl_core::node_policy`). `fs_rules` in `nodes.yaml` is no longer read. |
 | Policy propagation (`policy.sync` + reconcile) | In progress. The helper op `policy.sync` creates the node's shallow, sparse clone of the config repo when it is missing (given `HLCTRL_CONFIG_URL`), fetches it, validates the fetched node policy and only then updates the work tree; the server's change-aware webhook requests it for `nodes/<host>/**` pushes to the config repo (a push to the state repo only pulls the server's state clone) and reconciles node policy digests (`meta.hello`'s `policy_digest` against the file in the clone) at startup only; a webhook contacts just the nodes whose own `nodes/<host>/` changed plus those whose sync failed in the previous apply that reached its node phase (a failed diff reconciles every node); there is no reconcile on a node reconnect. `server.yaml` is reloaded after any config-repo push that changes its digest; the server holds the config repo read-only (`ReadOnlyClone`, read-only token). Not yet verified against live nodes. |
 | Helper self-update (`helper.update`, `helper.update_status`) | Done in code; **no VM or live-node test**. Debian: signed release downloaded with `curl` from the policy's `update.registry_url`, Ed25519 verified against the policy's `update.public_key` before anything runs, staged file's `--version` and `check-policy` run, `.prev` kept, atomic rename (`crates/hlctrl-priv/src/ops/update.rs`). NixOS: starts `nixos-upgrade.service`. Opt-in per node by the `update` policy section. Controller: `hlctrl privileges --update`, `hlctrl privileges --status`, `homelab_helper_update`, `homelab_helper_status`, and the server's startup auto-reconcile of helpers older than the server (`Propagator::update_helpers`). Release signing (`HLCTRL_SIGNING_KEY`) is in `release.yml`. **Unverified:** the anonymous download and the `Bearer` token header against the live Gitea registry; the NixOS path on a node. |
 | Path guard | Done. Shared grammar and evaluation in `hlctrl_priv::guard`; helper policy is closed for paths, broad-read for datasets; compiled-in `ALWAYS_BLOCKED`. |
@@ -1227,6 +1264,7 @@ unless marked unverified.
 | Secrets floor | Done. `crates/hlctrl-priv/src/floor.rs`; write-only `secrets/`; `secret.set`/`env_keys`/`env_set`; `homelab_secret_list` returns names, sizes, times and env key names, never content or a hash. |
 | By-reference secret write | Done. `homelab_secret_set` resolves `op://` with the `op` CLI under its own service-account token; plaintext only in a zeroizing buffer and the helper's stdin stream. |
 | Bind policy | Done. `compose::bind::check` with pre-check, profiles, grants, the `contains_secrets` and `docker_state` exceptions, node-level bind classes (`gpu`, `host-metrics`, `host-logs`) and vetted docker-socket proxies (`write_proxies` opt-in for the write tier); `hlctrl policy audit` drafts a `bind` from the verdicts, node-level settings first, and reports the exception counts. |
+| Compose capabilities | Done. `compose::content::check` refuses `privileged`, `cap_add`, host namespaces, unconfined `security_opt`, `device_cgroup_rules`, `group_add` and GPU device requests unless a `compose.grants` entry for that `project/service` lists them, with an optional pinned image; `hlctrl policy audit` lists capability refusals as ungrantable and drafts no `compose` section. Covered by unit tests and the VM suite (`helper_judges_compose_capabilities`). |
 | Locks | Done. Helper `flock` keys, global order, `lock.session`, implied keys, destroy set, `lock.status`; the controller holds no lock of its own. |
 | Pre-operation snapshots | Done for the file tools and `homelab_secret_set` (`files::snapshot::capture_pre_write`): fail-closed, `Ok(None)` only when there is nothing to snapshot. Not taken for dataset operations, `homelab_compose` or `homelab_compose_remove`. No `RecoveryProof` type exists. `fs-dredge` lives in a separate repo. |
 | Operation catalogue | Helper side: done, a closed enum with typed params and results. Tools are hand-written over the catalogue (§4.4); there is no generated surface and no `OpClass`/`DataFlow` type: the classes in §4.1 are documentation. `homelab_compose` resolves `service` through discovery and takes `operation` as an enum. |

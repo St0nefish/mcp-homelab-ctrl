@@ -216,6 +216,7 @@ mod tests {
                 .collect(),
             fs,
             bind: Default::default(),
+            compose: Default::default(),
         }
     }
 

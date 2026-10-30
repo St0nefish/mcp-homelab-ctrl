@@ -1112,7 +1112,7 @@ struct ChangelogListParams {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct UsageParams {
     /// One section only, by slug (case-insensitive): principles, layout, bind-mounts,
-    /// secrets, env-and-interpolation, editing-files, compose-operations, discovery,
+    /// capabilities, secrets, env-and-interpolation, editing-files, compose-operations, discovery,
     /// refusals, limits. Omit for the whole document.
     #[serde(default)]
     section: Option<String>,

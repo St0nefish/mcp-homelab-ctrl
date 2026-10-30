@@ -169,6 +169,12 @@ pub struct PolicyGetResult {
     pub roots: std::collections::BTreeMap<super::types::RootName, crate::policy::schema::RootEntry>,
     pub fs: crate::policy::schema::FsSection,
     pub bind: crate::policy::schema::BindSection,
+    /// Omitted when the node grants no compose capability.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::policy::schema::ComposeSection::is_empty"
+    )]
+    pub compose: crate::policy::schema::ComposeSection,
 }
 
 impl PolicyGetResult {
@@ -181,6 +187,7 @@ impl PolicyGetResult {
             roots: self.roots.clone(),
             fs: self.fs.clone(),
             bind: self.bind.clone(),
+            compose: self.compose.clone(),
             update: None,
         }
     }

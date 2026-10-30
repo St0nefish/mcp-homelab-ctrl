@@ -525,6 +525,12 @@ fn ungrantable_reason(r: &Refusal) -> Option<String> {
         "io" => {
             return Some("transient I/O error while judging the path: not audited".to_string());
         }
+        rule if r.kind == HostPathKind::Capability => {
+            return Some(format!(
+                "`{rule}`: a container capability, admitted only by a `compose.grants` entry \
+                 for this project/service (not drafted)"
+            ));
+        }
         rule @ "floor:docker_system" if docker_state_candidate(r).is_some() => {
             return Some(format!(
                 "`{rule}`: docker's image or container state is grantable only to one service, \

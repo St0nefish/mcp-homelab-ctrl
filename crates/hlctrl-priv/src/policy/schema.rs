@@ -41,6 +41,10 @@ pub struct PolicyFile {
     pub fs: FsSection,
     #[serde(default)]
     pub bind: BindSection,
+    /// `compose` (§10.10): what a service's compose definition may set
+    /// beyond an ordinary container. Absent, nothing.
+    #[serde(default, skip_serializing_if = "ComposeSection::is_empty")]
+    pub compose: ComposeSection,
     /// `helper.update` (§11.2): where signed releases of the helper are
     /// fetched from, and the key they must be signed with. Absent, the op is
     /// `unavailable`. Not part of `meta.policy_get`.
@@ -198,6 +202,76 @@ pub struct BindProfile {
     pub docker_state: bool,
 }
 
+/// `compose` (§10.10). Absent or empty, no service may set any of the
+/// container capabilities the compose content check polices.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ComposeSection {
+    /// `"project/service"` → what that one service may set. A bare
+    /// `project` key fails the load.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub grants: BTreeMap<GrantKey, CapGrant>,
+}
+
+impl ComposeSection {
+    pub fn is_empty(&self) -> bool {
+        self.grants.is_empty()
+    }
+}
+
+/// `compose.grants.<project/service>`: an enumeration of allowances, each
+/// off unless set. There is no flag that allows everything.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct CapGrant {
+    /// When set, the grant applies only while the service's rendered
+    /// `image` is exactly this string and it has no `build` section.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+    /// `privileged: true`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub privileged: bool,
+    /// `cap_add` entries, each a capability name without `CAP_`, upper case
+    /// (`NET_ADMIN`); `ALL` is refused (grant `privileged`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cap_add: Vec<String>,
+    /// `network_mode: host`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub host_network: bool,
+    /// `pid: host`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub host_pid: bool,
+    /// `ipc: host`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub host_ipc: bool,
+    /// `uts: host`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub host_uts: bool,
+    /// `cgroup: host`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub host_cgroup: bool,
+    /// `userns_mode: host`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub host_userns: bool,
+    /// A `security_opt` entry that disables confinement (`*unconfined*`,
+    /// `label=disable`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unconfined: bool,
+    /// `device_cgroup_rules`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub device_cgroup_rules: bool,
+    /// A device request: `gpus`, or `deploy.resources.reservations.devices`
+    /// (GPUs and other CDI devices).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub gpu: bool,
+    /// `group_add` entries, each a group name or numeric id, matched
+    /// exactly.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub group_add: Vec<String>,
+}
+
 /// A `bind.grants` key: a project, or a service of one.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
@@ -279,6 +353,11 @@ mod tests {
         assert!(bad.is_err());
         let bad: Result<BindProfile, _> =
             serde_json::from_value(serde_json::json!({"source": ["/x"]}));
+        assert!(bad.is_err());
+        let bad: Result<CapGrant, _> = serde_json::from_value(serde_json::json!({"all": true}));
+        assert!(bad.is_err());
+        let bad: Result<ComposeSection, _> =
+            serde_json::from_value(serde_json::json!({"global": {}}));
         assert!(bad.is_err());
     }
 }

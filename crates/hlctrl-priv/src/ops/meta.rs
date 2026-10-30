@@ -17,6 +17,7 @@ pub fn register(d: &mut Dispatcher, rt: &Arc<Runtime>) {
             roots: file.roots.clone(),
             fs: file.fs.clone(),
             bind: file.bind.clone(),
+            compose: file.compose.clone(),
         })
     });
 }
