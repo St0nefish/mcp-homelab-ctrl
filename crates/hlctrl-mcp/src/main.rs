@@ -1290,12 +1290,26 @@ struct DatasetRollbackParams {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct SnapshotCreateParams {
     /// ZFS dataset to snapshot, e.g. `tank/app`; not a pool root. Wildcards
-    /// are rejected.
-    dataset: String,
+    /// are rejected. Required unless `snapshot` is given; then it must be
+    /// absent.
+    #[serde(default)]
+    dataset: Option<String>,
     /// What the snapshot is for: the middle of `pre-<slug>-<timestamp>`.
     /// `[A-Za-z0-9_.-]`, 1 to 64 bytes, no leading `-`; anything else is
-    /// rejected, not altered.
-    slug: String,
+    /// rejected, not altered. Required unless `snapshot` is given; then it
+    /// must be absent.
+    #[serde(default)]
+    slug: Option<String>,
+    /// A user-hold tag (`zfs hold`) to place on the snapshot: 1 to 255
+    /// bytes, no control character, no leading `-`, no wildcard. A held
+    /// snapshot cannot be destroyed until homelab_snapshot_destroy releases
+    /// the hold (`release_hold`). Absent: no hold. Required with `snapshot`.
+    #[serde(default)]
+    hold: Option<String>,
+    /// An existing snapshot, `pool/dataset@name` (any snapshot, not only
+    /// `pre-*`), to place `hold` on instead of taking a new one.
+    #[serde(default)]
+    snapshot: Option<String>,
     /// Node hosting the pool. When omitted, resolved from the pool.
     #[serde(default)]
     node: Option<String>,
@@ -1306,9 +1320,13 @@ struct SnapshotCreateParams {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct SnapshotDestroyParams {
-    /// The `pre-*` snapshot to destroy, `pool/dataset@pre-...`. Wildcards are
-    /// rejected.
+    /// The `pre-*` snapshot to destroy, `pool/dataset@pre-...` (with
+    /// `release_hold`, any snapshot). Wildcards are rejected.
     snapshot: String,
+    /// Release the user hold with this tag from the snapshot instead of
+    /// destroying it (op `snapshot.release`). Nothing is destroyed.
+    #[serde(default)]
+    release_hold: Option<String>,
     /// Node hosting the pool. When omitted, resolved from the pool.
     #[serde(default)]
     node: Option<String>,
@@ -3041,26 +3059,80 @@ impl HomelabServer {
                        point for homelab_dataset_rollback and removable with \
                        homelab_snapshot_destroy; no other name can be given. A pool root is \
                        `invalid_input`. A second snapshot with the same slug in the same \
-                       second is refused (`conflict`). Returns the snapshot's full name."
+                       second is refused (`conflict`). `hold` also places a user hold with \
+                       that tag on the new snapshot (`zfs hold`), so nothing can destroy it \
+                       until the hold is released (homelab_snapshot_destroy with \
+                       `release_hold`); if the hold fails after the snapshot was taken, the \
+                       error says so (`data.unheld: true`, `data.snapshot`). Name an existing \
+                       `snapshot` (with `hold`, without `dataset` and `slug`) to hold it \
+                       instead of taking a new one (op snapshot.hold); a tag it already \
+                       carries is `conflict` (`already_held`). Returns the snapshot's full name."
     )]
     async fn homelab_snapshot_create(
         &self,
         Parameters(p): Parameters<SnapshotCreateParams>,
     ) -> Json<ToolOutput> {
-        const OP: &str = "snapshot.create";
+        // The op follows from the arguments, before anything is authorized:
+        // a new snapshot (`snapshot.create`) or a hold on an existing one
+        // (`snapshot.hold`).
+        let req = match zfs_mutate::SnapshotCreateRequest::parse(
+            p.dataset.as_deref(),
+            p.slug.as_deref(),
+            p.hold.as_deref(),
+            p.snapshot.as_deref(),
+        ) {
+            Ok(r) => r,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+        let op = req.op();
         let result = async {
-            self.enforce_policy(OP, None, p.reason.as_deref())?;
-            let dataset = zfs_mutate::parse_dataset(&p.dataset)?;
-            let slug = zfs_mutate::parse_slug(&p.slug)?;
+            self.enforce_policy(op, None, p.reason.as_deref())?;
             let principal = Self::caller()?;
-            let auth = self
-                .dataset_target(&principal, OP, &dataset.to_string(), p.node.as_deref())
-                .await?;
-            let out = self.snapshot_create_of(&auth, &slug).await?;
-            let changelog = self
-                .log_change("zfs", OP, &auth.node, &out.snapshot.to_string(), &p.reason)
-                .await;
-            Ok(node_body(&auth.node, &out, Some(changelog)))
+            match req {
+                zfs_mutate::SnapshotCreateRequest::Create {
+                    dataset,
+                    slug,
+                    hold,
+                } => {
+                    let auth = self
+                        .dataset_target(&principal, op, &dataset.to_string(), p.node.as_deref())
+                        .await?;
+                    let out = self.snapshot_create_of(&auth, &slug, hold.as_ref()).await?;
+                    let subject = match &hold {
+                        Some(tag) => zfs_mutate::hold_subject(&out.snapshot, tag),
+                        None => out.snapshot.to_string(),
+                    };
+                    let changelog = self
+                        .log_change("zfs", op, &auth.node, &subject, &p.reason)
+                        .await;
+                    let mut body = node_body(&auth.node, &out, Some(changelog));
+                    if let Some(tag) = &hold {
+                        body["hold"] = json!(tag.as_str());
+                    }
+                    Ok(body)
+                }
+                zfs_mutate::SnapshotCreateRequest::Hold { snapshot, tag } => {
+                    let auth = self
+                        .snapshot_target(&principal, op, snapshot, p.node.as_deref())
+                        .await?;
+                    let held = self.snapshot_hold_of(&auth, &tag).await?;
+                    let changelog = self
+                        .log_change(
+                            "zfs",
+                            op,
+                            &auth.node,
+                            &zfs_mutate::hold_subject(&held, &tag),
+                            &p.reason,
+                        )
+                        .await;
+                    Ok(json!({
+                        "node": auth.node,
+                        "snapshot": held.to_string(),
+                        "hold": tag.as_str(),
+                        "changelog": changelog,
+                    }))
+                }
+            }
         }
         .await;
         reply(result)
@@ -3071,24 +3143,55 @@ impl HomelabServer {
         description = "Destroy one `pre-*` ZFS snapshot (`zfs destroy pool/ds@snap`, never `-r`, \
                        `-R` or `-d`). IRREVERSIBLE. A snapshot with a user hold is refused \
                        (`conflict`, reason `held`) and so is one with clones (`cloned`); a \
-                       snapshot that is not `pre-*` is `invalid_input`.",
+                       snapshot that is not `pre-*` is `invalid_input`. With `release_hold` \
+                       nothing is destroyed: the user hold with that tag is released from the \
+                       snapshot (any snapshot, op snapshot.release), so it can be destroyed \
+                       once it has no other hold; a tag it does not carry is `not_found`.",
         meta = requires_user_interaction()
     )]
     async fn homelab_snapshot_destroy(
         &self,
         Parameters(p): Parameters<SnapshotDestroyParams>,
     ) -> Json<ToolOutput> {
-        const OP: &str = "snapshot.destroy";
+        // The op follows from `release_hold`, before anything is authorized.
+        let op: &'static str = match p.release_hold {
+            Some(_) => "snapshot.release",
+            None => "snapshot.destroy",
+        };
         let result = async {
-            self.enforce_policy(OP, None, p.reason.as_deref())?;
+            self.enforce_policy(op, None, p.reason.as_deref())?;
             let snapshot = zfs_mutate::parse_snapshot(&p.snapshot)?;
+            let tag = p
+                .release_hold
+                .as_deref()
+                .map(zfs_mutate::parse_hold_tag)
+                .transpose()?;
             let principal = Self::caller()?;
             let auth = self
-                .snapshot_target(&principal, OP, snapshot, p.node.as_deref())
+                .snapshot_target(&principal, op, snapshot, p.node.as_deref())
                 .await?;
+            if let Some(tag) = tag {
+                let released = self.snapshot_release_of(&auth, &tag).await?;
+                let changelog = self
+                    .log_change(
+                        "zfs",
+                        op,
+                        &auth.node,
+                        &zfs_mutate::hold_subject(&released, &tag),
+                        &p.reason,
+                    )
+                    .await;
+                return Ok(json!({
+                    "node": auth.node,
+                    "snapshot": released.to_string(),
+                    "hold": tag.as_str(),
+                    "released": true,
+                    "changelog": changelog,
+                }));
+            }
             self.snapshot_destroy_of(&auth).await?;
             let changelog = self
-                .log_change("zfs", OP, &auth.node, &auth.snapshot.to_string(), &p.reason)
+                .log_change("zfs", op, &auth.node, &auth.snapshot.to_string(), &p.reason)
                 .await;
             Ok(json!({
                 "node": auth.node,
@@ -11101,11 +11204,171 @@ nodes:
 
         fn snapshot_create_params(dataset: &str, slug: &str) -> SnapshotCreateParams {
             SnapshotCreateParams {
-                dataset: dataset.into(),
-                slug: slug.into(),
+                dataset: Some(dataset.into()),
+                slug: Some(slug.into()),
+                hold: None,
+                snapshot: None,
                 node: None,
                 reason: None,
             }
+        }
+
+        fn snapshot_destroy_params(
+            snapshot: &str,
+            release_hold: Option<&str>,
+        ) -> SnapshotDestroyParams {
+            SnapshotDestroyParams {
+                snapshot: snapshot.into(),
+                release_hold: release_hold.map(Into::into),
+                node: None,
+                reason: None,
+            }
+        }
+
+        #[tokio::test]
+        async fn snapshot_create_with_hold_sends_the_tag_and_reports_it() {
+            use hlctrl_priv::proto::zfs_ops::ZfsSnapshot;
+            let h = snapshot_create_node();
+            let (_dir, server) = zfs_server(&h);
+            let mut p = snapshot_create_params("pool/app", "x");
+            p.hold = Some("keep".into());
+            let Json(out) = server.homelab_snapshot_create(Parameters(p)).await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_eq!(out.0["hold"], "keep");
+            let calls = h.calls_of(Method::ZfsSnapshot);
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].params["hold"], "keep", "{calls:?}");
+
+            // A hold failing after the snapshot was taken keeps the helper's
+            // shape, naming the unheld snapshot.
+            h.on::<ZfsSnapshot, _>(|_| {
+                Err(
+                    HelperError::new(ErrorKind::CommandFailed, "created but not held")
+                        .with("snapshot", "pool/app@pre-x-20260101T000000")
+                        .with("unheld", true),
+                )
+            });
+            let mut p = snapshot_create_params("pool/app", "x");
+            p.hold = Some("keep".into());
+            let Json(out) = server.homelab_snapshot_create(Parameters(p)).await;
+            assert_eq!(out.0["error"], "helper", "{:?}", out.0);
+            assert_eq!(out.0["data"]["unheld"], true, "{:?}", out.0);
+        }
+
+        #[tokio::test]
+        async fn snapshot_create_holds_an_existing_snapshot_resolved_from_the_listing() {
+            use hlctrl_priv::proto::zfs_ops::ZfsHold;
+            let h = rollback_node(vec![snap_row("pool/app@daily", 1)]);
+            h.on::<ZfsHold, _>(|_| Ok(Default::default()));
+            let (_dir, server) = zfs_server(&h);
+            let p = SnapshotCreateParams {
+                dataset: None,
+                slug: None,
+                hold: Some("keep".into()),
+                snapshot: Some("pool/app@daily".into()),
+                node: None,
+                reason: None,
+            };
+            let Json(out) = server.homelab_snapshot_create(Parameters(p)).await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_eq!(out.0["snapshot"], "pool/app@daily");
+            assert_eq!(out.0["hold"], "keep");
+            assert_eq!(h.calls_of(Method::ZfsHold).len(), 1);
+            assert!(h.calls_of(Method::ZfsSnapshot).is_empty());
+
+            let p = SnapshotCreateParams {
+                dataset: None,
+                slug: None,
+                hold: Some("keep".into()),
+                snapshot: Some("pool/app@gone".into()),
+                node: None,
+                reason: None,
+            };
+            let Json(out) = server.homelab_snapshot_create(Parameters(p)).await;
+            assert_eq!(out.0["error"], "not_found", "{:?}", out.0);
+            assert_eq!(h.calls_of(Method::ZfsHold).len(), 1);
+        }
+
+        #[tokio::test]
+        async fn snapshot_create_refuses_invalid_argument_combinations() {
+            let h = snapshot_create_node();
+            let (_dir, server) = zfs_server(&h);
+            let s = |v: &str| Some(v.to_string());
+            for (dataset, slug, hold, snapshot) in [
+                // `snapshot` without `hold`, or with `dataset` / `slug`.
+                (None, None, None, s("pool/app@daily")),
+                (s("pool/app"), None, s("keep"), s("pool/app@daily")),
+                (None, s("x"), s("keep"), s("pool/app@daily")),
+                // A create without `dataset` or `slug`.
+                (None, s("x"), None, None),
+                (s("pool/app"), None, None, None),
+                (None, None, s("keep"), None),
+                // Bad tags.
+                (s("pool/app"), s("x"), s(""), None),
+                (s("pool/app"), s("x"), s("-r"), None),
+                (s("pool/app"), s("x"), s("k*"), None),
+                (s("pool/app"), s("x"), s("a\nb"), None),
+            ] {
+                let p = SnapshotCreateParams {
+                    dataset: dataset.clone(),
+                    slug: slug.clone(),
+                    hold: hold.clone(),
+                    snapshot: snapshot.clone(),
+                    node: None,
+                    reason: None,
+                };
+                let Json(out) = server.homelab_snapshot_create(Parameters(p)).await;
+                assert_eq!(
+                    out.0["error"], "invalid_input",
+                    "{dataset:?} {slug:?} {hold:?} {snapshot:?}: {:?}",
+                    out.0
+                );
+            }
+            assert!(h.calls().is_empty(), "{:?}", h.methods());
+        }
+
+        #[tokio::test]
+        async fn snapshot_destroy_release_hold_releases_without_destroying() {
+            use hlctrl_priv::proto::zfs_ops::ZfsReleaseHold;
+            let h = rollback_node(vec![snap_row("pool/app@daily", 1)]);
+            h.on::<ZfsReleaseHold, _>(|p| {
+                assert_eq!(p.tag.as_str(), "keep");
+                Ok(Default::default())
+            });
+            let (_dir, server) = zfs_server(&h);
+            let Json(out) = server
+                .homelab_snapshot_destroy(Parameters(snapshot_destroy_params(
+                    "pool/app@daily",
+                    Some("keep"),
+                )))
+                .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_eq!(out.0["released"], true);
+            assert_eq!(out.0["hold"], "keep");
+            assert!(out.0.get("destroyed").is_none(), "{:?}", out.0);
+            assert_eq!(h.calls_of(Method::ZfsReleaseHold).len(), 1);
+            assert!(h.calls_of(Method::ZfsDestroySnapshot).is_empty());
+
+            // An absent tag is the helper's not_found; a bad one is refused
+            // before anything is asked.
+            h.on::<ZfsReleaseHold, _>(|_| Err(HelperError::new(ErrorKind::NotFound, "no hold")));
+            let Json(out) = server
+                .homelab_snapshot_destroy(Parameters(snapshot_destroy_params(
+                    "pool/app@daily",
+                    Some("other"),
+                )))
+                .await;
+            assert_eq!(out.0["error"], "not_found", "{:?}", out.0);
+            for bad in ["", "-r", "a*"] {
+                let Json(out) = server
+                    .homelab_snapshot_destroy(Parameters(snapshot_destroy_params(
+                        "pool/app@daily",
+                        Some(bad),
+                    )))
+                    .await;
+                assert_eq!(out.0["error"], "invalid_input", "{bad:?}: {:?}", out.0);
+            }
+            assert_eq!(h.calls_of(Method::ZfsReleaseHold).len(), 2);
         }
 
         /// A helper that names the snapshot the way the real one does.
@@ -11209,11 +11472,7 @@ nodes:
             let h = app_node(&["pool/*"]);
             h.on::<ZfsDestroySnapshot, _>(|_| Ok(Default::default()));
             let (_dir, server) = zfs_server(&h);
-            let params = |s: &str| SnapshotDestroyParams {
-                snapshot: s.into(),
-                node: None,
-                reason: None,
-            };
+            let params = |s: &str| snapshot_destroy_params(s, None);
             let Json(out) = server
                 .homelab_snapshot_destroy(Parameters(params("pool/app@pre-a")))
                 .await;
@@ -11257,11 +11516,10 @@ nodes:
                 .await;
             assert_eq!(out.0["error"], "reason_required", "{:?}", out.0);
             let Json(out) = server
-                .homelab_snapshot_destroy(Parameters(SnapshotDestroyParams {
-                    snapshot: "pool/app@pre-a".into(),
-                    node: None,
-                    reason: None,
-                }))
+                .homelab_snapshot_destroy(Parameters(snapshot_destroy_params(
+                    "pool/app@pre-a",
+                    None,
+                )))
                 .await;
             assert_eq!(out.0["error"], "reason_required", "{:?}", out.0);
             assert!(h.calls().is_empty());
@@ -17070,6 +17328,7 @@ nodes:
             let destroy = |snapshot: &str| {
                 Parameters(SnapshotDestroyParams {
                     snapshot: snapshot.into(),
+                    release_hold: None,
                     node: None,
                     reason: None,
                 })
@@ -17090,6 +17349,79 @@ nodes:
             assert_eq!(h.calls_of(Method::ZfsDestroySnapshot).len(), 1);
         }
 
+        /// A hold and a release are their own ops, picked from the arguments
+        /// before anything is authorized: a grant for `snapshot.create` or
+        /// `snapshot.destroy` alone covers neither.
+        #[tokio::test]
+        async fn hold_and_release_need_their_own_grant_ops() {
+            use hlctrl_priv::proto::zfs_ops::{
+                SnapshotName, SnapshotRow, ZfsHold, ZfsReleaseHold, ZfsSnapshots,
+                ZfsSnapshotsResult,
+            };
+            let (_d, server, h) = devbox_node();
+            h.on::<ZfsSnapshots, _>(|p| {
+                Ok(ZfsSnapshotsResult {
+                    snapshots: vec![SnapshotRow {
+                        name: SnapshotName::parse(&format!("{}@daily", p.root)).unwrap(),
+                        userrefs: 0,
+                        clones: vec![],
+                        clones_hidden: 0,
+                        creation: 1,
+                        createtxg: 1,
+                    }],
+                    hidden: 0,
+                })
+            });
+            h.on::<ZfsHold, _>(|_| Ok(Default::default()));
+            h.on::<ZfsReleaseHold, _>(|_| Ok(Default::default()));
+            let hold = || {
+                Parameters(SnapshotCreateParams {
+                    dataset: None,
+                    slug: None,
+                    hold: Some("keep".into()),
+                    snapshot: Some("scratch/test/devbox-a/data@daily".into()),
+                    node: None,
+                    reason: None,
+                })
+            };
+            let release = || {
+                Parameters(SnapshotDestroyParams {
+                    snapshot: "scratch/test/devbox-a/data@daily".into(),
+                    release_hold: Some("keep".into()),
+                    node: None,
+                    reason: None,
+                })
+            };
+            let Json(out) = principal::scope(
+                grant(devbox_a(&["snapshot.create"])),
+                server.homelab_snapshot_create(hold()),
+            )
+            .await;
+            assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
+            let Json(out) = principal::scope(
+                grant(devbox_a(&["snapshot.destroy"])),
+                server.homelab_snapshot_destroy(release()),
+            )
+            .await;
+            assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
+            assert!(only_reads(&h), "{:?}", h.methods());
+
+            let Json(out) = principal::scope(
+                grant(devbox_a(&["snapshot.hold"])),
+                server.homelab_snapshot_create(hold()),
+            )
+            .await;
+            assert_eq!(out.0["hold"], "keep", "{}", out.0);
+            let Json(out) = principal::scope(
+                grant(devbox_a(&["snapshot.release"])),
+                server.homelab_snapshot_destroy(release()),
+            )
+            .await;
+            assert_eq!(out.0["released"], true, "{}", out.0);
+            assert_eq!(h.calls_of(Method::ZfsHold).len(), 1);
+            assert_eq!(h.calls_of(Method::ZfsReleaseHold).len(), 1);
+        }
+
         /// A snapshot create is scoped by its dataset.
         #[tokio::test]
         async fn a_snapshot_create_is_scoped_by_its_dataset() {
@@ -17107,8 +17439,10 @@ nodes:
             });
             let create = |dataset: &str| {
                 Parameters(SnapshotCreateParams {
-                    dataset: dataset.into(),
-                    slug: "x".into(),
+                    dataset: Some(dataset.into()),
+                    slug: Some("x".into()),
+                    hold: None,
+                    snapshot: None,
                     node: None,
                     reason: None,
                 })

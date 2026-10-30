@@ -385,6 +385,15 @@ pub fn destroy_tree<'a>(
     c.end_of_options().arg(ds)
 }
 
+/// `$ZFS hold -- <tag> <snap>`. Never `-r`: one snapshot, one tag.
+///
+/// # Errors
+///
+/// [`ArgvError`].
+pub fn hold<'a>(zfs: Cmd<'a>, tag: &HoldTag, snap: &SnapshotName) -> Result<Cmd<'a>, ArgvError> {
+    zfs.lit("hold").end_of_options().arg(tag)?.arg(snap)
+}
+
 /// `$ZFS release -- <tag> <snap>`. Never `-r`.
 ///
 /// # Errors
@@ -627,6 +636,21 @@ mod tests {
         assert_eq!(
             argv(&release(z(), &HoldTag::parse("keep").unwrap(), &s).unwrap()),
             ["release", "--", "keep", "tank/a@pre-x-20260101T000000"]
+        );
+        assert_eq!(
+            argv(&hold(z(), &HoldTag::parse("keep me").unwrap(), &s).unwrap()),
+            ["hold", "--", "keep me", "tank/a@pre-x-20260101T000000"]
+        );
+        assert_eq!(
+            argv(
+                &hold(
+                    z(),
+                    &HoldTag::parse("hlctrl").unwrap(),
+                    &snap("tank/a@daily 1")
+                )
+                .unwrap()
+            ),
+            ["hold", "--", "hlctrl", "tank/a@daily 1"]
         );
     }
 

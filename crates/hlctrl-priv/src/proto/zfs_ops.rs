@@ -1045,6 +1045,9 @@ pub struct ZfsSnapshot;
 pub struct ZfsSnapshotParams {
     pub dataset: Dataset,
     pub slug: PreOpSlug,
+    /// A hold to place on the new snapshot (`zfs hold`) once it exists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold: Option<HoldTag>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1058,6 +1061,16 @@ impl Op for ZfsSnapshot {
     const METHOD: Method = Method::ZfsSnapshot;
     type Params = ZfsSnapshotParams;
     type Result = ZfsSnapshotResult;
+}
+
+/// `zfs.hold`: place one user hold on one existing snapshot. A held
+/// snapshot cannot be destroyed until every hold on it is released.
+pub struct ZfsHold;
+
+impl Op for ZfsHold {
+    const METHOD: Method = Method::ZfsHold;
+    type Params = ZfsReleaseParams;
+    type Result = Empty;
 }
 
 /// `zfs.create`.
@@ -1230,6 +1243,16 @@ impl Op for ZfsDestroySnapshot {
     type Result = Empty;
 }
 
+/// `zfs.release_hold`: release one user hold from one snapshot, outside a
+/// destroy session (`zfs.release` is the session's).
+pub struct ZfsReleaseHold;
+
+impl Op for ZfsReleaseHold {
+    const METHOD: Method = Method::ZfsReleaseHold;
+    type Params = ZfsReleaseParams;
+    type Result = Empty;
+}
+
 // ---------------------------------------------------------------------------
 // The destroy session's ops: zfs.release, zfs.unshare, zfs.unmount,
 // zfs.destroy
@@ -1241,6 +1264,8 @@ pub struct ZfsRelease;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
+/// One snapshot and one hold tag (`zfs.hold`, `zfs.release_hold`,
+/// `zfs.release`).
 pub struct ZfsReleaseParams {
     pub snapshot: SnapshotName,
     pub tag: HoldTag,

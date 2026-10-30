@@ -5663,6 +5663,28 @@
         "type": "object"
       }
     },
+    "zfs.hold": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "snapshot": {
+            "type": "string"
+          },
+          "tag": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "snapshot",
+          "tag"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "additionalProperties": false,
+        "type": "object"
+      }
+    },
     "zfs.holds": {
       "params": {
         "additionalProperties": false,
@@ -6013,6 +6035,28 @@
         "type": "object"
       }
     },
+    "zfs.release_hold": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "snapshot": {
+            "type": "string"
+          },
+          "tag": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "snapshot",
+          "tag"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "additionalProperties": false,
+        "type": "object"
+      }
+    },
     "zfs.resolve_path": {
       "params": {
         "additionalProperties": false,
@@ -6198,6 +6242,12 @@
         "properties": {
           "dataset": {
             "type": "string"
+          },
+          "hold": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "slug": {
             "type": "string"

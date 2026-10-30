@@ -70,12 +70,14 @@ methods! {
     ZfsGet => "zfs.get",
     ZfsResolvePath => "zfs.resolve_path",
     ZfsSnapshot => "zfs.snapshot",
+    ZfsHold => "zfs.hold",
     ZfsCreate => "zfs.create",
     ZfsSet => "zfs.set",
     ZfsInherit => "zfs.inherit",
     ZfsShare => "zfs.share",
     ZfsRollback => "zfs.rollback",
     ZfsDestroySnapshot => "zfs.destroy_snapshot",
+    ZfsReleaseHold => "zfs.release_hold",
     ZfsRelease => "zfs.release",
     ZfsUnshare => "zfs.unshare",
     ZfsUnmount => "zfs.unmount",
@@ -167,12 +169,14 @@ impl Method {
             | Method::SecretSet
             | Method::SecretEnvSet
             | Method::ZfsSnapshot
+            | Method::ZfsHold
             | Method::ZfsCreate
             | Method::ZfsSet
             | Method::ZfsInherit
             | Method::ZfsShare
             | Method::ZfsRollback
             | Method::ZfsDestroySnapshot
+            | Method::ZfsReleaseHold
             | Method::ZfsRelease
             | Method::ZfsUnshare
             | Method::ZfsUnmount
@@ -252,6 +256,8 @@ mod tests {
             Method::FileAttrs,
             Method::SecretSet,
             Method::ZfsSnapshot,
+            Method::ZfsHold,
+            Method::ZfsReleaseHold,
             Method::ZfsDestroy,
             Method::BtrfsSnapshot,
             Method::NfsdUnlockFilesystem,

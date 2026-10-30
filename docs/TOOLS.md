@@ -2701,34 +2701,96 @@ form can be made, so every snapshot this tool takes is a target for
 `homelab_dataset_rollback`, removable with `homelab_snapshot_destroy`, and
 reaped per the dataset's `dredge:ttl` by `fs-dredge`. Not destructive.
 
-- **Args:** `dataset`, `slug`, `node?`, `reason?`. `slug` is 1 to 64 bytes of
-  `[A-Za-z0-9_.-]`, not starting with `-`, and not `.` or `..`; anything else
-  is `invalid_input` and is never altered. `dataset` is resolved and
-  authorized as for the other dataset tools (the intro of "Dataset, snapshot,
-  docker and lock tools"). A pool root (a dataset with no parent, e.g. `tank`)
-  is then `invalid_input` and no snapshot is requested; a dataset beneath one
-  is allowed. A
-  second snapshot of the same dataset with the same slug within the same
-  second is `helper`, `kind: conflict`, `data.reason: exists`.
-- Carries no approval flag. Tier: write. Policy key `snapshot.create`.
-- **Returns:** `{ "node", "snapshot": "pool/ds@pre-<slug>-<timestamp>",
-  "changelog" }`.
+It also places user holds (`zfs hold`, never `-r`). A held snapshot cannot be
+destroyed — not by `homelab_snapshot_destroy`, a rollback past it, a dataset
+destroy, nor `fs-dredge` — until every hold on it is released
+(`homelab_snapshot_destroy` with `release_hold`). A hold has no expiry.
+
+- **Args:** `dataset?`, `slug?`, `hold?`, `snapshot?`, `node?`, `reason?`.
+  The call is one of two, picked from the arguments before policy and grant
+  are checked:
+  - **Take a snapshot** (op `snapshot.create`): `dataset` and `slug`
+    required, `snapshot` absent. `slug` is 1 to 64 bytes of `[A-Za-z0-9_.-]`,
+    not starting with `-`, and not `.` or `..`; anything else is
+    `invalid_input` and is never altered. `dataset` is resolved and
+    authorized as for the other dataset tools (the intro of "Dataset,
+    snapshot, docker and lock tools"). A pool root (a dataset with no parent,
+    e.g. `tank`) is then `invalid_input` and no snapshot is requested; a
+    dataset beneath one is allowed. A second snapshot of the same dataset with
+    the same slug within the same second is `helper`, `kind: conflict`,
+    `data.reason: exists`. With `hold`, the node-helper places a hold with
+    that tag on the new snapshot in the same call (`zfs.snapshot` with
+    `hold`); absent, no hold is placed. A hold that fails after the snapshot
+    was taken is `helper` with the hold's own `kind`, a message saying the
+    snapshot was created but is not held, `data.snapshot` naming it and
+    `data.unheld: true`; the snapshot stays.
+  - **Hold an existing snapshot** (op `snapshot.hold`): `snapshot` and `hold`
+    required, `dataset` and `slug` absent. `snapshot` is `pool/ds@name`, any
+    snapshot (not only `pre-*`); its dataset is resolved and authorized as
+    for the other dataset tools, and the snapshot is looked up in that
+    dataset's own listing (`zfs.snapshots`): one it does not list is
+    `not_found`. A tag the snapshot already carries is `helper`,
+    `kind: conflict`, `data.reason: already_held`.
+
+  `hold` is a tag of 1 to 255 bytes, no control character, no leading `-` and
+  no wildcard (`*`, `?`, `[`); anything else is `invalid_input`. Any other
+  combination (`snapshot` without `hold`, `snapshot` with `dataset` or `slug`,
+  a take without `dataset` or `slug`) is `invalid_input`, and nothing is
+  asked.
+- Carries no approval flag. Tier: write. Policy keys `snapshot.create` and
+  `snapshot.hold`.
+- **Returns:** take: `{ "node", "snapshot": "pool/ds@pre-<slug>-<timestamp>",
+  "hold"?, "changelog" }` (`hold`, the tag, only when one was placed); hold:
+  `{ "node", "snapshot", "hold", "changelog" }`. The changelog subject is the
+  snapshot, or `<snapshot> hold=<tag>` when a hold was placed.
 - **Errors:** `invalid_input`, `unknown_node`, `not_found`, `ambiguous`,
   `denied`, `locked`, `unreachable`, and `helper` for a failed node-helper op;
-  `forbidden_by_grant` for a grant that does not cover the dataset.
-- Grantable, on a `dataset` or `node` rule.
+  `forbidden_by_grant` for a grant that does not cover the dataset for the
+  call's op.
+- Grantable, on a `dataset` or `node` rule. A grant listing only
+  `snapshot.create` cannot place a hold on an existing snapshot, and one
+  listing only `snapshot.hold` cannot take a snapshot.
+- **CLI.** `hlctrl snapshot-create DATASET --slug SLUG [--hold[=TAG]]`, or
+  `hlctrl snapshot-create --snapshot NAME --hold[=TAG]`. `--hold` alone uses
+  the tag `hlctrl` (`zfs_mutate::DEFAULT_HOLD_TAG`); a tag is given as
+  `--hold=TAG`. The arguments go through the same parser as the tool's
+  (`zfs_mutate::SnapshotCreateRequest`), with the same refusals.
 
 ### `homelab_snapshot_destroy`
 
 Destroy one `pre-*` snapshot (`zfs destroy pool/ds@snap`, never `-r`, `-R` or
 `-d`). **IRREVERSIBLE**.
 
-- **Args:** `snapshot`, `node?`, `reason?`. A snapshot that is not `pre-*` is
-  `invalid_input`; one with a user hold is `helper`, `kind: conflict`,
-  `data.reason: held`; one with clones `data.reason: cloned`.
-- Carries `_meta["anthropic/requiresUserInteraction"]: true`. Tier: write.
-  Policy key `snapshot.destroy`.
-- **Returns:** `{ "node", "snapshot", "destroyed": true, "changelog" }`.
+With `release_hold` it destroys nothing: it releases one user hold from the
+snapshot (`zfs release`, never `-r`), so a snapshot with no other hold can then
+be destroyed, and reaped by `fs-dredge`.
+
+- **Args:** `snapshot`, `release_hold?`, `node?`, `reason?`. The op is picked
+  from `release_hold` before policy and grant are checked: absent,
+  `snapshot.destroy`; present, `snapshot.release`.
+  - Destroy: a snapshot that is not `pre-*` is `invalid_input`; one with a
+    user hold is `helper`, `kind: conflict`, `data.reason: held`; one with
+    clones `data.reason: cloned`.
+  - Release: `release_hold` is the tag to release, with the rules of
+    `homelab_snapshot_create`'s `hold` (`invalid_input` otherwise).
+    `snapshot` may be any snapshot, not only `pre-*`; its dataset is resolved
+    and authorized as for the other dataset tools, and the snapshot is looked
+    up in that dataset's listing (`not_found` when absent). A tag the
+    snapshot does not carry is `not_found`.
+- Carries `_meta["anthropic/requiresUserInteraction"]: true`, for a release
+  too. Tier: write. Policy keys `snapshot.destroy` and `snapshot.release`.
+- **Returns:** destroy: `{ "node", "snapshot", "destroyed": true,
+  "changelog" }`; release: `{ "node", "snapshot", "hold", "released": true,
+  "changelog" }`, with changelog subject `<snapshot> hold=<tag>`.
+- **Errors:** `invalid_input`, `unknown_node`, `not_found`, `ambiguous`,
+  `denied`, `locked`, `unreachable`, and `helper` for a failed node-helper op;
+  `forbidden_by_grant` for a grant that does not cover the dataset for the
+  call's op.
+- Grantable, on a `dataset` or `node` rule; `snapshot.destroy` and
+  `snapshot.release` are granted separately.
+- **CLI.** `hlctrl snapshot-destroy SNAPSHOT [--release-hold TAG]`, with the
+  snapshot name retyped to confirm (or `--yes`) for a release as for a
+  destroy.
 
 ### `homelab_docker_usage`
 
@@ -3161,7 +3223,7 @@ operation-key table of §Routes and principals. Defaults:
 | `dataset.destroy` | no |
 | `file.remove`, `dir.create`, `dir.remove`, `file.rename` | no |
 | `dataset.create`, `dataset.set`, `dataset.inherit`, `dataset.share`, `dataset.rollback` | no |
-| `snapshot.create`, `snapshot.destroy`, `docker.image_prune`, `helper.update` | no |
+| `snapshot.create`, `snapshot.hold`, `snapshot.destroy`, `snapshot.release`, `docker.image_prune`, `helper.update` | no |
 | `docker.exec` | yes |
 | everything else (`file.read`, `file.list`, `secret.list`, `container.inspect`, `docker.image_ls`, `docker.df`, `helper.status`, `lock.status`, unknown keys) | no |
 
@@ -3835,8 +3897,8 @@ registered tool has no entry or an entry names no tool.
 | `homelab_dataset_destroy`, `_share`, `_rollback` | `dataset.destroy`, `dataset.share`, `dataset.rollback` | dataset | yes |
 | `homelab_dataset_create` | `dataset.create` | dataset, and the mountpoint as a path | yes |
 | `homelab_snapshot_list` | `snapshot.list` | dataset | yes |
-| `homelab_snapshot_create` | `snapshot.create` | dataset | yes |
-| `homelab_snapshot_destroy` | `snapshot.destroy` | dataset | yes |
+| `homelab_snapshot_create` | `snapshot.create`, `snapshot.hold` | dataset | yes |
+| `homelab_snapshot_destroy` | `snapshot.destroy`, `snapshot.release` | dataset | yes |
 | `homelab_docker_usage` | `docker.image_ls`, `docker.df` | node | yes |
 | `homelab_docker_image_prune` | `docker.image_prune` | node | yes |
 | `homelab_helper_status` | `helper.status` | node | yes |

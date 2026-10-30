@@ -7,7 +7,9 @@
 //! lists each of them, and its handler picks the one a call performs from
 //! the call's arguments before anything is authorized: `homelab_compose`
 //! and `homelab_compose_remove` by `operation`, `homelab_dataset_set` by
-//! `inherit`, `homelab_file_read` by whether the call names
+//! `inherit`, `homelab_snapshot_create` by whether the call names an existing
+//! `snapshot` (`snapshot.hold`), `homelab_snapshot_destroy` by whether it names
+//! a `release_hold` tag (`snapshot.release`), `homelab_file_read` by whether the call names
 //! a directory, `homelab_file_write` and `homelab_file_remove` by `kind`,
 //! `homelab_docker_usage` by `view`, `homelab_changelog_list` by whether an
 //! `id` is given. Every op of one tool shares its approval flag, which is
@@ -312,15 +314,17 @@ pub const TOOL_OPS: &[ToolOps] = &[
         true,
     ),
     entry("homelab_snapshot_list", &["snapshot.list"], Dataset, true),
+    // A new snapshot, or (`snapshot` named) a hold on an existing one.
     entry(
         "homelab_snapshot_create",
-        &["snapshot.create"],
+        &["snapshot.create", "snapshot.hold"],
         Dataset,
         true,
     ),
+    // A snapshot destroyed, or (`release_hold`) one hold released from it.
     entry(
         "homelab_snapshot_destroy",
-        &["snapshot.destroy"],
+        &["snapshot.destroy", "snapshot.release"],
         Dataset,
         true,
     ),
@@ -635,6 +639,14 @@ mod tests {
                 &["dataset.set", "dataset.inherit"][..],
             ),
             ("homelab_file_read", &["file.read", "file.list"]),
+            (
+                "homelab_snapshot_create",
+                &["snapshot.create", "snapshot.hold"],
+            ),
+            (
+                "homelab_snapshot_destroy",
+                &["snapshot.destroy", "snapshot.release"],
+            ),
             ("homelab_file_write", &["file.write", "dir.create"]),
             ("homelab_file_remove", &["file.remove", "dir.remove"]),
             (

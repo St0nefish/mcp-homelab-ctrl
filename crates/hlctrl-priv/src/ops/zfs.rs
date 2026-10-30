@@ -12,9 +12,9 @@
 //! | op | keys |
 //! |---|---|
 //! | `pools`, `list`, `snapshots`, `holds`, `get`, `resolve_path` | none: a read inside a destroy session runs under the session's keys |
-//! | `snapshot` | SH `D` + SH ancestors |
+//! | `snapshot`, `hold` | SH `D` + SH ancestors |
 //! | `create` | EX P (the project its mountpoint lies in, if any) + EX `D` + SH ancestors, re-checked after locking |
-//! | `set`, `inherit`, `share`, `destroy_snapshot` | EX `D` + SH ancestors |
+//! | `set`, `inherit`, `share`, `destroy_snapshot`, `release_hold` | EX `D` + SH ancestors |
 //! | `rollback` | [`Locker::scope_rollback`](crate::lock::Locker::scope_rollback) |
 //! | `destroy` dry run | SH `D` + SH ancestors |
 //! | `destroy` | session only: [`Locker::session_only_destroy`](crate::lock::Locker::session_only_destroy) |
@@ -44,15 +44,15 @@ use crate::proto::ops::LockMode;
 use crate::proto::types::Kind;
 use crate::proto::zfs_ops::{
     CREATE_PROPS_MAX, CreateWarning, Dataset, DatasetParams, Empty, GET_MAX, HOLDS_MAX, HoldRow,
-    ListDepth, PoolsResult, PropChangeResult, PropName, PropValue, ReadProp, SetProp, SnapshotName,
-    SnapshotParams, SnapshotPrefix, SnapshotRow, ZfsCreate, ZfsCreateParams, ZfsCreateResult,
-    ZfsDestroy, ZfsDestroyKeys, ZfsDestroyKeysResult, ZfsDestroyParams, ZfsDestroyResult,
-    ZfsDestroySnapshot, ZfsGet, ZfsGetParams, ZfsHolds, ZfsHoldsParams, ZfsInherit,
-    ZfsInheritParams, ZfsList, ZfsListParams, ZfsListResult, ZfsPools, ZfsRelease,
-    ZfsReleaseParams, ZfsResolvePath, ZfsResolvePathParams, ZfsResolvePathResult, ZfsRollback,
-    ZfsRollbackParams, ZfsRollbackResult, ZfsSet, ZfsSetParams, ZfsShare, ZfsShareResult,
-    ZfsSnapshot, ZfsSnapshotParams, ZfsSnapshotResult, ZfsSnapshots, ZfsSnapshotsParams,
-    ZfsSnapshotsResult, ZfsUnmount, ZfsUnshare, ZfsUnshareResult,
+    HoldTag, ListDepth, PoolsResult, PropChangeResult, PropName, PropValue, ReadProp, SetProp,
+    SnapshotName, SnapshotParams, SnapshotPrefix, SnapshotRow, ZfsCreate, ZfsCreateParams,
+    ZfsCreateResult, ZfsDestroy, ZfsDestroyKeys, ZfsDestroyKeysResult, ZfsDestroyParams,
+    ZfsDestroyResult, ZfsDestroySnapshot, ZfsGet, ZfsGetParams, ZfsHold, ZfsHolds, ZfsHoldsParams,
+    ZfsInherit, ZfsInheritParams, ZfsList, ZfsListParams, ZfsListResult, ZfsPools, ZfsRelease,
+    ZfsReleaseHold, ZfsReleaseParams, ZfsResolvePath, ZfsResolvePathParams, ZfsResolvePathResult,
+    ZfsRollback, ZfsRollbackParams, ZfsRollbackResult, ZfsSet, ZfsSetParams, ZfsShare,
+    ZfsShareResult, ZfsSnapshot, ZfsSnapshotParams, ZfsSnapshotResult, ZfsSnapshots,
+    ZfsSnapshotsParams, ZfsSnapshotsResult, ZfsUnmount, ZfsUnshare, ZfsUnshareResult,
 };
 use crate::server::{CallContext, Dispatcher};
 use crate::zfs::args::{self, MountpointAssign, PropAssign, PropList};
@@ -137,12 +137,14 @@ pub fn register_with(d: &mut Dispatcher, env: &Arc<ZfsEnv>) {
     reg!(ZfsGet, get);
     reg!(ZfsResolvePath, resolve_path);
     reg!(ZfsSnapshot, snapshot);
+    reg!(ZfsHold, hold);
     reg!(ZfsCreate, create);
     reg!(ZfsSet, set);
     reg!(ZfsInherit, inherit);
     reg!(ZfsShare, share);
     reg!(ZfsRollback, rollback);
     reg!(ZfsDestroySnapshot, destroy_snapshot);
+    reg!(ZfsReleaseHold, release_hold);
     reg!(ZfsRelease, release);
     reg!(ZfsUnshare, unshare);
     reg!(ZfsUnmount, unmount);
@@ -511,7 +513,102 @@ fn snapshot(
         return Err(conflict("exists", format!("{name} already exists")));
     }
     out.success()?;
+    if let Some(tag) = &p.hold {
+        // The snapshot exists now whatever the hold does: a failed hold
+        // keeps its own kind and says so, naming the unheld snapshot.
+        if let Err(e) = run_hold(&zfs, &name, tag) {
+            return Err(HelperError {
+                message: format!("{name} was created but is not held: {}", e.message),
+                ..e
+            }
+            .with("snapshot", name.to_string())
+            .with("unheld", true));
+        }
+    }
     Ok(ZfsSnapshotResult { snapshot: name })
+}
+
+// ---------------------------------------------------------------------------
+// zfs.hold, zfs.release_hold
+// ---------------------------------------------------------------------------
+
+/// `conflict` (`already_held`): `s` already carries a hold tagged `tag`.
+fn already_held(s: &SnapshotName, tag: &HoldTag) -> HelperError {
+    conflict(
+        "already_held",
+        format!("{s} already has a hold tagged {:?}", tag.as_str()),
+    )
+    .with("snapshot", s.to_string())
+    .with("tag", tag.as_str())
+}
+
+/// `zfs hold -- <tag> <s>`, with zfs's answers for a missing snapshot and a
+/// tag it already carries mapped to `not_found` and `conflict`.
+fn run_hold(zfs: &Zfs<'_>, s: &SnapshotName, tag: &HoldTag) -> Result<(), HelperError> {
+    let out = zfs.capture(&argv(args::hold(zfs.zfs()?, tag, s))?)?;
+    let name = s.to_string();
+    if failed_with_exactly(&out, &does_not_exist(&name)) {
+        return Err(not_found("snapshot", &name));
+    }
+    if failed_with_exactly(
+        &out,
+        &format!("cannot hold snapshot '{name}': tag already exists on this dataset"),
+    ) {
+        return Err(already_held(s, tag));
+    }
+    out.success()?;
+    Ok(())
+}
+
+/// Whether `s` carries a hold tagged `tag` (`not_found` when `s` does not
+/// exist).
+fn has_hold(zfs: &Zfs<'_>, s: &SnapshotName, tag: &HoldTag) -> Result<bool, HelperError> {
+    Ok(holds_of(zfs, std::slice::from_ref(s))?
+        .into_iter()
+        .any(|h| h.snapshot == *s && h.tag == tag.as_str()))
+}
+
+fn hold(
+    env: &ZfsEnv,
+    ctx: &mut CallContext<'_>,
+    p: ZfsReleaseParams,
+) -> Result<Empty, HelperError> {
+    let s = &p.snapshot;
+    let d = s.dataset();
+    dataset_check(&env.rt, d, Operation::Snapshot)?;
+    let _scope = env.rt.locker.scope(ctx, &keys(d, LockMode::Sh))?;
+    let zfs = env.zfs();
+    if has_hold(&zfs, s, &p.tag)? {
+        return Err(already_held(s, &p.tag));
+    }
+    run_hold(&zfs, s, &p.tag)?;
+    Ok(Empty {})
+}
+
+/// `not_found` for a hold tag `s` does not carry.
+fn no_such_hold(s: &SnapshotName, tag: &HoldTag) -> HelperError {
+    HelperError::new(
+        ErrorKind::NotFound,
+        format!("{s} has no hold tagged {:?}", tag.as_str()),
+    )
+    .with("target", s.to_string())
+}
+
+fn release_hold(
+    env: &ZfsEnv,
+    ctx: &mut CallContext<'_>,
+    p: ZfsReleaseParams,
+) -> Result<Empty, HelperError> {
+    let s = &p.snapshot;
+    let d = s.dataset();
+    dataset_check(&env.rt, d, Operation::Destroy)?;
+    let _scope = env.rt.locker.scope(ctx, &keys(d, LockMode::Ex))?;
+    let zfs = env.zfs();
+    if !has_hold(&zfs, s, &p.tag)? {
+        return Err(no_such_hold(s, &p.tag));
+    }
+    zfs.run(&argv(args::release(zfs.zfs()?, &p.tag, s))?)?;
+    Ok(Empty {})
 }
 
 // ---------------------------------------------------------------------------
@@ -1157,15 +1254,8 @@ fn release(
     dataset_check(&env.rt, d, Operation::Destroy)?;
     in_session(ctx, d)?;
     let zfs = env.zfs();
-    let found = holds_of(&zfs, std::slice::from_ref(s))?
-        .into_iter()
-        .any(|h| h.snapshot == *s && h.tag == p.tag.as_str());
-    if !found {
-        return Err(HelperError::new(
-            ErrorKind::NotFound,
-            format!("{s} has no hold tagged {:?}", p.tag.as_str()),
-        )
-        .with("target", s.to_string()));
+    if !has_hold(&zfs, s, &p.tag)? {
+        return Err(no_such_hold(s, &p.tag));
     }
     zfs.run(&argv(args::release(zfs.zfs()?, &p.tag, s))?)?;
     Ok(Empty {})

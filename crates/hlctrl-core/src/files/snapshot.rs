@@ -122,6 +122,7 @@ pub(crate) async fn capture(
                 .call::<ZfsSnapshot>(&ZfsSnapshotParams {
                     dataset: dataset.clone(),
                     slug,
+                    hold: None,
                 })
                 .await?;
             check_retention(session, &dataset).await;

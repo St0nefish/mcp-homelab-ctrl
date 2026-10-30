@@ -641,6 +641,159 @@ fn snapshot_in_a_session_holding_the_dataset_sh_reuses_it() {
     assert_eq!(result(&r)["snapshot"], name);
 }
 
+#[test]
+fn snapshot_with_a_hold_holds_the_new_snapshot() {
+    let name = format!("tank/data@pre-x-{TS}");
+    let Some(fx) = Fx::new(vec![
+        ok(&format!("snapshot -- {name}"), ""),
+        ok(&format!("hold -- keep {name}"), ""),
+    ]) else {
+        return;
+    };
+    let r = fx.call(
+        "zfs.snapshot",
+        json!({"dataset": "tank/data", "slug": "x", "hold": "keep"}),
+    );
+    assert_eq!(result(&r)["snapshot"], name);
+    assert_eq!(
+        fx.argvs(),
+        [
+            vec!["snapshot", "--", name.as_str()],
+            vec!["hold", "--", "keep", name.as_str()],
+        ]
+    );
+    // A tag that could be a flag is refused before anything runs.
+    let r = fx.call(
+        "zfs.snapshot",
+        json!({"dataset": "tank/data", "slug": "x", "hold": "-r"}),
+    );
+    assert_eq!(kind(&r), "schema");
+    assert_eq!(fx.argvs().len(), 2);
+}
+
+#[test]
+fn snapshot_whose_hold_fails_says_the_snapshot_is_unheld() {
+    let name = format!("tank/data@pre-x-{TS}");
+    let Some(fx) = Fx::new(vec![
+        ok(&format!("snapshot -- {name}"), ""),
+        fail(&format!("hold -- keep {name}"), "cannot hold: out of space"),
+    ]) else {
+        return;
+    };
+    let r = fx.call(
+        "zfs.snapshot",
+        json!({"dataset": "tank/data", "slug": "x", "hold": "keep"}),
+    );
+    assert_eq!(kind(&r), "command_failed", "{r}");
+    assert_eq!(data(&r, "snapshot"), name.as_str());
+    assert_eq!(data(&r, "unheld"), true);
+    let msg = r["error"]["message"].as_str().unwrap();
+    assert!(msg.contains("was created but is not held"), "{msg}");
+}
+
+// ---------------------------------------------------------------------------
+// zfs.hold, zfs.release_hold
+// ---------------------------------------------------------------------------
+
+const HELD: &str = "tank/data@daily 1";
+
+#[test]
+fn hold_places_a_tag_and_refuses_a_duplicate() {
+    let Some(fx) = Fx::new(vec![
+        ok(
+            &format!("holds -H -- {HELD}"),
+            &format!("{HELD}\tother\tt\n"),
+        ),
+        ok(&format!("hold -- keep {HELD}"), ""),
+        fail(
+            "holds -H -- tank/data@gone",
+            "cannot open 'tank/data@gone': dataset does not exist",
+        ),
+    ]) else {
+        return;
+    };
+    let r = fx.call("zfs.hold", json!({"snapshot": HELD, "tag": "keep"}));
+    assert_eq!(result(&r), &json!({}));
+    assert_eq!(fx.argvs().last().unwrap(), &["hold", "--", "keep", HELD]);
+
+    // The tag it already carries: conflict, and no `zfs hold` runs.
+    let r = fx.call("zfs.hold", json!({"snapshot": HELD, "tag": "other"}));
+    assert_eq!(kind(&r), "conflict");
+    assert_eq!(data(&r, "reason"), "already_held");
+    assert_eq!(fx.argvs().iter().filter(|a| a[0] == "hold").count(), 1);
+
+    let r = fx.call(
+        "zfs.hold",
+        json!({"snapshot": "tank/data@gone", "tag": "keep"}),
+    );
+    assert_eq!(kind(&r), "not_found");
+
+    // Policy: a hold is a snapshot-class mutation.
+    for (snap, rule) in [
+        ("tank/data/blocked@x", "block_datasets"),
+        ("tank/other@x", "allow_datasets"),
+    ] {
+        let r = fx.call("zfs.hold", json!({"snapshot": snap, "tag": "keep"}));
+        assert_eq!(kind(&r), "denied", "{snap}");
+        assert_eq!(data(&r, "rule"), rule, "{snap}");
+    }
+    for (snap, tag) in [
+        ("tank/data@a,b", "keep"),
+        ("tank/data@a%b", "keep"),
+        ("tank/data", "keep"),
+        (HELD, "-r"),
+        (HELD, ""),
+        (HELD, "a\tb"),
+    ] {
+        let r = fx.call("zfs.hold", json!({"snapshot": snap, "tag": tag}));
+        assert_eq!(kind(&r), "schema", "{snap} {tag:?}");
+    }
+}
+
+#[test]
+fn hold_racing_a_duplicate_maps_zfs_answer_to_conflict() {
+    let Some(fx) = Fx::new(vec![
+        ok(&format!("holds -H -- {HELD}"), ""),
+        fail(
+            &format!("hold -- keep {HELD}"),
+            &format!("cannot hold snapshot '{HELD}': tag already exists on this dataset"),
+        ),
+    ]) else {
+        return;
+    };
+    let r = fx.call("zfs.hold", json!({"snapshot": HELD, "tag": "keep"}));
+    assert_eq!(kind(&r), "conflict");
+    assert_eq!(data(&r, "reason"), "already_held");
+}
+
+#[test]
+fn release_hold_runs_outside_a_session_and_refuses_an_absent_tag() {
+    let Some(fx) = Fx::new(vec![
+        ok(
+            &format!("holds -H -- {HELD}"),
+            &format!("{HELD}\tkeep\tt\n"),
+        ),
+        ok(&format!("release -- keep {HELD}"), ""),
+    ]) else {
+        return;
+    };
+    let r = fx.call(
+        "zfs.release_hold",
+        json!({"snapshot": HELD, "tag": "other"}),
+    );
+    assert_eq!(kind(&r), "not_found");
+    assert!(!fx.ran("release"));
+    let r = fx.call("zfs.release_hold", json!({"snapshot": HELD, "tag": "keep"}));
+    assert_eq!(result(&r), &json!({}));
+    assert_eq!(fx.argvs().last().unwrap(), &["release", "--", "keep", HELD]);
+    // Release is a destroy-class mutation: the policy must allow destroy.
+    let r = fx.call(
+        "zfs.release_hold",
+        json!({"snapshot": "tank/data/blocked@x", "tag": "keep"}),
+    );
+    assert_eq!(kind(&r), "denied");
+}
+
 // ---------------------------------------------------------------------------
 // zfs.create
 // ---------------------------------------------------------------------------
