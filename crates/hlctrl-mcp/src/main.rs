@@ -1299,6 +1299,10 @@ struct SnapshotCreateParams {
     /// Node hosting the pool. When omitted, resolved from the pool.
     #[serde(default)]
     node: Option<String>,
+    /// Also place a `zfs hold` on the snapshot, so it cannot be destroyed (or
+    /// reaped by `fs-dredge`) until the hold is released. Default false.
+    #[serde(default)]
+    hold: bool,
     /// Why — recorded in the changelog when supplied.
     #[serde(default)]
     reason: Option<String>,
@@ -3041,7 +3045,10 @@ impl HomelabServer {
                        point for homelab_dataset_rollback and removable with \
                        homelab_snapshot_destroy; no other name can be given. A pool root is \
                        `invalid_input`. A second snapshot with the same slug in the same \
-                       second is refused (`conflict`). Returns the snapshot's full name."
+                       second is refused (`conflict`). The node sets `dredge:ttl=14d` on the snapshot \
+                       itself; the caller does not choose it. With `hold: true` it also places a \
+                       `zfs hold` (tag `hlctrl`), which makes homelab_snapshot_destroy refuse it. \
+                       Returns the snapshot's full name, its `ttl` and whether it is `held`."
     )]
     async fn homelab_snapshot_create(
         &self,
@@ -3056,7 +3063,7 @@ impl HomelabServer {
             let auth = self
                 .dataset_target(&principal, OP, &dataset.to_string(), p.node.as_deref())
                 .await?;
-            let out = self.snapshot_create_of(&auth, &slug).await?;
+            let out = self.snapshot_create_of(&auth, &slug, p.hold).await?;
             let changelog = self
                 .log_change("zfs", OP, &auth.node, &out.snapshot.to_string(), &p.reason)
                 .await;
@@ -11104,6 +11111,7 @@ nodes:
                 dataset: dataset.into(),
                 slug: slug.into(),
                 node: None,
+                hold: false,
                 reason: None,
             }
         }
@@ -11120,6 +11128,8 @@ nodes:
                         p.slug.as_str()
                     ))
                     .unwrap(),
+                    ttl: "14d".into(),
+                    held: p.hold,
                 })
             });
             h
@@ -11149,6 +11159,24 @@ nodes:
                 out.0["changelog"],
                 json!({"logged": false, "reason": "no reason"})
             );
+        }
+
+        #[tokio::test]
+        async fn snapshot_create_holds_only_when_asked() {
+            let h = snapshot_create_node();
+            let (_dir, server) = zfs_server(&h);
+            let Json(out) = server
+                .homelab_snapshot_create(Parameters(snapshot_create_params("pool/app", "x")))
+                .await;
+            assert_eq!(out.0["held"], false, "{:?}", out.0);
+            assert_eq!(out.0["ttl"], "14d", "{:?}", out.0);
+            let mut p = snapshot_create_params("pool/app", "y");
+            p.hold = true;
+            let Json(out) = server.homelab_snapshot_create(Parameters(p)).await;
+            assert_eq!(out.0["held"], true, "{:?}", out.0);
+            let calls = h.calls_of(Method::ZfsSnapshot);
+            assert_eq!(calls[0].params["hold"], false);
+            assert_eq!(calls[1].params["hold"], true);
         }
 
         #[tokio::test]
@@ -17103,6 +17131,8 @@ nodes:
                         p.slug.as_str()
                     ))
                     .unwrap(),
+                    ttl: "14d".into(),
+                    held: p.hold,
                 })
             });
             let create = |dataset: &str| {
@@ -17110,6 +17140,7 @@ nodes:
                     dataset: dataset.into(),
                     slug: "x".into(),
                     node: None,
+                    hold: false,
                     reason: None,
                 })
             };

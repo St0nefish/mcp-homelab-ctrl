@@ -291,7 +291,7 @@ means the tool opens a `lock.session` and holds it across the operations listed.
 | `homelab_inspect` | `docker.ps` (resolution), `docker.container_detail`, `meta.policy_get` (the env's redaction rule, only when a value is shown whole) | read |
 | `homelab_dataset_list` | `zfs.pools`, `zfs.list`, `btrfs.*` reads, `meta.policy_get` | read |
 | `homelab_file_read` | `path.resolve`, `file.read`; a directory listing `dir.list` | read |
-| `homelab_file_edit`, `homelab_file_write` | read: `path.resolve`, `file.read`; for a compose file `compose.locate`, `compose.config{candidate}`. Write, in a session on the project: `zfs.resolve_path`, `zfs.snapshot` (or `btrfs.subvolume_show`, `btrfs.snapshot`), `zfs.get dredge:ttl`, `compose.config{candidate}` again, `file.write`, `file.attrs` for differing attributes | reversible |
+| `homelab_file_edit`, `homelab_file_write` | read: `path.resolve`, `file.read`; for a compose file `compose.locate`, `compose.config{candidate}`. Write, in a session on the project: `zfs.resolve_path`, `zfs.snapshot` (or `btrfs.subvolume_show`, `btrfs.snapshot`), `compose.config{candidate}` again, `file.write`, `file.attrs` for differing attributes | reversible |
 | `homelab_file_attrs` | session: snapshot as above, `file.attrs` | reversible |
 | `homelab_file_write` with `kind: dir` | session: snapshot, `dir.create` (one level; `parents` is never sent) | reversible |
 | `homelab_file_remove` | session: snapshot, `file.remove`; with `kind: dir`, `dir.remove` (empty directories only) | reversible; approval |
@@ -460,11 +460,14 @@ to snapshot", and any attempted snapshot that fails is an `Err` that aborts the
 caller. No type-level `RecoveryProof` exists; the guarantee is the function's
 contract and its tests.
 
-**Recovery is bounded by the snapshot TTL.** `fs-dredge` (a separate project)
-reaps `pre-`-prefixed snapshots on datasets carrying `dredge:ttl`. Beyond that
-window the operation is no longer reversible. `zfs hold` pins a snapshot against
-expiry; no operation places a hold. The `dredge:` property namespace is
-reserved: `zfs.set`, `zfs.inherit` and `zfs.create` refuse it, so a tool call
+**Recovery is bounded by the snapshot TTL.** Every ZFS snapshot the tooling makes carries
+`dredge:ttl=14d`, set on the snapshot by the helper at creation (`zfs snapshot -o`); the
+caller does not choose it. `fs-dredge` (a separate project) reaps `pre-`-prefixed snapshots by
+that value. Beyond that window the operation is no longer reversible. `zfs hold` pins a
+snapshot against expiry: `homelab_snapshot_create` places one (tag `hlctrl`) when asked with
+`hold`, and a held snapshot is refused by `homelab_snapshot_destroy` until the hold is released
+inside a dataset-destroy session. File-write snapshots are never held. The `dredge:`
+property namespace is reserved: `zfs.set`, `zfs.inherit` and `zfs.create` refuse it, so a tool call
 cannot shorten a TTL.
 
 ---
@@ -1088,10 +1091,10 @@ set the backends themselves permit: the dataset-component characters
 `/`, and `.` and `..` refused as whole names. A name hlctrl refuses but the
 backend produced would make an enumeration of its owner hard-fail.
 
-**A dataset missing `dredge:ttl` is a warning, not a reason to fail the
-snapshot.** Dredge skips such a dataset rather than reaping it, so a `pre-`
-snapshot there accumulates as debris — recoverable, unlike a rollback point the
-tool refused to create. The advisory check is `zfs.get dredge:ttl`.
+**Every ZFS snapshot carries its own retention.** `zfs.snapshot` passes
+`-o dredge:ttl=14d`, so a `pre-` snapshot is reaped on schedule whatever the dataset carries,
+and no check of the dataset's property is made. The value is the helper's constant and is
+not a request field.
 
 **No operation emits `zfs snapshot -r`.** Recursive snapshots near a pool root
 fan out across every descendant dataset. The prohibition is enforced by the
@@ -1266,7 +1269,7 @@ unless marked unverified.
 | Bind policy | Done. `compose::bind::check` with pre-check, profiles, grants, the `contains_secrets` and `docker_state` exceptions, node-level bind classes (`gpu`, `host-metrics`, `host-logs`) and vetted docker-socket proxies (`write_proxies` opt-in for the write tier); `hlctrl policy audit` drafts a `bind` from the verdicts, node-level settings first, and reports the exception counts. |
 | Compose capabilities | Done. `compose::content::check` refuses `privileged`, `cap_add`, host namespaces, unconfined `security_opt`, `device_cgroup_rules`, `group_add` and GPU device requests unless a `compose.grants` entry for that `project/service` lists them, with an optional pinned image; `hlctrl policy audit` lists capability refusals as ungrantable and drafts no `compose` section. Covered by unit tests and the VM suite (`helper_judges_compose_capabilities`). |
 | Locks | Done. Helper `flock` keys, global order, `lock.session`, implied keys, destroy set, `lock.status`; the controller holds no lock of its own. |
-| Pre-operation snapshots | Done for the file tools and `homelab_secret_set` (`files::snapshot::capture_pre_write`): fail-closed, `Ok(None)` only when there is nothing to snapshot. Not taken for dataset operations, `homelab_compose` or `homelab_compose_remove`. No `RecoveryProof` type exists. `fs-dredge` lives in a separate repo. |
+| Pre-operation snapshots | Done for the file tools and `homelab_secret_set` (`files::snapshot::capture_pre_write`): each ZFS snapshot carries `dredge:ttl=14d` from the helper; fail-closed, `Ok(None)` only when there is nothing to snapshot. Not taken for dataset operations, `homelab_compose` or `homelab_compose_remove`. No `RecoveryProof` type exists. `fs-dredge` lives in a separate repo. |
 | Operation catalogue | Helper side: done, a closed enum with typed params and results. Tools are hand-written over the catalogue (§4.4); there is no generated surface and no `OpClass`/`DataFlow` type: the classes in §4.1 are documentation. `homelab_compose` resolves `service` through discovery and takes `operation` as an enum. |
 | Attribute validation | Done. Owner, group and mode are validated types (`Account`, `ModeBits`); setuid is refused on every kind, setgid and sticky on non-directories; numeric ids and names are accepted. |
 | Approval | Client-enforced only: thirteen tools carry `requiresUserInteraction` by default (§6), pinned by a test; a grant's `approval` map overrides it per tool in the list served to that grant (`advertise_approval`, tested through the MCP service). The server holds no approval credential. `require_reason` is server-enforced (`policy.rs`). `PlanHash` binding and atomic consumption are not implemented. |

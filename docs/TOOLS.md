@@ -2555,8 +2555,8 @@ Create a ZFS dataset (`zfs create`, never `-p`: the parent must exist).
 - A property outside that set (`mountpoint`, `canmount`,
   `readonly`, `encryption`, …) is `invalid_input`. A user property in the
   reserved `dredge:` namespace is `denied` with `rule: reserved_property`
-  (`fs-dredge` reaps `pre-` snapshots by `dredge:ttl`; the operator sets it
-  with `zfs` directly). A mountpoint that already exists must be an empty
+  (`fs-dredge` reaps `pre-` snapshots by `dredge:ttl`; only the node
+  helper writes it, on a snapshot it creates). A mountpoint that already exists must be an empty
   directory, otherwise `helper` with `kind: conflict`, `data.reason:
   mountpoint_not_empty` and `data.path`; the check runs under the lock of the
   project the mountpoint lies in, if any. If a step after the create
@@ -2701,9 +2701,15 @@ Take a snapshot of one dataset (`zfs snapshot`, never `-r`). The node-helper
 op `zfs.snapshot` names it `pre-<slug>-<UTC YYYYmmddTHHMMSS>`: only the `pre-`
 form can be made, so every snapshot this tool takes is a target for
 `homelab_dataset_rollback`, removable with `homelab_snapshot_destroy`, and
-reaped per the dataset's `dredge:ttl` by `fs-dredge`. Not destructive.
+reaped by `fs-dredge` per the `dredge:ttl` the node sets on it at creation (`14d`; the
+caller does not choose it). Not destructive.
 
-- **Args:** `dataset`, `slug`, `node?`, `reason?`. `slug` is 1 to 64 bytes of
+- **Args:** `dataset`, `slug`, `hold?`, `node?`, `reason?`. `hold` (bool, default false)
+  also places a `zfs hold` (tag `hlctrl`) on the snapshot, so
+  `homelab_snapshot_destroy` refuses it (`conflict`, `held`) and `fs-dredge` cannot
+  reap it; a held snapshot is released only inside a dataset-destroy session.
+  CLI: `hlctrl snapshot-create <dataset> --slug S [--hold] [--node N] [--reason R]`.
+  `slug` is 1 to 64 bytes of
   `[A-Za-z0-9_.-]`, not starting with `-`, and not `.` or `..`; anything else
   is `invalid_input` and is never altered. `dataset` is resolved and
   authorized as for the other dataset tools (the intro of "Dataset, snapshot,
@@ -2714,7 +2720,8 @@ reaped per the dataset's `dredge:ttl` by `fs-dredge`. Not destructive.
   second is `helper`, `kind: conflict`, `data.reason: exists`.
 - Carries no approval flag. Tier: write. Policy key `snapshot.create`.
 - **Returns:** `{ "node", "snapshot": "pool/ds@pre-<slug>-<timestamp>",
-  "changelog" }`.
+  "ttl": "14d", "held": bool, "changelog" }`. If the hold fails after the snapshot was
+  created, the `helper` error carries `data.snapshot` and `data.created: true`.
 - **Errors:** `invalid_input`, `unknown_node`, `not_found`, `ambiguous`,
   `denied`, `locked`, `unreachable`, and `helper` for a failed node-helper op;
   `forbidden_by_grant` for a grant that does not cover the dataset.

@@ -388,6 +388,15 @@ async fn helper_zfs_create_snapshot_rollback_destroy() {
         snap.to_string().starts_with(&format!("{ds}@pre-itest-")),
         "{snap}"
     );
+    // The helper stamps the retention on the snapshot itself; no hold unless asked.
+    assert_eq!(
+        guest_root_ok(&format!("zfs get -H -o value dredge:ttl '{snap}'")).trim(),
+        "14d"
+    );
+    assert_eq!(
+        guest_root_ok(&format!("zfs get -H -o value userrefs '{snap}'")).trim(),
+        "0"
+    );
     write_file(
         &client,
         "files",
@@ -403,6 +412,25 @@ async fn helper_zfs_create_snapshot_rollback_destroy() {
     assert!(rb.destroyed.is_empty(), "{rb:?}");
     let (content, _) = read_file(&client, "files", &data).await.expect("read");
     assert_eq!(content, b"before\n", "rollback restored the content");
+
+    // With `hold`, the snapshot also carries the helper's hold. Released
+    // here so the tree destroy below is not blocked by it.
+    let held = call::<ZfsSnapshot>(
+        &client,
+        json!({"dataset": ds, "slug": "itest-hold", "hold": true}),
+    )
+    .await
+    .expect("zfs.snapshot with hold")
+    .snapshot;
+    assert_eq!(
+        guest_root_ok(&format!("zfs get -H -o value dredge:ttl '{held}'")).trim(),
+        "14d"
+    );
+    assert_eq!(
+        guest_root_ok(&format!("zfs get -H -o value userrefs '{held}'")).trim(),
+        "1"
+    );
+    guest_root_ok(&format!("zfs release hlctrl '{held}'"));
 
     // A child, so the destroy is of a tree.
     call::<ZfsCreate>(&client, json!({"dataset": format!("{ds}/child")}))

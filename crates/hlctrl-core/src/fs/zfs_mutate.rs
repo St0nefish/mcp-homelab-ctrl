@@ -162,7 +162,9 @@ impl ZfsManager {
 
     /// Take a `pre-<slug>-<timestamp>` snapshot of one dataset
     /// (`zfs.snapshot`), non-recursive. The helper names it and takes the
-    /// dataset's lock.
+    /// dataset's lock. The helper also sets
+    /// `dredge:ttl` on the snapshot, and with `hold` places a `zfs hold` on it.
+    /// A held snapshot is released inside a dataset-destroy session.
     ///
     /// # Errors
     ///
@@ -173,12 +175,14 @@ impl ZfsManager {
         &self,
         dataset: &Dataset,
         slug: &ProtoSlug,
+        hold: bool,
     ) -> Result<ZfsSnapshotResult> {
         Self::require_not_pool_root(dataset)?;
         self.client()
             .call::<ZfsSnapshot>(&ZfsSnapshotParams {
                 dataset: dataset.clone(),
                 slug: slug.clone(),
+                hold,
             })
             .await
     }
@@ -501,21 +505,27 @@ mod tests {
             Ok(ZfsSnapshotResult {
                 snapshot: SnapshotName::parse("tank/app@pre-before-upgrade-20260101T000000")
                     .unwrap(),
+                ttl: "14d".into(),
+                held: p.hold,
             })
         });
         let m = manager(&h);
         let d = parse_dataset("tank/app").unwrap();
         let slug = parse_slug("before-upgrade").unwrap();
-        let out = m.create_snapshot(&d, &slug).await.unwrap();
+        let out = m.create_snapshot(&d, &slug, false).await.unwrap();
         assert_eq!(
             out.snapshot.to_string(),
             "tank/app@pre-before-upgrade-20260101T000000"
         );
+        assert!(!out.held);
+        let out = m.create_snapshot(&d, &slug, true).await.unwrap();
+        assert!(out.held);
+        assert_eq!(out.ttl, "14d");
 
         h.on::<ZfsSnapshot, _>(|_| {
             Err(HelperError::new(ErrorKind::Conflict, "snapshot exists").with("reason", "exists"))
         });
-        let e = m.create_snapshot(&d, &slug).await.unwrap_err();
+        let e = m.create_snapshot(&d, &slug, false).await.unwrap_err();
         assert!(matches!(e, HlError::Helper { .. }), "{e:?}");
     }
 

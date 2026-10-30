@@ -600,7 +600,10 @@ fn resolve_path_matches_the_device_in_mountinfo() {
 #[test]
 fn snapshot_composes_the_name_and_respects_policy() {
     let name = format!("tank/data@pre-file.write-{TS}");
-    let Some(fx) = Fx::new(vec![ok(&format!("snapshot -- {name}"), "")]) else {
+    let Some(fx) = Fx::new(vec![ok(
+        &format!("snapshot -o dredge:ttl=14d -- {name}"),
+        "",
+    )]) else {
         return;
     };
     let r = fx.call(
@@ -608,7 +611,18 @@ fn snapshot_composes_the_name_and_respects_policy() {
         json!({"dataset": "tank/data", "slug": "file.write"}),
     );
     assert_eq!(result(&r)["snapshot"], name);
-    assert_eq!(fx.argvs(), [vec!["snapshot", "--", name.as_str()]]);
+    assert_eq!(result(&r)["ttl"], "14d");
+    assert_eq!(result(&r)["held"], false);
+    assert_eq!(
+        fx.argvs(),
+        [vec![
+            "snapshot",
+            "-o",
+            "dredge:ttl=14d",
+            "--",
+            name.as_str()
+        ]]
+    );
 
     for (dataset, rule) in [
         ("tank/data/blocked", "block_datasets"),
@@ -630,7 +644,10 @@ fn snapshot_composes_the_name_and_respects_policy() {
 #[test]
 fn snapshot_in_a_session_holding_the_dataset_sh_reuses_it() {
     let name = format!("tank/data@pre-x-{TS}");
-    let Some(fx) = Fx::new(vec![ok(&format!("snapshot -- {name}"), "")]) else {
+    let Some(fx) = Fx::new(vec![ok(
+        &format!("snapshot -o dredge:ttl=14d -- {name}"),
+        "",
+    )]) else {
         return;
     };
     let mut c = fx.conn();
@@ -639,6 +656,42 @@ fn snapshot_in_a_session_holding_the_dataset_sh_reuses_it() {
     // A project session may take dataset keys after it (§9.4).
     let r = c.call("zfs.snapshot", json!({"dataset": "tank/data", "slug": "x"}));
     assert_eq!(result(&r)["snapshot"], name);
+}
+
+#[test]
+fn snapshot_with_hold_places_the_fixed_tag_after_creating() {
+    let name = format!("tank/data@pre-x-{TS}");
+    let Some(fx) = Fx::new(vec![
+        ok(&format!("snapshot -o dredge:ttl=14d -- {name}"), ""),
+        ok(&format!("hold -- hlctrl {name}"), ""),
+    ]) else {
+        return;
+    };
+    let r = fx.call(
+        "zfs.snapshot",
+        json!({"dataset": "tank/data", "slug": "x", "hold": true}),
+    );
+    assert_eq!(result(&r)["snapshot"], name);
+    assert_eq!(result(&r)["held"], true);
+    assert!(fx.ran("hold"));
+}
+
+#[test]
+fn snapshot_hold_failure_names_the_created_snapshot() {
+    let name = format!("tank/data@pre-x-{TS}");
+    let Some(fx) = Fx::new(vec![
+        ok(&format!("snapshot -o dredge:ttl=14d -- {name}"), ""),
+        fail(&format!("hold -- hlctrl {name}"), "cannot hold"),
+    ]) else {
+        return;
+    };
+    let r = fx.call(
+        "zfs.snapshot",
+        json!({"dataset": "tank/data", "slug": "x", "hold": true}),
+    );
+    assert!(r.get("error").is_some(), "{r}");
+    assert_eq!(data(&r, "snapshot"), name.as_str());
+    assert_eq!(data(&r, "created"), true);
 }
 
 // ---------------------------------------------------------------------------

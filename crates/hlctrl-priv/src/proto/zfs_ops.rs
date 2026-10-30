@@ -1045,13 +1045,32 @@ pub struct ZfsSnapshot;
 pub struct ZfsSnapshotParams {
     pub dataset: Dataset,
     pub slug: PreOpSlug,
+    /// Also place a `zfs hold` tagged [`SNAPSHOT_HOLD_TAG`] on the new
+    /// snapshot. The caller chooses whether, never the tag.
+    #[serde(default)]
+    pub hold: bool,
 }
+
+/// The user property the helper sets on every snapshot it creates. Only
+/// `zfs.snapshot` writes it; the caller does not choose the value.
+pub const SNAPSHOT_TTL_PROP: &str = "dredge:ttl";
+
+/// The value of [`SNAPSHOT_TTL_PROP`] on a new snapshot, in the duration
+/// syntax `fs-dredge` parses.
+pub const SNAPSHOT_TTL: &str = "14d";
+
+/// The tag of the hold `zfs.snapshot` places when asked.
+pub const SNAPSHOT_HOLD_TAG: &str = "hlctrl";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct ZfsSnapshotResult {
     /// `<ds>@pre-<slug>-<YYYYmmddTHHMMSS>`, UTC.
     pub snapshot: SnapshotName,
+    /// The [`SNAPSHOT_TTL_PROP`] value set on the snapshot.
+    pub ttl: String,
+    /// Whether a [`SNAPSHOT_HOLD_TAG`] hold was placed on it.
+    pub held: bool,
 }
 
 impl Op for ZfsSnapshot {

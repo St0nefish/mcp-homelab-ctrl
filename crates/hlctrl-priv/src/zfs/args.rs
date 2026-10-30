@@ -247,13 +247,29 @@ pub fn mount_props<'a>(zfs: Cmd<'a>, datasets: &[DatasetName]) -> Result<Cmd<'a>
         .args(datasets)
 }
 
-/// `$ZFS snapshot -- <ds>@<name>`. Never `-r`.
+/// `$ZFS snapshot -o <ttl> -- <ds>@<name>`. Never `-r`.
 ///
 /// # Errors
 ///
 /// [`ArgvError`].
-pub fn snapshot<'a>(zfs: Cmd<'a>, snap: &SnapshotName) -> Result<Cmd<'a>, ArgvError> {
-    zfs.lit("snapshot").end_of_options().arg(snap)
+pub fn snapshot<'a>(
+    zfs: Cmd<'a>,
+    ttl: &PropAssign,
+    snap: &SnapshotName,
+) -> Result<Cmd<'a>, ArgvError> {
+    zfs.lit("snapshot")
+        .opt("-o", ttl)?
+        .end_of_options()
+        .arg(snap)
+}
+
+/// `$ZFS hold -- <tag> <snap>`. Never `-r`.
+///
+/// # Errors
+///
+/// [`ArgvError`].
+pub fn hold<'a>(zfs: Cmd<'a>, tag: &HoldTag, snap: &SnapshotName) -> Result<Cmd<'a>, ArgvError> {
+    zfs.lit("hold").end_of_options().arg(tag)?.arg(snap)
 }
 
 /// `$ZFS create [-o <k>=<v>]… [-o mountpoint=<mp>] -- <ds>`. Never `-p`.
@@ -557,9 +573,20 @@ mod tests {
         let z = || Cmd::new(p.get(Program::Zfs).unwrap());
         let a = ds("tank/a");
         let s = snap("tank/a@pre-x-20260101T000000");
+        let keep = PropAssign::new(SetProp::parse("dredge:ttl").unwrap(), "14d").unwrap();
         assert_eq!(
-            argv(&snapshot(z(), &s).unwrap()),
-            ["snapshot", "--", "tank/a@pre-x-20260101T000000"]
+            argv(&snapshot(z(), &keep, &s).unwrap()),
+            [
+                "snapshot",
+                "-o",
+                "dredge:ttl=14d",
+                "--",
+                "tank/a@pre-x-20260101T000000"
+            ]
+        );
+        assert_eq!(
+            argv(&hold(z(), &HoldTag::parse("hlctrl").unwrap(), &s).unwrap()),
+            ["hold", "--", "hlctrl", "tank/a@pre-x-20260101T000000"]
         );
         let lz4 = PropAssign::new(SetProp::parse("compression").unwrap(), "lz4").unwrap();
         let ttl = PropAssign::new(SetProp::parse("dredge:ttl").unwrap(), "7d").unwrap();

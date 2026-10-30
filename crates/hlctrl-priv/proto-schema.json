@@ -6266,6 +6266,10 @@
           "dataset": {
             "type": "string"
           },
+          "hold": {
+            "default": false,
+            "type": "boolean"
+          },
           "slug": {
             "type": "string"
           }
@@ -6278,12 +6282,20 @@
       },
       "result": {
         "properties": {
+          "held": {
+            "type": "boolean"
+          },
           "snapshot": {
+            "type": "string"
+          },
+          "ttl": {
             "type": "string"
           }
         },
         "required": [
-          "snapshot"
+          "held",
+          "snapshot",
+          "ttl"
         ],
         "type": "object"
       }

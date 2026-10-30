@@ -500,7 +500,8 @@ pub enum NodeCmd {
     ///
     /// The node names it `pre-<slug>-<UTC timestamp>`, so it is a rollback
     /// point for `dataset-rollback` and removable with `snapshot-destroy`. A
-    /// pool root is refused. `--reason` is recorded in the changelog.
+    /// pool root is refused. The node sets `dredge:ttl=14d` on it;
+    /// `--hold` also places a `zfs hold`, which `snapshot-destroy` refuses. `--reason` is recorded in the changelog.
     #[command(name = "snapshot-create")]
     SnapshotCreate {
         /// Dataset, e.g. `tank/app`. Wildcards are rejected.
@@ -508,6 +509,10 @@ pub enum NodeCmd {
         /// The slug of the snapshot name.
         #[arg(long)]
         slug: String,
+        /// Also place a `zfs hold` on the snapshot, so it cannot be destroyed
+        /// until the hold is released.
+        #[arg(long)]
+        hold: bool,
         /// Node hosting the pool [default: the one node hosting it].
         #[arg(long)]
         node: Option<String>,
@@ -1394,6 +1399,7 @@ pub async fn execute(
         NodeCmd::SnapshotCreate {
             dataset,
             slug,
+            hold,
             node,
             reason,
         } => {
@@ -1401,7 +1407,9 @@ pub async fn execute(
             let slug = zfs_mutate::parse_slug(&slug)?;
             let (name, mgr, node) =
                 dataset_target(env, &dataset.to_string(), node.as_deref()).await?;
-            let out = mgr.create_snapshot(&Dataset::from(name), &slug).await?;
+            let out = mgr
+                .create_snapshot(&Dataset::from(name), &slug, hold)
+                .await?;
             let changelog = env
                 .log(
                     ChangeRecord {
@@ -3581,6 +3589,8 @@ mod tests {
             assert_eq!(serde_json::to_value(&p.slug).unwrap(), "upgrade");
             Ok(ZfsSnapshotResult {
                 snapshot: SnapshotName::parse("pool/app@pre-upgrade-20260101T000000").unwrap(),
+                ttl: "14d".into(),
+                held: p.hold,
             })
         });
         let out = run_cmd(
@@ -3593,6 +3603,18 @@ mod tests {
         assert_eq!(out["node"], "charlie");
         assert_eq!(out["snapshot"], "pool/app@pre-upgrade-20260101T000000");
         assert_eq!(out["changelog"]["reason"], "no reason");
+        assert_eq!(out["ttl"], "14d");
+        assert_eq!(out["held"], false);
+
+        // `--hold` reaches the helper and is reported back.
+        let out = run_cmd(
+            &h,
+            &["snapshot-create", "pool/app", "--slug", "upgrade", "--hold"],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["held"], true);
 
         // With a reason an entry is tried; the state clone here does not
         // exist, which is reported, not raised.
@@ -3612,7 +3634,7 @@ mod tests {
         .unwrap();
         assert_eq!(out["changelog"]["logged"], false);
         assert!(out["changelog"].get("error").is_some(), "{out}");
-        assert_eq!(h.calls_of(Method::ZfsSnapshot).len(), 2);
+        assert_eq!(h.calls_of(Method::ZfsSnapshot).len(), 3);
     }
 
     #[tokio::test]

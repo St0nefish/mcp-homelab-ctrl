@@ -44,15 +44,16 @@ use crate::proto::ops::LockMode;
 use crate::proto::types::Kind;
 use crate::proto::zfs_ops::{
     CREATE_PROPS_MAX, CreateWarning, Dataset, DatasetParams, Empty, GET_MAX, HOLDS_MAX, HoldRow,
-    ListDepth, PoolsResult, PropChangeResult, PropName, PropValue, ReadProp, SetProp, SnapshotName,
-    SnapshotParams, SnapshotPrefix, SnapshotRow, ZfsCreate, ZfsCreateParams, ZfsCreateResult,
-    ZfsDestroy, ZfsDestroyKeys, ZfsDestroyKeysResult, ZfsDestroyParams, ZfsDestroyResult,
-    ZfsDestroySnapshot, ZfsGet, ZfsGetParams, ZfsHolds, ZfsHoldsParams, ZfsInherit,
-    ZfsInheritParams, ZfsList, ZfsListParams, ZfsListResult, ZfsPools, ZfsRelease,
-    ZfsReleaseParams, ZfsResolvePath, ZfsResolvePathParams, ZfsResolvePathResult, ZfsRollback,
-    ZfsRollbackParams, ZfsRollbackResult, ZfsSet, ZfsSetParams, ZfsShare, ZfsShareResult,
-    ZfsSnapshot, ZfsSnapshotParams, ZfsSnapshotResult, ZfsSnapshots, ZfsSnapshotsParams,
-    ZfsSnapshotsResult, ZfsUnmount, ZfsUnshare, ZfsUnshareResult,
+    HoldTag, ListDepth, PoolsResult, PropChangeResult, PropName, PropValue, ReadProp,
+    SNAPSHOT_HOLD_TAG, SNAPSHOT_TTL, SNAPSHOT_TTL_PROP, SetProp, SnapshotName, SnapshotParams,
+    SnapshotPrefix, SnapshotRow, ZfsCreate, ZfsCreateParams, ZfsCreateResult, ZfsDestroy,
+    ZfsDestroyKeys, ZfsDestroyKeysResult, ZfsDestroyParams, ZfsDestroyResult, ZfsDestroySnapshot,
+    ZfsGet, ZfsGetParams, ZfsHolds, ZfsHoldsParams, ZfsInherit, ZfsInheritParams, ZfsList,
+    ZfsListParams, ZfsListResult, ZfsPools, ZfsRelease, ZfsReleaseParams, ZfsResolvePath,
+    ZfsResolvePathParams, ZfsResolvePathResult, ZfsRollback, ZfsRollbackParams, ZfsRollbackResult,
+    ZfsSet, ZfsSetParams, ZfsShare, ZfsShareResult, ZfsSnapshot, ZfsSnapshotParams,
+    ZfsSnapshotResult, ZfsSnapshots, ZfsSnapshotsParams, ZfsSnapshotsResult, ZfsUnmount,
+    ZfsUnshare, ZfsUnshareResult,
 };
 use crate::server::{CallContext, Dispatcher};
 use crate::zfs::args::{self, MountpointAssign, PropAssign, PropList};
@@ -499,7 +500,12 @@ fn snapshot(
     let name = preop_name(d, &p.slug, (env.now)())?;
     let _scope = env.rt.locker.scope(ctx, &keys(d, LockMode::Sh))?;
     let zfs = env.zfs();
-    let cmd = argv(args::snapshot(zfs.zfs()?, &name))?;
+    let ttl = PropAssign::new(
+        SetProp::parse(SNAPSHOT_TTL_PROP).map_err(|e| schema("ttl", e.to_string()))?,
+        SNAPSHOT_TTL,
+    )
+    .map_err(|e| schema("ttl", e))?;
+    let cmd = argv(args::snapshot(zfs.zfs()?, &ttl, &name))?;
     let out = zfs.capture(&cmd)?;
     if failed_with_exactly(&out, &does_not_exist(&d.to_string())) {
         return Err(not_found("dataset", &d.to_string()));
@@ -511,7 +517,22 @@ fn snapshot(
         return Err(conflict("exists", format!("{name} already exists")));
     }
     out.success()?;
-    Ok(ZfsSnapshotResult { snapshot: name })
+    if p.hold {
+        let tag = HoldTag::parse(SNAPSHOT_HOLD_TAG).map_err(|e| schema("tag", e.to_string()))?;
+        // The snapshot exists by now: a failed hold keeps its cause and names
+        // the snapshot so the caller does not lose track of it.
+        zfs.run(&argv(args::hold(zfs.zfs()?, &tag, &name))?)
+            .map_err(|e| {
+                HelperError::from(e)
+                    .with("snapshot", name.to_string())
+                    .with("created", true)
+            })?;
+    }
+    Ok(ZfsSnapshotResult {
+        snapshot: name,
+        ttl: SNAPSHOT_TTL.to_string(),
+        held: p.hold,
+    })
 }
 
 // ---------------------------------------------------------------------------
