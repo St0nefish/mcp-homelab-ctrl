@@ -2225,9 +2225,9 @@ false, allowed, rule}`; a service that sets none gets no report:
 |---|---|---|---|
 | `privileged: true` | `privileged` | `privileged` | `capability:privileged` |
 | a `cap_add` entry | `cap_add:<entry>` | that name in `cap_add` | `capability:cap_add` |
-| `network_mode`: `host` or `container:<name>` | `network_mode:<value>` | `host_network` | `capability:host_network` |
-| `pid`, `ipc`, `uts`, `cgroup` or `userns_mode`: `host` or `container:<name>` | `<key>:<value>` | `host_pid`, `host_ipc`, `host_uts`, `host_cgroup`, `host_userns` | `capability:host_namespace` |
-| any of those keys: `service:<name>` naming no service of the rendered project | `<key>:<value>` | nothing | `capability:host_network` (`network_mode`), `capability:host_namespace` (the others) |
+| `network_mode`: `host`, `container:<name>`, or `service:<name>` whose chain ends at either | `network_mode:<value>` | `host_network` | `capability:host_network` |
+| `network_mode`: `service:<name>` naming no service of the rendered project, or a chain that loops | `network_mode:<value>` | nothing | `capability:host_network` |
+| `pid`, `ipc`, `uts`, `cgroup` or `userns_mode`: `host`, `container:<name>` or `service:<name>` | `<key>:<value>` | `host_pid`, `host_ipc`, `host_uts`, `host_cgroup`, `host_userns` | `capability:host_namespace` |
 | a `security_opt` entry holding `unconfined`, or `label=disable` / `label:disable` | `security_opt:<entry>` | `unconfined` | `capability:unconfined` |
 | a `device_cgroup_rules` entry | `device_cgroup_rules:<entry>` | `device_cgroup_rules` | `capability:device_cgroup_rules` |
 | `gpus`, `deploy.resources.reservations.devices` | the field name | `gpu` | `capability:gpu` |
@@ -2236,12 +2236,18 @@ false, allowed, rule}`; a service that sets none gets no report:
 
 Sharing another container's namespace (`container:<name>`, any container on the node) is
 judged exactly as sharing the host's, with the same grant field and rule: the content check
-does not follow that container, which may itself share the host's. Sharing the namespace of
-another service of the same rendered project (`service:<name>`, as compose renders it) is no
-capability and gets no report: that service is in the same rendered config and is judged by
-its own facts, so a chain of `service:` shares that ends at a `host` or `container:` share is
-refused at its end unless that service's own grant admits it. A `service:<name>` naming a
-service the rendered project does not have is refused whatever the grant. An empty or `runc` `runtime` is the default and is not reported.
+does not follow that container, which may itself share the host's. A `network_mode:
+service:<name>` (as compose renders it) is followed through the rendered project's chain of
+`network_mode: service:` values. A chain that ends at a service with a network of its own is
+no capability and gets no report. A chain that ends at a `host` or `container:` network is
+judged as if the sharing service had set that value itself: it needs that service's own
+`host_network` grant (and its own `image` pin, if the grant has one); a grant on a service
+further along the chain admits only that service. A chain that names a service the rendered
+project does not have, or loops, is refused whatever the grant. A `service:<name>` value of
+`pid`, `ipc`, `uts`, `cgroup` or `userns_mode` is always judged like `host`, whatever it
+names: sharing another container's process, IPC or user namespace reaches that container's
+processes and, through `/proc`, its filesystem, so the sharing service needs its own matching
+grant. An empty or `runc` `runtime` is the default and is not reported.
 A list entry that is not a string is reported as its JSON text, and a field that is not a
 list counts as one entry, so an unexpected shape is still refused. `devices` is not here:
 each device is a host path the bind check judges (§10.3, the `gpu` class and profile

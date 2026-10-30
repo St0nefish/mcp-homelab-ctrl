@@ -88,9 +88,9 @@ for what it sets that widens the container itself. By default each of these is r
 |---|---|
 | `privileged: true` | `capability:privileged` |
 | any `cap_add` entry | `capability:cap_add` |
-| `network_mode`: `host` or `container:<name>` | `capability:host_network` |
-| `pid`, `ipc`, `uts`, `cgroup` or `userns_mode`: `host` or `container:<name>` | `capability:host_namespace` |
-| any of those keys: `service:<name>` naming a service this project does not have | `capability:host_network` / `capability:host_namespace`, whatever the grant |
+| `network_mode`: `host`, `container:<name>`, or `service:<name>` whose network is (directly or through a chain) `host` or `container:` | `capability:host_network` |
+| `network_mode`: `service:<name>` naming a service this project does not have, or a chain that loops | `capability:host_network`, whatever the grant |
+| `pid`, `ipc`, `uts`, `cgroup` or `userns_mode`: `host`, `container:<name>` or `service:<name>` | `capability:host_namespace` |
 | a `security_opt` with `unconfined`, or `label=disable` | `capability:unconfined` |
 | any `device_cgroup_rules` entry | `capability:device_cgroup_rules` |
 | `gpus:`, or `deploy.resources.reservations.devices` (GPU or CDI) | `capability:gpu` |
@@ -99,11 +99,14 @@ for what it sets that widens the container itself. By default each of these is r
 
 The violation's `kind` is `capability` and its `path` names what was set
 (`cap_add:NET_ADMIN`, `network_mode:host`, `network_mode:container:vpn`, `gpus`,
-`runtime:nvidia`). Sharing another service's namespace in the same project
-(`network_mode: service:vpn`, `pid: service:db`) is allowed and needs no grant: that service
-is checked on its own, so if it shares the host's namespace it needs the grant itself.
-Sharing an existing container's namespace (`container:<name>`) needs the same grant as
-sharing the host's.
+`runtime:nvidia`, `network_mode:service:vpn`). `network_mode: service:vpn` needs no grant
+when `vpn` has an ordinary network of its own. When `vpn`'s network is the host's or a
+container's (`host`, `container:<name>`, or a `service:` chain ending at one), the service
+sharing it needs its own `host_network` grant: the grant on `vpn` admits `vpn` only, never
+the services that share its network. Any `service:` share of `pid`, `ipc`, `uts`, `cgroup`
+or `userns_mode` needs the sharing service's own matching grant (`host_pid`, ...), whatever
+the target. Sharing an existing container's namespace (`container:<name>`) needs the same
+grant as sharing the host's.
 
 - Only a node-policy grant (`compose.grants`) admits one, and only for the one
   `project/service` it names: never a whole project, never every service. It admits exactly

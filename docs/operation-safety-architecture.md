@@ -999,13 +999,16 @@ and `compose.config` give one verdict). Each capability is a report of kind
 |---|---|---|
 | `privileged: true` | `capability:privileged` | `privileged` |
 | a `cap_add` entry | `capability:cap_add` | that name in `cap_add` |
-| `network_mode`: `host`, `container:<name>` | `capability:host_network` | `host_network` |
-| `pid`, `ipc`, `uts`, `cgroup`, `userns_mode`: `host`, `container:<name>` | `capability:host_namespace` | `host_pid`, `host_ipc`, `host_uts`, `host_cgroup`, `host_userns` |
-| any of those keys: `service:<name>` naming no service of the rendered project | `capability:host_network` / `capability:host_namespace` | none admits it |
+| `network_mode`: `host`, `container:<name>`, `service:<name>` whose `service:` chain ends at either | `capability:host_network` | `host_network` (the sharing service's own) |
+| `network_mode`: `service:<name>` naming no service of the rendered project, or a chain that loops | `capability:host_network` | none admits it |
+| `pid`, `ipc`, `uts`, `cgroup`, `userns_mode`: `host`, `container:<name>`, `service:<name>` | `capability:host_namespace` | `host_pid`, `host_ipc`, `host_uts`, `host_cgroup`, `host_userns` (the sharing service's own) |
 | an unconfining `security_opt` | `capability:unconfined` | `unconfined` |
 | a `device_cgroup_rules` entry | `capability:device_cgroup_rules` | `device_cgroup_rules` |
 | `gpus`, `deploy.resources.reservations.devices`, a `runtime` other than `runc` | `capability:gpu` | `gpu` |
 | a `group_add` entry | `capability:group_add` | that entry in `group_add` |
+
+A `network_mode: service:<name>` whose chain ends at a service with a network
+of its own is no capability and is not reported.
 
 By default every one is refused. Node policy's `compose.grants` admits a
 listed allowance for exactly one `project/service` (a bare-project key fails
