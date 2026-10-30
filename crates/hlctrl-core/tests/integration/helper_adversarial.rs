@@ -774,7 +774,7 @@ async fn helper_refuses_oversized_payloads() {
     assert!(!guest_exists(&format!("/testpool/hl/files/{rel}")));
 }
 
-/// Versioning (§4.6): a client of protocol 4 is warned, not refused; an op
+/// Versioning (§4.6): a client one protocol ahead of the helper is warned, not refused; an op
 /// the helper does not know is `unsupported_operation`; a request that is
 /// not JSON-RPC 2.0 is `invalid_request`.
 #[tokio::test]
@@ -783,10 +783,11 @@ async fn helper_refuses_oversized_payloads() {
 async fn helper_version_mismatch() {
     let client = helper::client();
     let info = client.hello().await.expect("meta.hello");
-    let warned = skew(4, Method::ALL, &info.hello);
+    let newer = hlctrl_core::priv_client::proto::version::PROTOCOL + 1;
+    let warned = skew(newer, Method::ALL, &info.hello);
     assert!(
         !warned.is_empty(),
-        "protocol 4 against {:?}",
+        "protocol {newer} against {:?}",
         info.hello.protocol
     );
 
