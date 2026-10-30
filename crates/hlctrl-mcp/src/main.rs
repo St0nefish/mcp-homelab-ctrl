@@ -1323,6 +1323,12 @@ struct SnapshotCreateParams {
     /// reaped by `fs-dredge`) until the hold is released. Default false.
     #[serde(default)]
     hold: bool,
+    /// How long `fs-dredge` keeps the snapshot (its `dredge:ttl`): `<N>d` or
+    /// `<N>w` with N an integer from 1 to 3650 (no sign, no leading zero, no
+    /// spaces), or `never`. Anything else is rejected, not altered. Default
+    /// `14d`.
+    #[serde(default)]
+    ttl: Option<String>,
     /// Why — recorded in the changelog when supplied.
     #[serde(default)]
     reason: Option<String>,
@@ -3141,8 +3147,9 @@ impl HomelabServer {
                        point for homelab_dataset_rollback and removable with \
                        homelab_snapshot_destroy; no other name can be given. A pool root is \
                        `invalid_input`. A second snapshot with the same slug in the same \
-                       second is refused (`conflict`). The node sets `dredge:ttl=14d` on the snapshot \
-                       itself; the caller does not choose it. With `hold: true` it also places a \
+                       second is refused (`conflict`). The node sets `dredge:ttl` on the snapshot: \
+                       `ttl` (`<N>d` or `<N>w`, N 1 to 3650, or `never`; anything else is \
+                       `invalid_input`) or `14d` when omitted. With `hold: true` it also places a \
                        `zfs hold` (tag `hlctrl`), which makes homelab_snapshot_destroy refuse it. \
                        Returns the snapshot's full name, its `ttl` and whether it is `held`."
     )]
@@ -3155,11 +3162,14 @@ impl HomelabServer {
             self.enforce_policy(OP, None, p.reason.as_deref())?;
             let dataset = zfs_mutate::parse_dataset(&p.dataset)?;
             let slug = zfs_mutate::parse_slug(&p.slug)?;
+            let ttl = p.ttl.as_deref().map(zfs_mutate::parse_ttl).transpose()?;
             let principal = Self::caller()?;
             let auth = self
                 .dataset_target(&principal, OP, &dataset.to_string(), p.node.as_deref())
                 .await?;
-            let out = self.snapshot_create_of(&auth, &slug, p.hold).await?;
+            let out = self
+                .snapshot_create_of(&auth, &slug, p.hold, ttl.as_ref())
+                .await?;
             let changelog = self
                 .log_change("zfs", OP, &auth.node, &out.snapshot.to_string(), &p.reason)
                 .await;
@@ -11389,6 +11399,7 @@ nodes:
                 slug: slug.into(),
                 node: None,
                 hold: false,
+                ttl: None,
                 reason: None,
             }
         }
@@ -11405,11 +11416,37 @@ nodes:
                         p.slug.as_str()
                     ))
                     .unwrap(),
-                    ttl: "14d".into(),
+                    ttl: p.ttl.map_or_else(|| "14d".into(), |t| t.to_string()),
                     held: p.hold,
                 })
             });
             h
+        }
+
+        #[tokio::test]
+        async fn snapshot_create_passes_a_valid_ttl_and_refuses_others_before_calling() {
+            let h = snapshot_create_node();
+            let (_dir, server) = zfs_server(&h);
+            let mut p = snapshot_create_params("pool/app", "x");
+            p.ttl = Some("90d".into());
+            let Json(out) = server.homelab_snapshot_create(Parameters(p)).await;
+            assert_eq!(out.0["ttl"], "90d", "{:?}", out.0);
+            let mut p = snapshot_create_params("pool/app", "y");
+            p.ttl = Some("never".into());
+            p.hold = true;
+            let Json(out) = server.homelab_snapshot_create(Parameters(p)).await;
+            assert_eq!(out.0["ttl"], "never", "{:?}", out.0);
+            for bad in ["0d", "14", "2h", "14D", " 14d", "14d ", "1e3d", ""] {
+                let mut p = snapshot_create_params("pool/app", "z");
+                p.ttl = Some(bad.into());
+                let Json(out) = server.homelab_snapshot_create(Parameters(p)).await;
+                assert_eq!(out.0["error"], "invalid_input", "{bad:?}: {:?}", out.0);
+            }
+            let calls = h.calls_of(Method::ZfsSnapshot);
+            assert_eq!(calls.len(), 2);
+            assert_eq!(calls[0].params["ttl"], "90d");
+            let schema = serde_json::to_value(schemars::schema_for!(SnapshotCreateParams)).unwrap();
+            assert!(schema["properties"]["ttl"].is_object(), "{schema}");
         }
 
         #[tokio::test]
@@ -17487,6 +17524,7 @@ nodes:
                     slug: "x".into(),
                     node: None,
                     hold: false,
+                    ttl: None,
                     reason: None,
                 })
             };

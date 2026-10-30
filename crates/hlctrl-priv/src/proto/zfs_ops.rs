@@ -1153,15 +1153,74 @@ pub struct ZfsSnapshotParams {
     /// snapshot. The caller chooses whether, never the tag.
     #[serde(default)]
     pub hold: bool,
+    /// The [`SNAPSHOT_TTL_PROP`] to set; [`SNAPSHOT_TTL`] when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl: Option<SnapshotTtl>,
 }
 
 /// The user property the helper sets on every snapshot it creates. Only
-/// `zfs.snapshot` writes it; the caller does not choose the value.
+/// `zfs.snapshot` writes it.
 pub const SNAPSHOT_TTL_PROP: &str = "dredge:ttl";
 
-/// The value of [`SNAPSHOT_TTL_PROP`] on a new snapshot, in the duration
-/// syntax `fs-dredge` parses.
+/// The value of [`SNAPSHOT_TTL_PROP`] on a new snapshot when the caller
+/// chooses none, in the duration syntax `fs-dredge` parses.
 pub const SNAPSHOT_TTL: &str = "14d";
+
+/// The largest count of a [`SnapshotTtl`] (days or weeks).
+pub const SNAPSHOT_TTL_MAX: u32 = 3650;
+
+/// The retention a caller may ask for on a new snapshot, the value of
+/// [`SNAPSHOT_TTL_PROP`]: `<N>d` or `<N>w` with `N` a decimal integer in
+/// `1..=3650` (no sign, no leading zero, no whitespace), or the literal
+/// `never`. Anything else is refused whole; nothing is trimmed or
+/// normalised.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(try_from = "String", into = "String")]
+pub struct SnapshotTtl(String);
+
+impl SnapshotTtl {
+    /// # Errors
+    ///
+    /// [`NameError`].
+    pub fn parse(s: &str) -> Result<Self, NameError> {
+        let rule = "`<N>d` or `<N>w` with N in 1..=3650 (no sign, no leading zero), or `never`";
+        let bad = || refuse("snapshot ttl", s, rule);
+        if s == "never" {
+            return Ok(Self(s.to_string()));
+        }
+        let Some(digits) = s.strip_suffix(['d', 'w']) else {
+            return Err(bad());
+        };
+        if digits.is_empty()
+            || digits.starts_with('0')
+            || !digits.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Err(bad());
+        }
+        match digits.parse::<u32>() {
+            Ok(n) if (1..=SNAPSHOT_TTL_MAX).contains(&n) => Ok(Self(s.to_string())),
+            _ => Err(bad()),
+        }
+    }
+
+    /// The default, [`SNAPSHOT_TTL`].
+    pub fn default_ttl() -> Self {
+        Self(SNAPSHOT_TTL.to_string())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for SnapshotTtl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+string_serde!(SnapshotTtl);
 
 /// The tag of the hold `zfs.snapshot` places when asked.
 pub const SNAPSHOT_HOLD_TAG: &str = "hlctrl";
@@ -1742,6 +1801,47 @@ impl Op for NfsdUnlockFilesystem {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_ttl_grammar() {
+        for ok in ["1d", "14d", "3650d", "1w", "52w", "3650w", "never"] {
+            assert_eq!(SnapshotTtl::parse(ok).unwrap().as_str(), ok, "{ok:?}");
+        }
+        for bad in [
+            "",
+            "0d",
+            "0w",
+            "-1d",
+            "+1d",
+            "14",
+            "2h",
+            "14D",
+            "14W",
+            "Never",
+            "NEVER",
+            " 14d",
+            "14d ",
+            "1e3d",
+            "01d",
+            "3651d",
+            "3651w",
+            "99999999999d",
+            "d",
+            "w",
+            "1.5d",
+            "1 d",
+            "never ",
+            "14dd",
+            "14d\n",
+            "٣d",
+        ] {
+            assert!(SnapshotTtl::parse(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(SnapshotTtl::default_ttl().as_str(), SNAPSHOT_TTL);
+        let t: SnapshotTtl = serde_json::from_value(serde_json::json!("90d")).unwrap();
+        assert_eq!(serde_json::to_value(&t).unwrap(), "90d");
+        assert!(serde_json::from_value::<SnapshotTtl>(serde_json::json!("14")).is_err());
+    }
 
     #[test]
     fn dataset_must_be_canonical() {

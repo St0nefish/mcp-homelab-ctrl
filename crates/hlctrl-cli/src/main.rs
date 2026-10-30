@@ -1957,6 +1957,36 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn snapshot_create_parses_ttl() {
+        let cli = Cli::try_parse_from([
+            "hlctrl",
+            "snapshot-create",
+            "tank/app",
+            "--slug",
+            "x",
+            "--ttl",
+            "never",
+            "--hold",
+        ])
+        .expect("parses");
+        match cli.command {
+            Cmd::Node(node_cmds::NodeCmd::SnapshotCreate { ttl, hold, .. }) => {
+                assert_eq!(ttl.as_deref(), Some("never"));
+                assert!(hold);
+            }
+            other => panic!("wrong command: {other:?}"),
+        }
+        let cli =
+            Cli::try_parse_from(["hlctrl", "snapshot-create", "tank/app", "--slug", "x"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Cmd::Node(node_cmds::NodeCmd::SnapshotCreate { ttl: None, .. })
+        ));
+        // The value is validated by the shared parser, not by clap.
+        assert!(hlctrl_core::fs::zfs_mutate::parse_ttl("14d ").is_err());
+    }
+
     // parse_line_range — zero start is rejected
     // Regression guard: removing the `a == 0` check would make this pass (Ok)
     // instead of returning Err.

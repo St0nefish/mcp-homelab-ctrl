@@ -122,6 +122,7 @@ pub(crate) async fn capture(
                     dataset,
                     slug,
                     hold: false,
+                    ttl: None,
                 })
                 .await?;
             Ok(Some(vec![taken.snapshot.to_string()]))

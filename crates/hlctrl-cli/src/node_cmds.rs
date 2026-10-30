@@ -521,8 +521,9 @@ pub enum NodeCmd {
     ///
     /// The node names it `pre-<slug>-<UTC timestamp>`, so it is a rollback
     /// point for `dataset-rollback` and removable with `snapshot-destroy`. A
-    /// pool root is refused. The node sets `dredge:ttl=14d` on it;
-    /// `--hold` also places a `zfs hold`, which `snapshot-destroy` refuses. `--reason` is recorded in the changelog.
+    /// pool root is refused. The node sets `dredge:ttl` on it (`--ttl`, or
+    /// `14d`); `--hold` also places a `zfs hold`, which `snapshot-destroy`
+    /// refuses. `--reason` is recorded in the changelog.
     #[command(name = "snapshot-create")]
     SnapshotCreate {
         /// Dataset, e.g. `tank/app`. Wildcards are rejected.
@@ -534,6 +535,10 @@ pub enum NodeCmd {
         /// until the hold is released.
         #[arg(long)]
         hold: bool,
+        /// How long `fs-dredge` keeps the snapshot (`dredge:ttl`): `<N>d` or
+        /// `<N>w` with N from 1 to 3650, or `never` [default: 14d].
+        #[arg(long, value_name = "VALUE")]
+        ttl: Option<String>,
         /// Node hosting the pool [default: the one node hosting it].
         #[arg(long)]
         node: Option<String>,
@@ -1434,15 +1439,17 @@ pub async fn execute(
             dataset,
             slug,
             hold,
+            ttl,
             node,
             reason,
         } => {
             let dataset = zfs_mutate::parse_dataset(&dataset)?;
             let slug = zfs_mutate::parse_slug(&slug)?;
+            let ttl = ttl.as_deref().map(zfs_mutate::parse_ttl).transpose()?;
             let (name, mgr, node) =
                 dataset_target(env, &dataset.to_string(), node.as_deref()).await?;
             let out = mgr
-                .create_snapshot(&Dataset::from(name), &slug, hold)
+                .create_snapshot(&Dataset::from(name), &slug, hold, ttl.as_ref())
                 .await?;
             let changelog = env
                 .log(

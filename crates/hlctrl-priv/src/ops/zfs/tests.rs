@@ -850,6 +850,38 @@ fn snapshot_with_hold_places_the_fixed_tag_after_creating() {
 }
 
 #[test]
+fn snapshot_with_a_ttl_sets_it_and_reports_it() {
+    let name = format!("tank/data@pre-x-{TS}");
+    let Some(fx) = Fx::new(vec![ok(
+        &format!("snapshot -o dredge:ttl=90d -- {name}"),
+        "",
+    )]) else {
+        return;
+    };
+    let r = fx.call(
+        "zfs.snapshot",
+        json!({"dataset": "tank/data", "slug": "x", "ttl": "90d"}),
+    );
+    assert_eq!(result(&r)["ttl"], "90d");
+    assert_eq!(result(&r)["held"], false);
+}
+
+#[test]
+fn snapshot_refuses_a_malformed_ttl_before_running_anything() {
+    let Some(fx) = Fx::new(vec![]) else {
+        return;
+    };
+    for bad in ["0d", "14", "14D", " 14d", "14d ", "-1d", "3651d", ""] {
+        let r = fx.call(
+            "zfs.snapshot",
+            json!({"dataset": "tank/data", "slug": "x", "ttl": bad}),
+        );
+        assert!(r.get("error").is_some(), "{bad:?}: {r}");
+    }
+    assert!(fx.argvs().is_empty());
+}
+
+#[test]
 fn snapshot_hold_failure_names_the_created_snapshot() {
     let name = format!("tank/data@pre-x-{TS}");
     let Some(fx) = Fx::new(vec![

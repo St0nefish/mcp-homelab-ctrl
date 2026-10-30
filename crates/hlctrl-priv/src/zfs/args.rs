@@ -627,6 +627,17 @@ mod tests {
             argv(&hold(z(), &HoldTag::parse("hlctrl").unwrap(), &s).unwrap()),
             ["hold", "--", "hlctrl", "tank/a@pre-x-20260101T000000"]
         );
+        let weeks = PropAssign::new(SetProp::parse("dredge:ttl").unwrap(), "30w").unwrap();
+        assert_eq!(
+            argv(&snapshot(z(), &weeks, &s).unwrap()),
+            [
+                "snapshot",
+                "-o",
+                "dredge:ttl=30w",
+                "--",
+                "tank/a@pre-x-20260101T000000"
+            ]
+        );
         let lz4 = PropAssign::new(SetProp::parse("compression").unwrap(), "lz4").unwrap();
         let ttl = PropAssign::new(SetProp::parse("dredge:ttl").unwrap(), "7d").unwrap();
         let mp = MountpointAssign(MountpointPath::parse("/fast/x y").unwrap());

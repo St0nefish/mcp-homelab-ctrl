@@ -45,8 +45,8 @@ use crate::proto::types::Kind;
 use crate::proto::zfs_ops::{
     CREATE_PROPS_MAX, CreateWarning, DIFF_MAX, Dataset, DatasetParams, DiffEntry, Empty, GET_MAX,
     HOLDS_MAX, HoldRow, HoldTag, ListDepth, PoolsResult, PropChangeResult, PropName, PropValue,
-    ReadProp, SNAPSHOT_HOLD_TAG, SNAPSHOT_TTL, SNAPSHOT_TTL_PROP, SetProp, SnapshotName,
-    SnapshotParams, SnapshotPrefix, SnapshotRow, ZfsCreate, ZfsCreateParams, ZfsCreateResult,
+    ReadProp, SNAPSHOT_HOLD_TAG, SNAPSHOT_TTL_PROP, SetProp, SnapshotName, SnapshotParams,
+    SnapshotPrefix, SnapshotRow, SnapshotTtl, ZfsCreate, ZfsCreateParams, ZfsCreateResult,
     ZfsDestroy, ZfsDestroyKeys, ZfsDestroyKeysResult, ZfsDestroyParams, ZfsDestroyResult,
     ZfsDestroySnapshot, ZfsDiff, ZfsDiffParams, ZfsDiffResult, ZfsGet, ZfsGetParams, ZfsHolds,
     ZfsHoldsParams, ZfsInherit, ZfsInheritParams, ZfsList, ZfsListParams, ZfsListResult, ZfsPools,
@@ -647,9 +647,10 @@ fn snapshot(
     let name = preop_name(d, &p.slug, (env.now)())?;
     let _scope = env.rt.locker.scope(ctx, &keys(d, LockMode::Sh))?;
     let zfs = env.zfs();
+    let ttl_value = p.ttl.clone().unwrap_or_else(SnapshotTtl::default_ttl);
     let ttl = PropAssign::new(
         SetProp::parse(SNAPSHOT_TTL_PROP).map_err(|e| schema("ttl", e.to_string()))?,
-        SNAPSHOT_TTL,
+        ttl_value.as_str(),
     )
     .map_err(|e| schema("ttl", e))?;
     let cmd = argv(args::snapshot(zfs.zfs()?, &ttl, &name))?;
@@ -677,7 +678,7 @@ fn snapshot(
     }
     Ok(ZfsSnapshotResult {
         snapshot: name,
-        ttl: SNAPSHOT_TTL.to_string(),
+        ttl: ttl_value.to_string(),
         held: p.hold,
     })
 }

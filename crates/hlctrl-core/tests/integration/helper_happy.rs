@@ -470,6 +470,42 @@ async fn helper_zfs_create_snapshot_rollback_destroy() {
     );
     guest_root_ok(&format!("zfs release hlctrl '{held}'"));
 
+    // A caller-chosen ttl is the property's value and is reported back.
+    let custom = call::<ZfsSnapshot>(
+        &client,
+        json!({"dataset": ds, "slug": "itest-ttl", "ttl": "90d"}),
+    )
+    .await
+    .expect("zfs.snapshot with ttl");
+    assert_eq!(custom.ttl, "90d");
+    assert_eq!(
+        guest_root_ok(&format!(
+            "zfs get -H -o value dredge:ttl '{}'",
+            custom.snapshot
+        ))
+        .trim(),
+        "90d"
+    );
+    // `never` together with a hold.
+    let keep = call::<ZfsSnapshot>(
+        &client,
+        json!({"dataset": ds, "slug": "itest-never", "ttl": "never", "hold": true}),
+    )
+    .await
+    .expect("zfs.snapshot with ttl never and hold");
+    assert_eq!(keep.ttl, "never");
+    assert!(keep.held);
+    let keep = keep.snapshot;
+    assert_eq!(
+        guest_root_ok(&format!("zfs get -H -o value dredge:ttl '{keep}'")).trim(),
+        "never"
+    );
+    assert_eq!(
+        guest_root_ok(&format!("zfs get -H -o value userrefs '{keep}'")).trim(),
+        "1"
+    );
+    guest_root_ok(&format!("zfs release hlctrl '{keep}'"));
+
     // A child, so the destroy is of a tree.
     call::<ZfsCreate>(&client, json!({"dataset": format!("{ds}/child")}))
         .await

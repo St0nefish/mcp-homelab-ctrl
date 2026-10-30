@@ -18,10 +18,10 @@ use std::collections::BTreeMap;
 use hlctrl_priv::proto::types::PreOpSlug as ProtoSlug;
 use hlctrl_priv::proto::zfs_ops::{
     Dataset, DatasetParams, MountpointPath, PropChangeResult, SetProp, SnapshotName,
-    SnapshotParams, ZfsCreate, ZfsCreateParams, ZfsCreateResult, ZfsDestroySnapshot, ZfsInherit,
-    ZfsInheritParams, ZfsRollback, ZfsRollbackParams, ZfsRollbackResult, ZfsSet, ZfsSetParams,
-    ZfsShare, ZfsShareResult, ZfsSnapshot, ZfsSnapshotParams, ZfsSnapshotResult, ZfsSnapshots,
-    ZfsSnapshotsParams,
+    SnapshotParams, SnapshotTtl, ZfsCreate, ZfsCreateParams, ZfsCreateResult, ZfsDestroySnapshot,
+    ZfsInherit, ZfsInheritParams, ZfsRollback, ZfsRollbackParams, ZfsRollbackResult, ZfsSet,
+    ZfsSetParams, ZfsShare, ZfsShareResult, ZfsSnapshot, ZfsSnapshotParams, ZfsSnapshotResult,
+    ZfsSnapshots, ZfsSnapshotsParams,
 };
 
 use hlctrl_priv::proto::{ErrorKind, HelperError};
@@ -70,6 +70,16 @@ pub fn parse_slug(slug: &str) -> Result<ProtoSlug> {
     PreOpSlug::parse(slug)
         .and_then(|s| s.to_proto())
         .map_err(|e| invalid(e.to_string()))
+}
+
+/// The retention of a snapshot to take, from a caller: `<N>d`, `<N>w` (N in
+/// 1..=3650) or `never`, exactly the helper's rule.
+///
+/// # Errors
+///
+/// [`HlError::InvalidInput`]; a bad value is rejected, never altered.
+pub fn parse_ttl(ttl: &str) -> Result<SnapshotTtl> {
+    SnapshotTtl::parse(ttl).map_err(|e| invalid(e.to_string()))
 }
 
 /// A settable property with its value checked: the helper's own rule for
@@ -163,7 +173,8 @@ impl ZfsManager {
     /// Take a `pre-<slug>-<timestamp>` snapshot of one dataset
     /// (`zfs.snapshot`), non-recursive. The helper names it and takes the
     /// dataset's lock. The helper also sets
-    /// `dredge:ttl` on the snapshot, and with `hold` places a `zfs hold` on it.
+    /// `dredge:ttl` on the snapshot (`ttl`, or its 14-day default), and with
+    /// `hold` places a `zfs hold` on it.
     /// A held snapshot is released inside a dataset-destroy session.
     ///
     /// # Errors
@@ -176,6 +187,7 @@ impl ZfsManager {
         dataset: &Dataset,
         slug: &ProtoSlug,
         hold: bool,
+        ttl: Option<&SnapshotTtl>,
     ) -> Result<ZfsSnapshotResult> {
         Self::require_not_pool_root(dataset)?;
         self.client()
@@ -183,6 +195,7 @@ impl ZfsManager {
                 dataset: dataset.clone(),
                 slug: slug.clone(),
                 hold,
+                ttl: ttl.cloned(),
             })
             .await
     }
@@ -505,27 +518,39 @@ mod tests {
             Ok(ZfsSnapshotResult {
                 snapshot: SnapshotName::parse("tank/app@pre-before-upgrade-20260101T000000")
                     .unwrap(),
-                ttl: "14d".into(),
+                ttl: p.ttl.map_or_else(|| "14d".into(), |t| t.to_string()),
                 held: p.hold,
             })
         });
         let m = manager(&h);
         let d = parse_dataset("tank/app").unwrap();
         let slug = parse_slug("before-upgrade").unwrap();
-        let out = m.create_snapshot(&d, &slug, false).await.unwrap();
+        let out = m.create_snapshot(&d, &slug, false, None).await.unwrap();
         assert_eq!(
             out.snapshot.to_string(),
             "tank/app@pre-before-upgrade-20260101T000000"
         );
         assert!(!out.held);
-        let out = m.create_snapshot(&d, &slug, true).await.unwrap();
+        let out = m.create_snapshot(&d, &slug, true, None).await.unwrap();
         assert!(out.held);
         assert_eq!(out.ttl, "14d");
+        let keep = parse_ttl("never").unwrap();
+        let out = m
+            .create_snapshot(&d, &slug, false, Some(&keep))
+            .await
+            .unwrap();
+        assert_eq!(out.ttl, "never");
+        for bad in ["0d", "14", "14D", " 14d", "14d ", ""] {
+            assert!(
+                matches!(parse_ttl(bad), Err(HlError::InvalidInput { .. })),
+                "{bad:?}"
+            );
+        }
 
         h.on::<ZfsSnapshot, _>(|_| {
             Err(HelperError::new(ErrorKind::Conflict, "snapshot exists").with("reason", "exists"))
         });
-        let e = m.create_snapshot(&d, &slug, false).await.unwrap_err();
+        let e = m.create_snapshot(&d, &slug, false, None).await.unwrap_err();
         assert!(matches!(e, HlError::Helper { .. }), "{e:?}");
     }
 

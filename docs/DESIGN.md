@@ -607,7 +607,7 @@ prompt (§6.2):
   `sharenfs` is in the set, with a closed option grammar, for the operator
   only.
 - `homelab_snapshot_create` — a `pre-<slug>-<timestamp>` snapshot of one
-  dataset (non-recursive; not a pool root).
+  dataset (non-recursive; not a pool root), with an optional `ttl` and `hold`.
 - `homelab_dataset_rollback` / `homelab_snapshot_destroy` — irreversible,
   `pre-*` snapshots only.
 - `homelab_dataset_destroy` — `zfs destroy -r` of a dataset, its snapshots and

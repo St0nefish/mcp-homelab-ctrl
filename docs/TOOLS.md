@@ -2786,14 +2786,18 @@ Take a snapshot of one dataset (`zfs snapshot`, never `-r`). The node-helper
 op `zfs.snapshot` names it `pre-<slug>-<UTC YYYYmmddTHHMMSS>`: only the `pre-`
 form can be made, so every snapshot this tool takes is a target for
 `homelab_dataset_rollback`, removable with `homelab_snapshot_destroy`, and
-reaped by `fs-dredge` per the `dredge:ttl` the node sets on it at creation (`14d`; the
-caller does not choose it). Not destructive.
+reaped by `fs-dredge` per the `dredge:ttl` the node sets on it at creation (`ttl`, default
+`14d`). Not destructive.
 
-- **Args:** `dataset`, `slug`, `hold?`, `node?`, `reason?`. `hold` (bool, default false)
+- **Args:** `dataset`, `slug`, `hold?`, `ttl?`, `node?`, `reason?`. `ttl` (string,
+  default `14d`) is the snapshot's `dredge:ttl`: `<N>d` or `<N>w` with N an integer from 1
+  to 3650 (no sign, no leading zero, no whitespace), or `never`; anything else (`0d`, `14`,
+  `2h`, `14D`, `14d`) is `invalid_input` and is never altered. `hold` (bool, default false)
   also places a `zfs hold` (tag `hlctrl`) on the snapshot, so
   `homelab_snapshot_destroy` refuses it (`conflict`, `held`) and `fs-dredge` cannot
   reap it; a held snapshot is released only inside a dataset-destroy session.
-  CLI: `hlctrl snapshot-create <dataset> --slug S [--hold] [--node N] [--reason R]`.
+  CLI: `hlctrl snapshot-create <dataset> --slug S [--hold] [--ttl VALUE] [--node N] [--reason R]`
+  (`--ttl` takes the same values and is refused for the same reasons).
   `slug` is 1 to 64 bytes of
   `[A-Za-z0-9_.-]`, not starting with `-`, and not `.` or `..`; anything else
   is `invalid_input` and is never altered. `dataset` is resolved and
@@ -2805,7 +2809,7 @@ caller does not choose it). Not destructive.
   second is `helper`, `kind: conflict`, `data.reason: exists`.
 - Carries no approval flag. Tier: write. Policy key `snapshot.create`.
 - **Returns:** `{ "node", "snapshot": "pool/ds@pre-<slug>-<timestamp>",
-  "ttl": "14d", "held": bool, "changelog" }`. If the hold fails after the snapshot was
+  "ttl": "<value applied>", "held": bool, "changelog" }`. If the hold fails after the snapshot was
   created, the `helper` error carries `data.snapshot` and `data.created: true`.
 - **Errors:** `invalid_input`, `unknown_node`, `not_found`, `ambiguous`,
   `denied`, `locked`, `unreachable`, and `helper` for a failed node-helper op;
