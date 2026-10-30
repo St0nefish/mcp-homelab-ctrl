@@ -130,6 +130,7 @@
 //! | `compose.restart`| `false`           |
 //! | `compose.pull`   | `false`           |
 //! | `compose.rebuild`| `false`           |
+//! | `compose.kill`   | `false`           |
 //! | `compose.rm`     | `false`           |
 //! | `compose.rmi`    | `false`           |
 //! | `changelog.add`  | `false`           |
@@ -573,6 +574,7 @@ const BUILTIN_OPS: &[(&str, bool)] = &[
     ("compose.restart", false),
     ("compose.pull", false),
     ("compose.rebuild", false),
+    ("compose.kill", false),
     ("compose.rm", false),
     ("compose.rmi", false),
     ("changelog.add", false),

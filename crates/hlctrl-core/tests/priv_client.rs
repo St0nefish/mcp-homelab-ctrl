@@ -324,7 +324,7 @@ async fn version_skew_warns_and_proceeds() {
         send_json(
             &mut s,
             &json!({"jsonrpc": "2.0", "id": req["id"], "result": {
-            "protocol": {"min": 5, "max": 6}, "helper_version": "99.0.0",
+            "protocol": {"min": 6, "max": 7}, "helper_version": "99.0.0",
             "platform": "nixos", "ops": ["meta.hello", "some.future_op"],
             "features": {"zfs": false, "btrfs": true, "docker": false, "nfsd_unlock": false},
             "policy_digest": "sha256:00", "peer_uid": 991}}),
@@ -339,7 +339,7 @@ async fn version_skew_warns_and_proceeds() {
     assert_eq!(info.skew[2], VersionSkew::NoDigests);
     assert!(matches!(
         info.skew[0],
-        VersionSkew::Protocol { client: 4, .. }
+        VersionSkew::Protocol { client: 5, .. }
     ));
     match &info.skew[1] {
         VersionSkew::MissingOps { ops } => {
@@ -361,7 +361,7 @@ async fn a_build_difference_alone_is_not_skew() {
         send_json(
             &mut s,
             &json!({"jsonrpc": "2.0", "id": req["id"], "result": {
-            "protocol": {"min": 4, "max": 4}, "helper_version": "99.0.0",
+            "protocol": {"min": 5, "max": 5}, "helper_version": "99.0.0",
             "platform": "debian", "ops": ops,
             "features": {"zfs": true, "btrfs": false, "docker": true, "nfsd_unlock": false},
             "policy_digest": "sha256:00", "peer_uid": 991, "op_digests": digests}}),

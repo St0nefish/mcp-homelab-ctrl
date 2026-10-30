@@ -180,8 +180,12 @@ The violation's `kind` is `capability` and its `path` names what was set
 
 ## compose-operations
 
-- `homelab_compose` runs `up`, `pull`, `start`, `stop`, `restart` and `rebuild`.
+- `homelab_compose` runs `up`, `pull`, `start`, `stop`, `restart`, `rebuild` and `kill`.
   `up` neither pulls nor builds; use `pull` first, and `rebuild` for `build:` services.
+- `kill` sends `signal` (`KILL`, the default, or `TERM`, `HUP`, `INT`, `USR1`, `USR2`,
+  `STOP`, `CONT`) to the named `services`, which it requires. It removes nothing: a
+  killed container stays for `start` or `up`. Each container's state afterwards is in
+  the result.
   `homelab_compose_remove` (`down`, `rm`, `rmi`) is destructive and needs approval.
 - To update images: `homelab_check`, `pull`, then `up`.
 - Compose operations take the project lock but no snapshot.
