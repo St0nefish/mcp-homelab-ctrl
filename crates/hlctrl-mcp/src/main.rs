@@ -1320,13 +1320,17 @@ struct SnapshotCreateParams {
     #[serde(default)]
     node: Option<String>,
     /// Also place a `zfs hold` on the snapshot, so it cannot be destroyed (or
-    /// reaped by `fs-dredge`) until the hold is released. Default false.
+    /// reaped by `fs-dredge`, which skips held snapshots) until the hold is
+    /// released: the one per-snapshot exemption from reaping that every
+    /// `fs-dredge` honours. Default false.
     #[serde(default)]
     hold: bool,
-    /// How long `fs-dredge` keeps the snapshot (its `dredge:ttl`): `<N>d` or
-    /// `<N>w` with N an integer from 1 to 3650 (no sign, no leading zero, no
-    /// spaces), or `never`. Anything else is rejected, not altered. Default
-    /// `14d`.
+    /// The `dredge:ttl` stamped on the snapshot: `<N>d` or `<N>w` with N an
+    /// integer from 1 to 3650 (no sign, no leading zero, no spaces), or
+    /// `never`. Anything else is rejected, not altered. Default `14d`. An
+    /// `fs-dredge` that reads snapshot-level ttl (stonefish/fs-dredge#1)
+    /// honours it; one that does not applies the dataset's `dredge:ttl` or
+    /// its own default instead, so only `hold` exempts a snapshot there.
     #[serde(default)]
     ttl: Option<String>,
     /// Why — recorded in the changelog when supplied.
@@ -3147,11 +3151,14 @@ impl HomelabServer {
                        point for homelab_dataset_rollback and removable with \
                        homelab_snapshot_destroy; no other name can be given. A pool root is \
                        `invalid_input`. A second snapshot with the same slug in the same \
-                       second is refused (`conflict`). The node sets `dredge:ttl` on the snapshot: \
+                       second is refused (`conflict`). The node stamps `dredge:ttl` on the snapshot: \
                        `ttl` (`<N>d` or `<N>w`, N 1 to 3650, or `never`; anything else is \
-                       `invalid_input`) or `14d` when omitted. With `hold: true` it also places a \
-                       `zfs hold` (tag `hlctrl`), which makes homelab_snapshot_destroy refuse it. \
-                       Returns the snapshot's full name, its `ttl` and whether it is `held`."
+                       `invalid_input`) or `14d` when omitted. fs-dredge honours a snapshot's \
+                       own `dredge:ttl` only where it supports snapshot-level ttl \
+                       (stonefish/fs-dredge#1); otherwise it applies the dataset's `dredge:ttl` \
+                       or its default, and a hold is the only per-snapshot exemption. With \
+                       `hold: true` it also places a `zfs hold` (tag `hlctrl`), which fs-dredge \
+                       skips and homelab_snapshot_destroy refuses. Returns the snapshot's full name, its `ttl` and whether it is `held`."
     )]
     async fn homelab_snapshot_create(
         &self,
@@ -3167,9 +3174,23 @@ impl HomelabServer {
             let auth = self
                 .dataset_target(&principal, OP, &dataset.to_string(), p.node.as_deref())
                 .await?;
-            let out = self
+            let out = match self
                 .snapshot_create_of(&auth, &slug, p.hold, ttl.as_ref())
-                .await?;
+                .await
+            {
+                Ok(out) => out,
+                Err(e) => {
+                    // The hold failed after the snapshot was made: the
+                    // snapshot exists, so it is recorded before the error
+                    // is returned.
+                    if let Some(snapshot) = zfs_mutate::snapshot_left_by(&e) {
+                        let reason = zfs_mutate::hold_failed_reason(p.reason.as_deref());
+                        self.log_change("zfs", OP, &auth.node, &snapshot.to_string(), &reason)
+                            .await;
+                    }
+                    return Err(e);
+                }
+            };
             let changelog = self
                 .log_change("zfs", OP, &auth.node, &out.snapshot.to_string(), &p.reason)
                 .await;
@@ -11544,6 +11565,83 @@ nodes:
             assert_eq!(out.0["error"], "helper", "{:?}", out.0);
             assert_eq!(out.0["kind"], "conflict");
             assert_eq!(out.0["data"]["reason"], "exists");
+        }
+
+        /// Make `dir` a state clone of a fresh bare origin, which it returns.
+        fn state_origin(dir: &std::path::Path) -> std::path::PathBuf {
+            let git = |args: &[&str]| {
+                let st = std::process::Command::new("git")
+                    .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                    .args(args)
+                    .status()
+                    .expect("git runs");
+                assert!(st.success(), "git {args:?} failed");
+            };
+            let d = dir.to_str().unwrap();
+            let origin = dir.with_extension("origin.git");
+            let o = origin.to_str().unwrap();
+            git(&["-C", d, "init", "-q", "-b", "master"]);
+            git(&["-C", d, "config", "user.name", "t"]);
+            git(&["-C", d, "config", "user.email", "t@t"]);
+            git(&["-C", d, "add", "-A"]);
+            git(&["-C", d, "commit", "-q", "-m", "init"]);
+            git(&["clone", "-q", "--bare", d, o]);
+            git(&["-C", d, "remote", "add", "origin", o]);
+            git(&["-C", d, "fetch", "-q", "origin"]);
+            origin
+        }
+
+        /// The changelog entries `origin`'s `master` holds, concatenated.
+        fn landed_entries(origin: &std::path::Path) -> String {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(origin)
+                .args(["log", "-p", "master", "--", "changes"])
+                .output()
+                .expect("git runs");
+            String::from_utf8(out.stdout).unwrap()
+        }
+
+        #[tokio::test]
+        async fn snapshot_create_logs_the_snapshot_a_failed_hold_left() {
+            use hlctrl_priv::proto::zfs_ops::ZfsSnapshot;
+            let h = snapshot_create_node();
+            h.on::<ZfsSnapshot, _>(|_| {
+                Err(
+                    HelperError::new(ErrorKind::CommandFailed, "zfs hold failed")
+                        .with("snapshot", "pool/app@pre-x-20260101T000000")
+                        .with("created", true),
+                )
+            });
+            let (dir, server) = zfs_server(&h);
+            let origin = state_origin(dir.path());
+            let mut p = snapshot_create_params("pool/app", "x");
+            p.hold = true;
+            p.reason = Some("before upgrade".into());
+            let Json(out) = server.homelab_snapshot_create(Parameters(p)).await;
+            // The helper's error reaches the caller whole.
+            assert_eq!(out.0["error"], "helper", "{:?}", out.0);
+            assert_eq!(out.0["kind"], "command_failed");
+            assert_eq!(out.0["data"]["created"], true);
+            assert_eq!(out.0["data"]["snapshot"], "pool/app@pre-x-20260101T000000");
+            // The snapshot that now exists is in the changelog.
+            let log = landed_entries(&origin);
+            assert!(log.contains("before upgrade"), "{log}");
+            assert!(log.contains("hold failed"), "{log}");
+            assert!(log.contains("snapshot.create"), "{log}");
+
+            // A failure that left no snapshot logs nothing.
+            h.on::<ZfsSnapshot, _>(|_| {
+                Err(HelperError::new(
+                    ErrorKind::CommandFailed,
+                    "zfs snapshot failed",
+                ))
+            });
+            let mut p = snapshot_create_params("pool/app", "y");
+            p.reason = Some("second try".into());
+            let Json(out) = server.homelab_snapshot_create(Parameters(p)).await;
+            assert_eq!(out.0["error"], "helper", "{:?}", out.0);
+            assert!(!landed_entries(&origin).contains("second try"));
         }
 
         #[tokio::test]

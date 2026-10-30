@@ -228,7 +228,7 @@ mod tests {
             |f: &mut ServiceFacts| f.host_namespace = true,
             |f: &mut ServiceFacts| f.unconfined = true,
             |f: &mut ServiceFacts| f.group_add = vec!["video".into()],
-            |f: &mut ServiceFacts| f.device_requests = vec!["gpus"],
+            |f: &mut ServiceFacts| f.device_requests = vec!["gpus".into()],
             |f: &mut ServiceFacts| f.volumes_from = true,
             |f: &mut ServiceFacts| f.image = None,
             |f: &mut ServiceFacts| f.image = Some("alpine".into()),

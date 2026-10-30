@@ -100,11 +100,12 @@ pub struct ServiceFacts {
     pub devices: bool,
     /// `device_cgroup_rules`, each entry as rendered.
     pub device_cgroup_rules: Vec<String>,
-    /// A host namespace or mode: `pid`, `network_mode`, `ipc`, `userns_mode`,
-    /// `uts` or `cgroup` is `host`.
+    /// A namespace or mode is shared: one of [`HOST_MODE_KEYS`] is
+    /// [`shares_namespace`].
     pub host_namespace: bool,
-    /// Which of [`HOST_MODE_KEYS`] are `host`, in that order.
-    pub host_modes: Vec<&'static str>,
+    /// Each of [`HOST_MODE_KEYS`] that is [`shares_namespace`], in that
+    /// order, with its value as rendered.
+    pub host_modes: Vec<(&'static str, String)>,
     /// A `security_opt` disables confinement (`unconfined`, `label=disable`,
     /// `label:disable`).
     pub unconfined: bool,
@@ -112,15 +113,26 @@ pub struct ServiceFacts {
     pub unconfined_opts: Vec<String>,
     /// `group_add`, each entry as rendered.
     pub group_add: Vec<String>,
-    /// The device-request fields that are set: `gpus`, and
-    /// `deploy.resources.reservations.devices`.
-    pub device_requests: Vec<&'static str>,
+    /// The device requests that are set: `gpus`,
+    /// `deploy.resources.reservations.devices`, and `runtime:<value>` for a
+    /// `runtime` other than `runc`.
+    pub device_requests: Vec<String>,
     /// `volumes_from` is non-empty.
     pub volumes_from: bool,
 }
 
-/// The service keys whose value `host` shares a host namespace.
+/// The service keys whose value can share a namespace the service does not
+/// own (see [`shares_namespace`]).
 pub const HOST_MODE_KEYS: &[&str] = &["pid", "network_mode", "ipc", "userns_mode", "uts", "cgroup"];
+
+/// Whether a [`HOST_MODE_KEYS`] value shares a namespace the service does
+/// not own: `host`, `container:<name>` (another container's) or
+/// `service:<name>` (another service's, which compose resolves to its
+/// container). Sharing another container's or service's namespace is judged
+/// as sharing the host's: that container may itself be in the host's.
+pub fn shares_namespace(value: &str) -> bool {
+    value == "host" || value.starts_with("container:") || value.starts_with("service:")
+}
 
 /// `def[key]` as a list of strings: a string entry as is, any other as its
 /// JSON text. Absent or null is empty; any other value that is not a list
@@ -165,7 +177,10 @@ fn service_facts(def: &Json) -> ServiceFacts {
     f.host_modes = HOST_MODE_KEYS
         .iter()
         .copied()
-        .filter(|k| def.get(*k).and_then(as_str) == Some("host"))
+        .filter_map(|k| {
+            let v = def.get(k).and_then(as_str)?;
+            shares_namespace(v).then(|| (k, v.to_string()))
+        })
         .collect();
     f.host_namespace = !f.host_modes.is_empty();
     f.unconfined_opts = def
@@ -183,7 +198,7 @@ fn service_facts(def: &Json) -> ServiceFacts {
         .collect();
     f.unconfined = !f.unconfined_opts.is_empty();
     if non_empty(def, "gpus") {
-        f.device_requests.push("gpus");
+        f.device_requests.push("gpus".into());
     }
     let reserved = def
         .get("deploy")
@@ -191,7 +206,15 @@ fn service_facts(def: &Json) -> ServiceFacts {
         .and_then(|r| r.get("reservations"));
     if reserved.is_some_and(|r| non_empty(r, "devices")) {
         f.device_requests
-            .push("deploy.resources.reservations.devices");
+            .push("deploy.resources.reservations.devices".into());
+    }
+    // A runtime other than the default (`nvidia`, ...) is judged as a device
+    // request; a value that is not a string is judged by its JSON text.
+    match def.get("runtime") {
+        None | Some(Json::Null) => {}
+        Some(Json::String(r)) if r.is_empty() || r == "runc" => {}
+        Some(Json::String(r)) => f.device_requests.push(format!("runtime:{r}")),
+        Some(other) => f.device_requests.push(format!("runtime:{other}")),
     }
     match def.get("environment") {
         None | Some(Json::Null) => {}
@@ -876,7 +899,10 @@ mod tests {
                     "security_opt": ["no-new-privileges:true", "seccomp=unconfined", "label=disable"],
                     "volumes_from": ["db"],
                     "pid": "host",
+                    "ipc": "container:db",
                     "cgroup": "host",
+                    "uts": "service:db",
+                    "runtime": "nvidia",
                     "group_add": ["video", 44],
                     "gpus": [{"driver": "nvidia", "count": -1}],
                     "deploy": {"resources": {"reservations": {"devices": [
@@ -886,7 +912,8 @@ mod tests {
                 "quiet": {
                     "image": "x",
                     "cap_add": [],
-                    "pid": "service:other",
+                    "pid": "private",
+                    "runtime": "runc",
                     "network_mode": "bridge",
                     "security_opt": ["no-new-privileges:true"],
                     "deploy": {"resources": {"reservations": {"devices": []}, "limits": {"cpus": "1"}}},
@@ -923,7 +950,16 @@ mod tests {
         );
         assert_eq!(wide.cap_add, ["SYS_ADMIN"]);
         assert_eq!(wide.device_cgroup_rules, ["c 1:3 mr"]);
-        assert_eq!(wide.host_modes, ["pid", "network_mode", "cgroup"]);
+        assert_eq!(
+            wide.host_modes,
+            [
+                ("pid", "host".to_string()),
+                ("network_mode", "host".to_string()),
+                ("ipc", "container:db".to_string()),
+                ("uts", "service:db".to_string()),
+                ("cgroup", "host".to_string()),
+            ]
+        );
         assert_eq!(
             wide.unconfined_opts,
             ["seccomp=unconfined", "label=disable"]
@@ -931,7 +967,11 @@ mod tests {
         assert_eq!(wide.group_add, ["video", "44"]);
         assert_eq!(
             wide.device_requests,
-            ["gpus", "deploy.resources.reservations.devices"]
+            [
+                "gpus",
+                "deploy.resources.reservations.devices",
+                "runtime:nvidia"
+            ]
         );
         let q = &r.facts["quiet"];
         assert!(q.cap_add.is_empty() && !q.host_namespace && !q.unconfined);

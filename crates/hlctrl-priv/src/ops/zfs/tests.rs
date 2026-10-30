@@ -708,6 +708,48 @@ fn diff_between_two_snapshots_resolves_both_against_the_listing() {
 }
 
 #[test]
+fn diff_withholds_paths_outside_every_allow_paths_entry() {
+    let Some(fx) = Fx::new(vec![]) else {
+        return;
+    };
+    let td = fx.td();
+    // `tank/data` mounted at the fixture root: only `data/**` is under an
+    // `fs.allow_paths` entry.
+    rewrite_script(
+        &fx,
+        &[
+            ok(
+                "list -Hp -t snapshot -o name,userrefs,clones,creation,createtxg -s createtxg -d 1 -- tank/data",
+                "tank/data@golden\t0\t-\t1\t5\n",
+            ),
+            ok(
+                "get -Hp -o property,value,source -- mountpoint tank/data",
+                &format!("mountpoint\t{td}\tlocal\n"),
+            ),
+            ok(
+                "diff -H -F -- tank/data@golden tank/data",
+                &format!(
+                    "+\tF\t{td}/data/inside\n\
++\tF\t{td}/elsewhere/outside\n\
+R\tF\t{td}/data/moved\t{td}/elsewhere/moved\n"
+                ),
+            ),
+        ],
+    );
+    let r = fx.call(
+        "zfs.diff",
+        json!({"dataset": "tank/data", "from": "tank/data@golden"}),
+    );
+    let res = result(&r);
+    assert_eq!(res["total"], 3);
+    assert_eq!(res["withheld"], 2);
+    assert_eq!(
+        res["entries"],
+        json!([{"change": "added", "file_type": "file", "path": "data/inside"}])
+    );
+}
+
+#[test]
 fn diff_is_refused_outside_the_dataset_policy_and_without_a_mountpoint() {
     let Some(fx) = Fx::new(vec![
         ok(

@@ -306,7 +306,7 @@ means the tool opens a `lock.session` and holds it across the operations listed.
 | `homelab_snapshot_destroy` | `zfs.snapshots`, `zfs.holds`, `zfs.destroy_snapshot` | irreversible; approval |
 | `homelab_dataset_destroy_preflight` | `zfs.list`, `zfs.snapshots`, `zfs.holds`, `zfs.destroy{dry_run}`, `proc.mounts`, `nfsd.clients`, `proc.mount_holders`, `meta.policy_get` | read |
 | `homelab_snapshot_list` | `zfs.list` (with `recursive`), `zfs.snapshots`, `zfs.holds` | read |
-| `homelab_dataset_diff` | `zfs.list`, `zfs.diff` | read; never recursive; at most 1000 entries; paths under the secrets floor or a `block_paths` rule withheld and counted |
+| `homelab_dataset_diff` | `zfs.list`, `zfs.diff` | read; never recursive; at most 1000 entries; paths under the secrets floor or a `block_paths` rule, or not under an `fs.allow_paths` entry, withheld and counted |
 | `homelab_dataset_destroy` | session on `zfs.destroy_keys`; the preflight again; `zfs.unshare`, `nfsd.unlock_filesystem`, `nfsd.clients`, `zfs.unmount`, `zfs.release`, `zfs.destroy`, `zfs.list{names}` | irreversible; approval |
 | `homelab_compose` | `compose.discover`, `compose.run` (`up`, `rebuild`, `start`, `stop`, `restart`, `pull`, `kill` of named services with one signal of a closed set) | recoverable by hand |
 | `homelab_compose_remove` | `compose.discover`, `compose.run` (`down`, `rm`, `rmi`) | irreversible (`rmi` removes images; they return by pull or rebuild); approval |
@@ -464,9 +464,14 @@ contract and its tests.
 **Recovery is bounded by the snapshot TTL.** Every ZFS snapshot the tooling makes carries
 `dredge:ttl`, set on the snapshot by the helper at creation (`zfs snapshot -o`): `14d`, or
 the `ttl` a `homelab_snapshot_create` caller chose (`<N>d` or `<N>w`, N in 1..=3650, or
-`never`; file-write snapshots always take `14d`). `fs-dredge` (a separate project) reaps `pre-`-prefixed snapshots by
-that value. Beyond that window the operation is no longer reversible. `zfs hold` pins a
-snapshot against expiry: `homelab_snapshot_create` places one (tag `hlctrl`) when asked with
+`never`; file-write snapshots always take `14d`). `fs-dredge` (a separate project) reaps
+`pre-`-prefixed snapshots. One that supports snapshot-level ttl (stonefish/fs-dredge#1)
+reaps by the snapshot's own value; one that does not (0.2.0 reads `dredge:ttl` only from
+filesystems and volumes) applies the dataset's `dredge:ttl`, or its own default when the
+dataset has none, so the snapshot's `ttl` (`never` included) does not bind it. Beyond the
+applied window the operation is no longer reversible. `zfs hold` pins a snapshot against
+expiry under every `fs-dredge` (it skips a snapshot with `userrefs > 0`):
+`homelab_snapshot_create` places one (tag `hlctrl`) when asked with
 `hold`, and a held snapshot is refused by `homelab_snapshot_destroy` until the hold is released
 inside a dataset-destroy session. File-write snapshots are never held. The `dredge:`
 property namespace is reserved: `zfs.set`, `zfs.inherit` and `zfs.create` refuse it, so a tool call
@@ -988,11 +993,11 @@ and `compose.config` give one verdict). Each capability is a report of kind
 |---|---|---|
 | `privileged: true` | `capability:privileged` | `privileged` |
 | a `cap_add` entry | `capability:cap_add` | that name in `cap_add` |
-| `network_mode: host` | `capability:host_network` | `host_network` |
-| `pid`, `ipc`, `uts`, `cgroup`, `userns_mode`: `host` | `capability:host_namespace` | `host_pid`, `host_ipc`, `host_uts`, `host_cgroup`, `host_userns` |
+| `network_mode`: `host`, `container:<name>`, `service:<name>` | `capability:host_network` | `host_network` |
+| `pid`, `ipc`, `uts`, `cgroup`, `userns_mode`: `host`, `container:<name>`, `service:<name>` | `capability:host_namespace` | `host_pid`, `host_ipc`, `host_uts`, `host_cgroup`, `host_userns` |
 | an unconfining `security_opt` | `capability:unconfined` | `unconfined` |
 | a `device_cgroup_rules` entry | `capability:device_cgroup_rules` | `device_cgroup_rules` |
-| `gpus`, `deploy.resources.reservations.devices` | `capability:gpu` | `gpu` |
+| `gpus`, `deploy.resources.reservations.devices`, a `runtime` other than `runc` | `capability:gpu` | `gpu` |
 | a `group_add` entry | `capability:group_add` | that entry in `group_add` |
 
 By default every one is refused. Node policy's `compose.grants` admits a
@@ -1094,8 +1099,10 @@ set the backends themselves permit: the dataset-component characters
 backend produced would make an enumeration of its owner hard-fail.
 
 **Every ZFS snapshot carries its own retention.** `zfs.snapshot` passes
-`-o dredge:ttl=<ttl>`, so a `pre-` snapshot is reaped on schedule whatever the dataset carries,
-and no check of the dataset's property is made. The value is the helper's `14d` unless the
+`-o dredge:ttl=<ttl>`, and no check of the dataset's property is made. An `fs-dredge` with
+snapshot-level ttl (stonefish/fs-dredge#1) reaps the snapshot by that value whatever the
+dataset carries; one without it applies the dataset's `dredge:ttl` or its own default, and
+a `zfs hold` is then the only per-snapshot exemption. The value is the helper's `14d` unless the
 request carries a `ttl`, which the `SnapshotTtl` newtype admits only as `<N>d` or `<N>w`
 (N in 1..=3650) or `never`; it is refused whole otherwise.
 

@@ -88,15 +88,18 @@ for what it sets that widens the container itself. By default each of these is r
 |---|---|
 | `privileged: true` | `capability:privileged` |
 | any `cap_add` entry | `capability:cap_add` |
-| `network_mode: host` | `capability:host_network` |
-| `pid`, `ipc`, `uts`, `cgroup` or `userns_mode`: `host` | `capability:host_namespace` |
+| `network_mode`: `host`, `container:<name>` or `service:<name>` | `capability:host_network` |
+| `pid`, `ipc`, `uts`, `cgroup` or `userns_mode`: `host`, `container:<name>` or `service:<name>` | `capability:host_namespace` |
 | a `security_opt` with `unconfined`, or `label=disable` | `capability:unconfined` |
 | any `device_cgroup_rules` entry | `capability:device_cgroup_rules` |
 | `gpus:`, or `deploy.resources.reservations.devices` (GPU or CDI) | `capability:gpu` |
+| a `runtime` other than `runc` (`nvidia`, ...) | `capability:gpu` |
 | any `group_add` entry | `capability:group_add` |
 
 The violation's `kind` is `capability` and its `path` names what was set
-(`cap_add:NET_ADMIN`, `network_mode:host`, `gpus`).
+(`cap_add:NET_ADMIN`, `network_mode:host`, `network_mode:service:vpn`, `gpus`,
+`runtime:nvidia`). Sharing another container's or service's namespace needs the same
+grant as sharing the host's.
 
 - Only a node-policy grant (`compose.grants`) admits one, and only for the one
   `project/service` it names: never a whole project, never every service. It admits exactly

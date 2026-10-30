@@ -28,6 +28,11 @@ compose:
       privileged: true
       host_pid: true
       unconfined: true
+    ns/side:
+      host_network: true
+      host_pid: true
+      host_ipc: true
+      gpu: true
 "#;
     parse_policy(yaml)
         .expect("fixture policy")
@@ -117,7 +122,7 @@ fn an_ordinary_service_gets_no_report() {
             "image": "nginx",
             "cap_add": [],
             "network_mode": "bridge",
-            "pid": "service:db",
+            "runtime": "runc",
             "security_opt": ["no-new-privileges:true"],
             "devices": ["/dev/dri:/dev/dri"]
         }}),
@@ -238,5 +243,58 @@ fn a_pinned_image_must_match_and_not_be_built() {
             want("capability:image_mismatch"),
             "{extra}"
         );
+    }
+}
+
+#[test]
+fn sharing_another_containers_namespace_needs_the_host_grant() {
+    let side = json!({
+        "image": "x",
+        "network_mode": "container:vpn",
+        "pid": "service:db",
+        "ipc": "container:db"
+    });
+    let want = |rule: &str, net: &str| {
+        vec![
+            v("side", "pid:service:db", rule),
+            v("side", "network_mode:container:vpn", net),
+            v("side", "ipc:container:db", rule),
+        ]
+    };
+    // Refused without a grant, by the same rule as `host`.
+    assert_eq!(
+        verdicts("web", json!({"side": side.clone()})),
+        want("capability:host_namespace", "capability:host_network")
+    );
+    // Allowed by the grant that admits `host` for the same key.
+    assert_eq!(
+        verdicts("ns", json!({"side": side.clone()})),
+        want(GRANTED, GRANTED)
+    );
+    // `service:` on `network_mode` is judged the same way.
+    assert_eq!(
+        verdicts(
+            "web",
+            json!({"side": {"image": "x", "network_mode": "service:vpn"}})
+        ),
+        [v(
+            "side",
+            "network_mode:service:vpn",
+            "capability:host_network"
+        )]
+    );
+}
+
+#[test]
+fn a_runtime_other_than_runc_is_a_gpu_request() {
+    let svc = json!({"side": {"image": "x", "runtime": "nvidia"}});
+    assert_eq!(
+        verdicts("web", svc.clone()),
+        [v("side", "runtime:nvidia", "capability:gpu")]
+    );
+    assert_eq!(verdicts("ns", svc), [v("side", "runtime:nvidia", GRANTED)]);
+    for runtime in [json!("runc"), json!(""), json!(null)] {
+        let got = verdicts("web", json!({"side": {"image": "x", "runtime": runtime}}));
+        assert!(got.is_empty(), "{runtime}: {got:?}");
     }
 }

@@ -521,9 +521,13 @@ pub enum NodeCmd {
     ///
     /// The node names it `pre-<slug>-<UTC timestamp>`, so it is a rollback
     /// point for `dataset-rollback` and removable with `snapshot-destroy`. A
-    /// pool root is refused. The node sets `dredge:ttl` on it (`--ttl`, or
+    /// pool root is refused. The node stamps `dredge:ttl` on it (`--ttl`, or
     /// `14d`); `--hold` also places a `zfs hold`, which `snapshot-destroy`
-    /// refuses. `--reason` is recorded in the changelog.
+    /// refuses and `fs-dredge` skips. `fs-dredge` honours the snapshot's own
+    /// `dredge:ttl` only where it supports snapshot-level ttl
+    /// (stonefish/fs-dredge#1); otherwise it applies the dataset's
+    /// `dredge:ttl` or its default, and a hold is the only per-snapshot
+    /// exemption. `--reason` is recorded in the changelog.
     #[command(name = "snapshot-create")]
     SnapshotCreate {
         /// Dataset, e.g. `tank/app`. Wildcards are rejected.
@@ -532,11 +536,12 @@ pub enum NodeCmd {
         #[arg(long)]
         slug: String,
         /// Also place a `zfs hold` on the snapshot, so it cannot be destroyed
-        /// until the hold is released.
+        /// (or reaped by `fs-dredge`) until the hold is released.
         #[arg(long)]
         hold: bool,
-        /// How long `fs-dredge` keeps the snapshot (`dredge:ttl`): `<N>d` or
-        /// `<N>w` with N from 1 to 3650, or `never` [default: 14d].
+        /// The `dredge:ttl` stamped on the snapshot: `<N>d` or `<N>w` with N
+        /// from 1 to 3650, or `never` [default: 14d]. Honoured by an
+        /// `fs-dredge` with snapshot-level ttl (stonefish/fs-dredge#1).
         #[arg(long, value_name = "VALUE")]
         ttl: Option<String>,
         /// Node hosting the pool [default: the one node hosting it].
@@ -1448,9 +1453,31 @@ pub async fn execute(
             let ttl = ttl.as_deref().map(zfs_mutate::parse_ttl).transpose()?;
             let (name, mgr, node) =
                 dataset_target(env, &dataset.to_string(), node.as_deref()).await?;
-            let out = mgr
+            let out = match mgr
                 .create_snapshot(&Dataset::from(name), &slug, hold, ttl.as_ref())
-                .await?;
+                .await
+            {
+                Ok(out) => out,
+                Err(e) => {
+                    // The hold failed after the snapshot was made: the
+                    // snapshot exists, so it is recorded before the error
+                    // is returned.
+                    if let Some(snapshot) = zfs_mutate::snapshot_left_by(&e) {
+                        let reason = zfs_mutate::hold_failed_reason(reason.as_deref());
+                        env.log(
+                            ChangeRecord {
+                                area: "zfs",
+                                op: "snapshot.create",
+                                node: &node,
+                                subject: &snapshot.to_string(),
+                            },
+                            reason.as_deref(),
+                        )
+                        .await;
+                    }
+                    return Err(e.into());
+                }
+            };
             let changelog = env
                 .log(
                     ChangeRecord {
@@ -2282,12 +2309,11 @@ mod tests {
 
     // ---- zfs, docker and locks, against a canned helper --------------------------
 
+    const INVENTORY: &str = "nodes:\n  charlie:\n    ssh_host: charlie-host\n    ssh_user: admin\n    \
+                             zfs: true\n    filesystem: zfs\n    enabled: true\n";
+
     fn inventory() -> Inventory {
-        Inventory::from_str(
-            "nodes:\n  charlie:\n    ssh_host: charlie-host\n    ssh_user: admin\n    zfs: true\n    \
-             filesystem: zfs\n    enabled: true\n",
-        )
-        .unwrap()
+        Inventory::from_str(INVENTORY).unwrap()
     }
 
     fn zfs_helper() -> FakeHelper {
@@ -2317,11 +2343,20 @@ mod tests {
         args: &[&str],
         confirm: &dyn Fn(&str) -> Result<()>,
     ) -> Result<Value> {
+        run_cmd_in(h, args, confirm, &Config::with_state_root("/nonexistent")).await
+    }
+
+    /// [`run_cmd`] with `cfg`'s state clone.
+    async fn run_cmd_in(
+        h: &FakeHelper,
+        args: &[&str],
+        confirm: &dyn Fn(&str) -> Result<()>,
+        cfg: &Config,
+    ) -> Result<Value> {
         let inv = inventory();
-        let cfg = Config::with_state_root("/nonexistent");
         let env = Env {
             inv: &inv,
-            cfg: &cfg,
+            cfg,
             runner: Arc::new(h.clone()),
             op_resolver: None,
             infra_issues: None,
@@ -3759,6 +3794,103 @@ mod tests {
         assert_eq!(out["changelog"]["logged"], false);
         assert!(out["changelog"].get("error").is_some(), "{out}");
         assert_eq!(h.calls_of(Method::ZfsSnapshot).len(), 3);
+    }
+
+    /// A state clone (with the test inventory) of a fresh bare origin, and
+    /// that origin.
+    fn state_clone(t: &tempfile::TempDir) -> (Config, std::path::PathBuf) {
+        let git = |args: &[&str]| {
+            let st = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .status()
+                .expect("git runs");
+            assert!(st.success(), "git {args:?} failed");
+        };
+        let cfg = Config::with_state_root(t.path().join("state"));
+        std::fs::create_dir_all(cfg.inventory_path().parent().unwrap()).unwrap();
+        std::fs::write(cfg.inventory_path(), INVENTORY).unwrap();
+        let d = cfg.state_root.to_str().unwrap();
+        let origin = t.path().join("origin.git");
+        let o = origin.to_str().unwrap();
+        git(&["-C", d, "init", "-q", "-b", "master"]);
+        git(&["-C", d, "config", "user.name", "t"]);
+        git(&["-C", d, "config", "user.email", "t@t"]);
+        git(&["-C", d, "add", "-A"]);
+        git(&["-C", d, "commit", "-q", "-m", "init"]);
+        git(&["clone", "-q", "--bare", d, o]);
+        git(&["-C", d, "remote", "add", "origin", o]);
+        git(&["-C", d, "fetch", "-q", "origin"]);
+        (cfg, origin)
+    }
+
+    /// The changelog entries `origin`'s `master` holds, concatenated.
+    fn landed_entries(origin: &std::path::Path) -> String {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(origin)
+            .args(["log", "-p", "master", "--", "changes"])
+            .output()
+            .expect("git runs");
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    #[tokio::test]
+    async fn snapshot_create_logs_the_snapshot_a_failed_hold_left() {
+        use hlctrl_core::priv_client::proto::zfs_ops::ZfsSnapshot;
+        use hlctrl_core::priv_client::proto::{ErrorKind, HelperError};
+        let h = zfs_helper();
+        h.on::<ZfsSnapshot, _>(|p| {
+            let e = HelperError::new(ErrorKind::CommandFailed, "zfs failed");
+            Err(if p.hold {
+                e.with("snapshot", "pool/app@pre-x-20260101T000000")
+                    .with("created", true)
+            } else {
+                e
+            })
+        });
+        let t = tempfile::tempdir().unwrap();
+        let (cfg, origin) = state_clone(&t);
+        let args = |hold: bool, reason: &'static str| {
+            let mut a = vec![
+                "snapshot-create",
+                "pool/app",
+                "--slug",
+                "x",
+                "--reason",
+                reason,
+            ];
+            if hold {
+                a.push("--hold");
+            }
+            a
+        };
+        let e = run_cmd_in(&h, &args(true, "before upgrade"), &never_asked, &cfg)
+            .await
+            .unwrap_err();
+        // The helper's error reaches the caller whole.
+        match hl(&e) {
+            HlError::Helper { error, .. } => {
+                assert_eq!(error.kind, ErrorKind::CommandFailed);
+                assert_eq!(
+                    error.data_str("snapshot"),
+                    Some("pool/app@pre-x-20260101T000000")
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        // The snapshot that now exists is in the changelog.
+        let log = landed_entries(&origin);
+        assert!(log.contains("before upgrade"), "{log}");
+        assert!(log.contains("hold failed"), "{log}");
+        assert!(log.contains("snapshot.create"), "{log}");
+
+        // A failure that left no snapshot logs nothing.
+        let e = run_cmd_in(&h, &args(false, "second try"), &never_asked, &cfg)
+            .await
+            .unwrap_err();
+        assert!(matches!(hl(&e), HlError::Helper { .. }), "{e:?}");
+        assert!(!landed_entries(&origin).contains("second try"));
     }
 
     #[tokio::test]

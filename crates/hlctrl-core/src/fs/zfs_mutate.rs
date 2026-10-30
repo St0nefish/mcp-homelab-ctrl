@@ -82,6 +82,38 @@ pub fn parse_ttl(ttl: &str) -> Result<SnapshotTtl> {
     SnapshotTtl::parse(ttl).map_err(|e| invalid(e.to_string()))
 }
 
+/// The snapshot a failed [`ZfsManager::create_snapshot`] left in place: the
+/// helper created it and then failed to place the hold, and says so with
+/// `data.created: true` and `data.snapshot`. `None` for any other error,
+/// after which no snapshot exists.
+#[must_use]
+pub fn snapshot_left_by(e: &HlError) -> Option<SnapshotName> {
+    let HlError::Helper { error, .. } = e else {
+        return None;
+    };
+    if error
+        .data
+        .get("created")
+        .and_then(serde_json::Value::as_bool)
+        != Some(true)
+    {
+        return None;
+    }
+    error
+        .data_str("snapshot")
+        .and_then(|s| SnapshotName::parse(s).ok())
+}
+
+/// The changelog reason for a snapshot [`snapshot_left_by`] names: the
+/// caller's reason, noting that the hold failed. `None` without a reason,
+/// as for a snapshot that was created and held.
+#[must_use]
+pub fn hold_failed_reason(reason: Option<&str>) -> Option<String> {
+    reason
+        .filter(|r| !r.trim().is_empty())
+        .map(|r| format!("{r} (the snapshot was created but the hold failed: it is not held)"))
+}
+
 /// A settable property with its value checked: the helper's own rule for
 /// that property.
 ///
@@ -507,6 +539,41 @@ mod tests {
         h.on::<ZfsCreate, _>(|_| Err(HelperError::new(ErrorKind::Conflict, "exists")));
         let e = manager(&h).create_dataset(&req).await.unwrap_err();
         assert!(matches!(e, HlError::Helper { .. }), "{e:?}");
+    }
+
+    #[tokio::test]
+    async fn a_failed_hold_names_the_snapshot_it_left_and_nothing_else_does() {
+        let h = FakeHelper::new();
+        h.on::<ZfsSnapshot, _>(|p| {
+            let e = HelperError::new(ErrorKind::CommandFailed, "zfs hold failed");
+            Err(if p.hold {
+                e.with("snapshot", "tank/app@pre-x-20260101T000000")
+                    .with("created", true)
+            } else {
+                e
+            })
+        });
+        let m = manager(&h);
+        let d = parse_dataset("tank/app").unwrap();
+        let slug = parse_slug("x").unwrap();
+        let e = m.create_snapshot(&d, &slug, true, None).await.unwrap_err();
+        // The typed error reaches the caller whole.
+        assert!(matches!(e, HlError::Helper { .. }), "{e:?}");
+        assert_eq!(
+            snapshot_left_by(&e).unwrap().to_string(),
+            "tank/app@pre-x-20260101T000000"
+        );
+        let e = m.create_snapshot(&d, &slug, false, None).await.unwrap_err();
+        assert_eq!(snapshot_left_by(&e), None);
+        assert_eq!(snapshot_left_by(&invalid("x")), None);
+
+        assert_eq!(hold_failed_reason(None), None);
+        assert_eq!(hold_failed_reason(Some("  ")), None);
+        let r = hold_failed_reason(Some("before upgrade")).unwrap();
+        assert!(
+            r.starts_with("before upgrade") && r.contains("hold failed"),
+            "{r}"
+        );
     }
 
     #[tokio::test]

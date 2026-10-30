@@ -1951,9 +1951,10 @@ fn a_profiled_run_enables_the_profiles_its_dependencies_need() {
         json!({"name": "web", "services": {
             // An ungated service whose dependency is gated: compose's
             // default (`COMPOSE_PROFILES=debug`) enabled it. Compose renders
-            // an implicit dependency (`network_mode: service:dbg`) the same
-            // way, `required: true`.
-            "web": {"image": "nginx", "network_mode": "service:dbg",
+            // an implicit dependency (`network_mode: service:dbg`, which the
+            // content check refuses without a grant) the same way,
+            // `required: true`.
+            "web": {"image": "nginx",
                     "depends_on": {"dbg": {"condition": "service_started", "required": true}}},
             "dbg": {"image": "x", "profiles": ["debug"]},
             // A `required: false` dependency compose accepts disabled: it

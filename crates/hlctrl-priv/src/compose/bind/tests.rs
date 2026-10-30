@@ -1572,7 +1572,9 @@ fn each_disqualifier_leaves_the_socket_to_the_profiles() {
         ("privileged", |f| f.privileged = true),
         ("cap_add", |f| f.cap_add = vec!["NET_ADMIN".into()]),
         ("group_add", |f| f.group_add = vec!["video".into()]),
-        ("device request", |f| f.device_requests = vec!["gpus"]),
+        ("device request", |f| {
+            f.device_requests = vec!["gpus".into()]
+        }),
         ("devices", |f| f.devices = true),
         ("host namespace", |f| f.host_namespace = true),
         ("unconfined", |f| f.unconfined = true),

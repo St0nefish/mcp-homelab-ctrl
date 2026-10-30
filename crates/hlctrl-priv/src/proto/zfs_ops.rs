@@ -1159,7 +1159,9 @@ pub struct ZfsSnapshotParams {
 }
 
 /// The user property the helper sets on every snapshot it creates. Only
-/// `zfs.snapshot` writes it.
+/// `zfs.snapshot` writes it. An `fs-dredge` with snapshot-level ttl
+/// (stonefish/fs-dredge#1) reaps the snapshot by it; one without applies the
+/// dataset's value or its own default and skips only a held snapshot.
 pub const SNAPSHOT_TTL_PROP: &str = "dredge:ttl";
 
 /// The value of [`SNAPSHOT_TTL_PROP`] on a new snapshot when the caller

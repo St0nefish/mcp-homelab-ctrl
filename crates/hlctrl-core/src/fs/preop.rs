@@ -8,8 +8,11 @@
 //! # The prefix
 //!
 //! A pre-operation snapshot carries the prefix [`PRE_OP_SNAPSHOT_PREFIX`]
-//! (`pre-`). It is ephemeral: on ZFS the helper sets `dredge:ttl` on the
-//! snapshot itself when it creates it, and `fs-dredge` reaps it by that value.
+//! (`pre-`). It is ephemeral: `fs-dredge` reaps `pre-` snapshots. On ZFS the
+//! helper stamps `dredge:ttl` on the snapshot itself when it creates it; an
+//! `fs-dredge` that supports snapshot-level ttl (stonefish/fs-dredge#1) reaps
+//! it by that value, and one that does not applies the dataset's
+//! `dredge:ttl` or its own default and skips a held snapshot.
 //!
 //! # The naming contract with `fs-dredge`
 //!
@@ -27,9 +30,12 @@
 //! # Retention is set by the helper
 //!
 //! `zfs.snapshot` passes `-o dredge:ttl=<ttl>` to `zfs snapshot`, so every
-//! snapshot the tooling makes carries its own retention whatever the dataset
-//! carries. The value is the helper's constant, never the caller's, and no
-//! other op writes the `dredge:` namespace. btrfs has no user properties, so
+//! snapshot the tooling makes carries its own retention, which binds an
+//! `fs-dredge` with snapshot-level ttl whatever the dataset carries. The
+//! value is the helper's `14d` unless a `homelab_snapshot_create` caller
+//! chose a `SnapshotTtl`, and no other op writes the `dredge:` namespace.
+//! Under an `fs-dredge` without snapshot-level ttl, a `zfs hold` is the only
+//! per-snapshot exemption. btrfs has no user properties, so
 //! its snapshots carry none. A caller of `homelab_snapshot_create` may also
 //! ask for a `zfs hold`; a pre-write capture never does.
 

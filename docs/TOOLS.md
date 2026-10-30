@@ -2719,8 +2719,8 @@ approval flag and needs no `reason`. Tier: base.
   returned, in `zfs diff`'s order; `truncated` is then true. `total` counts
   every change `zfs diff` reported, withheld ones included. `withheld` counts
   the changes not shown: a path (either side of a rename) under the secrets
-  floor (a `secrets/` directory of a project, a secret file name, `.zfs`), under
-  a `block_paths` rule, or a name the node cannot evaluate against its policy
+  floor (a `secrets/` directory of a project, a secret file name, `.zfs`), not
+  under an `fs.allow_paths` entry, under a `block_paths` rule, or a name the node cannot evaluate against its policy
   (not UTF-8, a control character such as a newline). An unchanged dataset is
   `total: 0`; a non-zero `withheld` means `entries` is a partial view.
 - **Errors:** `invalid_input`, `unknown_node`, `not_found` (the dataset, or a
@@ -2785,17 +2785,21 @@ Tier: base.
 Take a snapshot of one dataset (`zfs snapshot`, never `-r`). The node-helper
 op `zfs.snapshot` names it `pre-<slug>-<UTC YYYYmmddTHHMMSS>`: only the `pre-`
 form can be made, so every snapshot this tool takes is a target for
-`homelab_dataset_rollback`, removable with `homelab_snapshot_destroy`, and
-reaped by `fs-dredge` per the `dredge:ttl` the node sets on it at creation (`ttl`, default
-`14d`). Not destructive.
+`homelab_dataset_rollback`, removable with `homelab_snapshot_destroy`, and a
+candidate for `fs-dredge` to reap. The node stamps `dredge:ttl` on the snapshot at creation
+(`ttl`, default `14d`). An `fs-dredge` that supports snapshot-level ttl
+(stonefish/fs-dredge#1) reaps it by that value; one that does not (0.2.0 reads `dredge:ttl`
+only from filesystems and volumes) applies the dataset's `dredge:ttl`, or its own default when
+the dataset has none, and skips a held snapshot, so `hold` is then the only per-snapshot
+exemption. Not destructive.
 
 - **Args:** `dataset`, `slug`, `hold?`, `ttl?`, `node?`, `reason?`. `ttl` (string,
-  default `14d`) is the snapshot's `dredge:ttl`: `<N>d` or `<N>w` with N an integer from 1
+  default `14d`) is the `dredge:ttl` stamped on the snapshot: `<N>d` or `<N>w` with N an integer from 1
   to 3650 (no sign, no leading zero, no whitespace), or `never`; anything else (`0d`, `14`,
   `2h`, `14D`, `14d`) is `invalid_input` and is never altered. `hold` (bool, default false)
   also places a `zfs hold` (tag `hlctrl`) on the snapshot, so
-  `homelab_snapshot_destroy` refuses it (`conflict`, `held`) and `fs-dredge` cannot
-  reap it; a held snapshot is released only inside a dataset-destroy session.
+  `homelab_snapshot_destroy` refuses it (`conflict`, `held`) and `fs-dredge` skips it
+  whatever its ttl; a held snapshot is released only inside a dataset-destroy session.
   CLI: `hlctrl snapshot-create <dataset> --slug S [--hold] [--ttl VALUE] [--node N] [--reason R]`
   (`--ttl` takes the same values and is refused for the same reasons).
   `slug` is 1 to 64 bytes of
@@ -2810,7 +2814,10 @@ reaped by `fs-dredge` per the `dredge:ttl` the node sets on it at creation (`ttl
 - Carries no approval flag. Tier: write. Policy key `snapshot.create`.
 - **Returns:** `{ "node", "snapshot": "pool/ds@pre-<slug>-<timestamp>",
   "ttl": "<value applied>", "held": bool, "changelog" }`. If the hold fails after the snapshot was
-  created, the `helper` error carries `data.snapshot` and `data.created: true`.
+  created, the `helper` error carries `data.snapshot` and `data.created: true`,
+  and with a `reason` the snapshot is recorded in the changelog before the error
+  is returned, its entry noting that the hold failed (`hlctrl snapshot-create`
+  does the same).
 - **Errors:** `invalid_input`, `unknown_node`, `not_found`, `ambiguous`,
   `denied`, `locked`, `unreachable`, and `helper` for a failed node-helper op;
   `forbidden_by_grant` for a grant that does not cover the dataset.

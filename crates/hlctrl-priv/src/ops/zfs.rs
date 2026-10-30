@@ -410,9 +410,10 @@ fn get(
 }
 
 /// Whether a `zfs diff` path must be withheld: it is not a name the policy
-/// can be evaluated on (not UTF-8, a control character), a `block_paths`
-/// rule or a compiled-in block covers it, or it lies under the secrets
-/// floor (either effect: a name under `secrets/` is not shown either).
+/// can be evaluated on (not UTF-8, a control character), it is not under an
+/// `fs.allow_paths` entry, a `block_paths` rule or a compiled-in block covers
+/// it, or it lies under the secrets floor (either effect: a name under
+/// `secrets/` is not shown either).
 fn diff_withheld(rt: &Runtime, abs: &[u8]) -> bool {
     let Some(abs) = std::str::from_utf8(abs)
         .ok()
@@ -423,7 +424,7 @@ fn diff_withheld(rt: &Runtime, abs: &[u8]) -> bool {
     if let Decision::Deny(_) = rt
         .policy
         .path_rules()
-        .evaluate(Target::Path(&abs), Operation::Enumerate)
+        .evaluate_closed(Target::Path(&abs), Operation::Enumerate)
     {
         return true;
     }

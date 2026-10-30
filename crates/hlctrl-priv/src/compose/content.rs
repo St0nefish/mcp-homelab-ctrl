@@ -11,17 +11,20 @@
 //! |---|---|---|---|
 //! | `privileged: true` | `privileged` | `privileged` | `capability:privileged` |
 //! | a `cap_add` entry | `cap_add:<entry>` | that name in `cap_add` | `capability:cap_add` |
-//! | `network_mode: host` | `network_mode:host` | `host_network` | `capability:host_network` |
-//! | `pid`/`ipc`/`uts`/`cgroup`/`userns_mode: host` | `<key>:host` | `host_pid`/`host_ipc`/`host_uts`/`host_cgroup`/`host_userns` | `capability:host_namespace` |
+//! | `network_mode: host`, `container:<name>` or `service:<name>` | `network_mode:<value>` | `host_network` | `capability:host_network` |
+//! | `pid`/`ipc`/`uts`/`cgroup`/`userns_mode: host`, `container:<name>` or `service:<name>` | `<key>:<value>` | `host_pid`/`host_ipc`/`host_uts`/`host_cgroup`/`host_userns` | `capability:host_namespace` |
 //! | an unconfining `security_opt` | `security_opt:<entry>` | `unconfined` | `capability:unconfined` |
 //! | a `device_cgroup_rules` entry | `device_cgroup_rules:<entry>` | `device_cgroup_rules` | `capability:device_cgroup_rules` |
 //! | `gpus`, `deploy.resources.reservations.devices` | the field | `gpu` | `capability:gpu` |
+//! | a `runtime` other than `runc` | `runtime:<value>` | `gpu` | `capability:gpu` |
 //! | a `group_add` entry | `group_add:<entry>` | that entry in `group_add` | `capability:group_add` |
 //!
 //! A capability is allowed (`compose_grant`) only by the grant keyed on
 //! exactly this `project/service`; there is no project-wide or global grant.
 //! A `cap_add` entry matches a granted name as docker reads it (any case,
-//! with or without `CAP_`); `ALL` matches none. A grant that pins `image`
+//! with or without `CAP_`); `ALL` matches none. Sharing another container's
+//! or service's namespace (`container:`, `service:`) needs the same grant as
+//! sharing the host's, since that container may itself share the host's. A grant that pins `image`
 //! admits nothing unless the rendered `image` equals the pin and the service
 //! has no `build` section: each capability it would admit is then
 //! `capability:image_mismatch`. A service that sets none of these gets no
@@ -68,7 +71,7 @@ fn items(f: &ServiceFacts, g: &CapGrant) -> Vec<Item> {
             Fixed::CapAdd,
         );
     }
-    for key in &f.host_modes {
+    for (key, value) in &f.host_modes {
         let (covered, refusal) = match *key {
             "network_mode" => (g.host_network, Fixed::CapHostNetwork),
             "pid" => (g.host_pid, Fixed::CapHostNamespace),
@@ -78,7 +81,7 @@ fn items(f: &ServiceFacts, g: &CapGrant) -> Vec<Item> {
             "userns_mode" => (g.host_userns, Fixed::CapHostNamespace),
             _ => (false, Fixed::CapHostNamespace),
         };
-        push(format!("{key}:host"), covered, refusal);
+        push(format!("{key}:{value}"), covered, refusal);
     }
     for o in &f.unconfined_opts {
         push(
@@ -95,7 +98,7 @@ fn items(f: &ServiceFacts, g: &CapGrant) -> Vec<Item> {
         );
     }
     for d in &f.device_requests {
-        push((*d).to_string(), g.gpu, Fixed::CapGpu);
+        push(d.clone(), g.gpu, Fixed::CapGpu);
     }
     for grp in &f.group_add {
         push(
