@@ -995,6 +995,10 @@ pub const DIFF_LIMIT_MAX: u32 = 10_000;
 /// The most path bytes one `zfs.diff` result carries (`path` plus
 /// `new_path`, every entry): the result stays well inside a response line.
 pub const DIFF_PATH_BYTES_MAX: usize = 8 * 1024 * 1024;
+/// The most hidden rows one `zfs.diff` reads past: a diff the policy hides
+/// almost entirely stops there, `truncated`, rather than reading on without
+/// bound.
+pub const DIFF_HIDDEN_MAX: u64 = 10 * DIFF_LIMIT_MAX as u64;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
@@ -1075,13 +1079,15 @@ pub struct DiffEntry {
 pub struct ZfsDiffResult {
     /// In `zfs diff`'s order.
     pub entries: Vec<DiffEntry>,
-    /// More entries existed past `limit` (or the path-byte bound); `zfs
-    /// diff` was stopped there.
+    /// `zfs diff` was stopped before its end: more entries existed past
+    /// `limit` (or the path-byte bound), or [`DIFF_HIDDEN_MAX`] rows were
+    /// hidden.
     pub truncated: bool,
     /// Rows not returned because the path policy or the compiled-in floor
     /// does not show them for reading (denied, write-only, outside every
     /// root, or a path the helper cannot represent). When `truncated`, only
-    /// the rows read before the stop are counted.
+    /// the rows read before the stop are counted; at most
+    /// [`DIFF_HIDDEN_MAX`].
     pub hidden: u64,
 }
 

@@ -1480,9 +1480,31 @@ pub async fn execute(
                 } => {
                     let (name, mgr, node) =
                         dataset_target(env, &dataset.to_string(), node.as_deref()).await?;
-                    let out = mgr
+                    let out = match mgr
                         .create_snapshot(&Dataset::from(name), &slug, hold.as_ref())
-                        .await?;
+                        .await
+                    {
+                        Ok(out) => out,
+                        Err(e) => {
+                            // Taken but not held: the snapshot exists, so it
+                            // is recorded, and the hold's error is returned.
+                            let Some(s) = zfs_mutate::unheld_snapshot(&e, &dataset) else {
+                                return Err(e.into());
+                            };
+                            let changelog = env
+                                .log(
+                                    ChangeRecord {
+                                        area: "zfs",
+                                        op,
+                                        node: &node,
+                                        subject: &s.to_string(),
+                                    },
+                                    reason.as_deref(),
+                                )
+                                .await;
+                            return Err(zfs_mutate::with_changelog(e, changelog).into());
+                        }
+                    };
                     let mut body = with_node(&node, &out);
                     let subject = match &hold {
                         Some(tag) => {
@@ -3974,6 +3996,59 @@ mod tests {
         }
         assert_eq!(h.calls_of(Method::ZfsHold).len(), 1);
         assert_eq!(h.calls_of(Method::ZfsSnapshot).len(), 2);
+    }
+
+    /// A hold that fails after the snapshot was taken: the snapshot is
+    /// recorded (its bare name) and the hold's error is returned, carrying
+    /// the changelog result.
+    #[tokio::test]
+    async fn snapshot_create_whose_hold_fails_records_the_snapshot() {
+        use hlctrl_core::priv_client::proto::zfs_ops::ZfsSnapshot;
+        let h = zfs_helper();
+        h.on::<ZfsSnapshot, _>(|_| {
+            Err(
+                HelperError::new(ErrorKind::CommandFailed, "created but not held")
+                    .with("snapshot", "pool/app@pre-x-20260101T000000")
+                    .with("unheld", true),
+            )
+        });
+        let e = run_cmd(
+            &h,
+            &[
+                "snapshot-create",
+                "pool/app",
+                "--slug",
+                "x",
+                "--hold=keep",
+                "--reason",
+                "before the upgrade",
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap_err();
+        let HlError::Helper { error, .. } = hl(&e) else {
+            panic!("{e:?}");
+        };
+        assert_eq!(error.kind, ErrorKind::CommandFailed);
+        assert_eq!(error.data["unheld"], true);
+        // The state clone here does not exist: the entry was tried.
+        assert_eq!(error.data["changelog"]["logged"], false, "{e:?}");
+        assert!(error.data["changelog"].get("error").is_some(), "{e:?}");
+
+        // Any other failure is returned untouched, with nothing recorded.
+        h.on::<ZfsSnapshot, _>(|_| Err(HelperError::new(ErrorKind::CommandFailed, "out of space")));
+        let e = run_cmd(
+            &h,
+            &["snapshot-create", "pool/app", "--slug", "x", "--hold=keep"],
+            &never_asked,
+        )
+        .await
+        .unwrap_err();
+        let HlError::Helper { error, .. } = hl(&e) else {
+            panic!("{e:?}");
+        };
+        assert!(error.data.get("changelog").is_none(), "{e:?}");
     }
 
     /// `--release-hold` releases instead of destroying, after the same

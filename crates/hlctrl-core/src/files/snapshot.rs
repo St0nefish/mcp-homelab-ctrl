@@ -7,8 +7,9 @@
 //!
 //! - ZFS: `zfs.resolve_path` names the dataset mounted where the file lives
 //!   (by device, so a nested dataset is found), then `zfs.snapshot` takes
-//!   `<dataset>@pre-<slug>-<timestamp>`, which the helper creates with its own
-//!   `dredge:ttl` from the node policy (see [`crate::fs::preop`]).
+//!   `<dataset>@pre-<slug>-<timestamp>`, which inherits the dataset's
+//!   `dredge:ttl` or, when it has none, the helper stamps with one from the
+//!   node policy (see [`crate::fs::preop`]).
 //! - btrfs: `btrfs.subvolume_show` on the project directory, then
 //!   `btrfs.snapshot` of it. A project directory that is not a subvolume
 //!   cannot be snapshotted, and the write is refused.

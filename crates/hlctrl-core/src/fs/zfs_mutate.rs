@@ -93,6 +93,38 @@ pub fn hold_subject(snapshot: &SnapshotName, tag: &HoldTag) -> String {
     format!("{snapshot} hold={}", tag.as_str())
 }
 
+/// The snapshot of `dataset` a [`ZfsManager::create_snapshot`] error says
+/// was taken although its hold failed (`data.unheld: true`,
+/// `data.snapshot`): it exists, so the change is recorded. `None` for any
+/// other error, or a `data.snapshot` that is not a snapshot of `dataset`.
+pub fn unheld_snapshot(e: &HlError, dataset: &Dataset) -> Option<SnapshotName> {
+    let HlError::Helper { error, .. } = e else {
+        return None;
+    };
+    if error
+        .data
+        .get("unheld")
+        .and_then(serde_json::Value::as_bool)
+        != Some(true)
+    {
+        return None;
+    }
+    let s = SnapshotName::parse(error.data_str("snapshot")?).ok()?;
+    (s.dataset() == dataset.name()).then_some(s)
+}
+
+/// `e`, an [`unheld_snapshot`] error, carrying the changelog result of
+/// recording that snapshot as `data.changelog`; the error is otherwise kept.
+pub fn with_changelog(e: HlError, changelog: serde_json::Value) -> HlError {
+    match e {
+        HlError::Helper { node, error } => HlError::Helper {
+            node,
+            error: Box::new(error.with("changelog", changelog)),
+        },
+        other => other,
+    }
+}
+
 /// What one `homelab_snapshot_create` / `hlctrl snapshot-create` call
 /// does, every value parsed: take a new snapshot (optionally holding it),
 /// or place a hold on an existing one.
@@ -689,6 +721,7 @@ mod tests {
         });
         let e = m.create_snapshot(&d, &slug, None).await.unwrap_err();
         assert!(matches!(e, HlError::Helper { .. }), "{e:?}");
+        assert!(unheld_snapshot(&e, &d).is_none());
     }
 
     #[tokio::test]
@@ -713,7 +746,14 @@ mod tests {
                     .with("unheld", true),
             )
         });
-        match m.create_snapshot(&d, &slug, Some(&tag)).await.unwrap_err() {
+        let e = m.create_snapshot(&d, &slug, Some(&tag)).await.unwrap_err();
+        assert_eq!(
+            unheld_snapshot(&e, &d).map(|s| s.to_string()).as_deref(),
+            Some("tank/app@pre-x-20260101T000000")
+        );
+        // Another dataset's snapshot is never taken for this one's.
+        assert!(unheld_snapshot(&e, &parse_dataset("tank/other").unwrap()).is_none());
+        match e {
             HlError::Helper { error, .. } => {
                 assert_eq!(error.kind, ErrorKind::CommandFailed);
                 assert_eq!(

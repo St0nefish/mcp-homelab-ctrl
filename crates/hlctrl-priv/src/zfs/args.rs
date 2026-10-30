@@ -286,7 +286,8 @@ impl ArgValue for TtlStamp<'_> {
     }
 }
 
-/// `$ZFS snapshot -o dredge:ttl=<ttl> -- <ds>@<name>`. Never `-r`.
+/// `$ZFS snapshot [-o dredge:ttl=<ttl>] -- <ds>@<name>`. Never `-r`.
+/// Without `ttl` the snapshot inherits its dataset's `dredge:ttl`.
 ///
 /// # Errors
 ///
@@ -294,12 +295,13 @@ impl ArgValue for TtlStamp<'_> {
 pub fn snapshot<'a>(
     zfs: Cmd<'a>,
     snap: &SnapshotName,
-    ttl: &SnapshotTtl,
+    ttl: Option<&SnapshotTtl>,
 ) -> Result<Cmd<'a>, ArgvError> {
-    zfs.lit("snapshot")
-        .opt("-o", &TtlStamp(ttl))?
-        .end_of_options()
-        .arg(snap)
+    let mut c = zfs.lit("snapshot");
+    if let Some(ttl) = ttl {
+        c = c.opt("-o", &TtlStamp(ttl))?;
+    }
+    c.end_of_options().arg(snap)
 }
 
 /// `$ZFS create [-o <k>=<v>]… [-o mountpoint=<mp>] -- <ds>`. Never `-p`.
@@ -621,7 +623,7 @@ mod tests {
         let s = snap("tank/a@pre-x-20260101T000000");
         let ttl14 = crate::policy::SnapshotTtl::parse("14d").unwrap();
         assert_eq!(
-            argv(&snapshot(z(), &s, &ttl14).unwrap()),
+            argv(&snapshot(z(), &s, Some(&ttl14)).unwrap()),
             [
                 "snapshot",
                 "-o",
@@ -629,6 +631,10 @@ mod tests {
                 "--",
                 "tank/a@pre-x-20260101T000000"
             ]
+        );
+        assert_eq!(
+            argv(&snapshot(z(), &s, None).unwrap()),
+            ["snapshot", "--", "tank/a@pre-x-20260101T000000"]
         );
         let lz4 = PropAssign::new(SetProp::parse("compression").unwrap(), "lz4").unwrap();
         let ttl = PropAssign::new(SetProp::parse("dredge:ttl").unwrap(), "7d").unwrap();

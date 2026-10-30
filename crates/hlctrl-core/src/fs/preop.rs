@@ -24,15 +24,18 @@
 //!
 //! The timestamp disambiguates two runs of the same operation.
 //!
-//! # Every pre-op snapshot carries its own TTL
+//! # Every pre-op snapshot has a TTL
 //!
-//! The helper creates each ZFS pre-op snapshot with a `dredge:ttl` user
-//! property of its own (`zfs snapshot -o dredge:ttl=<ttl>`), the value from
-//! the node policy's `snapshots.pre_ttl` or the helper's built-in default.
-//! The caller cannot choose it (`zfs.snapshot` has no such parameter), and
-//! no dataset needs the property set for its `pre-` snapshots to expire. A
-//! `dredge:ttl` the operator sets on the dataset is theirs; the controller
-//! neither reads nor sets it. The TTL grammar is `fs-dredge`'s.
+//! A ZFS pre-op snapshot whose dataset sets or inherits `dredge:ttl`
+//! inherits it: the operator's override. Any other the helper creates with a
+//! `dredge:ttl` user property of its own (`zfs snapshot -o dredge:ttl=<ttl>`),
+//! the value from the node policy's `snapshots.pre_ttl` or the helper's
+//! built-in default. The caller cannot choose it (`zfs.snapshot` has no such
+//! parameter), and no dataset needs the property set for its `pre-`
+//! snapshots to expire. The helper reads the dataset's property; the
+//! controller neither reads nor sets it. The stamp takes effect only if
+//! `fs-dredge` reads the per-snapshot property (its contract, not verified
+//! here). The TTL grammar is `fs-dredge`'s.
 //!
 //! A snapshot with a user hold is never reaped, whatever its TTL, until the
 //! hold is released. btrfs has no user properties, so a btrfs pre-op

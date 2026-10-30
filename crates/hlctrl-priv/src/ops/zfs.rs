@@ -43,17 +43,18 @@ use crate::proto::error::{ErrorKind, HelperError};
 use crate::proto::ops::LockMode;
 use crate::proto::types::Kind;
 use crate::proto::zfs_ops::{
-    CREATE_PROPS_MAX, CreateWarning, DIFF_LIMIT_DEFAULT, DIFF_LIMIT_MAX, DIFF_PATH_BYTES_MAX,
-    Dataset, DatasetParams, DiffEntry, Empty, GET_MAX, HOLDS_MAX, HoldRow, HoldTag, ListDepth,
-    PoolsResult, PropChangeResult, PropName, PropValue, ReadProp, SetProp, SnapshotName,
-    SnapshotParams, SnapshotPrefix, SnapshotRow, ZfsCreate, ZfsCreateParams, ZfsCreateResult,
-    ZfsDestroy, ZfsDestroyKeys, ZfsDestroyKeysResult, ZfsDestroyParams, ZfsDestroyResult,
-    ZfsDestroySnapshot, ZfsDiff, ZfsDiffParams, ZfsDiffResult, ZfsGet, ZfsGetParams, ZfsHold,
-    ZfsHolds, ZfsHoldsParams, ZfsInherit, ZfsInheritParams, ZfsList, ZfsListParams, ZfsListResult,
-    ZfsPools, ZfsRelease, ZfsReleaseHold, ZfsReleaseParams, ZfsResolvePath, ZfsResolvePathParams,
-    ZfsResolvePathResult, ZfsRollback, ZfsRollbackParams, ZfsRollbackResult, ZfsSet, ZfsSetParams,
-    ZfsShare, ZfsShareResult, ZfsSnapshot, ZfsSnapshotParams, ZfsSnapshotResult, ZfsSnapshots,
-    ZfsSnapshotsParams, ZfsSnapshotsResult, ZfsUnmount, ZfsUnshare, ZfsUnshareResult,
+    CREATE_PROPS_MAX, CreateWarning, DIFF_HIDDEN_MAX, DIFF_LIMIT_DEFAULT, DIFF_LIMIT_MAX,
+    DIFF_PATH_BYTES_MAX, Dataset, DatasetParams, DiffEntry, Empty, GET_MAX, HOLDS_MAX, HoldRow,
+    HoldTag, ListDepth, PoolsResult, PropChangeResult, PropName, PropValue, ReadProp, SetProp,
+    SnapshotName, SnapshotParams, SnapshotPrefix, SnapshotRow, UserProp, ZfsCreate,
+    ZfsCreateParams, ZfsCreateResult, ZfsDestroy, ZfsDestroyKeys, ZfsDestroyKeysResult,
+    ZfsDestroyParams, ZfsDestroyResult, ZfsDestroySnapshot, ZfsDiff, ZfsDiffParams, ZfsDiffResult,
+    ZfsGet, ZfsGetParams, ZfsHold, ZfsHolds, ZfsHoldsParams, ZfsInherit, ZfsInheritParams, ZfsList,
+    ZfsListParams, ZfsListResult, ZfsPools, ZfsRelease, ZfsReleaseHold, ZfsReleaseParams,
+    ZfsResolvePath, ZfsResolvePathParams, ZfsResolvePathResult, ZfsRollback, ZfsRollbackParams,
+    ZfsRollbackResult, ZfsSet, ZfsSetParams, ZfsShare, ZfsShareResult, ZfsSnapshot,
+    ZfsSnapshotParams, ZfsSnapshotResult, ZfsSnapshots, ZfsSnapshotsParams, ZfsSnapshotsResult,
+    ZfsUnmount, ZfsUnshare, ZfsUnshareResult,
 };
 use crate::server::{CallContext, Dispatcher};
 use crate::zfs::args::{self, MountpointAssign, PropAssign, PropList};
@@ -487,6 +488,12 @@ fn diff(
         };
         let (Some(path), Some(new_path)) = (path, new_path) else {
             hidden += 1;
+            // Hidden rows are read too: a diff the policy hides almost
+            // entirely is bounded like one it shows.
+            if hidden >= DIFF_HIDDEN_MAX {
+                truncated = true;
+                return LineFlow::Enough;
+            }
             return LineFlow::More;
         };
         let size = path.len() + new_path.as_ref().map_or(0, String::len);
@@ -618,6 +625,17 @@ pub(crate) fn preop_name(
         .map_err(|e| schema("slug", e.to_string()))
 }
 
+/// Whether `d` sets or inherits `dredge:ttl` (any source but `-`). A failed
+/// read answers `false`, so the snapshot is stamped: a policy TTL is safer
+/// than a snapshot whose expiry nobody chose, and the read never fails the
+/// snapshot.
+fn dataset_has_ttl(zfs: &Zfs<'_>, d: &DatasetName) -> bool {
+    let Ok(prop) = UserProp::parse(args::DREDGE_TTL_PROP) else {
+        return false;
+    };
+    get_one(zfs, d, PropName::User(prop)).is_ok_and(|v| v.source != "-")
+}
+
 fn snapshot(
     env: &ZfsEnv,
     ctx: &mut CallContext<'_>,
@@ -628,13 +646,11 @@ fn snapshot(
     let name = preop_name(d, &p.slug, (env.now)())?;
     let _scope = env.rt.locker.scope(ctx, &keys(d, LockMode::Sh))?;
     let zfs = env.zfs();
-    // Every pre-op snapshot carries its own expiry, from the policy: the
-    // caller cannot choose it, and no dataset property need exist.
-    let cmd = argv(args::snapshot(
-        zfs.zfs()?,
-        &name,
-        env.rt.policy.pre_snapshot_ttl(),
-    ))?;
+    // A `dredge:ttl` the dataset sets or inherits is the operator's override:
+    // the snapshot inherits it. Otherwise the snapshot carries its own expiry,
+    // from the policy; the caller chooses neither.
+    let stamp = (!dataset_has_ttl(&zfs, d)).then(|| env.rt.policy.pre_snapshot_ttl());
+    let cmd = argv(args::snapshot(zfs.zfs()?, &name, stamp))?;
     let out = zfs.capture(&cmd)?;
     if failed_with_exactly(&out, &does_not_exist(&d.to_string())) {
         return Err(not_found("dataset", &d.to_string()));

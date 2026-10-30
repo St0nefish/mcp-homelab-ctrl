@@ -2781,8 +2781,9 @@ against a newer one taken now.
   or not representable (not UTF-8, a control character). A path is hidden
   whole: a rename with either side hidden is hidden. `truncated` is `true`
   when more entries existed past `limit` (or past the helper's 8 MiB bound
-  on the paths returned); the helper then stopped `zfs diff`, and `hidden`
-  counts only the rows read before the stop. Empty `entries` with
+  on the paths returned), or when 100 000 rows were hidden; the helper then
+  stopped `zfs diff`, and `hidden` counts only the rows read before the
+  stop (so at most 100 000). Empty `entries` with
   `hidden: 0` and `truncated: false` means nothing changed between the two
   snapshots.
 - **Errors:** `invalid_input`, `unknown_node`, `not_found`, `ambiguous`,
@@ -2805,9 +2806,13 @@ Take a snapshot of one dataset (`zfs snapshot`, never `-r`). The node-helper
 op `zfs.snapshot` names it `pre-<slug>-<UTC YYYYmmddTHHMMSS>`: only the `pre-`
 form can be made, so every snapshot this tool takes is a target for
 `homelab_dataset_rollback`, removable with `homelab_snapshot_destroy`, and
-created with its own `dredge:ttl` user property (the node policy's
-`snapshots.pre_ttl`, default `14d`; no argument sets it), after which
-`fs-dredge` reaps it. A held snapshot is not reaped. Not destructive.
+given a `dredge:ttl` user property, after which `fs-dredge` reaps it: the
+dataset's own when the dataset sets or inherits one (the snapshot inherits
+it), otherwise one stamped on the snapshot (the node policy's
+`snapshots.pre_ttl`, default `14d`; also when the helper cannot read the
+dataset's). No argument sets it. The stamp takes effect only if `fs-dredge`
+reads the per-snapshot property (its contract; not verified here). A held
+snapshot is not reaped. Not destructive.
 
 It also places user holds (`zfs hold`, never `-r`). A held snapshot cannot be
 destroyed — not by `homelab_snapshot_destroy`, a rollback past it, a dataset
@@ -2831,7 +2836,9 @@ destroy, nor `fs-dredge` — until every hold on it is released
     `hold`); absent, no hold is placed. A hold that fails after the snapshot
     was taken is `helper` with the hold's own `kind`, a message saying the
     snapshot was created but is not held, `data.snapshot` naming it and
-    `data.unheld: true`; the snapshot stays.
+    `data.unheld: true`; the snapshot stays, so it is recorded in the
+    changelog (op `snapshot.create`, subject the bare snapshot name) and the
+    error carries that result as `data.changelog`.
   - **Hold an existing snapshot** (op `snapshot.hold`): `snapshot` and `hold`
     required, `dataset` and `slug` absent. `snapshot` is `pool/ds@name`, any
     snapshot (not only `pre-*`); its dataset is resolved and authorized as
@@ -2862,7 +2869,9 @@ destroy, nor `fs-dredge` — until every hold on it is released
   `hlctrl snapshot-create --snapshot NAME --hold[=TAG]`. `--hold` alone uses
   the tag `hlctrl` (`zfs_mutate::DEFAULT_HOLD_TAG`); a tag is given as
   `--hold=TAG`. The arguments go through the same parser as the tool's
-  (`zfs_mutate::SnapshotCreateRequest`), with the same refusals.
+  (`zfs_mutate::SnapshotCreateRequest`), with the same refusals. A failed
+  hold on a new snapshot is recorded and reported as for the tool
+  (`zfs_mutate::unheld_snapshot`, `zfs_mutate::with_changelog`).
 
 ### `homelab_snapshot_destroy`
 

@@ -57,8 +57,9 @@ pub struct PolicyFile {
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct SnapshotsSection {
-    /// The `dredge:ttl` each pre-op ZFS snapshot is created with
-    /// ([`super::SnapshotTtl`]: `<n><unit>`, unit one of `s m h d w y`).
+    /// The `dredge:ttl` each pre-op ZFS snapshot is created with when its
+    /// dataset sets or inherits none ([`super::SnapshotTtl`]: `<n><unit>`,
+    /// unit one of `s m h d w y`).
     /// Absent, [`super::DEFAULT_PRE_SNAPSHOT_TTL`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pre_ttl: Option<String>,

@@ -32,6 +32,7 @@ use crate::path::DatasetName;
 use crate::policy::load::parse_policy;
 use crate::proto::ops::{Features, Platform};
 use crate::proto::wire::Request;
+use crate::proto::zfs_ops::DIFF_HIDDEN_MAX;
 use crate::server::{Dispatcher, NoLog, Server, StaticHost, peer_cred};
 use crate::zfs::Zfs;
 use crate::zfs::holders::{ContainerInit, ContainerLookup};
@@ -670,6 +671,29 @@ fn diff_stops_at_the_limit_and_says_so() {
 }
 
 #[test]
+fn diff_stops_after_too_many_hidden_rows() {
+    let Some(fx) = Fx::new(vec![]) else {
+        return;
+    };
+    // More hidden rows (outside every root) than the bound, then one the
+    // policy shows: the read stops at the bound, before it.
+    let over = DIFF_HIDDEN_MAX + 5;
+    let mut cases = diff_cases(&fx, "+\tF\t{td}/data/after\n");
+    cases[1].run = format!(
+        "i=0; while [ $i -lt {over} ]; do printf '+\\tF\\t/elsewhere/f%s\\n' $i; i=$((i+1)); done"
+    );
+    rewrite_script(&fx, &cases);
+    let r = fx.call(
+        "zfs.diff",
+        json!({"dataset": "tank/data", "from": "tank/data@golden", "to": "tank/data@now"}),
+    );
+    let res = result(&r);
+    assert_eq!(res["truncated"], true, "{r}");
+    assert_eq!(res["hidden"], DIFF_HIDDEN_MAX);
+    assert_eq!(res["entries"], json!([]));
+}
+
+#[test]
 fn diff_refusals() {
     let Some(fx) = Fx::new(vec![]) else {
         return;
@@ -770,13 +794,25 @@ fn resolve_path_matches_the_device_in_mountinfo() {
 // zfs.snapshot
 // ---------------------------------------------------------------------------
 
+const TTL_GET: &str = "get -Hp -o property,value,source -- dredge:ttl tank/data";
+
+/// `zfs get dredge:ttl` of `tank/data`: unset.
+fn ttl_unset() -> Case {
+    ok(TTL_GET, "dredge:ttl\t-\t-\n")
+}
+
+/// The argv of [`TTL_GET`], as the fixture logs it.
+fn ttl_get_argv() -> Vec<&'static str> {
+    TTL_GET.split(' ').collect()
+}
+
 #[test]
 fn snapshot_composes_the_name_and_respects_policy() {
     let name = format!("tank/data@pre-file.write-{TS}");
-    let Some(fx) = Fx::new(vec![ok(
-        &format!("snapshot -o dredge:ttl=14d -- {name}"),
-        "",
-    )]) else {
+    let Some(fx) = Fx::new(vec![
+        ttl_unset(),
+        ok(&format!("snapshot -o dredge:ttl=14d -- {name}"), ""),
+    ]) else {
         return;
     };
     let r = fx.call(
@@ -786,13 +822,10 @@ fn snapshot_composes_the_name_and_respects_policy() {
     assert_eq!(result(&r)["snapshot"], name);
     assert_eq!(
         fx.argvs(),
-        [vec![
-            "snapshot",
-            "-o",
-            "dredge:ttl=14d",
-            "--",
-            name.as_str()
-        ]]
+        [
+            ttl_get_argv(),
+            vec!["snapshot", "-o", "dredge:ttl=14d", "--", name.as_str()]
+        ]
     );
 
     for (dataset, rule) in [
@@ -809,14 +842,17 @@ fn snapshot_composes_the_name_and_respects_policy() {
         json!({"dataset": "tank/data", "slug": "-r"}),
     );
     assert_eq!(kind(&r), "schema");
-    assert_eq!(fx.argvs().len(), 1);
+    assert_eq!(fx.argvs().len(), 2);
 }
 
 #[test]
 fn snapshot_stamps_the_policys_ttl_never_a_callers() {
     let name = format!("tank/data@pre-x-{TS}");
     let Some(fx) = Fx::with_policy(
-        vec![ok(&format!("snapshot -o dredge:ttl=36h -- {name}"), "")],
+        vec![
+            ttl_unset(),
+            ok(&format!("snapshot -o dredge:ttl=36h -- {name}"), ""),
+        ],
         "snapshots:\n  pre_ttl: 36h\n",
     ) else {
         return;
@@ -825,13 +861,10 @@ fn snapshot_stamps_the_policys_ttl_never_a_callers() {
     assert_eq!(result(&r)["snapshot"], name);
     assert_eq!(
         fx.argvs(),
-        [vec![
-            "snapshot",
-            "-o",
-            "dredge:ttl=36h",
-            "--",
-            name.as_str()
-        ]]
+        [
+            ttl_get_argv(),
+            vec!["snapshot", "-o", "dredge:ttl=36h", "--", name.as_str()]
+        ]
     );
     // The request has no TTL field: an unknown param is refused before
     // anything runs.
@@ -840,16 +873,60 @@ fn snapshot_stamps_the_policys_ttl_never_a_callers() {
         json!({"dataset": "tank/data", "slug": "x", "ttl": "1s"}),
     );
     assert_eq!(kind(&r), "schema", "{r}");
-    assert_eq!(fx.argvs().len(), 1);
+    assert_eq!(fx.argvs().len(), 2);
+}
+
+#[test]
+fn snapshot_inherits_a_ttl_the_dataset_sets_or_inherits() {
+    let name = format!("tank/data@pre-x-{TS}");
+    let bare = format!("snapshot -- {name}");
+    for answer in [
+        "dredge:ttl\t3d\tlocal\n",
+        "dredge:ttl\t30d\tinherited from tank\n",
+        "dredge:ttl\t-\treceived\n",
+    ] {
+        let Some(fx) = Fx::new(vec![ok(TTL_GET, answer), ok(&bare, "")]) else {
+            return;
+        };
+        let r = fx.call("zfs.snapshot", json!({"dataset": "tank/data", "slug": "x"}));
+        assert_eq!(result(&r)["snapshot"], name, "{answer:?}");
+        assert_eq!(
+            fx.argvs(),
+            [ttl_get_argv(), vec!["snapshot", "--", name.as_str()]],
+            "{answer:?}"
+        );
+    }
+}
+
+#[test]
+fn snapshot_whose_ttl_read_fails_still_stamps() {
+    let name = format!("tank/data@pre-x-{TS}");
+    for get in [
+        fail(TTL_GET, "cannot get: I/O error"),
+        ok(TTL_GET, "garbage\n"),
+    ] {
+        let Some(fx) = Fx::new(vec![
+            get,
+            ok(&format!("snapshot -o dredge:ttl=14d -- {name}"), ""),
+        ]) else {
+            return;
+        };
+        let r = fx.call("zfs.snapshot", json!({"dataset": "tank/data", "slug": "x"}));
+        assert_eq!(result(&r)["snapshot"], name, "{r}");
+        assert_eq!(
+            fx.argvs().last().unwrap(),
+            &["snapshot", "-o", "dredge:ttl=14d", "--", name.as_str()]
+        );
+    }
 }
 
 #[test]
 fn snapshot_in_a_session_holding_the_dataset_sh_reuses_it() {
     let name = format!("tank/data@pre-x-{TS}");
-    let Some(fx) = Fx::new(vec![ok(
-        &format!("snapshot -o dredge:ttl=14d -- {name}"),
-        "",
-    )]) else {
+    let Some(fx) = Fx::new(vec![
+        ttl_unset(),
+        ok(&format!("snapshot -o dredge:ttl=14d -- {name}"), ""),
+    ]) else {
         return;
     };
     let mut c = fx.conn();
@@ -864,6 +941,7 @@ fn snapshot_in_a_session_holding_the_dataset_sh_reuses_it() {
 fn snapshot_with_a_hold_holds_the_new_snapshot() {
     let name = format!("tank/data@pre-x-{TS}");
     let Some(fx) = Fx::new(vec![
+        ttl_unset(),
         ok(&format!("snapshot -o dredge:ttl=14d -- {name}"), ""),
         ok(&format!("hold -- keep {name}"), ""),
     ]) else {
@@ -877,6 +955,7 @@ fn snapshot_with_a_hold_holds_the_new_snapshot() {
     assert_eq!(
         fx.argvs(),
         [
+            ttl_get_argv(),
             vec!["snapshot", "-o", "dredge:ttl=14d", "--", name.as_str()],
             vec!["hold", "--", "keep", name.as_str()],
         ]
@@ -887,13 +966,14 @@ fn snapshot_with_a_hold_holds_the_new_snapshot() {
         json!({"dataset": "tank/data", "slug": "x", "hold": "-r"}),
     );
     assert_eq!(kind(&r), "schema");
-    assert_eq!(fx.argvs().len(), 2);
+    assert_eq!(fx.argvs().len(), 3);
 }
 
 #[test]
 fn snapshot_whose_hold_fails_says_the_snapshot_is_unheld() {
     let name = format!("tank/data@pre-x-{TS}");
     let Some(fx) = Fx::new(vec![
+        ttl_unset(),
         ok(&format!("snapshot -o dredge:ttl=14d -- {name}"), ""),
         fail(&format!("hold -- keep {name}"), "cannot hold: out of space"),
     ]) else {

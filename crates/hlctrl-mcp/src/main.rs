@@ -3160,7 +3160,20 @@ impl HomelabServer {
                     let auth = self
                         .dataset_target(&principal, op, &dataset.to_string(), p.node.as_deref())
                         .await?;
-                    let out = self.snapshot_create_of(&auth, &slug, hold.as_ref()).await?;
+                    let out = match self.snapshot_create_of(&auth, &slug, hold.as_ref()).await {
+                        Ok(out) => out,
+                        Err(e) => {
+                            // Taken but not held: the snapshot exists, so it is
+                            // recorded, and the hold's error is returned.
+                            let Some(s) = zfs_mutate::unheld_snapshot(&e, &dataset) else {
+                                return Err(e);
+                            };
+                            let changelog = self
+                                .log_change("zfs", op, &auth.node, &s.to_string(), &p.reason)
+                                .await;
+                            return Err(zfs_mutate::with_changelog(e, changelog));
+                        }
+                    };
                     let subject = match &hold {
                         Some(tag) => zfs_mutate::hold_subject(&out.snapshot, tag),
                         None => out.snapshot.to_string(),
@@ -11397,6 +11410,32 @@ nodes:
             let Json(out) = server.homelab_snapshot_create(Parameters(p)).await;
             assert_eq!(out.0["error"], "helper", "{:?}", out.0);
             assert_eq!(out.0["data"]["unheld"], true, "{:?}", out.0);
+            // The snapshot exists, so its entry was attempted (the test
+            // state root is not a git checkout, so it cannot land), and the
+            // error carries the result.
+            assert_eq!(
+                out.0["data"]["changelog"],
+                json!({"logged": false, "reason": "no reason"}),
+                "{:?}",
+                out.0
+            );
+            let mut p = snapshot_create_params("pool/app", "x");
+            p.hold = Some("keep".into());
+            p.reason = Some("before the upgrade".into());
+            let Json(out) = server.homelab_snapshot_create(Parameters(p)).await;
+            assert!(
+                out.0["data"]["changelog"].get("logged").is_some(),
+                "{:?}",
+                out.0
+            );
+
+            // Any other failure: no entry, the error untouched.
+            h.on::<ZfsSnapshot, _>(|_| Err(HelperError::new(ErrorKind::Locked, "locked")));
+            let mut p = snapshot_create_params("pool/app", "x");
+            p.hold = Some("keep".into());
+            let Json(out) = server.homelab_snapshot_create(Parameters(p)).await;
+            assert_eq!(out.0["error"], "locked", "{:?}", out.0);
+            assert!(out.0["data"].get("changelog").is_none(), "{:?}", out.0);
         }
 
         #[tokio::test]

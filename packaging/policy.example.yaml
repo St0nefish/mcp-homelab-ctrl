@@ -81,9 +81,11 @@ bind:
 #  # The only channel: released versions.
 #  channel: release
 
-# snapshots: the pre-op ZFS snapshots zfs.snapshot takes. Each is created with its
-# own dredge:ttl user property (zfs snapshot -o dredge:ttl=<pre_ttl>), so each carries
-# its own expiry whether or not its dataset sets one. Absent, pre_ttl is 14d. The value is
+# snapshots: the pre-op ZFS snapshots zfs.snapshot takes. One whose dataset sets or
+# inherits dredge:ttl inherits it; any other is created with its own dredge:ttl user
+# property (zfs snapshot -o dredge:ttl=<pre_ttl>), so each has an expiry whether or not
+# its dataset sets one. The stamp takes effect only if fs-dredge reads the per-snapshot
+# property (its contract, not verified here). Absent, pre_ttl is 14d. The value is
 # 1 to 6 digits and one unit of s, m, h, d, w or y; never and a bare number are
 # refused. A held snapshot is never reaped, whatever its TTL.
 #snapshots:

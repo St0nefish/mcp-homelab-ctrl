@@ -125,16 +125,19 @@ pub enum PolicyError {
     PreTtl { value: String, rule: &'static str },
 }
 
-/// The `dredge:ttl` stamped on a pre-op snapshot when the policy has no
-/// `snapshots.pre_ttl`.
+/// The `dredge:ttl` stamped on a pre-op snapshot (one whose dataset sets or
+/// inherits none) when the policy has no `snapshots.pre_ttl`.
 pub const DEFAULT_PRE_SNAPSHOT_TTL: &str = "14d";
 
 /// The most digits a [`SnapshotTtl`]'s number may have.
 const SNAPSHOT_TTL_MAX_DIGITS: usize = 6;
 
 /// A `dredge:ttl` value the helper stamps on each pre-op ZFS snapshot it
-/// takes (`zfs snapshot -o dredge:ttl=<ttl>`), so every `pre-` snapshot
-/// carries its own expiry.
+/// takes of a dataset that sets or inherits no `dredge:ttl`
+/// (`zfs snapshot -o dredge:ttl=<ttl>`); a snapshot of a dataset that has one
+/// inherits it instead, so every `pre-` snapshot has an expiry. The stamp
+/// takes effect only if `fs-dredge` reads the per-snapshot property: its
+/// contract, not verified here.
 ///
 /// The grammar is `fs-dredge`'s duration (`parse_duration` in its `dredge`
 /// script): a number with a unit `s`, `m`, `h`, `d`, `w` or `y`. This type
@@ -510,8 +513,9 @@ impl Policy {
         })
     }
 
-    /// The `dredge:ttl` `zfs.snapshot` stamps on each pre-op snapshot:
-    /// `snapshots.pre_ttl`, or [`DEFAULT_PRE_SNAPSHOT_TTL`].
+    /// The `dredge:ttl` `zfs.snapshot` stamps on each pre-op snapshot whose
+    /// dataset sets or inherits none: `snapshots.pre_ttl`, or
+    /// [`DEFAULT_PRE_SNAPSHOT_TTL`].
     pub fn pre_snapshot_ttl(&self) -> &SnapshotTtl {
         &self.pre_snapshot_ttl
     }
