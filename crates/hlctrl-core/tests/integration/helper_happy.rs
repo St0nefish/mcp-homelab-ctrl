@@ -26,7 +26,8 @@ use hlctrl_core::priv_client::proto::fs_ops::{
 };
 use hlctrl_core::priv_client::proto::ops::{Holder, HolderTool, LockKey, LockKind, LockMode};
 use hlctrl_core::priv_client::proto::zfs_ops::{
-    ZfsCreate, ZfsDestroyKeys, ZfsRollback, ZfsShare, ZfsSnapshot, ZfsUnshare,
+    ZfsCreate, ZfsDestroyKeys, ZfsHoldPlace, ZfsHoldRelease, ZfsRollback, ZfsShare, ZfsSnapshot,
+    ZfsUnshare,
 };
 use hlctrl_core::ssh::SshRunner;
 use serde_json::json;
@@ -505,6 +506,49 @@ async fn helper_zfs_create_snapshot_rollback_destroy() {
         "1"
     );
     guest_root_ok(&format!("zfs release hlctrl '{keep}'"));
+
+    // zfs.hold_place / zfs.hold_release toggle the helper's own hold on an
+    // existing snapshot, idempotently, and never touch another tag's hold.
+    let target = custom.snapshot.to_string();
+    let hold_params = json!({"dataset": ds, "snapshot": target});
+    let placed = call::<ZfsHoldPlace>(&client, hold_params.clone())
+        .await
+        .expect("zfs.hold_place");
+    assert!(placed.held && placed.changed, "{placed:?}");
+    assert_eq!(
+        guest_root_ok(&format!("zfs get -H -o value userrefs '{target}'")).trim(),
+        "1"
+    );
+    let again = call::<ZfsHoldPlace>(&client, hold_params.clone())
+        .await
+        .expect("zfs.hold_place again");
+    assert!(again.held && !again.changed, "{again:?}");
+    guest_root_ok(&format!("zfs hold itest-other '{target}'"));
+    let released = call::<ZfsHoldRelease>(&client, hold_params.clone())
+        .await
+        .expect("zfs.hold_release");
+    assert!(!released.held && released.changed, "{released:?}");
+    assert_eq!(
+        guest_root_ok(&format!("zfs get -H -o value userrefs '{target}'")).trim(),
+        "1",
+        "the other tag's hold stays"
+    );
+    let again = call::<ZfsHoldRelease>(&client, hold_params.clone())
+        .await
+        .expect("zfs.hold_release again");
+    assert!(!again.held && !again.changed, "{again:?}");
+    guest_root_ok(&format!("zfs release itest-other '{target}'"));
+    assert_eq!(
+        guest_root_ok(&format!("zfs get -H -o value userrefs '{target}'")).trim(),
+        "0"
+    );
+    let e = call::<ZfsHoldPlace>(
+        &client,
+        json!({"dataset": ds, "snapshot": format!("{ds}@itest-missing")}),
+    )
+    .await
+    .expect_err("a snapshot the dataset does not have");
+    expect_kind(&e, "not_found");
 
     // A child, so the destroy is of a tree.
     call::<ZfsCreate>(&client, json!({"dataset": format!("{ds}/child")}))

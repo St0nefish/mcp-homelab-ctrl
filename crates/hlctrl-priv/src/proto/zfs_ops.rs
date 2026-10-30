@@ -1224,7 +1224,8 @@ impl fmt::Display for SnapshotTtl {
 
 string_serde!(SnapshotTtl);
 
-/// The tag of the hold `zfs.snapshot` places when asked.
+/// The tag of the hold `zfs.snapshot` places when asked, and the only tag
+/// `zfs.hold_place` places and `zfs.hold_release` releases.
 pub const SNAPSHOT_HOLD_TAG: &str = "hlctrl";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1412,6 +1413,57 @@ impl Op for ZfsDestroySnapshot {
     const METHOD: Method = Method::ZfsDestroySnapshot;
     type Params = SnapshotParams;
     type Result = Empty;
+}
+
+// ---------------------------------------------------------------------------
+// zfs.hold_place, zfs.hold_release
+// ---------------------------------------------------------------------------
+
+/// `zfs.hold_place`: place the helper's own hold ([`SNAPSHOT_HOLD_TAG`]) on
+/// one snapshot. Not `zfs.holds` (which lists holds) and not `zfs.release`
+/// (which releases any tag, inside a destroy session).
+pub struct ZfsHoldPlace;
+
+/// `zfs.hold_release`: release the helper's own hold ([`SNAPSHOT_HOLD_TAG`])
+/// from one snapshot, outside any destroy session. A hold with any other
+/// tag is never touched.
+pub struct ZfsHoldRelease;
+
+/// The params of [`ZfsHoldPlace`] and [`ZfsHoldRelease`]. The caller names
+/// the snapshot, never the tag.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ZfsHoldParams {
+    pub dataset: Dataset,
+    /// A snapshot of `dataset` (any name, not only `pre-*`).
+    pub snapshot: SnapshotName,
+}
+
+/// The result of [`ZfsHoldPlace`] and [`ZfsHoldRelease`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct ZfsHoldResult {
+    pub dataset: Dataset,
+    /// The snapshot as the dataset's listing names it.
+    pub snapshot: SnapshotName,
+    /// Whether the [`SNAPSHOT_HOLD_TAG`] hold is on the snapshot afterwards.
+    pub held: bool,
+    /// Whether this call placed or released it (false: it already was as
+    /// asked).
+    pub changed: bool,
+}
+
+impl Op for ZfsHoldPlace {
+    const METHOD: Method = Method::ZfsHoldPlace;
+    type Params = ZfsHoldParams;
+    type Result = ZfsHoldResult;
+}
+
+impl Op for ZfsHoldRelease {
+    const METHOD: Method = Method::ZfsHoldRelease;
+    type Params = ZfsHoldParams;
+    type Result = ZfsHoldResult;
 }
 
 // ---------------------------------------------------------------------------

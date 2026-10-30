@@ -12,7 +12,7 @@
 //! | op | keys |
 //! |---|---|
 //! | `pools`, `list`, `snapshots`, `holds`, `get`, `diff`, `resolve_path` | none: a read inside a destroy session runs under the session's keys |
-//! | `snapshot` | SH `D` + SH ancestors |
+//! | `snapshot`, `hold_place`, `hold_release` | SH `D` + SH ancestors |
 //! | `create` | EX P (the project its mountpoint lies in, if any) + EX `D` + SH ancestors, re-checked after locking |
 //! | `set`, `inherit`, `share`, `destroy_snapshot` | EX `D` + SH ancestors |
 //! | `rollback` | [`Locker::scope_rollback`](crate::lock::Locker::scope_rollback) |
@@ -48,12 +48,13 @@ use crate::proto::zfs_ops::{
     ReadProp, SNAPSHOT_HOLD_TAG, SNAPSHOT_TTL_PROP, SetProp, SnapshotName, SnapshotParams,
     SnapshotPrefix, SnapshotRow, SnapshotTtl, ZfsCreate, ZfsCreateParams, ZfsCreateResult,
     ZfsDestroy, ZfsDestroyKeys, ZfsDestroyKeysResult, ZfsDestroyParams, ZfsDestroyResult,
-    ZfsDestroySnapshot, ZfsDiff, ZfsDiffParams, ZfsDiffResult, ZfsGet, ZfsGetParams, ZfsHolds,
-    ZfsHoldsParams, ZfsInherit, ZfsInheritParams, ZfsList, ZfsListParams, ZfsListResult, ZfsPools,
-    ZfsRelease, ZfsReleaseParams, ZfsResolvePath, ZfsResolvePathParams, ZfsResolvePathResult,
-    ZfsRollback, ZfsRollbackParams, ZfsRollbackResult, ZfsSet, ZfsSetParams, ZfsShare,
-    ZfsShareResult, ZfsSnapshot, ZfsSnapshotParams, ZfsSnapshotResult, ZfsSnapshots,
-    ZfsSnapshotsParams, ZfsSnapshotsResult, ZfsUnmount, ZfsUnshare, ZfsUnshareResult,
+    ZfsDestroySnapshot, ZfsDiff, ZfsDiffParams, ZfsDiffResult, ZfsGet, ZfsGetParams, ZfsHoldParams,
+    ZfsHoldPlace, ZfsHoldRelease, ZfsHoldResult, ZfsHolds, ZfsHoldsParams, ZfsInherit,
+    ZfsInheritParams, ZfsList, ZfsListParams, ZfsListResult, ZfsPools, ZfsRelease,
+    ZfsReleaseParams, ZfsResolvePath, ZfsResolvePathParams, ZfsResolvePathResult, ZfsRollback,
+    ZfsRollbackParams, ZfsRollbackResult, ZfsSet, ZfsSetParams, ZfsShare, ZfsShareResult,
+    ZfsSnapshot, ZfsSnapshotParams, ZfsSnapshotResult, ZfsSnapshots, ZfsSnapshotsParams,
+    ZfsSnapshotsResult, ZfsUnmount, ZfsUnshare, ZfsUnshareResult,
 };
 use crate::server::{CallContext, Dispatcher};
 use crate::zfs::args::{self, MountpointAssign, PropAssign, PropList};
@@ -145,6 +146,8 @@ pub fn register_with(d: &mut Dispatcher, env: &Arc<ZfsEnv>) {
     reg!(ZfsShare, share);
     reg!(ZfsRollback, rollback);
     reg!(ZfsDestroySnapshot, destroy_snapshot);
+    reg!(ZfsHoldPlace, hold_place);
+    reg!(ZfsHoldRelease, hold_release);
     reg!(ZfsRelease, release);
     reg!(ZfsUnshare, unshare);
     reg!(ZfsUnmount, unmount);
@@ -1298,6 +1301,100 @@ fn destroy_snapshot(
     }
     zfs.run_irreversible(&argv(args::destroy_snapshot(zfs.zfs()?, s))?)?;
     Ok(Empty {})
+}
+
+// ---------------------------------------------------------------------------
+// zfs.hold_place, zfs.hold_release
+// ---------------------------------------------------------------------------
+
+/// Whether `s` carries the helper's own hold.
+fn has_own_hold(zfs: &Zfs<'_>, s: &SnapshotName, tag: &HoldTag) -> Result<bool, HelperError> {
+    Ok(holds_of(zfs, std::slice::from_ref(s))?
+        .into_iter()
+        .any(|h| h.snapshot == *s && h.tag == tag.as_str()))
+}
+
+/// Place (`place`) or release the [`SNAPSHOT_HOLD_TAG`] hold on one
+/// snapshot of `p.dataset`. The snapshot is a lookup key into the dataset's
+/// own listing: the name `zfs` is given is the one the node listed. Already
+/// as asked is success with `changed: false`; a `zfs hold`/`zfs release` that
+/// fails is re-read once, so a concurrent call that got there first is also
+/// `changed: false` rather than an error. Only the fixed tag is ever named,
+/// so a hold with any other tag is never touched.
+fn hold_toggle(
+    env: &ZfsEnv,
+    ctx: &mut CallContext<'_>,
+    p: ZfsHoldParams,
+    place: bool,
+) -> Result<ZfsHoldResult, HelperError> {
+    let d = p.dataset.name();
+    if p.snapshot.dataset() != d {
+        return Err(schema(
+            "snapshot",
+            format!("{} is not a snapshot of {d}", p.snapshot),
+        ));
+    }
+    // Placing a hold only protects (the class of `zfs.snapshot`, which may
+    // place the same hold); releasing one changes the snapshot's state and
+    // removes that protection but destroys nothing, so it is `Mutate`, not
+    // `Destroy`: a later destroy is its own op under its own check.
+    let class = if place {
+        Operation::Snapshot
+    } else {
+        Operation::Mutate
+    };
+    dataset_check(&env.rt, d, class)?;
+    let _scope = env.rt.locker.scope(ctx, &keys(d, LockMode::Sh))?;
+    let zfs = env.zfs();
+    let cmd = argv(args::snapshots(zfs.zfs()?, d, false))?;
+    let out = run_on(&zfs, &cmd, "dataset", &d.to_string())?;
+    let listed = parse::snapshots(out.stdout_bytes(), d, false)?;
+    let snap = listed
+        .into_iter()
+        .find(|r| r.name == p.snapshot)
+        .ok_or_else(|| not_found("snapshot", &p.snapshot.to_string()))?
+        .name;
+    let tag = HoldTag::parse(SNAPSHOT_HOLD_TAG).map_err(|e| schema("tag", e.to_string()))?;
+    let done = |changed| ZfsHoldResult {
+        dataset: p.dataset.clone(),
+        snapshot: snap.clone(),
+        held: place,
+        changed,
+    };
+    if has_own_hold(&zfs, &snap, &tag)? == place {
+        return Ok(done(false));
+    }
+    let cmd = if place {
+        args::hold(zfs.zfs()?, &tag, &snap)
+    } else {
+        args::release(zfs.zfs()?, &tag, &snap)
+    };
+    match zfs.run(&argv(cmd)?) {
+        Ok(_) => Ok(done(true)),
+        Err(e) => {
+            if has_own_hold(&zfs, &snap, &tag)? == place {
+                Ok(done(false))
+            } else {
+                Err(HelperError::from(e).with("snapshot", snap.to_string()))
+            }
+        }
+    }
+}
+
+fn hold_place(
+    env: &ZfsEnv,
+    ctx: &mut CallContext<'_>,
+    p: ZfsHoldParams,
+) -> Result<ZfsHoldResult, HelperError> {
+    hold_toggle(env, ctx, p, true)
+}
+
+fn hold_release(
+    env: &ZfsEnv,
+    ctx: &mut CallContext<'_>,
+    p: ZfsHoldParams,
+) -> Result<ZfsHoldResult, HelperError> {
+    hold_toggle(env, ctx, p, false)
 }
 
 // ---------------------------------------------------------------------------

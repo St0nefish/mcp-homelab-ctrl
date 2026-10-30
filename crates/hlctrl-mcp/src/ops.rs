@@ -13,6 +13,11 @@
 //! `id` is given. Every op of one tool shares its approval flag, which is
 //! static per tool. Former tool names are [`TOOL_ALIASES`].
 //!
+//! Each op belongs to exactly one tool, but a call may need a second tool's
+//! op as well: `homelab_snapshot_create` with `hold: true` is authorized for
+//! `snapshot.create` and also for `snapshot.hold` (`homelab_snapshot_hold`'s
+//! op) on the same dataset, so a grant must list both.
+//!
 //! The target kind names what a call's arguments resolve to before anything
 //! runs, and so which kind of grant rule can cover it:
 //!
@@ -314,12 +319,16 @@ pub const TOOL_OPS: &[ToolOps] = &[
     ),
     entry("homelab_dataset_diff", &["dataset.diff"], Dataset, true),
     entry("homelab_snapshot_list", &["snapshot.list"], Dataset, true),
+    // A create with `hold: true` is also authorized for `snapshot.hold` on
+    // the same dataset (`HomelabServer::also_on_dataset`); the op belongs to
+    // `homelab_snapshot_hold`.
     entry(
         "homelab_snapshot_create",
         &["snapshot.create"],
         Dataset,
         true,
     ),
+    entry("homelab_snapshot_hold", &["snapshot.hold"], Dataset, true),
     entry(
         "homelab_snapshot_destroy",
         &["snapshot.destroy"],

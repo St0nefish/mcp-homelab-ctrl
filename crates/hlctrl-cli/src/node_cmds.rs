@@ -552,6 +552,32 @@ pub enum NodeCmd {
         reason: Option<String>,
     },
 
+    /// Place (`--hold true`) or release (`--hold false`) the `zfs hold`
+    /// tagged `hlctrl` on one snapshot (`zfs hold` / `zfs release`, never
+    /// recursive).
+    ///
+    /// Any snapshot of the dataset, not only `pre-*`. Only the `hlctrl` tag
+    /// is placed or released; holds with other tags are never touched.
+    /// Already as asked is success with `changed: false`. A held snapshot is
+    /// refused by `snapshot-destroy` and skipped by `fs-dredge`. `--reason`
+    /// is recorded in the changelog when something changed.
+    #[command(name = "snapshot-hold")]
+    SnapshotHold {
+        /// Dataset, e.g. `tank/app`. Wildcards are rejected.
+        dataset: String,
+        /// The snapshot: `tank/app@golden` or `golden`.
+        snapshot: String,
+        /// `true` places the hold, `false` releases it.
+        #[arg(long, action = clap::ArgAction::Set, value_name = "true|false")]
+        hold: bool,
+        /// Node hosting the pool [default: the one node hosting it].
+        #[arg(long)]
+        node: Option<String>,
+        /// Why; recorded in the changelog.
+        #[arg(long)]
+        reason: Option<String>,
+    },
+
     /// Create a ZFS dataset (`zfs create`; its parent must exist).
     /// `--reason` is recorded in the changelog.
     #[command(name = "dataset-create")]
@@ -1494,6 +1520,37 @@ pub async fn execute(
             Ok(body)
         }
 
+        NodeCmd::SnapshotHold {
+            dataset,
+            snapshot,
+            hold,
+            node,
+            reason,
+        } => {
+            let req = zfs_mutate::HoldRequest::parse(&dataset, &snapshot, hold)?;
+            let (_, mgr, node) =
+                dataset_target(env, &req.dataset.to_string(), node.as_deref()).await?;
+            let out = mgr.set_snapshot_hold(&req).await?;
+            // Nothing changed, nothing to record.
+            let changelog = if out.changed {
+                env.log(
+                    ChangeRecord {
+                        area: "zfs",
+                        op: req.changelog_op(),
+                        node: &node,
+                        subject: &out.snapshot.to_string(),
+                    },
+                    reason.as_deref(),
+                )
+                .await
+            } else {
+                json!({"logged": false, "reason": "unchanged"})
+            };
+            let mut body = with_node(&node, &out);
+            body["changelog"] = changelog;
+            Ok(body)
+        }
+
         NodeCmd::DatasetCreate {
             dataset,
             node,
@@ -2215,6 +2272,24 @@ mod tests {
                 "before-upgrade",
                 "--reason",
                 "why",
+            ],
+            &[
+                "snapshot-hold",
+                "tank/app",
+                "golden",
+                "--hold",
+                "true",
+                "--node",
+                "charlie",
+                "--reason",
+                "why",
+            ],
+            &[
+                "snapshot-hold",
+                "tank/app",
+                "tank/app@golden",
+                "--hold",
+                "false",
             ],
             &["secret-list", "myapp", "--node", "charlie"],
             &[
@@ -3891,6 +3966,114 @@ mod tests {
             .unwrap_err();
         assert!(matches!(hl(&e), HlError::Helper { .. }), "{e:?}");
         assert!(!landed_entries(&origin).contains("second try"));
+    }
+
+    #[tokio::test]
+    async fn snapshot_hold_prints_the_tool_fields_and_logs_only_a_change() {
+        use hlctrl_core::priv_client::proto::zfs_ops::{
+            ZfsHoldPlace, ZfsHoldRelease, ZfsHoldResult,
+        };
+        let h = zfs_helper();
+        h.on::<ZfsHoldPlace, _>(|p| {
+            assert_eq!(p.dataset.to_string(), "pool/app");
+            assert_eq!(p.snapshot.to_string(), "pool/app@golden");
+            Ok(ZfsHoldResult {
+                dataset: p.dataset,
+                snapshot: p.snapshot,
+                held: true,
+                changed: true,
+            })
+        });
+        h.on::<ZfsHoldRelease, _>(|p| {
+            Ok(ZfsHoldResult {
+                dataset: p.dataset,
+                snapshot: p.snapshot,
+                held: false,
+                changed: false,
+            })
+        });
+        let out = run_cmd(
+            &h,
+            &[
+                "snapshot-hold",
+                "pool/app",
+                "golden",
+                "--hold",
+                "true",
+                "--reason",
+                "keep",
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["node"], "charlie");
+        assert_eq!(out["dataset"], "pool/app");
+        assert_eq!(out["snapshot"], "pool/app@golden");
+        assert_eq!(out["held"], true);
+        assert_eq!(out["changed"], true);
+        // An entry is tried; the state clone here does not exist.
+        assert!(out["changelog"].get("error").is_some(), "{out}");
+
+        let out = run_cmd(
+            &h,
+            &[
+                "snapshot-hold",
+                "pool/app",
+                "pool/app@golden",
+                "--hold",
+                "false",
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["held"], false);
+        assert_eq!(out["changed"], false);
+        assert_eq!(out["changelog"]["reason"], "unchanged");
+        assert_eq!(h.calls_of(Method::ZfsHoldPlace).len(), 1);
+        assert_eq!(h.calls_of(Method::ZfsHoldRelease).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn snapshot_hold_refuses_bad_input_before_the_helper_is_asked() {
+        use hlctrl_core::priv_client::proto::zfs_ops::{ZfsHoldPlace, ZfsHoldRelease};
+        let h = zfs_helper();
+        h.on::<ZfsHoldPlace, _>(|_| panic!("held"));
+        h.on::<ZfsHoldRelease, _>(|_| panic!("released"));
+        for args in [
+            &["snapshot-hold", "pool/*", "golden", "--hold", "true"][..],
+            &["snapshot-hold", "pool/app", "gold*", "--hold", "true"],
+            &[
+                "snapshot-hold",
+                "pool/app",
+                "pool/other@golden",
+                "--hold",
+                "false",
+            ],
+            &["snapshot-hold", "pool/app", "a%b", "--hold", "true"],
+        ] {
+            let e = run_cmd(&h, args, &never_asked).await.unwrap_err();
+            assert!(
+                matches!(hl(&e), HlError::InvalidInput { .. }),
+                "{args:?}: {e:?}"
+            );
+        }
+        // `--hold` takes a value and is required.
+        for args in [
+            &["hlctrl", "snapshot-hold", "pool/app", "golden"][..],
+            &["hlctrl", "snapshot-hold", "pool/app", "golden", "--hold"],
+            &[
+                "hlctrl",
+                "snapshot-hold",
+                "pool/app",
+                "golden",
+                "--hold",
+                "yes",
+            ],
+        ] {
+            assert!(crate::Cli::try_parse_from(args).is_err(), "{args:?}");
+        }
     }
 
     #[tokio::test]

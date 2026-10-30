@@ -705,6 +705,20 @@ mod tests {
             argv(&release(z(), &HoldTag::parse("keep").unwrap(), &s).unwrap()),
             ["release", "--", "keep", "tank/a@pre-x-20260101T000000"]
         );
+        // `zfs.hold_place` / `zfs.hold_release`: any snapshot name, the fixed
+        // tag, never `-r`; a name with a space stays one operand.
+        let tag = HoldTag::parse("hlctrl").unwrap();
+        for name in ["tank/a@golden", "tank/a@my snap"] {
+            let g = snap(name);
+            assert_eq!(
+                argv(&hold(z(), &tag, &g).unwrap()),
+                ["hold", "--", "hlctrl", name]
+            );
+            assert_eq!(
+                argv(&release(z(), &tag, &g).unwrap()),
+                ["release", "--", "hlctrl", name]
+            );
+        }
     }
 
     /// A value that reaches a pre-`--` position is refused if it could be a

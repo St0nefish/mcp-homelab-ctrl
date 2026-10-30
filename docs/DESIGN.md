@@ -608,6 +608,9 @@ prompt (§6.2):
   only.
 - `homelab_snapshot_create` — a `pre-<slug>-<timestamp>` snapshot of one
   dataset (non-recursive; not a pool root), with an optional `ttl` and `hold`.
+- `homelab_snapshot_hold` — place or release the helper's own `hlctrl` hold on
+  any snapshot of a dataset, under its own grant op `snapshot.hold` (which a
+  create with `hold` needs too); other tags' holds are never touched.
 - `homelab_dataset_rollback` / `homelab_snapshot_destroy` — irreversible,
   `pre-*` snapshots only.
 - `homelab_dataset_destroy` — `zfs destroy -r` of a dataset, its snapshots and

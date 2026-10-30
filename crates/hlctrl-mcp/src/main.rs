@@ -1339,6 +1339,24 @@ struct SnapshotCreateParams {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct SnapshotHoldParams {
+    /// ZFS dataset the snapshot belongs to, e.g. `tank/app`. Wildcards are
+    /// rejected.
+    dataset: String,
+    /// The snapshot: `tank/app@golden` or just `golden`. It must be a
+    /// snapshot of `dataset`; any snapshot name, not only `pre-*`.
+    snapshot: String,
+    /// `true` places the hold (tag `hlctrl`), `false` releases it. Required.
+    hold: bool,
+    /// Node hosting the pool. When omitted, resolved from the pool.
+    #[serde(default)]
+    node: Option<String>,
+    /// Why — recorded in the changelog when supplied.
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct SnapshotDestroyParams {
     /// The `pre-*` snapshot to destroy, `pool/dataset@pre-...`. Wildcards are
     /// rejected.
@@ -3158,15 +3176,21 @@ impl HomelabServer {
                        (stonefish/fs-dredge#1); otherwise it applies the dataset's `dredge:ttl` \
                        or its default, and a hold is the only per-snapshot exemption. With \
                        `hold: true` it also places a `zfs hold` (tag `hlctrl`), which fs-dredge \
-                       skips and homelab_snapshot_destroy refuses. Returns the snapshot's full name, its `ttl` and whether it is `held`."
+                       skips and homelab_snapshot_destroy refuses; a grant then needs \
+                       `snapshot.hold` on the dataset as well as `snapshot.create`. Returns the \
+                       snapshot's full name, its `ttl` and whether it is `held`."
     )]
     async fn homelab_snapshot_create(
         &self,
         Parameters(p): Parameters<SnapshotCreateParams>,
     ) -> Json<ToolOutput> {
         const OP: &str = "snapshot.create";
+        const HOLD_OP: &str = "snapshot.hold";
         let result = async {
             self.enforce_policy(OP, None, p.reason.as_deref())?;
+            if p.hold {
+                self.enforce_policy(HOLD_OP, None, p.reason.as_deref())?;
+            }
             let dataset = zfs_mutate::parse_dataset(&p.dataset)?;
             let slug = zfs_mutate::parse_slug(&p.slug)?;
             let ttl = p.ttl.as_deref().map(zfs_mutate::parse_ttl).transpose()?;
@@ -3174,8 +3198,14 @@ impl HomelabServer {
             let auth = self
                 .dataset_target(&principal, OP, &dataset.to_string(), p.node.as_deref())
                 .await?;
+            // A hold is its own permission: placed only with a
+            // `snapshot.hold` witness on the same dataset.
+            let hold = p
+                .hold
+                .then(|| self.also_on_dataset(&principal, HOLD_OP, &auth))
+                .transpose()?;
             let out = match self
-                .snapshot_create_of(&auth, &slug, p.hold, ttl.as_ref())
+                .snapshot_create_of(&auth, &slug, hold.as_ref(), ttl.as_ref())
                 .await
             {
                 Ok(out) => out,
@@ -3194,6 +3224,51 @@ impl HomelabServer {
             let changelog = self
                 .log_change("zfs", OP, &auth.node, &out.snapshot.to_string(), &p.reason)
                 .await;
+            Ok(node_body(&auth.node, &out, Some(changelog)))
+        }
+        .await;
+        reply(result)
+    }
+
+    #[tool(
+        name = "homelab_snapshot_hold",
+        description = "Place (`hold: true`) or release (`hold: false`) the `zfs hold` tagged \
+                       `hlctrl` on one snapshot of a ZFS dataset (`zfs hold` / `zfs release`, \
+                       never `-r`). Any snapshot of the dataset, not only `pre-*`; `snapshot` \
+                       is `tank/app@golden` or just `golden`. A held snapshot is skipped by \
+                       fs-dredge and refused by homelab_snapshot_destroy. Only the `hlctrl` \
+                       tag is ever placed or released: holds with other tags are never \
+                       touched. Already as asked is success with `changed: false`. A \
+                       snapshot the dataset does not have is `not_found`. Returns `dataset`, \
+                       `snapshot`, `held` (whether the `hlctrl` hold is on it now) and \
+                       `changed`."
+    )]
+    async fn homelab_snapshot_hold(
+        &self,
+        Parameters(p): Parameters<SnapshotHoldParams>,
+    ) -> Json<ToolOutput> {
+        const OP: &str = "snapshot.hold";
+        let result = async {
+            self.enforce_policy(OP, None, p.reason.as_deref())?;
+            let req = zfs_mutate::HoldRequest::parse(&p.dataset, &p.snapshot, p.hold)?;
+            let principal = Self::caller()?;
+            let auth = self
+                .dataset_target(&principal, OP, &req.dataset.to_string(), p.node.as_deref())
+                .await?;
+            let out = self.snapshot_hold_of(&auth, &req).await?;
+            // Nothing changed, nothing to record.
+            let changelog = if out.changed {
+                self.log_change(
+                    "zfs",
+                    req.changelog_op(),
+                    &auth.node,
+                    &out.snapshot.to_string(),
+                    &p.reason,
+                )
+                .await
+            } else {
+                json!({"logged": false, "reason": "unchanged"})
+            };
             Ok(node_body(&auth.node, &out, Some(changelog)))
         }
         .await;
@@ -11444,6 +11519,78 @@ nodes:
             h
         }
 
+        fn snapshot_hold_params(snapshot: &str, hold: bool) -> SnapshotHoldParams {
+            SnapshotHoldParams {
+                dataset: "pool/app".into(),
+                snapshot: snapshot.into(),
+                hold,
+                node: None,
+                reason: Some("keep the golden image".into()),
+            }
+        }
+
+        #[tokio::test]
+        async fn snapshot_hold_picks_the_op_by_hold_and_refuses_bad_names_before_calling() {
+            use hlctrl_priv::proto::zfs_ops::{ZfsHoldPlace, ZfsHoldRelease, ZfsHoldResult};
+            let h = app_node(&["pool/*"]);
+            h.on::<ZfsHoldPlace, _>(|p| {
+                Ok(ZfsHoldResult {
+                    dataset: p.dataset,
+                    snapshot: p.snapshot,
+                    held: true,
+                    changed: true,
+                })
+            });
+            h.on::<ZfsHoldRelease, _>(|p| {
+                Ok(ZfsHoldResult {
+                    dataset: p.dataset,
+                    snapshot: p.snapshot,
+                    held: false,
+                    changed: true,
+                })
+            });
+            let (_dir, server) = zfs_server(&h);
+            let Json(out) = server
+                .homelab_snapshot_hold(Parameters(snapshot_hold_params("golden", true)))
+                .await;
+            assert_eq!(out.0["node"], "charlie", "{:?}", out.0);
+            assert_eq!(out.0["dataset"], "pool/app");
+            assert_eq!(out.0["snapshot"], "pool/app@golden");
+            assert_eq!(out.0["held"], true);
+            assert_eq!(out.0["changed"], true);
+            assert!(out.0.get("changelog").is_some(), "{:?}", out.0);
+            let Json(out) = server
+                .homelab_snapshot_hold(Parameters(snapshot_hold_params("pool/app@golden", false)))
+                .await;
+            assert_eq!(out.0["held"], false, "{:?}", out.0);
+            assert_eq!(h.calls_of(Method::ZfsHoldPlace).len(), 1);
+            assert_eq!(h.calls_of(Method::ZfsHoldRelease).len(), 1);
+            assert_eq!(
+                h.calls_of(Method::ZfsHoldPlace)[0].params,
+                json!({"dataset": "pool/app", "snapshot": "pool/app@golden"})
+            );
+
+            for bad in ["gold*", "g?ld", "[g]", "pool/other@golden", "-r", "", "a%b"] {
+                let Json(out) = server
+                    .homelab_snapshot_hold(Parameters(snapshot_hold_params(bad, true)))
+                    .await;
+                assert_eq!(out.0["error"], "invalid_input", "{bad:?}: {:?}", out.0);
+            }
+            assert_eq!(h.calls_of(Method::ZfsHoldPlace).len(), 1);
+            // `hold` is required (there is no default direction), and the
+            // tool has no tag to name.
+            assert!(
+                serde_json::from_value::<SnapshotHoldParams>(
+                    json!({"dataset": "pool/app", "snapshot": "golden"})
+                )
+                .is_err()
+            );
+            let schema = serde_json::to_value(schemars::schema_for!(SnapshotHoldParams)).unwrap();
+            let required = schema["required"].as_array().unwrap();
+            assert!(required.contains(&json!("hold")), "{schema}");
+            assert!(schema["properties"].get("tag").is_none(), "{schema}");
+        }
+
         #[tokio::test]
         async fn snapshot_create_passes_a_valid_ttl_and_refuses_others_before_calling() {
             let h = snapshot_create_node();
@@ -16223,6 +16370,7 @@ nodes:
                 "homelab_snapshot_list" => ds_with(json!({"recursive": true})),
                 "homelab_dataset_diff" => ds_with(json!({"from": "golden"})),
                 "homelab_snapshot_create" => ds_with(json!({"slug": "x"})),
+                "homelab_snapshot_hold" => ds_with(json!({"snapshot": "golden", "hold": true})),
                 "homelab_dataset_destroy" | "homelab_dataset_share" => ds.clone(),
                 "homelab_dataset_create" => ds.clone(),
                 "homelab_dataset_set" => ds_with(json!({"prop": "atime", "value": "off"})),
@@ -16279,6 +16427,7 @@ nodes:
                 "homelab_snapshot_list" => server.homelab_snapshot_list(p(args)).await,
                 "homelab_dataset_diff" => server.homelab_dataset_diff(p(args)).await,
                 "homelab_snapshot_create" => server.homelab_snapshot_create(p(args)).await,
+                "homelab_snapshot_hold" => server.homelab_snapshot_hold(p(args)).await,
                 "homelab_snapshot_destroy" => server.homelab_snapshot_destroy(p(args)).await,
                 "homelab_docker_usage" => server.homelab_docker_usage(p(args)).await,
                 "homelab_docker_image_prune" => server.homelab_docker_image_prune(p(args)).await,
@@ -17644,6 +17793,148 @@ nodes:
             assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
             assert!(out.0.get("target").is_none(), "{}", out.0);
             assert_eq!(h.calls_of(Method::ZfsSnapshot).len(), 1);
+        }
+
+        /// A create with `hold: true` needs `snapshot.hold` on the dataset as
+        /// well as `snapshot.create`; without `hold` (or `hold: false`)
+        /// `snapshot.create` alone suffices, and an explicit `ttl` needs
+        /// nothing more.
+        #[tokio::test]
+        async fn a_snapshot_create_with_hold_also_needs_snapshot_hold() {
+            use hlctrl_priv::proto::zfs_ops::{SnapshotName, ZfsSnapshot, ZfsSnapshotResult};
+            let (_d, server, h) = devbox_node();
+            h.on::<ZfsSnapshot, _>(|p| {
+                Ok(ZfsSnapshotResult {
+                    snapshot: SnapshotName::parse(&format!(
+                        "{}@pre-{}-20260101T000000",
+                        p.dataset,
+                        p.slug.as_str()
+                    ))
+                    .unwrap(),
+                    ttl: p.ttl.map_or_else(|| "14d".into(), |t| t.to_string()),
+                    held: p.hold,
+                })
+            });
+            let create = |hold: bool, ttl: Option<&str>| {
+                Parameters(SnapshotCreateParams {
+                    dataset: "scratch/test/devbox-a/data".into(),
+                    slug: "x".into(),
+                    node: None,
+                    hold,
+                    ttl: ttl.map(str::to_string),
+                    reason: None,
+                })
+            };
+            let call = |spec: Value, hold: bool, ttl: Option<&'static str>| {
+                principal::scope(
+                    grant(spec),
+                    server.homelab_snapshot_create(create(hold, ttl)),
+                )
+            };
+
+            let Json(out) = call(devbox_a(&["snapshot.create"]), true, None).await;
+            assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
+            assert!(h.calls_of(Method::ZfsSnapshot).is_empty(), "nothing taken");
+
+            let Json(out) = call(devbox_a(&["snapshot.create"]), false, Some("90d")).await;
+            assert_eq!(out.0["held"], false, "{}", out.0);
+            assert_eq!(out.0["ttl"], "90d", "{}", out.0);
+
+            // `snapshot.hold` on another prefix does not cover this dataset.
+            let elsewhere = json!({"allow": [
+                {"ops": ["snapshot.create"],
+                 "target": {"kind": "dataset", "node": "charlie", "prefix": "scratch/test/devbox-a"}},
+                {"ops": ["snapshot.hold"],
+                 "target": {"kind": "dataset", "node": "charlie", "prefix": "scratch/test/devbox-b"}}
+            ]});
+            let Json(out) = call(elsewhere, true, None).await;
+            assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
+
+            let Json(out) = call(devbox_a(&["snapshot.create", "snapshot.hold"]), true, None).await;
+            assert_eq!(out.0["held"], true, "{}", out.0);
+            let sent: Vec<bool> = h
+                .calls_of(Method::ZfsSnapshot)
+                .iter()
+                .map(|c| c.params["hold"].as_bool().unwrap_or(false))
+                .collect();
+            assert_eq!(sent, [false, true]);
+
+            // An operator needs no grant op.
+            let Json(out) = server.homelab_snapshot_create(create(true, None)).await;
+            assert_eq!(out.0["held"], true, "{}", out.0);
+        }
+
+        /// `homelab_snapshot_hold` is scoped by its dataset under its own op:
+        /// `snapshot.create` does not grant it, and a grant listing only
+        /// `snapshot.hold` sees the hold tool and not the create tool.
+        #[tokio::test]
+        async fn a_snapshot_hold_is_scoped_by_its_dataset_under_its_own_op() {
+            use hlctrl_priv::proto::zfs_ops::{ZfsHoldPlace, ZfsHoldRelease, ZfsHoldResult};
+            let (_d, server, h) = devbox_node();
+            h.on::<ZfsHoldPlace, _>(|p| {
+                Ok(ZfsHoldResult {
+                    dataset: p.dataset,
+                    snapshot: p.snapshot,
+                    held: true,
+                    changed: true,
+                })
+            });
+            h.on::<ZfsHoldRelease, _>(|p| {
+                Ok(ZfsHoldResult {
+                    dataset: p.dataset,
+                    snapshot: p.snapshot,
+                    held: false,
+                    changed: false,
+                })
+            });
+            let params = |dataset: &str, hold: bool| {
+                Parameters(SnapshotHoldParams {
+                    dataset: dataset.into(),
+                    snapshot: "golden".into(),
+                    hold,
+                    node: None,
+                    reason: None,
+                })
+            };
+            let Json(out) = principal::scope(
+                grant(devbox_a(&["snapshot.hold"])),
+                server.homelab_snapshot_hold(params("scratch/test/devbox-a/data", true)),
+            )
+            .await;
+            assert_eq!(out.0["held"], true, "{}", out.0);
+            assert_eq!(out.0["changed"], true, "{}", out.0);
+            assert_eq!(out.0["snapshot"], "scratch/test/devbox-a/data@golden");
+            let Json(out) = principal::scope(
+                grant(devbox_a(&["snapshot.hold"])),
+                server.homelab_snapshot_hold(params("scratch/test/devbox-a/data", false)),
+            )
+            .await;
+            assert_eq!(out.0["held"], false, "{}", out.0);
+            assert_eq!(out.0["changed"], false, "{}", out.0);
+            assert_eq!(out.0["changelog"]["logged"], false, "{}", out.0);
+
+            for (spec, dataset) in [
+                (devbox_a(&["snapshot.hold"]), "scratch/test/devbox-a2"),
+                (devbox_a(&["snapshot.create"]), "scratch/test/devbox-a/data"),
+            ] {
+                let Json(out) = principal::scope(
+                    grant(spec),
+                    server.homelab_snapshot_hold(params(dataset, true)),
+                )
+                .await;
+                assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
+                assert!(out.0.get("target").is_none(), "{}", out.0);
+            }
+            assert_eq!(h.calls_of(Method::ZfsHoldPlace).len(), 1);
+            assert_eq!(h.calls_of(Method::ZfsHoldRelease).len(), 1);
+
+            let only_hold: grants::GrantSpec =
+                serde_json::from_value(devbox_a(&["snapshot.hold"])).unwrap();
+            assert!(ops::grant_sees("homelab_snapshot_hold", &only_hold));
+            assert!(!ops::grant_sees("homelab_snapshot_create", &only_hold));
+            let only_create: grants::GrantSpec =
+                serde_json::from_value(devbox_a(&["snapshot.create"])).unwrap();
+            assert!(!ops::grant_sees("homelab_snapshot_hold", &only_create));
         }
 
         /// A grant lists the snapshots of the datasets its prefix covers, and

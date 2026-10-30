@@ -14,7 +14,7 @@ and never on the host.
 
 ## Tool index
 
-46 tools: 18 base, 21 write, 7 admin. `*` marks
+47 tools: 18 base, 22 write, 7 admin. `*` marks
 `_meta["anthropic/requiresUserInteraction"]: true` by default (the twelve
 tools in Conventions; a grant's `approval` map can override it, §Routes and
 principals). Tier is `base` for reads, `write` for the rest, and `admin` for
@@ -28,7 +28,7 @@ operators (§Prompts).
 | Tier | Tools |
 | --- | --- |
 | base | `homelab_which`, `homelab_status`, `homelab_nodes`, `homelab_logs`, `homelab_inspect`, `homelab_check`, `homelab_dataset_list`, `homelab_dataset_destroy_preflight`, `homelab_dataset_diff`, `homelab_snapshot_list`, `homelab_file_read`, `homelab_secret_list`, `homelab_docker_usage`, `homelab_helper_status`, `homelab_lock_status`, `homelab_changelog_list`, `homelab_infra_issue_search`, `homelab_usage` |
-| write | `homelab_compose`, `homelab_compose_remove`\*, `homelab_file_edit`, `homelab_file_write`, `homelab_file_attrs`, `homelab_file_remove`\*, `homelab_file_rename`, `homelab_secret_set`\*, `homelab_dataset_create`, `homelab_dataset_set`\*, `homelab_dataset_share`, `homelab_dataset_rollback`\*, `homelab_snapshot_create`, `homelab_snapshot_destroy`\*, `homelab_dataset_destroy`\*, `homelab_docker_image_prune`\*, `homelab_helper_update`\*, `homelab_docker_exec`, `homelab_changelog_add`, `homelab_infra_issue_file`, `homelab_report_status` |
+| write | `homelab_compose`, `homelab_compose_remove`\*, `homelab_file_edit`, `homelab_file_write`, `homelab_file_attrs`, `homelab_file_remove`\*, `homelab_file_rename`, `homelab_secret_set`\*, `homelab_dataset_create`, `homelab_dataset_set`\*, `homelab_dataset_share`, `homelab_dataset_rollback`\*, `homelab_snapshot_create`, `homelab_snapshot_hold`, `homelab_snapshot_destroy`\*, `homelab_dataset_destroy`\*, `homelab_docker_image_prune`\*, `homelab_helper_update`\*, `homelab_docker_exec`, `homelab_changelog_add`, `homelab_infra_issue_file`, `homelab_report_status` |
 | admin | `homelab_grant_create`\*, `homelab_grant_list`, `homelab_grant_show`, `homelab_grant_revoke`\*, `homelab_grant_extend`\*, `homelab_grant_update`\*, `homelab_audit_list` |
 
 Several tools perform more than one operation, each under its own op key
@@ -2528,7 +2528,7 @@ any node is asked. Snapshot names are `pool/ds@name`; a `%` range, a `,` list,
 `#` bookmark or `@` in the name cannot be expressed.
 
 Every changing dataset tool, `homelab_dataset_destroy`,
-`homelab_dataset_destroy_preflight`, `homelab_dataset_diff`, `homelab_snapshot_list` and `homelab_snapshot_create` then resolve
+`homelab_dataset_destroy_preflight`, `homelab_dataset_diff`, `homelab_snapshot_list`, `homelab_snapshot_create` and `homelab_snapshot_hold` then resolve
 the dataset (a snapshot's dataset, for `homelab_dataset_rollback` and
 `homelab_snapshot_destroy`)
 against the datasets the node lists: the helper is asked for it (`zfs.list`
@@ -2799,7 +2799,7 @@ exemption. Not destructive.
   `2h`, `14D`, `14d`) is `invalid_input` and is never altered. `hold` (bool, default false)
   also places a `zfs hold` (tag `hlctrl`) on the snapshot, so
   `homelab_snapshot_destroy` refuses it (`conflict`, `held`) and `fs-dredge` skips it
-  whatever its ttl; a held snapshot is released only inside a dataset-destroy session.
+  whatever its ttl; `homelab_snapshot_hold` releases it (or a dataset-destroy session does).
   CLI: `hlctrl snapshot-create <dataset> --slug S [--hold] [--ttl VALUE] [--node N] [--reason R]`
   (`--ttl` takes the same values and is refused for the same reasons).
   `slug` is 1 to 64 bytes of
@@ -2821,7 +2821,50 @@ exemption. Not destructive.
 - **Errors:** `invalid_input`, `unknown_node`, `not_found`, `ambiguous`,
   `denied`, `locked`, `unreachable`, and `helper` for a failed node-helper op;
   `forbidden_by_grant` for a grant that does not cover the dataset.
-- Grantable, on a `dataset` or `node` rule.
+- Grantable, on a `dataset` or `node` rule. With `hold: true` the call also
+  performs `snapshot.hold` (§`homelab_snapshot_hold`): a grant must list both
+  `snapshot.create` and `snapshot.hold` on rules covering the dataset, or the
+  call is `forbidden_by_grant` and nothing is created; `hold` false or omitted
+  needs only `snapshot.create`, and `ttl` needs nothing more. With `hold: true`
+  the `require_reason` of `snapshot.hold` applies as well as that of
+  `snapshot.create`. An operator is not affected.
+
+### `homelab_snapshot_hold`
+
+Place (`hold: true`) or release (`hold: false`) the helper's own `zfs hold` on
+one snapshot of a dataset: node-helper op `zfs.hold_place` (`zfs hold -- hlctrl
+<snap>`) or `zfs.hold_release` (`zfs release -- hlctrl <snap>`), never `-r`. The
+tag is always `hlctrl`, the helper's constant: the caller cannot name one, so a
+hold with any other tag (another tool's, an operator's) is never placed or
+released here. A held snapshot is refused by `homelab_snapshot_destroy`
+(`conflict`, `held`), by `homelab_dataset_rollback` as a newer snapshot, and is
+skipped by `fs-dredge`. Not destructive: releasing a hold destroys nothing.
+
+- **Args:** `dataset`, `snapshot`, `hold` (bool, required, no default), `node?`,
+  `reason?`. `snapshot` is `pool/ds@name` or just `name`, and must be a snapshot
+  of `dataset` (a full name of another dataset is `invalid_input`); any name,
+  not only `pre-*` (`@golden` is eligible). Wildcards (`* ? [`), `%`, `,` and a
+  leading `-` are `invalid_input` before any node is asked. `dataset` is
+  resolved and authorized as for the other dataset tools; the helper then
+  resolves `snapshot` against the dataset's own snapshot listing (`not_found`
+  when it is not there), checks the dataset against `allow_datasets` /
+  `block_datasets` (`denied`), and takes the dataset's shared lock.
+  CLI: `hlctrl snapshot-hold <dataset> <snapshot> --hold <true|false> [--node N] [--reason R]`
+  (`--hold` takes a value and is required; `-o json` carries the tool's fields).
+- Carries no approval flag. Tier: write. Policy key `snapshot.hold`.
+- **Returns:** `{ "node", "dataset", "snapshot", "held", "changed", "changelog" }`.
+  `held` is whether the `hlctrl` hold is on the snapshot afterwards; `changed`
+  is false when it already was as asked (placing an existing hold, releasing
+  an absent one), which is success. The changelog entry (tag `zfs`, op
+  `snapshot.hold` for a placement or `snapshot.release` for a release,
+  subject the snapshot) is written only when `changed` and a `reason` is
+  given; unchanged, `changelog` is `{"logged": false, "reason": "unchanged"}`.
+- **Errors:** `invalid_input`, `unknown_node`, `not_found`, `ambiguous`,
+  `denied`, `locked`, `unreachable`, `helper` (a failed `zfs hold`/`zfs release`
+  carries `data.snapshot`); `forbidden_by_grant` for a grant that does not list
+  `snapshot.hold` on a rule covering the dataset.
+- Grantable, on a `dataset` or `node` rule, under its own op `snapshot.hold`:
+  `snapshot.create` does not grant it.
 
 ### `homelab_snapshot_destroy`
 
@@ -3198,7 +3241,7 @@ lock.
 
 **CLI.** `hlctrl file-edit`, `file-write`, `file-attrs`, `file-remove`, `dir-create`, `dir-remove`, `file-rename`, `secret-list`, `secret-set`, `dataset-create`,
 `dataset-set`, `dataset-inherit`, `dataset-share`, `dataset-rollback`,
-`snapshot-list`, `snapshot-create`, `snapshot-destroy`, `docker-image-ls`,
+`snapshot-list`, `snapshot-create`, `snapshot-hold`, `snapshot-destroy`, `docker-image-ls`,
 `docker-df`, `docker-image-prune`, `docker-exec`,
 `lock-status`, `infra-issue-file` and `infra-issue-search` run the same operations with the same argument rules (`hlctrl
 <command> --help`). The irreversible ones (`file-remove`, `dir-remove`,
@@ -3211,7 +3254,7 @@ on stdout as the tool error envelope (`error`, and for a helper error `kind`,
 changes something takes `--reason` (`file-edit`, `file-write`, `file-attrs`,
 `file-remove`, `dir-create`, `dir-remove`, `file-rename`, `secret-set`,
 `dataset-create`, `dataset-set`, `dataset-inherit`, `dataset-share`,
-`dataset-rollback`, `dataset-destroy`, `snapshot-create`, `snapshot-destroy`,
+`dataset-rollback`, `dataset-destroy`, `snapshot-create`, `snapshot-hold`, `snapshot-destroy`,
 `docker-image-prune` and `hlctrl compose`) and, when it is given, writes the
 changelog entry the tool of the same name writes (same area, op, node and
 subject), only after the change succeeded; the result carries it as
@@ -3269,7 +3312,7 @@ operation-key table of §Routes and principals. Defaults:
 | `dataset.destroy` | no |
 | `file.remove`, `dir.create`, `dir.remove`, `file.rename` | no |
 | `dataset.create`, `dataset.set`, `dataset.inherit`, `dataset.share`, `dataset.rollback` | no |
-| `snapshot.create`, `snapshot.destroy`, `docker.image_prune`, `helper.update` | no |
+| `snapshot.create`, `snapshot.hold`, `snapshot.destroy`, `docker.image_prune`, `helper.update` | no |
 | `docker.exec` | yes |
 | everything else (`file.read`, `file.list`, `secret.list`, `container.inspect`, `docker.image_ls`, `docker.df`, `helper.status`, `lock.status`, unknown keys) | no |
 
@@ -3735,7 +3778,7 @@ authorization (`crates/hlctrl-mcp/src/authz.rs`):
   | `global` | the global target (the changelog, infrastructure issues) only |  |
 
   The dataset tools (`homelab_dataset_*`, `homelab_snapshot_list`,
-  `homelab_snapshot_create`,
+  `homelab_snapshot_create`, `homelab_snapshot_hold`,
   `homelab_snapshot_destroy`)
   resolve to a dataset, so a `dataset` rule scopes every one of them,
   destructive ones included; a `node` rule grants them on every dataset of
@@ -3944,7 +3987,8 @@ registered tool has no entry or an entry names no tool.
 | `homelab_dataset_create` | `dataset.create` | dataset, and the mountpoint as a path | yes |
 | `homelab_dataset_diff` | `dataset.diff` | dataset | yes |
 | `homelab_snapshot_list` | `snapshot.list` | dataset | yes |
-| `homelab_snapshot_create` | `snapshot.create` | dataset | yes |
+| `homelab_snapshot_create` | `snapshot.create` (and, with `hold: true`, `snapshot.hold` too) | dataset | yes |
+| `homelab_snapshot_hold` | `snapshot.hold` | dataset | yes |
 | `homelab_snapshot_destroy` | `snapshot.destroy` | dataset | yes |
 | `homelab_docker_usage` | `docker.image_ls`, `docker.df` | node | yes |
 | `homelab_docker_image_prune` | `docker.image_prune` | node | yes |

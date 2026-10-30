@@ -48,7 +48,10 @@ impl DiffRequest {
     }
 }
 
-fn snapshot_of(dataset: &Dataset, field: &str, value: &str) -> Result<SnapshotName> {
+/// A snapshot of `dataset` from a caller's `field`: the full
+/// `<dataset>@<name>` or the name after `@`; a wildcard or a full name of
+/// another dataset is refused.
+pub(crate) fn snapshot_of(dataset: &Dataset, field: &str, value: &str) -> Result<SnapshotName> {
     reject_wildcard(field, value)?;
     let snap = if value.contains('@') {
         parse_snapshot(value)?

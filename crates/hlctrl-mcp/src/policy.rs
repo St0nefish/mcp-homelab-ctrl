@@ -80,6 +80,8 @@
 //! - `dataset.{create,share,rollback}` — the `homelab_dataset_*` tools of
 //!   those names; `dataset.set` and `dataset.inherit` — `homelab_dataset_set`
 //!   with and without a `value`; `snapshot.create` — `homelab_snapshot_create`;
+//!   `snapshot.hold` — `homelab_snapshot_hold`, and `homelab_snapshot_create`
+//!   with `hold: true` (which then also checks it);
 //!   `snapshot.destroy` — `homelab_snapshot_destroy`;
 //!   `docker.image_prune` — `homelab_docker_image_prune`;
 //!   `helper.update` — `homelab_helper_update`. None has a project.
@@ -141,7 +143,7 @@
 //! | `dataset.destroy` | `false`          |
 //! | `file.remove`, `dir.create`, `dir.remove`, `file.rename` | `false` |
 //! | `dataset.create`, `.set`, `.inherit`, `.share`, `.rollback` | `false` |
-//! | `snapshot.create`, `snapshot.destroy`, `docker.image_prune`, `helper.update` | `false` |
+//! | `snapshot.create`, `snapshot.hold`, `snapshot.destroy`, `docker.image_prune`, `helper.update` | `false` |
 //! | `docker.exec`    | `true`            |
 //! | *(everything else)* | `false`        |
 //!
@@ -593,6 +595,7 @@ const BUILTIN_OPS: &[(&str, bool)] = &[
     ("dataset.share", false),
     ("dataset.rollback", false),
     ("snapshot.create", false),
+    ("snapshot.hold", false),
     ("snapshot.destroy", false),
     ("docker.image_prune", false),
     ("helper.update", false),

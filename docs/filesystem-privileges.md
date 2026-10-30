@@ -274,6 +274,12 @@ nodes and on NixOS.
   Against the live filesystem libzfs takes a temporary snapshot for the run (which needs
   root too) and removes it itself (OpenZFS behaviour, not verified per ZFS version; the VM
   suite asserts that no snapshot remains). The dataset must be mounted.
+- **`zfs hold` / `zfs release`** (`zfs.hold_place`, `zfs.hold_release`, and `zfs.snapshot`
+  with `hold`) need the `hold` / `release` permissions, which an unprivileged user lacks
+  without `zfs allow`; the helper runs them as root, so no delegation is needed. The tag is
+  the helper's constant `hlctrl` outside a destroy session, and the dataset must pass the
+  same `fs.allow_datasets` / `fs.block_datasets` check as a snapshot. `zfs.release` inside a
+  destroy session releases any tag the caller named.
 - **btrfs** is the secondary backend: `filesystem show`, `usage`, `subvolume list/show` and
   read-only snapshots, all as root. `btrfs filesystem show` needs root to see anything.
 - **NFS.** The dataset-destroy sequence needs `/proc/fs/nfsd` (`nfsd.clients`,

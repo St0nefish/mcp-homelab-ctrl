@@ -5882,6 +5882,88 @@
         "type": "object"
       }
     },
+    "zfs.hold_place": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "dataset": {
+            "type": "string"
+          },
+          "snapshot": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "dataset",
+          "snapshot"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "changed": {
+            "type": "boolean"
+          },
+          "dataset": {
+            "type": "string"
+          },
+          "held": {
+            "type": "boolean"
+          },
+          "snapshot": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "changed",
+          "dataset",
+          "held",
+          "snapshot"
+        ],
+        "type": "object"
+      }
+    },
+    "zfs.hold_release": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "dataset": {
+            "type": "string"
+          },
+          "snapshot": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "dataset",
+          "snapshot"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "changed": {
+            "type": "boolean"
+          },
+          "dataset": {
+            "type": "string"
+          },
+          "held": {
+            "type": "boolean"
+          },
+          "snapshot": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "changed",
+          "dataset",
+          "held",
+          "snapshot"
+        ],
+        "type": "object"
+      }
+    },
     "zfs.holds": {
       "params": {
         "additionalProperties": false,

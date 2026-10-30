@@ -1430,6 +1430,157 @@ fn destroy_snapshot_prechecks_holds_and_clones() {
 }
 
 // ---------------------------------------------------------------------------
+// zfs.hold_place, zfs.hold_release
+// ---------------------------------------------------------------------------
+
+const DATA_SNAPSHOTS: &str = "list -Hp -t snapshot -o name,userrefs,clones,creation,createtxg -s createtxg -d 1 -- tank/data";
+
+/// `tank/data` with `@golden` (holds: `holds`) and `@pre-a` (unheld).
+fn hold_cases(holds: &str) -> Vec<Case> {
+    vec![
+        ok(
+            DATA_SNAPSHOTS,
+            "tank/data@golden\t1\t-\t1\t5\ntank/data@pre-a\t0\t-\t2\t9\n",
+        ),
+        ok("holds -H -- tank/data@golden", holds),
+        ok("holds -H -- tank/data@pre-a", ""),
+        ok("hold -- hlctrl tank/data@golden", ""),
+        ok("hold -- hlctrl tank/data@pre-a", ""),
+        ok("release -- hlctrl tank/data@golden", ""),
+        ok("release -- hlctrl tank/data@pre-a", ""),
+    ]
+}
+
+fn hold_params(snap: &str) -> Value {
+    json!({"dataset": "tank/data", "snapshot": snap})
+}
+
+fn ran_argv(fx: &Fx, argv: &[&str]) -> bool {
+    fx.argvs().iter().any(|a| a == argv)
+}
+
+#[test]
+fn hold_place_places_the_fixed_tag_on_any_snapshot_of_the_dataset() {
+    let Some(fx) = Fx::new(hold_cases(
+        "tank/data@golden\tkeep\tTue Oct  6 12:00 2026\n",
+    )) else {
+        return;
+    };
+    // Not only pre-*: a `@golden` with another tool's hold gets ours too.
+    let r = fx.call("zfs.hold_place", hold_params("tank/data@golden"));
+    assert_eq!(
+        result(&r),
+        &json!({"dataset": "tank/data", "snapshot": "tank/data@golden", "held": true, "changed": true})
+    );
+    assert!(ran_argv(&fx, &["hold", "--", "hlctrl", "tank/data@golden"]));
+    let r = fx.call("zfs.hold_place", hold_params("tank/data@pre-a"));
+    assert_eq!(result(&r)["changed"], true);
+}
+
+#[test]
+fn hold_place_is_idempotent_and_release_removes_only_the_fixed_tag() {
+    let Some(fx) = Fx::new(hold_cases(
+        "tank/data@golden\tkeep\tTue Oct  6 12:00 2026\ntank/data@golden\thlctrl\tTue Oct  6 12:01 2026\n",
+    )) else {
+        return;
+    };
+    let r = fx.call("zfs.hold_place", hold_params("tank/data@golden"));
+    assert_eq!(result(&r)["held"], true);
+    assert_eq!(result(&r)["changed"], false);
+    assert!(!fx.ran("hold"), "already held: nothing placed");
+
+    let r = fx.call("zfs.hold_release", hold_params("tank/data@golden"));
+    assert_eq!(
+        result(&r),
+        &json!({"dataset": "tank/data", "snapshot": "tank/data@golden", "held": false, "changed": true})
+    );
+    assert!(ran_argv(
+        &fx,
+        &["release", "--", "hlctrl", "tank/data@golden"]
+    ));
+    // The other tag is never named.
+    assert!(
+        !fx.argvs()
+            .iter()
+            .any(|a| a.first().is_some_and(|v| v == "release") && a.iter().any(|x| x == "keep"))
+    );
+}
+
+#[test]
+fn hold_release_without_the_fixed_tag_changes_nothing() {
+    // Only another tool's hold: release is a no-op and touches nothing.
+    let Some(fx) = Fx::new(hold_cases(
+        "tank/data@golden\tkeep\tTue Oct  6 12:00 2026\n",
+    )) else {
+        return;
+    };
+    let r = fx.call("zfs.hold_release", hold_params("tank/data@golden"));
+    assert_eq!(result(&r)["held"], false);
+    assert_eq!(result(&r)["changed"], false);
+    let r = fx.call("zfs.hold_release", hold_params("tank/data@pre-a"));
+    assert_eq!(result(&r)["changed"], false);
+    assert!(!fx.ran("release"));
+}
+
+#[test]
+fn hold_ops_resolve_the_snapshot_against_the_dataset_listing() {
+    let Some(fx) = Fx::new(hold_cases("")) else {
+        return;
+    };
+    for m in ["zfs.hold_place", "zfs.hold_release"] {
+        let r = fx.call(m, hold_params("tank/data@nope"));
+        assert_eq!(kind(&r), "not_found", "{m}");
+        // A snapshot of another dataset than `dataset`.
+        let r = fx.call(
+            m,
+            json!({"dataset": "tank/data", "snapshot": "tank/apps@golden"}),
+        );
+        assert_eq!(kind(&r), "schema", "{m}");
+        for bad in [
+            "tank/data@gold*",
+            "tank/data@pre-a%pre-b",
+            "tank/data@a,b",
+            "tank/data@-r",
+            "tank/data",
+            "golden",
+        ] {
+            let r = fx.call(m, hold_params(bad));
+            assert_eq!(kind(&r), "schema", "{m} {bad}");
+        }
+        // The caller cannot name a tag.
+        let r = fx.call(
+            m,
+            json!({"dataset": "tank/data", "snapshot": "tank/data@golden", "tag": "keep"}),
+        );
+        assert_eq!(kind(&r), "schema", "{m}");
+        for (dataset, rule) in [
+            ("tank/data/blocked", "block_datasets"),
+            ("tank/other", "allow_datasets"),
+        ] {
+            let r = fx.call(
+                m,
+                json!({"dataset": dataset, "snapshot": format!("{dataset}@golden")}),
+            );
+            assert_eq!(kind(&r), "denied", "{m} {dataset}");
+            assert_eq!(data(&r, "rule"), rule, "{m} {dataset}");
+        }
+    }
+    assert!(!fx.ran("hold") && !fx.ran("release"));
+}
+
+#[test]
+fn a_failed_hold_that_did_not_take_is_an_error_naming_the_snapshot() {
+    let mut cases = vec![fail("hold -- hlctrl tank/data@pre-a", "cannot hold")];
+    cases.extend(hold_cases(""));
+    let Some(fx) = Fx::new(cases) else {
+        return;
+    };
+    let r = fx.call("zfs.hold_place", hold_params("tank/data@pre-a"));
+    assert!(r.get("error").is_some(), "{r}");
+    assert_eq!(data(&r, "snapshot"), "tank/data@pre-a");
+}
+
+// ---------------------------------------------------------------------------
 // The destroy session
 // ---------------------------------------------------------------------------
 
