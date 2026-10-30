@@ -311,6 +311,7 @@ pub const TOOL_OPS: &[ToolOps] = &[
         Dataset,
         true,
     ),
+    entry("homelab_dataset_diff", &["dataset.diff"], Dataset, true),
     entry("homelab_snapshot_list", &["snapshot.list"], Dataset, true),
     entry(
         "homelab_snapshot_create",
@@ -605,6 +606,32 @@ mod tests {
         assert_eq!(seen, ["homelab_inspect", "homelab_usage"]);
         assert!(!grant_sees("homelab_secret_set", &spec));
         assert!(!grant_sees("homelab_nope", &spec));
+    }
+
+    /// `dataset.diff` is its own op on a dataset rule: it shows the diff
+    /// tool and nothing else, and no other dataset op carries it.
+    #[test]
+    fn a_dataset_diff_grant_sees_the_diff_tool_only() {
+        let spec = |ops: serde_json::Value| -> crate::grants::GrantSpec {
+            serde_json::from_value(serde_json::json!({
+                "allow": [{"ops": ops,
+                           "target": {"kind": "dataset", "node": "charlie", "prefix": "scratch/test"}}]
+            }))
+            .unwrap()
+        };
+        let seen: Vec<&str> = TOOL_OPS
+            .iter()
+            .map(|e| e.tool)
+            .filter(|t| grant_sees(t, &spec(serde_json::json!(["dataset.diff"]))))
+            .collect();
+        assert_eq!(seen, ["homelab_dataset_diff", "homelab_usage"]);
+        assert!(!grant_sees(
+            "homelab_dataset_diff",
+            &spec(serde_json::json!(["snapshot.list"]))
+        ));
+        let e = for_tool("homelab_dataset_diff").expect("entry");
+        assert_eq!(e.target, TargetKind::Dataset);
+        assert!(e.grantable);
     }
 
     #[test]

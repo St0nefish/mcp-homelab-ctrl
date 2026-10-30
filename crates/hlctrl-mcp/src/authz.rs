@@ -70,6 +70,7 @@ use hlctrl_core::files::target::{
     FileSelector, ResolvedFile, resolve_dir_matched, resolve_file_matched,
 };
 use hlctrl_core::fs::destroy::DestroyOptions;
+use hlctrl_core::fs::diff::DiffRequest;
 use hlctrl_core::fs::guard::Operation;
 use hlctrl_core::fs::path::DatasetName;
 use hlctrl_core::fs::zfs::ZfsManager;
@@ -1699,6 +1700,16 @@ impl HomelabServer {
                 permits(principal, auth.op(), &dataset_of(&auth.node, d))
             })
             .await
+    }
+
+    /// What changed in the authorized dataset since `req.from`.
+    pub(crate) async fn dataset_diff_of(
+        &self,
+        auth: &Authorized<ZfsDataset>,
+        req: &DiffRequest,
+    ) -> Result<hlctrl_priv::proto::zfs_ops::ZfsDiffResult, HlError> {
+        auth.require("dataset.diff")?;
+        auth.mgr.diff_dataset(req).await
     }
 
     pub(crate) async fn dataset_destroy_of(

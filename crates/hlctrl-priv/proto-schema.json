@@ -5691,6 +5691,132 @@
         "type": "object"
       }
     },
+    "zfs.diff": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "dataset": {
+            "type": "string"
+          },
+          "from": {
+            "type": "string"
+          },
+          "to": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "dataset",
+          "from"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "entries": {
+            "items": {
+              "properties": {
+                "change": {
+                  "oneOf": [
+                    {
+                      "const": "added",
+                      "type": "string"
+                    },
+                    {
+                      "const": "removed",
+                      "type": "string"
+                    },
+                    {
+                      "const": "modified",
+                      "type": "string"
+                    },
+                    {
+                      "const": "renamed",
+                      "type": "string"
+                    }
+                  ]
+                },
+                "file_type": {
+                  "enum": [
+                    "block_device",
+                    "char_device",
+                    "dir",
+                    "door",
+                    "event_port",
+                    "fifo",
+                    "file",
+                    "socket",
+                    "symlink",
+                    "unknown"
+                  ],
+                  "type": "string"
+                },
+                "link_delta": {
+                  "format": "int64",
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "new_path": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "path": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "change",
+                "file_type",
+                "path"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "from": {
+            "type": "string"
+          },
+          "mountpoint": {
+            "type": "string"
+          },
+          "to": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "total": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "truncated": {
+            "type": "boolean"
+          },
+          "withheld": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "entries",
+          "from",
+          "mountpoint",
+          "total",
+          "truncated",
+          "withheld"
+        ],
+        "type": "object"
+      }
+    },
     "zfs.get": {
       "params": {
         "additionalProperties": false,

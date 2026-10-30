@@ -14,7 +14,7 @@ and never on the host.
 
 ## Tool index
 
-43 tools: 16 base, 20 write, 7 admin. `*` marks
+46 tools: 18 base, 21 write, 7 admin. `*` marks
 `_meta["anthropic/requiresUserInteraction"]: true` by default (the twelve
 tools in Conventions; a grant's `approval` map can override it, §Routes and
 principals). Tier is `base` for reads, `write` for the rest, and `admin` for
@@ -27,7 +27,7 @@ operators (§Prompts).
 
 | Tier | Tools |
 | --- | --- |
-| base | `homelab_which`, `homelab_status`, `homelab_nodes`, `homelab_logs`, `homelab_inspect`, `homelab_check`, `homelab_dataset_list`, `homelab_dataset_destroy_preflight`, `homelab_snapshot_list`, `homelab_file_read`, `homelab_secret_list`, `homelab_docker_usage`, `homelab_helper_status`, `homelab_lock_status`, `homelab_changelog_list`, `homelab_infra_issue_search`, `homelab_usage` |
+| base | `homelab_which`, `homelab_status`, `homelab_nodes`, `homelab_logs`, `homelab_inspect`, `homelab_check`, `homelab_dataset_list`, `homelab_dataset_destroy_preflight`, `homelab_dataset_diff`, `homelab_snapshot_list`, `homelab_file_read`, `homelab_secret_list`, `homelab_docker_usage`, `homelab_helper_status`, `homelab_lock_status`, `homelab_changelog_list`, `homelab_infra_issue_search`, `homelab_usage` |
 | write | `homelab_compose`, `homelab_compose_remove`\*, `homelab_file_edit`, `homelab_file_write`, `homelab_file_attrs`, `homelab_file_remove`\*, `homelab_file_rename`, `homelab_secret_set`\*, `homelab_dataset_create`, `homelab_dataset_set`\*, `homelab_dataset_share`, `homelab_dataset_rollback`\*, `homelab_snapshot_create`, `homelab_snapshot_destroy`\*, `homelab_dataset_destroy`\*, `homelab_docker_image_prune`\*, `homelab_helper_update`\*, `homelab_docker_exec`, `homelab_changelog_add`, `homelab_infra_issue_file`, `homelab_report_status` |
 | admin | `homelab_grant_create`\*, `homelab_grant_list`, `homelab_grant_show`, `homelab_grant_revoke`\*, `homelab_grant_extend`\*, `homelab_grant_update`\*, `homelab_audit_list` |
 
@@ -2518,7 +2518,7 @@ any node is asked. Snapshot names are `pool/ds@name`; a `%` range, a `,` list,
 `#` bookmark or `@` in the name cannot be expressed.
 
 Every changing dataset tool, `homelab_dataset_destroy`,
-`homelab_dataset_destroy_preflight`, `homelab_snapshot_list` and `homelab_snapshot_create` then resolve
+`homelab_dataset_destroy_preflight`, `homelab_dataset_diff`, `homelab_snapshot_list` and `homelab_snapshot_create` then resolve
 the dataset (a snapshot's dataset, for `homelab_dataset_rollback` and
 `homelab_snapshot_destroy`)
 against the datasets the node lists: the helper is asked for it (`zfs.list`
@@ -2650,6 +2650,81 @@ stopped or restarted; that is the caller's decision.
   Policy key `dataset.rollback`.
 - **Returns:** `{ "node", "rolled_back_to", "destroyed": ["pool/ds@…", …],
   "changelog" }`.
+
+### `homelab_dataset_diff`
+
+What changed in one dataset since a snapshot: against a newer snapshot of the
+same dataset, or the live filesystem (`zfs diff`). Never recursive: the
+dataset's descendants are not compared. **Read-only**: the node-helper op
+`zfs.diff`, which lists the dataset's snapshots (`zfs.snapshots`' listing),
+reads its `mountpoint` and runs `zfs diff -H -F -- <from> <to>`. Carries no
+approval flag and needs no `reason`. Tier: base.
+
+- **Args:**
+  - `dataset` (string, required) — resolved as the other dataset tools
+    resolve it (the intro of "Dataset, snapshot, docker and lock tools").
+  - `from` (string, required) — a snapshot of `dataset`: the full
+    `pool/ds@name` or just `name`. A full name of another dataset, a wildcard
+    or a name the snapshot grammar refuses (a leading `-`, `%`, `,`, `#`) is
+    `invalid_input` before any node is asked.
+  - `to` (string, optional) — a snapshot of `dataset` newer than `from`, in
+    either form. Omitted: the live filesystem.
+  - `node` (string, optional) — as for `homelab_dataset_destroy_preflight`.
+
+  The helper resolves `from` and `to` against the dataset's own snapshot
+  listing and passes `zfs diff` the names it listed: a snapshot the dataset
+  does not have is `not_found`. A diff against the live filesystem leaves no
+  snapshot behind (the VM suite asserts it); libzfs takes a temporary
+  snapshot for the duration of the run and removes it itself (OpenZFS
+  behaviour, not verified against the node's ZFS version beyond that
+  assertion).
+- **Returns:**
+
+  ```json
+  {
+    "node": "charlie",
+    "from": "tank/corpus@golden",
+    "mountpoint": "/tank/corpus",
+    "entries": [
+      { "change": "modified", "file_type": "dir", "path": "." },
+      { "change": "added", "file_type": "file", "path": "in/new file" },
+      { "change": "renamed", "file_type": "file", "path": "a.mkv",
+        "new_path": "b.mkv" },
+      { "change": "modified", "file_type": "file", "path": "c", "link_delta": 1 }
+    ],
+    "total": 5,
+    "truncated": false,
+    "withheld": 1
+  }
+  ```
+
+  `to` is present when one was given. `change` is `added`, `removed`,
+  `modified` or `renamed`; `file_type` is `file`, `dir`, `symlink`,
+  `block_device`, `char_device`, `fifo`, `socket`, `door`, `event_port` or
+  `unknown` (`zfs diff -F`'s classification). `path` (and a rename's
+  `new_path`) is relative to `mountpoint`; `.` is the mountpoint itself.
+  `link_delta` is set when `zfs diff` reported a link-count change. Paths are
+  the names the filesystem holds: `zfs diff`'s octal escapes are decoded, so a
+  name keeps its spaces and non-ASCII characters. At most 1000 entries are
+  returned, in `zfs diff`'s order; `truncated` is then true. `total` counts
+  every change `zfs diff` reported, withheld ones included. `withheld` counts
+  the changes not shown: a path (either side of a rename) under the secrets
+  floor (a `secrets/` directory of a project, a secret file name, `.zfs`), under
+  a `block_paths` rule, or a name the node cannot evaluate against its policy
+  (not UTF-8, a control character such as a newline). An unchanged dataset is
+  `total: 0`; a non-zero `withheld` means `entries` is a partial view.
+- **Errors:** `invalid_input`, `unknown_node`, `not_found` (the dataset, or a
+  snapshot it does not have), `ambiguous`, `denied`, `unreachable`, and
+  `helper` for a failed node-helper op: `kind: conflict` with `data.reason`
+  `snapshot_order` (`to` is not newer than `from`) or `no_mountpoint` (the
+  dataset's mountpoint is `legacy`, `none` or `-`); `command_failed` when
+  `zfs diff` itself fails (an unmounted dataset); `limit_exceeded` when its
+  output passes the helper's 4 MiB capture cap, or (`data.limit: child_timeout_ms`)
+  when it runs past 120 s.
+  `forbidden_by_grant` for a grant that does not cover the dataset.
+- Policy key `dataset.diff`; grantable, on a `dataset` or `node` rule.
+- **CLI:** `hlctrl dataset-diff <dataset> --from S [--to S] [--node N]`, the
+  same arguments and refusals; `-o json` prints the fields above.
 
 ### `homelab_snapshot_list`
 
@@ -3843,6 +3918,7 @@ registered tool has no entry or an entry names no tool.
 | `homelab_dataset_set` | `dataset.set`, `dataset.inherit` | dataset | yes |
 | `homelab_dataset_destroy`, `_share`, `_rollback` | `dataset.destroy`, `dataset.share`, `dataset.rollback` | dataset | yes |
 | `homelab_dataset_create` | `dataset.create` | dataset, and the mountpoint as a path | yes |
+| `homelab_dataset_diff` | `dataset.diff` | dataset | yes |
 | `homelab_snapshot_list` | `snapshot.list` | dataset | yes |
 | `homelab_snapshot_create` | `snapshot.create` | dataset | yes |
 | `homelab_snapshot_destroy` | `snapshot.destroy` | dataset | yes |

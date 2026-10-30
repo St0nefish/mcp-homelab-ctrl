@@ -85,7 +85,7 @@ fn op_schema(m: Method) -> Value {
         fs_ops::FileRemove, fs_ops::FileRename, fs_ops::SecretSet, fs_ops::SecretEnvKeys,
         fs_ops::SecretEnvSet,
         zfs_ops::ZfsPools, zfs_ops::ZfsList, zfs_ops::ZfsSnapshots, zfs_ops::ZfsHolds,
-        zfs_ops::ZfsGet, zfs_ops::ZfsResolvePath, zfs_ops::ZfsSnapshot, zfs_ops::ZfsCreate,
+        zfs_ops::ZfsGet, zfs_ops::ZfsDiff, zfs_ops::ZfsResolvePath, zfs_ops::ZfsSnapshot, zfs_ops::ZfsCreate,
         zfs_ops::ZfsSet, zfs_ops::ZfsInherit, zfs_ops::ZfsShare, zfs_ops::ZfsRollback,
         zfs_ops::ZfsDestroySnapshot, zfs_ops::ZfsRelease, zfs_ops::ZfsUnshare,
         zfs_ops::ZfsUnmount, zfs_ops::ZfsDestroy, zfs_ops::ZfsDestroyKeys,

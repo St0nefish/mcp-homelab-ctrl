@@ -562,6 +562,179 @@ fn holds_and_get_validate_their_lists() {
     }
 }
 
+const APPS_SNAPSHOTS: &str = "list -Hp -t snapshot -o name,userrefs,clones,creation,createtxg -s createtxg -d 1 -- tank/apps";
+
+/// `tank/apps` with snapshots `@golden` (txg 5) and `@later` (txg 9),
+/// mounted at the `apps` root; `diff` answers `zfs diff -H -F` of
+/// `@golden` against the live filesystem.
+fn diff_cases(td: &str, diff: &str) -> Vec<Case> {
+    vec![
+        ok(
+            APPS_SNAPSHOTS,
+            "tank/apps@golden\t1\t-\t1\t5\ntank/apps@later\t0\t-\t2\t9\n",
+        ),
+        ok(
+            "get -Hp -o property,value,source -- mountpoint tank/apps",
+            &format!("mountpoint\t{td}/apps\tlocal\n"),
+        ),
+        ok("diff -H -F -- tank/apps@golden tank/apps", diff),
+    ]
+}
+
+#[test]
+fn diff_reports_paths_relative_to_the_mountpoint_and_withholds_the_floor() {
+    let Some(fx) = Fx::new(vec![]) else {
+        return;
+    };
+    let td = fx.td();
+    let out = format!(
+        "M\t/\t{td}/apps/\n\
++\tF\t{td}/apps/web/new\\0040file\n\
+-\tF\t{td}/apps/web/old\n\
+M\tF\t{td}/apps/web/compose.yaml\n\
+R\tF\t{td}/apps/web/a\t{td}/apps/web/b\n\
+M\tF\t{td}/apps/web/linked\t(+1)\n\
++\tF\t{td}/apps/web/secrets/db_password\n\
+R\tF\t{td}/apps/web/tmp\t{td}/apps/web/secrets/tmp\n\
+M\tF\t{td}/apps/web/.htpasswd\n\
++\tF\t{td}/apps/web/ctl\\0012name\n"
+    );
+    rewrite_script(&fx, &diff_cases(&td, &out));
+    let r = fx.call(
+        "zfs.diff",
+        json!({"dataset": "tank/apps", "from": "tank/apps@golden"}),
+    );
+    let res = result(&r);
+    assert_eq!(res["from"], "tank/apps@golden");
+    assert!(res.get("to").is_none(), "{res}");
+    assert_eq!(res["mountpoint"], format!("{td}/apps"));
+    assert_eq!(res["total"], 10);
+    assert_eq!(res["withheld"], 4);
+    assert_eq!(res["truncated"], false);
+    assert_eq!(
+        res["entries"],
+        json!([
+            {"change": "modified", "file_type": "dir", "path": "."},
+            {"change": "added", "file_type": "file", "path": "web/new file"},
+            {"change": "removed", "file_type": "file", "path": "web/old"},
+            {"change": "modified", "file_type": "file", "path": "web/compose.yaml"},
+            {"change": "renamed", "file_type": "file", "path": "web/a", "new_path": "web/b"},
+            {"change": "modified", "file_type": "file", "path": "web/linked", "link_delta": 1},
+        ])
+    );
+    // Nothing but the listing, the mountpoint and the diff ran.
+    let verbs: Vec<String> = fx.argvs().iter().map(|a| a[0].clone()).collect();
+    assert_eq!(verbs, ["list", "get", "diff"]);
+}
+
+#[test]
+fn diff_truncates_at_its_cap_and_counts_the_rest() {
+    let Some(fx) = Fx::new(vec![]) else {
+        return;
+    };
+    let td = fx.td();
+    let n = crate::proto::zfs_ops::DIFF_MAX + 5;
+    let out: String = (0..n)
+        .map(|i| format!("+\tF\t{td}/apps/web/f{i}\n"))
+        .collect();
+    rewrite_script(&fx, &diff_cases(&td, &out));
+    let r = fx.call(
+        "zfs.diff",
+        json!({"dataset": "tank/apps", "from": "tank/apps@golden"}),
+    );
+    let res = result(&r);
+    assert_eq!(
+        res["entries"].as_array().unwrap().len(),
+        crate::proto::zfs_ops::DIFF_MAX
+    );
+    assert_eq!(res["truncated"], true);
+    assert_eq!(res["total"], n);
+    assert_eq!(res["withheld"], 0);
+}
+
+#[test]
+fn diff_between_two_snapshots_resolves_both_against_the_listing() {
+    let Some(fx) = Fx::new(vec![]) else {
+        return;
+    };
+    let td = fx.td();
+    let mut cases = diff_cases(&td, "");
+    cases.push(ok(
+        "diff -H -F -- tank/apps@golden tank/apps@later",
+        &format!("-\tF\t{td}/apps/web/gone\n"),
+    ));
+    rewrite_script(&fx, &cases);
+    let r = fx.call(
+        "zfs.diff",
+        json!({"dataset": "tank/apps", "from": "tank/apps@golden", "to": "tank/apps@later"}),
+    );
+    let res = result(&r);
+    assert_eq!(res["to"], "tank/apps@later");
+    assert_eq!(res["entries"][0]["path"], "web/gone");
+
+    // `to` must be newer than `from`.
+    let r = fx.call(
+        "zfs.diff",
+        json!({"dataset": "tank/apps", "from": "tank/apps@later", "to": "tank/apps@golden"}),
+    );
+    assert_eq!(kind(&r), "conflict", "{r}");
+    assert_eq!(data(&r, "reason"), "snapshot_order");
+    // A snapshot the node did not list is not found; nothing is diffed.
+    let r = fx.call(
+        "zfs.diff",
+        json!({"dataset": "tank/apps", "from": "tank/apps@nope"}),
+    );
+    assert_eq!(kind(&r), "not_found", "{r}");
+    // A snapshot of another dataset, a flag-like name, a wildcard: schema.
+    for (from, to) in [
+        ("tank/data@golden", None),
+        ("tank/apps@golden", Some("tank/data@later")),
+        ("tank/apps@-r", None),
+        ("tank/apps@g*", None),
+    ] {
+        let mut p = json!({"dataset": "tank/apps", "from": from});
+        if let Some(to) = to {
+            p["to"] = json!(to);
+        }
+        let r = fx.call("zfs.diff", p);
+        assert_eq!(kind(&r), "schema", "{from} {to:?}: {r}");
+    }
+    let diffs = fx
+        .argvs()
+        .iter()
+        .filter(|a| a.first().is_some_and(|v| v == "diff"))
+        .count();
+    assert_eq!(diffs, 1);
+}
+
+#[test]
+fn diff_is_refused_outside_the_dataset_policy_and_without_a_mountpoint() {
+    let Some(fx) = Fx::new(vec![
+        ok(
+            "list -Hp -t snapshot -o name,userrefs,clones,creation,createtxg -s createtxg -d 1 -- tank/data",
+            "tank/data@golden\t0\t-\t1\t5\n",
+        ),
+        ok(
+            "get -Hp -o property,value,source -- mountpoint tank/data",
+            "mountpoint\tlegacy\tlocal\n",
+        ),
+    ]) else {
+        return;
+    };
+    let r = fx.call(
+        "zfs.diff",
+        json!({"dataset": "tank/data/blocked", "from": "tank/data/blocked@golden"}),
+    );
+    assert_eq!(kind(&r), "denied", "{r}");
+    let r = fx.call(
+        "zfs.diff",
+        json!({"dataset": "tank/data", "from": "tank/data@golden"}),
+    );
+    assert_eq!(kind(&r), "conflict", "{r}");
+    assert_eq!(data(&r, "reason"), "no_mountpoint");
+    assert!(!fx.ran("diff"));
+}
+
 #[test]
 fn resolve_path_matches_the_device_in_mountinfo() {
     let Some(fx) = Fx::new(vec![]) else {

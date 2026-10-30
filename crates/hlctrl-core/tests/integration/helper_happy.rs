@@ -441,6 +441,97 @@ async fn helper_zfs_create_snapshot_rollback_destroy() {
     assert!(!guest_exists(&mnt), "the mountpoint went with the dataset");
 }
 
+/// `zfs.diff` of a snapshot against the live filesystem and against a later
+/// snapshot: each change kind comes back relative to the mountpoint, a
+/// floor-named file is withheld and counted, and no snapshot is left behind.
+#[tokio::test]
+#[ignore]
+#[serial]
+async fn helper_zfs_diff_reports_changes_since_a_snapshot() {
+    use hlctrl_core::priv_client::proto::zfs_ops::{DiffChange, DiffFileType, ZfsDiff};
+
+    let client = helper::client();
+    let leaf = unique("diff");
+    let ds = format!("testpool/hl/files/{leaf}");
+    let mnt = format!("/testpool/hl/files/{leaf}");
+    call::<ZfsCreate>(&client, json!({"dataset": ds}))
+        .await
+        .expect("zfs.create");
+    guest_root_ok(&format!(
+        "cd '{mnt}' && echo keep > keep.txt && echo old > old.txt && echo mod > mod.txt \
+         && echo ren > ren.txt && zfs snapshot '{ds}@golden'"
+    ));
+    guest_root_ok(&format!(
+        "cd '{mnt}' && echo more >> mod.txt && rm old.txt && mv ren.txt 'ren two.txt' \
+         && echo new > 'new file' && echo x > .htpasswd"
+    ));
+    let snapshots = || guest_root_ok(&format!("zfs list -H -t snapshot -o name -d 1 '{ds}'"));
+    let before = snapshots();
+
+    let r = call::<ZfsDiff>(
+        &client,
+        json!({"dataset": ds, "from": format!("{ds}@golden")}),
+    )
+    .await
+    .expect("zfs.diff against the live filesystem");
+    assert_eq!(r.mountpoint, mnt);
+    assert!(r.to.is_none());
+    assert!(!r.truncated);
+    assert_eq!(r.withheld, 1, "{r:?}");
+    let has = |change: DiffChange, path: &str, new_path: Option<&str>| {
+        r.entries.iter().any(|e| {
+            e.change == change
+                && e.file_type == DiffFileType::File
+                && e.path == path
+                && e.new_path.as_deref() == new_path
+        })
+    };
+    assert!(has(DiffChange::Added, "new file", None), "{r:?}");
+    assert!(has(DiffChange::Removed, "old.txt", None), "{r:?}");
+    assert!(has(DiffChange::Modified, "mod.txt", None), "{r:?}");
+    assert!(
+        has(DiffChange::Renamed, "ren.txt", Some("ren two.txt")),
+        "{r:?}"
+    );
+    assert!(r.entries.iter().all(|e| e.path != "keep.txt"), "{r:?}");
+    assert!(r.entries.iter().all(|e| e.path != ".htpasswd"), "{r:?}");
+    assert_eq!(
+        u64::try_from(r.entries.len()).unwrap() + r.withheld,
+        r.total
+    );
+    // The diff against the live filesystem leaves no snapshot behind.
+    assert_eq!(snapshots(), before);
+
+    // Between two snapshots: the same changes; then nothing since `@later`.
+    guest_root_ok(&format!("zfs snapshot '{ds}@later'"));
+    let r2 = call::<ZfsDiff>(
+        &client,
+        json!({"dataset": ds, "from": format!("{ds}@golden"), "to": format!("{ds}@later")}),
+    )
+    .await
+    .expect("zfs.diff between snapshots");
+    assert_eq!(r2.total, r.total, "{r2:?}");
+    let r3 = call::<ZfsDiff>(
+        &client,
+        json!({"dataset": ds, "from": format!("{ds}@later")}),
+    )
+    .await
+    .expect("zfs.diff with no change");
+    assert_eq!((r3.total, r3.withheld), (0, 0), "{r3:?}");
+    let e = call::<ZfsDiff>(
+        &client,
+        json!({"dataset": ds, "from": format!("{ds}@nope")}),
+    )
+    .await
+    .expect_err("an unknown snapshot");
+    expect_kind(&e, "not_found");
+
+    guest_root_ok(&format!(
+        "zfs destroy '{ds}@later' && zfs destroy '{ds}@golden'"
+    ));
+    destroy_with_controller(&client, &ds).await;
+}
+
 /// The destroy flow of the controller for `ds` (which unshares an NFS-shared
 /// hierarchy itself).
 async fn destroy_with_controller(client: &hlctrl_core::priv_client::PrivClient, ds: &str) {

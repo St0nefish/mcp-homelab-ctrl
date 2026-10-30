@@ -33,6 +33,7 @@
 pub mod btrfs;
 pub mod btrfs_extras;
 pub mod destroy;
+pub mod diff;
 pub mod error;
 pub mod guard;
 pub mod holders;

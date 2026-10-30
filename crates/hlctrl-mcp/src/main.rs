@@ -130,7 +130,7 @@ use hlctrl_core::{
 use hlctrl_core::files::remove as file_remove;
 use hlctrl_core::files::target::ResolvedFile;
 
-use hlctrl_core::fs::zfs_mutate;
+use hlctrl_core::fs::{diff, zfs_mutate};
 use hlctrl_core::node_ops;
 use principal::Principal;
 
@@ -789,6 +789,25 @@ struct SnapshotListParams {
     /// the descendants its rules cover. Default false.
     #[serde(default)]
     recursive: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct DatasetDiffParams {
+    /// ZFS dataset to compare, e.g. `tank/app`. Never recursive. Wildcards
+    /// are rejected.
+    dataset: String,
+    /// The snapshot to compare from: `tank/app@golden` or just `golden`.
+    /// It must be a snapshot of `dataset`.
+    from: String,
+    /// A newer snapshot of `dataset` to compare to, full or short as `from`.
+    /// Omitted: the live filesystem.
+    #[serde(default)]
+    to: Option<String>,
+    /// Node hosting the dataset. When omitted, the node is resolved from the
+    /// dataset's pool (`ambiguous`/`not_found` unless exactly one enabled
+    /// node hosts it).
+    #[serde(default)]
+    node: Option<String>,
 }
 
 /// A user hold to release, exactly as the preflight listed it.
@@ -1934,6 +1953,38 @@ impl HomelabServer {
             Ok(v) => Json(ToolOutput::ok(v)),
             Err(e) => Json(ToolOutput::err(&e)),
         }
+    }
+
+    /// What changed in a dataset since a snapshot. Read-only: `zfs diff`.
+    #[tool(
+        name = "homelab_dataset_diff",
+        description = "List what changed in one ZFS dataset (never its descendants) since \
+                       snapshot `from`: against the newer snapshot `to`, or the live \
+                       filesystem when `to` is omitted (`zfs diff`). Each entry has `change` \
+                       (added, removed, modified, renamed), `file_type`, `path` relative to \
+                       `mountpoint` (`.` is the mountpoint itself), `new_path` for a rename \
+                       and `link_delta` for a link-count change. At most 1000 entries: \
+                       `truncated` is then true and `total` counts every change. Paths under \
+                       the secrets floor are not shown and are counted in `withheld`, so \
+                       an unchanged dataset is `total: 0`. Read-only: nothing is changed and \
+                       no snapshot is kept."
+    )]
+    async fn homelab_dataset_diff(
+        &self,
+        Parameters(p): Parameters<DatasetDiffParams>,
+    ) -> Json<ToolOutput> {
+        const OP: &str = "dataset.diff";
+        let result = async {
+            let req = diff::DiffRequest::parse(&p.dataset, &p.from, p.to.as_deref())?;
+            let principal = Self::caller()?;
+            let auth = self
+                .dataset_target(&principal, OP, &req.dataset.to_string(), p.node.as_deref())
+                .await?;
+            let out = self.dataset_diff_of(&auth, &req).await?;
+            Ok(node_body(&auth.node, &out, None))
+        }
+        .await;
+        reply(result)
     }
 
     /// List a dataset's snapshots with their age, transaction group and user
@@ -11036,6 +11087,83 @@ nodes:
             assert!(h.calls_of(Method::ZfsSnapshots).is_empty());
         }
 
+        fn diff_params(
+            dataset: &str,
+            from: &str,
+            to: Option<&str>,
+        ) -> Parameters<DatasetDiffParams> {
+            Parameters(DatasetDiffParams {
+                dataset: dataset.into(),
+                from: from.into(),
+                to: to.map(Into::into),
+                node: None,
+            })
+        }
+
+        #[tokio::test]
+        async fn dataset_diff_sends_the_listed_snapshots_and_returns_the_entries() {
+            use hlctrl_priv::proto::zfs_ops::{
+                DiffChange, DiffEntry, DiffFileType, ZfsDiff, ZfsDiffResult,
+            };
+            let h = app_node(&["pool/*"]);
+            h.on::<ZfsDiff, _>(|p| {
+                Ok(ZfsDiffResult {
+                    from: p.from,
+                    to: p.to,
+                    mountpoint: "/pool/app".into(),
+                    entries: vec![DiffEntry {
+                        change: DiffChange::Renamed,
+                        file_type: DiffFileType::File,
+                        path: "a".into(),
+                        new_path: Some("b".into()),
+                        link_delta: None,
+                    }],
+                    total: 2,
+                    truncated: false,
+                    withheld: 1,
+                })
+            });
+            let (_dir, server) = zfs_server(&h);
+            let Json(out) = server
+                .homelab_dataset_diff(diff_params("pool/app", "golden", Some("pool/app@later")))
+                .await;
+            assert_eq!(out.0["node"], "charlie", "{:?}", out.0);
+            assert_eq!(out.0["from"], "pool/app@golden");
+            assert_eq!(out.0["to"], "pool/app@later");
+            assert_eq!(out.0["entries"][0]["change"], "renamed");
+            assert_eq!(out.0["entries"][0]["new_path"], "b");
+            assert_eq!(out.0["withheld"], 1);
+            assert_eq!(out.0["total"], 2);
+            let call = &h.calls_of(Method::ZfsDiff)[0];
+            assert_eq!(call.params["dataset"], "pool/app");
+            assert_eq!(call.params["from"], "pool/app@golden");
+            assert_eq!(call.params["to"], "pool/app@later");
+        }
+
+        #[tokio::test]
+        async fn dataset_diff_rejects_bad_names_before_any_call() {
+            let h = app_node(&["pool/*"]);
+            let (_dir, server) = zfs_server(&h);
+            for (dataset, from, to) in [
+                ("pool/*", "golden", None),
+                ("pool/app", "gold*", None),
+                ("pool/app", "golden", Some("[x]")),
+                ("pool/app", "pool/other@golden", None),
+                ("pool/app", "-r", None),
+            ] {
+                let Json(out) = server
+                    .homelab_dataset_diff(diff_params(dataset, from, to))
+                    .await;
+                assert_eq!(out.0["error"], "invalid_input", "{from}: {:?}", out.0);
+            }
+            assert!(h.calls_of(Method::ZfsList).is_empty());
+            let Json(out) = server
+                .homelab_dataset_diff(diff_params("pool/nope", "golden", None))
+                .await;
+            assert_eq!(out.0["error"], "not_found", "{:?}", out.0);
+            assert!(h.calls_of(Method::ZfsDiff).is_empty());
+        }
+
         #[tokio::test]
         async fn dataset_rollback_to_the_newest_pre_snapshot() {
             let h = rollback_node(vec![
@@ -15742,6 +15870,7 @@ nodes:
                     json!({"dataset": "scratch/test/x", "node": "nodeA"})
                 }
                 "homelab_snapshot_list" => ds_with(json!({"recursive": true})),
+                "homelab_dataset_diff" => ds_with(json!({"from": "golden"})),
                 "homelab_snapshot_create" => ds_with(json!({"slug": "x"})),
                 "homelab_dataset_destroy" | "homelab_dataset_share" => ds.clone(),
                 "homelab_dataset_create" => ds.clone(),
@@ -15797,6 +15926,7 @@ nodes:
                 "homelab_dataset_share" => server.homelab_dataset_share(p(args)).await,
                 "homelab_dataset_rollback" => server.homelab_dataset_rollback(p(args)).await,
                 "homelab_snapshot_list" => server.homelab_snapshot_list(p(args)).await,
+                "homelab_dataset_diff" => server.homelab_dataset_diff(p(args)).await,
                 "homelab_snapshot_create" => server.homelab_snapshot_create(p(args)).await,
                 "homelab_snapshot_destroy" => server.homelab_snapshot_destroy(p(args)).await,
                 "homelab_docker_usage" => server.homelab_docker_usage(p(args)).await,
@@ -17235,6 +17365,57 @@ nodes:
                 .homelab_snapshot_list(snapshot_list_params("scratch/test", true))
                 .await;
             assert_eq!(names(&out.0).len(), 5, "{}", out.0);
+        }
+
+        /// A diff is scoped by its dataset: a grant on the prefix diffs a
+        /// dataset beneath it, never one outside, and never asks the node.
+        #[tokio::test]
+        async fn a_dataset_diff_is_scoped_by_its_dataset() {
+            use hlctrl_priv::proto::zfs_ops::{ZfsDiff, ZfsDiffResult};
+            let (_d, server, h) = devbox_node();
+            h.on::<ZfsDiff, _>(|p| {
+                Ok(ZfsDiffResult {
+                    from: p.from,
+                    to: p.to,
+                    mountpoint: "/srv/x".into(),
+                    entries: vec![],
+                    total: 0,
+                    truncated: false,
+                    withheld: 0,
+                })
+            });
+            let diff = |dataset: &str| {
+                Parameters(DatasetDiffParams {
+                    dataset: dataset.into(),
+                    from: "golden".into(),
+                    to: None,
+                    node: None,
+                })
+            };
+            let Json(out) = principal::scope(
+                grant(devbox_a(&["dataset.diff"])),
+                server.homelab_dataset_diff(diff("scratch/test/devbox-a/data")),
+            )
+            .await;
+            assert_eq!(out.0["total"], 0, "{}", out.0);
+            assert_eq!(out.0["from"], "scratch/test/devbox-a/data@golden");
+            for outside in ["scratch/test/devbox-a2", "scratch/test"] {
+                let Json(out) = principal::scope(
+                    grant(devbox_a(&["dataset.diff"])),
+                    server.homelab_dataset_diff(diff(outside)),
+                )
+                .await;
+                assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
+                assert!(out.0.get("target").is_none(), "{}", out.0);
+            }
+            // Another op on the same prefix does not carry the diff.
+            let Json(out) = principal::scope(
+                grant(devbox_a(&["snapshot.list"])),
+                server.homelab_dataset_diff(diff("scratch/test/devbox-a/data")),
+            )
+            .await;
+            assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
+            assert_eq!(h.calls_of(Method::ZfsDiff).len(), 1);
         }
 
         /// `homelab_dataset_list` shows a dataset rule only the datasets it

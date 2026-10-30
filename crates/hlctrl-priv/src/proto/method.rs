@@ -68,6 +68,7 @@ methods! {
     ZfsSnapshots => "zfs.snapshots",
     ZfsHolds => "zfs.holds",
     ZfsGet => "zfs.get",
+    ZfsDiff => "zfs.diff",
     ZfsResolvePath => "zfs.resolve_path",
     ZfsSnapshot => "zfs.snapshot",
     ZfsCreate => "zfs.create",
@@ -136,6 +137,7 @@ impl Method {
             | Method::ZfsSnapshots
             | Method::ZfsHolds
             | Method::ZfsGet
+            | Method::ZfsDiff
             | Method::ZfsResolvePath
             | Method::ZfsDestroyKeys
             | Method::BtrfsFilesystems
@@ -236,6 +238,7 @@ mod tests {
             Method::PathStat,
             Method::FileRead,
             Method::ZfsList,
+            Method::ZfsDiff,
             Method::ZfsDestroyKeys,
             Method::BtrfsUsage,
             Method::NfsdClients,

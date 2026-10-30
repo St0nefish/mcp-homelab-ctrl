@@ -221,6 +221,30 @@ pub fn holds<'a>(zfs: Cmd<'a>, snaps: &[SnapshotName]) -> Result<Cmd<'a>, ArgvEr
     zfs.lits(&["holds", "-H"]).end_of_options().args(snaps)
 }
 
+/// What `zfs diff` compares a snapshot with.
+#[derive(Debug, Clone, Copy)]
+pub enum DiffTo<'v> {
+    /// A later snapshot of the same dataset.
+    Snapshot(&'v SnapshotName),
+    /// The live filesystem.
+    Live(&'v DatasetName),
+}
+
+/// `$ZFS diff -H -F -- <from> <to>`: tab-separated rows with a file-type
+/// column, every path octal-escaped. Never `-h` (unescaped names could hold
+/// a tab or newline) and never `-t`.
+///
+/// # Errors
+///
+/// [`ArgvError`].
+pub fn diff<'a>(zfs: Cmd<'a>, from: &SnapshotName, to: DiffTo<'_>) -> Result<Cmd<'a>, ArgvError> {
+    let c = zfs.lits(&["diff", "-H", "-F"]).end_of_options().arg(from)?;
+    match to {
+        DiffTo::Snapshot(s) => c.arg(s),
+        DiffTo::Live(d) => c.arg(d),
+    }
+}
+
 /// `$ZFS get -Hp -o property,value,source -- <csv> <ds>`.
 ///
 /// # Errors
@@ -507,6 +531,21 @@ mod tests {
             argv(&holds(z(), &[snap("tank/a@x"), snap("tank/a@y z")]).unwrap()),
             ["holds", "-H", "--", "tank/a@x", "tank/a@y z"]
         );
+        assert_eq!(
+            argv(&diff(z(), &snap("tank/a@golden"), DiffTo::Live(&ds("tank/a"))).unwrap()),
+            ["diff", "-H", "-F", "--", "tank/a@golden", "tank/a"]
+        );
+        assert_eq!(
+            argv(
+                &diff(
+                    z(),
+                    &snap("tank/a b@x"),
+                    DiffTo::Snapshot(&snap("tank/a b@y z"))
+                )
+                .unwrap()
+            ),
+            ["diff", "-H", "-F", "--", "tank/a b@x", "tank/a b@y z"]
+        );
         let props = PropList::new(vec![
             PropName::Native(ReadProp::Used),
             PropName::User(UserProp::parse("dredge:ttl").unwrap()),
@@ -666,9 +705,11 @@ mod tests {
         assert!(HoldTag::parse("-r").is_err());
     }
 
-    /// `-R`, `-f`, `-F`, `-p` (outside `-Hp`) and `-d` (outside `list`)
-    /// appear nowhere in this file's non-test source, so no builder can
-    /// emit them; `-r` appears only in `destroy_tree` and `rollback`.
+    /// `-R`, `-f`, `-p` (outside `-Hp`) and `-d` (outside `list`) appear
+    /// nowhere in this file's non-test source, so no builder can emit them;
+    /// `-r` appears only in `destroy_tree` and `rollback`; `-F` (force, for
+    /// `rollback` and `receive`) only in `diff`, where it is the file-type
+    /// column.
     #[test]
     fn forbidden_flags_are_not_written() {
         let src = std::fs::read_to_string(
@@ -676,7 +717,7 @@ mod tests {
         )
         .unwrap();
         let code = src.split("#[cfg(test)]").next().unwrap();
-        for flag in ["\"-R\"", "\"-f\"", "\"-F\"", "\"-p\"", "\"-Rf\"", "\"-rf\""] {
+        for flag in ["\"-R\"", "\"-f\"", "\"-p\"", "\"-Rf\"", "\"-rf\""] {
             assert!(!code.contains(flag), "{flag} is written in args.rs");
         }
         // `-d` only in the list builders (depth), never next to destroy.
@@ -695,6 +736,13 @@ mod tests {
                     "-r in {name}"
                 );
             }
+            if f.contains("\"-F\"") {
+                assert_eq!(name, "diff", "-F in {name}");
+            }
         }
+        assert!(
+            fns.iter().any(|f| f.starts_with("diff<")),
+            "the diff builder is checked"
+        );
     }
 }

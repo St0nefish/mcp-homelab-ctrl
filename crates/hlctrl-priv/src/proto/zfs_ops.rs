@@ -999,6 +999,110 @@ impl Op for ZfsGet {
 }
 
 // ---------------------------------------------------------------------------
+// zfs.diff
+// ---------------------------------------------------------------------------
+
+/// `zfs.diff`.
+pub struct ZfsDiff;
+
+/// The most entries one `zfs.diff` returns; the rest are counted in
+/// [`ZfsDiffResult::total`] and the result is `truncated`.
+pub const DIFF_MAX: usize = 1000;
+
+/// What changed between `from` and `to` (a later snapshot of the same
+/// dataset, or the live filesystem when absent). Never recursive.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ZfsDiffParams {
+    pub dataset: Dataset,
+    /// A snapshot of `dataset`.
+    pub from: SnapshotName,
+    /// A snapshot of `dataset` newer than `from`; absent compares `from`
+    /// with the live filesystem.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<SnapshotName>,
+}
+
+/// One `zfs diff` change type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum DiffChange {
+    /// `+`: created.
+    Added,
+    /// `-`: removed.
+    Removed,
+    /// `M`: contents, metadata or link count changed.
+    Modified,
+    /// `R`: renamed (`new_path` is set).
+    Renamed,
+}
+
+/// What a changed path is, as `zfs diff -F` classifies it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum DiffFileType {
+    File,
+    Dir,
+    Symlink,
+    BlockDevice,
+    CharDevice,
+    Fifo,
+    Socket,
+    Door,
+    EventPort,
+    Unknown,
+}
+
+/// One change `zfs.diff` reports.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct DiffEntry {
+    pub change: DiffChange,
+    pub file_type: DiffFileType,
+    /// Relative to the dataset's mountpoint; `.` is the mountpoint itself.
+    /// For a rename, the old path.
+    pub path: String,
+    /// A rename's new path, relative to the mountpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_path: Option<String>,
+    /// A modification that changed only the link count: by how much.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_delta: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct ZfsDiffResult {
+    /// The snapshot compared from, as the node listed it.
+    pub from: SnapshotName,
+    /// The snapshot compared to; absent for the live filesystem.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<SnapshotName>,
+    /// The dataset's mountpoint, which every `path` is relative to.
+    pub mountpoint: String,
+    /// At most [`DIFF_MAX`], in `zfs diff`'s order.
+    pub entries: Vec<DiffEntry>,
+    /// Every change `zfs diff` reported, withheld ones included.
+    pub total: u64,
+    /// `entries` stopped at [`DIFF_MAX`].
+    pub truncated: bool,
+    /// Changes not shown because a path lies under the secrets floor or a
+    /// `block_paths` rule, or is not a name the helper can evaluate (not
+    /// UTF-8, a control character). Non-zero means `entries` is a partial
+    /// view.
+    pub withheld: u64,
+}
+
+impl Op for ZfsDiff {
+    const METHOD: Method = Method::ZfsDiff;
+    type Params = ZfsDiffParams;
+    type Result = ZfsDiffResult;
+}
+
+// ---------------------------------------------------------------------------
 // zfs.resolve_path
 // ---------------------------------------------------------------------------
 

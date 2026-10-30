@@ -11,7 +11,7 @@
 //!
 //! | op | keys |
 //! |---|---|
-//! | `pools`, `list`, `snapshots`, `holds`, `get`, `resolve_path` | none: a read inside a destroy session runs under the session's keys |
+//! | `pools`, `list`, `snapshots`, `holds`, `get`, `diff`, `resolve_path` | none: a read inside a destroy session runs under the session's keys |
 //! | `snapshot` | SH `D` + SH ancestors |
 //! | `create` | EX P (the project its mountpoint lies in, if any) + EX `D` + SH ancestors, re-checked after locking |
 //! | `set`, `inherit`, `share`, `destroy_snapshot` | EX `D` + SH ancestors |
@@ -43,17 +43,17 @@ use crate::proto::error::{ErrorKind, HelperError};
 use crate::proto::ops::LockMode;
 use crate::proto::types::Kind;
 use crate::proto::zfs_ops::{
-    CREATE_PROPS_MAX, CreateWarning, Dataset, DatasetParams, Empty, GET_MAX, HOLDS_MAX, HoldRow,
-    HoldTag, ListDepth, PoolsResult, PropChangeResult, PropName, PropValue, ReadProp,
-    SNAPSHOT_HOLD_TAG, SNAPSHOT_TTL, SNAPSHOT_TTL_PROP, SetProp, SnapshotName, SnapshotParams,
-    SnapshotPrefix, SnapshotRow, ZfsCreate, ZfsCreateParams, ZfsCreateResult, ZfsDestroy,
-    ZfsDestroyKeys, ZfsDestroyKeysResult, ZfsDestroyParams, ZfsDestroyResult, ZfsDestroySnapshot,
-    ZfsGet, ZfsGetParams, ZfsHolds, ZfsHoldsParams, ZfsInherit, ZfsInheritParams, ZfsList,
-    ZfsListParams, ZfsListResult, ZfsPools, ZfsRelease, ZfsReleaseParams, ZfsResolvePath,
-    ZfsResolvePathParams, ZfsResolvePathResult, ZfsRollback, ZfsRollbackParams, ZfsRollbackResult,
-    ZfsSet, ZfsSetParams, ZfsShare, ZfsShareResult, ZfsSnapshot, ZfsSnapshotParams,
-    ZfsSnapshotResult, ZfsSnapshots, ZfsSnapshotsParams, ZfsSnapshotsResult, ZfsUnmount,
-    ZfsUnshare, ZfsUnshareResult,
+    CREATE_PROPS_MAX, CreateWarning, DIFF_MAX, Dataset, DatasetParams, DiffEntry, Empty, GET_MAX,
+    HOLDS_MAX, HoldRow, HoldTag, ListDepth, PoolsResult, PropChangeResult, PropName, PropValue,
+    ReadProp, SNAPSHOT_HOLD_TAG, SNAPSHOT_TTL, SNAPSHOT_TTL_PROP, SetProp, SnapshotName,
+    SnapshotParams, SnapshotPrefix, SnapshotRow, ZfsCreate, ZfsCreateParams, ZfsCreateResult,
+    ZfsDestroy, ZfsDestroyKeys, ZfsDestroyKeysResult, ZfsDestroyParams, ZfsDestroyResult,
+    ZfsDestroySnapshot, ZfsDiff, ZfsDiffParams, ZfsDiffResult, ZfsGet, ZfsGetParams, ZfsHolds,
+    ZfsHoldsParams, ZfsInherit, ZfsInheritParams, ZfsList, ZfsListParams, ZfsListResult, ZfsPools,
+    ZfsRelease, ZfsReleaseParams, ZfsResolvePath, ZfsResolvePathParams, ZfsResolvePathResult,
+    ZfsRollback, ZfsRollbackParams, ZfsRollbackResult, ZfsSet, ZfsSetParams, ZfsShare,
+    ZfsShareResult, ZfsSnapshot, ZfsSnapshotParams, ZfsSnapshotResult, ZfsSnapshots,
+    ZfsSnapshotsParams, ZfsSnapshotsResult, ZfsUnmount, ZfsUnshare, ZfsUnshareResult,
 };
 use crate::server::{CallContext, Dispatcher};
 use crate::zfs::args::{self, MountpointAssign, PropAssign, PropList};
@@ -136,6 +136,7 @@ pub fn register_with(d: &mut Dispatcher, env: &Arc<ZfsEnv>) {
     reg!(ZfsSnapshots, snapshots);
     reg!(ZfsHolds, holds);
     reg!(ZfsGet, get);
+    reg!(ZfsDiff, diff);
     reg!(ZfsResolvePath, resolve_path);
     reg!(ZfsSnapshot, snapshot);
     reg!(ZfsCreate, create);
@@ -406,6 +407,152 @@ fn get(
     let d = p.dataset.name();
     dataset_check(&env.rt, d, Operation::Read)?;
     get_props(&env.zfs(), d, p.props)
+}
+
+/// Whether a `zfs diff` path must be withheld: it is not a name the policy
+/// can be evaluated on (not UTF-8, a control character), a `block_paths`
+/// rule or a compiled-in block covers it, or it lies under the secrets
+/// floor (either effect: a name under `secrets/` is not shown either).
+fn diff_withheld(rt: &Runtime, abs: &[u8]) -> bool {
+    let Some(abs) = std::str::from_utf8(abs)
+        .ok()
+        .and_then(|s| NormPath::parse(s).ok())
+    else {
+        return true;
+    };
+    if let Decision::Deny(_) = rt
+        .policy
+        .path_rules()
+        .evaluate(Target::Path(&abs), Operation::Enumerate)
+    {
+        return true;
+    }
+    let root = rt
+        .roots
+        .iter()
+        .find(|r| r.projects && is_at_or_beneath(&abs, &r.path));
+    let rel: Option<Vec<&str>> = root.map(|r| {
+        abs.components()[r.path.depth()..]
+            .iter()
+            .map(String::as_str)
+            .collect()
+    });
+    crate::floor::floor_for(&abs, rel.as_deref()).is_some()
+}
+
+/// A `zfs diff` path relative to `mountpoint`: `.` for the mountpoint
+/// itself (which `zfs diff` prints with a trailing `/`).
+fn diff_rel(mountpoint: &str, abs: &[u8]) -> Result<String, HelperError> {
+    let outside = || {
+        HelperError::from(z::OutputError::new(
+            "zfs diff",
+            format!("a path is not under the mountpoint {mountpoint}"),
+        ))
+    };
+    let mp = mountpoint.as_bytes();
+    let rest = if mp == b"/" {
+        abs
+    } else {
+        abs.strip_prefix(mp).ok_or_else(outside)?
+    };
+    let rel = match rest {
+        [] | [b'/'] => b".".as_slice(),
+        [b'/', rel @ ..] => rel,
+        _ => return Err(outside()),
+    };
+    String::from_utf8(rel.to_vec()).map_err(|_| HelperError::internal("a shown path is not UTF-8"))
+}
+
+fn diff(
+    env: &ZfsEnv,
+    _ctx: &mut CallContext<'_>,
+    p: ZfsDiffParams,
+) -> Result<ZfsDiffResult, HelperError> {
+    let d = p.dataset.name();
+    if p.from.dataset() != d {
+        return Err(schema(
+            "from",
+            format!("{} is not a snapshot of {d}", p.from),
+        ));
+    }
+    if let Some(to) = &p.to
+        && to.dataset() != d
+    {
+        return Err(schema("to", format!("{to} is not a snapshot of {d}")));
+    }
+    dataset_check(&env.rt, d, Operation::Read)?;
+    let zfs = env.zfs();
+    // Both snapshots are lookup keys into the dataset's own listing: the
+    // names `zfs diff` is given are the ones the node listed.
+    let cmd = argv(args::snapshots(zfs.zfs()?, d, false))?;
+    let out = run_on(&zfs, &cmd, "dataset", &d.to_string())?;
+    let listed = parse::snapshots(out.stdout_bytes(), d, false)?;
+    let find = |s: &SnapshotName| {
+        listed
+            .iter()
+            .find(|r| r.name == *s)
+            .ok_or_else(|| not_found("snapshot", &s.to_string()))
+    };
+    let from = find(&p.from)?;
+    let to = p.to.as_ref().map(find).transpose()?;
+    if let Some(to) = to
+        && to.createtxg <= from.createtxg
+    {
+        return Err(conflict(
+            "snapshot_order",
+            format!("{} is not newer than {}", to.name, from.name),
+        ));
+    }
+    let mountpoint = get_one(&zfs, d, PropName::Native(ReadProp::Mountpoint))?.value;
+    if !mountpoint.starts_with('/') {
+        return Err(conflict(
+            "no_mountpoint",
+            format!("{d} has mountpoint {mountpoint:?}; zfs diff needs a mounted filesystem"),
+        ));
+    }
+    let target = match to {
+        Some(t) => args::DiffTo::Snapshot(&t.name),
+        None => args::DiffTo::Live(d),
+    };
+    let out = zfs.run(&argv(args::diff(zfs.zfs()?, &from.name, target))?)?;
+    let rows = parse::diff(out.stdout_bytes())?;
+    let mut entries = Vec::new();
+    let mut withheld = 0u64;
+    let mut truncated = false;
+    for r in &rows {
+        if diff_withheld(&env.rt, &r.path)
+            || r.new_path
+                .as_ref()
+                .is_some_and(|n| diff_withheld(&env.rt, n))
+        {
+            withheld += 1;
+            continue;
+        }
+        if entries.len() >= DIFF_MAX {
+            truncated = true;
+            continue;
+        }
+        entries.push(DiffEntry {
+            change: r.change,
+            file_type: r.file_type,
+            path: diff_rel(&mountpoint, &r.path)?,
+            new_path: r
+                .new_path
+                .as_ref()
+                .map(|n| diff_rel(&mountpoint, n))
+                .transpose()?,
+            link_delta: r.link_delta,
+        });
+    }
+    Ok(ZfsDiffResult {
+        from: from.name.clone(),
+        to: to.map(|t| t.name.clone()),
+        mountpoint,
+        entries,
+        total: u64::try_from(rows.len()).unwrap_or(u64::MAX),
+        truncated,
+        withheld,
+    })
 }
 
 /// The root a mountpoint lies strictly beneath, and its path relative to
