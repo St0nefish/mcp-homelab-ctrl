@@ -137,6 +137,9 @@ File names inside a bound directory are not judged, only the mount source.
   can be taken, a `pre-` snapshot of the dataset that owns the path (the response's
   `snapshot` is null when none was). A snapshot that is attempted and fails stops the
   write. The lock is per top-level project directory.
+- A ZFS `pre-` snapshot has a `dredge:ttl`: its dataset's when the dataset sets or
+  inherits one, otherwise its own (the node's policy, default `14d`). It is reaped once
+  that has passed, unless held; roll back within that window.
 - Compose files (`compose.y*ml`, `docker-compose.y*ml`) are validated on write: YAML
   parse plus `docker compose config` on the node. `*.yml`/`*.yaml`, `*.json` and `*.toml`
   are syntax-checked by name. A failure is `validation_failed` and the file is

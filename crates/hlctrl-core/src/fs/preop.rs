@@ -8,8 +8,8 @@
 //! # The prefix
 //!
 //! A pre-operation snapshot carries the prefix [`PRE_OP_SNAPSHOT_PREFIX`]
-//! (`pre-`). It is ephemeral: `fs-dredge` reaps it per the owning dataset's
-//! `dredge:ttl` property.
+//! (`pre-`). It is ephemeral: `fs-dredge` reaps it once its `dredge:ttl` has
+//! passed.
 //!
 //! # The naming contract with `fs-dredge`
 //!
@@ -24,15 +24,22 @@
 //!
 //! The timestamp disambiguates two runs of the same operation.
 //!
-//! # `dredge:ttl` is a warning, not a failure
+//! # Every pre-op snapshot has a TTL
 //!
-//! `fs-dredge` skips a dataset that neither carries nor inherits `dredge:ttl`,
-//! so that dataset's `pre-` snapshots accumulate as debris. A capture reads
-//! the property afterwards and warns when it is absent — it does **not** fail
-//! the snapshot over it, and it does **not** set the property. Debris is
-//! recoverable; a missing rollback point is not, and setting a retention
-//! policy on the operator's behalf is a decision about their data that a tool
-//! taking a safety snapshot has no business making silently.
+//! A ZFS pre-op snapshot whose dataset sets or inherits `dredge:ttl`
+//! inherits it: the operator's override. Any other the helper creates with a
+//! `dredge:ttl` user property of its own (`zfs snapshot -o dredge:ttl=<ttl>`),
+//! the value from the node policy's `snapshots.pre_ttl` or the helper's
+//! built-in default. The caller cannot choose it (`zfs.snapshot` has no such
+//! parameter), and no dataset needs the property set for its `pre-`
+//! snapshots to expire. The helper reads the dataset's property; the
+//! controller neither reads nor sets it. The stamp takes effect only if
+//! `fs-dredge` reads the per-snapshot property (its contract, not verified
+//! here). The TTL grammar is `fs-dredge`'s.
+//!
+//! A snapshot with a user hold is never reaped, whatever its TTL, until the
+//! hold is released. btrfs has no user properties, so a btrfs pre-op
+//! snapshot carries no TTL (`docs/operation-safety-architecture.md` §9.2).
 
 use std::fmt;
 
@@ -43,11 +50,11 @@ use crate::fs::error::FsError;
 /// Deliberately **not** the deploy prefix; see the module docs.
 pub const PRE_OP_SNAPSHOT_PREFIX: &str = "pre";
 
-/// The ZFS user property `fs-dredge` reads a dataset's retention TTL from.
+/// The ZFS user property `fs-dredge` reads a snapshot's retention TTL from.
 ///
-/// A dataset that neither carries nor inherits it is skipped by dredge. btrfs
-/// has no user properties at all (`docs/operation-safety-architecture.md`
-/// §9.2), so there is nothing to check there.
+/// The helper stamps it on every pre-op snapshot; the controller never reads
+/// or writes it. btrfs has no user properties at all
+/// (`docs/operation-safety-architecture.md` §9.2).
 pub const DREDGE_TTL_PROPERTY: &str = "dredge:ttl";
 
 /// Longest slug accepted, in bytes.
@@ -181,15 +188,13 @@ mod tests {
     // the policy (the dockerd-owned floor, default-deny) inside
     // `zfs.snapshot`. These pin what the controller does with each answer:
     // a refusal fails the capture with its kind kept, nothing is retried or
-    // widened, and `dredge:ttl` is only ever read.
+    // widened, and `dredge:ttl` is the helper's stamp, never touched here.
 
     mod capture {
-        use std::collections::BTreeMap;
-
         use hlctrl_priv::proto::ops::{Holder, HolderTool};
         use hlctrl_priv::proto::zfs_ops::{
-            Dataset, PropValue, SnapshotName, ZfsGet, ZfsResolvePath, ZfsResolvePathResult,
-            ZfsSnapshot, ZfsSnapshotResult,
+            Dataset, SnapshotName, ZfsResolvePath, ZfsResolvePathResult, ZfsSnapshot,
+            ZfsSnapshotResult,
         };
         use hlctrl_priv::proto::{ErrorKind, HelperError, Method};
 
@@ -201,8 +206,8 @@ mod tests {
         use crate::fs::guard::Operation;
         use crate::priv_client::testing::FakeHelper;
 
-        /// The methods that would write a property.
-        const PROPERTY_WRITES: [Method; 2] = [Method::ZfsSet, Method::ZfsInherit];
+        /// The methods that would read or write a property.
+        const PROPERTY_CALLS: [Method; 3] = [Method::ZfsGet, Method::ZfsSet, Method::ZfsInherit];
 
         async fn run(h: &FakeHelper, filesystem: Option<&str>) -> Result<Option<Vec<String>>> {
             let r = testing::resolve_canned(
@@ -253,18 +258,6 @@ mod tests {
                     ))
                     .unwrap(),
                 })
-            });
-        }
-
-        fn ttl(h: &FakeHelper, value: &'static str) {
-            h.on::<ZfsGet, _>(move |_| {
-                Ok(BTreeMap::from([(
-                    DREDGE_TTL_PROPERTY.to_string(),
-                    PropValue {
-                        value: value.into(),
-                        source: "-".into(),
-                    },
-                )]))
             });
         }
 
@@ -330,7 +323,6 @@ mod tests {
             let h = testing::canned_helper();
             on_dataset(&h, "pool/app");
             snapshot_ok(&h);
-            ttl(&h, "14d");
             let ids = run(&h, Some("zfs")).await.unwrap().expect("captured");
             assert_eq!(ids, ["pool/app@pre-myapp-20260101T000000"]);
             let calls = h.calls_of(Method::ZfsSnapshot);
@@ -347,57 +339,35 @@ mod tests {
             assert_eq!(calls[0].params["dataset"], "pool/app");
         }
 
-        /// An unset `dredge:ttl` (`zfs get` renders it `-`) is a warning: the
-        /// snapshot stands and the write may proceed.
+        /// Retention is the helper's stamp: the capture neither reads nor
+        /// sets `dredge:ttl` (or any property), and the snapshot request has
+        /// no field to carry one. The whole ZFS capture is resolve, then
+        /// snapshot.
         #[tokio::test]
-        async fn a_dataset_without_dredge_ttl_still_captures() {
+        async fn the_controller_never_reads_or_sets_dredge_ttl() {
             let h = testing::canned_helper();
             on_dataset(&h, "pool/app");
             snapshot_ok(&h);
-            ttl(&h, "-");
             assert!(run(&h, Some("zfs")).await.unwrap().is_some());
-            assert_eq!(h.calls_of(Method::ZfsGet).len(), 1);
-        }
-
-        /// Nothing sets the property on the operator's behalf: the absence is
-        /// reported, the retention policy stays theirs. Whatever the TTL
-        /// answer — set, unset, unreadable — no property write is issued.
-        #[tokio::test]
-        async fn a_missing_dredge_ttl_is_never_set_on_the_operators_behalf() {
-            for answer in [Some("-"), Some(""), Some("14d"), None] {
-                let h = testing::canned_helper();
-                on_dataset(&h, "pool/app");
-                snapshot_ok(&h);
-                match answer {
-                    Some(v) => ttl(&h, v),
-                    None => {
-                        h.on::<ZfsGet, _>(|_| {
-                            Err(HelperError::new(ErrorKind::Internal, "zfs get failed"))
-                        });
-                    }
-                }
-                assert!(run(&h, Some("zfs")).await.unwrap().is_some(), "{answer:?}");
-                let methods = h.methods();
-                for m in PROPERTY_WRITES {
-                    assert!(!methods.contains(&m), "{answer:?}: {methods:?}");
-                }
-                // The read asks for `dredge:ttl` and nothing else.
-                let get = &h.calls_of(Method::ZfsGet)[0];
-                assert_eq!(
-                    get.params["props"],
-                    serde_json::json!([DREDGE_TTL_PROPERTY]),
-                    "{answer:?}"
-                );
+            let methods = h.methods();
+            for m in PROPERTY_CALLS {
+                assert!(!methods.contains(&m), "{methods:?}");
             }
+            let params = h.calls_of(Method::ZfsSnapshot)[0].params.to_string();
+            assert!(!params.contains(DREDGE_TTL_PROPERTY), "{params}");
+            assert!(!params.contains("ttl"), "{params}");
         }
 
-        /// btrfs has no user properties: a btrfs capture asks no TTL
-        /// question at all.
+        /// btrfs has no user properties: a btrfs capture makes no property
+        /// call at all.
         #[tokio::test]
-        async fn a_btrfs_node_reads_no_ttl() {
+        async fn a_btrfs_node_touches_no_ttl() {
             let h = testing::canned_helper();
             let _ = run(&h, Some("btrfs")).await;
-            assert!(h.calls_of(Method::ZfsGet).is_empty(), "{:?}", h.methods());
+            let methods = h.methods();
+            for m in PROPERTY_CALLS {
+                assert!(!methods.contains(&m), "{methods:?}");
+            }
             assert!(h.calls_of(Method::ZfsSnapshot).is_empty());
         }
     }

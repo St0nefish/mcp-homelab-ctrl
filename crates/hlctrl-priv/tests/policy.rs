@@ -557,6 +557,22 @@ fn the_policy_text_is_validated_after_the_filesystem_checks() {
             source: PolicyError::RootForbidden { .. }
         })
     ));
+
+    fx.write_policy(&format!(
+        "version: 1\npeer_uid: {}\nsnapshots:\n  pre_ttl: never\n",
+        own_uid()
+    ));
+    assert!(matches!(
+        fx.load(),
+        Err(LoadError::Policy {
+            source: PolicyError::PreTtl { .. }
+        })
+    ));
+    fx.write_policy(&format!(
+        "version: 1\npeer_uid: {}\nsnapshots:\n  pre_ttl: 7d\n  ttl: 7d\n",
+        own_uid()
+    ));
+    assert!(matches!(fx.load(), Err(LoadError::Parse { .. })));
 }
 
 #[test]
@@ -899,9 +915,12 @@ bind:
       contains_secrets: true
   grants:
     backup/restic: [backup-src]
+snapshots:
+  pre_ttl: 30d
 "#;
     let y = parse_policy(yaml).unwrap();
     assert_eq!(y.peer_uid(), 1000);
+    assert_eq!(y.pre_snapshot_ttl().as_str(), "30d");
     let file = y.file();
     assert_eq!(file.roots.len(), 2);
     assert_eq!(file.fs.block_paths, ["/srv/**/secrets/**"]);

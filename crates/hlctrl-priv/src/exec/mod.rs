@@ -14,6 +14,9 @@
 //!    - [`Cmd::capture`] — bounded stdout/stderr under a timeout, for the
 //!      non-streaming ops; [`Captured::success`] maps a failure to
 //!      [`ExecError::Failed`];
+//!    - [`Cmd::capture_lines`] — as `capture`, with stdout handed line by
+//!      line to a consumer that can stop the child once it has enough
+//!      (`zfs.diff`): memory is bounded by one line, not the whole output;
 //!    - [`Cmd::stream`] — stdout to stream 1 and stderr to stream 2, live,
 //!      through [`CallContext::write_output`] (`docker.logs`,
 //!      `compose.run`);
@@ -61,7 +64,9 @@ pub use cmd::{ArgValue, ArgvError, ArgvSummary, Cmd, EnvExtra};
 pub use program::{
     Program, Programs, ResolveError, ResolvedProgram, StagingTrust, detect_platform,
 };
-pub use run::{CaptureLimits, Captured, LineFilter, RunOptions, STDERR_LINE_MAX};
+pub use run::{
+    CaptureLimits, Captured, LineFilter, LineFlow, LinesRun, RunOptions, STDERR_LINE_MAX,
+};
 
 use crate::proto::error::{ErrorKind, HelperError};
 

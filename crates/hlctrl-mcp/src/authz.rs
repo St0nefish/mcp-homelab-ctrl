@@ -81,7 +81,9 @@ use hlctrl_core::logs::{LogsQuery, logs_of};
 use hlctrl_core::node_ops;
 use hlctrl_core::op_target::OpTarget;
 use hlctrl_core::priv_client::proto::ops::Holder;
-use hlctrl_core::priv_client::proto::zfs_ops::{Dataset, SetProp, SnapshotName, ZfsDepthN};
+use hlctrl_core::priv_client::proto::zfs_ops::{
+    Dataset, HoldTag, SetProp, SnapshotName, ZfsDepthN,
+};
 use hlctrl_core::ssh::SshRunner;
 use hlctrl_core::types::ServiceMatch;
 use serde_json::{Value, json};
@@ -1701,6 +1703,18 @@ impl HomelabServer {
             .await
     }
 
+    /// What changed in the authorized dataset between two of its snapshots.
+    /// The request's snapshots are resolved against that dataset's own
+    /// listing, so a grant scoped to the dataset reads nothing outside it.
+    pub(crate) async fn dataset_diff_of(
+        &self,
+        auth: &Authorized<ZfsDataset>,
+        req: &hlctrl_core::fs::dataset_diff::DiffRequest,
+    ) -> Result<hlctrl_core::fs::dataset_diff::DatasetDiff, HlError> {
+        auth.require("dataset.diff")?;
+        auth.mgr.dataset_diff(&auth.name, req).await
+    }
+
     pub(crate) async fn dataset_destroy_of(
         &self,
         auth: Authorized<ZfsDataset>,
@@ -1771,14 +1785,33 @@ impl HomelabServer {
         &self,
         auth: &Authorized<ZfsDataset>,
         slug: &hlctrl_core::priv_client::proto::types::PreOpSlug,
+        hold: Option<&HoldTag>,
     ) -> Result<hlctrl_core::priv_client::proto::zfs_ops::ZfsSnapshotResult, HlError> {
         auth.require("snapshot.create")?;
         // The pool-root refusal is `create_snapshot`'s own, so it comes after
         // authorization: a grant never learns of a pool it does not cover
         // from it.
         auth.mgr
-            .create_snapshot(&Dataset::from(auth.name.clone()), slug)
+            .create_snapshot(&Dataset::from(auth.name.clone()), slug, hold)
             .await
+    }
+
+    pub(crate) async fn snapshot_hold_of(
+        &self,
+        auth: &Authorized<ZfsSnapshot>,
+        tag: &HoldTag,
+    ) -> Result<SnapshotName, HlError> {
+        auth.require("snapshot.hold")?;
+        auth.mgr.hold_snapshot(&auth.snapshot, tag).await
+    }
+
+    pub(crate) async fn snapshot_release_of(
+        &self,
+        auth: &Authorized<ZfsSnapshot>,
+        tag: &HoldTag,
+    ) -> Result<SnapshotName, HlError> {
+        auth.require("snapshot.release")?;
+        auth.mgr.release_hold(&auth.snapshot, tag).await
     }
 
     pub(crate) async fn snapshot_destroy_of(

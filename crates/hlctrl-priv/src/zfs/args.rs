@@ -17,6 +17,7 @@ use std::ffi::{OsStr, OsString};
 
 use crate::exec::cmd::{ArgValue, ArgvError, Cmd, sealed};
 use crate::path::DatasetName;
+use crate::policy::SnapshotTtl;
 use crate::proto::zfs_ops::{
     Dataset, HoldTag, ListDepth, ListView, MountpointPath, PropName, SetProp, SnapshotName,
 };
@@ -221,6 +222,25 @@ pub fn holds<'a>(zfs: Cmd<'a>, snaps: &[SnapshotName]) -> Result<Cmd<'a>, ArgvEr
     zfs.lits(&["holds", "-H"]).end_of_options().args(snaps)
 }
 
+/// `$ZFS diff -H -F -- <from> <to>`: tab-separated rows, no header, with
+/// the file type column (`-F` classifies here; it is not a force flag).
+/// Both operands are snapshots: there is no builder for a diff against the
+/// live filesystem.
+///
+/// # Errors
+///
+/// [`ArgvError`].
+pub fn diff<'a>(
+    zfs: Cmd<'a>,
+    from: &SnapshotName,
+    to: &SnapshotName,
+) -> Result<Cmd<'a>, ArgvError> {
+    zfs.lits(&["diff", "-H", "-F"])
+        .end_of_options()
+        .arg(from)?
+        .arg(to)
+}
+
 /// `$ZFS get -Hp -o property,value,source -- <csv> <ds>`.
 ///
 /// # Errors
@@ -247,13 +267,41 @@ pub fn mount_props<'a>(zfs: Cmd<'a>, datasets: &[DatasetName]) -> Result<Cmd<'a>
         .args(datasets)
 }
 
-/// `$ZFS snapshot -- <ds>@<name>`. Never `-r`.
+/// The user property a pre-op snapshot's retention is stamped in
+/// (`fs-dredge`'s; in [`RESERVED_PROP_NS`](crate::proto::zfs_ops::RESERVED_PROP_NS)).
+pub const DREDGE_TTL_PROP: &str = "dredge:ttl";
+
+/// `dredge:ttl=<ttl>` for `zfs snapshot -o`, built only from a policy-validated
+/// [`SnapshotTtl`].
+#[derive(Debug, Clone, Copy)]
+pub struct TtlStamp<'t>(pub &'t SnapshotTtl);
+
+impl sealed::Sealed for TtlStamp<'_> {}
+impl ArgValue for TtlStamp<'_> {
+    fn to_arg(&self) -> Cow<'_, OsStr> {
+        let mut s = OsString::from(DREDGE_TTL_PROP);
+        s.push("=");
+        s.push(self.0.as_str());
+        Cow::Owned(s)
+    }
+}
+
+/// `$ZFS snapshot [-o dredge:ttl=<ttl>] -- <ds>@<name>`. Never `-r`.
+/// Without `ttl` the snapshot inherits its dataset's `dredge:ttl`.
 ///
 /// # Errors
 ///
 /// [`ArgvError`].
-pub fn snapshot<'a>(zfs: Cmd<'a>, snap: &SnapshotName) -> Result<Cmd<'a>, ArgvError> {
-    zfs.lit("snapshot").end_of_options().arg(snap)
+pub fn snapshot<'a>(
+    zfs: Cmd<'a>,
+    snap: &SnapshotName,
+    ttl: Option<&SnapshotTtl>,
+) -> Result<Cmd<'a>, ArgvError> {
+    let mut c = zfs.lit("snapshot");
+    if let Some(ttl) = ttl {
+        c = c.opt("-o", &TtlStamp(ttl))?;
+    }
+    c.end_of_options().arg(snap)
 }
 
 /// `$ZFS create [-o <k>=<v>]… [-o mountpoint=<mp>] -- <ds>`. Never `-p`.
@@ -385,6 +433,15 @@ pub fn destroy_tree<'a>(
     c.end_of_options().arg(ds)
 }
 
+/// `$ZFS hold -- <tag> <snap>`. Never `-r`: one snapshot, one tag.
+///
+/// # Errors
+///
+/// [`ArgvError`].
+pub fn hold<'a>(zfs: Cmd<'a>, tag: &HoldTag, snap: &SnapshotName) -> Result<Cmd<'a>, ArgvError> {
+    zfs.lit("hold").end_of_options().arg(tag)?.arg(snap)
+}
+
 /// `$ZFS release -- <tag> <snap>`. Never `-r`.
 ///
 /// # Errors
@@ -420,6 +477,13 @@ mod tests {
     fn read_argvs() {
         let p = sh_programs();
         let z = || Cmd::new(p.get(Program::Zfs).unwrap());
+        assert_eq!(
+            argv(&diff(z(), &snap("tank/a b@golden"), &snap("tank/a b@now")).unwrap()),
+            ["diff", "-H", "-F", "--", "tank/a b@golden", "tank/a b@now"]
+        );
+        // A name that could be a flag never parses as a snapshot.
+        assert!(SnapshotName::parse("-tank@x").is_err());
+        assert!(SnapshotName::parse("tank@-x").is_err());
         assert_eq!(
             argv(&pools(Cmd::new(p.get(Program::Zpool).unwrap()))),
             [
@@ -557,8 +621,19 @@ mod tests {
         let z = || Cmd::new(p.get(Program::Zfs).unwrap());
         let a = ds("tank/a");
         let s = snap("tank/a@pre-x-20260101T000000");
+        let ttl14 = crate::policy::SnapshotTtl::parse("14d").unwrap();
         assert_eq!(
-            argv(&snapshot(z(), &s).unwrap()),
+            argv(&snapshot(z(), &s, Some(&ttl14)).unwrap()),
+            [
+                "snapshot",
+                "-o",
+                "dredge:ttl=14d",
+                "--",
+                "tank/a@pre-x-20260101T000000"
+            ]
+        );
+        assert_eq!(
+            argv(&snapshot(z(), &s, None).unwrap()),
             ["snapshot", "--", "tank/a@pre-x-20260101T000000"]
         );
         let lz4 = PropAssign::new(SetProp::parse("compression").unwrap(), "lz4").unwrap();
@@ -628,6 +703,21 @@ mod tests {
             argv(&release(z(), &HoldTag::parse("keep").unwrap(), &s).unwrap()),
             ["release", "--", "keep", "tank/a@pre-x-20260101T000000"]
         );
+        assert_eq!(
+            argv(&hold(z(), &HoldTag::parse("keep me").unwrap(), &s).unwrap()),
+            ["hold", "--", "keep me", "tank/a@pre-x-20260101T000000"]
+        );
+        assert_eq!(
+            argv(
+                &hold(
+                    z(),
+                    &HoldTag::parse("hlctrl").unwrap(),
+                    &snap("tank/a@daily 1")
+                )
+                .unwrap()
+            ),
+            ["hold", "--", "hlctrl", "tank/a@daily 1"]
+        );
     }
 
     /// A value that reaches a pre-`--` position is refused if it could be a
@@ -639,9 +729,10 @@ mod tests {
         assert!(HoldTag::parse("-r").is_err());
     }
 
-    /// `-R`, `-f`, `-F`, `-p` (outside `-Hp`) and `-d` (outside `list`)
-    /// appear nowhere in this file's non-test source, so no builder can
-    /// emit them; `-r` appears only in `destroy_tree` and `rollback`.
+    /// `-R`, `-f`, `-p` (outside `-Hp`) and `-d` (outside `list`) appear
+    /// nowhere in this file's non-test source, so no builder can emit them;
+    /// `-F` (force, for `rollback`/`receive`) appears only in `diff`, where
+    /// it classifies; `-r` appears only in `destroy_tree` and `rollback`.
     #[test]
     fn forbidden_flags_are_not_written() {
         let src = std::fs::read_to_string(
@@ -649,13 +740,17 @@ mod tests {
         )
         .unwrap();
         let code = src.split("#[cfg(test)]").next().unwrap();
-        for flag in ["\"-R\"", "\"-f\"", "\"-F\"", "\"-p\"", "\"-Rf\"", "\"-rf\""] {
+        for flag in ["\"-R\"", "\"-f\"", "\"-p\"", "\"-Rf\"", "\"-rf\""] {
             assert!(!code.contains(flag), "{flag} is written in args.rs");
         }
         // `-d` only in the list builders (depth), never next to destroy.
         let fns: Vec<&str> = code.split("\npub fn ").skip(1).collect();
+        assert!(fns.iter().any(|f| f.starts_with("diff<")));
         for f in &fns {
             let name = f.split('<').next().unwrap();
+            if f.contains("\"-F\"") {
+                assert_eq!(name, "diff", "-F in {name}");
+            }
             if f.contains("\"-d\"") {
                 assert!(
                     ["list", "snapshots", "bookmarks"].contains(&name),

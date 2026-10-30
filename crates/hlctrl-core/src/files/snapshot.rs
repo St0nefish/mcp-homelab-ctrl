@@ -7,8 +7,9 @@
 //!
 //! - ZFS: `zfs.resolve_path` names the dataset mounted where the file lives
 //!   (by device, so a nested dataset is found), then `zfs.snapshot` takes
-//!   `<dataset>@pre-<slug>-<timestamp>` and `zfs.get dredge:ttl` checks that
-//!   `fs-dredge` will reap it (advisory, see [`crate::fs::preop`]).
+//!   `<dataset>@pre-<slug>-<timestamp>`, which inherits the dataset's
+//!   `dredge:ttl` or, when it has none, the helper stamps with one from the
+//!   node policy (see [`crate::fs::preop`]).
 //! - btrfs: `btrfs.subvolume_show` on the project directory, then
 //!   `btrfs.snapshot` of it. A project directory that is not a subvolume
 //!   cannot be snapshotted, and the write is refused.
@@ -29,14 +30,13 @@ use hlctrl_priv::proto::btrfs_ops::{
 };
 use hlctrl_priv::proto::types::PathRef;
 use hlctrl_priv::proto::zfs_ops::{
-    Dataset, PropName, ZfsGet, ZfsGetParams, ZfsResolvePath, ZfsResolvePathParams, ZfsSnapshot,
-    ZfsSnapshotParams,
+    ZfsResolvePath, ZfsResolvePathParams, ZfsSnapshot, ZfsSnapshotParams,
 };
 
 use crate::error::{HlError, Result};
 use crate::files::target::ResolvedFile;
 use crate::fs::model::Backend;
-use crate::fs::preop::{DREDGE_TTL_PROPERTY, PreOpSlug};
+use crate::fs::preop::PreOpSlug;
 use crate::fs::resolve::backend_for_node;
 use crate::inventory::NodeEntry;
 use crate::node_policy::NodePolicy;
@@ -120,11 +120,11 @@ pub(crate) async fn capture(
             };
             let taken = session
                 .call::<ZfsSnapshot>(&ZfsSnapshotParams {
-                    dataset: dataset.clone(),
+                    dataset,
                     slug,
+                    hold: None,
                 })
                 .await?;
-            check_retention(session, &dataset).await;
             Ok(Some(vec![taken.snapshot.to_string()]))
         }
         Backend::Btrfs => {
@@ -173,42 +173,8 @@ fn parse_slug(service: &str) -> Result<hlctrl_priv::proto::types::PreOpSlug> {
         })
 }
 
-/// Read `dredge:ttl` for the dataset just snapshotted and warn when
-/// `fs-dredge` will not reap its `pre-` snapshots. Advisory: never fails the
-/// capture, and never sets the property (see [`crate::fs::preop`]).
-async fn check_retention(session: &mut PrivSession, dataset: &Dataset) {
-    let Ok(prop) = PropName::parse(DREDGE_TTL_PROPERTY) else {
-        return;
-    };
-    match session
-        .call::<ZfsGet>(&ZfsGetParams {
-            dataset: dataset.clone(),
-            props: vec![prop],
-        })
-        .await
-    {
-        Ok(props) => {
-            let value = props
-                .get(DREDGE_TTL_PROPERTY)
-                .map(|p| p.value.as_str())
-                .unwrap_or("-");
-            if value == "-" || value.is_empty() {
-                tracing::warn!(
-                    "{dataset} has no {DREDGE_TTL_PROPERTY}: fs-dredge will not reap its pre- \
-                     snapshots, which accumulate until an operator removes them"
-                );
-            }
-        }
-        Err(e) => {
-            tracing::warn!("could not read {DREDGE_TTL_PROPERTY} for {dataset}: {e}");
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-
     use super::*;
     use crate::files::target::FileSelector;
     use crate::files::testing::{self, CANNED_ROOT};
@@ -217,7 +183,7 @@ mod tests {
     use hlctrl_priv::proto::btrfs_ops::{BtrfsSnapshotResult, BtrfsSubvolumeInfo};
     use hlctrl_priv::proto::ops::{Holder, HolderTool};
     use hlctrl_priv::proto::types::{RelPath, RootName};
-    use hlctrl_priv::proto::zfs_ops::{PropValue, ZfsResolvePathResult, ZfsSnapshotResult};
+    use hlctrl_priv::proto::zfs_ops::{Dataset, ZfsResolvePathResult, ZfsSnapshotResult};
     use hlctrl_priv::proto::{ErrorKind, HelperError, Method};
 
     fn entry(filesystem: Option<&str>) -> NodeEntry {
@@ -278,8 +244,9 @@ mod tests {
         assert!(h.calls_of(Method::ZfsSnapshot).is_empty());
     }
 
-    /// Resolve, snapshot, then the advisory TTL read — all inside the
-    /// session, the snapshot named for the service.
+    /// Resolve, then snapshot, both inside the session, the snapshot named
+    /// for the service. Nothing reads or sets the dataset's `dredge:ttl`: the
+    /// helper stamps the snapshot itself.
     #[tokio::test]
     async fn zfs_resolves_the_path_and_snapshots_the_owning_dataset() {
         let h = testing::canned_helper();
@@ -294,15 +261,6 @@ mod tests {
                 .unwrap(),
             })
         });
-        h.on::<ZfsGet, _>(|_| {
-            Ok(BTreeMap::from([(
-                DREDGE_TTL_PROPERTY.to_string(),
-                PropValue {
-                    value: "14d".into(),
-                    source: "local".into(),
-                },
-            )]))
-        });
         let ids = run(&h, Some("zfs")).await.unwrap().expect("captured");
         assert_eq!(ids, ["pool/app@pre-myapp-20260101T000000"]);
         assert_eq!(
@@ -311,31 +269,19 @@ mod tests {
                 Method::ComposeLocate,
                 Method::PathResolve,
                 Method::ZfsResolvePath,
-                Method::ZfsSnapshot,
-                Method::ZfsGet
+                Method::ZfsSnapshot
             ]
         );
         let resolve = &h.calls_of(Method::ZfsResolvePath)[0];
         assert!(resolve.in_session);
         assert_eq!(resolve.params["path"]["rel"], "myapp/config.yml");
-        assert!(h.calls_of(Method::ZfsSnapshot)[0].in_session);
-    }
-
-    /// A failed TTL read is a warning, never the capture's failure.
-    #[tokio::test]
-    async fn zfs_a_failed_ttl_read_does_not_fail_the_capture() {
-        let h = testing::canned_helper();
-        zfs_on(&h, Some("pool/app"));
-        h.on::<ZfsSnapshot, _>(|_| {
-            Ok(ZfsSnapshotResult {
-                snapshot: hlctrl_priv::proto::zfs_ops::SnapshotName::parse(
-                    "pool/app@pre-myapp-20260101T000000",
-                )
-                .unwrap(),
-            })
-        });
-        h.on::<ZfsGet, _>(|_| Err(HelperError::new(ErrorKind::Internal, "zfs get failed")));
-        assert!(run(&h, Some("zfs")).await.unwrap().is_some());
+        let snap = &h.calls_of(Method::ZfsSnapshot)[0];
+        assert!(snap.in_session);
+        // The request carries no retention: the TTL is the helper's policy.
+        assert_eq!(
+            snap.params,
+            serde_json::json!({"dataset": "pool/app", "slug": "myapp"})
+        );
     }
 
     #[tokio::test]

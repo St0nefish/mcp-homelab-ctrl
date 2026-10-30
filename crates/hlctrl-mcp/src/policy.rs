@@ -79,8 +79,10 @@
 //!   only the global `ops` overrides apply.
 //! - `dataset.{create,share,rollback}` — the `homelab_dataset_*` tools of
 //!   those names; `dataset.set` and `dataset.inherit` — `homelab_dataset_set`
-//!   with and without a `value`; `snapshot.create` — `homelab_snapshot_create`;
-//!   `snapshot.destroy` — `homelab_snapshot_destroy`;
+//!   with and without a `value`; `snapshot.create` and `snapshot.hold` —
+//!   `homelab_snapshot_create` without and with an existing `snapshot`;
+//!   `snapshot.destroy` and `snapshot.release` — `homelab_snapshot_destroy`
+//!   without and with `release_hold`;
 //!   `docker.image_prune` — `homelab_docker_image_prune`;
 //!   `helper.update` — `homelab_helper_update`. None has a project.
 //!   (The read tools `docker.image_ls`, `docker.df`, `helper.status` and `lock.status`, and
@@ -140,7 +142,7 @@
 //! | `dataset.destroy` | `false`          |
 //! | `file.remove`, `dir.create`, `dir.remove`, `file.rename` | `false` |
 //! | `dataset.create`, `.set`, `.inherit`, `.share`, `.rollback` | `false` |
-//! | `snapshot.create`, `snapshot.destroy`, `docker.image_prune`, `helper.update` | `false` |
+//! | `snapshot.create`, `.hold`, `.destroy`, `.release`, `docker.image_prune`, `helper.update` | `false` |
 //! | `docker.exec`    | `true`            |
 //! | *(everything else)* | `false`        |
 //!
@@ -592,6 +594,8 @@ const BUILTIN_OPS: &[(&str, bool)] = &[
     ("dataset.rollback", false),
     ("snapshot.create", false),
     ("snapshot.destroy", false),
+    ("snapshot.hold", false),
+    ("snapshot.release", false),
     ("docker.image_prune", false),
     ("helper.update", false),
     ("docker.exec", true),

@@ -17,6 +17,8 @@
 //!   before a mutating operation, and the skip-vs-fail distinction a caller
 //!   needs to tell "nothing to snapshot" from "the snapshot failed".
 //! - `zfs_extras` / `btrfs_extras` — enumeration and property reads.
+//! - `snapshots` — the snapshot listing with holds; `dataset_diff` — what
+//!   changed between two snapshots of one dataset (`zfs.diff`).
 //! - `zfs_mutate` — dataset create, property set/inherit, share, rollback and
 //!   snapshot destroy: one helper call each, on parsed request types.
 //! - `resolve` — turns node/dataset identifiers into concrete backend handles.
@@ -32,6 +34,7 @@
 
 pub mod btrfs;
 pub mod btrfs_extras;
+pub mod dataset_diff;
 pub mod destroy;
 pub mod error;
 pub mod guard;

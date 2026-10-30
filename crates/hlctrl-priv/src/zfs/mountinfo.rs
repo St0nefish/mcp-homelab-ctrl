@@ -13,11 +13,19 @@
 //! split never cuts a name. Rows come from `str::lines()` and are never
 //! trimmed (the `line` rule): the last field (super options) runs to the end
 //! of the row.
+//!
+//! The super options are read for one filesystem only, `overlay`: its
+//! `upperdir`, `workdir`, `lowerdir` (and the `lowerdir+`/`datadir+` forms)
+//! name the directories the overlay keeps in use ([`MountEntry::overlay`]).
+//! The kernel escapes an option value like any other field, and also a `,`
+//! or `=` inside it (`seq_show_option`), so a split on `,` and then on the
+//! first `=` never cuts a path.
 
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 
 use super::OutputError;
+use crate::proto::zfs_ops::OverlayOption;
 
 /// A device number as `major:minor`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -84,6 +92,10 @@ pub struct MountEntry {
     pub fs_type: String,
     /// For ZFS, the dataset or `dataset@snapshot`.
     pub source: Field,
+    /// For an `overlay` mount, every directory its super options name, in
+    /// option order (each `lowerdir` layer on its own). Empty for every other
+    /// filesystem.
+    pub overlay: Vec<(OverlayOption, Field)>,
 }
 
 impl MountEntry {
@@ -182,6 +194,11 @@ pub fn parse_line(line: &str) -> Result<MountEntry, OutputError> {
     if !fs_type.exact {
         return Err(bad("filesystem type is not UTF-8"));
     }
+    let overlay = if fs_type.text == "overlay" {
+        overlay_dirs(fields.get(sep + 3).copied().unwrap_or_default())
+    } else {
+        Vec::new()
+    };
     Ok(MountEntry {
         mount_id: id(fields[0])?,
         parent_id: id(fields[1])?,
@@ -191,7 +208,70 @@ pub fn parse_line(line: &str) -> Result<MountEntry, OutputError> {
         optional: fields[6..sep].iter().map(|s| (*s).to_string()).collect(),
         fs_type: fs_type.text,
         source: decode_octal(fields[sep + 2]),
+        overlay,
     })
+}
+
+/// The directories an overlay's super options name. An option this does
+/// not know is skipped; so is one without a `=`.
+fn overlay_dirs(opts: &str) -> Vec<(OverlayOption, Field)> {
+    let mut out = Vec::new();
+    for opt in opts.split(',') {
+        let Some((key, value)) = opt.split_once('=') else {
+            continue;
+        };
+        match key {
+            "upperdir" => out.push((OverlayOption::Upperdir, decode_octal(value))),
+            "workdir" => out.push((OverlayOption::Workdir, decode_octal(value))),
+            "lowerdir" => out.extend(
+                lower_layers(value)
+                    .into_iter()
+                    .map(|f| (OverlayOption::Lowerdir, f)),
+            ),
+            "lowerdir+" => out.push((OverlayOption::Lowerdir, decode_octal(value))),
+            "datadir+" => out.push((OverlayOption::Datadir, decode_octal(value))),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// `lowerdir=`'s layers, separated by `:` (`::` before data-only layers).
+/// A kernel that escapes a `:` inside a layer writes `\072`, which this raw
+/// split never cuts; one that prints the string the overlay was mounted with
+/// shows overlay's own escape `\:` as `\134:`, and such a layer is joined
+/// back together here.
+fn lower_layers(value: &str) -> Vec<Field> {
+    let mut out: Vec<Field> = Vec::new();
+    let mut escaped = false;
+    for seg in value.split(':') {
+        let f = decode_octal(seg);
+        let last = match out.last_mut() {
+            Some(last) if escaped => {
+                last.text.push(':');
+                last.text.push_str(&f.text);
+                last.exact &= f.exact;
+                last
+            }
+            _ if seg.is_empty() => continue,
+            _ => {
+                out.push(f);
+                let Some(last) = out.last_mut() else {
+                    continue;
+                };
+                last
+            }
+        };
+        escaped = last.text.ends_with('\\');
+        if escaped {
+            last.text.pop();
+        }
+    }
+    // A trailing `\` escapes nothing: it is the layer's own.
+    if escaped && let Some(last) = out.last_mut() {
+        last.text.push('\\');
+    }
+    out
 }
 
 /// Parse a whole table. An empty row is skipped; any other row that does
@@ -211,7 +291,10 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<MountEntry>, OutputError> {
         .collect()
 }
 
-fn path_at_or_below(path: &str, dir: &str) -> bool {
+/// `path` is `dir` or beneath it, component-wise: `/pool/app-2` is not
+/// beneath `/pool/app`. Both are plain absolute paths as the kernel prints
+/// a mount point (no `//`, no trailing `/`, no `.` or `..`).
+pub fn path_at_or_below(path: &str, dir: &str) -> bool {
     dir == "/"
         || path
             .strip_prefix(dir)
@@ -352,6 +435,82 @@ mod tests {
                 minor: 3
             }
         );
+    }
+
+    fn dirs(e: &MountEntry) -> Vec<(OverlayOption, &str)> {
+        e.overlay
+            .iter()
+            .map(|(o, f)| (*o, f.text.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn overlay_super_options_name_its_directories() {
+        use OverlayOption::{Datadir, Lowerdir, Upperdir, Workdir};
+        // A path with a space, a comma and an `=` (each escaped), and a
+        // lowerdir list with a data-only layer after `::`.
+        let e = parse_line(
+            "90 22 0:91 / /srv/merged rw,relatime shared:5 - overlay overlay \
+             rw,lowerdir=/l/a:/l/b\\072c::/l/data,upperdir=/pool/app/my\\040up\\054x\\075y,\
+             workdir=/pool/app/work,uuid=on",
+        )
+        .unwrap();
+        assert_eq!(
+            dirs(&e),
+            [
+                (Lowerdir, "/l/a"),
+                (Lowerdir, "/l/b:c"),
+                (Lowerdir, "/l/data"),
+                (Upperdir, "/pool/app/my up,x=y"),
+                (Workdir, "/pool/app/work"),
+            ]
+        );
+        // Overlay's own `\:` escape, as a kernel printing the mount string
+        // shows it (`\134:`); the `+` forms; a trailing backslash kept.
+        let e = parse_line(
+            "1 0 0:2 / /m rw - overlay none rw,lowerdir=/a\\134:b:/c\\134,lowerdir+=/d,datadir+=/e",
+        )
+        .unwrap();
+        assert_eq!(
+            dirs(&e),
+            [
+                (Lowerdir, "/a:b"),
+                (Lowerdir, "/c\\"),
+                (Lowerdir, "/d"),
+                (Datadir, "/e")
+            ]
+        );
+        // No super options at all, and options with no directory.
+        assert!(
+            parse_line("1 0 0:2 / /m rw - overlay none")
+                .unwrap()
+                .overlay
+                .is_empty()
+        );
+        assert!(
+            parse_line("1 0 0:2 / /m rw - overlay none rw,xino=off")
+                .unwrap()
+                .overlay
+                .is_empty()
+        );
+        // Another filesystem's options are not read as an overlay's.
+        assert!(
+            parse_line("1 0 0:2 / /m rw - tmpfs none rw,upperdir=/x")
+                .unwrap()
+                .overlay
+                .is_empty()
+        );
+        // The CRLF rule holds for the last field: the `\r` is not data.
+        let t = parse(b"1 0 0:2 / /m rw - overlay none rw,upperdir=/u\r\n").unwrap();
+        assert_eq!(dirs(&t[0]), [(Upperdir, "/u")]);
+    }
+
+    #[test]
+    fn path_containment_is_component_wise() {
+        assert!(path_at_or_below("/pool/app", "/pool/app"));
+        assert!(path_at_or_below("/pool/app/up", "/pool/app"));
+        assert!(!path_at_or_below("/pool/app-2/up", "/pool/app"));
+        assert!(path_at_or_below("/anything", "/"));
     }
 
     #[test]

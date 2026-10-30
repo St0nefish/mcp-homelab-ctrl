@@ -185,10 +185,10 @@ Every operation falls in one class. The class is a property of the verb:
 
 | Class | Meaning | Operations |
 |---|---|---|
-| Read-only | Changes nothing | `meta.*`, `helper.update_status`, `lock.status`, `path.*`, `dir.list`, `file.read`, `secret.env_keys`, `zfs.{pools,list,snapshots,holds,get,resolve_path,destroy_keys}`, `btrfs.{filesystems,usage,subvolumes,subvolume_show}`, `proc.*`, `nfsd.clients`, `docker.{ps,container_inspect,container_detail,image_inspect,logs,image_ls,df}`, `compose.{discover,locate,config,ps}` |
+| Read-only | Changes nothing | `meta.*`, `helper.update_status`, `lock.status`, `path.*`, `dir.list`, `file.read`, `secret.env_keys`, `zfs.{pools,list,snapshots,holds,diff,get,resolve_path,destroy_keys}`, `btrfs.{filesystems,usage,subvolumes,subvolume_show}`, `proc.*`, `nfsd.clients`, `docker.{ps,container_inspect,container_detail,image_inspect,logs,image_ls,df}`, `compose.{discover,locate,config,ps}` |
 | Reversible | A pre-operation snapshot can undo it (§5) | `file.write`, `file.attrs`, `file.remove`, `file.rename`, `dir.create`, `dir.remove`, `secret.set`, `secret.env_set` (the file tools take the snapshot) |
-| Recoverable by hand | Changes configuration or running state; not snapshotted | `zfs.create`, `zfs.set`, `zfs.inherit`, `zfs.share`, `zfs.snapshot`, `compose.run` (all verbs), `policy.sync`, `helper.update` (Debian: the previous binary is kept as `<binary>.prev` and the new one is synced to disk and renamed over the old atomically; the downloaded file is signature-verified before it runs. NixOS: starts `nixos-upgrade.service`, whose previous system generation stays bootable) |
-| Irreversible | Nothing undoes it | `zfs.destroy`, `zfs.rollback`, `zfs.destroy_snapshot`, `zfs.release`, `zfs.unshare`, `zfs.unmount`, `nfsd.unlock_filesystem`, `docker.image_prune`, `docker.exec` (the command's effects in the container are unknown to the server); `compose.run` `down`/`rm`/`rmi` remove containers or images |
+| Recoverable by hand | Changes configuration or running state; not snapshotted | `zfs.create`, `zfs.set`, `zfs.inherit`, `zfs.share`, `zfs.snapshot` (with or without a hold on the new snapshot), `zfs.hold` (`zfs.release_hold` removes it), `compose.run` (all verbs), `policy.sync`, `helper.update` (Debian: the previous binary is kept as `<binary>.prev` and the new one is synced to disk and renamed over the old atomically; the downloaded file is signature-verified before it runs. NixOS: starts `nixos-upgrade.service`, whose previous system generation stays bootable) |
+| Irreversible | Nothing undoes it | `zfs.destroy`, `zfs.rollback`, `zfs.destroy_snapshot`, `zfs.release`, `zfs.release_hold` (the tag can be placed again, but an unheld snapshot is open to `fs-dredge` and to a destroy as soon as the hold is gone), `zfs.unshare`, `zfs.unmount`, `nfsd.unlock_filesystem`, `docker.image_prune`, `docker.exec` (the command's effects in the container are unknown to the server); `compose.run` `down`/`rm`/`rmi` remove containers or images |
 
 `btrfs.snapshot` takes a read-only snapshot and is recoverable by hand.
 Classify by whether an action can be undone, not by whether it deletes bytes:
@@ -198,6 +198,10 @@ irreversible.
 `zfs.unshare`, `zfs.unmount`, `zfs.release` and `nfsd.unlock_filesystem` are
 session-only: they run only inside a `lock.session` that holds the destroy
 hierarchy (§9.4), so they are reachable only as steps of the dataset destroy.
+`zfs.release_hold` releases one hold outside a session, under EX on the
+snapshot's dataset; the dataset policy must allow a destroy there, and the
+tool that reaches it (`homelab_snapshot_destroy` with `release_hold`) carries
+the destroy's approval flag.
 The helper serves no op that expires an NFS client.
 
 `policy.sync` is the one op in which the helper runs `git`: a fixed argv (`fetch`, `rev-parse
@@ -286,7 +290,7 @@ means the tool opens a `lock.session` and holds it across the operations listed.
 | `homelab_inspect` | `docker.ps` (resolution), `docker.container_detail`, `meta.policy_get` (the env's redaction rule, only when a value is shown whole) | read |
 | `homelab_dataset_list` | `zfs.pools`, `zfs.list`, `btrfs.*` reads, `meta.policy_get` | read |
 | `homelab_file_read` | `path.resolve`, `file.read`; a directory listing `dir.list` | read |
-| `homelab_file_edit`, `homelab_file_write` | read: `path.resolve`, `file.read`; for a compose file `compose.locate`, `compose.config{candidate}`. Write, in a session on the project: `zfs.resolve_path`, `zfs.snapshot` (or `btrfs.subvolume_show`, `btrfs.snapshot`), `zfs.get dredge:ttl`, `compose.config{candidate}` again, `file.write`, `file.attrs` for differing attributes | reversible |
+| `homelab_file_edit`, `homelab_file_write` | read: `path.resolve`, `file.read`; for a compose file `compose.locate`, `compose.config{candidate}`. Write, in a session on the project: `zfs.resolve_path`, `zfs.snapshot` (or `btrfs.subvolume_show`, `btrfs.snapshot`), `compose.config{candidate}` again, `file.write`, `file.attrs` for differing attributes | reversible |
 | `homelab_file_attrs` | session: snapshot as above, `file.attrs` | reversible |
 | `homelab_file_write` with `kind: dir` | session: snapshot, `dir.create` (one level; `parents` is never sent) | reversible |
 | `homelab_file_remove` | session: snapshot, `file.remove`; with `kind: dir`, `dir.remove` (empty directories only) | reversible; approval |
@@ -296,11 +300,12 @@ means the tool opens a `lock.session` and holds it across the operations listed.
 | `homelab_dataset_create` | `zfs.create` | recoverable by hand |
 | `homelab_dataset_set` | `zfs.set`, or `zfs.inherit` with `inherit: true` | recoverable by hand; approval |
 | `homelab_dataset_share` | `zfs.share` | recoverable by hand |
-| `homelab_snapshot_create` | `zfs.snapshot` (a `pre-` snapshot of one dataset; a pool root is refused by the tool) | recoverable by hand |
+| `homelab_snapshot_create` | `zfs.snapshot` (a `pre-` snapshot of one dataset, with `hold` also `zfs hold` of it; a pool root is refused by the tool); with `snapshot`: `zfs.snapshots`, `zfs.hold` | recoverable by hand |
 | `homelab_dataset_rollback` | session: `zfs.snapshots`, `zfs.rollback` | irreversible; approval |
-| `homelab_snapshot_destroy` | `zfs.snapshots`, `zfs.holds`, `zfs.destroy_snapshot` | irreversible; approval |
+| `homelab_snapshot_destroy` | `zfs.snapshots`, `zfs.holds`, `zfs.destroy_snapshot`; with `release_hold`: `zfs.snapshots`, `zfs.release_hold` (which reads `zfs.holds` itself) | irreversible; approval |
 | `homelab_dataset_destroy_preflight` | `zfs.list`, `zfs.snapshots`, `zfs.holds`, `zfs.destroy{dry_run}`, `proc.mounts`, `nfsd.clients`, `proc.mount_holders`, `meta.policy_get` | read |
 | `homelab_snapshot_list` | `zfs.list` (with `recursive`), `zfs.snapshots`, `zfs.holds` | read |
+| `homelab_dataset_diff` | `zfs.snapshots`, `zfs.diff` (two listed snapshots of one dataset; never the live filesystem) | read |
 | `homelab_dataset_destroy` | session on `zfs.destroy_keys`; the preflight again; `zfs.unshare`, `nfsd.unlock_filesystem`, `nfsd.clients`, `zfs.unmount`, `zfs.release`, `zfs.destroy`, `zfs.list{names}` | irreversible; approval |
 | `homelab_compose` | `compose.discover`, `compose.run` (`up`, `rebuild`, `start`, `stop`, `restart`, `pull`) | recoverable by hand |
 | `homelab_compose_remove` | `compose.discover`, `compose.run` (`down`, `rm`, `rmi`) | irreversible (`rmi` removes images; they return by pull or rebuild); approval |
@@ -456,9 +461,24 @@ caller. No type-level `RecoveryProof` exists; the guarantee is the function's
 contract and its tests.
 
 **Recovery is bounded by the snapshot TTL.** `fs-dredge` (a separate project)
-reaps `pre-`-prefixed snapshots on datasets carrying `dredge:ttl`. Beyond that
-window the operation is no longer reversible. `zfs hold` pins a snapshot against
-expiry; no operation places a hold. The `dredge:` property namespace is
+reaps `pre-`-prefixed snapshots whose `dredge:ttl` has passed. Before each ZFS
+pre-op snapshot the helper reads the dataset's `dredge:ttl` (`zfs get`). When
+the dataset sets or inherits one, that is the operator's override: the snapshot
+is created without a stamp and inherits it. When it has none, the helper stamps
+the snapshot with its own (`zfs snapshot -o dredge:ttl=<ttl>`): the node
+policy's `snapshots.pre_ttl`, or `14d` when the policy sets none. A failed read
+stamps too, so the snapshot never goes without an expiry and the read never
+fails it. No request parameter chooses the TTL, and no dataset property is
+needed for a `pre-` snapshot to expire. The stamp takes effect only if
+`fs-dredge` reads the per-snapshot property rather than only the dataset's:
+that is `fs-dredge`'s contract, not verified here (its local checkout reads
+only the dataset-level `dredge:ttl`). The TTL grammar is `fs-dredge`'s. Beyond
+that window the operation is no longer reversible. A user hold pins a snapshot
+against expiry and against every destroy: `homelab_snapshot_create` places one
+(`hold`, on a new snapshot or a named existing one; `zfs.snapshot` with `hold`,
+`zfs.hold`), and `homelab_snapshot_destroy` with `release_hold` removes one
+(`zfs.release_hold`); a held snapshot is never reaped, whatever its TTL, until
+the hold is released. The `dredge:` property namespace is
 reserved: `zfs.set`, `zfs.inherit` and `zfs.create` refuse it, so a tool call
 cannot shorten a TTL.
 
@@ -480,7 +500,7 @@ list:
 | `homelab_secret_set` | writes a secret |
 | `homelab_dataset_destroy` | irreversible |
 | `homelab_dataset_rollback` | irreversible |
-| `homelab_snapshot_destroy` | irreversible |
+| `homelab_snapshot_destroy` | irreversible; with `release_hold`, removes a snapshot's protection against destroy and expiry |
 | `homelab_docker_image_prune` | irreversible |
 | `homelab_helper_update` | replaces the root helper's own binary on a node |
 | `homelab_file_remove` | removes a file or a directory |
@@ -1005,7 +1025,8 @@ found by device, not by mountpoint prefix. btrfs uses `btrfs subvolume show`.
   disabled for their performance cost. Per-subvolume `used`/`avail` are not
   offered. **Qgroups are never auto-enabled.**
 - btrfs has no user properties, no holds, no dry-run destroy and no exposed
-  delete. `dredge:ttl` and hold-based pinning are ZFS-only. No operation
+  delete. `dredge:ttl` and hold-based pinning are ZFS-only: a btrfs pre-op
+  snapshot carries no TTL stamp. No operation
   deletes a btrfs subvolume or snapshot.
 - Snapshot identity differs structurally: ZFS `dataset@name` versus a btrfs
   path under `.snapshots/`. On the helper's wire a ZFS snapshot is a
@@ -1051,16 +1072,20 @@ set the backends themselves permit: the dataset-component characters
 `/`, and `.` and `..` refused as whole names. A name hlctrl refuses but the
 backend produced would make an enumeration of its owner hard-fail.
 
-**A dataset missing `dredge:ttl` is a warning, not a reason to fail the
-snapshot.** Dredge skips such a dataset rather than reaping it, so a `pre-`
-snapshot there accumulates as debris — recoverable, unlike a rollback point the
-tool refused to create. The advisory check is `zfs.get dredge:ttl`.
+**Every ZFS `pre-` snapshot has a `dredge:ttl`.** One whose dataset sets or
+inherits the property inherits it; any other is stamped at creation from the
+node policy (`snapshots.pre_ttl`, default `14d`), so no `pre-` snapshot depends
+on its dataset having the property set. The helper does both; the controller
+neither reads nor sets `dredge:ttl`. The stamp expires a snapshot only if
+`fs-dredge` reads the per-snapshot property (its contract, not verified here).
 
 **No operation emits `zfs snapshot -r`.** Recursive snapshots near a pool root
 fan out across every descendant dataset. The prohibition is enforced by the
 absence of a recursive code path and by a source test on the argv builders.
 `homelab_snapshot_create` additionally refuses a pool root, so a caller-chosen
-snapshot is never taken at the top of a pool.
+snapshot is never taken at the top of a pool. Likewise no operation emits
+`zfs hold -r` or `zfs release -r`: `zfs.hold`, `zfs.release_hold` and
+`zfs.release` each act on one snapshot and one tag.
 
 ### 9.4 Dataset destroy
 
@@ -1092,15 +1117,20 @@ not a blocker, because the destroy releases it (step 3).
 | `host_mount` | A ZFS mount of the hierarchy that unmounting the dataset would not remove: a bind mount, or a snapshot mounted by hand. | nothing |
 | `container_holder` | A running container holds the dataset. | not remediable by the tool |
 | `namespace_holder` | A process or non-container mount namespace holds the dataset. | nothing |
+| `overlay_mount` | An overlay mount (in the host namespace or another) has its `upperdir`, `workdir` or a lower layer on the hierarchy; overlayfs keeps its own reference, so the dataset stays busy after its own mounts are gone. Names the containers that have the overlay mounted. | nothing (stop them, unmount the overlay) |
 | `holder_scan_truncated` | The holder scan stopped at its pid limit, so a holder may be missing. | nothing |
 | `mount_covered` | A filesystem NFS clients hold state on has another mount stacked over every one of its mounts, so the unlock the destroy uses would act on the covering mount. | nothing (unmount what covers it) |
 | `dry_run_failed` | `zfs destroy -r -nv` failed. | nothing |
 
 The NFS and holder reads cover only what they can see: open file descriptors are
 not inspected, and neither is a mount namespace with no process in it (one kept
-alive by an nsfs bind mount). A dataset mount held only by such a namespace is
-the one case where the host's unmount and the re-check pass and `zfs destroy -r`
-still fails busy after snapshots are gone. `proc.mount_holders` reports
+alive by an nsfs bind mount). Overlays are placed by the paths their mount
+options show, against where the hierarchy is mounted and where its `mountpoint`
+properties put it; an overlay reaching the dataset by another path (a symlink, a
+mount the helper does not attribute to the dataset) is not seen. A dataset held
+only by such a namespace or such an overlay is the case where the host's
+unmount and the re-check pass and `zfs destroy -r` still fails busy after
+snapshots are gone; the failure's message names those suspects. `proc.mount_holders` reports
 `truncated: true` when it stops at its pid limit, and a truncated answer stops
 the destroy.
 
@@ -1228,14 +1258,14 @@ unless marked unverified.
 | By-reference secret write | Done. `homelab_secret_set` resolves `op://` with the `op` CLI under its own service-account token; plaintext only in a zeroizing buffer and the helper's stdin stream. |
 | Bind policy | Done. `compose::bind::check` with pre-check, profiles, grants, the `contains_secrets` and `docker_state` exceptions, node-level bind classes (`gpu`, `host-metrics`, `host-logs`) and vetted docker-socket proxies (`write_proxies` opt-in for the write tier); `hlctrl policy audit` drafts a `bind` from the verdicts, node-level settings first, and reports the exception counts. |
 | Locks | Done. Helper `flock` keys, global order, `lock.session`, implied keys, destroy set, `lock.status`; the controller holds no lock of its own. |
-| Pre-operation snapshots | Done for the file tools and `homelab_secret_set` (`files::snapshot::capture_pre_write`): fail-closed, `Ok(None)` only when there is nothing to snapshot. Not taken for dataset operations, `homelab_compose` or `homelab_compose_remove`. No `RecoveryProof` type exists. `fs-dredge` lives in a separate repo. |
+| Pre-operation snapshots | Done for the file tools and `homelab_secret_set` (`files::snapshot::capture_pre_write`): fail-closed, `Ok(None)` only when there is nothing to snapshot. Not taken for dataset operations, `homelab_compose` or `homelab_compose_remove`. No `RecoveryProof` type exists. Each ZFS `pre-` snapshot inherits the `dredge:ttl` its dataset sets or inherits, and is otherwise created with its own (`snapshots.pre_ttl`, default `14d`; btrfs snapshots carry none). `fs-dredge` lives in a separate repo; whether it reads the per-snapshot property is not verified here. |
 | Operation catalogue | Helper side: done, a closed enum with typed params and results. Tools are hand-written over the catalogue (§4.4); there is no generated surface and no `OpClass`/`DataFlow` type: the classes in §4.1 are documentation. `homelab_compose` resolves `service` through discovery and takes `operation` as an enum. |
 | Attribute validation | Done. Owner, group and mode are validated types (`Account`, `ModeBits`); setuid is refused on every kind, setgid and sticky on non-directories; numeric ids and names are accepted. |
 | Approval | Client-enforced only: thirteen tools carry `requiresUserInteraction` by default (§6), pinned by a test; a grant's `approval` map overrides it per tool in the list served to that grant (`advertise_approval`, tested through the MCP service). The server holds no approval credential. `require_reason` is server-enforced (`policy.rs`). `PlanHash` binding and atomic consumption are not implemented. |
-| Dataset destroy | Done for ZFS: preflight (eleven blocker kinds), re-verification under a destroy-set lock session, `-R` never emitted, no pre-operation snapshot. Helper behaviour covered by the VM suite (`integration/`); **unverified against live nodes**: NFS state keeps a superblock busy for `zfs unmount`; what `unlock_filesystem` releases on other kernels; `mount_covered` false-positive behaviour on a real host mount table; that OpenZFS's "not currently mounted" stderr wording is the line the tolerance matches. |
-| Node-helper mutations | Done. `homelab_file_remove` (files and directories), `homelab_file_write` with `kind: dir`, `homelab_file_rename`, `homelab_dataset_create`, `_set` (set and inherit), `_share`, `_rollback`, `homelab_snapshot_create`, `homelab_snapshot_destroy`, `homelab_docker_image_prune`, `homelab_docker_exec` (argv in a running container resolved through exact-name discovery; helper-side timeout and output cap; output scrubbed of known secret values (the project's `secrets/` files and controller-named env values), best-effort; no argv allowlist; unflagged for approval; changelog names the program only; grantable on container and project rules only; no `PlanHash` binding, `docs/decisions/docker-exec-without-plan-binding.md`, proposed), plus read-only `homelab_snapshot_list`, `homelab_docker_usage`, `homelab_lock_status`. Dataset properties are limited to the helper's settable set (`sharenfs` included, with a closed option grammar; grants cannot set it); `dredge:` is reserved. |
+| Dataset destroy | Done for ZFS: preflight (twelve blocker kinds), re-verification under a destroy-set lock session, `-R` never emitted, no pre-operation snapshot. Helper behaviour covered by the VM suite (`integration/`); **unverified against live nodes**: NFS state keeps a superblock busy for `zfs unmount`; what `unlock_filesystem` releases on other kernels; `mount_covered` false-positive behaviour on a real host mount table; overlay detection against a real overlay's mountinfo options (fixtures only); that OpenZFS's "not currently mounted" stderr wording is the line the tolerance matches. |
+| Node-helper mutations | Done. `homelab_file_remove` (files and directories), `homelab_file_write` with `kind: dir`, `homelab_file_rename`, `homelab_dataset_create`, `_set` (set and inherit), `_share`, `_rollback`, `homelab_snapshot_create`, `homelab_snapshot_destroy`, `homelab_docker_image_prune`, `homelab_docker_exec` (argv in a running container resolved through exact-name discovery; helper-side timeout and output cap; output scrubbed of known secret values (the project's `secrets/` files and controller-named env values), best-effort; no argv allowlist; unflagged for approval; changelog names the program only; grantable on container and project rules only; no `PlanHash` binding, `docs/decisions/docker-exec-without-plan-binding.md`, proposed), plus read-only `homelab_snapshot_list`, `homelab_dataset_diff` (`zfs.diff` between two snapshots of one dataset, never against the live filesystem; changed paths the path policy does not show are counted, not named; bounded by `limit`, with the child stopped and `truncated` set past it; helper behaviour covered by unit tests with a fake `zfs`, no VM test runs `zfs diff` against real ZFS), `homelab_docker_usage`, `homelab_lock_status`. Dataset properties are limited to the helper's settable set (`sharenfs` included, with a closed option grammar; grants cannot set it); `dredge:` is reserved. |
 | Container inspect | Done. `homelab_inspect` and `hlctrl inspect` (`hlctrl_core::inspect`) over the helper op `docker.container_detail`, which resolves the container through `docker ps -a` and returns a bounded subset of `docker inspect` (state, health, env, mounts, networks, compose labels, restart policy). The helper withholds (empty value, `withheld: true`) every env value whose name a regular `*.env` file directly inside the `secrets` directory (any letter case) of the container's compose project assigns; keys of other files under `secrets/` are not withheld by name and rely on the controller's masking (§7.3); when it cannot establish those names (no compose project label, the project does not resolve, a secrets directory or file cannot be read or parsed) it withholds every env value and still answers. The other values reach the controller unmasked, and it masks them with `files::redact::mask_env` under the node policy's `fs.redact` rule for `<working_dir>/.env` from the container's compose labels (the built-in tests when none matches or the labels are absent); a value the helper cut is masked whole. That masking is a name and value-shape heuristic. Health-probe `output` is returned unmasked, like logs. Op key `container.inspect`, grantable on `container` and `project` rules. Covered by unit tests against a canned helper; no VM test runs `docker.container_detail` against a real docker. |
-| Hold-based pinning | Partial. `zfs.holds` is read (by `homelab_snapshot_list` too) and `zfs.release` is issued by the dataset destroy for a hold the caller named. Nothing places a hold. |
+| Hold-based pinning | Done for explicit holds. `zfs.holds` is read (by `homelab_snapshot_list` too); `homelab_snapshot_create` / `hlctrl snapshot-create` place a hold on a new snapshot in the same helper call (`zfs.snapshot` with `hold`) or on an existing one (`zfs.hold`, op `snapshot.hold`); `homelab_snapshot_destroy` / `hlctrl snapshot-destroy` with `release_hold` release one (`zfs.release_hold`, op `snapshot.release`, approval-flagged); `zfs.release` is issued by the dataset destroy for a hold the caller named. No hold expires on its own, and the pre-operation snapshots of the file tools are not held. Helper behaviour covered by unit tests with a fake `zfs`; no VM test runs `zfs hold` against real ZFS. |
 | Grant principals | Done (enforcement and administration). `/mcp/grant` admits only active grant tokens. `tools/list` and `tools/call` (hand-written `ServerHandler` for `HomelabServer`) hide and refuse the tools a grant has no operation for. Every tool (`crates/hlctrl-mcp/src/authz.rs`) checks the names a grant's call gives against the spec before any node is asked, asks only the nodes the grant has a rule for the op on, then authorizes its RESOLVED target (`hlctrl_core::op_target::OpTarget`) through `HomelabServer::authorize`, which returns the `Authorized<T>` witness every grantable action requires; a refusal, and any failure before authorization that would reveal existence (`HomelabServer::conceal`), is the uniform `HlError::ForbiddenByGrant` carrying only the op, the real reason and target going to the audit row. A table-driven test calls every grantable tool of `ops::TOOL_OPS` as a deny-all grant and checks the uniform refusal and that the helper is asked nothing; a source test checks `main.rs` reaches no node action except through `authz.rs`. Grant names resolve exactly (`discovery::NameMatch::Exact`), and an action tool authorizes every match of the name, never a filtered subset (`HomelabServer::require_in_scope`; an ambiguity then reaches the grant with the operator's in-scope candidates; `homelab_docker_exec` alone authorizes the container the name resolves to, or every candidate of an ambiguity, `HomelabServer::exec_target`); list tools filter per item through a `ListGate` that audits the shown and filtered counts. A `project` rule covers the project's containers, services and paths; a `container` rule only that container. `homelab_compose`'s lifecycle ops may be granted on `container` rules (`ops::container_scopable`): such a call must name `services`, and every container of them, and for `up`/`start`/`rebuild` of their transitive dependencies from the project's single compose file (`compose_read::ServiceGraph`; `include`, `extends` or several compose files refuse), must be covered (`HomelabServer::compose_target`); the run names exactly the authorized services, and the audit row lists the services, dependencies and containers. `compose.down`, `compose.rm` and `compose.rmi` on a `container` rule are refused as granting nothing. `docker.exec` is grantable on `container` and `project` rules only; a grant's `approval` map is advertised metadata only, so nothing gates a grant's exec call beyond its rules, `require_reason` and the helper's controls (§6, #171). A spec being created or replaced whose rule lists an op no tool performs, one its target kind can never cover, or `docker.exec` on a `node` rule is refused (`InvalidGrant::UnknownOp`, `OpTargetMismatch`, `NodeRuleRefused`); a stored grant with `docker.exec` on a `node` rule still loads (`GrantSpec::from_stored`), and that rule authorizes no exec call and does not show the tool (`GrantSpec::rules_for`). A grant's `homelab_dataset_create` may name a mountpoint only under a `path` rule and, like `homelab_dataset_set`, set only the grant-settable properties. Dataset and snapshot tools resolve the dataset against the node's own listing (`fs::resolve::lookup_dataset`) before authorizing it, so a `dataset` rule (component-wise prefix, descendants included) scopes every dataset op, destroy included; `homelab_dataset_list` filters per dataset and shows a dataset-rule-only grant no pool aggregates or hidden counts. `homelab_grant_list` names corrupt stored grants (`corrupt`) beside the valid ones. `homelab_grant_create`, `_list`, `_show`, `_revoke`, `_extend`, `_update` (`crates/hlctrl-mcp/src/admin.rs`) are served only to an operator with OAuth scope `hlctrl:grants`; create checks every node, project, container and dataset of the spec exists and returns the token once; update replaces an active grant's whole spec after the same checks, compare-and-swap on the stored spec's SHA-256 in one conditional `UPDATE`, audited with the spec before and after. A grant has an expiry (`ttl_minutes`, at most 7 days, extendable) or none (`no_expiry`, lasting until revoked; extend refuses it with `no_expiry`). Covered by unit tests and the in-process MCP service; no VM test exercises a grant against a real node. |
 | Sandbox-sidecar contract | Done on the controller side; **unverified against a real sidecar** (agent-sandbox's `devbox-proxy` has no liveness or log client yet). `GET /mcp/grant/sandbox-agent/liveness` (`crates/hlctrl-mcp/src/liveness.rs`) answers `{live, expires_at}` for an active, revoked or expired grant (`reason` when not live), 401 for no, two different, malformed or unknown grant tokens, 503 on a store failure, `Cache-Control: no-store`, not audited; mounted beside the grant route's 401-on-inactive middleware. `POST /mcp/grant/sandbox-agent/log` ingests the forge log (Audit log, below). `homelab_report_status` (`crates/hlctrl-mcp/src/grant_report.rs`): grant principals only (`ToolOps::grant_only`), op `report.status` on the global target, always the caller's own grant; at most 200 reports kept per grant; shown by `homelab_grant_list` (latest) and `_show` (last 20). Covered by unit tests and the in-process MCP service. |
 | Tool-list change notifications | Done; **unverified against a real MCP client** (Claude Code's handling of `notifications/tools/list_changed` has not been observed). `get_info` advertises `tools.listChanged`. A grant principal's `tools/list` and `tools/call` record its MCP session (`Mcp-Session-Id`) and peer under the grant (`crates/hlctrl-mcp/src/sessions.rs`, `GrantSessions`): at most 16 per grant (the oldest dropped), peers whose transport closed swept on every record; operator sessions never recorded. `homelab_grant_update` and `_revoke` notify that grant's sessions only after their write commits, each send bounded by a 2-second timeout, failures dropped; revoke then forgets the grant's sessions. The lock is never held across a send. Enforcement does not depend on it. Covered through the in-process stateful MCP service (notification seen by the updated grant's session and by no other grant's or operator's, a closed session pruned, the bound, revoke then 401). |

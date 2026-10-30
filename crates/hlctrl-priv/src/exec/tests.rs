@@ -84,6 +84,84 @@ fn a_signal_is_reported_as_one() {
     assert!(h.data.get("exit_code").is_none());
 }
 
+#[test]
+fn capture_lines_hands_each_line_over_and_keeps_the_last_unterminated_one() {
+    let p = sh_programs();
+    let mut seen: Vec<Vec<u8>> = Vec::new();
+    let run = sh(&p, r"printf 'a \r\nb\r\r\n\nc'")
+        .capture_lines(&quick(), &mut |l| {
+            seen.push(l.to_vec());
+            LineFlow::More
+        })
+        .unwrap();
+    // One line ending stripped per line, nothing else.
+    assert_eq!(
+        seen,
+        [b"a ".to_vec(), b"b\r".to_vec(), Vec::new(), b"c".to_vec()]
+    );
+    assert!(!run.stopped());
+    assert!(run.success().is_ok());
+
+    let failed = sh(&p, "printf 'x\\n'; printf boom >&2; exit 3")
+        .capture_lines(&quick(), &mut |_| LineFlow::More)
+        .unwrap();
+    assert_eq!(failed.stderr().text, "boom");
+    let h = HelperError::from(failed.success().unwrap_err());
+    assert_eq!(h.kind, ErrorKind::CommandFailed);
+}
+
+#[test]
+fn capture_lines_stops_and_reaps_the_child_when_the_consumer_has_enough() {
+    let p = sh_programs();
+    let mut n = 0;
+    let started = Instant::now();
+    // Endless output: only the consumer's stop ends it.
+    let run = sh(&p, "while :; do echo row; done")
+        .capture_lines(&quick(), &mut |l| {
+            assert_eq!(l, b"row");
+            n += 1;
+            if n == 5 {
+                LineFlow::Enough
+            } else {
+                LineFlow::More
+            }
+        })
+        .unwrap();
+    assert_eq!(n, 5);
+    assert!(run.stopped());
+    assert!(!run.status().success());
+    assert!(run.success().is_ok(), "a stop is not a failure");
+    assert!(started.elapsed() < Duration::from_secs(10));
+}
+
+#[test]
+fn capture_lines_bounds_one_line_not_the_whole_output() {
+    let p = sh_programs();
+    let limits = CaptureLimits {
+        stdout_max: 64,
+        ..quick()
+    };
+    // Many short lines, far past the cap in total: fine.
+    let mut n = 0;
+    sh(
+        &p,
+        "i=0; while [ $i -lt 100 ]; do echo 0123456789; i=$((i+1)); done",
+    )
+    .capture_lines(&limits, &mut |_| {
+        n += 1;
+        LineFlow::More
+    })
+    .unwrap()
+    .success()
+    .unwrap();
+    assert_eq!(n, 100);
+    // One line past it: limit_exceeded.
+    let e = sh(&p, "head -c 200 /dev/zero | tr '\\0' x")
+        .capture_lines(&limits, &mut |_| LineFlow::More)
+        .unwrap_err();
+    assert_eq!(HelperError::from(e).kind, ErrorKind::LimitExceeded);
+}
+
 /// The child's initial environment (its `/proc/<pid>/environ`), not the
 /// shell's variables.
 #[test]

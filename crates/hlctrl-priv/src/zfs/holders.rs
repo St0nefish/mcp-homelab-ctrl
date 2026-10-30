@@ -1,6 +1,8 @@
-//! `proc.mount_holders` (§11.8): which processes keep a dataset busy, found
-//! by a native, bounded `/proc` walk. The result names pids, `comm`s and
-//! mount-namespace ids, never a path.
+//! `proc.mount_holders` (§11.8): which processes and overlay mounts keep a
+//! dataset busy, found by a native, bounded `/proc` walk. A process holder
+//! names its pid, `comm` and mount-namespace id, never a path; an overlay
+//! holder names its mount point and the directories it keeps on the
+//! dataset.
 //!
 //! For dataset `D`, a mount "of `D`" is a ZFS mount of `D`, a descendant, or
 //! a snapshot of either. Per pid (at most [`MAX_PIDS`], in pid order):
@@ -19,6 +21,36 @@
 //! the namespace is a running container's (its init pid's namespace),
 //! `open_proc` when a `cwd`/`root`/`exe` reference exists, `ns_only`
 //! otherwise.
+//!
+//! # Overlays
+//!
+//! An overlay mount whose `upperdir`, `workdir` or a lower or data layer
+//! lies on the dataset keeps the dataset's filesystem busy: overlayfs takes
+//! its own private reference to each layer when it is mounted, so the
+//! dataset's mounts can all be unmounted and `zfs destroy` still fails busy.
+//! Nothing ties such a mount to the dataset but those paths, so they are
+//! matched by path, component-wise (`/pool/app-2` is not within
+//! `/pool/app`), against the dataset's **anchors**:
+//!
+//! - the mount point of every mount of `D` in the host's table;
+//! - the `mountpoint` property of every dataset of the tree that would be
+//!   mounted there (`anchors`, from the caller): it holds after an unmount,
+//!   when the mount table no longer names the dataset, and an overlay keeps
+//!   the path it was given;
+//! - for an overlay in another namespace's table, also that table's own
+//!   mounts of `D`.
+//!
+//! The overlay's paths are the strings it was mounted with, in the view of
+//! whoever mounted it; they are not translated between namespaces, only
+//! checked against both views. A directory that is not a plain absolute
+//! path (relative, with `.`/`..` or `//`, or not UTF-8) cannot be placed,
+//! so it counts as on the dataset: that fails closed.
+//!
+//! One overlay filesystem (device) is reported once, from the host's table
+//! when it is there. Its `containers` are the running containers whose
+//! namespace's table has a mount of that device — a bind of the overlay, or
+//! of a directory in it, into the container — or whose namespace it was
+//! found in.
 //!
 //! # Containers: the S6 seam
 //!
@@ -46,6 +78,7 @@ use crate::path::DatasetName;
 use crate::proto::error::HelperError;
 use crate::proto::zfs_ops::{
     ContainerId, HolderClass, HolderRef, MountHolder, MountHoldersResult, MountPropagation,
+    OverlayDir, OverlayHolder,
 };
 
 /// The most pids the walk visits; past it the result is `truncated`. Above
@@ -140,9 +173,10 @@ fn pids(proc: &ProcRoot, max_pids: usize) -> Result<(Vec<u32>, bool), ScanError>
 pub fn scan(
     proc: &ProcRoot,
     dataset: &DatasetName,
+    anchors: &[String],
     containers: Option<&[ContainerInit]>,
 ) -> Result<MountHoldersResult, ScanError> {
-    scan_bounded(proc, dataset, containers, MAX_PIDS)
+    scan_bounded(proc, dataset, anchors, containers, MAX_PIDS)
 }
 
 /// What one mount namespace knows about the dataset.
@@ -151,12 +185,72 @@ struct NsView {
     /// when it mounts none.
     mounts: Vec<MountPropagation>,
     devs: BTreeSet<DevId>,
+    /// The device of every mount in the namespace's table, for naming the
+    /// containers an overlay is bound into.
+    all_devs: BTreeSet<DevId>,
+}
+
+/// `f` as a plain absolute path, `//`, `.` and a trailing `/` collapsed;
+/// `None` when it cannot be placed: not exactly decoded, relative, or with a
+/// `..` (which names a place only once resolved).
+fn plain_path(f: &mountinfo::Field) -> Option<String> {
+    if !f.exact || !f.text.starts_with('/') {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for c in f.text.split('/') {
+        match c {
+            "" | "." => {}
+            ".." => return None,
+            c => parts.push(c),
+        }
+    }
+    Some(format!("/{}", parts.join("/")))
+}
+
+/// The mount points of `table`'s mounts of `dataset` (or within it).
+fn mount_points_within(table: &[MountEntry], dataset: &str) -> Vec<String> {
+    table
+        .iter()
+        .filter(|m| m.is_zfs_within(dataset))
+        .map(|m| m.mount_point.text.clone())
+        .collect()
+}
+
+/// `m`'s overlay directories that lie on the dataset: within an anchor, or
+/// a path that cannot be placed (see the module docs). None when there is
+/// no anchor at all: a tree with no mount and no mountpoint has no
+/// directory to lie on.
+fn overlay_dirs_within(m: &MountEntry, anchors: &[String]) -> Vec<OverlayDir> {
+    if anchors.is_empty() {
+        return Vec::new();
+    }
+    m.overlay
+        .iter()
+        .filter(|(_, f)| match plain_path(f) {
+            None => true,
+            Some(p) => anchors.iter().any(|a| mountinfo::path_at_or_below(&p, a)),
+        })
+        .map(|(option, f)| OverlayDir {
+            option: *option,
+            path: f.text.clone(),
+        })
+        .collect()
+}
+
+/// An overlay found on the dataset, before its containers are named.
+struct FoundOverlay {
+    dev: DevId,
+    holder: OverlayHolder,
 }
 
 /// Walk `/proc` for holders of `dataset`, visiting at most `max_pids` pids.
 /// Past that the result has `truncated: true` and `holders` is incomplete:
 /// a caller deciding whether a dataset is free must refuse, never proceed,
 /// on a truncated scan.
+///
+/// `anchors` are the `mountpoint` properties of the tree's datasets that
+/// would be mounted (see the module docs, *Overlays*).
 ///
 /// # Errors
 ///
@@ -166,6 +260,7 @@ struct NsView {
 pub fn scan_bounded(
     proc: &ProcRoot,
     dataset: &DatasetName,
+    anchors: &[String],
     containers: Option<&[ContainerInit]>,
     max_pids: usize,
 ) -> Result<MountHoldersResult, ScanError> {
@@ -177,6 +272,25 @@ pub fn scan_bounded(
         .stat("self/ns/mnt")?
         .ok_or(FsOpError::NotFound { what: "ns/mnt" })?
         .st_ino;
+    let mut host_anchors = anchors.to_vec();
+    host_anchors.extend(mount_points_within(&host_table, &ds));
+
+    let mut overlays: Vec<FoundOverlay> = Vec::new();
+    for m in host_table.iter().filter(|m| !m.overlay.is_empty()) {
+        let dirs = overlay_dirs_within(m, &host_anchors);
+        if !dirs.is_empty() && !overlays.iter().any(|o| o.dev == m.dev) {
+            overlays.push(FoundOverlay {
+                dev: m.dev,
+                holder: OverlayHolder {
+                    mount_point: m.mount_point.text.clone(),
+                    ns: host_ns,
+                    host: true,
+                    dirs,
+                    containers: Vec::new(),
+                },
+            });
+        }
+    }
 
     let mut by_ns: BTreeMap<u64, ContainerId> = BTreeMap::new();
     for c in containers.unwrap_or_default() {
@@ -209,7 +323,35 @@ pub fn scan_bounded(
                     .filter(|m| m.is_zfs_within(&ds))
                     .map(|m| MountPropagation::from_tags(m.optional.iter().map(String::as_str)))
                     .collect();
-                views.insert(ns, NsView { mounts, devs });
+                let mut ns_anchors = host_anchors.clone();
+                ns_anchors.extend(mount_points_within(&table, &ds));
+                for m in table.iter().filter(|m| !m.overlay.is_empty()) {
+                    if overlays.iter().any(|o| o.dev == m.dev) {
+                        continue;
+                    }
+                    let dirs = overlay_dirs_within(m, &ns_anchors);
+                    if !dirs.is_empty() {
+                        overlays.push(FoundOverlay {
+                            dev: m.dev,
+                            holder: OverlayHolder {
+                                mount_point: m.mount_point.text.clone(),
+                                ns,
+                                host: false,
+                                dirs,
+                                containers: Vec::new(),
+                            },
+                        });
+                    }
+                }
+                let all_devs = table.iter().map(|m| m.dev).collect();
+                views.insert(
+                    ns,
+                    NsView {
+                        mounts,
+                        devs,
+                        all_devs,
+                    },
+                );
             }
         }
         let view = views.get(&ns);
@@ -259,9 +401,29 @@ pub fn scan_bounded(
             mounts,
         });
     }
+
+    // Name the containers each overlay is mounted in: those whose namespace
+    // has a mount of its device, and the one it was found in.
+    let overlays = overlays
+        .into_iter()
+        .map(|o| {
+            let mut named: BTreeSet<ContainerId> = BTreeSet::new();
+            for (ns, c) in &by_ns {
+                let bound = views.get(ns).is_some_and(|v| v.all_devs.contains(&o.dev));
+                if bound || (!o.holder.host && *ns == o.holder.ns) {
+                    named.insert(c.clone());
+                }
+            }
+            OverlayHolder {
+                containers: named.into_iter().collect(),
+                ..o.holder
+            }
+        })
+        .collect();
     Ok(MountHoldersResult {
         holders,
         containers_known: containers.is_some(),
         truncated,
+        overlays,
     })
 }

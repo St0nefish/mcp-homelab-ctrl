@@ -47,7 +47,14 @@
 //!   report;
 //! - mount namespaces and containers holding the dataset
 //!   (`proc.mount_holders`; [`Blocker::ContainerHolder`],
-//!   [`Blocker::NamespaceHolder`]; [`crate::fs::holders`]).
+//!   [`Blocker::NamespaceHolder`]; [`crate::fs::holders`]);
+//! - overlay mounts, in the host namespace or another, whose `upperdir`,
+//!   `workdir` or a lower layer lies on the hierarchy (`proc.mount_holders`;
+//!   [`Blocker::OverlayMount`], naming the containers that have the overlay
+//!   mounted). overlayfs keeps its own reference to those directories, so the
+//!   dataset stays busy after its own mounts are gone and `zfs destroy -r`
+//!   would fail busy part-way. No remediation covers one: stop what uses the
+//!   overlay and unmount it.
 //!
 //! # Destroy ([`ZfsManager::destroy_dataset`])
 //!
@@ -88,10 +95,10 @@
 //!    dataset name). The helper takes one an earlier unmount already took
 //!    down as done; any other failure stops here with
 //!    [`DestroyError::Unmount`]: nothing has been destroyed.
-//! 6. Read what is mounted **again**: the host's mounts and the holders.
-//!    Anything of the hierarchy still mounted, in the host namespace or
-//!    another, stops the run with [`DestroyError::StillMounted`]: nothing has
-//!    been destroyed. This is what decides that the unmount worked — not the
+//! 6. Read what is mounted **again**: the host's mounts and the holders,
+//!    overlays included. Anything of the hierarchy still mounted, in the host
+//!    namespace or another, or an overlay with a directory on it, stops the
+//!    run with [`DestroyError::StillMounted`]: nothing has been destroyed. This is what decides that the unmount worked — not the
 //!    preflight's guess about which mounts propagation would remove.
 //! 7. Release the named holds (`zfs.release`). They go last of the reversible
 //!    steps, so every abort before this leaves them in place.
@@ -100,7 +107,8 @@
 //!    tree is held or mounted, and that the dry run names exactly the checked
 //!    tree; a refusal there is [`DestroyError::Refused`] and nothing was
 //!    destroyed. Any other failure is [`DestroyError::Destroy`], whose message
-//!    says that snapshots may already be gone.
+//!    says that snapshots may already be gone and names the usual causes of a
+//!    busy dataset this run cannot see (see *Limits*).
 //! 9. Verify the dataset no longer exists.
 //!
 //! No pre-operation snapshot is taken: it would be destroyed with the dataset.
@@ -123,6 +131,12 @@
 //! - Open file descriptors and memory maps are not inspected. A host process
 //!   holding one is found by the unmount, after the requested remediations
 //!   have run.
+//! - An overlay is placed by the paths its mount options show, against where
+//!   the hierarchy is mounted and where its `mountpoint` properties put it
+//!   ([`crate::fs::holders`]). One whose directory reaches the dataset by
+//!   another path — through a symlink, or a mount the helper does not
+//!   attribute to the dataset — is not seen, and `zfs destroy -r` fails busy
+//!   after it has destroyed snapshots.
 //! - A mount namespace kept alive without any process in it — by an nsfs bind
 //!   mount, as `unshare --mount=<file>` and snapd's `/run/snapd/ns/*.mnt`
 //!   make — is not seen ([`crate::fs::holders`]). If such a namespace holds
@@ -154,7 +168,9 @@ use hlctrl_priv::proto::zfs_ops::{
 use crate::error::{HlError, SshError, error_chain};
 use crate::fs::error::FsError;
 use crate::fs::guard::{Operation, Outcome, Target};
-use crate::fs::holders::{HolderClass, HolderScan, MountHolder};
+use crate::fs::holders::{
+    ContainerRef, HolderClass, HolderScan, MountHolder, OverlayDir, OverlayMount,
+};
 use crate::fs::model::DatasetId;
 use crate::fs::mountinfo::{DevId, source_within};
 use crate::fs::nfsd::{NfsHeld, clients_params};
@@ -297,6 +313,20 @@ pub enum Blocker {
         independent_mount: bool,
         open_reference: bool,
     },
+    /// An overlay mount has a directory (`upperdir`, `workdir`, a lower or
+    /// data layer) on the hierarchy. overlayfs keeps its own reference to it,
+    /// so the dataset stays busy after its own mounts are unmounted. Found in
+    /// the host's mount table (`host_namespace`) or only in namespace
+    /// `mnt_ns`'s; `containers` are the running containers that have it, or a
+    /// directory of it, mounted. Stop them and unmount the overlay. No
+    /// remediation covers it.
+    OverlayMount {
+        mount_point: String,
+        mnt_ns: u64,
+        host_namespace: bool,
+        dirs: Vec<OverlayDir>,
+        containers: Vec<ContainerRef>,
+    },
     /// The node's scan of mount namespaces stopped at its bound, so a
     /// holder may be missing from it: whether the dataset is free cannot be
     /// decided, and the destroy is refused. No remediation covers it.
@@ -373,6 +403,33 @@ impl fmt::Display for Blocker {
                  hold state on it; nfsd's unlock would act on the covering mount: unmount what \
                  covers it"
             ),
+            Blocker::OverlayMount {
+                mount_point,
+                mnt_ns,
+                host_namespace,
+                dirs,
+                containers,
+            } => {
+                write!(f, "overlay mounted at {mount_point} (")?;
+                if *host_namespace {
+                    f.write_str("host namespace")?;
+                } else {
+                    write!(f, "mount namespace {mnt_ns}")?;
+                }
+                f.write_str(") keeps ")?;
+                for (i, d) in dirs.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{}={}", d.option, d.path)?;
+                }
+                f.write_str(" on the dataset busy")?;
+                if !containers.is_empty() {
+                    let names: Vec<&str> = containers.iter().map(|c| c.name.as_str()).collect();
+                    write!(f, "; mounted in container(s) {}", names.join(", "))?;
+                }
+                f.write_str(": stop what uses it and unmount it")
+            }
             Blocker::DryRunFailed { error } => write!(f, "dry run failed: {error}"),
             Blocker::HolderScanTruncated => write!(
                 f,
@@ -671,11 +728,15 @@ pub enum DestroyError {
 
     /// `zfs destroy -r` failed after the pre-destroy checks passed. ZFS
     /// destroys snapshots and descendants before the dataset itself, so some
-    /// may already be gone.
+    /// may already be gone. The message names the usual causes of a busy
+    /// dataset that the checks cannot see; `source` is the failure itself.
     #[error(
         "zfs destroy -r {dataset} failed after the pre-destroy checks passed; snapshots or descendant \
          datasets may already be gone — check `zfs list -t all -r {dataset}` before retrying \
-         (completed: {}): {source}",
+         (completed: {}). If zfs reported the dataset busy, look first for an overlay mount \
+         whose upperdir, workdir or lowerdir is on it (`findmnt -t overlay`, also inside \
+         containers) and the containers that bind that overlay, then for a volume in use and a \
+         mount namespace with no process in it: {source}",
         steps(completed)
     )]
     Destroy {
@@ -984,6 +1045,17 @@ fn host_mount_blocker(m: &DatasetMount) -> Blocker {
     Blocker::HostMount {
         source: m.source.clone(),
         mount_point: m.mount_point.clone(),
+    }
+}
+
+/// The blocker an overlay is reported as.
+fn overlay_blocker(o: &OverlayMount) -> Blocker {
+    Blocker::OverlayMount {
+        mount_point: o.mount_point.clone(),
+        mnt_ns: o.mnt_ns,
+        host_namespace: o.host_namespace,
+        dirs: o.dirs.clone(),
+        containers: o.containers.clone(),
     }
 }
 
@@ -1372,6 +1444,7 @@ impl ZfsManager {
                 .filter(|h| h.blocks_destroy())
                 .map(holder_blocker),
         );
+        blockers.extend(holders.overlays.iter().map(overlay_blocker));
         if holders.truncated {
             blockers.push(Blocker::HolderScanTruncated);
         }
@@ -1674,6 +1747,7 @@ impl ZfsManager {
             .filter(|m| !is_snapshot_automount(m))
             .map(host_mount_blocker)
             .chain(scan.holders.iter().map(holder_blocker))
+            .chain(scan.overlays.iter().map(overlay_blocker))
             .chain(scan.truncated.then_some(Blocker::HolderScanTruncated))
             .collect();
         if !survivors.is_empty() {
@@ -1781,6 +1855,7 @@ mod tests {
     use hlctrl_priv::proto::zfs_ops::{
         ContainerId, DatasetRow, Empty, HoldRow, HolderClass as WireClass, HolderRef,
         MountHolder as WireHolder, MountHoldersResult, NfsClientHeld, NfsdClientsResult,
+        OverlayDir as WireOverlayDir, OverlayHolder as WireOverlay, OverlayOption,
         ProcMountsResult, SnapshotRow, UnlockResult, ZfsDestroyKeysResult, ZfsDestroyResult,
         ZfsListResult, ZfsSnapshotsResult, ZfsUnshareResult,
     };
@@ -1830,6 +1905,10 @@ mod tests {
         mounts: Vec<MountRow>,
         clients: Vec<Client>,
         holders: Vec<WireHolder>,
+        /// Overlays on the tree; they stay through an unmount.
+        overlays: Vec<WireOverlay>,
+        /// An overlay that appears once the unmount step ran.
+        overlay_after_unmount: Option<WireOverlay>,
         /// The project keys `zfs.destroy_keys` adds to the tree's.
         projects: Vec<&'static str>,
         unlock: Unlock,
@@ -1919,6 +1998,8 @@ mod tests {
             ],
             clients: vec![],
             holders: vec![],
+            overlays: vec![],
+            overlay_after_unmount: None,
             projects: vec![],
             unlock: Unlock::Releases,
             dry_run_error: None,
@@ -2098,10 +2179,12 @@ mod tests {
         });
         let n = node.clone();
         h.on::<ProcMountHolders, _>(move |_| {
+            let n = n.lock().unwrap();
             Ok(MountHoldersResult {
-                holders: n.lock().unwrap().holders.clone(),
+                holders: n.holders.clone(),
                 containers_known: true,
                 truncated: false,
+                overlays: n.overlays.clone(),
             })
         });
         let n = node.clone();
@@ -2134,6 +2217,9 @@ mod tests {
                 .retain(|m| m.source != ds || sticky.contains(&m.mount_point));
             if !n.holders_stay {
                 n.holders.clear();
+            }
+            if let Some(o) = n.overlay_after_unmount.take() {
+                n.overlays.push(o);
             }
             Ok(Empty {})
         });
@@ -2474,6 +2560,14 @@ mod tests {
             .unwrap_err();
         assert!(matches!(e, DestroyError::Destroy { .. }), "{e:?}");
         assert!(e.to_string().contains("may already be gone"), "{e}");
+        // The busy-dataset suspects are context; the cause is kept, typed.
+        assert!(e.to_string().contains("overlay mount"), "{e}");
+        assert!(e.to_string().contains("dataset is busy"), "{e}");
+        assert!(
+            matches!(e.helper_cause(), Some(HlError::Helper { error, .. })
+                if error.kind == ErrorKind::CommandFailed),
+            "{e:?}"
+        );
         assert!(!e.completed().is_empty());
 
         for refusal in [
@@ -2557,6 +2651,102 @@ mod tests {
         assert!(!destroyed(&h));
     }
 
+    /// An overlay at `/srv/merged` with its upperdir and workdir on
+    /// `/pool/app`, bound into container `web`.
+    fn overlay() -> WireOverlay {
+        WireOverlay {
+            mount_point: "/srv/merged".into(),
+            ns: 4026531841,
+            host: true,
+            dirs: vec![
+                WireOverlayDir {
+                    option: OverlayOption::Upperdir,
+                    path: "/pool/app/up".into(),
+                },
+                WireOverlayDir {
+                    option: OverlayOption::Workdir,
+                    path: "/pool/app/work".into(),
+                },
+            ],
+            containers: vec![ContainerId {
+                id: "web-id".into(),
+                name: "web".into(),
+            }],
+        }
+    }
+
+    fn overlay_blocker_of(o: &WireOverlay) -> Blocker {
+        Blocker::OverlayMount {
+            mount_point: o.mount_point.clone(),
+            mnt_ns: o.ns,
+            host_namespace: o.host,
+            dirs: o
+                .dirs
+                .iter()
+                .map(|d| OverlayDir {
+                    option: d.option,
+                    path: d.path.clone(),
+                })
+                .collect(),
+            containers: o
+                .containers
+                .iter()
+                .map(|c| ContainerRef {
+                    name: c.name.clone(),
+                    id: c.id.clone(),
+                })
+                .collect(),
+        }
+    }
+
+    /// An overlay with a directory on the dataset blocks the preflight (it
+    /// is the only blocker, so the destroy is refused for it alone) and the
+    /// destroy refuses before any step.
+    #[tokio::test]
+    async fn an_overlay_on_the_dataset_blocks_the_preflight_and_the_destroy() {
+        let mut n = app();
+        n.overlays = vec![overlay()];
+        let (_n, h, m) = setup(n);
+        let pre = m.dataset_destroy_preflight(&ds("pool/app")).await.unwrap();
+        assert_eq!(pre.blockers, vec![overlay_blocker_of(&overlay())]);
+        assert_eq!(pre.holders.overlays.len(), 1);
+        assert_eq!(
+            pre.blockers[0].to_string(),
+            "overlay mounted at /srv/merged (host namespace) keeps upperdir=/pool/app/up, \
+             workdir=/pool/app/work on the dataset busy; mounted in container(s) web: stop what \
+             uses it and unmount it"
+        );
+        let e = m
+            .destroy_dataset(&ds("pool/app"), &nothing())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&e, DestroyError::Blocked { unresolved, .. }
+                if unresolved == &vec![overlay_blocker_of(&overlay())]),
+            "{e:?}"
+        );
+        assert!(!h.methods().contains(&Method::ZfsUnmount));
+        assert!(!destroyed(&h));
+    }
+
+    /// An overlay the re-check after the unmount step finds stops the run
+    /// before `zfs destroy`.
+    #[tokio::test]
+    async fn an_overlay_found_after_the_unmount_stops_the_run_before_destroy() {
+        let mut n = app();
+        n.overlay_after_unmount = Some(overlay());
+        let (_n, h, m) = setup(n);
+        let e = m
+            .destroy_dataset(&ds("pool/app"), &nothing())
+            .await
+            .unwrap_err();
+        let DestroyError::StillMounted { survivors, .. } = &e else {
+            panic!("expected StillMounted, got {e:?}");
+        };
+        assert_eq!(survivors, &vec![overlay_blocker_of(&overlay())]);
+        assert!(!destroyed(&h));
+    }
+
     /// A slave copy (`master:N`) in another namespace, such as a systemd
     /// service's private namespace, does not block the preflight.
     #[tokio::test]
@@ -2618,6 +2808,7 @@ mod tests {
                 holders: Vec::new(),
                 containers_known: true,
                 truncated: true,
+                overlays: Vec::new(),
             })
         });
         let pre = m.dataset_destroy_preflight(&ds("pool/app")).await.unwrap();
