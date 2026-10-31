@@ -41,7 +41,9 @@ which one before anything is authorized: `homelab_compose_remove` by
 `homelab_dataset_set` by `inherit` (`dataset.set`,
 `dataset.inherit`), `homelab_docker_usage` by `view` (`docker.image_ls`,
 `docker.df`), `homelab_changelog_list` by whether an `id` is given
-(`changelog.list`, `changelog.show`). Only operations with the same approval
+(`changelog.list`, `changelog.show`), `homelab_logs` by whether it names a
+`service` (`logs.read`, a container's logs) or only a `node` and optionally a
+`unit` (`logs.host_read`, the node's host journal). Only operations with the same approval
 flag share a tool, since the flag is the tool's.
 
 **Former tool names.** These names are no longer tools; a call under one is
@@ -348,6 +350,18 @@ and disagree resolve to `required`.
   - `infra_issues_unavailable` — an infra-issue tool ran without the Gitea
     repository configured. (The tools are not listed then, so this is
     reached only by a call that bypassed the list.)
+  - `loki` (+`kind`, `status`) — Loki answered a `homelab_logs` query with a
+    failure. `kind` is `unauthorized` (401/403: the token is missing or
+    wrong), `not_found` (404: no query API at the configured URL),
+    `rate_limited` (429), `bad_query` (any other 4xx, 400/413/422 included:
+    Loki refused the query), `server` (5xx) or `bad_response` (a body that is
+    not a successful `streams` result, or an unexpected status such as a
+    redirect, which is not followed). `status` is the HTTP status when Loki
+    answered (omitted otherwise). `message` is Loki's own text cut to 512
+    bytes, and never carries Loki's URL or the token. A connection failure or
+    a timeout is `unreachable` (`node` is `loki`) instead.
+  - `loki_unavailable` — the call needs Loki and `LOKI_URL` is unset; nothing
+    was asked of any node or of Loki.
   - `unsupported_operation` (+`node`, `op`) — the node's privileged helper
     (`hlctrl-priv`) does not serve the operation `op`.
   - `helper_schema_mismatch` (+`node`, `op`, `helper_version`,
@@ -562,31 +576,114 @@ Static inventory from `nodes.yaml`. No node access required (pure data).
 
 ### `homelab_logs`
 
-Tail a service's container logs.
+Read log lines: a service's container logs, or a node's host journal. Two
+sources: the node helper's `docker.logs` (a container's current logs) and
+Loki (container history across recreation, and the nodes' host journals).
 
-- **Args:** `service` (required), `node` (optional), `tail` (int, default 200;
-  clamped to between 1 and `LOG_TAIL_MAX`, default 500), `since` (string, optional, at most 64 bytes —
-  a Go duration such as `10m`, `1h30m` or `1.5h`, units `ns`, `us`, `ms`,
-  `s`, `m`, `h` and no day unit; a unix timestamp such as `1700000000`; or a
-  date `YYYY-MM-DD`, optionally followed by `THH`, `THH:MM`, `THH:MM:SS` or
-  `THH:MM:SS.fraction` and a zone `Z` or `±HH:MM` (local time without one);
-  anything else, `7d` included, is `invalid_input`, before any node is
-  asked).
-- **Returns:** `{ "service": "...", "node": "...", "lines": ["..."] }` — the
-  container's stdout and stderr (the helper's `docker.logs`), each line whole
-  and without its line ending, in the order the helper read them.
-- **Target resolution is per container, not per project** — logs belong to one
-  container, so a multi-service project cannot collapse to a single target the
-  way the location-based tools do (§Conventions). When the query matches
-  several containers, the tool prefers the one whose service name equals the
-  query: `homelab_logs` on `traefik` tails the `traefik` container in project
-  `traefik`, not `whoami` or `socket-proxy`. If no single matched container's
-  service name equals the query, the call errors `ambiguous` with
-  `candidates` as `{node, service, container}` objects — name the exact
-  service to disambiguate.
+- **Args:**
+  - `service` (optional) — a service, resolved as below: container logs.
+    Omit it, naming `node`, for host logs.
+  - `node` (optional) — with `service`, only needed when the service exists
+    on more than one node; without `service`, the node whose host journal is
+    read.
+  - `unit` (optional) — a systemd unit (`docker.service`, `sshd`): host logs
+    of that unit on `node`. A name without a unit-type suffix (`.service`,
+    `.socket`, `.timer`, `.mount`, `.automount`, `.target`, `.path`,
+    `.slice`, `.scope`, `.swap`, `.device`) is `<name>.service`. Characters
+    `[A-Za-z0-9:_.@\-]` and `\`, not starting with `-` or `.`, at most 256
+    bytes; wildcards (`*`, `?`, `[`) are refused. Needs `node`; refused with
+    `service`.
+  - `tail` (int, default 200; clamped to between 1 and `LOG_TAIL_MAX`,
+    default 500) — the number of lines. On Loki it is the query's limit and
+    keeps the newest lines of the window.
+  - `since` (string, optional, at most 64 bytes) — a Go duration such as
+    `10m`, `1h30m` or `1.5h`, units `ns`, `us`, `ms`, `s`, `m`, `h`; a unix
+    timestamp such as `1700000000`; or a date `YYYY-MM-DD`, optionally
+    followed by `THH`, `THH:MM`, `THH:MM:SS` or `THH:MM:SS.fraction` and a
+    zone `Z` or `±HH:MM`. A date without a zone is the node's local time on
+    `docker.logs` and UTC on Loki. On Loki a leading day count is also
+    accepted (`7d`, `1d12h`; at most 5 digits), and that form alone routes a
+    read to Loki. Anything else is `invalid_input`, before any node is asked.
+  - `until` (string, optional; Loki only) — the end of the window: a unix
+    timestamp or a date as for `since`, or a duration (`1h`, `2d`) meaning
+    that long before now. Default: now.
+  - `grep` (string, optional; Loki only) — keep lines containing this text: a
+    plain, case-sensitive substring, never a pattern. 1 to 512 bytes, no
+    control character.
+  - `level` (optional; Loki only; container logs only) — one of `debug`,
+    `info`, `warn` (also matches `warning`), `error`, `fatal`, `critical`,
+    `panic`: the level label Alloy assigns a container line.
+  - `stream` (optional; Loki only; container logs only) — `stdout` or
+    `stderr`.
+  - `source` (optional, default `auto`) — `auto`, `docker` or `loki`.
+- **Returns:** `{ "service"?, "node", "unit"?, "source": "docker" | "loki",
+  "lines": ["..."], "timestamps"?, "truncated"? }`. `service` is present for
+  container logs; `unit` for host logs of one unit (neither for a whole
+  journal). `lines` are oldest first, each whole and without its line ending.
+  A `docker` result is the container's stdout and stderr in the order the
+  helper read them. A `loki` result adds `timestamps` (RFC 3339 UTC with
+  nanoseconds, one per line at the same index) and `truncated` (`true` when
+  the limit was reached, so the window may hold more lines; omitted when
+  false).
+- **Routing.** The arguments pick the source before any node or Loki is
+  asked:
+  - `service` and `unit` together are `invalid_input`; `unit` without `node`
+    is `invalid_input`; no `service` and no `node` is `invalid_input`.
+  - With `service` and `source=auto`, the read uses `docker.logs` unless a
+    value only Loki serves is given — `until`, `grep`, `level`, `stream`, or
+    a `since` in the day-count form — and Loki then.
+  - `source=docker` refuses a Loki-only value (`invalid_input`, naming it);
+    `source=loki` always reads Loki.
+  - Without `service` (`node`, and optionally `unit`) the read is host logs:
+    Loki only, the node's journal (`{job="journald"}`) or the unit's. `level`
+    and `stream` are refused (a journal has neither), as is `source=docker`.
+    `node` must be in the inventory (`unknown_node`) and enabled.
+  - Alloy does not ship the logs of the containers `alloy` and `loki`. On
+    `auto` such a container is read from `docker.logs` when the request is
+    expressible there, and refused (`invalid_input`, naming the Loki-only
+    value) when it is not; `source=loki` queries Loki anyway.
+  - Loki is needed and `LOKI_URL` is unset: `loki_unavailable`. Nothing is
+    asked of any node or of Loki.
+  - A Loki failure is returned as it is — `loki` or `unreachable` — and is
+    never replaced by `docker.logs`. `source=docker` reads a container's
+    current logs while Loki is down.
+- **Validation** happens before any node or Loki is asked: a value outside
+  its grammar (`since`, `until`, `grep`, `unit`), a Loki window that is
+  refused (below) or a combination above is `invalid_input`. Nothing is
+  stripped or rewritten.
+- **Loki window and limits.** The query covers `since`..`until`. `until`
+  defaults to now and `since` to one hour before `until` (also when `auto`
+  chose Loki for a `grep` alone). A window that is empty, starts before the
+  epoch, or is wider than `LOKI_MAX_RANGE_HOURS` (default 168) is
+  `invalid_input`. `tail` is the limit, capped by `LOG_TAIL_MAX`. Loki's
+  queries are typed: the caller never supplies LogQL, and each value spliced
+  into one is quoted or refused.
+- **Target resolution (container logs) is per container, not per project** —
+  logs belong to one container, so a multi-service project cannot collapse to
+  a single target the way the location-based tools do (§Conventions). When
+  the query matches several containers, the tool prefers the one whose service
+  name equals the query: `homelab_logs` on `traefik` tails the `traefik`
+  container in project `traefik`, not `whoami` or `socket-proxy`. If no
+  single matched container's service name equals the query, the call errors
+  `ambiguous` with `candidates` as `{node, service, container}` objects —
+  name the exact service to disambiguate. A Loki read selects the container
+  discovery resolved, on its node, never the caller's string.
+- **Authorization.** Container logs are the op `logs.read` on the resolved
+  container; host logs are `logs.host_read` on the node (§Routes and
+  principals). A grant with `logs.read` therefore cannot read a host journal.
 - **Note:** logs are runtime output and *can* contain secrets if an image logs
-  them — an **accepted gap** (that's the image's sec-ops failure, not ours).
+  them — an **accepted gap** (that's the image's sec-ops failure, not ours);
+  host journals and container history are returned the same way, unfiltered.
   `tail` is hard-capped to bound transcript size.
+- **CLI.** `hlctrl logs [SERVICE] [--node N] [--tail N] [--since S] [--unit U]
+  [--until T] [--grep TEXT] [--level L] [--stream S] [--source
+  auto|docker|loki] [--timestamps]`: the same core function and the same
+  argument rules and refusals as the tool. The text output is the lines, one
+  per row; `--timestamps` prefixes each with its RFC 3339 timestamp and is
+  refused for a `docker` result (it carries none); `-o json` prints the
+  tool's result body, `timestamps` included. A `truncated` result also prints
+  a note on stderr. The CLI reads Loki from the same `LOKI_*` variables as the
+  server.
 
 ### `homelab_inspect`
 
@@ -3366,7 +3463,7 @@ operation-key table of §Routes and principals. Defaults:
 | `dataset.create`, `dataset.set`, `dataset.inherit`, `dataset.share`, `dataset.rollback` | no |
 | `snapshot.create`, `snapshot.hold`, `snapshot.destroy`, `snapshot.release`, `docker.image_prune`, `helper.update` | no |
 | `docker.exec` | yes |
-| everything else (`file.read`, `file.list`, `secret.list`, `container.inspect`, `docker.image_ls`, `docker.df`, `helper.status`, `lock.status`, unknown keys) | no |
+| everything else (`file.read`, `file.list`, `secret.list`, `container.inspect`, `logs.read`, `logs.host_read`, `docker.image_ls`, `docker.df`, `helper.status`, `lock.status`, unknown keys) | no |
 
 - **`require_reason`** — when true the op must carry `reason` (→ auto-changelog),
   else `reason_required`. This is the only thing the policy engine governs;
@@ -3557,6 +3654,30 @@ configured host only; a request times out after 20 s (5 s to connect).
   repositories, `owner/name` separated by commas or whitespace, that an
   issue's `backlink` may name besides the infra-issue repository. Unset or
   blank: none. An entry that is not a repository aborts startup.
+
+### Loki
+
+Environment variables that enable the Loki source of `homelab_logs`, read
+once at server startup (`crates/hlctrl-mcp/src/main.rs`, `main()`) and by each
+`hlctrl logs` run, both through `Loki::from_env`
+(`crates/hlctrl-core/src/loki.rs`), so the same variables and validation apply
+to both. The controller queries Loki's `query_range` API directly over HTTP,
+read-only and not through a node helper, so Loki must be reachable from
+wherever `hlctrl-mcp` (or `hlctrl`) runs. Container and host-journal lines are
+expected under the labels Alloy ships (`job`, `node`, `container`, `unit`, ...;
+`crates/hlctrl-core/src/loki.rs`, module doc).
+
+| variable | default | meaning |
+| --- | --- | --- |
+| `LOKI_URL` | none | Loki's base URL: `http` or `https`, a host, no credentials, query or fragment. Unset or blank: Loki is off, and a `homelab_logs` call that needs it is `loki_unavailable`. Set but invalid: startup stops. |
+| `LOKI_TOKEN` (or `LOKI_TOKEN_FILE`) | none | Optional bearer token, sent as `Authorization: Bearer <token>`. Setting both forms is a startup error. A token alone enables nothing. |
+| `LOKI_TIMEOUT_SECS` | `20` | Whole-request timeout of one query, in seconds (at least 1); 5 s to connect at most. A timeout is `unreachable`. |
+| `LOKI_MAX_RANGE_HOURS` | `168` | Widest `since`..`until` window a query may span, in hours (at least 1); a wider one is `invalid_input`. |
+
+`LOG_TAIL_MAX` (default 500) caps the Loki limit as it caps `tail` on
+`docker.logs`. The client follows no redirect, and neither the URL nor the
+token appears in an error. A value that is set but invalid (non-numeric or zero
+for the two numbers) stops startup.
 
 ### Config repo and state repo
 
@@ -3761,13 +3882,22 @@ authorization (`crates/hlctrl-mcp/src/authz.rs`):
   the logs of `authelia-whoami`; `authelia-whoami` itself is allowed. With
   every match in scope the name resolves as for an operator: to one
   target, or `ambiguous` with the operator's `candidates`, all of them in
-  scope. In scope means, per match: `homelab_logs` and `homelab_inspect` —
-  its container is covered; `homelab_secret_list` — its project is covered; the file tools —
+  scope. In scope means, per match: `homelab_logs` with a `service` and
+  `homelab_inspect` — its container is covered (a read of that container from
+  Loki needs the same `logs.read`); `homelab_secret_list` — its project is covered; the file tools —
   a rule listing the operation could cover a path in its project (a `node`
   rule, its `project` rule, or a `path` rule on its node not tied to another
   project); `homelab_compose` — below. `homelab_docker_exec` is the one
   exception: only the container the name resolves to, and the candidates of
   an ambiguity, must be in scope (§`homelab_docker_exec`).
+- **Host logs: a node.** `homelab_logs` without a `service` reads a node's
+  host journal and is the op `logs.host_read`, which only a `node` rule may
+  list; it covers every unit of that node (a rule cannot name one).
+  `logs.read` on a container, project or node rule never covers a host
+  journal, and `logs.host_read` never covers a container's logs. The node is
+  authorized by its name before the request is checked against the inventory
+  or Loki, so a grant learns nothing of a node outside its rules: any other
+  node is `forbidden_by_grant`.
 - **Compose: a project or its services.** `homelab_compose`
   (`up`/`start`/`stop`/`restart`/`pull`/`rebuild`/`kill`) may be granted on a `project` rule or on
   `container` rules. A `project` rule (or a `node` rule) covering the
@@ -3820,7 +3950,8 @@ authorization (`crates/hlctrl-mcp/src/authz.rs`):
 
   | tool | `project` rule | `container` rule |
   | --- | --- | --- |
-  | `homelab_logs`, `homelab_inspect`, `homelab_which`, `homelab_status`, `homelab_docker_exec` | every container of the project | that container |
+  | `homelab_logs` (`logs.read`), `homelab_inspect`, `homelab_which`, `homelab_status`, `homelab_docker_exec` | every container of the project | that container |
+  | `homelab_logs` (`logs.host_read`) | never (refused when the grant is created) | never (refused when the grant is created); a `node` rule only |
   | `homelab_compose` | the whole project, or any of its `services` | only calls naming, in `services`, services whose containers (and for `up`/`start`/`rebuild` their dependencies' containers) such rules cover |
   | `homelab_compose_remove` | the whole project | never (refused when the grant is created) |
   | `homelab_check`, `homelab_secret_list` | the project | never |
@@ -3840,7 +3971,8 @@ authorization (`crates/hlctrl-mcp/src/authz.rs`):
   lists an operation no tool performs, or one whose tool acts on what the
   rule's target kind never covers (`compose.down`, `compose.rm` or
   `compose.rmi` on a `container`,
-  `logs.read` on `global`, `dataset.destroy` on a `path`): `invalid_input`
+  `logs.read` on `global`, `logs.host_read` on anything but a `node`,
+  `dataset.destroy` on a `path`): `invalid_input`
   from `homelab_grant_create` / `homelab_grant_update`.
 - **A grant's dataset create.** Besides the dataset it would create,
   `homelab_dataset_create` by a grant is checked, by name and before any
@@ -4022,7 +4154,7 @@ registered tool has no entry or an entry names no tool.
 | `homelab_status` | `service.status` | container | yes |
 | `homelab_nodes` | `node.list` | node | yes |
 | `homelab_check` | `compose.check` | project | yes |
-| `homelab_logs` | `logs.read` | container | yes |
+| `homelab_logs` | `logs.read` (container logs), `logs.host_read` (host journal) | container (`logs.read`), node (`logs.host_read`) | yes |
 | `homelab_inspect` | `container.inspect` | container | yes |
 | `homelab_compose` | `compose.up`, `compose.start`, `compose.stop`, `compose.restart`, `compose.pull`, `compose.rebuild`, `compose.kill` | project | yes |
 | `homelab_compose_remove` | `compose.down`, `compose.rm`, `compose.rmi` | project | yes |

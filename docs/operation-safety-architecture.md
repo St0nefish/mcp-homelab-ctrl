@@ -90,7 +90,9 @@ for that grant.
   secrets floor (§7) keeps secret values out of what the helper returns; it does
   not reach into a container.
 - **Secrets logged by an application to its own stdout** surface through the
-  logs tool. Not filtered.
+  logs tool, from `docker.logs` or from Loki's history of it. Not filtered.
+  Loki also holds each node's host journal, which `homelab_logs` returns the
+  same way, unfiltered, to a caller holding `logs.host_read` on the node.
 
 ---
 
@@ -291,7 +293,7 @@ means the tool opens a `lock.session` and holds it across the operations listed.
 | `homelab_nodes` | none (inventory) | read |
 | `homelab_which`, `homelab_status` | `docker.ps` | read |
 | `homelab_check` | `compose.ps`, `docker.container_inspect`, `docker.image_inspect`; registry manifests are fetched by the controller | read |
-| `homelab_logs` | `docker.ps`, `docker.logs` | read |
+| `homelab_logs` | container logs from `docker.ps` (resolution) and `docker.logs`; or, for history and filtered reads, `docker.ps` and then a controller-side read of Loki. Host journals (no service) are read from Loki alone. Loki is queried by the controller over HTTP, read-only, from typed selectors; it involves no helper op | read |
 | `homelab_inspect` | `docker.ps` (resolution), `docker.container_detail`, `meta.policy_get` (the env's redaction rule, only when a value is shown whole) | read |
 | `homelab_dataset_list` | `zfs.pools`, `zfs.list`, `btrfs.*` reads, `meta.policy_get` | read |
 | `homelab_file_read` | `path.resolve`, `file.read`; a directory listing `dir.list` | read |
