@@ -139,59 +139,9 @@ pub enum PolicyError {
 /// inherits none) when the policy has no `snapshots.pre_ttl`.
 pub const DEFAULT_PRE_SNAPSHOT_TTL: &str = "14d";
 
-/// The most digits a [`SnapshotTtl`]'s number may have.
-const SNAPSHOT_TTL_MAX_DIGITS: usize = 6;
-
-/// A `dredge:ttl` value the helper stamps on each pre-op ZFS snapshot it
-/// takes of a dataset that sets or inherits no `dredge:ttl`
-/// (`zfs snapshot -o dredge:ttl=<ttl>`); a snapshot of a dataset that has one
-/// inherits it instead, so every `pre-` snapshot has an expiry. The stamp
-/// takes effect only if `fs-dredge` reads the per-snapshot property: its
-/// contract, not verified here.
-///
-/// The grammar is `fs-dredge`'s duration (`parse_duration` in its `dredge`
-/// script): a number with a unit `s`, `m`, `h`, `d`, `w` or `y`. This type
-/// accepts a strict subset of it: 1 to 6 digits with no leading zero, and a
-/// unit always. `never` and a bare number, both of which `fs-dredge` accepts,
-/// are refused: a pre-op snapshot must expire, and its unit must be readable
-/// on the snapshot. The grammar is `fs-dredge`'s contract, not this crate's.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SnapshotTtl(String);
-
-impl SnapshotTtl {
-    /// Parse `s`; fails closed, never rewrites.
-    ///
-    /// # Errors
-    ///
-    /// The rule `s` broke.
-    pub fn parse(s: &str) -> Result<Self, &'static str> {
-        const RULE: &str = "must be 1 to 6 digits (no leading 0) followed by one unit of \
-                            s, m, h, d, w or y, e.g. 14d";
-        let Some(unit) = s.chars().last() else {
-            return Err(RULE);
-        };
-        let digits = &s[..s.len() - unit.len_utf8()];
-        if !matches!(unit, 's' | 'm' | 'h' | 'd' | 'w' | 'y')
-            || digits.is_empty()
-            || digits.len() > SNAPSHOT_TTL_MAX_DIGITS
-            || digits.starts_with('0')
-            || !digits.bytes().all(|b| b.is_ascii_digit())
-        {
-            return Err(RULE);
-        }
-        Ok(Self(s.to_string()))
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl std::fmt::Display for SnapshotTtl {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
+/// The type of `snapshots.pre_ttl`; defined with the `zfs.snapshot` wire
+/// types, whose `ttl` param is the same value.
+pub use crate::proto::zfs_ops::SnapshotTtl;
 
 /// The validated `update` section (§11.2, `helper.update`).
 #[derive(Debug, Clone, PartialEq, Eq)]

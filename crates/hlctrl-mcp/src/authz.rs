@@ -1789,13 +1789,14 @@ impl HomelabServer {
         auth: &Authorized<ZfsDataset>,
         slug: &hlctrl_core::priv_client::proto::types::PreOpSlug,
         hold: Option<&HoldTag>,
+        ttl: Option<&hlctrl_core::priv_client::proto::zfs_ops::SnapshotTtl>,
     ) -> Result<hlctrl_core::priv_client::proto::zfs_ops::ZfsSnapshotResult, HlError> {
         auth.require("snapshot.create")?;
         // The pool-root refusal is `create_snapshot`'s own, so it comes after
         // authorization: a grant never learns of a pool it does not cover
         // from it.
         auth.mgr
-            .create_snapshot(&Dataset::from(auth.name.clone()), slug, hold)
+            .create_snapshot(&Dataset::from(auth.name.clone()), slug, hold, ttl)
             .await
     }
 

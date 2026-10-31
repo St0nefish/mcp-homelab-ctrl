@@ -18,10 +18,10 @@ use std::collections::BTreeMap;
 use hlctrl_priv::proto::types::PreOpSlug as ProtoSlug;
 use hlctrl_priv::proto::zfs_ops::{
     Dataset, DatasetParams, HoldTag, MountpointPath, PropChangeResult, SetProp, SnapshotName,
-    SnapshotParams, ZfsCreate, ZfsCreateParams, ZfsCreateResult, ZfsDestroySnapshot, ZfsHold,
-    ZfsInherit, ZfsInheritParams, ZfsReleaseHold, ZfsReleaseParams, ZfsRollback, ZfsRollbackParams,
-    ZfsRollbackResult, ZfsSet, ZfsSetParams, ZfsShare, ZfsShareResult, ZfsSnapshot,
-    ZfsSnapshotParams, ZfsSnapshotResult, ZfsSnapshots, ZfsSnapshotsParams,
+    SnapshotParams, SnapshotTtl, ZfsCreate, ZfsCreateParams, ZfsCreateResult, ZfsDestroySnapshot,
+    ZfsHold, ZfsInherit, ZfsInheritParams, ZfsReleaseHold, ZfsReleaseParams, ZfsRollback,
+    ZfsRollbackParams, ZfsRollbackResult, ZfsSet, ZfsSetParams, ZfsShare, ZfsShareResult,
+    ZfsSnapshot, ZfsSnapshotParams, ZfsSnapshotResult, ZfsSnapshots, ZfsSnapshotsParams,
 };
 
 use hlctrl_priv::proto::{ErrorKind, HelperError};
@@ -87,6 +87,17 @@ pub fn parse_hold_tag(tag: &str) -> Result<HoldTag> {
     HoldTag::parse(tag).map_err(|e| invalid(e.to_string()))
 }
 
+/// A snapshot's `dredge:ttl` from a caller: the helper's own rule
+/// ([`SnapshotTtl::parse`]: 1 to 6 digits with no leading `0`, then one unit
+/// of `s`, `m`, `h`, `d`, `w` or `y`; `never` and a bare number refused).
+///
+/// # Errors
+///
+/// [`HlError::InvalidInput`]; a bad value is rejected, never altered.
+pub fn parse_snapshot_ttl(ttl: &str) -> Result<SnapshotTtl> {
+    SnapshotTtl::parse(ttl).map_err(|rule| invalid(format!("ttl {ttl:?} {rule}")))
+}
+
 /// The changelog subject of a hold placed on or released from `snapshot`:
 /// `<snapshot> hold=<tag>`.
 pub fn hold_subject(snapshot: &SnapshotName, tag: &HoldTag) -> String {
@@ -131,11 +142,14 @@ pub fn with_changelog(e: HlError, changelog: serde_json::Value) -> HlError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SnapshotCreateRequest {
     /// `zfs.snapshot` of `dataset`, with `hold` placed on the new snapshot
-    /// when given. Op key `snapshot.create`.
+    /// when given, and stamped with `ttl` when given (absent: the dataset's
+    /// own `dredge:ttl`, else the node policy's `snapshots.pre_ttl`). Op key
+    /// `snapshot.create`.
     Create {
         dataset: Dataset,
         slug: ProtoSlug,
         hold: Option<HoldTag>,
+        ttl: Option<SnapshotTtl>,
     },
     /// `zfs.hold` of an existing snapshot. Op key `snapshot.hold`.
     Hold {
@@ -146,9 +160,9 @@ pub enum SnapshotCreateRequest {
 
 impl SnapshotCreateRequest {
     /// Parse a caller's arguments. Without `snapshot`, `dataset` and `slug`
-    /// are required and `hold` is optional; with `snapshot`, `hold` is
-    /// required and `dataset` and `slug` must be absent (the snapshot names
-    /// its dataset, and nothing is created).
+    /// are required and `hold` and `ttl` are optional; with `snapshot`,
+    /// `hold` is required and `dataset`, `slug` and `ttl` must be absent (the
+    /// snapshot names its dataset, and nothing is created).
     ///
     /// # Errors
     ///
@@ -157,10 +171,17 @@ impl SnapshotCreateRequest {
         dataset: Option<&str>,
         slug: Option<&str>,
         hold: Option<&str>,
+        ttl: Option<&str>,
         snapshot: Option<&str>,
     ) -> Result<Self> {
         match (snapshot, dataset, slug) {
             (Some(snapshot), None, None) => {
+                if ttl.is_some() {
+                    return Err(invalid(
+                        "`ttl` is not valid with `snapshot`: a hold on an existing snapshot \
+                         creates nothing to stamp",
+                    ));
+                }
                 let tag = hold.ok_or_else(|| {
                     invalid("`hold` is required with `snapshot`: it names the tag to place")
                 })?;
@@ -177,6 +198,7 @@ impl SnapshotCreateRequest {
                 dataset: parse_dataset(dataset)?,
                 slug: parse_slug(slug)?,
                 hold: hold.map(parse_hold_tag).transpose()?,
+                ttl: ttl.map(parse_snapshot_ttl).transpose()?,
             }),
             (None, None, _) => Err(invalid(
                 "`dataset` is required to take a snapshot; name an existing `snapshot` to hold \
@@ -295,12 +317,14 @@ impl ZfsManager {
     /// helper places that hold on the new snapshot in the same call; a hold
     /// that fails after the snapshot was taken keeps the hold's own error,
     /// with `data.snapshot` naming the snapshot (which exists, unheld) and
-    /// `data.unheld: true`.
+    /// `data.unheld: true`. With `ttl`, the helper stamps it as the
+    /// snapshot's `dredge:ttl` whatever the dataset sets or inherits.
     pub async fn create_snapshot(
         &self,
         dataset: &Dataset,
         slug: &ProtoSlug,
         hold: Option<&HoldTag>,
+        ttl: Option<&SnapshotTtl>,
     ) -> Result<ZfsSnapshotResult> {
         Self::require_not_pool_root(dataset)?;
         self.client()
@@ -308,6 +332,7 @@ impl ZfsManager {
                 dataset: dataset.clone(),
                 slug: slug.clone(),
                 hold: hold.cloned(),
+                ttl: ttl.cloned(),
             })
             .await
     }
@@ -702,6 +727,7 @@ mod tests {
         h.on::<ZfsSnapshot, _>(|p| {
             assert_eq!(p.dataset.to_string(), "tank/app");
             assert_eq!(p.slug.as_str(), "before-upgrade");
+            assert!(p.ttl.is_none());
             Ok(ZfsSnapshotResult {
                 snapshot: SnapshotName::parse("tank/app@pre-before-upgrade-20260101T000000")
                     .unwrap(),
@@ -710,7 +736,7 @@ mod tests {
         let m = manager(&h);
         let d = parse_dataset("tank/app").unwrap();
         let slug = parse_slug("before-upgrade").unwrap();
-        let out = m.create_snapshot(&d, &slug, None).await.unwrap();
+        let out = m.create_snapshot(&d, &slug, None, None).await.unwrap();
         assert_eq!(
             out.snapshot.to_string(),
             "tank/app@pre-before-upgrade-20260101T000000"
@@ -719,9 +745,27 @@ mod tests {
         h.on::<ZfsSnapshot, _>(|_| {
             Err(HelperError::new(ErrorKind::Conflict, "snapshot exists").with("reason", "exists"))
         });
-        let e = m.create_snapshot(&d, &slug, None).await.unwrap_err();
+        let e = m.create_snapshot(&d, &slug, None, None).await.unwrap_err();
         assert!(matches!(e, HlError::Helper { .. }), "{e:?}");
         assert!(unheld_snapshot(&e, &d).is_none());
+    }
+
+    #[tokio::test]
+    async fn create_snapshot_sends_the_ttl() {
+        let h = FakeHelper::new();
+        h.on::<ZfsSnapshot, _>(|p| {
+            assert_eq!(p.ttl.as_ref().map(SnapshotTtl::as_str), Some("3w"));
+            Ok(ZfsSnapshotResult {
+                snapshot: SnapshotName::parse("tank/app@pre-x-20260101T000000").unwrap(),
+            })
+        });
+        let d = parse_dataset("tank/app").unwrap();
+        let slug = parse_slug("x").unwrap();
+        let ttl = parse_snapshot_ttl("3w").unwrap();
+        manager(&h)
+            .create_snapshot(&d, &slug, None, Some(&ttl))
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -737,7 +781,9 @@ mod tests {
         let d = parse_dataset("tank/app").unwrap();
         let slug = parse_slug("x").unwrap();
         let tag = parse_hold_tag("keep").unwrap();
-        m.create_snapshot(&d, &slug, Some(&tag)).await.unwrap();
+        m.create_snapshot(&d, &slug, Some(&tag), None)
+            .await
+            .unwrap();
 
         h.on::<ZfsSnapshot, _>(|_| {
             Err(
@@ -746,7 +792,10 @@ mod tests {
                     .with("unheld", true),
             )
         });
-        let e = m.create_snapshot(&d, &slug, Some(&tag)).await.unwrap_err();
+        let e = m
+            .create_snapshot(&d, &slug, Some(&tag), None)
+            .await
+            .unwrap_err();
         assert_eq!(
             unheld_snapshot(&e, &d).map(|s| s.to_string()).as_deref(),
             Some("tank/app@pre-x-20260101T000000")
@@ -768,34 +817,66 @@ mod tests {
 
     #[test]
     fn snapshot_create_request_combinations() {
-        let r = SnapshotCreateRequest::parse(Some("tank/app"), Some("x"), None, None).unwrap();
-        assert_eq!(r.op(), "snapshot.create");
         let r =
-            SnapshotCreateRequest::parse(Some("tank/app"), Some("x"), Some("keep"), None).unwrap();
+            SnapshotCreateRequest::parse(Some("tank/app"), Some("x"), None, None, None).unwrap();
+        assert_eq!(r.op(), "snapshot.create");
+        assert!(matches!(
+            r,
+            SnapshotCreateRequest::Create {
+                hold: None,
+                ttl: None,
+                ..
+            }
+        ));
+        let r = SnapshotCreateRequest::parse(Some("tank/app"), Some("x"), Some("keep"), None, None)
+            .unwrap();
         assert!(matches!(
             r,
             SnapshotCreateRequest::Create { hold: Some(_), .. }
         ));
+        let r = SnapshotCreateRequest::parse(Some("tank/app"), Some("x"), None, Some("90m"), None)
+            .unwrap();
+        assert_eq!(r.op(), "snapshot.create");
+        match r {
+            SnapshotCreateRequest::Create { ttl: Some(t), .. } => assert_eq!(t.as_str(), "90m"),
+            other => panic!("{other:?}"),
+        }
         let r =
-            SnapshotCreateRequest::parse(None, None, Some("keep"), Some("tank/app@daily")).unwrap();
+            SnapshotCreateRequest::parse(None, None, Some("keep"), None, Some("tank/app@daily"))
+                .unwrap();
         assert_eq!(r.op(), "snapshot.hold");
-        for (dataset, slug, hold, snapshot) in [
-            (None, None, None, Some("tank/app@daily")),
-            (Some("tank/app"), None, Some("keep"), Some("tank/app@daily")),
-            (None, Some("x"), Some("keep"), Some("tank/app@daily")),
-            (None, Some("x"), None, None),
-            (Some("tank/app"), None, None, None),
-            (None, None, None, None),
-            (Some("tank/app"), Some("x"), Some(""), None),
-            (Some("tank/app"), Some("x"), Some("-r"), None),
-            (Some("tank/app"), Some("x"), Some("a*"), None),
-            (Some("tank/app"), Some("x"), Some("a\tb"), None),
-            (None, None, Some("keep"), Some("tank/*@x")),
+        for (dataset, slug, hold, ttl, snapshot) in [
+            (None, None, None, None, Some("tank/app@daily")),
+            (
+                Some("tank/app"),
+                None,
+                Some("keep"),
+                None,
+                Some("tank/app@daily"),
+            ),
+            (None, Some("x"), Some("keep"), None, Some("tank/app@daily")),
+            (None, Some("x"), None, None, None),
+            (Some("tank/app"), None, None, None, None),
+            (None, None, None, None, None),
+            (Some("tank/app"), Some("x"), Some(""), None, None),
+            (Some("tank/app"), Some("x"), Some("-r"), None, None),
+            (Some("tank/app"), Some("x"), Some("a*"), None, None),
+            (Some("tank/app"), Some("x"), Some("a\tb"), None, None),
+            (None, None, Some("keep"), None, Some("tank/*@x")),
+            // A ttl stamps a new snapshot: never with a hold of an existing one.
+            (None, None, Some("keep"), Some("7d"), Some("tank/app@daily")),
+            (Some("tank/app"), Some("x"), None, Some("never"), None),
+            (Some("tank/app"), Some("x"), None, Some("14"), None),
+            (Some("tank/app"), Some("x"), None, Some(""), None),
+            (Some("tank/app"), Some("x"), None, Some("014d"), None),
+            (Some("tank/app"), Some("x"), None, Some("1234567d"), None),
+            (Some("tank/app"), Some("x"), None, Some("14d "), None),
+            (Some("tank/app"), Some("x"), None, Some("1x"), None),
         ] {
-            let e = SnapshotCreateRequest::parse(dataset, slug, hold, snapshot).unwrap_err();
+            let e = SnapshotCreateRequest::parse(dataset, slug, hold, ttl, snapshot).unwrap_err();
             assert!(
                 matches!(e, HlError::InvalidInput { .. }),
-                "{dataset:?} {slug:?} {hold:?} {snapshot:?}: {e:?}"
+                "{dataset:?} {slug:?} {hold:?} {ttl:?} {snapshot:?}: {e:?}"
             );
         }
         assert_eq!(parse_hold_tag(DEFAULT_HOLD_TAG).unwrap().as_str(), "hlctrl");

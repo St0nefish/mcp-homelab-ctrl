@@ -219,6 +219,76 @@ impl fmt::Display for HoldTag {
 
 string_serde!(HoldTag);
 
+/// The most digits a [`SnapshotTtl`]'s number may have.
+const SNAPSHOT_TTL_MAX_DIGITS: usize = 6;
+
+/// A `dredge:ttl` value `zfs.snapshot` stamps on a pre-op ZFS snapshot
+/// (`zfs snapshot -o dredge:ttl=<ttl>`): the caller's `ttl` param when given,
+/// otherwise the node policy's `snapshots.pre_ttl` for a dataset that sets or
+/// inherits no `dredge:ttl` (one that has one gives the snapshot its own), so
+/// every `pre-` snapshot has an expiry. The stamp takes effect only if
+/// `fs-dredge` reads the per-snapshot property: its contract, not verified
+/// here.
+///
+/// The grammar is `fs-dredge`'s duration (`parse_duration` in its `dredge`
+/// script): a number with a unit `s`, `m`, `h`, `d`, `w` or `y`. This type
+/// accepts a strict subset of it: 1 to 6 digits with no leading zero, and a
+/// unit always. `never` and a bare number, both of which `fs-dredge` accepts,
+/// are refused: a pre-op snapshot must expire, and its unit must be readable
+/// on the snapshot. The grammar is `fs-dredge`'s contract, not this crate's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(try_from = "String", into = "String")]
+pub struct SnapshotTtl(String);
+
+impl SnapshotTtl {
+    /// Parse `s`; fails closed, never rewrites.
+    ///
+    /// # Errors
+    ///
+    /// The rule `s` broke.
+    pub fn parse(s: &str) -> Result<Self, &'static str> {
+        const RULE: &str = "must be 1 to 6 digits (no leading 0) followed by one unit of \
+                            s, m, h, d, w or y, e.g. 14d";
+        let Some(unit) = s.chars().last() else {
+            return Err(RULE);
+        };
+        let digits = &s[..s.len() - unit.len_utf8()];
+        if !matches!(unit, 's' | 'm' | 'h' | 'd' | 'w' | 'y')
+            || digits.is_empty()
+            || digits.len() > SNAPSHOT_TTL_MAX_DIGITS
+            || digits.starts_with('0')
+            || !digits.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Err(RULE);
+        }
+        Ok(Self(s.to_string()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for SnapshotTtl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl TryFrom<String> for SnapshotTtl {
+    type Error = NameError;
+    fn try_from(s: String) -> Result<Self, NameError> {
+        Self::parse(&s).map_err(|rule| refuse("snapshot ttl", &s, rule))
+    }
+}
+
+impl From<SnapshotTtl> for String {
+    fn from(v: SnapshotTtl) -> String {
+        v.0
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Properties
 // ---------------------------------------------------------------------------
@@ -408,8 +478,8 @@ string_serde!(PropName);
 /// `fs-dredge` reap every `pre-` recovery point of the dataset and its
 /// children, a snapshot destroy without `zfs.destroy_snapshot`'s approval.
 /// The operator sets it on a dataset with `zfs` directly; the only value the
-/// helper writes in it is the policy's TTL on each pre-op snapshot it creates
-/// (`zfs.snapshot`), never a caller's.
+/// helper writes in it is a [`SnapshotTtl`] on a pre-op snapshot it creates
+/// (`zfs.snapshot`: the caller's `ttl` or the policy's), never on a dataset.
 pub const RESERVED_PROP_NS: &str = "dredge:";
 
 /// A property `zfs.create`, `zfs.set` and `zfs.inherit` may name; one in
@@ -1167,6 +1237,11 @@ pub struct ZfsSnapshotParams {
     /// A hold to place on the new snapshot (`zfs hold`) once it exists.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hold: Option<HoldTag>,
+    /// The `dredge:ttl` to stamp on the new snapshot, even when the dataset
+    /// sets or inherits its own. Absent: the dataset's when it has one,
+    /// otherwise the policy's `snapshots.pre_ttl`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl: Option<SnapshotTtl>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

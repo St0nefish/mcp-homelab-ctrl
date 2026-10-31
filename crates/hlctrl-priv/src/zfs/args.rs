@@ -271,8 +271,8 @@ pub fn mount_props<'a>(zfs: Cmd<'a>, datasets: &[DatasetName]) -> Result<Cmd<'a>
 /// (`fs-dredge`'s; in [`RESERVED_PROP_NS`](crate::proto::zfs_ops::RESERVED_PROP_NS)).
 pub const DREDGE_TTL_PROP: &str = "dredge:ttl";
 
-/// `dredge:ttl=<ttl>` for `zfs snapshot -o`, built only from a policy-validated
-/// [`SnapshotTtl`].
+/// `dredge:ttl=<ttl>` for `zfs snapshot -o`, built only from a validated
+/// [`SnapshotTtl`] (the policy's or a `zfs.snapshot` caller's).
 #[derive(Debug, Clone, Copy)]
 pub struct TtlStamp<'t>(pub &'t SnapshotTtl);
 
@@ -632,6 +632,12 @@ mod tests {
                 "tank/a@pre-x-20260101T000000"
             ]
         );
+        let ttl90m = crate::policy::SnapshotTtl::parse("90m").unwrap();
+        let v = argv(&snapshot(z(), &s, Some(&ttl90m)).unwrap());
+        let stamp = v.iter().position(|a| a == "dredge:ttl=90m").unwrap();
+        let eoo = v.iter().position(|a| a == "--").unwrap();
+        assert!(stamp < eoo, "{v:?}");
+        assert_eq!(v[stamp - 1], "-o");
         assert_eq!(
             argv(&snapshot(z(), &s, None).unwrap()),
             ["snapshot", "--", "tank/a@pre-x-20260101T000000"]

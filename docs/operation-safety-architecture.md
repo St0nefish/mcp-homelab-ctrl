@@ -305,7 +305,7 @@ means the tool opens a `lock.session` and holds it across the operations listed.
 | `homelab_dataset_create` | `zfs.create` | recoverable by hand |
 | `homelab_dataset_set` | `zfs.set`, or `zfs.inherit` with `inherit: true` | recoverable by hand; approval |
 | `homelab_dataset_share` | `zfs.share` | recoverable by hand |
-| `homelab_snapshot_create` | `zfs.snapshot` (a `pre-` snapshot of one dataset, with `hold` also `zfs hold` of it; a pool root is refused by the tool); with `snapshot`: `zfs.snapshots`, `zfs.hold` | recoverable by hand |
+| `homelab_snapshot_create` | `zfs.snapshot` (a `pre-` snapshot of one dataset, with `hold` also `zfs hold` of it, with `ttl` stamped with that `dredge:ttl`; a pool root is refused by the tool); with `snapshot`: `zfs.snapshots`, `zfs.hold` | recoverable by hand |
 | `homelab_dataset_rollback` | session: `zfs.snapshots`, `zfs.rollback` | irreversible; approval |
 | `homelab_snapshot_destroy` | `zfs.snapshots`, `zfs.holds`, `zfs.destroy_snapshot`; with `release_hold`: `zfs.snapshots`, `zfs.release_hold` (which reads `zfs.holds` itself) | irreversible; approval |
 | `homelab_dataset_destroy_preflight` | `zfs.list`, `zfs.snapshots`, `zfs.holds`, `zfs.destroy{dry_run}`, `proc.mounts`, `nfsd.clients`, `proc.mount_holders`, `meta.policy_get` | read |
@@ -466,15 +466,19 @@ caller. No type-level `RecoveryProof` exists; the guarantee is the function's
 contract and its tests.
 
 **Recovery is bounded by the snapshot TTL.** `fs-dredge` (a separate project)
-reaps `pre-`-prefixed snapshots whose `dredge:ttl` has passed. Before each ZFS
-pre-op snapshot the helper reads the dataset's `dredge:ttl` (`zfs get`). When
+reaps `pre-`-prefixed snapshots whose `dredge:ttl` has passed. A
+`homelab_snapshot_create` / `hlctrl snapshot-create` call may name a `ttl`
+(`zfs.snapshot`'s `ttl` param, the grammar of `snapshots.pre_ttl`): the helper
+then stamps it on the snapshot (`zfs snapshot -o dredge:ttl=<ttl>`) whatever
+the dataset has, and reads nothing first. Otherwise, and always for the file
+tools' pre-write snapshots, before each ZFS pre-op snapshot the helper reads
+the dataset's `dredge:ttl` (`zfs get`). When
 the dataset sets or inherits one, that is the operator's override: the snapshot
 is created without a stamp and inherits it. When it has none, the helper stamps
 the snapshot with its own (`zfs snapshot -o dredge:ttl=<ttl>`): the node
 policy's `snapshots.pre_ttl`, or `14d` when the policy sets none. A failed read
 stamps too, so the snapshot never goes without an expiry and the read never
-fails it. No request parameter chooses the TTL, and no dataset property is
-needed for a `pre-` snapshot to expire. The stamp takes effect only if
+fails it. No dataset property is needed for a `pre-` snapshot to expire. The stamp takes effect only if
 `fs-dredge` reads the per-snapshot property rather than only the dataset's:
 that is `fs-dredge`'s contract, not verified here (its local checkout reads
 only the dataset-level `dredge:ttl`). The TTL grammar is `fs-dredge`'s. Beyond
@@ -1113,9 +1117,10 @@ set the backends themselves permit: the dataset-component characters
 `/`, and `.` and `..` refused as whole names. A name hlctrl refuses but the
 backend produced would make an enumeration of its owner hard-fail.
 
-**Every ZFS `pre-` snapshot has a `dredge:ttl`.** One whose dataset sets or
-inherits the property inherits it; any other is stamped at creation from the
-node policy (`snapshots.pre_ttl`, default `14d`), so no `pre-` snapshot depends
+**Every ZFS `pre-` snapshot has a `dredge:ttl`.** One taken by
+`homelab_snapshot_create` with a `ttl` is stamped with it. Any other whose
+dataset sets or inherits the property inherits it; the rest are stamped at
+creation from the node policy (`snapshots.pre_ttl`, default `14d`), so no `pre-` snapshot depends
 on its dataset having the property set. The helper does both; the controller
 neither reads nor sets `dredge:ttl`. The stamp expires a snapshot only if
 `fs-dredge` reads the per-snapshot property (its contract, not verified here).
@@ -1300,7 +1305,7 @@ unless marked unverified.
 | Bind policy | Done. `compose::bind::check` with pre-check, profiles, grants, the `contains_secrets` and `docker_state` exceptions, node-level bind classes (`gpu`, `host-metrics`, `host-logs`) and vetted docker-socket proxies (`write_proxies` opt-in for the write tier); `hlctrl policy audit` drafts a `bind` from the verdicts, node-level settings first, and reports the exception counts. |
 | Compose capabilities | Done. `compose::content::check` refuses `privileged`, `cap_add`, host namespaces, unconfined `security_opt`, `device_cgroup_rules`, `group_add` and GPU device requests unless a `compose.grants` entry for that `project/service` lists them, with an optional pinned image; `hlctrl policy audit` lists capability refusals as ungrantable and drafts no `compose` section. Covered by unit tests and the VM suite (`helper_judges_compose_capabilities`). |
 | Locks | Done. Helper `flock` keys, global order, `lock.session`, implied keys, destroy set, `lock.status`; the controller holds no lock of its own. |
-| Pre-operation snapshots | Done for the file tools and `homelab_secret_set` (`files::snapshot::capture_pre_write`): fail-closed, `Ok(None)` only when there is nothing to snapshot. Not taken for dataset operations, `homelab_compose` or `homelab_compose_remove`. No `RecoveryProof` type exists. Each ZFS `pre-` snapshot inherits the `dredge:ttl` its dataset sets or inherits, and is otherwise created with its own (`snapshots.pre_ttl`, default `14d`; btrfs snapshots carry none). `fs-dredge` lives in a separate repo; whether it reads the per-snapshot property is not verified here. |
+| Pre-operation snapshots | Done for the file tools and `homelab_secret_set` (`files::snapshot::capture_pre_write`): fail-closed, `Ok(None)` only when there is nothing to snapshot. Not taken for dataset operations, `homelab_compose` or `homelab_compose_remove`. No `RecoveryProof` type exists. Each ZFS `pre-` snapshot inherits the `dredge:ttl` its dataset sets or inherits, and is otherwise created with its own (`snapshots.pre_ttl`, default `14d`; btrfs snapshots carry none); one taken by `homelab_snapshot_create` / `hlctrl snapshot-create` with `ttl` is stamped with that instead (unit-tested with a fake `zfs`; the VM suite checks the stamp on real ZFS). `fs-dredge` lives in a separate repo; whether it reads the per-snapshot property is not verified here. |
 | Operation catalogue | Helper side: done, a closed enum with typed params and results. Tools are hand-written over the catalogue (§4.4); there is no generated surface and no `OpClass`/`DataFlow` type: the classes in §4.1 are documentation. `homelab_compose` resolves `service` through discovery and takes `operation` as an enum. |
 | Attribute validation | Done. Owner, group and mode are validated types (`Account`, `ModeBits`); setuid is refused on every kind, setgid and sticky on non-directories; numeric ids and names are accepted. |
 | Approval | Client-enforced only: thirteen tools carry `requiresUserInteraction` by default (§6), pinned by a test; a grant's `approval` map overrides it per tool in the list served to that grant (`advertise_approval`, tested through the MCP service). The server holds no approval credential. `require_reason` is server-enforced (`policy.rs`). `PlanHash` binding and atomic consumption are not implemented. |

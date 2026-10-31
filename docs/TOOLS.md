@@ -2819,19 +2819,21 @@ op `zfs.snapshot` names it `pre-<slug>-<UTC YYYYmmddTHHMMSS>`: only the `pre-`
 form can be made, so every snapshot this tool takes is a target for
 `homelab_dataset_rollback`, removable with `homelab_snapshot_destroy`, and
 given a `dredge:ttl` user property, after which `fs-dredge` reaps it: the
-dataset's own when the dataset sets or inherits one (the snapshot inherits
-it), otherwise one stamped on the snapshot (the node policy's
+caller's `ttl` when given, stamped on the snapshot whatever the dataset has;
+otherwise the dataset's own when the dataset sets or inherits one (the
+snapshot inherits it), else one stamped on the snapshot (the node policy's
 `snapshots.pre_ttl`, default `14d`; also when the helper cannot read the
-dataset's). No argument sets it. The stamp takes effect only if `fs-dredge`
-reads the per-snapshot property (its contract; not verified here). A held
-snapshot is not reaped. Not destructive.
+dataset's). A stamp takes effect only if `fs-dredge` reads the per-snapshot
+property (its contract; not verified here). A hold is the only per-snapshot
+exemption that is certain: a held snapshot is not reaped. Not destructive.
 
 It also places user holds (`zfs hold`, never `-r`). A held snapshot cannot be
 destroyed — not by `homelab_snapshot_destroy`, a rollback past it, a dataset
 destroy, nor `fs-dredge` — until every hold on it is released
 (`homelab_snapshot_destroy` with `release_hold`). A hold has no expiry.
 
-- **Args:** `dataset?`, `slug?`, `hold?`, `snapshot?`, `node?`, `reason?`.
+- **Args:** `dataset?`, `slug?`, `hold?`, `ttl?`, `snapshot?`, `node?`,
+  `reason?`.
   The call is one of two, picked from the arguments before policy and grant
   are checked:
   - **Take a snapshot** (op `snapshot.create`): `dataset` and `slug`
@@ -2850,9 +2852,17 @@ destroy, nor `fs-dredge` — until every hold on it is released
     snapshot was created but is not held, `data.snapshot` naming it and
     `data.unheld: true`; the snapshot stays, so it is recorded in the
     changelog (op `snapshot.create`, subject the bare snapshot name) and the
-    error carries that result as `data.changelog`.
+    error carries that result as `data.changelog`. With `ttl`, the
+    node-helper stamps it as the new snapshot's `dredge:ttl`
+    (`zfs snapshot -o dredge:ttl=<ttl>`), even when the dataset sets or
+    inherits its own; absent, the snapshot gets the dataset's, else the node
+    policy's `snapshots.pre_ttl`. `ttl` is 1 to 6 digits with no leading `0`
+    followed by exactly one unit of `s`, `m`, `h`, `d`, `w` or `y` (e.g.
+    `90m`, `14d`, `1y`), the grammar of `snapshots.pre_ttl`
+    (`SnapshotTtl`); `never`, a bare number and anything else are
+    `invalid_input` and nothing is asked.
   - **Hold an existing snapshot** (op `snapshot.hold`): `snapshot` and `hold`
-    required, `dataset` and `slug` absent. `snapshot` is `pool/ds@name`, any
+    required, `dataset`, `slug` and `ttl` absent. `snapshot` is `pool/ds@name`, any
     snapshot (not only `pre-*`); its dataset is resolved and authorized as
     for the other dataset tools, and the snapshot is looked up in that
     dataset's own listing (`zfs.snapshots`): one it does not list is
@@ -2861,13 +2871,15 @@ destroy, nor `fs-dredge` — until every hold on it is released
 
   `hold` is a tag of 1 to 255 bytes, no control character, no leading `-` and
   no wildcard (`*`, `?`, `[`); anything else is `invalid_input`. Any other
-  combination (`snapshot` without `hold`, `snapshot` with `dataset` or `slug`,
-  a take without `dataset` or `slug`) is `invalid_input`, and nothing is
-  asked.
+  combination (`snapshot` without `hold`, `snapshot` with `dataset`, `slug`
+  or `ttl`, a take without `dataset` or `slug`) is `invalid_input`, and
+  nothing is asked.
 - Carries no approval flag. Tier: write. Policy keys `snapshot.create` and
-  `snapshot.hold`.
+  `snapshot.hold`; `ttl` needs no key of its own.
 - **Returns:** take: `{ "node", "snapshot": "pool/ds@pre-<slug>-<timestamp>",
-  "hold"?, "changelog" }` (`hold`, the tag, only when one was placed); hold:
+  "hold"?, "ttl"?, "changelog" }` (`hold`, the tag, only when one was placed;
+  `ttl`, the caller's, only when one was given: without it the response does
+  not say which `dredge:ttl` the snapshot got); hold:
   `{ "node", "snapshot", "hold", "changelog" }`. The changelog subject is the
   snapshot, or `<snapshot> hold=<tag>` when a hold was placed.
 - **Errors:** `invalid_input`, `unknown_node`, `not_found`, `ambiguous`,
@@ -2877,7 +2889,8 @@ destroy, nor `fs-dredge` — until every hold on it is released
 - Grantable, on a `dataset` or `node` rule. A grant listing only
   `snapshot.create` cannot place a hold on an existing snapshot, and one
   listing only `snapshot.hold` cannot take a snapshot.
-- **CLI.** `hlctrl snapshot-create DATASET --slug SLUG [--hold[=TAG]]`, or
+- **CLI.** `hlctrl snapshot-create DATASET --slug SLUG [--hold[=TAG]]
+  [--ttl TTL]`, or
   `hlctrl snapshot-create --snapshot NAME --hold[=TAG]`. `--hold` alone uses
   the tag `hlctrl` (`zfs_mutate::DEFAULT_HOLD_TAG`); a tag is given as
   `--hold=TAG`. The arguments go through the same parser as the tool's
