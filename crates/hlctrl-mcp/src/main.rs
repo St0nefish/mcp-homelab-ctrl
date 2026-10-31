@@ -249,7 +249,7 @@ struct HomelabServer {
     /// The Loki instance `homelab_logs` reads container history and host
     /// journals from (`LOKI_URL`). `None` when unconfigured: a call that
     /// needs Loki is then `loki_unavailable`, and every other call reads
-    /// `docker.logs` as before.
+    /// `docker.logs`.
     loki: Option<Arc<authz::GatedLoki>>,
     /// The live MCP sessions of each grant, notified when the grant's rules
     /// change (`sessions.rs`). Shared by every clone of the server, so the
@@ -14425,8 +14425,8 @@ nodes:
 
         // ---- homelab_logs: sources -------------------------------------------
 
-        /// A call with no Loki-only value reads `docker.logs` exactly as
-        /// before Loki, even with Loki configured; a Loki-only value (`grep`,
+        /// A call with no Loki-only value reads `docker.logs`, even with
+        /// Loki configured; a Loki-only value (`grep`,
         /// a day-unit `since`, `until`) reads Loki instead, with the selector
         /// naming the container discovery resolved and its node, and asks
         /// the helper for nothing but `docker.ps`.

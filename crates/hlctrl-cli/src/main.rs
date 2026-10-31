@@ -779,10 +779,7 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
             source,
             timestamps,
         } => {
-            let loki = match Loki::from_env(&cfg).context("invalid Loki configuration")? {
-                LokiSetup::Enabled(l) => Some(l),
-                LokiSetup::Disabled => None,
-            };
+            let loki = logs_loki(source.into(), || Loki::from_env(&cfg))?;
             let result = logs(
                 &runner,
                 &inv,
@@ -804,10 +801,8 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
             .await?;
             let text = render_logs(&result, timestamps, matches!(out, OutputFormat::Json))?;
             print!("{text}");
-            if result.truncated {
-                eprintln!(
-                    "note: output limited to --tail {tail} lines; narrower --since or larger --tail for more"
-                );
+            if let Some(note) = truncation_note(&result) {
+                eprintln!("{note}");
             }
         }
 
@@ -1570,6 +1565,33 @@ fn render_usage(out: OutputFormat, doc: &hlctrl_core::usage::UsageDoc) -> Result
     Ok(match out {
         OutputFormat::Json => format!("{}\n", serde_json::to_string_pretty(doc)?),
         OutputFormat::Table => doc.content.clone(),
+    })
+}
+
+/// The Loki client for an `hlctrl logs` request: none for `--source docker`
+/// (which never reads Loki, so its configuration is not read either);
+/// otherwise `setup`'s, where a set but invalid `LOKI_*` value is an error.
+fn logs_loki(
+    source: SourceArg,
+    setup: impl FnOnce() -> Result<LokiSetup, hlctrl_core::loki::SetupError>,
+) -> anyhow::Result<Option<Loki>> {
+    if source == SourceArg::Docker {
+        return Ok(None);
+    }
+    Ok(match setup().context("invalid Loki configuration")? {
+        LokiSetup::Enabled(l) => Some(l),
+        LokiSetup::Disabled => None,
+    })
+}
+
+/// The stderr note for a truncated result: the number of lines returned
+/// (the effective limit, after the server's cap) and how to see the rest.
+fn truncation_note(result: &LogsResult) -> Option<String> {
+    result.truncated.then(|| {
+        format!(
+            "note: output limited to {} lines; narrow --since/--until/--grep for more",
+            result.lines.len()
+        )
     })
 }
 
@@ -3843,5 +3865,39 @@ mod tests {
         assert_eq!(v["truncated"], true);
         assert_eq!(v["lines"].as_array().unwrap().len(), 2);
         assert_eq!(v["timestamps"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn truncation_note_states_the_lines_returned() {
+        assert_eq!(
+            truncation_note(&logs_result(LogsSource::Loki, true, true)).as_deref(),
+            Some("note: output limited to 2 lines; narrow --since/--until/--grep for more")
+        );
+        assert_eq!(
+            truncation_note(&logs_result(LogsSource::Loki, true, false)),
+            None
+        );
+    }
+
+    #[test]
+    fn logs_loki_reads_no_configuration_for_source_docker() {
+        let cfg = hlctrl_core::config::Config::with_state_root("/tmp/state");
+        let bad = || {
+            Loki::from_lookup(
+                &cfg,
+                |k| (k == hlctrl_core::loki::URL_VAR).then(|| "not a url".to_string()),
+                |_| Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
+            )
+        };
+        assert!(logs_loki(SourceArg::Docker, bad).unwrap().is_none());
+        for source in [SourceArg::Auto, SourceArg::Loki] {
+            let err = logs_loki(source, bad).unwrap_err();
+            assert!(
+                err.to_string().contains("invalid Loki configuration"),
+                "{err}"
+            );
+        }
+        let off = || Loki::from_lookup(&cfg, |_| None, |_| unreachable!());
+        assert!(logs_loki(SourceArg::Auto, off).unwrap().is_none());
     }
 }

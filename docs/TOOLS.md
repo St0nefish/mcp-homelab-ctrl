@@ -354,7 +354,8 @@ and disagree resolve to `required`.
     failure. `kind` is `unauthorized` (401/403: the token is missing or
     wrong), `not_found` (404: no query API at the configured URL),
     `rate_limited` (429), `bad_query` (any other 4xx, 400/413/422 included:
-    Loki refused the query), `server` (5xx) or `bad_response` (a body that is
+    Loki refused the query; also, without `status`, a success body larger
+    than 16 MiB), `server` (5xx) or `bad_response` (a body that is
     not a successful `streams` result, or an unexpected status such as a
     redirect, which is not followed). `status` is the HTTP status when Loki
     answered (omitted otherwise). `message` is Loki's own text cut to 512
@@ -623,7 +624,8 @@ Loki (container history across recreation, and the nodes' host journals).
   A `docker` result is the container's stdout and stderr in the order the
   helper read them. A `loki` result adds `timestamps` (RFC 3339 UTC with
   nanoseconds, one per line at the same index) and `truncated` (`true` when
-  the limit was reached, so the window may hold more lines; omitted when
+  the window holds more lines than the limit, the ones outside the kept end
+  dropped; a window holding exactly the limit is not truncated; omitted when
   false).
 - **Routing.** The arguments pick the source before any node or Loki is
   asked:
@@ -638,7 +640,9 @@ Loki (container history across recreation, and the nodes' host journals).
     Loki only, the node's journal (`{job="journald"}`) or the unit's. `level`
     and `stream` are refused (a journal has neither), as is `source=docker`.
     `node` must be in the inventory (`unknown_node`) and enabled.
-  - Alloy does not ship the logs of the containers `alloy` and `loki`. On
+  - Alloy does not ship the logs of the containers `alloy` and `loki`: a
+    resolved container whose name or compose service name is exactly one of
+    these (`monitoring-alloy-1` with service `alloy` is one). On
     `auto` such a container is read from `docker.logs` when the request is
     expressible there, and refused (`invalid_input`, naming the Loki-only
     value) when it is not; `source=loki` queries Loki anyway.
@@ -653,9 +657,14 @@ Loki (container history across recreation, and the nodes' host journals).
   stripped or rewritten.
 - **Loki window and limits.** The query covers `since`..`until`. `until`
   defaults to now and `since` to one hour before `until` (also when `auto`
-  chose Loki for a `grep` alone). A window that is empty, starts before the
-  epoch, or is wider than `LOKI_MAX_RANGE_HOURS` (default 168) is
-  `invalid_input`. `tail` is the limit, capped by `LOG_TAIL_MAX`. Loki's
+  chose Loki for a `grep` alone). The window is validated before anything is
+  asked and placed at the time of the read: now, and every duration, is the
+  moment Loki is queried (after the container is resolved). A window that
+  is empty, starts before the epoch, or is wider than `LOKI_MAX_RANGE_HOURS`
+  (default 168) is `invalid_input`. `tail` is the limit, capped by
+  `LOG_TAIL_MAX`. A Loki answer larger than 16 MiB is not parsed: it is
+  `loki` with `kind` `bad_query` (no `status`), its message saying to
+  narrow `since`/`until` or `grep`, or lower `tail`. Loki's
   queries are typed: the caller never supplies LogQL, and each value spliced
   into one is quoted or refused.
 - **Target resolution (container logs) is per container, not per project** —
@@ -682,8 +691,9 @@ Loki (container history across recreation, and the nodes' host journals).
   per row; `--timestamps` prefixes each with its RFC 3339 timestamp and is
   refused for a `docker` result (it carries none); `-o json` prints the
   tool's result body, `timestamps` included. A `truncated` result also prints
-  a note on stderr. The CLI reads Loki from the same `LOKI_*` variables as the
-  server.
+  a note on stderr naming the number of lines returned. The CLI reads Loki
+  from the same `LOKI_*` variables as the server, except with `--source
+  docker`, which reads no Loki configuration.
 
 ### `homelab_inspect`
 

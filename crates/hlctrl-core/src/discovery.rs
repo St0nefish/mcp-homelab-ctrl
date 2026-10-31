@@ -166,8 +166,9 @@ pub enum NameMatch {
 ///
 /// Fans out across all target nodes, tries three exact filter strategies in
 /// order, then falls back to fuzzy substring matching on image/container name.
-/// Returns all matches — ambiguity is NOT an error here; that is enforced by
-/// [`resolve_target`].
+/// Returns the matches from the nodes that answered, plus `skipped` for the
+/// nodes that were unreachable; ambiguity is NOT an error here. Callers that
+/// resolve to one target ([`resolve_target`]) use `matches` only.
 pub async fn which(
     runner: &dyn SshRunner,
     inv: &Inventory,
@@ -195,7 +196,9 @@ pub async fn which_with(
 /// a node it refuses is never contacted, as if it were not in the inventory's
 /// helper nodes. `node`, when given, is still looked up in the inventory
 /// first, so a caller that must not learn whether a node exists checks it
-/// against its own scope before calling.
+/// against its own scope before calling. The result is as [`which`]'s: the
+/// matches from the reachable nodes plus `skipped`; callers that resolve to
+/// one target use `matches` only.
 pub async fn which_scoped(
     runner: &dyn SshRunner,
     inv: &Inventory,

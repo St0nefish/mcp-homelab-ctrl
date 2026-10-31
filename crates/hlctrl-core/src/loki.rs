@@ -51,7 +51,17 @@
 //! [`Direction::Newest`] (the default) asks Loki `direction=backward`, so the
 //! limit keeps the newest lines; [`Direction::Oldest`] asks `forward`. Either
 //! way the streams Loki returns are merged by timestamp (stable) and returned
-//! oldest first, as `docker logs` prints them ([`LokiLines`]).
+//! oldest first, as `docker logs` prints them ([`LokiLines`]). Loki is asked
+//! for one line more than the limit: when it returns more than the limit, the
+//! line outside the direction's end is dropped and the result is `truncated`;
+//! a window holding exactly the limit is not.
+//!
+//! A response body larger than [`MAX_RESPONSE_BYTES`] is refused as
+//! `bad_query` (the caller narrows the window or the filter, or lowers the
+//! limit), never parsed in part.
+//!
+//! A `values` entry is `[timestamp, line]`, optionally followed by more
+//! elements (Loki's structured metadata); those are ignored.
 //!
 //! Each Loki entry is one log line. Its text is kept as Loki stored it except
 //! for one trailing line ending, removed by [`strip_line_ending`]: that is the
@@ -96,6 +106,8 @@ pub const MAX_LABEL_VALUE_BYTES: usize = 1024;
 pub const MAX_GREP_BYTES: usize = 512;
 /// Longest [`Unit`] name, suffix included (systemd's `UNIT_NAME_MAX`).
 pub const MAX_UNIT_BYTES: usize = 256;
+/// Largest response body read from Loki, in bytes.
+pub const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 /// Longest Loki message kept from an error body, in bytes.
 const MAX_LOKI_MESSAGE: usize = 512;
 /// Most digits of a [`LokiTime`] day count.
@@ -378,7 +390,9 @@ pub struct LokiArgs<'a> {
     pub direction: Direction,
 }
 
-/// A validated query: its LogQL, window, limit and direction.
+/// A validated query: its LogQL, window, limit and direction. It keeps the
+/// `since`/`until` it was made from, so [`Self::at`] can place the same
+/// window relative to a later now.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LokiQuery {
     logql: String,
@@ -386,6 +400,40 @@ pub struct LokiQuery {
     end_ns: i128,
     limit: u32,
     direction: Direction,
+    since: Option<LokiTime>,
+    until: Option<LokiTime>,
+    max_range_hours: u32,
+}
+
+fn unix_nanos(t: SystemTime) -> i128 {
+    t.duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as i128)
+        .unwrap_or(0)
+}
+
+/// The `since..until` window at `now_ns`, validated: not empty, not before
+/// the epoch, at most `max_range_hours` wide.
+fn window(
+    since: Option<LokiTime>,
+    until: Option<LokiTime>,
+    max_range_hours: u32,
+    now_ns: i128,
+) -> Result<(i128, i128)> {
+    let end_ns = until.map_or(now_ns, |u| u.at(now_ns));
+    let start_ns = since.map_or(end_ns - DEFAULT_SINCE.as_nanos() as i128, |s| s.at(now_ns));
+    if start_ns >= end_ns {
+        return Err(invalid("since must be before until"));
+    }
+    if start_ns < 0 {
+        return Err(invalid("since is before the unix epoch"));
+    }
+    let max_ns = i128::from(max_range_hours) * 3_600 * NS_PER_SEC;
+    if end_ns - start_ns > max_ns {
+        return Err(invalid(format!(
+            "the since..until window is wider than {max_range_hours} hours (LOKI_MAX_RANGE_HOURS)"
+        )));
+    }
+    Ok((start_ns, end_ns))
 }
 
 impl LokiQuery {
@@ -406,10 +454,6 @@ impl LokiQuery {
         let grep = args.grep.map(Grep::parse).transpose()?;
         let logql = render(selector, grep.as_ref(), args.level, args.stream)?;
 
-        let now_ns = now
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos() as i128)
-            .unwrap_or(0);
         let since = args
             .since
             .map(|s| LokiTime::parse("since", s))
@@ -418,21 +462,7 @@ impl LokiQuery {
             .until
             .map(|s| LokiTime::parse("until", s))
             .transpose()?;
-        let end_ns = until.map_or(now_ns, |u| u.at(now_ns));
-        let start_ns = since.map_or(end_ns - DEFAULT_SINCE.as_nanos() as i128, |s| s.at(now_ns));
-        if start_ns >= end_ns {
-            return Err(invalid("since must be before until"));
-        }
-        if start_ns < 0 {
-            return Err(invalid("since is before the unix epoch"));
-        }
-        let max_ns = i128::from(cfg.loki_max_range_hours) * 3_600 * NS_PER_SEC;
-        if end_ns - start_ns > max_ns {
-            return Err(invalid(format!(
-                "the since..until window is wider than {} hours (LOKI_MAX_RANGE_HOURS)",
-                cfg.loki_max_range_hours
-            )));
-        }
+        let (start_ns, end_ns) = window(since, until, cfg.loki_max_range_hours, unix_nanos(now))?;
 
         Ok(Self {
             logql,
@@ -440,6 +470,31 @@ impl LokiQuery {
             end_ns,
             limit: args.limit.clamp(1, cfg.log_tail_max.max(1)),
             direction: args.direction,
+            since,
+            until,
+            max_range_hours: cfg.loki_max_range_hours,
+        })
+    }
+
+    /// This query with its window placed at `now`: a duration `since` or
+    /// `until` (and the default `until`) counts back from `now`; an instant
+    /// stays where it is.
+    ///
+    /// # Errors
+    ///
+    /// [`HlError::InvalidInput`] when the window at `now` breaks a rule
+    /// [`Self::parse`] checks (empty, before the epoch, too wide).
+    pub fn at(&self, now: SystemTime) -> Result<Self> {
+        let (start_ns, end_ns) = window(
+            self.since,
+            self.until,
+            self.max_range_hours,
+            unix_nanos(now),
+        )?;
+        Ok(Self {
+            start_ns,
+            end_ns,
+            ..self.clone()
         })
     }
 
@@ -529,7 +584,8 @@ pub struct LokiLines {
     pub lines: Vec<String>,
     /// RFC 3339 UTC with nanoseconds ([`rfc3339_nanos`]).
     pub timestamps: Vec<String>,
-    /// The query's `limit` was reached: the window may hold more lines.
+    /// The window holds more lines than the query's `limit`; the ones outside
+    /// the direction's end were dropped.
     pub truncated: bool,
 }
 
@@ -688,6 +744,8 @@ pub struct Loki {
     endpoint: String,
     /// `Bearer <token>`, marked sensitive.
     auth: Option<HeaderValue>,
+    /// The largest body read ([`MAX_RESPONSE_BYTES`]).
+    max_response_bytes: usize,
 }
 
 impl fmt::Debug for Loki {
@@ -772,7 +830,16 @@ impl Loki {
             http,
             endpoint: format!("{base}{QUERY_RANGE_PATH}"),
             auth,
+            max_response_bytes: MAX_RESPONSE_BYTES,
         }))
+    }
+
+    /// This client with a smaller body cap, for the tests of an oversize
+    /// answer.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_max_response_bytes(mut self, max: usize) -> Self {
+        self.max_response_bytes = max;
+        self
     }
 
     /// Run `q`: the lines Loki holds for it, oldest first.
@@ -780,13 +847,16 @@ impl Loki {
     /// # Errors
     ///
     /// [`HlError::Unreachable`] when Loki was not reached or did not answer
-    /// in time; [`HlError::Loki`] for a failure status or an unexpected body.
+    /// in time; [`HlError::Loki`] for a failure status or an unexpected body,
+    /// `bad_query` for a body larger than [`MAX_RESPONSE_BYTES`].
     pub async fn query(&self, q: &LokiQuery) -> Result<LokiLines> {
         let params = [
             ("query", q.logql.clone()),
             ("start", q.start_ns.to_string()),
             ("end", q.end_ns.to_string()),
-            ("limit", q.limit.to_string()),
+            // One more than the limit, so a window holding exactly the limit
+            // is told apart from one holding more.
+            ("limit", (u64::from(q.limit) + 1).to_string()),
             ("direction", q.direction.as_param().to_string()),
         ];
         let mut req = self
@@ -799,8 +869,17 @@ impl Loki {
         }
         let resp = req.send().await.map_err(transport_error)?;
         let status = resp.status();
-        let body = resp.bytes().await.map_err(transport_error)?;
+        let max = self.max_response_bytes;
+        let declared_over = resp
+            .content_length()
+            .is_some_and(|n| usize::try_from(n).map_or(true, |n| n > max));
+        let (body, complete) = if status.is_success() && declared_over {
+            (Vec::new(), false)
+        } else {
+            read_bounded(resp, max).await?
+        };
         if !status.is_success() {
+            // An error body is only cut into a message: its head is enough.
             let text = String::from_utf8_lossy(&body);
             return Err(loki_error(
                 LokiErrorKind::of_status(status),
@@ -809,8 +888,33 @@ impl Loki {
                 None,
             ));
         }
+        if !complete {
+            return Err(loki_error(
+                LokiErrorKind::BadQuery,
+                None,
+                format!(
+                    "Loki's answer is larger than {max} bytes; narrow since/until or grep, or \
+                     lower tail"
+                ),
+                None,
+            ));
+        }
         parse_response(&body, q)
     }
+}
+
+/// At most `max` bytes of `resp`'s body, and whether that is the whole body.
+async fn read_bounded(mut resp: reqwest::Response, max: usize) -> Result<(Vec<u8>, bool)> {
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(transport_error)? {
+        if body.len() + chunk.len() > max {
+            let room = max - body.len();
+            body.extend_from_slice(&chunk[..room]);
+            return Ok((body, false));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok((body, true))
 }
 
 // ---------------------------------------------------------------------------
@@ -835,7 +939,41 @@ struct ApiData {
 
 #[derive(Deserialize)]
 struct ApiStream {
-    values: Vec<(String, String)>,
+    values: Vec<ApiEntry>,
+}
+
+/// One `values` entry: `[timestamp, line, ...]`. Elements after the line
+/// (structured metadata) are ignored.
+struct ApiEntry {
+    ts: String,
+    line: String,
+}
+
+impl<'de> Deserialize<'de> for ApiEntry {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = ApiEntry;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an array [timestamp, line, ...]")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<ApiEntry, A::Error> {
+                use serde::de::Error;
+                let ts = seq
+                    .next_element()?
+                    .ok_or_else(|| A::Error::invalid_length(0, &self))?;
+                let line = seq
+                    .next_element()?
+                    .ok_or_else(|| A::Error::invalid_length(1, &self))?;
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(ApiEntry { ts, line })
+            }
+        }
+        d.deserialize_seq(V)
+    }
 }
 
 fn bad_response(message: impl Into<String>) -> HlError {
@@ -843,7 +981,8 @@ fn bad_response(message: impl Into<String>) -> HlError {
 }
 
 /// A success body: every stream's entries merged by timestamp, oldest
-/// first, cut to `q`'s limit from the end its direction keeps.
+/// first, cut to `q`'s limit from the end its direction keeps; `truncated`
+/// when more than the limit came back.
 fn parse_response(body: &[u8], q: &LokiQuery) -> Result<LokiLines> {
     let resp: ApiResponse = serde_json::from_slice(body).map_err(|e| {
         loki_error(
@@ -878,7 +1017,7 @@ fn parse_response(body: &[u8], q: &LokiQuery) -> Result<LokiLines> {
         if q.direction == Direction::Newest {
             values.reverse();
         }
-        for (ts, line) in values {
+        for ApiEntry { ts, line } in values {
             let ns = parse_ts(&ts)?;
             entries.push((ns, strip_line_ending(&line).to_string()));
         }
@@ -886,7 +1025,9 @@ fn parse_response(body: &[u8], q: &LokiQuery) -> Result<LokiLines> {
     entries.sort_by_key(|(ns, _)| *ns);
 
     let limit = q.limit as usize;
-    let truncated = entries.len() >= limit;
+    // Loki was asked for `limit + 1`: more than `limit` means the window
+    // holds more.
+    let truncated = entries.len() > limit;
     if entries.len() > limit {
         match q.direction {
             Direction::Newest => {
@@ -1552,6 +1693,33 @@ mod tests {
     }
 
     #[test]
+    fn at_places_the_window_relative_to_a_later_now() {
+        let later = now() + Duration::from_secs(90);
+        let later_ns = now_ns() + 90 * S;
+        // Defaults and durations follow now.
+        let w = q(&container(), &args(10)).unwrap().at(later).unwrap();
+        assert_eq!((w.start_ns(), w.end_ns()), (later_ns - 3_600 * S, later_ns));
+        // An instant stays put.
+        let a = LokiArgs {
+            since: Some("1699999000"),
+            until: Some("10s"),
+            ..args(10)
+        };
+        let w = q(&container(), &a).unwrap().at(later).unwrap();
+        assert_eq!(w.start_ns(), 1_699_999_000 * S);
+        assert_eq!(w.end_ns(), later_ns - 10 * S);
+        // A window that the later now makes empty is refused: a duration
+        // `since` moves past an instant `until`.
+        let a = LokiArgs {
+            since: Some("10s"),
+            until: Some("1699999995"),
+            ..args(10)
+        };
+        let base = q(&container(), &a).unwrap();
+        assert!(matches!(base.at(later), Err(HlError::InvalidInput { .. })));
+    }
+
+    #[test]
     fn limit_is_clamped_to_log_tail_max() {
         assert_eq!(q(&container(), &args(0)).unwrap().limit(), 1);
         assert_eq!(q(&container(), &args(42)).unwrap().limit(), 42);
@@ -1690,7 +1858,9 @@ mod tests {
         assert_eq!(r.params["query"], q.logql());
         assert_eq!(r.params["start"], q.start_ns().to_string());
         assert_eq!(r.params["end"], q.end_ns().to_string());
-        assert_eq!(r.params["limit"], "5");
+        // One more than the limit, to tell "exactly the limit" from "more".
+        assert_eq!(q.limit(), 5);
+        assert_eq!(r.params["limit"], "6");
         assert_eq!(r.params["direction"], "backward");
 
         // Without a token: no Authorization header at all.
@@ -1739,6 +1909,95 @@ mod tests {
         assert_eq!(oldest.lines, ["out-50", "err-40"]);
         assert!(oldest.truncated);
         assert_eq!(fake.requests()[2].params["direction"], "forward");
+
+        // Exactly the limit in the window: everything, not truncated.
+        for d in [Direction::Newest, Direction::Oldest] {
+            let exact = loki.query(&window(5, d)).await.unwrap();
+            assert_eq!(exact.lines.len(), 5, "{d:?}");
+            assert!(!exact.truncated, "{d:?}");
+        }
+
+        // One more than the limit: the line outside the direction's end goes.
+        let newest = loki.query(&window(4, Direction::Newest)).await.unwrap();
+        assert_eq!(newest.lines, ["err-40", "out-30", "err-20  ", "out-10"]);
+        assert!(newest.truncated);
+        let oldest = loki.query(&window(4, Direction::Oldest)).await.unwrap();
+        assert_eq!(oldest.lines, ["out-50", "err-40", "out-30", "err-20  "]);
+        assert!(oldest.truncated);
+    }
+
+    #[test]
+    fn entries_with_structured_metadata_are_read() {
+        let q = window(10, Direction::Oldest);
+        let body = serde_json::json!({
+            "status": "success",
+            "data": {"resultType": "streams", "result": [
+                {"stream": {}, "values": [
+                    ["1", "plain"],
+                    ["2", "with metadata", {"trace_id": "abc"}],
+                    ["3", "two extras", {}, {"parsed": {"x": "y"}}],
+                ]},
+            ]},
+        });
+        let out = parse_response(body.to_string().as_bytes(), &q).unwrap();
+        assert_eq!(out.lines, ["plain", "with metadata", "two extras"]);
+        assert!(!out.truncated);
+
+        for bad in [r#"[]"#, r#"["1"]"#, r#"[1, "x"]"#] {
+            let body = format!(
+                r#"{{"status":"success","data":{{"resultType":"streams","result":[{{"values":[{bad}]}}]}}}}"#
+            );
+            assert!(
+                matches!(
+                    parse_response(body.as_bytes(), &q),
+                    Err(HlError::Loki {
+                        kind: LokiErrorKind::BadResponse,
+                        ..
+                    })
+                ),
+                "{bad}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_oversize_answer_is_a_bad_query() {
+        let fake = FakeLoki::start().await;
+        let q = window(5, Direction::Newest);
+        let small = fake.loki().with_max_response_bytes(64);
+
+        // A body over the cap: refused, with what to narrow.
+        fake.set_reply(Reply::Body("x".repeat(65)));
+        match small.query(&q).await.unwrap_err() {
+            HlError::Loki {
+                kind: LokiErrorKind::BadQuery,
+                status: None,
+                message,
+                ..
+            } => {
+                assert!(message.contains("larger than 64 bytes"), "{message}");
+                assert!(message.contains("since/until or grep"), "{message}");
+            }
+            other => panic!("{other:?}"),
+        }
+
+        // Exactly the cap is read (and here, parsed).
+        let body = r#"{"status":"success","data":{"resultType":"streams","result":[]}}"#;
+        let exact = fake.loki().with_max_response_bytes(body.len());
+        fake.set_reply(Reply::Body(body.into()));
+        assert!(exact.query(&q).await.unwrap().lines.is_empty());
+
+        // An error body over the cap still gives its (cut) message.
+        fake.set_reply(Reply::Status(400, "e".repeat(100)));
+        match small.query(&q).await.unwrap_err() {
+            HlError::Loki {
+                kind: LokiErrorKind::BadQuery,
+                status: Some(400),
+                message,
+                ..
+            } => assert_eq!(message, "e".repeat(64)),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
