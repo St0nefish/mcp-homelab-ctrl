@@ -550,6 +550,13 @@ pub enum NodeCmd {
             default_missing_value = zfs_mutate::DEFAULT_HOLD_TAG
         )]
         hold: Option<String>,
+        /// The new snapshot's `dredge:ttl`, e.g. `14d`: 1 to 6 digits (no
+        /// leading 0) and one unit of s, m, h, d, w or y; `never` and a bare
+        /// number are refused. Stamped even when the dataset sets or inherits
+        /// its own [default: the dataset's, else the node policy's
+        /// `snapshots.pre_ttl`]. Not valid with `--snapshot`.
+        #[arg(long)]
+        ttl: Option<String>,
         /// An existing snapshot, `pool/dataset@name`, to hold instead of
         /// taking a new one.
         #[arg(long)]
@@ -1461,6 +1468,7 @@ pub async fn execute(
             dataset,
             slug,
             hold,
+            ttl,
             snapshot,
             node,
             reason,
@@ -1469,6 +1477,7 @@ pub async fn execute(
                 dataset.as_deref(),
                 slug.as_deref(),
                 hold.as_deref(),
+                ttl.as_deref(),
                 snapshot.as_deref(),
             )?;
             let op = req.op();
@@ -1477,11 +1486,12 @@ pub async fn execute(
                     dataset,
                     slug,
                     hold,
+                    ttl,
                 } => {
                     let (name, mgr, node) =
                         dataset_target(env, &dataset.to_string(), node.as_deref()).await?;
                     let out = match mgr
-                        .create_snapshot(&Dataset::from(name), &slug, hold.as_ref())
+                        .create_snapshot(&Dataset::from(name), &slug, hold.as_ref(), ttl.as_ref())
                         .await
                     {
                         Ok(out) => out,
@@ -1506,6 +1516,9 @@ pub async fn execute(
                         }
                     };
                     let mut body = with_node(&node, &out);
+                    if let Some(ttl) = &ttl {
+                        body["ttl"] = json!(ttl.as_str());
+                    }
                     let subject = match &hold {
                         Some(tag) => {
                             body["hold"] = json!(tag.as_str());
@@ -2296,6 +2309,8 @@ mod tests {
                 "tank/app",
                 "--slug",
                 "before-upgrade",
+                "--ttl",
+                "30d",
                 "--reason",
                 "why",
             ],
@@ -3901,6 +3916,68 @@ mod tests {
             );
         }
         assert!(h.calls_of(Method::ZfsSnapshot).is_empty());
+    }
+
+    /// `--ttl` is sent and reported; a bad one, or one with `--snapshot`,
+    /// is refused before anything is asked, as the tool refuses it.
+    #[tokio::test]
+    async fn snapshot_create_ttl_is_sent_and_reported_and_a_bad_one_refused() {
+        use hlctrl_core::priv_client::proto::zfs_ops::{ZfsSnapshot, ZfsSnapshotResult};
+        let h = zfs_helper();
+        h.on::<ZfsSnapshot, _>(|_| {
+            Ok(ZfsSnapshotResult {
+                snapshot: SnapshotName::parse("pool/app@pre-x-20260101T000000").unwrap(),
+            })
+        });
+        let out = run_cmd(
+            &h,
+            &["snapshot-create", "pool/app", "--slug", "x", "--ttl", "90m"],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["ttl"], "90m");
+        let out = run_cmd(
+            &h,
+            &["snapshot-create", "pool/app", "--slug", "x"],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert!(out.get("ttl").is_none(), "{out}");
+        let calls = h.calls_of(Method::ZfsSnapshot);
+        assert_eq!(calls[0].params["ttl"], "90m");
+        assert!(calls[1].params.get("ttl").is_none(), "{calls:?}");
+
+        for ttl in ["never", "14", "", "014d", "1234567d", "14d "] {
+            let e = run_cmd(
+                &h,
+                &["snapshot-create", "pool/app", "--slug", "x", "--ttl", ttl],
+                &never_asked,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(hl(&e), HlError::InvalidInput { .. }),
+                "{ttl:?}: {e:?}"
+            );
+        }
+        let e = run_cmd(
+            &h,
+            &[
+                "snapshot-create",
+                "--snapshot",
+                "pool/app@daily",
+                "--hold=keep",
+                "--ttl",
+                "7d",
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(hl(&e), HlError::InvalidInput { .. }), "{e:?}");
+        assert_eq!(h.calls_of(Method::ZfsSnapshot).len(), 2);
     }
 
     /// `--hold` alone places the default tag, `--hold=TAG` that tag, and

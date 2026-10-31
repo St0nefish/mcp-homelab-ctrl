@@ -846,7 +846,7 @@ fn snapshot_composes_the_name_and_respects_policy() {
 }
 
 #[test]
-fn snapshot_stamps_the_policys_ttl_never_a_callers() {
+fn snapshot_without_a_ttl_stamps_the_policys() {
     let name = format!("tank/data@pre-x-{TS}");
     let Some(fx) = Fx::with_policy(
         vec![
@@ -866,14 +866,49 @@ fn snapshot_stamps_the_policys_ttl_never_a_callers() {
             vec!["snapshot", "-o", "dredge:ttl=36h", "--", name.as_str()]
         ]
     );
-    // The request has no TTL field: an unknown param is refused before
-    // anything runs.
+}
+
+#[test]
+fn snapshot_with_a_ttl_stamps_it_over_the_datasets_and_the_policys() {
+    let name = format!("tank/data@pre-x-{TS}");
+    let stamped = format!("snapshot -o dredge:ttl=1s -- {name}");
+    // The dataset sets its own `dredge:ttl` and the policy has another: the
+    // caller's is stamped, and the dataset's is not even read.
+    let Some(fx) = Fx::with_policy(
+        vec![ok(TTL_GET, "dredge:ttl\t3d\tlocal\n"), ok(&stamped, "")],
+        "snapshots:\n  pre_ttl: 36h\n",
+    ) else {
+        return;
+    };
     let r = fx.call(
         "zfs.snapshot",
         json!({"dataset": "tank/data", "slug": "x", "ttl": "1s"}),
     );
+    assert_eq!(result(&r)["snapshot"], name, "{r}");
+    assert_eq!(
+        fx.argvs(),
+        [vec!["snapshot", "-o", "dredge:ttl=1s", "--", name.as_str()]]
+    );
+}
+
+#[test]
+fn snapshot_refuses_a_bad_ttl_before_anything_runs() {
+    let Some(fx) = Fx::new(vec![ttl_unset()]) else {
+        return;
+    };
+    for bad in ["never", "14", "", "014d", "1234567d", "14x", "-1d", "14d "] {
+        let r = fx.call(
+            "zfs.snapshot",
+            json!({"dataset": "tank/data", "slug": "x", "ttl": bad}),
+        );
+        assert_eq!(kind(&r), "schema", "{bad:?}: {r}");
+    }
+    let r = fx.call(
+        "zfs.snapshot",
+        json!({"dataset": "tank/data", "slug": "x", "ttl": 14}),
+    );
     assert_eq!(kind(&r), "schema", "{r}");
-    assert_eq!(fx.argvs().len(), 2);
+    assert!(fx.argvs().is_empty());
 }
 
 #[test]

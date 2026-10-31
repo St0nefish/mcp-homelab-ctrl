@@ -646,10 +646,14 @@ fn snapshot(
     let name = preop_name(d, &p.slug, (env.now)())?;
     let _scope = env.rt.locker.scope(ctx, &keys(d, LockMode::Sh))?;
     let zfs = env.zfs();
-    // A `dredge:ttl` the dataset sets or inherits is the operator's override:
-    // the snapshot inherits it. Otherwise the snapshot carries its own expiry,
-    // from the policy; the caller chooses neither.
-    let stamp = (!dataset_has_ttl(&zfs, d)).then(|| env.rt.policy.pre_snapshot_ttl());
+    // A caller's `ttl` is always stamped, whatever the dataset has. Without
+    // one, a `dredge:ttl` the dataset sets or inherits is the operator's
+    // override and the snapshot inherits it; otherwise the snapshot carries
+    // its own expiry, from the policy.
+    let stamp = match &p.ttl {
+        Some(ttl) => Some(ttl),
+        None => (!dataset_has_ttl(&zfs, d)).then(|| env.rt.policy.pre_snapshot_ttl()),
+    };
     let cmd = argv(args::snapshot(zfs.zfs()?, &name, stamp))?;
     let out = zfs.capture(&cmd)?;
     if failed_with_exactly(&out, &does_not_exist(&d.to_string())) {

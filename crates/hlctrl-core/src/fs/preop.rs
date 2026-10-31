@@ -26,14 +26,16 @@
 //!
 //! # Every pre-op snapshot has a TTL
 //!
-//! A ZFS pre-op snapshot whose dataset sets or inherits `dredge:ttl`
-//! inherits it: the operator's override. Any other the helper creates with a
-//! `dredge:ttl` user property of its own (`zfs snapshot -o dredge:ttl=<ttl>`),
-//! the value from the node policy's `snapshots.pre_ttl` or the helper's
-//! built-in default. The caller cannot choose it (`zfs.snapshot` has no such
-//! parameter), and no dataset needs the property set for its `pre-`
-//! snapshots to expire. The helper reads the dataset's property; the
-//! controller neither reads nor sets it. The stamp takes effect only if
+//! A `homelab_snapshot_create` / `hlctrl snapshot-create` call that names a
+//! `ttl` gets it stamped on the snapshot (`zfs snapshot -o dredge:ttl=<ttl>`),
+//! whatever the dataset has. Without one, and for every snapshot the file
+//! tools take, a ZFS pre-op snapshot whose dataset sets or inherits
+//! `dredge:ttl` inherits it: the operator's override. Any other the helper
+//! creates with a `dredge:ttl` user property of its own, the value from the
+//! node policy's `snapshots.pre_ttl` or the helper's built-in default. No
+//! dataset needs the property set for its `pre-` snapshots to expire. The
+//! helper reads the dataset's property; the controller neither reads nor sets
+//! it. The stamp takes effect only if
 //! `fs-dredge` reads the per-snapshot property (its contract, not verified
 //! here). The TTL grammar is `fs-dredge`'s.
 //!

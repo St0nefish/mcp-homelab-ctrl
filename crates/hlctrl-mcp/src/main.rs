@@ -1329,6 +1329,14 @@ struct SnapshotCreateParams {
     /// the hold (`release_hold`). Absent: no hold. Required with `snapshot`.
     #[serde(default)]
     hold: Option<String>,
+    /// The new snapshot's `dredge:ttl`: 1 to 6 digits (no leading 0) and one
+    /// unit of s, m, h, d, w or y, e.g. `90m`, `14d`, `1y`; `never` and a bare
+    /// number are rejected. Stamped even when the dataset sets or inherits
+    /// its own. Absent: the dataset's `dredge:ttl` when it has one, otherwise
+    /// the node policy's `snapshots.pre_ttl` (default `14d`). Not valid with
+    /// `snapshot`.
+    #[serde(default)]
+    ttl: Option<String>,
     /// An existing snapshot, `pool/dataset@name` (any snapshot, not only
     /// `pre-*`), to place `hold` on instead of taking a new one.
     #[serde(default)]
@@ -3171,7 +3179,9 @@ impl HomelabServer {
                        that tag on the new snapshot (`zfs hold`), so nothing can destroy it \
                        until the hold is released (homelab_snapshot_destroy with \
                        `release_hold`); if the hold fails after the snapshot was taken, the \
-                       error says so (`data.unheld: true`, `data.snapshot`). Name an existing \
+                       error says so (`data.unheld: true`, `data.snapshot`). `ttl` (e.g. `14d`) \
+                       is stamped as the snapshot's `dredge:ttl`; absent, it gets the \
+                       dataset's own or the node policy's `pre_ttl`. Name an existing \
                        `snapshot` (with `hold`, without `dataset` and `slug`) to hold it \
                        instead of taking a new one (op snapshot.hold); a tag it already \
                        carries is `conflict` (`already_held`). Returns the snapshot's full name."
@@ -3187,6 +3197,7 @@ impl HomelabServer {
             p.dataset.as_deref(),
             p.slug.as_deref(),
             p.hold.as_deref(),
+            p.ttl.as_deref(),
             p.snapshot.as_deref(),
         ) {
             Ok(r) => r,
@@ -3201,11 +3212,15 @@ impl HomelabServer {
                     dataset,
                     slug,
                     hold,
+                    ttl,
                 } => {
                     let auth = self
                         .dataset_target(&principal, op, &dataset.to_string(), p.node.as_deref())
                         .await?;
-                    let out = match self.snapshot_create_of(&auth, &slug, hold.as_ref()).await {
+                    let out = match self
+                        .snapshot_create_of(&auth, &slug, hold.as_ref(), ttl.as_ref())
+                        .await
+                    {
                         Ok(out) => out,
                         Err(e) => {
                             // Taken but not held: the snapshot exists, so it is
@@ -3229,6 +3244,9 @@ impl HomelabServer {
                     let mut body = node_body(&auth.node, &out, Some(changelog));
                     if let Some(tag) = &hold {
                         body["hold"] = json!(tag.as_str());
+                    }
+                    if let Some(ttl) = &ttl {
+                        body["ttl"] = json!(ttl.as_str());
                     }
                     Ok(body)
                 }
@@ -11513,6 +11531,7 @@ nodes:
                 dataset: Some(dataset.into()),
                 slug: Some(slug.into()),
                 hold: None,
+                ttl: None,
                 snapshot: None,
                 node: None,
                 reason: None,
@@ -11597,6 +11616,7 @@ nodes:
                 dataset: None,
                 slug: None,
                 hold: Some("keep".into()),
+                ttl: None,
                 snapshot: Some("pool/app@daily".into()),
                 node: None,
                 reason: None,
@@ -11612,6 +11632,7 @@ nodes:
                 dataset: None,
                 slug: None,
                 hold: Some("keep".into()),
+                ttl: None,
                 snapshot: Some("pool/app@gone".into()),
                 node: None,
                 reason: None,
@@ -11645,6 +11666,7 @@ nodes:
                     dataset: dataset.clone(),
                     slug: slug.clone(),
                     hold: hold.clone(),
+                    ttl: None,
                     snapshot: snapshot.clone(),
                     node: None,
                     reason: None,
@@ -11656,7 +11678,56 @@ nodes:
                     out.0
                 );
             }
+            // A bad ttl, or a ttl with a hold of an existing snapshot.
+            for (ttl, snapshot) in [
+                ("never", None),
+                ("14", None),
+                ("", None),
+                ("014d", None),
+                ("1234567d", None),
+                ("14d ", None),
+                ("7d", s("pool/app@daily")),
+            ] {
+                let mut p = snapshot_create_params("pool/app", "x");
+                p.ttl = Some(ttl.into());
+                if snapshot.is_some() {
+                    p.dataset = None;
+                    p.slug = None;
+                    p.hold = s("keep");
+                    p.snapshot = snapshot.clone();
+                }
+                let Json(out) = server.homelab_snapshot_create(Parameters(p)).await;
+                assert_eq!(
+                    out.0["error"], "invalid_input",
+                    "{ttl:?} {snapshot:?}: {:?}",
+                    out.0
+                );
+            }
             assert!(h.calls().is_empty(), "{:?}", h.methods());
+        }
+
+        #[tokio::test]
+        async fn snapshot_create_with_ttl_sends_it_and_reports_it() {
+            let h = snapshot_create_node();
+            let (_dir, server) = zfs_server(&h);
+            let mut p = snapshot_create_params("pool/app", "x");
+            p.ttl = Some("90m".into());
+            let Json(out) = server.homelab_snapshot_create(Parameters(p)).await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_eq!(out.0["ttl"], "90m");
+            let calls = h.calls_of(Method::ZfsSnapshot);
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].params["ttl"], "90m", "{calls:?}");
+
+            // Without one, nothing is sent and nothing reported: the node
+            // decides.
+            let Json(out) = server
+                .homelab_snapshot_create(Parameters(snapshot_create_params("pool/app", "x")))
+                .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert!(out.0.get("ttl").is_none(), "{:?}", out.0);
+            let calls = h.calls_of(Method::ZfsSnapshot);
+            assert!(calls[1].params.get("ttl").is_none(), "{calls:?}");
         }
 
         #[tokio::test]
@@ -17780,6 +17851,7 @@ nodes:
                     dataset: None,
                     slug: None,
                     hold: Some("keep".into()),
+                    ttl: None,
                     snapshot: Some("scratch/test/devbox-a/data@daily".into()),
                     node: None,
                     reason: None,
@@ -17843,6 +17915,7 @@ nodes:
                     dataset: Some(dataset.into()),
                     slug: Some("x".into()),
                     hold: None,
+                    ttl: None,
                     snapshot: None,
                     node: None,
                     reason: None,

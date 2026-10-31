@@ -6562,6 +6562,12 @@
           },
           "slug": {
             "type": "string"
+          },
+          "ttl": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
