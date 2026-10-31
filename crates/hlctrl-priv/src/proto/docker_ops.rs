@@ -175,15 +175,65 @@ pub const SINCE_MAX: usize = 64;
 /// Nothing may start with `-`, and only `[0-9.:TZ+-]`, the unit letters and
 /// `µ`/`μ` occur.
 fn since_rule(s: &str) -> Result<(), &'static str> {
-    const RULE: &str = "must be a Go duration (1h30m, 1.5h; no days), a unix timestamp, \
-                        or YYYY-MM-DD[THH[:MM[:SS[.frac]]]][Z|±HH:MM]";
+    since_value(s).map(|_| ()).ok_or(SINCE_RULE)
+}
+
+const SINCE_RULE: &str = "must be a Go duration (1h30m, 1.5h; no days), a unix timestamp, \
+                          or YYYY-MM-DD[THH[:MM[:SS[.frac]]]][Z|±HH:MM]";
+
+/// What a valid `since` denotes: a span back from now, or an instant.
+enum SinceValue {
+    /// A Go duration, in nanoseconds.
+    Ago(u128),
+    /// A unix timestamp or a date, in nanoseconds since the epoch; a date
+    /// without a zone is taken as UTC.
+    At(i128),
+}
+
+/// The value of `s` under [`since_rule`]'s grammar, `None` outside it. The
+/// three forms are disjoint: a duration ends in a unit letter, a timestamp is
+/// digits and at most one `.`, a date has a `-` after its fourth digit.
+fn since_value(s: &str) -> Option<SinceValue> {
     if s.is_empty() || s.len() > SINCE_MAX || s.starts_with('-') {
-        return Err(RULE);
+        return None;
     }
-    if is_go_duration(s) || is_unix_timestamp(s) || is_docker_time(s) {
-        Ok(())
-    } else {
-        Err(RULE)
+    go_duration_nanos(s)
+        .map(SinceValue::Ago)
+        .or_else(|| unix_timestamp_nanos(s).map(SinceValue::At))
+        .or_else(|| docker_time_nanos(s).map(SinceValue::At))
+}
+
+impl Since {
+    /// The instant this `since` names, in nanoseconds since the unix epoch,
+    /// for a backend that takes absolute times (Loki's `query_range`).
+    /// `now_unix_nanos` is the current time in the same unit.
+    ///
+    /// - A duration is that long before `now_unix_nanos` (the result may be
+    ///   negative for a duration longer than the epoch's age).
+    /// - A unix timestamp is exact to the nanosecond.
+    /// - A date or date-time **without a zone is UTC** here, where docker
+    ///   reads it as the node's local time; one with `Z` or `±HH:MM` is
+    ///   that instant.
+    ///
+    /// # Errors
+    ///
+    /// None for a value built by [`Since::parse`]; the `Result` keeps the
+    /// grammar's one definition in [`since_value`] rather than asserting it.
+    pub fn to_unix_nanos(&self, now_unix_nanos: i128) -> Result<i128, NameError> {
+        match since_value(&self.0) {
+            Some(SinceValue::Ago(d)) => Ok(now_unix_nanos - d as i128),
+            Some(SinceValue::At(t)) => Ok(t),
+            None => Err(name_error("since", &self.0, SINCE_RULE)),
+        }
+    }
+
+    /// The span this `since` names when it is a Go duration, in
+    /// nanoseconds; `None` for a timestamp or a date.
+    pub fn duration_nanos(&self) -> Option<u128> {
+        match since_value(&self.0) {
+            Some(SinceValue::Ago(d)) => Some(d),
+            _ => None,
+        }
     }
 }
 
@@ -204,8 +254,9 @@ fn duration_number(s: &str) -> Option<(&str, &str, &str)> {
     Some((int, frac, rest))
 }
 
-/// An unsigned Go duration that `time.ParseDuration` accepts.
-fn is_go_duration(s: &str) -> bool {
+/// An unsigned Go duration that `time.ParseDuration` accepts, in
+/// nanoseconds.
+fn go_duration_nanos(s: &str) -> Option<u128> {
     const UNITS: [(&str, u128); 8] = [
         ("ns", 1),
         ("us", 1_000),
@@ -219,23 +270,12 @@ fn is_go_duration(s: &str) -> bool {
     let mut rest = s;
     let mut total: u128 = 0;
     while !rest.is_empty() {
-        let Some((int, frac, after)) = duration_number(rest) else {
-            return false;
-        };
-        let Some((unit, scale)) = UNITS.iter().find(|(u, _)| after.starts_with(u)) else {
-            return false;
-        };
+        let (int, frac, after) = duration_number(rest)?;
+        let (unit, scale) = UNITS.iter().find(|(u, _)| after.starts_with(u))?;
         if int.len() > 19 {
-            return false;
+            return None;
         }
-        let whole: u128 = if int.is_empty() {
-            0
-        } else {
-            match int.parse() {
-                Ok(v) => v,
-                Err(_) => return false,
-            }
-        };
+        let whole: u128 = if int.is_empty() { 0 } else { int.parse().ok()? };
         // Go keeps the fraction's leading digits; the rest only rounds down.
         let mut f: u128 = 0;
         let mut f_scale: u128 = 1;
@@ -245,25 +285,36 @@ fn is_go_duration(s: &str) -> bool {
         }
         total += whole * scale + f * scale / f_scale;
         if total > i64::MAX as u128 {
-            return false;
+            return None;
         }
         rest = &after[unit.len()..];
     }
-    true
+    Some(total)
 }
 
-/// `\d{1,18}(\.\d{1,9})?`: docker's `parseTimestamp` fallback.
-fn is_unix_timestamp(s: &str) -> bool {
+/// `\d{1,18}(\.\d{1,9})?`: docker's `parseTimestamp` fallback, in
+/// nanoseconds since the epoch.
+fn unix_timestamp_nanos(s: &str) -> Option<i128> {
     let (sec, frac) = match s.split_once('.') {
         Some((a, b)) => (a, Some(b)),
         None => (s, None),
     };
     let digits =
         |p: &str, max: usize| (1..=max).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit());
-    digits(sec, 18) && frac.is_none_or(|f| digits(f, 9))
+    if !(digits(sec, 18) && frac.is_none_or(|f| digits(f, 9))) {
+        return None;
+    }
+    let sec: i128 = sec.parse().ok()?;
+    Some(sec * 1_000_000_000 + frac.map_or(0, frac_nanos))
 }
 
-/// A cursor over `s` for [`is_docker_time`].
+/// A fraction's 1 to 9 digits as nanoseconds (`5` is 500 000 000).
+fn frac_nanos(digits: &str) -> i128 {
+    let v: i128 = digits.parse().unwrap_or(0);
+    v * 10i128.pow(9 - digits.len().min(9) as u32)
+}
+
+/// A cursor over `s` for [`docker_time_nanos`].
 struct Cur<'a>(&'a [u8]);
 
 impl Cur<'_> {
@@ -296,55 +347,80 @@ fn days_in_month(y: u32, m: u32) -> u32 {
     }
 }
 
-/// `YYYY-MM-DD[THH[:MM[:SS[.frac]]]][Z|±HH:MM]` with Go's range checks.
-fn is_docker_time(s: &str) -> bool {
+/// Days from 1970-01-01 to the proleptic Gregorian date `y-m-d` (Howard
+/// Hinnant's `days_from_civil`).
+fn days_from_civil(y: u32, m: u32, d: u32) -> i128 {
+    let y = i128::from(y) - i128::from(m <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let m = i128::from(m);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + i128::from(d) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// `YYYY-MM-DD[THH[:MM[:SS[.frac]]]][Z|±HH:MM]` with Go's range checks, in
+/// nanoseconds since the epoch; without a zone, UTC.
+fn docker_time_nanos(s: &str) -> Option<i128> {
+    const NS: i128 = 1_000_000_000;
     let mut c = Cur(s.as_bytes());
-    let date = (|| {
-        let y = c.num(4)?;
-        c.eat(b'-').then_some(())?;
-        let m = c.num(2)?;
-        c.eat(b'-').then_some(())?;
-        let d = c.num(2)?;
-        ((1..=12).contains(&m) && (1..=days_in_month(y, m)).contains(&d)).then_some(())
-    })();
-    if date.is_none() {
-        return false;
+    let y = c.num(4)?;
+    c.eat(b'-').then_some(())?;
+    let m = c.num(2)?;
+    c.eat(b'-').then_some(())?;
+    let d = c.num(2)?;
+    if !((1..=12).contains(&m) && (1..=days_in_month(y, m)).contains(&d)) {
+        return None;
     }
+    let mut t = days_from_civil(y, m, d) * 86_400 * NS;
     if c.eat(b'T') {
-        let Some(h) = c.num(2) else { return false };
+        let h = c.num(2)?;
         if h > 23 {
-            return false;
+            return None;
         }
+        t += i128::from(h) * 3_600 * NS;
         if c.eat(b':') {
-            let Some(mi) = c.num(2) else { return false };
+            let mi = c.num(2)?;
             if mi > 59 {
-                return false;
+                return None;
             }
+            t += i128::from(mi) * 60 * NS;
             if c.eat(b':') {
-                let Some(sec) = c.num(2) else { return false };
+                let sec = c.num(2)?;
                 if sec > 59 {
-                    return false;
+                    return None;
                 }
+                t += i128::from(sec) * NS;
                 if c.eat(b'.') {
                     let n = c.0.iter().take_while(|b| b.is_ascii_digit()).count();
                     if !(1..=9).contains(&n) {
-                        return false;
+                        return None;
                     }
+                    // ASCII digits, so a valid `str`.
+                    t += frac_nanos(std::str::from_utf8(&c.0[..n]).ok()?);
                     c.0 = &c.0[n..];
                 }
             }
         }
     }
     if c.0.is_empty() || c.0 == b"Z" {
-        return true;
+        return Some(t);
     }
-    if !(c.eat(b'+') || c.eat(b'-')) {
-        return false;
-    }
-    let (Some(h), true, Some(m)) = (c.num(2), c.eat(b':'), c.num(2)) else {
-        return false;
+    let sign: i128 = if c.eat(b'+') {
+        1
+    } else if c.eat(b'-') {
+        -1
+    } else {
+        return None;
     };
-    h <= 23 && m <= 59 && c.0.is_empty()
+    let (Some(h), true, Some(mi)) = (c.num(2), c.eat(b':'), c.num(2)) else {
+        return None;
+    };
+    if !(h <= 23 && mi <= 59 && c.0.is_empty()) {
+        return None;
+    }
+    // `+02:00` is two hours ahead of UTC: subtract it.
+    Some(t - sign * (i128::from(h) * 3_600 + i128::from(mi) * 60) * NS)
 }
 
 docker_newtype!(
@@ -1862,6 +1938,42 @@ mod tests {
         ] {
             assert!(Since::parse(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn since_to_unix_nanos() {
+        const S: i128 = 1_000_000_000;
+        let now = 1_700_000_000 * S;
+        let at = |s: &str| Since::parse(s).unwrap().to_unix_nanos(now).unwrap();
+        // Durations count back from now.
+        assert_eq!(at("10m"), now - 600 * S);
+        assert_eq!(at("1h30m"), now - 5_400 * S);
+        assert_eq!(at("1.5h"), now - 5_400 * S);
+        assert_eq!(at("300ms"), now - 300_000_000);
+        assert_eq!(
+            Since::parse("1h").unwrap().duration_nanos(),
+            Some(3_600 * S as u128)
+        );
+        // Unix timestamps are exact.
+        assert_eq!(at("0"), 0);
+        assert_eq!(at("1700000000"), 1_700_000_000 * S);
+        assert_eq!(at("1700000000.5"), 1_700_000_000 * S + 500_000_000);
+        assert_eq!(at("1700000000.123456789"), 1_700_000_000 * S + 123_456_789);
+        assert_eq!(Since::parse("1700000000").unwrap().duration_nanos(), None);
+        // Dates: zone-less is UTC.
+        assert_eq!(at("1970-01-01"), 0);
+        assert_eq!(at("2023-11-14T22:13:20"), 1_700_000_000 * S);
+        assert_eq!(at("2023-11-14T22:13:20Z"), 1_700_000_000 * S);
+        assert_eq!(
+            at("2023-11-14T22:13:20.25Z"),
+            1_700_000_000 * S + 250_000_000
+        );
+        assert_eq!(at("2023-11-15T00:13:20+02:00"), 1_700_000_000 * S);
+        assert_eq!(at("2023-11-14T15:13:20-07:00"), 1_700_000_000 * S);
+        assert_eq!(at("2023-11-14T22"), (1_700_000_000 - 13 * 60 - 20) * S);
+        assert_eq!(at("2024-02-29"), 1_709_164_800 * S);
+        assert_eq!(at("2000-03-01Z"), 951_868_800 * S);
+        assert_eq!(Since::parse("2024-02-29").unwrap().duration_nanos(), None);
     }
 
     #[test]

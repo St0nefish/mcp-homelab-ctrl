@@ -10,6 +10,7 @@ publish     = ["gitea"]
 # `priv_client::testing`: an in-process node helper for other crates' tests.
 # Builds the helper's server, so it is for dev-dependencies only.
 # `infra_issue::fake`: an in-process Gitea (axum) for the MCP and CLI tests.
+# `loki::fake`: an in-process Loki (axum), for the same.
 test-support = ["hlctrl-priv/server", "dep:axum"]
 
 [dependencies]
