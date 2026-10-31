@@ -12,6 +12,18 @@ use serde::{Deserialize, Serialize};
 pub struct WhichResult {
     pub query: String,
     pub matches: Vec<ServiceMatch>,
+    /// Nodes the search could not reach and so did not cover. Omitted when
+    /// empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<SkippedNode>,
+}
+
+/// A node a multi-node search stepped over because it was unreachable.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SkippedNode {
+    pub node: String,
+    /// Why the node could not be reached (`error_chain` of the failure).
+    pub error: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -293,6 +305,7 @@ mod tests {
                 compose_path: "/fast/docker/data/jellyfin/compose.yaml".into(),
                 ports: vec!["8096/tcp".into()],
             }],
+            skipped: Vec::new(),
         };
         let json = serde_json::to_string(&r).expect("serialize");
         let back: WhichResult = serde_json::from_str(&json).expect("deserialize");

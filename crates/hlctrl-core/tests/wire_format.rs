@@ -42,9 +42,34 @@ fn which_result() {
                 ports: vec![],
             },
         ],
+        skipped: vec![],
     };
 
     insta::assert_json_snapshot!("which_result", resp);
+}
+
+#[test]
+fn which_result_skipped_round_trips_and_is_omitted_when_empty() {
+    use hlctrl_core::types::SkippedNode;
+    let mut r = WhichResult {
+        query: "x".to_string(),
+        matches: vec![],
+        skipped: vec![],
+    };
+    let json = serde_json::to_value(&r).unwrap();
+    assert!(json.get("skipped").is_none(), "{json}");
+    let back: WhichResult = serde_json::from_value(json).unwrap();
+    assert!(back.skipped.is_empty());
+
+    r.skipped.push(SkippedNode {
+        node: "node6".to_string(),
+        error: "connection refused".to_string(),
+    });
+    let json = serde_json::to_value(&r).unwrap();
+    assert_eq!(json["skipped"][0]["node"], "node6");
+    assert_eq!(json["skipped"][0]["error"], "connection refused");
+    let back: WhichResult = serde_json::from_value(json).unwrap();
+    assert_eq!(back.skipped, r.skipped);
 }
 
 // ---------------------------------------------------------------------------

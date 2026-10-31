@@ -1807,8 +1807,9 @@ impl HomelabServer {
                        container name (matched exactly, in that order). An operator also gets a \
                        substring match on image and container names when none matches \
                        exactly; a grant matches exactly only. A project with several \
-                       containers returns all of them. Start here before any other tool that \
-                       takes a service."
+                       containers returns all of them. Unreachable nodes do not fail a search \
+                       over several nodes: they are listed in `skipped`. Start here before any \
+                       other tool that takes a service."
     )]
     async fn homelab_which(&self, Parameters(p): Parameters<WhichParams>) -> Json<ToolOutput> {
         const OP: &str = "service.which";
@@ -13122,8 +13123,8 @@ nodes:
             assert_eq!(out.0["matches"][0]["node"], "charlie");
         }
 
-        /// A docker node that is down fails `homelab_which` with
-        /// `unreachable`, as 0.2.4 did: only helper-less nodes are skipped.
+        /// A docker node that is down is listed in `skipped`; the other
+        /// nodes' matches are returned.
         #[tokio::test]
         async fn homelab_which_reports_an_unreachable_docker_node() {
             let dir = tempfile::tempdir().expect("tempdir");
@@ -13131,6 +13132,22 @@ nodes:
                 .homelab_which(Parameters(WhichParams {
                     service: "authelia".into(),
                     node: None,
+                }))
+                .await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
+            assert_eq!(out.0["matches"][0]["node"], "charlie", "{}", out.0);
+            assert_eq!(out.0["skipped"][0]["node"], "alpha", "{}", out.0);
+            assert!(out.0["skipped"][0]["error"].is_string(), "{}", out.0);
+        }
+
+        /// Naming the unreachable node fails `homelab_which` `unreachable`.
+        #[tokio::test]
+        async fn homelab_which_named_unreachable_node_fails() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let Json(out) = server(dir.path(), false)
+                .homelab_which(Parameters(WhichParams {
+                    service: "authelia".into(),
+                    node: Some("alpha".into()),
                 }))
                 .await;
             assert_eq!(out.0["error"], "unreachable", "{}", out.0);

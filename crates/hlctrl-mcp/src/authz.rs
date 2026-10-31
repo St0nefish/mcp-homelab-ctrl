@@ -2042,6 +2042,11 @@ impl HomelabServer {
         .await;
         let mut found = self.conceal(principal, gate.op, &named, found)?;
         found.matches.retain(|m| gate.keep(&container_of(m)));
+        // A skipped node is reported only to a caller that may see the node:
+        // the same scope the search was confined to.
+        found
+            .skipped
+            .retain(|s| scope.as_ref().is_none_or(|nodes| nodes.contains(&s.node)));
         Ok(found)
     }
 

@@ -651,6 +651,11 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
 
         Cmd::Which { service, node } => {
             let result = discovery::which(&runner, &inv, &cfg, &service, node.as_deref()).await?;
+            if !matches!(out, OutputFormat::Json) {
+                for s in &result.skipped {
+                    eprintln!("warning: node {} skipped: {}", s.node, s.error);
+                }
+            }
             emit(out, &result);
         }
 

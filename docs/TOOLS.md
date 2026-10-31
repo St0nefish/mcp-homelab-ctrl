@@ -143,7 +143,8 @@ and disagree resolve to `required`.
 - **Target resolution:** `service` is resolved across nodes via the same logic
   as `homelab_which`, which returns one match per **container** — every
   container of a multi-service compose project, not just a representative one.
-  `homelab_which` and `homelab_status` return *all* matches as-is. Every other
+  `homelab_which` and `homelab_status` return *all* matches as-is
+  (`homelab_which` also lists the unreachable nodes it skipped). Every other
   tool that targets one service — the `homelab_file_*` and `homelab_secret_*`
   tools and the write tools `homelab_compose` / `homelab_compose_remove` —
   resolves those matches down to one **location**: a `(node, compose_path)`
@@ -496,8 +497,16 @@ Locate a service across nodes.
   or not it has a `docker_root`. A node marked `helper: false` in the
   inventory (a firewall) is never contacted: it contributes no matches, and
   naming it in `node` returns no matches. A node whose helper reports docker absent contributes no
-  matches; a node that cannot be reached fails the call `unreachable`, and one
-  with no helper `helper_unavailable`.
+  matches; one with no helper fails the call `helper_unavailable`.
+- A node that cannot be reached does not fail a search over several nodes: it
+  is listed in `skipped` (`[{"node": "node6", "error": "..."}]`, omitted when
+  empty) and the matches of the other nodes are returned. Only an
+  `unreachable` failure is skipped; any other failure fails the call. The call
+  fails `unreachable` when `node` names the unreachable node, when every node
+  asked was unreachable, or when nothing matched while a node was skipped
+  (the service may be on that node), never `not_found` or an empty result. A
+  node outside a grant's scope is never asked and never listed in `skipped`.
+  The CLI prints a warning per skipped node on stderr.
 
 ### `homelab_status`
 
