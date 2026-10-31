@@ -1,10 +1,11 @@
 ---
-source: crates/hl-core/tests/wire_format.rs
+source: crates/hlctrl-core/tests/wire_format.rs
 expression: resp
 ---
 {
   "service": "jellyfin",
   "node": "charlie",
+  "source": "docker",
   "lines": [
     "[2026-06-02 12:00:01] INFO  Server started on port 8096",
     "[2026-06-02 12:00:02] INFO  Library scan complete",

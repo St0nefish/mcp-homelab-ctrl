@@ -218,6 +218,10 @@ pub enum HlError {
         #[source]
         source: Option<Box<dyn std::error::Error + Send + Sync>>,
     },
+    /// The request needs Loki ([`crate::loki`]) and none is configured
+    /// (`LOKI_URL` unset). Nothing was asked of any node or of Loki.
+    #[error("loki_unavailable: {message}")]
+    LokiUnavailable { message: String },
     #[error("git: {0}")]
     Git(String),
     #[error("config: {0}")]
@@ -718,6 +722,10 @@ fn body(e: &HlError) -> Value {
             }
             body
         }
+        HlError::LokiUnavailable { message } => json!({
+            "error": "loki_unavailable",
+            "message": message,
+        }),
         HlError::Git(msg) => json!({
             "error": "git",
             "message": msg,

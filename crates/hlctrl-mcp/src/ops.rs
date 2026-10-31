@@ -12,7 +12,9 @@
 //! a `release_hold` tag (`snapshot.release`), `homelab_file_read` by whether the call names
 //! a directory, `homelab_file_write` and `homelab_file_remove` by `kind`,
 //! `homelab_docker_usage` by `view`, `homelab_changelog_list` by whether an
-//! `id` is given. Every op of one tool shares its approval flag, which is
+//! `id` is given, `homelab_logs` by whether the call names a `service`
+//! (`logs.read`, a container's logs from either source) or only a `node`
+//! and optionally a `unit` (`logs.host_read`, the node's host journal). Every op of one tool shares its approval flag, which is
 //! static per tool. Former tool names are [`TOOL_ALIASES`].
 //!
 //! The target kind names what a call's arguments resolve to before anything
@@ -40,7 +42,12 @@
 //! their dependencies), each authorized on its own: so a container rule may
 //! list its ops, and covers only calls naming its container's service.
 //! A rule may list a tool's op only if its target can cover one of the
-//! tool's kinds ([`crate::grants::GrantSpec::new`] refuses anything else).
+//! op's kinds ([`crate::grants::GrantSpec::new`] refuses anything else).
+//! An op's kinds are its tool's, unless the entry narrows them per op
+//! ([`ToolOps::op_kinds`]): `homelab_logs` resolves to a container and to a
+//! node, but `logs.read` only ever to a container and `logs.host_read` only
+//! to a node, so a container or project rule may list `logs.read` and only a
+//! node rule `logs.host_read`.
 //! A tool whose [`ToolOps::node_rule`] is false is further refused on a
 //! `node` rule: `homelab_docker_exec`, whose op runs an arbitrary command,
 //! is granted only on a container or a project, never on every container
@@ -110,6 +117,10 @@ pub struct ToolOps {
     /// read of compiled-in text that names nothing of the homelab
     /// (`homelab_usage`). [`grant_sees`] and `authz::permits` both honour it.
     pub every_grant: bool,
+    /// Ops whose calls resolve to fewer kinds than [`Self::kinds`]: each
+    /// with the kinds it resolves to. An op not listed resolves to every
+    /// kind of the tool ([`Self::kinds_of`]).
+    pub op_kinds: &'static [(&'static str, &'static [TargetKind])],
 }
 
 #[cfg(test)]
@@ -139,6 +150,7 @@ const fn entry(
         needs_store: false,
         node_rule: true,
         every_grant: false,
+        op_kinds: &[],
     }
 }
 
@@ -155,6 +167,7 @@ const fn admin(tool: &'static str, ops: &'static [&'static str]) -> ToolOps {
         needs_store: true,
         node_rule: true,
         every_grant: false,
+        op_kinds: &[],
     }
 }
 
@@ -171,6 +184,7 @@ const fn infra(tool: &'static str, ops: &'static [&'static str]) -> ToolOps {
         needs_store: false,
         node_rule: true,
         every_grant: false,
+        op_kinds: &[],
     }
 }
 
@@ -188,6 +202,7 @@ const fn own_grant(tool: &'static str, ops: &'static [&'static str]) -> ToolOps 
         needs_store: true,
         node_rule: true,
         every_grant: false,
+        op_kinds: &[],
     }
 }
 
@@ -207,6 +222,12 @@ const fn no_node_rule(e: ToolOps) -> ToolOps {
     }
 }
 
+/// `e`, whose listed ops resolve to the listed kinds only
+/// ([`ToolOps::op_kinds`]).
+const fn per_op(e: ToolOps, op_kinds: &'static [(&'static str, &'static [TargetKind])]) -> ToolOps {
+    ToolOps { op_kinds, ..e }
+}
+
 /// `e`, whose calls may also resolve to `kind`.
 const fn also(e: ToolOps, kind: TargetKind) -> ToolOps {
     ToolOps {
@@ -221,6 +242,15 @@ impl ToolOps {
     pub fn kinds(&self) -> impl Iterator<Item = TargetKind> {
         std::iter::once(self.target).chain(self.also)
     }
+
+    /// Every kind a call performing `op` may resolve to: its
+    /// [`Self::op_kinds`] row, else [`Self::kinds`].
+    pub fn kinds_of(&self, op: &str) -> Vec<TargetKind> {
+        match self.op_kinds.iter().find(|(o, _)| *o == op) {
+            Some((_, kinds)) => kinds.to_vec(),
+            None => self.kinds().collect(),
+        }
+    }
 }
 
 use TargetKind::{Container, Dataset, Global, Mountpoint, Node, Path, Project};
@@ -232,7 +262,20 @@ pub const TOOL_OPS: &[ToolOps] = &[
     entry("homelab_status", &["service.status"], Container, true),
     entry("homelab_nodes", &["node.list"], Node, true),
     entry("homelab_check", &["compose.check"], Project, true),
-    entry("homelab_logs", &["logs.read"], Container, true),
+    // A service's container logs (docker.logs or Loki), or (`node` and an
+    // optional `unit`, no `service`) a node's host journal from Loki.
+    per_op(
+        also(
+            entry(
+                "homelab_logs",
+                &["logs.read", "logs.host_read"],
+                Container,
+                true,
+            ),
+            Node,
+        ),
+        &[("logs.read", &[Container]), ("logs.host_read", &[Node])],
+    ),
     entry("homelab_inspect", &["container.inspect"], Container, true),
     // Compose. A lifecycle call naming `services` acts on their containers
     // (and, for `up`/`start`/`rebuild`, their dependencies' containers);
@@ -656,6 +699,7 @@ mod tests {
                 &["compose.down", "compose.rm", "compose.rmi"],
             ),
             ("homelab_docker_usage", &["docker.image_ls", "docker.df"]),
+            ("homelab_logs", &["logs.read", "logs.host_read"]),
             (
                 "homelab_changelog_list",
                 &["changelog.list", "changelog.show"],
@@ -721,6 +765,7 @@ mod tests {
             "compose.rm",
             "compose.rmi",
             "logs.read",
+            "logs.host_read",
             "container.inspect",
             "secret.list",
             "file.read",
@@ -929,6 +974,88 @@ mod tests {
             .filter(|t| grant_sees(t, &spec))
             .collect();
         assert_eq!(seen, ["homelab_docker_usage", "homelab_usage"]);
+    }
+
+    /// Every [`ToolOps::op_kinds`] row names an op of its own tool, listed
+    /// once, with kinds the tool resolves to; `homelab_logs` is the one tool
+    /// narrowing them: `logs.read` to a container, `logs.host_read` to a
+    /// node.
+    #[test]
+    fn op_kinds_narrow_their_own_tools_kinds() {
+        for e in TOOL_OPS {
+            let kinds: Vec<TargetKind> = e.kinds().collect();
+            let mut seen = BTreeSet::new();
+            for (op, narrowed) in e.op_kinds {
+                assert!(e.ops.contains(op), "{}: {op} is not its op", e.tool);
+                assert!(seen.insert(*op), "{}: {op} listed twice", e.tool);
+                assert!(!narrowed.is_empty(), "{}: {op}", e.tool);
+                assert!(
+                    narrowed.iter().all(|k| kinds.contains(k)),
+                    "{}: {op} {narrowed:?} not within {kinds:?}",
+                    e.tool
+                );
+            }
+        }
+        let narrowing: Vec<&str> = TOOL_OPS
+            .iter()
+            .filter(|e| !e.op_kinds.is_empty())
+            .map(|e| e.tool)
+            .collect();
+        assert_eq!(narrowing, ["homelab_logs"]);
+        let logs = for_tool("homelab_logs").unwrap();
+        assert_eq!(logs.kinds_of("logs.read"), [TargetKind::Container]);
+        assert_eq!(logs.kinds_of("logs.host_read"), [TargetKind::Node]);
+        assert!(logs.node_rule && logs.grantable);
+        // An op without a row resolves to every kind of its tool.
+        let compose = for_tool("homelab_compose").unwrap();
+        assert_eq!(
+            compose.kinds_of("compose.up"),
+            [TargetKind::Project, TargetKind::Container]
+        );
+    }
+
+    /// A node rule listing `logs.host_read` shows the grant `homelab_logs`
+    /// and nothing else but `homelab_usage`, as a `docker.df` node rule
+    /// shows `homelab_docker_usage`; a container or project rule may not
+    /// list it, while `logs.read` keeps every rule it had.
+    #[test]
+    fn host_logs_are_seen_through_a_node_rule_only() {
+        let spec = |ops: serde_json::Value, target: serde_json::Value| {
+            serde_json::from_value::<crate::grants::GrantSpec>(serde_json::json!({
+                "allow": [{"ops": ops, "target": target}]
+            }))
+        };
+        let node = spec(
+            serde_json::json!(["logs.host_read"]),
+            serde_json::json!({"kind": "node", "node": "charlie"}),
+        )
+        .expect("host logs on a node rule");
+        let seen: Vec<&str> = TOOL_OPS
+            .iter()
+            .map(|e| e.tool)
+            .filter(|t| grant_sees(t, &node))
+            .collect();
+        assert_eq!(seen, ["homelab_logs", "homelab_usage"]);
+        for target in [
+            serde_json::json!({"kind": "container", "node": "charlie", "container": "app"}),
+            serde_json::json!({"kind": "project", "node": "charlie", "project": "app"}),
+        ] {
+            let err = spec(serde_json::json!(["logs.host_read"]), target.clone())
+                .expect_err("host logs on a narrower rule");
+            assert!(
+                err.to_string().contains("logs.host_read"),
+                "{target}: {err}"
+            );
+            let ok = spec(serde_json::json!(["logs.read"]), target.clone())
+                .unwrap_or_else(|e| panic!("{target}: {e}"));
+            assert!(grant_sees("homelab_logs", &ok), "{target}");
+        }
+        let both = spec(
+            serde_json::json!(["logs.read", "logs.host_read"]),
+            serde_json::json!({"kind": "node", "node": "charlie"}),
+        )
+        .expect("both log ops on a node rule");
+        assert!(grant_sees("homelab_logs", &both));
     }
 
     /// A grant-only tool is grantable, global, stored, and no admin tool;

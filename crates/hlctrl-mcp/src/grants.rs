@@ -92,8 +92,8 @@ pub enum InvalidGrant {
     #[error("allow rule {index} lists op {op:?}, which no tool performs")]
     UnknownOp { index: usize, op: String },
     #[error(
-        "allow rule {index} lists op {op:?}, but tool {tool} acts on {acts_on}, which a \
-         {rule_kind} target never covers"
+        "allow rule {index} lists op {op:?}, but {op:?} (tool {tool}) acts on {acts_on}, \
+         which a {rule_kind} target never covers"
     )]
     OpTargetMismatch {
         index: usize,
@@ -110,7 +110,7 @@ pub enum InvalidGrant {
         index: usize,
         op: String,
         tool: &'static str,
-        /// The tool's own target kinds ([`crate::ops::ToolOps::kinds`]).
+        /// The op's target kinds ([`crate::ops::ToolOps::kinds_of`]).
         acts_on: String,
     },
     #[error("approval names {tool:?}, which is not a tool")]
@@ -1715,6 +1715,18 @@ pub fn describe(spec: &GrantSpec) -> String {
                         tool = e.tool,
                     )
                 }
+                Some(e) if op.as_str() == HOST_LOGS_OP => match &rule.target {
+                    Target::Node { node } => format!(
+                        "Rule {n}: may `{op}` (tool `{tool}`) on node `{node}`: read its host \
+                         journal, any unit, from Loki.",
+                        tool = e.tool,
+                    ),
+                    // Unreachable for a validated spec (a node rule only).
+                    _ => format!(
+                        "Rule {n}: may `{op}` (tool `{tool}`) on {target}.",
+                        tool = e.tool
+                    ),
+                },
                 Some(e) => format!(
                     "Rule {n}: may `{op}` (tool `{tool}`) on {target}.",
                     tool = e.tool
@@ -1739,6 +1751,10 @@ pub fn describe(spec: &GrantSpec) -> String {
     }
     lines.join("\n")
 }
+
+/// The op of `homelab_logs` reading a node's host journal: a node rule only
+/// ([`crate::ops::ToolOps::op_kinds`]).
+const HOST_LOGS_OP: &str = "logs.host_read";
 
 fn describe_target(target: &Target) -> String {
     match target {
@@ -1814,8 +1830,8 @@ fn rule_kind_covers(target: &Target, kind: crate::ops::TargetKind) -> bool {
 }
 
 /// The check [`GrantSpec::new`] applies to each op of rule `index`: some
-/// tool performs `op`, `target` can cover one of the kinds that tool
-/// resolves to, and `target` is not a node when the tool refuses a node
+/// tool performs `op`, `target` can cover one of the kinds a call performing
+/// `op` resolves to ([`crate::ops::ToolOps::kinds_of`]), and `target` is not a node when the tool refuses a node
 /// rule ([`crate::ops::ToolOps::node_rule`]) — the last only with
 /// [`Check::New`].
 fn check_rule_op(
@@ -1839,20 +1855,22 @@ fn check_rule_op(
             op: op.to_string(),
             tool: e.tool,
             acts_on: e
-                .kinds()
+                .kinds_of(op)
+                .into_iter()
                 .map(describe_kind)
                 .collect::<Vec<_>>()
                 .join(" or "),
         });
     }
-    if e.kinds().any(|k| rule_kind_covers(target, k)) {
+    let kinds = e.kinds_of(op);
+    if kinds.iter().any(|k| rule_kind_covers(target, *k)) {
         Ok(())
     } else {
         Err(InvalidGrant::OpTargetMismatch {
             index,
             op: op.to_string(),
             tool: e.tool,
-            acts_on: describe_kind(e.target),
+            acts_on: describe_kind(kinds.first().copied().unwrap_or(e.target)),
             rule_kind: rule_kind_name(target),
         })
     }
@@ -3066,6 +3084,18 @@ mod tests {
         );
     }
 
+    /// A node rule listing `logs.host_read` reads the node's journal only,
+    /// and says so rather than "everything on node".
+    #[test]
+    fn describe_a_node_rule_for_host_logs() {
+        assert_eq!(
+            described(json!({"allow": [{"ops": ["logs.host_read"],
+                "target": {"kind": "node", "node": "charlie"}}]})),
+            "Rule 1: may `logs.host_read` (tool `homelab_logs`) on node `charlie`: read its host \
+             journal, any unit, from Loki."
+        );
+    }
+
     #[test]
     fn describe_a_global_rule() {
         assert_eq!(
@@ -3074,6 +3104,51 @@ mod tests {
             "Rule 1: may `issue.infra_file` (tool `homelab_infra_issue_file`) on what is tied \
              to no node (changelog, infra issues, its own status report)."
         );
+    }
+
+    /// `homelab_logs` narrows its kinds per op: `logs.host_read` (a node's
+    /// journal) takes a node rule only, and `logs.read` (a container's logs)
+    /// keeps taking a container, project or node rule.
+    #[test]
+    fn host_logs_take_a_node_rule_only() {
+        let parse = |op: &str, target: serde_json::Value| {
+            serde_json::from_value::<GrantSpec>(json!({"allow": [{"ops": [op], "target": target}]}))
+        };
+        for target in [
+            json!({"kind": "container", "node": "charlie", "container": "app"}),
+            json!({"kind": "project", "node": "charlie", "project": "app"}),
+            json!({"kind": "path", "node": "charlie", "path": "/srv"}),
+            json!({"kind": "global"}),
+        ] {
+            let e = parse("logs.host_read", target.clone())
+                .expect_err("host logs on a narrower rule")
+                .to_string();
+            assert!(
+                e.contains("\"logs.host_read\" (tool homelab_logs) acts on a node")
+                    && e.contains("never covers"),
+                "{target}: {e}"
+            );
+        }
+        let node = parse("logs.host_read", json!({"kind": "node", "node": "charlie"}))
+            .expect("host logs on a node rule");
+        assert!(node.covers_node("logs.host_read", "charlie"));
+        assert!(!node.covers_node("logs.host_read", "delta"));
+        assert!(!node.covers_node("logs.read", "charlie"));
+        for target in [
+            json!({"kind": "container", "node": "charlie", "container": "app"}),
+            json!({"kind": "project", "node": "charlie", "project": "app"}),
+            json!({"kind": "node", "node": "charlie"}),
+        ] {
+            parse("logs.read", target.clone()).unwrap_or_else(|e| panic!("{target}: {e}"));
+        }
+        // A container rule's `logs.read` covers no node-wide target.
+        let container = parse(
+            "logs.read",
+            json!({"kind": "container", "node": "charlie", "container": "app"}),
+        )
+        .unwrap();
+        assert!(!container.covers_node("logs.read", "charlie"));
+        assert!(!container.covers_node("logs.host_read", "charlie"));
     }
 
     /// A rule must be able to let something through: an op no tool performs,

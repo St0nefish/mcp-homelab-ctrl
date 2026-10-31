@@ -68,14 +68,33 @@ fn grantable_ops() -> String {
                     .collect::<Vec<_>>()
                     .join(", "),
                 e.kinds().map(kind_name).collect::<Vec<_>>().join(" and "),
-            ) + if e.node_rule {
-                ""
-            } else {
-                "; never on a node rule"
-            }
+            ) + &per_op_kinds(e)
+                + if e.node_rule {
+                    ""
+                } else {
+                    "; never on a node rule"
+                }
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// `; `op` resolves to: ...` for each op of `e` narrowed to fewer kinds than
+/// its tool's ([`ops::ToolOps::op_kinds`]); empty when none is.
+fn per_op_kinds(e: &ops::ToolOps) -> String {
+    e.op_kinds
+        .iter()
+        .map(|(op, kinds)| {
+            format!(
+                "; `{op}` resolves to: {}",
+                kinds
+                    .iter()
+                    .map(|k| kind_name(*k))
+                    .collect::<Vec<_>>()
+                    .join(" and ")
+            )
+        })
+        .collect()
 }
 
 const SPEC_SHAPE: &str = r#"A grant spec is JSON:
@@ -92,7 +111,7 @@ Each allow rule pairs op keys with exactly one target:
 - {"kind": "node", "node": N}: everything on the node
 - {"kind": "global"}: what is tied to no node (changelog, infra issues, the grant's own status report)
 
-A rule covers an op only when its target kind can hold what the op's tool resolves to: a project rule covers project, container and path tools; a node rule every tool except global ones and `homelab_docker_exec`. `docker.exec` (`homelab_docker_exec`) takes a container rule (that container) or a project rule (every container of the project), never a node rule. A call's name must denote only what the grant covers: a project's name matches all of its containers, so under container rules `homelab_logs` and `homelab_inspect` name the container itself. `homelab_compose` (up/start/stop/restart/pull/rebuild) takes a project rule (the whole project or any of its services) or container rules (only calls naming those containers' services in `services`; for up/start/rebuild, the containers of every service they depend on must be covered too); `compose.down`, `compose.rm` and `compose.rmi` (`homelab_compose_remove`) take a project rule only. One tool may perform several ops, picked by its arguments (`homelab_file_read` reads with `file.read` and lists a directory with `file.list`; `homelab_dataset_set` sets with `dataset.set` and inherits with `dataset.inherit`); a rule must list the op the call performs. Names are exact (no wildcards) and must exist when the grant is created. `approval` (optional) maps a tool the grant can call to "required" or "not_required", overriding whether the client asks the user before each call. Secret writes, grant and audit administration are never grantable."#;
+A rule covers an op only when its target kind can hold what a call performing the op resolves to: a project rule covers project, container and path tools; a node rule every tool except global ones and `homelab_docker_exec`. `logs.read` (`homelab_logs` naming a `service`) is a container's logs from either source, docker.logs or Loki history, and takes a container, project or node rule; `logs.host_read` (`homelab_logs` naming a `node` and optionally a `unit`, no `service`: the node's host journal from Loki) takes a node rule only. `docker.exec` (`homelab_docker_exec`) takes a container rule (that container) or a project rule (every container of the project), never a node rule. A call's name must denote only what the grant covers: a project's name matches all of its containers, so under container rules `homelab_logs` and `homelab_inspect` name the container itself. `homelab_compose` (up/start/stop/restart/pull/rebuild) takes a project rule (the whole project or any of its services) or container rules (only calls naming those containers' services in `services`; for up/start/rebuild, the containers of every service they depend on must be covered too); `compose.down`, `compose.rm` and `compose.rmi` (`homelab_compose_remove`) take a project rule only. One tool may perform several ops, picked by its arguments (`homelab_file_read` reads with `file.read` and lists a directory with `file.list`; `homelab_dataset_set` sets with `dataset.set` and inherits with `dataset.inherit`); a rule must list the op the call performs. Names are exact (no wildcards) and must exist when the grant is created. `approval` (optional) maps a tool the grant can call to "required" or "not_required", overriding whether the client asks the user before each call. Secret writes, grant and audit administration are never grantable."#;
 
 impl HomelabServer {
     /// Whether `principal` is served the prompts: an operator, on a server

@@ -120,7 +120,7 @@ use hlctrl_core::{
     },
     git::{GitAuth, GitRepo, ReadOnlyClone},
     inventory::Inventory,
-    logs::LogsQuery,
+    logs::LogsPlan,
     priv_client::proto::ops::Holder,
     resolver::{OpRef, op_cli::OpResolver, transform::SecretTransform},
     ssh::{OpenSshRunner, SshRunner},
@@ -246,6 +246,11 @@ struct HomelabServer {
     /// (`infra_issue.rs`). `None` when any of them is unconfigured, which
     /// hides those tools from every caller.
     infra_issues: Option<Arc<authz::GatedInfraIssues>>,
+    /// The Loki instance `homelab_logs` reads container history and host
+    /// journals from (`LOKI_URL`). `None` when unconfigured: a call that
+    /// needs Loki is then `loki_unavailable`, and every other call reads
+    /// `docker.logs` as before.
+    loki: Option<Arc<authz::GatedLoki>>,
     /// The live MCP sessions of each grant, notified when the grant's rules
     /// change (`sessions.rs`). Shared by every clone of the server, so the
     /// administration tools on `/mcp` reach the sessions on `/mcp/grant`.
@@ -323,6 +328,7 @@ impl HomelabServer {
             store,
             audit: None,
             infra_issues,
+            loki: None,
             sessions: sessions::GrantSessions::default(),
             helper_update_opts: TOOL_UPDATE_OPTS,
         })
@@ -331,6 +337,13 @@ impl HomelabServer {
     /// The state clone, with the credential every git command on it carries.
     fn state_git(&self) -> GitRepo {
         GitRepo::new(&self.cfg.state_root).with_auth(self.state_auth.clone())
+    }
+
+    /// This server reading `homelab_logs`' Loki routes from `loki` (`None`:
+    /// Loki is not configured).
+    fn with_loki(mut self, loki: Option<Arc<authz::GatedLoki>>) -> Self {
+        self.loki = loki;
+        self
     }
 
     /// This server with `descriptions` as its description overrides (already
@@ -695,20 +708,50 @@ struct NodesParams {
     enabled_only: bool,
 }
 
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
 struct LogsParams {
-    /// Service name.
-    service: String,
-    /// Needed only when the service exists on more than one node (optional).
+    /// Service name: read that service's container logs. Resolved as in homelab_which. Omit it
+    /// (and name `node`) to read the node's host journal instead.
+    #[serde(default)]
+    service: Option<String>,
+    /// With `service`: needed only when the service exists on more than one node. Without
+    /// `service`: the node whose host journal (or `unit`'s) to read, from Loki.
     #[serde(default)]
     node: Option<String>,
-    /// Number of log lines to fetch (default 200).
+    /// A systemd unit (e.g. `docker.service`, `sshd`; a bare name means `<name>.service`):
+    /// read that unit's host journal on `node`, from Loki. Needs `node`; refused with
+    /// `service`. No wildcards.
+    #[serde(default)]
+    unit: Option<String>,
+    /// Number of log lines to return (default 200; capped by the server). The newest lines of
+    /// the window are kept, returned oldest first.
     #[serde(default = "default_tail")]
     tail: u32,
-    /// Only show logs since this point (optional): a Go duration such as 10m, 1h30m or 1.5h (units ns, us, ms, s, m, h; no days), a unix timestamp, or YYYY-MM-DD[THH[:MM[:SS[.frac]]]][Z|±HH:MM].
-    /// Anything else (e.g. `7d`) is `invalid_input`, before any node is asked.
+    /// Only show logs since this point (optional): a Go duration such as 10m, 1h30m or 1.5h (units ns, us, ms, s, m, h), a unix timestamp, or YYYY-MM-DD[THH[:MM[:SS[.frac]]]][Z|±HH:MM] (a date without a zone is UTC on Loki).
+    /// A day unit (`7d`, `2d12h`) is Loki's only: it routes the read to Loki. Anything else is
+    /// `invalid_input`, before any node is asked. On Loki, unset means one hour before `until`.
     #[serde(default)]
     since: Option<String>,
+    /// Only show logs before this point (optional; Loki only): a unix timestamp or a date as
+    /// for `since`, or a duration ago such as `1h` or `2d`. Unset means now.
+    #[serde(default)]
+    until: Option<String>,
+    /// Keep only lines containing this text (optional; Loki only): a plain, case-sensitive
+    /// substring, not a regex.
+    #[serde(default)]
+    grep: Option<String>,
+    /// Keep only container lines at this level (optional; Loki only; container logs only).
+    #[serde(default)]
+    level: Option<hlctrl_core::loki::Level>,
+    /// Keep only container lines from this stream (optional; Loki only; container logs only).
+    #[serde(default)]
+    stream: Option<hlctrl_core::loki::Stream>,
+    /// Where to read from (default `auto`): `auto` reads docker.logs unless the call gives a
+    /// value only Loki serves (`unit`, `until`, `grep`, `level`, `stream`, a day-unit `since`)
+    /// or reads host logs; `docker` forces docker.logs (a Loki-only value is then
+    /// `invalid_input`); `loki` forces Loki.
+    #[serde(default)]
+    source: hlctrl_core::logs::SourceArg,
 }
 
 fn default_true() -> bool {
@@ -2184,22 +2227,74 @@ impl HomelabServer {
 
     #[tool(
         name = "homelab_logs",
-        description = "Fetch recent log lines from one container through the node helper. \
-                       `service` is resolved as in homelab_which; when it names a project \
-                       with several containers, the one whose service name equals it is read, \
-                       otherwise the call is `ambiguous`: name the service of the container \
-                       you want. Use `tail` and `since` to bound the output."
+        description = "Read log lines: a service's container logs, or a node's host journal. \
+                       Container logs: name `service` (resolved as in homelab_which; when it \
+                       names a project with several containers, the one whose service name \
+                       equals it is read, otherwise the call is `ambiguous`: name the service \
+                       of the container you want). Host logs: omit `service` and name `node`, \
+                       with `unit` for one systemd unit or without it for the whole journal. \
+                       Source: `source=auto` (default) reads the container's current logs \
+                       through the node helper (docker.logs) unless the call gives a value only \
+                       Loki serves (`unit`, `until`, `grep`, `level`, `stream`, or a day-unit \
+                       `since` such as `7d`) or reads host logs, which come from Loki only; \
+                       Loki keeps history across container recreation. `source=docker` or \
+                       `source=loki` forces one. `grep` is a plain substring, not a regex. \
+                       Lines are oldest first, at most `tail` of them (the newest of the \
+                       window); `source` says which was read, Loki results carry \
+                       `timestamps` (RFC 3339, one per line) and `truncated` (true when the \
+                       window held more than `tail`). With no Loki configured, a call that \
+                       needs it is `loki_unavailable`. A Loki failure (`loki`, or \
+                       `unreachable`) is returned as it is, never replaced by docker.logs: \
+                       pass `source=docker` to read a container's current logs while Loki \
+                       is down."
     )]
     async fn homelab_logs(&self, Parameters(p): Parameters<LogsParams>) -> Json<ToolOutput> {
-        const OP: &str = "logs.read";
         let result = async {
             let principal = Self::caller()?;
-            // The caller's values first: a bad `since` costs no round trip.
-            let query = LogsQuery::parse(&self.cfg, p.tail, p.since.as_deref())?;
-            let (inv, container) = self
-                .container_target(&principal, OP, &p.service, p.node.as_deref())
-                .await?;
-            self.read_logs(&inv, container, query).await
+            let req = hlctrl_core::logs::LogsRequest {
+                service: p.service.as_deref(),
+                node: p.node.as_deref(),
+                unit: p.unit.as_deref(),
+                tail: p.tail,
+                since: p.since.as_deref(),
+                until: p.until.as_deref(),
+                grep: p.grep.as_deref(),
+                level: p.level,
+                stream: p.stream,
+                source: p.source,
+            };
+            match (p.service.as_deref(), p.node.as_deref()) {
+                // Host logs: the node is authorized on its name before the
+                // request is checked against the inventory, so a grant
+                // learns nothing of a node (or unit) outside its rules.
+                (None, Some(node)) => {
+                    let auth = self.node_target(&principal, authz::HOST_LOGS_OP, node)?;
+                    let inv = self.load_inventory().await?;
+                    match LogsPlan::parse(&self.cfg, &inv, &req, self.loki.is_some())? {
+                        LogsPlan::Host(plan) => self.read_node_logs(&auth, &plan).await,
+                        LogsPlan::Container(_) => Err(HlError::denied(
+                            "internal: a request without a service planned a container read",
+                        )),
+                    }
+                }
+                // Container logs (or a request the plan refuses): every value
+                // is checked before anything is asked of a node or of Loki.
+                _ => {
+                    let inv = self.load_inventory().await?;
+                    let plan = match LogsPlan::parse(&self.cfg, &inv, &req, self.loki.is_some())? {
+                        LogsPlan::Container(plan) => plan,
+                        LogsPlan::Host(_) => {
+                            return Err(HlError::denied(
+                                "internal: a request naming a service planned a host read",
+                            ));
+                        }
+                    };
+                    let (inv, container) = self
+                        .container_target(&principal, authz::LOGS_OP, plan.service(), plan.node())
+                        .await?;
+                    self.read_logs(&inv, container, &plan).await
+                }
+            }
         }
         .await;
         reply(result)
@@ -5426,6 +5521,27 @@ async fn main() -> anyhow::Result<()> {
         }
     };
 
+    // Loki, for `homelab_logs`' container history and host journals. Unset
+    // disables it; a value that is set but invalid aborts startup.
+    let loki = match hlctrl_core::loki::Loki::from_env(&cfg).map_err(|e| match e {
+        hlctrl_core::loki::SetupError::Token(e) => anyhow::Error::new(e),
+        hlctrl_core::loki::SetupError::Config(e) => {
+            anyhow::Error::new(e).context("invalid Loki configuration")
+        }
+    })? {
+        hlctrl_core::loki::Setup::Enabled(loki) => {
+            info!("Loki enabled: homelab_logs reads container history and host journals");
+            Some(Arc::new(authz::GatedLoki::new(loki)))
+        }
+        hlctrl_core::loki::Setup::Disabled => {
+            info!(
+                "Loki disabled ({} is unset): homelab_logs reads docker.logs only",
+                hlctrl_core::loki::URL_VAR
+            );
+            None
+        }
+    };
+
     // Build shared server state.
     let server = HomelabServer::new(
         cfg,
@@ -5436,6 +5552,7 @@ async fn main() -> anyhow::Result<()> {
         store,
         infra_issues,
     )?
+    .with_loki(loki)
     .with_descriptions(descriptions)
     .with_audit(audit_log)
     .with_state_auth(state_auth);
@@ -5878,6 +5995,9 @@ mod tests {
             "resolve_file_matched",
             "resolve_dir_matched",
             "logs_of",
+            "logs",
+            "read_container_logs",
+            "read_host_logs",
             "inspect_of",
             "changelog_list",
             "changelog_show",
@@ -8355,6 +8475,7 @@ mod tests {
             store: None,
             audit: None,
             infra_issues: None,
+            loki: None,
             sessions: sessions::GrantSessions::default(),
             helper_update_opts: hlctrl_core::helper_update::UpdateOpts {
                 timeout: std::time::Duration::from_millis(400),
@@ -14092,11 +14213,51 @@ nodes:
 
         fn logs(service: &str) -> Parameters<LogsParams> {
             Parameters(LogsParams {
-                service: service.into(),
-                node: None,
+                service: Some(service.into()),
                 tail: 10,
-                since: None,
+                ..Default::default()
             })
+        }
+
+        /// `homelab_logs` arguments from JSON, as a client sends them.
+        fn logs_args(args: Value) -> Parameters<LogsParams> {
+            Parameters(serde_json::from_value(args).expect("logs args"))
+        }
+
+        /// A fake Loki holding, a minute ago, one line of container
+        /// `authelia-whoami` and one of `docker.service` on `alpha`; and
+        /// [`authelia`]'s server reading it.
+        async fn authelia_with_loki() -> (
+            tempfile::TempDir,
+            HomelabServer,
+            FakeHelper,
+            hlctrl_core::loki::fake::FakeLoki,
+        ) {
+            let (d, mut server, h) = authelia();
+            let fake = hlctrl_core::loki::fake::FakeLoki::start().await;
+            let ts = (std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+                - 60_000_000_000) as i128;
+            fake.push(
+                &[
+                    ("job", "docker"),
+                    ("node", "alpha"),
+                    ("container", "authelia-whoami"),
+                ],
+                &[(ts, "loki line")],
+            );
+            server.loki = Some(Arc::new(authz::GatedLoki::new(fake.loki())));
+            (d, server, h, fake)
+        }
+
+        /// The LogQL of every query Loki was sent, in order.
+        fn loki_queries(fake: &hlctrl_core::loki::fake::FakeLoki) -> Vec<String> {
+            fake.requests()
+                .iter()
+                .map(|r| r.params["query"].clone())
+                .collect()
         }
 
         fn lifecycle(
@@ -14260,6 +14421,251 @@ nodes:
             assert_eq!(partial.0["error"], "forbidden_by_grant", "{}", partial.0);
             assert!(!partial.0.to_string().contains("auth-b"), "{}", partial.0);
             assert!(logs_asked(&h).is_empty());
+        }
+
+        // ---- homelab_logs: sources -------------------------------------------
+
+        /// A call with no Loki-only value reads `docker.logs` exactly as
+        /// before Loki, even with Loki configured; a Loki-only value (`grep`,
+        /// a day-unit `since`, `until`) reads Loki instead, with the selector
+        /// naming the container discovery resolved and its node, and asks
+        /// the helper for nothing but `docker.ps`.
+        #[tokio::test]
+        async fn logs_route_to_loki_only_for_a_loki_only_value() {
+            let (_d, server, h, fake) = authelia_with_loki().await;
+            let Json(out) = server.homelab_logs(logs("authelia-whoami")).await;
+            assert_eq!(out.0["source"], "docker", "{}", out.0);
+            assert_eq!(out.0["lines"], json!(["log of authelia-whoami"]));
+            assert!(fake.requests().is_empty());
+            assert_eq!(logs_asked(&h), ["authelia-whoami"]);
+
+            for extra in [
+                json!({"grep": "loki"}),
+                json!({"since": "7d"}),
+                json!({"until": "1s"}),
+            ] {
+                let mut args = json!({"service": "whoami", "tail": 5});
+                args.as_object_mut()
+                    .unwrap()
+                    .extend(extra.as_object().unwrap().clone());
+                let Json(out) = server.homelab_logs(logs_args(args)).await;
+                assert_eq!(out.0["source"], "loki", "{extra}: {}", out.0);
+                assert_eq!(out.0["service"], "whoami", "{}", out.0);
+                assert_eq!(out.0["node"], "alpha");
+                assert_eq!(out.0["lines"], json!(["loki line"]), "{extra}: {}", out.0);
+                assert_eq!(out.0["timestamps"].as_array().map(Vec::len), Some(1));
+            }
+            let queries = loki_queries(&fake);
+            assert_eq!(queries.len(), 3);
+            assert_eq!(
+                queries[0],
+                r#"{job="docker",node="alpha",container="authelia-whoami"} |= "loki""#
+            );
+            for q in &queries[1..] {
+                assert_eq!(
+                    q,
+                    r#"{job="docker",node="alpha",container="authelia-whoami"}"#
+                );
+            }
+            // Only the first call read docker.logs.
+            assert_eq!(logs_asked(&h), ["authelia-whoami"]);
+        }
+
+        /// An operator reads a node's host journal, or one unit's, from Loki:
+        /// no service, nothing asked of the helper.
+        #[tokio::test]
+        async fn an_operator_reads_host_logs_by_node_and_unit() {
+            let (_d, server, h, fake) = authelia_with_loki().await;
+            let Json(out) = server
+                .homelab_logs(logs_args(json!({"node": "alpha", "unit": "docker"})))
+                .await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
+            assert_eq!(out.0["source"], "loki");
+            assert_eq!(out.0["node"], "alpha");
+            assert_eq!(out.0["unit"], "docker.service");
+            assert!(out.0.get("service").is_none(), "{}", out.0);
+            let Json(out) = server
+                .homelab_logs(logs_args(json!({"node": "alpha"})))
+                .await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
+            assert!(out.0.get("unit").is_none(), "{}", out.0);
+            assert_eq!(
+                loki_queries(&fake),
+                [
+                    r#"{job="journald",node="alpha",unit="docker.service"}"#,
+                    r#"{job="journald",node="alpha"}"#,
+                ]
+            );
+            assert!(h.methods().is_empty(), "{:?}", h.methods());
+            // A node the inventory lacks is the operator's `unknown_node`.
+            let Json(out) = server
+                .homelab_logs(logs_args(json!({"node": "delta", "unit": "sshd"})))
+                .await;
+            assert_eq!(out.0["error"], "unknown_node", "{}", out.0);
+            assert_eq!(fake.requests().len(), 2);
+        }
+
+        /// A container rule's `logs.read` reads its own container's Loki
+        /// history, and nothing else: another container and the node's host
+        /// journal are the uniform refusal, and Loki is asked nothing for
+        /// them.
+        #[tokio::test]
+        async fn a_container_rule_reads_loki_history_of_its_container_only() {
+            let (_d, server, _h, fake) = authelia_with_loki().await;
+            let me = grant(container_rule(&["logs.read"], &["authelia-whoami"]));
+            let Json(out) = principal::scope(
+                me.clone(),
+                server.homelab_logs(logs_args(
+                    json!({"service": "authelia-whoami", "grep": "x"}),
+                )),
+            )
+            .await;
+            assert_eq!(out.0["source"], "loki", "{}", out.0);
+            assert_eq!(
+                loki_queries(&fake),
+                [r#"{job="docker",node="alpha",container="authelia-whoami"} |= "x""#]
+            );
+            let Json(other) = principal::scope(
+                me.clone(),
+                server.homelab_logs(logs_args(
+                    json!({"service": "authelia-session-redis", "grep": "x"}),
+                )),
+            )
+            .await;
+            assert_eq!(other.0["error"], "forbidden_by_grant", "{}", other.0);
+            assert_eq!(other.0["op"], "logs.read");
+            let Json(host) = principal::scope(
+                me,
+                server.homelab_logs(logs_args(json!({"node": "alpha", "unit": "sshd"}))),
+            )
+            .await;
+            assert_eq!(host.0["error"], "forbidden_by_grant", "{}", host.0);
+            assert_eq!(host.0["op"], "logs.host_read");
+            assert_eq!(fake.requests().len(), 1);
+        }
+
+        /// A node rule listing `logs.host_read` reads that node's journal; a
+        /// node outside it is refused before the inventory is read, the same
+        /// whatever the unit, so the refusal tells nothing of the node or the
+        /// unit. It reads no container logs (`logs.read` is not listed).
+        #[tokio::test]
+        async fn a_node_rule_with_host_read_reads_host_logs_on_its_node_only() {
+            let (_d, server, h, fake) = authelia_with_loki().await;
+            let me = grant(json!({"allow": [{"ops": ["logs.host_read"],
+                "target": {"kind": "node", "node": "alpha"}}]}));
+            let Json(out) = principal::scope(
+                me.clone(),
+                server.homelab_logs(logs_args(json!({"node": "alpha", "unit": "sshd"}))),
+            )
+            .await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
+            assert_eq!(out.0["unit"], "sshd.service");
+            let mut refusals = Vec::new();
+            for args in [
+                json!({"node": "delta", "unit": "sshd"}),
+                json!({"node": "delta", "unit": "no-such-unit"}),
+                json!({"node": "nonexistent"}),
+            ] {
+                let Json(out) =
+                    principal::scope(me.clone(), server.homelab_logs(logs_args(args))).await;
+                assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
+                assert_eq!(out.0["op"], "logs.host_read");
+                refusals.push(out.0);
+            }
+            assert!(refusals.windows(2).all(|w| w[0] == w[1]), "{refusals:?}");
+            let Json(container) =
+                principal::scope(me, server.homelab_logs(logs("authelia-whoami"))).await;
+            assert_eq!(
+                container.0["error"], "forbidden_by_grant",
+                "{}",
+                container.0
+            );
+            assert_eq!(container.0["op"], "logs.read");
+            assert_eq!(fake.requests().len(), 1);
+            assert!(h.methods().is_empty(), "{:?}", h.methods());
+        }
+
+        /// Without Loki, a call that needs it is `loki_unavailable` before
+        /// anything is asked; a call that does not reads docker.logs.
+        #[tokio::test]
+        async fn a_loki_only_value_without_loki_is_loki_unavailable() {
+            let (_d, server, h) = authelia();
+            for args in [
+                json!({"service": "whoami", "grep": "x"}),
+                json!({"service": "whoami", "since": "2d"}),
+                json!({"service": "whoami", "source": "loki"}),
+                json!({"node": "alpha", "unit": "sshd"}),
+            ] {
+                let Json(out) = server.homelab_logs(logs_args(args.clone())).await;
+                assert_eq!(out.0["error"], "loki_unavailable", "{args}: {}", out.0);
+            }
+            assert!(h.methods().is_empty(), "{:?}", h.methods());
+            let Json(out) = server.homelab_logs(logs("authelia-whoami")).await;
+            assert_eq!(out.0["source"], "docker", "{}", out.0);
+        }
+
+        /// A Loki failure reaches the caller as its structured envelope
+        /// (`loki` with its kind and status, or `unreachable`), never
+        /// replaced by docker.logs.
+        #[tokio::test]
+        async fn a_loki_failure_is_its_structured_error() {
+            use hlctrl_core::loki::fake::{FakeLoki, Reply, client, refused_base};
+            let (_d, mut server, h) = authelia();
+            let grep = || logs_args(json!({"service": "whoami", "grep": "x"}));
+
+            let fake = FakeLoki::start().await;
+            fake.require_token("right");
+            server.loki = Some(Arc::new(authz::GatedLoki::new(
+                fake.loki_with_token(Some("wrong")),
+            )));
+            let Json(out) = server.homelab_logs(grep()).await;
+            assert_eq!(out.0["error"], "loki", "{}", out.0);
+            assert_eq!(out.0["kind"], "unauthorized");
+            assert_eq!(out.0["status"], 401);
+
+            let fake = FakeLoki::start().await;
+            fake.set_reply(Reply::Status(429, "too many outstanding requests".into()));
+            server.loki = Some(Arc::new(authz::GatedLoki::new(fake.loki())));
+            let Json(out) = server.homelab_logs(grep()).await;
+            assert_eq!(out.0["error"], "loki", "{}", out.0);
+            assert_eq!(out.0["kind"], "rate_limited");
+            assert_eq!(out.0["status"], 429);
+
+            server.loki = Some(Arc::new(authz::GatedLoki::new(client(
+                &refused_base(),
+                None,
+            ))));
+            let Json(out) = server.homelab_logs(grep()).await;
+            assert_eq!(out.0["error"], "unreachable", "{}", out.0);
+            let Json(out) = server
+                .homelab_logs(logs_args(json!({"node": "alpha"})))
+                .await;
+            assert_eq!(out.0["error"], "unreachable", "{}", out.0);
+            assert!(logs_asked(&h).is_empty(), "{:?}", h.methods());
+        }
+
+        /// A refused combination is `invalid_input` before anything is asked
+        /// of a node or of Loki.
+        #[tokio::test]
+        async fn invalid_log_requests_ask_nothing() {
+            let (_d, server, h, fake) = authelia_with_loki().await;
+            for args in [
+                json!({"service": "whoami", "node": "alpha", "unit": "sshd"}),
+                json!({"unit": "sshd"}),
+                json!({}),
+                json!({"service": "whoami", "source": "docker", "grep": "x"}),
+                json!({"service": "whoami", "source": "docker", "since": "7d"}),
+                json!({"node": "alpha", "level": "error"}),
+                json!({"node": "alpha", "stream": "stderr"}),
+                json!({"node": "alpha", "source": "docker"}),
+                json!({"node": "alpha", "unit": "ssh*"}),
+                json!({"service": "whoami", "since": "yesterday"}),
+            ] {
+                let Json(out) = server.homelab_logs(logs_args(args.clone())).await;
+                assert_eq!(out.0["error"], "invalid_input", "{args}: {}", out.0);
+            }
+            assert!(h.methods().is_empty(), "{:?}", h.methods());
+            assert!(fake.requests().is_empty());
         }
 
         // ---- homelab_inspect -------------------------------------------------
@@ -16504,16 +16910,31 @@ nodes:
                     json!({"ops": ["changelog.list"], "target": {"kind": "global"}})
                 };
                 let mut specs = vec![json!({"allow": [other_op]})];
-                if let Some(target) = on_node_z(e.target) {
-                    specs.push(json!({"allow": [{"ops": e.ops, "target": target}]}));
+                // Each op on a rule of the kind it resolves to (an op may
+                // narrow its tool's kinds, `ops::ToolOps::op_kinds`).
+                let rules: Vec<Value> = e
+                    .ops
+                    .iter()
+                    .filter_map(|op| {
+                        on_node_z(e.kinds_of(op)[0]).map(|t| json!({"ops": [op], "target": t}))
+                    })
+                    .collect();
+                if !rules.is_empty() {
+                    specs.push(json!({"allow": rules}));
                 }
-                for spec in specs {
+                // `homelab_logs` is called for a container's logs and for a
+                // node's host journal.
+                let mut calls = vec![deny_all_args(e.tool)];
+                if e.tool == "homelab_logs" {
+                    calls.push(json!({"node": "nodeA", "unit": "sshd"}));
+                }
+                for (spec, args) in specs
+                    .iter()
+                    .flat_map(|s| calls.iter().map(move |a| (s.clone(), a.clone())))
+                {
                     let asked = h.calls().len();
-                    let out = principal::scope(
-                        grant(spec.clone()),
-                        invoke(&server, e.tool, deny_all_args(e.tool)),
-                    )
-                    .await;
+                    let out =
+                        principal::scope(grant(spec.clone()), invoke(&server, e.tool, args)).await;
                     let why = format!("{} as {spec}: {out}", e.tool);
                     assert_eq!(out["error"], "forbidden_by_grant", "{why}");
                     let op = out["op"].as_str().unwrap_or_default();

@@ -109,11 +109,39 @@ pub struct NodeInfo {
 // homelab_logs
 // ---------------------------------------------------------------------------
 
+/// The log source a `homelab_logs` read came from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LogsSource {
+    /// The node helper's `docker.logs`: the container's current logs.
+    #[default]
+    Docker,
+    /// Loki's `query_range` ([`crate::loki`]).
+    Loki,
+}
+
+/// One log read. A container read carries `service`; a host read carries
+/// `unit` when it named one and neither when it read the whole journal.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LogsResult {
-    pub service: String,
+    /// The compose service of the container read. Omitted for host logs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
     pub node: String,
+    /// The systemd unit of a host read. Omitted otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
+    pub source: LogsSource,
+    /// Oldest first, each line whole and untrimmed.
     pub lines: Vec<String>,
+    /// Loki only: each line's timestamp (RFC 3339 UTC, nanoseconds) at the
+    /// same index. Omitted when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub timestamps: Vec<String>,
+    /// Loki only: the limit was reached, so the window may hold more lines.
+    /// Omitted when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
 }
 
 // ---------------------------------------------------------------------------
