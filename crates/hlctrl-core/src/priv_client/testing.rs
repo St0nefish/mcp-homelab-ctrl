@@ -169,6 +169,7 @@ impl FakeHelper {
                 },
                 health: None,
                 env: env.clone(),
+                env_withheld: 0,
                 mounts: vec![],
                 networks: vec![],
                 labels: BTreeMap::new(),

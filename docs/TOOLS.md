@@ -717,7 +717,7 @@ Never `docker exec`.
   "status", "exit_code", "restart_count", "started_at", "finished_at",
   "oom_killed" }, "health"?: { "status", "failing_streak", "log": [{ "start",
   "end", "exit_code", "output", "truncated"? }] }, "env": [{ "name", "value",
-  "truncated"?, "withheld"? }], "mounts": [{ "type", "source", "destination",
+  "truncated"?, "withheld"? }], "env_withheld"?, "mounts": [{ "type", "source", "destination",
   "rw" }], "networks": [{ "name", "ip", "aliases" }], "labels": {
   "com.docker.compose.*" }, "restart_policy", "truncated"?, "env_masked" }`.
   `health` is absent without a healthcheck and keeps the newest 5 probes;
@@ -727,23 +727,24 @@ Never `docker exec`.
   the top-level `truncated: true` (each omitted when false). Times are
   docker's RFC 3339 text (`0001-01-01T00:00:00Z` for never).
 - **Secret env values are withheld by the helper.** The helper scans the
-  regular `*.env` files (any letter case) directly inside the `secrets`
-  directory (any letter case) of the container's compose project, and a value
-  whose name one of them assigns never leaves the node: the entry comes back
-  with an empty `value` and `withheld: true` (omitted when false). Keys
-  assigned by other files under `secrets/` (other names, subdirectories) are
-  not withheld by name; only the controller's name and shape masking below
-  covers them. When the helper cannot establish the set of names — the
-  container has no compose project label, the project does not resolve to a
-  directory in a `projects = true` root, or a scanned directory or `*.env`
-  file cannot be read or parsed — it withholds **every** env value and still
-  returns the rest of the detail; no reason is reported for that. Withheld
-  entries are counted in `env_masked`.
+  regular files anywhere under the `secrets` directory (any letter case, any
+  depth, any file name) of the container's compose project, each parsed as
+  dotenv, and a value whose name one of them assigns never leaves the node:
+  the entry comes back with an empty `value` and `withheld: true` (omitted
+  when false). A file that is not UTF-8 or does not parse as dotenv (a
+  certificate, a raw password file) contributes no names. When the helper
+  cannot establish the set of names — the container has no compose project
+  label, the project does not resolve to a directory in a `projects = true`
+  root, or a `secrets` directory or file cannot be listed or read (a symlink
+  anywhere in the tree included) — it withholds **every** env value and still
+  returns the rest of the detail; no reason is reported for that. The number
+  of entries the helper withheld is `env_withheld` (omitted when 0); they are
+  also counted in `env_masked`.
 - **Env masking.** Every other value arrives unmasked; the server masks it
   before answering, since only it evaluates `fs.redact`. A value is replaced
   by `<redacted>` when its name names a secret (the key test a mapping key of
   that name gets in a redacted file: a last word such as `password`,
-  `secret`, `token`, `key`) or the value has a credential's shape (a password
+  `secret`, `token`, `key`, `pass`, `pwd`) or the value has a credential's shape (a password
   hash, PEM material, a URL with a password, an `Authorization` header value,
   a long random-looking string), and whenever the helper cut it. Unlike a
   redacted file, no short number or boolean is spared under a secret name; an
@@ -3319,13 +3320,13 @@ that is. `hlctrl docker-exec` is the CLI counterpart (see *CLI* below).
 - **Output scrub, no argv allowlist.** The helper replaces known secret values
   in `stdout` and `stderr` with `<redacted>` before the output leaves the node
   (`redactions` counts the replacements). The scrubbed values are: the content
-  of every regular file directly inside a `secrets` directory (name matched
+  of every regular file anywhere under a `secrets` directory (name matched
   case-insensitively) of the container's compose project directory, as the
   whole trimmed content, each line, and, for a `*.env` file only, the unquoted
   text after the first `=` of each line, leaving out comment lines (`#`) and
   PEM armor lines (`-----`) (a compose `secrets:` file kept outside `secrets/`
   is not read); the container's own values of every environment variable a
-  `secrets/*.env` file assigns, whatever its name; and the values of the
+  dotenv file under `secrets/` assigns, whatever its name; and the values of the
   container's environment variables whose names the server sends (names only,
   never values). The server picks
   those names from the container's environment, read with

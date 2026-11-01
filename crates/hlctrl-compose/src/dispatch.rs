@@ -840,6 +840,7 @@ mod tests {
     ) -> hlctrl_priv::proto::docker_ops::ContainerDetail {
         use hlctrl_priv::proto::docker_ops::{ContainerDetail, DetailHealth, DetailState};
         ContainerDetail {
+            env_withheld: 0,
             id: "0".repeat(64),
             name: name.into(),
             image_ref: "img:latest".into(),

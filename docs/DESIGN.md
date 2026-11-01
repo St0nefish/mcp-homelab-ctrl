@@ -584,8 +584,8 @@ Gated only by base server auth (§6.1). No approval prompt.
   HTTP, read-only; no helper op is involved.
 - `homelab_inspect` — a fixed subset of one container's `docker inspect`
   (state, health, env, mounts, networks, restart policy). Env values a
-  project `secrets/*.env` (files directly in that directory) assigns are
-  withheld by the helper; the rest are
+  dotenv file anywhere under the project's `secrets/` assigns are
+  withheld by the helper (counted in `env_withheld`); the rest are
   masked by the controller. No exec.
 - `homelab_dataset_list` — enumerate ZFS datasets or btrfs subvolumes on one node.
 - `homelab_dataset_destroy_preflight` — the read-only facts a dataset destroy
@@ -705,7 +705,7 @@ What the read surface (§5.2) exposes, to check before granting a read op:
 
 - [ ] `homelab_file_read` (`file.read`, `file.list`): file contents and names under
   the policy roots; content is masked by the node's redaction rules only.
-- [ ] `homelab_inspect`: container env, with `secrets/*.env` values withheld
+- [ ] `homelab_inspect`: container env, with values named in `secrets/` dotenv files withheld
   by the helper and the rest masked by the controller.
 - [ ] `homelab_logs`: raw log lines from a container (current or, from Loki, historical) or a node's host journal; whatever is logged, secrets
   included, is returned unmasked.

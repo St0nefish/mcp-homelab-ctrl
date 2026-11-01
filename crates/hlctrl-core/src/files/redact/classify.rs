@@ -32,8 +32,9 @@ pub enum Class {
 }
 
 /// Trailing words that mark a secret only as a whole word (`db_pw` yes,
-/// `rsvp` no; `key` so `monkey` stays visible).
-const SECRET_WORDS: &[&str] = &["key", "pw", "private"];
+/// `rsvp` no; `key` so `monkey` stays visible; `pass` so `passive_mode`, whose
+/// last word is `mode`, stays visible).
+const SECRET_WORDS: &[&str] = &["key", "pw", "pass", "pwd", "private"];
 
 /// Endings of the trailing word that mark a secret, so run-together names
 /// (`clientsecret`, `accesstoken`, `apikey`) still match.
