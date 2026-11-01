@@ -1177,16 +1177,20 @@ not a blocker, because the destroy releases it (step 3).
 | `dry_run_failed` | `zfs destroy -r -nv` failed. | nothing |
 
 A namespace's mount is independent of the host's, and blocks, unless it is a
-slave (`master:N`) or a peer of one of the host's own mounts of the hierarchy
-(`shared:N` in the group of a host mount, at that mount's mount point and
-root, per the helper's `host_peers`). The preflight assumes a peer at the
-host's own mount point and root goes with the host's unmount; a private mount,
-one in a foreign group, and one in a host group at another mount point or root
-(a bind made inside the namespace from the peer copy) do not. The assumption is
-not a guarantee: the post-unmount re-read of the holders decides, and refuses
-to destroy while a namespace still mounts the hierarchy. Missing propagation, a
-shared mount without a reported mount point and root, or a helper that reported
-no host peers, fails closed.
+slave (`master:N`) or a peer of one of the host's own mounts of the hierarchy:
+at that mount's mount point and root, with its PARENT mount in the same
+`shared:N` group as the host mount's parent (the helper's `host_peers` and each
+mount's `parent_shared`). The kernel propagates an unmount by the parent's peer
+group, so the preflight assumes only such a copy goes with the host's unmount.
+A private mount, a shared mount at another mount point or root, and one whose
+parent is outside the host parent's group do not: that includes
+`-v /tank/app:/tank/app:rshared` (the container's mount is in the host mount's
+own group at the same path and root, under the container's rootfs) and a bind
+made inside the namespace from the peer copy. The assumption is not a
+guarantee: the post-unmount re-read of the holders decides, and refuses to
+destroy while a namespace still mounts the hierarchy. Missing propagation, a
+shared mount without a reported mount point, root or parent group, a host peer
+without a parent group, or a helper that reported no host peers, fails closed.
 
 The NFS and holder reads cover only what they can see: open file descriptors are
 not inspected, and neither is a mount namespace with no process in it (one kept

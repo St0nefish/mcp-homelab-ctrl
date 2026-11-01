@@ -2852,7 +2852,7 @@ mod tests {
     /// root) does not block the preflight.
     #[tokio::test]
     async fn a_shared_peer_namespace_copy_does_not_block_the_preflight() {
-        let (_n, _h, m) = setup(shared_peer_node("/pool/app", "/"));
+        let (_n, _h, m) = setup(shared_peer_node("/pool/app", "/", Some(50)));
         let pre = m.dataset_destroy_preflight(&ds("pool/app")).await.unwrap();
         assert!(
             !pre.blockers.iter().any(|b| matches!(
@@ -2868,7 +2868,7 @@ mod tests {
     /// namespace from the peer copy) blocks the preflight.
     #[tokio::test]
     async fn a_shared_bind_inside_the_namespace_blocks_the_preflight() {
-        let (_n, h, m) = setup(shared_peer_node("/data", "/"));
+        let (_n, h, m) = setup(shared_peer_node("/data", "/", Some(50)));
         let e = m
             .destroy_dataset(&ds("pool/app"), &nothing())
             .await
@@ -2888,12 +2888,53 @@ mod tests {
         assert!(!destroyed(&h));
     }
 
+    /// `docker run -v /pool/app:/pool/app:rshared`: the same group, mount
+    /// point and root as the host's mount, but the parent is the container
+    /// rootfs (another group), so the host's unmount leaves it: the preflight
+    /// blocks before anything is unmounted.
+    #[tokio::test]
+    async fn an_rshared_container_bind_blocks_the_preflight() {
+        let (_n, h, m) = setup(shared_peer_node("/pool/app", "/", Some(999)));
+        let e = m
+            .destroy_dataset(&ds("pool/app"), &nothing())
+            .await
+            .unwrap_err();
+        let DestroyError::Blocked { unresolved, .. } = &e else {
+            panic!("expected Blocked, got {e:?}");
+        };
+        assert!(matches!(
+            unresolved[0],
+            Blocker::NamespaceHolder {
+                pid: 77,
+                independent_mount: true,
+                ..
+            }
+        ));
+        assert!(!h.methods().contains(&Method::ZfsUnmount));
+        assert!(!destroyed(&h));
+    }
+
+    /// A shared mount whose parent group the helper did not report fails
+    /// closed.
+    #[tokio::test]
+    async fn a_shared_copy_without_a_parent_group_blocks_the_preflight() {
+        let (_n, _h, m) = setup(shared_peer_node("/pool/app", "/", None));
+        let pre = m.dataset_destroy_preflight(&ds("pool/app")).await.unwrap();
+        assert!(
+            pre.blockers
+                .iter()
+                .any(|b| matches!(b, Blocker::NamespaceHolder { pid: 77, .. })),
+            "{:?}",
+            pre.blockers
+        );
+    }
+
     /// A peer the preflight assumed would go with the host's unmount but did
     /// not (it stays mounted): the re-read after the unmount stops the run
     /// before `zfs destroy`.
     #[tokio::test]
     async fn a_shared_peer_that_survives_the_unmount_stops_the_run() {
-        let mut n = shared_peer_node("/pool/app", "/");
+        let mut n = shared_peer_node("/pool/app", "/", Some(50));
         n.holders_stay = true;
         let (_n, h, m) = setup(n);
         let e = m
@@ -2914,20 +2955,23 @@ mod tests {
     }
 
     /// `app()` with a namespace holding a `shared:180` mount at `mount_point`
-    /// and `root`, the host's own mount of `pool/app` being the peer of group
-    /// 180 at `/pool/app`.
-    fn shared_peer_node(mount_point: &str, root: &str) -> Node {
+    /// and `root` whose parent is in group `parent_shared`, the host's own
+    /// mount of `pool/app` being the peer of group 180 at `/pool/app` with its
+    /// parent in group 50.
+    fn shared_peer_node(mount_point: &str, root: &str, parent_shared: Option<u64>) -> Node {
         let mut n = app();
         let mut peer = holder(77, 4026532999, &[HolderRef::Mount], None);
         let mut prop = MountPropagation::from_tags(["shared:180"]);
         prop.mount_point = Some(mount_point.to_string());
         prop.root = Some(root.to_string());
+        prop.parent_shared = parent_shared;
         peer.mounts = vec![prop];
         n.holders = vec![peer];
         n.host_peers = Some(vec![HostPeer {
             shared: 180,
             mount_point: "/pool/app".to_string(),
             root: "/".to_string(),
+            parent_shared: Some(50),
         }]);
         n
     }

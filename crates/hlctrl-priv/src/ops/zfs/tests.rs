@@ -1936,6 +1936,17 @@ fn mount_holders_walk_proc_and_name_containers() {
         return;
     };
     fx.mounts(&[("tank/data", &format!("{}/data", fx.td()), fx.dev)]);
+    // A host mount of a descendant at a mount point that is not UTF-8
+    // (`\377`): it cannot be matched, so it is left out of `host_peers`.
+    {
+        use std::io::Write as _;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(fx.path("proc/self/mountinfo"))
+            .unwrap();
+        f.write_all(b"30 1 0:55 / /bad\\377 rw shared:30 - zfs tank/data/bad rw\n")
+            .unwrap();
+    }
     // 100: host namespace, cwd on the dataset. 200: its own namespace,
     // which mounts a descendant. 300: host namespace, no reference.
     fake_pid(
@@ -1948,7 +1959,7 @@ fn mount_holders_walk_proc_and_name_containers() {
     fake_pid(&fx, 200, None, Path::new("/proc"), "postgres");
     std::fs::write(
         fx.path("proc/200/mountinfo"),
-        "1 0 0:77 / / rw - overlay overlay rw\n2 1 0:99 / /var/lib/pg rw shared:9 master:5 propagate_from:3 - zfs tank/data/x rw\n3 1 0:99 / /srv/pg rw unbindable - zfs tank/data/x@s rw\n4 1 0:98 / /other rw master:1 - zfs tank/other rw\n",
+        "1 0 0:77 / / rw shared:7 master:6 - overlay overlay rw\n2 1 0:99 / /var/lib/pg rw shared:9 master:5 propagate_from:3 - zfs tank/data/x rw\n3 1 0:99 / /srv/pg rw unbindable - zfs tank/data/x@s rw\n4 1 0:98 / /other rw master:1 - zfs tank/other rw\n5 99 0:99 /\\377 /orphan rw - zfs tank/data/z rw\n6 1 0:99 /\\377 /bad\\377 rw - zfs tank/data/w rw\n",
     )
     .unwrap();
     fake_pid(
@@ -1978,8 +1989,16 @@ fn mount_holders_walk_proc_and_name_containers() {
         h[1]["mounts"],
         json!([
             {"shared": 9, "master": 5, "propagate_from": 3,
-             "mount_point": "/var/lib/pg", "root": "/"},
-            {"unbindable": true, "mount_point": "/srv/pg", "root": "/"}
+             "mount_point": "/var/lib/pg", "root": "/",
+             "parent_shared": 7, "parent_master": 6},
+            {"unbindable": true, "mount_point": "/srv/pg", "root": "/",
+             "parent_shared": 7, "parent_master": 6},
+            // The parent id (99) is not in the table: no parent groups.
+            // Its root is not UTF-8: no mount point or root either.
+            {},
+            // Non-UTF-8 mount point and root: still reported (the namespace
+            // does mount the dataset), but nothing to match it by.
+            {"parent_shared": 7, "parent_master": 6}
         ])
     );
     // A process holding only a reference lists no mounts.
@@ -1989,7 +2008,8 @@ fn mount_holders_walk_proc_and_name_containers() {
     // mount is not the dataset's.
     assert_eq!(
         res["host_peers"],
-        json!([{"shared": 10, "mount_point": format!("{}/data", fx.td()), "root": "/"}])
+        json!([{"shared": 10, "mount_point": format!("{}/data", fx.td()), "root": "/",
+                "parent_shared": 1}])
     );
     // No process names a path of the host, and there is no overlay: the
     // namespace's own root overlay names no directory.

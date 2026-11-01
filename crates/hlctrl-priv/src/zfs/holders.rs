@@ -17,6 +17,15 @@
 //!   the superblock alive after the host unmounts it, so `zfs destroy` fails
 //!   busy.
 //!
+//! Each such mount is reported with its propagation, its mount point and
+//! root, and its parent mount's peer groups (`shared:N`, `master:N`), the
+//! parent found by mountinfo's parent id in the same table. For a mount of
+//! the host's own table that is in a peer group, `host_peers` reports the
+//! group, mount point, root and the parent's group. The kernel propagates an
+//! unmount by the parent's group, so a caller assumes a namespace mount goes
+//! with the host's unmount only when its parent's group, mount point and
+//! root equal a host peer's; a missing field matches nothing.
+//!
 //! A process with no reference is not reported. Classes: `container` when
 //! the namespace is a running container's (its init pid's namespace),
 //! `open_proc` when a `cwd`/`root`/`exe` reference exists, `ns_only`
@@ -208,13 +217,27 @@ fn plain_path(f: &mountinfo::Field) -> Option<String> {
     Some(format!("/{}", parts.join("/")))
 }
 
+/// The propagation of `m`'s parent mount, looked up by id in `table`, the
+/// table `m` came from. None when the parent is not in it.
+fn parent_propagation(table: &[MountEntry], m: &MountEntry) -> Option<MountPropagation> {
+    table
+        .iter()
+        .find(|p| p.mount_id == m.parent_id)
+        .map(|p| MountPropagation::from_tags(p.optional.iter().map(String::as_str)))
+}
+
 /// A mount's propagation with its mount point and root, the last two only
-/// when they decoded exactly.
-fn propagation(m: &MountEntry) -> MountPropagation {
+/// when they decoded exactly, and its parent's peer groups (from `table`,
+/// the table `m` is a row of).
+fn propagation(table: &[MountEntry], m: &MountEntry) -> MountPropagation {
     let mut p = MountPropagation::from_tags(m.optional.iter().map(String::as_str));
     if m.mount_point.exact && m.root.exact {
         p.mount_point = Some(m.mount_point.text.clone());
         p.root = Some(m.root.text.clone());
+    }
+    if let Some(parent) = parent_propagation(table, m) {
+        p.parent_shared = parent.shared;
+        p.parent_master = parent.master;
     }
     p
 }
@@ -293,9 +316,10 @@ pub fn scan_bounded(
                 return None;
             }
             Some(HostPeer {
-                shared: propagation(m).shared?,
+                shared: propagation(&host_table, m).shared?,
                 mount_point: m.mount_point.text.clone(),
                 root: m.root.text.clone(),
+                parent_shared: parent_propagation(&host_table, m).and_then(|p| p.shared),
             })
         })
         .collect::<BTreeSet<HostPeer>>()
@@ -350,7 +374,7 @@ pub fn scan_bounded(
                 let mounts = table
                     .iter()
                     .filter(|m| m.is_zfs_within(&ds))
-                    .map(propagation)
+                    .map(|m| propagation(&table, m))
                     .collect();
                 let mut ns_anchors = host_anchors.clone();
                 ns_anchors.extend(mount_points_within(&table, &ds));

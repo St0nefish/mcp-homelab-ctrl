@@ -1684,13 +1684,22 @@ pub struct MountPropagation {
     /// decoded). Absent on the same terms as `mount_point`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root: Option<String>,
+    /// `shared:N` of the mount's PARENT mount, looked up (mountinfo field 2)
+    /// in the same table the row came from. The kernel propagates an unmount
+    /// by the parent's peer group. Absent when the parent is not in the table
+    /// or is not shared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_shared: Option<u64>,
+    /// `master:N` of the parent mount, on the same terms as `parent_shared`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_master: Option<u64>,
 }
 
 /// One of the host's own mounts of the dataset (or of a descendant or
-/// snapshot) that is in a peer group. The kernel removes a peer copy by its
-/// parent mount's group and the mountpoint, so a namespace mount follows the
-/// host's unmount only when it is in `shared` at this `mount_point` and
-/// `root`.
+/// snapshot) that is in a peer group. The kernel propagates an unmount by the
+/// PARENT mount's peer group, at the corresponding mountpoint, so a namespace
+/// mount is assumed to follow the host's unmount only when it is in `shared`
+/// at this `mount_point` and `root` and its own parent is in `parent_shared`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct HostPeer {
@@ -1700,6 +1709,11 @@ pub struct HostPeer {
     pub mount_point: String,
     /// Field 4 of the host's mountinfo row.
     pub root: String,
+    /// `shared:N` of the host mount's parent mount, from the helper's own
+    /// table; absent when the parent is not found or not shared (no
+    /// namespace mount can then follow this peer).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_shared: Option<u64>,
 }
 
 impl MountPropagation {

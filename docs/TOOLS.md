@@ -1564,8 +1564,12 @@ or state rows reach the caller.
     the propagation of each of the namespace's mounts of the dataset
     (`shared` and `master` group ids, `propagate_from`, `unbindable`, and the
     mount's `mount_point` and `root`, absent when the path is not valid
-    UTF-8), and `host_peers` the host's own mounts of the hierarchy in a peer
-    group, each `{ shared, mount_point, root }`, that `independent_mount` was
+    UTF-8, and `parent_shared` / `parent_master`, the `shared` and `master`
+    group of the mount's parent mount, absent when the parent is not in the
+    namespace's table), and `host_peers` the host's own mounts of the
+    hierarchy in a peer group, each `{ shared, mount_point, root,
+    parent_shared }` (`parent_shared` absent when the host mount's parent is
+    not shared), that `independent_mount` was
     judged against (`null` from a helper that does not report them). The
     first `mount` row's `mounts` are shown, while `independent_mount` is
     judged over every row of the namespace.
@@ -1617,16 +1621,21 @@ or state rows reach the caller.
   reports each mount's propagation (`proc.mount_holders`' `mounts`): a
   namespace's mount is `independent_mount` when any of its mounts of the
   dataset is neither a slave (`master` set) nor a peer of a host mount
-  (`shared` equal to an entry of `host_peers` whose `mount_point` and `root`
-  it also has): a private mount (Docker's default `rprivate` bind), a shared
-  mount of a group the host's mounts are not in, or a mount in a host group
-  at another mount point or root (a bind made inside the namespace from the
-  peer copy, as `-v /tank/app:/data:rshared` makes: the kernel removes a
-  copy by its parent's group and the mountpoint). It is also
-  `independent_mount` when no propagation was reported, when a shared mount
-  has no reported `mount_point` or `root`, or when the helper reported no
-  `host_peers` and the mount is not a slave (fails closed). A slave, or a
-  shared peer at the host mount's own mount point and root (a systemd
+  (`shared`, at the `mount_point` and `root` of an entry of `host_peers`,
+  with its parent mount's `parent_shared` equal to that entry's): the kernel
+  propagates an unmount by the PARENT mount's peer group at the corresponding
+  mountpoint, so the mount's own group is not what is compared. A private
+  mount (Docker's default `rprivate` bind) is independent, and so is a shared
+  mount at another mount point or root or with a parent outside the host
+  parent's group, such as `-v /tank/app:/tank/app:rshared`, which puts the
+  container's mount in the host mount's own group at the same path and root
+  but under the container's rootfs, and a bind made inside the namespace from
+  the peer copy. It is also `independent_mount` when no propagation was
+  reported, when a shared mount has no reported `mount_point`, `root` or
+  `parent_shared`, or when the host peer has no `parent_shared`, or the
+  helper reported no `host_peers` and the mount is not a slave (fails
+  closed). A slave, or a shared peer whose parent copy is a peer of the host
+  mount's parent at the host mount's mount point and root (a systemd
   service's or nix-daemon's namespace copy), is assumed to follow the host's
   unmount and does not block by itself. The assumption is a hint, so the
   destroy re-reads the holders after its unmount step and refuses to go on

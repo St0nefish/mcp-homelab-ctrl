@@ -4695,6 +4695,22 @@
                           "null"
                         ]
                       },
+                      "parent_master": {
+                        "format": "uint64",
+                        "minimum": 0,
+                        "type": [
+                          "integer",
+                          "null"
+                        ]
+                      },
+                      "parent_shared": {
+                        "format": "uint64",
+                        "minimum": 0,
+                        "type": [
+                          "integer",
+                          "null"
+                        ]
+                      },
                       "propagate_from": {
                         "format": "uint64",
                         "minimum": 0,
@@ -4771,6 +4787,14 @@
               "properties": {
                 "mount_point": {
                   "type": "string"
+                },
+                "parent_shared": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
                 },
                 "root": {
                   "type": "string"
