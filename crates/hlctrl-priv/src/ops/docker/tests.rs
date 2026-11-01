@@ -579,17 +579,168 @@ fn container_detail_scans_the_whole_secrets_tree() {
     );
 }
 
-/// Nothing withheld: the count is omitted. A file that does not parse as
-/// dotenv (an unterminated quote) yields no names rather than withholding all.
+/// Nothing withheld: the count is omitted. A file without the `.env` suffix
+/// that does not parse as dotenv (an unterminated quote) yields no names
+/// rather than withholding all.
 #[test]
 fn container_detail_reports_no_count_when_nothing_is_withheld() {
     let Some(fx) = Fx::new(true) else { return };
     std::fs::create_dir(fx.path("apps/web/secrets")).unwrap();
-    std::fs::write(fx.path("apps/web/secrets/db.env"), "B='open\n").unwrap();
+    std::fs::write(fx.path("apps/web/secrets/notes.txt"), "B='open\n").unwrap();
     let r = fx.call("docker.container_detail", json!({"container": "web-1"}));
     let d = ok(&r);
     assert_eq!(d["env"][0], json!({"name": "PW", "value": "hunter2"}));
     assert!(d.get("env_withheld").is_none(), "{d}");
+}
+
+/// Assert every env value of `web-1` is withheld (names unknown).
+fn assert_all_withheld(fx: &Fx) {
+    let r = fx.call("docker.container_detail", json!({"container": "web-1"}));
+    let d = ok(&r);
+    assert_eq!(
+        d["env"],
+        json!([
+            {"name": "PW", "value": "", "withheld": true},
+            {"name": "A", "value": "", "withheld": true},
+        ]),
+        "{d}"
+    );
+}
+
+/// Assert `PW` stays readable and `web-1` still answers `docker.exec`.
+fn assert_detail_and_exec_work(fx: &Fx) {
+    let r = fx.call("docker.container_detail", json!({"container": "web-1"}));
+    let d = ok(&r);
+    assert_eq!(
+        d["env"][0],
+        json!({"name": "PW", "value": "hunter2"}),
+        "{d}"
+    );
+    assert_exec_runs(fx);
+}
+
+fn assert_exec_runs(fx: &Fx) {
+    std::fs::write(fx.path("fx/leak.out"), "plain\n").unwrap();
+    let (out, _, r) = fx.call_in(
+        "docker.exec",
+        json!({"container": "web-1", "argv": ["leak"]}),
+        None,
+    );
+    assert!(r.get("error").is_none(), "{r}");
+    assert_eq!(String::from_utf8(out).unwrap(), "plain\n");
+}
+
+/// A `*.env` file whose keys cannot be established makes every value
+/// withheld, however it fails: a file that does not parse, and one that is
+/// not UTF-8, at the top level or nested.
+#[test]
+fn container_detail_withholds_all_when_an_env_file_does_not_parse() {
+    let Some(fx) = Fx::new(true) else { return };
+    std::fs::create_dir_all(fx.path("apps/web/secrets/sub")).unwrap();
+    std::fs::write(fx.path("apps/web/secrets/db.env"), "A=1\nB='open\n").unwrap();
+    assert_all_withheld(&fx);
+    std::fs::write(fx.path("apps/web/secrets/db.env"), [0xff, 0xfe, b'=']).unwrap();
+    assert_all_withheld(&fx);
+    std::fs::remove_file(fx.path("apps/web/secrets/db.env")).unwrap();
+    std::fs::write(fx.path("apps/web/secrets/sub/x.ENV"), "B='open\n").unwrap();
+    assert_all_withheld(&fx);
+}
+
+fn mkfifo(path: &std::path::Path) {
+    let dir = std::fs::File::open(path.parent().unwrap()).unwrap();
+    rustix::fs::mknodat(
+        &dir,
+        path.file_name().unwrap(),
+        rustix::fs::FileType::Fifo,
+        rustix::fs::Mode::from_raw_mode(0o600),
+        0,
+    )
+    .unwrap();
+}
+
+/// A nested symlink or fifo never fails `docker.exec`; the detail is
+/// unaffected unless the skipped entry's name ends `.env`.
+#[test]
+fn nested_symlink_and_fifo_are_skipped_not_fatal() {
+    let Some(fx) = Fx::new(true) else { return };
+    std::fs::create_dir_all(fx.path("apps/web/secrets/sub")).unwrap();
+    std::os::unix::fs::symlink("/etc/hostname", fx.path("apps/web/secrets/sub/link")).unwrap();
+    mkfifo(&fx.path("apps/web/secrets/sub/pipe"));
+    assert_detail_and_exec_work(&fx);
+    // Skipped `.env` entries make the names unknown: withhold all.
+    std::os::unix::fs::symlink("/etc/hostname", fx.path("apps/web/secrets/sub/l.env")).unwrap();
+    assert_all_withheld(&fx);
+    assert_exec_runs(&fx);
+    std::fs::remove_file(fx.path("apps/web/secrets/sub/l.env")).unwrap();
+    assert_detail_and_exec_work(&fx);
+    mkfifo(&fx.path("apps/web/secrets/sub/p.env"));
+    assert_all_withheld(&fx);
+    assert_exec_runs(&fx);
+}
+
+/// A nested oversized file does not fail `docker.exec`; when it is a `*.env`
+/// file the detail withholds all.
+#[test]
+fn nested_oversized_file_is_skipped_and_an_env_one_withholds_all() {
+    let Some(fx) = Fx::new(true) else { return };
+    std::fs::create_dir_all(fx.path("apps/web/secrets/sub")).unwrap();
+    let big = vec![b'x'; (1 << 20) + 1];
+    std::fs::write(fx.path("apps/web/secrets/sub/big.bin"), &big).unwrap();
+    assert_detail_and_exec_work(&fx);
+    std::fs::write(fx.path("apps/web/secrets/sub/big.env"), &big).unwrap();
+    assert_all_withheld(&fx);
+    assert_exec_runs(&fx);
+}
+
+/// Past the file cap the walk stops: exec still works with what was read, and
+/// the names are unknown, so the detail withholds all.
+#[test]
+fn secrets_file_cap_withholds_all_names_but_exec_continues() {
+    let Some(fx) = Fx::new(true) else { return };
+    std::fs::create_dir_all(fx.path("apps/web/secrets/sub")).unwrap();
+    std::fs::write(fx.path("apps/web/secrets/token"), "tok-abcdef-123456\n").unwrap();
+    for i in 0..super::super::secret::SECRET_SCAN_MAX {
+        std::fs::write(fx.path(&format!("apps/web/secrets/sub/f{i}")), "v\n").unwrap();
+    }
+    assert_all_withheld(&fx);
+    std::fs::write(fx.path("fx/leak.out"), "t tok-abcdef-123456\n").unwrap();
+    let (out, _, r) = fx.call_in(
+        "docker.exec",
+        json!({"container": "web-1", "argv": ["leak"]}),
+        None,
+    );
+    assert!(r.get("error").is_none(), "{r}");
+    assert_eq!(String::from_utf8(out).unwrap(), "t <redacted>\n");
+}
+
+/// Nested past the depth cap: skipped, names unknown.
+#[test]
+fn secrets_depth_cap_withholds_all_names_but_exec_continues() {
+    let Some(fx) = Fx::new(true) else { return };
+    let mut deep = String::from("apps/web/secrets");
+    for _ in 0..=super::super::secret::SECRET_WALK_DEPTH {
+        deep.push_str("/d");
+    }
+    std::fs::create_dir_all(fx.path(&deep)).unwrap();
+    assert_all_withheld(&fx);
+    assert_exec_runs(&fx);
+}
+
+/// A top-level symlink still fails `docker.exec`, as before.
+#[test]
+fn a_top_level_special_file_still_fails_exec() {
+    let Some(fx) = Fx::new(true) else { return };
+    std::fs::create_dir(fx.path("apps/web/secrets")).unwrap();
+    std::os::unix::fs::symlink("/etc/hostname", fx.path("apps/web/secrets/plain")).unwrap();
+    let (_, _, r) = fx.call_in(
+        "docker.exec",
+        json!({"container": "web-1", "argv": ["leak"]}),
+        None,
+    );
+    assert!(r.get("error").is_some(), "{r}");
+    // Not an `.env` name: the detail's names are unaffected.
+    let r = fx.call("docker.container_detail", json!({"container": "web-1"}));
+    assert_eq!(ok(&r)["env"][0], json!({"name": "PW", "value": "hunter2"}));
 }
 
 /// The floor matches a `secrets` directory and an `.env` suffix in any case;
@@ -623,8 +774,13 @@ fn container_detail_withholds_every_value_when_secrets_are_unknown() {
         );
         assert_eq!(d["state"]["restart_count"], 2);
     };
-    // A secret that is a symlink.
+    // An env secret that does not parse.
     std::fs::create_dir(fx.path("apps/web/secrets")).unwrap();
+    std::fs::write(fx.path("apps/web/secrets/db.env"), "A=1\nB='open\n").unwrap();
+    let r = fx.call("docker.container_detail", json!({"container": "web-1"}));
+    all_withheld(ok(&r));
+    // An env secret that is a symlink.
+    std::fs::remove_file(fx.path("apps/web/secrets/db.env")).unwrap();
     std::os::unix::fs::symlink("/etc/hostname", fx.path("apps/web/secrets/db.env")).unwrap();
     let r = fx.call("docker.container_detail", json!({"container": "web-1"}));
     all_withheld(ok(&r));

@@ -373,9 +373,15 @@ to stderr and exits 69. The helper's peer check (`SO_PEERCRED`) then admits only
   beneath it (`docs/operation-safety-architecture.md` §8,
   `docker::parse::container_inspect_with`). The judgement is the node's helper's: a node
   applies the rule of the `hlctrl-priv` it runs. To scrub known secret values from the
-  command's output, the helper also reads, as root, the regular files directly inside the
-  container's compose project's `secrets/` directory (`ops::secret::project_secret_values`);
-  a directory or file it cannot read refuses the exec. It reads no other file for this.
+  command's output, the helper also reads, as root, every regular file in the
+  container's compose project's `secrets/` directory and its subdirectories
+  (`ops::secret::scan_project_secrets`, one walk that also yields the env names
+  `docker.container_detail` withholds). An entry directly in `secrets/` that it cannot read
+  (a symlink, a special file, a file over 1 MiB, an unreadable one) or a `secrets/` directory
+  it cannot list refuses the exec. In a subdirectory such an entry, and anything past the
+  depth (16) or file (4096) caps, is skipped with a warning and not scrubbed; a skipped
+  `*.env` entry, or a cap hit, only makes `docker.container_detail` withhold every env value.
+  It reads no other file for this.
 
 A host administrator still uses sudo and root for their own work. The `deployer` account
 and its grants, where a node still has them, are not part of the ctrl surface and this

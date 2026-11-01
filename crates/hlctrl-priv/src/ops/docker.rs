@@ -81,7 +81,8 @@ fn container_detail(rt: &Runtime, p: &ContainerParams) -> Result<ContainerDetail
             .project
             .as_deref()
             .and_then(|p| ProjectName::parse(p).ok())
-            .and_then(|p| super::secret::project_secret_env_names(rt, &p).ok());
+            .and_then(|p| super::secret::scan_project_secrets(rt, &p).ok())
+            .and_then(|scan| scan.names);
         detail.env_withheld = withhold_secret_env(&mut detail.env, secret_names.as_ref());
     }
     Ok(detail)
@@ -273,8 +274,9 @@ fn exec(
 /// # Errors
 ///
 /// `schema` for more than [`EXEC_SCRUB_ENV_MAX`] names; whatever
-/// [`super::secret::project_secret_values`] returns when a `secrets`
-/// directory cannot be read in full; the inspect's error.
+/// [`super::secret::scan_project_secrets`] returns, or holds as its
+/// `values_error`, when an entry directly in a `secrets` directory cannot be
+/// read (nested entries are skipped, not errors); the inspect's error.
 fn exec_secrets(
     rt: &Runtime,
     found: &docker::PsEntry,
@@ -292,19 +294,28 @@ fn exec_secrets(
         .project
         .as_deref()
         .and_then(|p| ProjectName::parse(p).ok());
-    let mut values: Vec<Vec<u8>> = project
+    // One walk of `secrets/` yields both the files' content and the env names
+    // they assign. A project outside every policy root has no `secrets/`
+    // directory this helper manages: nothing to scrub from files.
+    let scan = match project
         .as_ref()
-        .map(|project| super::secret::project_secret_values(rt, project))
-        .transpose()?
-        .unwrap_or_default();
-    // Every env var dotenv file under `secrets/` assigns is secret in the
+        .map(|project| super::secret::scan_project_secrets(rt, project))
+        .transpose()
+    {
+        Ok(scan) => scan.unwrap_or_else(super::secret::SecretScan::empty),
+        Err(e) if e.kind == ErrorKind::NotFound => super::secret::SecretScan::empty(),
+        Err(e) => return Err(e),
+    };
+    if let Some(e) = scan.values_error {
+        return Err(e);
+    }
+    let mut values = scan.values;
+    // Every env var a file under `secrets/` assigns is secret in the
     // container too, whatever its name: the same set `container_detail`
-    // withholds. If it cannot be established (a file that does not parse), the
-    // files' content above is still scrubbed, and the controller's names below.
-    let mut names: BTreeSet<String> = project
-        .as_ref()
-        .and_then(|project| super::secret::project_secret_env_names(rt, project).ok())
-        .unwrap_or_default();
+    // withholds. If it cannot be established (a `*.env` file that cannot be
+    // read or parsed, or a walk cut short by a cap), the files' content above
+    // is still scrubbed, and the controller's names below.
+    let mut names: BTreeSet<String> = scan.names.unwrap_or_default();
     names.extend(p.scrub_env.iter().map(|n| n.as_str().to_string()));
     if !names.is_empty() {
         let detail = docker::inspect_detail(&rt.programs, &found.id)?;

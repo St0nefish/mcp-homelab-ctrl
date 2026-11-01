@@ -578,6 +578,7 @@ mod tests {
             ("ENABLE_SECRET", "true"),
             ("DB_PASS", "x"),
             ("MYSQL_PWD", "x"),
+            ("DB_PWD", "x"),
             ("smtpPass", "x"),
             ("DATABASE_URL", "postgres://app:pw@db/app"),
             ("AUTH_HEADER", "Bearer abc"),
@@ -592,6 +593,8 @@ mod tests {
             ("TOKEN_ENDPOINT_AUTH_METHOD", "basic"),
             ("PASSIVE_MODE", "true"),
             ("PWDX", "1"),
+            // The shell's working directory, not a password.
+            ("PWD", "/app/data"),
             ("PASS_THROUGH", "on"),
             ("HOST", "auth.example.com"),
             ("NOTE", " spaced "),

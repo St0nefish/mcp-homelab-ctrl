@@ -2053,20 +2053,26 @@ $DOCKER exec [-i] [-u <user>] [-w <workdir>] -- <full id> <argv…>
 - **Output scrub.** Before output leaves the node the helper replaces every occurrence of a
   known secret value, on both streams, with `<redacted>` (`REDACTION_TOKEN`, the file-redaction
   token) and reports the count as `redactions`. The values are: (a) the content of every regular
-  file directly inside a `secrets` directory (name matched case-insensitively) of the
-  container's compose project directory, as the whole trimmed content, each line (split by
+  file in a `secrets` directory (name matched case-insensitively) of the container's compose
+  project directory and in its subdirectories (depth at most 16, at most 4096 files), as the
+  whole trimmed content, each line (split by
   `line::strip_line_ending_bytes`, and also without surrounding whitespace where that differs),
   and, for a `*.env` file only, the unquoted text after the first `=` of each line; comment lines
-  (`#`) and PEM armor lines (`-----`) are not candidates (`ops::secret::project_secret_values`).
+  (`#`) and PEM armor lines (`-----`) are not candidates (`ops::secret::scan_project_secrets`,
+  which also yields (b)'s names from the same reads).
   A compose `secrets:` file kept outside `secrets/` is not read, so what Docker mounts at
   `/run/secrets` from there is not scrubbed. A project that does not resolve under a policy root contributes
   nothing here; (b) the container's own values of every env var a dotenv file under `secrets/` assigns
-  (`ops::secret::project_secret_env_names`, the set `docker.container_detail` withholds), whatever
-  the name or the value; if that set cannot be established (a file that cannot be read), (a) and (c)
+  (the set `docker.container_detail` withholds), whatever
+  the name or the value; if that set cannot be established (a `*.env` file that cannot be read,
+  is not UTF-8 or does not parse as dotenv, or a walk cut short by a cap), (a) and (c)
   still apply; (c) the container's values of the env vars named in
-  `scrub_env`. A `secrets` directory that exists but cannot be listed, or a regular file in it that
-  cannot be read (a symlink, an unreadable file), refuses the exec before the child starts;
-  subdirectories are walked. Matching is literal and on bytes, the longest value wins, and a
+  `scrub_env`. A `secrets` directory that exists but cannot be listed, or an entry directly in it
+  that cannot be read (a symlink, a special file, a file over 1 MiB, an unreadable file), refuses
+  the exec before the child starts. In a subdirectory such an entry is skipped with a warning
+  and not scrubbed, as is anything past the depth or file cap; a skipped nested `*.env` entry or a
+  cap hit makes the names unknown, which fails closed in `docker.container_detail` (every env
+  value withheld). Matching is literal and on bytes, the longest value wins, and a
   value split across pipe reads is still caught: the scrubber holds back only a trailing run that
   is a prefix of a value, releases it when the run ends on its own, and drops it when the run is
   killed at the timeout or output cap. The output cap counts the scrubbed bytes. Values shorter

@@ -731,12 +731,15 @@ Never `docker exec`.
   depth, any file name) of the container's compose project, each parsed as
   dotenv, and a value whose name one of them assigns never leaves the node:
   the entry comes back with an empty `value` and `withheld: true` (omitted
-  when false). A file that is not UTF-8 or does not parse as dotenv (a
-  certificate, a raw password file) contributes no names. When the helper
-  cannot establish the set of names — the container has no compose project
-  label, the project does not resolve to a directory in a `projects = true`
-  root, or a `secrets` directory or file cannot be listed or read (a symlink
-  anywhere in the tree included) — it withholds **every** env value and still
+  when false). A file whose name does not end `.env` (any letter case) that
+  is not UTF-8 or does not parse as dotenv (a certificate, a raw password
+  file) contributes no names. When the helper cannot establish the set of
+  names — the container has no compose project label, the project does not
+  resolve to a directory in a `projects = true` root, a `secrets` directory
+  cannot be listed, a `*.env` file anywhere in the tree is not UTF-8, does not
+  parse as dotenv or cannot be read (a symlink, special file or file over
+  1 MiB included), or the tree is deeper than 16 levels or holds more than
+  4096 files — it withholds **every** env value and still
   returns the rest of the detail; no reason is reported for that. The number
   of entries the helper withheld is `env_withheld` (omitted when 0); they are
   also counted in `env_masked`.
@@ -3350,9 +3353,11 @@ that is. `hlctrl docker-exec` is the CLI counterpart (see *CLI* below).
   across pipe reads is still caught; values shorter than 6 bytes are never
   scrubbed. The scrub looks only at the output, not at the command, so
   `sh -c`, `&&` chains and pipelines are covered alike. A `secrets` directory
-  that cannot be listed, or a regular file in it that cannot be read (a
-  symlink, an unreadable file), refuses the call before the command starts
-  (`helper`); subdirectories are skipped. It does **not** catch output the
+  that cannot be listed, or an entry directly in it that cannot be read (a
+  symlink, a special file, a file over 1 MiB, an unreadable file), refuses the
+  call before the command starts (`helper`). In a subdirectory such an entry,
+  and anything past the depth (16) or file (4096) caps, is skipped with a
+  warning in the helper's log and not scrubbed. It does **not** catch output the
   command transformed (base64, hex, reversed, a hash, a character at a time),
   a secret held only in a file outside the project's `secrets/` directory, or an
   environment variable the server did not name (a secret under an innocuous

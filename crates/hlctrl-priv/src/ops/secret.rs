@@ -192,27 +192,63 @@ fn read_env(located: &Located, target: &str) -> Result<(Verified, String), Helpe
 }
 
 /// The most entries read from a project directory, and from each of its
-/// `secrets` directories, by [`project_secret_env_names`]. A directory
-/// holding more is an error: the names it would have yielded are unknown.
-const SECRET_SCAN_MAX: usize = 4096;
+/// `secrets` directories, by [`scan_project_secrets`]. A top-level directory
+/// holding more is an error; a nested one is skipped.
+pub(super) const SECRET_SCAN_MAX: usize = 4096;
 
-/// Every key name assigned by the regular files anywhere under a `secrets`
-/// directory (name in any case, as the floor matches it, at any depth) of
-/// `project`'s directory: the names whose values a container's env is
-/// withheld for (§8; `docker.container_detail`).
+/// The deepest `secrets` subdirectory level [`scan_project_secrets`] walks.
+pub(super) const SECRET_WALK_DEPTH: usize = 16;
+
+/// What one walk of a project's `secrets` trees yields: the values to scrub
+/// from `docker.exec` output and the env names `docker.container_detail`
+/// withholds (§8, §10.5). One read of every file serves both.
 ///
-/// Each file is parsed as dotenv ([`env_keys`]). A file that is not UTF-8 or
-/// does not parse as dotenv contributes no names: none are guessed from it.
+/// Entries *directly* in a `secrets` directory are strict: one that cannot be
+/// read (a symlink, a special file, an oversized file, an unreadable one)
+/// leaves [`values_error`](Self::values_error) set, since a value it holds
+/// would go out unscrubbed, and, when its name ends `.env`, makes the names
+/// unknown. Entries in *subdirectories* are best-effort for scrubbing: one
+/// that cannot be read, or that is past the depth or file caps, is skipped
+/// with a warning. The names stay fail-closed: a skipped `*.env` entry (or a
+/// cap hit, or an unlistable subdirectory, which might hold one) makes them
+/// unknown.
+pub(super) struct SecretScan {
+    /// Candidate values (see [`secret_candidates`]) of every file read.
+    pub values: Vec<Vec<u8>>,
+    /// Every key name assigned by the files read, or `None` when it cannot be
+    /// established: some `*.env` file (suffix in any case) is not UTF-8, does
+    /// not parse as dotenv, or could not be read, or the walk was cut short.
+    /// A file without the `.env` suffix that is not dotenv contributes no
+    /// names. Never a value.
+    pub names: Option<BTreeSet<String>>,
+    /// The first failure of an entry directly in a `secrets` directory, which
+    /// makes the scrub values incomplete.
+    pub values_error: Option<HelperError>,
+}
+
+impl SecretScan {
+    /// A project with nothing to scan.
+    pub(super) fn empty() -> Self {
+        Self {
+            values: Vec::new(),
+            names: Some(BTreeSet::new()),
+            values_error: None,
+        }
+    }
+}
+
+/// Walk every `secrets` directory (name in any case, as the floor matches it)
+/// of `project`'s directory once, reading each regular file at any depth.
 ///
-/// No value leaves this function. Inside the scanned tree, any directory or
-/// file that cannot be listed or read is an error, never skipped: a name
-/// it would have yielded is not known, so the caller cannot tell which values
-/// are safe to return. The one skip is a non-UTF-8 entry in the project
-/// directory itself, which can never be named `secrets`.
-pub(super) fn project_secret_env_names(
+/// # Errors
+///
+/// The project does not resolve, or a directory that must be listed (the
+/// project directory, a `secrets` directory, a top-level entry's parent)
+/// cannot be, so nothing is known.
+pub(super) fn scan_project_secrets(
     rt: &Runtime,
     project: &ProjectName,
-) -> Result<BTreeSet<String>, HelperError> {
+) -> Result<SecretScan, HelperError> {
     let dir = rt.projects.resolve(&rt.roots, project)?;
     let root = rt
         .roots
@@ -222,21 +258,170 @@ pub(super) fn project_secret_env_names(
         .abs(&dir.rel)
         .map_err(|e| helper_error(e, dir.root.as_str()))?
         .to_string();
-    let mut names = BTreeSet::new();
-    for (file_target, located) in secrets_dir_entries(root, &dir.rel, &target)? {
-        let bytes = read_secret_file(&located, &file_target)?;
-        // A file that is not UTF-8 or not dotenv (a certificate, a raw
-        // password file) yields no names; its value is still scrubbed by
-        // `project_secret_values`. A key's surrounding whitespace is dropped
-        // by the parser: value-level noise, not stream content.
-        if let Some(keys) = String::from_utf8(bytes)
+    let mut walk = Walk {
+        root,
+        target: &target,
+        scan: SecretScan::empty(),
+        files: 0,
+    };
+    for secrets in read_dir_names(root, &dir.rel, &target, "project", NonUtf8::Skip)? {
+        if !secrets.eq_ignore_ascii_case(SECRETS_DIR) {
+            continue;
+        }
+        let secrets_rel = dir
+            .rel
+            .join(&secrets)
+            .map_err(|e| HelperError::internal(e.to_string()))?;
+        let (_, st) = open_path(root, &secrets_rel).map_err(|e| helper_error(e, &target))?;
+        if kind_of(st.st_mode) != Kind::Dir {
+            // A `secrets` file is no env source; a symlink is refused.
+            if kind_of(st.st_mode) == Kind::Symlink {
+                return Err(helper_error(FsOpError::Symlink, &target));
+            }
+            continue;
+        }
+        walk.dir(&secrets_rel, "", 0)?;
+    }
+    Ok(walk.scan)
+}
+
+struct Walk<'a> {
+    root: &'a RootFd,
+    target: &'a str,
+    scan: SecretScan,
+    /// Files read so far, against [`SECRET_SCAN_MAX`].
+    files: usize,
+}
+
+impl Walk<'_> {
+    /// Walk the directory `dir_rel` (`prefix` is its path under `secrets/`,
+    /// empty or ending `/`; `depth` 0 is `secrets/` itself). The files of a
+    /// directory are read before its subdirectories.
+    fn dir(&mut self, dir_rel: &RelPath, prefix: &str, depth: usize) -> Result<(), HelperError> {
+        let nested = depth > 0;
+        let names = match read_dir_names(self.root, dir_rel, self.target, "secrets", NonUtf8::Fail)
+        {
+            Ok(names) => names,
+            Err(e) if nested => {
+                // The directory might hold a `*.env` file: names unknown.
+                self.skipped(prefix.trim_end_matches('/'), true, &e);
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        };
+        let mut dirs = Vec::new();
+        for name in names {
+            let shown = format!("{prefix}{name}");
+            let is_env = name.to_ascii_lowercase().ends_with(".env");
+            let file_rel = dir_rel
+                .join(&name)
+                .map_err(|e| HelperError::internal(e.to_string()))?;
+            let file_target = self
+                .root
+                .abs(&file_rel)
+                .map_err(|e| helper_error(e, self.target))?
+                .to_string();
+            let kind = match open_path(self.root, &file_rel) {
+                Ok((_, st)) => kind_of(st.st_mode),
+                Err(e) => {
+                    self.entry_failed(nested, &shown, is_env, helper_error(e, &file_target));
+                    continue;
+                }
+            };
+            match kind {
+                Kind::Dir => dirs.push((file_rel, shown)),
+                Kind::Symlink => self.entry_failed(
+                    nested,
+                    &shown,
+                    is_env,
+                    helper_error(FsOpError::Symlink, &file_target),
+                ),
+                _ => self.file(&file_rel, &file_target, &shown, is_env, nested),
+            }
+        }
+        for (sub_rel, shown) in dirs {
+            if depth >= SECRET_WALK_DEPTH {
+                let e = HelperError::limit_exceeded(
+                    "secrets directory depth",
+                    SECRET_WALK_DEPTH as u64,
+                    SECRET_WALK_DEPTH as u64 + 1,
+                );
+                self.skipped(&shown, true, &e);
+                continue;
+            }
+            self.dir(&sub_rel, &format!("{shown}/"), depth + 1)?;
+        }
+        Ok(())
+    }
+
+    /// Read one non-directory, non-symlink entry.
+    fn file(&mut self, rel: &RelPath, file_target: &str, shown: &str, is_env: bool, nested: bool) {
+        if self.files >= SECRET_SCAN_MAX {
+            // Reading stops: the names of what is left are unknown, and what
+            // was read is still scrubbed.
+            let e = HelperError::limit_exceeded(
+                "secrets files",
+                SECRET_SCAN_MAX as u64,
+                SECRET_SCAN_MAX as u64 + 1,
+            )
+            .with("target", self.target);
+            self.entry_failed(nested, shown, true, e);
+            return;
+        }
+        self.files += 1;
+        let bytes = match locate(self.root, rel)
+            .map_err(|e| helper_error(e, file_target))
+            .and_then(|located| read_secret_file(&located, file_target))
+        {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                self.entry_failed(nested, shown, is_env, e);
+                return;
+            }
+        };
+        secret_candidates(&bytes, is_env, &mut self.scan.values);
+        // A file that is not UTF-8 or not dotenv yields no names: none are
+        // guessed from it. That is only safe for a file that is not an env
+        // file (a certificate, a raw password file); a `*.env` file whose
+        // keys are unknown leaves the whole set unknown. A key's surrounding
+        // whitespace is dropped by the parser: value-level noise, not stream
+        // content.
+        match String::from_utf8(bytes)
             .ok()
             .and_then(|text| env_keys(&text).ok())
         {
-            names.extend(keys);
+            Some(keys) => {
+                if let Some(names) = &mut self.scan.names {
+                    names.extend(keys);
+                }
+            }
+            None if is_env => self.scan.names = None,
+            None => {}
         }
     }
-    Ok(names)
+
+    /// An entry that could not be read. Directly in `secrets/` it makes the
+    /// values incomplete (strict, as every entry there always has); nested it
+    /// is skipped with a warning. Either way a `*.env` entry makes the names
+    /// unknown.
+    fn entry_failed(&mut self, nested: bool, shown: &str, is_env: bool, e: HelperError) {
+        if nested {
+            self.skipped(shown, is_env, &e);
+        } else {
+            if is_env {
+                self.scan.names = None;
+            }
+            self.scan.values_error.get_or_insert(e);
+        }
+    }
+
+    /// Skip a nested entry: warn, and forget the names when `unknown_names`.
+    fn skipped(&mut self, shown: &str, unknown_names: bool, e: &HelperError) {
+        eprintln!("hlctrl-priv: warning: skipping secrets/{shown} ({e})");
+        if unknown_names {
+            self.scan.names = None;
+        }
+    }
 }
 
 /// The content of the regular file at `located`; a symlink or other kind is
@@ -254,49 +439,7 @@ fn read_secret_file(located: &Located, file_target: &str) -> Result<Vec<u8>, Hel
     Ok(bytes)
 }
 
-/// The candidate values to scrub from a `docker.exec` of a container of
-/// `project`: for every regular file anywhere under a `secrets` directory
-/// of the project's directory, its whole trimmed content, each non-empty
-/// trimmed line, and the unquoted text after the first `=` of each line
-/// (an env file's value). Over-inclusive on purpose: a line that is not
-/// secret costs only a `<redacted>` in output that prints it.
-///
-/// Fails closed like [`project_secret_env_names`]: a `secrets` directory
-/// that cannot be listed, or a regular file in it that cannot be read, is an
-/// error, since a value it holds would go out unscrubbed. Subdirectories are
-/// walked; a symlink at any depth is refused.
-///
-/// The values stay in the helper: they are returned only to the scrubber.
-pub(super) fn project_secret_values(
-    rt: &Runtime,
-    project: &ProjectName,
-) -> Result<Vec<Vec<u8>>, HelperError> {
-    // A project that is not under a policy root has no `secrets/` directory
-    // this helper manages: nothing to scrub from files, as for a container
-    // with no compose project at all.
-    let dir = match rt.projects.resolve(&rt.roots, project) {
-        Ok(dir) => dir,
-        Err(e) if e.kind == ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e),
-    };
-    let root = rt
-        .roots
-        .get(&dir.root)
-        .ok_or_else(|| HelperError::internal("a resolved project's root is not in the policy"))?;
-    let target = root
-        .abs(&dir.rel)
-        .map_err(|e| helper_error(e, dir.root.as_str()))?
-        .to_string();
-    let mut values = Vec::new();
-    for (file_target, located) in secrets_dir_entries(root, &dir.rel, &target)? {
-        let bytes = read_secret_file(&located, &file_target)?;
-        let is_env = file_target.to_ascii_lowercase().ends_with(".env");
-        secret_candidates(&bytes, is_env, &mut values);
-    }
-    Ok(values)
-}
-
-/// [`project_secret_values`]' candidates for one file's `bytes`.
+/// [`SecretScan::values`]' candidates for one file's `bytes`.
 ///
 /// The file's whole content is a candidate with its surrounding whitespace
 /// removed: a trailing newline is the file's, not part of the value it holds.
@@ -336,88 +479,6 @@ fn secret_candidates(bytes: &[u8], is_env: bool, out: &mut Vec<Vec<u8>>) {
         }
     }
 }
-
-/// Every regular file anywhere under each `secrets` directory (name in any
-/// case) of the project directory `rel`, as its absolute path (for errors) and
-/// location. Subdirectories are walked to [`SECRET_WALK_DEPTH`] levels and
-/// [`SECRET_SCAN_MAX`] files in all (more is an error); a symlink at any depth
-/// is refused. The listing is what [`project_secret_env_names`] and
-/// [`project_secret_values`] read.
-fn secrets_dir_entries(
-    root: &RootFd,
-    rel: &RelPath,
-    target: &str,
-) -> Result<Vec<(String, Located)>, HelperError> {
-    let mut entries = Vec::new();
-    for secrets in read_dir_names(root, rel, target, "project", NonUtf8::Skip)? {
-        if !secrets.eq_ignore_ascii_case(SECRETS_DIR) {
-            continue;
-        }
-        let secrets_rel = rel
-            .join(&secrets)
-            .map_err(|e| HelperError::internal(e.to_string()))?;
-        let (_, st) = open_path(root, &secrets_rel).map_err(|e| helper_error(e, target))?;
-        if kind_of(st.st_mode) != Kind::Dir {
-            // A `secrets` file is no env source; a symlink is refused.
-            if kind_of(st.st_mode) == Kind::Symlink {
-                return Err(helper_error(FsOpError::Symlink, target));
-            }
-            continue;
-        }
-        walk_secrets(root, &secrets_rel, target, 0, &mut entries)?;
-    }
-    Ok(entries)
-}
-
-/// The deepest `secrets` subdirectory level [`secrets_dir_entries`] walks.
-const SECRET_WALK_DEPTH: usize = 16;
-
-fn walk_secrets(
-    root: &RootFd,
-    dir_rel: &RelPath,
-    target: &str,
-    depth: usize,
-    out: &mut Vec<(String, Located)>,
-) -> Result<(), HelperError> {
-    for file in read_dir_names(root, dir_rel, target, "secrets", NonUtf8::Fail)? {
-        let file_rel = dir_rel
-            .join(&file)
-            .map_err(|e| HelperError::internal(e.to_string()))?;
-        let file_target = root
-            .abs(&file_rel)
-            .map_err(|e| helper_error(e, target))?
-            .to_string();
-        let (_, st) = open_path(root, &file_rel).map_err(|e| helper_error(e, &file_target))?;
-        match kind_of(st.st_mode) {
-            Kind::Dir => {
-                if depth >= SECRET_WALK_DEPTH {
-                    return Err(HelperError::limit_exceeded(
-                        "secrets directory depth",
-                        SECRET_WALK_DEPTH as u64,
-                        SECRET_WALK_DEPTH as u64 + 1,
-                    )
-                    .with("target", file_target));
-                }
-                walk_secrets(root, &file_rel, target, depth + 1, out)?;
-            }
-            Kind::Symlink => return Err(helper_error(FsOpError::Symlink, &file_target)),
-            _ => {
-                if out.len() >= SECRET_SCAN_MAX {
-                    return Err(HelperError::limit_exceeded(
-                        "secrets files",
-                        SECRET_SCAN_MAX as u64,
-                        SECRET_SCAN_MAX as u64 + 1,
-                    )
-                    .with("target", target));
-                }
-                let located = locate(root, &file_rel).map_err(|e| helper_error(e, &file_target))?;
-                out.push((file_target, located));
-            }
-        }
-    }
-    Ok(())
-}
-
 /// How [`read_dir_names`] treats an entry whose name is not UTF-8.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum NonUtf8 {

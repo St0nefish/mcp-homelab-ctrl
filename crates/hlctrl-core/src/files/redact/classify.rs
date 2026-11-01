@@ -85,6 +85,11 @@ fn key_words(key: &str) -> Vec<String> {
 /// substring test: `token_endpoint_auth_method` and `*_signed_response_alg`
 /// are configuration, `access_token` and `apiKey` are credentials.
 fn key_has_secret_suffix(key: &str) -> bool {
+    // `PWD` is the shell's working directory, not a password: exempt as a
+    // whole, case-sensitive name. `MYSQL_PWD` and `DB_PWD` stay secret.
+    if key == "PWD" {
+        return false;
+    }
     let words = key_words(key);
     words.last().is_some_and(|w| {
         // A plural names the same thing (`tokens: [..]`, `ssh_keys`).
@@ -400,6 +405,10 @@ mod tests {
             "public_key",
             "key",
             "pw",
+            "pwd",
+            "MYSQL_PWD",
+            "DB_PWD",
+            "Pwd",
         ] {
             assert!(key_has_secret_suffix(yes), "{yes}");
         }
@@ -416,6 +425,7 @@ mod tests {
             "monkey",
             "auth",
             "certificate_chain",
+            "PWD",
             "",
         ] {
             assert!(!key_has_secret_suffix(no), "{no}");

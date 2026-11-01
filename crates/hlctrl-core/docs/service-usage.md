@@ -144,6 +144,14 @@ grant as sharing the host's.
   interpolation (`secrets_interpolation`).
 - A `*.env` secret file needs a `key` on `homelab_secret_set`; it is stored as
   `KEY='value'` and the value may not contain `'`, `\`, CR, LF or NUL.
+- Put only regular files in `secrets/` itself, each at most 1 MiB, with no symlinks, fifos
+  or other special files: the node reads every entry there to scrub secret values from
+  `homelab_docker_exec` output, and one it cannot read makes `homelab_docker_exec` fail for
+  every container of the project. Subdirectories are read too (to depth 16, 4096 files in
+  all), but an unreadable entry in one (a symlink, a special file, a file over 1 MiB) is
+  skipped for scrubbing instead. An unreadable, non-UTF-8 or unparseable `*.env` file
+  anywhere under `secrets/` (or a tree past those limits) makes `homelab_inspect` withhold
+  every env value of the project's containers, not only the secret ones.
 - Never set both `X` and `X_FILE`; images differ on which one wins.
 - Files named `*.key`, `*.pem`, `*.p12`, `*.pfx`, `id_rsa*`, `id_ecdsa*`, `id_ed25519*`,
   `acme.json` and `.htpasswd` are read-denied everywhere under a projects root, not only
