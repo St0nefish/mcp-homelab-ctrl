@@ -28,7 +28,8 @@ name: Release
 #               :latest (same digest, read back)
 #     crate     cargo publish --no-verify of every publishable workspace crate, in
 #               dependency order, from the tagged commit (ci-fast ran the workspace dry
-#               run); an already-published version is a tolerated skip
+#               run); an already-published version is a tolerated skip, each publish waits
+#               for the sparse index to list it (publish-crates.sh)
 #     binaries  the node helper hlctrl-priv the VM suite tested for the promoted image's
 #               tree (fetch-tested-priv.sh, never rebuilt) published to the generic package
 #               registry as hlctrl-priv/<X.Y.Z>, with its Ed25519 signature
@@ -266,24 +267,13 @@ jobs:
 
       # --no-verify: a crate is source; ci-fast's `cargo publish --workspace --dry-run`
       # packaged and verified each one. A version already in the registry (a re-run) is
-      # skipped.
+      # skipped; after each publish the script waits for the sparse index to list it, and
+      # retries a publish only on dependency-resolution errors (publish-crates.sh).
       - name: Publish (dependency order)
         shell: bash
         env:
           CARGO_REGISTRIES_GITEA_TOKEN: Bearer ${{ secrets.PACKAGE_REGISTRY_TOKEN }}
-        run: |
-          set -uo pipefail
-          for crate in ${CRATES}; do
-            code=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: token ${TOKEN}" \
-              "https://${REGISTRY}/api/v1/packages/${OWNER}/cargo/${crate}/${VERSION}")
-            if [ "${code}" = "200" ]; then echo "${crate} ${VERSION} already published, skipping"; continue; fi
-            out=$(cargo publish -p "${crate}" --registry gitea --locked --no-verify 2>&1); rc=$?
-            printf '%s\n' "${out}"
-            if [ "${rc}" -ne 0 ] && ! grep -qiE 'already (uploaded|exists)' <<<"${out}"; then
-              echo "::error::cargo publish -p ${crate} failed (exit ${rc})"
-              exit "${rc}"
-            fi
-          done
+        run: .gitea/scripts/publish-crates.sh
   # ── end module ──
 
   # ── module: binaries ──
