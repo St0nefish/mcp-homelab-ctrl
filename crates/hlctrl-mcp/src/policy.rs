@@ -86,8 +86,9 @@
 //!   `docker.image_prune` — `homelab_docker_image_prune`;
 //!   `helper.update` — `homelab_helper_update`. None has a project.
 //!   (The read tools `docker.image_ls`, `docker.df`, `helper.status` and `lock.status`, and
-//!   the container reads `logs.read` and `container.inspect`, are untracked
-//!   and fall back to the global default.)
+//!   the container reads `logs.read` and `container.inspect`, and the host
+//!   journal read `logs.host_read`, are untracked and fall back to the global
+//!   default.)
 //! - `docker.exec` — `homelab_docker_exec`. Its project is the resolved
 //!   container's compose project.
 //! - `changelog.add` — `homelab_changelog_add`. (`changelog.list`/`.show` are

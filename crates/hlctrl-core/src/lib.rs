@@ -28,6 +28,7 @@ pub mod hints;
 pub mod infra_issue;
 pub mod inspect;
 pub mod logs;
+pub mod loki;
 pub mod node_ops;
 pub mod op_target;
 pub mod resolver;

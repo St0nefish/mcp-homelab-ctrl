@@ -6,8 +6,8 @@
 
 use hlctrl_core::types::{
     ChangelogAddResult, ChangelogEntrySummary, ChangelogListResult, ComposeReadResult,
-    ContainerInfo, LogsResult, NodeInfo, NodeStatus, NodesResult, ServiceMatch, StatusResult,
-    WhichResult,
+    ContainerInfo, LogsResult, LogsSource, NodeInfo, NodeStatus, NodesResult, ServiceMatch,
+    StatusResult, WhichResult,
 };
 
 // ---------------------------------------------------------------------------
@@ -42,9 +42,34 @@ fn which_result() {
                 ports: vec![],
             },
         ],
+        skipped: vec![],
     };
 
     insta::assert_json_snapshot!("which_result", resp);
+}
+
+#[test]
+fn which_result_skipped_round_trips_and_is_omitted_when_empty() {
+    use hlctrl_core::types::SkippedNode;
+    let mut r = WhichResult {
+        query: "x".to_string(),
+        matches: vec![],
+        skipped: vec![],
+    };
+    let json = serde_json::to_value(&r).unwrap();
+    assert!(json.get("skipped").is_none(), "{json}");
+    let back: WhichResult = serde_json::from_value(json).unwrap();
+    assert!(back.skipped.is_empty());
+
+    r.skipped.push(SkippedNode {
+        node: "node6".to_string(),
+        error: "connection refused".to_string(),
+    });
+    let json = serde_json::to_value(&r).unwrap();
+    assert_eq!(json["skipped"][0]["node"], "node6");
+    assert_eq!(json["skipped"][0]["error"], "connection refused");
+    let back: WhichResult = serde_json::from_value(json).unwrap();
+    assert_eq!(back.skipped, r.skipped);
 }
 
 // ---------------------------------------------------------------------------
@@ -133,16 +158,35 @@ fn nodes_result() {
 #[test]
 fn logs_result() {
     let resp = LogsResult {
-        service: "jellyfin".to_string(),
+        service: Some("jellyfin".to_string()),
         node: "charlie".to_string(),
+        unit: None,
+        source: LogsSource::Docker,
         lines: vec![
             "[2026-06-02 12:00:01] INFO  Server started on port 8096".to_string(),
             "[2026-06-02 12:00:02] INFO  Library scan complete".to_string(),
             "[2026-06-02 12:00:03] WARN  Metadata fetch timed out for item 42".to_string(),
         ],
+        timestamps: vec![],
+        truncated: false,
     };
 
     insta::assert_json_snapshot!("logs_result", resp);
+}
+
+#[test]
+fn logs_result_loki_host() {
+    let resp = LogsResult {
+        service: None,
+        node: "alpha".to_string(),
+        unit: Some("docker.service".to_string()),
+        source: LogsSource::Loki,
+        lines: vec!["Started docker.service.".to_string()],
+        timestamps: vec!["2026-06-02T12:00:01.000000000Z".to_string()],
+        truncated: true,
+    };
+
+    insta::assert_json_snapshot!("logs_result_loki_host", resp);
 }
 
 // ---------------------------------------------------------------------------

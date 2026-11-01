@@ -46,9 +46,11 @@ use hlctrl_core::fs::guard::Operation;
 use hlctrl_core::fs::report::build_storage_report;
 use hlctrl_core::git::GitRepo;
 use hlctrl_core::inventory::Inventory;
-use hlctrl_core::logs::logs;
+use hlctrl_core::logs::{LogsRequest, SourceArg, logs};
+use hlctrl_core::loki::{Level, Loki, Setup as LokiSetup, Stream};
 use hlctrl_core::ssh::{OpenSshRunner, SshRunner};
 use hlctrl_core::ssh_pool::SessionPool;
+use hlctrl_core::types::{LogsResult, LogsSource};
 use hlctrl_tui::{TuiConfig, run_tui};
 
 use compose_ops::{
@@ -65,6 +67,66 @@ enum OutputFormat {
     #[default]
     Table,
     Json,
+}
+
+/// `--level` values for `logs`: [`hlctrl_core::loki::Level`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum LogLevelArg {
+    Debug,
+    Info,
+    Warn,
+    Error,
+    Fatal,
+    Critical,
+    Panic,
+}
+
+impl From<LogLevelArg> for Level {
+    fn from(l: LogLevelArg) -> Self {
+        match l {
+            LogLevelArg::Debug => Level::Debug,
+            LogLevelArg::Info => Level::Info,
+            LogLevelArg::Warn => Level::Warn,
+            LogLevelArg::Error => Level::Error,
+            LogLevelArg::Fatal => Level::Fatal,
+            LogLevelArg::Critical => Level::Critical,
+            LogLevelArg::Panic => Level::Panic,
+        }
+    }
+}
+
+/// `--stream` values for `logs`: [`hlctrl_core::loki::Stream`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum LogStreamArg {
+    Stdout,
+    Stderr,
+}
+
+impl From<LogStreamArg> for Stream {
+    fn from(l: LogStreamArg) -> Self {
+        match l {
+            LogStreamArg::Stdout => Stream::Stdout,
+            LogStreamArg::Stderr => Stream::Stderr,
+        }
+    }
+}
+
+/// `--source` values for `logs`: [`SourceArg`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum LogSourceArg {
+    Auto,
+    Docker,
+    Loki,
+}
+
+impl From<LogSourceArg> for SourceArg {
+    fn from(l: LogSourceArg) -> Self {
+        match l {
+            LogSourceArg::Auto => SourceArg::Auto,
+            LogSourceArg::Docker => SourceArg::Docker,
+            LogSourceArg::Loki => SourceArg::Loki,
+        }
+    }
 }
 
 /// `--target` values for `file-read`: well-known files a caller can name
@@ -128,19 +190,47 @@ enum Cmd {
         all: bool,
     },
 
-    /// Tail a service's container logs.
+    /// Read container or host logs, from docker or Loki.
+    ///
+    /// `--source auto` (default) reads `docker.logs` (the container's current
+    /// logs) unless a Loki-only argument is given: --unit, --until, --grep,
+    /// --level, --stream, or a --since in days (7d). Host logs are read with
+    /// `--node X [--unit U]` and no service. --grep is a plain substring, not
+    /// a regex. A Loki failure is never replaced by docker; use
+    /// `--source docker` to read container logs while Loki is down.
     Logs {
-        /// Service name.
-        service: String,
-        /// Limit to a single node.
+        /// Service name (container logs). Omit for host logs (--node, --unit).
+        service: Option<String>,
+        /// Limit to a single node; with no service, the node whose host logs are read.
         #[arg(long)]
         node: Option<String>,
         /// Number of log lines to fetch (default 200, capped at LOG_TAIL_MAX).
         #[arg(long, default_value = "200")]
         tail: u32,
-        /// Only show logs since this point: a Go duration such as 10m, 1h30m or 1.5h (units ns, us, ms, s, m, h; no days), a unix timestamp, or YYYY-MM-DD[THH[:MM[:SS[.frac]]]][Z|±HH:MM].
+        /// Only show logs since this point: a Go duration such as 10m, 1h30m or 1.5h (units ns, us, ms, s, m, h), a unix timestamp, or YYYY-MM-DD[THH[:MM[:SS[.frac]]]][Z|±HH:MM]. A day unit (7d) is Loki-only.
         #[arg(long)]
         since: Option<String>,
+        /// Host logs of this systemd unit on --node (Loki; no service).
+        #[arg(long)]
+        unit: Option<String>,
+        /// Only show logs before this point (Loki), same forms as --since.
+        #[arg(long)]
+        until: Option<String>,
+        /// Keep only lines containing this plain substring (Loki).
+        #[arg(long)]
+        grep: Option<String>,
+        /// Keep only container lines of this level (Loki).
+        #[arg(long, value_enum)]
+        level: Option<LogLevelArg>,
+        /// Keep only container lines of this stream (Loki).
+        #[arg(long, value_enum)]
+        stream: Option<LogStreamArg>,
+        /// Log source: auto routes by the arguments given (see above).
+        #[arg(long, value_enum, default_value = "auto")]
+        source: LogSourceArg,
+        /// Prefix each line with its RFC 3339 timestamp (Loki results only).
+        #[arg(long)]
+        timestamps: bool,
     },
 
     /// Read a service's compose file (or a portion of it).
@@ -651,6 +741,11 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
 
         Cmd::Which { service, node } => {
             let result = discovery::which(&runner, &inv, &cfg, &service, node.as_deref()).await?;
+            if !matches!(out, OutputFormat::Json) {
+                for s in &result.skipped {
+                    eprintln!("warning: node {} skipped: {}", s.node, s.error);
+                }
+            }
             emit(out, &result);
         }
 
@@ -676,20 +771,38 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
             node,
             tail,
             since,
+            unit,
+            until,
+            grep,
+            level,
+            stream,
+            source,
+            timestamps,
         } => {
+            let loki = logs_loki(source.into(), || Loki::from_env(&cfg))?;
             let result = logs(
                 &runner,
                 &inv,
                 &cfg,
-                &service,
-                node.as_deref(),
-                tail,
-                since.as_deref(),
+                loki.as_ref(),
+                &LogsRequest {
+                    service: service.as_deref(),
+                    node: node.as_deref(),
+                    unit: unit.as_deref(),
+                    tail,
+                    since: since.as_deref(),
+                    until: until.as_deref(),
+                    grep: grep.as_deref(),
+                    level: level.map(Level::from),
+                    stream: stream.map(Stream::from),
+                    source: source.into(),
+                },
             )
             .await?;
-            // Print log lines raw regardless of output format.
-            for line in &result.lines {
-                println!("{line}");
+            let text = render_logs(&result, timestamps, matches!(out, OutputFormat::Json))?;
+            print!("{text}");
+            if let Some(note) = truncation_note(&result) {
+                eprintln!("{note}");
             }
         }
 
@@ -1453,6 +1566,69 @@ fn render_usage(out: OutputFormat, doc: &hlctrl_core::usage::UsageDoc) -> Result
         OutputFormat::Json => format!("{}\n", serde_json::to_string_pretty(doc)?),
         OutputFormat::Table => doc.content.clone(),
     })
+}
+
+/// The Loki client for an `hlctrl logs` request: none for `--source docker`
+/// (which never reads Loki, so its configuration is not read either);
+/// otherwise `setup`'s, where a set but invalid `LOKI_*` value is an error.
+fn logs_loki(
+    source: SourceArg,
+    setup: impl FnOnce() -> Result<LokiSetup, hlctrl_core::loki::SetupError>,
+) -> anyhow::Result<Option<Loki>> {
+    if source == SourceArg::Docker {
+        return Ok(None);
+    }
+    Ok(match setup().context("invalid Loki configuration")? {
+        LokiSetup::Enabled(l) => Some(l),
+        LokiSetup::Disabled => None,
+    })
+}
+
+/// The stderr note for a truncated result: the number of lines returned
+/// (the effective limit, after the server's cap) and how to see the rest.
+fn truncation_note(result: &LogsResult) -> Option<String> {
+    result.truncated.then(|| {
+        format!(
+            "note: output limited to {} lines; narrow --since/--until/--grep for more",
+            result.lines.len()
+        )
+    })
+}
+
+/// What `hlctrl logs` prints on stdout for a result. JSON is the full
+/// [`LogsResult`]; otherwise the lines raw, one per line, each prefixed with
+/// its timestamp when `timestamps` is set. `--timestamps` is refused for a
+/// docker result, which carries none.
+fn render_logs(
+    result: &LogsResult,
+    timestamps: bool,
+    json: bool,
+) -> Result<String, hlctrl_core::HlError> {
+    if timestamps && result.source == LogsSource::Docker {
+        return Err(hlctrl_core::HlError::InvalidInput {
+            message: "--timestamps needs a Loki result; docker logs carry no timestamps here (use --source loki)"
+                .to_string(),
+        });
+    }
+    if json {
+        let mut s = serde_json::to_string_pretty(result).map_err(|e| {
+            hlctrl_core::HlError::InvalidInput {
+                message: format!("JSON serialization error: {e}"),
+            }
+        })?;
+        s.push('\n');
+        return Ok(s);
+    }
+    let mut out = String::new();
+    for (i, line) in result.lines.iter().enumerate() {
+        if timestamps && let Some(ts) = result.timestamps.get(i) {
+            out.push_str(ts);
+            out.push(' ');
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    Ok(out)
 }
 
 fn emit<T: Serialize>(out: OutputFormat, value: &T) {
@@ -3541,5 +3717,187 @@ mod tests {
             render_failure(&Failure::from(anyhow!("declined"))),
             "Error: declined\n"
         );
+    }
+
+    // ── logs ─────────────────────────────────────────────────────────────
+
+    fn logs_result(source: LogsSource, ts: bool, truncated: bool) -> LogsResult {
+        LogsResult {
+            service: Some("web".into()),
+            node: "n1".into(),
+            unit: None,
+            source,
+            lines: vec!["a b ".into(), "c".into()],
+            timestamps: if ts {
+                vec![
+                    "2026-01-01T00:00:00.000000001Z".into(),
+                    "2026-01-01T00:00:01Z".into(),
+                ]
+            } else {
+                vec![]
+            },
+            truncated,
+        }
+    }
+
+    #[test]
+    fn logs_defaults_and_optional_service() {
+        let cli = Cli::try_parse_from(["hlctrl", "logs"]).unwrap();
+        match cli.command {
+            Cmd::Logs {
+                service,
+                tail,
+                source,
+                timestamps,
+                level,
+                stream,
+                ..
+            } => {
+                assert_eq!(service, None);
+                assert_eq!(tail, 200);
+                assert_eq!(source, LogSourceArg::Auto);
+                assert!(!timestamps && level.is_none() && stream.is_none());
+            }
+            other => panic!("expected Cmd::Logs, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn logs_accepts_every_flag() {
+        let cli = Cli::try_parse_from([
+            "hlctrl",
+            "logs",
+            "web",
+            "--node",
+            "n1",
+            "--tail",
+            "5",
+            "--since",
+            "7d",
+            "--unit",
+            "sshd.service",
+            "--until",
+            "1h",
+            "--grep",
+            "boom",
+            "--level",
+            "warn",
+            "--stream",
+            "stderr",
+            "--source",
+            "loki",
+            "--timestamps",
+        ])
+        .unwrap();
+        match cli.command {
+            Cmd::Logs {
+                service,
+                node,
+                tail,
+                since,
+                unit,
+                until,
+                grep,
+                level,
+                stream,
+                source,
+                timestamps,
+            } => {
+                assert_eq!(service.as_deref(), Some("web"));
+                assert_eq!(node.as_deref(), Some("n1"));
+                assert_eq!(tail, 5);
+                assert_eq!(since.as_deref(), Some("7d"));
+                assert_eq!(unit.as_deref(), Some("sshd.service"));
+                assert_eq!(until.as_deref(), Some("1h"));
+                assert_eq!(grep.as_deref(), Some("boom"));
+                assert_eq!(Level::from(level.unwrap()), Level::Warn);
+                assert_eq!(Stream::from(stream.unwrap()), Stream::Stderr);
+                assert_eq!(SourceArg::from(source), SourceArg::Loki);
+                assert!(timestamps);
+            }
+            other => panic!("expected Cmd::Logs, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn logs_rejects_bad_enum_values() {
+        assert!(Cli::try_parse_from(["hlctrl", "logs", "--level", "loud"]).is_err());
+        assert!(Cli::try_parse_from(["hlctrl", "logs", "--stream", "both"]).is_err());
+        assert!(Cli::try_parse_from(["hlctrl", "logs", "--source", "file"]).is_err());
+    }
+
+    #[test]
+    fn logs_service_with_unit_parses_core_refuses() {
+        assert!(Cli::try_parse_from(["hlctrl", "logs", "web", "--unit", "x"]).is_ok());
+    }
+
+    #[test]
+    fn render_logs_docker_is_raw_lines() {
+        let r = logs_result(LogsSource::Docker, false, false);
+        assert_eq!(render_logs(&r, false, false).unwrap(), "a b \nc\n");
+    }
+
+    #[test]
+    fn render_logs_loki_with_and_without_timestamps() {
+        let r = logs_result(LogsSource::Loki, true, false);
+        assert_eq!(render_logs(&r, false, false).unwrap(), "a b \nc\n");
+        assert_eq!(
+            render_logs(&r, true, false).unwrap(),
+            "2026-01-01T00:00:00.000000001Z a b \n2026-01-01T00:00:01Z c\n"
+        );
+    }
+
+    #[test]
+    fn render_logs_timestamps_refused_for_docker() {
+        let r = logs_result(LogsSource::Docker, false, false);
+        assert!(matches!(
+            render_logs(&r, true, false),
+            Err(hlctrl_core::HlError::InvalidInput { .. })
+        ));
+    }
+
+    #[test]
+    fn render_logs_json_is_the_full_result() {
+        let r = logs_result(LogsSource::Loki, true, true);
+        let v: serde_json::Value =
+            serde_json::from_str(&render_logs(&r, false, true).unwrap()).unwrap();
+        assert_eq!(v["source"], "loki");
+        assert_eq!(v["truncated"], true);
+        assert_eq!(v["lines"].as_array().unwrap().len(), 2);
+        assert_eq!(v["timestamps"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn truncation_note_states_the_lines_returned() {
+        assert_eq!(
+            truncation_note(&logs_result(LogsSource::Loki, true, true)).as_deref(),
+            Some("note: output limited to 2 lines; narrow --since/--until/--grep for more")
+        );
+        assert_eq!(
+            truncation_note(&logs_result(LogsSource::Loki, true, false)),
+            None
+        );
+    }
+
+    #[test]
+    fn logs_loki_reads_no_configuration_for_source_docker() {
+        let cfg = hlctrl_core::config::Config::with_state_root("/tmp/state");
+        let bad = || {
+            Loki::from_lookup(
+                &cfg,
+                |k| (k == hlctrl_core::loki::URL_VAR).then(|| "not a url".to_string()),
+                |_| Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
+            )
+        };
+        assert!(logs_loki(SourceArg::Docker, bad).unwrap().is_none());
+        for source in [SourceArg::Auto, SourceArg::Loki] {
+            let err = logs_loki(source, bad).unwrap_err();
+            assert!(
+                err.to_string().contains("invalid Loki configuration"),
+                "{err}"
+            );
+        }
+        let off = || Loki::from_lookup(&cfg, |_| None, |_| unreachable!());
+        assert!(logs_loki(SourceArg::Auto, off).unwrap().is_none());
     }
 }

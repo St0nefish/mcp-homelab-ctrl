@@ -31,6 +31,13 @@
 //! | `SSH_KNOWN_HOSTS_FILE` | _(none)_ | `UserKnownHostsFile` path; absent → `~/.ssh/known_hosts` (DESIGN §6.6) |
 //! | `SSH_PORT` | _(none)_ | Global SSH port override; absent → ssh default (22) |
 //! | `HL_CHANGELOG_BRANCH` | `master` | Base branch for direct-push changelog landing |
+//! | `LOKI_URL` | _(none)_ | Loki base URL (`http`/`https`, no credentials, query or fragment); unset or blank → the Loki log source is off ([`crate::loki`]) |
+//! | `LOKI_TOKEN` / `LOKI_TOKEN_FILE` | _(none)_ | Optional bearer token sent to Loki; setting both is a startup error |
+//! | `LOKI_TIMEOUT_SECS` | `20` | Whole-request timeout of a Loki query (seconds, at least 1) |
+//! | `LOKI_MAX_RANGE_HOURS` | `168` | Widest `since`..`until` window a Loki query may span (hours, at least 1) |
+//!
+//! `LOKI_URL` and the token are read by [`crate::loki::Loki::from_env`], not
+//! held here, so the token never sits in a `Debug`-printable struct.
 
 use std::path::PathBuf;
 
@@ -54,6 +61,12 @@ pub const NODES_DIR: &str = "nodes";
 
 /// A node's policy file name within its directory.
 pub const NODE_POLICY_FILE: &str = "policy.yaml";
+
+/// Default of [`Config::loki_timeout_secs`] (`LOKI_TIMEOUT_SECS`).
+pub const DEFAULT_LOKI_TIMEOUT_SECS: u32 = 20;
+
+/// Default of [`Config::loki_max_range_hours`] (`LOKI_MAX_RANGE_HOURS`).
+pub const DEFAULT_LOKI_MAX_RANGE_HOURS: u32 = 168;
 
 // ---------------------------------------------------------------------------
 // Config
@@ -130,6 +143,12 @@ pub struct Config {
     /// Base branch for direct-push changelog landing (default `"master"`).
     /// Set via `HL_CHANGELOG_BRANCH`.
     pub changelog_branch: String,
+    /// Whole-request timeout of a Loki query, in seconds (default 20).  Set
+    /// via `LOKI_TIMEOUT_SECS`.
+    pub loki_timeout_secs: u32,
+    /// Widest window a Loki query may span, in hours (default 168, one
+    /// week).  Set via `LOKI_MAX_RANGE_HOURS`.
+    pub loki_max_range_hours: u32,
 }
 
 impl Config {
@@ -172,6 +191,8 @@ impl Config {
             known_hosts_file: None,
             ssh_port: None,
             changelog_branch: "master".to_string(),
+            loki_timeout_secs: DEFAULT_LOKI_TIMEOUT_SECS,
+            loki_max_range_hours: DEFAULT_LOKI_MAX_RANGE_HOURS,
         }
     }
 
@@ -256,6 +277,18 @@ impl Config {
         // ── changelog_branch ──────────────────────────────────────────────────
         let changelog_branch = get("HL_CHANGELOG_BRANCH").unwrap_or_else(|| "master".to_string());
 
+        // ── Loki ──────────────────────────────────────────────────────────────
+        let loki_timeout_secs = parse_positive_u32_opt(
+            get("LOKI_TIMEOUT_SECS"),
+            "LOKI_TIMEOUT_SECS",
+            DEFAULT_LOKI_TIMEOUT_SECS,
+        )?;
+        let loki_max_range_hours = parse_positive_u32_opt(
+            get("LOKI_MAX_RANGE_HOURS"),
+            "LOKI_MAX_RANGE_HOURS",
+            DEFAULT_LOKI_MAX_RANGE_HOURS,
+        )?;
+
         Ok(Self {
             state_root: state.root,
             state_url: state.url,
@@ -277,6 +310,8 @@ impl Config {
             known_hosts_file,
             ssh_port,
             changelog_branch,
+            loki_timeout_secs,
+            loki_max_range_hours,
         })
     }
 
@@ -394,6 +429,17 @@ fn parse_u32_opt(value: Option<String>, name: &str, default: u32) -> Result<u32>
                 "invalid value for {name}: {s:?} (expected a non-negative integer)"
             ))
         }),
+    }
+}
+
+/// [`parse_u32_opt`], refusing `0`: for a timeout or a bound, where zero
+/// would make every request fail.
+fn parse_positive_u32_opt(value: Option<String>, name: &str, default: u32) -> Result<u32> {
+    match parse_u32_opt(value, name, default)? {
+        0 => Err(HlError::Config(format!(
+            "invalid value for {name}: 0 (expected a positive integer)"
+        ))),
+        v => Ok(v),
     }
 }
 
@@ -788,6 +834,49 @@ mod tests {
                 assert!(msg.contains("LOG_TAIL_MAX"), "unexpected message: {msg}")
             }
             other => panic!("expected HlError::Config, got {other:?}"),
+        }
+    }
+
+    // ── LOKI_TIMEOUT_SECS / LOKI_MAX_RANGE_HOURS ─────────────────────────────
+
+    #[test]
+    fn loki_settings_default() {
+        let map = HashMap::from([("HL_STATE_REPO", "/data/homelab-state")]);
+        let cfg = Config::from_getter(map_getter(map)).expect("should succeed");
+        assert_eq!(cfg.loki_timeout_secs, 20);
+        assert_eq!(cfg.loki_max_range_hours, 168);
+        let cfg = Config::with_state_root("/srv/homelab-state");
+        assert_eq!(cfg.loki_timeout_secs, 20);
+        assert_eq!(cfg.loki_max_range_hours, 168);
+    }
+
+    #[test]
+    fn loki_settings_honored_when_set() {
+        let map = HashMap::from([
+            ("HL_STATE_REPO", "/data/homelab-state"),
+            ("LOKI_TIMEOUT_SECS", "5"),
+            ("LOKI_MAX_RANGE_HOURS", "24"),
+        ]);
+        let cfg = Config::from_getter(map_getter(map)).expect("should succeed");
+        assert_eq!(cfg.loki_timeout_secs, 5);
+        assert_eq!(cfg.loki_max_range_hours, 24);
+    }
+
+    #[test]
+    fn bad_loki_settings_return_err_naming_the_variable() {
+        for (var, value) in [
+            ("LOKI_TIMEOUT_SECS", "soon"),
+            ("LOKI_TIMEOUT_SECS", "0"),
+            ("LOKI_TIMEOUT_SECS", "-1"),
+            ("LOKI_MAX_RANGE_HOURS", "1w"),
+            ("LOKI_MAX_RANGE_HOURS", "0"),
+        ] {
+            let map = HashMap::from([("HL_STATE_REPO", "/data/homelab-state"), (var, value)]);
+            let err = Config::from_getter(map_getter(map)).expect_err("should fail");
+            assert!(
+                matches!(&err, HlError::Config(m) if m.contains(var)),
+                "{var}={value}: {err:?}"
+            );
         }
     }
 

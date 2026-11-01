@@ -17,7 +17,8 @@
 //! (`ReportLog::add`). A handler holding no witness has no way to reach
 //! them. The infra-issue client is `hlctrl_core::infra_issue`'s, shared
 //! with the CLI and so taking no witness; the server holds it only as a
-//! [`GatedInfraIssues`], whose actions take the witness. A list tool reaches its items through a
+//! [`GatedInfraIssues`], whose actions take the witness; so is the Loki
+//! client, held as a [`GatedLoki`]. A list tool reaches its items through a
 //! [`ListGate`] instead, whose wrappers filter every item through the gate.
 //!
 //! # What a grant learns
@@ -77,7 +78,7 @@ use hlctrl_core::fs::zfs_mutate::CreateRequest;
 use hlctrl_core::fs::{report, resolve};
 use hlctrl_core::inspect::inspect_of;
 use hlctrl_core::inventory::Inventory;
-use hlctrl_core::logs::{LogsQuery, logs_of};
+use hlctrl_core::logs::{ContainerLogs, HostLogs, read_container_logs, read_host_logs};
 use hlctrl_core::node_ops;
 use hlctrl_core::op_target::OpTarget;
 use hlctrl_core::priv_client::proto::ops::Holder;
@@ -1443,14 +1444,46 @@ impl HomelabServer {
 
     // ---- logs --------------------------------------------------------------
 
+    /// Read the logs of the container `auth` authorizes for
+    /// [`LOGS_OP`], as `plan` routes them: `docker.logs`, or Loki with the
+    /// selector naming the resolved container ([`GatedLoki::container`]).
     pub(crate) async fn read_logs(
         &self,
         inv: &Inventory,
         auth: Authorized<Container>,
-        query: LogsQuery,
+        plan: &ContainerLogs,
     ) -> Result<hlctrl_core::types::LogsResult, HlError> {
-        auth.require("logs.read")?;
-        logs_of(self.runner.as_ref(), inv, &self.cfg, auth.subject.0, query).await
+        auth.require(LOGS_OP)?;
+        let loki = self
+            .loki
+            .as_deref()
+            .map(|l| l.container(&auth))
+            .transpose()?;
+        read_container_logs(
+            self.runner.as_ref(),
+            inv,
+            &self.cfg,
+            loki,
+            auth.subject.0,
+            plan,
+        )
+        .await
+    }
+
+    /// Read the host journal (or one unit's) of the node `auth` authorizes
+    /// for [`HOST_LOGS_OP`], from Loki ([`GatedLoki::host`]).
+    pub(crate) async fn read_node_logs(
+        &self,
+        auth: &Authorized<Node>,
+        plan: &HostLogs,
+    ) -> Result<hlctrl_core::types::LogsResult, HlError> {
+        auth.require(HOST_LOGS_OP)?;
+        let loki = self
+            .loki
+            .as_deref()
+            .map(|l| l.host(auth, plan))
+            .transpose()?;
+        read_host_logs(loki, plan).await
     }
 
     // ---- inspect -----------------------------------------------------------
@@ -2014,6 +2047,55 @@ impl GatedInfraIssues {
 }
 
 // ---------------------------------------------------------------------------
+// Loki: the log store, behind the witness
+// ---------------------------------------------------------------------------
+
+/// The op of a container's logs, from `docker.logs` or Loki.
+pub(crate) const LOGS_OP: &str = "logs.read";
+/// The op of a node's host journal, from Loki.
+pub(crate) const HOST_LOGS_OP: &str = "logs.host_read";
+
+/// The shared Loki client ([`hlctrl_core::loki::Loki`], which takes no
+/// witness because the CLI uses it too) as the server holds it. The client
+/// is reached only through [`Self::container`] and [`Self::host`], each of
+/// which takes the witness of its own op on the subject the query names;
+/// both are private to this module, whose read wrappers
+/// ([`HomelabServer::read_logs`], [`HomelabServer::read_node_logs`]) are a
+/// handler's only way to a Loki query.
+pub(crate) struct GatedLoki(hlctrl_core::loki::Loki);
+
+impl GatedLoki {
+    pub(crate) fn new(inner: hlctrl_core::loki::Loki) -> Self {
+        Self(inner)
+    }
+
+    /// The client, for a container read `auth` authorizes for
+    /// [`LOGS_OP`]: the selector is built from the container it carries.
+    fn container(&self, auth: &Authorized<Container>) -> Result<&hlctrl_core::loki::Loki, HlError> {
+        auth.require(LOGS_OP)?;
+        Ok(&self.0)
+    }
+
+    /// The client, for the host read `plan` of the node `auth` authorizes
+    /// for [`HOST_LOGS_OP`]; a plan naming another node is refused.
+    fn host(
+        &self,
+        auth: &Authorized<Node>,
+        plan: &HostLogs,
+    ) -> Result<&hlctrl_core::loki::Loki, HlError> {
+        auth.require(HOST_LOGS_OP)?;
+        if auth.0 != plan.node() {
+            return Err(HlError::denied(format!(
+                "internal: an authorization for node {:?} cannot read the logs of node {:?}",
+                auth.0,
+                plan.node()
+            )));
+        }
+        Ok(&self.0)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Listing: every list tool's items, through its gate
 // ---------------------------------------------------------------------------
 
@@ -2043,6 +2125,11 @@ impl HomelabServer {
         .await;
         let mut found = self.conceal(principal, gate.op, &named, found)?;
         found.matches.retain(|m| gate.keep(&container_of(m)));
+        // A skipped node is reported only to a caller that may see the node:
+        // the same scope the search was confined to.
+        found
+            .skipped
+            .retain(|s| scope.as_ref().is_none_or(|nodes| nodes.contains(&s.node)));
         Ok(found)
     }
 

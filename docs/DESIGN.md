@@ -322,7 +322,11 @@ What the container holds (the standing credentials of §6.5):
   configured repository (`HOMELAB_MCP_INFRA_ISSUE_REPO` on
   `HOMELAB_MCP_GITEA_URL`) and reads back-links only in that repository and
   those of `HOMELAB_MCP_INFRA_ISSUE_BACKLINK_REPOS` (TOOLS.md §Configuration;
-  the CLI's `infra-issue-file` / `infra-issue-search` read the same variables);
+  the CLI's `infra-issue-file` / `infra-issue-search` read the same variables),
+  and, when `homelab_logs` reads Loki, an optional **Loki bearer token**
+  (`LOKI_TOKEN`) for the instance at `LOKI_URL` (TOOLS.md §Configuration, Loki;
+  `hlctrl logs` reads the same variables). The controller calls Loki directly
+  over HTTP, read-only, not through the node helper;
 - **policy:** the per-op `require_reason` table has built-in defaults
   (`crates/hlctrl-mcp/src/policy.rs`) but is operator-configurable via
   `server.yaml` in the config clone, with global and per-project
@@ -550,7 +554,12 @@ Gated only by base server auth (§6.1). No approval prompt.
   for one service. Read-only, and deliberately its own tool rather than a
   `homelab_compose` operation: folding it in would force an approval prompt
   just to look at whether an update is pending.
-- `homelab_logs` — recent log lines from a service's container.
+- `homelab_logs` — log lines: a service's container logs (the helper's
+  `docker.logs`, or Loki for history, `until`, `grep`, `level`, `stream` and a
+  day-unit `since`), or a node's host journal (Loki only: `node`, optionally
+  `unit`). `source` (`auto`, `docker`, `loki`) picks the source, and a Loki
+  failure is never replaced by `docker.logs`. The controller queries Loki
+  directly over HTTP, read-only; no helper op is involved.
 - `homelab_inspect` — a fixed subset of one container's `docker inspect`
   (state, health, env, mounts, networks, restart policy). Env values a
   project `secrets/*.env` (files directly in that directory) assigns are
@@ -676,7 +685,7 @@ What the read surface (§5.2) exposes, to check before granting a read op:
   the policy roots; content is masked by the node's redaction rules only.
 - [ ] `homelab_inspect`: container env, with `secrets/*.env` values withheld
   by the helper and the rest masked by the controller.
-- [ ] `homelab_logs`: raw log lines; whatever a service logs, secrets
+- [ ] `homelab_logs`: raw log lines from a container (current or, from Loki, historical) or a node's host journal; whatever is logged, secrets
   included, is returned unmasked.
 - [ ] `homelab_secret_list`: secret names, sizes and env-file key names, never
   values.
@@ -1033,7 +1042,8 @@ operator stays in the loop through §6.2. See
   `project` rule, the compose lifecycle ops, `logs.read` and
   `container.inspect` down to single
   containers by `container` rules; a `node` rule is the explicit way to
-  grant them node-wide. Under `container` rules, `up`/`start` are checked
+  grant them node-wide. A node's host journal (`logs.host_read`) is
+  node-scoped only: just a `node` rule may list it. Under `container` rules, `up`/`start` are checked
   against the named services and the dependencies the compose file
   declares; `restart` and `stop` against the named services alone.
   A grant

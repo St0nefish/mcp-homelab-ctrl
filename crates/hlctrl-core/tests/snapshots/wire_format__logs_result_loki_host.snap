@@ -1,0 +1,16 @@
+---
+source: crates/hlctrl-core/tests/wire_format.rs
+expression: resp
+---
+{
+  "node": "alpha",
+  "unit": "docker.service",
+  "source": "loki",
+  "lines": [
+    "Started docker.service."
+  ],
+  "timestamps": [
+    "2026-06-02T12:00:01.000000000Z"
+  ],
+  "truncated": true
+}

@@ -1,63 +1,579 @@
-//! logs — tail a service's container logs through the node's helper.
+//! logs — read a container's or a node's logs, from the source the request
+//! needs.
 //!
-//! Resolves the service to a single node+container via [`crate::discovery`]
-//! ([`resolve_logs_container`]), then calls the helper op `docker.logs`
-//! (§11.9 of `docs/decisions/node-privileged-helper.md`), which streams the
-//! container's stdout and stderr back as streams 1 and 2 ([`logs_of`]). The
-//! two steps are separate so a caller can authorize the resolved container
-//! before its logs are read; [`logs`] runs both.
+//! Two sources:
+//!
+//! - **docker**: the helper op `docker.logs` (§11.9 of
+//!   `docs/decisions/node-privileged-helper.md`), which streams the
+//!   container's stdout and stderr back as streams 1 and 2 ([`logs_of`]). The
+//!   container's current logs only; `tail` and a `since` in the helper's
+//!   grammar ([`Since`]).
+//! - **Loki** ([`crate::loki`]): container history and the nodes' host
+//!   journals, with `until`, `grep`, `level`, `stream` and a day-unit `since`
+//!   (`7d`).
+//!
+//! # Phases
+//!
+//! [`LogsPlan::parse`] validates every value of a [`LogsRequest`] and picks
+//! the route before any node or Loki is asked. A [`LogsPlan::Container`] is
+//! then resolved to one container ([`resolve_logs_container`], `docker.ps`
+//! only) and read ([`read_container_logs`]); a [`LogsPlan::Host`] names its
+//! inventory node ([`HostLogs::node`]) and is read by [`read_host_logs`]. The
+//! phases are separate so a caller can authorize the resolved target before
+//! anything is read; [`logs`] runs them all.
+//!
+//! # Routing
+//!
+//! - `unit` set: host logs of that unit on `node` (required; `service` must
+//!   be absent). Neither `service` nor `unit`, but `node`: the node's whole
+//!   journal. Host logs come from Loki only and take neither `level` nor
+//!   `stream` (container labels).
+//! - `service` set: container logs. `source=auto` reads Loki when the
+//!   request has a Loki-only value (`until`, `grep`, `level`, `stream`, or a
+//!   `since` only Loki's grammar accepts, [`LokiTime`]) and `docker.logs`
+//!   when it has none. `source=docker` refuses a Loki-only value;
+//!   `source=loki` always reads Loki.
+//! - Loki needed but not configured: [`HlError::LokiUnavailable`].
+//! - Loki's `limit` is `tail`; its window is `since..until`, `until`
+//!   defaulting to now and `since` to [`crate::loki::DEFAULT_SINCE`] before
+//!   it, also when `auto` chose Loki for a `grep` alone. The window is
+//!   validated when the plan is made and placed at the time of the read: a
+//!   duration (and the default `until`) counts back from the moment Loki is
+//!   asked, so lines logged while the container was resolved are inside it.
+//! - Alloy does not ship the logs of the containers in
+//!   [`LOKI_UNCOLLECTED_CONTAINERS`] (matched against the resolved container
+//!   name or its compose service name): on `auto` they are read from
+//!   `docker.logs` when the request is expressible there, and refused naming
+//!   the Loki-only value otherwise; `source=loki` queries Loki anyway.
+//! - A Loki failure is returned as it is, never silently replaced by
+//!   `docker.logs`: an unreachable Loki is [`HlError::Unreachable`].
+//!   `source=docker` is the explicit way to read container logs while Loki
+//!   is down.
+//!
+//! The container a Loki selector names is the one discovery resolved
+//! ([`ServiceMatch::container`] on [`ServiceMatch::node`]), never the
+//! caller's string; a host selector's node is the inventory's name.
+
+use std::time::SystemTime;
 
 use hlctrl_priv::proto::docker_ops::{ContainerRef, DockerLogs, LogTail, LogsParams, Since};
+use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
 use crate::discovery::{NameMatch, resolve_container, which_with};
 use crate::error::{HlError, Result};
 use crate::inventory::Inventory;
+use crate::loki::{Direction, Level, Loki, LokiArgs, LokiQuery, LokiTime, Selector, Stream, Unit};
 use crate::ssh::SshRunner;
 use crate::stream_lines::LineSink;
-use crate::types::{LogsResult, ServiceMatch};
+use crate::types::{LogsResult, LogsSource, ServiceMatch};
+
+/// Containers whose logs Alloy does not ship to Loki: a container whose name
+/// or compose service name is exactly one of these.
+pub const LOKI_UNCOLLECTED_CONTAINERS: [&str; 2] = ["alloy", "loki"];
+
+fn invalid(message: impl Into<String>) -> HlError {
+    HlError::InvalidInput {
+        message: message.into(),
+    }
+}
+
+fn loki_unavailable(what: &str) -> HlError {
+    HlError::LokiUnavailable {
+        message: format!(
+            "{what} needs Loki, and none is configured ({} is unset)",
+            crate::loki::URL_VAR
+        ),
+    }
+}
 
 // ---------------------------------------------------------------------------
-// logs
+// Request
 // ---------------------------------------------------------------------------
 
-/// Tail a service's container logs.
-///
-/// # Arguments
-///
-/// * `runner`  – the route to each node's helper.
-/// * `inv`     – Node inventory.
-/// * `cfg`     – Runtime configuration (connection user, tail cap, …).
-/// * `service` – Service name to look up via `which`.
-/// * `node`    – Optional node constraint; `None` searches all enabled nodes.
-/// * `tail`    – Number of log lines to fetch (capped at `cfg.log_tail_max`).
-/// * `since`   – Optional: a Go duration such as 10m, 1h30m or 1.5h (units ns, us, ms, s, m, h; no days), a unix timestamp, or YYYY-MM-DD[THH[:MM[:SS[.frac]]]][Z|±HH:MM] (`Since`).
-///
-/// Both of the container's streams are returned, as `docker logs … 2>&1`
-/// did: each line whole, in the order the helper read it. A line split across
-/// chunks, or interleaved with the other stream, is never spliced.
+/// Which source a request asks for.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceArg {
+    /// Loki when the request needs it, `docker.logs` otherwise.
+    #[default]
+    Auto,
+    /// `docker.logs` only; a Loki-only value is refused.
+    Docker,
+    /// Loki only.
+    Loki,
+}
+
+/// A logs request as the caller sent it, unvalidated: what
+/// [`LogsPlan::parse`] checks.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LogsRequest<'a> {
+    /// A service, resolved as `homelab_which` does: container logs.
+    pub service: Option<&'a str>,
+    /// The node: a constraint for a service, the target of host logs.
+    pub node: Option<&'a str>,
+    /// A systemd unit: host logs of that unit on `node`.
+    pub unit: Option<&'a str>,
+    /// Lines to return; capped at `Config::log_tail_max`.
+    pub tail: u32,
+    pub since: Option<&'a str>,
+    pub until: Option<&'a str>,
+    pub grep: Option<&'a str>,
+    pub level: Option<Level>,
+    pub stream: Option<Stream>,
+    pub source: SourceArg,
+}
+
+impl LogsRequest<'_> {
+    /// The name of the first value only Loki can serve, if any.
+    fn loki_only_arg(&self, since_needs_loki: bool) -> Option<&'static str> {
+        [
+            ("until", self.until.is_some()),
+            ("grep", self.grep.is_some()),
+            ("level", self.level.is_some()),
+            ("stream", self.stream.is_some()),
+            ("since", since_needs_loki),
+        ]
+        .into_iter()
+        .find_map(|(name, set)| set.then_some(name))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Plan
+// ---------------------------------------------------------------------------
+
+/// A validated request and its route.
+#[derive(Debug, Clone)]
+pub enum LogsPlan {
+    /// A service's container logs.
+    Container(ContainerLogs),
+    /// A node's host journal, or one unit's.
+    Host(HostLogs),
+}
+
+/// A container read: the service to resolve and how to read it.
+#[derive(Debug, Clone)]
+pub struct ContainerLogs {
+    service: String,
+    node: Option<String>,
+    route: ContainerRoute,
+}
+
+#[derive(Debug, Clone)]
+enum ContainerRoute {
+    Docker(LogsQuery),
+    Loki {
+        parts: LokiParts,
+        loki_only: Option<&'static str>,
+        auto: bool,
+    },
+}
+
+/// A host read: the inventory node and its query, validated at plan time
+/// and placed at the time of the read ([`LokiQuery::at`]).
+#[derive(Debug, Clone)]
+pub struct HostLogs {
+    node: String,
+    unit: Option<Unit>,
+    query: LokiQuery,
+}
+
+/// The Loki values of a container read, validated at plan time against a
+/// probe selector and rendered again, at the time of the read, against the
+/// resolved container.
+#[derive(Debug, Clone)]
+struct LokiParts {
+    grep: Option<String>,
+    level: Option<Level>,
+    stream: Option<Stream>,
+    since: Option<String>,
+    until: Option<String>,
+    limit: u32,
+}
+
+impl LokiParts {
+    fn new(req: &LogsRequest<'_>) -> Self {
+        Self {
+            grep: req.grep.map(str::to_string),
+            level: req.level,
+            stream: req.stream,
+            since: req.since.map(str::to_string),
+            until: req.until.map(str::to_string),
+            limit: req.tail,
+        }
+    }
+
+    /// The query for `selector`, its window placed at `now`.
+    fn query(&self, cfg: &Config, selector: &Selector, now: SystemTime) -> Result<LokiQuery> {
+        LokiQuery::parse(
+            cfg,
+            selector,
+            &LokiArgs {
+                grep: self.grep.as_deref(),
+                level: self.level,
+                stream: self.stream,
+                since: self.since.as_deref(),
+                until: self.until.as_deref(),
+                limit: self.limit,
+                direction: Direction::Newest,
+            },
+            now,
+        )
+    }
+}
+
+impl LogsPlan {
+    /// Validate `req` and choose its route, at the current time. `loki_enabled`
+    /// is whether a Loki client is configured.
+    ///
+    /// # Errors
+    ///
+    /// Before anything is asked of a node or of Loki:
+    /// [`HlError::InvalidInput`] for a refused value or combination,
+    /// [`HlError::UnknownNode`] for a host read naming a node the inventory
+    /// lacks, [`HlError::LokiUnavailable`] when the route needs Loki and
+    /// `loki_enabled` is false.
+    pub fn parse(
+        cfg: &Config,
+        inv: &Inventory,
+        req: &LogsRequest<'_>,
+        loki_enabled: bool,
+    ) -> Result<Self> {
+        Self::parse_at(cfg, inv, req, loki_enabled, SystemTime::now())
+    }
+
+    /// [`Self::parse`] at `now`: the Loki window is validated as placed at
+    /// `now` (the read places it again at its own time).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::parse`].
+    pub fn parse_at(
+        cfg: &Config,
+        inv: &Inventory,
+        req: &LogsRequest<'_>,
+        loki_enabled: bool,
+        now: SystemTime,
+    ) -> Result<Self> {
+        match (req.service, req.unit, req.node) {
+            (Some(_), Some(_), _) => Err(invalid(
+                "name a service (container logs) or a unit (host logs), not both",
+            )),
+            (None, Some(_), None) => {
+                Err(invalid("unit needs node: host logs are read from one node"))
+            }
+            (None, None, None) => Err(invalid(
+                "name a service for container logs, or a node (and optionally a unit) for host \
+                 logs",
+            )),
+            (Some(service), None, node) => {
+                ContainerLogs::parse(cfg, service, node, req, loki_enabled, now)
+                    .map(LogsPlan::Container)
+            }
+            (None, unit, Some(node)) => {
+                HostLogs::parse(cfg, inv, node, unit, req, loki_enabled, now).map(LogsPlan::Host)
+            }
+        }
+    }
+
+    /// The source the plan reads (a container read on `auto` may still
+    /// end on `docker.logs`, [`read_container_logs`]).
+    pub fn source(&self) -> LogsSource {
+        match self {
+            LogsPlan::Container(c) => c.source(),
+            LogsPlan::Host(_) => LogsSource::Loki,
+        }
+    }
+}
+
+impl ContainerLogs {
+    fn parse(
+        cfg: &Config,
+        service: &str,
+        node: Option<&str>,
+        req: &LogsRequest<'_>,
+        loki_enabled: bool,
+        now: SystemTime,
+    ) -> Result<Self> {
+        // Which grammar `since` is in: docker's, Loki's only, or neither.
+        let since_needs_loki = match req.since.map(|s| (s, Since::parse(s))) {
+            None | Some((_, Ok(_))) => false,
+            Some((s, Err(docker))) => match LokiTime::parse("since", s) {
+                Ok(_) => true,
+                Err(_) if req.source == SourceArg::Docker => {
+                    return Err(invalid(docker.to_string()));
+                }
+                Err(loki) => return Err(loki),
+            },
+        };
+        let loki_only = req.loki_only_arg(since_needs_loki);
+        let docker = match loki_only {
+            None => Some(LogsQuery::parse(cfg, req.tail, req.since)?),
+            Some(_) => None,
+        };
+
+        let route = match (req.source, docker) {
+            (SourceArg::Docker, Some(q)) => ContainerRoute::Docker(q),
+            (SourceArg::Docker, None) => {
+                let arg = loki_only.unwrap_or("since");
+                return Err(invalid(format!(
+                    "{arg} is served by Loki only; source=docker reads docker.logs, which takes \
+                     tail and since (a Go duration, a unix timestamp or a date)"
+                )));
+            }
+            (SourceArg::Auto, Some(q)) => ContainerRoute::Docker(q),
+            (source, _) => {
+                let parts = LokiParts::new(req);
+                // Every Loki value, checked before anything is resolved; the
+                // names and the window are checked again at the read.
+                parts.query(
+                    cfg,
+                    &Selector::Container {
+                        node: "probe".into(),
+                        container: "probe".into(),
+                    },
+                    now,
+                )?;
+                if !loki_enabled {
+                    return Err(loki_unavailable(loki_only.unwrap_or("source=loki")));
+                }
+                let auto = source == SourceArg::Auto;
+                ContainerRoute::Loki {
+                    parts,
+                    loki_only,
+                    auto,
+                }
+            }
+        };
+        Ok(Self {
+            service: service.to_string(),
+            node: node.map(str::to_string),
+            route,
+        })
+    }
+
+    /// The service to resolve ([`resolve_logs_container`]).
+    pub fn service(&self) -> &str {
+        &self.service
+    }
+
+    /// The node constraint for the resolution.
+    pub fn node(&self) -> Option<&str> {
+        self.node.as_deref()
+    }
+
+    /// The source the plan reads.
+    pub fn source(&self) -> LogsSource {
+        match self.route {
+            ContainerRoute::Docker(_) => LogsSource::Docker,
+            ContainerRoute::Loki { .. } => LogsSource::Loki,
+        }
+    }
+}
+
+impl HostLogs {
+    fn parse(
+        cfg: &Config,
+        inv: &Inventory,
+        node: &str,
+        unit: Option<&str>,
+        req: &LogsRequest<'_>,
+        loki_enabled: bool,
+        now: SystemTime,
+    ) -> Result<Self> {
+        if req.level.is_some() || req.stream.is_some() {
+            return Err(invalid(
+                "level and stream select container logs; a host journal has neither",
+            ));
+        }
+        if req.source == SourceArg::Docker {
+            return Err(invalid(
+                "host logs (node or unit without service) are served by Loki only; \
+                 source=docker reads a service's container logs",
+            ));
+        }
+        let unit = unit.map(Unit::parse).transpose()?;
+        let (name, entry) = inv
+            .all_nodes()
+            .find(|(name, _)| *name == node)
+            .ok_or_else(|| HlError::UnknownNode {
+                node: node.to_string(),
+            })?;
+        if !entry.enabled {
+            return Err(invalid(format!(
+                "node {node:?} is disabled in the inventory"
+            )));
+        }
+        let selector = Selector::Host {
+            node: name.to_string(),
+            unit: unit.clone(),
+        };
+        let query = LokiParts::new(req).query(cfg, &selector, now)?;
+        if !loki_enabled {
+            return Err(loki_unavailable("host logs"));
+        }
+        Ok(Self {
+            node: name.to_string(),
+            unit,
+            query,
+        })
+    }
+
+    /// The inventory node the read targets.
+    pub fn node(&self) -> &str {
+        &self.node
+    }
+
+    /// The unit, when the read names one (else the whole journal).
+    pub fn unit(&self) -> Option<&Unit> {
+        self.unit.as_ref()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Read
+// ---------------------------------------------------------------------------
+
+/// Run every phase: plan, resolve (container reads), read.
 ///
 /// # Errors
 ///
-/// Returns `Err` when:
-/// - `which` fails or the target is not found / ambiguous.
-/// - The resolved node is missing from the inventory (`NotFound`).
-/// - `since` is outside that grammar (`InvalidInput`).
-/// - The helper call fails (its error, or `Unreachable`).
+/// [`LogsPlan::parse`]'s, then [`resolve_logs_container`]'s, then
+/// [`read_container_logs`]' or [`read_host_logs`]'.
 pub async fn logs(
     runner: &dyn SshRunner,
     inv: &Inventory,
     cfg: &Config,
-    service: &str,
-    node: Option<&str>,
-    tail: u32,
-    since: Option<&str>,
+    loki: Option<&Loki>,
+    req: &LogsRequest<'_>,
 ) -> Result<LogsResult> {
-    // Validate the caller's values before any node is asked.
-    let query = LogsQuery::parse(cfg, tail, since)?;
-    let m = resolve_logs_container(runner, inv, cfg, service, node, NameMatch::Fuzzy).await?;
-    logs_of(runner, inv, cfg, m, query).await
+    match LogsPlan::parse(cfg, inv, req, loki.is_some())? {
+        LogsPlan::Container(plan) => {
+            let m = resolve_logs_container(
+                runner,
+                inv,
+                cfg,
+                plan.service(),
+                plan.node(),
+                NameMatch::Fuzzy,
+            )
+            .await?;
+            read_container_logs(runner, inv, cfg, loki, m, &plan).await
+        }
+        LogsPlan::Host(plan) => read_host_logs(loki, &plan).await,
+    }
 }
+
+/// Read the logs of the container `m` ([`resolve_logs_container`]) as
+/// `plan` routes them.
+///
+/// # Errors
+///
+/// [`logs_of`]'s on the docker route. On the Loki route:
+/// [`HlError::LokiUnavailable`] when `loki` is `None`;
+/// [`HlError::InvalidInput`] on `auto` for a container Loki does not collect
+/// ([`LOKI_UNCOLLECTED_CONTAINERS`]) with a Loki-only value; Loki's errors
+/// ([`Loki::query`]); [`HlError::InvalidInput`] when the window, placed at
+/// the time of the read, breaks a window rule.
+pub async fn read_container_logs(
+    runner: &dyn SshRunner,
+    inv: &Inventory,
+    cfg: &Config,
+    loki: Option<&Loki>,
+    m: ServiceMatch,
+    plan: &ContainerLogs,
+) -> Result<LogsResult> {
+    read_container_logs_at(runner, inv, cfg, loki, m, plan, SystemTime::now()).await
+}
+
+/// [`read_container_logs`] with the Loki window placed at `now`.
+async fn read_container_logs_at(
+    runner: &dyn SshRunner,
+    inv: &Inventory,
+    cfg: &Config,
+    loki: Option<&Loki>,
+    m: ServiceMatch,
+    plan: &ContainerLogs,
+    now: SystemTime,
+) -> Result<LogsResult> {
+    let (parts, loki_only, auto) = match &plan.route {
+        ContainerRoute::Docker(q) => return logs_of(runner, inv, cfg, m, q.clone()).await,
+        ContainerRoute::Loki {
+            parts,
+            loki_only,
+            auto,
+        } => (parts, *loki_only, *auto),
+    };
+    let uncollected = LOKI_UNCOLLECTED_CONTAINERS
+        .iter()
+        .any(|c| *c == m.container || *c == m.service);
+    if auto && uncollected {
+        return Err(invalid(format!(
+            "Loki does not collect the logs of container {:?}, and docker.logs cannot \
+                 apply {}; pass source=loki to query Loki anyway",
+            m.container,
+            loki_only.unwrap_or("this request")
+        )));
+    }
+    let Some(loki) = loki else {
+        return Err(loki_unavailable(loki_only.unwrap_or("source=loki")));
+    };
+    let query = parts.query(
+        cfg,
+        &Selector::Container {
+            node: m.node.clone(),
+            container: m.container.clone(),
+        },
+        now,
+    )?;
+    let out = loki.query(&query).await?;
+    Ok(LogsResult {
+        service: Some(m.service),
+        node: m.node,
+        unit: None,
+        source: LogsSource::Loki,
+        lines: out.lines,
+        timestamps: out.timestamps,
+        truncated: out.truncated,
+    })
+}
+
+/// Read a node's host journal, or one unit's, from Loki. A Loki failure is the error.
+///
+/// # Errors
+///
+/// [`HlError::LokiUnavailable`] when `loki` is `None`; Loki's errors
+/// ([`Loki::query`]); [`HlError::InvalidInput`] when the window, placed at
+/// the time of the read, breaks a window rule.
+pub async fn read_host_logs(loki: Option<&Loki>, plan: &HostLogs) -> Result<LogsResult> {
+    read_host_logs_at(loki, plan, SystemTime::now()).await
+}
+
+/// [`read_host_logs`] with the window placed at `now`.
+async fn read_host_logs_at(
+    loki: Option<&Loki>,
+    plan: &HostLogs,
+    now: SystemTime,
+) -> Result<LogsResult> {
+    let loki = loki.ok_or_else(|| loki_unavailable("host logs"))?;
+    let out = loki.query(&plan.query.at(now)?).await?;
+    Ok(LogsResult {
+        service: None,
+        node: plan.node.clone(),
+        unit: plan.unit.as_ref().map(|u| u.as_str().to_string()),
+        source: LogsSource::Loki,
+        lines: out.lines,
+        timestamps: out.timestamps,
+        truncated: out.truncated,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// docker.logs
+// ---------------------------------------------------------------------------
 
 /// The caller's `tail` and `since`, validated: what [`logs_of`] asks for.
 #[derive(Debug, Clone)]
@@ -77,14 +593,9 @@ impl LogsQuery {
         let since = since
             .map(Since::parse)
             .transpose()
-            .map_err(|e| HlError::InvalidInput {
-                message: e.to_string(),
-            })?;
-        let tail = LogTail::parse(tail.clamp(1, cfg.log_tail_max.max(1))).map_err(|e| {
-            HlError::InvalidInput {
-                message: e.to_string(),
-            }
-        })?;
+            .map_err(|e| invalid(e.to_string()))?;
+        let tail = LogTail::parse(tail.clamp(1, cfg.log_tail_max.max(1)))
+            .map_err(|e| invalid(e.to_string()))?;
         Ok(Self { tail, since })
     }
 }
@@ -108,7 +619,17 @@ pub async fn resolve_logs_container(
     resolve_container(w.matches, node, service)
 }
 
-/// Read the logs of the container `m` (from [`resolve_logs_container`]).
+/// Read the logs of the container `m` (from [`resolve_logs_container`])
+/// through the helper's `docker.logs`.
+///
+/// Both of the container's streams are returned, as `docker logs … 2>&1`
+/// did: each line whole, in the order the helper read it. A line split across
+/// chunks, or interleaved with the other stream, is never spliced.
+///
+/// # Errors
+///
+/// [`HlError::NotFound`] when `m`'s node is missing from the inventory; the
+/// helper call's error, or `Unreachable`.
 pub async fn logs_of(
     runner: &dyn SshRunner,
     inv: &Inventory,
@@ -120,9 +641,7 @@ pub async fn logs_of(
         data: Default::default(),
         message: format!("node '{}' not found in inventory", m.node),
     })?;
-    let container = ContainerRef::parse(&m.container).map_err(|e| HlError::InvalidInput {
-        message: e.to_string(),
-    })?;
+    let container = ContainerRef::parse(&m.container).map_err(|e| invalid(e.to_string()))?;
 
     let params = LogsParams {
         container,
@@ -144,9 +663,13 @@ pub async fn logs_of(
     }
 
     Ok(LogsResult {
-        service: m.service,
+        service: Some(m.service),
         node: m.node,
+        unit: None,
+        source: LogsSource::Docker,
         lines,
+        timestamps: Vec::new(),
+        truncated: false,
     })
 }
 
@@ -189,6 +712,32 @@ nodes:
         zfs: false
         enabled: true
 "#;
+
+    /// [`logs`] on `auto` with no Loki configured: the `docker.logs` route.
+    async fn docker_logs(
+        runner: &dyn SshRunner,
+        inv: &Inventory,
+        cfg: &Config,
+        service: &str,
+        node: Option<&str>,
+        tail: u32,
+        since: Option<&str>,
+    ) -> Result<LogsResult> {
+        logs(
+            runner,
+            inv,
+            cfg,
+            None,
+            &LogsRequest {
+                service: Some(service),
+                node,
+                tail,
+                since,
+                ..LogsRequest::default()
+            },
+        )
+        .await
+    }
 
     fn inv(yaml: &str) -> Inventory {
         Inventory::from_str(yaml).expect("fixture must parse")
@@ -251,7 +800,7 @@ nodes:
             ],
         );
         let runner = Nodes::new().up("nodea.host", h.clone());
-        let result = logs(
+        let result = docker_logs(
             &runner,
             &inv(INV_ONE_NODE),
             &test_cfg(),
@@ -263,7 +812,8 @@ nodes:
         .await
         .expect("logs must succeed");
 
-        assert_eq!(result.service, "jellyfin");
+        assert_eq!(result.service.as_deref(), Some("jellyfin"));
+        assert_eq!(result.source, LogsSource::Docker);
         assert_eq!(result.node, "nodeA");
         assert_eq!(
             result.lines,
@@ -287,7 +837,7 @@ nodes:
         let runner = Nodes::new().up("nodea.host", h.clone());
         let cfg = test_cfg();
         assert_eq!(cfg.log_tail_max, 500);
-        logs(&runner, &inv(INV_ONE_NODE), &cfg, "svc", None, 10_000, None)
+        docker_logs(&runner, &inv(INV_ONE_NODE), &cfg, "svc", None, 10_000, None)
             .await
             .unwrap();
         assert_eq!(h.calls_of(Method::DockerLogs)[0].params["tail"], 500);
@@ -301,7 +851,7 @@ nodes:
             vec![],
         );
         let runner = Nodes::new().up("nodea.host", h.clone());
-        logs(
+        docker_logs(
             &runner,
             &inv(INV_ONE_NODE),
             &test_cfg(),
@@ -315,8 +865,8 @@ nodes:
         assert_eq!(h.calls_of(Method::DockerLogs)[0].params["since"], "10m");
     }
 
-    /// `since` was passed to `docker logs` unvalidated; now a value that is
-    /// neither an age nor a timestamp is refused before any node is asked.
+    /// A `since` that is neither an age nor a timestamp is refused before
+    /// any node is asked.
     #[tokio::test]
     async fn an_invalid_since_is_refused_before_any_call() {
         let h = helper(
@@ -325,7 +875,7 @@ nodes:
             vec![],
         );
         let runner = Nodes::new().up("nodea.host", h.clone());
-        let err = logs(
+        let err = docker_logs(
             &runner,
             &inv(INV_ONE_NODE),
             &test_cfg(),
@@ -340,8 +890,9 @@ nodes:
         assert!(h.calls().is_empty());
     }
 
-    /// The grammar is the helper's (`Since`): Go durations, unix timestamps
-    /// and dates are sent; a day unit is refused before any node is asked.
+    /// On `source=docker` the grammar is the helper's (`Since`): Go
+    /// durations, unix timestamps and dates are sent; a day unit is refused
+    /// before any node is asked.
     #[tokio::test]
     async fn since_follows_the_helpers_grammar() {
         for (since, ok) in [
@@ -363,10 +914,14 @@ nodes:
                 &runner,
                 &inv(INV_ONE_NODE),
                 &test_cfg(),
-                "traefik",
                 None,
-                100,
-                Some(since),
+                &LogsRequest {
+                    service: Some("traefik"),
+                    tail: 100,
+                    since: Some(since),
+                    source: SourceArg::Docker,
+                    ..LogsRequest::default()
+                },
             )
             .await;
             if ok {
@@ -385,7 +940,7 @@ nodes:
     async fn ambiguous_service_returns_err() {
         let mk = || helper("myapp", vec![row("myapp", "myapp", "myapp")], vec![]);
         let runner = Nodes::new().up("nodea.host", mk()).up("nodeb.host", mk());
-        let result = logs(
+        let result = docker_logs(
             &runner,
             &inv(INV_TWO_NODES),
             &test_cfg(),
@@ -414,7 +969,7 @@ nodes:
             vec![(STREAM_OUT, b"a log line\n")],
         );
         let runner = Nodes::new().up("nodea.host", h.clone());
-        let result = logs(
+        let result = docker_logs(
             &runner,
             &inv(INV_ONE_NODE),
             &test_cfg(),
@@ -425,7 +980,7 @@ nodes:
         )
         .await
         .unwrap();
-        assert_eq!(result.service, "myapp");
+        assert_eq!(result.service.as_deref(), Some("myapp"));
         assert_eq!(
             h.calls_of(Method::DockerLogs)[0].params["container"],
             "myapp"
@@ -460,7 +1015,7 @@ nodes:
     #[tokio::test]
     async fn an_unreachable_node_is_unreachable() {
         let runner = Nodes::new().down("nodea.host", "refused", "cause");
-        let err = logs(
+        let err = docker_logs(
             &runner,
             &inv(INV_ONE_NODE),
             &test_cfg(),
@@ -472,5 +1027,784 @@ nodes:
         .await
         .unwrap_err();
         assert!(matches!(err, HlError::Unreachable { .. }), "{err:?}");
+    }
+
+    // -----------------------------------------------------------------------
+    // Routing: docker.logs or Loki
+    // -----------------------------------------------------------------------
+
+    use crate::loki::fake::{FakeLoki, client, refused_base};
+    use std::time::UNIX_EPOCH;
+
+    const INV_WITH_DISABLED: &str = r#"
+nodes:
+    nodeA:
+        ssh_host: nodea.host
+        ssh_user: alice
+        docker_root: /data/docker
+        zfs: false
+        enabled: true
+    nodeC:
+        ssh_host: nodec.host
+        ssh_user: carol
+        docker_root: /data/docker
+        zfs: false
+        enabled: false
+"#;
+
+    fn now_ns() -> i128 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as i128
+    }
+
+    /// A container request for `service` with `tail` 100.
+    fn svc(service: &str) -> LogsRequest<'_> {
+        LogsRequest {
+            service: Some(service),
+            tail: 100,
+            ..LogsRequest::default()
+        }
+    }
+
+    /// A host request for `node` (and `unit`).
+    fn host<'a>(node: &'a str, unit: Option<&'a str>) -> LogsRequest<'a> {
+        LogsRequest {
+            node: Some(node),
+            unit,
+            tail: 100,
+            ..LogsRequest::default()
+        }
+    }
+
+    fn traefik_helper() -> FakeHelper {
+        helper(
+            "traefik",
+            vec![row("traefik", "traefik", "traefik")],
+            vec![(STREAM_OUT, b"from docker\n")],
+        )
+    }
+
+    /// Every container-route combination on `auto`, `docker` and `loki`,
+    /// with Loki configured: which backend was asked, and how often.
+    #[tokio::test]
+    async fn the_container_route_follows_the_arguments() {
+        type Edit = fn(&mut LogsRequest<'static>);
+        let cases: [(&str, Edit, LogsSource); 12] = [
+            ("plain", |_| {}, LogsSource::Docker),
+            (
+                "docker since",
+                |r| r.since = Some("10m"),
+                LogsSource::Docker,
+            ),
+            (
+                "date since",
+                |r| r.since = Some("2026-10-06"),
+                LogsSource::Docker,
+            ),
+            ("day since", |r| r.since = Some("7d"), LogsSource::Loki),
+            ("day+h since", |r| r.since = Some("1d12h"), LogsSource::Loki),
+            ("until", |r| r.until = Some("1m"), LogsSource::Loki),
+            ("grep", |r| r.grep = Some("error"), LogsSource::Loki),
+            ("level", |r| r.level = Some(Level::Error), LogsSource::Loki),
+            (
+                "stream",
+                |r| r.stream = Some(Stream::Stderr),
+                LogsSource::Loki,
+            ),
+            (
+                "source=loki",
+                |r| r.source = SourceArg::Loki,
+                LogsSource::Loki,
+            ),
+            (
+                "source=loki since",
+                |r| {
+                    r.source = SourceArg::Loki;
+                    r.since = Some("10m");
+                },
+                LogsSource::Loki,
+            ),
+            (
+                "source=docker since",
+                |r| {
+                    r.source = SourceArg::Docker;
+                    r.since = Some("10m");
+                },
+                LogsSource::Docker,
+            ),
+        ];
+        for (name, edit, want) in cases {
+            let fake = FakeLoki::start().await;
+            fake.push(
+                &[("container", "traefik")],
+                &[(now_ns() - 300_000_000_000, "from loki")],
+            );
+            let loki = fake.loki();
+            let h = traefik_helper();
+            let runner = Nodes::new().up("nodea.host", h.clone());
+            let mut req = svc("traefik");
+            edit(&mut req);
+            let out = logs(&runner, &inv(INV_ONE_NODE), &test_cfg(), Some(&loki), &req)
+                .await
+                .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+            assert_eq!(out.source, want, "{name}");
+            let (docker, loki_reqs) = (h.calls_of(Method::DockerLogs).len(), fake.requests().len());
+            match want {
+                LogsSource::Docker => {
+                    assert_eq!((docker, loki_reqs), (1, 0), "{name}");
+                    assert_eq!(out.lines, ["from docker"], "{name}");
+                    assert!(out.timestamps.is_empty(), "{name}");
+                }
+                LogsSource::Loki => {
+                    assert_eq!((docker, loki_reqs), (0, 1), "{name}");
+                    assert_eq!(out.lines, ["from loki"], "{name}");
+                    assert_eq!(out.timestamps.len(), 1, "{name}");
+                }
+            }
+            assert_eq!(out.service.as_deref(), Some("traefik"), "{name}");
+            let plan = LogsPlan::parse(&test_cfg(), &inv(INV_ONE_NODE), &req, true).expect(name);
+            assert_eq!(plan.source(), want, "{name}");
+        }
+    }
+
+    /// Without Loki, `auto` reads `docker.logs` for a request it can serve.
+    #[tokio::test]
+    async fn auto_without_loki_stays_on_docker() {
+        let h = traefik_helper();
+        let runner = Nodes::new().up("nodea.host", h.clone());
+        let mut req = svc("traefik");
+        req.since = Some("10m");
+        let out = logs(&runner, &inv(INV_ONE_NODE), &test_cfg(), None, &req)
+            .await
+            .unwrap();
+        assert_eq!(out.source, LogsSource::Docker);
+        assert_eq!(h.calls_of(Method::DockerLogs).len(), 1);
+    }
+
+    /// Every refused combination fails before any node is asked (not even
+    /// `docker.ps`) and before any request reaches Loki.
+    #[tokio::test]
+    async fn invalid_requests_are_refused_before_any_call() {
+        type Edit = fn(&mut LogsRequest<'static>);
+        fn kind(e: &HlError) -> &'static str {
+            match e {
+                HlError::InvalidInput { .. } => "invalid_input",
+                HlError::UnknownNode { .. } => "unknown_node",
+                HlError::LokiUnavailable { .. } => "loki_unavailable",
+                _ => "other",
+            }
+        }
+        let cases: Vec<(&str, Edit, &str, &str)> = vec![
+            (
+                "service+unit",
+                |r| {
+                    r.service = Some("traefik");
+                    r.node = Some("nodeA");
+                    r.unit = Some("docker");
+                },
+                "invalid_input",
+                "not both",
+            ),
+            (
+                "unit, no node",
+                |r| r.unit = Some("docker"),
+                "invalid_input",
+                "unit needs node",
+            ),
+            ("nothing", |_| {}, "invalid_input", "name a service"),
+            (
+                "host level",
+                |r| {
+                    r.node = Some("nodeA");
+                    r.level = Some(Level::Error);
+                },
+                "invalid_input",
+                "level and stream",
+            ),
+            (
+                "host stream",
+                |r| {
+                    r.node = Some("nodeA");
+                    r.unit = Some("docker");
+                    r.stream = Some(Stream::Stdout);
+                },
+                "invalid_input",
+                "level and stream",
+            ),
+            (
+                "host docker",
+                |r| {
+                    r.node = Some("nodeA");
+                    r.source = SourceArg::Docker;
+                },
+                "invalid_input",
+                "Loki only",
+            ),
+            (
+                "host wildcard unit",
+                |r| {
+                    r.node = Some("nodeA");
+                    r.unit = Some("docker*");
+                },
+                "invalid_input",
+                "wildcards",
+            ),
+            (
+                "host unknown node",
+                |r| r.node = Some("nodeZ"),
+                "unknown_node",
+                "",
+            ),
+            (
+                "host disabled node",
+                |r| r.node = Some("nodeC"),
+                "invalid_input",
+                "disabled",
+            ),
+            (
+                "docker until",
+                |r| {
+                    r.service = Some("traefik");
+                    r.source = SourceArg::Docker;
+                    r.until = Some("5m");
+                },
+                "invalid_input",
+                "until is served by Loki only",
+            ),
+            (
+                "docker grep",
+                |r| {
+                    r.service = Some("traefik");
+                    r.source = SourceArg::Docker;
+                    r.grep = Some("x");
+                },
+                "invalid_input",
+                "grep is served by Loki only",
+            ),
+            (
+                "docker level",
+                |r| {
+                    r.service = Some("traefik");
+                    r.source = SourceArg::Docker;
+                    r.level = Some(Level::Warn);
+                },
+                "invalid_input",
+                "level is served by Loki only",
+            ),
+            (
+                "docker stream",
+                |r| {
+                    r.service = Some("traefik");
+                    r.source = SourceArg::Docker;
+                    r.stream = Some(Stream::Stderr);
+                },
+                "invalid_input",
+                "stream is served by Loki only",
+            ),
+            (
+                "docker day since",
+                |r| {
+                    r.service = Some("traefik");
+                    r.source = SourceArg::Docker;
+                    r.since = Some("7d");
+                },
+                "invalid_input",
+                "since is served by Loki only",
+            ),
+            (
+                "since in no grammar",
+                |r| {
+                    r.service = Some("traefik");
+                    r.since = Some("10m;x");
+                },
+                "invalid_input",
+                "since must be",
+            ),
+            (
+                "empty grep",
+                |r| {
+                    r.service = Some("traefik");
+                    r.grep = Some("");
+                },
+                "invalid_input",
+                "grep",
+            ),
+            (
+                "grep with a newline",
+                |r| {
+                    r.service = Some("traefik");
+                    r.grep = Some("a\nb");
+                },
+                "invalid_input",
+                "control character",
+            ),
+            (
+                "since after until",
+                |r| {
+                    r.service = Some("traefik");
+                    r.since = Some("1h");
+                    r.until = Some("2h");
+                },
+                "invalid_input",
+                "before until",
+            ),
+            (
+                "window too wide",
+                |r| {
+                    r.service = Some("traefik");
+                    r.since = Some("30d");
+                },
+                "invalid_input",
+                "wider than",
+            ),
+        ];
+        for (name, edit, want, text) in cases {
+            let fake = FakeLoki::start().await;
+            let loki = fake.loki();
+            let h = traefik_helper();
+            let runner = Nodes::new().up("nodea.host", h.clone());
+            let mut req = LogsRequest {
+                tail: 100,
+                ..LogsRequest::default()
+            };
+            edit(&mut req);
+            let err = logs(
+                &runner,
+                &inv(INV_WITH_DISABLED),
+                &test_cfg(),
+                Some(&loki),
+                &req,
+            )
+            .await
+            .expect_err(name);
+            assert_eq!(kind(&err), want, "{name}: {err:?}");
+            assert!(err.to_string().contains(text), "{name}: {err}");
+            assert!(h.calls().is_empty(), "{name}");
+            assert!(fake.requests().is_empty(), "{name}");
+        }
+    }
+
+    /// Loki needed but not configured: `loki_unavailable`, before any call.
+    #[tokio::test]
+    async fn loki_needed_but_disabled_is_unavailable() {
+        type Edit = fn(&mut LogsRequest<'static>);
+        let cases: [(&str, Edit); 5] = [
+            ("source=loki", |r| {
+                r.service = Some("traefik");
+                r.source = SourceArg::Loki;
+            }),
+            ("auto grep", |r| {
+                r.service = Some("traefik");
+                r.grep = Some("error");
+            }),
+            ("auto day since", |r| {
+                r.service = Some("traefik");
+                r.since = Some("2d");
+            }),
+            ("host unit", |r| {
+                r.node = Some("nodeA");
+                r.unit = Some("docker");
+            }),
+            ("whole journal", |r| r.node = Some("nodeA")),
+        ];
+        for (name, edit) in cases {
+            let h = traefik_helper();
+            let runner = Nodes::new().up("nodea.host", h.clone());
+            let mut req = LogsRequest {
+                tail: 100,
+                ..LogsRequest::default()
+            };
+            edit(&mut req);
+            let err = logs(&runner, &inv(INV_ONE_NODE), &test_cfg(), None, &req)
+                .await
+                .expect_err(name);
+            assert!(
+                matches!(err, HlError::LokiUnavailable { .. }),
+                "{name}: {err:?}"
+            );
+            assert_eq!(
+                crate::error::envelope(&err)["error"],
+                "loki_unavailable",
+                "{name}"
+            );
+            assert!(h.calls().is_empty(), "{name}");
+        }
+    }
+
+    /// The selector names the container and node discovery resolved, never
+    /// the caller's string; `tail` is Loki's `limit`.
+    #[tokio::test]
+    async fn the_loki_selector_carries_the_resolved_container() {
+        let fake = FakeLoki::start().await;
+        let loki = fake.loki();
+        let h = helper(
+            "myapp",
+            vec![
+                row("myapp-app-1", "myapp", "myapp"),
+                row("myapp-worker-1", "myapp", "worker"),
+            ],
+            vec![],
+        );
+        let runner = Nodes::new().up("nodea.host", h.clone());
+        let mut req = svc("myapp");
+        req.grep = Some(r#"say "hi""#);
+        req.tail = 42;
+        let out = logs(&runner, &inv(INV_ONE_NODE), &test_cfg(), Some(&loki), &req)
+            .await
+            .unwrap();
+        assert_eq!(out.source, LogsSource::Loki);
+        assert_eq!(out.service.as_deref(), Some("myapp"));
+        assert_eq!(out.node, "nodeA");
+        let r = &fake.requests()[0];
+        assert_eq!(
+            r.params["query"],
+            r#"{job="docker",node="nodeA",container="myapp-app-1"} |= "say \"hi\"""#
+        );
+        // Loki is asked for one more than `tail`, to tell a full window from
+        // a truncated one.
+        assert_eq!(r.params["limit"], "43");
+        assert_eq!(r.params["direction"], "backward");
+        // The default window: an hour back from now.
+        let start: i128 = r.params["start"].parse().unwrap();
+        let end: i128 = r.params["end"].parse().unwrap();
+        assert_eq!(end - start, crate::loki::DEFAULT_SINCE.as_nanos() as i128);
+        assert!(h.calls_of(Method::DockerLogs).is_empty());
+    }
+
+    /// A day-unit `since` goes to Loki as that window.
+    #[tokio::test]
+    async fn a_day_since_goes_to_loki() {
+        let fake = FakeLoki::start().await;
+        let loki = fake.loki();
+        let h = traefik_helper();
+        let runner = Nodes::new().up("nodea.host", h.clone());
+        let mut req = svc("traefik");
+        req.since = Some("7d");
+        let out = logs(&runner, &inv(INV_ONE_NODE), &test_cfg(), Some(&loki), &req)
+            .await
+            .unwrap();
+        assert_eq!(out.source, LogsSource::Loki);
+        let r = &fake.requests()[0];
+        let start: i128 = r.params["start"].parse().unwrap();
+        let end: i128 = r.params["end"].parse().unwrap();
+        assert_eq!(end - start, 7 * 86_400 * 1_000_000_000);
+        assert!(h.calls().iter().all(|c| c.method != Method::DockerLogs));
+    }
+
+    /// Lines come back oldest first and byte for byte, each with its
+    /// timestamp at the same index.
+    #[tokio::test]
+    async fn loki_lines_keep_their_order_and_whitespace() {
+        let fake = FakeLoki::start().await;
+        let base = now_ns() - 600_000_000_000;
+        fake.push(
+            &[("stream", "stdout")],
+            &[(base + 3, "third\t"), (base + 1, "  first  ")],
+        );
+        fake.push(&[("stream", "stderr")], &[(base + 2, "second ")]);
+        let loki = fake.loki();
+        let runner = Nodes::new().up("nodea.host", traefik_helper());
+        let mut req = svc("traefik");
+        req.source = SourceArg::Loki;
+        let out = logs(&runner, &inv(INV_ONE_NODE), &test_cfg(), Some(&loki), &req)
+            .await
+            .unwrap();
+        assert_eq!(out.lines, ["  first  ", "second ", "third\t"]);
+        assert_eq!(out.timestamps.len(), 3);
+        assert!(out.timestamps.windows(2).all(|w| w[0] < w[1]));
+        assert!(!out.truncated);
+    }
+
+    /// A unit's host journal: the inventory node and the expanded unit, no
+    /// node asked at all.
+    #[tokio::test]
+    async fn host_unit_logs_read_the_journal() {
+        let fake = FakeLoki::start().await;
+        fake.push(
+            &[("unit", "docker.service")],
+            &[(now_ns() - 5_000_000_000, "Started docker.service.")],
+        );
+        let loki = fake.loki();
+        let h = FakeHelper::new();
+        let runner = Nodes::new().up("nodea.host", h.clone());
+        let out = logs(
+            &runner,
+            &inv(INV_ONE_NODE),
+            &test_cfg(),
+            Some(&loki),
+            &host("nodeA", Some("docker")),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.source, LogsSource::Loki);
+        assert_eq!(out.service, None);
+        assert_eq!(out.node, "nodeA");
+        assert_eq!(out.unit.as_deref(), Some("docker.service"));
+        assert_eq!(out.lines, ["Started docker.service."]);
+        assert_eq!(
+            fake.requests()[0].params["query"],
+            r#"{job="journald",node="nodeA",unit="docker.service"}"#
+        );
+        assert!(h.calls().is_empty());
+        let json = serde_json::to_value(&out).unwrap();
+        assert!(json.get("service").is_none(), "{json}");
+    }
+
+    /// A node without service or unit reads its whole journal.
+    #[tokio::test]
+    async fn a_node_alone_reads_the_whole_journal() {
+        let fake = FakeLoki::start().await;
+        let loki = fake.loki();
+        let req = host("nodeA", None);
+        let plan = LogsPlan::parse(&test_cfg(), &inv(INV_ONE_NODE), &req, true).unwrap();
+        let LogsPlan::Host(plan) = plan else {
+            panic!("a host plan");
+        };
+        assert_eq!((plan.node(), plan.unit()), ("nodeA", None));
+        let out = read_host_logs(Some(&loki), &plan).await.unwrap();
+        assert_eq!(out.unit, None);
+        assert_eq!(out.service, None);
+        assert_eq!(
+            fake.requests()[0].params["query"],
+            r#"{job="journald",node="nodeA"}"#
+        );
+    }
+
+    /// A host read never falls back: an unreachable Loki is the error.
+    #[tokio::test]
+    async fn a_host_read_does_not_fall_back() {
+        let loki = client(&refused_base(), None);
+        let h = FakeHelper::new();
+        let runner = Nodes::new().up("nodea.host", h.clone());
+        let err = logs(
+            &runner,
+            &inv(INV_ONE_NODE),
+            &test_cfg(),
+            Some(&loki),
+            &host("nodeA", Some("sshd")),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&err, HlError::Unreachable { node, .. } if node == crate::loki::UNREACHABLE_NODE),
+            "{err:?}"
+        );
+        assert!(h.calls().is_empty());
+    }
+
+    /// `auto` routed to Loki by a value docker cannot serve: an unreachable
+    /// Loki is the error, returned as it is, and `docker.logs` is not asked.
+    #[tokio::test]
+    async fn an_unreachable_loki_on_auto_is_the_error() {
+        let loki = client(&refused_base(), None);
+        let h = traefik_helper();
+        let runner = Nodes::new().up("nodea.host", h.clone());
+        let mut req = svc("traefik");
+        req.grep = Some("error");
+        let err = logs(&runner, &inv(INV_ONE_NODE), &test_cfg(), Some(&loki), &req)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, HlError::Unreachable { node, .. } if node == crate::loki::UNREACHABLE_NODE),
+            "{err:?}"
+        );
+        assert!(h.calls_of(Method::DockerLogs).is_empty());
+    }
+
+    /// Alloy does not ship the `alloy` and `loki` containers: on `auto`
+    /// they are read from docker, a Loki-only value is refused naming it,
+    /// and `source=loki` queries Loki anyway.
+    #[tokio::test]
+    async fn uncollected_containers_stay_on_docker_on_auto() {
+        for c in LOKI_UNCOLLECTED_CONTAINERS {
+            let leak: &'static str = Box::leak(c.to_string().into_boxed_str());
+            let mk = || {
+                helper(
+                    leak,
+                    vec![row(leak, leak, leak)],
+                    vec![(STREAM_OUT, b"d\n")],
+                )
+            };
+
+            // Plain auto: docker.
+            let fake = FakeLoki::start().await;
+            let loki = fake.loki();
+            let h = mk();
+            let runner = Nodes::new().up("nodea.host", h.clone());
+            let out = logs(
+                &runner,
+                &inv(INV_ONE_NODE),
+                &test_cfg(),
+                Some(&loki),
+                &svc(c),
+            )
+            .await
+            .unwrap();
+            assert_eq!(out.source, LogsSource::Docker, "{c}");
+            assert!(fake.requests().is_empty(), "{c}");
+
+            // auto + grep: refused, nothing read.
+            let h = mk();
+            let runner = Nodes::new().up("nodea.host", h.clone());
+            let mut req = svc(c);
+            req.grep = Some("x");
+            let err = logs(&runner, &inv(INV_ONE_NODE), &test_cfg(), Some(&loki), &req)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&err, HlError::InvalidInput { message } if message.contains("grep")),
+                "{c}: {err:?}"
+            );
+            assert!(h.calls_of(Method::DockerLogs).is_empty(), "{c}");
+            assert!(fake.requests().is_empty(), "{c}");
+
+            // source=loki: Loki, as asked.
+            let h = mk();
+            let runner = Nodes::new().up("nodea.host", h.clone());
+            let mut req = svc(c);
+            req.source = SourceArg::Loki;
+            req.grep = Some("x");
+            let out = logs(&runner, &inv(INV_ONE_NODE), &test_cfg(), Some(&loki), &req)
+                .await
+                .unwrap();
+            assert_eq!(out.source, LogsSource::Loki, "{c}");
+            assert_eq!(fake.requests().len(), 1, "{c}");
+            assert!(h.calls_of(Method::DockerLogs).is_empty(), "{c}");
+        }
+    }
+
+    /// A compose-named container (`monitoring-alloy-1`) is recognised by its
+    /// compose service name.
+    #[tokio::test]
+    async fn uncollected_containers_match_by_compose_service() {
+        for (project, container, service) in [
+            ("monitoring", "monitoring-alloy-1", "alloy"),
+            ("loki", "loki-loki-1", "loki"),
+        ] {
+            let mk = || {
+                helper(
+                    project,
+                    vec![row(container, project, service)],
+                    vec![(STREAM_OUT, b"d\n")],
+                )
+            };
+            let fake = FakeLoki::start().await;
+            let loki = fake.loki();
+
+            let h = mk();
+            let runner = Nodes::new().up("nodea.host", h.clone());
+            let mut req = svc(project);
+            req.grep = Some("x");
+            let err = logs(&runner, &inv(INV_ONE_NODE), &test_cfg(), Some(&loki), &req)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&err, HlError::InvalidInput { message }
+                    if message.contains("grep") && message.contains(container)),
+                "{container}: {err:?}"
+            );
+            assert!(fake.requests().is_empty(), "{container}");
+
+            let h = mk();
+            let runner = Nodes::new().up("nodea.host", h.clone());
+            let out = logs(
+                &runner,
+                &inv(INV_ONE_NODE),
+                &test_cfg(),
+                Some(&loki),
+                &svc(project),
+            )
+            .await
+            .unwrap();
+            assert_eq!(out.source, LogsSource::Docker, "{container}");
+            assert!(fake.requests().is_empty(), "{container}");
+        }
+    }
+
+    /// The Loki window is placed at the time of the read, not of the plan: a
+    /// plan made an hour earlier still reads up to the read's now.
+    #[tokio::test]
+    async fn the_window_follows_the_time_of_the_read() {
+        let fake = FakeLoki::start().await;
+        let loki = fake.loki();
+        let (inv, cfg) = (inv(INV_ONE_NODE), test_cfg());
+        let plan_now = UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let read_now = plan_now + std::time::Duration::from_secs(3_600);
+        let read_ns = 1_700_003_600 * 1_000_000_000_i128;
+
+        // Container read.
+        let h = traefik_helper();
+        let runner = Nodes::new().up("nodea.host", h.clone());
+        let mut req = svc("traefik");
+        req.grep = Some("x");
+        let LogsPlan::Container(plan) =
+            LogsPlan::parse_at(&cfg, &inv, &req, true, plan_now).unwrap()
+        else {
+            panic!("a container plan");
+        };
+        let m = resolve_logs_container(&runner, &inv, &cfg, "traefik", None, NameMatch::Exact)
+            .await
+            .unwrap();
+        read_container_logs_at(&runner, &inv, &cfg, Some(&loki), m, &plan, read_now)
+            .await
+            .unwrap();
+
+        // Host read.
+        let LogsPlan::Host(plan) =
+            LogsPlan::parse_at(&cfg, &inv, &host("nodeA", None), true, plan_now).unwrap()
+        else {
+            panic!("a host plan");
+        };
+        read_host_logs_at(Some(&loki), &plan, read_now)
+            .await
+            .unwrap();
+
+        for r in fake.requests() {
+            let start: i128 = r.params["start"].parse().unwrap();
+            let end: i128 = r.params["end"].parse().unwrap();
+            assert_eq!(end, read_ns);
+            assert_eq!(end - start, crate::loki::DEFAULT_SINCE.as_nanos() as i128);
+        }
+        assert_eq!(fake.requests().len(), 2);
+    }
+
+    /// The phases are separate: a plan asks nothing, resolution asks only
+    /// `docker.ps`, and the read is the only Loki request.
+    #[tokio::test]
+    async fn the_phases_ask_in_order() {
+        let fake = FakeLoki::start().await;
+        let loki = fake.loki();
+        let h = traefik_helper();
+        let runner = Nodes::new().up("nodea.host", h.clone());
+        let (inv, cfg) = (inv(INV_ONE_NODE), test_cfg());
+        let mut req = svc("traefik");
+        req.level = Some(Level::Warn);
+        let LogsPlan::Container(plan) = LogsPlan::parse(&cfg, &inv, &req, true).unwrap() else {
+            panic!("a container plan");
+        };
+        assert!(h.calls().is_empty() && fake.requests().is_empty());
+        assert_eq!((plan.service(), plan.node()), ("traefik", None));
+        let m = resolve_logs_container(
+            &runner,
+            &inv,
+            &cfg,
+            plan.service(),
+            plan.node(),
+            NameMatch::Exact,
+        )
+        .await
+        .unwrap();
+        assert!(fake.requests().is_empty());
+        assert!(h.calls_of(Method::DockerLogs).is_empty());
+        read_container_logs(&runner, &inv, &cfg, Some(&loki), m, &plan)
+            .await
+            .unwrap();
+        assert_eq!(fake.requests().len(), 1);
+        assert_eq!(
+            fake.requests()[0].params["query"],
+            r#"{job="docker",node="nodeA",container="traefik",level=~"warn|warning"}"#
+        );
     }
 }

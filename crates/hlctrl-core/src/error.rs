@@ -203,6 +203,25 @@ pub enum HlError {
     Io(#[from] std::io::Error),
     #[error("gitea: {0}")]
     Gitea(String),
+    /// Loki answered a query with a failure, or with a body that is not a
+    /// `streams` result ([`crate::loki`]). `status` is the HTTP status when
+    /// Loki answered with one; `message` is Loki's own text, at most 512
+    /// bytes, and never carries Loki's URL or token; `source` is the cause
+    /// when there was one (the HTTP client's error with its URL removed, or
+    /// the JSON decoder's). A connection
+    /// failure or a timeout is [`HlError::Unreachable`] instead.
+    #[error("loki: {kind}: {message}")]
+    Loki {
+        kind: crate::loki::LokiErrorKind,
+        status: Option<u16>,
+        message: String,
+        #[source]
+        source: Option<Box<dyn std::error::Error + Send + Sync>>,
+    },
+    /// The request needs Loki ([`crate::loki`]) and none is configured
+    /// (`LOKI_URL` unset). Nothing was asked of any node or of Loki.
+    #[error("loki_unavailable: {message}")]
+    LokiUnavailable { message: String },
     #[error("git: {0}")]
     Git(String),
     #[error("config: {0}")]
@@ -683,6 +702,29 @@ fn body(e: &HlError) -> Value {
         HlError::Gitea(msg) => json!({
             "error": "gitea",
             "message": msg,
+        }),
+        HlError::Loki {
+            kind,
+            status,
+            message,
+            source,
+        } => {
+            let mut body = json!({
+                "error": "loki",
+                "kind": kind.as_str(),
+                "message": match source {
+                    Some(s) => format!("{message}: {}", error_chain(s.as_ref())),
+                    None => message.clone(),
+                },
+            });
+            if let Some(status) = status {
+                body["status"] = json!(status);
+            }
+            body
+        }
+        HlError::LokiUnavailable { message } => json!({
+            "error": "loki_unavailable",
+            "message": message,
         }),
         HlError::Git(msg) => json!({
             "error": "git",

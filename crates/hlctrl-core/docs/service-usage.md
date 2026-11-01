@@ -207,7 +207,8 @@ grant as sharing the host's.
   config, a service gated by `profiles:` included.
 - A failed compose command returns a generic failure; read `homelab_logs`,
   `homelab_status` and `homelab_inspect` for the cause. Render and bind errors come
-  back with their reason.
+  back with their reason. Host (journald) logs and older history are read with
+  `node` and `unit`, or `grep` or a day-unit `since` (`7d`), which use Loki.
 - The MCP server's own project cannot be operated on (`self_target`).
 - For why something is down, look before changing anything.
 

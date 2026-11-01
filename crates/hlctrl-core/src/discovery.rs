@@ -21,7 +21,9 @@ use crate::error::{HlError, Result, error_chain};
 use crate::inventory::Inventory;
 use crate::remote_cmd::validate_identifier;
 use crate::ssh::SshRunner;
-use crate::types::{ContainerInfo, NodeStatus, ServiceMatch, StatusResult, WhichResult};
+use crate::types::{
+    ContainerInfo, NodeStatus, ServiceMatch, SkippedNode, StatusResult, WhichResult,
+};
 
 // ---------------------------------------------------------------------------
 // Row helpers
@@ -164,8 +166,9 @@ pub enum NameMatch {
 ///
 /// Fans out across all target nodes, tries three exact filter strategies in
 /// order, then falls back to fuzzy substring matching on image/container name.
-/// Returns all matches — ambiguity is NOT an error here; that is enforced by
-/// [`resolve_target`].
+/// Returns the matches from the nodes that answered, plus `skipped` for the
+/// nodes that were unreachable; ambiguity is NOT an error here. Callers that
+/// resolve to one target ([`resolve_target`]) use `matches` only.
 pub async fn which(
     runner: &dyn SshRunner,
     inv: &Inventory,
@@ -193,7 +196,9 @@ pub async fn which_with(
 /// a node it refuses is never contacted, as if it were not in the inventory's
 /// helper nodes. `node`, when given, is still looked up in the inventory
 /// first, so a caller that must not learn whether a node exists checks it
-/// against its own scope before calling.
+/// against its own scope before calling. The result is as [`which`]'s: the
+/// matches from the reachable nodes plus `skipped`; callers that resolve to
+/// one target use `matches` only.
 pub async fn which_scoped(
     runner: &dyn SshRunner,
     inv: &Inventory,
@@ -225,6 +230,7 @@ pub async fn which_scoped(
     targets.retain(|(name, _)| scope(name));
 
     let user = cfg.deploy_user.as_str();
+    let mut skips = Skips::default();
 
     for filter in exact_filters(service) {
         let futs: Vec<_> = targets
@@ -242,9 +248,14 @@ pub async fn which_scoped(
         let mut seen_keys: Vec<String> = Vec::new();
         let mut matches: Vec<ServiceMatch> = Vec::new();
         for (node_name, entry, rows) in join_all(futs).await {
-            // An infrastructure failure propagates, so the operator sees
-            // "node unreachable" instead of a silent "service not found".
-            for row in &rows? {
+            let rows = match rows {
+                Ok(rows) => rows,
+                Err(e) => {
+                    skips.absorb(node_name, e)?;
+                    continue;
+                }
+            };
+            for row in &rows {
                 let key = dedup_key(row, node_name);
                 if seen_keys.contains(&key) {
                     continue;
@@ -258,30 +269,31 @@ pub async fn which_scoped(
                 ));
             }
         }
+        targets.retain(|(name, _)| !skips.has(name));
 
         if !matches.is_empty() {
-            return Ok(WhichResult {
-                query: service.to_string(),
-                matches,
-            });
+            return skips.finish(service, matches);
         }
     }
 
     // No container carries the name. A project defined on disk but never
     // started has none, yet the helper knows it: ask it, exactly by name.
     let defined = defined_projects(runner, &targets, user, service).await?;
-    if !defined.is_empty() {
-        return Ok(WhichResult {
-            query: service.to_string(),
-            matches: defined,
-        });
+    let mut defined_matches = Vec::new();
+    for (node_name, outcome) in defined {
+        match outcome {
+            Ok(Some(m)) => defined_matches.push(m),
+            Ok(None) => {}
+            Err(e) => skips.absorb(node_name, e)?,
+        }
+    }
+    targets.retain(|(name, _)| !skips.has(name));
+    if !defined_matches.is_empty() {
+        return skips.finish(service, defined_matches);
     }
 
     if mode == NameMatch::Exact {
-        return Ok(WhichResult {
-            query: service.to_string(),
-            matches: Vec::new(),
-        });
+        return skips.finish(service, Vec::new());
     }
 
     // Fuzzy fallback: every container, substring match on image or name.
@@ -300,7 +312,14 @@ pub async fn which_scoped(
     let mut seen_keys: Vec<String> = Vec::new();
     let mut matches: Vec<ServiceMatch> = Vec::new();
     for (node_name, entry, rows) in join_all(futs).await {
-        for row in &rows? {
+        let rows = match rows {
+            Ok(rows) => rows,
+            Err(e) => {
+                skips.absorb(node_name, e)?;
+                continue;
+            }
+        };
+        for row in &rows {
             if !row.image.to_lowercase().contains(&q) && !row.name.to_lowercase().contains(&q) {
                 continue;
             }
@@ -318,10 +337,54 @@ pub async fn which_scoped(
         }
     }
 
-    Ok(WhichResult {
-        query: service.to_string(),
-        matches,
-    })
+    skips.finish(service, matches)
+}
+
+/// The unreachable nodes a [`which_scoped`] search stepped over, and the
+/// first transport error, which is the search's error when nothing was found.
+/// Only [`HlError::Unreachable`] is absorbed; every other error propagates, so
+/// a helper failure is never read as "no such service".
+#[derive(Default)]
+struct Skips {
+    skipped: Vec<SkippedNode>,
+    first: Option<HlError>,
+}
+
+impl Skips {
+    /// Record `e` as `node`'s outcome: skipped when it is `Unreachable`,
+    /// returned otherwise.
+    fn absorb(&mut self, node: &str, e: HlError) -> Result<()> {
+        if !matches!(e, HlError::Unreachable { .. }) {
+            return Err(e);
+        }
+        if !self.has(node) {
+            self.skipped.push(SkippedNode {
+                node: node.to_string(),
+                error: error_chain(&e),
+            });
+        }
+        self.first.get_or_insert(e);
+        Ok(())
+    }
+
+    fn has(&self, node: &str) -> bool {
+        self.skipped.iter().any(|s| s.node == node)
+    }
+
+    /// The search's result. A search that found nothing while a node could not
+    /// be asked fails with that node's error (a named node, or every node,
+    /// being down is an error, never "not found"); otherwise the matches carry
+    /// the skipped nodes.
+    fn finish(self, service: &str, matches: Vec<ServiceMatch>) -> Result<WhichResult> {
+        match self.first {
+            Some(e) if matches.is_empty() => Err(e),
+            _ => Ok(WhichResult {
+                query: service.to_string(),
+                matches,
+                skipped: self.skipped,
+            }),
+        }
+    }
 }
 
 /// The `state` of a [`ServiceMatch`] for a project the helper knows from its
@@ -332,14 +395,14 @@ pub const STATE_ABSENT: &str = "absent";
 /// (`compose.locate`), as one container-less match each. Exact name only: a
 /// name outside the project grammar matches nothing, and a node whose helper
 /// answers `not_found` (or has no docker) does not define it. Any other
-/// failure is returned as it is, so an unreachable node is not read as "no
-/// such project".
-async fn defined_projects(
+/// failure is returned with its node, so an unreachable node is not read as
+/// "no such project".
+async fn defined_projects<'a>(
     runner: &dyn SshRunner,
-    targets: &[(&str, &crate::inventory::NodeEntry)],
+    targets: &[(&'a str, &crate::inventory::NodeEntry)],
     user: &str,
     service: &str,
-) -> Result<Vec<ServiceMatch>> {
+) -> Result<Vec<(&'a str, Result<Option<ServiceMatch>>)>> {
     let Ok(project) = ProjectName::parse(service) else {
         return Ok(Vec::new());
     };
@@ -350,46 +413,47 @@ async fn defined_projects(
         };
         let project_name = project.as_str().to_string();
         async move {
-            let located = match client.call::<ComposeLocate>(&params).await {
-                Ok(l) => l,
-                Err(HlError::NotFound { .. }) => return Ok(None),
-                Err(HlError::Helper { error, .. }) if error.kind == ErrorKind::Unavailable => {
-                    return Ok(None);
-                }
-                Err(e) => return Err(e),
-            };
-            let policy = client.policy().await?;
-            let mut paths = Vec::with_capacity(located.files.len());
-            for f in &located.files {
-                let rel = RelPath::parse(&format!("{}/{}", located.dir.rel, f)).map_err(|e| {
-                    HlError::InvalidInput {
-                        message: e.to_string(),
+            let outcome: Result<Option<ServiceMatch>> = async {
+                let located = match client.call::<ComposeLocate>(&params).await {
+                    Ok(l) => l,
+                    Err(HlError::NotFound { .. }) => return Ok(None),
+                    Err(HlError::Helper { error, .. }) if error.kind == ErrorKind::Unavailable => {
+                        return Ok(None);
                     }
-                })?;
-                let r = PathRef {
-                    root: located.dir.root.clone(),
-                    rel,
+                    Err(e) => return Err(e),
                 };
-                paths.push(policy.abs_path(&r).unwrap_or_else(|| r.to_string()));
+                let policy = client.policy().await?;
+                let mut paths = Vec::with_capacity(located.files.len());
+                for f in &located.files {
+                    let rel =
+                        RelPath::parse(&format!("{}/{}", located.dir.rel, f)).map_err(|e| {
+                            HlError::InvalidInput {
+                                message: e.to_string(),
+                            }
+                        })?;
+                    let r = PathRef {
+                        root: located.dir.root.clone(),
+                        rel,
+                    };
+                    paths.push(policy.abs_path(&r).unwrap_or_else(|| r.to_string()));
+                }
+                Ok(Some(ServiceMatch {
+                    project: project_name.clone(),
+                    service: project_name,
+                    node: (*name).to_string(),
+                    container: String::new(),
+                    state: STATE_ABSENT.to_string(),
+                    status: String::new(),
+                    image: String::new(),
+                    compose_path: paths.join(","),
+                    ports: Vec::new(),
+                }))
             }
-            Ok(Some(ServiceMatch {
-                project: project_name.clone(),
-                service: project_name,
-                node: (*name).to_string(),
-                container: String::new(),
-                state: STATE_ABSENT.to_string(),
-                status: String::new(),
-                image: String::new(),
-                compose_path: paths.join(","),
-                ports: Vec::new(),
-            }))
+            .await;
+            (*name, outcome)
         }
     });
-    let mut out = Vec::new();
-    for r in join_all(futs).await {
-        out.extend(r?);
-    }
-    Ok(out)
+    Ok(join_all(futs).await)
 }
 
 /// Every container of compose project `project` on `node`, stopped ones
@@ -1148,9 +1212,10 @@ nodes:
         assert!(result.matches.is_empty());
     }
 
-    /// An unreachable node is an error, never "no such project".
+    /// A non-transport `compose.locate` failure is an error, never "no such
+    /// project", and is not skipped.
     #[tokio::test]
-    async fn which_does_not_read_an_unreachable_locate_as_no_project() {
+    async fn which_does_not_read_a_failed_locate_as_no_project() {
         // No helper behind either host: `helper_unavailable` on docker.ps
         // already propagates; make docker.ps succeed and locate fail.
         let a = empty();
@@ -1159,7 +1224,7 @@ nodes:
         let err = which(&runner, &test_inv(), &test_cfg(), "traefik", None)
             .await
             .unwrap_err();
-        assert!(!matches!(err, HlError::NotFound { .. }), "{err:?}");
+        assert!(matches!(err, HlError::Helper { .. }), "{err:?}");
     }
 
     /// A name that only a substring matches: found fuzzily, never exactly,
@@ -1506,10 +1571,10 @@ nodes:
         assert_eq!(m.project, m.service);
     }
 
-    /// A node that cannot be reached fails `which`, even when another node
-    /// matched: a silent "not there" would be a wrong answer.
+    /// A node that cannot be reached is skipped and reported; the other
+    /// nodes' matches are returned.
     #[tokio::test]
-    async fn which_propagates_an_unreachable_node() {
+    async fn which_skips_an_unreachable_node_and_reports_it() {
         let a = ps_helper(|f| {
             if is_project(f, "traefik") {
                 traefik_rows("traefik/")
@@ -1523,10 +1588,107 @@ nodes:
             "simulated ssh cause",
         );
 
-        match which(&runner, &test_inv(), &test_cfg(), "traefik", None).await {
+        let found = which(&runner, &test_inv(), &test_cfg(), "traefik", None)
+            .await
+            .expect("one node is up");
+        assert!(!found.matches.is_empty());
+        assert!(found.matches.iter().all(|m| m.node == "nodeA"));
+        assert_eq!(found.skipped.len(), 1, "{:?}", found.skipped);
+        assert_eq!(found.skipped[0].node, "nodeB");
+        assert!(
+            found.skipped[0].error.contains("simulated"),
+            "{}",
+            found.skipped[0].error
+        );
+    }
+
+    /// Nothing matched while a node was skipped: the service may be on that
+    /// node, so the call fails `unreachable` rather than reporting not found.
+    #[tokio::test]
+    async fn which_with_no_match_and_a_skipped_node_is_unreachable() {
+        let runner = Nodes::new()
+            .up("nodea.host", empty())
+            .down("nodeb.host", "refused", "cause");
+        for mode in [NameMatch::Exact, NameMatch::Fuzzy] {
+            let r = which_with(&runner, &test_inv(), &test_cfg(), "traefik", None, mode).await;
+            match r {
+                Err(HlError::Unreachable { node, .. }) => {
+                    assert!(node.contains("nodeb"), "{node}")
+                }
+                other => panic!("expected HlError::Unreachable; got: {other:?}"),
+            }
+        }
+    }
+
+    /// A named node that is down is the call's error.
+    #[tokio::test]
+    async fn which_named_unreachable_node_is_unreachable() {
+        let a = ps_helper(|_| vec![]);
+        let runner = Nodes::new()
+            .up("nodea.host", a)
+            .down("nodeb.host", "refused", "cause");
+        match which(&runner, &test_inv(), &test_cfg(), "traefik", Some("nodeB")).await {
             Err(HlError::Unreachable { node, .. }) => assert!(node.contains("nodeb"), "{node}"),
             other => panic!("expected HlError::Unreachable; got: {other:?}"),
         }
+    }
+
+    /// A node that goes down only for the fuzzy pass is skipped there too;
+    /// fuzzy matches on the other node are kept.
+    #[tokio::test]
+    async fn which_skips_an_unreachable_node_in_the_fuzzy_fallback() {
+        let a = ps_helper(|f| match f {
+            PsFilter::All => vec![row(
+                "jellyfin",
+                "jellyfin/jellyfin:10.9.6",
+                "/data/docker/jellyfin/compose.yaml",
+                "jellyfin",
+                "jellyfin",
+                &[],
+            )],
+            _ => vec![],
+        });
+        let runner = Nodes::new()
+            .up("nodea.host", a)
+            .down("nodeb.host", "refused", "cause");
+        let found = which(&runner, &test_inv(), &test_cfg(), "jelly", None)
+            .await
+            .expect("nodeA answers");
+        assert_eq!(found.matches.len(), 1);
+        assert_eq!(found.skipped.len(), 1, "a node is listed once");
+        assert_eq!(found.skipped[0].node, "nodeB");
+    }
+
+    /// `defined_projects` returns an unreachable node's error with its node
+    /// instead of aborting the others.
+    #[tokio::test]
+    async fn defined_projects_reports_an_unreachable_node_per_node() {
+        let inv = test_inv();
+        let cfg = test_cfg();
+        let runner =
+            Nodes::new()
+                .up("nodea.host", defining_helper())
+                .down("nodeb.host", "refused", "cause");
+        let targets: Vec<_> = inv.helper_nodes().collect();
+        let out = defined_projects(&runner, &targets, cfg.deploy_user.as_str(), "traefik")
+            .await
+            .unwrap();
+        assert_eq!(out.len(), 2);
+        assert!(matches!(&out[0].1, Ok(Some(m)) if m.node == "nodeA"));
+        assert_eq!(out[1].0, "nodeB");
+        assert!(matches!(&out[1].1, Err(HlError::Unreachable { .. })));
+    }
+
+    /// Skipping absorbs only `Unreachable`.
+    #[test]
+    fn skips_absorb_only_unreachable() {
+        let mut skips = Skips::default();
+        let e = HlError::Helper {
+            node: "n".into(),
+            error: Box::new(HelperError::new(ErrorKind::Internal, "boom")),
+        };
+        assert!(skips.absorb("nodeA", e).is_err());
+        assert!(skips.skipped.is_empty());
     }
 
     /// A node outside the scope is never contacted: the unreachable nodeB
@@ -1556,6 +1718,7 @@ nodes:
         )
         .await
         .expect("nodeB is never asked");
+        assert!(found.skipped.is_empty(), "{:?}", found.skipped);
         assert!(!found.matches.is_empty());
         assert!(found.matches.iter().all(|m| m.node == "nodeA"));
     }
@@ -1714,11 +1877,11 @@ nodes:
         assert!(named.nodes[0].reachable);
     }
 
-    /// A docker node that is down still fails `which`, as in 0.2.4, with a
-    /// helper-less node in the inventory: the skip covers only nodes marked
-    /// `helper: false`.
+    /// A docker node that is down is reported in `skipped` with a
+    /// helper-less node in the inventory; the helper-less node is neither
+    /// contacted nor listed.
     #[tokio::test]
-    async fn which_with_a_helper_less_node_still_propagates_an_unreachable_docker_node() {
+    async fn which_with_a_helper_less_node_reports_an_unreachable_docker_node() {
         let a = ps_helper(|f| {
             if is_project(f, "authelia") {
                 vec![row(
@@ -1738,10 +1901,12 @@ nodes:
             "connection refused",
             "cause",
         ));
-        match which(&runner, &inv_with_firewall(), &test_cfg(), "authelia", None).await {
-            Err(HlError::Unreachable { node, .. }) => assert!(node.contains("nodeb"), "{node}"),
-            other => panic!("expected HlError::Unreachable for nodeb; got: {other:?}"),
-        }
+        let found = which(&runner, &inv_with_firewall(), &test_cfg(), "authelia", None)
+            .await
+            .expect("nodeA answers");
+        assert_eq!(found.matches.len(), 1);
+        let skipped: Vec<_> = found.skipped.iter().map(|s| s.node.as_str()).collect();
+        assert_eq!(skipped, ["nodeB"]);
     }
 
     /// `status` lists the docker nodes only: a down docker node is reported
@@ -2202,6 +2367,7 @@ nodes:
         let wr = WhichResult {
             query: "svc".to_string(),
             matches: vec![m1, m2],
+            skipped: Vec::new(),
         };
         assert_eq!(wr.matches.len(), 2);
     }

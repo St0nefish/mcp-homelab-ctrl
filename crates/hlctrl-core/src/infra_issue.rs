@@ -369,22 +369,27 @@ pub enum SetupError {
 /// A parsed base URL: `http` or `https`, a host, no credentials, query or
 /// fragment, rendered without a trailing `/`.
 fn parse_base_url(value: &str) -> Result<String, ConfigError> {
-    let fail = |why: &str| ConfigError::Url {
+    check_base_url(value).map_err(|why| ConfigError::Url {
         value: value.to_string(),
-        why: why.to_string(),
-    };
-    let url = reqwest::Url::parse(value).map_err(|e| fail(&e.to_string()))?;
+        why,
+    })
+}
+
+/// The rules of [`parse_base_url`], shared with [`crate::loki`]: the URL
+/// rendered without a trailing `/`, or why it is refused.
+pub(crate) fn check_base_url(value: &str) -> Result<String, String> {
+    let url = reqwest::Url::parse(value).map_err(|e| e.to_string())?;
     if !matches!(url.scheme(), "http" | "https") {
-        return Err(fail("the scheme must be http or https"));
+        return Err("the scheme must be http or https".to_string());
     }
     if url.host_str().is_none() {
-        return Err(fail("no host"));
+        return Err("no host".to_string());
     }
     if !url.username().is_empty() || url.password().is_some() {
-        return Err(fail("credentials belong in the token, not the URL"));
+        return Err("credentials belong in the token, not the URL".to_string());
     }
     if url.query().is_some() || url.fragment().is_some() {
-        return Err(fail("no query or fragment allowed"));
+        return Err("no query or fragment allowed".to_string());
     }
     Ok(url.as_str().trim_end_matches('/').to_string())
 }
