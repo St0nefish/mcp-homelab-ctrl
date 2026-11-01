@@ -31,13 +31,15 @@
 //! | `SSH_KNOWN_HOSTS_FILE` | _(none)_ | `UserKnownHostsFile` path; absent → `~/.ssh/known_hosts` (DESIGN §6.6) |
 //! | `SSH_PORT` | _(none)_ | Global SSH port override; absent → ssh default (22) |
 //! | `HL_CHANGELOG_BRANCH` | `master` | Base branch for direct-push changelog landing |
-//! | `LOKI_URL` | _(none)_ | Loki base URL (`http`/`https`, no credentials, query or fragment); unset or blank → the Loki log source is off ([`crate::loki`]) |
-//! | `LOKI_TOKEN` / `LOKI_TOKEN_FILE` | _(none)_ | Optional bearer token sent to Loki; setting both is a startup error |
+//! | `LOKI_TOKEN` / `LOKI_TOKEN_FILE` | _(none)_ | Optional bearer token sent to Loki; setting both is an error. A token without `loki.url` in `server.yaml` enables nothing |
 //! | `LOKI_TIMEOUT_SECS` | `20` | Whole-request timeout of a Loki query (seconds, at least 1) |
 //! | `LOKI_MAX_RANGE_HOURS` | `168` | Widest `since`..`until` window a Loki query may span (hours, at least 1) |
 //!
-//! `LOKI_URL` and the token are read by [`crate::loki::Loki::from_env`], not
-//! held here, so the token never sits in a `Debug`-printable struct.
+//! Loki is optional. Its URL is not an environment variable: it is `loki.url`
+//! in `server.yaml` ([`crate::loki::LokiSection`]); a `LOKI_URL` that is set
+//! only draws a warning. The token is read by
+//! [`crate::loki::LokiToken::from_env`], not held here, so it never sits in a
+//! `Debug`-printable struct.
 
 use std::path::PathBuf;
 

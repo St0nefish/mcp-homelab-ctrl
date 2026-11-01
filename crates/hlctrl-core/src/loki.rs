@@ -11,12 +11,24 @@
 //!
 //! # Configuration
 //!
-//! [`Loki::from_env`] reads [`URL_VAR`] (unset or blank: [`Setup::Disabled`])
-//! and the optional bearer token [`TOKEN_VAR`] or `<TOKEN_VAR>_FILE` (both
-//! set is a startup error); the request timeout and the widest window come
-//! from [`Config::loki_timeout_secs`] and [`Config::loki_max_range_hours`].
-//! A value that is set but invalid is a startup error, never a silent
-//! default.
+//! Loki is optional: the node helper's `docker.logs` is the log source that
+//! always exists, and without Loki only a request that needs it is refused
+//! ([`crate::logs`]). Loki's base URL is the `loki.url` key of `server.yaml` in the config
+//! repo ([`LokiSection`]); a file without a `loki` section leaves Loki
+//! disabled ([`Setup::Disabled`]). The section holds nothing secret: the
+//! optional bearer token is [`TOKEN_VAR`] or `<TOKEN_VAR>_FILE` in the
+//! environment ([`LokiToken`]; both set is an error), and a token without a
+//! configured URL enables nothing. The request timeout and the widest window
+//! come from [`Config::loki_timeout_secs`] and [`Config::loki_max_range_hours`].
+//! [`Loki::from_settings`] builds the client from the three.
+//!
+//! The MCP server validates the section as part of `server.yaml` and
+//! rebuilds its client on every reload of that file; the CLI reads only the
+//! `loki` key of its config clone's copy ([`LokiSection::load`]).
+//! [`IGNORED_URL_VAR`] in the environment is not a setting:
+//! [`ignored_url_var_warning`] is the warning both print when it is set.
+//!
+//! A value that is set but invalid is an error, never a silent default.
 //!
 //! # Queries are typed, never LogQL from a caller
 //!
@@ -89,8 +101,11 @@ use crate::config::Config;
 use crate::error::{HlError, Result, error_chain};
 use crate::line::strip_line_ending;
 
-/// Loki's base URL (`http://loki:3100`).
-pub const URL_VAR: &str = "LOKI_URL";
+/// The `server.yaml` key of the Loki section ([`LokiSection`]).
+pub const SECTION_KEY: &str = "loki";
+/// An environment variable that is not a setting: Loki's URL is `loki.url`
+/// in `server.yaml`. When it is set, [`ignored_url_var_warning`] says so.
+pub const IGNORED_URL_VAR: &str = "LOKI_URL";
 /// The optional bearer token (or `<VAR>_FILE`).
 pub const TOKEN_VAR: &str = "LOKI_TOKEN";
 /// The query API path, relative to the base URL.
@@ -705,11 +720,11 @@ fn transport_error(e: reqwest::Error) -> HlError {
 // Configuration
 // ---------------------------------------------------------------------------
 
-/// Why the Loki configuration was refused at startup. No variant carries the
-/// URL's text (it could hold credentials) or the token.
+/// Why a Loki setting was refused. No variant carries the URL's text (it
+/// could hold credentials) or the token.
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
-    #[error("{URL_VAR} is not a usable base URL: {why}")]
+    #[error("{SECTION_KEY}.url is not a usable base URL: {why}")]
     Url { why: String },
     #[error("{TOKEN_VAR} is not a valid HTTP header value")]
     Token(#[source] InvalidHeaderValue),
@@ -717,7 +732,7 @@ pub enum ConfigError {
     Client(#[source] reqwest::Error),
 }
 
-/// Why [`Loki::from_env`] failed.
+/// Why [`LokiToken::from_env`] failed.
 #[derive(Debug, thiserror::Error)]
 pub enum SetupError {
     /// [`TOKEN_VAR`] and `<TOKEN_VAR>_FILE` are both set, or the file is
@@ -732,8 +747,238 @@ pub enum SetupError {
 /// The outcome of reading the configuration.
 pub enum Setup {
     Enabled(Loki),
-    /// [`URL_VAR`] is unset or blank.
+    /// No `loki` section (no `loki.url`) is configured.
     Disabled,
+}
+
+/// The `loki` section of `server.yaml`:
+///
+/// ```yaml
+/// loki:
+///   url: http://loki:3100
+/// ```
+///
+/// `url` is required and is Loki's base URL: `http` or `https`, a host, no
+/// credentials (the token is [`TOKEN_VAR`]), no query or fragment; a
+/// trailing `/` is dropped and surrounding whitespace is noise. Any other key
+/// is refused. A refusal never repeats the URL's text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LokiSection {
+    /// The validated base URL, without a trailing `/`.
+    url: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawLokiSection {
+    url: String,
+}
+
+impl<'de> Deserialize<'de> for LokiSection {
+    /// Read through a YAML value first, so that a refusal names the rule and
+    /// the keys, never a value: the parser's own "invalid type" message
+    /// quotes a string it was handed, which for `loki: <url>` is the URL.
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        use serde::de::Error;
+        let value = serde_yaml_ng::Value::deserialize(d)?;
+        if !value.is_mapping() {
+            return Err(D::Error::custom(format!(
+                "{SECTION_KEY} must be a mapping with a `url` key"
+            )));
+        }
+        let raw: RawLokiSection = serde_yaml_ng::from_value(value).map_err(|e| {
+            // A field's name or a type mismatch on `url`; the latter quotes
+            // only non-string values, which are no URL.
+            D::Error::custom(format!("{SECTION_KEY}: {e}"))
+        })?;
+        Self::new(&raw.url).map_err(D::Error::custom)
+    }
+}
+
+/// What [`LokiSection::load`] reads of `server.yaml`: the `loki` key only.
+/// Every other key is the server's to validate (the MCP server refuses the
+/// whole file when any key is unknown or invalid), so a CLI built from a
+/// different revision still reads the one key it needs.
+#[derive(Deserialize, Default)]
+struct LokiOnly {
+    #[serde(default)]
+    loki: Option<LokiSection>,
+}
+
+/// Why [`LokiSection::load`] failed. No variant carries the URL's text.
+#[derive(Debug, thiserror::Error)]
+pub enum SectionError {
+    #[error("cannot read {path}")]
+    Io {
+        path: std::path::PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    /// An anchor or alias, refused as the server refuses it.
+    #[error("{0}")]
+    Anchor(hlctrl_priv::yaml_guard::AnchorAt),
+    /// A repeated map key, refused as the server refuses it.
+    #[error("duplicate map key `{0}`")]
+    DuplicateKey(String),
+    /// Not YAML, or an invalid `loki` section.
+    #[error(transparent)]
+    Yaml(#[from] serde_yaml_ng::Error),
+}
+
+impl LokiSection {
+    /// A section for `url`, validated as the file's value is.
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError::Url`] naming the rule broken, never the URL.
+    pub fn new(url: &str) -> std::result::Result<Self, ConfigError> {
+        // A configured value: surrounding whitespace is noise.
+        let url = url.trim();
+        if url.is_empty() {
+            return Err(ConfigError::Url {
+                why: format!("it is empty; remove the {SECTION_KEY} section to disable Loki"),
+            });
+        }
+        let url =
+            crate::infra_issue::check_base_url(url).map_err(|why| ConfigError::Url { why })?;
+        Ok(Self { url })
+    }
+
+    /// The base URL, without a trailing `/`.
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    /// `host:port` of the URL (the port when it is explicit), for a log
+    /// line. The URL holds no credentials, so this is safe to log.
+    pub fn host_port(&self) -> String {
+        match reqwest::Url::parse(&self.url) {
+            Ok(u) => match (u.host_str(), u.port()) {
+                (Some(h), Some(p)) => format!("{h}:{p}"),
+                (Some(h), None) => h.to_string(),
+                (None, _) => String::new(),
+            },
+            Err(_) => String::new(),
+        }
+    }
+
+    /// The `loki` section of the `server.yaml` text `text`, ignoring every
+    /// other key; `None` when there is none (an empty file included).
+    /// Anchors, aliases and repeated keys are refused, as the server refuses
+    /// them, so both read the same `loki` from the same text.
+    ///
+    /// # Errors
+    ///
+    /// [`SectionError`] for text that is not YAML, an anchor, alias or
+    /// repeated key, or an invalid `loki` section.
+    pub fn from_server_yaml(text: &str) -> std::result::Result<Option<Self>, SectionError> {
+        if let Some(at) = hlctrl_priv::yaml_guard::find_anchor_or_alias(text) {
+            return Err(SectionError::Anchor(at));
+        }
+        hlctrl_priv::yaml_guard::check_duplicate_keys(text).map_err(|e| match e {
+            hlctrl_priv::yaml_guard::KeyCheckError::Parse(e) => SectionError::Yaml(e),
+            hlctrl_priv::yaml_guard::KeyCheckError::Duplicate { key } => {
+                SectionError::DuplicateKey(key)
+            }
+        })?;
+        let only: Option<LokiOnly> = serde_yaml_ng::from_str(text)?;
+        Ok(only.unwrap_or_default().loki)
+    }
+
+    /// The `loki` section of the `server.yaml` at `path` (the CLI's config
+    /// clone, [`Config::server_config_path`]): `None` when the file is
+    /// absent or has no `loki` section. Only that key is read
+    /// ([`Self::from_server_yaml`]); the MCP server, which loads the whole
+    /// file, is the validator of the rest.
+    ///
+    /// # Errors
+    ///
+    /// [`SectionError::Io`] for a file that exists but cannot be read; as
+    /// [`Self::from_server_yaml`] otherwise.
+    pub fn load(path: &std::path::Path) -> std::result::Result<Option<Self>, SectionError> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => Self::from_server_yaml(&text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(source) => Err(SectionError::Io {
+                path: path.to_path_buf(),
+                source,
+            }),
+        }
+    }
+}
+
+/// The optional bearer token sent to Loki: `Authorization: Bearer <token>`,
+/// marked sensitive. Its `Debug` never shows it.
+#[derive(Clone)]
+pub struct LokiToken(HeaderValue);
+
+impl fmt::Debug for LokiToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("LokiToken(<redacted>)")
+    }
+}
+
+impl LokiToken {
+    /// `token` as a header value; blank is none. The token arrives trimmed
+    /// from `secret_from_lookup`; surrounding whitespace is noise.
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError::Token`] for a value no header can carry.
+    pub fn new(token: &str) -> std::result::Result<Option<Self>, ConfigError> {
+        let t = token.trim();
+        if t.is_empty() {
+            return Ok(None);
+        }
+        let mut v = HeaderValue::from_str(&format!("Bearer {t}")).map_err(ConfigError::Token)?;
+        v.set_sensitive(true);
+        Ok(Some(Self(v)))
+    }
+
+    /// Read [`TOKEN_VAR`] or `<TOKEN_VAR>_FILE` from the environment;
+    /// neither set (or blank) is none.
+    ///
+    /// # Errors
+    ///
+    /// [`SetupError::Token`] for an unusable token source,
+    /// [`SetupError::Config`] for a value no header can carry.
+    pub fn from_env() -> std::result::Result<Option<Self>, SetupError> {
+        Self::from_lookup(
+            |v| std::env::var(v).ok(),
+            oauth_resource_server::env::read_secret_file,
+        )
+    }
+
+    /// [`Self::from_env`] with the variable lookup and the file reader
+    /// injected.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::from_env`].
+    pub fn from_lookup(
+        lookup: impl Fn(&str) -> Option<String>,
+        read_file: impl Fn(&str) -> std::io::Result<String>,
+    ) -> std::result::Result<Option<Self>, SetupError> {
+        match oauth_resource_server::env::secret_from_lookup(TOKEN_VAR, &lookup, read_file)? {
+            Some(t) => Ok(Self::new(&t)?),
+            None => Ok(None),
+        }
+    }
+}
+
+/// The warning for [`IGNORED_URL_VAR`] set (and not blank) in the
+/// environment `lookup` reads: it is not a setting, `loki.url` in
+/// `server.yaml` is. `None` when it is unset or blank.
+pub fn ignored_url_var_warning(lookup: impl Fn(&str) -> Option<String>) -> Option<String> {
+    lookup(IGNORED_URL_VAR)
+        .filter(|v| !v.trim().is_empty())
+        .map(|_| {
+            format!(
+                "{IGNORED_URL_VAR} is set but is not a setting and is ignored: Loki's URL is \
+                 `{SECTION_KEY}.url` in {} in the config repo; unset {IGNORED_URL_VAR}",
+                crate::config::SERVER_CONFIG_FILE
+            )
+        })
 }
 
 /// A Loki client: one base URL, an optional bearer token, no redirects (the
@@ -757,68 +1002,58 @@ impl fmt::Debug for Loki {
 }
 
 impl Loki {
-    /// Read [`URL_VAR`] and [`TOKEN_VAR`] (or `<TOKEN_VAR>_FILE`) from the
-    /// environment, with `cfg`'s timeout.
+    /// Build from the settings: `section` (the `loki` section of
+    /// `server.yaml`; `None` disables Loki, a token alone enables nothing),
+    /// the environment's `token`, and `cfg`'s timeout.
     ///
     /// # Errors
     ///
-    /// [`SetupError::Token`] for an unusable token source,
-    /// [`SetupError::Config`] for a set but invalid value.
-    pub fn from_env(cfg: &Config) -> std::result::Result<Setup, SetupError> {
-        Self::from_lookup(
-            cfg,
-            |v| std::env::var(v).ok(),
-            oauth_resource_server::env::read_secret_file,
-        )
-    }
-
-    /// [`Self::from_env`] with the variable lookup and the file reader
-    /// injected.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::from_env`].
-    pub fn from_lookup(
+    /// [`ConfigError::Client`] when the HTTP client cannot be built.
+    pub fn from_settings(
         cfg: &Config,
-        lookup: impl Fn(&str) -> Option<String>,
-        read_file: impl Fn(&str) -> std::io::Result<String>,
-    ) -> std::result::Result<Setup, SetupError> {
-        let token = oauth_resource_server::env::secret_from_lookup(TOKEN_VAR, &lookup, read_file)?;
-        Ok(Self::from_parts(
-            lookup(URL_VAR),
+        section: Option<&LokiSection>,
+        token: Option<&LokiToken>,
+    ) -> std::result::Result<Setup, ConfigError> {
+        let Some(section) = section else {
+            return Ok(Setup::Disabled);
+        };
+        Ok(Setup::Enabled(Self::build(
+            section,
             token,
             Duration::from_secs(u64::from(cfg.loki_timeout_secs)),
-        )?)
+        )?))
     }
 
-    /// Build from the configured values. `url` unset or blank: disabled (a
-    /// token alone enables nothing). `url` is a configured value, so
-    /// surrounding whitespace is noise; `token` arrives trimmed from
-    /// `secret_from_lookup`, and blank means none.
+    /// Build from raw values, for tests: validated as [`LokiSection::new`]
+    /// and [`LokiToken::new`] validate them, with an explicit timeout. `url`
+    /// unset or blank: disabled (a token alone enables nothing).
     ///
     /// # Errors
     ///
     /// [`ConfigError`] for a set but invalid value.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn from_parts(
         url: Option<String>,
         token: Option<String>,
         timeout: Duration,
     ) -> std::result::Result<Setup, ConfigError> {
-        let Some(url) = url.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else {
+        let Some(url) = url.filter(|s| !s.trim().is_empty()) else {
             return Ok(Setup::Disabled);
         };
-        let base =
-            crate::infra_issue::check_base_url(&url).map_err(|why| ConfigError::Url { why })?;
-        let auth = token
-            .map(|t| t.trim().to_string())
-            .filter(|t| !t.is_empty())
-            .map(|t| {
-                let mut v =
-                    HeaderValue::from_str(&format!("Bearer {t}")).map_err(ConfigError::Token)?;
-                v.set_sensitive(true);
-                Ok(v)
-            })
-            .transpose()?;
+        let section = LokiSection::new(&url)?;
+        let token = token.as_deref().map(LokiToken::new).transpose()?.flatten();
+        Ok(Setup::Enabled(Self::build(
+            &section,
+            token.as_ref(),
+            timeout,
+        )?))
+    }
+
+    fn build(
+        section: &LokiSection,
+        token: Option<&LokiToken>,
+        timeout: Duration,
+    ) -> std::result::Result<Self, ConfigError> {
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(timeout)
@@ -826,12 +1061,12 @@ impl Loki {
             .user_agent(concat!("hlctrl/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(ConfigError::Client)?;
-        Ok(Setup::Enabled(Self {
+        Ok(Self {
             http,
-            endpoint: format!("{base}{QUERY_RANGE_PATH}"),
-            auth,
+            endpoint: format!("{}{QUERY_RANGE_PATH}", section.url()),
+            auth: token.map(|t| t.0.clone()),
             max_response_bytes: MAX_RESPONSE_BYTES,
-        }))
+        })
     }
 
     /// This client with a smaller body cap, for the tests of an oversize
@@ -1736,13 +1971,12 @@ mod tests {
 
     // ── Configuration ────────────────────────────────────────────────────────
 
-    fn setup(vars: &[(&str, &str)]) -> std::result::Result<Setup, SetupError> {
+    fn token(vars: &[(&str, &str)]) -> std::result::Result<Option<LokiToken>, SetupError> {
         let vars: HashMap<String, String> = vars
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
-        Loki::from_lookup(
-            &cfg(),
+        LokiToken::from_lookup(
             |k| vars.get(k).cloned(),
             |path| match path {
                 "/run/secrets/loki" => Ok("file-token\n".to_string()),
@@ -1751,7 +1985,11 @@ mod tests {
         )
     }
 
-    fn enabled(r: std::result::Result<Setup, SetupError>) -> Loki {
+    fn section(url: &str) -> LokiSection {
+        LokiSection::new(url).expect("valid")
+    }
+
+    fn enabled(r: std::result::Result<Setup, ConfigError>) -> Loki {
         match r {
             Ok(Setup::Enabled(l)) => l,
             Ok(Setup::Disabled) => panic!("disabled"),
@@ -1759,68 +1997,193 @@ mod tests {
         }
     }
 
+    /// The section is the URL, the environment the token; no section is
+    /// disabled whatever the token says.
     #[test]
-    fn configuration() {
-        assert!(matches!(setup(&[]), Ok(Setup::Disabled)));
-        assert!(matches!(setup(&[(URL_VAR, "  ")]), Ok(Setup::Disabled)));
-        assert!(matches!(setup(&[(TOKEN_VAR, "t")]), Ok(Setup::Disabled)));
+    fn settings_build_the_client() {
+        let t = token(&[(TOKEN_VAR, "s3cret")]).unwrap();
+        assert!(matches!(
+            Loki::from_settings(&cfg(), None, t.as_ref()),
+            Ok(Setup::Disabled)
+        ));
+        assert!(matches!(
+            Loki::from_settings(&cfg(), None, None),
+            Ok(Setup::Disabled)
+        ));
 
-        let l = enabled(setup(&[(URL_VAR, "http://loki:3100/")]));
+        let l = enabled(Loki::from_settings(
+            &cfg(),
+            Some(&section("http://loki:3100/")),
+            None,
+        ));
         assert_eq!(l.endpoint, "http://loki:3100/loki/api/v1/query_range");
         assert!(l.auth.is_none());
-        let l = enabled(setup(&[(URL_VAR, "https://logs.example/loki-proxy")]));
+        let l = enabled(Loki::from_settings(
+            &cfg(),
+            Some(&section("https://logs.example/loki-proxy")),
+            None,
+        ));
         assert_eq!(
             l.endpoint,
             "https://logs.example/loki-proxy/loki/api/v1/query_range"
         );
 
-        let l = enabled(setup(&[
-            (URL_VAR, "http://loki:3100"),
-            (TOKEN_VAR, "s3cret"),
-        ]));
+        let l = enabled(Loki::from_settings(
+            &cfg(),
+            Some(&section("http://loki:3100")),
+            t.as_ref(),
+        ));
         let auth = l.auth.as_ref().unwrap();
         assert_eq!(auth.to_str().unwrap(), "Bearer s3cret");
         assert!(auth.is_sensitive());
         assert!(!format!("{l:?}").contains("s3cret"));
+        assert!(!format!("{t:?}").contains("s3cret"));
+    }
 
-        let l = enabled(setup(&[
-            (URL_VAR, "http://loki:3100"),
-            ("LOKI_TOKEN_FILE", "/run/secrets/loki"),
-        ]));
-        assert_eq!(l.auth.unwrap().to_str().unwrap(), "Bearer file-token");
-
+    #[test]
+    fn token_sources() {
+        assert!(token(&[]).unwrap().is_none());
+        assert!(token(&[(TOKEN_VAR, "  ")]).unwrap().is_none());
+        let t = token(&[("LOKI_TOKEN_FILE", "/run/secrets/loki")])
+            .unwrap()
+            .unwrap();
+        assert_eq!(t.0.to_str().unwrap(), "Bearer file-token");
         assert!(matches!(
-            setup(&[
-                (URL_VAR, "http://loki:3100"),
-                (TOKEN_VAR, "a"),
-                ("LOKI_TOKEN_FILE", "/run/secrets/loki"),
-            ]),
+            token(&[(TOKEN_VAR, "a"), ("LOKI_TOKEN_FILE", "/run/secrets/loki")]),
             Err(SetupError::Token(_))
         ));
         assert!(matches!(
-            setup(&[(URL_VAR, "http://loki:3100"), ("LOKI_TOKEN_FILE", "/nope")]),
+            token(&[("LOKI_TOKEN_FILE", "/nope")]),
             Err(SetupError::Token(_))
         ));
+        assert!(matches!(
+            token(&[(TOKEN_VAR, "a\u{1}b")]),
+            Err(SetupError::Config(ConfigError::Token(_)))
+        ));
+    }
+
+    #[test]
+    fn section_url_rules() {
+        assert_eq!(section("http://loki:3100/").url(), "http://loki:3100");
+        assert_eq!(section(" http://loki:3100 ").url(), "http://loki:3100");
+        assert_eq!(section("http://loki:3100").host_port(), "loki:3100");
+        assert_eq!(
+            section("https://logs.example/x").host_port(),
+            "logs.example"
+        );
         for bad in [
+            "",
+            "  ",
             "loki:3100",
             "ftp://loki",
             "http://user:pw@loki:3100",
             "http://loki:3100/?org=1",
+            "http://loki:3100/#f",
             "not a url",
         ] {
-            let r = setup(&[(URL_VAR, bad)]);
-            match r {
-                Err(SetupError::Config(e @ ConfigError::Url { .. })) => {
-                    assert!(!e.to_string().contains("pw"), "{e}");
+            match LokiSection::new(bad) {
+                Err(e @ ConfigError::Url { .. }) => {
+                    let m = e.to_string();
+                    assert!(m.starts_with("loki.url "), "{m}");
+                    assert!(!m.contains("pw") && !m.contains("org=1"), "{m}");
                 }
                 Err(e) => panic!("{bad}: {e}"),
                 Ok(_) => panic!("{bad}: accepted"),
             }
         }
+    }
+
+    #[test]
+    fn section_from_server_yaml() {
+        let read = LokiSection::from_server_yaml;
+        assert_eq!(
+            read("loki:\n  url: http://loki:3100/\n").unwrap(),
+            Some(section("http://loki:3100"))
+        );
+        // Absent, empty, comment-only: disabled.
+        assert_eq!(read("").unwrap(), None);
+        assert_eq!(read("# nothing\n").unwrap(), None);
+        assert_eq!(read("default:\n  require_reason: true\n").unwrap(), None);
+        // Every other key is the server's to validate, the CLI ignores it.
+        assert_eq!(
+            read(
+                "default:\n  require_reason: true\nsomething_new: [1, 2]\n\
+                 loki:\n  url: http://loki:3100\n"
+            )
+            .unwrap(),
+            Some(section("http://loki:3100"))
+        );
+        // The section itself is strict.
+        for bad in [
+            "loki: {}\n",
+            "loki:\n  url: http://loki:3100\n  token: x\n",
+            "loki:\n  url: http://u:pw@loki:3100\n",
+            "loki:\n  url: gopher://loki\n",
+            "loki: http://u:pw@loki:3100\n",
+            "loki:\n  url: [http://u:pw@loki:3100]\n",
+            "loki:\n  url: ''\n",
+        ] {
+            let e = read(bad).expect_err(bad);
+            assert!(matches!(e, SectionError::Yaml(_)), "{bad}: {e:?}");
+            assert!(!e.to_string().contains("pw"), "{e}");
+        }
+    }
+
+    /// A repeated `loki:` key is refused as a duplicate, exactly as the
+    /// server's `PolicyConfig::from_yaml` refuses it.
+    #[test]
+    fn section_refuses_a_duplicate_loki_key() {
+        let e = LokiSection::from_server_yaml(
+            "loki:\n  url: http://a:3100\nloki:\n  url: http://b:3100\n",
+        )
+        .expect_err("duplicate");
+        // An identical repeated key is refused by the YAML parser itself, a key
+        // repeated across scalar types by the duplicate-key pre-pass; either
+        // way the file is refused, as the server refuses it.
+        assert!(
+            matches!(e, SectionError::DuplicateKey(_) | SectionError::Yaml(_)),
+            "{e:?}"
+        );
+    }
+
+    /// An anchor or alias anywhere in the file is refused as the server
+    /// refuses it, before any other check.
+    #[test]
+    fn section_refuses_an_anchor_or_alias() {
+        for text in [
+            "loki: &a\n  url: http://loki:3100\n",
+            "base: &b {url: http://loki:3100}\nloki: *b\n",
+        ] {
+            let e = LokiSection::from_server_yaml(text).expect_err(text);
+            assert!(matches!(e, SectionError::Anchor(_)), "{text}: {e:?}");
+        }
+    }
+
+    #[test]
+    fn section_load_reads_the_file_or_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("server.yaml");
+        assert_eq!(LokiSection::load(&path).unwrap(), None, "absent");
+        std::fs::write(&path, "loki:\n  url: http://loki:3100\nother: 1\n").unwrap();
+        assert_eq!(
+            LokiSection::load(&path).unwrap(),
+            Some(section("http://loki:3100"))
+        );
         assert!(matches!(
-            setup(&[(URL_VAR, "http://loki:3100"), (TOKEN_VAR, "a\u{1}b")]),
-            Err(SetupError::Config(ConfigError::Token(_)))
+            LokiSection::load(dir.path()),
+            Err(SectionError::Io { .. })
         ));
+    }
+
+    #[test]
+    fn the_url_variable_draws_a_warning_only_when_set() {
+        assert!(ignored_url_var_warning(|_| None).is_none());
+        assert!(ignored_url_var_warning(|_| Some(" ".into())).is_none());
+        let w = ignored_url_var_warning(|v| (v == IGNORED_URL_VAR).then(|| "http://x".into()))
+            .expect("warned");
+        assert!(w.contains("LOKI_URL") && w.contains("loki.url"), "{w}");
+        assert!(w.contains("server.yaml"), "{w}");
+        assert!(!w.contains("http://x"), "{w}");
     }
 
     // ── Queries against the fake ─────────────────────────────────────────────

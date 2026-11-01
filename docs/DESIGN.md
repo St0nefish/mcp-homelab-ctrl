@@ -324,13 +324,31 @@ What the container holds (the standing credentials of §6.5):
   those of `HOMELAB_MCP_INFRA_ISSUE_BACKLINK_REPOS` (TOOLS.md §Configuration;
   the CLI's `infra-issue-file` / `infra-issue-search` read the same variables),
   and, when `homelab_logs` reads Loki, an optional **Loki bearer token**
-  (`LOKI_TOKEN`) for the instance at `LOKI_URL` (TOOLS.md §Configuration, Loki;
-  `hlctrl logs` reads the same variables). The controller calls Loki directly
-  over HTTP, read-only, not through the node helper;
+  (`LOKI_TOKEN`) for the instance at `loki.url` in `server.yaml` (TOOLS.md
+  §Configuration, Loki; `hlctrl logs` reads the same token and the `loki` key
+  of its config clone's `server.yaml`; on `--source auto` a setting it cannot
+  load is a stderr warning and Loki disabled, on `--source loki` an error).
+  Loki is optional: without it
+  `homelab_logs` reads `docker.logs`, and only a request that needs Loki is
+  `loki_unavailable`. The controller calls Loki directly over HTTP
+  (typically an internal URL such as `http://loki:3100`), read-only, not
+  through the node helper;
 - **policy:** the per-op `require_reason` table has built-in defaults
   (`crates/hlctrl-mcp/src/policy.rs`) but is operator-configurable via
   `server.yaml` in the config clone, with global and per-project
-  overrides, validated and swapped at run time on a push (below); every write tool, including `homelab_compose` and
+  overrides, validated and swapped at run time on a push (below); the same file
+  holds the optional, non-secret `loki` section (Loki's URL), validated with
+  it and followed on every reload: the server builds its Loki client from
+  the section of each policy before putting it in force, refuses a reloaded
+  file whose client cannot be built as an invalid one, and runs reloads one
+  at a time under one lock, storing the policy and then the client (a
+  `homelab_logs` call racing a reload sees the old pair or the new section,
+  with at most one call straddling the two stores); a reload that fails keeps
+  both. A client that cannot be built at startup leaves Loki disabled
+  (logged; every other tool works) until a reload of a changed file or a
+  restart. `loki` is a `server.yaml` key: an `hlctrl-mcp` that does not
+  define it refuses the file, an `hlctrl` that does not reads no Loki
+  setting; every write tool, including `homelab_compose` and
   `homelab_changelog_add`, resolves its gate through this policy engine.
   Approval (whether a write prompts the human before it runs) is a separate,
   client-enforced mechanism and is not part of this policy file (§6.2).
@@ -372,8 +390,10 @@ The changed paths of a config push are routed to nodes only: `nodes/<host>/**` i
 inventory); every other path asks for nothing. After every successful pull,
 whatever changed, the server checks two things of its own: the sha256 of
 `server.yaml` against that of the last successful load (when it
-differs the file is parsed and validated, then the live policy swapped; an
-invalid file keeps the previous policy and is reported as a failed
+differs the file is parsed and validated, then the live policy swapped,
+with the Loki client its `loki` section names (built first; a reloaded file whose
+client cannot be built is invalid); an
+invalid file keeps the previous policy and Loki client and is reported as a failed
 `server_config` step, again after every later push until it is fixed), and
 that the inventory still loads (it is read from disk per use, so there is
 nothing to swap; a failure is a failed `inventory` step). If the diff of the
@@ -558,8 +578,10 @@ Gated only by base server auth (§6.1). No approval prompt.
   `docker.logs`, or Loki for history, `until`, `grep`, `level`, `stream` and a
   day-unit `since`), or a node's host journal (Loki only: `node`, optionally
   `unit`). `source` (`auto`, `docker`, `loki`) picks the source, and a Loki
-  failure is never replaced by `docker.logs`. The controller queries Loki
-  directly over HTTP, read-only; no helper op is involved.
+  failure is never replaced by `docker.logs`. Loki is optional: `docker.logs`
+  is the log path that always exists, and without Loki only a request that
+  needs it is `loki_unavailable`. The controller queries Loki directly over
+  HTTP, read-only; no helper op is involved.
 - `homelab_inspect` — a fixed subset of one container's `docker inspect`
   (state, health, env, mounts, networks, restart policy). Env values a
   project `secrets/*.env` (files directly in that directory) assigns are
@@ -1237,7 +1259,8 @@ The MCP server and the CLI are backed by two git repos, neither used directly:
 - **`homelab-ctrl-config`** (the **config repo**) — everything that defines what
   the server and the nodes do. Only the human admin writes it; the server, the
   CLI and the nodes hold read-only clones. At its root:
-  - **`server.yaml`** — the server's policy (TOOLS.md §Configuration).
+  - **`server.yaml`** — the server's policy and its optional `loki` section
+    (TOOLS.md §Configuration).
   - **`nodes/<host>/policy.yaml`** — each node helper's policy, delivered to the
     node by `policy.sync` (§3.1).
   - **`inventory/nodes.yaml`** — read by `hlctrl-core` (`Config::inventory_path`).
