@@ -30,22 +30,26 @@
 //! Whether the namespace is a container's decides nothing: it is a label.
 //!
 //! The helper reports each such mount's propagation (mountinfo's optional
-//! fields) and the `shared:N` peer groups of the host's own mounts of the
-//! dataset. A mount that is private (Docker's default `rprivate` bind) or in
-//! a peer group none of the host's mounts is in keeps the superblock alive
-//! after the host unmount, so `zfs destroy` fails busy: the namespace's mount
-//! is independent when any of its mounts of the dataset is neither a slave
-//! (`master:N`) nor a peer of a host mount (`shared:N` with `N` among the
-//! host's groups). Such a mount is *assumed* to follow the host (a systemd
-//! service's private-namespace slave copy, or the peer copy a shared host
-//! mount propagates into a daemon's namespace): that is a hint, not a
-//! guarantee — the kernel removes a copy by its parent's propagation, not by
-//! its own tag, so a slave bind of the dataset itself survives the host's
-//! unmount. The destroy flow therefore reads the holders again after
-//! its unmount step and refuses to go on while any namespace still mounts
-//! the hierarchy. A `mount` row that carries no propagation at all (a helper
-//! that does not report it) counts as independent, and so does a shared mount
-//! when the helper reported no host groups: that fails closed.
+//! fields) with its mount point and root, and the peer group, mount point and
+//! root of each of the host's own mounts of the dataset. A mount that is
+//! private (Docker's default `rprivate` bind) or in a peer group none of the
+//! host's mounts is in keeps the superblock alive after the host unmount, so
+//! `zfs destroy` fails busy: the namespace's mount is independent when any of
+//! its mounts of the dataset is neither a slave (`master:N`) nor a peer of a
+//! host mount (`shared:N` in the group of a host mount, at that mount's
+//! mount point and root). The kernel removes a peer copy by its parent's
+//! group and the mountpoint, so the same group at another mount point or root
+//! (a bind made inside the namespace from the peer copy, as `docker -v
+//! /tank/app:/data:rshared` does) is independent. Such a mount is *assumed*
+//! to follow the host (a systemd service's private-namespace slave copy, or
+//! the peer copy a shared host mount propagates into a daemon's namespace):
+//! that is a hint, not a guarantee — a slave bind of the dataset itself
+//! survives the host's unmount. The destroy flow therefore reads the holders
+//! again after its unmount step and refuses to go on while any namespace
+//! still mounts the hierarchy. A `mount` row that carries no propagation at
+//! all (a helper that does not report it) counts as independent, and so does
+//! a shared mount without a reported mount point and root, or when the helper
+//! reported no host peers: that fails closed.
 //!
 //! # Overlays
 //!
@@ -128,12 +132,13 @@ pub struct MountHolder {
     /// dataset.
     pub open_reference: bool,
     /// The propagation of each of the namespace's mounts of the dataset (and
-    /// descendants), as the helper reported it.
+    /// descendants), as the helper reported it. It is the first `mount` row's
+    /// view of the namespace, while `independent_mount` is judged over all
+    /// the namespace's rows.
     pub mounts: Vec<wire::MountPropagation>,
-    /// The `shared:N` groups of the host's own mounts of the dataset the
-    /// `mounts` were judged against; `None` when the helper did not report
-    /// them.
-    pub host_shared: Option<Vec<u64>>,
+    /// The host's own peer-group mounts of the dataset the `mounts` were
+    /// judged against; `None` when the helper did not report them.
+    pub host_peers: Option<Vec<wire::HostPeer>>,
 }
 
 impl MountHolder {
@@ -182,12 +187,25 @@ pub struct HolderScan {
 }
 
 /// Does the host's unmount remove `m`? It does when the mount is a slave
-/// (`master:N`) or a peer of one of the host's own mounts of the dataset
-/// (`shared:N` with `N` in `host_shared`). A private mount, a shared mount
-/// of a foreign group, and any shared mount when the host's groups are not
-/// known (`None`) are independent.
-fn follows_host(m: &wire::MountPropagation, host_shared: Option<&[u64]>) -> bool {
-    m.master.is_some() || matches!((m.shared, host_shared), (Some(g), Some(h)) if h.contains(&g))
+/// (`master:N`), or a peer of one of the host's own mounts of the dataset:
+/// `shared:N` in that mount's group, at its mount point and with its root.
+/// The kernel removes a copy by its parent's group and the mountpoint, so the
+/// same group elsewhere (a bind made inside the namespace from the peer copy)
+/// stays. A private mount, a shared mount of a foreign group or at another
+/// mount point or root, one whose path the helper did not report, and any
+/// shared mount when the host's peers are not known (`None`) are independent.
+fn follows_host(m: &wire::MountPropagation, host_peers: Option<&[wire::HostPeer]>) -> bool {
+    if m.master.is_some() {
+        return true;
+    }
+    let (Some(g), Some(mp), Some(root), Some(peers)) =
+        (m.shared, &m.mount_point, &m.root, host_peers)
+    else {
+        return false;
+    };
+    peers
+        .iter()
+        .any(|h| h.shared == g && &h.mount_point == mp && &h.root == root)
 }
 
 impl HolderScan {
@@ -233,7 +251,7 @@ impl HolderScan {
                     p.mounts.is_empty()
                         || p.mounts
                             .iter()
-                            .any(|m| !follows_host(m, r.host_shared.as_deref()))
+                            .any(|m| !follows_host(m, r.host_peers.as_deref()))
                 });
                 Some(MountHolder {
                     class,
@@ -245,7 +263,7 @@ impl HolderScan {
                     independent_mount,
                     open_reference: open.is_some(),
                     mounts,
-                    host_shared: r.host_shared.clone(),
+                    host_peers: r.host_peers.clone(),
                 })
             })
             .collect();
@@ -318,43 +336,99 @@ mod tests {
         p
     }
 
-    fn scan_host(holders: Vec<wire::MountHolder>, host: Option<Vec<u64>>) -> HolderScan {
+    fn peer(shared: u64, mount_point: &str, root: &str) -> wire::HostPeer {
+        wire::HostPeer {
+            shared,
+            mount_point: mount_point.to_string(),
+            root: root.to_string(),
+        }
+    }
+
+    fn scan_host(holders: Vec<wire::MountHolder>, host: Option<Vec<wire::HostPeer>>) -> HolderScan {
         HolderScan::from_result(MountHoldersResult {
             holders,
             containers_known: true,
             truncated: false,
             overlays: Vec::new(),
-            host_shared: host,
+            host_peers: host,
         })
     }
 
-    fn independent(tags: &[&[&str]], host: Option<Vec<u64>>) -> bool {
-        let s = scan_host(
-            vec![with_mounts(proc(10, 2, &[HolderRef::Mount], None), tags)],
-            host,
-        );
-        s.holders[0].independent_mount
+    /// A namespace whose mounts carry `tags`, each reported at `/tank/app`
+    /// with root `/`.
+    fn independent(tags: &[&[&str]], host: Option<Vec<wire::HostPeer>>) -> bool {
+        independent_at(tags, "/tank/app", "/", host)
     }
 
-    /// A shared mount in the host's own peer group follows the host's
-    /// unmount; one in a foreign group, a private one and one with no host
-    /// information do not; a slave does.
+    fn independent_at(
+        tags: &[&[&str]],
+        mount_point: &str,
+        root: &str,
+        host: Option<Vec<wire::HostPeer>>,
+    ) -> bool {
+        let mut p = with_mounts(proc(10, 2, &[HolderRef::Mount], None), tags);
+        for m in &mut p.mounts {
+            m.mount_point = Some(mount_point.to_string());
+            m.root = Some(root.to_string());
+        }
+        scan_host(vec![p], host).holders[0].independent_mount
+    }
+
+    /// A shared mount in the host's own peer group at the host's mount point
+    /// and root follows the host's unmount; one in a foreign group, a private
+    /// one and one with no host information do not; a slave does.
     #[test]
     fn shared_peers_of_the_host_follow_it() {
-        let host = Some(vec![180]);
+        let host = Some(vec![peer(180, "/tank/app", "/")]);
         assert!(!independent(&[&["shared:180"]], host.clone()));
         assert!(independent(&[&["shared:181"]], host.clone()));
         assert!(independent(&[&[]], host.clone()));
         assert!(!independent(&[&["master:180"]], host.clone()));
         assert!(independent(&[&["shared:180"], &["shared:7"]], host.clone()));
-        // Host groups absent (older helper): a shared mount fails closed,
+        // Host peers absent (older helper): a shared mount fails closed,
         // a slave still follows.
         assert!(independent(&[&["shared:180"]], None));
         assert!(!independent(&[&["master:1"]], None));
-        // The host has no shared group: a shared namespace mount is no peer.
+        // The host has no shared mount: a shared namespace mount is no peer.
         assert!(independent(&[&["shared:180"]], Some(vec![])));
         // No propagation reported at all.
         assert!(independent(&[], host));
+    }
+
+    /// The same group at another mount point is a bind made inside the
+    /// namespace from the peer copy: the host's unmount does not remove it.
+    #[test]
+    fn a_bind_of_the_peer_copy_inside_the_namespace_is_independent() {
+        let host = Some(vec![peer(180, "/tank/app", "/")]);
+        assert!(independent_at(
+            &[&["shared:180"]],
+            "/data",
+            "/",
+            host.clone()
+        ));
+        // The peer copy itself, at the host's mount point.
+        assert!(!independent_at(&[&["shared:180"]], "/tank/app", "/", host));
+    }
+
+    /// The same group at the same mount point but another root is a bind of a
+    /// subdirectory, not the peer copy.
+    #[test]
+    fn the_same_group_with_another_root_is_independent() {
+        let host = Some(vec![peer(180, "/tank/app", "/")]);
+        assert!(independent_at(
+            &[&["shared:180"]],
+            "/tank/app",
+            "/sub",
+            host
+        ));
+    }
+
+    /// A shared row without its mount point or root cannot be matched.
+    #[test]
+    fn a_shared_mount_without_a_reported_place_is_independent() {
+        let host = Some(vec![peer(180, "/tank/app", "/")]);
+        let p = with_mounts(proc(10, 2, &[HolderRef::Mount], None), &[&["shared:180"]]);
+        assert!(scan_host(vec![p], host).holders[0].independent_mount);
     }
 
     #[test]
@@ -364,10 +438,13 @@ mod tests {
                 proc(10, 2, &[HolderRef::Mount], None),
                 &[&["shared:180"]],
             )],
-            Some(vec![180]),
+            Some(vec![peer(180, "/tank/app", "/")]),
         );
         assert_eq!(s.holders[0].mounts[0].shared, Some(180));
-        assert_eq!(s.holders[0].host_shared, Some(vec![180]));
+        assert_eq!(
+            s.holders[0].host_peers,
+            Some(vec![peer(180, "/tank/app", "/")])
+        );
     }
 
     /// Namespaces fold and classify each on its own mounts.
@@ -415,7 +492,7 @@ mod tests {
             containers_known: true,
             truncated: false,
             overlays: Vec::new(),
-            host_shared: Some(Vec::new()),
+            host_peers: Some(Vec::new()),
         })
     }
 
@@ -475,7 +552,7 @@ mod tests {
             containers_known: false,
             truncated: true,
             overlays: vec![],
-            host_shared: None,
+            host_peers: None,
         });
         assert!(s.holders.is_empty() && !s.containers_known && s.truncated);
         assert!(s.overlays.is_empty());
@@ -487,7 +564,7 @@ mod tests {
             holders: vec![],
             containers_known: true,
             truncated: false,
-            host_shared: None,
+            host_peers: None,
             overlays: vec![wire::OverlayHolder {
                 mount_point: "/srv/merged".into(),
                 ns: 7,

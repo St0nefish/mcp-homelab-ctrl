@@ -1675,6 +1675,31 @@ pub struct MountPropagation {
     /// `unbindable`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unbindable: bool,
+    /// Where the mount is mounted in its own table (mountinfo field 5, as
+    /// decoded). Absent when the row was not reported with it, or its path
+    /// is not valid UTF-8 (a caller must then not match it to anything).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mount_point: Option<String>,
+    /// The mount's root within its filesystem (mountinfo field 4, as
+    /// decoded). Absent on the same terms as `mount_point`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<String>,
+}
+
+/// One of the host's own mounts of the dataset (or of a descendant or
+/// snapshot) that is in a peer group. The kernel removes a peer copy by its
+/// parent mount's group and the mountpoint, so a namespace mount follows the
+/// host's unmount only when it is in `shared` at this `mount_point` and
+/// `root`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct HostPeer {
+    /// `shared:N`: the mount's peer group.
+    pub shared: u64,
+    /// Field 5 of the host's mountinfo row.
+    pub mount_point: String,
+    /// Field 4 of the host's mountinfo row.
+    pub root: String,
 }
 
 impl MountPropagation {
@@ -1771,14 +1796,16 @@ pub struct MountHoldersResult {
     /// directory on the dataset; one per overlay filesystem.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub overlays: Vec<OverlayHolder>,
-    /// The `shared:N` peer groups of the host's own mounts of the dataset
-    /// (or of a descendant or snapshot), sorted and unique; empty when the
-    /// host mounts none or none is shared. A namespace's mount in one of
-    /// these groups is a peer of the host's and goes when the host unmounts.
-    /// Absent from a helper that does not report it: a caller must then
-    /// treat a shared mount as not following the host.
+    /// The host's own mounts of the dataset (or of a descendant or
+    /// snapshot) that are in a peer group, sorted and unique; empty when the
+    /// host mounts none or none is shared. A namespace mount in one of these
+    /// groups at the same mount point and root is a peer copy the host's
+    /// unmount removes; the same group elsewhere (a bind made inside the
+    /// namespace from the peer copy) is not. Absent from a helper that does
+    /// not report it: a caller must then treat a shared mount as not
+    /// following the host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub host_shared: Option<Vec<u64>>,
+    pub host_peers: Option<Vec<HostPeer>>,
 }
 
 impl Op for ProcMountHolders {
