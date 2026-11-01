@@ -81,7 +81,7 @@ fn container_detail(rt: &Runtime, p: &ContainerParams) -> Result<ContainerDetail
             .project
             .as_deref()
             .and_then(|p| ProjectName::parse(p).ok())
-            .and_then(|p| super::secret::scan_project_secrets(rt, &p).ok())
+            .and_then(|p| super::secret::scan_project_secrets(rt, &p).ok().flatten())
             .and_then(|scan| scan.names);
         detail.env_withheld = withhold_secret_env(&mut detail.env, secret_names.as_ref());
     }
@@ -297,15 +297,12 @@ fn exec_secrets(
     // One walk of `secrets/` yields both the files' content and the env names
     // they assign. A project outside every policy root has no `secrets/`
     // directory this helper manages: nothing to scrub from files.
-    let scan = match project
+    let scan = project
         .as_ref()
         .map(|project| super::secret::scan_project_secrets(rt, project))
-        .transpose()
-    {
-        Ok(scan) => scan.unwrap_or_else(super::secret::SecretScan::empty),
-        Err(e) if e.kind == ErrorKind::NotFound => super::secret::SecretScan::empty(),
-        Err(e) => return Err(e),
-    };
+        .transpose()?
+        .flatten()
+        .unwrap_or_else(super::secret::SecretScan::empty);
     if let Some(e) = scan.values_error {
         return Err(e);
     }
