@@ -81,8 +81,9 @@ fn invalid(message: impl Into<String>) -> HlError {
 fn loki_unavailable(what: &str) -> HlError {
     HlError::LokiUnavailable {
         message: format!(
-            "{what} needs Loki, and none is configured ({} is unset)",
-            crate::loki::URL_VAR
+            "{what} needs Loki, and none is configured (set `{}.url` in {} in the config repo)",
+            crate::loki::SECTION_KEY,
+            crate::config::SERVER_CONFIG_FILE
         ),
     }
 }
@@ -1428,6 +1429,11 @@ nodes:
                 crate::error::envelope(&err)["error"],
                 "loki_unavailable",
                 "{name}"
+            );
+            let message = err.to_string();
+            assert!(
+                message.contains("`loki.url` in server.yaml"),
+                "{name}: {message}"
             );
             assert!(h.calls().is_empty(), "{name}");
         }

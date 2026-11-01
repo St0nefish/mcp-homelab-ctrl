@@ -47,7 +47,7 @@ use hlctrl_core::fs::report::build_storage_report;
 use hlctrl_core::git::GitRepo;
 use hlctrl_core::inventory::Inventory;
 use hlctrl_core::logs::{LogsRequest, SourceArg, logs};
-use hlctrl_core::loki::{Level, Loki, Setup as LokiSetup, Stream};
+use hlctrl_core::loki::{Level, Loki, LokiSection, LokiToken, Setup as LokiSetup, Stream};
 use hlctrl_core::ssh::{OpenSshRunner, SshRunner};
 use hlctrl_core::ssh_pool::SessionPool;
 use hlctrl_core::types::{LogsResult, LogsSource};
@@ -779,7 +779,14 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
             source,
             timestamps,
         } => {
-            let loki = logs_loki(source.into(), || Loki::from_env(&cfg))?;
+            let loki = logs_loki(source.into(), || {
+                loki_setup(
+                    &cfg,
+                    |v| std::env::var(v).ok(),
+                    LokiToken::from_env,
+                    |w| eprintln!("warning: {w}"),
+                )
+            })?;
             let result = logs(
                 &runner,
                 &inv,
@@ -1570,10 +1577,10 @@ fn render_usage(out: OutputFormat, doc: &hlctrl_core::usage::UsageDoc) -> Result
 
 /// The Loki client for an `hlctrl logs` request: none for `--source docker`
 /// (which never reads Loki, so its configuration is not read either);
-/// otherwise `setup`'s, where a set but invalid `LOKI_*` value is an error.
+/// otherwise `setup`'s ([`loki_setup`]), where an invalid setting is an error.
 fn logs_loki(
     source: SourceArg,
-    setup: impl FnOnce() -> Result<LokiSetup, hlctrl_core::loki::SetupError>,
+    setup: impl FnOnce() -> anyhow::Result<LokiSetup>,
 ) -> anyhow::Result<Option<Loki>> {
     if source == SourceArg::Docker {
         return Ok(None);
@@ -1582,6 +1589,50 @@ fn logs_loki(
         LokiSetup::Enabled(l) => Some(l),
         LokiSetup::Disabled => None,
     })
+}
+
+/// The CLI's Loki settings, read as the MCP server reads them: the `loki`
+/// section of `server.yaml` in the config clone ([`LokiSection::load`],
+/// which reads that key only and leaves the rest of the file to the
+/// server), and the token from the environment (`token`; `lookup` reads the rest).
+/// Loki is optional: a config clone or `server.yaml` that is absent, or a
+/// file that cannot be read (`warn`ed), leaves it disabled, so docker reads
+/// still work. A `loki` section that is invalid, or a token source that is
+/// set but unusable, is an error. A set `LOKI_URL` is `warn`ed about and
+/// ignored.
+fn loki_setup(
+    cfg: &Config,
+    lookup: impl Fn(&str) -> Option<String>,
+    token: impl FnOnce() -> Result<Option<LokiToken>, hlctrl_core::loki::SetupError>,
+    mut warn: impl FnMut(String),
+) -> anyhow::Result<LokiSetup> {
+    if let Some(w) = hlctrl_core::loki::ignored_url_var_warning(&lookup) {
+        warn(w);
+    }
+    let path = cfg.server_config_path();
+    let section = match LokiSection::load(&path) {
+        Ok(section) => section,
+        Err(e @ hlctrl_core::loki::SectionError::Io { .. }) => {
+            warn(format!(
+                "Loki disabled: {}",
+                hlctrl_core::error::error_chain(&e)
+            ));
+            None
+        }
+        Err(e) => {
+            return Err(anyhow::Error::new(e).context(format!(
+                "the `{}` section of {} is invalid",
+                hlctrl_core::loki::SECTION_KEY,
+                path.display()
+            )));
+        }
+    };
+    let Some(section) = section else {
+        return Ok(LokiSetup::Disabled);
+    };
+    // Read only when a section needs it: without Loki the token is moot.
+    let token = token()?;
+    Ok(Loki::from_settings(cfg, Some(&section), token.as_ref())?)
 }
 
 /// The stderr note for a truncated result: the number of lines returned
@@ -3881,14 +3932,8 @@ mod tests {
 
     #[test]
     fn logs_loki_reads_no_configuration_for_source_docker() {
-        let cfg = hlctrl_core::config::Config::with_state_root("/tmp/state");
-        let bad = || {
-            Loki::from_lookup(
-                &cfg,
-                |k| (k == hlctrl_core::loki::URL_VAR).then(|| "not a url".to_string()),
-                |_| Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
-            )
-        };
+        let bad =
+            || -> anyhow::Result<LokiSetup> { anyhow::bail!("loki.url is not a usable base URL") };
         assert!(logs_loki(SourceArg::Docker, bad).unwrap().is_none());
         for source in [SourceArg::Auto, SourceArg::Loki] {
             let err = logs_loki(source, bad).unwrap_err();
@@ -3897,7 +3942,102 @@ mod tests {
                 "{err}"
             );
         }
-        let off = || Loki::from_lookup(&cfg, |_| None, |_| unreachable!());
+        let off = || Ok(LokiSetup::Disabled);
         assert!(logs_loki(SourceArg::Auto, off).unwrap().is_none());
+    }
+
+    /// `loki_setup` over a config clone holding `server_yaml` (`None`: no
+    /// file), with `env` as the environment: the setup and the warnings.
+    fn cli_loki(
+        server_yaml: Option<&str>,
+        env: &[(&str, &str)],
+    ) -> (anyhow::Result<LokiSetup>, Vec<String>) {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config");
+        std::fs::create_dir_all(&config).unwrap();
+        let cfg = hlctrl_core::config::Config::with_roots(dir.path().join("state"), &config);
+        if let Some(text) = server_yaml {
+            std::fs::write(cfg.server_config_path(), text).unwrap();
+        }
+        let env: std::collections::HashMap<String, String> = env
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        let mut warnings = Vec::new();
+        let token = || {
+            Ok(env
+                .get(hlctrl_core::loki::TOKEN_VAR)
+                .map(|t| LokiToken::new(t).unwrap().unwrap()))
+        };
+        let r = loki_setup(&cfg, |k| env.get(k).cloned(), token, |w| warnings.push(w));
+        (r, warnings)
+    }
+
+    /// The CLI reads `loki.url` from its config clone's server.yaml, and
+    /// only that key; Loki stays optional.
+    #[test]
+    fn loki_setup_reads_the_config_clone() {
+        // The section enables Loki; every other key is the server's.
+        let (r, w) = cli_loki(
+            Some(
+                "default:\n  require_reason: true\nunknown_to_the_cli: 1\nloki:\n  url: http://loki:3100/\n",
+            ),
+            &[(hlctrl_core::loki::TOKEN_VAR, "t")],
+        );
+        assert!(matches!(r, Ok(LokiSetup::Enabled(_))), "{w:?}");
+        assert!(w.is_empty(), "{w:?}");
+
+        // No file, an empty file, no section: disabled, not an error, and
+        // the token alone enables nothing.
+        for text in [None, Some(""), Some("default:\n  require_reason: false\n")] {
+            let (r, w) = cli_loki(text, &[(hlctrl_core::loki::TOKEN_VAR, "t")]);
+            assert!(matches!(r, Ok(LokiSetup::Disabled)), "{text:?}");
+            assert!(w.is_empty(), "{w:?}");
+        }
+
+        // An invalid section is an error naming the key, never the URL.
+        let (r, _) = cli_loki(Some("loki:\n  url: http://u:pw@loki:3100\n"), &[]);
+        let err = format!("{:#}", r.err().expect("refused"));
+        assert!(err.contains("`loki` section"), "{err}");
+        assert!(!err.contains("pw"), "{err}");
+        let (r, _) = cli_loki(Some("loki:\n  url: http://loki:3100\n  extra: 1\n"), &[]);
+        assert!(r.is_err());
+
+        // A set LOKI_URL is a warning, not a setting.
+        let (r, w) = cli_loki(
+            None,
+            &[(hlctrl_core::loki::IGNORED_URL_VAR, "http://loki:3100")],
+        );
+        assert!(matches!(r, Ok(LokiSetup::Disabled)));
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].contains("loki.url"), "{w:?}");
+    }
+
+    /// A config clone that is absent, or a server.yaml that cannot be read,
+    /// leaves Loki disabled (warned) instead of failing a docker read.
+    #[test]
+    fn loki_setup_without_a_readable_file_is_disabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = hlctrl_core::config::Config::with_roots(
+            dir.path().join("state"),
+            dir.path().join("no-such-clone"),
+        );
+        let r = loki_setup(&cfg, |_| None, || unreachable!("no section"), |_| {});
+        assert!(matches!(r, Ok(LokiSetup::Disabled)));
+
+        // server.yaml a directory: unreadable.
+        let config = dir.path().join("config");
+        std::fs::create_dir_all(config.join("server.yaml")).unwrap();
+        let cfg = hlctrl_core::config::Config::with_roots(dir.path().join("state"), &config);
+        let mut warnings = Vec::new();
+        let r = loki_setup(
+            &cfg,
+            |_| None,
+            || unreachable!("no section"),
+            |w| warnings.push(w),
+        );
+        assert!(matches!(r, Ok(LokiSetup::Disabled)));
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].starts_with("Loki disabled"), "{warnings:?}");
     }
 }

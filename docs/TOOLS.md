@@ -361,8 +361,9 @@ and disagree resolve to `required`.
     answered (omitted otherwise). `message` is Loki's own text cut to 512
     bytes, and never carries Loki's URL or the token. A connection failure or
     a timeout is `unreachable` (`node` is `loki`) instead.
-  - `loki_unavailable` — the call needs Loki and `LOKI_URL` is unset; nothing
-    was asked of any node or of Loki.
+  - `loki_unavailable` — the call needs Loki and none is configured (no
+    `loki.url` in `server.yaml`, §Loki); nothing was asked of any node or of
+    Loki.
   - `unsupported_operation` (+`node`, `op`) — the node's privileged helper
     (`hlctrl-priv`) does not serve the operation `op`.
   - `helper_schema_mismatch` (+`node`, `op`, `helper_version`,
@@ -646,8 +647,11 @@ Loki (container history across recreation, and the nodes' host journals).
     `auto` such a container is read from `docker.logs` when the request is
     expressible there, and refused (`invalid_input`, naming the Loki-only
     value) when it is not; `source=loki` queries Loki anyway.
-  - Loki is needed and `LOKI_URL` is unset: `loki_unavailable`. Nothing is
-    asked of any node or of Loki.
+  - Loki is needed and none is configured (no `loki.url` in `server.yaml`):
+    `loki_unavailable`, its message naming `loki.url` in `server.yaml`.
+    Nothing is asked of any node or of Loki. Loki is optional: without it
+    every request that needs none of it (a container read with no Loki-only
+    value, on `auto` or `docker`) reads `docker.logs` as it would with Loki.
   - A Loki failure is returned as it is — `loki` or `unreachable` — and is
     never replaced by `docker.logs`. `source=docker` reads a container's
     current logs while Loki is down.
@@ -692,8 +696,9 @@ Loki (container history across recreation, and the nodes' host journals).
   refused for a `docker` result (it carries none); `-o json` prints the
   tool's result body, `timestamps` included. A `truncated` result also prints
   a note on stderr naming the number of lines returned. The CLI reads Loki
-  from the same `LOKI_*` variables as the server, except with `--source
-  docker`, which reads no Loki configuration.
+  as the server does (§Loki): `loki.url` from `server.yaml` in its config
+  clone, the token from `LOKI_TOKEN`/`LOKI_TOKEN_FILE`; it needs no running
+  server. `--source docker` reads no Loki configuration.
 
 ### `homelab_inspect`
 
@@ -3499,7 +3504,9 @@ operation-key table of §Routes and principals. Defaults:
   config clone can set `require_reason` on any op, including `file.read`.
 - **`server.yaml`** (at the root of `homelab-ctrl-config`) is YAML (no anchors
   or aliases) with the mappings `default`, `ops` (keyed by op) and `projects`
-  (keyed by project, each with `default` and `ops`), as resolved below. It is
+  (keyed by project, each with `default` and `ops`), as resolved below, and
+  the optional `loki` section (§Loki), validated with the rest of the file
+  and following its reloads. It is
   the only server config file: no other name is read. It is read at startup and again after every
   config-repo push whose file digest
   (sha256) differs from the last successful load: the new file is parsed and
@@ -3523,7 +3530,7 @@ operation-key table of §Routes and principals. Defaults:
   (or `_FILE`) is not read: set while the defaults would be in force, it stops
   the server; otherwise it is logged at `error`. Settings
   that need a restart are not in this file: authentication, the bind address,
-  OAuth and secrets stay environment-only.
+  OAuth and secrets (the Loki token included) stay environment-only.
 
   ```yaml
   default:
@@ -3541,6 +3548,9 @@ operation-key table of §Routes and principals. Defaults:
       ops:
         compose.restart:
           require_reason: true
+
+  loki:
+    url: http://loki:3100
   ```
 
 - **Per-project overrides.** Resolution walks
@@ -3680,22 +3690,69 @@ configured host only; a request times out after 20 s (5 s to connect).
 
 ### Loki
 
-Environment variables that enable the Loki source of `homelab_logs`, read
-once at server startup (`crates/hlctrl-mcp/src/main.rs`, `main()`) and by each
-`hlctrl logs` run, both through `Loki::from_env`
-(`crates/hlctrl-core/src/loki.rs`), so the same variables and validation apply
-to both. The controller queries Loki's `query_range` API directly over HTTP,
-read-only and not through a node helper, so Loki must be reachable from
-wherever `hlctrl-mcp` (or `hlctrl`) runs. Container and host-journal lines are
-expected under the labels Alloy ships (`job`, `node`, `container`, `unit`, ...;
-`crates/hlctrl-core/src/loki.rs`, module doc).
+**Loki is optional.** `docker.logs` through the node helper is the log path
+that always exists. Without Loki the server starts normally (one `info` line,
+"Loki not configured"), `homelab_logs` and `hlctrl logs` read `docker.logs`
+for every request that needs nothing of Loki (a container read with no
+Loki-only value, on `source=auto` or `source=docker`), and only a request
+that needs Loki (host logs or `unit`, `until`, `grep`, `level`, `stream`, a
+day-unit `since`, or `source=loki`) is `loki_unavailable`, its message
+naming `loki.url` in `server.yaml`. No other tool reads Loki, and Loki being
+down or unreachable never stops the server or affects a docker read; a call
+that needs Loki then gets `unreachable` (`node` is `loki`).
+
+Loki's URL is a setting of `server.yaml` in the config repo, beside the
+policy (§Per-operation policy); it holds nothing secret:
+
+```yaml
+loki:
+  url: http://loki:3100
+```
+
+- **`loki.url`** (required in the section) — Loki's base URL: `http` or
+  `https`, a host, no credentials (the token is the environment's), no query
+  or fragment; a trailing `/` is dropped. Any other key under `loki` is
+  refused. An invalid section is an invalid `server.yaml`: refused at startup
+  (the server stops) and at a reload (the policy and the Loki client in force
+  stay), exactly as any other invalid content of the file. No `loki`
+  section: Loki is not configured. A refusal never repeats the URL's text.
+- **Reload.** The server rebuilds its Loki client from the `loki` section of
+  every `server.yaml` it puts in force (startup, the last-good copy, and each
+  config-repo push that changes the file), with no restart: adding the
+  section enables Loki, changing `url` moves it, removing the section
+  disables it (each logged at `info`, naming the `host:port` only). A call
+  uses the client in force when it started for its whole run. A reload that
+  fails keeps both the policy and the client in force.
+- **Reached directly.** The controller queries Loki's `query_range` API over
+  HTTP itself, read-only and not through a node helper or a proxy: the URL is
+  typically an internal-network one such as `http://loki:3100`, so Loki must
+  be reachable from wherever `hlctrl-mcp` (or `hlctrl`) runs. A proxy in
+  front of Loki works too when its base URL is the one given (a path is
+  kept). Container and host-journal lines are expected under the labels
+  Alloy ships (`job`, `node`, `container`, `unit`, ...;
+  `crates/hlctrl-core/src/loki.rs`, module doc).
+- **CLI.** `hlctrl logs` reads the `loki` key of `server.yaml` in its own
+  config clone (`LokiSection::load`, `crates/hlctrl-core/src/loki.rs`) and
+  ignores every other key: the server is the validator of the rest of the
+  file, and a CLI from another revision still reads the key it needs. It
+  needs no running server. No config clone, no `server.yaml`, or a file the
+  CLI cannot read leaves Loki disabled (the last with a warning on stderr),
+  so docker reads work; an invalid `loki` section is an error.
+  `--source docker` reads no Loki configuration.
+
+The rest of the Loki configuration is environment variables, read once at
+server startup (`crates/hlctrl-mcp/src/main.rs`, `main()`) and by each
+`hlctrl logs` run:
 
 | variable | default | meaning |
 | --- | --- | --- |
-| `LOKI_URL` | none | Loki's base URL: `http` or `https`, a host, no credentials, query or fragment. Unset or blank: Loki is off, and a `homelab_logs` call that needs it is `loki_unavailable`. Set but invalid: startup stops. |
-| `LOKI_TOKEN` (or `LOKI_TOKEN_FILE`) | none | Optional bearer token, sent as `Authorization: Bearer <token>`. Setting both forms is a startup error. A token alone enables nothing. |
+| `LOKI_TOKEN` (or `LOKI_TOKEN_FILE`) | none | Optional bearer token, sent as `Authorization: Bearer <token>`. Setting both forms, or a file that cannot be read, stops startup. A token without `loki.url` enables nothing. The server reads it once at startup and keeps it in memory: a change to the token or its file takes a restart. |
 | `LOKI_TIMEOUT_SECS` | `20` | Whole-request timeout of one query, in seconds (at least 1); 5 s to connect at most. A timeout is `unreachable`. |
 | `LOKI_MAX_RANGE_HOURS` | `168` | Widest `since`..`until` window a query may span, in hours (at least 1); a wider one is `invalid_input`. |
+
+`LOKI_URL` is not a setting: when it is set, the server logs a warning at
+startup and `hlctrl logs` prints one, both naming `loki.url` in
+`server.yaml`, and the variable is ignored.
 
 `LOG_TAIL_MAX` (default 500) caps the Loki limit as it caps `tail` on
 `docker.logs`. The client follows no redirect, and neither the URL nor the

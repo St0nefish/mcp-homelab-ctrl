@@ -247,10 +247,11 @@ struct HomelabServer {
     /// hides those tools from every caller.
     infra_issues: Option<Arc<authz::GatedInfraIssues>>,
     /// The Loki instance `homelab_logs` reads container history and host
-    /// journals from (`LOKI_URL`). `None` when unconfigured: a call that
-    /// needs Loki is then `loki_unavailable`, and every other call reads
-    /// `docker.logs`.
-    loki: Option<Arc<authz::GatedLoki>>,
+    /// journals from: the `loki` section of `server.yaml`, following its
+    /// reloads (`policy`'s [`policy::SharedPolicy::attach_loki`]). Loki is
+    /// optional: without it a call that needs Loki is `loki_unavailable`,
+    /// and every other call reads `docker.logs`.
+    loki: authz::LiveLoki,
     /// The live MCP sessions of each grant, notified when the grant's rules
     /// change (`sessions.rs`). Shared by every clone of the server, so the
     /// administration tools on `/mcp` reach the sessions on `/mcp/grant`.
@@ -315,8 +316,10 @@ impl HomelabServer {
         let pool =
             SessionPool::new(cfg.ssh_opts()).context("cannot set up the SSH session pool")?;
         let runner = OpenSshRunner::new(pool);
+        let cfg = Arc::new(cfg);
         Ok(Self {
-            cfg: Arc::new(cfg),
+            loki: authz::LiveLoki::new(Arc::clone(&cfg), None),
+            cfg,
             runner: Arc::new(runner),
             state_guard: Arc::new(tokio::sync::RwLock::new(())),
             scheduler,
@@ -328,7 +331,6 @@ impl HomelabServer {
             store,
             audit: None,
             infra_issues,
-            loki: None,
             sessions: sessions::GrantSessions::default(),
             helper_update_opts: TOOL_UPDATE_OPTS,
         })
@@ -339,9 +341,11 @@ impl HomelabServer {
         GitRepo::new(&self.cfg.state_root).with_auth(self.state_auth.clone())
     }
 
-    /// This server reading `homelab_logs`' Loki routes from `loki` (`None`:
-    /// Loki is not configured).
-    fn with_loki(mut self, loki: Option<Arc<authz::GatedLoki>>) -> Self {
+    /// This server reading `homelab_logs`' Loki routes from `loki`, which
+    /// its policy drives from now on: built from the `loki` section in force
+    /// and rebuilt on every reload of `server.yaml`.
+    fn with_loki(mut self, loki: authz::LiveLoki) -> Self {
+        self.policy.attach_loki(loki.clone());
         self.loki = loki;
         self
     }
@@ -2271,6 +2275,9 @@ impl HomelabServer {
                 stream: p.stream,
                 source: p.source,
             };
+            // One snapshot of the Loki client for the whole call: the plan
+            // and the read see the same one, whatever a reload does meanwhile.
+            let loki = self.loki.current();
             match (p.service.as_deref(), p.node.as_deref()) {
                 // Host logs: the node is authorized on its name before the
                 // request is checked against the inventory, so a grant
@@ -2278,8 +2285,10 @@ impl HomelabServer {
                 (None, Some(node)) => {
                     let auth = self.node_target(&principal, authz::HOST_LOGS_OP, node)?;
                     let inv = self.load_inventory().await?;
-                    match LogsPlan::parse(&self.cfg, &inv, &req, self.loki.is_some())? {
-                        LogsPlan::Host(plan) => self.read_node_logs(&auth, &plan).await,
+                    match LogsPlan::parse(&self.cfg, &inv, &req, loki.is_some())? {
+                        LogsPlan::Host(plan) => {
+                            self.read_node_logs(&auth, &plan, loki.as_deref()).await
+                        }
                         LogsPlan::Container(_) => Err(HlError::denied(
                             "internal: a request without a service planned a container read",
                         )),
@@ -2289,7 +2298,7 @@ impl HomelabServer {
                 // is checked before anything is asked of a node or of Loki.
                 _ => {
                     let inv = self.load_inventory().await?;
-                    let plan = match LogsPlan::parse(&self.cfg, &inv, &req, self.loki.is_some())? {
+                    let plan = match LogsPlan::parse(&self.cfg, &inv, &req, loki.is_some())? {
                         LogsPlan::Container(plan) => plan,
                         LogsPlan::Host(_) => {
                             return Err(HlError::denied(
@@ -2300,7 +2309,8 @@ impl HomelabServer {
                     let (inv, container) = self
                         .container_target(&principal, authz::LOGS_OP, plan.service(), plan.node())
                         .await?;
-                    self.read_logs(&inv, container, &plan).await
+                    self.read_logs(&inv, container, &plan, loki.as_deref())
+                        .await
                 }
             }
         }
@@ -5539,26 +5549,21 @@ async fn main() -> anyhow::Result<()> {
         }
     };
 
-    // Loki, for `homelab_logs`' container history and host journals. Unset
-    // disables it; a value that is set but invalid aborts startup.
-    let loki = match hlctrl_core::loki::Loki::from_env(&cfg).map_err(|e| match e {
+    // Loki, for `homelab_logs`' container history and host journals, is
+    // optional. Its URL is the `loki` section of server.yaml (loaded with the
+    // policy above, and followed on every reload); only the bearer token is
+    // the environment's, read once here: a token change takes a restart. A
+    // token source that is set but unusable aborts startup; Loki being down
+    // does not (nothing is asked of it until a call needs it).
+    if let Some(warning) = hlctrl_core::loki::ignored_url_var_warning(|v| std::env::var(v).ok()) {
+        warn!("{warning}");
+    }
+    let loki_token = hlctrl_core::loki::LokiToken::from_env().map_err(|e| match e {
         hlctrl_core::loki::SetupError::Token(e) => anyhow::Error::new(e),
         hlctrl_core::loki::SetupError::Config(e) => {
             anyhow::Error::new(e).context("invalid Loki configuration")
         }
-    })? {
-        hlctrl_core::loki::Setup::Enabled(loki) => {
-            info!("Loki enabled: homelab_logs reads container history and host journals");
-            Some(Arc::new(authz::GatedLoki::new(loki)))
-        }
-        hlctrl_core::loki::Setup::Disabled => {
-            info!(
-                "Loki disabled ({} is unset): homelab_logs reads docker.logs only",
-                hlctrl_core::loki::URL_VAR
-            );
-            None
-        }
-    };
+    })?;
 
     // Build shared server state.
     let server = HomelabServer::new(
@@ -5569,11 +5574,13 @@ async fn main() -> anyhow::Result<()> {
         self_identity,
         store,
         infra_issues,
-    )?
-    .with_loki(loki)
-    .with_descriptions(descriptions)
-    .with_audit(audit_log)
-    .with_state_auth(state_auth);
+    )?;
+    let loki = authz::LiveLoki::new(Arc::clone(&server.cfg), loki_token);
+    let server = server
+        .with_loki(loki)
+        .with_descriptions(descriptions)
+        .with_audit(audit_log)
+        .with_state_auth(state_auth);
 
     // Applies config-repo pushes (the webhook), pulls the state clone on a
     // state-repo push, and reconciles node policy, through the server's own
@@ -8493,7 +8500,7 @@ mod tests {
             store: None,
             audit: None,
             infra_issues: None,
-            loki: None,
+            loki: authz::LiveLoki::fixed(None),
             sessions: sessions::GrantSessions::default(),
             helper_update_opts: hlctrl_core::helper_update::UpdateOpts {
                 timeout: std::time::Duration::from_millis(400),
@@ -14319,7 +14326,7 @@ nodes:
                 ],
                 &[(ts, "loki line")],
             );
-            server.loki = Some(Arc::new(authz::GatedLoki::new(fake.loki())));
+            server.loki = authz::LiveLoki::fixed(Some(fake.loki()));
             (d, server, h, fake)
         }
 
@@ -14666,13 +14673,85 @@ nodes:
                 json!({"service": "whoami", "since": "2d"}),
                 json!({"service": "whoami", "source": "loki"}),
                 json!({"node": "alpha", "unit": "sshd"}),
+                json!({"service": "whoami", "until": "10m"}),
+                json!({"service": "whoami", "level": "error"}),
+                json!({"service": "whoami", "stream": "stderr"}),
+                json!({"node": "alpha"}),
             ] {
                 let Json(out) = server.homelab_logs(logs_args(args.clone())).await;
                 assert_eq!(out.0["error"], "loki_unavailable", "{args}: {}", out.0);
+                let message = out.0["message"].as_str().unwrap_or_default();
+                assert!(message.contains("`loki.url` in server.yaml"), "{message}");
             }
             assert!(h.methods().is_empty(), "{:?}", h.methods());
             let Json(out) = server.homelab_logs(logs("authelia-whoami")).await;
             assert_eq!(out.0["source"], "docker", "{}", out.0);
+            for source in ["auto", "docker"] {
+                let Json(out) = server
+                    .homelab_logs(logs_args(
+                        json!({"service": "authelia-whoami", "source": source}),
+                    ))
+                    .await;
+                assert_eq!(out.0["source"], "docker", "{source}: {}", out.0);
+            }
+            assert_eq!(logs_asked(&h).len(), 3, "{:?}", h.methods());
+        }
+
+        /// The Loki client follows `server.yaml`: built from its `loki`
+        /// section when the server attaches it, swapped on a reload that
+        /// changes the URL (a read before hits the old Loki, one after the
+        /// new), kept by a reload that fails, and dropped by a reload that
+        /// removes the section, after which only a call that needs Loki is
+        /// refused and docker reads are untouched.
+        #[tokio::test]
+        async fn the_loki_client_follows_server_yaml_reloads() {
+            use hlctrl_core::loki::fake::{FakeLoki, TOKEN};
+            let (d, mut server, h) = authelia();
+            let a = FakeLoki::start().await;
+            let b = FakeLoki::start().await;
+            let path = d.path().join("loki-server.yaml");
+            let section = |base: &str| format!("loki:\n  url: {base}\n");
+            std::fs::write(&path, section(&a.base)).unwrap();
+            server.policy = policy::SharedPolicy::load(&path, None).expect("valid");
+            let token = hlctrl_core::loki::LokiToken::new(TOKEN).unwrap();
+            let live = authz::LiveLoki::new(Arc::clone(&server.cfg), token);
+            let server = server.with_loki(live);
+            let grep = || logs_args(json!({"service": "whoami", "grep": "x"}));
+
+            let Json(out) = server.homelab_logs(grep()).await;
+            assert_eq!(out.0["source"], "loki", "{}", out.0);
+            assert_eq!((a.requests().len(), b.requests().len()), (1, 0));
+
+            std::fs::write(&path, section(&b.base)).unwrap();
+            assert!(server.policy.reload_if_changed(&path).expect("valid"));
+            let Json(out) = server.homelab_logs(grep()).await;
+            assert_eq!(out.0["source"], "loki", "{}", out.0);
+            assert_eq!((a.requests().len(), b.requests().len()), (1, 1));
+
+            // An invalid section is an invalid file: the policy and the
+            // client in force stay.
+            for bad in [
+                "loki:\n  url: ftp://elsewhere\n",
+                "loki:\n  url: http://loki:3100\n  token: x\n",
+                "loki: {}\n",
+            ] {
+                std::fs::write(&path, bad).unwrap();
+                server.policy.reload_if_changed(&path).expect_err(bad);
+                let Json(out) = server.homelab_logs(grep()).await;
+                assert_eq!(out.0["source"], "loki", "{bad}: {}", out.0);
+            }
+            assert_eq!((a.requests().len(), b.requests().len()), (1, 4));
+
+            // The section removed: Loki is not configured.
+            std::fs::write(&path, "default:\n  require_reason: false\n").unwrap();
+            assert!(server.policy.reload_if_changed(&path).expect("valid"));
+            let Json(out) = server.homelab_logs(grep()).await;
+            assert_eq!(out.0["error"], "loki_unavailable", "{}", out.0);
+            assert_eq!((a.requests().len(), b.requests().len()), (1, 4));
+            assert!(logs_asked(&h).is_empty(), "{:?}", h.methods());
+            let Json(out) = server.homelab_logs(logs("authelia-whoami")).await;
+            assert_eq!(out.0["source"], "docker", "{}", out.0);
+            assert_eq!(logs_asked(&h).len(), 1, "{:?}", h.methods());
         }
 
         /// A Loki failure reaches the caller as its structured envelope
@@ -14686,9 +14765,7 @@ nodes:
 
             let fake = FakeLoki::start().await;
             fake.require_token("right");
-            server.loki = Some(Arc::new(authz::GatedLoki::new(
-                fake.loki_with_token(Some("wrong")),
-            )));
+            server.loki = authz::LiveLoki::fixed(Some(fake.loki_with_token(Some("wrong"))));
             let Json(out) = server.homelab_logs(grep()).await;
             assert_eq!(out.0["error"], "loki", "{}", out.0);
             assert_eq!(out.0["kind"], "unauthorized");
@@ -14696,16 +14773,13 @@ nodes:
 
             let fake = FakeLoki::start().await;
             fake.set_reply(Reply::Status(429, "too many outstanding requests".into()));
-            server.loki = Some(Arc::new(authz::GatedLoki::new(fake.loki())));
+            server.loki = authz::LiveLoki::fixed(Some(fake.loki()));
             let Json(out) = server.homelab_logs(grep()).await;
             assert_eq!(out.0["error"], "loki", "{}", out.0);
             assert_eq!(out.0["kind"], "rate_limited");
             assert_eq!(out.0["status"], 429);
 
-            server.loki = Some(Arc::new(authz::GatedLoki::new(client(
-                &refused_base(),
-                None,
-            ))));
+            server.loki = authz::LiveLoki::fixed(Some(client(&refused_base(), None)));
             let Json(out) = server.homelab_logs(grep()).await;
             assert_eq!(out.0["error"], "unreachable", "{}", out.0);
             let Json(out) = server

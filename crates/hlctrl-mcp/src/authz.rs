@@ -51,8 +51,8 @@
 //! without grants: every check here passes, and every error is the original.
 
 use std::collections::BTreeSet;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use hlctrl_core::HlError;
 use hlctrl_core::changelog::{
@@ -1446,19 +1446,17 @@ impl HomelabServer {
 
     /// Read the logs of the container `auth` authorizes for
     /// [`LOGS_OP`], as `plan` routes them: `docker.logs`, or Loki with the
-    /// selector naming the resolved container ([`GatedLoki::container`]).
+    /// selector naming the resolved container ([`GatedLoki::container`]). `loki` is
+    /// the call's snapshot of [`LiveLoki::current`], the one its plan was made with.
     pub(crate) async fn read_logs(
         &self,
         inv: &Inventory,
         auth: Authorized<Container>,
         plan: &ContainerLogs,
+        loki: Option<&GatedLoki>,
     ) -> Result<hlctrl_core::types::LogsResult, HlError> {
         auth.require(LOGS_OP)?;
-        let loki = self
-            .loki
-            .as_deref()
-            .map(|l| l.container(&auth))
-            .transpose()?;
+        let loki = loki.map(|l| l.container(&auth)).transpose()?;
         read_container_logs(
             self.runner.as_ref(),
             inv,
@@ -1471,18 +1469,16 @@ impl HomelabServer {
     }
 
     /// Read the host journal (or one unit's) of the node `auth` authorizes
-    /// for [`HOST_LOGS_OP`], from Loki ([`GatedLoki::host`]).
+    /// for [`HOST_LOGS_OP`], from Loki ([`GatedLoki::host`]): the call's snapshot
+    /// `loki` of [`LiveLoki::current`].
     pub(crate) async fn read_node_logs(
         &self,
         auth: &Authorized<Node>,
         plan: &HostLogs,
+        loki: Option<&GatedLoki>,
     ) -> Result<hlctrl_core::types::LogsResult, HlError> {
         auth.require(HOST_LOGS_OP)?;
-        let loki = self
-            .loki
-            .as_deref()
-            .map(|l| l.host(auth, plan))
-            .transpose()?;
+        let loki = loki.map(|l| l.host(auth, plan)).transpose()?;
         read_host_logs(loki, plan).await
     }
 
@@ -2092,6 +2088,164 @@ impl GatedLoki {
             )));
         }
         Ok(&self.0)
+    }
+}
+
+/// The Loki client in force, as the `loki` section of `server.yaml` makes
+/// it: swapped whole when a reload puts in force a policy whose section
+/// differs ([`crate::policy::SharedPolicy::attach_loki`]). A call takes one
+/// snapshot ([`Self::current`]) and uses it for its whole run, so a swap
+/// never waits on a running read and a read never sees two clients. The
+/// client is still reached only through [`GatedLoki`], with the witness.
+///
+/// The token is read once at startup and kept here; a change to it (or to
+/// its file) takes a restart. The URL follows the config repo.
+#[derive(Clone)]
+pub(crate) struct LiveLoki {
+    state: Arc<std::sync::RwLock<LiveState>>,
+    token: Option<hlctrl_core::loki::LokiToken>,
+    cfg: Arc<hlctrl_core::config::Config>,
+}
+
+impl std::fmt::Debug for LiveLoki {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let state = self
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        f.debug_struct("LiveLoki")
+            .field("section", &state.section)
+            .field("token", &self.token)
+            .finish_non_exhaustive()
+    }
+}
+
+struct LiveState {
+    /// The section the client was built from; `None` with no client.
+    section: Option<hlctrl_core::loki::LokiSection>,
+    client: Option<Arc<GatedLoki>>,
+    /// Whether any section was applied yet (the first apply always logs).
+    applied: bool,
+}
+
+/// What [`LiveLoki::apply`] did, for its log line and its tests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LokiChange {
+    /// The section is the one in force: nothing was rebuilt.
+    Unchanged,
+    /// Loki is now read at this `host:port`.
+    Enabled(String),
+    /// The URL changed; Loki is now read at this `host:port`.
+    Moved(String),
+    /// No section: Loki is not configured.
+    Disabled,
+    /// The client could not be built; the one in force is kept.
+    Failed,
+}
+
+impl LiveLoki {
+    /// No client yet: the first [`Self::apply`] builds it from `token` and
+    /// `cfg`'s timeout.
+    pub(crate) fn new(
+        cfg: Arc<hlctrl_core::config::Config>,
+        token: Option<hlctrl_core::loki::LokiToken>,
+    ) -> Self {
+        Self {
+            state: Arc::new(std::sync::RwLock::new(LiveState {
+                section: None,
+                client: None,
+                applied: false,
+            })),
+            token,
+            cfg,
+        }
+    }
+
+    /// A holder fixed on `loki`, for tests that need no `server.yaml`.
+    #[cfg(test)]
+    pub(crate) fn fixed(loki: Option<hlctrl_core::loki::Loki>) -> Self {
+        let this = Self::new(
+            Arc::new(hlctrl_core::config::Config::with_state_root("/tmp/state")),
+            None,
+        );
+        {
+            let mut s = this.state.write().unwrap();
+            s.client = loki.map(|l| Arc::new(GatedLoki::new(l)));
+            s.applied = true;
+        }
+        this
+    }
+
+    /// The client in force now (`None`: Loki is not configured).
+    pub(crate) fn current(&self) -> Option<Arc<GatedLoki>> {
+        self.state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .client
+            .clone()
+    }
+
+    /// Put `section`'s client in force: rebuilt only when the section
+    /// differs from the one in force; `None` disables Loki. A client that
+    /// cannot be built keeps the one in force (logged). Logs the change at
+    /// `info`, naming `host:port` only: the URL holds no credentials by
+    /// [`hlctrl_core::loki::LokiSection`]'s rules, and the token is never
+    /// logged.
+    pub(crate) fn apply(&self, section: Option<&hlctrl_core::loki::LokiSection>) -> LokiChange {
+        use hlctrl_core::loki::{Loki, Setup};
+        let mut state = self
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.applied && state.section.as_ref() == section {
+            return LokiChange::Unchanged;
+        }
+        let change = match section {
+            None => {
+                state.client = None;
+                state.section = None;
+                tracing::info!(
+                    "Loki not configured (no `loki.url` in server.yaml): homelab_logs reads \
+                     docker.logs; a call that needs Loki is loki_unavailable"
+                );
+                LokiChange::Disabled
+            }
+            Some(s) => match Loki::from_settings(&self.cfg, Some(s), self.token.as_ref()) {
+                Ok(Setup::Enabled(loki)) => {
+                    let at = s.host_port();
+                    let change = if state.client.is_some() {
+                        tracing::info!(loki = %at, "Loki URL changed: homelab_logs reads it now");
+                        LokiChange::Moved(at)
+                    } else {
+                        tracing::info!(
+                            loki = %at,
+                            "Loki enabled: homelab_logs reads container history and host journals"
+                        );
+                        LokiChange::Enabled(at)
+                    };
+                    state.client = Some(Arc::new(GatedLoki::new(loki)));
+                    state.section = Some(s.clone());
+                    change
+                }
+                Ok(Setup::Disabled) => {
+                    state.client = None;
+                    state.section = None;
+                    LokiChange::Disabled
+                }
+                Err(e) => {
+                    tracing::error!(
+                        error = %hlctrl_core::error::error_chain(&e),
+                        "cannot build the Loki client for the new loki section; the client in \
+                         force is kept"
+                    );
+                    // Not marked applied with this section, so the next
+                    // reload tries again.
+                    return LokiChange::Failed;
+                }
+            },
+        };
+        state.applied = true;
+        change
     }
 }
 

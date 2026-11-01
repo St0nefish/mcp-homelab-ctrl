@@ -1,4 +1,5 @@
-//! Configurable per-operation `require_reason` policy.
+//! The server policy, `server.yaml`: the per-operation `require_reason`
+//! policy, and the optional `loki` section ([The `loki` section](#the-loki-section)).
 //!
 //! Generalizes the hardcoded compose-only `require_reason` check in
 //! `main.rs` (see `docs/TOOLS.md` §Configuration) to every MCP tool, per
@@ -59,6 +60,25 @@
 //! today's documented compose behaviour exactly. An unrecognized key at any level — including a
 //! stale `auth_policy` or a typo such as `require_resaon` — is a parse error,
 //! so a bad file never replaces the policy in force.
+//!
+//! # The `loki` section
+//!
+//! `server.yaml` also holds the optional, non-secret Loki setting:
+//!
+//! ```yaml
+//! loki:
+//!   url: http://loki:3100
+//! ```
+//!
+//! [`hlctrl_core::loki::LokiSection`] defines and validates it (required
+//! `url`, `http`/`https`, no credentials, query or fragment, no other key);
+//! an invalid section is an invalid file, refused like any other parse
+//! error. Without the section Loki is not configured. The server's Loki
+//! client ([`crate::authz::LiveLoki`], attached by
+//! [`SharedPolicy::attach_loki`]) is rebuilt from the section of every
+//! policy put in force and from nothing else, so a reload that fails keeps
+//! the client with the policy in force. The bearer token is not here: it is
+//! `LOKI_TOKEN`/`LOKI_TOKEN_FILE`, read once at startup.
 //!
 //! # Operation key scheme
 //!
@@ -160,6 +180,7 @@ use std::{
     sync::{Arc, RwLock},
 };
 
+use hlctrl_core::loki::LokiSection;
 use serde::{Deserialize, Serialize};
 
 use crate::propagate::file_digest;
@@ -215,6 +236,7 @@ struct RawPolicyConfig {
     default: OpOverride,
     ops: HashMap<String, OpOverride>,
     projects: HashMap<String, ProjectPolicy>,
+    loki: Option<LokiSection>,
 }
 
 /// Resolved policy configuration: a global default, global per-op overrides,
@@ -225,6 +247,9 @@ pub struct PolicyConfig {
     default: OpPolicy,
     ops: HashMap<String, OpOverride>,
     projects: HashMap<String, ProjectPolicy>,
+    /// The `loki` section: where `homelab_logs` reads Loki. `None`: Loki is
+    /// not configured.
+    loki: Option<LokiSection>,
 }
 
 /// Why a policy file did not parse; the typed cause of [`PolicyError::Parse`].
@@ -335,6 +360,9 @@ pub struct SharedPolicy {
     /// `None` without a state directory, when a restart cannot know an
     /// earlier file was loaded.
     state_dir: Option<Arc<PathBuf>>,
+    /// The Loki client that follows the `loki` section ([`Self::attach_loki`]):
+    /// rebuilt from every policy put in force, never from one that failed.
+    loki: Arc<std::sync::OnceLock<crate::authz::LiveLoki>>,
 }
 
 /// The last-good copy's file name in the state directory.
@@ -367,6 +395,7 @@ impl SharedPolicy {
                 source: PolicySource::File,
             })),
             state_dir: None,
+            loki: Arc::default(),
         }
     }
 
@@ -381,6 +410,7 @@ impl SharedPolicy {
         let shared = |loaded: Loaded| Self {
             loaded: Arc::new(RwLock::new(loaded)),
             state_dir: state_dir.map(|p| Arc::new(p.to_path_buf())),
+            loki: Arc::default(),
         };
         match fs::read_to_string(path) {
             Ok(text) => {
@@ -436,6 +466,36 @@ impl SharedPolicy {
         }
     }
 
+    /// Drive `loki` from this policy, for every clone of it: the client is
+    /// built from the `loki` section in force now, and rebuilt from the
+    /// section of every policy a reload puts in force. A reload that fails
+    /// puts nothing in force, so the client in use stays with the policy in
+    /// use. Attached once; a second holder is refused (logged) and the
+    /// first stays.
+    pub fn attach_loki(&self, loki: crate::authz::LiveLoki) {
+        loki.apply(self.current().loki());
+        if self.loki.set(loki).is_err() {
+            tracing::error!("internal: a Loki client is already attached to the server policy");
+        }
+    }
+
+    /// Put `policy` in force (with `digest` and `source`), and its `loki`
+    /// section into the attached client.
+    fn put(&self, policy: PolicyConfig, digest: Option<String>, source: PolicySource) {
+        let policy = Arc::new(policy);
+        *self
+            .loaded
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Loaded {
+            policy: Arc::clone(&policy),
+            digest,
+            source,
+        };
+        if let Some(loki) = self.loki.get() {
+            loki.apply(policy.loki());
+        }
+    }
+
     /// The policy in force now.
     pub fn current(&self) -> Arc<PolicyConfig> {
         // A poisoned lock still holds a whole value: the swap is one store.
@@ -457,14 +517,7 @@ impl SharedPolicy {
     /// Put `policy` in force for every call that starts from now on.
     #[cfg(test)]
     pub fn replace(&self, policy: PolicyConfig) {
-        *self
-            .loaded
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Loaded {
-            policy: Arc::new(policy),
-            digest: None,
-            source: PolicySource::File,
-        };
+        self.put(policy, None, PolicySource::File);
     }
 
     /// Read `path`; when its digest differs from the one last loaded (or the
@@ -500,14 +553,7 @@ impl SharedPolicy {
             }
         }
         let policy = PolicyConfig::from_yaml(&text)?;
-        *self
-            .loaded
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Loaded {
-            policy: Arc::new(policy),
-            digest: Some(digest),
-            source: PolicySource::File,
-        };
+        self.put(policy, Some(digest), PolicySource::File);
         self.save_last_good(&text);
         Ok(true)
     }
@@ -639,6 +685,7 @@ impl PolicyConfig {
             },
             ops: builtin_ops(),
             projects: HashMap::new(),
+            loki: None,
         }
     }
 
@@ -684,7 +731,13 @@ impl PolicyConfig {
             default,
             ops,
             projects: raw.projects,
+            loki: raw.loki,
         }
+    }
+
+    /// The `loki` section, when the file has one.
+    pub fn loki(&self) -> Option<&LokiSection> {
+        self.loki.as_ref()
     }
 
     /// Resolve the effective policy for `op` (see the module doc for the
@@ -1211,5 +1264,116 @@ mod tests {
             SharedPolicy::load(&path, None),
             Err(PolicyError::Parse(_))
         ));
+    }
+
+    /// The `loki` section is part of the file: valid, it is read with the
+    /// rest; invalid, the whole file is (as any bad server.yaml); absent,
+    /// Loki is not configured.
+    #[test]
+    fn the_loki_section_is_validated_with_the_file() {
+        let cfg = PolicyConfig::from_yaml(
+            "default:\n  require_reason: true\nloki:\n  url: http://loki:3100/\n",
+        )
+        .expect("valid");
+        assert_eq!(cfg.loki().map(LokiSection::url), Some("http://loki:3100"));
+        assert!(cfg.for_op("file.read", None).require_reason);
+        assert!(PolicyConfig::from_yaml("").unwrap().loki().is_none());
+        assert!(PolicyConfig::defaults().loki().is_none());
+        assert!(
+            PolicyConfig::from_yaml("default:\n  require_reason: true\n")
+                .unwrap()
+                .loki()
+                .is_none()
+        );
+        for bad in [
+            "loki: {}\n",
+            "loki:\n  url: http://loki:3100\n  token: s3cret\n",
+            "loki:\n  url: http://user:pw@loki:3100\n",
+            "loki:\n  url: file:///etc/passwd\n",
+            "loki:\n  url: http://loki:3100/?x=1\n",
+            "loki: http://user:pw@loki:3100\n",
+            "loki:\n  url: ''\n",
+        ] {
+            let err = PolicyConfig::from_yaml(bad).expect_err(bad);
+            assert!(matches!(err, PolicyError::Parse(_)), "{bad}: {err:?}");
+            assert!(!err.to_string().contains("pw"), "{bad}: {err}");
+        }
+
+        // A bad section on reload keeps the policy in force.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("server.yaml");
+        std::fs::write(&path, "loki:\n  url: http://loki:3100\n").unwrap();
+        let shared = SharedPolicy::load(&path, None).unwrap();
+        std::fs::write(&path, "loki:\n  url: gopher://loki\n").unwrap();
+        assert!(matches!(
+            shared.reload_if_changed(&path),
+            Err(PolicyError::Parse(_))
+        ));
+        assert_eq!(
+            shared.current().loki().map(LokiSection::url),
+            Some("http://loki:3100")
+        );
+        // ... and at startup it is an error, as any invalid file.
+        assert!(SharedPolicy::load(&path, None).is_err());
+    }
+
+    /// The attached Loki holder follows every policy put in force, logs a
+    /// change only, and keeps its client when a reload fails.
+    #[test]
+    fn the_attached_loki_follows_the_policy() {
+        use crate::authz::{LiveLoki, LokiChange};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("server.yaml");
+        let cfg = Arc::new(hlctrl_core::config::Config::with_state_root("/tmp/state"));
+
+        // No section at startup: disabled.
+        std::fs::write(&path, "default:\n  require_reason: false\n").unwrap();
+        let shared = SharedPolicy::load(&path, None).unwrap();
+        let live = LiveLoki::new(Arc::clone(&cfg), None);
+        shared.attach_loki(live.clone());
+        assert!(live.current().is_none());
+
+        // Every clone of the policy drives the one holder.
+        let clone = shared.clone();
+        std::fs::write(&path, "loki:\n  url: http://a:3100\n").unwrap();
+        assert!(clone.reload_if_changed(&path).unwrap());
+        let first = live.current().expect("enabled");
+        assert_eq!(
+            live.apply(clone.current().loki()),
+            LokiChange::Unchanged,
+            "same section"
+        );
+        assert!(Arc::ptr_eq(&first, &live.current().unwrap()), "not rebuilt");
+
+        // A failed reload changes nothing.
+        std::fs::write(&path, "loki:\n  url: nope\n").unwrap();
+        assert!(shared.reload_if_changed(&path).is_err());
+        assert!(Arc::ptr_eq(&first, &live.current().unwrap()));
+
+        std::fs::write(&path, "loki:\n  url: http://b:3100\n").unwrap();
+        assert!(shared.reload_if_changed(&path).unwrap());
+        assert!(!Arc::ptr_eq(&first, &live.current().unwrap()), "rebuilt");
+
+        std::fs::write(&path, "").unwrap();
+        assert!(shared.reload_if_changed(&path).unwrap());
+        assert!(
+            live.current().is_none(),
+            "the section removed disables Loki"
+        );
+
+        // The changes apply reports.
+        let live = LiveLoki::new(cfg, None);
+        let s = |u: &str| LokiSection::new(u).unwrap();
+        assert_eq!(live.apply(None), LokiChange::Disabled);
+        assert_eq!(live.apply(None), LokiChange::Unchanged);
+        assert_eq!(
+            live.apply(Some(&s("http://a:3100"))),
+            LokiChange::Enabled("a:3100".into())
+        );
+        assert_eq!(
+            live.apply(Some(&s("https://b"))),
+            LokiChange::Moved("b".into())
+        );
+        assert_eq!(live.apply(None), LokiChange::Disabled);
     }
 }
