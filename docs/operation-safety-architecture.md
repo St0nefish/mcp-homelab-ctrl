@@ -1191,6 +1191,10 @@ guarantee: the post-unmount re-read of the holders decides, and refuses to
 destroy while a namespace still mounts the hierarchy. Missing propagation, a
 shared mount without a reported mount point, root or parent group, a host peer
 without a parent group, or a helper that reported no host peers, fails closed.
+A locked mount (`MNT_LOCKED`, copied into a less-privileged user namespace such
+as rootless podman or unprivileged LXC) is not unmounted by the host's unmount,
+and mountinfo does not show the lock, so the preflight cannot see it; the
+post-unmount re-read is what catches such a survivor before anything is destroyed.
 
 The NFS and holder reads cover only what they can see: open file descriptors are
 not inspected, and neither is a mount namespace with no process in it (one kept

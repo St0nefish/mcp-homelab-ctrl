@@ -1691,6 +1691,8 @@ pub struct MountPropagation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_shared: Option<u64>,
     /// `master:N` of the parent mount, on the same terms as `parent_shared`.
+    /// Informational: reported for diagnostics, not used by the controller's
+    /// classification.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_master: Option<u64>,
 }

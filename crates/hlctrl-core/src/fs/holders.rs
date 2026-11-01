@@ -57,6 +57,12 @@
 //! root or parent group, a host peer missing its parent group, or no reported
 //! host peers: that fails closed.
 //!
+//! The kernel does not propagate an unmount into a locked mount (`MNT_LOCKED`),
+//! such as mounts copied into a less-privileged user namespace (rootless podman,
+//! unprivileged LXC). mountinfo does not show the lock, so the preflight cannot
+//! see it; the post-unmount re-read catches such a survivor before anything is
+//! destroyed.
+//!
 //! # Overlays
 //!
 //! The helper also reports every overlay mount whose `upperdir`, `workdir`
