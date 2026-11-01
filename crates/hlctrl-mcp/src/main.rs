@@ -467,6 +467,7 @@ impl HomelabServer {
             None => Ok(Principal::Operator {
                 credential: principal::OperatorCredential::Unauthenticated,
                 sub: None,
+                client_id: None,
                 scopes: Vec::new(),
             }),
             #[cfg(not(test))]
@@ -7030,6 +7031,7 @@ mod tests {
                 credential,
                 sub,
                 scopes,
+                ..
             }) => {
                 let kind = match credential {
                     OperatorCredential::OAuth => "oauth",
@@ -13778,6 +13780,7 @@ nodes:
             Principal::Operator {
                 credential: principal::OperatorCredential::StaticToken,
                 sub: None,
+                client_id: None,
                 scopes: Vec::new(),
             }
         }
@@ -15070,6 +15073,7 @@ nodes:
             let me = principal::Principal::Operator {
                 credential: principal::OperatorCredential::Unauthenticated,
                 sub: None,
+                client_id: None,
                 scopes: Vec::new(),
             };
             let (Json(out), notes) = audit::collect(principal::scope(
@@ -15342,6 +15346,7 @@ nodes:
             let me = principal::Principal::Operator {
                 credential: principal::OperatorCredential::Unauthenticated,
                 sub: None,
+                client_id: None,
                 scopes: Vec::new(),
             };
             let long = "x".repeat(4096);
@@ -16201,6 +16206,7 @@ nodes:
             let operator = Principal::Operator {
                 credential: principal::OperatorCredential::Unauthenticated,
                 sub: None,
+                client_id: None,
                 scopes: Vec::new(),
             };
             let router = HomelabServer::tool_router();
@@ -16421,6 +16427,7 @@ nodes:
             Principal::Operator {
                 credential: principal::OperatorCredential::OAuth,
                 sub: Some("admin-1".into()),
+                client_id: None,
                 scopes: vec!["mcp:read".into(), principal::GRANT_SCOPE.into()],
             }
         }
@@ -16476,6 +16483,7 @@ nodes:
             let operator = Principal::Operator {
                 credential: principal::OperatorCredential::StaticToken,
                 sub: None,
+                client_id: None,
                 scopes: Vec::new(),
             };
             let file_only = json!({"allow": [{"ops": ["issue.infra_file"],

@@ -63,6 +63,8 @@ const MIGRATIONS: &[&str] = &[
     ) STRICT;
     CREATE INDEX grant_reports_grant ON grant_reports(grant_id, at);
     "#,
+    // 2: the OAuth client behind each audit row (NULL for any other principal).
+    "ALTER TABLE audit ADD COLUMN client_id TEXT;",
 ];
 
 /// The schema version this build migrates to.
@@ -331,7 +333,7 @@ mod tests {
         for t in ["audit", "grant_reports", "grants"] {
             assert!(names.iter().any(|n| n == t), "missing table {t}: {names:?}");
         }
-        assert_eq!(SCHEMA_VERSION, 1);
+        assert_eq!(SCHEMA_VERSION, 2);
     }
 
     /// A fresh store enforces the schema's constraints: foreign keys are on,
@@ -434,6 +436,28 @@ mod tests {
         let mut conn = Connection::open(tmp.path().join(DB_FILE)).unwrap();
         assert_eq!(migrate(&mut conn).unwrap(), SCHEMA_VERSION);
         assert_eq!(migrate(&mut conn).unwrap(), SCHEMA_VERSION);
+    }
+
+    /// A version-1 database with audit rows keeps them on migration, with no
+    /// client id.
+    #[test]
+    fn the_client_id_migration_keeps_existing_audit_rows() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        let tx = conn.transaction().unwrap();
+        tx.execute_batch(MIGRATIONS[0]).unwrap();
+        tx.pragma_update(None, "user_version", 1).unwrap();
+        tx.execute(
+            "INSERT INTO audit (at, principal_kind, principal, tool, decision) \
+             VALUES (0, 'operator', 'oauth:x', 't', 'allow')",
+            [],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        assert_eq!(migrate(&mut conn).unwrap(), SCHEMA_VERSION);
+        let client: Option<String> = conn
+            .query_row("SELECT client_id FROM audit", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(client, None);
     }
 
     async fn count_grants(store: &Store) -> i64 {
