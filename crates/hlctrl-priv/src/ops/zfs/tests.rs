@@ -1976,16 +1976,24 @@ fn mount_holders_walk_proc_and_name_containers() {
     // another dataset's mount is not listed.
     assert_eq!(
         h[1]["mounts"],
-        json!([{"shared": 9, "master": 5, "propagate_from": 3}, {"unbindable": true}])
+        json!([
+            {"shared": 9, "master": 5, "propagate_from": 3,
+             "mount_point": "/var/lib/pg", "root": "/"},
+            {"unbindable": true, "mount_point": "/srv/pg", "root": "/"}
+        ])
     );
     // A process holding only a reference lists no mounts.
     assert!(h[0].get("mounts").is_none());
-    // The host's own mount of the dataset is in peer group 10 (`Fx::mounts`);
-    // the unrelated `shared:1` root mount is not the dataset's.
-    assert_eq!(res["host_shared"], json!([10]));
-    // No paths in the result, and no overlay: the namespace's own root
-    // overlay names no directory.
-    assert!(!res.to_string().contains(&fx.td()));
+    // The host's own mount of the dataset is in peer group 10 (`Fx::mounts`),
+    // reported with its mount point and root; the unrelated `shared:1` root
+    // mount is not the dataset's.
+    assert_eq!(
+        res["host_peers"],
+        json!([{"shared": 10, "mount_point": format!("{}/data", fx.td()), "root": "/"}])
+    );
+    // No process names a path of the host, and there is no overlay: the
+    // namespace's own root overlay names no directory.
+    assert!(!res["holders"].to_string().contains(&fx.td()));
     assert!(res.get("overlays").is_none());
 }
 

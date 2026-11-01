@@ -4689,11 +4689,23 @@
                           "null"
                         ]
                       },
+                      "mount_point": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
                       "propagate_from": {
                         "format": "uint64",
                         "minimum": 0,
                         "type": [
                           "integer",
+                          "null"
+                        ]
+                      },
+                      "root": {
+                        "type": [
+                          "string",
                           "null"
                         ]
                       },
@@ -4754,11 +4766,27 @@
             },
             "type": "array"
           },
-          "host_shared": {
+          "host_peers": {
             "items": {
-              "format": "uint64",
-              "minimum": 0,
-              "type": "integer"
+              "properties": {
+                "mount_point": {
+                  "type": "string"
+                },
+                "root": {
+                  "type": "string"
+                },
+                "shared": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "mount_point",
+                "root",
+                "shared"
+              ],
+              "type": "object"
             },
             "type": [
               "array",

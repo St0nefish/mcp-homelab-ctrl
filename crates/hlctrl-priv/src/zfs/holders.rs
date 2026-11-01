@@ -77,8 +77,8 @@ use crate::fsops::FsOpError;
 use crate::path::DatasetName;
 use crate::proto::error::HelperError;
 use crate::proto::zfs_ops::{
-    ContainerId, HolderClass, HolderRef, MountHolder, MountHoldersResult, MountPropagation,
-    OverlayDir, OverlayHolder,
+    ContainerId, HolderClass, HolderRef, HostPeer, MountHolder, MountHoldersResult,
+    MountPropagation, OverlayDir, OverlayHolder,
 };
 
 /// The most pids the walk visits; past it the result is `truncated`. Above
@@ -208,6 +208,17 @@ fn plain_path(f: &mountinfo::Field) -> Option<String> {
     Some(format!("/{}", parts.join("/")))
 }
 
+/// A mount's propagation with its mount point and root, the last two only
+/// when they decoded exactly.
+fn propagation(m: &MountEntry) -> MountPropagation {
+    let mut p = MountPropagation::from_tags(m.optional.iter().map(String::as_str));
+    if m.mount_point.exact && m.root.exact {
+        p.mount_point = Some(m.mount_point.text.clone());
+        p.root = Some(m.root.text.clone());
+    }
+    p
+}
+
 /// The mount points of `table`'s mounts of `dataset` (or within it).
 fn mount_points_within(table: &[MountEntry], dataset: &str) -> Vec<String> {
     table
@@ -272,11 +283,22 @@ pub fn scan_bounded(
         .stat("self/ns/mnt")?
         .ok_or(FsOpError::NotFound { what: "ns/mnt" })?
         .st_ino;
-    let host_shared: Vec<u64> = host_table
+    let host_peers: Vec<HostPeer> = host_table
         .iter()
         .filter(|m| m.is_zfs_within(&ds))
-        .filter_map(|m| MountPropagation::from_tags(m.optional.iter().map(String::as_str)).shared)
-        .collect::<BTreeSet<u64>>()
+        .filter_map(|m| {
+            // A path that is not exact UTF-8 cannot be matched: the peer is
+            // left out, so a namespace mount cannot follow it.
+            if !(m.mount_point.exact && m.root.exact) {
+                return None;
+            }
+            Some(HostPeer {
+                shared: propagation(m).shared?,
+                mount_point: m.mount_point.text.clone(),
+                root: m.root.text.clone(),
+            })
+        })
+        .collect::<BTreeSet<HostPeer>>()
         .into_iter()
         .collect();
     let mut host_anchors = anchors.to_vec();
@@ -328,7 +350,7 @@ pub fn scan_bounded(
                 let mounts = table
                     .iter()
                     .filter(|m| m.is_zfs_within(&ds))
-                    .map(|m| MountPropagation::from_tags(m.optional.iter().map(String::as_str)))
+                    .map(propagation)
                     .collect();
                 let mut ns_anchors = host_anchors.clone();
                 ns_anchors.extend(mount_points_within(&table, &ds));
@@ -432,6 +454,6 @@ pub fn scan_bounded(
         containers_known: containers.is_some(),
         truncated,
         overlays,
-        host_shared: Some(host_shared),
+        host_peers: Some(host_peers),
     })
 }
