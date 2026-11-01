@@ -4170,6 +4170,7 @@ A liveness poll leaves none. A row:
 { "id": 42, "at": "2026-10-13T12:00:00Z",
   "principal_kind": "operator" | "grant" | "system",
   "principal": "oauth:<sub>" | "static-token" | "unauthenticated" | "<grant label>" | "system",
+  "client_id": "<oauth client id>" | null,
   "grant_id": "grt_…" | null,
   "tool": "homelab_compose" | "sandbox-agent/log" | "config/apply" | "config/reconcile" | "state/pull",
   "op": "compose.restart" | null,
@@ -4178,6 +4179,16 @@ A liveness poll leaves none. A row:
   "reason": "forbidden_by_grant: out of scope" | "allow (3 filtered)" | null }
 ```
 
+- `client_id` is the OAuth client the caller's access token was issued to
+  (its `client_id` claim, else `azp`): set on an operator row authenticated
+  by an OAuth access token whose claims carry one, `null` otherwise (static
+  token, unauthenticated mode, grants, system rows, forge-request rows, and
+  rows written before the column existed). `homelab_audit_list` returns it
+  in every row; the `principal` filter does not match it.
+- Each tool-call row is also logged at `info` as `audited tool call` with
+  `principal`, `client_id` (`-` when none), `tool` and `outcome` (the row's
+  `decision`: `allow` or `deny`). System rows, forge-request rows and
+  rate-cap summaries are not logged this way.
 - `at` is whole seconds. `op` and `target` come from the authorization
   decisions the tool took: the first refused one makes the row a `deny`
   whose `reason` is `forbidden_by_grant:` followed by the real reason (out

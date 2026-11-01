@@ -467,6 +467,7 @@ impl HomelabServer {
             None => Ok(Principal::Operator {
                 credential: principal::OperatorCredential::Unauthenticated,
                 sub: None,
+                client_id: None,
                 scopes: Vec::new(),
             }),
             #[cfg(not(test))]
@@ -4427,13 +4428,19 @@ impl rmcp::ServerHandler for HomelabServer {
         }
         let tool = request.name.to_string();
         // A long tool reports progress when the client asked for it.
-        let progress = progress::from_context(&context);
+        let progress = progress::from_context(&context, &tool);
+        let session = sessions::session_id(&context).map(str::to_owned);
+        let mut completion = CallCompletion::start(&tool, session);
         let call = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
         let (result, notes) = audit::collect(principal::scope(
             principal.clone(),
             progress::scope(progress, router.call(call)),
         ))
         .await;
+        completion.finish(match &result {
+            Ok(r) => r.is_error != Some(true),
+            Err(_) => false,
+        });
         if let Some(audit) = &audit {
             audit
                 .record(audit::AuditRecord::for_call(&principal, &tool, &notes))
@@ -4525,6 +4532,64 @@ impl HomelabServer {
             && let Some(session) = sessions::session_id(context)
         {
             self.sessions.record(&g.id, session, &context.peer);
+        }
+    }
+}
+
+/// The streamable-HTTP settings for every MCP route: any `Host` (the bearer
+/// token is the gate) and an explicit SSE keepalive, so a held response stream
+/// is never silent for longer than [`SSE_KEEP_ALIVE`].
+fn http_config() -> StreamableHttpServerConfig {
+    StreamableHttpServerConfig::default()
+        .disable_allowed_hosts()
+        .with_sse_keep_alive(Some(SSE_KEEP_ALIVE))
+}
+
+/// How often an idle SSE response stream gets a keepalive comment.
+const SSE_KEEP_ALIVE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Logs how one tool call ended: once on [`finish`](Self::finish), or, when the
+/// handler future is dropped first (the client went away or cancelled and the
+/// transport abandoned the call), as an abandoned call. Diagnostics for
+/// "transport dropped mid-call" reports; it changes no behaviour.
+struct CallCompletion<'a> {
+    tool: &'a str,
+    session: Option<String>,
+    begun: std::time::Instant,
+    done: bool,
+}
+
+impl<'a> CallCompletion<'a> {
+    fn start(tool: &'a str, session: Option<String>) -> Self {
+        Self {
+            tool,
+            session,
+            begun: std::time::Instant::now(),
+            done: false,
+        }
+    }
+
+    fn finish(&mut self, ok: bool) {
+        self.done = true;
+        info!(
+            tool = %self.tool,
+            session = self.session.as_deref().unwrap_or("-"),
+            elapsed_ms = self.begun.elapsed().as_millis() as u64,
+            outcome = if ok { "ok" } else { "error" },
+            "tool call completed"
+        );
+    }
+}
+
+impl Drop for CallCompletion<'_> {
+    fn drop(&mut self) {
+        if !self.done {
+            info!(
+                tool = %self.tool,
+                session = self.session.as_deref().unwrap_or("-"),
+                elapsed_ms = self.begun.elapsed().as_millis() as u64,
+                "tool call abandoned before its response was sent (client or stream closed)"
+            );
         }
     }
 }
@@ -5682,16 +5747,13 @@ async fn main() -> anyhow::Result<()> {
         let service = StreamableHttpService::new(
             move || Ok(server.clone()),
             Arc::new(LocalSessionManager::default()),
-            StreamableHttpServerConfig::default().disable_allowed_hosts(),
+            http_config(),
         );
         grant_router(axum::routing::any_service(service), grants, audit)
     });
     let session_manager = Arc::new(LocalSessionManager::default());
-    let http_service = StreamableHttpService::new(
-        move || Ok(server.clone()),
-        session_manager,
-        StreamableHttpServerConfig::default().disable_allowed_hosts(),
-    );
+    let http_service =
+        StreamableHttpService::new(move || Ok(server.clone()), session_manager, http_config());
 
     // The MCP service sits behind the auth layer (static token and/or OAuth,
     // from `Authorization: Bearer` or `X-Homelab-Token`; a pass-through only
@@ -6969,6 +7031,7 @@ mod tests {
                 credential,
                 sub,
                 scopes,
+                ..
             }) => {
                 let kind = match credential {
                     OperatorCredential::OAuth => "oauth",
@@ -13718,6 +13781,7 @@ nodes:
             Principal::Operator {
                 credential: principal::OperatorCredential::StaticToken,
                 sub: None,
+                client_id: None,
                 scopes: Vec::new(),
             }
         }
@@ -15010,6 +15074,7 @@ nodes:
             let me = principal::Principal::Operator {
                 credential: principal::OperatorCredential::Unauthenticated,
                 sub: None,
+                client_id: None,
                 scopes: Vec::new(),
             };
             let (Json(out), notes) = audit::collect(principal::scope(
@@ -15282,6 +15347,7 @@ nodes:
             let me = principal::Principal::Operator {
                 credential: principal::OperatorCredential::Unauthenticated,
                 sub: None,
+                client_id: None,
                 scopes: Vec::new(),
             };
             let long = "x".repeat(4096);
@@ -16141,6 +16207,7 @@ nodes:
             let operator = Principal::Operator {
                 credential: principal::OperatorCredential::Unauthenticated,
                 sub: None,
+                client_id: None,
                 scopes: Vec::new(),
             };
             let router = HomelabServer::tool_router();
@@ -16361,6 +16428,7 @@ nodes:
             Principal::Operator {
                 credential: principal::OperatorCredential::OAuth,
                 sub: Some("admin-1".into()),
+                client_id: None,
                 scopes: vec!["mcp:read".into(), principal::GRANT_SCOPE.into()],
             }
         }
@@ -16416,6 +16484,7 @@ nodes:
             let operator = Principal::Operator {
                 credential: principal::OperatorCredential::StaticToken,
                 sub: None,
+                client_id: None,
                 scopes: Vec::new(),
             };
             let file_only = json!({"allow": [{"ops": ["issue.infra_file"],
@@ -19009,7 +19078,7 @@ nodes:
                 StreamableHttpService::new(
                     move || Ok(server.clone()),
                     Arc::new(LocalSessionManager::default()),
-                    StreamableHttpServerConfig::default().disable_allowed_hosts(),
+                    http_config(),
                 )
             };
             let probe_dir = tempfile::tempdir().expect("tempdir");

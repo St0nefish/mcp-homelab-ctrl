@@ -214,6 +214,9 @@ pub struct AuditRecord {
     pub principal_kind: PrincipalKind,
     /// [`Principal::audit_name`].
     pub principal: String,
+    /// The OAuth client the caller's access token was issued to
+    /// ([`Principal::client_id`]); `None` for any other principal.
+    pub client_id: Option<String>,
     /// The grant's id, for a grant principal.
     pub grant_id: Option<String>,
     pub tool: String,
@@ -238,6 +241,7 @@ impl AuditRecord {
             at: Utc::now(),
             principal_kind,
             principal: principal.audit_name(),
+            client_id: principal.client_id().map(str::to_owned),
             grant_id,
             tool: tool.to_string(),
             op: crate::ops::for_tool(tool).map(|e| e.ops.join(",")),
@@ -264,6 +268,7 @@ impl AuditRecord {
             at: Utc::now(),
             principal_kind: PrincipalKind::System,
             principal: SYSTEM_PRINCIPAL.to_string(),
+            client_id: None,
             grant_id: None,
             tool: tool.to_string(),
             op: Some(op.to_string()),
@@ -566,7 +571,7 @@ pub struct RateLimited {
 }
 
 const INSERT: &str = "INSERT INTO audit (at, principal_kind, principal, grant_id, tool, op, \
-                      target, decision, reason) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)";
+                      target, decision, reason, client_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)";
 
 /// Most characters of a caller-supplied text (a tool name, a refusal's reason)
 /// one row keeps.
@@ -595,6 +600,26 @@ fn target_text(target: &Value) -> String {
     json!({"truncated": true, "prefix": clipped(&text)}).to_string()
 }
 
+/// One info-level event per audited tool call, so the log carries who called
+/// what even where the audit database is not read. Rows that are not a caller's
+/// tool call (the server's own, the sidecar's forge lines, rate-cap
+/// summaries) are not logged here.
+fn log_call(r: &AuditRecord) {
+    if r.principal_kind == PrincipalKind::System
+        || r.tool == FORGE_LOG_TOOL
+        || r.tool == SUPPRESSED_TOOL
+    {
+        return;
+    }
+    tracing::info!(
+        principal = %r.principal,
+        client_id = r.client_id.as_deref().unwrap_or("-"),
+        tool = %r.tool,
+        outcome = r.decision.as_str(),
+        "audited tool call"
+    );
+}
+
 fn insert(tx: &rusqlite::Connection, r: &AuditRecord) -> rusqlite::Result<()> {
     let tool = clipped(&r.tool);
     let reason = r.reason.as_deref().map(clipped);
@@ -610,6 +635,7 @@ fn insert(tx: &rusqlite::Connection, r: &AuditRecord) -> rusqlite::Result<()> {
             r.target.as_ref().map(target_text),
             r.decision.as_str(),
             reason.as_deref(),
+            r.client_id,
         ],
     )?;
     Ok(())
@@ -641,6 +667,7 @@ fn suppressed_row(grant_id: &str, principal: &str, minute: i64, count: u32) -> A
         at: DateTime::from_timestamp(minute * 60 + 59, 0).unwrap_or_else(Utc::now),
         principal_kind: PrincipalKind::Grant,
         principal: principal.to_string(),
+        client_id: None,
         grant_id: Some(grant_id.to_string()),
         tool: SUPPRESSED_TOOL.to_string(),
         op: None,
@@ -808,6 +835,9 @@ impl AuditLog {
         if n == 0 {
             return Ok(());
         }
+        for r in &records {
+            log_call(r);
+        }
         let limits = self.shared.limits;
         let cutoff = self.now().timestamp() - i64::from(limits.retention_days) * 86_400;
         let keep = i64::try_from(limits.max_rows).unwrap_or(i64::MAX);
@@ -861,7 +891,7 @@ impl AuditLog {
             .call(move |c| {
                 let mut stmt = c.prepare(
                     "SELECT id, at, principal_kind, principal, grant_id, tool, op, target, \
-                     decision, reason FROM audit \
+                     decision, reason, client_id FROM audit \
                      WHERE (?1 IS NULL OR principal = ?1 OR grant_id = ?1) \
                        AND (?2 IS NULL OR tool = ?2) \
                        AND (?3 IS NULL OR at >= ?3) \
@@ -909,6 +939,7 @@ struct RawEntry {
     target: Option<String>,
     decision: String,
     reason: Option<String>,
+    client_id: Option<String>,
 }
 
 impl RawEntry {
@@ -924,6 +955,7 @@ impl RawEntry {
             target: r.get(7)?,
             decision: r.get(8)?,
             reason: r.get(9)?,
+            client_id: r.get(10)?,
         })
     }
 
@@ -943,6 +975,7 @@ impl RawEntry {
                 at,
                 principal_kind,
                 principal: self.principal,
+                client_id: self.client_id,
                 grant_id: self.grant_id,
                 tool: self.tool,
                 op: self.op,
@@ -1175,6 +1208,7 @@ mod tests {
         Principal::Operator {
             credential: OperatorCredential::OAuth,
             sub: Some("op".into()),
+            client_id: None,
             scopes: vec![],
         }
     }
@@ -1183,6 +1217,47 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(Store::open(dir.path()).await.unwrap());
         (dir, AuditLog::new(store))
+    }
+
+    /// The OAuth client behind an operator call is stored and listed back;
+    /// every other principal's row has none.
+    #[tokio::test]
+    async fn the_oauth_client_id_is_recorded_and_listed() {
+        let (_dir, log) = log().await;
+        let courier = Principal::Operator {
+            credential: OperatorCredential::OAuth,
+            sub: Some("agent".into()),
+            client_id: Some("courier".into()),
+            scopes: vec![],
+        };
+        assert_eq!(courier.client_id(), Some("courier"));
+        assert_eq!(grant().client_id(), None);
+        log.record(AuditRecord::for_call(&courier, "homelab_status", &[]))
+            .await;
+        log.record(AuditRecord::refused(
+            &courier,
+            "homelab_nodes",
+            "tool not visible",
+        ))
+        .await;
+        log.record(AuditRecord::for_call(&operator(), "homelab_status", &[]))
+            .await;
+        let page = log
+            .list(AuditQuery {
+                limit: 10,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let ids: Vec<Option<&str>> = page
+            .entries
+            .iter()
+            .rev()
+            .map(|e| e.record.client_id.as_deref())
+            .collect();
+        assert_eq!(ids, [Some("courier"), Some("courier"), None]);
+        let json = serde_json::to_value(&page.entries[0]).unwrap();
+        assert!(json.get("client_id").is_some_and(Value::is_null));
     }
 
     #[tokio::test]

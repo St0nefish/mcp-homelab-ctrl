@@ -72,12 +72,14 @@ pub enum OperatorCredential {
 /// The caller of one MCP request.
 #[derive(Debug, Clone)]
 pub enum Principal {
-    /// The operator, on `/mcp`. `sub` and `scopes` come from an OAuth access
-    /// token; the static token and the unauthenticated mode carry no subject
-    /// and no scope.
+    /// The operator, on `/mcp`. `sub`, `client_id` and `scopes` come from an
+    /// OAuth access token; the static token and the unauthenticated mode carry
+    /// no subject, no client and no scope.
     Operator {
         credential: OperatorCredential,
         sub: Option<String>,
+        /// The OAuth client the access token was issued to.
+        client_id: Option<String>,
         scopes: Vec<String>,
     },
     /// A grant, on `/mcp/grant`: active (neither expired nor revoked) when the
@@ -102,6 +104,15 @@ impl Principal {
         match self {
             Principal::Operator { scopes, .. } => scopes.iter().any(|s| s == scope),
             Principal::Grant(_) => false,
+        }
+    }
+
+    /// The OAuth client this caller's access token was issued to; `None` for
+    /// every other kind of principal.
+    pub fn client_id(&self) -> Option<&str> {
+        match self {
+            Principal::Operator { client_id, .. } => client_id.as_deref(),
+            Principal::Grant(_) => None,
         }
     }
 
@@ -237,16 +248,19 @@ pub async fn operator_principal(
         Some(Credential::OAuth(token)) => Principal::Operator {
             credential: OperatorCredential::OAuth,
             sub: token.subject.clone(),
+            client_id: token.client_id.clone(),
             scopes: token.scopes.clone(),
         },
         Some(Credential::StaticToken) => Principal::Operator {
             credential: OperatorCredential::StaticToken,
             sub: None,
+            client_id: None,
             scopes: Vec::new(),
         },
         None if unauthenticated => Principal::Operator {
             credential: OperatorCredential::Unauthenticated,
             sub: None,
+            client_id: None,
             scopes: Vec::new(),
         },
         other => {

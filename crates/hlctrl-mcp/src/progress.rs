@@ -50,6 +50,8 @@ pub trait Sink: Send + Sync {
 struct PeerSink {
     peer: Peer<RoleServer>,
     token: ProgressToken,
+    tool: String,
+    begun: Instant,
 }
 
 impl Sink for PeerSink {
@@ -62,19 +64,28 @@ impl Sink for PeerSink {
             let mut p = ProgressNotificationParam::new(self.token.clone(), progress);
             p.message = Some(message);
             // A client that went away cannot be told; the operation goes on.
+            // A failed send means the client's stream is gone mid-call, which
+            // is what a "transport dropped" report looks like from here.
             if let Err(e) = self.peer.notify_progress(p).await {
-                tracing::debug!(error = %e, "progress notification not delivered");
+                tracing::info!(
+                    tool = %self.tool,
+                    elapsed_ms = self.begun.elapsed().as_millis() as u64,
+                    error = %e,
+                    "progress notification not delivered; the client went away mid-call"
+                );
             }
         })
     }
 }
 
 /// The sink for a request that carries a progress token; `None` without one.
-pub fn from_context(ctx: &RequestContext<RoleServer>) -> Option<Arc<dyn Sink>> {
+pub fn from_context(ctx: &RequestContext<RoleServer>, tool: &str) -> Option<Arc<dyn Sink>> {
     let token = ctx.meta.get_progress_token()?;
     Some(Arc::new(PeerSink {
         peer: ctx.peer.clone(),
         token,
+        tool: tool.to_owned(),
+        begun: Instant::now(),
     }))
 }
 
