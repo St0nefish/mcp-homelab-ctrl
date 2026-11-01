@@ -689,6 +689,7 @@ pub fn container_detail(bytes: &[u8]) -> Result<ContainerDetail, ParseError> {
         },
         health,
         env,
+        env_withheld: 0,
         mounts,
         networks,
         labels,

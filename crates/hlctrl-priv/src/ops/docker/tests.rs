@@ -548,6 +548,50 @@ fn container_detail_withholds_secret_env_values() {
     assert!(!d.to_string().contains("hunter2"), "{d}");
 }
 
+/// The whole `secrets/` tree is scanned: a dotenv file in a subdirectory, and
+/// one without an `.env` suffix, withhold their names, and the count is
+/// reported. A file that is not dotenv contributes no names.
+#[test]
+fn container_detail_scans_the_whole_secrets_tree() {
+    let Some(fx) = Fx::new(true) else { return };
+    std::fs::create_dir_all(fx.path("apps/web/secrets/sub/deep")).unwrap();
+    std::fs::write(fx.path("apps/web/secrets/sub/deep/app.env"), "PW=other\n").unwrap();
+    std::fs::write(fx.path("apps/web/secrets/sub/key.pem"), "-----BEGIN\nxx\n").unwrap();
+    std::fs::write(fx.path("apps/web/secrets/raw"), "just a password\n").unwrap();
+    let r = fx.call("docker.container_detail", json!({"container": "web-1"}));
+    let d = ok(&r);
+    assert_eq!(
+        d["env"],
+        json!([
+            {"name": "PW", "value": "", "withheld": true},
+            {"name": "A", "value": "1"},
+        ])
+    );
+    assert_eq!(d["env_withheld"], 1);
+    // Another name, in a file without an `.env` suffix.
+    std::fs::write(fx.path("apps/web/secrets/sub/other.conf"), "A=2\n").unwrap();
+    let r = fx.call("docker.container_detail", json!({"container": "web-1"}));
+    let d = ok(&r);
+    assert_eq!(d["env_withheld"], 2);
+    assert_eq!(
+        d["env"][1],
+        json!({"name": "A", "value": "", "withheld": true})
+    );
+}
+
+/// Nothing withheld: the count is omitted. A file that does not parse as
+/// dotenv (an unterminated quote) yields no names rather than withholding all.
+#[test]
+fn container_detail_reports_no_count_when_nothing_is_withheld() {
+    let Some(fx) = Fx::new(true) else { return };
+    std::fs::create_dir(fx.path("apps/web/secrets")).unwrap();
+    std::fs::write(fx.path("apps/web/secrets/db.env"), "B='open\n").unwrap();
+    let r = fx.call("docker.container_detail", json!({"container": "web-1"}));
+    let d = ok(&r);
+    assert_eq!(d["env"][0], json!({"name": "PW", "value": "hunter2"}));
+    assert!(d.get("env_withheld").is_none(), "{d}");
+}
+
 /// The floor matches a `secrets` directory and an `.env` suffix in any case;
 /// so does the scan.
 #[test]
@@ -579,13 +623,8 @@ fn container_detail_withholds_every_value_when_secrets_are_unknown() {
         );
         assert_eq!(d["state"]["restart_count"], 2);
     };
-    // An env secret that does not parse.
+    // A secret that is a symlink.
     std::fs::create_dir(fx.path("apps/web/secrets")).unwrap();
-    std::fs::write(fx.path("apps/web/secrets/db.env"), "A=1\nB='open\n").unwrap();
-    let r = fx.call("docker.container_detail", json!({"container": "web-1"}));
-    all_withheld(ok(&r));
-    // An env secret that is a symlink.
-    std::fs::remove_file(fx.path("apps/web/secrets/db.env")).unwrap();
     std::os::unix::fs::symlink("/etc/hostname", fx.path("apps/web/secrets/db.env")).unwrap();
     let r = fx.call("docker.container_detail", json!({"container": "web-1"}));
     all_withheld(ok(&r));
@@ -613,12 +652,12 @@ fn withhold_secret_env_matches_a_cut_name_by_prefix() {
         // name but was not itself cut.
         var("SECRET", true),
     ];
-    super::withhold_secret_env(&mut env, Some(&keys));
+    assert_eq!(super::withhold_secret_env(&mut env, Some(&keys)), 1);
     assert!(env[0].withheld && env[0].value.is_empty());
     assert!(!env[1].withheld && env[1].value == "v");
     assert!(!env[2].withheld);
     assert!(!env[3].withheld && env[3].value == "v");
-    super::withhold_secret_env(&mut env, None);
+    assert_eq!(super::withhold_secret_env(&mut env, None), 4);
     assert!(env.iter().all(|e| e.withheld && e.value.is_empty()));
 }
 

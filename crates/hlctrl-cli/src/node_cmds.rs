@@ -4215,6 +4215,7 @@ mod tests {
                 withheld: false,
             };
             Ok(ContainerDetail {
+                env_withheld: 0,
                 id: "0".repeat(64),
                 name: "myapp".into(),
                 image_ref: "img".into(),

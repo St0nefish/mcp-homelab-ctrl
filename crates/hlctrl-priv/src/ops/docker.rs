@@ -82,13 +82,13 @@ fn container_detail(rt: &Runtime, p: &ContainerParams) -> Result<ContainerDetail
             .as_deref()
             .and_then(|p| ProjectName::parse(p).ok())
             .and_then(|p| super::secret::project_secret_env_names(rt, &p).ok());
-        withhold_secret_env(&mut detail.env, secret_names.as_ref());
+        detail.env_withheld = withhold_secret_env(&mut detail.env, secret_names.as_ref());
     }
     Ok(detail)
 }
 
-/// Withhold every env value whose name `secret_names` holds (§8: a
-/// value loaded from a write-only `secrets/*.env` never leaves the helper),
+/// Withhold, and count, every env value whose name `secret_names` holds (§8: a
+/// value loaded from a write-only file under `secrets/` never leaves the helper),
 /// and every value when the set is `None`: it could not be established (no
 /// compose project label, the project did not resolve, a secrets directory
 /// or file could not be read or parsed), so no value is known to be safe.
@@ -99,7 +99,8 @@ fn container_detail(rt: &Runtime, p: &ContainerParams) -> Result<ContainerDetail
 /// of a secret name, since the cut can hide the match. A name shorter than
 /// the limit (less one character boundary) was not cut, even when its value
 /// was, and is matched exactly only.
-fn withhold_secret_env(env: &mut [EnvVar], secret_names: Option<&BTreeSet<String>>) {
+fn withhold_secret_env(env: &mut [EnvVar], secret_names: Option<&BTreeSet<String>>) -> u32 {
+    let mut count = 0;
     for e in env {
         let withhold = secret_names.is_none_or(|keys| {
             keys.contains(&e.name)
@@ -111,8 +112,10 @@ fn withhold_secret_env(env: &mut [EnvVar], secret_names: Option<&BTreeSet<String
         if withhold {
             e.value.clear();
             e.withheld = true;
+            count += 1;
         }
     }
+    count
 }
 
 /// Whether `e`'s name may have been cut: the entry was cut and its name
@@ -294,7 +297,7 @@ fn exec_secrets(
         .map(|project| super::secret::project_secret_values(rt, project))
         .transpose()?
         .unwrap_or_default();
-    // Every env var a `secrets/*.env` file assigns is secret in the
+    // Every env var dotenv file under `secrets/` assigns is secret in the
     // container too, whatever its name: the same set `container_detail`
     // withholds. If it cannot be established (a file that does not parse), the
     // files' content above is still scrubbed, and the controller's names below.

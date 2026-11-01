@@ -14853,6 +14853,7 @@ nodes:
                     withheld: false,
                 };
                 Ok(ContainerDetail {
+                    env_withheld: 0,
                     id: "0".repeat(64),
                     name: p.container.as_str().into(),
                     image_ref: "img:latest".into(),

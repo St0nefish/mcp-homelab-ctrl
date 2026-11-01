@@ -730,7 +730,7 @@ pub struct ContainerInspect {
 /// `docker.container_detail`: what diagnosing a container needs beyond its
 /// logs — state, health, env, mounts, networks, restart policy. Unlike
 /// `docker.container_inspect` it returns env. A value whose name one of the
-/// container's compose project's `secrets/*.env` files assigns is withheld
+/// container's compose project's `secrets/` tree (any depth, any file that parses as dotenv) assigns is withheld
 /// here and never leaves the helper (§8); so is every value when that
 /// set cannot be established (no compose project label, the project does
 /// not resolve, a secrets file cannot be read or parsed). Every other value
@@ -772,6 +772,11 @@ pub struct ContainerDetail {
     /// `.Config.Env`, in docker's order: values unmasked except those
     /// [`EnvVar::withheld`].
     pub env: Vec<EnvVar>,
+    /// How many [`env`](Self::env) entries the helper withheld the value of
+    /// ([`EnvVar::withheld`]): all of them when the project's secret names
+    /// could not be established. Omitted when zero.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub env_withheld: u32,
     pub mounts: Vec<DetailMount>,
     /// `.NetworkSettings.Networks`, by name.
     pub networks: Vec<DetailNetwork>,
@@ -836,7 +841,7 @@ pub struct EnvVar {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
     /// The value never left the helper and `value` is empty: the name is
-    /// assigned by one of the project's write-only `secrets/*.env` files,
+    /// assigned by one of the project's write-only `secrets/` files,
     /// or that set could not be established (§8). Omitted when false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub withheld: bool,
