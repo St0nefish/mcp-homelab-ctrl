@@ -240,16 +240,24 @@ impl SecretScan {
 /// Walk every `secrets` directory (name in any case, as the floor matches it)
 /// of `project`'s directory once, reading each regular file at any depth.
 ///
+/// `None` when the project does not resolve (it is outside every policy root,
+/// so there is no `secrets` directory this helper manages).
+///
 /// # Errors
 ///
-/// The project does not resolve, or a directory that must be listed (the
-/// project directory, a `secrets` directory, a top-level entry's parent)
-/// cannot be, so nothing is known.
+/// Resolution failed other than as not found, or a directory that must be
+/// listed (the project directory, a `secrets` directory, a top-level entry's
+/// parent) cannot be, so nothing is known. A `not_found` from the listing is
+/// an error here, not `None`: the project was resolved.
 pub(super) fn scan_project_secrets(
     rt: &Runtime,
     project: &ProjectName,
-) -> Result<SecretScan, HelperError> {
-    let dir = rt.projects.resolve(&rt.roots, project)?;
+) -> Result<Option<SecretScan>, HelperError> {
+    let dir = match rt.projects.resolve(&rt.roots, project) {
+        Ok(dir) => dir,
+        Err(e) if e.kind == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
     let root = rt
         .roots
         .get(&dir.root)
@@ -263,6 +271,7 @@ pub(super) fn scan_project_secrets(
         target: &target,
         scan: SecretScan::empty(),
         files: 0,
+        cap_warned: false,
     };
     for secrets in read_dir_names(root, &dir.rel, &target, "project", NonUtf8::Skip)? {
         if !secrets.eq_ignore_ascii_case(SECRETS_DIR) {
@@ -282,7 +291,7 @@ pub(super) fn scan_project_secrets(
         }
         walk.dir(&secrets_rel, "", 0)?;
     }
-    Ok(walk.scan)
+    Ok(Some(walk.scan))
 }
 
 struct Walk<'a> {
@@ -291,6 +300,8 @@ struct Walk<'a> {
     scan: SecretScan,
     /// Files read so far, against [`SECRET_SCAN_MAX`].
     files: usize,
+    /// The file cap's warning has been emitted (once per walk).
+    cap_warned: bool,
 }
 
 impl Walk<'_> {
@@ -365,7 +376,19 @@ impl Walk<'_> {
                 SECRET_SCAN_MAX as u64 + 1,
             )
             .with("target", self.target);
-            self.entry_failed(nested, shown, true, e);
+            if nested {
+                if !self.cap_warned {
+                    self.cap_warned = true;
+                    eprintln!(
+                        "hlctrl-priv: warning: {}: secrets file cap {SECRET_SCAN_MAX} reached; \
+                         the remaining files are not read and the names are unknown",
+                        self.target
+                    );
+                }
+                self.scan.names = None;
+            } else {
+                self.entry_failed(nested, shown, true, e);
+            }
             return;
         }
         self.files += 1;

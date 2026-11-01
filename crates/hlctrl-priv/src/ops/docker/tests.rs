@@ -25,11 +25,37 @@ use crate::fsops::resolve::Roots;
 use crate::lock::{LockDirs, Locker};
 use crate::ops::{Runtime, RuntimePolicySource, register_all};
 use crate::policy::load::parse_policy;
+use crate::proto::error::HelperError;
 use crate::proto::ops::{Features, Platform};
 use crate::proto::stream::{STREAM_IN, StreamIn, data_notifications, end_notification};
+use crate::proto::types::{PathRef, ProjectName, RelPath, RootName};
 use crate::proto::wire::Request;
 use crate::server::{Dispatcher, NoLog, Server, StaticHost, peer_cred};
 use crate::zfs::holders::ContainerLookup as _;
+
+/// The real resolver, unless `fx/resolve_mode` says otherwise: `missing`
+/// answers `not_found` (the project does not resolve); `vanished` resolves to
+/// a directory that is not there (gone between resolve and listing).
+struct FxResolver {
+    inner: ComposeProjectResolver,
+    mode: PathBuf,
+}
+
+impl crate::ops::project::ProjectResolver for FxResolver {
+    fn resolve(&self, roots: &Roots, name: &ProjectName) -> Result<PathRef, HelperError> {
+        match std::fs::read_to_string(&self.mode).as_deref() {
+            Ok("missing") => Err(HelperError::new(
+                crate::proto::error::ErrorKind::NotFound,
+                format!("no project {name}"),
+            )),
+            Ok("vanished") => Ok(PathRef {
+                root: RootName::parse("apps").unwrap(),
+                rel: RelPath::parse("gone").unwrap(),
+            }),
+            _ => self.inner.resolve(roots, name),
+        }
+    }
+}
 
 const SCRIPT: &str = r#"#!/bin/sh
 T='@T@'
@@ -236,7 +262,10 @@ fs:
             policy_path: "/etc/hlctrl/policy.yaml".into(),
             roots,
             accounts: AccountDb::system(),
-            projects: Box::new(ComposeProjectResolver::new(programs.clone())),
+            projects: Box::new(FxResolver {
+                inner: ComposeProjectResolver::new(programs.clone()),
+                mode: root.join("fx/resolve_mode"),
+            }),
             locker: locker.clone(),
             programs,
         });
@@ -711,6 +740,25 @@ fn secrets_file_cap_withholds_all_names_but_exec_continues() {
     );
     assert!(r.get("error").is_none(), "{r}");
     assert_eq!(String::from_utf8(out).unwrap(), "t <redacted>\n");
+}
+
+/// Only a project that does not resolve has no `secrets/` to scrub; a
+/// resolved project whose directory is gone before it is listed fails
+/// `docker.exec` rather than scrubbing nothing.
+#[test]
+fn exec_fails_when_a_resolved_project_dir_vanishes_but_not_when_unresolved() {
+    let Some(fx) = Fx::new(true) else { return };
+    std::fs::write(fx.path("fx/resolve_mode"), "missing").unwrap();
+    assert_exec_runs(&fx);
+    std::fs::write(fx.path("fx/resolve_mode"), "vanished").unwrap();
+    std::fs::write(fx.path("fx/leak.out"), "plain\n").unwrap();
+    let (_, _, r) = fx.call_in(
+        "docker.exec",
+        json!({"container": "web-1", "argv": ["leak"]}),
+        None,
+    );
+    assert!(r.get("error").is_some(), "{r}");
+    assert_all_withheld(&fx);
 }
 
 /// Nested past the depth cap: skipped, names unknown.

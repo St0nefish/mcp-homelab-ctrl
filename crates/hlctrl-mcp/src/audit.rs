@@ -611,10 +611,12 @@ fn log_call(r: &AuditRecord) {
     {
         return;
     }
+    let client_id = clipped(r.client_id.as_deref().unwrap_or("-"));
+    let tool = clipped(&r.tool);
     tracing::info!(
         principal = %r.principal,
-        client_id = r.client_id.as_deref().unwrap_or("-"),
-        tool = %r.tool,
+        client_id = &*client_id,
+        tool = %tool,
         outcome = r.decision.as_str(),
         "audited tool call"
     );
@@ -623,6 +625,7 @@ fn log_call(r: &AuditRecord) {
 fn insert(tx: &rusqlite::Connection, r: &AuditRecord) -> rusqlite::Result<()> {
     let tool = clipped(&r.tool);
     let reason = r.reason.as_deref().map(clipped);
+    let client_id = r.client_id.as_deref().map(clipped);
     tx.execute(
         INSERT,
         params![
@@ -635,7 +638,7 @@ fn insert(tx: &rusqlite::Connection, r: &AuditRecord) -> rusqlite::Result<()> {
             r.target.as_ref().map(target_text),
             r.decision.as_str(),
             reason.as_deref(),
-            r.client_id,
+            client_id.as_deref(),
         ],
     )?;
     Ok(())
@@ -1258,6 +1261,31 @@ mod tests {
         assert_eq!(ids, [Some("courier"), Some("courier"), None]);
         let json = serde_json::to_value(&page.entries[0]).unwrap();
         assert!(json.get("client_id").is_some_and(Value::is_null));
+    }
+
+    /// A client id is the OAuth provider's string, not ours: it is cut like
+    /// the tool and reason.
+    #[tokio::test]
+    async fn an_over_long_client_id_is_clipped() {
+        let (_dir, log) = log().await;
+        let p = Principal::Operator {
+            credential: OperatorCredential::OAuth,
+            sub: Some("agent".into()),
+            client_id: Some("c".repeat(MAX_TEXT_CHARS * 4)),
+            scopes: vec![],
+        };
+        log.record(AuditRecord::for_call(&p, "homelab_status", &[]))
+            .await;
+        let page = log
+            .list(AuditQuery {
+                limit: 10,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let id = page.entries[0].record.client_id.as_deref().unwrap();
+        assert_eq!(id.chars().count(), MAX_TEXT_CHARS + 1);
+        assert!(id.ends_with('…'));
     }
 
     #[tokio::test]
