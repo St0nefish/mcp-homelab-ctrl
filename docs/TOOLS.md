@@ -1296,9 +1296,11 @@ just to *look* at whether an update is pending.
   that is not a `host` or `host:port`, with `config: HL_REGISTRY_INSECURE:
   '<entry>' is not a registry host or host:port`. Either way nothing is
   asked. A project that fails is absent from `checks`; the other projects
-  are still checked. A failure of a later per-container inspect does not
-  fail the project: that container is skipped and the rest are still
-  returned. A failed registry lookup never fails the project; it is that
+  are still checked. A node lost after `compose.ps` (a connection
+  failure or timeout on a later inspect) fails the project as `unreachable:
+  <node>: <cause>`, not once per container. A per-container inspect the
+  helper answers with an error does not fail the project: that container
+  gets an `errors[]` entry and the rest are still returned. A failed registry lookup never fails the project; it is that
   container's `registry.state`.
 
 ### `homelab_dataset_list`
