@@ -698,7 +698,9 @@ Loki (container history across recreation, and the nodes' host journals).
   a note on stderr naming the number of lines returned. The CLI reads Loki
   as the server does (§Loki): `loki.url` from `server.yaml` in its config
   clone, the token from `LOKI_TOKEN`/`LOKI_TOKEN_FILE`; it needs no running
-  server. `--source docker` reads no Loki configuration.
+  server. On `--source auto` a Loki setting it cannot load is a warning on
+  stderr and Loki disabled (§Loki); on `--source loki` it is an error.
+  `--source docker` reads no Loki configuration.
 
 ### `homelab_inspect`
 
@@ -3716,13 +3718,23 @@ loki:
   (the server stops) and at a reload (the policy and the Loki client in force
   stay), exactly as any other invalid content of the file. No `loki`
   section: Loki is not configured. A refusal never repeats the URL's text.
+  The `loki` key requires an `hlctrl-mcp` and an `hlctrl` build that know it
+  (this release or later): a server build without it refuses the whole file
+  as an unknown key (startup stops, a reload fails), and a CLI build without
+  it reads no Loki URL from the file.
 - **Reload.** The server rebuilds its Loki client from the `loki` section of
   every `server.yaml` it puts in force (startup, the last-good copy, and each
   config-repo push that changes the file), with no restart: adding the
   section enables Loki, changing `url` moves it, removing the section
   disables it (each logged at `info`, naming the `host:port` only). A call
-  uses the client in force when it started for its whole run. A reload that
-  fails keeps both the policy and the client in force.
+  uses the client in force when it started for its whole run. The new
+  client is built before anything is swapped; a file whose client cannot be
+  built is refused as an invalid one (`server_config` fails with code
+  `loki`, the digest is not recorded, so the next push tries it again; at
+  startup the server stops). A reload that fails keeps both the policy and
+  the client in force. Reloads run one at a time, each swapping the policy
+  and then the client under one lock, so the client in force always follows
+  the policy in force; a call reading either never waits on a reload.
 - **Reached directly.** The controller queries Loki's `query_range` API over
   HTTP itself, read-only and not through a node helper or a proxy: the URL is
   typically an internal-network one such as `http://loki:3100`, so Loki must
@@ -3735,10 +3747,14 @@ loki:
   config clone (`LokiSection::load`, `crates/hlctrl-core/src/loki.rs`) and
   ignores every other key: the server is the validator of the rest of the
   file, and a CLI from another revision still reads the key it needs. It
-  needs no running server. No config clone, no `server.yaml`, or a file the
-  CLI cannot read leaves Loki disabled (the last with a warning on stderr),
-  so docker reads work; an invalid `loki` section is an error.
-  `--source docker` reads no Loki configuration.
+  needs no running server. No config clone, no `server.yaml`, or no `loki`
+  section leaves Loki disabled. On `--source auto` any problem loading the
+  setting (a file that cannot be read or is not YAML, an anchor, alias or
+  repeated key anywhere in it, an invalid `loki` section, an unusable token)
+  prints a warning on stderr naming the cause and disables Loki: a request
+  `docker.logs` serves still runs, and one that needs Loki is
+  `loki_unavailable`. On `--source loki` the same problem is an error naming
+  the cause. `--source docker` reads no Loki configuration.
 
 The rest of the Loki configuration is environment variables, read once at
 server startup (`crates/hlctrl-mcp/src/main.rs`, `main()`) and by each
@@ -4432,7 +4448,9 @@ the status code. Any other method gets axum's 405. Body:
     git failure), `timeout` (a pull stalled past 30s);
   - `diff`: `git`;
   - `server_config`: `parse`, `io`, `absent` (the file is gone while a policy
-    loaded from it is in force; that policy is kept);
+    loaded from it is in force; that policy is kept), `loki` (the Loki client
+    for the file's `loki` section cannot be built; the policy and the client
+    in force are kept);
   - `inventory`: the error envelope's code (`config` for a file that does not
     parse, `io` for one that cannot be read);
   - `policy_sync`: the error envelope's code (`unreachable`,

@@ -22,7 +22,8 @@
 //! - `server.yaml` (`Config::server_config_path`): its sha256 is compared with that of
 //!   the last successful load. When it differs the file is parsed and the live policy swapped, with
 //!   the Loki client its `loki` section names (`SharedPolicy::attach_loki`). An
-//!   invalid file, or a missing one once a file has been loaded, keeps the
+//!   invalid file (one whose Loki client cannot be built included), or a
+//!   missing one once a file has been loaded, keeps the
 //!   previous policy (and Loki client) and reports a failed `server_config` step, again at
 //!   every later push until it is fixed (`policy.rs`).
 //! - the inventory: it must still load (it is read from disk per use:

@@ -344,10 +344,16 @@ impl HomelabServer {
     /// This server reading `homelab_logs`' Loki routes from `loki`, which
     /// its policy drives from now on: built from the `loki` section in force
     /// and rebuilt on every reload of `server.yaml`.
-    fn with_loki(mut self, loki: authz::LiveLoki) -> Self {
-        self.policy.attach_loki(loki.clone());
+    ///
+    /// # Errors
+    ///
+    /// [`policy::PolicyError::Loki`] when the client for the section in
+    /// force cannot be built, as an invalid `server.yaml` is an error at
+    /// startup.
+    fn with_loki(mut self, loki: authz::LiveLoki) -> Result<Self, policy::PolicyError> {
+        self.policy.attach_loki(loki.clone())?;
         self.loki = loki;
-        self
+        Ok(self)
     }
 
     /// This server with `descriptions` as its description overrides (already
@@ -5578,6 +5584,7 @@ async fn main() -> anyhow::Result<()> {
     let loki = authz::LiveLoki::new(Arc::clone(&server.cfg), loki_token);
     let server = server
         .with_loki(loki)
+        .context("server.yaml's loki section")?
         .with_descriptions(descriptions)
         .with_audit(audit_log)
         .with_state_auth(state_auth);
@@ -14715,7 +14722,7 @@ nodes:
             server.policy = policy::SharedPolicy::load(&path, None).expect("valid");
             let token = hlctrl_core::loki::LokiToken::new(TOKEN).unwrap();
             let live = authz::LiveLoki::new(Arc::clone(&server.cfg), token);
-            let server = server.with_loki(live);
+            let server = server.with_loki(live).expect("the client builds");
             let grep = || logs_args(json!({"service": "whoami", "grep": "x"}));
 
             let Json(out) = server.homelab_logs(grep()).await;

@@ -326,7 +326,9 @@ What the container holds (the standing credentials of §6.5):
   and, when `homelab_logs` reads Loki, an optional **Loki bearer token**
   (`LOKI_TOKEN`) for the instance at `loki.url` in `server.yaml` (TOOLS.md
   §Configuration, Loki; `hlctrl logs` reads the same token and the `loki` key
-  of its config clone's `server.yaml`). Loki is optional: without it
+  of its config clone's `server.yaml`; on `--source auto` a setting it cannot
+  load is a stderr warning and Loki disabled, on `--source loki` an error).
+  Loki is optional: without it
   `homelab_logs` reads `docker.logs`, and only a request that needs Loki is
   `loki_unavailable`. The controller calls Loki directly over HTTP
   (typically an internal URL such as `http://loki:3100`), read-only, not
@@ -336,9 +338,12 @@ What the container holds (the standing credentials of §6.5):
   `server.yaml` in the config clone, with global and per-project
   overrides, validated and swapped at run time on a push (below); the same file
   holds the optional, non-secret `loki` section (Loki's URL), validated with
-  it and followed on every reload: the server rebuilds its Loki client from
-  the section of each policy it puts in force, and a reload that fails keeps
-  both; every write tool, including `homelab_compose` and
+  it and followed on every reload: the server builds its Loki client from
+  the section of each policy before putting it in force, refuses a file
+  whose client cannot be built as an invalid one, and runs reloads one at a
+  time under one lock so the client always follows the policy; a reload that
+  fails keeps both (a `loki` key needs an `hlctrl-mcp`/`hlctrl` build that
+  knows it, this release or later); every write tool, including `homelab_compose` and
   `homelab_changelog_add`, resolves its gate through this policy engine.
   Approval (whether a write prompts the human before it runs) is a separate,
   client-enforced mechanism and is not part of this policy file (§6.2).
@@ -381,7 +386,8 @@ inventory); every other path asks for nothing. After every successful pull,
 whatever changed, the server checks two things of its own: the sha256 of
 `server.yaml` against that of the last successful load (when it
 differs the file is parsed and validated, then the live policy swapped,
-with the Loki client its `loki` section names; an
+with the Loki client its `loki` section names (built first; a file whose client
+cannot be built is invalid); an
 invalid file keeps the previous policy and Loki client and is reported as a failed
 `server_config` step, again after every later push until it is fixed), and
 that the inventory still loads (it is read from disk per use, so there is

@@ -1024,13 +1024,14 @@ impl Loki {
         )?))
     }
 
-    /// Build from raw values, validated as [`LokiSection::new`] and
-    /// [`LokiToken::new`] validate them. `url` unset or blank: disabled (a
-    /// token alone enables nothing).
+    /// Build from raw values, for tests: validated as [`LokiSection::new`]
+    /// and [`LokiToken::new`] validate them, with an explicit timeout. `url`
+    /// unset or blank: disabled (a token alone enables nothing).
     ///
     /// # Errors
     ///
     /// [`ConfigError`] for a set but invalid value.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn from_parts(
         url: Option<String>,
         token: Option<String>,
@@ -2126,14 +2127,36 @@ mod tests {
             assert!(matches!(e, SectionError::Yaml(_)), "{bad}: {e:?}");
             assert!(!e.to_string().contains("pw"), "{e}");
         }
-        assert!(matches!(
-            read("loki: &a\n  url: http://loki:3100\n"),
-            Err(SectionError::Anchor(_))
-        ));
-        assert!(matches!(
-            read("loki:\n  url: http://a:3100\nloki:\n  url: http://b:3100\n"),
-            Err(SectionError::DuplicateKey(_)) | Err(SectionError::Yaml(_))
-        ));
+    }
+
+    /// A repeated `loki:` key is refused as a duplicate, exactly as the
+    /// server's `PolicyConfig::from_yaml` refuses it.
+    #[test]
+    fn section_refuses_a_duplicate_loki_key() {
+        let e = LokiSection::from_server_yaml(
+            "loki:\n  url: http://a:3100\nloki:\n  url: http://b:3100\n",
+        )
+        .expect_err("duplicate");
+        // An identical repeated key is refused by the YAML parser itself, a key
+        // repeated across scalar types by the duplicate-key pre-pass; either
+        // way the file is refused, as the server refuses it.
+        assert!(
+            matches!(e, SectionError::DuplicateKey(_) | SectionError::Yaml(_)),
+            "{e:?}"
+        );
+    }
+
+    /// An anchor or alias anywhere in the file is refused as the server
+    /// refuses it, before any other check.
+    #[test]
+    fn section_refuses_an_anchor_or_alias() {
+        for text in [
+            "loki: &a\n  url: http://loki:3100\n",
+            "base: &b {url: http://loki:3100}\nloki: *b\n",
+        ] {
+            let e = LokiSection::from_server_yaml(text).expect_err(text);
+            assert!(matches!(e, SectionError::Anchor(_)), "{text}: {e:?}");
+        }
     }
 
     #[test]
