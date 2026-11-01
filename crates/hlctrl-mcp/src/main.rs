@@ -9213,6 +9213,7 @@ mod tests {
                 containers_known: true,
                 truncated: false,
                 overlays: vec![],
+                host_shared: Some(vec![]),
             })
         });
         h.on::<ZfsDestroy, _>(move |p| {

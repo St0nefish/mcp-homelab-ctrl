@@ -1164,11 +1164,18 @@ not a blocker, because the destroy releases it (step 3).
 | `legacy_mount` | A mounted filesystem has `mountpoint=legacy`, which `zfs unmount` refuses. | nothing (unmount it with `umount(8)`) |
 | `host_mount` | A ZFS mount of the hierarchy that unmounting the dataset would not remove: a bind mount, or a snapshot mounted by hand. | nothing |
 | `container_holder` | A running container holds the dataset. | not remediable by the tool |
-| `namespace_holder` | A process or non-container mount namespace holds the dataset. | nothing |
+| `namespace_holder` | A process or non-container mount namespace holds the dataset. Carries each mount's propagation (`mounts`) and the host's peer groups (`host_shared`) it was judged against. | nothing (stop the namespace's owner or unmount inside the namespace) |
 | `overlay_mount` | An overlay mount (in the host namespace or another) has its `upperdir`, `workdir` or a lower layer on the hierarchy; overlayfs keeps its own reference, so the dataset stays busy after its own mounts are gone. Names the containers that have the overlay mounted. | nothing (stop them, unmount the overlay) |
 | `holder_scan_truncated` | The holder scan stopped at its pid limit, so a holder may be missing. | nothing |
 | `mount_covered` | A filesystem NFS clients hold state on has another mount stacked over every one of its mounts, so the unlock the destroy uses would act on the covering mount. | nothing (unmount what covers it) |
 | `dry_run_failed` | `zfs destroy -r -nv` failed. | nothing |
+
+A namespace's mount is independent of the host's, and blocks, unless it is a
+slave (`master:N`) or a peer of one of the host's own mounts of the hierarchy
+(`shared:N` with `N` among the helper's `host_shared` groups): a peer is
+unmounted with the host's mount, a private mount or one in a foreign group is
+not. Missing propagation, or a shared mount when the helper reported no host
+groups, fails closed.
 
 The NFS and holder reads cover only what they can see: open file descriptors are
 not inspected, and neither is a mount namespace with no process in it (one kept

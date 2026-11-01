@@ -1504,7 +1504,8 @@ or state rows reach the caller.
           "mnt_ns": 4026532600,
           "container": { "name": "backup", "id": "…" },
           "namespace_mount": true, "independent_mount": true,
-          "open_reference": false }
+          "open_reference": false,
+          "mounts": [{}], "host_shared": [] }
       ],
       "overlays": [],
       "containers_known": true,
@@ -1515,7 +1516,7 @@ or state rows reach the caller.
       { "kind": "container_holder", "container": "backup", "container_id": "…",
         "pid": 4242, "comm": "backup", "mnt_ns": 4026532600,
         "namespace_mount": true, "independent_mount": true,
-        "open_reference": false }
+        "open_reference": false, "mounts": [{}], "host_shared": [] }
     ]
   }
   ```
@@ -1551,7 +1552,12 @@ or state rows reach the caller.
     its command name; `container` is `{ name, id }` for a container's
     namespace, else `null`. `namespace_mount` means the namespace is not the
     host's and mounts the dataset; `open_reference` means a process in it has
-    its working directory, root or executable on the dataset.
+    its working directory, root or executable on the dataset. `mounts` is
+    the propagation of each of the namespace's mounts of the dataset
+    (`shared` and `master` group ids, `propagate_from`, `unbindable`; a
+    private mount is `{}`), and `host_shared` the `shared:N` groups of the
+    host's own mounts of the hierarchy that `independent_mount` was judged
+    against (`null` from a helper that does not report them).
     `containers_known` is `false` when the helper could not match namespaces to
     containers, so none is attributed to one; `truncated` is `true` when the
     helper's walk of `/proc` stopped at its bound and the list may be
@@ -1588,8 +1594,8 @@ or state rows reach the caller.
   | `clone` | `snapshot`, `clone` | A snapshot in the hierarchy has a clone outside it (`-R` is never emitted). `clone` reads `(hidden by the guard)` when the guard hides that dataset. |
   | `legacy_mount` | `dataset` | A mounted filesystem has `mountpoint=legacy`, which `zfs unmount` refuses. Unmount it with `umount(8)`. |
   | `host_mount` | `source`, `mount_point` | A ZFS mount of the hierarchy in the host's mount namespace that `zfs unmount` of the dataset would not remove: a second (bind) mount of a dataset, or a snapshot mounted by hand. ZFS's own `.zfs/snapshot` automounts are not counted. Unmount it with `umount(8)`. |
-  | `container_holder` | `container`, `container_id`, `pid`, `comm`, `mnt_ns`, `namespace_mount`, `independent_mount`, `open_reference` | A running container holds the dataset. Stop it. |
-  | `namespace_holder` | `class` (`open_proc` or `ns_only`), `pid`, `comm`, `mnt_ns`, `namespace_mount`, `independent_mount`, `open_reference` | A process, or a mount namespace that is not a container's, holds the dataset. |
+  | `container_holder` | `container`, `container_id`, `pid`, `comm`, `mnt_ns`, `namespace_mount`, `independent_mount`, `open_reference`, `mounts`, `host_shared` | A running container holds the dataset. Stop it. |
+  | `namespace_holder` | `class` (`open_proc` or `ns_only`), `pid`, `comm`, `mnt_ns`, `namespace_mount`, `independent_mount`, `open_reference`, `mounts`, `host_shared` | A process, or a mount namespace that is not a container's, holds the dataset. No tool clears it: identify the namespace's owner from `pid` and stop it or have it exit, or unmount the dataset inside the namespace. |
   | `overlay_mount` | `mount_point`, `mnt_ns`, `host_namespace`, `dirs`, `containers` | An overlay mount has a directory on the hierarchy (as in `holders.overlays`). overlayfs keeps its own reference to its directories, so the dataset stays busy after its own mounts are unmounted and `zfs destroy -r` would fail busy part-way. Never cleared by a remediation: stop the `containers` that use it and unmount the overlay. |
   | `holder_scan_truncated` | — | The node's scan of mount namespaces stopped at its bound (`holders.truncated`), so a holder may be missing: the destroy is refused. Never cleared by a remediation. |
   | `mount_covered` | `dataset`, `mount_point` | A filesystem NFS clients hold state on is mounted, and every one of its mounts has another mount stacked over it, so nfsd's `unlock_filesystem` (which takes a path), which the destroy uses to release NFS state, would act on the covering filesystem. Never cleared by a remediation: unmount what is stacked over it. |
@@ -1599,10 +1605,14 @@ or state rows reach the caller.
   true; whether its namespace is a container's decides nothing. The helper
   reports each mount's propagation (`proc.mount_holders`' `mounts`): a
   namespace's mount is `independent_mount` when any of its mounts of the
-  dataset lacks a `master:N` tag (Docker's default `rprivate` bind), or when
-  no propagation was reported (fails closed); a tagged mount is assumed to
-  follow the host's unmount (a systemd service's private-namespace slave
-  copy) and does not block by itself. The assumption is a hint, so the
+  dataset is neither a slave (`master` set) nor a peer of a host mount
+  (`shared` in `host_shared`): a private mount (Docker's default `rprivate`
+  bind) or a shared mount of a group the host's mounts are not in. It is also
+  `independent_mount` when no propagation was reported, or when the helper
+  reported no `host_shared` and the mount is not a slave (fails closed). A
+  slave, or a shared peer of a host mount (a systemd service's or
+  nix-daemon's namespace copy), is assumed to follow the host's unmount and
+  does not block by itself. The assumption is a hint, so the
   destroy re-reads the holders after its unmount step and refuses to go on
   while a namespace still mounts the hierarchy. With `containers_known`
   false, a container's namespace is classified `ns_only` and is judged the
