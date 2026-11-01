@@ -194,6 +194,20 @@ printf 'k\n' >/testpool/hl/apps/db/secrets/x.key
 printf '{}\n' >/testpool/hl/apps/db/secrets/acme.json
 chmod 0400 /testpool/hl/apps/db/secrets/*
 
+# docker.container_detail env withholding: the service takes its env from a
+# NESTED dotenv file under secrets/ plus one plain variable.
+project envdetail 'services:
+  app:
+    image: alpine:3.21
+    command: ["sleep", "600"]
+    env_file: ./secrets/sub/app.env
+    environment:
+      PLAIN: visible-value
+'
+install -d -o root -g root -m 0700 /testpool/hl/apps/envdetail/secrets /testpool/hl/apps/envdetail/secrets/sub
+printf 'DB_PASS=nested-secret-value\n' >/testpool/hl/apps/envdetail/secrets/sub/app.env
+chmod 0400 /testpool/hl/apps/envdetail/secrets/sub/app.env
+
 # Bind-check refusals (§10.3): a host /etc, and the project's own secrets/.
 project etcbind 'services:
   app:

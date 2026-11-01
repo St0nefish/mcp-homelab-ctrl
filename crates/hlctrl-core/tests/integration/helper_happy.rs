@@ -20,7 +20,7 @@ use hlctrl_core::fs::path::DatasetName;
 use hlctrl_core::fs::zfs::ZfsManager;
 use hlctrl_core::priv_client::StreamBuffers;
 use hlctrl_core::priv_client::proto::btrfs_ops::BtrfsSnapshot;
-use hlctrl_core::priv_client::proto::docker_ops::{ComposePs, ComposeRun};
+use hlctrl_core::priv_client::proto::docker_ops::{ComposePs, ComposeRun, DockerContainerDetail};
 use hlctrl_core::priv_client::proto::fs_ops::{
     DirCreate, DirList, FileRemove, SecretEnvKeys, SecretSet,
 };
@@ -745,4 +745,96 @@ async fn helper_docker_exec_scrubs_named_env_values() {
     .expect("docker.exec without scrub_env");
     assert_eq!(r.redactions, 0, "{r:?}");
     assert_eq!(out.out, b"hunter22secret\n");
+}
+
+/// Brings `project` down on drop, so a failed assertion leaves no container.
+struct ComposeDown(&'static str);
+
+impl Drop for ComposeDown {
+    fn drop(&mut self) {
+        let _ = guest_root(&format!(
+            "docker compose -f /testpool/hl/apps/{p}/compose.yaml -p {p} down",
+            p = self.0
+        ));
+    }
+}
+
+/// `docker.container_detail` against real docker: the parse template works
+/// on real `docker inspect` output (no healthcheck means no `health`); a
+/// value assigned by a file nested under the project's `secrets/` is
+/// withheld and counted while a plain variable stays visible; a container
+/// without a compose project label has every value withheld.
+#[tokio::test]
+#[ignore]
+#[serial]
+async fn helper_docker_container_detail_withholds_secret_env() {
+    let client = helper::client();
+
+    // Compose project `envdetail`: `env_file: ./secrets/sub/app.env`.
+    let _down = ComposeDown("envdetail");
+    let mut sink = StreamBuffers::default();
+    let r = client
+        .call_streaming::<ComposeRun>(
+            &crate::helper_util::params(json!({"project": "envdetail", "verb": "up"})),
+            None,
+            &mut sink,
+        )
+        .await
+        .expect("compose.run up");
+    assert_eq!(
+        r.exit_code,
+        0,
+        "stderr: {}",
+        String::from_utf8_lossy(&sink.err)
+    );
+    let name = guest_root_ok(
+        "docker ps --filter label=com.docker.compose.project=envdetail --format '{{.Names}}'",
+    )
+    .trim()
+    .to_string();
+    assert!(!name.is_empty() && !name.contains('\n'), "{name:?}");
+
+    let d = call::<DockerContainerDetail>(&client, json!({"container": name}))
+        .await
+        .expect("docker.container_detail");
+    assert_eq!(d.name, name, "{d:?}");
+    assert_eq!(d.image_ref, "alpine:3.21", "{d:?}");
+    assert_eq!(d.state.status, "running", "{d:?}");
+    assert!(d.health.is_none(), "no healthcheck, no health: {d:?}");
+    assert_eq!(
+        d.labels
+            .get("com.docker.compose.project")
+            .map(String::as_str),
+        Some("envdetail"),
+        "{d:?}"
+    );
+    let var = |n: &str| {
+        d.env
+            .iter()
+            .find(|e| e.name == n)
+            .unwrap_or_else(|| panic!("{n} in {d:?}"))
+    };
+    let secret = var("DB_PASS");
+    assert!(secret.withheld && secret.value.is_empty(), "{d:?}");
+    let plain = var("PLAIN");
+    assert!(!plain.withheld && plain.value == "visible-value", "{d:?}");
+    assert_eq!(d.env_withheld, 1, "only DB_PASS: {d:?}");
+    assert!(
+        !format!("{d:?}").contains("nested-secret-value"),
+        "the secret value must not appear anywhere in the result"
+    );
+
+    // No compose project label: the secret names cannot be established, so
+    // no value is known to be safe and all are withheld.
+    let c = GuestContainer::start("detailplain", "-e PLAIN=visible-value");
+    let d = call::<DockerContainerDetail>(&client, json!({"container": c.0}))
+        .await
+        .expect("docker.container_detail, no project");
+    assert!(d.health.is_none(), "{d:?}");
+    assert!(!d.env.is_empty(), "{d:?}");
+    assert!(
+        d.env.iter().all(|e| e.withheld && e.value.is_empty()),
+        "{d:?}"
+    );
+    assert_eq!(d.env_withheld as usize, d.env.len(), "{d:?}");
 }
