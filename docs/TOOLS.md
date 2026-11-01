@@ -728,12 +728,15 @@ Never `docker exec`.
   docker's RFC 3339 text (`0001-01-01T00:00:00Z` for never).
 - **Secret env values are withheld by the helper.** The helper scans the
   regular files anywhere under the `secrets` directory (any letter case, any
-  depth, any file name) of the container's compose project, each parsed as
+  depth) of the container's compose project, each parsed as
   dotenv, and a value whose name one of them assigns never leaves the node:
   the entry comes back with an empty `value` and `withheld: true` (omitted
   when false). A file whose name does not end `.env` (any letter case) that
   is not UTF-8 or does not parse as dotenv (a certificate, a raw password
-  file) contributes no names. When the helper cannot establish the set of
+  file) contributes no names, and a file that cannot be read, or is a symlink
+  or special file, is skipped (names for files not named `*.env` are
+  best-effort; a compose `env_file:` without a `.env` suffix that does not
+  parse as dotenv contributes none). When the helper cannot establish the set of
   names — the container has no compose project label, the project does not
   resolve to a directory in a `projects = true` root, a `secrets` directory
   cannot be listed, a `*.env` file anywhere in the tree is not UTF-8, does not
@@ -4277,7 +4280,7 @@ aborts startup):
   is refused whole with `429`, a `Retry-After` header and `{"error": "rate_limited",
   "message", "retry_after"}` (both the seconds to the next minute), and
   stores nothing.
-- **Row size.** A row's `tool` and `reason` keep at most 1024 characters
+- **Row size.** A row's `tool`, `reason` and `client_id` keep at most 1024 characters
   (cut with a trailing `…`), and a `target` over 8 KiB is stored as
   `{"truncated": true, "prefix"}` holding its first 1024 characters, so what
   a refused call named before validation cannot make a row arbitrarily large.
