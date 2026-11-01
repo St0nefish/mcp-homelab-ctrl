@@ -272,6 +272,13 @@ pub fn scan_bounded(
         .stat("self/ns/mnt")?
         .ok_or(FsOpError::NotFound { what: "ns/mnt" })?
         .st_ino;
+    let host_shared: Vec<u64> = host_table
+        .iter()
+        .filter(|m| m.is_zfs_within(&ds))
+        .filter_map(|m| MountPropagation::from_tags(m.optional.iter().map(String::as_str)).shared)
+        .collect::<BTreeSet<u64>>()
+        .into_iter()
+        .collect();
     let mut host_anchors = anchors.to_vec();
     host_anchors.extend(mount_points_within(&host_table, &ds));
 
@@ -425,5 +432,6 @@ pub fn scan_bounded(
         containers_known: containers.is_some(),
         truncated,
         overlays,
+        host_shared: Some(host_shared),
     })
 }

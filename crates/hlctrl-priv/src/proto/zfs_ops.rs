@@ -1771,6 +1771,14 @@ pub struct MountHoldersResult {
     /// directory on the dataset; one per overlay filesystem.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub overlays: Vec<OverlayHolder>,
+    /// The `shared:N` peer groups of the host's own mounts of the dataset
+    /// (or of a descendant or snapshot), sorted and unique; empty when the
+    /// host mounts none or none is shared. A namespace's mount in one of
+    /// these groups is a peer of the host's and goes when the host unmounts.
+    /// Absent from a helper that does not report it: a caller must then
+    /// treat a shared mount as not following the host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_shared: Option<Vec<u64>>,
 }
 
 impl Op for ProcMountHolders {

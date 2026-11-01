@@ -4749,6 +4749,17 @@
             },
             "type": "array"
           },
+          "host_shared": {
+            "items": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "overlays": {
             "items": {
               "properties": {

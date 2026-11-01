@@ -168,6 +168,8 @@ use hlctrl_priv::proto::zfs_ops::{
 use crate::error::{HlError, SshError, error_chain};
 use crate::fs::error::FsError;
 use crate::fs::guard::{Operation, Outcome, Target};
+use hlctrl_priv::proto::zfs_ops::MountPropagation;
+
 use crate::fs::holders::{
     ContainerRef, HolderClass, HolderScan, MountHolder, OverlayDir, OverlayMount,
 };
@@ -302,6 +304,10 @@ pub enum Blocker {
         namespace_mount: bool,
         independent_mount: bool,
         open_reference: bool,
+        /// The propagation of each of the namespace's mounts of the
+        /// dataset, and the host's peer groups they were judged against.
+        mounts: Vec<MountPropagation>,
+        host_shared: Option<Vec<u64>>,
     },
     /// A process or a non-container mount namespace holds the dataset.
     NamespaceHolder {
@@ -312,6 +318,10 @@ pub enum Blocker {
         namespace_mount: bool,
         independent_mount: bool,
         open_reference: bool,
+        /// The propagation of each of the namespace's mounts of the
+        /// dataset, and the host's peer groups they were judged against.
+        mounts: Vec<MountPropagation>,
+        host_shared: Option<Vec<u64>>,
     },
     /// An overlay mount has a directory (`upperdir`, `workdir`, a lower or
     /// data layer) on the hierarchy. overlayfs keeps its own reference to it,
@@ -381,19 +391,49 @@ impl fmt::Display for Blocker {
                 f,
                 "{source} is mounted at {mount_point} in the host namespace"
             ),
-            Blocker::ContainerHolder { container, pid, .. } => {
-                write!(f, "container {container} (pid {pid}) holds the dataset")
+            Blocker::ContainerHolder {
+                container,
+                pid,
+                independent_mount,
+                mounts,
+                host_shared,
+                ..
+            } => {
+                write!(f, "container {container} (pid {pid}) holds the dataset")?;
+                if *independent_mount {
+                    write!(
+                        f,
+                        "; {}",
+                        independent_detail(mounts, host_shared.as_deref())
+                    )?;
+                }
+                Ok(())
             }
             Blocker::NamespaceHolder {
                 class,
                 pid,
                 comm,
                 mnt_ns,
+                independent_mount,
+                mounts,
+                host_shared,
                 ..
-            } => write!(
-                f,
-                "{class} holder pid {pid} ({comm}) in mount namespace {mnt_ns}"
-            ),
+            } => {
+                write!(
+                    f,
+                    "{class} holder pid {pid} ({comm}) in mount namespace {mnt_ns}"
+                )?;
+                if *independent_mount {
+                    write!(
+                        f,
+                        "; {}; no tool covers it: identify the namespace's owner from the pid \
+                         and stop it (or have it exit), or unmount the dataset inside the \
+                         namespace (nsenter -m -t {pid} umount ...), then retry",
+                        independent_detail(mounts, host_shared.as_deref())
+                    )?;
+                }
+                Ok(())
+            }
             Blocker::MountCovered {
                 dataset,
                 mount_point,
@@ -1059,6 +1099,34 @@ fn overlay_blocker(o: &OverlayMount) -> Blocker {
     }
 }
 
+/// Why a namespace's mount is independent of the host's, for the error text:
+/// each mount's propagation next to the host's peer groups.
+fn independent_detail(mounts: &[MountPropagation], host_shared: Option<&[u64]>) -> String {
+    let host = match host_shared {
+        Some([]) => "the host has no shared group on the dataset".to_string(),
+        Some(g) => format!(
+            "the host's shared groups are {}",
+            g.iter().map(u64::to_string).collect::<Vec<_>>().join(", ")
+        ),
+        None => "the helper reported no host groups".to_string(),
+    };
+    let ms = if mounts.is_empty() {
+        "no mount propagation reported".to_string()
+    } else {
+        mounts
+            .iter()
+            .map(|m| match (m.shared, m.master) {
+                (None, None) => "private".to_string(),
+                (Some(s), None) => format!("shared:{s}"),
+                (None, Some(ma)) => format!("master:{ma}"),
+                (Some(s), Some(ma)) => format!("shared:{s} master:{ma}"),
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    format!("a mount the host's unmount will not remove ({ms}; {host})")
+}
+
 /// The blocker a holder is reported as.
 fn holder_blocker(h: &MountHolder) -> Blocker {
     match &h.container {
@@ -1071,6 +1139,8 @@ fn holder_blocker(h: &MountHolder) -> Blocker {
             namespace_mount: h.namespace_mount,
             independent_mount: h.independent_mount,
             open_reference: h.open_reference,
+            mounts: h.mounts.clone(),
+            host_shared: h.host_shared.clone(),
         },
         None => Blocker::NamespaceHolder {
             class: h.class,
@@ -1080,6 +1150,8 @@ fn holder_blocker(h: &MountHolder) -> Blocker {
             namespace_mount: h.namespace_mount,
             independent_mount: h.independent_mount,
             open_reference: h.open_reference,
+            mounts: h.mounts.clone(),
+            host_shared: h.host_shared.clone(),
         },
     }
 }
@@ -1905,6 +1977,8 @@ mod tests {
         mounts: Vec<MountRow>,
         clients: Vec<Client>,
         holders: Vec<WireHolder>,
+        /// The host's peer groups the helper reports (`None`: an older helper).
+        host_shared: Option<Vec<u64>>,
         /// Overlays on the tree; they stay through an unmount.
         overlays: Vec<WireOverlay>,
         /// An overlay that appears once the unmount step ran.
@@ -1998,6 +2072,7 @@ mod tests {
             ],
             clients: vec![],
             holders: vec![],
+            host_shared: Some(vec![]),
             overlays: vec![],
             overlay_after_unmount: None,
             projects: vec![],
@@ -2185,6 +2260,7 @@ mod tests {
                 containers_known: true,
                 truncated: false,
                 overlays: n.overlays.clone(),
+                host_shared: n.host_shared.clone(),
             })
         });
         let n = node.clone();
@@ -2809,6 +2885,7 @@ mod tests {
                 containers_known: true,
                 truncated: true,
                 overlays: Vec::new(),
+                host_shared: Some(Vec::new()),
             })
         });
         let pre = m.dataset_destroy_preflight(&ds("pool/app")).await.unwrap();

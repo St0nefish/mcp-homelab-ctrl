@@ -1980,6 +1980,9 @@ fn mount_holders_walk_proc_and_name_containers() {
     );
     // A process holding only a reference lists no mounts.
     assert!(h[0].get("mounts").is_none());
+    // The host's own mount of the dataset is in peer group 10 (`Fx::mounts`);
+    // the unrelated `shared:1` root mount is not the dataset's.
+    assert_eq!(res["host_shared"], json!([10]));
     // No paths in the result, and no overlay: the namespace's own root
     // overlay names no directory.
     assert!(!res.to_string().contains(&fx.td()));
