@@ -345,15 +345,19 @@ impl HomelabServer {
     /// its policy drives from now on: built from the `loki` section in force
     /// and rebuilt on every reload of `server.yaml`.
     ///
-    /// # Errors
-    ///
-    /// [`policy::PolicyError::Loki`] when the client for the section in
-    /// force cannot be built, as an invalid `server.yaml` is an error at
-    /// startup.
-    fn with_loki(mut self, loki: authz::LiveLoki) -> Result<Self, policy::PolicyError> {
-        self.policy.attach_loki(loki.clone())?;
+    /// Loki is optional: when the client for the section in force cannot be
+    /// built, the failure is logged (no URL, no token) and Loki stays
+    /// disabled, the policy as loaded and every other tool unaffected, until
+    /// a reload of a changed file or a restart.
+    fn with_loki(mut self, loki: authz::LiveLoki) -> Self {
+        if let Some(e) = self.policy.attach_loki(loki.clone()) {
+            error!(
+                error = %e,
+                "Loki is disabled: the client for server.yaml's loki section cannot be built"
+            );
+        }
         self.loki = loki;
-        Ok(self)
+        self
     }
 
     /// This server with `descriptions` as its description overrides (already
@@ -5584,7 +5588,6 @@ async fn main() -> anyhow::Result<()> {
     let loki = authz::LiveLoki::new(Arc::clone(&server.cfg), loki_token);
     let server = server
         .with_loki(loki)
-        .context("server.yaml's loki section")?
         .with_descriptions(descriptions)
         .with_audit(audit_log)
         .with_state_auth(state_auth);
@@ -14722,7 +14725,7 @@ nodes:
             server.policy = policy::SharedPolicy::load(&path, None).expect("valid");
             let token = hlctrl_core::loki::LokiToken::new(TOKEN).unwrap();
             let live = authz::LiveLoki::new(Arc::clone(&server.cfg), token);
-            let server = server.with_loki(live).expect("the client builds");
+            let server = server.with_loki(live);
             let grep = || logs_args(json!({"service": "whoami", "grep": "x"}));
 
             let Json(out) = server.homelab_logs(grep()).await;

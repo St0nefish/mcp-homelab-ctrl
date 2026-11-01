@@ -80,8 +80,12 @@
 //! anything is swapped, and a file whose client cannot be built is refused
 //! as an invalid one, so a reload that fails keeps both the policy and the
 //! client. Reloads run one at a time under one lock, held from the client
-//! build to the client swap, so the client in force always follows the
-//! policy in force; readers never take that lock. The bearer token is not
+//! build to the client swap; the policy and the client change under that
+//! lock, one store after the other, so a `homelab_logs` call racing a
+//! reload sees the old pair or the new section, with at most one call
+//! straddling the two stores. Readers never take that lock. A client that
+//! cannot be built at startup leaves Loki disabled (logged; every other tool
+//! works) until a reload of a changed file or a restart. The bearer token is not
 //! here: it is `LOKI_TOKEN`/`LOKI_TOKEN_FILE`, read once at startup.
 //!
 //! # Operation key scheme
@@ -369,11 +373,11 @@ pub struct SharedPolicy {
     /// earlier file was loaded.
     state_dir: Option<Arc<PathBuf>>,
     /// The Loki client that follows the `loki` section ([`Self::attach_loki`]):
-    /// rebuilt from every policy put in force; a policy whose client cannot
-    /// be built is not put in force.
+    /// rebuilt from every policy a reload puts in force; a reloaded policy
+    /// whose client cannot be built is not put in force.
     loki: Arc<std::sync::OnceLock<crate::authz::LiveLoki>>,
     /// The reload lock ([`Self::lock_reload`]): one reload at a time, so
-    /// the policy and the Loki client in force change together.
+    /// the policy and the Loki client change under one lock.
     reload: Arc<std::sync::Mutex<()>>,
 }
 
@@ -483,28 +487,27 @@ impl SharedPolicy {
     /// Drive `loki` from this policy, for every clone of it: the client is
     /// built from the `loki` section in force now, and rebuilt from the
     /// section of every policy a reload puts in force. A reload whose client
-    /// cannot be built is refused, so the client in use stays with the
-    /// policy in use. Attached once; a second holder is refused (logged) and
-    /// the first stays.
+    /// cannot be built is refused. Attached once; a second holder is refused
+    /// (logged) and the first stays.
     ///
-    /// # Errors
-    ///
-    /// [`PolicyError::Loki`] when the client for the section in force cannot
-    /// be built; nothing is attached.
-    pub fn attach_loki(&self, loki: crate::authz::LiveLoki) -> Result<(), PolicyError> {
+    /// Loki is optional, so a client that cannot be built for the section in
+    /// force does not stop the caller: the holder is attached with Loki
+    /// disabled and the policy stays as loaded, and the failure is returned
+    /// for the caller to log. A later reload of a changed file tries again.
+    #[must_use = "a returned error means Loki is disabled; log it"]
+    pub fn attach_loki(&self, loki: crate::authz::LiveLoki) -> Option<PolicyError> {
         let _reload = self.lock_reload();
-        let prepared = loki
-            .prepare(self.current().loki())
-            .map_err(PolicyError::Loki)?;
-        if self.loki.get().is_some() {
+        if self.loki.set(loki.clone()).is_err() {
             tracing::error!("internal: a Loki client is already attached to the server policy");
-            return Ok(());
+            return None;
         }
-        loki.commit(prepared);
-        if self.loki.set(loki).is_err() {
-            tracing::error!("internal: a Loki client is already attached to the server policy");
+        match loki.prepare(self.current().loki()) {
+            Ok(prepared) => {
+                loki.commit(prepared);
+                None
+            }
+            Err(e) => Some(PolicyError::Loki(e)),
         }
-        Ok(())
     }
 
     /// The reload lock: held across a whole reload (prepare the Loki client,
@@ -520,7 +523,8 @@ impl SharedPolicy {
     /// Put `policy` in force (with `digest` and `source`), and its `loki`
     /// section into the attached client; the caller holds the reload lock.
     /// The client is built first, with no lock held: when it cannot be,
-    /// nothing changes (neither the policy nor the client).
+    /// nothing changes (neither the policy nor the client). Otherwise the
+    /// policy is stored, then the client: two steps under the reload lock.
     fn put(
         &self,
         policy: PolicyConfig,
@@ -585,8 +589,10 @@ impl SharedPolicy {
     /// next call.
     ///
     /// The whole reload runs under the reload lock: two reloads never
-    /// interleave, so the client in force always follows the policy in
-    /// force. Readers do not take that lock.
+    /// interleave. The policy and the client are stored one after the other
+    /// within the call, so a reader racing it sees the old pair or the new
+    /// section, and at most one read sees the new policy with the old client.
+    /// Readers do not take that lock.
     pub fn reload_if_changed(&self, path: &Path) -> Result<bool, PolicyError> {
         let _reload = self.lock_reload();
         let text = match fs::read_to_string(path) {
@@ -652,23 +658,22 @@ impl fmt::Display for PolicyError {
                 "the last-good policy copy {} cannot be used: {source}",
                 path.display()
             ),
-            PolicyError::Loki(e) => write!(
-                f,
-                "the loki section is refused: {e}; the policy and the Loki client in force \
-                 are kept"
-            ),
+            PolicyError::Loki(e) => write!(f, "the loki section is refused: {e}"),
         }
     }
 }
 
 impl std::error::Error for PolicyError {
+    /// `LastGood` and `Loki` print their wrapped error in their own text, so
+    /// their `source()` starts at that error's own source: a chain walk
+    /// (`{:#}`) then prints each cause once.
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             PolicyError::Io(e) => Some(e),
             PolicyError::Parse(e) => Some(e),
             PolicyError::Absent => None,
-            PolicyError::LastGood { source, .. } => Some(source.as_ref()),
-            PolicyError::Loki(e) => Some(e),
+            PolicyError::LastGood { source, .. } => std::error::Error::source(source.as_ref()),
+            PolicyError::Loki(e) => std::error::Error::source(e),
         }
     }
 }
@@ -1402,7 +1407,7 @@ mod tests {
         std::fs::write(&path, "default:\n  require_reason: false\n").unwrap();
         let shared = SharedPolicy::load(&path, None).unwrap();
         let live = LiveLoki::new(Arc::clone(&cfg), None);
-        shared.attach_loki(live.clone()).unwrap();
+        assert!(shared.attach_loki(live.clone()).is_none());
         assert!(live.current().is_none());
 
         // Every clone of the policy drives the one holder.
@@ -1513,7 +1518,7 @@ mod tests {
         std::fs::write(&path, "loki:\n  url: http://a:3100\n").unwrap();
         let shared = SharedPolicy::load(&path, Some(dir.path())).unwrap();
         let h = hooked();
-        shared.attach_loki(h.live.clone()).unwrap();
+        assert!(shared.attach_loki(h.live.clone()).is_none());
         let first = h.live.current().expect("enabled");
 
         h.fail.store(true, Ordering::SeqCst);
@@ -1557,15 +1562,28 @@ mod tests {
             Some("http://b:3100")
         );
 
-        // At attach, a client that cannot be built is an error.
+        // At attach, a client that cannot be built leaves Loki disabled and
+        // the policy as loaded; a later reload of a changed file retries.
         let other = SharedPolicy::load(&path, None).unwrap();
         let h2 = hooked();
         h2.fail.store(true, Ordering::SeqCst);
         assert!(matches!(
             other.attach_loki(h2.live.clone()),
-            Err(PolicyError::Loki(_))
+            Some(PolicyError::Loki(_))
         ));
         assert!(h2.live.current().is_none());
+        assert_eq!(
+            other.current().loki().map(LokiSection::url),
+            Some("http://b:3100"),
+            "the policy stays as loaded"
+        );
+        h2.fail.store(false, Ordering::SeqCst);
+        std::fs::write(&path, "loki:\n  url: http://c:3100\n").unwrap();
+        assert!(other.reload_if_changed(&path).unwrap());
+        assert_eq!(
+            h2.live.section().as_ref().map(LokiSection::url),
+            Some("http://c:3100")
+        );
     }
 
     /// Overlapping reloads run one at a time, so the client in force always
@@ -1576,7 +1594,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let shared = SharedPolicy::new(PolicyConfig::defaults());
         let h = hooked();
-        shared.attach_loki(h.live.clone()).unwrap();
+        assert!(shared.attach_loki(h.live.clone()).is_none());
         let paths: Vec<_> = (0..8)
             .map(|i| {
                 let p = dir.path().join(format!("server-{i}.yaml"));
@@ -1610,19 +1628,26 @@ mod tests {
         std::fs::write(&path, "loki:\n  url: http://a:3100\n").unwrap();
         let shared = SharedPolicy::load(&path, None).unwrap();
         let h = hooked();
-        shared.attach_loki(h.live.clone()).unwrap();
+        assert!(shared.attach_loki(h.live.clone()).is_none());
         let first = h.live.current().expect("enabled");
         std::fs::write(&path, "loki:\n  url: http://b:3100\n").unwrap();
 
-        let held = h.gate.lock().unwrap();
         let before = h.started.load(Ordering::SeqCst);
         std::thread::scope(|scope| {
+            // Owned by this closure, so a failing assertion drops it while
+            // unwinding, before the scope waits for the reload thread.
+            let mut held = Some(h.gate.lock().unwrap());
             let reload = {
                 let shared = shared.clone();
                 let path = path.clone();
                 scope.spawn(move || shared.reload_if_changed(&path))
             };
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             while h.started.load(Ordering::SeqCst) == before {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the reload never started its client build"
+                );
                 std::thread::yield_now();
             }
             // The build is waiting on the gate: reads still answer, with
@@ -1633,7 +1658,7 @@ mod tests {
             );
             assert!(Arc::ptr_eq(&first, &h.live.current().unwrap()));
             assert_eq!(shared.source(), PolicySource::File);
-            drop(held);
+            drop(held.take());
             assert!(reload.join().unwrap().unwrap());
         });
         assert_eq!(

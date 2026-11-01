@@ -1640,7 +1640,8 @@ fn loki_setup(
     };
     // Read only when a section needs it: without Loki the token is moot.
     let token = token().context("the Loki token cannot be used")?;
-    Ok(Loki::from_settings(cfg, Some(&section), token.as_ref())?)
+    Loki::from_settings(cfg, Some(&section), token.as_ref())
+        .context("the Loki client cannot be built")
 }
 
 /// The stderr note for a truncated result: the number of lines returned

@@ -3718,10 +3718,9 @@ loki:
   (the server stops) and at a reload (the policy and the Loki client in force
   stay), exactly as any other invalid content of the file. No `loki`
   section: Loki is not configured. A refusal never repeats the URL's text.
-  The `loki` key requires an `hlctrl-mcp` and an `hlctrl` build that know it
-  (this release or later): a server build without it refuses the whole file
-  as an unknown key (startup stops, a reload fails), and a CLI build without
-  it reads no Loki URL from the file.
+  `loki` is a `server.yaml` key: an `hlctrl-mcp` that does not define it
+  refuses the whole file as an unknown key (startup stops, a reload fails),
+  and an `hlctrl` that does not reads no Loki setting from the file.
 - **Reload.** The server rebuilds its Loki client from the `loki` section of
   every `server.yaml` it puts in force (startup, the last-good copy, and each
   config-repo push that changes the file), with no restart: adding the
@@ -3730,11 +3729,17 @@ loki:
   uses the client in force when it started for its whole run. The new
   client is built before anything is swapped; a file whose client cannot be
   built is refused as an invalid one (`server_config` fails with code
-  `loki`, the digest is not recorded, so the next push tries it again; at
-  startup the server stops). A reload that fails keeps both the policy and
-  the client in force. Reloads run one at a time, each swapping the policy
-  and then the client under one lock, so the client in force always follows
-  the policy in force; a call reading either never waits on a reload.
+  `loki`, the digest is not recorded, so the next push tries it again). A
+  reload that fails keeps both the policy and the client in force. A client
+  that cannot be built for the file loaded at startup does not stop the
+  server: it is logged at `error`, Loki stays disabled (a call that needs it
+  is `loki_unavailable`; docker log reads and every other tool work) and the
+  policy stays as loaded, until a reload of a changed file builds one or the
+  server restarts. Reloads run one at a time under one lock, each storing the
+  policy and then the client, one store after the other: a `homelab_logs`
+  call racing a reload sees the old pair or the new section, with at most one
+  call straddling the two stores. A call reading either never waits on a
+  reload.
 - **Reached directly.** The controller queries Loki's `query_range` API over
   HTTP itself, read-only and not through a node helper or a proxy: the URL is
   typically an internal-network one such as `http://loki:3100`, so Loki must

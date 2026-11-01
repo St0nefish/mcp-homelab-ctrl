@@ -339,11 +339,16 @@ What the container holds (the standing credentials of §6.5):
   overrides, validated and swapped at run time on a push (below); the same file
   holds the optional, non-secret `loki` section (Loki's URL), validated with
   it and followed on every reload: the server builds its Loki client from
-  the section of each policy before putting it in force, refuses a file
-  whose client cannot be built as an invalid one, and runs reloads one at a
-  time under one lock so the client always follows the policy; a reload that
-  fails keeps both (a `loki` key needs an `hlctrl-mcp`/`hlctrl` build that
-  knows it, this release or later); every write tool, including `homelab_compose` and
+  the section of each policy before putting it in force, refuses a reloaded
+  file whose client cannot be built as an invalid one, and runs reloads one
+  at a time under one lock, storing the policy and then the client (a
+  `homelab_logs` call racing a reload sees the old pair or the new section,
+  with at most one call straddling the two stores); a reload that fails keeps
+  both. A client that cannot be built at startup leaves Loki disabled
+  (logged; every other tool works) until a reload of a changed file or a
+  restart. `loki` is a `server.yaml` key: an `hlctrl-mcp` that does not
+  define it refuses the file, an `hlctrl` that does not reads no Loki
+  setting; every write tool, including `homelab_compose` and
   `homelab_changelog_add`, resolves its gate through this policy engine.
   Approval (whether a write prompts the human before it runs) is a separate,
   client-enforced mechanism and is not part of this policy file (§6.2).
@@ -386,8 +391,8 @@ inventory); every other path asks for nothing. After every successful pull,
 whatever changed, the server checks two things of its own: the sha256 of
 `server.yaml` against that of the last successful load (when it
 differs the file is parsed and validated, then the live policy swapped,
-with the Loki client its `loki` section names (built first; a file whose client
-cannot be built is invalid); an
+with the Loki client its `loki` section names (built first; a reloaded file whose
+client cannot be built is invalid); an
 invalid file keeps the previous policy and Loki client and is reported as a failed
 `server_config` step, again after every later push until it is fixed), and
 that the inventory still loads (it is read from disk per use, so there is

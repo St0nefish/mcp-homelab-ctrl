@@ -2101,8 +2101,8 @@ impl GatedLoki {
 /// A change is made in two steps: [`Self::prepare`] builds the new client
 /// with no lock held (fallible), and [`Self::commit`] swaps it in under the
 /// write lock (infallible, a store). The policy holder runs both, with the
-/// policy swap between them, under its one reload lock, so the client in
-/// force always follows the policy in force.
+/// policy swap between them, under its one reload lock: the client follows
+/// the policy, one store after the other.
 ///
 /// The token is read once at startup and kept here; a change to it (or to
 /// its file) takes a restart. The URL follows the config repo.
