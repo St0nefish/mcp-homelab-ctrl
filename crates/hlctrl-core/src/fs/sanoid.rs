@@ -219,7 +219,7 @@ impl ZfsManager {
 
 /// The keys that reach beyond the one dataset a section names: a grant,
 /// whose targets are single names, may not set, change or drop them.
-const WIDE_KEYS: [&str; 2] = ["recursive", "process_children_only"];
+const WIDE_KEYS: [&str; 3] = ["recursive", "process_children_only", "skip_children"];
 
 fn wide_key_of(sections: &[ConfSection], dataset: &Dataset) -> Option<String> {
     let name = dataset.to_string();
@@ -233,8 +233,9 @@ fn wide_key_of(sections: &[ConfSection], dataset: &Dataset) -> Option<String> {
 
 /// Why a grant may not make this set, or `None`. A set drops every managed
 /// key it does not pass, and a grant passes neither `recursive` nor
-/// `process_children_only`, so a section that already carries either cannot be
-/// set by a grant: the set would drop it. `sections` come from a
+/// `process_children_only` (and never `skip_children`, which is not a managed
+/// key), so a section that already carries any of these cannot be set by a
+/// grant: the set would drop it. `sections` come from a
 /// `sanoid.get` under the same file sha the set is compared against.
 pub fn grant_set_violation(sections: &[ConfSection], dataset: &Dataset) -> Option<String> {
     wide_key_of(sections, dataset).map(|key| {
@@ -245,8 +246,8 @@ pub fn grant_set_violation(sections: &[ConfSection], dataset: &Dataset) -> Optio
     })
 }
 
-/// Why a grant may not remove this section, or `None`: it carries `recursive`
-/// or `process_children_only`, which reach beyond the one dataset.
+/// Why a grant may not remove this section, or `None`: it carries `recursive`,
+/// `process_children_only` or `skip_children`, which reach beyond the one dataset.
 pub fn grant_remove_violation(sections: &[ConfSection], dataset: &Dataset) -> Option<String> {
     wide_key_of(sections, dataset)
         .map(|key| format!("the section of {dataset} has `{key}`, so a grant may not remove it"))
@@ -400,9 +401,10 @@ mod tests {
         let file = file_with(&[
             ("tank/z", &[("recursive", "zfs"), ("autosnap", "yes")]),
             ("tank/c", &[("process_children_only", "yes")]),
+            ("tank/k", &[("skip_children", "yes")]),
             ("tank/p", &[("autosnap", "yes"), ("hourly", "5")]),
         ]);
-        for wide in ["tank/z", "tank/c"] {
+        for wide in ["tank/z", "tank/c", "tank/k"] {
             assert!(
                 grant_set_violation(&file.sections, &ds(wide)).is_some(),
                 "{wide}"

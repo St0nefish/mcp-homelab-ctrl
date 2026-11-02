@@ -3386,7 +3386,7 @@ impl HomelabServer {
                        required and recorded in the changelog with the section before and \
                        after. The dataset must exist on the node. A grant may set \
                        `use_template`, `autosnap` and `autoprune` only, and not on a section \
-                       that already has `recursive` or `process_children_only` (a set would \
+                       that already has `recursive`, `process_children_only` or `skip_children` (a set would \
                        drop it): `forbidden_by_grant`. Flagged for user approval, which the client enforces (the \
                        server has no approval gate): turning snapshots or pruning off \
                        or on changes what is kept.",
@@ -3444,7 +3444,7 @@ impl HomelabServer {
                        homelab_sanoid_get as `expected_sha256`; a file that changed since is \
                        `stale_read`. A dataset without a section of its own is `not_found`; a section whose \
                        dataset is gone can still be removed. A grant may not remove a section \
-                       that has `recursive` or `process_children_only`. \
+                       that has `recursive`, `process_children_only` or `skip_children`. \
                        Everything else in the file is kept byte for byte; the result is \
                        checked by sanoid before it replaces the file atomically (as for \
                        homelab_sanoid_set). Returns the section that was removed, the new \

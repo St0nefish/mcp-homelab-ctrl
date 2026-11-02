@@ -2987,10 +2987,12 @@ the file.
   `forbidden_by_grant`.
 - Grantable, on a `dataset` or `node` rule. A grant may set `use_template`,
   `autosnap` and `autoprune` only: `recursive` and `process_children_only`
-  reach datasets the grant does not name and are `forbidden_by_grant`. A set
+  reach datasets the grant does not name and are `forbidden_by_grant`;
+  `skip_children` is not a managed key, so a grant cannot set it at all. A set
   drops every managed key it does not pass, so a grant is also refused
-  (`forbidden_by_grant`) on a section that already carries `recursive` or
-  `process_children_only`: it could not leave them as they are. The server
+  (`forbidden_by_grant`) on a section that already carries `recursive`,
+  `process_children_only` or `skip_children`: it could not leave them as they
+  are. The server
   reads the section with `sanoid.get` under the same file sha256 the set is
   compared against, so what was checked is what is changed.
 - **CLI.** `hlctrl sanoid set DATASET --expected-sha256 SHA [--use-template T]…
@@ -3020,7 +3022,8 @@ Remove one dataset's section from the node's sanoid.conf (`sanoid.remove`,
   Policy key `sanoid.remove`, `require_reason` true.
 - **Errors:** as `homelab_sanoid_set`.
 - Grantable, on a `dataset` or `node` rule. A grant may not remove a section
-  that carries `recursive` or `process_children_only` (`forbidden_by_grant`).
+  that carries `recursive`, `process_children_only` or `skip_children`
+  (`forbidden_by_grant`).
 - **CLI.** `hlctrl sanoid remove DATASET --expected-sha256 SHA --reason R
   [--node N] [--yes]`.
 
