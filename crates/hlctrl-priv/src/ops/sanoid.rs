@@ -183,7 +183,15 @@ fn defaults(dir: &OwnedFd, s: &Sanoid) -> Result<Vec<u8>, HelperError> {
             "sanoid_defaults_untrusted",
             &target,
             format!(
-                "{target} must be a regular file owned by the helper's user and not writable by group or others"
+                "{target} is {} owned by uid {} with mode {:04o}; it must be a regular file \
+                 owned by the helper's user and not writable by group or others",
+                if regular {
+                    "a regular file"
+                } else {
+                    "not a regular file,"
+                },
+                st.st_uid,
+                st.st_mode & 0o7777
             ),
         ));
     }
@@ -229,13 +237,14 @@ fn get(env: &SanoidEnv, p: SanoidGetParams) -> Result<SanoidGetResult, HelperErr
     let dir = open_dir(s)?;
     let file = load(&dir, s)?;
     let conf = Conf::parse(&file.text);
-    // The defaults are context for the effective values: an unreadable file
-    // degrades to a note, not an error.
+    // The defaults are context for the effective values: a file that cannot
+    // be used (missing, not trusted, unreadable) degrades to a note that
+    // names the refusal, not an error.
     let effective = p.dataset.as_ref().map(|d| {
         let defaults = defaults(&dir, s)
-            .ok()
-            .and_then(|b| String::from_utf8(b).ok());
-        conf.effective(d, defaults.as_deref())
+            .map_err(|e| e.message)
+            .and_then(|b| String::from_utf8(b).map_err(|_| format!("{DEFAULTS} is not UTF-8")));
+        conf.effective(d, defaults.as_deref().map_err(String::as_str))
     });
     Ok(SanoidGetResult {
         sha256: file.sha,
@@ -317,6 +326,7 @@ fn change(
             after: before.clone(),
             before,
             kept_keys,
+            warnings: Vec::new(),
         });
     }
 
@@ -328,6 +338,7 @@ fn change(
         .parent()
         .ok_or_else(|| HelperError::internal("the lock directory has no parent"))?
         .to_path_buf();
+    check::require_version(&rt.programs, &env.limits)?;
     {
         let scratch = Scratch::create(&base, new_text.as_bytes(), &defaults(&dir, s)?)?;
         check::run(&rt.programs, &scratch, &env.limits)?;
@@ -338,7 +349,7 @@ fn change(
     if again.sha != file.sha {
         return Err(stale(&file.sha, &again.sha));
     }
-    replace(&dir, new_text.as_bytes(), &file.st)
+    let warnings = replace(&dir, new_text.as_bytes(), &file.st)
         .map_err(|e| helper_error(e, &format!("{}/{SANOID_CONF_NAME}", s.dir())))?;
 
     let after = Conf::parse(&new_text).section_text(&name).to_string();
@@ -349,6 +360,7 @@ fn change(
         before,
         after,
         kept_keys,
+        warnings,
     })
 }
 
@@ -374,8 +386,10 @@ fn write_all(fd: &OwnedFd, mut content: &[u8]) -> Result<(), FsOpError> {
 
 /// Write `content` to a new file beside `sanoid.conf` with `original`'s owner,
 /// group and mode, sync it, and rename it over `sanoid.conf`. On any failure
-/// the temp file is removed and `sanoid.conf` is as it was.
-fn replace(dir: &OwnedFd, content: &[u8], original: &RawStat) -> Result<(), FsOpError> {
+/// up to and including the rename the temp file is removed and `sanoid.conf`
+/// is as it was. After the rename the file has changed for good: a failed
+/// sync of the directory is returned as a warning, not an error.
+fn replace(dir: &OwnedFd, content: &[u8], original: &RawStat) -> Result<Vec<String>, FsOpError> {
     let tmp = temp_name()?;
     let fd = rustix::fs::openat(
         dir,
@@ -402,7 +416,13 @@ fn replace(dir: &OwnedFd, content: &[u8], original: &RawStat) -> Result<(), FsOp
     // After a successful rename the temp name is gone (`ENOENT` is fine).
     let _ = rustix::fs::unlinkat(dir, tmp.as_str(), AtFlags::empty());
     result?;
-    rustix::fs::fsync(dir).map_err(|e| FsOpError::syscall("fsync", e))
+    Ok(match rustix::fs::fsync(dir) {
+        Ok(()) => Vec::new(),
+        Err(e) => vec![format!(
+            "sanoid.conf was replaced, but syncing its directory failed ({e}); the change may \
+             not survive a crash"
+        )],
+    })
 }
 
 #[cfg(test)]

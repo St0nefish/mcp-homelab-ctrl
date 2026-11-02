@@ -50,6 +50,10 @@ const DEFAULTS: &str = "[template_default]\nautosnap = yes\nautoprune = yes\n";
 /// The fake sanoid: logs every argv, fails (exit 255, a sanoid-like message
 /// on stderr) when the candidate holds a key called `bogus`.
 const FAKE: &str = r#"
+if [ "$1" = --version ]; then
+  if [ -f "@VER@" ]; then cat "@VER@"; else echo "sanoid version 2.3.0"; fi
+  exit 0
+fi
 printf '%s\037' "$@" >> "@LOG@"; printf '\n' >> "@LOG@"
 if grep -q '^bogus' "$2/sanoid.conf"; then
   echo "FATAL ERROR: I don't understand the setting bogus you've set in [x] in $2/sanoid.conf." >&2
@@ -110,6 +114,7 @@ impl Fx {
             &format!(
                 "#!/bin/sh\n{}\n",
                 FAKE.replace("@LOG@", &t.join("bin/argv.log").display().to_string())
+                    .replace("@VER@", &t.join("bin/version").display().to_string())
             ),
         );
         let td = t.display();
@@ -372,6 +377,43 @@ fn a_candidate_sanoid_rejects_changes_nothing_and_carries_sanoids_output() {
     assert_eq!(fx.conf(), planted);
     let names = std::fs::read_dir(fx.path("etc/sanoid")).unwrap().count();
     assert_eq!(names, 2);
+}
+
+#[test]
+fn a_sanoid_older_than_2_1_0_or_unreadable_refuses_a_mutation_and_writes_nothing() {
+    for (version, reason) in [
+        ("sanoid version 2.0.3\n", "sanoid_too_old"),
+        ("garbage\n", "sanoid_version_unknown"),
+    ] {
+        let Some(fx) = Fx::new() else { return };
+        std::fs::write(fx.path("bin/version"), version).unwrap();
+        let r = fx.call(
+            "sanoid.set",
+            json!({"dataset": "tank/a", "expected_sha256": fx.sha(), "autosnap": false}),
+        );
+        assert_eq!(kind(&r), "unavailable", "{r}");
+        assert_eq!(r["error"]["data"]["reason"], reason, "{r}");
+        assert_eq!(r["error"]["data"]["minimum"], "2.1.0", "{r}");
+        assert!(r["error"]["message"].as_str().unwrap().contains("2.1.0"));
+        assert_eq!(fx.conf(), CONF);
+        // No check ran: only the version query reached the fake.
+        assert!(fx.argvs().is_empty());
+    }
+}
+
+#[test]
+fn an_untrusted_defaults_file_is_named_in_the_effective_note() {
+    let Some(fx) = Fx::new() else { return };
+    std::fs::set_permissions(
+        fx.path("etc/sanoid/sanoid.defaults.conf"),
+        std::fs::Permissions::from_mode(0o664),
+    )
+    .unwrap();
+    let r = fx.call("sanoid.get", json!({"dataset": "tank/media"}));
+    let notes = result(&r)["effective"]["notes"].to_string();
+    assert!(notes.contains("0664"), "{notes}");
+    assert!(notes.contains("sanoid.defaults.conf"), "{notes}");
+    assert!(!notes.contains("could not be read"), "{notes}");
 }
 
 #[test]

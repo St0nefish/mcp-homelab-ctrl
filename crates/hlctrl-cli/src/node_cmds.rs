@@ -2802,6 +2802,7 @@ mod tests {
             before: before.into(),
             after: after.into(),
             kept_keys: vec![],
+            warnings: vec![],
         }
     }
 

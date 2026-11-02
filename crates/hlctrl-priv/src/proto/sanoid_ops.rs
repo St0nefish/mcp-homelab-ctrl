@@ -76,7 +76,8 @@ impl From<TemplateName> for String {
 
 /// The `recursive` key: `yes` (sanoid manages every descendant with this
 /// section's values, each still snapshotted on its own), `zfs` (one recursive
-/// `zfs snapshot` of the whole subtree; descendant sections are ignored) or
+/// `zfs snapshot` of the whole subtree; sanoid turns `autosnap` off for every
+/// descendant section but still prunes by its values) or
 /// `no`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
@@ -247,6 +248,10 @@ pub struct SanoidChangeResult {
     /// Keys the section carries that this op does not manage, kept as they
     /// were.
     pub kept_keys: Vec<String>,
+    /// Things that went wrong after the file was replaced, so the change
+    /// stands (for instance the directory sync after the rename failed).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 impl Op for SanoidSet {

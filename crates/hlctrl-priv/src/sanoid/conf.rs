@@ -96,13 +96,13 @@ pub enum EditError {
     #[error("template_{template} is not a section of sanoid.conf")]
     NoSuchTemplate { template: String },
     #[error(
-        "[{ancestor}] has recursive = zfs, which makes sanoid ignore any section under it; \
-         {dataset} cannot have its own"
+        "[{ancestor}] has recursive = zfs, which makes sanoid turn autosnap off for any section \
+         under it (it still prunes by their values); {dataset} cannot have its own"
     )]
     UnderZfsRecursive { dataset: String, ancestor: String },
     #[error(
-        "recursive = zfs on {dataset} would make sanoid ignore the sections under it ({}); \
-         remove them first",
+        "recursive = zfs on {dataset} would make sanoid turn autosnap off for the sections under \
+         it ({}); remove them first",
         .descendants.join(", ")
     )]
     ZfsOverDescendants {
@@ -544,25 +544,33 @@ impl<'a> Conf<'a> {
     /// What applies to `dataset`, replaying sanoid's own configuration pass
     /// (`init` in the `sanoid` script) over the file's sections in order, for
     /// the keys `autosnap` and `autoprune`. `defaults` is the text of
-    /// `sanoid.defaults.conf`, when it could be read.
-    pub fn effective(&self, ds: &Dataset, defaults: Option<&str>) -> Effective {
+    /// `sanoid.defaults.conf`, or why it could not be used (named in a note).
+    pub fn effective(&self, ds: &Dataset, defaults: Result<&str, &str>) -> Effective {
         let dataset_name = ds.to_string();
         let dataset = dataset_name.as_str();
         let mut notes = Vec::new();
         let base = {
             let mut cfg = Cfg::default();
             match defaults {
-                Some(text) => {
+                Ok(text) => {
                     let d = Conf::parse(text);
                     if let Some(s) = d.all_named("template_default").first() {
-                        cfg.take_keys(d.entries(s).map(|(_, k, v)| (k, v)));
+                        cfg.take_keys(
+                            d.entries(s)
+                                .filter(|(_, k, _)| {
+                                    !k.contains("template")
+                                        && !k.contains("recursive")
+                                        && !k.contains("children_only")
+                                })
+                                .map(|(_, k, v)| (k, v)),
+                        );
                     } else {
                         notes.push("sanoid.defaults.conf has no [template_default]".to_string());
                     }
                 }
-                None => notes.push(
-                    "sanoid.defaults.conf could not be read; defaults are not applied".to_string(),
-                ),
+                Err(why) => notes.push(format!(
+                    "sanoid.defaults.conf was not used ({why}); its defaults are not applied"
+                )),
             }
             if let Some(s) = self.all_named("template_default").first() {
                 // A user-defined default template overrides the defaults;
@@ -691,13 +699,26 @@ impl<'a> Conf<'a> {
         }
 
         let touched = !contributors.is_empty();
-        let (autosnap, autoprune) = match state.get(dataset) {
+        let (mut autosnap, mut autoprune) = match state.get(dataset) {
             Some(c) if touched => (
                 c.autosnap.as_deref().and_then(truth),
                 c.autoprune.as_deref().and_then(truth),
             ),
             _ => (None, None),
         };
+        // sanoid's take_snapshots and prune_snapshots both skip a section
+        // whose own `process_children_only` is true: the dataset itself is
+        // neither snapshotted nor pruned, only what lies under it. The key is
+        // never passed down to the children.
+        if touched && state.get(dataset).is_some_and(|c| c.children_only) {
+            autosnap = Some(false);
+            autoprune = Some(false);
+            notes.push(
+                "process_children_only is set on this dataset's own section: sanoid neither \
+                 snapshots nor prunes the dataset itself, only the datasets under it"
+                    .to_string(),
+            );
+        }
         if !touched {
             notes.push("no section of sanoid.conf reaches this dataset".to_string());
         }
@@ -761,6 +782,11 @@ struct Cfg {
     autosnap: Option<String>,
     autoprune: Option<String>,
     zfs_recursion: bool,
+    /// The raw `process_children_only` of this section, then `1`/`0`.
+    children_only_raw: Option<String>,
+    /// Whether sanoid reads `process_children_only` as true (Perl truth: any
+    /// value but empty and `0` after the toggle normalisation).
+    children_only: bool,
 }
 
 impl Cfg {
@@ -769,12 +795,20 @@ impl Cfg {
             match k {
                 "autosnap" => self.autosnap = Some(v.to_string()),
                 "autoprune" => self.autoprune = Some(v.to_string()),
+                "process_children_only" => self.children_only_raw = Some(v.to_string()),
                 _ => {}
             }
         }
     }
 
     fn normalize(&mut self) {
+        if let Some(v) = self.children_only_raw.as_deref() {
+            self.children_only = if TRUE.contains(&v) {
+                true
+            } else {
+                !(FALSE.contains(&v) || v.is_empty())
+            };
+        }
         for slot in [&mut self.autosnap, &mut self.autoprune] {
             if let Some(v) = slot.as_deref() {
                 if TRUE.contains(&v) {

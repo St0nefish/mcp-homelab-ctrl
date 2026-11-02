@@ -269,6 +269,39 @@ fn use_template_must_name_an_existing_template() {
 }
 
 #[test]
+fn defaults_missing_name_the_reason_in_the_note() {
+    let c = Conf::parse("[tank/a]\nhourly = 3\n");
+    let e = c.effective(&ds("tank/a"), Err("mode 0664"));
+    assert!(
+        e.notes.iter().any(|n| n.contains("mode 0664")),
+        "{:?}",
+        e.notes
+    );
+}
+
+#[test]
+fn process_children_only_on_the_dataset_itself_turns_both_off() {
+    let c = Conf::parse(
+        "[tank/a]\nrecursive = yes\nprocess_children_only = yes\nautosnap = yes\nautoprune = yes\n",
+    );
+    let e = c.effective(&ds("tank/a"), Ok(DEFAULTS));
+    assert_eq!((e.autosnap, e.autoprune), (Some(false), Some(false)));
+    assert!(
+        e.notes.iter().any(|n| n.contains("process_children_only")),
+        "{:?}",
+        e.notes
+    );
+    // The key is not passed down to the children.
+    let e = c.effective(&ds("tank/a/b"), Ok(DEFAULTS));
+    assert_eq!((e.autosnap, e.autoprune), (Some(true), Some(true)));
+    assert!(e.notes.is_empty(), "{:?}", e.notes);
+    // A false value changes nothing.
+    let c = Conf::parse("[tank/a]\nprocess_children_only = no\nautosnap = yes\n");
+    let e = c.effective(&ds("tank/a"), Ok(DEFAULTS));
+    assert_eq!(e.autosnap, Some(true));
+}
+
+#[test]
 fn a_section_under_a_zfs_recursive_parent_is_refused() {
     let text = "[tank/a]\nrecursive = zfs\nautosnap = yes\n";
     let e = Conf::parse(text)
@@ -412,7 +445,7 @@ const DEFAULTS: &str = "[template_default]\nautosnap = yes\nautoprune = yes\nhou
 #[test]
 fn the_exact_section_wins_with_its_templates() {
     let c = Conf::parse(SAMPLE);
-    let e = c.effective(&ds("tank/data/scratch"), Some(DEFAULTS));
+    let e = c.effective(&ds("tank/data/scratch"), Ok(DEFAULTS));
     let src = e.source.unwrap();
     assert_eq!(src.section, "tank/data/scratch");
     // The parent is listed first, so the child's own keys win.
@@ -420,7 +453,7 @@ fn the_exact_section_wins_with_its_templates() {
     assert_eq!(e.contributors, ["tank/data", "tank/data/scratch"]);
     assert_eq!((e.autosnap, e.autoprune), (Some(false), Some(false)));
 
-    let e = c.effective(&ds("tank/data"), Some(DEFAULTS));
+    let e = c.effective(&ds("tank/data"), Ok(DEFAULTS));
     assert_eq!(e.template_chain, ["production"]);
     assert_eq!((e.autosnap, e.autoprune), (Some(true), Some(true)));
     assert_eq!(e.source.unwrap().recursive, Some(Recursive::Yes));
@@ -429,14 +462,14 @@ fn the_exact_section_wins_with_its_templates() {
 #[test]
 fn a_recursive_yes_ancestor_reaches_an_unlisted_descendant() {
     let c = Conf::parse(SAMPLE);
-    let e = c.effective(&ds("tank/data/deep/er"), Some(DEFAULTS));
+    let e = c.effective(&ds("tank/data/deep/er"), Ok(DEFAULTS));
     let src = e.source.unwrap();
     assert!(src.inherited);
     assert_eq!(src.section, "tank/data");
     assert_eq!(e.template_chain, ["production"]);
     assert_eq!((e.autosnap, e.autoprune), (Some(true), Some(true)));
     // A dataset no section reaches.
-    let e = c.effective(&ds("tank/elsewhere"), Some(DEFAULTS));
+    let e = c.effective(&ds("tank/elsewhere"), Ok(DEFAULTS));
     assert!(e.source.is_none());
     assert_eq!((e.autosnap, e.autoprune), (None, None));
     assert!(!e.notes.is_empty());
@@ -445,7 +478,7 @@ fn a_recursive_yes_ancestor_reaches_an_unlisted_descendant() {
 #[test]
 fn a_zfs_recursive_ancestor_never_snapshots_a_descendant_itself() {
     let c = Conf::parse("[tank]\nrecursive = zfs\nautosnap = yes\nautoprune = yes\n");
-    let e = c.effective(&ds("tank/a/b"), Some(DEFAULTS));
+    let e = c.effective(&ds("tank/a/b"), Ok(DEFAULTS));
     assert!(e.source.as_ref().unwrap().inherited);
     assert_eq!(e.source.unwrap().recursive, Some(Recursive::Zfs));
     assert_eq!((e.autosnap, e.autoprune), (Some(false), Some(true)));
@@ -455,12 +488,12 @@ fn a_zfs_recursive_ancestor_never_snapshots_a_descendant_itself() {
 fn file_order_decides_between_a_child_and_a_recursive_parent() {
     // The child first: the parent's recursion then overwrites it.
     let c = Conf::parse("[tank/a/b]\nautosnap = no\n[tank/a]\nrecursive = yes\nautosnap = yes\n");
-    let e = c.effective(&ds("tank/a/b"), Some(DEFAULTS));
+    let e = c.effective(&ds("tank/a/b"), Ok(DEFAULTS));
     assert_eq!(e.source.unwrap().section, "tank/a");
     assert_eq!(e.autosnap, Some(true));
     // The parent first: the child's own key wins.
     let c = Conf::parse("[tank/a]\nrecursive = yes\nautosnap = yes\n[tank/a/b]\nautosnap = no\n");
-    let e = c.effective(&ds("tank/a/b"), Some(DEFAULTS));
+    let e = c.effective(&ds("tank/a/b"), Ok(DEFAULTS));
     assert_eq!(e.source.unwrap().section, "tank/a/b");
     assert_eq!(e.autosnap, Some(false));
 }
@@ -468,7 +501,7 @@ fn file_order_decides_between_a_child_and_a_recursive_parent() {
 #[test]
 fn defaults_missing_leave_unset_values_unknown() {
     let c = Conf::parse("[tank/a]\nhourly = 3\n");
-    let e = c.effective(&ds("tank/a"), None);
+    let e = c.effective(&ds("tank/a"), Err("mode 0664"));
     assert_eq!((e.autosnap, e.autoprune), (None, None));
     assert!(e.notes.iter().any(|n| n.contains("defaults")));
 }
@@ -478,7 +511,7 @@ fn a_user_default_template_and_templates_layer_in_sanoids_order() {
     let c = Conf::parse(
         "[template_default]\nautoprune = no\n[template_a]\nautosnap = no\n[template_b]\nautosnap = yes\n[x]\nuse_template = a, b\n",
     );
-    let e = c.effective(&ds("x"), Some(DEFAULTS));
+    let e = c.effective(&ds("x"), Ok(DEFAULTS));
     assert_eq!(e.template_chain, ["a", "b"]);
     assert_eq!((e.autosnap, e.autoprune), (Some(true), Some(false)));
 }

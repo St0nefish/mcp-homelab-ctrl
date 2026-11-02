@@ -95,6 +95,7 @@ impl Scratch {
                     .with("reason", "runtime_dir"),
             );
         }
+        sweep_stale(&base);
         let mut rnd = [0u8; 8];
         getrandom::fill(&mut rnd).map_err(|e| HelperError::internal(format!("getrandom: {e}")))?;
         let name = format!(
@@ -158,6 +159,124 @@ impl Drop for Scratch {
     fn drop(&mut self) {
         empty_dir(&self.dir);
         let _ = rustix::fs::unlinkat(&self.base, self.name.as_str(), AtFlags::REMOVEDIR);
+    }
+}
+
+/// The oldest sanoid that takes `--cache-dir` and `--run-dir` (added in
+/// 2.1.0), which the check needs to keep sanoid out of the node's own cache
+/// and run directories.
+pub const MIN_VERSION: (u32, u32, u32) = (2, 1, 0);
+
+/// [`MIN_VERSION`] as written in messages.
+pub const MIN_VERSION_TEXT: &str = "2.1.0";
+
+/// The version sanoid prints for `--version` (Getopt::Long's `auto_version`:
+/// `<script> version <x.y.z>`). The first row holding the word `version`
+/// followed by a number is read; rows are split with `str::lines()`, words
+/// with `split_whitespace`.
+pub fn parse_version(stdout: &str) -> Option<(u32, u32, u32)> {
+    for row in stdout.lines() {
+        let mut words = row.split_whitespace();
+        while let Some(w) = words.next() {
+            if w != "version" {
+                continue;
+            }
+            let Some(num) = words.next() else { break };
+            let mut parts = num.split('.');
+            let mut next = || -> Option<u32> {
+                let p = parts.next()?;
+                let digits: String = p.chars().take_while(char::is_ascii_digit).collect();
+                digits.parse().ok()
+            };
+            if let (Some(a), Some(b), Some(c)) = (next(), next(), next()) {
+                return Some((a, b, c));
+            }
+            break;
+        }
+    }
+    None
+}
+
+/// Refuse a sanoid older than [`MIN_VERSION`], or one whose version cannot be
+/// read, before a candidate is checked with it.
+///
+/// # Errors
+///
+/// `unavailable` (`data.reason` is `sanoid_too_old` or
+/// `sanoid_version_unknown`, `data.minimum` the least version, `data.found`
+/// the version read) for either; `unavailable` without `sanoid`; the usual
+/// child errors otherwise.
+pub fn require_version(programs: &Programs, limits: &CaptureLimits) -> Result<(), HelperError> {
+    let sanoid = programs.get(Program::Sanoid).map_err(HelperError::from)?;
+    let cmd = Cmd::new(sanoid).lit("--version");
+    let unknown = |detail: String| {
+        HelperError::new(
+            ErrorKind::Unavailable,
+            format!(
+                "could not tell which version of sanoid this node has ({detail}); the sanoid ops \
+                 need sanoid {MIN_VERSION_TEXT} or newer"
+            ),
+        )
+        .with("feature", "sanoid")
+        .with("reason", "sanoid_version_unknown")
+        .with("minimum", MIN_VERSION_TEXT)
+    };
+    let out = match cmd.capture(limits).and_then(Captured::success) {
+        Ok(c) => c,
+        Err(e @ ExecError::Failed { .. }) => return Err(unknown(e.to_string())),
+        Err(e) => return Err(HelperError::from(e)),
+    };
+    let text = String::from_utf8_lossy(out.stdout_bytes());
+    let Some((a, b, c)) = parse_version(&text) else {
+        return Err(unknown(
+            "unrecognised `sanoid --version` output".to_string(),
+        ));
+    };
+    if (a, b, c) < MIN_VERSION {
+        return Err(HelperError::new(
+            ErrorKind::Unavailable,
+            format!(
+                "sanoid {a}.{b}.{c} is too old: the sanoid ops need {MIN_VERSION_TEXT} or newer \
+                 (--cache-dir and --run-dir)"
+            ),
+        )
+        .with("feature", "sanoid")
+        .with("reason", "sanoid_too_old")
+        .with("minimum", MIN_VERSION_TEXT)
+        .with("found", format!("{a}.{b}.{c}")));
+    }
+    Ok(())
+}
+
+/// Remove scratch directories an earlier run left behind (a helper killed
+/// with SIGKILL never ran [`Scratch`]'s `Drop`). Only a real directory named
+/// `sanoid-<16 hex digits>` and owned by the helper's user is touched, opened
+/// without following a symlink; everything is best effort. The caller holds
+/// the `.sanoid` lock, so no live scratch directory can be among them.
+fn sweep_stale(base: &OwnedFd) {
+    let Ok(read) = rustix::fs::openat(base, ".", DIR_RDONLY, Mode::empty()) else {
+        return;
+    };
+    let Ok(entries) = Dir::read_from(&read) else {
+        return;
+    };
+    let me = rustix::process::geteuid().as_raw();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Ok(text) = name.to_str() else { continue };
+        let stale = text
+            .strip_prefix("sanoid-")
+            .is_some_and(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()));
+        if !stale || entry.file_type() != rustix::fs::FileType::Directory {
+            continue;
+        }
+        let Ok(dir) = rustix::fs::openat(base, name, DIR_RDONLY, Mode::empty()) else {
+            continue;
+        };
+        if rustix::fs::fstat(&dir).is_ok_and(|st| st.st_uid == me) {
+            empty_dir(&dir);
+            let _ = rustix::fs::unlinkat(base, name, AtFlags::REMOVEDIR);
+        }
     }
 }
 

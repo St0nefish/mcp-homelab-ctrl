@@ -230,6 +230,7 @@ mod tests {
             before: before.to_string(),
             after: after.to_string(),
             kept_keys: Vec::new(),
+            warnings: Vec::new(),
         }
     }
 
@@ -332,6 +333,7 @@ mod tests {
                 before: String::new(),
                 after: "[tank/a]\n".into(),
                 kept_keys: vec![],
+                warnings: vec![],
             })
         });
         h.on::<SanoidRemove, _>(|p| {

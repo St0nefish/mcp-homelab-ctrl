@@ -78,6 +78,70 @@ fn the_command_is_a_readonly_snapshot_pass_over_a_private_directory() {
 use std::os::fd::AsRawFd as _;
 
 #[test]
+fn the_version_is_read_from_getopt_longs_line() {
+    for (out, want) in [
+        ("/usr/sbin/sanoid version 2.3.0\n", Some((2, 3, 0))),
+        ("sanoid version 2.1.0\r\n", Some((2, 1, 0))),
+        ("sanoid version 2.0.3", Some((2, 0, 3))),
+        ("sanoid version 2.3.0-rc1\n", Some((2, 3, 0))),
+        ("sanoid version 10.0.1\n", Some((10, 0, 1))),
+        ("", None),
+        ("sanoid version\n", None),
+        ("sanoid version two\n", None),
+        ("sanoid 2.3.0\n", None),
+        ("sanoid version 2.3\n", None),
+    ] {
+        assert_eq!(parse_version(out), want, "{out:?}");
+    }
+}
+
+#[test]
+fn a_sanoid_older_than_2_1_0_or_unreadable_is_refused() {
+    for (body, reason) in [
+        ("echo 'sanoid version 2.0.3'", "sanoid_too_old"),
+        ("echo 'sanoid version 1.9.9'", "sanoid_too_old"),
+        ("echo 'who knows'", "sanoid_version_unknown"),
+        ("exit 3", "sanoid_version_unknown"),
+    ] {
+        let fx = Fx::new(body);
+        let e = require_version(&fx.programs, &limits()).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Unavailable, "{body}");
+        assert_eq!(e.data_str("reason"), Some(reason), "{body}");
+        assert_eq!(e.data_str("minimum"), Some("2.1.0"), "{body}");
+        assert!(e.message.contains("2.1.0"), "{}", e.message);
+    }
+    for ok in ["2.1.0", "2.2.0", "2.3.0"] {
+        let fx = Fx::new(&format!("echo 'sanoid version {ok}'"));
+        require_version(&fx.programs, &limits()).unwrap();
+    }
+}
+
+#[test]
+fn leftover_scratch_directories_are_swept_but_nothing_else() {
+    let fx = Fx::new("exit 0");
+    let stale = fx.base().join("sanoid-0123456789abcdef");
+    std::fs::create_dir_all(stale.join("cache/deep")).unwrap();
+    std::fs::write(stale.join("cache/deep/f"), b"x").unwrap();
+    // Not ours to remove: wrong name shape, a plain file, a symlink.
+    let other = fx.base().join("sanoid-notahexname");
+    std::fs::create_dir(&other).unwrap();
+    let plain = fx.base().join("sanoid-fedcba9876543210");
+    std::fs::write(&plain, b"x").unwrap();
+    let target = fx.dir.path().join("target");
+    std::fs::create_dir(&target).unwrap();
+    std::fs::write(target.join("keep"), b"x").unwrap();
+    let link = fx.base().join("sanoid-aaaaaaaaaaaaaaaa");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+
+    let scratch = fx.scratch("[a]\n");
+    assert!(!stale.exists());
+    assert!(other.exists() && plain.exists());
+    assert!(link.symlink_metadata().is_ok());
+    assert!(target.join("keep").exists());
+    drop(scratch);
+}
+
+#[test]
 fn sanoid_sees_the_candidate_and_the_defaults_in_its_configdir() {
     // Exit 0 only when the files it was pointed at are the candidate and the
     // copied defaults, and its cache and run directories are under that
