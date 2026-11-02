@@ -147,6 +147,19 @@ fn open_root(path: &NormPath) -> Result<OwnedFd, FsOpError> {
     }
 }
 
+/// Open the directory at an absolute, normalized `path` for reading and
+/// `*at` calls, refusing a symlink in any component. For the one directory a
+/// policy section names outside the roots (the `sanoid` section).
+///
+/// # Errors
+///
+/// [`FsOpError::Symlink`], [`FsOpError::NotFound`], [`FsOpError::WrongKind`]
+/// (not a directory), [`FsOpError::NoOpenat2`], or the open's syscall error.
+pub fn open_dir_nosymlink(path: &NormPath) -> Result<OwnedFd, FsOpError> {
+    let fd = open_root(path)?;
+    super::fixed::reopen(&fd, OFlags::RDONLY | OFlags::DIRECTORY)
+}
+
 fn classify_open(e: Errno, what: &'static str) -> FsOpError {
     match e {
         Errno::LOOP => FsOpError::Symlink,

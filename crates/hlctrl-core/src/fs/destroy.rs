@@ -158,11 +158,11 @@ use serde::Serialize;
 use hlctrl_priv::proto::ErrorKind;
 use hlctrl_priv::proto::ops::{LockKey, LockKind, LockMode, Op};
 use hlctrl_priv::proto::zfs_ops::{
-    Dataset, DatasetParams, DatasetType, FsTypeFilter, HOLDS_MAX, ListDepth, ListView,
-    NFSD_DEVS_MAX, NfsdClients, NfsdUnlockFilesystem, ProcMountHolders, ProcMounts,
-    ProcMountsParams, SnapshotName, ZfsDepthN, ZfsDestroy, ZfsDestroyKeys, ZfsDestroyParams,
-    ZfsHolds, ZfsHoldsParams, ZfsList, ZfsListParams, ZfsRelease, ZfsReleaseParams, ZfsSnapshots,
-    ZfsSnapshotsParams, ZfsUnmount, ZfsUnshare,
+    Dataset, DatasetParams, DatasetType, FsTypeFilter, HOLDS_MAX, HostPeer, ListDepth, ListView,
+    MountPropagation, NFSD_DEVS_MAX, NfsdClients, NfsdUnlockFilesystem, ProcMountHolders,
+    ProcMounts, ProcMountsParams, SnapshotName, ZfsDepthN, ZfsDestroy, ZfsDestroyKeys,
+    ZfsDestroyParams, ZfsHolds, ZfsHoldsParams, ZfsList, ZfsListParams, ZfsRelease,
+    ZfsReleaseParams, ZfsSnapshots, ZfsSnapshotsParams, ZfsUnmount, ZfsUnshare,
 };
 
 use crate::error::{HlError, SshError, error_chain};
@@ -302,6 +302,10 @@ pub enum Blocker {
         namespace_mount: bool,
         independent_mount: bool,
         open_reference: bool,
+        /// The propagation of each of the namespace's mounts of the
+        /// dataset, and the host's peer mounts they were judged against.
+        mounts: Vec<MountPropagation>,
+        host_peers: Option<Vec<HostPeer>>,
     },
     /// A process or a non-container mount namespace holds the dataset.
     NamespaceHolder {
@@ -312,6 +316,10 @@ pub enum Blocker {
         namespace_mount: bool,
         independent_mount: bool,
         open_reference: bool,
+        /// The propagation of each of the namespace's mounts of the
+        /// dataset, and the host's peer mounts they were judged against.
+        mounts: Vec<MountPropagation>,
+        host_peers: Option<Vec<HostPeer>>,
     },
     /// An overlay mount has a directory (`upperdir`, `workdir`, a lower or
     /// data layer) on the hierarchy. overlayfs keeps its own reference to it,
@@ -381,19 +389,45 @@ impl fmt::Display for Blocker {
                 f,
                 "{source} is mounted at {mount_point} in the host namespace"
             ),
-            Blocker::ContainerHolder { container, pid, .. } => {
-                write!(f, "container {container} (pid {pid}) holds the dataset")
+            Blocker::ContainerHolder {
+                container,
+                pid,
+                independent_mount,
+                mounts,
+                host_peers,
+                ..
+            } => {
+                write!(f, "container {container} (pid {pid}) holds the dataset")?;
+                if *independent_mount {
+                    write!(f, "; {}", independent_detail(mounts, host_peers.as_deref()))?;
+                }
+                Ok(())
             }
             Blocker::NamespaceHolder {
                 class,
                 pid,
                 comm,
                 mnt_ns,
+                independent_mount,
+                mounts,
+                host_peers,
                 ..
-            } => write!(
-                f,
-                "{class} holder pid {pid} ({comm}) in mount namespace {mnt_ns}"
-            ),
+            } => {
+                write!(
+                    f,
+                    "{class} holder pid {pid} ({comm}) in mount namespace {mnt_ns}"
+                )?;
+                if *independent_mount {
+                    write!(
+                        f,
+                        "; {}; no tool covers it: identify the namespace's owner from the pid \
+                         and stop it (or have it exit), or unmount the dataset inside the \
+                         namespace (nsenter -m -t {pid} umount ...), then retry",
+                        independent_detail(mounts, host_peers.as_deref())
+                    )?;
+                }
+                Ok(())
+            }
             Blocker::MountCovered {
                 dataset,
                 mount_point,
@@ -1059,6 +1093,43 @@ fn overlay_blocker(o: &OverlayMount) -> Blocker {
     }
 }
 
+/// Why a namespace's mount is independent of the host's, for the error text:
+/// each mount's propagation and place next to the host's peer mounts.
+fn independent_detail(mounts: &[MountPropagation], host_peers: Option<&[HostPeer]>) -> String {
+    let host = match host_peers {
+        Some([]) => "the host has no shared mount of the dataset".to_string(),
+        Some(p) => format!(
+            "the host's shared mounts are {}",
+            p.iter()
+                .map(|h| format!("shared:{} at {} (root {})", h.shared, h.mount_point, h.root))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        None => "the helper reported no host peers".to_string(),
+    };
+    let ms = if mounts.is_empty() {
+        "no mount propagation reported".to_string()
+    } else {
+        mounts
+            .iter()
+            .map(|m| {
+                let tag = match (m.shared, m.master) {
+                    (None, None) => "private".to_string(),
+                    (Some(s), None) => format!("shared:{s}"),
+                    (None, Some(ma)) => format!("master:{ma}"),
+                    (Some(s), Some(ma)) => format!("shared:{s} master:{ma}"),
+                };
+                match (&m.mount_point, &m.root) {
+                    (Some(mp), Some(root)) => format!("{tag} at {mp} (root {root})"),
+                    _ => tag,
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    format!("a mount the host's unmount will not remove ({ms}; {host})")
+}
+
 /// The blocker a holder is reported as.
 fn holder_blocker(h: &MountHolder) -> Blocker {
     match &h.container {
@@ -1071,6 +1142,8 @@ fn holder_blocker(h: &MountHolder) -> Blocker {
             namespace_mount: h.namespace_mount,
             independent_mount: h.independent_mount,
             open_reference: h.open_reference,
+            mounts: h.mounts.clone(),
+            host_peers: h.host_peers.clone(),
         },
         None => Blocker::NamespaceHolder {
             class: h.class,
@@ -1080,6 +1153,8 @@ fn holder_blocker(h: &MountHolder) -> Blocker {
             namespace_mount: h.namespace_mount,
             independent_mount: h.independent_mount,
             open_reference: h.open_reference,
+            mounts: h.mounts.clone(),
+            host_peers: h.host_peers.clone(),
         },
     }
 }
@@ -1905,6 +1980,8 @@ mod tests {
         mounts: Vec<MountRow>,
         clients: Vec<Client>,
         holders: Vec<WireHolder>,
+        /// The host's peer mounts the helper reports (`None`: an older helper).
+        host_peers: Option<Vec<HostPeer>>,
         /// Overlays on the tree; they stay through an unmount.
         overlays: Vec<WireOverlay>,
         /// An overlay that appears once the unmount step ran.
@@ -1998,6 +2075,7 @@ mod tests {
             ],
             clients: vec![],
             holders: vec![],
+            host_peers: Some(vec![]),
             overlays: vec![],
             overlay_after_unmount: None,
             projects: vec![],
@@ -2185,6 +2263,7 @@ mod tests {
                 containers_known: true,
                 truncated: false,
                 overlays: n.overlays.clone(),
+                host_peers: n.host_peers.clone(),
             })
         });
         let n = node.clone();
@@ -2769,6 +2848,138 @@ mod tests {
         );
     }
 
+    /// A shared peer of the host's own mount (same group, mount point and
+    /// root) does not block the preflight.
+    #[tokio::test]
+    async fn a_shared_peer_namespace_copy_does_not_block_the_preflight() {
+        let (_n, _h, m) = setup(shared_peer_node("/pool/app", "/", Some(50)));
+        let pre = m.dataset_destroy_preflight(&ds("pool/app")).await.unwrap();
+        assert!(
+            !pre.blockers.iter().any(|b| matches!(
+                b,
+                Blocker::NamespaceHolder { pid: 77, .. } | Blocker::ContainerHolder { pid: 77, .. }
+            )),
+            "{:?}",
+            pre.blockers
+        );
+    }
+
+    /// The same group at another mount point (a bind made inside the
+    /// namespace from the peer copy) blocks the preflight.
+    #[tokio::test]
+    async fn a_shared_bind_inside_the_namespace_blocks_the_preflight() {
+        let (_n, h, m) = setup(shared_peer_node("/data", "/", Some(50)));
+        let e = m
+            .destroy_dataset(&ds("pool/app"), &nothing())
+            .await
+            .unwrap_err();
+        let DestroyError::Blocked { unresolved, .. } = &e else {
+            panic!("expected Blocked, got {e:?}");
+        };
+        assert!(matches!(
+            unresolved[0],
+            Blocker::NamespaceHolder {
+                pid: 77,
+                independent_mount: true,
+                ..
+            }
+        ));
+        assert!(!h.methods().contains(&Method::ZfsUnmount));
+        assert!(!destroyed(&h));
+    }
+
+    /// `docker run -v /pool/app:/pool/app:rshared`: the same group, mount
+    /// point and root as the host's mount, but the parent is the container
+    /// rootfs (another group), so the host's unmount leaves it: the preflight
+    /// blocks before anything is unmounted.
+    #[tokio::test]
+    async fn an_rshared_container_bind_blocks_the_preflight() {
+        let (_n, h, m) = setup(shared_peer_node("/pool/app", "/", Some(999)));
+        let e = m
+            .destroy_dataset(&ds("pool/app"), &nothing())
+            .await
+            .unwrap_err();
+        let DestroyError::Blocked { unresolved, .. } = &e else {
+            panic!("expected Blocked, got {e:?}");
+        };
+        assert!(matches!(
+            unresolved[0],
+            Blocker::NamespaceHolder {
+                pid: 77,
+                independent_mount: true,
+                ..
+            }
+        ));
+        assert!(!h.methods().contains(&Method::ZfsUnmount));
+        assert!(!destroyed(&h));
+    }
+
+    /// A shared mount whose parent group the helper did not report fails
+    /// closed.
+    #[tokio::test]
+    async fn a_shared_copy_without_a_parent_group_blocks_the_preflight() {
+        let (_n, _h, m) = setup(shared_peer_node("/pool/app", "/", None));
+        let pre = m.dataset_destroy_preflight(&ds("pool/app")).await.unwrap();
+        assert!(
+            pre.blockers
+                .iter()
+                .any(|b| matches!(b, Blocker::NamespaceHolder { pid: 77, .. })),
+            "{:?}",
+            pre.blockers
+        );
+    }
+
+    /// A peer the preflight assumed would go with the host's unmount but did
+    /// not (it stays mounted): the re-read after the unmount stops the run
+    /// before `zfs destroy`.
+    #[tokio::test]
+    async fn a_shared_peer_that_survives_the_unmount_stops_the_run() {
+        let mut n = shared_peer_node("/pool/app", "/", Some(50));
+        n.holders_stay = true;
+        let (_n, h, m) = setup(n);
+        let e = m
+            .destroy_dataset(&ds("pool/app"), &nothing())
+            .await
+            .unwrap_err();
+        let DestroyError::StillMounted { survivors, .. } = &e else {
+            panic!("expected StillMounted, got {e:?}");
+        };
+        assert!(
+            survivors
+                .iter()
+                .any(|b| matches!(b, Blocker::NamespaceHolder { pid: 77, .. })),
+            "{survivors:?}"
+        );
+        assert!(h.methods().contains(&Method::ZfsUnmount));
+        assert!(!destroyed(&h));
+    }
+
+    /// `app()` with a namespace holding a `shared:180` mount at `mount_point`
+    /// and `root` whose parent is in group `parent_shared`, the host's own
+    /// mount of `pool/app` being the peer of group 180 at `/pool/app` with its
+    /// parent in group 50.
+    fn shared_peer_node(mount_point: &str, root: &str, parent_shared: Option<u64>) -> Node {
+        let mut n = app();
+        let mut peer = holder(77, 4026532999, &[HolderRef::Mount], None);
+        let mut prop = MountPropagation::from_tags(["shared:180"]);
+        prop.mount_point = Some(mount_point.to_string());
+        prop.root = Some(root.to_string());
+        prop.parent_shared = parent_shared;
+        prop.parent_mount_point = Some("/pool".to_string());
+        prop.parent_root = Some("/".to_string());
+        peer.mounts = vec![prop];
+        n.holders = vec![peer];
+        n.host_peers = Some(vec![HostPeer {
+            shared: 180,
+            mount_point: "/pool/app".to_string(),
+            root: "/".to_string(),
+            parent_shared: Some(50),
+            parent_mount_point: Some("/pool".to_string()),
+            parent_root: Some("/".to_string()),
+        }]);
+        n
+    }
+
     /// A mount in another namespace with no `master:N` tag (here: no
     /// propagation reported at all, which fails closed) counts as
     /// independent and blocks the preflight, container or not.
@@ -2809,6 +3020,7 @@ mod tests {
                 containers_known: true,
                 truncated: true,
                 overlays: Vec::new(),
+                host_peers: Some(Vec::new()),
             })
         });
         let pre = m.dataset_destroy_preflight(&ds("pool/app")).await.unwrap();

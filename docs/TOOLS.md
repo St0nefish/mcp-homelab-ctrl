@@ -27,8 +27,8 @@ operators (§Prompts).
 
 | Tier | Tools |
 | --- | --- |
-| base | `homelab_which`, `homelab_status`, `homelab_nodes`, `homelab_logs`, `homelab_inspect`, `homelab_check`, `homelab_dataset_list`, `homelab_dataset_destroy_preflight`, `homelab_snapshot_list`, `homelab_dataset_diff`, `homelab_file_read`, `homelab_secret_list`, `homelab_docker_usage`, `homelab_helper_status`, `homelab_lock_status`, `homelab_changelog_list`, `homelab_infra_issue_search`, `homelab_usage` |
-| write | `homelab_compose`, `homelab_compose_remove`\*, `homelab_file_edit`, `homelab_file_write`, `homelab_file_attrs`, `homelab_file_remove`\*, `homelab_file_rename`, `homelab_secret_set`\*, `homelab_dataset_create`, `homelab_dataset_set`\*, `homelab_dataset_share`, `homelab_dataset_rollback`\*, `homelab_snapshot_create`, `homelab_snapshot_destroy`\*, `homelab_dataset_destroy`\*, `homelab_docker_image_prune`\*, `homelab_helper_update`\*, `homelab_docker_exec`, `homelab_changelog_add`, `homelab_infra_issue_file`, `homelab_report_status` |
+| base | `homelab_which`, `homelab_status`, `homelab_nodes`, `homelab_logs`, `homelab_inspect`, `homelab_check`, `homelab_dataset_list`, `homelab_dataset_destroy_preflight`, `homelab_snapshot_list`, `homelab_dataset_diff`, `homelab_sanoid_get`, `homelab_file_read`, `homelab_secret_list`, `homelab_docker_usage`, `homelab_helper_status`, `homelab_lock_status`, `homelab_changelog_list`, `homelab_infra_issue_search`, `homelab_usage` |
+| write | `homelab_compose`, `homelab_compose_remove`\*, `homelab_file_edit`, `homelab_file_write`, `homelab_file_attrs`, `homelab_file_remove`\*, `homelab_file_rename`, `homelab_secret_set`\*, `homelab_dataset_create`, `homelab_dataset_set`\*, `homelab_dataset_share`, `homelab_sanoid_set`\*, `homelab_sanoid_remove`\*, `homelab_dataset_rollback`\*, `homelab_snapshot_create`, `homelab_snapshot_destroy`\*, `homelab_dataset_destroy`\*, `homelab_docker_image_prune`\*, `homelab_helper_update`\*, `homelab_docker_exec`, `homelab_changelog_add`, `homelab_infra_issue_file`, `homelab_report_status` |
 | admin | `homelab_grant_create`\*, `homelab_grant_list`, `homelab_grant_show`, `homelab_grant_revoke`\*, `homelab_grant_extend`\*, `homelab_grant_update`\*, `homelab_audit_list` |
 
 Several tools perform more than one operation, each under its own op key
@@ -717,7 +717,7 @@ Never `docker exec`.
   "status", "exit_code", "restart_count", "started_at", "finished_at",
   "oom_killed" }, "health"?: { "status", "failing_streak", "log": [{ "start",
   "end", "exit_code", "output", "truncated"? }] }, "env": [{ "name", "value",
-  "truncated"?, "withheld"? }], "mounts": [{ "type", "source", "destination",
+  "truncated"?, "withheld"? }], "env_withheld"?, "mounts": [{ "type", "source", "destination",
   "rw" }], "networks": [{ "name", "ip", "aliases" }], "labels": {
   "com.docker.compose.*" }, "restart_policy", "truncated"?, "env_masked" }`.
   `health` is absent without a healthcheck and keeps the newest 5 probes;
@@ -727,23 +727,30 @@ Never `docker exec`.
   the top-level `truncated: true` (each omitted when false). Times are
   docker's RFC 3339 text (`0001-01-01T00:00:00Z` for never).
 - **Secret env values are withheld by the helper.** The helper scans the
-  regular `*.env` files (any letter case) directly inside the `secrets`
-  directory (any letter case) of the container's compose project, and a value
-  whose name one of them assigns never leaves the node: the entry comes back
-  with an empty `value` and `withheld: true` (omitted when false). Keys
-  assigned by other files under `secrets/` (other names, subdirectories) are
-  not withheld by name; only the controller's name and shape masking below
-  covers them. When the helper cannot establish the set of names — the
-  container has no compose project label, the project does not resolve to a
-  directory in a `projects = true` root, or a scanned directory or `*.env`
-  file cannot be read or parsed — it withholds **every** env value and still
-  returns the rest of the detail; no reason is reported for that. Withheld
-  entries are counted in `env_masked`.
+  regular files anywhere under the `secrets` directory (any letter case, any
+  depth) of the container's compose project, each parsed as
+  dotenv, and a value whose name one of them assigns never leaves the node:
+  the entry comes back with an empty `value` and `withheld: true` (omitted
+  when false). A file whose name does not end `.env` (any letter case) that
+  is not UTF-8 or does not parse as dotenv (a certificate, a raw password
+  file) contributes no names, and a file that cannot be read, or is a symlink
+  or special file, is skipped (names for files not named `*.env` are
+  best-effort; a compose `env_file:` without a `.env` suffix that does not
+  parse as dotenv contributes none). When the helper cannot establish the set of
+  names — the container has no compose project label, the project does not
+  resolve to a directory in a `projects = true` root, a `secrets` directory
+  cannot be listed, a `*.env` file anywhere in the tree is not UTF-8, does not
+  parse as dotenv or cannot be read (a symlink, special file or file over
+  1 MiB included), or the tree is deeper than 16 levels or holds more than
+  4096 files and directories — it withholds **every** env value and still
+  returns the rest of the detail; no reason is reported for that. The number
+  of entries the helper withheld is `env_withheld` (omitted when 0); they are
+  also counted in `env_masked`.
 - **Env masking.** Every other value arrives unmasked; the server masks it
   before answering, since only it evaluates `fs.redact`. A value is replaced
   by `<redacted>` when its name names a secret (the key test a mapping key of
   that name gets in a redacted file: a last word such as `password`,
-  `secret`, `token`, `key`) or the value has a credential's shape (a password
+  `secret`, `token`, `key`, `pass`, `pwd`) or the value has a credential's shape (a password
   hash, PEM material, a URL with a password, an `Authorization` header value,
   a long random-looking string), and whenever the helper cut it. Unlike a
   redacted file, no short number or boolean is spared under a secret name; an
@@ -1296,9 +1303,11 @@ just to *look* at whether an update is pending.
   that is not a `host` or `host:port`, with `config: HL_REGISTRY_INSECURE:
   '<entry>' is not a registry host or host:port`. Either way nothing is
   asked. A project that fails is absent from `checks`; the other projects
-  are still checked. A failure of a later per-container inspect does not
-  fail the project: that container is skipped and the rest are still
-  returned. A failed registry lookup never fails the project; it is that
+  are still checked. A node lost after `compose.ps` (a connection
+  failure or timeout on a later inspect) fails the project as `unreachable:
+  <node>: <cause>`, not once per container. A per-container inspect the
+  helper answers with an error does not fail the project: that container
+  gets an `errors[]` entry and the rest are still returned. A failed registry lookup never fails the project; it is that
   container's `registry.state`.
 
 ### `homelab_dataset_list`
@@ -1504,7 +1513,9 @@ or state rows reach the caller.
           "mnt_ns": 4026532600,
           "container": { "name": "backup", "id": "…" },
           "namespace_mount": true, "independent_mount": true,
-          "open_reference": false }
+          "open_reference": false,
+          "mounts": [{ "mount_point": "/srv/app", "root": "/" }],
+          "host_peers": [] }
       ],
       "overlays": [],
       "containers_known": true,
@@ -1515,7 +1526,8 @@ or state rows reach the caller.
       { "kind": "container_holder", "container": "backup", "container_id": "…",
         "pid": 4242, "comm": "backup", "mnt_ns": 4026532600,
         "namespace_mount": true, "independent_mount": true,
-        "open_reference": false }
+        "open_reference": false, "mounts": [{ "mount_point": "/srv/app", "root": "/" }],
+          "host_peers": [] }
     ]
   }
   ```
@@ -1551,7 +1563,23 @@ or state rows reach the caller.
     its command name; `container` is `{ name, id }` for a container's
     namespace, else `null`. `namespace_mount` means the namespace is not the
     host's and mounts the dataset; `open_reference` means a process in it has
-    its working directory, root or executable on the dataset.
+    its working directory, root or executable on the dataset. `mounts` is
+    the propagation of each of the namespace's mounts of the dataset
+    (`shared` and `master` group ids, `propagate_from`, `unbindable`, and the
+    mount's `mount_point` and `root`, absent when the path is not valid
+    UTF-8, and `parent_shared` / `parent_master`, the `shared` and `master`
+    group of the mount's parent mount, and its `parent_mount_point` /
+    `parent_root`, each absent when the parent is not in the namespace's
+    table or, for the paths, not valid UTF-8), and `host_peers` the host's own mounts of the
+    hierarchy in a peer group, each `{ shared, mount_point, root,
+    parent_shared, parent_mount_point, parent_root }` (`parent_shared` is
+    absent when the host mount's parent is not found or not shared;
+    `parent_mount_point` and `parent_root` are absent when the parent is not
+    found or its mount point or root is not valid UTF-8, and are filled even
+    when the parent is not shared), that `independent_mount` was
+    judged against (`null` from a helper that does not report them). The
+    first `mount` row's `mounts` are shown, while `independent_mount` is
+    judged over every row of the namespace.
     `containers_known` is `false` when the helper could not match namespaces to
     containers, so none is attributed to one; `truncated` is `true` when the
     helper's walk of `/proc` stopped at its bound and the list may be
@@ -1588,8 +1616,8 @@ or state rows reach the caller.
   | `clone` | `snapshot`, `clone` | A snapshot in the hierarchy has a clone outside it (`-R` is never emitted). `clone` reads `(hidden by the guard)` when the guard hides that dataset. |
   | `legacy_mount` | `dataset` | A mounted filesystem has `mountpoint=legacy`, which `zfs unmount` refuses. Unmount it with `umount(8)`. |
   | `host_mount` | `source`, `mount_point` | A ZFS mount of the hierarchy in the host's mount namespace that `zfs unmount` of the dataset would not remove: a second (bind) mount of a dataset, or a snapshot mounted by hand. ZFS's own `.zfs/snapshot` automounts are not counted. Unmount it with `umount(8)`. |
-  | `container_holder` | `container`, `container_id`, `pid`, `comm`, `mnt_ns`, `namespace_mount`, `independent_mount`, `open_reference` | A running container holds the dataset. Stop it. |
-  | `namespace_holder` | `class` (`open_proc` or `ns_only`), `pid`, `comm`, `mnt_ns`, `namespace_mount`, `independent_mount`, `open_reference` | A process, or a mount namespace that is not a container's, holds the dataset. |
+  | `container_holder` | `container`, `container_id`, `pid`, `comm`, `mnt_ns`, `namespace_mount`, `independent_mount`, `open_reference`, `mounts`, `host_peers` | A running container holds the dataset. Stop it. |
+  | `namespace_holder` | `class` (`open_proc` or `ns_only`), `pid`, `comm`, `mnt_ns`, `namespace_mount`, `independent_mount`, `open_reference`, `mounts`, `host_peers` | A process, or a mount namespace that is not a container's, holds the dataset. No tool clears it: identify the namespace's owner from `pid` and stop it or have it exit, or unmount the dataset inside the namespace. |
   | `overlay_mount` | `mount_point`, `mnt_ns`, `host_namespace`, `dirs`, `containers` | An overlay mount has a directory on the hierarchy (as in `holders.overlays`). overlayfs keeps its own reference to its directories, so the dataset stays busy after its own mounts are unmounted and `zfs destroy -r` would fail busy part-way. Never cleared by a remediation: stop the `containers` that use it and unmount the overlay. |
   | `holder_scan_truncated` | — | The node's scan of mount namespaces stopped at its bound (`holders.truncated`), so a holder may be missing: the destroy is refused. Never cleared by a remediation. |
   | `mount_covered` | `dataset`, `mount_point` | A filesystem NFS clients hold state on is mounted, and every one of its mounts has another mount stacked over it, so nfsd's `unlock_filesystem` (which takes a path), which the destroy uses to release NFS state, would act on the covering filesystem. Never cleared by a remediation: unmount what is stacked over it. |
@@ -1599,10 +1627,26 @@ or state rows reach the caller.
   true; whether its namespace is a container's decides nothing. The helper
   reports each mount's propagation (`proc.mount_holders`' `mounts`): a
   namespace's mount is `independent_mount` when any of its mounts of the
-  dataset lacks a `master:N` tag (Docker's default `rprivate` bind), or when
-  no propagation was reported (fails closed); a tagged mount is assumed to
-  follow the host's unmount (a systemd service's private-namespace slave
-  copy) and does not block by itself. The assumption is a hint, so the
+  dataset is neither a slave (`master` set) nor a peer of a host mount
+  (`shared`, at the `mount_point` and `root` of an entry of `host_peers`,
+  with its parent mount's `parent_shared`, `parent_mount_point` and
+  `parent_root` equal to that entry's): the kernel
+  propagates an unmount by the PARENT mount's peer group at the corresponding
+  mountpoint, so the mount's own group is not what is compared. A private
+  mount (Docker's default `rprivate` bind) is independent, and so is a shared
+  mount at another mount point or root or with a parent outside the host
+  parent's group or whose parent copy is a bind of another subtree, such as `-v /tank/app:/tank/app:rshared`, which puts the
+  container's mount in the host mount's own group at the same path and root
+  but under the container's rootfs, and a bind made inside the namespace from
+  the peer copy. It is also `independent_mount` when no propagation was
+  reported, when a shared mount has no reported `mount_point`, `root`,
+  `parent_shared`, `parent_mount_point` or `parent_root`, or when the host peer
+  lacks any of the parent fields, or the
+  helper reported no `host_peers` and the mount is not a slave (fails
+  closed). A slave, or a shared peer whose parent copy is a peer of the host
+  mount's parent at the host mount's mount point and root (a systemd
+  service's or nix-daemon's namespace copy), is assumed to follow the host's
+  unmount and does not block by itself. The assumption is a hint, so the
   destroy re-reads the holders after its unmount step and refuses to go on
   while a namespace still mounts the hierarchy. With `containers_known`
   false, a container's namespace is classified `ns_only` and is judged the
@@ -2133,7 +2177,8 @@ Prompt arguments are strings.
 ## Write tools — tier: write — phase: v2
 
 Compose mutation goes through three tools, all backed by `hlctrl-compose`'s
-scheduler (the engine powering `hlctrl compose`), which sends `compose.run` to
+scheduler (the engine powering `hlctrl compose`), which sends `compose.run`
+(and, for a `rebuild` with build options, `compose.build` before it) to
 the node's helper, and all fixed-shape: a bounded `operation` — no per-container verbs, no passthrough. The destructive
 verbs are split into their own tool, `homelab_compose_remove` (`down`, `rm`,
 `rmi`), so they alone carry the client-enforced
@@ -2162,8 +2207,19 @@ helper locates the project's compose files and runs `docker compose`).
     images not refreshed) and recreates changed containers; like `up` it
     renders the project and applies the node's bind policy first (the build
     context included), and it brings the dependencies of the named services up
-    with them. `up` always runs `docker compose up -d` — there is no `pull` or
-    `build` flag on it. `down` has its own tool, below, and `rm`/`rmi` have
+    with them. With `no_cache` and/or `pull` it first runs `docker compose
+    build [--no-cache] [--pull]` (the named services with
+    `--with-dependencies`, or the whole project; naming `services` needs
+    Docker Compose 2.24.0 or newer on the node) as the helper's `compose.build`
+    with the same pre-check and bind check as the `up`, and stops at the
+    build's exit status when that fails, before any container is touched;
+    the `up -d --build` (a separate `compose.run`) then recreates containers
+    from the fresh images. Both calls are made in one helper lock session
+    holding the project's exclusive lock, so no file write or other compose
+    operation lands between the build and the `up`; the session waits up to
+    30 seconds for the lock, as a single operation does, and a busy project is
+    `locked` (`stage: build`) with nothing run. `up`
+    always runs `docker compose up -d` — there is no `pull` or `build` flag on it. `down` has its own tool, below, and `rm`/`rmi` have
     theirs (`homelab_compose_remove`); `hlctrl compose check` is
     `homelab_check`.
   - `service` (required), `node` (optional — required if ambiguous).
@@ -2191,6 +2247,20 @@ helper locates the project's compose files and runs `docker compose`).
     USR2 | STOP | CONT`, default `KILL`. No number, `SIG` prefix or other name
     is accepted. Given with any other operation it is `invalid_input`. The
     response echoes it for a kill.
+  - `no_cache`, `pull` (bool, optional, default `false`, `rebuild` only) —
+    build without the layer cache (`--no-cache`) and always attempt to pull
+    newer base images (`--pull`) before the containers are recreated. They are
+    typed fields of the helper's `compose.build`, which turns each into a
+    static argv word; `compose.run` carries no such field, so a plain
+    `rebuild` is one `compose.run` exactly as without the options. A helper
+    that predates `compose.build` refuses the build step (`unsupported_operation`,
+    `stage: build`, with a `hints` entry for rule `compose.build` that says to
+    update the node's helper with `homelab_helper_update`) and nothing runs;
+    every other operation still works against it. A grant covering `compose.rebuild` covers the build step too: `compose.build`
+    is a helper op, not an operation key. Given as `true` with any other
+    operation they are `invalid_input` before anything is resolved, naming the
+    option that was set. The response echoes each that was set, on success and on
+    every failure body.
   - `reason` (string, optional unless `require_reason` is set for the op —
     `up` requires one by default; `pull`, `rebuild` and `kill` do not) — when present
     and non-blank, auto-writes a changelog entry (below), whatever the
@@ -2357,6 +2427,25 @@ helper locates the project's compose files and runs `docker compose`).
   stable code — `stdout`/`stderr` from the compose command are deliberately
   **not** returned to the client (they may contain internal hostnames, paths,
   or registry URLs); the real detail is logged server-side at `warn` level.
+  The body echoes the request's `services`, `signal`, `no_cache` and `pull`
+  when given. For a `rebuild` with build options it also carries `stage`:
+  `build` when the separate build failed (the `up` was not sent and no
+  container was touched), `up` when the build succeeded and the `up` failed;
+  the success body carries `stage: up`. `stage` is absent for every run
+  without a separate build. The call-failure shapes above (the standard
+  envelope and `lock_acquire_failed`) carry `stage` and the echoed options
+  as well.
+- **Limits.** Every compose child the helper runs is killed after a time
+  limit and an output cap: `build` (`compose.build`), `up`, `pull` and
+  `rebuild` (they may build or pull images) after 2 hours, every other
+  operation after 1 hour; any of them after 64 MiB of output (stdout and
+  stderr together). The call then fails with the helper's `limit_exceeded`
+  (`data.limit` `child_timeout_ms`, `child_stdout` or `child_stderr`) and the
+  project lock is released. The server keeps the last 2000 lines of each of a
+  run's stdout and stderr for the result and its log entry (the response's
+  `stdout` is that tail, and the success body carries `dropped_lines`, the
+  number of older lines left out, when it is not zero); the CLI event stream
+  carries every line.
 
 ### `homelab_compose_remove`
 
@@ -2676,7 +2765,7 @@ trailing `/` or anything but the canonical spelling is `invalid_input` before
 any node is asked. Snapshot names are `pool/ds@name`; a `%` range, a `,` list,
 `#` bookmark or `@` in the name cannot be expressed.
 
-Every changing dataset tool, `homelab_dataset_destroy`,
+Every changing dataset tool, the sanoid tools, `homelab_dataset_destroy`,
 `homelab_dataset_destroy_preflight`, `homelab_snapshot_list`, `homelab_dataset_diff` and `homelab_snapshot_create` then resolve
 the dataset (a snapshot's dataset, for `homelab_dataset_rollback` and
 `homelab_snapshot_destroy`)
@@ -2785,6 +2874,158 @@ after a reboot left it unshared; set the property with `homelab_dataset_set`.
   sharenfs_off`.
 - Tier: write; no approval flag. Policy key `dataset.share`.
 - **Returns:** `{ "node", "sharenfs", "changelog" }`.
+
+### `homelab_sanoid_get`
+
+Read the node's sanoid configuration (the `sanoid.config` file of the node
+policy, `/etc/sanoid/sanoid.conf` on charlie) and what applies to one dataset.
+Read-only: `sanoid.get` on the node's helper (§11.12 of
+`docs/decisions/node-privileged-helper.md`).
+
+- **Args:** `dataset`, `node?`. The dataset must exist on the node (resolved as
+  for every dataset tool); sanoid does not need it to, but the tool takes no
+  name the node did not list.
+- **Returns:** `{ "node", "sha256", "sections": [{ "name", "keys": [{ "key",
+  "value" }] }], "templates": [{ "name", "keys" }], "effective": { "dataset",
+  "source"?: { "section", "inherited", "recursive"? }, "contributors": [name],
+  "template_chain": [name], "autosnap"?, "autoprune"?, "notes": [text] } }`.
+  `sha256` is the whole file's: pass it as `expected_sha256` to
+  `homelab_sanoid_set` or `homelab_sanoid_remove`. `sections` are the
+  non-template sections in file order, `templates` the `[template_NAME]`
+  sections (`name` without the prefix). A value is what sanoid reads: the
+  padding around the `=` is removed, nothing else.
+- **`effective`** is worked out the way sanoid's own configuration pass works,
+  over the file's sections in order, for `autosnap` and `autoprune`: the
+  defaults file's and the file's `[template_default]`, then the `use_template`
+  templates in order, then the section's own keys; a section with `recursive =
+  yes` hands its values (autosnap included) to every descendant, one with
+  `recursive = zfs` hands them all but `autosnap`, which becomes false because
+  one recursive `zfs snapshot` takes the snapshots. A recursive ancestor listed
+  after a descendant's section overwrites it, so `source` is the last section
+  that wrote the dataset and `contributors` lists every section that touched it.
+  `source` is absent when no section reaches the dataset; `autosnap` and
+  `autoprune` are absent when nothing sets them (or the value is not one sanoid
+  reads as true or false). A dataset whose own section has
+  `process_children_only` true is neither snapshotted nor pruned by sanoid
+  (only what lies under it is; the key is not passed down), so `autosnap` and
+  `autoprune` are both false and a note says why. `notes` says what could not
+  be worked out: a `sanoid.defaults.conf` that was not used, naming the reason
+  (for instance its mode, when it is group- or other-writable, or that it is
+  missing), and an ancestor's `skip_children`, which is not modelled.
+- **Errors:** `invalid_input`, `unknown_node`, `not_found`, `ambiguous`,
+  `denied` (`data.rule` `sanoid_not_configured`: the node's policy has no
+  `sanoid` section; `sanoid_dir_untrusted`; or the dataset rules), `helper`
+  with `kind: unavailable` and `data.reason: nixos` on NixOS, `unreachable`;
+  `forbidden_by_grant` for a grant that does not cover the dataset.
+- Tier: base. Policy key `sanoid.get` (untracked: the global default).
+  Grantable, on a `dataset` or `node` rule.
+- **CLI.** `hlctrl sanoid get DATASET [--node N]`: the same core function
+  (`ZfsManager::sanoid_get`), `-o json` carries the tool's fields.
+
+### `homelab_sanoid_set`
+
+Create or change one dataset's section of the node's sanoid.conf: the section
+ends up with exactly the managed keys given, and `sanoid.set` (§11.12) writes
+the file.
+
+- **Args:** `dataset`, `node?`, `expected_sha256`, `use_template?` (list of
+  `[template_NAME]` names without the prefix, at most 8, each `[A-Za-z0-9][A-Za-z0-9_.-]{0,63}`),
+  `autosnap?`, `autoprune?`, `recursive?` (`yes`, `zfs` or `no`),
+  `process_children_only?`, `reason`. At least one managed key is required. A
+  managed key left out is removed from the section; any other key the section
+  carries is kept as it is (`kept_keys` in the result). A wildcard, a value the
+  helper's grammar refuses, a `use_template` list with a name containing a
+  comma, an empty list or more than 8 names, and a blank `reason` are
+  `invalid_input` before any node is asked.
+- **The dataset must exist.** Both ingress paths resolve it against the node's
+  own ZFS listing first (`ZfsManager::sanoid_set`) and send the helper the
+  listed name; a dataset the node does not list is `not_found`.
+- **Checks on the node,** in this order, all under one helper lock (the
+  project key `.sanoid`, EX): the dataset must be allowed for a mutation by the
+  node policy; the file's sha256 must equal `expected_sha256` (`stale_read`);
+  each `use_template` must name an existing `[template_NAME]` (`invalid_input`,
+  field `use_template`); the dataset must not lie under a section with `recursive
+  = zfs` (sanoid turns `autosnap` off for such a section, so it would never
+  snapshot, though it still prunes by it), and `recursive = zfs` must not be set
+  on a dataset that has descendant sections (`helper`, `kind: conflict`,
+  `data.reason: zfs_recursion`); a section that appears twice, has a `path` key,
+  or uses a continuation line is `conflict` (`sanoid_conf`): edit it by hand.
+- **Node requirements.** sanoid 2.1.0 or newer (the check passes `--cache-dir`
+  and `--run-dir`, which older releases do not know): the helper runs `sanoid
+  --version` first, and an older or unreadable version is `helper` with `kind:
+  unavailable`, `data.reason` `sanoid_too_old` or `sanoid_version_unknown`,
+  `data.minimum: "2.1.0"` and, for the first, `data.found`; nothing is written.
+  The sanoid binary, the config directory and `sanoid.defaults.conf` must be
+  owned by root and not group- or other-writable (the helper fails closed:
+  `denied`, `data.rule` `sanoid_dir_untrusted` or `sanoid_defaults_untrusted`,
+  or the program is not found); see `docs/filesystem-privileges.md`.
+- **Write.** The candidate file is checked by sanoid itself in a private
+  scratch directory (`sanoid --configdir … --cache-dir … --run-dir …
+  --take-snapshots --readonly`, which takes no snapshot and runs no script;
+  sanoid has no check-only flag). A rejection is `helper` with `kind:
+  command_failed`, `data.reason: sanoid_check`, sanoid's exit code and its
+  stderr in `data.stderr`, and the file is untouched; without sanoid installed
+  the op is `unavailable`. Then the candidate is written beside the file,
+  given its owner, group and mode, synced and renamed over it. No backup file
+  is written. Every byte outside the edited section is the original's, line
+  endings included. If syncing the directory fails after the rename, the file
+  has changed and the call succeeds with a `warnings` entry saying so.
+- **Returns:** `{ "node", "changed", "sha256_before", "sha256_after",
+  "before", "after", "kept_keys", "warnings"?, "changelog" }`. `before` and `after` are the
+  section's text exactly as in the file (empty when it did not exist, or no
+  longer does). A request that changes nothing writes nothing (`changed:
+  false`, no changelog entry, `changelog` is `{"logged": false, "reason":
+  "unchanged"}`).
+- The changelog entry (area `zfs`, op `sanoid.set`, node, `reason` as the
+  summary) has the subject `<dataset> sanoid section: <before> -> <after>`,
+  each side on one line.
+- Carries `_meta["anthropic/requiresUserInteraction"]: true`: the dataset may
+  stop being snapshotted or pruned. Tier: write. Policy key `sanoid.set`,
+  `require_reason` true.
+- **Errors:** `invalid_input`, `reason_required`, `unknown_node`, `not_found`,
+  `ambiguous`, `denied`, `locked`, `unreachable`, `stale_read`, `helper`;
+  `forbidden_by_grant`.
+- Grantable, on a `dataset` or `node` rule. A grant may set `use_template`,
+  `autosnap` and `autoprune` only: `recursive` and `process_children_only`
+  reach datasets the grant does not name and are `forbidden_by_grant`;
+  `skip_children` is not a managed key, so a grant cannot set it at all. A set
+  drops every managed key it does not pass, so a grant is also refused
+  (`forbidden_by_grant`) on a section that already carries `recursive`,
+  `process_children_only` or `skip_children`: it could not leave them as they
+  are. The server
+  reads the section with `sanoid.get` under the same file sha256 the set is
+  compared against, so what was checked is what is changed.
+- **CLI.** `hlctrl sanoid set DATASET --expected-sha256 SHA [--use-template T]…
+  [--autosnap true|false] [--autoprune true|false] [--recursive yes|zfs|no]
+  [--process-children-only true|false] --reason R [--node N] [--yes]`: the
+  arguments go through the tool's parser (`fs::sanoid::SetRequest`) with the
+  same refusals, the dataset name must be retyped unless `--yes`, and the
+  changelog entry is written after the change succeeded.
+
+### `homelab_sanoid_remove`
+
+Remove one dataset's section from the node's sanoid.conf (`sanoid.remove`,
+§11.12). The same lock, compare-and-swap, sanoid check and atomic replace as
+`homelab_sanoid_set`.
+
+- **Args:** `dataset`, `node?`, `expected_sha256`, `reason`.
+- The name is resolved by the shared function (`ZfsManager::sanoid_remove`):
+  against the node's ZFS listing, or, for a dataset the node no longer lists,
+  against the sections of the file, so a stale section can be removed. A name
+  that is neither a listed dataset nor a section is `not_found`, and so is a
+  listed dataset without a section of its own. Removing a section never
+  changes a byte outside it; comments and blank lines directly above the next
+  section stay where they are.
+- **Returns:** as `homelab_sanoid_set`, with `after` empty. The changelog
+  subject is `<dataset> sanoid section: <removed text> -> (none)`.
+- Carries `_meta["anthropic/requiresUserInteraction"]: true`. Tier: write.
+  Policy key `sanoid.remove`, `require_reason` true.
+- **Errors:** as `homelab_sanoid_set`.
+- Grantable, on a `dataset` or `node` rule. A grant may not remove a section
+  that carries `recursive`, `process_children_only` or `skip_children`
+  (`forbidden_by_grant`).
+- **CLI.** `hlctrl sanoid remove DATASET --expected-sha256 SHA --reason R
+  [--node N] [--yes]`.
 
 ### `homelab_dataset_rollback`
 
@@ -3307,13 +3548,13 @@ that is. `hlctrl docker-exec` is the CLI counterpart (see *CLI* below).
 - **Output scrub, no argv allowlist.** The helper replaces known secret values
   in `stdout` and `stderr` with `<redacted>` before the output leaves the node
   (`redactions` counts the replacements). The scrubbed values are: the content
-  of every regular file directly inside a `secrets` directory (name matched
+  of every regular file anywhere under a `secrets` directory (name matched
   case-insensitively) of the container's compose project directory, as the
   whole trimmed content, each line, and, for a `*.env` file only, the unquoted
   text after the first `=` of each line, leaving out comment lines (`#`) and
   PEM armor lines (`-----`) (a compose `secrets:` file kept outside `secrets/`
   is not read); the container's own values of every environment variable a
-  `secrets/*.env` file assigns, whatever its name; and the values of the
+  dotenv file under `secrets/` assigns, whatever its name; and the values of the
   container's environment variables whose names the server sends (names only,
   never values). The server picks
   those names from the container's environment, read with
@@ -3327,9 +3568,11 @@ that is. `hlctrl docker-exec` is the CLI counterpart (see *CLI* below).
   across pipe reads is still caught; values shorter than 6 bytes are never
   scrubbed. The scrub looks only at the output, not at the command, so
   `sh -c`, `&&` chains and pipelines are covered alike. A `secrets` directory
-  that cannot be listed, or a regular file in it that cannot be read (a
-  symlink, an unreadable file), refuses the call before the command starts
-  (`helper`); subdirectories are skipped. It does **not** catch output the
+  that cannot be listed, or an entry directly in it that cannot be read (a
+  symlink, a special file, a file over 1 MiB, an unreadable file), refuses the
+  call before the command starts (`helper`). In a subdirectory such an entry,
+  and anything past the depth (16) or file (4096) caps, is skipped with a
+  warning in the helper's log and not scrubbed. It does **not** catch output the
   command transformed (base64, hex, reversed, a hash, a character at a time),
   a secret held only in a file outside the project's `secrets/` directory, or an
   environment variable the server did not name (a secret under an innocuous
@@ -3419,20 +3662,20 @@ lock.
   `unreachable`, `helper`.
 
 **CLI.** `hlctrl file-edit`, `file-write`, `file-attrs`, `file-remove`, `dir-create`, `dir-remove`, `file-rename`, `secret-list`, `secret-set`, `dataset-create`,
-`dataset-set`, `dataset-inherit`, `dataset-share`, `dataset-rollback`,
+`dataset-set`, `dataset-inherit`, `dataset-share`, `sanoid get`, `sanoid set`, `sanoid remove`, `dataset-rollback`,
 `snapshot-list`, `dataset-diff`, `snapshot-create`, `snapshot-destroy`, `docker-image-ls`,
 `docker-df`, `docker-image-prune`, `docker-exec`,
 `lock-status`, `infra-issue-file` and `infra-issue-search` run the same operations with the same argument rules (`hlctrl
 <command> --help`). The irreversible ones (`file-remove`, `dir-remove`,
 `dataset-rollback`, `snapshot-destroy`, `docker-image-prune`), the property
-changes (`dataset-set`, `dataset-inherit`), `docker-exec` (retype the resolved container)
+changes (`dataset-set`, `dataset-inherit`, `sanoid set`, `sanoid remove`), `docker-exec` (retype the resolved container)
 and `secret-set` (retype the secret's `--name`) need the target retyped, or `--yes`;
 with no terminal and no `--yes` they refuse. With `-o json` a failure is printed
 on stdout as the tool error envelope (`error`, and for a helper error `kind`,
 `code` and `data`), and the command exits non-zero. Every command that
 changes something takes `--reason` (`file-edit`, `file-write`, `file-attrs`,
 `file-remove`, `dir-create`, `dir-remove`, `file-rename`, `secret-set`,
-`dataset-create`, `dataset-set`, `dataset-inherit`, `dataset-share`,
+`dataset-create`, `dataset-set`, `dataset-inherit`, `dataset-share`, `sanoid set`, `sanoid remove`,
 `dataset-rollback`, `dataset-destroy`, `snapshot-create`, `snapshot-destroy`,
 `docker-image-prune` and `hlctrl compose`) and, when it is given, writes the
 changelog entry the tool of the same name writes (same area, op, node and
@@ -3460,6 +3703,13 @@ operation to those services, as `homelab_compose`'s `services`.
 `hlctrl compose kill <service> --services a,b [--signal SIG]` is
 `homelab_compose`'s `kill`: the same signal names and default, `--services`
 required, and `--signal` refused for any other operation.
+`hlctrl compose rebuild <service> [--no-cache] [--pull]` is `homelab_compose`'s
+`rebuild` with `no_cache` and `pull`; both are refused for any other operation.
+With either, the helper's `compose.build` runs first on the same event stream;
+a failed build ends the run with `FAILED in the build step`, and the
+`--json` `Completed` event's result carries `stage` (`build` or `up`) and
+`dropped_lines` (lines beyond the last 2000 per stream that the result does
+not keep).
 `hlctrl compose <op> ... --reason R` writes one entry per project the
 operation succeeded on (tags `docker` and the operation, node of that project,
 summary `R`, as `homelab_compose` does), after the run and in every output
@@ -3491,9 +3741,10 @@ operation-key table of §Routes and principals. Defaults:
 | `dataset.destroy` | no |
 | `file.remove`, `dir.create`, `dir.remove`, `file.rename` | no |
 | `dataset.create`, `dataset.set`, `dataset.inherit`, `dataset.share`, `dataset.rollback` | no |
+| `sanoid.set`, `sanoid.remove` | yes |
 | `snapshot.create`, `snapshot.hold`, `snapshot.destroy`, `snapshot.release`, `docker.image_prune`, `helper.update` | no |
 | `docker.exec` | yes |
-| everything else (`file.read`, `file.list`, `secret.list`, `container.inspect`, `logs.read`, `logs.host_read`, `docker.image_ls`, `docker.df`, `helper.status`, `lock.status`, unknown keys) | no |
+| everything else (`file.read`, `file.list`, `secret.list`, `container.inspect`, `logs.read`, `logs.host_read`, `docker.image_ls`, `docker.df`, `helper.status`, `lock.status`, `sanoid.get`, unknown keys) | no |
 
 - **`require_reason`** — when true the op must carry `reason` (→ auto-changelog),
   else `reason_required`. This is the only thing the policy engine governs;
@@ -4160,6 +4411,7 @@ A liveness poll leaves none. A row:
 { "id": 42, "at": "2026-10-13T12:00:00Z",
   "principal_kind": "operator" | "grant" | "system",
   "principal": "oauth:<sub>" | "static-token" | "unauthenticated" | "<grant label>" | "system",
+  "client_id": "<oauth client id>" | null,
   "grant_id": "grt_…" | null,
   "tool": "homelab_compose" | "sandbox-agent/log" | "config/apply" | "config/reconcile" | "state/pull",
   "op": "compose.restart" | null,
@@ -4168,6 +4420,16 @@ A liveness poll leaves none. A row:
   "reason": "forbidden_by_grant: out of scope" | "allow (3 filtered)" | null }
 ```
 
+- `client_id` is the OAuth client the caller's access token was issued to
+  (its `client_id` claim, else `azp`): set on an operator row authenticated
+  by an OAuth access token whose claims carry one, `null` otherwise (static
+  token, unauthenticated mode, grants, system rows, forge-request rows, and
+  rows written before the column existed). `homelab_audit_list` returns it
+  in every row; the `principal` filter does not match it.
+- Each tool-call row is also logged at `info` as `audited tool call` with
+  `principal`, `client_id` (`-` when none), `tool` and `outcome` (the row's
+  `decision`: `allow` or `deny`). System rows, forge-request rows and
+  rate-cap summaries are not logged this way.
 - `at` is whole seconds. `op` and `target` come from the authorization
   decisions the tool took: the first refused one makes the row a `deny`
   whose `reason` is `forbidden_by_grant:` followed by the real reason (out
@@ -4238,8 +4500,9 @@ aborts startup):
   is refused whole with `429`, a `Retry-After` header and `{"error": "rate_limited",
   "message", "retry_after"}` (both the seconds to the next minute), and
   stores nothing.
-- **Row size.** A row's `tool` and `reason` keep at most 1024 characters
-  (cut with a trailing `…`), and a `target` over 8 KiB is stored as
+- **Row size.** A row's `principal`, `tool`, `reason` and `client_id` keep at most 1024
+  characters (cut with a trailing `…`; the list tool's `principal` and `tool`
+  filters are cut the same way before matching), and a `target` over 8 KiB is stored as
   `{"truncated": true, "prefix"}` holding its first 1024 characters, so what
   a refused call named before validation cannot make a row arbitrarily large.
 
@@ -4269,6 +4532,8 @@ registered tool has no entry or an entry names no tool.
 | `homelab_dataset_destroy_preflight` | `dataset.destroy_preflight` | dataset | yes |
 | `homelab_dataset_set` | `dataset.set`, `dataset.inherit` | dataset | yes |
 | `homelab_dataset_destroy`, `_share`, `_rollback` | `dataset.destroy`, `dataset.share`, `dataset.rollback` | dataset | yes |
+| `homelab_sanoid_get` | `sanoid.get` | dataset | yes |
+| `homelab_sanoid_set`, `_remove` | `sanoid.set`, `sanoid.remove` | dataset | yes |
 | `homelab_dataset_create` | `dataset.create` | dataset, and the mountpoint as a path | yes |
 | `homelab_snapshot_list` | `snapshot.list` | dataset | yes |
 | `homelab_dataset_diff` | `dataset.diff` | dataset | yes |

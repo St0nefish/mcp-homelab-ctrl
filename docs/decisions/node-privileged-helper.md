@@ -433,7 +433,7 @@ Streams are NDJSON notifications. Stream ids are small integers, fixed per op in
 - The final response always comes last and ends the stream.
 - Output streams carry raw bytes. The client splits lines with `hlctrl_core::line`.
 - Each chunk's `data` decodes to at most 64 KiB.
-- There is no total cap on the output of `docker.logs` or `compose.run`; `docker.exec`'s
+- `docker.logs` has no total cap. `compose.run` and `compose.build` end in `limit_exceeded` (`child_timeout_ms`, `child_stdout`, `child_stderr`) after 2 hours for `up`, `pull`, `rebuild` and `compose.build` (they may build or pull images), 1 hour for every other verb, or 64 MiB of output, stdout and stderr together; the child's group is killed. `docker.exec`'s cap
   is its `max_output_bytes` (§10.5). Backpressure is the socket: a slow reader blocks the helper, which blocks the child's pipe.
 - A child's output is forwarded as raw chunks as it is read from the pipe, stdout on
   stream 1 and stderr on stream 2; `docker.exec` output is scrubbed first (§10.5); the relative order of the two streams is the order the
@@ -779,6 +779,9 @@ update:                          # optional; absent, helper.update is unavailabl
 
 snapshots:                       # optional
   pre_ttl: 14d                   # SnapshotTtl; default 14d: the dredge:ttl of every pre-op ZFS snapshot whose request names no ttl and whose dataset sets or inherits none
+
+sanoid:                          # optional; absent, every sanoid.* op is denied (§11.12)
+  config: /etc/sanoid/sanoid.conf   # absolute, normalized, a file named sanoid.conf; its directory also holds sanoid.defaults.conf
 ```
 
 A value that begins with `&` or `*` is refused even when quoted (§5.1); every path and
@@ -811,6 +814,8 @@ pattern in the policy is absolute, so none begins with either. The `fs` mapping 
 | `update.channel` | `release`, the default and the only value: the released `hlctrl-priv/<version>` packages (`UpdateChannel`, `crates/hlctrl-priv/src/policy/schema.rs`) |
 | `snapshots` | Optional (`SnapshotsSection`, `crates/hlctrl-priv/src/policy/schema.rs`); unknown members are refused. It is not part of `meta.policy_get` |
 | `snapshots.pre_ttl` | A `SnapshotTtl` (`crates/hlctrl-priv/src/proto/zfs_ops.rs`, re-exported by the policy module; the same type as `zfs.snapshot`'s `ttl` param): 1 to 6 ASCII digits with no leading `0`, then exactly one unit of `s`, `m`, `h`, `d`, `w` or `y` (e.g. `14d`); `never`, a bare number and anything else fail the load (`PolicyError::PreTtl`). Absent, `14d` (`DEFAULT_PRE_SNAPSHOT_TTL`). `zfs.snapshot` without a `ttl` param creates every pre-op snapshot whose dataset sets or inherits no `dredge:ttl` with it as the snapshot's own `dredge:ttl`; one whose dataset has the property inherits that instead (§11.6). A request's `ttl` overrides both. The grammar is a strict subset of `fs-dredge`'s duration, whose meaning is `fs-dredge`'s contract |
+| `sanoid` | Optional (`SanoidSection`, `crates/hlctrl-priv/src/policy/schema.rs`); unknown members are refused. It is not part of `meta.policy_get`. It is the node's opt-in to the `sanoid.*` ops: absent, each is `denied` (rule `sanoid_not_configured`). On NixOS, where sanoid.conf is generated from the system configuration, the ops are `unavailable` (`data.reason = "nixos"`) whatever the policy says |
+| `sanoid.config` | An absolute, normalized path (no `.`, `..`, empty or trailing component, at most 4096 bytes) to a file named exactly `sanoid.conf` (sanoid reads `<configdir>/sanoid.conf`), in a directory other than `/`; the load fails otherwise (`PolicyError::Sanoid`). The directory is opened at each call from `/` with no symlink in any component and must be owned by the helper's user and not group- or other-writable (`denied`, `sanoid_dir_untrusted`). It must also hold `sanoid.defaults.conf` (a regular file owned by the helper's user, not group- or other-writable, read through a symlink if it is one) for a mutation |
 
 ### 5.3 Defaults
 
@@ -1009,6 +1014,7 @@ Two gaps the method ban cannot see are closed separately:
 | `zpool` | `/usr/sbin/zpool`, `/sbin/zpool` | `/run/current-system/sw/bin/zpool` |
 | `btrfs` | `/usr/bin/btrfs`, `/bin/btrfs`, `/usr/sbin/btrfs` | `/run/current-system/sw/bin/btrfs` |
 | `docker` | `/usr/bin/docker` | `/run/current-system/sw/bin/docker` |
+| `sanoid` | `/usr/sbin/sanoid`, `/usr/bin/sanoid`, `/usr/local/sbin/sanoid` | `/run/current-system/sw/bin/sanoid` |
 
 - **Platform.** `nixos` when `/etc/NIXOS` exists, otherwise `debian`.
 - **Choosing a candidate.** Programs are resolved once per process (`exec::Programs::probe`).
@@ -1444,13 +1450,14 @@ and `ProjectName` stays the type of compose project resolution (§10.1) only.
 |---|---|
 | Path mutation inside a project directory (`<root with projects=true>/<project>/…`) | EX `project(<project>)` |
 | Path mutation outside any project directory | None (the CAS still applies) |
-| `compose.run` (every verb) | EX `project(p)` |
+| `compose.run` (every verb), `compose.build` | EX `project(p)` |
 | `compose.config` | SH `project(p)` |
 | Dataset op that is EX on target `D` (set, inherit, share, destroy_snapshot, release_hold) | EX `D`, SH every proper ancestor of `D` |
 | `zfs.create` of `D` | EX `project(p)` when its mountpoint (given or inherited) lies in project directory `p`; EX `D`; SH every proper ancestor of `D` |
 | Dataset op that is SH on target `D` (`zfs.snapshot`, `zfs.hold`) | SH `D`, SH every proper ancestor |
 | `zfs.rollback` on `D` | EX `project(p)` for every project whose directory lives on `D`; EX `D`; SH ancestors |
 | `zfs.destroy` (and the destroy session) on `D` | EX `project(p)` for every project whose directory lives on `D` or any descendant; EX `D` and every descendant; SH every proper ancestor |
+| `sanoid.set`, `sanoid.remove` | EX project key `.sanoid` (no real project has a name starting with `.`; it serialises the read-compare-validate-replace of `sanoid.conf` between helper processes) |
 
 **Which projects live on a dataset.** A project lives on dataset `X` when the
 `st_dev` of its directory equals the `st_dev` of one of `X`'s mounts, with mounts read from
@@ -1603,7 +1610,7 @@ verbatim.
     dropped silently. A directory holding none of `COMPOSE_FILENAMES` is still a project,
     with an empty `files`: it is where the project's first compose file is written, so
     `compose.locate` resolves it and the file tools reach it. What needs the files
-    (`compose.config`, `compose.run`, `compose.ps`) refuses it as `not_found` with
+    (`compose.config`, `compose.run`, `compose.build`, `compose.ps`) refuses it as `not_found` with
     `data.reason: no_compose_file`, and the controller's bulk listing
     (`discover_on_node`) leaves it out. When two directories claim one project name and only
     one holds compose files, `compose.locate` resolves to that one;
@@ -2012,7 +2019,7 @@ as `deployer`, could still change a file between the two reads. That race is acc
 - **Environment.** `compose` runs with the cleared child environment (§3.5). Interpolation
   sees the project's `.env` and the `env_file` entries, read as root. The `deployer` login
   environment no longer contributes (see §15).
-- **Exit and progress.** `compose.run` streams `--progress json` stdout on stream 1 and
+- **Exit and progress.** `compose.run` and `compose.build` stream `--progress json` stdout on stream 1 and
   stderr on stream 2. The final response carries `{exit_code}`.
 
 ### 10.5 `docker.exec`
@@ -2053,20 +2060,26 @@ $DOCKER exec [-i] [-u <user>] [-w <workdir>] -- <full id> <argv…>
 - **Output scrub.** Before output leaves the node the helper replaces every occurrence of a
   known secret value, on both streams, with `<redacted>` (`REDACTION_TOKEN`, the file-redaction
   token) and reports the count as `redactions`. The values are: (a) the content of every regular
-  file directly inside a `secrets` directory (name matched case-insensitively) of the
-  container's compose project directory, as the whole trimmed content, each line (split by
+  file in a `secrets` directory (name matched case-insensitively) of the container's compose
+  project directory and in its subdirectories (depth at most 16, at most 4096 files and directories), as the
+  whole trimmed content, each line (split by
   `line::strip_line_ending_bytes`, and also without surrounding whitespace where that differs),
   and, for a `*.env` file only, the unquoted text after the first `=` of each line; comment lines
-  (`#`) and PEM armor lines (`-----`) are not candidates (`ops::secret::project_secret_values`).
+  (`#`) and PEM armor lines (`-----`) are not candidates (`ops::secret::scan_project_secrets`,
+  which also yields (b)'s names from the same reads).
   A compose `secrets:` file kept outside `secrets/` is not read, so what Docker mounts at
   `/run/secrets` from there is not scrubbed. A project that does not resolve under a policy root contributes
-  nothing here; (b) the container's own values of every env var a `secrets/*.env` file assigns
-  (`ops::secret::project_secret_env_names`, the set `docker.container_detail` withholds), whatever
-  the name or the value; if that set cannot be established (a file that does not parse), (a) and (c)
+  nothing here; (b) the container's own values of every env var a dotenv file under `secrets/` assigns
+  (the set `docker.container_detail` withholds), whatever
+  the name or the value; if that set cannot be established (a `*.env` file that cannot be read,
+  is not UTF-8 or does not parse as dotenv, or a walk cut short by a cap), (a) and (c)
   still apply; (c) the container's values of the env vars named in
-  `scrub_env`. A `secrets` directory that exists but cannot be listed, or a regular file in it that
-  cannot be read (a symlink, an unreadable file), refuses the exec before the child starts;
-  subdirectories are skipped. Matching is literal and on bytes, the longest value wins, and a
+  `scrub_env`. A `secrets` directory that exists but cannot be listed, or an entry directly in it
+  that cannot be read (a symlink, a special file, a file over 1 MiB, an unreadable file), refuses
+  the exec before the child starts. In a subdirectory such an entry is skipped with a warning
+  and not scrubbed, as is anything past the depth or file cap; a skipped nested `*.env` entry or a
+  cap hit makes the names unknown, which fails closed in `docker.container_detail` (every env
+  value withheld). Matching is literal and on bytes, the longest value wins, and a
   value split across pipe reads is still caught: the scrubber holds back only a trailing run that
   is a prefix of a value, releases it when the run ends on its own, and drops it when the run is
   killed at the timeout or output cap. The output cap counts the scrubbed bytes. Values shorter
@@ -2608,7 +2621,7 @@ These ops depend on the host mount namespace (§3.3). `/proc` is opened once per
 | op | params | result | locks | stream | ctrl caller | argv | safety |
 |---|---|---|---|---|---|---|---|
 | `proc.mounts` | `fs_type?: zfs\|btrfs\|any` (default `any`) | `{mounts: [{mount_id, dev, root, mount_point, fs_type, source, covered}], hidden}`; `dev` is decimal `major:minor` | - | - | `ZfsManager::host_mounts` (`crates/hlctrl-core/src/fs/destroy.rs`) | native | Read. mountinfo escapes are decoded. A ZFS mount of a dataset the policy hides is counted in `hidden`. `covered`: another mount sits on the mount point or a directory above it and is not one of the row's ancestors |
-| `proc.mount_holders` | `dataset` | `{holders: [{pid, comm, class: container\|open_proc\|ns_only, ns, container?: {id, name}, refs: [cwd\|root\|exe\|mount], mounts?: [{shared?: u64, master?: u64, propagate_from?: u64, unbindable?: true}]}], containers_known, truncated, overlays?: [{mount_point, ns, host, dirs: [{option: upperdir\|workdir\|lowerdir\|datadir, path}], containers?: [{id, name}]}]}`; `mounts` (present with a `mount` ref) is the propagation of each mount of the dataset in that namespace, in table order, from mountinfo's optional fields; `{}` is a private mount; `overlays` (absent when empty) are the overlay mounts with a directory on the tree | SH `D`+anc (or the session's keys) | - | `ZfsManager::holders` (`crates/hlctrl-core/src/fs/destroy.rs`), reduced by `HolderScan::from_result` (`crates/hlctrl-core/src/fs/holders.rs`) | native `/proc` walk; `zfs list -r -o name` and `zfs get mountpoint,canmount` of the tree (the overlay anchors); containers through `zfs::holders::ContainerLookup` | Read. A process holder names pids, `comm`s and namespace ids only, never a path; an overlay names its mount point and its directories on the tree. At most 2^20 (1 048 576) pids, in pid order; past that `truncated: true` (always present) and `holders` is incomplete, so a caller deciding whether the dataset is free must refuse, never proceed. No helper op consumes the scan itself. See below |
+| `proc.mount_holders` | `dataset` | `{holders: [{pid, comm, class: container\|open_proc\|ns_only, ns, container?: {id, name}, refs: [cwd\|root\|exe\|mount], mounts?: [{shared?: u64, master?: u64, propagate_from?: u64, unbindable?: true, mount_point?, root?, parent_shared?: u64, parent_master?: u64, parent_mount_point?, parent_root?}]}], containers_known, truncated, host_peers?: [{shared: u64, mount_point, root, parent_shared?: u64, parent_mount_point?, parent_root?}], overlays?: [{mount_point, ns, host, dirs: [{option: upperdir\|workdir\|lowerdir\|datadir, path}], containers?: [{id, name}]}]}`; `mounts` (present with a `mount` ref) is the propagation of each mount of the dataset in that namespace, in table order, from mountinfo's optional fields, with the mount's `mount_point` and `root` (fields 5 and 4; absent when not valid UTF-8) and its parent mount's `parent_shared` / `parent_master` (the `shared:N` / `master:N` of the row whose id is field 2, looked up in the same namespace's table; absent when the parent is not in it); its parent mount's `parent_mount_point` and `parent_root` are that parent row's mountinfo fields 5 and 4 from the same table (absent when the parent is not in it or either path is not valid UTF-8); a private mount has none of the tags; `host_peers` is the sorted, unique `{shared, mount_point, root, parent_shared, parent_mount_point, parent_root}` of the helper's own (host) mounts of the dataset, its descendants and snapshots that are in a `shared:N` group (absent only from a helper that predates it; a caller then treats a shared namespace mount as independent). `parent_shared` is the host mount's parent's `shared:N` from the helper's own table (absent when not found or not shared); `parent_mount_point` and `parent_root` are that parent's mountinfo fields 5 and 4 (absent when the parent is not found or not valid UTF-8). The kernel propagates an unmount by the parent's peer group, so a caller assumes a namespace mount follows the host's unmount only when its `mount_point`, `root`, `parent_shared`, `parent_mount_point` and `parent_root` equal one `host_peers` entry's (its own group is not compared); a missing piece matches nothing; `overlays` (absent when empty) are the overlay mounts with a directory on the tree | SH `D`+anc (or the session's keys) | - | `ZfsManager::holders` (`crates/hlctrl-core/src/fs/destroy.rs`), reduced by `HolderScan::from_result` (`crates/hlctrl-core/src/fs/holders.rs`) | native `/proc` walk; `zfs list -r -o name` and `zfs get mountpoint,canmount` of the tree (the overlay anchors); containers through `zfs::holders::ContainerLookup` | Read. A process holder names pids, `comm`s and namespace ids only, never a path; an overlay names its mount point and its directories on the tree. At most 2^20 (1 048 576) pids, in pid order; past that `truncated: true` (always present) and `holders` is incomplete, so a caller deciding whether the dataset is free must refuse, never proceed. No helper op consumes the scan itself. See below |
 | `nfsd.clients` | `devs: [DevNumber]`, 1..=1024, each decimal `major:minor` (two `u32`s; anything else is `schema`) | `{available, clients: [{id: u64, clientid?, held: u64}]}`: only the clients holding state on one of `devs`, `held` (≥ 1) counting those states; no state rows, no name or address | - | - | `ZfsManager::nfs_holding` (`crates/hlctrl-core/src/fs/destroy.rs`), via `clients_params` and `NfsHeld::from_results` (`crates/hlctrl-core/src/fs/nfsd.rs`) | native read of `/proc/fs/nfsd/clients/<id>/info` (at most 64 KiB) and `states`, the latter streamed a row at a time with no bound on the file | Read. Every `states` row is parsed, whatever its device, and counted when its superblock is one of `devs`. A client that disappears while being read is left out. More than 4096 clients, a `states` row over 64 KiB, or a row that is not UTF-8 or whose kernel-generated head names a superblock in an unknown shape fails the whole call (`internal`, or the row bound's error) |
 | `nfsd.unlock_filesystem` | `dataset`: the destroy tree's root | `{unlocked: [mount_point]}` | Sess: the whole destroy set of `D` (`Locker::session_only_destroy`) | - | `ZfsManager::destroy_dataset` (`crates/hlctrl-core/src/fs/destroy.rs`) | native: write the escaped mountpoint + `\n` to `/proc/fs/nfsd/unlock_filesystem` | The helper derives the mountpoints from the host mount table: for every mounted dataset of the tree rooted at `dataset` (snapshot automounts excluded), the first of its ZFS mounts that is not covered and whose path is UTF-8, one write per device, in mount-table order. No mount: `{unlocked: []}`; a mounted dataset with no usable mount: `conflict` (`covered`, `data.dataset`) before anything is written. Missing file → `unavailable` (`nfsd_unlock`) |
 
@@ -2657,7 +2670,7 @@ namespace. The controller reports every overlay as a blocker.
 |---|---|---|---|---|---|---|---|
 | `docker.ps` | `filter: all \| {project} \| {service} \| {name}`; `include_stopped: bool` | `[{id, name, state, status, image, project?, service?, working_dir?, config_files?, ports}]` | - | - | `ps_on_node` (`crates/hlctrl-core/src/discovery.rs`), via `which` and `status` (same file), serving `homelab_which`, `homelab_status`, `homelab_check` and `homelab_compose` (`crates/hlctrl-mcp/src/main.rs`) and `Cmd::Which`, `Cmd::Status`, `Cmd::Logs` (`crates/hlctrl-cli/src/main.rs`) and `build_targets` (`crates/hlctrl-cli/src/compose_ops.rs`) | `$DOCKER ps [-a] [--filter label=com.docker.compose.project=<p> \| label=com.docker.compose.service=<s>] --no-trunc --format <PS_FORMAT>` | Read. A `name` filter is applied in the helper by exact match against every name docker lists. The fuzzy fallback stays on the controller |
 | `docker.container_inspect` | `container: ContainerRef` | `{id, name, image_id, image_ref, state, pid, privileged, unjudged_mounts: [path], labels: {com.docker.compose.*}}` | - | - | `check_project_with` (`crates/hlctrl-compose/src/checker.rs`) | `$DOCKER inspect --type container --format <INSPECT_FORMAT> -- <id>` | Read. Never returns env, mounts or full config; the template asks docker for the subset only, so env never leaves dockerd |
-| `docker.container_detail` | `container: ContainerRef` | `{id, name, image_ref, state: {status, exit_code, restart_count, started_at, finished_at, oom_killed}, health?: {status, failing_streak, log: [{start, end, exit_code, output, truncated?}]}, env: [{name, value, truncated?, withheld?}], mounts: [{type, source, destination, rw}], networks: [{name, ip, aliases}], labels: {com.docker.compose.*}, restart_policy, truncated?}` | - | - | `inspect_of` (`crates/hlctrl-core/src/inspect.rs`), via `homelab_inspect` (`crates/hlctrl-mcp/src/main.rs`) and `NodeCmd::Inspect` (`crates/hlctrl-cli/src/node_cmds.rs`) | `$DOCKER inspect --type container --format <DETAIL_FORMAT> -- <id>` | Read. Withholds in the helper (empty `value`, `withheld: true`) every env value whose name a regular `*.env` file directly inside the `secrets` directory (any letter case) of the container's compose project assigns (keys of other files under `secrets/` are not withheld by name) (§8: a secret value never leaves the helper), found by resolving the `com.docker.compose.project` label as `secret.*` resolve a project and parsing each file as `secret.env_keys` does; when those names cannot be established (no project label, the project does not resolve, a secrets directory or `*.env` cannot be read or parsed, more than 4096 entries in a scanned directory) it withholds every env value and still answers, as compose stderr redaction keeps the rest of a line (§11.10). Every other value is returned unmasked to the controller, which masks it before any caller sees it, since only it evaluates `fs.redact`. Each list keeps at most `DETAIL_LIST_MAX` (256) entries, each string at most `DETAIL_VALUE_MAX` (4096) bytes, the health log the newest `DETAIL_HEALTH_LOG_MAX` (5) probes; a cut is marked. The template names only objects docker always renders (`.State`, not `.State.Health`), so a container without a healthcheck does not fail it. `docker.container_inspect` returns no env |
+| `docker.container_detail` | `container: ContainerRef` | `{id, name, image_ref, state: {status, exit_code, restart_count, started_at, finished_at, oom_killed}, health?: {status, failing_streak, log: [{start, end, exit_code, output, truncated?}]}, env: [{name, value, truncated?, withheld?}], env_withheld?, mounts: [{type, source, destination, rw}], networks: [{name, ip, aliases}], labels: {com.docker.compose.*}, restart_policy, truncated?}` | - | - | `inspect_of` (`crates/hlctrl-core/src/inspect.rs`), via `homelab_inspect` (`crates/hlctrl-mcp/src/main.rs`) and `NodeCmd::Inspect` (`crates/hlctrl-cli/src/node_cmds.rs`) | `$DOCKER inspect --type container --format <DETAIL_FORMAT> -- <id>` | Read. Withholds in the helper (empty `value`, `withheld: true`) every env value whose name a dotenv file anywhere under the `secrets` directory (any letter case, any depth) of the container's compose project assigns, and counts them in `env_withheld` (§8: a secret value never leaves the helper), found by resolving the `com.docker.compose.project` label as `secret.*` resolve a project and parsing each file as `secret.env_keys` does. Names are best-effort for a file whose name does not end `.env` (any letter case): one that is not UTF-8 or not dotenv contributes no names, and one that cannot be read, or is a symlink or special file, is skipped without affecting the names. The names are unknown, and the op therefore withholds every env value and still answers, when there is no project label, the project does not resolve, the project directory or a `secrets` directory cannot be listed (a `secrets` symlink, a directory entry name that is not UTF-8, more than 4096 entries in a scanned directory), a `*.env`-named entry is unreadable, a symlink or special file, over 1 MiB, not UTF-8 or not dotenv (at any depth), or the walk hits the 4096-entry (files and directories) or 16-level cap. As compose stderr redaction keeps the rest of a line (§11.10). Every other value is returned unmasked to the controller, which masks it before any caller sees it, since only it evaluates `fs.redact`. Each list keeps at most `DETAIL_LIST_MAX` (256) entries, each string at most `DETAIL_VALUE_MAX` (4096) bytes, the health log the newest `DETAIL_HEALTH_LOG_MAX` (5) probes; a cut is marked. The template names only objects docker always renders (`.State`, not `.State.Health`), so a container without a healthcheck does not fail it. `docker.container_inspect` returns no env |
 | `docker.image_inspect` | `image: ImageRef` (the reference grammar, no leading `-`) | `{id, repo_digests, os, arch, variant?}` | - | - | `check_project_with` (`crates/hlctrl-compose/src/checker.rs`) | `$DOCKER image inspect --format <IMAGE_FORMAT> -- <ref>` | Read. A missing image is `not_found` |
 | `docker.logs` | `container`; `tail: 1..=100000` (the controller enforces `Config::log_tail_max`, `crates/hlctrl-core/src/config.rs`); `since?: Since` (at most 64 bytes, never a leading `-`; a strict subset of what docker's `GetTimestamp` accepts, moby `api/types/time/timestamp.go`: an unsigned Go duration — one or more `<n><unit>`, `n` decimal with an optional fraction, unit `ns`, `us`, `µs`/`μs`, `ms`, `s`, `m`, `h`, at most `i64::MAX` ns; no day unit, so `7d` is `schema` — or a unix timestamp `\d{1,18}(\.\d{1,9})?`, or `YYYY-MM-DD` optionally followed by `THH`, `THH:MM`, `THH:MM:SS` or `THH:MM:SS.\d{1,9}`, then optionally `Z` or `±HH:MM`; without a zone it is local time. Fields are range-checked as Go's `time.Parse` does; `T` and `Z` are upper case only); `follow: bool` | streams 1/2; final `{}` | - | out (1, 2) | `logs` (`crates/hlctrl-core/src/logs.rs`), via `homelab_logs` (`crates/hlctrl-mcp/src/main.rs`) and `Cmd::Logs` (`crates/hlctrl-cli/src/main.rs`) | `$DOCKER logs --tail <n> [--since <s>] [--follow] -- <id>` | Read. `Since` closes today's unvalidated pass-through. The controller's Loki path (history, `until`, `grep`, `level`, `stream`, host journals) does not involve the helper. |
 | `docker.exec` | `container`; `argv`; `user?`; `workdir?`; `stdin: bool`; `timeout_secs?` (1..=3600, default 60); `max_output_bytes?` (1..=16 MiB, default 1 MiB, stdout and stderr together); `scrub_env?` (at most 256 env names) | streams 1/2; final `{exit_code, timed_out?, truncated?, redactions?}` | - | in (0), out (1, 2) | `docker_exec` (`crates/hlctrl-core/src/node_ops.rs`, no stdin), via `homelab_docker_exec` (`crates/hlctrl-mcp/src/main.rs`) | §10.5 | §10.5, §10.6 |
@@ -2689,12 +2702,13 @@ container that exits between the two is left out; docker being absent is
 | `compose.locate` | `project: ProjectName` | `{dir: PathRef, files: [rel], from}` | - | - | `resolve_matched` (`crates/hlctrl-core/src/files/target.rs`) and `fetch_compose_yaml` (`crates/hlctrl-compose/src/discovery.rs`) | native | §10.1 |
 | `compose.config` | `project`; `candidate?: {file: rel, content: {stream, length ≤ 1 MiB, sha256}}` | `{ok, error?, services: [ServiceName], host_paths: [{service?, kind, path, read_only, allowed, rule}]}`; `rule` is the rule that allowed or refused the path (§10.3). When the pre-check refuses, compose is not run: `ok` is false and `host_paths` holds the pre-check's verdicts | SH P | in (0) | `validate_compose` and `validate_compose_in` (`crates/hlctrl-core/src/files/validate.rs`), via `write_validated` (`crates/hlctrl-mcp/src/main.rs`) | `$DOCKER compose -p <p> --project-directory . -f <file>… config --format json`, cwd `<fd:dir>` (§6.5). With a candidate (`candidate.file` must be one of the project's files, else `schema`), the project files are copied into a fresh directory `/run/hlctrl-priv/compose-<16 hex>` (mode 0700; the parent must be owned by the helper's uid with no group or other bits), named `<index>-<file name>`, with `candidate.file`'s content replaced; each `-f` is then `<fd:copy dir>/<index>-<file name>`, and the cwd (so `--project-directory`) is still the real directory. The copy directory is removed when the op ends. An `include` or `extends.file` path relative to a compose file resolves against the copy directory and fails validation | Reports and never refuses. **The rendered config is never returned**, because interpolation can expand secrets: only services, host paths and the error text (bounded) leave the helper |
 | `compose.run` | `project`; `verb: up\|rebuild\|start\|stop\|restart\|down\|rm\|rmi\|pull\|{kill: Signal}`, `Signal` one of `KILL`, `TERM`, `HUP`, `INT`, `USR1`, `USR2`, `STOP`, `CONT`; `services?: [ServiceName]` (1..=64; refused for `down` and `rmi`, required for `kill`) | streams 1/2; final `{exit_code}` | EX P (session or own) | out (1, 2) | `run_compose_streaming` (`crates/hlctrl-compose/src/dispatch.rs`), via `Scheduler::run` (`crates/hlctrl-compose/src/scheduler.rs`), `homelab_compose`, `homelab_compose_remove` and `run_compose` (`crates/hlctrl-mcp/src/main.rs`) and `run_compose_cmd` (`crates/hlctrl-cli/src/main.rs`) | `$DOCKER compose --progress json -p <p> --project-directory . -f <file>… [--profile <profile>…] <verb words> [--no-deps] [-- <svc>…]`, cwd `<fd:dir>` (§6.5). Verb words as `ComposeVerb::words` (`crates/hlctrl-priv/src/proto/docker_ops.rs`): `up -d`, `up -d --build`, `start`, `stop`, `restart`, `down`, `rm -f`, `down --rmi all`, `pull`, `kill -s SIG<signal>` (one static fragment per signal; no `--remove-orphans`, nothing removed). `--profile` only with `services`, for the profiles they are gated by (§10.1 "Services"); `--no-deps` only for `restart` with `services` | The pre-check (§10.2 step 1) runs for every verb, and the full bind check and the capability check (§10.10) for `up` and `rebuild`; a refusal is `bind_denied`, a config compose refuses is `validation_failed`. Services are resolved per §10.1. The final `{exit_code}` is compose's (or 128 + signal); a non-zero exit is not an error. The self-target refusal stays on the controller (`run_compose`, `crates/hlctrl-mcp/src/main.rs`) |
+| `compose.build` | `project`; `services?: [ServiceName]` (1..=64); `no_cache?: bool`; `pull?: bool` | streams 1/2; final `{exit_code}` | EX P (session or own) | out (1, 2) | `run_compose_streaming` (`crates/hlctrl-compose/src/dispatch.rs`), before `compose.run`, for a `rebuild` with `no_cache` or `pull`; both calls are made in one `lock.session` holding EX on the project (waiting 30 s, `locked` when busy), keyed on the top-level directory `compose.locate` names, so the ops reuse the held key | `$DOCKER compose --progress json -p <p> --project-directory . -f <file>… [--profile <profile>…] build [--no-cache] [--pull] [--with-dependencies -- <svc>…]`, cwd `<fd:dir>` (§6.5); `--with-dependencies` and the services only when services are named (Docker Compose 2.24.0 or newer) | The same pre-check, service resolution, bind check and capability check as `compose.run` `up`/`rebuild`; a refusal is `bind_denied`, a config compose refuses is `validation_failed`. The final `{exit_code}` is compose's; a non-zero exit is not an error. Killed after 2 hours or 64 MiB of output (`limit_exceeded`) |
 | `compose.ps` | `project` | `[{name, service, state, image}]` | - | - | `check_project_with` (`crates/hlctrl-compose/src/checker.rs`), via `homelab_check` and `hlctrl compose check` (`check_report`, `crates/hlctrl-cli/src/main.rs`) | `$DOCKER compose -p <p> --project-directory . -f <file>… ps -a --format json`, cwd `<fd:dir>` (§6.5) | Read. The pre-check (§10.2 step 1) runs first. Both output shapes are read: one JSON array (older compose) or one object per line |
 
 **Compose's stderr is redacted** (`compose::redact`). compose reads every `env_file` itself,
 and its dotenv parser quotes the offending line when it fails, value included. Its stderr
 reaches the caller as `compose.config`'s `error`, `validation_failed.data.stderr`,
-`command_failed.data.stderr` (`compose.ps`) and stream 2 of `compose.run`, so every line, on
+`command_failed.data.stderr` (`compose.ps`) and stream 2 of `compose.run` and `compose.build`, so every line, on
 every channel alike (`compose::redact::line`), is rewritten:
 
 - a **parse error naming a file in a `secrets` directory** — a line with a path that has a
@@ -2789,6 +2803,88 @@ a node.
    `createtxg`; a non-`pre-*` one among them makes the rollback impossible), then
    `zfs.rollback{snapshot, destroy_later}`. Stopping and restarting the project's
    containers around it is the caller's decision.
+
+### 11.12 `sanoid.*`
+
+Read and edit the node's `sanoid.conf`, the file named by the policy's `sanoid.config` (§5.2).
+The ops need that section (absent: `denied`, rule `sanoid_not_configured`) and a Debian-family
+platform (NixOS: `unavailable`, `data.reason = "nixos"`).
+
+| op | params | result | locks | stream | ctrl caller | argv | safety |
+|---|---|---|---|---|---|---|---|
+| `sanoid.get` | `dataset?: Dataset` | `{sha256, sections: [{name, keys: [{key, value}]}], templates: [{name, keys}], effective?: {dataset, source?: {section, inherited, recursive?}, contributors, template_chain, autosnap?, autoprune?, notes}}` | - | - | `ZfsManager::sanoid_get` (`crates/hlctrl-core/src/fs/sanoid.rs`), via `homelab_sanoid_get` (`crates/hlctrl-mcp/src/main.rs`) and `sanoid get` (`crates/hlctrl-cli/src/node_cmds.rs`) | none | Read. The dataset, when given, is checked as `Read`; the file's parsed content is returned whole whatever the dataset rules say, because the `sanoid` section is the operator's opt-in to exposing it |
+| `sanoid.set` | `dataset: Dataset`; `expected_sha256`; `use_template?: [TemplateName]` (1..=8); `autosnap?`, `autoprune?`, `process_children_only?`: bool; `recursive?: yes\|zfs\|no` | `{changed, sha256_before, sha256_after, before, after, kept_keys, warnings?}` | EX `.sanoid` | - | `ZfsManager::sanoid_set` (`SetRequest`), via `homelab_sanoid_set` and `sanoid set` | `$SANOID --configdir /proc/self/fd/N --cache-dir /proc/self/fd/N/cache --run-dir /proc/self/fd/N/run --take-snapshots --readonly`, over a private scratch directory | See below |
+| `sanoid.remove` | `dataset: Dataset`; `expected_sha256` | as `sanoid.set` | EX `.sanoid` | - | `ZfsManager::sanoid_remove`, via `homelab_sanoid_remove` and `sanoid remove` | as `sanoid.set` | See below |
+
+- **Closed key set.** A section is edited through five keys only: `use_template`, `autosnap`,
+  `autoprune`, `recursive`, `process_children_only`. `sanoid.set` makes the section hold
+  exactly the given ones: a managed key left out is removed; every other key of the section is
+  kept in place (`kept_keys` names them); at least one key is required. Booleans are written
+  `yes`/`no`; `use_template` is the names joined by `,`, each an existing `[template_NAME]`
+  (`schema`, field `use_template`, otherwise). The dataset is the section's name, so a
+  component with a space at its start or end (which the file's reader would trim) and a name
+  starting `template_` (which sanoid reads as a template) are `schema`, field `dataset`.
+- **Refusals before anything is written** (`conflict`): `reason = "zfs_recursion"` for a
+  dataset under a section with `recursive = zfs` (sanoid turns `autosnap` off for such a section
+and still prunes by it) and for
+  `recursive = zfs` on a dataset that has descendant sections; `reason = "sanoid_conf"` for a
+  target section that appears twice, has a `path` key (sanoid then names the dataset by it),
+  or uses a continuation line or a `<<` block. The dataset is checked as `Mutate`
+  (`allow_datasets` minus `block_datasets`).
+- **Compare-and-swap.** Under the lock the file is read and its sha256 compared with
+  `expected_sha256`: `stale_read` with `expected` and `actual` on a difference. It is read
+  again after sanoid's check, immediately before the rename, with the same rule; a writer that
+  does not take the lock can still slip in after that comparison, which is why the file is
+  replaced by a rename of a complete, synced file and not edited in place.
+- **Parsing.** The file is split with `split_inclusive('\n')`, which keeps every terminator;
+  one line ending is removed from a segment by `line::strip_line_ending`, and nothing else is
+  stripped from a stream. The `.trim()` calls are on **values**: an INI grammar line's padding
+  around `[`, `]` and `=` (which the parser sanoid uses, Config::IniFiles, ignores), a key and
+  a value. An edit splices byte ranges, so every byte outside the edited section is the
+  original's, CRLF files stay CRLF, and the section's text in the result (`before`, `after`)
+  is the file's own. A section runs from its header to the next header, less the trailing
+  blank and comment lines of that range, which are the next section's preamble.
+- **Validation by sanoid.** sanoid has no check-only option: it reads and validates its whole
+  configuration (`init`) on every run and dies on a key it does not know or a file it cannot
+  parse. The check runs it in the one mode that changes nothing: `--take-snapshots --readonly`
+  prints what it would do and takes no snapshot and runs no `pre_snapshot_script` or
+  `post_snapshot_script`; an action flag is required, because with only the directory options
+  sanoid defaults to `--cron --verbose`, which takes and prunes snapshots. The candidate and a
+  copy of the real `sanoid.defaults.conf` are written to a fresh mode-0700 directory under
+  `/run/hlctrl-priv`, which is also sanoid's `--cache-dir` and `--run-dir`, so the node's
+  `/var/cache/sanoid` and `/var/run/sanoid` are untouched; the directory and everything sanoid
+  put in it are removed afterwards. Before it, `sanoid --version` is run and a sanoid older
+  than 2.1.0 (which has no `--cache-dir`/`--run-dir`) or one whose version cannot be read is
+  `unavailable` (`reason = "sanoid_too_old"` or `"sanoid_version_unknown"`, `minimum = "2.1.0"`);
+  scratch directories an earlier, killed helper left behind are swept first (still under the lock). sanoid still reads the pools' snapshot lists. A non-zero
+  exit is `command_failed` with `data.reason = "sanoid_check"`, the argv, `exit_code` and
+  sanoid's stderr excerpt in `data.stderr`, and the file is not touched. Without `sanoid`
+  (§6.5) the op is `unavailable`, so a mutation fails closed.
+- **Replacement.** A new file is created beside `sanoid.conf` (`O_CREAT|O_EXCL|O_NOFOLLOW`,
+  `.sanoid.conf.hlctrl-<hex>.tmp`), written, given the original's uid, gid and mode, synced,
+  renamed over `sanoid.conf`, and the directory synced; a failure removes the temp file. ACLs
+  and extended attributes are not copied. No backup is written: `before` and `after` are
+  returned so the controller can log them. A failed sync of the directory after the rename
+  does not undo the replacement: the call succeeds with a `warnings` entry. A request that leaves
+  the file as it is writes
+  nothing and does not run sanoid (`changed: false`).
+- **Effective policy.** `sanoid.get`'s `effective` replays sanoid's configuration pass over the
+  file's sections in file order for the keys `autosnap` and `autoprune`: the defaults file's
+  `[template_default]`, the file's own `[template_default]`, the section's `use_template`
+  templates in order (their `template` and `recursive` keys ignored), then the section's own
+  keys other than `template`, `recursive` and `skip_children`; toggles are normalised the way
+  sanoid normalises them; a section with `recursive` true hands every descendant its values,
+  and one with `recursive = zfs` all but `autosnap`, which becomes false, and marks the
+  subtree as a zfs recursion, in which any later `autosnap` is forced false. Because sanoid
+  walks the sections in order, a recursive ancestor after a descendant's section overwrites
+  it. `skip_children` is not modelled; a `notes` entry says so. A dataset whose own section has
+  `process_children_only` true is skipped by sanoid for both snapshots and pruning (the key is not
+  passed to descendants), so `autosnap` and `autoprune` are reported false with a note. A
+  `sanoid.defaults.conf` that fails its ownership/mode check does not fail the call: a note names
+  the refusal. The controller resolves the dataset of `sanoid.set` against the node's ZFS listing
+  before the call; `sanoid.remove` also accepts the name of an existing section of a dataset the
+  node no longer lists.
+
 
 ## 12. Controller integration
 

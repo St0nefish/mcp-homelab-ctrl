@@ -95,6 +95,11 @@ impl ZfsManager {
         self.runner.priv_client(&self.host, &self.user)
     }
 
+    /// The SSH host of this manager's node, for messages.
+    pub(crate) fn host(&self) -> &str {
+        &self.host
+    }
+
     /// Who a destroy's `lock.session` is held for.
     pub(crate) fn lock_holder(&self) -> &Holder {
         &self.lock_holder

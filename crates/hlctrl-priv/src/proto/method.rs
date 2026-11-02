@@ -110,7 +110,12 @@ methods! {
     ComposeLocate => "compose.locate",
     ComposeConfig => "compose.config",
     ComposeRun => "compose.run",
+    ComposeBuild => "compose.build",
     ComposePs => "compose.ps",
+    // §11.12
+    SanoidGet => "sanoid.get",
+    SanoidSet => "sanoid.set",
+    SanoidRemove => "sanoid.remove",
 }
 
 impl Method {
@@ -159,6 +164,7 @@ impl Method {
             | Method::ComposeDiscover
             | Method::ComposeLocate
             | Method::ComposeConfig
+            | Method::SanoidGet
             | Method::ComposePs => false,
             Method::PolicySync
             | Method::HelperUpdate
@@ -187,7 +193,10 @@ impl Method {
             | Method::NfsdUnlockFilesystem
             | Method::DockerExec
             | Method::DockerImagePrune
-            | Method::ComposeRun => true,
+            | Method::SanoidSet
+            | Method::SanoidRemove
+            | Method::ComposeRun
+            | Method::ComposeBuild => true,
         }
     }
 }
@@ -267,6 +276,7 @@ mod tests {
             Method::DockerExec,
             Method::DockerImagePrune,
             Method::ComposeRun,
+            Method::ComposeBuild,
         ] {
             assert!(m.is_mutating(), "{m} mutates");
         }

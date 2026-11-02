@@ -21,7 +21,7 @@ use futures::future::join_all;
 use hlctrl_compose::discovery::{discover_on_node, fetch_compose_yaml};
 use hlctrl_compose::event::RunEvent;
 use hlctrl_compose::filter::filter_targets;
-use hlctrl_compose::model::{ComposeCmd, ComposeTarget, DEFAULT_KILL_SIGNAL};
+use hlctrl_compose::model::{BuildOpts, ComposeCmd, ComposeTarget, DEFAULT_KILL_SIGNAL};
 use hlctrl_core::config::Config;
 use hlctrl_core::discovery;
 use hlctrl_core::inventory::Inventory;
@@ -65,9 +65,10 @@ pub fn parse_signal(s: &str) -> std::result::Result<Signal, String> {
 
 /// Map a `ComposeOp` to the engine's `ComposeCmd`; `signal` is a kill's,
 /// already resolved by [`hlctrl_compose::model::signal_for`] (absent: the
-/// default).
+/// default); `build` is a rebuild's, resolved by
+/// [`hlctrl_compose::model::build_opts_for`].
 /// Returns `None` for `Check` (it has its own path).
-pub fn op_to_cmd(op: ComposeOp, signal: Option<Signal>) -> Option<ComposeCmd> {
+pub fn op_to_cmd(op: ComposeOp, signal: Option<Signal>, build: BuildOpts) -> Option<ComposeCmd> {
     match op {
         ComposeOp::Kill => Some(ComposeCmd::Kill(signal.unwrap_or(DEFAULT_KILL_SIGNAL))),
         ComposeOp::Up => Some(ComposeCmd::Up),
@@ -76,7 +77,7 @@ pub fn op_to_cmd(op: ComposeOp, signal: Option<Signal>) -> Option<ComposeCmd> {
         ComposeOp::Start => Some(ComposeCmd::Start),
         ComposeOp::Restart => Some(ComposeCmd::Restart),
         ComposeOp::Stop => Some(ComposeCmd::Stop),
-        ComposeOp::Rebuild => Some(ComposeCmd::Rebuild),
+        ComposeOp::Rebuild => Some(ComposeCmd::Rebuild(build)),
         ComposeOp::Rm => Some(ComposeCmd::Rm),
         ComposeOp::Rmi => Some(ComposeCmd::Rmi),
         ComposeOp::Check => None,
@@ -189,7 +190,7 @@ impl TargetSelection {
     /// set of projects, not one), or for an op that acts on a whole project
     /// (`down`, `rmi`) or on images (`check`); and for a `kill` naming none.
     pub fn with_services(mut self, op: ComposeOp, services: Vec<String>) -> Result<Self> {
-        if let Some(cmd) = op_to_cmd(op, None) {
+        if let Some(cmd) = op_to_cmd(op, None, BuildOpts::default()) {
             hlctrl_compose::model::require_services(cmd, &services)?;
         }
         if services.is_empty() {
@@ -530,8 +531,14 @@ pub fn render_event(ev: &RunEvent) -> Option<String> {
                     result.key, result.duration_ms
                 ))
             } else {
+                // A rebuild with build options is two steps: say which one
+                // failed.
+                let stage = result
+                    .stage
+                    .map(|s| format!(" in the {} step", s.as_str()))
+                    .unwrap_or_default();
                 let mut line = format!(
-                    "[{}] FAILED (exit {}): {}",
+                    "[{}] FAILED{stage} (exit {}): {}",
                     result.key, result.exit_code, result.stderr
                 );
                 // A policy refusal's hints, one per line under the failure.
@@ -569,68 +576,100 @@ pub mod tests {
 
     #[test]
     fn test_op_to_cmd_up() {
-        assert_eq!(op_to_cmd(ComposeOp::Up, None), Some(ComposeCmd::Up));
+        assert_eq!(
+            op_to_cmd(ComposeOp::Up, None, BuildOpts::default()),
+            Some(ComposeCmd::Up)
+        );
     }
 
     #[test]
     fn test_op_to_cmd_down() {
-        assert_eq!(op_to_cmd(ComposeOp::Down, None), Some(ComposeCmd::Down));
+        assert_eq!(
+            op_to_cmd(ComposeOp::Down, None, BuildOpts::default()),
+            Some(ComposeCmd::Down)
+        );
     }
 
     #[test]
     fn test_op_to_cmd_pull() {
-        assert_eq!(op_to_cmd(ComposeOp::Pull, None), Some(ComposeCmd::Pull));
+        assert_eq!(
+            op_to_cmd(ComposeOp::Pull, None, BuildOpts::default()),
+            Some(ComposeCmd::Pull)
+        );
     }
 
     #[test]
     fn test_op_to_cmd_start() {
-        assert_eq!(op_to_cmd(ComposeOp::Start, None), Some(ComposeCmd::Start));
+        assert_eq!(
+            op_to_cmd(ComposeOp::Start, None, BuildOpts::default()),
+            Some(ComposeCmd::Start)
+        );
     }
 
     #[test]
     fn test_op_to_cmd_restart() {
         assert_eq!(
-            op_to_cmd(ComposeOp::Restart, None),
+            op_to_cmd(ComposeOp::Restart, None, BuildOpts::default()),
             Some(ComposeCmd::Restart)
         );
     }
 
     #[test]
     fn test_op_to_cmd_stop() {
-        assert_eq!(op_to_cmd(ComposeOp::Stop, None), Some(ComposeCmd::Stop));
+        assert_eq!(
+            op_to_cmd(ComposeOp::Stop, None, BuildOpts::default()),
+            Some(ComposeCmd::Stop)
+        );
     }
 
     #[test]
     fn test_op_to_cmd_rebuild() {
         assert_eq!(
-            op_to_cmd(ComposeOp::Rebuild, None),
-            Some(ComposeCmd::Rebuild)
+            op_to_cmd(ComposeOp::Rebuild, None, BuildOpts::default()),
+            Some(ComposeCmd::Rebuild(BuildOpts::default()))
+        );
+        let b = BuildOpts {
+            no_cache: true,
+            pull: true,
+        };
+        assert_eq!(
+            op_to_cmd(ComposeOp::Rebuild, None, b),
+            Some(ComposeCmd::Rebuild(b))
         );
     }
 
     #[test]
     fn test_op_to_cmd_rm() {
-        assert_eq!(op_to_cmd(ComposeOp::Rm, None), Some(ComposeCmd::Rm));
+        assert_eq!(
+            op_to_cmd(ComposeOp::Rm, None, BuildOpts::default()),
+            Some(ComposeCmd::Rm)
+        );
     }
 
     #[test]
     fn test_op_to_cmd_rmi() {
-        assert_eq!(op_to_cmd(ComposeOp::Rmi, None), Some(ComposeCmd::Rmi));
+        assert_eq!(
+            op_to_cmd(ComposeOp::Rmi, None, BuildOpts::default()),
+            Some(ComposeCmd::Rmi)
+        );
     }
 
     #[test]
     fn test_op_to_cmd_check_is_none() {
-        assert_eq!(op_to_cmd(ComposeOp::Check, None), None);
+        assert_eq!(
+            op_to_cmd(ComposeOp::Check, None, BuildOpts::default()),
+            None
+        );
     }
 
     #[test]
     fn test_op_to_cmd_kill_carries_its_signal_or_the_default() {
         assert_eq!(
-            op_to_cmd(ComposeOp::Kill, Some(Signal::Hup)),
+            op_to_cmd(ComposeOp::Kill, Some(Signal::Hup), BuildOpts::default()),
             Some(ComposeCmd::Kill(Signal::Hup))
         );
         assert_eq!(
-            op_to_cmd(ComposeOp::Kill, None),
+            op_to_cmd(ComposeOp::Kill, None, BuildOpts::default()),
             Some(ComposeCmd::Kill(Signal::Kill))
         );
         assert_eq!(op_name(ComposeOp::Kill), "kill");
@@ -1264,6 +1303,8 @@ nodes:
                 image_status: None,
                 lock_busy: false,
                 lock_failed: false,
+                stage: None,
+                dropped_lines: 0,
                 error: None,
             },
         };
@@ -1271,6 +1312,84 @@ nodes:
         assert!(s.contains("charlie/myapp"));
         assert!(s.contains("OK") || s.contains("completed"));
         assert!(s.contains("1234"));
+    }
+
+    /// #176: the CLI's `rebuild --no-cache --pull` reaches the helper as a
+    /// `compose.build` and then the ordinary `compose.run` rebuild; a failed
+    /// build stops before the `up`, and the failure line names the step.
+    #[tokio::test]
+    async fn rebuild_with_options_builds_then_runs_and_a_failed_build_names_its_step() {
+        use hlctrl_compose::event::{ComposeResult, ComposeStage};
+        use hlctrl_priv::proto::docker_ops::{
+            ComposeBuild, ComposeLocate, ComposeRun, ExitResult, LocateResult, ProjectSource,
+        };
+        use hlctrl_priv::proto::method::Method;
+        let locate = |h: &FakeHelper| {
+            h.on::<ComposeLocate, _>(|_| {
+                Ok(LocateResult {
+                    dir: PathRef {
+                        root: RootName::parse("apps").unwrap(),
+                        rel: RelPath::parse("myapp").unwrap(),
+                    },
+                    files: vec![RelPath::parse("compose.yaml").unwrap()],
+                    from: ProjectSource::Probe,
+                })
+            });
+        };
+
+        let target = ComposeTarget::new(
+            "charlie",
+            "myapp",
+            "charlie.lan",
+            "deploy",
+            "/opt/myapp/docker-compose.yml",
+        );
+        let opts = BuildOpts {
+            no_cache: true,
+            pull: true,
+        };
+        let cmd = op_to_cmd(ComposeOp::Rebuild, None, opts).unwrap();
+
+        let h = FakeHelper::new();
+        locate(&h);
+        h.on::<ComposeBuild, _>(|_| Ok(ExitResult { exit_code: 0 }));
+        h.on::<ComposeRun, _>(|_| Ok(ExitResult { exit_code: 0 }));
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        let r: ComposeResult =
+            hlctrl_compose::dispatch::run_compose_streaming(&h, &target, cmd, tx)
+                .await
+                .unwrap();
+        assert!(r.success);
+        assert_eq!(
+            h.methods(),
+            [
+                Method::ComposeLocate,
+                Method::ComposeBuild,
+                Method::ComposeRun
+            ]
+        );
+        assert_eq!(
+            h.calls_of(Method::ComposeBuild)[0].params,
+            serde_json::json!({"project": "myapp", "no_cache": true, "pull": true})
+        );
+
+        let h = FakeHelper::new();
+        locate(&h);
+        h.on::<ComposeBuild, _>(|_| Ok(ExitResult { exit_code: 2 }));
+        h.on::<ComposeRun, _>(|_| Ok(ExitResult { exit_code: 0 }));
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        let r = hlctrl_compose::dispatch::run_compose_streaming(&h, &target, cmd, tx)
+            .await
+            .unwrap();
+        assert!(!r.success);
+        assert_eq!(r.stage, Some(ComposeStage::Build));
+        assert_eq!(
+            h.methods(),
+            [Method::ComposeLocate, Method::ComposeBuild],
+            "no up after a failed build"
+        );
+        let line = render_event(&RunEvent::Completed { result: r }).unwrap();
+        assert!(line.contains("FAILED in the build step (exit 2)"), "{line}");
     }
 
     #[test]
@@ -1290,6 +1409,8 @@ nodes:
                 image_status: None,
                 lock_busy: false,
                 lock_failed: false,
+                stage: None,
+                dropped_lines: 0,
                 error: None,
             },
         };
@@ -1329,6 +1450,8 @@ nodes:
                 image_status: None,
                 lock_busy: false,
                 lock_failed: false,
+                stage: None,
+                dropped_lines: 0,
                 error: Some(Box::new(hlctrl_core::error::envelope(&refusal))),
             },
         };

@@ -8,8 +8,8 @@
 //! ([`inspect_of`]). The two steps are separate so a caller can authorize the
 //! resolved container before it is read; [`inspect`] runs both.
 //!
-//! The helper withholds every value a `*.env` file directly inside the
-//! container's project `secrets` directory assigns (all of them when it
+//! The helper withholds every value whose name a dotenv file anywhere under
+//! the container's project `secrets` tree assigns (all of them when it
 //! cannot tell which): those arrive empty and `withheld`, and are counted
 //! here as masked. Every other value arrives unmasked and is masked here by
 //! a name and value-shape heuristic, because only the controller evaluates
@@ -130,7 +130,7 @@ fn shown_env_value(var: &EnvVar, spec: &RedactSpec) -> String {
 /// The names of the env vars of the container `container` whose values the
 /// same judgement as [`inspect_of`] masks, for `docker.exec` to scrub from its
 /// output (`ExecParams::scrub_env`): names only, never a value. A value the
-/// helper withheld (its name is assigned by a `secrets/*.env` file, or the
+/// helper withheld (its name is assigned by a dotenv file under `secrets/`, or the
 /// project could not be established) has no value here to judge, so it is
 /// judged by its name alone; the helper reads the real value itself. A name
 /// the helper's newtype refuses (empty, over [`DETAIL_VALUE_MAX`] bytes) is
@@ -269,6 +269,7 @@ nodes:
 
     fn detail(name: &str, env: &[(&str, &str)]) -> ContainerDetail {
         ContainerDetail {
+            env_withheld: 0,
             id: "0".repeat(64),
             name: name.into(),
             image_ref: "img:latest".into(),

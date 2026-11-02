@@ -112,8 +112,9 @@
 //!   `snapshot.destroy` and `snapshot.release` — `homelab_snapshot_destroy`
 //!   without and with `release_hold`;
 //!   `docker.image_prune` — `homelab_docker_image_prune`;
-//!   `helper.update` — `homelab_helper_update`. None has a project.
-//!   (The read tools `docker.image_ls`, `docker.df`, `helper.status` and `lock.status`, and
+//!   `helper.update` — `homelab_helper_update`; `sanoid.set` and `sanoid.remove` —
+//!   `homelab_sanoid_set` and `homelab_sanoid_remove`. None has a project.
+//!   (The read tools `docker.image_ls`, `docker.df`, `helper.status`, `lock.status` and `sanoid.get`, and
 //!   the container reads `logs.read` and `container.inspect`, and the host
 //!   journal read `logs.host_read`, are untracked and fall back to the global
 //!   default.)
@@ -173,6 +174,7 @@
 //! | `file.remove`, `dir.create`, `dir.remove`, `file.rename` | `false` |
 //! | `dataset.create`, `.set`, `.inherit`, `.share`, `.rollback` | `false` |
 //! | `snapshot.create`, `.hold`, `.destroy`, `.release`, `docker.image_prune`, `helper.update` | `false` |
+//! | `sanoid.set`, `sanoid.remove` | `true` |
 //! | `docker.exec`    | `true`            |
 //! | *(everything else)* | `false`        |
 //!
@@ -710,6 +712,8 @@ const BUILTIN_OPS: &[(&str, bool)] = &[
     ("dataset.set", false),
     ("dataset.inherit", false),
     ("dataset.share", false),
+    ("sanoid.set", true),
+    ("sanoid.remove", true),
     ("dataset.rollback", false),
     ("snapshot.create", false),
     ("snapshot.destroy", false),

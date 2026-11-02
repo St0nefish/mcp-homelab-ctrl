@@ -104,6 +104,16 @@ compose:
 #  # The only channel: released versions.
 #  channel: release
 
+# sanoid: opts this node in to sanoid.get, sanoid.set and sanoid.remove (the dataset
+# sections of sanoid.conf). Absent, they are refused as denied; on NixOS they are
+# unavailable. config is the absolute path of sanoid.conf; its file name must be
+# sanoid.conf, and its directory (which also holds sanoid.defaults.conf) must be
+# root-owned and not group/other-writable. So must sanoid.defaults.conf itself and
+# the sanoid binary; a mutation fails closed otherwise. Mutations need sanoid 2.1.0
+# or newer (--cache-dir/--run-dir) and are refused on an older or unreadable version.
+#sanoid:
+#  config: /etc/sanoid/sanoid.conf
+
 # snapshots: the pre-op ZFS snapshots zfs.snapshot takes. One whose request names a
 # ttl (homelab_snapshot_create / hlctrl snapshot-create --ttl) is stamped with it.
 # Otherwise one whose dataset sets or inherits dredge:ttl inherits it; any other is

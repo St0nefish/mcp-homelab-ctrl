@@ -24,7 +24,9 @@
 //!   [`ProjectCheck::errors`], keeping the helper's error as its source; the
 //!   project's other containers are still checked (a partial result, never a
 //!   silently short one).
-//! * The node unreachable → `HlError::Unreachable`; `compose.ps` refused by
+//! * The node unreachable → `HlError::Unreachable`, at `compose.ps` or at any
+//!   later per-container call (a node lost mid-check is the project's error,
+//!   not one entry per container); `compose.ps` refused by
 //!   the helper → its error, unchanged.
 //! * A project name outside the helper's grammar → `HlError::InvalidInput`,
 //!   before any call.
@@ -144,6 +146,18 @@ pub struct ProjectCheck {
 // Pure helpers
 // ---------------------------------------------------------------------------
 
+/// Whether a failed per-container helper call is the container's own
+/// failure (`Ok`, recorded in [`ProjectCheck::errors`]) or the node being lost
+/// (`Err`, the typed [`HlError::Unreachable`] for the whole project): once the
+/// transport is gone every remaining container would fail the same way, and a
+/// caller could not tell "node down" from "container broken".
+fn per_container(e: HlError) -> Result<HlError> {
+    match e {
+        HlError::Unreachable { .. } => Err(e),
+        other => Ok(other),
+    }
+}
+
 /// `true` if `container_digest != local_digest` (and neither is empty).
 fn compute_is_stale(container_digest: &str, local_digest: &str) -> bool {
     !container_digest.is_empty() && !local_digest.is_empty() && container_digest != local_digest
@@ -196,6 +210,9 @@ async fn fetch_registry_digests_for(
 /// - A per-container inspect failing (or a container name / image reference
 ///   the helper's grammar refuses) → a [`ContainerCheckError`] in
 ///   [`ProjectCheck::errors`]; the rest are still checked.
+/// - A per-container call failing because the node was lost (connection
+///   failure or timeout, `HlError::Unreachable`) → `Err` with that error for
+///   the whole project, not a per-container entry.
 pub async fn check_project(
     runner: &dyn SshRunner,
     target: &ComposeTarget,
@@ -277,7 +294,7 @@ pub async fn check_project_with(
                 {
                     Ok(c) => (c.image_id, c.image_ref),
                     Err(e) => {
-                        errors.push(failed(CheckStep::ContainerInspect, e));
+                        errors.push(failed(CheckStep::ContainerInspect, per_container(e)?));
                         continue;
                     }
                 }
@@ -312,7 +329,7 @@ pub async fn check_project_with(
                 {
                     Ok(i) => i,
                     Err(e) => {
-                        errors.push(failed(CheckStep::ImageInspect, e));
+                        errors.push(failed(CheckStep::ImageInspect, per_container(e)?));
                         continue;
                     }
                 }
@@ -973,6 +990,124 @@ mod tests {
             }
             other => panic!("expected Unreachable; got {other:?}"),
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // A node lost after compose.ps
+    // -----------------------------------------------------------------------
+
+    /// A runner over one [`FakeHelper`] whose calls time out after `limit`,
+    /// so a slow handler is a real `SshError::Timeout`.
+    struct Bounded {
+        inner: FakeHelper,
+        limit: std::time::Duration,
+    }
+
+    #[async_trait::async_trait]
+    impl SshRunner for Bounded {
+        async fn run_remote(
+            &self,
+            host: &str,
+            user: &str,
+            command: &hlctrl_core::remote_cmd::RemoteCmd,
+        ) -> std::result::Result<hlctrl_core::ssh::SshOutput, hlctrl_core::error::SshError>
+        {
+            self.inner.run_remote(host, user, command).await
+        }
+
+        async fn run_remote_streaming(
+            &self,
+            host: &str,
+            user: &str,
+            command: &hlctrl_core::remote_cmd::RemoteCmd,
+            tx: tokio::sync::mpsc::Sender<hlctrl_core::ssh::SshLine>,
+        ) -> std::result::Result<hlctrl_core::ssh::SshOutput, hlctrl_core::error::SshError>
+        {
+            self.inner
+                .run_remote_streaming(host, user, command, tx)
+                .await
+        }
+
+        async fn run_remote_with_stdin(
+            &self,
+            host: &str,
+            user: &str,
+            command: &hlctrl_core::remote_cmd::RemoteCmd,
+            stdin: &[u8],
+        ) -> std::result::Result<hlctrl_core::ssh::SshOutput, hlctrl_core::error::SshError>
+        {
+            self.inner
+                .run_remote_with_stdin(host, user, command, stdin)
+                .await
+        }
+
+        fn priv_client(&self, host: &str, user: &str) -> hlctrl_core::priv_client::PrivClient {
+            self.inner
+                .priv_client(host, user)
+                .with_call_timeout(Some(self.limit))
+        }
+    }
+
+    fn two_running() -> Vec<ComposePsRow> {
+        vec![
+            ps_row("myapp-web-1", "web", "running", "img:web"),
+            ps_row("myapp-db-1", "db", "running", "img:db"),
+        ]
+    }
+
+    /// The node drops after `compose.ps`: the project is `Unreachable`, not
+    /// one per-container error for each of its containers.
+    #[tokio::test]
+    async fn a_connection_lost_after_ps_is_unreachable_for_the_project() {
+        let h = helper(
+            two_running(),
+            &[("myapp-web-1", "sha256:a"), ("myapp-db-1", "sha256:a")],
+            &[("img:web", "sha256:a"), ("img:db", "sha256:a")],
+        );
+        let rows = two_running();
+        let dropper = h.clone();
+        h.on::<ComposePs, _>(move |_| {
+            dropper.lose_node(true);
+            Ok(rows.clone())
+        });
+        let err = check_project(&h, &target(), false).await.unwrap_err();
+        assert!(matches!(err, HlError::Unreachable { .. }), "{err:?}");
+    }
+
+    /// A call that times out after `compose.ps` is `Unreachable` too.
+    #[tokio::test]
+    async fn a_timeout_after_ps_is_unreachable_for_the_project() {
+        let h = helper(
+            two_running(),
+            &[("myapp-web-1", "sha256:a"), ("myapp-db-1", "sha256:a")],
+            &[("img:web", "sha256:a"), ("img:db", "sha256:a")],
+        );
+        h.on::<DockerContainerInspect, _>(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(600));
+            Err(HelperError::new(ErrorKind::NotFound, "too late"))
+        });
+        let runner = Bounded {
+            inner: h,
+            limit: std::time::Duration::from_millis(100),
+        };
+        let err = check_project(&runner, &target(), false).await.unwrap_err();
+        assert!(matches!(err, HlError::Unreachable { .. }), "{err:?}");
+    }
+
+    /// An inspect the helper answers with an error is the container's own
+    /// failure: recorded per container, the rest still checked.
+    #[tokio::test]
+    async fn a_helper_error_on_inspect_stays_per_container() {
+        let h = helper(
+            two_running(),
+            &[("myapp-web-1", "sha256:a")],
+            &[("img:web", "sha256:a"), ("img:db", "sha256:a")],
+        );
+        let result = check_project(&h, &target(), false).await.unwrap();
+        assert_eq!(result.checks.len(), 1);
+        assert_eq!(result.errors.len(), 1);
+        assert_eq!(result.errors[0].container, "myapp-db-1");
+        assert!(matches!(result.errors[0].source, HlError::NotFound { .. }));
     }
 
     #[tokio::test]

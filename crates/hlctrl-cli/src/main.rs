@@ -501,6 +501,18 @@ enum Cmd {
         #[arg(long, value_parser = compose_ops::parse_signal)]
         signal: Option<hlctrl_core::priv_client::proto::docker_ops::Signal>,
 
+        /// `rebuild` only: build the images without the layer cache
+        /// (`docker compose build --no-cache`) before recreating the
+        /// containers. Refused for any other operation.
+        #[arg(long)]
+        no_cache: bool,
+
+        /// `rebuild` only: always attempt to pull newer base images
+        /// (`docker compose build --pull`) before recreating the containers.
+        /// Refused for any other operation.
+        #[arg(long)]
+        pull: bool,
+
         /// Why; recorded in the changelog for every project the operation
         /// succeeded on (one entry per successful project, naming its node).
         /// Ignored by `check`,
@@ -1175,10 +1187,13 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
             registry,
             services,
             signal,
+            no_cache,
+            pull,
             reason,
             no_changelog,
         } => {
             let signal = hlctrl_compose::model::signal_for(op_name(op), signal)?;
+            let build = hlctrl_compose::model::build_opts_for(op_name(op), no_cache, pull)?;
             let selection = TargetSelection::validate(service, node, all_nodes, include, exclude)
                 .and_then(|s| s.with_services(op, services))
                 .context("invalid target selection")?;
@@ -1194,6 +1209,7 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
                 &cfg,
                 op,
                 signal,
+                build,
                 selection,
                 concurrency,
                 node_concurrency,
@@ -1316,6 +1332,7 @@ async fn run_compose_cmd(
     cfg: &Config,
     op: ComposeOp,
     signal: Option<hlctrl_core::priv_client::proto::docker_ops::Signal>,
+    build: hlctrl_compose::model::BuildOpts,
     selection: TargetSelection,
     concurrency: usize,
     node_concurrency: usize,
@@ -1373,8 +1390,8 @@ async fn run_compose_cmd(
     // ------------------------------------------------------------------
     // Step 4: Run the scheduler + consume events
     // ------------------------------------------------------------------
-    let cmd =
-        op_to_cmd(op, signal).expect("check op handled above; remaining ops map to ComposeCmd");
+    let cmd = op_to_cmd(op, signal, build)
+        .expect("check op handled above; remaining ops map to ComposeCmd");
 
     let project_keys: Vec<String> = targets.iter().map(|t| t.key.clone()).collect();
     let op_label = format!("{op:?}").to_lowercase();
@@ -3706,6 +3723,40 @@ mod tests {
         assert!(sel.with_services(ComposeOp::Kill, vec![]).is_err());
     }
 
+    /// #176: `compose rebuild` takes `--no-cache` and `--pull`; the shared
+    /// rule refuses them on any other operation.
+    #[test]
+    fn compose_rebuild_parses_its_build_options_and_refuses_them_elsewhere() {
+        let cli = Cli::try_parse_from([
+            "hlctrl",
+            "compose",
+            "rebuild",
+            "myapp",
+            "--no-cache",
+            "--pull",
+        ])
+        .expect("parses");
+        match cli.command {
+            Cmd::Compose {
+                op, no_cache, pull, ..
+            } => {
+                assert_eq!(op, ComposeOp::Rebuild);
+                let b = hlctrl_compose::model::build_opts_for(op_name(op), no_cache, pull).unwrap();
+                assert!(b.no_cache && b.pull);
+            }
+            other => panic!("expected Compose, got {other:?}"),
+        }
+        let cli = Cli::try_parse_from(["hlctrl", "compose", "up", "myapp", "--pull"]).unwrap();
+        match cli.command {
+            Cmd::Compose {
+                op, no_cache, pull, ..
+            } => {
+                assert!(hlctrl_compose::model::build_opts_for(op_name(op), no_cache, pull).is_err())
+            }
+            other => panic!("expected Compose, got {other:?}"),
+        }
+    }
+
     #[test]
     fn usage_parses_its_section() {
         for (args, want) in [
@@ -4115,11 +4166,13 @@ mod tests {
         }
 
         // An invalid section is an error naming the rule, never the URL.
-        let (r, _) = cli_loki(Some("loki:\n  url: http://u:pw@loki:3100\n"), &[]);
+        let (r, _) = cli_loki(Some("loki:\n  url: http://u:hunter22@loki:3100\n"), &[]);
         let err = format!("{:#}", r.err().expect("refused"));
         assert!(err.contains("could not be read as a Loki setting"), "{err}");
         assert!(err.contains("loki.url"), "{err}");
-        assert!(!err.contains("pw"), "{err}");
+        // The error quotes the random tempdir path, so the secret must be too
+        // long to occur in a 6-character random name by chance.
+        assert!(!err.contains("hunter22"), "{err}");
         let (r, _) = cli_loki(Some("loki:\n  url: http://loki:3100\n  extra: 1\n"), &[]);
         assert!(r.is_err());
 

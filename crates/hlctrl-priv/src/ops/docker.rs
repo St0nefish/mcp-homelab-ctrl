@@ -81,14 +81,15 @@ fn container_detail(rt: &Runtime, p: &ContainerParams) -> Result<ContainerDetail
             .project
             .as_deref()
             .and_then(|p| ProjectName::parse(p).ok())
-            .and_then(|p| super::secret::project_secret_env_names(rt, &p).ok());
-        withhold_secret_env(&mut detail.env, secret_names.as_ref());
+            .and_then(|p| super::secret::scan_project_secrets(rt, &p).ok().flatten())
+            .and_then(|scan| scan.names);
+        detail.env_withheld = withhold_secret_env(&mut detail.env, secret_names.as_ref());
     }
     Ok(detail)
 }
 
-/// Withhold every env value whose name `secret_names` holds (§8: a
-/// value loaded from a write-only `secrets/*.env` never leaves the helper),
+/// Withhold, and count, every env value whose name `secret_names` holds (§8: a
+/// value loaded from a write-only file under `secrets/` never leaves the helper),
 /// and every value when the set is `None`: it could not be established (no
 /// compose project label, the project did not resolve, a secrets directory
 /// or file could not be read or parsed), so no value is known to be safe.
@@ -99,7 +100,8 @@ fn container_detail(rt: &Runtime, p: &ContainerParams) -> Result<ContainerDetail
 /// of a secret name, since the cut can hide the match. A name shorter than
 /// the limit (less one character boundary) was not cut, even when its value
 /// was, and is matched exactly only.
-fn withhold_secret_env(env: &mut [EnvVar], secret_names: Option<&BTreeSet<String>>) {
+fn withhold_secret_env(env: &mut [EnvVar], secret_names: Option<&BTreeSet<String>>) -> u32 {
+    let mut count = 0;
     for e in env {
         let withhold = secret_names.is_none_or(|keys| {
             keys.contains(&e.name)
@@ -111,8 +113,10 @@ fn withhold_secret_env(env: &mut [EnvVar], secret_names: Option<&BTreeSet<String
         if withhold {
             e.value.clear();
             e.withheld = true;
+            count += 1;
         }
     }
+    count
 }
 
 /// Whether `e`'s name may have been cut: the entry was cut and its name
@@ -270,8 +274,9 @@ fn exec(
 /// # Errors
 ///
 /// `schema` for more than [`EXEC_SCRUB_ENV_MAX`] names; whatever
-/// [`super::secret::project_secret_values`] returns when a `secrets`
-/// directory cannot be read in full; the inspect's error.
+/// [`super::secret::scan_project_secrets`] returns, or holds as its
+/// `values_error`, when an entry directly in a `secrets` directory cannot be
+/// read (nested entries are skipped, not errors); the inspect's error.
 fn exec_secrets(
     rt: &Runtime,
     found: &docker::PsEntry,
@@ -289,19 +294,25 @@ fn exec_secrets(
         .project
         .as_deref()
         .and_then(|p| ProjectName::parse(p).ok());
-    let mut values: Vec<Vec<u8>> = project
+    // One walk of `secrets/` yields both the files' content and the env names
+    // they assign. A project outside every policy root has no `secrets/`
+    // directory this helper manages: nothing to scrub from files.
+    let scan = project
         .as_ref()
-        .map(|project| super::secret::project_secret_values(rt, project))
+        .map(|project| super::secret::scan_project_secrets(rt, project))
         .transpose()?
-        .unwrap_or_default();
-    // Every env var a `secrets/*.env` file assigns is secret in the
+        .flatten()
+        .unwrap_or_else(super::secret::SecretScan::empty);
+    if let Some(e) = scan.values_error {
+        return Err(e);
+    }
+    let mut values = scan.values;
+    // Every env var a file under `secrets/` assigns is secret in the
     // container too, whatever its name: the same set `container_detail`
-    // withholds. If it cannot be established (a file that does not parse), the
-    // files' content above is still scrubbed, and the controller's names below.
-    let mut names: BTreeSet<String> = project
-        .as_ref()
-        .and_then(|project| super::secret::project_secret_env_names(rt, project).ok())
-        .unwrap_or_default();
+    // withholds. If it cannot be established (a `*.env` file that cannot be
+    // read or parsed, or a walk cut short by a cap), the files' content above
+    // is still scrubbed, and the controller's names below.
+    let mut names: BTreeSet<String> = scan.names.unwrap_or_default();
     names.extend(p.scrub_env.iter().map(|n| n.as_str().to_string()));
     if !names.is_empty() {
         let detail = docker::inspect_detail(&rt.programs, &found.id)?;

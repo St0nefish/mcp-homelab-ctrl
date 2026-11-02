@@ -144,6 +144,14 @@ grant as sharing the host's.
   interpolation (`secrets_interpolation`).
 - A `*.env` secret file needs a `key` on `homelab_secret_set`; it is stored as
   `KEY='value'` and the value may not contain `'`, `\`, CR, LF or NUL.
+- Put only regular files in `secrets/` itself, each at most 1 MiB, with no symlinks, fifos
+  or other special files: the node reads every entry there to scrub secret values from
+  `homelab_docker_exec` output, and one it cannot read makes `homelab_docker_exec` fail for
+  every container of the project. Subdirectories are read too (to depth 16, 4096 files and directories in
+  all), but an unreadable entry in one (a symlink, a special file, a file over 1 MiB) is
+  skipped for scrubbing instead. An unreadable, non-UTF-8 or unparseable `*.env` file
+  anywhere under `secrets/` (or a tree past those limits) makes `homelab_inspect` withhold
+  every env value of the project's containers, not only the secret ones.
 - Never set both `X` and `X_FILE`; images differ on which one wins.
 - Files named `*.key`, `*.pem`, `*.p12`, `*.pfx`, `id_rsa*`, `id_ecdsa*`, `id_ed25519*`,
   `acme.json` and `.htpasswd` are read-denied everywhere under a projects root, not only
@@ -196,6 +204,18 @@ grant as sharing the host's.
 
 - `homelab_compose` runs `up`, `pull`, `start`, `stop`, `restart`, `rebuild` and `kill`.
   `up` neither pulls nor builds; use `pull` first, and `rebuild` for `build:` services.
+  `rebuild` uses the layer cache; pass `no_cache` (no cache) and/or `pull` (refresh base
+  images) to build from scratch first. Both are for `rebuild` only and refused elsewhere.
+  With either, naming `services` builds them with their dependencies
+  (`docker compose build --with-dependencies`), which needs Docker Compose 2.24.0 or newer
+  on the node. A failed build stops the run before any container is touched; the result's
+  `stage` says whether the `build` or the `up` failed.
+- A compose run is killed after two hours for `up`, `pull` and `rebuild` (one hour for
+  the other operations) or 64 MiB of output. The result keeps the last 2000 lines of
+  output; `dropped_lines` counts the older ones left out.
+- A `rebuild` with `no_cache` or `pull` holds the project lock across its build and its
+  `up`. On a node whose helper predates the build step the error carries a hint to update
+  the helper (`homelab_helper_update`).
 - `kill` sends `signal` (`KILL`, the default, or `TERM`, `HUP`, `INT`, `USR1`, `USR2`,
   `STOP`, `CONT`) to the named `services`, which it requires. It removes nothing: a
   killed container stays for `start` or `up`. Each container's state afterwards is in

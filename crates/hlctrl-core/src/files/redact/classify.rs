@@ -32,8 +32,9 @@ pub enum Class {
 }
 
 /// Trailing words that mark a secret only as a whole word (`db_pw` yes,
-/// `rsvp` no; `key` so `monkey` stays visible).
-const SECRET_WORDS: &[&str] = &["key", "pw", "private"];
+/// `rsvp` no; `key` so `monkey` stays visible; `pass` so `passive_mode`, whose
+/// last word is `mode`, stays visible).
+const SECRET_WORDS: &[&str] = &["key", "pw", "pass", "pwd", "private"];
 
 /// Endings of the trailing word that mark a secret, so run-together names
 /// (`clientsecret`, `accesstoken`, `apikey`) still match.
@@ -84,6 +85,11 @@ fn key_words(key: &str) -> Vec<String> {
 /// substring test: `token_endpoint_auth_method` and `*_signed_response_alg`
 /// are configuration, `access_token` and `apiKey` are credentials.
 fn key_has_secret_suffix(key: &str) -> bool {
+    // `PWD` is the shell's working directory, not a password: exempt as a
+    // whole, case-sensitive name. `MYSQL_PWD` and `DB_PWD` stay secret.
+    if key == "PWD" {
+        return false;
+    }
     let words = key_words(key);
     words.last().is_some_and(|w| {
         // A plural names the same thing (`tokens: [..]`, `ssh_keys`).
@@ -399,6 +405,10 @@ mod tests {
             "public_key",
             "key",
             "pw",
+            "pwd",
+            "MYSQL_PWD",
+            "DB_PWD",
+            "Pwd",
         ] {
             assert!(key_has_secret_suffix(yes), "{yes}");
         }
@@ -415,6 +425,7 @@ mod tests {
             "monkey",
             "auth",
             "certificate_chain",
+            "PWD",
             "",
         ] {
             assert!(!key_has_secret_suffix(no), "{no}");

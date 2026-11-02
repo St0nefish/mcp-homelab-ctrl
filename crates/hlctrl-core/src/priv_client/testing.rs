@@ -104,6 +104,9 @@ struct Inner {
     transports: Mutex<HashMap<String, Arc<dyn PrivTransport>>>,
     /// Refuse every new connection (a node that went away).
     connect_fails: std::sync::atomic::AtomicBool,
+    /// Fail every new connection as a lost node does:
+    /// [`HlError::Unreachable`](crate::error::HlError::Unreachable).
+    node_lost: std::sync::atomic::AtomicBool,
     /// The hosts whose policy does not load: served the recovery set only.
     broken_policy: Mutex<std::collections::HashSet<String>>,
 }
@@ -166,6 +169,7 @@ impl FakeHelper {
                 },
                 health: None,
                 env: env.clone(),
+                env_withheld: 0,
                 mounts: vec![],
                 networks: vec![],
                 labels: BTreeMap::new(),
@@ -295,6 +299,17 @@ impl FakeHelper {
         self
     }
 
+    /// Fail (or again accept) every new connection as a lost node does:
+    /// with the typed [`HlError::Unreachable`](crate::error::HlError::Unreachable)
+    /// the real transport gives, where [`fail_connections`](Self::fail_connections)
+    /// gives a bare I/O error. Callable from a handler.
+    pub fn lose_node(&self, lost: bool) -> &Self {
+        self.inner
+            .node_lost
+            .store(lost, std::sync::atomic::Ordering::SeqCst);
+        self
+    }
+
     /// Every call a canned handler answered, in order.
     pub fn calls(&self) -> Vec<Call> {
         self.inner.calls.lock().unwrap().clone()
@@ -333,7 +348,9 @@ impl FakeHelper {
                 .or_insert_with(|| {
                     let this = self.clone();
                     let host = host.to_string();
-                    Arc::new(ConnectFn::new(move || {
+                    let lost = this.clone();
+                    let node = host.clone();
+                    let transport = Arc::new(ConnectFn::new(move || {
                         if this
                             .inner
                             .connect_fails
@@ -352,7 +369,12 @@ impl FakeHelper {
                         });
                         client.set_nonblocking(true)?;
                         tokio::net::UnixStream::from_std(client)
-                    })) as Arc<dyn PrivTransport>
+                    }));
+                    Arc::new(Lossy {
+                        inner: transport,
+                        fake: lost,
+                        node,
+                    }) as Arc<dyn PrivTransport>
                 })
                 .clone()
         };
@@ -419,6 +441,42 @@ impl FakeHelper {
             Some(v) => server.with_helper_version(v),
             None => server,
         }
+    }
+}
+
+/// A transport that fails like a lost node while [`FakeHelper::lose_node`] is
+/// on, and otherwise is `inner`.
+struct Lossy {
+    inner: Arc<dyn PrivTransport>,
+    fake: FakeHelper,
+    node: String,
+}
+
+#[async_trait::async_trait]
+impl PrivTransport for Lossy {
+    async fn connect(&self) -> Result<super::HelperConn, crate::error::HlError> {
+        if self
+            .fake
+            .inner
+            .node_lost
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(SshError::Connection {
+                node: self.node.clone(),
+                message: "connection lost".to_string(),
+                source: None,
+            }
+            .into());
+        }
+        self.inner.connect().await
+    }
+
+    async fn hello_cache(&self) -> Result<Arc<super::HelloCell>, crate::error::HlError> {
+        self.inner.hello_cache().await
+    }
+
+    async fn policy_cache(&self) -> Result<Arc<super::PolicyCell>, crate::error::HlError> {
+        self.inner.policy_cache().await
     }
 }
 

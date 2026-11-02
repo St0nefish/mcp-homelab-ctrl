@@ -1176,7 +1176,20 @@ impl HomelabServer {
         dataset: &str,
         node: Option<&str>,
     ) -> Result<Authorized<ZfsDataset>, HlError> {
-        let (name, mgr, node) = self.zfs_lookup(principal, op, dataset, node).await?;
+        let (name, mgr, node) = self.zfs_lookup(principal, op, dataset, node, true).await?;
+        self.authorize(principal, op, ZfsDataset { name, mgr, node })
+    }
+
+    /// [`Self::dataset_target`] without the listing: the name is checked and
+    /// authorized, and the shared function resolves it (`sanoid.remove`).
+    pub(crate) async fn dataset_target_unlisted(
+        &self,
+        principal: &Principal,
+        op: &'static str,
+        dataset: &str,
+        node: Option<&str>,
+    ) -> Result<Authorized<ZfsDataset>, HlError> {
+        let (name, mgr, node) = self.zfs_lookup(principal, op, dataset, node, false).await?;
         self.authorize(principal, op, ZfsDataset { name, mgr, node })
     }
 
@@ -1190,7 +1203,7 @@ impl HomelabServer {
         node: Option<&str>,
     ) -> Result<Authorized<ZfsSnapshot>, HlError> {
         let dataset = snapshot.dataset().to_string();
-        let (_, mgr, node) = self.zfs_lookup(principal, op, &dataset, node).await?;
+        let (_, mgr, node) = self.zfs_lookup(principal, op, &dataset, node, true).await?;
         self.authorize(
             principal,
             op,
@@ -1209,6 +1222,7 @@ impl HomelabServer {
         op: &str,
         dataset: &str,
         node: Option<&str>,
+        verify: bool,
     ) -> Result<(DatasetName, ZfsManager, String), HlError> {
         let named = json!({"kind": "dataset", "dataset": dataset, "node": node});
         resolve::reject_wildcard("dataset", dataset)?;
@@ -1216,7 +1230,7 @@ impl HomelabServer {
             message: e.to_string(),
         })?;
         let candidates = self.dataset_candidates(principal, op, node, &name.to_string(), &named)?;
-        self.zfs_lookup_with(principal, op, &name, node, candidates, &named)
+        self.zfs_lookup_with(principal, op, &name, node, candidates, &named, verify)
             .await
     }
 
@@ -1247,7 +1261,7 @@ impl HomelabServer {
                 .map_err(|why| self.refuse(op, named.clone(), why))?;
         }
         let (parent, mgr, node) = self
-            .zfs_lookup_with(principal, op, &parent, node, candidates, &named)
+            .zfs_lookup_with(principal, op, &parent, node, candidates, &named, true)
             .await?;
         let leaf = new
             .components()
@@ -1270,6 +1284,10 @@ impl HomelabServer {
     }
 
     /// [`Self::zfs_lookup`] with the candidates already computed.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the lookup's inputs are all distinct and already computed by the callers"
+    )]
     async fn zfs_lookup_with(
         &self,
         principal: &Principal,
@@ -1278,6 +1296,7 @@ impl HomelabServer {
         node: Option<&str>,
         candidates: Option<BTreeSet<String>>,
         named: &Value,
+        verify: bool,
     ) -> Result<(DatasetName, ZfsManager, String), HlError> {
         let inv = self.load_inventory().await?;
         let found = self
@@ -1288,7 +1307,14 @@ impl HomelabServer {
         });
         let entry = self.conceal(principal, op, named, entry)?;
         let mgr = resolve::zfs_manager_for(entry, &self.runner, &self.cfg.deploy_user).await?;
-        let listed = resolve::lookup_dataset(&mgr, &found, name).await;
+        // `verify` false: the caller resolves the name itself (a stale sanoid
+        // section outlives its dataset); the name is still pre-checked and
+        // authorized.
+        let listed = if verify {
+            resolve::lookup_dataset(&mgr, &found, name).await
+        } else {
+            Ok(name.clone())
+        };
         let listed = self.conceal(principal, op, named, listed)?;
         Ok((listed, mgr, found))
     }
@@ -1370,8 +1396,15 @@ impl HomelabServer {
         inv: &Inventory,
         auth: &Authorized<Compose>,
         signal: Option<hlctrl_core::priv_client::proto::docker_ops::Signal>,
+        build: hlctrl_compose::model::BuildOpts,
     ) -> Result<ComposeRun, HlError> {
         use hlctrl_compose::model::ComposeCmd;
+        if build.any() && auth.op() != "compose.rebuild" {
+            return Err(HlError::denied(format!(
+                "internal: build options cannot run with {}",
+                auth.op()
+            )));
+        }
         let cmd = match (auth.op(), signal) {
             ("compose.up", None) => ComposeCmd::Up,
             ("compose.start", None) => ComposeCmd::Start,
@@ -1379,7 +1412,7 @@ impl HomelabServer {
             ("compose.restart", None) => ComposeCmd::Restart,
             ("compose.down", None) => ComposeCmd::Down,
             ("compose.pull", None) => ComposeCmd::Pull,
-            ("compose.rebuild", None) => ComposeCmd::Rebuild,
+            ("compose.rebuild", None) => ComposeCmd::Rebuild(build),
             ("compose.rm", None) => ComposeCmd::Rm,
             ("compose.rmi", None) => ComposeCmd::Rmi,
             ("compose.kill", Some(s)) => ComposeCmd::Kill(s),
@@ -1801,6 +1834,98 @@ impl HomelabServer {
         auth.require("dataset.share")?;
         auth.mgr
             .share_dataset(&Dataset::from(auth.name.clone()))
+            .await
+    }
+
+    pub(crate) async fn sanoid_get_of(
+        &self,
+        auth: &Authorized<ZfsDataset>,
+    ) -> Result<hlctrl_core::priv_client::proto::sanoid_ops::SanoidGetResult, HlError> {
+        auth.require("sanoid.get")?;
+        auth.mgr.sanoid_get(&Dataset::from(auth.name.clone())).await
+    }
+
+    pub(crate) async fn sanoid_set_of(
+        &self,
+        auth: &Authorized<ZfsDataset>,
+        req: &hlctrl_core::fs::sanoid::SetRequest,
+    ) -> Result<hlctrl_core::priv_client::proto::sanoid_ops::SanoidChangeResult, HlError> {
+        auth.require("sanoid.set")?;
+        // The request was parsed for the dataset the caller named; the
+        // authorized dataset is the one the node listed for it. They are the
+        // same name, and this holds the request to it.
+        if req.params().dataset.name() != &auth.name {
+            return Err(HlError::InvalidInput {
+                message: "the request names a different dataset than the one authorized"
+                    .to_string(),
+            });
+        }
+        auth.mgr.sanoid_set(req).await
+    }
+
+    /// A grant's sanoid mutation may not change or drop a `recursive` or
+    /// `process_children_only` the dataset's section already carries (those
+    /// keys reach beyond the one name a grant covers). The section's keys
+    /// come from a `sanoid.get` of the same file the mutation is compared
+    /// against: it acts only when the file's sha256 is `expected_sha256`, so
+    /// what was checked is what is changed. A differing sha256 is left for the
+    /// helper's own `stale_read`. Not a grant: nothing to check.
+    pub(crate) async fn grant_sanoid_guard(
+        &self,
+        principal: &Principal,
+        op: &'static str,
+        auth: &Authorized<ZfsDataset>,
+        expected_sha256: &str,
+    ) -> Result<(), HlError> {
+        if !matches!(principal, Principal::Grant(_)) {
+            return Ok(());
+        }
+        let dataset = Dataset::from(auth.name.clone());
+        let file = auth.mgr.sanoid_get(&dataset).await?;
+        if file.sha256.to_string() != expected_sha256 {
+            return Ok(());
+        }
+        let why = if op == "sanoid.remove" {
+            hlctrl_core::fs::sanoid::grant_remove_violation(&file.sections, &dataset)
+        } else {
+            hlctrl_core::fs::sanoid::grant_set_violation(&file.sections, &dataset)
+        };
+        match why {
+            Some(why) => Err(self.refuse(
+                op,
+                json!({"kind": "dataset", "dataset": dataset.to_string()}),
+                why,
+            )),
+            None => Ok(()),
+        }
+    }
+
+    pub(crate) async fn sanoid_remove_of(
+        &self,
+        auth: &Authorized<ZfsDataset>,
+        expected_sha256: &str,
+    ) -> Result<hlctrl_core::priv_client::proto::sanoid_ops::SanoidChangeResult, HlError> {
+        auth.require("sanoid.remove")?;
+        auth.mgr
+            .sanoid_remove(&Dataset::from(auth.name.clone()), expected_sha256)
+            .await
+    }
+
+    /// The changelog entry of a sanoid change, with the section before and
+    /// after; none when the request changed nothing.
+    pub(crate) async fn sanoid_changelog(
+        &self,
+        op: &str,
+        auth: &Authorized<ZfsDataset>,
+        dataset: &Dataset,
+        change: &hlctrl_core::priv_client::proto::sanoid_ops::SanoidChangeResult,
+        reason: &str,
+    ) -> serde_json::Value {
+        if !change.changed {
+            return serde_json::json!({"logged": false, "reason": "unchanged"});
+        }
+        let subject = hlctrl_core::fs::sanoid::changelog_subject(dataset, change);
+        self.log_change("zfs", op, &auth.node, &subject, &Some(reason.to_string()))
             .await
     }
 

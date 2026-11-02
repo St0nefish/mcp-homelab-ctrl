@@ -19,8 +19,9 @@
 //!  │     d. Acquire node_permit   (OwnedSemaphorePermit)         │
 //!  │        ↑ always global-before-node to prevent deadlock      │
 //!  │     e. Emit Started{slot}                                   │
-//!  │     f. run_compose_streaming(...) — compose.run takes the   │
-//!  │        project lock; `locked` → lock_busy                   │
+//!  │     f. run_compose_streaming(...) — the helper takes the    │
+//!  │        project lock (one session for build + up);           │
+//!  │        `locked` → lock_busy                                 │
 //!  │     g. drop(global_permit); drop(node_permit)               │
 //!  │        ↑ permit dropped BEFORE watch signal                 │
 //!  │     h. Emit Completed(result)                               │
@@ -55,7 +56,7 @@ use hlctrl_core::ssh::SshRunner;
 
 use crate::deps::ProjectGraph;
 use crate::dispatch::run_compose_streaming;
-use crate::event::{ComposeResult, RunEvent};
+use crate::event::{ComposeResult, ComposeStage, RunEvent};
 use crate::model::{ComposeCmd, ComposeTarget};
 
 // ---------------------------------------------------------------------------
@@ -145,6 +146,8 @@ impl Scheduler {
                             image_status: None,
                             lock_busy: false,
                             lock_failed: false,
+                            stage: None,
+                            dropped_lines: 0,
                             error: None,
                         };
                         let _ = tx
@@ -272,6 +275,8 @@ impl Scheduler {
                         image_status: None,
                         lock_busy: false,
                         lock_failed: false,
+                        stage: None,
+                        dropped_lines: 0,
                         error: None,
                     };
                     let _ = tx
@@ -381,6 +386,8 @@ impl Scheduler {
                                     image_status: None,
                                     lock_busy: false,
                                     lock_failed: false,
+                                    stage: None,
+                                    dropped_lines: 0,
                                     error: None,
                                 };
                                 return finish!(result, false);
@@ -413,6 +420,8 @@ impl Scheduler {
                                         image_status: None,
                                         lock_busy: false,
                                         lock_failed: false,
+                                        stage: None,
+                                        dropped_lines: 0,
                                         error: None,
                                     };
                                     return finish!(result, false);
@@ -464,7 +473,7 @@ impl Scheduler {
                 let op_result =
                     match run_compose_streaming(runner.as_ref(), &target, cmd, tx.clone()).await {
                         Ok(r) => r,
-                        Err(e) => call_failure(&target, &e),
+                        Err(e) => call_failure(&target, &e, None),
                     };
 
                 let succeeded = op_result.success;
@@ -567,6 +576,8 @@ impl Scheduler {
                         image_status: None,
                         lock_busy: false,
                         lock_failed: false,
+                        stage: None,
+                        dropped_lines: 0,
                         error: None,
                     };
                     let _ = tx
@@ -603,6 +614,8 @@ impl Scheduler {
                     image_status: None,
                     lock_busy: false,
                     lock_failed: false,
+                    stage: None,
+                    dropped_lines: 0,
                     error: None,
                 })
             })
@@ -610,10 +623,14 @@ impl Scheduler {
     }
 }
 
-/// The result of a `compose.run` call that failed before compose produced
+/// The result of a `compose.run` or `compose.build` call that failed before compose produced
 /// an exit status. The error keeps its code and fields in `error`; only
 /// `stderr` is text.
-fn call_failure(target: &ComposeTarget, e: &HlError) -> ComposeResult {
+pub(crate) fn call_failure(
+    target: &ComposeTarget,
+    e: &HlError,
+    stage: Option<ComposeStage>,
+) -> ComposeResult {
     let lock_busy = matches!(e, HlError::Locked { .. });
     let lock_failed = matches!(
         e,
@@ -632,6 +649,8 @@ fn call_failure(target: &ComposeTarget, e: &HlError) -> ComposeResult {
         image_status: None,
         lock_busy,
         lock_failed,
+        stage,
+        dropped_lines: 0,
         error: Some(Box::new(envelope(e))),
     }
 }

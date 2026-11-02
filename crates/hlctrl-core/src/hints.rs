@@ -276,7 +276,32 @@ pub fn hints_for(e: &HlError) -> Vec<RuleHint> {
             out
         }
         HlError::Destroy(d) => d.helper_cause().map(hints_for).unwrap_or_default(),
+        HlError::UnsupportedOperation { op, .. } if op == COMPOSE_BUILD_OP => vec![RuleHint {
+            rule: COMPOSE_BUILD_OP.to_string(),
+            usage_section: "compose-operations",
+            text: OLD_HELPER_BUILD_TEXT,
+        }],
         _ => Vec::new(),
+    }
+}
+
+/// The op a helper that predates build options does not serve.
+const COMPOSE_BUILD_OP: &str = "compose.build";
+
+const OLD_HELPER_BUILD_TEXT: &str = "Update the node's helper with `homelab_helper_update` \
+     (`hlctrl privileges --update`), then run the rebuild again.";
+
+/// Said once beside the hints of an `unsupported_operation`: the node's
+/// helper is older than this server, which is not a policy refusal.
+pub const OLD_HELPER_NOTE: &str = "The node's helper is older than this server and does not \
+     serve this operation; update it, then retry.";
+
+/// The note that goes with the hints of `e`: [`OLD_HELPER_NOTE`] for an
+/// `unsupported_operation`, [`POLICY_NOTE`] for a policy refusal.
+pub fn note_for(e: &HlError) -> &'static str {
+    match e {
+        HlError::UnsupportedOperation { .. } => OLD_HELPER_NOTE,
+        _ => POLICY_NOTE,
     }
 }
 
@@ -380,6 +405,31 @@ mod tests {
         for rule in ["", "nope", "hard_block", "floor:secret_dir", "not_allowed"] {
             assert_eq!(hint(Refusal::Denied, rule), None, "{rule:?}");
         }
+    }
+
+    #[test]
+    fn a_helper_without_compose_build_is_told_to_update() {
+        let e = HlError::UnsupportedOperation {
+            node: "charlie".into(),
+            op: "compose.build".into(),
+        };
+        let hints = hints_for(&e);
+        assert_eq!(hints.len(), 1);
+        assert_eq!(hints[0].rule, "compose.build");
+        assert!(hints[0].text.contains("homelab_helper_update"));
+        assert!(hints[0].text.contains("hlctrl privileges --update"));
+        assert!(hints[0].text.len() <= 160 && hints[0].text.ends_with('.'));
+        assert!(crate::usage::usage(Some(hints[0].usage_section)).is_ok());
+        let body = crate::error::envelope(&e);
+        assert_eq!(body["error"], "unsupported_operation");
+        assert_eq!(body["hints"][0]["rule"], "compose.build");
+        assert_eq!(body["hints_note"], OLD_HELPER_NOTE);
+        // Another op the helper does not serve has no hint.
+        let other = HlError::UnsupportedOperation {
+            node: "charlie".into(),
+            op: "zfs.pools".into(),
+        };
+        assert!(hints_for(&other).is_empty());
     }
 
     #[test]

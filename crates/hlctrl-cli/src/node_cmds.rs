@@ -68,7 +68,7 @@ use hlctrl_core::files::secrets::{
 use hlctrl_core::files::target::{FileSelector, ResolvedFile, resolve_file};
 use hlctrl_core::fs::dataset_diff::DiffRequest;
 use hlctrl_core::fs::guard::Operation;
-use hlctrl_core::fs::{resolve, zfs_mutate};
+use hlctrl_core::fs::{resolve, sanoid, zfs_mutate};
 use hlctrl_core::git::GitRepo;
 use hlctrl_core::infra_issue::{
     BacklinkKind, BacklinkParams, InfraError, InfraIssueFileParams, InfraIssueSearchParams,
@@ -166,9 +166,101 @@ struct EditArg {
     replace_all: bool,
 }
 
+/// `hlctrl sanoid`: the node's `sanoid.conf`, one dataset's section at a
+/// time.
+#[derive(Debug, Subcommand)]
+pub enum SanoidCmd {
+    /// Show the node's sanoid configuration and what applies to a dataset:
+    /// the sections and templates in file order, the file's sha256 (the
+    /// `--expected-sha256` of `set` and `remove`), and the dataset's
+    /// effective policy (the section that applies, the template chain,
+    /// autosnap and autoprune).
+    Get {
+        /// Dataset, e.g. `tank/app`; it must exist on the node. Wildcards
+        /// are rejected.
+        dataset: String,
+        /// Node hosting the pool [default: the one node hosting it].
+        #[arg(long)]
+        node: Option<String>,
+    },
+
+    /// Create or change a dataset's section so it holds exactly the managed
+    /// keys given (`--use-template`, `--autosnap`, `--autoprune`,
+    /// `--recursive`, `--process-children-only`); a managed key left out is
+    /// removed from the section, other keys in it are kept, and at least one
+    /// key is required. sanoid itself checks the result before it replaces
+    /// the file; the file is otherwise kept byte for byte.
+    ///
+    /// The dataset name must be retyped to confirm, unless `--yes`.
+    /// `--reason` is required and recorded in the changelog with the section
+    /// before and after.
+    Set {
+        /// Dataset, e.g. `tank/app`; it must exist on the node. Wildcards
+        /// are rejected.
+        dataset: String,
+        /// The sha256 of your last `sanoid get`; a file that changed since
+        /// is refused.
+        #[arg(long)]
+        expected_sha256: String,
+        /// Existing `[template_NAME]` to use (repeatable, at most 8, in
+        /// order; name without the `template_` prefix).
+        #[arg(long = "use-template")]
+        use_template: Vec<String>,
+        /// `true` or `false`.
+        #[arg(long)]
+        autosnap: Option<bool>,
+        /// `true` or `false`.
+        #[arg(long)]
+        autoprune: Option<bool>,
+        /// `yes`, `zfs` or `no`. `zfs` makes sanoid turn autosnap off for
+        /// every section under the dataset.
+        #[arg(long)]
+        recursive: Option<String>,
+        /// `true` or `false`.
+        #[arg(long)]
+        process_children_only: Option<bool>,
+        /// Node hosting the pool [default: the one node hosting it].
+        #[arg(long)]
+        node: Option<String>,
+        /// Why; recorded in the changelog.
+        #[arg(long)]
+        reason: String,
+        /// Skip the typed-name confirmation.
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
+
+    /// Remove a dataset's section.
+    ///
+    /// The dataset name must be retyped to confirm, unless `--yes`.
+    /// `--reason` is required and recorded in the changelog with the section
+    /// that was removed.
+    Remove {
+        /// Dataset, e.g. `tank/app`; it must exist on the node. Wildcards
+        /// are rejected.
+        dataset: String,
+        /// The sha256 of your last `sanoid get`.
+        #[arg(long)]
+        expected_sha256: String,
+        /// Node hosting the pool [default: the one node hosting it].
+        #[arg(long)]
+        node: Option<String>,
+        /// Why; recorded in the changelog.
+        #[arg(long)]
+        reason: String,
+        /// Skip the typed-name confirmation.
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
+}
+
 /// The node-helper commands.
 #[derive(Debug, Subcommand)]
 pub enum NodeCmd {
+    /// The node's sanoid configuration: `get`, `set` and `remove`.
+    #[command(subcommand)]
+    Sanoid(SanoidCmd),
+
     /// Edit an existing file under a service's directory, keeping its owner,
     /// group and mode unless `--owner`/`--group`/`--mode` are given.
     ///
@@ -1624,6 +1716,8 @@ pub async fn execute(
             Ok(body)
         }
 
+        NodeCmd::Sanoid(cmd) => sanoid_command(cmd, env, confirm).await,
+
         NodeCmd::DatasetInherit {
             dataset,
             prop,
@@ -2077,6 +2171,108 @@ fn read_edits(path: &str) -> Result<Vec<Edit>> {
         .collect())
 }
 
+/// `hlctrl sanoid get|set|remove`: the tools' own arguments and refusals
+/// (`hlctrl_core::fs::sanoid`), run against the node's helper.
+async fn sanoid_command(
+    cmd: SanoidCmd,
+    env: &Env<'_>,
+    confirm: &dyn Fn(&str) -> Result<()>,
+) -> Result<Value> {
+    // A blank reason is refused as the tools' policy refuses it.
+    let reason_of = |reason: &str| -> Result<String> {
+        if reason.trim().is_empty() {
+            bail!("--reason must not be empty");
+        }
+        Ok(reason.to_string())
+    };
+    match cmd {
+        SanoidCmd::Get { dataset, node } => {
+            let dataset = zfs_mutate::parse_dataset(&dataset)?;
+            let (_, mgr, node) = dataset_target(env, &dataset.to_string(), node.as_deref()).await?;
+            let out = mgr.sanoid_get(&dataset).await?;
+            Ok(with_node(&node, &out))
+        }
+
+        SanoidCmd::Set {
+            dataset,
+            expected_sha256,
+            use_template,
+            autosnap,
+            autoprune,
+            recursive,
+            process_children_only,
+            node,
+            reason,
+            yes,
+        } => {
+            let reason = reason_of(&reason)?;
+            let dataset = zfs_mutate::parse_dataset(&dataset)?;
+            let req = sanoid::SetRequest::parse(
+                &dataset,
+                &expected_sha256,
+                (!use_template.is_empty()).then_some(use_template.as_slice()),
+                autosnap,
+                autoprune,
+                recursive.as_deref(),
+                process_children_only,
+            )?;
+            let (_, mgr, node) = dataset_target(env, &dataset.to_string(), node.as_deref()).await?;
+            confirmed(yes, &dataset.to_string(), confirm)?;
+            let out = mgr.sanoid_set(&req).await?;
+            let changelog =
+                sanoid_changelog(env, "sanoid.set", &node, &dataset, &out, &reason).await;
+            let mut body = with_node(&node, &out);
+            body["changelog"] = changelog;
+            Ok(body)
+        }
+
+        SanoidCmd::Remove {
+            dataset,
+            expected_sha256,
+            node,
+            reason,
+            yes,
+        } => {
+            let reason = reason_of(&reason)?;
+            let dataset = zfs_mutate::parse_dataset(&dataset)?;
+            sanoid::parse_expected_sha256(&expected_sha256)?;
+            let (_, mgr, node) = dataset_target(env, &dataset.to_string(), node.as_deref()).await?;
+            confirmed(yes, &dataset.to_string(), confirm)?;
+            let out = mgr.sanoid_remove(&dataset, &expected_sha256).await?;
+            let changelog =
+                sanoid_changelog(env, "sanoid.remove", &node, &dataset, &out, &reason).await;
+            let mut body = with_node(&node, &out);
+            body["changelog"] = changelog;
+            Ok(body)
+        }
+    }
+}
+
+/// The changelog entry of a sanoid change (none when nothing changed), as the
+/// tools write it.
+async fn sanoid_changelog(
+    env: &Env<'_>,
+    op: &str,
+    node: &str,
+    dataset: &hlctrl_core::priv_client::proto::zfs_ops::Dataset,
+    change: &hlctrl_core::priv_client::proto::sanoid_ops::SanoidChangeResult,
+    reason: &str,
+) -> Value {
+    if !change.changed {
+        return json!({"logged": false, "reason": "unchanged"});
+    }
+    env.log(
+        ChangeRecord {
+            area: "zfs",
+            op,
+            node,
+            subject: &sanoid::changelog_subject(dataset, change),
+        },
+        Some(reason),
+    )
+    .await
+}
+
 async fn dataset_target(
     env: &Env<'_>,
     dataset: &str,
@@ -2278,6 +2474,38 @@ mod tests {
                 "compression=lz4",
             ],
             &["dataset-set", "tank/app", "atime", "off", "--yes"],
+            &["sanoid", "get", "tank/app", "--node", "charlie"],
+            &[
+                "sanoid",
+                "set",
+                "tank/app",
+                "--expected-sha256",
+                "abc",
+                "--use-template",
+                "production",
+                "--use-template",
+                "other",
+                "--autosnap",
+                "false",
+                "--autoprune",
+                "true",
+                "--recursive",
+                "yes",
+                "--process-children-only",
+                "false",
+                "--reason",
+                "r",
+                "-y",
+            ],
+            &[
+                "sanoid",
+                "remove",
+                "tank/app",
+                "--expected-sha256",
+                "abc",
+                "--reason",
+                "r",
+            ],
             &["dataset-inherit", "tank/app", "atime", "-y"],
             &["dataset-share", "tank/app"],
             &[
@@ -2553,6 +2781,349 @@ mod tests {
             );
         }
         assert!(h.calls().is_empty(), "{:?}", h.methods());
+    }
+
+    // ---- sanoid ------------------------------------------------------------
+
+    fn sha(c: char) -> String {
+        c.to_string().repeat(64)
+    }
+
+    fn sanoid_change(
+        changed: bool,
+        before: &str,
+        after: &str,
+    ) -> hlctrl_core::priv_client::proto::sanoid_ops::SanoidChangeResult {
+        use hlctrl_core::priv_client::proto::stream::Sha256Hex;
+        hlctrl_core::priv_client::proto::sanoid_ops::SanoidChangeResult {
+            changed,
+            sha256_before: Sha256Hex::parse(&sha('a')).unwrap(),
+            sha256_after: Sha256Hex::parse(&sha('b')).unwrap(),
+            before: before.into(),
+            after: after.into(),
+            kept_keys: vec![],
+            warnings: vec![],
+        }
+    }
+
+    /// The node lists exactly these datasets (each a leaf).
+    fn list_only(h: &FakeHelper, names: &'static [&'static str]) {
+        use hlctrl_core::priv_client::proto::zfs_ops::{
+            DatasetRow, DatasetType, ZfsList, ZfsListResult,
+        };
+        h.on::<ZfsList, _>(move |p| {
+            let root = p.root.to_string();
+            let rows: Vec<DatasetRow> = names
+                .iter()
+                .filter(|n| **n == root)
+                .map(|n| DatasetRow {
+                    name: (*n).to_string(),
+                    kind: Some(DatasetType::Filesystem),
+                    used: Some(1),
+                    refer: Some(1),
+                    ..DatasetRow::default()
+                })
+                .collect();
+            if rows.is_empty() {
+                return Err(HelperError::new(ErrorKind::NotFound, "no such dataset"));
+            }
+            Ok(ZfsListResult { rows, hidden: 0 })
+        });
+    }
+
+    /// The same resolution the tool applies: a set needs the dataset on the
+    /// node, a remove also takes the name of a stale section.
+    #[tokio::test]
+    async fn sanoid_set_and_remove_resolve_the_dataset_as_the_tools_do() {
+        use hlctrl_core::priv_client::proto::method::Method;
+        use hlctrl_core::priv_client::proto::sanoid_ops::{
+            ConfSection, SanoidGet, SanoidGetResult, SanoidRemove, SanoidSet,
+        };
+        let h = zfs_helper();
+        list_only(&h, &["pool/app"]);
+        h.on::<SanoidGet, _>(|_| {
+            Ok(SanoidGetResult {
+                sha256: hlctrl_core::priv_client::proto::stream::Sha256Hex::parse(&sha('a'))
+                    .unwrap(),
+                sections: vec![ConfSection {
+                    name: "pool/stale".into(),
+                    keys: vec![],
+                }],
+                templates: vec![],
+                effective: None,
+            })
+        });
+        h.on::<SanoidSet, _>(|_| Ok(sanoid_change(true, "", "[x]\n")));
+        h.on::<SanoidRemove, _>(|p| {
+            assert_eq!(p.dataset.to_string(), "pool/stale");
+            Ok(sanoid_change(true, "[pool/stale]\n", ""))
+        });
+        let a = sha('a');
+        let err = run_cmd(
+            &h,
+            &[
+                "sanoid",
+                "set",
+                "pool/gone",
+                "--expected-sha256",
+                &a,
+                "--autosnap",
+                "false",
+                "--reason",
+                "r",
+                "--yes",
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("not found"), "{err:#}");
+        assert!(h.calls_of(Method::SanoidSet).is_empty());
+        let remove = |dataset: &'static str| {
+            let a = a.clone();
+            let h = h.clone();
+            async move {
+                run_cmd(
+                    &h,
+                    &[
+                        "sanoid",
+                        "remove",
+                        dataset,
+                        "--expected-sha256",
+                        &a,
+                        "--reason",
+                        "r",
+                        "--yes",
+                    ],
+                    &never_asked,
+                )
+                .await
+            }
+        };
+        assert_eq!(remove("pool/stale").await.unwrap()["changed"], true);
+        let err = remove("pool/nope").await.unwrap_err();
+        assert!(format!("{err:#}").contains("not"), "{err:#}");
+        assert_eq!(h.calls_of(Method::SanoidRemove).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn sanoid_get_set_and_remove_call_the_helper_with_the_tools_arguments() {
+        use hlctrl_core::priv_client::proto::sanoid_ops::{
+            Recursive, SanoidGet, SanoidGetResult, SanoidRemove, SanoidSet,
+        };
+        let h = zfs_helper();
+        list_only(&h, &["pool/app"]);
+        h.on::<SanoidGet, _>(|p| {
+            assert_eq!(p.dataset.unwrap().to_string(), "pool/app");
+            Ok(SanoidGetResult {
+                sha256: hlctrl_core::priv_client::proto::stream::Sha256Hex::parse(&sha('a'))
+                    .unwrap(),
+                sections: vec![],
+                templates: vec![],
+                effective: None,
+            })
+        });
+        h.on::<SanoidSet, _>(|p| {
+            assert_eq!(p.dataset.to_string(), "pool/app");
+            assert_eq!(p.expected_sha256.to_string(), sha('a'));
+            assert_eq!(p.autosnap, Some(false));
+            assert_eq!(p.recursive, Some(Recursive::Yes));
+            let t: Vec<String> = p
+                .use_template
+                .unwrap()
+                .iter()
+                .map(|t| t.to_string())
+                .collect();
+            assert_eq!(t, ["a", "b"]);
+            Ok(sanoid_change(true, "", "[pool/app]\nautosnap = no\n"))
+        });
+        h.on::<SanoidRemove, _>(|_| Ok(sanoid_change(false, "", "")));
+        let out = run_cmd(&h, &["sanoid", "get", "pool/app"], &never_asked)
+            .await
+            .unwrap();
+        assert_eq!(out["sha256"], sha('a'));
+        assert_eq!(out["node"], "charlie");
+        let out = run_cmd(
+            &h,
+            &[
+                "sanoid",
+                "set",
+                "pool/app",
+                "--expected-sha256",
+                &sha('a'),
+                "--use-template",
+                "a",
+                "--use-template",
+                "b",
+                "--autosnap",
+                "false",
+                "--recursive",
+                "yes",
+                "--reason",
+                "test",
+                "--yes",
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["changed"], true);
+        assert_eq!(out["after"], "[pool/app]\nautosnap = no\n");
+        assert!(out["changelog"].get("logged").is_some(), "{out}");
+        let out = run_cmd(
+            &h,
+            &[
+                "sanoid",
+                "remove",
+                "pool/app",
+                "--expected-sha256",
+                &sha('a'),
+                "--reason",
+                "test",
+                "-y",
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        // Nothing changed, so nothing is logged.
+        assert_eq!(out["changelog"]["reason"], "unchanged");
+    }
+
+    #[tokio::test]
+    async fn sanoid_bad_arguments_fail_before_the_helper_and_changes_ask_first() {
+        use hlctrl_core::priv_client::proto::sanoid_ops::{SanoidRemove, SanoidSet};
+        let h = zfs_helper();
+        h.on::<SanoidSet, _>(|_| panic!("set without confirmation"));
+        h.on::<SanoidRemove, _>(|_| panic!("removed without confirmation"));
+        let a = sha('a');
+        for args in [
+            vec!["sanoid", "get", "pool/*"],
+            vec![
+                "sanoid",
+                "set",
+                "pool/app",
+                "--expected-sha256",
+                "x",
+                "--autosnap",
+                "true",
+                "--reason",
+                "r",
+                "-y",
+            ],
+            vec![
+                "sanoid",
+                "set",
+                "pool/app",
+                "--expected-sha256",
+                &a,
+                "--reason",
+                "r",
+                "-y",
+            ],
+            vec![
+                "sanoid",
+                "set",
+                "pool/app",
+                "--expected-sha256",
+                &a,
+                "--recursive",
+                "maybe",
+                "--reason",
+                "r",
+                "-y",
+            ],
+            vec![
+                "sanoid",
+                "set",
+                "pool/app",
+                "--expected-sha256",
+                &a,
+                "--use-template",
+                "a,b",
+                "--reason",
+                "r",
+                "-y",
+            ],
+            vec![
+                "sanoid",
+                "set",
+                "pool/app",
+                "--expected-sha256",
+                &a,
+                "--autosnap",
+                "true",
+                "--reason",
+                "  ",
+                "-y",
+            ],
+            vec![
+                "sanoid",
+                "remove",
+                "pool/app",
+                "--expected-sha256",
+                "x",
+                "--reason",
+                "r",
+                "-y",
+            ],
+            vec![
+                "sanoid",
+                "remove",
+                "pool/app",
+                "--expected-sha256",
+                &a,
+                "--reason",
+                "",
+                "-y",
+            ],
+        ] {
+            let e = run_cmd(&h, &args, &never_asked).await.unwrap_err();
+            assert!(
+                matches!(
+                    e.downcast_ref::<HlError>(),
+                    Some(HlError::InvalidInput { .. })
+                ) || e.to_string().contains("--reason"),
+                "{args:?}: {e:?}"
+            );
+        }
+        for args in [
+            vec![
+                "sanoid",
+                "set",
+                "pool/app",
+                "--expected-sha256",
+                &a,
+                "--autosnap",
+                "true",
+                "--reason",
+                "r",
+            ],
+            vec![
+                "sanoid",
+                "remove",
+                "pool/app",
+                "--expected-sha256",
+                &a,
+                "--reason",
+                "r",
+            ],
+        ] {
+            let e = run_cmd(&h, &args, &declined).await.unwrap_err();
+            assert_eq!(e.to_string(), "declined", "{args:?}");
+        }
+        // A reason is not optional.
+        assert!(
+            Harness::try_parse_from([
+                "hlctrl",
+                "sanoid",
+                "remove",
+                "pool/app",
+                "--expected-sha256",
+                &a
+            ])
+            .is_err()
+        );
     }
 
     #[tokio::test]
@@ -4215,6 +4786,7 @@ mod tests {
                 withheld: false,
             };
             Ok(ContainerDetail {
+                env_withheld: 0,
                 id: "0".repeat(64),
                 name: "myapp".into(),
                 image_ref: "img".into(),

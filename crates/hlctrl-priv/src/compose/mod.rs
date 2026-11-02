@@ -527,10 +527,37 @@ pub fn capture_ok(c: &Cmd<'_>) -> Result<crate::exec::Captured, HelperError> {
         .map_err(|e| HelperError::from(e).with("stderr", stderr))
 }
 
-/// Options for a streamed compose verb: stream 2 goes through
+/// The longest a streamed child that may build an image or pull images
+/// (`compose.build`, and `up`, `pull` and `rebuild`) may run before it is
+/// killed; a timeout kills the child mid-recreate.
+pub const BUILD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2 * 60 * 60);
+
+/// The longest a streamed compose child of any other verb may run.
+pub const VERB_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+/// The most bytes (streams 1 and 2 together) a streamed compose child may
+/// write before it is killed.
+pub const STREAM_OUTPUT_MAX: usize = 64 * 1024 * 1024;
+
+/// How long a streamed compose child of `verb` may run: [`BUILD_TIMEOUT`]
+/// for `up`, `pull` and `rebuild` (they build or pull images), [`VERB_TIMEOUT`]
+/// for every other verb.
+pub const fn verb_timeout(verb: crate::proto::docker_ops::ComposeVerb) -> std::time::Duration {
+    use crate::proto::docker_ops::ComposeVerb;
+    match verb {
+        ComposeVerb::Up | ComposeVerb::Pull | ComposeVerb::Rebuild => BUILD_TIMEOUT,
+        _ => VERB_TIMEOUT,
+    }
+}
+
+/// Options for a streamed compose child: it is killed after `timeout` or
+/// after [`STREAM_OUTPUT_MAX`] bytes of output (either ends the call in a
+/// typed `limit_exceeded`), and stream 2 goes through
 /// [`redact::line`].
-pub fn stream_options() -> crate::exec::RunOptions {
+pub fn stream_options(timeout: std::time::Duration) -> crate::exec::RunOptions {
     crate::exec::RunOptions {
+        timeout: Some(timeout),
+        output_max: Some(STREAM_OUTPUT_MAX),
         stderr_lines: Some(crate::exec::LineFilter(redact::stream_line)),
         ..crate::exec::RunOptions::default()
     }

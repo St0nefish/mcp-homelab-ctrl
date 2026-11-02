@@ -25,11 +25,37 @@ use crate::fsops::resolve::Roots;
 use crate::lock::{LockDirs, Locker};
 use crate::ops::{Runtime, RuntimePolicySource, register_all};
 use crate::policy::load::parse_policy;
+use crate::proto::error::HelperError;
 use crate::proto::ops::{Features, Platform};
 use crate::proto::stream::{STREAM_IN, StreamIn, data_notifications, end_notification};
+use crate::proto::types::{PathRef, ProjectName, RelPath, RootName};
 use crate::proto::wire::Request;
 use crate::server::{Dispatcher, NoLog, Server, StaticHost, peer_cred};
 use crate::zfs::holders::ContainerLookup as _;
+
+/// The real resolver, unless `fx/resolve_mode` says otherwise: `missing`
+/// answers `not_found` (the project does not resolve); `vanished` resolves to
+/// a directory that is not there (gone between resolve and listing).
+struct FxResolver {
+    inner: ComposeProjectResolver,
+    mode: PathBuf,
+}
+
+impl crate::ops::project::ProjectResolver for FxResolver {
+    fn resolve(&self, roots: &Roots, name: &ProjectName) -> Result<PathRef, HelperError> {
+        match std::fs::read_to_string(&self.mode).as_deref() {
+            Ok("missing") => Err(HelperError::new(
+                crate::proto::error::ErrorKind::NotFound,
+                format!("no project {name}"),
+            )),
+            Ok("vanished") => Ok(PathRef {
+                root: RootName::parse("apps").unwrap(),
+                rel: RelPath::parse("gone").unwrap(),
+            }),
+            _ => self.inner.resolve(roots, name),
+        }
+    }
+}
 
 const SCRIPT: &str = r#"#!/bin/sh
 T='@T@'
@@ -236,7 +262,10 @@ fs:
             policy_path: "/etc/hlctrl/policy.yaml".into(),
             roots,
             accounts: AccountDb::system(),
-            projects: Box::new(ComposeProjectResolver::new(programs.clone())),
+            projects: Box::new(FxResolver {
+                inner: ComposeProjectResolver::new(programs.clone()),
+                mode: root.join("fx/resolve_mode"),
+            }),
             locker: locker.clone(),
             programs,
         });
@@ -548,6 +577,220 @@ fn container_detail_withholds_secret_env_values() {
     assert!(!d.to_string().contains("hunter2"), "{d}");
 }
 
+/// The whole `secrets/` tree is scanned: a dotenv file in a subdirectory, and
+/// one without an `.env` suffix, withhold their names, and the count is
+/// reported. A file that is not dotenv contributes no names.
+#[test]
+fn container_detail_scans_the_whole_secrets_tree() {
+    let Some(fx) = Fx::new(true) else { return };
+    std::fs::create_dir_all(fx.path("apps/web/secrets/sub/deep")).unwrap();
+    std::fs::write(fx.path("apps/web/secrets/sub/deep/app.env"), "PW=other\n").unwrap();
+    std::fs::write(fx.path("apps/web/secrets/sub/key.pem"), "-----BEGIN\nxx\n").unwrap();
+    std::fs::write(fx.path("apps/web/secrets/raw"), "just a password\n").unwrap();
+    let r = fx.call("docker.container_detail", json!({"container": "web-1"}));
+    let d = ok(&r);
+    assert_eq!(
+        d["env"],
+        json!([
+            {"name": "PW", "value": "", "withheld": true},
+            {"name": "A", "value": "1"},
+        ])
+    );
+    assert_eq!(d["env_withheld"], 1);
+    // Another name, in a file without an `.env` suffix.
+    std::fs::write(fx.path("apps/web/secrets/sub/other.conf"), "A=2\n").unwrap();
+    let r = fx.call("docker.container_detail", json!({"container": "web-1"}));
+    let d = ok(&r);
+    assert_eq!(d["env_withheld"], 2);
+    assert_eq!(
+        d["env"][1],
+        json!({"name": "A", "value": "", "withheld": true})
+    );
+}
+
+/// Nothing withheld: the count is omitted. A file without the `.env` suffix
+/// that does not parse as dotenv (an unterminated quote) yields no names
+/// rather than withholding all.
+#[test]
+fn container_detail_reports_no_count_when_nothing_is_withheld() {
+    let Some(fx) = Fx::new(true) else { return };
+    std::fs::create_dir(fx.path("apps/web/secrets")).unwrap();
+    std::fs::write(fx.path("apps/web/secrets/notes.txt"), "B='open\n").unwrap();
+    let r = fx.call("docker.container_detail", json!({"container": "web-1"}));
+    let d = ok(&r);
+    assert_eq!(d["env"][0], json!({"name": "PW", "value": "hunter2"}));
+    assert!(d.get("env_withheld").is_none(), "{d}");
+}
+
+/// Assert every env value of `web-1` is withheld (names unknown).
+fn assert_all_withheld(fx: &Fx) {
+    let r = fx.call("docker.container_detail", json!({"container": "web-1"}));
+    let d = ok(&r);
+    assert_eq!(
+        d["env"],
+        json!([
+            {"name": "PW", "value": "", "withheld": true},
+            {"name": "A", "value": "", "withheld": true},
+        ]),
+        "{d}"
+    );
+}
+
+/// Assert `PW` stays readable and `web-1` still answers `docker.exec`.
+fn assert_detail_and_exec_work(fx: &Fx) {
+    let r = fx.call("docker.container_detail", json!({"container": "web-1"}));
+    let d = ok(&r);
+    assert_eq!(
+        d["env"][0],
+        json!({"name": "PW", "value": "hunter2"}),
+        "{d}"
+    );
+    assert_exec_runs(fx);
+}
+
+fn assert_exec_runs(fx: &Fx) {
+    std::fs::write(fx.path("fx/leak.out"), "plain\n").unwrap();
+    let (out, _, r) = fx.call_in(
+        "docker.exec",
+        json!({"container": "web-1", "argv": ["leak"]}),
+        None,
+    );
+    assert!(r.get("error").is_none(), "{r}");
+    assert_eq!(String::from_utf8(out).unwrap(), "plain\n");
+}
+
+/// A `*.env` file whose keys cannot be established makes every value
+/// withheld, however it fails: a file that does not parse, and one that is
+/// not UTF-8, at the top level or nested.
+#[test]
+fn container_detail_withholds_all_when_an_env_file_does_not_parse() {
+    let Some(fx) = Fx::new(true) else { return };
+    std::fs::create_dir_all(fx.path("apps/web/secrets/sub")).unwrap();
+    std::fs::write(fx.path("apps/web/secrets/db.env"), "A=1\nB='open\n").unwrap();
+    assert_all_withheld(&fx);
+    std::fs::write(fx.path("apps/web/secrets/db.env"), [0xff, 0xfe, b'=']).unwrap();
+    assert_all_withheld(&fx);
+    std::fs::remove_file(fx.path("apps/web/secrets/db.env")).unwrap();
+    std::fs::write(fx.path("apps/web/secrets/sub/x.ENV"), "B='open\n").unwrap();
+    assert_all_withheld(&fx);
+}
+
+fn mkfifo(path: &std::path::Path) {
+    let dir = std::fs::File::open(path.parent().unwrap()).unwrap();
+    rustix::fs::mknodat(
+        &dir,
+        path.file_name().unwrap(),
+        rustix::fs::FileType::Fifo,
+        rustix::fs::Mode::from_raw_mode(0o600),
+        0,
+    )
+    .unwrap();
+}
+
+/// A nested symlink or fifo never fails `docker.exec`; the detail is
+/// unaffected unless the skipped entry's name ends `.env`.
+#[test]
+fn nested_symlink_and_fifo_are_skipped_not_fatal() {
+    let Some(fx) = Fx::new(true) else { return };
+    std::fs::create_dir_all(fx.path("apps/web/secrets/sub")).unwrap();
+    std::os::unix::fs::symlink("/etc/hostname", fx.path("apps/web/secrets/sub/link")).unwrap();
+    mkfifo(&fx.path("apps/web/secrets/sub/pipe"));
+    assert_detail_and_exec_work(&fx);
+    // Skipped `.env` entries make the names unknown: withhold all.
+    std::os::unix::fs::symlink("/etc/hostname", fx.path("apps/web/secrets/sub/l.env")).unwrap();
+    assert_all_withheld(&fx);
+    assert_exec_runs(&fx);
+    std::fs::remove_file(fx.path("apps/web/secrets/sub/l.env")).unwrap();
+    assert_detail_and_exec_work(&fx);
+    mkfifo(&fx.path("apps/web/secrets/sub/p.env"));
+    assert_all_withheld(&fx);
+    assert_exec_runs(&fx);
+}
+
+/// A nested oversized file does not fail `docker.exec`; when it is a `*.env`
+/// file the detail withholds all.
+#[test]
+fn nested_oversized_file_is_skipped_and_an_env_one_withholds_all() {
+    let Some(fx) = Fx::new(true) else { return };
+    std::fs::create_dir_all(fx.path("apps/web/secrets/sub")).unwrap();
+    let big = vec![b'x'; (1 << 20) + 1];
+    std::fs::write(fx.path("apps/web/secrets/sub/big.bin"), &big).unwrap();
+    assert_detail_and_exec_work(&fx);
+    std::fs::write(fx.path("apps/web/secrets/sub/big.env"), &big).unwrap();
+    assert_all_withheld(&fx);
+    assert_exec_runs(&fx);
+}
+
+/// Past the file cap the walk stops: exec still works with what was read, and
+/// the names are unknown, so the detail withholds all.
+#[test]
+fn secrets_file_cap_withholds_all_names_but_exec_continues() {
+    let Some(fx) = Fx::new(true) else { return };
+    std::fs::create_dir_all(fx.path("apps/web/secrets/sub")).unwrap();
+    std::fs::write(fx.path("apps/web/secrets/token"), "tok-abcdef-123456\n").unwrap();
+    for i in 0..super::super::secret::SECRET_SCAN_MAX {
+        std::fs::write(fx.path(&format!("apps/web/secrets/sub/f{i}")), "v\n").unwrap();
+    }
+    assert_all_withheld(&fx);
+    std::fs::write(fx.path("fx/leak.out"), "t tok-abcdef-123456\n").unwrap();
+    let (out, _, r) = fx.call_in(
+        "docker.exec",
+        json!({"container": "web-1", "argv": ["leak"]}),
+        None,
+    );
+    assert!(r.get("error").is_none(), "{r}");
+    assert_eq!(String::from_utf8(out).unwrap(), "t <redacted>\n");
+}
+
+/// Only a project that does not resolve has no `secrets/` to scrub; a
+/// resolved project whose directory is gone before it is listed fails
+/// `docker.exec` rather than scrubbing nothing.
+#[test]
+fn exec_fails_when_a_resolved_project_dir_vanishes_but_not_when_unresolved() {
+    let Some(fx) = Fx::new(true) else { return };
+    std::fs::write(fx.path("fx/resolve_mode"), "missing").unwrap();
+    assert_exec_runs(&fx);
+    std::fs::write(fx.path("fx/resolve_mode"), "vanished").unwrap();
+    std::fs::write(fx.path("fx/leak.out"), "plain\n").unwrap();
+    let (_, _, r) = fx.call_in(
+        "docker.exec",
+        json!({"container": "web-1", "argv": ["leak"]}),
+        None,
+    );
+    assert!(r.get("error").is_some(), "{r}");
+    assert_all_withheld(&fx);
+}
+
+/// Nested past the depth cap: skipped, names unknown.
+#[test]
+fn secrets_depth_cap_withholds_all_names_but_exec_continues() {
+    let Some(fx) = Fx::new(true) else { return };
+    let mut deep = String::from("apps/web/secrets");
+    for _ in 0..=super::super::secret::SECRET_WALK_DEPTH {
+        deep.push_str("/d");
+    }
+    std::fs::create_dir_all(fx.path(&deep)).unwrap();
+    assert_all_withheld(&fx);
+    assert_exec_runs(&fx);
+}
+
+/// A top-level symlink still fails `docker.exec`, as before.
+#[test]
+fn a_top_level_special_file_still_fails_exec() {
+    let Some(fx) = Fx::new(true) else { return };
+    std::fs::create_dir(fx.path("apps/web/secrets")).unwrap();
+    std::os::unix::fs::symlink("/etc/hostname", fx.path("apps/web/secrets/plain")).unwrap();
+    let (_, _, r) = fx.call_in(
+        "docker.exec",
+        json!({"container": "web-1", "argv": ["leak"]}),
+        None,
+    );
+    assert!(r.get("error").is_some(), "{r}");
+    // Not an `.env` name: the detail's names are unaffected.
+    let r = fx.call("docker.container_detail", json!({"container": "web-1"}));
+    assert_eq!(ok(&r)["env"][0], json!({"name": "PW", "value": "hunter2"}));
+}
+
 /// The floor matches a `secrets` directory and an `.env` suffix in any case;
 /// so does the scan.
 #[test]
@@ -613,12 +856,12 @@ fn withhold_secret_env_matches_a_cut_name_by_prefix() {
         // name but was not itself cut.
         var("SECRET", true),
     ];
-    super::withhold_secret_env(&mut env, Some(&keys));
+    assert_eq!(super::withhold_secret_env(&mut env, Some(&keys)), 1);
     assert!(env[0].withheld && env[0].value.is_empty());
     assert!(!env[1].withheld && env[1].value == "v");
     assert!(!env[2].withheld);
     assert!(!env[3].withheld && env[3].value == "v");
-    super::withhold_secret_env(&mut env, None);
+    assert_eq!(super::withhold_secret_env(&mut env, None), 4);
     assert!(env.iter().all(|e| e.withheld && e.value.is_empty()));
 }
 
@@ -1633,6 +1876,145 @@ fn run_up_checks_binds_then_runs_on_the_real_files() {
         compose.iter().all(|r| r.cwd == dir),
         "cwd is the project dir"
     );
+}
+
+#[test]
+fn build_runs_compose_build_with_static_flags() {
+    let Some(fx) = Fx::new(true) else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    let (_, _, r) = fx.call_in(
+        "compose.build",
+        json!({"project": "web", "no_cache": true, "pull": true}),
+        None,
+    );
+    assert_eq!(ok(&r)["exit_code"], 0);
+    let runs = fx.runs();
+    let compose: Vec<&Run> = runs.iter().filter(|r| r.argv[0] == "compose").collect();
+    assert_eq!(compose.len(), 2, "config, build: {runs:?}");
+    let mut build = compose_prefix(&["compose.yml"]);
+    build.extend(strs(&["build", "--no-cache", "--pull"]));
+    assert_eq!(
+        compose[1].argv, build,
+        "no services: no --, no dependencies"
+    );
+
+    // One flag only.
+    fx.clear_log();
+    let (_, _, r) = fx.call_in(
+        "compose.build",
+        json!({"project": "web", "pull": true}),
+        None,
+    );
+    assert_eq!(ok(&r)["exit_code"], 0);
+    let runs = fx.runs();
+    let b = runs
+        .iter()
+        .find(|r| r.argv.contains(&"build".to_string()))
+        .expect("a build ran");
+    assert_eq!(b.argv[b.argv.len() - 2..], strs(&["build", "--pull"])[..]);
+
+    // A named service builds with its dependencies, after `--`.
+    fx.clear_log();
+    let (_, _, r) = fx.call_in(
+        "compose.build",
+        json!({"project": "web", "pull": true, "services": ["web"]}),
+        None,
+    );
+    assert_eq!(ok(&r)["exit_code"], 0);
+    let runs = fx.runs();
+    let b = runs
+        .iter()
+        .find(|r| r.argv.contains(&"build".to_string()))
+        .expect("a build ran");
+    assert_eq!(
+        b.argv[b.argv.len() - 5..],
+        strs(&["build", "--pull", "--with-dependencies", "--", "web"])[..]
+    );
+}
+
+#[test]
+fn build_refuses_bad_services_and_unknown_members_before_compose_runs() {
+    let Some(fx) = Fx::new(true) else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    let res = fx.call("compose.build", json!({"project": "web", "services": []}));
+    assert_eq!(err_kind(&res), "schema", "{res}");
+    assert!(!fx.runs().iter().any(|r| r.argv[0] == "compose"));
+    // The op has no `verb`.
+    let res = fx.call("compose.build", json!({"project": "web", "verb": "up"}));
+    assert_eq!(err_kind(&res), "schema", "{res}");
+    assert!(!fx.runs().iter().any(|r| r.argv[0] == "compose"));
+}
+
+#[test]
+fn run_takes_no_build_options() {
+    let Some(fx) = Fx::new(true) else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    for field in ["no_cache", "pull"] {
+        fx.clear_log();
+        let res = fx.call(
+            "compose.run",
+            json!({"project": "web", "verb": "rebuild", field: true}),
+        );
+        assert_eq!(err_kind(&res), "schema", "{field}: {res}");
+        assert!(
+            !fx.runs().iter().any(|r| r.argv[0] == "compose"),
+            "compose never ran for {field}"
+        );
+    }
+}
+
+#[test]
+fn rebuild_runs_up_build_and_no_separate_build() {
+    let Some(fx) = Fx::new(true) else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    let (_, _, r) = fx.call_in(
+        "compose.run",
+        json!({"project": "web", "verb": "rebuild"}),
+        None,
+    );
+    assert_eq!(ok(&r)["exit_code"], 0);
+    assert!(
+        !fx.runs().iter().any(|r| {
+            r.argv.contains(&"build".to_string()) && !r.argv.contains(&"up".to_string())
+        }),
+        "no separate build"
+    );
+}
+
+#[test]
+fn compose_children_are_bounded_by_verb() {
+    use crate::compose::{
+        BUILD_TIMEOUT, STREAM_OUTPUT_MAX, VERB_TIMEOUT, stream_options, verb_timeout,
+    };
+    use crate::proto::docker_ops::ComposeVerb;
+    for v in [ComposeVerb::Up, ComposeVerb::Pull, ComposeVerb::Rebuild] {
+        assert_eq!(verb_timeout(v), BUILD_TIMEOUT, "{v:?}");
+    }
+    assert_eq!(BUILD_TIMEOUT, std::time::Duration::from_secs(7200));
+    for v in [
+        ComposeVerb::Start,
+        ComposeVerb::Stop,
+        ComposeVerb::Restart,
+        ComposeVerb::Down,
+        ComposeVerb::Rm,
+        ComposeVerb::Rmi,
+    ] {
+        assert_eq!(verb_timeout(v), VERB_TIMEOUT, "{v:?}");
+    }
+    assert_eq!(VERB_TIMEOUT, std::time::Duration::from_secs(3600));
+    let o = stream_options(VERB_TIMEOUT);
+    assert_eq!(o.timeout, Some(VERB_TIMEOUT));
+    assert_eq!(o.output_max, Some(STREAM_OUTPUT_MAX));
+    assert_eq!(STREAM_OUTPUT_MAX, 64 * 1024 * 1024);
+    assert!(o.stderr_lines.is_some());
 }
 
 #[test]

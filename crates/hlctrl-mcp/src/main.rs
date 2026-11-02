@@ -130,6 +130,7 @@ use hlctrl_core::{
 use hlctrl_core::files::remove as file_remove;
 use hlctrl_core::files::target::ResolvedFile;
 
+use hlctrl_core::fs::sanoid;
 use hlctrl_core::fs::zfs_mutate;
 use hlctrl_core::node_ops;
 use principal::Principal;
@@ -467,6 +468,7 @@ impl HomelabServer {
             None => Ok(Principal::Operator {
                 credential: principal::OperatorCredential::Unauthenticated,
                 sub: None,
+                client_id: None,
                 scopes: Vec::new(),
             }),
             #[cfg(not(test))]
@@ -1337,6 +1339,67 @@ struct DatasetSetParams {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct SanoidGetParams {
+    /// ZFS dataset to work the effective sanoid policy out for, e.g.
+    /// `tank/app`. It must exist on the node. Wildcards are rejected.
+    dataset: String,
+    /// Node hosting the pool. When omitted, resolved from the pool.
+    #[serde(default)]
+    node: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct SanoidSetParams {
+    /// ZFS dataset whose `[section]` in sanoid.conf is set, e.g.
+    /// `tank/app`. It must exist on the node. Wildcards are rejected.
+    dataset: String,
+    /// Node hosting the pool. When omitted, resolved from the pool.
+    #[serde(default)]
+    node: Option<String>,
+    /// The `sha256` the last `homelab_sanoid_get` returned. A file that has
+    /// changed since is refused (`stale_read`).
+    expected_sha256: String,
+    /// Existing `[template_NAME]` sections to use, in order (at most 8;
+    /// names without the `template_` prefix). Left out, the section has no
+    /// `use_template`.
+    #[serde(default)]
+    use_template: Option<Vec<String>>,
+    /// `autosnap`: take snapshots of this dataset. Left out, the key is
+    /// removed from the section.
+    #[serde(default)]
+    autosnap: Option<bool>,
+    /// `autoprune`: prune this dataset's snapshots. Left out, the key is
+    /// removed from the section.
+    #[serde(default)]
+    autoprune: Option<bool>,
+    /// `recursive`: `yes`, `zfs` or `no`. `zfs` takes one recursive `zfs
+    /// snapshot` of the subtree and makes sanoid turn autosnap off for every
+    /// section under it. Left out, the key is removed from the section.
+    #[serde(default)]
+    recursive: Option<String>,
+    /// `process_children_only`: leave this dataset itself out and manage only
+    /// its descendants. Left out, the key is removed from the section.
+    #[serde(default)]
+    process_children_only: Option<bool>,
+    /// Why — recorded in the changelog with the section before and after.
+    reason: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct SanoidRemoveParams {
+    /// ZFS dataset whose `[section]` is removed, e.g. `tank/app`. It must
+    /// exist on the node. Wildcards are rejected.
+    dataset: String,
+    /// Node hosting the pool. When omitted, resolved from the pool.
+    #[serde(default)]
+    node: Option<String>,
+    /// The `sha256` the last `homelab_sanoid_get` returned.
+    expected_sha256: String,
+    /// Why — recorded in the changelog with the section that was removed.
+    reason: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct DatasetShareParams {
     /// ZFS dataset to NFS-share under the `sharenfs` it has, e.g.
     /// `tank/app`. Wildcards are rejected.
@@ -1683,6 +1746,10 @@ struct ComposeParams {
     /// The signal a `kill` sends (`hlctrl_compose::model::signal_for`
     /// resolved it); `None` for every other operation.
     signal: Option<Signal>,
+    /// A `rebuild`'s `--no-cache` and `--pull` (`build_opts_for` validated
+    /// them); false for every other operation.
+    no_cache: bool,
+    pull: bool,
     reason: Option<String>,
     /// Write the changelog entry (`changelog: false` suppresses it).
     changelog: bool,
@@ -1713,6 +1780,16 @@ struct ComposeLifecycleParams {
     /// USR2, STOP, CONT (default KILL). Refused for any other operation.
     #[serde(default)]
     signal: Option<ComposeSignal>,
+    /// `rebuild` only: build the images without the layer cache
+    /// (`docker compose build --no-cache`) before recreating the containers
+    /// (default false). Refused for any other operation.
+    #[serde(default)]
+    no_cache: bool,
+    /// `rebuild` only: always attempt to pull newer base images
+    /// (`docker compose build --pull`) before recreating the containers
+    /// (default false). Refused for any other operation.
+    #[serde(default)]
+    pull: bool,
     /// Human-readable reason for the operation.  Required for `up`; for any
     /// operation, a reason is written as a changelog entry on success.
     #[serde(default)]
@@ -1847,13 +1924,16 @@ fn build_check_targets(
         let node_entry = inv.get(&m.node).ok_or_else(|| HlError::UnknownNode {
             node: m.node.clone(),
         })?;
-        targets.push(SchedulerTarget::new(
-            &m.node,
-            &m.project,
-            &node_entry.ssh_host,
-            deploy_user,
-            &m.compose_path,
-        ));
+        targets.push(
+            SchedulerTarget::new(
+                &m.node,
+                &m.project,
+                &node_entry.ssh_host,
+                deploy_user,
+                &m.compose_path,
+            )
+            .with_holder_tool(hlctrl_priv::proto::ops::HolderTool::Mcp),
+        );
     }
 
     Ok(targets)
@@ -3248,6 +3328,161 @@ impl HomelabServer {
     }
 
     #[tool(
+        name = "homelab_sanoid_get",
+        description = "Read the node's sanoid configuration (`/etc/sanoid/sanoid.conf`) and \
+                       what applies to one ZFS dataset: every dataset section and every \
+                       `[template_NAME]` with its keys (in file order), the file's `sha256` \
+                       (pass it as `expected_sha256` to homelab_sanoid_set or \
+                       homelab_sanoid_remove), and `effective` for the dataset: the section \
+                       that applies (its own, or an ancestor's `recursive = yes|zfs` that \
+                       reaches it; `source.inherited`), the sections that touch it in the \
+                       order sanoid applies them, the `use_template` chain, and the \
+                       resulting `autosnap` and `autoprune` (absent when no section, \
+                       template or default sets them). Worked out the way sanoid itself reads \
+                       the file, so the order of sections matters. Read-only. A node whose \
+                       policy has no `sanoid` section is `denied` (rule \
+                       `sanoid_not_configured`); on NixOS the file is generated and this is \
+                       `unavailable`."
+    )]
+    async fn homelab_sanoid_get(
+        &self,
+        Parameters(p): Parameters<SanoidGetParams>,
+    ) -> Json<ToolOutput> {
+        const OP: &str = "sanoid.get";
+        let result = async {
+            let dataset = zfs_mutate::parse_dataset(&p.dataset)?;
+            let principal = Self::caller()?;
+            let auth = self
+                .dataset_target(&principal, OP, &dataset.to_string(), p.node.as_deref())
+                .await?;
+            let out = self.sanoid_get_of(&auth).await?;
+            Ok(node_body(&auth.node, &out, None))
+        }
+        .await;
+        reply(result)
+    }
+
+    #[tool(
+        name = "homelab_sanoid_set",
+        description = "Create or change one ZFS dataset's section in the node's sanoid.conf. \
+                       Call homelab_sanoid_get first and pass its `sha256` as \
+                       `expected_sha256`; a file that changed since is `stale_read`. The \
+                       section ends up with exactly the managed keys you give: \
+                       `use_template` (existing `[template_NAME]` names), `autosnap`, \
+                       `autoprune`, `recursive` (`yes`, `zfs` or `no`) and \
+                       `process_children_only`; a managed key you leave out is removed, \
+                       any other key the section has is kept, and at least one key is \
+                       required. Everything else in the file, comments included, is kept \
+                       byte for byte. Refused: a section under an ancestor with `recursive = \
+                       zfs` (sanoid turns autosnap off for it) and `recursive = zfs` on a \
+                       dataset that has descendant sections (`conflict`, reason `zfs_recursion`). The result \
+                       is checked by sanoid itself before it replaces the file atomically \
+                       (owner, group and mode kept, no backup file); sanoid's rejection \
+                       leaves the file alone and is `command_failed` (reason \
+                       `sanoid_check`, sanoid's output in `data.stderr`). Needs sanoid 2.1.0 or newer on the node (`unavailable`, reason \
+                       `sanoid_too_old` or `sanoid_version_unknown`). Returns the section \
+                       before and after, the new `sha256_after`, and `kept_keys`. A request \
+                       that changes nothing writes nothing (`changed: false`). `reason` is \
+                       required and recorded in the changelog with the section before and \
+                       after. The dataset must exist on the node. A grant may set \
+                       `use_template`, `autosnap` and `autoprune` only, and not on a section \
+                       that already has `recursive`, `process_children_only` or `skip_children` (a set would \
+                       drop it): `forbidden_by_grant`. Flagged for user approval, which the client enforces (the \
+                       server has no approval gate): turning snapshots or pruning off \
+                       or on changes what is kept.",
+        meta = requires_user_interaction()
+    )]
+    async fn homelab_sanoid_set(
+        &self,
+        Parameters(p): Parameters<SanoidSetParams>,
+    ) -> Json<ToolOutput> {
+        const OP: &str = "sanoid.set";
+        let result = async {
+            self.enforce_policy(OP, None, Some(p.reason.as_str()))?;
+            let dataset = zfs_mutate::parse_dataset(&p.dataset)?;
+            let req = sanoid::SetRequest::parse(
+                &dataset,
+                &p.expected_sha256,
+                p.use_template.as_deref(),
+                p.autosnap,
+                p.autoprune,
+                p.recursive.as_deref(),
+                p.process_children_only,
+            )?;
+            let principal = Self::caller()?;
+            // A grant's dataset is one name; `recursive` and
+            // `process_children_only` reach beyond it.
+            if matches!(principal, Principal::Grant(_))
+                && (p.recursive.is_some() || p.process_children_only.is_some())
+            {
+                return Err(self.refuse(
+                    OP,
+                    json!({"kind": "dataset", "dataset": dataset.to_string()}),
+                    "a grant may set use_template, autosnap and autoprune only",
+                ));
+            }
+            let auth = self
+                .dataset_target(&principal, OP, &dataset.to_string(), p.node.as_deref())
+                .await?;
+            self.grant_sanoid_guard(&principal, OP, &auth, &p.expected_sha256)
+                .await?;
+            let out = self.sanoid_set_of(&auth, &req).await?;
+            let changelog = self
+                .sanoid_changelog(OP, &auth, &dataset, &out, &p.reason)
+                .await;
+            Ok(node_body(&auth.node, &out, Some(changelog)))
+        }
+        .await;
+        reply(result)
+    }
+
+    #[tool(
+        name = "homelab_sanoid_remove",
+        description = "Remove one ZFS dataset's section from the node's sanoid.conf, so \
+                       sanoid manages that dataset only through an ancestor's \
+                       `recursive = yes|zfs`, or not at all. Pass the `sha256` of your last \
+                       homelab_sanoid_get as `expected_sha256`; a file that changed since is \
+                       `stale_read`. A dataset without a section of its own is `not_found`; a section whose \
+                       dataset is gone can still be removed. A grant may not remove a section \
+                       that has `recursive`, `process_children_only` or `skip_children`. \
+                       Everything else in the file is kept byte for byte; the result is \
+                       checked by sanoid before it replaces the file atomically (as for \
+                       homelab_sanoid_set). Returns the section that was removed, the new \
+                       `sha256_after` and `kept_keys`. `reason` is required and recorded in \
+                       the changelog with the removed section. Flagged for user approval, \
+                       which the client enforces (the server has no approval gate): the \
+                       dataset may start or stop being snapshotted and pruned.",
+        meta = requires_user_interaction()
+    )]
+    async fn homelab_sanoid_remove(
+        &self,
+        Parameters(p): Parameters<SanoidRemoveParams>,
+    ) -> Json<ToolOutput> {
+        const OP: &str = "sanoid.remove";
+        let result = async {
+            self.enforce_policy(OP, None, Some(p.reason.as_str()))?;
+            let dataset = zfs_mutate::parse_dataset(&p.dataset)?;
+            sanoid::parse_expected_sha256(&p.expected_sha256)?;
+            let principal = Self::caller()?;
+            // Not listed first: a section outlives its dataset, and
+            // `sanoid_remove` resolves the name (the listing, or the file's
+            // own section) for both ingress paths.
+            let auth = self
+                .dataset_target_unlisted(&principal, OP, &dataset.to_string(), p.node.as_deref())
+                .await?;
+            self.grant_sanoid_guard(&principal, OP, &auth, &p.expected_sha256)
+                .await?;
+            let out = self.sanoid_remove_of(&auth, &p.expected_sha256).await?;
+            let changelog = self
+                .sanoid_changelog(OP, &auth, &dataset, &out, &p.reason)
+                .await;
+            Ok(node_body(&auth.node, &out, Some(changelog)))
+        }
+        .await;
+        reply(result)
+    }
+
+    #[tool(
         name = "homelab_dataset_rollback",
         description = "Roll a ZFS dataset back to one of its `pre-*` snapshots (`zfs \
                        rollback`). IRREVERSIBLE: everything written to the dataset since the \
@@ -3755,7 +3990,11 @@ impl HomelabServer {
                        on a service's compose project, or only on the named `services` of it. \
                        `pull` pulls images without recreating containers; `rebuild` is \
                        `up -d --build` (rebuilds images from the project's build contexts, \
-                       with the layer cache, and recreates changed containers). `kill` sends \
+                       with the layer cache, and recreates changed containers); with \
+                       `no_cache` and/or `pull` (rebuild only, default false; refused for any \
+                       other operation) it first runs `docker compose build --no-cache \
+                       --pull` for the project or the named services and their dependencies. \
+                       `kill` sends \
                        `signal` (KILL, TERM, HUP, INT, USR1, USR2, STOP or CONT; default \
                        KILL) to the named `services`, which it requires; nothing is removed, \
                        and each container's state afterwards is reported; `signal` is \
@@ -3779,12 +4018,19 @@ impl HomelabServer {
             Ok(s) => s,
             Err(e) => return Json(ToolOutput::err(&e)),
         };
+        if let Err(e) =
+            hlctrl_compose::model::build_opts_for(op_str(&operation), p.no_cache, p.pull)
+        {
+            return Json(ToolOutput::err(&e));
+        }
         self.run_compose(ComposeParams {
             service: p.service,
             node: p.node,
             operation,
             services: p.services,
             signal,
+            no_cache: p.no_cache,
+            pull: p.pull,
             reason: p.reason,
             changelog: p.changelog,
         })
@@ -3824,6 +4070,8 @@ impl HomelabServer {
             operation: p.operation.as_operation(),
             services: p.services,
             signal: None,
+            no_cache: false,
+            pull: false,
             reason: p.reason,
             changelog: p.changelog,
         })
@@ -3912,7 +4160,18 @@ impl HomelabServer {
         };
 
         // ---- Step 4: run the compose operation ----
-        let run = match self.compose_run(&inv, &auth, p.signal).await {
+        let run = match self
+            .compose_run(
+                &inv,
+                &auth,
+                p.signal,
+                hlctrl_compose::model::BuildOpts {
+                    no_cache: p.no_cache,
+                    pull: p.pull,
+                },
+            )
+            .await
+        {
             Ok(r) => r,
             Err(e) => return Json(ToolOutput::err(&e)),
         };
@@ -3932,6 +4191,8 @@ impl HomelabServer {
                 image_status: None,
                 lock_busy: false,
                 lock_failed: false,
+                stage: None,
+                dropped_lines: 0,
                 error: None,
             }
         });
@@ -3955,7 +4216,7 @@ impl HomelabServer {
                     "homelab_compose: compose.run failed before compose ran"
                 );
                 if result.lock_failed {
-                    return Json(ToolOutput::ok(json!({
+                    let mut body = json!({
                         "ok": false,
                         "operation": op_str(&p.operation),
                         "service": p.service,
@@ -3964,9 +4225,13 @@ impl HomelabServer {
                         "error": "lock_acquire_failed",
                         "message": result.stderr,
                         "duration_ms": result.duration_ms,
-                    })));
+                    });
+                    echo_request(&mut body, &p, result.stage);
+                    return Json(ToolOutput::ok(body));
                 }
-                return Json(ToolOutput((**error).clone()));
+                let mut body = (**error).clone();
+                echo_request(&mut body, &p, result.stage);
+                return Json(ToolOutput(body));
             }
             // MC-10 fix: do NOT echo raw stdout/stderr from the compose command
             // itself to the MCP client.  Docker stderr may contain internal
@@ -3983,9 +4248,11 @@ impl HomelabServer {
                 stdout = %result.stdout,
                 stderr = %result.stderr,
                 duration_ms = result.duration_ms,
+                stage = ?result.stage,
+                dropped_lines = result.dropped_lines,
                 "homelab_compose: compose operation failed"
             );
-            return Json(ToolOutput::ok(with_image_status(
+            let mut body = with_image_status(
                 json!({
                     "ok": false,
                     "operation": op_str(&p.operation),
@@ -4002,7 +4269,10 @@ impl HomelabServer {
                     "duration_ms": result.duration_ms,
                 }),
                 &result,
-            )));
+            );
+            // `stage` says whether the separate build or the `up` failed.
+            echo_request(&mut body, &p, result.stage);
+            return Json(ToolOutput::ok(body));
         }
 
         // ---- Step 5: synchronous changelog (non-fatal on failure) ----
@@ -4025,12 +4295,7 @@ impl HomelabServer {
 
         let mut body =
             build_compose_success(op_str, &p.service, &target_node, &result, changelog_result);
-        if !p.services.is_empty() {
-            body["services"] = json!(p.services);
-        }
-        if let Some(s) = p.signal {
-            body["signal"] = json!(s);
-        }
+        echo_request(&mut body, &p, result.stage);
         Json(ToolOutput::ok(body))
     }
 
@@ -4427,13 +4692,19 @@ impl rmcp::ServerHandler for HomelabServer {
         }
         let tool = request.name.to_string();
         // A long tool reports progress when the client asked for it.
-        let progress = progress::from_context(&context);
+        let progress = progress::from_context(&context, &tool);
+        let session = sessions::session_id(&context).map(str::to_owned);
+        let mut completion = CallCompletion::start(&tool, session);
         let call = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
         let (result, notes) = audit::collect(principal::scope(
             principal.clone(),
             progress::scope(progress, router.call(call)),
         ))
         .await;
+        completion.finish(match &result {
+            Ok(r) => r.is_error != Some(true),
+            Err(_) => false,
+        });
         if let Some(audit) = &audit {
             audit
                 .record(audit::AuditRecord::for_call(&principal, &tool, &notes))
@@ -4529,6 +4800,64 @@ impl HomelabServer {
     }
 }
 
+/// The streamable-HTTP settings for every MCP route: any `Host` (the bearer
+/// token is the gate) and an explicit SSE keepalive, so a held response stream
+/// is never silent for longer than [`SSE_KEEP_ALIVE`].
+fn http_config() -> StreamableHttpServerConfig {
+    StreamableHttpServerConfig::default()
+        .disable_allowed_hosts()
+        .with_sse_keep_alive(Some(SSE_KEEP_ALIVE))
+}
+
+/// How often an idle SSE response stream gets a keepalive comment.
+const SSE_KEEP_ALIVE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Logs how one tool call ended: once on [`finish`](Self::finish), or, when the
+/// handler future is dropped first (the client went away or cancelled and the
+/// transport abandoned the call), as an abandoned call. Diagnostics for
+/// "transport dropped mid-call" reports; it changes no behaviour.
+struct CallCompletion<'a> {
+    tool: &'a str,
+    session: Option<String>,
+    begun: std::time::Instant,
+    done: bool,
+}
+
+impl<'a> CallCompletion<'a> {
+    fn start(tool: &'a str, session: Option<String>) -> Self {
+        Self {
+            tool,
+            session,
+            begun: std::time::Instant::now(),
+            done: false,
+        }
+    }
+
+    fn finish(&mut self, ok: bool) {
+        self.done = true;
+        info!(
+            tool = %self.tool,
+            session = self.session.as_deref().unwrap_or("-"),
+            elapsed_ms = self.begun.elapsed().as_millis() as u64,
+            outcome = if ok { "ok" } else { "error" },
+            "tool call completed"
+        );
+    }
+}
+
+impl Drop for CallCompletion<'_> {
+    fn drop(&mut self) {
+        if !self.done {
+            info!(
+                tool = %self.tool,
+                session = self.session.as_deref().unwrap_or("-"),
+                elapsed_ms = self.begun.elapsed().as_millis() as u64,
+                "tool call abandoned before its response was sent (client or stream closed)"
+            );
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // homelab_compose success response helper
 // ---------------------------------------------------------------------------
@@ -4557,7 +4886,7 @@ fn build_compose_success(
     result: &hlctrl_compose::event::ComposeResult,
     changelog: Value,
 ) -> Value {
-    with_image_status(
+    let mut body = with_image_status(
         json!({
             "ok": true,
             "operation": op_str,
@@ -4570,7 +4899,42 @@ fn build_compose_success(
             "changelog": changelog,
         }),
         result,
-    )
+    );
+    // `stdout` is the last lines only; say when older ones were dropped.
+    if result.dropped_lines > 0
+        && let Some(obj) = body.as_object_mut()
+    {
+        obj.insert("dropped_lines".into(), json!(result.dropped_lines));
+    }
+    body
+}
+
+/// Put the request's options (and, for a rebuild with a separate build, the
+/// `stage` its result is about) on a `homelab_compose` body: the success body,
+/// the failure body and the call-failure envelopes alike.
+fn echo_request(
+    body: &mut Value,
+    p: &ComposeParams,
+    stage: Option<hlctrl_compose::event::ComposeStage>,
+) {
+    let Some(obj) = body.as_object_mut() else {
+        return;
+    };
+    if !p.services.is_empty() {
+        obj.insert("services".into(), json!(p.services));
+    }
+    if let Some(s) = p.signal {
+        obj.insert("signal".into(), json!(s));
+    }
+    if p.no_cache {
+        obj.insert("no_cache".into(), json!(true));
+    }
+    if p.pull {
+        obj.insert("pull".into(), json!(true));
+    }
+    if let Some(stage) = stage {
+        obj.insert("stage".into(), json!(stage));
+    }
 }
 
 /// `body` with `image_status` (which containers `up -d` would put on a new
@@ -5682,16 +6046,13 @@ async fn main() -> anyhow::Result<()> {
         let service = StreamableHttpService::new(
             move || Ok(server.clone()),
             Arc::new(LocalSessionManager::default()),
-            StreamableHttpServerConfig::default().disable_allowed_hosts(),
+            http_config(),
         );
         grant_router(axum::routing::any_service(service), grants, audit)
     });
     let session_manager = Arc::new(LocalSessionManager::default());
-    let http_service = StreamableHttpService::new(
-        move || Ok(server.clone()),
-        session_manager,
-        StreamableHttpServerConfig::default().disable_allowed_hosts(),
-    );
+    let http_service =
+        StreamableHttpService::new(move || Ok(server.clone()), session_manager, http_config());
 
     // The MCP service sits behind the auth layer (static token and/or OAuth,
     // from `Authorization: Bearer` or `X-Homelab-Token`; a pass-through only
@@ -6969,6 +7330,7 @@ mod tests {
                 credential,
                 sub,
                 scopes,
+                ..
             }) => {
                 let kind = match credential {
                     OperatorCredential::OAuth => "oauth",
@@ -7669,6 +8031,31 @@ mod tests {
         assert_eq!(v["containers"], json!([]));
     }
 
+    /// The success body says when `stdout` is only the last lines of the
+    /// output (`dropped_lines`, as the CLI's `--json` result does) and omits
+    /// the key when nothing was dropped.
+    #[test]
+    fn compose_success_says_how_many_output_lines_were_dropped() {
+        use hlctrl_compose::event::ComposeResult;
+        let mut result: ComposeResult = serde_json::from_value(json!({
+            "key": "alpha/monitoring",
+            "node": "alpha",
+            "project": "monitoring",
+            "success": true,
+            "exit_code": 0,
+            "stdout": "tail",
+            "stderr": "",
+            "duration_ms": 1,
+        }))
+        .expect("a ComposeResult");
+        let v = build_compose_success("up", "monitoring", "alpha", &result, json!({}));
+        assert!(v.get("dropped_lines").is_none());
+        result.dropped_lines = 1234;
+        let v = build_compose_success("up", "monitoring", "alpha", &result, json!({}));
+        assert_eq!(v["dropped_lines"], 1234);
+        assert_eq!(v["stdout"], "tail");
+    }
+
     /// A pull's result says which containers `up -d` would put on a new image;
     /// every other verb has no `image_status` key at all.
     #[test]
@@ -7790,6 +8177,9 @@ mod tests {
             })
         });
         h.on::<ComposeRun, _>(|_| Ok(ExitResult { exit_code: 0 }));
+        h.on::<hlctrl_priv::proto::docker_ops::ComposeBuild, _>(|_| {
+            Ok(ExitResult { exit_code: 0 })
+        });
         h.on::<hlctrl_priv::proto::docker_ops::ComposeLocate, _>(|_| {
             Err(hlctrl_priv::proto::HelperError::new(
                 hlctrl_priv::proto::ErrorKind::NotFound,
@@ -7830,6 +8220,8 @@ mod tests {
         let Json(out) = server
             .homelab_compose(Parameters(ComposeLifecycleParams {
                 signal: None,
+                no_cache: false,
+                pull: false,
                 changelog: true,
                 service: "web".to_string(),
                 node: None,
@@ -7872,6 +8264,8 @@ mod tests {
         let Json(out) = server
             .homelab_compose(Parameters(ComposeLifecycleParams {
                 signal: None,
+                no_cache: false,
+                pull: false,
                 changelog: true,
                 service: "web".to_string(),
                 node: None,
@@ -7905,6 +8299,8 @@ mod tests {
         let call = |services: &[&str], signal: Option<ComposeSignal>, op| {
             Parameters(ComposeLifecycleParams {
                 signal,
+                no_cache: false,
+                pull: false,
                 changelog: true,
                 service: "web".to_string(),
                 node: None,
@@ -8021,6 +8417,8 @@ mod tests {
             let Json(out) = server
                 .homelab_compose(Parameters(ComposeLifecycleParams {
                     signal: None,
+                    no_cache: false,
+                    pull: false,
                     changelog: true,
                     service: "web".to_string(),
                     node: None,
@@ -8060,6 +8458,8 @@ mod tests {
     ) -> Parameters<ComposeLifecycleParams> {
         Parameters(ComposeLifecycleParams {
             signal: None,
+            no_cache: false,
+            pull: false,
             changelog: true,
             service: "web".to_string(),
             node: None,
@@ -8095,6 +8495,18 @@ mod tests {
             &format!("nodes:\n{}", zfs_node_yaml("nodeA", "nodea-host")),
         );
         let h = compose_helper(vec![compose_row("myapp", "web")]);
+        // A rebuild with build options locates the project to lock it.
+        h.on::<hlctrl_priv::proto::docker_ops::ComposeLocate, _>(|_| {
+            use hlctrl_priv::proto::types::{PathRef, RelPath, RootName};
+            Ok(hlctrl_priv::proto::docker_ops::LocateResult {
+                dir: PathRef {
+                    root: RootName::parse("apps").unwrap(),
+                    rel: RelPath::parse("myapp").unwrap(),
+                },
+                files: vec![RelPath::parse("compose.yaml").unwrap()],
+                from: hlctrl_priv::proto::docker_ops::ProjectSource::Probe,
+            })
+        });
         let server = test_server(dir.path(), Arc::new(h.clone()));
         (dir, server, h)
     }
@@ -8150,6 +8562,134 @@ mod tests {
                 json!({"project": "myapp", "verb": "rmi"}),
             ]
         );
+    }
+
+    /// #176: `rebuild` with `no_cache` and/or `pull` is a `compose.build`
+    /// followed by the ordinary `compose.run` rebuild; the options are echoed
+    /// and the body says it is the `up` stage. Every other operation refuses
+    /// the options before any helper call, naming the one that was set.
+    #[tokio::test]
+    async fn rebuild_with_options_builds_then_runs_and_other_operations_refuse_them() {
+        use hlctrl_priv::proto::method::Method;
+        let (_d, server, h) = compose_server_fixture();
+        let mut p = compose_params(ComposeLifecycleOperation::Rebuild, &["web"], None);
+        p.0.no_cache = true;
+        p.0.pull = true;
+        let Json(out) = server.homelab_compose(p).await;
+        assert_eq!(out.0["ok"], true, "{}", out.0);
+        assert_eq!(out.0["no_cache"], true, "{}", out.0);
+        assert_eq!(out.0["pull"], true, "{}", out.0);
+        assert_eq!(out.0["stage"], "up", "{}", out.0);
+        let builds: Vec<serde_json::Value> = h
+            .calls_of(Method::ComposeBuild)
+            .iter()
+            .map(|c| c.params.clone())
+            .collect();
+        assert_eq!(
+            builds,
+            [json!({"project": "myapp", "services": ["web"], "no_cache": true, "pull": true})]
+        );
+        let runs: Vec<serde_json::Value> = h
+            .calls_of(Method::ComposeRun)
+            .iter()
+            .map(|c| c.params.clone())
+            .collect();
+        assert_eq!(
+            runs,
+            [json!({"project": "myapp", "verb": "rebuild", "services": ["web"]})]
+        );
+        let order: Vec<Method> = h
+            .methods()
+            .into_iter()
+            .filter(|m| matches!(m, Method::ComposeBuild | Method::ComposeRun))
+            .collect();
+        assert_eq!(order, [Method::ComposeBuild, Method::ComposeRun]);
+
+        let (_d, server, h) = compose_server_fixture();
+        for op in [
+            ComposeLifecycleOperation::Up,
+            ComposeLifecycleOperation::Pull,
+            ComposeLifecycleOperation::Stop,
+        ] {
+            let mut p = compose_params(op, &["web"], Some("r"));
+            p.0.pull = true;
+            let Json(out) = server.homelab_compose(p).await;
+            assert_eq!(out.0["error"], "invalid_input", "{op:?}: {}", out.0);
+            let msg = out.0["message"].as_str().unwrap_or_default();
+            assert!(
+                msg.contains("`pull`") && !msg.contains("`no_cache`"),
+                "{msg}"
+            );
+        }
+        assert!(h.methods().is_empty(), "{:?}", h.methods());
+    }
+
+    /// A failed build ends the operation before the `up`: the body names the
+    /// stage and still echoes the options.
+    #[tokio::test]
+    async fn a_failed_build_reports_stage_build_with_the_options_and_sends_no_up() {
+        use hlctrl_priv::proto::docker_ops::{ComposeBuild, ExitResult};
+        use hlctrl_priv::proto::method::Method;
+        let (_d, server, h) = compose_server_fixture();
+        h.on::<ComposeBuild, _>(|_| Ok(ExitResult { exit_code: 2 }));
+        let mut p = compose_params(ComposeLifecycleOperation::Rebuild, &["web"], None);
+        p.0.no_cache = true;
+        let Json(out) = server.homelab_compose(p).await;
+        assert_eq!(out.0["ok"], false, "{}", out.0);
+        assert_eq!(out.0["stage"], "build", "{}", out.0);
+        assert_eq!(out.0["exit_code"], 2, "{}", out.0);
+        assert_eq!(out.0["no_cache"], true, "{}", out.0);
+        assert!(out.0.get("pull").is_none(), "{}", out.0);
+        assert_eq!(out.0["services"], json!(["web"]), "{}", out.0);
+        assert!(h.calls_of(Method::ComposeRun).is_empty());
+    }
+
+    /// A helper without `compose.build` fails the build stage with its typed
+    /// error, which keeps its code and gains the stage and the options.
+    #[tokio::test]
+    async fn a_helper_without_compose_build_fails_the_build_stage_with_its_code() {
+        use hlctrl_priv::proto::docker_ops::ComposeBuild;
+        use hlctrl_priv::proto::method::Method;
+        let (_d, server, h) = compose_server_fixture();
+        h.on::<ComposeBuild, _>(|_| {
+            Err(hlctrl_priv::proto::HelperError::new(
+                hlctrl_priv::proto::ErrorKind::UnsupportedOperation,
+                "compose.build is not served",
+            ))
+        });
+        let mut p = compose_params(ComposeLifecycleOperation::Rebuild, &[], None);
+        p.0.pull = true;
+        let Json(out) = server.homelab_compose(p).await;
+        assert_eq!(out.0["error"], "unsupported_operation", "{}", out.0);
+        assert_eq!(out.0["stage"], "build", "{}", out.0);
+        assert_eq!(out.0["pull"], true, "{}", out.0);
+        assert!(h.calls_of(Method::ComposeRun).is_empty());
+    }
+
+    /// A failed `up` after a good build is stage `up`; a failed plain run has
+    /// no stage and still echoes its options.
+    #[tokio::test]
+    async fn a_failed_up_reports_stage_up_and_a_plain_failure_has_no_stage() {
+        use hlctrl_priv::proto::docker_ops::{ComposeRun, ExitResult};
+        let (_d, server, h) = compose_server_fixture();
+        h.on::<ComposeRun, _>(|_| Ok(ExitResult { exit_code: 4 }));
+        let mut p = compose_params(ComposeLifecycleOperation::Rebuild, &[], None);
+        p.0.pull = true;
+        let Json(out) = server.homelab_compose(p).await;
+        assert_eq!(out.0["ok"], false, "{}", out.0);
+        assert_eq!(out.0["stage"], "up", "{}", out.0);
+        assert_eq!(out.0["pull"], true, "{}", out.0);
+
+        let Json(out) = server
+            .homelab_compose(compose_params(
+                ComposeLifecycleOperation::Rebuild,
+                &["web"],
+                None,
+            ))
+            .await;
+        assert_eq!(out.0["ok"], false, "{}", out.0);
+        assert!(out.0.get("stage").is_none(), "{}", out.0);
+        assert_eq!(out.0["services"], json!(["web"]), "{}", out.0);
     }
 
     /// `down` and `rmi` act on the whole project: naming `services` is
@@ -8289,6 +8829,8 @@ mod tests {
             let Json(out) = server
                 .homelab_compose(Parameters(ComposeLifecycleParams {
                     signal: None,
+                    no_cache: false,
+                    pull: false,
                     changelog: true,
                     service: "mcp".to_string(),
                     node: None,
@@ -8357,6 +8899,8 @@ mod tests {
         let Json(out) = server
             .homelab_compose(Parameters(ComposeLifecycleParams {
                 signal: None,
+                no_cache: false,
+                pull: false,
                 changelog: true,
                 service: "mcp".to_string(),
                 node: None,
@@ -8382,6 +8926,8 @@ mod tests {
         let Json(out) = server
             .homelab_compose(Parameters(ComposeLifecycleParams {
                 signal: None,
+                no_cache: false,
+                pull: false,
                 changelog: true,
                 service: "web".to_string(),
                 node: None,
@@ -8408,6 +8954,8 @@ mod tests {
         let Json(out) = server
             .homelab_compose(Parameters(ComposeLifecycleParams {
                 signal: None,
+                no_cache: false,
+                pull: false,
                 changelog: true,
                 service: "app".to_string(),
                 node: None,
@@ -9213,6 +9761,7 @@ mod tests {
                 containers_known: true,
                 truncated: false,
                 overlays: vec![],
+                host_peers: Some(vec![]),
             })
         });
         h.on::<ZfsDestroy, _>(move |p| {
@@ -10316,6 +10865,8 @@ mod tests {
             "homelab_helper_update",
             "homelab_file_remove",
             "homelab_dataset_set",
+            "homelab_sanoid_set",
+            "homelab_sanoid_remove",
             // Minting, revoking, extending or widening a credential.
             "homelab_grant_create",
             "homelab_grant_revoke",
@@ -11355,6 +11906,276 @@ nodes:
                 }))
                 .await;
             assert_eq!(out.0["error"], "not_found", "{:?}", out.0);
+        }
+
+        // ---- homelab_sanoid_* ------------------------------------------------
+
+        fn sanoid_sha(c: char) -> String {
+            c.to_string().repeat(64)
+        }
+
+        pub(crate) fn sanoid_change(
+            changed: bool,
+            before: &str,
+            after: &str,
+        ) -> hlctrl_core::priv_client::proto::sanoid_ops::SanoidChangeResult {
+            use hlctrl_core::priv_client::proto::stream::Sha256Hex;
+            hlctrl_core::priv_client::proto::sanoid_ops::SanoidChangeResult {
+                changed,
+                sha256_before: Sha256Hex::parse(&sanoid_sha('a')).unwrap(),
+                sha256_after: Sha256Hex::parse(&sanoid_sha('b')).unwrap(),
+                before: before.into(),
+                after: after.into(),
+                kept_keys: vec![],
+                warnings: vec![],
+            }
+        }
+
+        pub(crate) fn sanoid_set_params(dataset: &str) -> SanoidSetParams {
+            SanoidSetParams {
+                dataset: dataset.into(),
+                node: None,
+                expected_sha256: sanoid_sha('a'),
+                use_template: None,
+                autosnap: Some(false),
+                autoprune: None,
+                recursive: None,
+                process_children_only: None,
+                reason: "stop snapshots of the test dataset".into(),
+            }
+        }
+
+        #[tokio::test]
+        async fn sanoid_get_returns_the_file_and_the_effective_policy() {
+            use hlctrl_core::priv_client::proto::sanoid_ops::{
+                Effective, EffectiveSource, SanoidGet, SanoidGetResult,
+            };
+            let h = app_node(&["pool/*"]);
+            h.on::<SanoidGet, _>(|p| {
+                let dataset = p.dataset.expect("the tool always names a dataset");
+                assert_eq!(dataset.to_string(), "pool/app");
+                Ok(SanoidGetResult {
+                    sha256: hlctrl_core::priv_client::proto::stream::Sha256Hex::parse(&sanoid_sha(
+                        'a',
+                    ))
+                    .unwrap(),
+                    sections: vec![],
+                    templates: vec![],
+                    effective: Some(Effective {
+                        dataset,
+                        source: Some(EffectiveSource {
+                            section: "pool".into(),
+                            inherited: true,
+                            recursive: None,
+                        }),
+                        contributors: vec!["pool".into()],
+                        template_chain: vec![],
+                        autosnap: Some(true),
+                        autoprune: Some(true),
+                        notes: vec![],
+                    }),
+                })
+            });
+            let (_dir, server) = zfs_server(&h);
+            let Json(out) = server
+                .homelab_sanoid_get(Parameters(SanoidGetParams {
+                    dataset: "pool/app".into(),
+                    node: None,
+                }))
+                .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_eq!(out.0["sha256"], sanoid_sha('a'));
+            assert_eq!(out.0["node"], "charlie");
+            assert_eq!(out.0["effective"]["source"]["inherited"], true);
+            assert_eq!(out.0["effective"]["autosnap"], true);
+            // A dataset the node does not list never reaches the helper.
+            let Json(out) = server
+                .homelab_sanoid_get(Parameters(SanoidGetParams {
+                    dataset: "pool/nope".into(),
+                    node: None,
+                }))
+                .await;
+            assert_eq!(out.0["error"], "not_found", "{:?}", out.0);
+            assert_eq!(h.calls_of(Method::SanoidGet).len(), 1);
+        }
+
+        #[tokio::test]
+        async fn sanoid_set_sends_typed_params_and_records_the_change() {
+            use hlctrl_core::priv_client::proto::sanoid_ops::SanoidSet;
+            let h = app_node(&["pool/*"]);
+            h.on::<SanoidSet, _>(|p| {
+                assert_eq!(p.dataset.to_string(), "pool/app");
+                assert_eq!(p.expected_sha256.to_string(), sanoid_sha('a'));
+                assert_eq!(p.autosnap, Some(false));
+                assert!(p.autoprune.is_none() && p.recursive.is_none());
+                Ok(sanoid_change(true, "", "[pool/app]\nautosnap = no\n"))
+            });
+            let (_dir, server) = zfs_server(&h);
+            let Json(out) = server
+                .homelab_sanoid_set(Parameters(sanoid_set_params("pool/app")))
+                .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_eq!(out.0["changed"], true);
+            assert_eq!(out.0["after"], "[pool/app]\nautosnap = no\n");
+            assert!(out.0["changelog"].get("logged").is_some(), "{:?}", out.0);
+            assert_eq!(h.calls_of(Method::SanoidSet).len(), 1);
+        }
+
+        #[tokio::test]
+        async fn sanoid_set_and_remove_refuse_bad_arguments_before_the_helper() {
+            let h = app_node(&["pool/*"]);
+            let (_dir, server) = zfs_server(&h);
+            let set = |f: &dyn Fn(&mut SanoidSetParams)| {
+                let mut p = sanoid_set_params("pool/app");
+                f(&mut p);
+                p
+            };
+            for p in [
+                set(&|p| p.dataset = "pool/*".into()),
+                set(&|p| p.expected_sha256 = "abc".into()),
+                set(&|p| p.autosnap = None),
+                set(&|p| p.recursive = Some("maybe".into())),
+                set(&|p| p.use_template = Some(vec!["a,b".into()])),
+                set(&|p| p.use_template = Some(vec![])),
+                set(&|p| p.reason = "   ".into()),
+            ] {
+                let Json(out) = server.homelab_sanoid_set(Parameters(p)).await;
+                assert!(
+                    matches!(
+                        out.0["error"].as_str(),
+                        Some("invalid_input" | "reason_required")
+                    ),
+                    "{:?}",
+                    out.0
+                );
+            }
+            for (sha, reason) in [("abc", "r"), (sanoid_sha('a').as_str(), "")] {
+                let Json(out) = server
+                    .homelab_sanoid_remove(Parameters(SanoidRemoveParams {
+                        dataset: "pool/app".into(),
+                        node: None,
+                        expected_sha256: sha.into(),
+                        reason: reason.into(),
+                    }))
+                    .await;
+                assert!(out.0.get("error").is_some(), "{:?}", out.0);
+            }
+            assert!(h.calls().is_empty(), "{:?}", h.methods());
+        }
+
+        #[tokio::test]
+        async fn sanoid_remove_logs_what_it_removed_and_an_unchanged_set_logs_nothing() {
+            use hlctrl_core::priv_client::proto::sanoid_ops::{SanoidRemove, SanoidSet};
+            let h = app_node(&["pool/*"]);
+            h.on::<SanoidRemove, _>(|p| {
+                assert_eq!(p.dataset.to_string(), "pool/app");
+                Ok(sanoid_change(true, "[pool/app]\nautosnap = no\n", ""))
+            });
+            h.on::<SanoidSet, _>(|_| {
+                Ok(sanoid_change(
+                    false,
+                    "[pool/app]\nautosnap = no\n",
+                    "[pool/app]\nautosnap = no\n",
+                ))
+            });
+            let (_dir, server) = zfs_server(&h);
+            let Json(out) = server
+                .homelab_sanoid_remove(Parameters(SanoidRemoveParams {
+                    dataset: "pool/app".into(),
+                    node: None,
+                    expected_sha256: sanoid_sha('a'),
+                    reason: "no longer needed".into(),
+                }))
+                .await;
+            assert_eq!(
+                out.0["before"], "[pool/app]\nautosnap = no\n",
+                "{:?}",
+                out.0
+            );
+            assert!(out.0["changelog"].get("logged").is_some());
+            let Json(out) = server
+                .homelab_sanoid_set(Parameters(sanoid_set_params("pool/app")))
+                .await;
+            assert_eq!(out.0["changed"], false);
+            assert_eq!(out.0["changelog"]["reason"], "unchanged");
+        }
+
+        /// A section outlives its dataset: `remove` accepts the name of an
+        /// existing section the node no longer lists, and refuses a name that
+        /// is neither (the same rule `hlctrl sanoid remove` follows).
+        #[tokio::test]
+        async fn sanoid_remove_accepts_a_stale_section_and_refuses_an_unknown_name() {
+            use hlctrl_core::priv_client::proto::sanoid_ops::{
+                ConfSection, SanoidGet, SanoidGetResult, SanoidRemove,
+            };
+            let h = app_node(&["pool/*"]);
+            h.on::<SanoidGet, _>(|_| {
+                Ok(SanoidGetResult {
+                    sha256: hlctrl_core::priv_client::proto::stream::Sha256Hex::parse(&sanoid_sha(
+                        'a',
+                    ))
+                    .unwrap(),
+                    sections: vec![ConfSection {
+                        name: "pool/stale".into(),
+                        keys: vec![],
+                    }],
+                    templates: vec![],
+                    effective: None,
+                })
+            });
+            h.on::<SanoidRemove, _>(|p| {
+                assert_eq!(p.dataset.to_string(), "pool/stale");
+                Ok(sanoid_change(true, "[pool/stale]\n", ""))
+            });
+            let (_dir, server) = zfs_server(&h);
+            let remove = |dataset: &str| {
+                Parameters(SanoidRemoveParams {
+                    dataset: dataset.into(),
+                    node: None,
+                    expected_sha256: sanoid_sha('a'),
+                    reason: "dataset is gone".into(),
+                })
+            };
+            let Json(out) = server.homelab_sanoid_remove(remove("pool/stale")).await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            let Json(out) = server.homelab_sanoid_remove(remove("pool/nope")).await;
+            assert_eq!(out.0["error"], "not_found", "{:?}", out.0);
+            assert_eq!(h.calls_of(Method::SanoidRemove).len(), 1);
+        }
+
+        /// A set needs the dataset on the node; the core function refuses the
+        /// rest, so `hlctrl sanoid set` does too.
+        #[tokio::test]
+        async fn sanoid_set_of_a_dataset_the_node_does_not_list_is_not_found() {
+            use hlctrl_core::priv_client::proto::sanoid_ops::SanoidSet;
+            let h = app_node(&["pool/*"]);
+            h.on::<SanoidSet, _>(|_| Ok(sanoid_change(true, "", "[x]\n")));
+            let (_dir, server) = zfs_server(&h);
+            let Json(out) = server
+                .homelab_sanoid_set(Parameters(sanoid_set_params("pool/nope")))
+                .await;
+            assert_eq!(out.0["error"], "not_found", "{:?}", out.0);
+            assert!(h.calls_of(Method::SanoidSet).is_empty());
+        }
+
+        #[tokio::test]
+        async fn a_helper_refusal_reaches_the_caller_with_its_structure() {
+            use hlctrl_core::priv_client::proto::sanoid_ops::SanoidSet;
+            let h = app_node(&["pool/*"]);
+            h.on::<SanoidSet, _>(|_| {
+                Err(
+                    HelperError::new(ErrorKind::CommandFailed, "sanoid rejected it")
+                        .with("reason", "sanoid_check")
+                        .with("stderr", "FATAL ERROR: bad key"),
+                )
+            });
+            let (_dir, server) = zfs_server(&h);
+            let Json(out) = server
+                .homelab_sanoid_set(Parameters(sanoid_set_params("pool/app")))
+                .await;
+            let text = out.0.to_string();
+            assert!(text.contains("sanoid_check"), "{text}");
+            assert!(text.contains("FATAL ERROR: bad key"), "{text}");
         }
 
         #[tokio::test]
@@ -12524,6 +13345,8 @@ nodes:
             let Json(out) = server
                 .homelab_compose(Parameters(ComposeLifecycleParams {
                     signal: None,
+                    no_cache: false,
+                    pull: false,
                     changelog: true,
                     service: "web".into(),
                     node: None,
@@ -12558,6 +13381,8 @@ nodes:
             let server = test_server(dir.path(), Arc::new(h.clone()));
             let call = |services: &[&str]| ComposeLifecycleParams {
                 signal: None,
+                no_cache: false,
+                pull: false,
                 changelog: true,
                 service: "web".into(),
                 node: None,
@@ -13455,6 +14280,8 @@ nodes:
         fn restart(service: &str) -> Parameters<ComposeLifecycleParams> {
             Parameters(ComposeLifecycleParams {
                 signal: None,
+                no_cache: false,
+                pull: false,
                 changelog: true,
                 service: service.to_string(),
                 node: None,
@@ -13717,6 +14544,7 @@ nodes:
             Principal::Operator {
                 credential: principal::OperatorCredential::StaticToken,
                 sub: None,
+                client_id: None,
                 scopes: Vec::new(),
             }
         }
@@ -14355,6 +15183,8 @@ nodes:
         ) -> Parameters<ComposeLifecycleParams> {
             Parameters(ComposeLifecycleParams {
                 signal: None,
+                no_cache: false,
+                pull: false,
                 changelog: true,
                 service: service.into(),
                 node: None,
@@ -14852,6 +15682,7 @@ nodes:
                     withheld: false,
                 };
                 Ok(ContainerDetail {
+                    env_withheld: 0,
                     id: "0".repeat(64),
                     name: p.container.as_str().into(),
                     image_ref: "img:latest".into(),
@@ -15009,6 +15840,7 @@ nodes:
             let me = principal::Principal::Operator {
                 credential: principal::OperatorCredential::Unauthenticated,
                 sub: None,
+                client_id: None,
                 scopes: Vec::new(),
             };
             let (Json(out), notes) = audit::collect(principal::scope(
@@ -15281,6 +16113,7 @@ nodes:
             let me = principal::Principal::Operator {
                 credential: principal::OperatorCredential::Unauthenticated,
                 sub: None,
+                client_id: None,
                 scopes: Vec::new(),
             };
             let long = "x".repeat(4096);
@@ -15644,6 +16477,8 @@ nodes:
                         grant(spec),
                         server.homelab_compose(Parameters(ComposeLifecycleParams {
                             signal: Some(ComposeSignal::Term),
+                            no_cache: false,
+                            pull: false,
                             changelog: true,
                             service: "authelia".into(),
                             node: None,
@@ -16140,6 +16975,7 @@ nodes:
             let operator = Principal::Operator {
                 credential: principal::OperatorCredential::Unauthenticated,
                 sub: None,
+                client_id: None,
                 scopes: Vec::new(),
             };
             let router = HomelabServer::tool_router();
@@ -16360,6 +17196,7 @@ nodes:
             Principal::Operator {
                 credential: principal::OperatorCredential::OAuth,
                 sub: Some("admin-1".into()),
+                client_id: None,
                 scopes: vec!["mcp:read".into(), principal::GRANT_SCOPE.into()],
             }
         }
@@ -16415,6 +17252,7 @@ nodes:
             let operator = Principal::Operator {
                 credential: principal::OperatorCredential::StaticToken,
                 sub: None,
+                client_id: None,
                 scopes: Vec::new(),
             };
             let file_only = json!({"allow": [{"ops": ["issue.infra_file"],
@@ -16954,6 +17792,11 @@ nodes:
                 "homelab_dataset_destroy" | "homelab_dataset_share" => ds.clone(),
                 "homelab_dataset_create" => ds.clone(),
                 "homelab_dataset_set" => ds_with(json!({"prop": "atime", "value": "off"})),
+                "homelab_sanoid_get" => ds.clone(),
+                "homelab_sanoid_set" => {
+                    ds_with(json!({"expected_sha256": "0".repeat(64), "autosnap": false}))
+                }
+                "homelab_sanoid_remove" => ds_with(json!({"expected_sha256": "0".repeat(64)})),
                 "homelab_dataset_rollback" | "homelab_snapshot_destroy" => {
                     json!({"snapshot": "scratch/test/x@s", "node": "nodeA", "reason": "r"})
                 }
@@ -17002,6 +17845,9 @@ nodes:
                 "homelab_dataset_destroy" => server.homelab_dataset_destroy(p(args)).await,
                 "homelab_dataset_create" => server.homelab_dataset_create(p(args)).await,
                 "homelab_dataset_set" => server.homelab_dataset_set(p(args)).await,
+                "homelab_sanoid_get" => server.homelab_sanoid_get(p(args)).await,
+                "homelab_sanoid_set" => server.homelab_sanoid_set(p(args)).await,
+                "homelab_sanoid_remove" => server.homelab_sanoid_remove(p(args)).await,
                 "homelab_dataset_share" => server.homelab_dataset_share(p(args)).await,
                 "homelab_dataset_rollback" => server.homelab_dataset_rollback(p(args)).await,
                 "homelab_snapshot_list" => server.homelab_snapshot_list(p(args)).await,
@@ -17248,6 +18094,148 @@ nodes:
                 "only the atime set ran"
             );
             assert!(h.calls_of(Method::ZfsInherit).is_empty());
+        }
+
+        /// A grant listing `sanoid.set` for its dataset may set the dataset's
+        /// own snapshot keys, never `recursive` or `process_children_only`
+        /// (which reach beyond the one name it covers), and not outside it.
+        #[tokio::test]
+        async fn a_grant_sanoid_set_is_limited_to_its_dataset_and_keys() {
+            use hlctrl_core::priv_client::proto::sanoid_ops::{
+                SanoidGet, SanoidGetResult, SanoidSet,
+            };
+            let (_d, server, h) = devbox_node();
+            h.on::<SanoidSet, _>(|_| Ok(super::node_op_tools::sanoid_change(true, "", "[x]\n")));
+            h.on::<SanoidGet, _>(|_| {
+                Ok(SanoidGetResult {
+                    sha256: hlctrl_core::priv_client::proto::stream::Sha256Hex::parse(
+                        &"a".repeat(64),
+                    )
+                    .unwrap(),
+                    sections: vec![],
+                    templates: vec![],
+                    effective: None,
+                })
+            });
+            let call = |dataset: &str, f: &dyn Fn(&mut SanoidSetParams)| {
+                let mut p = super::node_op_tools::sanoid_set_params(dataset);
+                f(&mut p);
+                Parameters(p)
+            };
+            let g = || grant(devbox_a(&["sanoid.set"]));
+            let Json(out) = principal::scope(
+                g(),
+                server.homelab_sanoid_set(call("scratch/test/devbox-a", &|_| {})),
+            )
+            .await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
+            for f in [
+                (&|p: &mut SanoidSetParams| p.recursive = Some("yes".into()))
+                    as &dyn Fn(&mut SanoidSetParams),
+                &|p| p.process_children_only = Some(true),
+            ] {
+                let Json(out) = principal::scope(
+                    g(),
+                    server.homelab_sanoid_set(call("scratch/test/devbox-a", f)),
+                )
+                .await;
+                assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
+            }
+            let Json(out) = principal::scope(
+                g(),
+                server.homelab_sanoid_set(call("scratch/test/devbox-a2", &|_| {})),
+            )
+            .await;
+            assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
+            assert_eq!(h.calls_of(Method::SanoidSet).len(), 1);
+        }
+
+        /// A set drops the managed keys it does not pass, so a grant (which
+        /// may pass neither `recursive` nor `process_children_only`) may not
+        /// set or remove a section that already carries one; a section
+        /// without them is still its to set and remove, even one whose
+        /// dataset is gone.
+        #[tokio::test]
+        async fn a_grant_cannot_drop_or_remove_a_wide_key_through_sanoid_set_or_remove() {
+            use hlctrl_core::priv_client::proto::sanoid_ops::{
+                ConfKey, ConfSection, SanoidGet, SanoidGetResult, SanoidRemove, SanoidSet,
+            };
+            let (_d, server, h) = devbox_node();
+            h.on::<SanoidSet, _>(|_| Ok(super::node_op_tools::sanoid_change(true, "", "[x]\n")));
+            h.on::<SanoidRemove, _>(|_| Ok(super::node_op_tools::sanoid_change(true, "[x]\n", "")));
+            h.on::<SanoidGet, _>(|_| {
+                let section = |name: &str, key: &str, value: &str| ConfSection {
+                    name: name.into(),
+                    keys: vec![
+                        ConfKey {
+                            key: "autosnap".into(),
+                            value: "yes".into(),
+                        },
+                        ConfKey {
+                            key: key.into(),
+                            value: value.into(),
+                        },
+                    ],
+                };
+                Ok(SanoidGetResult {
+                    sha256: hlctrl_core::priv_client::proto::stream::Sha256Hex::parse(
+                        &"a".repeat(64),
+                    )
+                    .unwrap(),
+                    sections: vec![
+                        section("scratch/test/devbox-a", "recursive", "zfs"),
+                        section("scratch/test/devbox-a/data", "hourly", "5"),
+                        section(
+                            "scratch/test/devbox-a/data/cache",
+                            "process_children_only",
+                            "yes",
+                        ),
+                        section("scratch/test/devbox-a/gone", "hourly", "5"),
+                    ],
+                    templates: vec![],
+                    effective: None,
+                })
+            });
+            let g = || grant(devbox_a(&["sanoid.set", "sanoid.remove"]));
+            let remove = |dataset: &str| {
+                Parameters(SanoidRemoveParams {
+                    dataset: dataset.into(),
+                    node: None,
+                    expected_sha256: "a".repeat(64),
+                    reason: "cleanup".into(),
+                })
+            };
+            let set = |dataset: &str| {
+                let mut p = super::node_op_tools::sanoid_set_params(dataset);
+                p.reason = "cleanup".into();
+                Parameters(p)
+            };
+            // Refused, and nothing reached the helper's mutation ops.
+            for dataset in ["scratch/test/devbox-a", "scratch/test/devbox-a/data/cache"] {
+                let Json(out) =
+                    principal::scope(g(), server.homelab_sanoid_set(set(dataset))).await;
+                assert_eq!(out.0["error"], "forbidden_by_grant", "{dataset}: {}", out.0);
+                let Json(out) =
+                    principal::scope(g(), server.homelab_sanoid_remove(remove(dataset))).await;
+                assert_eq!(out.0["error"], "forbidden_by_grant", "{dataset}: {}", out.0);
+            }
+            assert!(h.calls_of(Method::SanoidSet).is_empty());
+            assert!(h.calls_of(Method::SanoidRemove).is_empty());
+            // A section without them: set and remove go through, and a
+            // section whose dataset is gone can be removed.
+            let Json(out) = principal::scope(
+                g(),
+                server.homelab_sanoid_set(set("scratch/test/devbox-a/data")),
+            )
+            .await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
+            for dataset in ["scratch/test/devbox-a/data", "scratch/test/devbox-a/gone"] {
+                let Json(out) =
+                    principal::scope(g(), server.homelab_sanoid_remove(remove(dataset))).await;
+                assert!(out.0.get("error").is_none(), "{dataset}: {}", out.0);
+            }
+            assert_eq!(h.calls_of(Method::SanoidSet).len(), 1);
+            assert_eq!(h.calls_of(Method::SanoidRemove).len(), 2);
         }
 
         /// One tool, two ops: a grant listing only `dataset.set` may not
@@ -19008,7 +19996,7 @@ nodes:
                 StreamableHttpService::new(
                     move || Ok(server.clone()),
                     Arc::new(LocalSessionManager::default()),
-                    StreamableHttpServerConfig::default().disable_allowed_hosts(),
+                    http_config(),
                 )
             };
             let probe_dir = tempfile::tempdir().expect("tempdir");

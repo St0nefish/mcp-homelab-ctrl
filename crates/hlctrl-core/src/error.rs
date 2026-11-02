@@ -607,13 +607,15 @@ pub fn with_context(context: &str, e: HlError) -> HlError {
 ///   `holders` (each with its `age`), an `unreachable`'s `outcome_unknown`.
 /// - A policy refusal whose rule has a hint ([`crate::hints`]) carries
 ///   `hints` (`[{rule, usage_section, text}]`, one per distinct rule, in the
-///   order the rules appear) and `hints_note`, beside its own fields.
+///   order the rules appear) and `hints_note`, beside its own fields. So does
+///   an `unsupported_operation` for `compose.build` (rule `compose.build`: the
+///   node's helper predates build options).
 pub fn envelope(e: &HlError) -> Value {
     let mut body = body(e);
     let hints = crate::hints::hints_for(e);
     if !hints.is_empty() {
         body["hints"] = serde_json::to_value(&hints).unwrap_or(Value::Null);
-        body["hints_note"] = Value::String(crate::hints::POLICY_NOTE.to_string());
+        body["hints_note"] = Value::String(crate::hints::note_for(e).to_string());
     }
     body
 }

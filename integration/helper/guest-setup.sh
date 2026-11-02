@@ -194,6 +194,20 @@ printf 'k\n' >/testpool/hl/apps/db/secrets/x.key
 printf '{}\n' >/testpool/hl/apps/db/secrets/acme.json
 chmod 0400 /testpool/hl/apps/db/secrets/*
 
+# docker.container_detail env withholding: the service takes its env from a
+# NESTED dotenv file under secrets/ plus one plain variable.
+project envdetail 'services:
+  app:
+    image: alpine:3.21
+    command: ["sleep", "600"]
+    env_file: ./secrets/sub/app.env
+    environment:
+      PLAIN: visible-value
+'
+install -d -o root -g root -m 0700 /testpool/hl/apps/envdetail/secrets /testpool/hl/apps/envdetail/secrets/sub
+printf 'DB_PASS=nested-secret-value\n' >/testpool/hl/apps/envdetail/secrets/sub/app.env
+chmod 0400 /testpool/hl/apps/envdetail/secrets/sub/app.env
+
 # Bind-check refusals (§10.3): a host /etc, and the project's own secrets/.
 project etcbind 'services:
   app:
@@ -306,6 +320,48 @@ if ! command -v exportfs >/dev/null 2>&1; then
       DEBIAN_FRONTEND=noninteractive apt-get -qq install -y nfs-kernel-server' >/dev/null; then
     echo "WARNING: nfs-kernel-server could not be installed; the NFS share case will fail" >&2
   fi
+fi
+
+# ---------------------------------------------------------------------------
+# sanoid, for the sanoid.* ops (optional: the base image may lack it)
+# ---------------------------------------------------------------------------
+if ! command -v sanoid >/dev/null 2>&1; then
+  step "sanoid (not in the base image; installing)"
+  if ! timeout 300 bash -c 'DEBIAN_FRONTEND=noninteractive apt-get -qq update &&
+      DEBIAN_FRONTEND=noninteractive apt-get -qq install -y sanoid' >/dev/null; then
+    echo "WARNING: sanoid could not be installed; the sanoid case will fail" >&2
+  fi
+fi
+# The policy's sanoid.config. The package may ship no sanoid.conf: then a minimal one
+# (a template and a recursive section for the suite's files dataset) is made. An existing
+# one is left alone. When the package did not place its defaults file in /etc/sanoid, the
+# package's copy is installed there, as managed nodes have it. An existing file's ownership
+# and mode are never changed, and the directory's are never adjusted here: the helper refuses
+# an untrusted defaults file, and the sanoid case then fails loudly instead of the setup
+# hiding it (docs: integration/README.md).
+step "sanoid.conf"
+install -d -o root -g root -m 0755 /etc/sanoid
+if [[ ! -e /etc/sanoid/sanoid.conf ]]; then
+  cat >/etc/sanoid/sanoid.conf <<'EOF'
+# hlctrl helper VM suite
+[template_itest]
+	autosnap = yes
+	autoprune = yes
+	hourly = 2
+	daily = 1
+	monthly = 0
+	yearly = 0
+
+[testpool/hl/files]
+	use_template = itest
+	recursive = yes
+EOF
+  chown root:root /etc/sanoid/sanoid.conf
+  chmod 0644 /etc/sanoid/sanoid.conf
+fi
+if [[ ! -e /etc/sanoid/sanoid.defaults.conf && -e /usr/share/sanoid/sanoid.defaults.conf ]]; then
+  echo "placing the package's sanoid.defaults.conf in /etc/sanoid"
+  install -o root -g root -m 0644 /usr/share/sanoid/sanoid.defaults.conf /etc/sanoid/sanoid.defaults.conf
 fi
 
 # ---------------------------------------------------------------------------

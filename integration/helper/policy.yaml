@@ -41,6 +41,9 @@ fs:
   block_datasets:
     - testpool/hl/blocked
 
+sanoid:
+  config: /etc/sanoid/sanoid.conf
+
 bind:
   allow:
     - /testpool/hl/files/shared

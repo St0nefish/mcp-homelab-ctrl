@@ -576,6 +576,10 @@ mod tests {
             ("GITEA__security__SECRET_KEY", "x"),
             ("API_TOKEN", "1234"),
             ("ENABLE_SECRET", "true"),
+            ("DB_PASS", "x"),
+            ("MYSQL_PWD", "x"),
+            ("DB_PWD", "x"),
+            ("smtpPass", "x"),
             ("DATABASE_URL", "postgres://app:pw@db/app"),
             ("AUTH_HEADER", "Bearer abc"),
             ("SEED", "q8Zr4LmW2xT9vKp7Yb3NcF6s"),
@@ -587,6 +591,11 @@ mod tests {
             ("PUID", "1000"),
             ("DB_PASSWORD", ""),
             ("TOKEN_ENDPOINT_AUTH_METHOD", "basic"),
+            ("PASSIVE_MODE", "true"),
+            ("PWDX", "1"),
+            // The shell's working directory, not a password.
+            ("PWD", "/app/data"),
+            ("PASS_THROUGH", "on"),
             ("HOST", "auth.example.com"),
             ("NOTE", " spaced "),
         ] {

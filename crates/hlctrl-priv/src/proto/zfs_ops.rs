@@ -1675,6 +1675,67 @@ pub struct MountPropagation {
     /// `unbindable`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unbindable: bool,
+    /// Where the mount is mounted in its own table (mountinfo field 5, as
+    /// decoded). Absent when the row was not reported with it, or its path
+    /// is not valid UTF-8 (a caller must then not match it to anything).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mount_point: Option<String>,
+    /// The mount's root within its filesystem (mountinfo field 4, as
+    /// decoded). Absent on the same terms as `mount_point`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<String>,
+    /// `shared:N` of the mount's PARENT mount, looked up (mountinfo field 2)
+    /// in the same table the row came from. The kernel propagates an unmount
+    /// by the parent's peer group. Absent when the parent is not in the table
+    /// or is not shared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_shared: Option<u64>,
+    /// `master:N` of the parent mount, on the same terms as `parent_shared`.
+    /// Informational: reported for diagnostics, not used by the controller's
+    /// classification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_master: Option<u64>,
+    /// The parent mount's mount point (mountinfo field 5), absent when the
+    /// parent is not in the table or its path is not valid UTF-8. The kernel
+    /// propagates an unmount at the parent's mountpoint dentry, so a caller
+    /// matches it against the host peer's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_mount_point: Option<String>,
+    /// The parent mount's root (mountinfo field 4), on the same terms as
+    /// `parent_mount_point`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_root: Option<String>,
+}
+
+/// One of the host's own mounts of the dataset (or of a descendant or
+/// snapshot) that is in a peer group. The kernel propagates an unmount by the
+/// PARENT mount's peer group, at the corresponding mountpoint, so a namespace
+/// mount is assumed to follow the host's unmount only when it is in `shared`
+/// at this `mount_point` and `root` and its own parent is in `parent_shared`
+/// at `parent_mount_point` with `parent_root`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct HostPeer {
+    /// `shared:N`: the mount's peer group.
+    pub shared: u64,
+    /// Field 5 of the host's mountinfo row.
+    pub mount_point: String,
+    /// Field 4 of the host's mountinfo row.
+    pub root: String,
+    /// `shared:N` of the host mount's parent mount, from the helper's own
+    /// table; absent when the parent is not found or not shared (no
+    /// namespace mount can then follow this peer).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_shared: Option<u64>,
+    /// Field 5 of the host mount's parent row; absent when the parent is not
+    /// found or its path is not valid UTF-8 (no namespace mount can then
+    /// follow this peer).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_mount_point: Option<String>,
+    /// Field 4 of the host mount's parent row, on the same terms as
+    /// `parent_mount_point`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_root: Option<String>,
 }
 
 impl MountPropagation {
@@ -1771,6 +1832,16 @@ pub struct MountHoldersResult {
     /// directory on the dataset; one per overlay filesystem.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub overlays: Vec<OverlayHolder>,
+    /// The host's own mounts of the dataset (or of a descendant or
+    /// snapshot) that are in a peer group, sorted and unique; empty when the
+    /// host mounts none or none is shared. A namespace mount in one of these
+    /// groups at the same mount point and root is a peer copy the host's
+    /// unmount removes; the same group elsewhere (a bind made inside the
+    /// namespace from the peer copy) is not. Absent from a helper that does
+    /// not report it: a caller must then treat a shared mount as not
+    /// following the host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_peers: Option<Vec<HostPeer>>,
 }
 
 impl Op for ProcMountHolders {

@@ -250,6 +250,7 @@ policy; the first candidate that passes the trust check is used.
 | `git` | `/usr/bin/git` | `/run/current-system/sw/bin/git` |
 | `curl` (`helper.update`) | `/usr/bin/curl`, `/bin/curl` | `/run/current-system/sw/bin/curl` |
 | `systemctl` (`helper.update`, `helper.update_status`) | `/usr/bin/systemctl`, `/bin/systemctl` | `/run/current-system/sw/bin/systemctl` |
+| `sanoid` (`sanoid.set`, `sanoid.remove`) | `/usr/sbin/sanoid`, `/usr/bin/sanoid`, `/usr/local/sbin/sanoid` | `/run/current-system/sw/bin/sanoid` (the ops are refused on NixOS) |
 
 The platform is `nixos` when `/etc/NIXOS` exists, otherwise `debian`. The trust check: a
 root-owned, non-group/other-writable regular executable whose every ancestor directory is
@@ -266,6 +267,26 @@ nodes and on NixOS.
 
 ### 2.8 ZFS, btrfs, NFS
 
+- **sanoid.** `sanoid.get`, `sanoid.set` and `sanoid.remove` are off until the node's policy
+  has `sanoid: {config: <absolute path of sanoid.conf>}`. The helper, as root, needs: the
+  config directory owned by root and not group/other-writable (else `sanoid_dir_untrusted`);
+  write access beside `sanoid.conf` for a temporary file that is fsynced and renamed over it
+  (owner, group and mode kept); a root-owned, non-group/other-writable `sanoid.defaults.conf`
+  in that directory (else `sanoid_defaults_untrusted`); and a private `0700` scratch directory
+  `/run/hlctrl-priv/sanoid-<id>` in which it runs `sanoid --take-snapshots --readonly` on the
+  candidate, with sanoid's cache and run directories inside it. The ops serialise on the
+  helper lock `.sanoid`. The target dataset must pass `fs.allow_datasets` for `sanoid.set` and
+  `sanoid.remove`. NixOS generates sanoid's config, so the ops answer `unavailable`.
+  The mutations need sanoid 2.1.0 or newer (`--cache-dir` and `--run-dir` exist from that
+  release): the helper runs `sanoid --version` first and refuses an older or unreadable one
+  (`unavailable`, `sanoid_too_old` or `sanoid_version_unknown`). The checks fail closed and are
+  never relaxed: the `sanoid` binary must be root-owned and not group/other-writable (as every
+  program the helper runs), and the config directory and `sanoid.defaults.conf` must be owned by
+  root and not group/other-writable. `sanoid.get` still answers when the defaults file fails
+  its check, but its `effective` note names the refusal (for instance its mode). Scratch
+  directories a killed helper left in `/run/hlctrl-priv` are removed at the start of the next
+  validation (real directories named `sanoid-<16 hex>` owned by the helper's user, never
+  following a symlink).
 - **ZFS** is the primary backend. The helper runs `zfs`/`zpool` as root, so no ZFS delegation
   is needed. Which datasets it may change is `fs.allow_datasets` minus `fs.block_datasets`
   in the policy, outside the compiled-in floor.
@@ -373,9 +394,15 @@ to stderr and exits 69. The helper's peer check (`SO_PEERCRED`) then admits only
   beneath it (`docs/operation-safety-architecture.md` §8,
   `docker::parse::container_inspect_with`). The judgement is the node's helper's: a node
   applies the rule of the `hlctrl-priv` it runs. To scrub known secret values from the
-  command's output, the helper also reads, as root, the regular files directly inside the
-  container's compose project's `secrets/` directory (`ops::secret::project_secret_values`);
-  a directory or file it cannot read refuses the exec. It reads no other file for this.
+  command's output, the helper also reads, as root, every regular file in the
+  container's compose project's `secrets/` directory and its subdirectories
+  (`ops::secret::scan_project_secrets`, one walk that also yields the env names
+  `docker.container_detail` withholds). An entry directly in `secrets/` that it cannot read
+  (a symlink, a special file, a file over 1 MiB, an unreadable one) or a `secrets/` directory
+  it cannot list refuses the exec. In a subdirectory such an entry, and anything past the
+  depth (16) or file (4096) caps, is skipped with a warning and not scrubbed; a skipped
+  `*.env` entry, or a cap hit, only makes `docker.container_detail` withhold every env value.
+  It reads no other file for this.
 
 A host administrator still uses sudo and root for their own work. The `deployer` account
 and its grants, where a node still has them, are not part of the ctrl surface and this

@@ -75,7 +75,7 @@ controller (hlctrl-mcp / hlctrl)                         node
   discovery, compose-file reads, the file/secret/dataset tool layers, the
   changelog, `HlError`. The single source of truth for shared behaviour.
 - **`hlctrl-compose`** (library) — parallel compose engine over `hlctrl-core`.
-  Dispatch is one `compose.run` call per target to the node helper (no docker
+  Dispatch is one `compose.run` call per target to the node helper, preceded by `compose.build` for a `rebuild` with build options (no docker
   contexts, no bind mounts, no remote shell). Streams `RunEvent`s for live
   progress. Two-level concurrency: a global semaphore plus per-node
   semaphores, always acquired global-then-node to prevent deadlock. A
@@ -584,8 +584,8 @@ Gated only by base server auth (§6.1). No approval prompt.
   HTTP, read-only; no helper op is involved.
 - `homelab_inspect` — a fixed subset of one container's `docker inspect`
   (state, health, env, mounts, networks, restart policy). Env values a
-  project `secrets/*.env` (files directly in that directory) assigns are
-  withheld by the helper; the rest are
+  dotenv file anywhere under the project's `secrets/` assigns are
+  withheld by the helper (counted in `env_withheld`); the rest are
   masked by the controller. No exec.
 - `homelab_dataset_list` — enumerate ZFS datasets or btrfs subvolumes on one node.
 - `homelab_dataset_destroy_preflight` — the read-only facts a dataset destroy
@@ -673,7 +673,7 @@ prompt (§6.2):
 
 `homelab_compose_remove`, `homelab_secret_set`, `homelab_dataset_destroy`,
 `homelab_dataset_rollback`, `homelab_snapshot_destroy`, `homelab_docker_image_prune`,
-`homelab_helper_update`, `homelab_file_remove` and `homelab_dataset_set` are the only write tools
+`homelab_helper_update`, `homelab_file_remove`, `homelab_dataset_set`, `homelab_sanoid_set` and `homelab_sanoid_remove` are the only write tools
 that carry `_meta["anthropic/requiresUserInteraction"]`; the four grant
 administration tools carry it too (§6.2).
 
@@ -705,7 +705,7 @@ What the read surface (§5.2) exposes, to check before granting a read op:
 
 - [ ] `homelab_file_read` (`file.read`, `file.list`): file contents and names under
   the policy roots; content is masked by the node's redaction rules only.
-- [ ] `homelab_inspect`: container env, with `secrets/*.env` values withheld
+- [ ] `homelab_inspect`: container env, with values named in `secrets/` dotenv files withheld
   by the helper and the rest masked by the controller.
 - [ ] `homelab_logs`: raw log lines from a container (current or, from Loki, historical) or a node's host journal; whatever is logged, secrets
   included, is returned unmasked.
@@ -941,10 +941,11 @@ write tool.
 
 ### 6.2 Approval — client-enforced
 
-Mutating tools carry no server-side approval gate. Instead, exactly nine tools
+Mutating tools carry no server-side approval gate. Instead, exactly eleven tools
 — `homelab_compose_remove`, `homelab_secret_set`, `homelab_dataset_destroy`,
 `homelab_dataset_rollback`, `homelab_snapshot_destroy`, `homelab_docker_image_prune`,
-`homelab_helper_update`, `homelab_file_remove` and `homelab_dataset_set` — set
+`homelab_helper_update`, `homelab_file_remove`, `homelab_dataset_set`,
+`homelab_sanoid_set` and `homelab_sanoid_remove` — set
 `_meta["anthropic/requiresUserInteraction"]: true` in the `tools/list`
 response (`crates/hlctrl-mcp/src/main.rs`, `requires_user_interaction()`), as
 do the administration tools `homelab_grant_create`, `homelab_grant_revoke`,
