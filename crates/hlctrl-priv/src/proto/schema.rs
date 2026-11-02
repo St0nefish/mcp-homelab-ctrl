@@ -26,7 +26,7 @@ use super::ops::Op;
 use super::stream::{STREAM_DATA, STREAM_END, STREAM_ERR, STREAM_IN, STREAM_OUT};
 use super::version::PROTOCOL;
 use super::wire::JSONRPC_VERSION;
-use super::{btrfs_ops, docker_ops, fs_ops, ops, zfs_ops};
+use super::{btrfs_ops, docker_ops, fs_ops, ops, sanoid_ops, zfs_ops};
 
 /// The snapshot, relative to the crate root.
 pub(crate) const SNAPSHOT_FILE: &str = "proto-schema.json";
@@ -100,6 +100,7 @@ fn op_schema(m: Method) -> Value {
         docker_ops::DockerImagePrune, docker_ops::DockerImageLs, docker_ops::DockerDf,
         docker_ops::ComposeDiscover, docker_ops::ComposeLocate, docker_ops::ComposeConfig,
         docker_ops::ComposeRun, docker_ops::ComposeBuild, docker_ops::ComposePs,
+        sanoid_ops::SanoidGet, sanoid_ops::SanoidSet, sanoid_ops::SanoidRemove,
     }
 }
 

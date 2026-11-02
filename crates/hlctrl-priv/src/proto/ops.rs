@@ -190,6 +190,7 @@ impl PolicyGetResult {
             compose: self.compose.clone(),
             update: None,
             snapshots: None,
+            sanoid: None,
         }
     }
 }

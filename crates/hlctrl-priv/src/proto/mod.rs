@@ -15,6 +15,7 @@
 //!   detection compares (§4.6).
 //! - [`zfs_ops`] — the `zfs.*`, `proc.*` and `nfsd.*` ops.
 //! - [`docker_ops`] — the `docker.*` and `compose.*` ops.
+//! - [`sanoid_ops`] — the `sanoid.*` ops.
 //! - `schema` (tests only) — the protocol schema snapshot and its
 //!   breaking-change check (§4.6).
 
@@ -26,6 +27,7 @@ pub mod frame;
 pub mod fs_ops;
 pub mod method;
 pub mod ops;
+pub mod sanoid_ops;
 pub mod stream;
 pub mod types;
 pub mod version;

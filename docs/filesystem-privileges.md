@@ -250,6 +250,7 @@ policy; the first candidate that passes the trust check is used.
 | `git` | `/usr/bin/git` | `/run/current-system/sw/bin/git` |
 | `curl` (`helper.update`) | `/usr/bin/curl`, `/bin/curl` | `/run/current-system/sw/bin/curl` |
 | `systemctl` (`helper.update`, `helper.update_status`) | `/usr/bin/systemctl`, `/bin/systemctl` | `/run/current-system/sw/bin/systemctl` |
+| `sanoid` (`sanoid.set`, `sanoid.remove`) | `/usr/sbin/sanoid`, `/usr/bin/sanoid`, `/usr/local/sbin/sanoid` | `/run/current-system/sw/bin/sanoid` (the ops are refused on NixOS) |
 
 The platform is `nixos` when `/etc/NIXOS` exists, otherwise `debian`. The trust check: a
 root-owned, non-group/other-writable regular executable whose every ancestor directory is
@@ -266,6 +267,16 @@ nodes and on NixOS.
 
 ### 2.8 ZFS, btrfs, NFS
 
+- **sanoid.** `sanoid.get`, `sanoid.set` and `sanoid.remove` are off until the node's policy
+  has `sanoid: {config: <absolute path of sanoid.conf>}`. The helper, as root, needs: the
+  config directory owned by root and not group/other-writable (else `sanoid_dir_untrusted`);
+  write access beside `sanoid.conf` for a temporary file that is fsynced and renamed over it
+  (owner, group and mode kept); a root-owned, non-group/other-writable `sanoid.defaults.conf`
+  in that directory (else `sanoid_defaults_untrusted`); and a private `0700` scratch directory
+  `/run/hlctrl-priv/sanoid-<id>` in which it runs `sanoid --take-snapshots --readonly` on the
+  candidate, with sanoid's cache and run directories inside it. The ops serialise on the
+  helper lock `.sanoid`. The target dataset must pass `fs.allow_datasets` for `sanoid.set` and
+  `sanoid.remove`. NixOS generates sanoid's config, so the ops answer `unavailable`.
 - **ZFS** is the primary backend. The helper runs `zfs`/`zpool` as root, so no ZFS delegation
   is needed. Which datasets it may change is `fs.allow_datasets` minus `fs.block_datasets`
   in the policy, outside the compiled-in floor.

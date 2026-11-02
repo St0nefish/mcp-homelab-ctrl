@@ -27,8 +27,8 @@ operators (§Prompts).
 
 | Tier | Tools |
 | --- | --- |
-| base | `homelab_which`, `homelab_status`, `homelab_nodes`, `homelab_logs`, `homelab_inspect`, `homelab_check`, `homelab_dataset_list`, `homelab_dataset_destroy_preflight`, `homelab_snapshot_list`, `homelab_dataset_diff`, `homelab_file_read`, `homelab_secret_list`, `homelab_docker_usage`, `homelab_helper_status`, `homelab_lock_status`, `homelab_changelog_list`, `homelab_infra_issue_search`, `homelab_usage` |
-| write | `homelab_compose`, `homelab_compose_remove`\*, `homelab_file_edit`, `homelab_file_write`, `homelab_file_attrs`, `homelab_file_remove`\*, `homelab_file_rename`, `homelab_secret_set`\*, `homelab_dataset_create`, `homelab_dataset_set`\*, `homelab_dataset_share`, `homelab_dataset_rollback`\*, `homelab_snapshot_create`, `homelab_snapshot_destroy`\*, `homelab_dataset_destroy`\*, `homelab_docker_image_prune`\*, `homelab_helper_update`\*, `homelab_docker_exec`, `homelab_changelog_add`, `homelab_infra_issue_file`, `homelab_report_status` |
+| base | `homelab_which`, `homelab_status`, `homelab_nodes`, `homelab_logs`, `homelab_inspect`, `homelab_check`, `homelab_dataset_list`, `homelab_dataset_destroy_preflight`, `homelab_snapshot_list`, `homelab_dataset_diff`, `homelab_sanoid_get`, `homelab_file_read`, `homelab_secret_list`, `homelab_docker_usage`, `homelab_helper_status`, `homelab_lock_status`, `homelab_changelog_list`, `homelab_infra_issue_search`, `homelab_usage` |
+| write | `homelab_compose`, `homelab_compose_remove`\*, `homelab_file_edit`, `homelab_file_write`, `homelab_file_attrs`, `homelab_file_remove`\*, `homelab_file_rename`, `homelab_secret_set`\*, `homelab_dataset_create`, `homelab_dataset_set`\*, `homelab_dataset_share`, `homelab_sanoid_set`\*, `homelab_sanoid_remove`\*, `homelab_dataset_rollback`\*, `homelab_snapshot_create`, `homelab_snapshot_destroy`\*, `homelab_dataset_destroy`\*, `homelab_docker_image_prune`\*, `homelab_helper_update`\*, `homelab_docker_exec`, `homelab_changelog_add`, `homelab_infra_issue_file`, `homelab_report_status` |
 | admin | `homelab_grant_create`\*, `homelab_grant_list`, `homelab_grant_show`, `homelab_grant_revoke`\*, `homelab_grant_extend`\*, `homelab_grant_update`\*, `homelab_audit_list` |
 
 Several tools perform more than one operation, each under its own op key
@@ -2758,7 +2758,7 @@ trailing `/` or anything but the canonical spelling is `invalid_input` before
 any node is asked. Snapshot names are `pool/ds@name`; a `%` range, a `,` list,
 `#` bookmark or `@` in the name cannot be expressed.
 
-Every changing dataset tool, `homelab_dataset_destroy`,
+Every changing dataset tool, the sanoid tools, `homelab_dataset_destroy`,
 `homelab_dataset_destroy_preflight`, `homelab_snapshot_list`, `homelab_dataset_diff` and `homelab_snapshot_create` then resolve
 the dataset (a snapshot's dataset, for `homelab_dataset_rollback` and
 `homelab_snapshot_destroy`)
@@ -2867,6 +2867,127 @@ after a reboot left it unshared; set the property with `homelab_dataset_set`.
   sharenfs_off`.
 - Tier: write; no approval flag. Policy key `dataset.share`.
 - **Returns:** `{ "node", "sharenfs", "changelog" }`.
+
+### `homelab_sanoid_get`
+
+Read the node's sanoid configuration (the `sanoid.config` file of the node
+policy, `/etc/sanoid/sanoid.conf` on charlie) and what applies to one dataset.
+Read-only: `sanoid.get` on the node's helper (§11.12 of
+`docs/decisions/node-privileged-helper.md`).
+
+- **Args:** `dataset`, `node?`. The dataset must exist on the node (resolved as
+  for every dataset tool); sanoid does not need it to, but the tool takes no
+  name the node did not list.
+- **Returns:** `{ "node", "sha256", "sections": [{ "name", "keys": [{ "key",
+  "value" }] }], "templates": [{ "name", "keys" }], "effective": { "dataset",
+  "source"?: { "section", "inherited", "recursive"? }, "contributors": [name],
+  "template_chain": [name], "autosnap"?, "autoprune"?, "notes": [text] } }`.
+  `sha256` is the whole file's: pass it as `expected_sha256` to
+  `homelab_sanoid_set` or `homelab_sanoid_remove`. `sections` are the
+  non-template sections in file order, `templates` the `[template_NAME]`
+  sections (`name` without the prefix). A value is what sanoid reads: the
+  padding around the `=` is removed, nothing else.
+- **`effective`** is worked out the way sanoid's own configuration pass works,
+  over the file's sections in order, for `autosnap` and `autoprune`: the
+  defaults file's and the file's `[template_default]`, then the `use_template`
+  templates in order, then the section's own keys; a section with `recursive =
+  yes` hands its values (autosnap included) to every descendant, one with
+  `recursive = zfs` hands them all but `autosnap`, which becomes false because
+  one recursive `zfs snapshot` takes the snapshots. A recursive ancestor listed
+  after a descendant's section overwrites it, so `source` is the last section
+  that wrote the dataset and `contributors` lists every section that touched it.
+  `source` is absent when no section reaches the dataset; `autosnap` and
+  `autoprune` are absent when nothing sets them (or the value is not one sanoid
+  reads as true or false). `notes` says what could not be worked out (an
+  unreadable defaults file, an ancestor's `skip_children`, which is not
+  modelled).
+- **Errors:** `invalid_input`, `unknown_node`, `not_found`, `ambiguous`,
+  `denied` (`data.rule` `sanoid_not_configured`: the node's policy has no
+  `sanoid` section; `sanoid_dir_untrusted`; or the dataset rules), `helper`
+  with `kind: unavailable` and `data.reason: nixos` on NixOS, `unreachable`;
+  `forbidden_by_grant` for a grant that does not cover the dataset.
+- Tier: base. Policy key `sanoid.get` (untracked: the global default).
+  Grantable, on a `dataset` or `node` rule.
+- **CLI.** `hlctrl sanoid get DATASET [--node N]`: the same core function
+  (`ZfsManager::sanoid_get`), `-o json` carries the tool's fields.
+
+### `homelab_sanoid_set`
+
+Create or change one dataset's section of the node's sanoid.conf: the section
+ends up with exactly the managed keys given, and `sanoid.set` (§11.12) writes
+the file.
+
+- **Args:** `dataset`, `node?`, `expected_sha256`, `use_template?` (list of
+  `[template_NAME]` names without the prefix, at most 8, each `[A-Za-z0-9][A-Za-z0-9_.-]{0,63}`),
+  `autosnap?`, `autoprune?`, `recursive?` (`yes`, `zfs` or `no`),
+  `process_children_only?`, `reason`. At least one managed key is required. A
+  managed key left out is removed from the section; any other key the section
+  carries is kept as it is (`kept_keys` in the result). A wildcard, a value the
+  helper's grammar refuses, a `use_template` list with a name containing a
+  comma, an empty list or more than 8 names, and a blank `reason` are
+  `invalid_input` before any node is asked.
+- **Checks on the node,** in this order, all under one helper lock (the
+  project key `.sanoid`, EX): the dataset must be allowed for a mutation by the
+  node policy; the file's sha256 must equal `expected_sha256` (`stale_read`);
+  each `use_template` must name an existing `[template_NAME]` (`invalid_input`,
+  field `use_template`); the dataset must not lie under a section with `recursive
+  = zfs`, which sanoid ignores, and `recursive = zfs` must not be set on a
+  dataset that has descendant sections (`helper`, `kind: conflict`,
+  `data.reason: zfs_recursion`); a section that appears twice, has a `path` key,
+  or uses a continuation line is `conflict` (`sanoid_conf`): edit it by hand.
+- **Write.** The candidate file is checked by sanoid itself in a private
+  scratch directory (`sanoid --configdir … --cache-dir … --run-dir …
+  --take-snapshots --readonly`, which takes no snapshot and runs no script;
+  sanoid has no check-only flag). A rejection is `helper` with `kind:
+  command_failed`, `data.reason: sanoid_check`, sanoid's exit code and its
+  stderr in `data.stderr`, and the file is untouched; without sanoid installed
+  the op is `unavailable`. Then the candidate is written beside the file,
+  given its owner, group and mode, synced and renamed over it. No backup file
+  is written. Every byte outside the edited section is the original's, line
+  endings included.
+- **Returns:** `{ "node", "changed", "sha256_before", "sha256_after",
+  "before", "after", "kept_keys", "changelog" }`. `before` and `after` are the
+  section's text exactly as in the file (empty when it did not exist, or no
+  longer does). A request that changes nothing writes nothing (`changed:
+  false`, no changelog entry, `changelog` is `{"logged": false, "reason":
+  "unchanged"}`).
+- The changelog entry (area `zfs`, op `sanoid.set`, node, `reason` as the
+  summary) has the subject `<dataset> sanoid section: <before> -> <after>`,
+  each side on one line.
+- Carries `_meta["anthropic/requiresUserInteraction"]: true`: the dataset may
+  stop being snapshotted or pruned. Tier: write. Policy key `sanoid.set`,
+  `require_reason` true.
+- **Errors:** `invalid_input`, `reason_required`, `unknown_node`, `not_found`,
+  `ambiguous`, `denied`, `locked`, `unreachable`, `stale_read`, `helper`;
+  `forbidden_by_grant`.
+- Grantable, on a `dataset` or `node` rule. A grant may set `use_template`,
+  `autosnap` and `autoprune` only: `recursive` and `process_children_only`
+  reach datasets the grant does not name and are `forbidden_by_grant`.
+- **CLI.** `hlctrl sanoid set DATASET --expected-sha256 SHA [--use-template T]…
+  [--autosnap true|false] [--autoprune true|false] [--recursive yes|zfs|no]
+  [--process-children-only true|false] --reason R [--node N] [--yes]`: the
+  arguments go through the tool's parser (`fs::sanoid::SetRequest`) with the
+  same refusals, the dataset name must be retyped unless `--yes`, and the
+  changelog entry is written after the change succeeded.
+
+### `homelab_sanoid_remove`
+
+Remove one dataset's section from the node's sanoid.conf (`sanoid.remove`,
+§11.12). The same lock, compare-and-swap, sanoid check and atomic replace as
+`homelab_sanoid_set`.
+
+- **Args:** `dataset`, `node?`, `expected_sha256`, `reason`.
+- A dataset without a section of its own is `not_found`. Removing a section
+  never changes a byte outside it; comments and blank lines directly above the
+  next section stay where they are.
+- **Returns:** as `homelab_sanoid_set`, with `after` empty. The changelog
+  subject is `<dataset> sanoid section: <removed text> -> (none)`.
+- Carries `_meta["anthropic/requiresUserInteraction"]: true`. Tier: write.
+  Policy key `sanoid.remove`, `require_reason` true.
+- **Errors:** as `homelab_sanoid_set`.
+- Grantable, on a `dataset` or `node` rule.
+- **CLI.** `hlctrl sanoid remove DATASET --expected-sha256 SHA --reason R
+  [--node N] [--yes]`.
 
 ### `homelab_dataset_rollback`
 
@@ -3503,20 +3624,20 @@ lock.
   `unreachable`, `helper`.
 
 **CLI.** `hlctrl file-edit`, `file-write`, `file-attrs`, `file-remove`, `dir-create`, `dir-remove`, `file-rename`, `secret-list`, `secret-set`, `dataset-create`,
-`dataset-set`, `dataset-inherit`, `dataset-share`, `dataset-rollback`,
+`dataset-set`, `dataset-inherit`, `dataset-share`, `sanoid get`, `sanoid set`, `sanoid remove`, `dataset-rollback`,
 `snapshot-list`, `dataset-diff`, `snapshot-create`, `snapshot-destroy`, `docker-image-ls`,
 `docker-df`, `docker-image-prune`, `docker-exec`,
 `lock-status`, `infra-issue-file` and `infra-issue-search` run the same operations with the same argument rules (`hlctrl
 <command> --help`). The irreversible ones (`file-remove`, `dir-remove`,
 `dataset-rollback`, `snapshot-destroy`, `docker-image-prune`), the property
-changes (`dataset-set`, `dataset-inherit`), `docker-exec` (retype the resolved container)
+changes (`dataset-set`, `dataset-inherit`, `sanoid set`, `sanoid remove`), `docker-exec` (retype the resolved container)
 and `secret-set` (retype the secret's `--name`) need the target retyped, or `--yes`;
 with no terminal and no `--yes` they refuse. With `-o json` a failure is printed
 on stdout as the tool error envelope (`error`, and for a helper error `kind`,
 `code` and `data`), and the command exits non-zero. Every command that
 changes something takes `--reason` (`file-edit`, `file-write`, `file-attrs`,
 `file-remove`, `dir-create`, `dir-remove`, `file-rename`, `secret-set`,
-`dataset-create`, `dataset-set`, `dataset-inherit`, `dataset-share`,
+`dataset-create`, `dataset-set`, `dataset-inherit`, `dataset-share`, `sanoid set`, `sanoid remove`,
 `dataset-rollback`, `dataset-destroy`, `snapshot-create`, `snapshot-destroy`,
 `docker-image-prune` and `hlctrl compose`) and, when it is given, writes the
 changelog entry the tool of the same name writes (same area, op, node and
@@ -3582,9 +3703,10 @@ operation-key table of §Routes and principals. Defaults:
 | `dataset.destroy` | no |
 | `file.remove`, `dir.create`, `dir.remove`, `file.rename` | no |
 | `dataset.create`, `dataset.set`, `dataset.inherit`, `dataset.share`, `dataset.rollback` | no |
+| `sanoid.set`, `sanoid.remove` | yes |
 | `snapshot.create`, `snapshot.hold`, `snapshot.destroy`, `snapshot.release`, `docker.image_prune`, `helper.update` | no |
 | `docker.exec` | yes |
-| everything else (`file.read`, `file.list`, `secret.list`, `container.inspect`, `logs.read`, `logs.host_read`, `docker.image_ls`, `docker.df`, `helper.status`, `lock.status`, unknown keys) | no |
+| everything else (`file.read`, `file.list`, `secret.list`, `container.inspect`, `logs.read`, `logs.host_read`, `docker.image_ls`, `docker.df`, `helper.status`, `lock.status`, `sanoid.get`, unknown keys) | no |
 
 - **`require_reason`** — when true the op must carry `reason` (→ auto-changelog),
   else `reason_required`. This is the only thing the policy engine governs;
@@ -4372,6 +4494,8 @@ registered tool has no entry or an entry names no tool.
 | `homelab_dataset_destroy_preflight` | `dataset.destroy_preflight` | dataset | yes |
 | `homelab_dataset_set` | `dataset.set`, `dataset.inherit` | dataset | yes |
 | `homelab_dataset_destroy`, `_share`, `_rollback` | `dataset.destroy`, `dataset.share`, `dataset.rollback` | dataset | yes |
+| `homelab_sanoid_get` | `sanoid.get` | dataset | yes |
+| `homelab_sanoid_set`, `_remove` | `sanoid.set`, `sanoid.remove` | dataset | yes |
 | `homelab_dataset_create` | `dataset.create` | dataset, and the mountpoint as a path | yes |
 | `homelab_snapshot_list` | `snapshot.list` | dataset | yes |
 | `homelab_dataset_diff` | `dataset.diff` | dataset | yes |

@@ -1811,6 +1811,61 @@ impl HomelabServer {
             .await
     }
 
+    pub(crate) async fn sanoid_get_of(
+        &self,
+        auth: &Authorized<ZfsDataset>,
+    ) -> Result<hlctrl_core::priv_client::proto::sanoid_ops::SanoidGetResult, HlError> {
+        auth.require("sanoid.get")?;
+        auth.mgr.sanoid_get(&Dataset::from(auth.name.clone())).await
+    }
+
+    pub(crate) async fn sanoid_set_of(
+        &self,
+        auth: &Authorized<ZfsDataset>,
+        req: &hlctrl_core::fs::sanoid::SetRequest,
+    ) -> Result<hlctrl_core::priv_client::proto::sanoid_ops::SanoidChangeResult, HlError> {
+        auth.require("sanoid.set")?;
+        // The request was parsed for the dataset the caller named; the
+        // authorized dataset is the one the node listed for it. They are the
+        // same name, and this holds the request to it.
+        if req.params().dataset.name() != &auth.name {
+            return Err(HlError::InvalidInput {
+                message: "the request names a different dataset than the one authorized"
+                    .to_string(),
+            });
+        }
+        auth.mgr.sanoid_set(req).await
+    }
+
+    pub(crate) async fn sanoid_remove_of(
+        &self,
+        auth: &Authorized<ZfsDataset>,
+        expected_sha256: &str,
+    ) -> Result<hlctrl_core::priv_client::proto::sanoid_ops::SanoidChangeResult, HlError> {
+        auth.require("sanoid.remove")?;
+        auth.mgr
+            .sanoid_remove(&Dataset::from(auth.name.clone()), expected_sha256)
+            .await
+    }
+
+    /// The changelog entry of a sanoid change, with the section before and
+    /// after; none when the request changed nothing.
+    pub(crate) async fn sanoid_changelog(
+        &self,
+        op: &str,
+        auth: &Authorized<ZfsDataset>,
+        dataset: &Dataset,
+        change: &hlctrl_core::priv_client::proto::sanoid_ops::SanoidChangeResult,
+        reason: &str,
+    ) -> serde_json::Value {
+        if !change.changed {
+            return serde_json::json!({"logged": false, "reason": "unchanged"});
+        }
+        let subject = hlctrl_core::fs::sanoid::changelog_subject(dataset, change);
+        self.log_change("zfs", op, &auth.node, &subject, &Some(reason.to_string()))
+            .await
+    }
+
     pub(crate) async fn dataset_rollback_of(
         &self,
         auth: &Authorized<ZfsSnapshot>,

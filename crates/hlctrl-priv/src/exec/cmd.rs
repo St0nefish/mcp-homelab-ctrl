@@ -135,6 +135,7 @@ pub fn base_env(program: Program, platform: Platform) -> Vec<(&'static str, &'st
         | Program::Btrfs
         | Program::Curl
         | Program::Systemctl
+        | Program::Sanoid
         | Program::StagedHelper => {}
     }
     env

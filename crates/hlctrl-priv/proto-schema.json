@@ -5042,6 +5042,320 @@
         "type": "object"
       }
     },
+    "sanoid.get": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "dataset": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "effective": {
+            "properties": {
+              "autoprune": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "autosnap": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "contributors": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "dataset": {
+                "type": "string"
+              },
+              "notes": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "source": {
+                "properties": {
+                  "inherited": {
+                    "type": "boolean"
+                  },
+                  "recursive": {
+                    "enum": [
+                      "no",
+                      "yes",
+                      "zfs",
+                      null
+                    ],
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "section": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "inherited",
+                  "section"
+                ],
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
+              "template_chain": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "contributors",
+              "dataset",
+              "notes",
+              "template_chain"
+            ],
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "sections": {
+            "items": {
+              "properties": {
+                "keys": {
+                  "items": {
+                    "properties": {
+                      "key": {
+                        "type": "string"
+                      },
+                      "value": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "key",
+                      "value"
+                    ],
+                    "type": "object"
+                  },
+                  "type": "array"
+                },
+                "name": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "keys",
+                "name"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "sha256": {
+            "type": "string"
+          },
+          "templates": {
+            "items": {
+              "properties": {
+                "keys": {
+                  "items": {
+                    "properties": {
+                      "key": {
+                        "type": "string"
+                      },
+                      "value": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "key",
+                      "value"
+                    ],
+                    "type": "object"
+                  },
+                  "type": "array"
+                },
+                "name": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "keys",
+                "name"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "sections",
+          "sha256",
+          "templates"
+        ],
+        "type": "object"
+      }
+    },
+    "sanoid.remove": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "dataset": {
+            "type": "string"
+          },
+          "expected_sha256": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "dataset",
+          "expected_sha256"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "after": {
+            "type": "string"
+          },
+          "before": {
+            "type": "string"
+          },
+          "changed": {
+            "type": "boolean"
+          },
+          "kept_keys": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "sha256_after": {
+            "type": "string"
+          },
+          "sha256_before": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "after",
+          "before",
+          "changed",
+          "kept_keys",
+          "sha256_after",
+          "sha256_before"
+        ],
+        "type": "object"
+      }
+    },
+    "sanoid.set": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "autoprune": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "autosnap": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "dataset": {
+            "type": "string"
+          },
+          "expected_sha256": {
+            "type": "string"
+          },
+          "process_children_only": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "recursive": {
+            "enum": [
+              "no",
+              "yes",
+              "zfs",
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "use_template": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "dataset",
+          "expected_sha256"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "after": {
+            "type": "string"
+          },
+          "before": {
+            "type": "string"
+          },
+          "changed": {
+            "type": "boolean"
+          },
+          "kept_keys": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "sha256_after": {
+            "type": "string"
+          },
+          "sha256_before": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "after",
+          "before",
+          "changed",
+          "kept_keys",
+          "sha256_after",
+          "sha256_before"
+        ],
+        "type": "object"
+      }
+    },
     "secret.env_keys": {
       "params": {
         "additionalProperties": false,

@@ -351,6 +351,11 @@ pub const TOOL_OPS: &[ToolOps] = &[
         true,
     ),
     entry("homelab_dataset_share", &["dataset.share"], Dataset, true),
+    // The node's sanoid.conf: read it (and what applies to a dataset), set
+    // or remove one dataset's section.
+    entry("homelab_sanoid_get", &["sanoid.get"], Dataset, true),
+    entry("homelab_sanoid_set", &["sanoid.set"], Dataset, true),
+    entry("homelab_sanoid_remove", &["sanoid.remove"], Dataset, true),
     entry(
         "homelab_dataset_rollback",
         &["dataset.rollback"],
@@ -855,15 +860,16 @@ mod tests {
         assert_eq!(refused, ["homelab_docker_exec"]);
     }
 
-    /// Every dataset and snapshot op resolves to a dataset, so a `dataset`
+    /// Every dataset, snapshot and sanoid op resolves to a dataset, so a `dataset`
     /// rule can scope each of them.
     #[test]
     fn dataset_ops_resolve_to_a_dataset() {
         for e in TOOL_OPS {
-            let dataset_op = e
-                .ops
-                .iter()
-                .any(|op| op.starts_with("dataset.") || op.starts_with("snapshot."));
+            let dataset_op = e.ops.iter().any(|op| {
+                op.starts_with("dataset.")
+                    || op.starts_with("snapshot.")
+                    || op.starts_with("sanoid.")
+            });
             assert_eq!(
                 e.target == TargetKind::Dataset,
                 dataset_op,
