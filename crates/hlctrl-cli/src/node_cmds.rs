@@ -212,8 +212,8 @@ pub enum SanoidCmd {
         /// `true` or `false`.
         #[arg(long)]
         autoprune: Option<bool>,
-        /// `yes`, `zfs` or `no`. `zfs` makes sanoid ignore every section
-        /// under the dataset.
+        /// `yes`, `zfs` or `no`. `zfs` makes sanoid turn autosnap off for
+        /// every section under the dataset.
         #[arg(long)]
         recursive: Option<String>,
         /// `true` or `false`.
@@ -2806,12 +2806,113 @@ mod tests {
         }
     }
 
+    /// The node lists exactly these datasets (each a leaf).
+    fn list_only(h: &FakeHelper, names: &'static [&'static str]) {
+        use hlctrl_core::priv_client::proto::zfs_ops::{
+            DatasetRow, DatasetType, ZfsList, ZfsListResult,
+        };
+        h.on::<ZfsList, _>(move |p| {
+            let root = p.root.to_string();
+            let rows: Vec<DatasetRow> = names
+                .iter()
+                .filter(|n| **n == root)
+                .map(|n| DatasetRow {
+                    name: (*n).to_string(),
+                    kind: Some(DatasetType::Filesystem),
+                    used: Some(1),
+                    refer: Some(1),
+                    ..DatasetRow::default()
+                })
+                .collect();
+            if rows.is_empty() {
+                return Err(HelperError::new(ErrorKind::NotFound, "no such dataset"));
+            }
+            Ok(ZfsListResult { rows, hidden: 0 })
+        });
+    }
+
+    /// The same resolution the tool applies: a set needs the dataset on the
+    /// node, a remove also takes the name of a stale section.
+    #[tokio::test]
+    async fn sanoid_set_and_remove_resolve_the_dataset_as_the_tools_do() {
+        use hlctrl_core::priv_client::proto::method::Method;
+        use hlctrl_core::priv_client::proto::sanoid_ops::{
+            ConfSection, SanoidGet, SanoidGetResult, SanoidRemove, SanoidSet,
+        };
+        let h = zfs_helper();
+        list_only(&h, &["pool/app"]);
+        h.on::<SanoidGet, _>(|_| {
+            Ok(SanoidGetResult {
+                sha256: hlctrl_core::priv_client::proto::stream::Sha256Hex::parse(&sha('a'))
+                    .unwrap(),
+                sections: vec![ConfSection {
+                    name: "pool/stale".into(),
+                    keys: vec![],
+                }],
+                templates: vec![],
+                effective: None,
+            })
+        });
+        h.on::<SanoidSet, _>(|_| Ok(sanoid_change(true, "", "[x]\n")));
+        h.on::<SanoidRemove, _>(|p| {
+            assert_eq!(p.dataset.to_string(), "pool/stale");
+            Ok(sanoid_change(true, "[pool/stale]\n", ""))
+        });
+        let a = sha('a');
+        let err = run_cmd(
+            &h,
+            &[
+                "sanoid",
+                "set",
+                "pool/gone",
+                "--expected-sha256",
+                &a,
+                "--autosnap",
+                "false",
+                "--reason",
+                "r",
+                "--yes",
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("not found"), "{err:#}");
+        assert!(h.calls_of(Method::SanoidSet).is_empty());
+        let remove = |dataset: &'static str| {
+            let a = a.clone();
+            let h = h.clone();
+            async move {
+                run_cmd(
+                    &h,
+                    &[
+                        "sanoid",
+                        "remove",
+                        dataset,
+                        "--expected-sha256",
+                        &a,
+                        "--reason",
+                        "r",
+                        "--yes",
+                    ],
+                    &never_asked,
+                )
+                .await
+            }
+        };
+        assert_eq!(remove("pool/stale").await.unwrap()["changed"], true);
+        let err = remove("pool/nope").await.unwrap_err();
+        assert!(format!("{err:#}").contains("not"), "{err:#}");
+        assert_eq!(h.calls_of(Method::SanoidRemove).len(), 1);
+    }
+
     #[tokio::test]
     async fn sanoid_get_set_and_remove_call_the_helper_with_the_tools_arguments() {
         use hlctrl_core::priv_client::proto::sanoid_ops::{
             Recursive, SanoidGet, SanoidGetResult, SanoidRemove, SanoidSet,
         };
         let h = zfs_helper();
+        list_only(&h, &["pool/app"]);
         h.on::<SanoidGet, _>(|p| {
             assert_eq!(p.dataset.unwrap().to_string(), "pool/app");
             Ok(SanoidGetResult {

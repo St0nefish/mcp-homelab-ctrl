@@ -6,18 +6,21 @@
 //! controller adds: the argument parsers both ingress paths share, so a value
 //! is refused for the same reason by the tool and the CLI, and the one-line
 //! changelog subject that records a change with the section before and after.
-//! The dataset a request names is resolved against the node's own ZFS listing
-//! by the caller (`resolve::lookup_dataset`) before any of these runs.
+//! A mutation resolves the dataset it names against the node's own ZFS
+//! listing here (`resolve::lookup_dataset`), so both ingress paths behave
+//! alike and the helper is sent the listed name: a `set` needs the dataset to
+//! exist, a `remove` also accepts the name of an existing section of a dataset
+//! that is gone.
 
 use hlctrl_priv::proto::sanoid_ops::{
-    Recursive, SanoidChangeResult, SanoidGet, SanoidGetParams, SanoidGetResult, SanoidRemove,
-    SanoidRemoveParams, SanoidSet, SanoidSetParams, TemplateName, USE_TEMPLATE_MAX,
+    ConfSection, Recursive, SanoidChangeResult, SanoidGet, SanoidGetParams, SanoidGetResult,
+    SanoidRemove, SanoidRemoveParams, SanoidSet, SanoidSetParams, TemplateName, USE_TEMPLATE_MAX,
 };
 use hlctrl_priv::proto::stream::Sha256Hex;
 use hlctrl_priv::proto::zfs_ops::Dataset;
 
 use crate::error::{HlError, Result};
-use crate::fs::resolve::reject_wildcard;
+use crate::fs::resolve::{lookup_dataset, reject_wildcard};
 use crate::fs::zfs::ZfsManager;
 
 fn invalid(message: impl Into<String>) -> HlError {
@@ -149,37 +152,104 @@ impl ZfsManager {
     }
 
     /// Make `dataset`'s section hold exactly the request's managed keys
-    /// (`sanoid.set`).
+    /// (`sanoid.set`). The dataset is resolved against the node's own ZFS
+    /// listing first, and the helper is sent the listed name.
     ///
     /// # Errors
     ///
-    /// As [`sanoid_get`](Self::sanoid_get), and `stale_read` when the file
+    /// `not_found` for a dataset the node does not list; as
+    /// [`sanoid_get`](Self::sanoid_get), and `stale_read` when the file
     /// changed since the get, `conflict` (`zfs_recursion`, `sanoid_conf`),
     /// `schema` for a template that does not exist, `command_failed`
     /// (`data.reason = sanoid_check`, with sanoid's own output) when sanoid
-    /// rejects the result, `unavailable` without sanoid.
+    /// rejects the result, `unavailable` without sanoid or with one older
+    /// than 2.1.0 (`data.reason`: `sanoid_too_old`, `sanoid_version_unknown`).
     pub async fn sanoid_set(&self, req: &SetRequest) -> Result<SanoidChangeResult> {
-        self.client().call::<SanoidSet>(req.params()).await
+        let listed = lookup_dataset(self, self.host(), req.params().dataset.name()).await?;
+        let mut params = req.params().clone();
+        params.dataset = Dataset::from(listed);
+        self.client().call::<SanoidSet>(&params).await
     }
 
-    /// Delete `dataset`'s section (`sanoid.remove`).
+    /// Delete `dataset`'s section (`sanoid.remove`). The name is resolved
+    /// against the node's ZFS listing; a dataset the node no longer lists is
+    /// still accepted when the file holds a section of exactly that name (a
+    /// stale section must be removable), and then the section's own name is
+    /// what the helper is sent.
     ///
     /// # Errors
     ///
-    /// As [`sanoid_set`](Self::sanoid_set); `not_found` when the dataset has
-    /// no section.
+    /// `not_found` when the node lists no such dataset and the file has no
+    /// section of that name either; as [`sanoid_set`](Self::sanoid_set).
     pub async fn sanoid_remove(
         &self,
         dataset: &Dataset,
         expected_sha256: &str,
     ) -> Result<SanoidChangeResult> {
+        let expected_sha256 = parse_expected_sha256(expected_sha256)?;
+        let ours = match lookup_dataset(self, self.host(), dataset.name()).await {
+            Ok(listed) => Dataset::from(listed),
+            Err(HlError::NotFound { .. }) => {
+                let wanted = dataset.to_string();
+                let file = self
+                    .client()
+                    .call::<SanoidGet>(&SanoidGetParams { dataset: None })
+                    .await?;
+                let section = file.sections.iter().find(|s| s.name == wanted);
+                match section {
+                    Some(s) => Dataset::parse(&s.name).map_err(|e| invalid(e.to_string()))?,
+                    None => {
+                        return Err(HlError::not_found(format!(
+                            "dataset {wanted:?} is not on node {} and has no sanoid section",
+                            self.host()
+                        )));
+                    }
+                }
+            }
+            Err(other) => return Err(other),
+        };
         self.client()
             .call::<SanoidRemove>(&SanoidRemoveParams {
-                dataset: dataset.clone(),
-                expected_sha256: parse_expected_sha256(expected_sha256)?,
+                dataset: ours,
+                expected_sha256,
             })
             .await
     }
+}
+
+/// The keys that reach beyond the one dataset a section names: a grant,
+/// whose targets are single names, may not set, change or drop them.
+const WIDE_KEYS: [&str; 2] = ["recursive", "process_children_only"];
+
+fn wide_key_of(sections: &[ConfSection], dataset: &Dataset) -> Option<String> {
+    let name = dataset.to_string();
+    sections
+        .iter()
+        .filter(|s| s.name == name)
+        .flat_map(|s| s.keys.iter())
+        .find(|k| WIDE_KEYS.contains(&k.key.as_str()))
+        .map(|k| k.key.clone())
+}
+
+/// Why a grant may not make this set, or `None`. A set drops every managed
+/// key it does not pass, and a grant passes neither `recursive` nor
+/// `process_children_only`, so a section that already carries either cannot be
+/// set by a grant: the set would drop it. `sections` come from a
+/// `sanoid.get` under the same file sha the set is compared against.
+pub fn grant_set_violation(sections: &[ConfSection], dataset: &Dataset) -> Option<String> {
+    wide_key_of(sections, dataset).map(|key| {
+        format!(
+            "the section of {dataset} has `{key}`, which a grant may not change or drop \
+             (a set drops managed keys it does not pass)"
+        )
+    })
+}
+
+/// Why a grant may not remove this section, or `None`: it carries `recursive`
+/// or `process_children_only`, which reach beyond the one dataset.
+pub fn grant_remove_violation(sections: &[ConfSection], dataset: &Dataset) -> Option<String> {
+    wide_key_of(sections, dataset)
+        .map(|key| format!("the section of {dataset} has `{key}`, so a grant may not remove it"))
 }
 
 /// One line for the changelog: the dataset and its section before and after,
@@ -204,7 +274,8 @@ pub fn changelog_subject(dataset: &Dataset, change: &SanoidChangeResult) -> Stri
 mod tests {
     use std::sync::Arc;
 
-    use hlctrl_priv::proto::sanoid_ops::{ConfKey, ConfSection, Effective, EffectiveSource};
+    use hlctrl_priv::proto::sanoid_ops::{ConfKey, Effective, EffectiveSource};
+    use hlctrl_priv::proto::zfs_ops::{DatasetRow, DatasetType, ZfsList, ZfsListResult};
     use hlctrl_priv::proto::{ErrorKind, HelperError};
 
     use super::*;
@@ -231,6 +302,125 @@ mod tests {
             after: after.to_string(),
             kept_keys: Vec::new(),
             warnings: Vec::new(),
+        }
+    }
+
+    /// The node lists exactly `names` (each a leaf, no children).
+    fn listed(h: &FakeHelper, names: &'static [&'static str]) {
+        h.on::<ZfsList, _>(move |p| {
+            let root = p.root.to_string();
+            let rows: Vec<DatasetRow> = names
+                .iter()
+                .filter(|n| **n == root)
+                .map(|n| DatasetRow {
+                    name: (*n).to_string(),
+                    kind: Some(DatasetType::Filesystem),
+                    used: Some(1),
+                    refer: Some(1),
+                    ..DatasetRow::default()
+                })
+                .collect();
+            if rows.is_empty() {
+                return Err(HelperError::new(ErrorKind::NotFound, "no such dataset"));
+            }
+            Ok(ZfsListResult { rows, hidden: 0 })
+        });
+    }
+
+    fn file_with(sections: &[(&str, &[(&str, &str)])]) -> SanoidGetResult {
+        SanoidGetResult {
+            sha256: Sha256Hex::parse(&sha()).unwrap(),
+            sections: sections
+                .iter()
+                .map(|(name, keys)| ConfSection {
+                    name: (*name).into(),
+                    keys: keys
+                        .iter()
+                        .map(|(k, v)| ConfKey {
+                            key: (*k).into(),
+                            value: (*v).into(),
+                        })
+                        .collect(),
+                })
+                .collect(),
+            templates: vec![],
+            effective: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_set_needs_the_dataset_on_the_node_and_sends_the_listed_name() {
+        use hlctrl_priv::proto::method::Method;
+        let h = FakeHelper::new();
+        listed(&h, &["tank/a"]);
+        h.on::<SanoidSet, _>(|p| {
+            assert_eq!(p.dataset.to_string(), "tank/a");
+            Ok(change("", "[tank/a]\n"))
+        });
+        let m = manager(&h);
+        let req = |d: &str| {
+            SetRequest::parse(&ds(d), &sha(), None, Some(false), None, None, None).unwrap()
+        };
+        assert!(m.sanoid_set(&req("tank/a")).await.unwrap().changed);
+        let e = m.sanoid_set(&req("tank/gone")).await.unwrap_err();
+        assert!(matches!(e, HlError::NotFound { .. }), "{e:?}");
+        assert_eq!(h.calls_of(Method::SanoidSet).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_remove_accepts_a_stale_section_and_refuses_an_unknown_name() {
+        use hlctrl_priv::proto::method::Method;
+        let h = FakeHelper::new();
+        listed(&h, &["tank/a"]);
+        h.on::<SanoidGet, _>(|p| {
+            assert!(p.dataset.is_none());
+            Ok(file_with(&[("tank/stale", &[("autosnap", "yes")])]))
+        });
+        h.on::<SanoidRemove, _>(|p| {
+            assert!(matches!(
+                p.dataset.to_string().as_str(),
+                "tank/a" | "tank/stale"
+            ));
+            Ok(change("[x]\n", ""))
+        });
+        let m = manager(&h);
+        // A listed dataset: the file is not looked at first.
+        m.sanoid_remove(&ds("tank/a"), &sha()).await.unwrap();
+        assert!(h.calls_of(Method::SanoidGet).is_empty());
+        // Gone from the node, still in the file.
+        m.sanoid_remove(&ds("tank/stale"), &sha()).await.unwrap();
+        // Neither.
+        let e = m.sanoid_remove(&ds("tank/nope"), &sha()).await.unwrap_err();
+        assert!(matches!(e, HlError::NotFound { .. }), "{e:?}");
+        assert_eq!(h.calls_of(Method::SanoidRemove).len(), 2);
+    }
+
+    #[test]
+    fn a_grant_may_not_set_or_remove_a_section_with_a_wide_key() {
+        let file = file_with(&[
+            ("tank/z", &[("recursive", "zfs"), ("autosnap", "yes")]),
+            ("tank/c", &[("process_children_only", "yes")]),
+            ("tank/p", &[("autosnap", "yes"), ("hourly", "5")]),
+        ]);
+        for wide in ["tank/z", "tank/c"] {
+            assert!(
+                grant_set_violation(&file.sections, &ds(wide)).is_some(),
+                "{wide}"
+            );
+            assert!(
+                grant_remove_violation(&file.sections, &ds(wide)).is_some(),
+                "{wide}"
+            );
+        }
+        for fine in ["tank/p", "tank/new", "tank"] {
+            assert!(
+                grant_set_violation(&file.sections, &ds(fine)).is_none(),
+                "{fine}"
+            );
+            assert!(
+                grant_remove_violation(&file.sections, &ds(fine)).is_none(),
+                "{fine}"
+            );
         }
     }
 
@@ -294,6 +484,7 @@ mod tests {
     #[tokio::test]
     async fn get_set_and_remove_send_typed_params_to_the_helper() {
         let h = FakeHelper::new();
+        listed(&h, &["tank/a"]);
         h.on::<SanoidGet, _>(|p| {
             assert_eq!(p.dataset.unwrap().to_string(), "tank/a");
             Ok(SanoidGetResult {
@@ -366,6 +557,7 @@ mod tests {
     #[tokio::test]
     async fn a_helper_refusal_keeps_its_structure() {
         let h = FakeHelper::new();
+        listed(&h, &["tank/a"]);
         h.on::<SanoidSet, _>(|_| {
             Err(
                 HelperError::new(ErrorKind::CommandFailed, "sanoid rejected it")
