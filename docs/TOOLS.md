@@ -29,7 +29,7 @@ operators (§Prompts).
 | --- | --- |
 | base | `homelab_which`, `homelab_status`, `homelab_nodes`, `homelab_logs`, `homelab_inspect`, `homelab_check`, `homelab_dataset_list`, `homelab_dataset_destroy_preflight`, `homelab_snapshot_list`, `homelab_dataset_diff`, `homelab_sanoid_get`, `homelab_file_read`, `homelab_secret_list`, `homelab_docker_usage`, `homelab_helper_status`, `homelab_lock_status`, `homelab_changelog_list`, `homelab_infra_issue_search`, `homelab_usage` |
 | write | `homelab_compose`, `homelab_compose_remove`\*, `homelab_file_edit`, `homelab_file_write`, `homelab_file_attrs`, `homelab_file_remove`\*, `homelab_file_rename`, `homelab_secret_set`\*, `homelab_dataset_create`, `homelab_dataset_set`\*, `homelab_dataset_share`, `homelab_sanoid_set`\*, `homelab_sanoid_remove`\*, `homelab_dataset_rollback`\*, `homelab_snapshot_create`, `homelab_snapshot_destroy`\*, `homelab_dataset_destroy`\*, `homelab_docker_image_prune`\*, `homelab_helper_update`\*, `homelab_docker_exec`, `homelab_changelog_add`, `homelab_infra_issue_file`, `homelab_report_status` |
-| admin | `homelab_grant_create`\*, `homelab_grant_list`, `homelab_grant_show`, `homelab_grant_revoke`\*, `homelab_grant_extend`\*, `homelab_grant_update`\*, `homelab_audit_list` |
+| admin | `homelab_grant_create`\*, `homelab_grant_list`, `homelab_grant_show`, `homelab_grant_revoke`\*, `homelab_grant_extend`\*, `homelab_grant_update`\*, `homelab_grant_schema`, `homelab_grant_validate`, `homelab_audit_list` |
 
 Several tools perform more than one operation, each under its own op key
 (§Per-operation policy; `ops.rs` `TOOL_OPS`), and the call's arguments pick
@@ -1962,7 +1962,8 @@ and callable only on `/mcp`, by an operator whose OAuth access token carries
 `hlctrl:grants`, with `HOMELAB_MCP_STATE_DIR` set (§Conventions, *admin*). Any
 other caller gets "tool not found", and each handler checks the scope again
 (`denied`). No tool returns token material except `homelab_grant_create`,
-once. A grant, as every tool shows it:
+once. Grants exist only for MCP principals, so these tools have no `hlctrl`
+command. A grant, as every tool shows it:
 
 ```json
 { "id": "grt_0123456789abcdef", "label": "devbox jellyfin-fix",
@@ -1982,7 +1983,9 @@ when the spec sets one; `status` is `active`, `expired` or `revoked`
 principal name (`oauth:<sub>`). `spec_hash` is the lowercase hex SHA-256 of
 the spec's canonical JSON, the server's own serialization as stored (fields
 in the order shown, the approval map sorted by tool, no whitespace);
-`homelab_grant_update` takes it back as `expected_spec_hash`.
+`homelab_grant_update` takes it back as `expected_spec_hash`. The `spec`
+shown is exactly the input shape of `homelab_grant_create` and
+`homelab_grant_update`, and is accepted back unchanged.
 A stored spec whose rule targets name their type under `kind` rather than
 `type` is read as if they said `type`, and shown with `type`; its
 `spec_hash` is that of the stored text until the spec is next replaced, when
@@ -2037,7 +2040,14 @@ it is written with `type`. A spec given to `homelab_grant_create` or
   without `projects: true`), `unknown_node`, `not_found` (a
   project, container, root or dataset that does not exist, or a disabled or
   helper-less node), `unreachable` and the other helper errors of the lookup,
-  `state_store_failed`.
+  `state_store_failed`. An `invalid_input` for the label, the id or the spec
+  also carries `code`, the refusal's own reason, one of the
+  `constraints.refusal_codes` of `homelab_grant_schema` (`malformed_spec`
+  for a spec that does not deserialize: an unknown or missing field, a
+  wildcard, a malformed name, an ungrantable op; `no_rules`, `no_ops`,
+  `unknown_op`, `op_target_mismatch`, `node_rule_refused`, `unknown_tool`,
+  `approval_for_hidden_tool` for one the spec checks refuse; `malformed` for
+  a label or id), and `index` when it names a rule (0-based, in `allow`).
 - Carries `_meta["anthropic/requiresUserInteraction"]: true`.
 
 ### `homelab_grant_list`
@@ -2089,32 +2099,118 @@ it is written with `type`. A spec given to `homelab_grant_create` or
 
 ### `homelab_grant_update`
 
-- **Args:** `id` (string), `spec` (object, the whole new spec, as for
-  `homelab_grant_create`), `expected_spec_hash` (string, 64 lowercase hex
-  digits: the `spec_hash` of the spec being replaced, from
-  `homelab_grant_show` or `_list`).
-- **Behavior:** replaces the whole spec of an active grant, allow rules and
-  approval map together; there is no partial edit. The id, token, label and
-  expiry are unchanged, and the grant's next request is held to the new spec
-  (every request reads the grant afresh). The spec is validated and every
-  name in it looked up exactly as `homelab_grant_create` does, before
-  anything is stored; a refusal leaves the old spec in force. The
-  replacement is one conditional write matched on the stored spec's hash, the
-  grant being unrevoked and its expiry, if it has one, being in the future
-  (the update never changes the expiry, nor gives one): of two updates
-  made against the same spec, one applies and the other is `spec_changed`.
-  After the write, each live MCP session of the grant is sent
-  `notifications/tools/list_changed` (§Routes and principals, *Tool-list
-  change notifications*).
+- **Args:** `id` (string), exactly one of `spec` (object, the whole new
+  spec, as for `homelab_grant_create`) and `patch` (object, below), and
+  `expected_spec_hash` (string, 64 lowercase hex digits: the `spec_hash` of
+  the spec being replaced, from `homelab_grant_show` or `_list`), required
+  with `spec` and optional with `patch`. Both or neither of `spec` and
+  `patch`, or `spec` without `expected_spec_hash`, is `invalid_input`.
+- **Patch:** `{"remove_rules": [<target>, …], "add_rules": [<rule>, …],
+  "remove_approval": [<tool>, …], "set_approval": {<tool>: "required" |
+  "not_required"}}`, every field optional, at least one non-empty; unknown
+  fields are refused. The server applies it to the grant's stored spec, in
+  this order: every rule whose target equals one in `remove_rules` (every
+  field compared exactly) is removed, and a target that matches no rule is
+  refused (`patch_rule_not_found`, `index` into `remove_rules`); each rule of
+  `add_rules` whose target equals an existing rule's has its ops added to
+  that rule (each op once), any other is appended (a rule with no ops is
+  `patch_rule_no_ops`); each tool of `remove_approval` loses its override (one
+  the spec does not set is `patch_approval_not_found`; one also in
+  `set_approval` is `patch_approval_conflict`); then `set_approval` is
+  applied. An empty patch is `patch_empty`. The patched spec is then checked
+  exactly as a whole spec is, with the same refusals (`index` then names the
+  rule of the patched spec), and the names it holds are looked up.
+- **Behavior:** replaces the spec of an active grant, allow rules and
+  approval map together. The id, token, label and expiry are unchanged, and
+  the grant's next request is held to the new spec (every request reads the
+  grant afresh). The grant is read first: it must exist and be active, and
+  its spec's hash must be `expected_spec_hash` when given. The spec (or the
+  patched spec) is validated and every name in it looked up exactly as
+  `homelab_grant_create` does, before anything is stored; a refusal leaves
+  the old spec in force. The replacement is one conditional write matched on
+  the stored spec's hash (`expected_spec_hash`, or for a patch without it the
+  hash of the spec the patch was applied to), the grant being unrevoked and
+  its expiry, if it has one, being in the future (the update never changes
+  the expiry, nor gives one): of two updates made against the same spec, one
+  applies and the other is `spec_changed`. After the write, each live MCP
+  session of the grant is sent `notifications/tools/list_changed` (§Routes
+  and principals, *Tool-list change notifications*).
 - **Returns:** `{ "grant": <grant>, "sessions_notified": <int> }`, with the
   new spec and `spec_hash`; `sessions_notified` is how many of the grant's
   sessions took the notification.
-- **Errors:** `invalid_input` (malformed id or hash, the spec as for
-  create), `unknown_node`, `not_found` (the grant, or a name in the spec),
-  `unreachable` and the other helper errors of the lookup, `grant_inactive`
-  (revoked or expired), `spec_changed` (+`current_spec_hash`),
-  `state_store_failed`.
+- **Errors:** `invalid_input` (malformed id or hash, the spec or patch as
+  above, each with `code` and, when it names one, `index`), `unknown_node`,
+  `not_found` (the grant, or a name in the spec), `unreachable` and the other
+  helper errors of the lookup, `grant_inactive` (revoked or expired),
+  `spec_changed` (+`current_spec_hash`), `state_store_failed`.
 - Carries `_meta["anthropic/requiresUserInteraction"]: true`.
+
+### `homelab_grant_schema`
+
+- **Args:** none.
+- **Returns:** one JSON document, built from the code that validates specs:
+  - `schema_version` (int, `1`): the document's layout.
+  - `spec`, `patch`: the shape of a spec and of a patch, and the order a
+    patch is applied in.
+  - `target_types`: each of `project`, `root`, `container`, `path`,
+    `dataset`, `node`, `global`, with its `fields` (each with a value
+    `type` from `values` and whether it is `required`), what a rule of it
+    `covers`, and what must exist when the spec is written (`must_exist`).
+  - `values`: the grammar of each value type: `name` (`max_len` 255),
+    `root` (`pattern`), `path` (`max_len` 4096), `dataset`, `op`
+    (`pattern`).
+  - `ops`: every grantable op key, in `TOOL_OPS` order, each `{op, tool,
+    acts_on, target_types, node_rule, approval_default, every_grant,
+    grant_only}`: the tool that performs it, the kinds a call resolves to,
+    the target types a rule listing it may name (exactly those a spec with
+    that op on that type passes; a `path` target without `project`),
+    whether a `node` rule may list it, and whether its tool is advertised
+    with the approval flag by default (`required` | `not_required`).
+  - `constraints`: wildcard characters, the ungrantable ops and
+    categories, the label's limits, the lifetime rule (`ttl_minutes` 1 to
+    10080, or `no_expiry`), the approval values and `refusal_codes`, every
+    `code` a spec, a patch or a grant argument can be refused with.
+  - `schema_hash`: the lowercase hex SHA-256 of the document's JSON without
+    this field. It changes exactly when the content does (an op added, a
+    default approval changed, a limit moved), so a client can cache the
+    document and compare hashes.
+- **Errors:** `denied`.
+
+### `homelab_grant_validate`
+
+- **Args:** a draft for one of two modes. A create preview: no `id`, `spec`
+  (as for `homelab_grant_create`), and optionally `label`, `ttl_minutes` and
+  `no_expiry`, checked as create checks them (the lifetime only when either
+  part is given). An update preview: `id`, exactly one of `spec` and
+  `patch` (as for `homelab_grant_update`), and `expected_spec_hash`
+  (required with `spec`, optional with `patch`, as for the update).
+- **Behavior:** runs the draft through the same code as the tool it
+  previews: for a create, the label, the spec, the lifetime and the lookup
+  of every name; for an update, the read of the grant (active, and its hash
+  `expected_spec_hash` when given), the patch applied to its stored spec,
+  the spec checks and the lookup. Nothing is written or minted, and a grant's
+  sessions are not notified. A node that is down makes the lookup fail as it
+  would for the write.
+- **Returns:** for a draft the previewed tool would refuse, `{ "ok": false,
+  "refusal": <envelope> }`, the error envelope that tool would answer
+  (`error`, `message`, and its other fields, e.g. `current_spec_hash`)
+  with `code` (the refusal's own code where the envelope has one, else its
+  `error`) and `index` when it names one. For a draft it would accept, `{
+  "ok": true, "mode": "create" | "update", "spec": <spec as it would be
+  stored>, "spec_hash": "<64 hex>", "added": [<rule>, …], "removed":
+  [<rule>, …], "approval_changes": [{"tool", "before", "after"}, …],
+  "description": "<plain language>", "base_spec_hash": "<64 hex>" }`:
+  `added` and `removed` are, per target, the ops the new spec allows that
+  the stored one does not and the reverse (for a create, every rule is
+  added); `approval_changes` lists each tool whose override differs, `null`
+  for none; `description` is the rendering of `sandbox_plan`
+  (`grants::describe`); `base_spec_hash` (update only) is the hash of the
+  spec the preview was made against. An update made with the same `id`,
+  `patch` and that hash as `expected_spec_hash` stores exactly `spec`.
+- **Errors:** `invalid_input` for a call that is no draft: neither or both
+  of `spec` and `patch`, a `patch` or `expected_spec_hash` without `id`,
+  `label`, `ttl_minutes` or `no_expiry` with `id`, a malformed `id`;
+  `denied`.
 
 ### `homelab_audit_list`
 
@@ -2165,7 +2261,9 @@ Prompt arguments are strings.
 ### `sandbox_launch`
 
 - **Args:** none.
-- **Message:** call `homelab_grant_create` with the approved spec; pass the
+- **Message:** optionally check the draft with `homelab_grant_validate`
+  (`homelab_grant_schema` describes the spec); call `homelab_grant_create`
+  with the approved spec; pass the
   returned token to the devbox manager on standard input (`devbox create
   <box-spec.yaml> --grant-token -`, as the agent-sandbox docs describe it),
   never echoing it, writing it to a file, putting it in an argument or
@@ -2176,8 +2274,10 @@ Prompt arguments are strings.
 
 - **Args:** none.
 - **Message:** how to use `homelab_grant_list`, `_show`, `_extend`,
-  `_update` (with `expected_spec_hash`, reviewed through `sandbox_plan`),
-  `_revoke` and `homelab_audit_list`, and the grants' status reports; that an
+  `_update` (a `patch`, or a whole spec with `expected_spec_hash`, previewed
+  with `homelab_grant_validate` or reviewed through `sandbox_plan`),
+  `_schema`, `_revoke` and `homelab_audit_list`, and the grants' status
+  reports; that an
   update or a revocation notifies the grant's live sessions; that destroying
   a devbox does not revoke its grant.
 
@@ -4574,7 +4674,7 @@ registered tool has no entry or an entry names no tool.
 | `homelab_usage` | `usage.read` | global | yes (every grant, listed or not) |
 | `homelab_infra_issue_file`, `_search` | `issue.infra_file`, `issue.infra_search` | global | yes |
 | `homelab_report_status` | `report.status` | global | yes (grant only) |
-| `homelab_grant_create`, `_list`, `_show`, `_revoke`, `_extend`, `_update` | `grant.create`, `grant.list`, `grant.show`, `grant.revoke`, `grant.extend`, `grant.update` | global | **no** (admin) |
+| `homelab_grant_create`, `_list`, `_show`, `_revoke`, `_extend`, `_update`, `_schema`, `_validate` | `grant.create`, `grant.list`, `grant.show`, `grant.revoke`, `grant.extend`, `grant.update`, `grant.schema`, `grant.validate` | global | **no** (admin) |
 | `homelab_audit_list` | `audit.list` | global | **no** (admin) |
 
 The list tools (`homelab_which`, `homelab_status`, `homelab_nodes`,
