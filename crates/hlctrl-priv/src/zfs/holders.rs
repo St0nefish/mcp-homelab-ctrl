@@ -217,13 +217,24 @@ fn plain_path(f: &mountinfo::Field) -> Option<String> {
     Some(format!("/{}", parts.join("/")))
 }
 
-/// The propagation of `m`'s parent mount, looked up by id in `table`, the
-/// table `m` came from. None when the parent is not in it.
-fn parent_propagation(table: &[MountEntry], m: &MountEntry) -> Option<MountPropagation> {
+/// A mount's parent: its propagation and, when they decoded exactly, its
+/// mount point and root.
+struct Parent {
+    propagation: MountPropagation,
+    placement: Option<(String, String)>,
+}
+
+/// `m`'s parent mount, looked up by id in `table`, the table `m` came from.
+/// None when the parent is not in it.
+fn parent_of(table: &[MountEntry], m: &MountEntry) -> Option<Parent> {
     table
         .iter()
         .find(|p| p.mount_id == m.parent_id)
-        .map(|p| MountPropagation::from_tags(p.optional.iter().map(String::as_str)))
+        .map(|p| Parent {
+            propagation: MountPropagation::from_tags(p.optional.iter().map(String::as_str)),
+            placement: (p.mount_point.exact && p.root.exact)
+                .then(|| (p.mount_point.text.clone(), p.root.text.clone())),
+        })
 }
 
 /// A mount's propagation with its mount point and root, the last two only
@@ -235,9 +246,13 @@ fn propagation(table: &[MountEntry], m: &MountEntry) -> MountPropagation {
         p.mount_point = Some(m.mount_point.text.clone());
         p.root = Some(m.root.text.clone());
     }
-    if let Some(parent) = parent_propagation(table, m) {
-        p.parent_shared = parent.shared;
-        p.parent_master = parent.master;
+    if let Some(parent) = parent_of(table, m) {
+        p.parent_shared = parent.propagation.shared;
+        p.parent_master = parent.propagation.master;
+        if let Some((mount_point, root)) = parent.placement {
+            p.parent_mount_point = Some(mount_point);
+            p.parent_root = Some(root);
+        }
     }
     p
 }
@@ -315,11 +330,19 @@ pub fn scan_bounded(
             if !(m.mount_point.exact && m.root.exact) {
                 return None;
             }
+            let parent = parent_of(&host_table, m);
+            let (parent_mount_point, parent_root) =
+                match parent.as_ref().and_then(|p| p.placement.clone()) {
+                    Some((mp, root)) => (Some(mp), Some(root)),
+                    None => (None, None),
+                };
             Some(HostPeer {
                 shared: MountPropagation::from_tags(m.optional.iter().map(String::as_str)).shared?,
                 mount_point: m.mount_point.text.clone(),
                 root: m.root.text.clone(),
-                parent_shared: parent_propagation(&host_table, m).and_then(|p| p.shared),
+                parent_shared: parent.and_then(|p| p.propagation.shared),
+                parent_mount_point,
+                parent_root,
             })
         })
         .collect::<BTreeSet<HostPeer>>()

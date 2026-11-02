@@ -1695,13 +1695,24 @@ pub struct MountPropagation {
     /// classification.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_master: Option<u64>,
+    /// The parent mount's mount point (mountinfo field 5), absent when the
+    /// parent is not in the table or its path is not valid UTF-8. The kernel
+    /// propagates an unmount at the parent's mountpoint dentry, so a caller
+    /// matches it against the host peer's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_mount_point: Option<String>,
+    /// The parent mount's root (mountinfo field 4), on the same terms as
+    /// `parent_mount_point`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_root: Option<String>,
 }
 
 /// One of the host's own mounts of the dataset (or of a descendant or
 /// snapshot) that is in a peer group. The kernel propagates an unmount by the
 /// PARENT mount's peer group, at the corresponding mountpoint, so a namespace
 /// mount is assumed to follow the host's unmount only when it is in `shared`
-/// at this `mount_point` and `root` and its own parent is in `parent_shared`.
+/// at this `mount_point` and `root` and its own parent is in `parent_shared`
+/// at `parent_mount_point` with `parent_root`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct HostPeer {
@@ -1716,6 +1727,15 @@ pub struct HostPeer {
     /// namespace mount can then follow this peer).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_shared: Option<u64>,
+    /// Field 5 of the host mount's parent row; absent when the parent is not
+    /// found or its path is not valid UTF-8 (no namespace mount can then
+    /// follow this peer).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_mount_point: Option<String>,
+    /// Field 4 of the host mount's parent row, on the same terms as
+    /// `parent_mount_point`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_root: Option<String>,
 }
 
 impl MountPropagation {

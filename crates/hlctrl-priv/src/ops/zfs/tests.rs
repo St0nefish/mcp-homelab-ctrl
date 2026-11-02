@@ -1990,15 +1990,18 @@ fn mount_holders_walk_proc_and_name_containers() {
         json!([
             {"shared": 9, "master": 5, "propagate_from": 3,
              "mount_point": "/var/lib/pg", "root": "/",
-             "parent_shared": 7, "parent_master": 6},
+             "parent_shared": 7, "parent_master": 6,
+             "parent_mount_point": "/", "parent_root": "/"},
             {"unbindable": true, "mount_point": "/srv/pg", "root": "/",
-             "parent_shared": 7, "parent_master": 6},
+             "parent_shared": 7, "parent_master": 6,
+             "parent_mount_point": "/", "parent_root": "/"},
             // The parent id (99) is not in the table: no parent groups.
             // Its root is not UTF-8: no mount point or root either.
             {},
             // Non-UTF-8 mount point and root: still reported (the namespace
             // does mount the dataset), but nothing to match it by.
-            {"parent_shared": 7, "parent_master": 6}
+            {"parent_shared": 7, "parent_master": 6,
+             "parent_mount_point": "/", "parent_root": "/"}
         ])
     );
     // A process holding only a reference lists no mounts.
@@ -2009,7 +2012,7 @@ fn mount_holders_walk_proc_and_name_containers() {
     assert_eq!(
         res["host_peers"],
         json!([{"shared": 10, "mount_point": format!("{}/data", fx.td()), "root": "/",
-                "parent_shared": 1}])
+                "parent_shared": 1, "parent_mount_point": "/", "parent_root": "/"}])
     );
     // No process names a path of the host, and there is no overlay: the
     // namespace's own root overlay names no directory.

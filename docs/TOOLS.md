@@ -1568,11 +1568,13 @@ or state rows reach the caller.
     (`shared` and `master` group ids, `propagate_from`, `unbindable`, and the
     mount's `mount_point` and `root`, absent when the path is not valid
     UTF-8, and `parent_shared` / `parent_master`, the `shared` and `master`
-    group of the mount's parent mount, absent when the parent is not in the
-    namespace's table), and `host_peers` the host's own mounts of the
+    group of the mount's parent mount, and its `parent_mount_point` /
+    `parent_root`, each absent when the parent is not in the namespace's
+    table or, for the paths, not valid UTF-8), and `host_peers` the host's own mounts of the
     hierarchy in a peer group, each `{ shared, mount_point, root,
-    parent_shared }` (`parent_shared` absent when the host mount's parent is
-    not shared), that `independent_mount` was
+    parent_shared, parent_mount_point, parent_root }` (each parent field
+    absent when the host mount's parent is not found, not shared or, for the
+    paths, not valid UTF-8), that `independent_mount` was
     judged against (`null` from a helper that does not report them). The
     first `mount` row's `mounts` are shown, while `independent_mount` is
     judged over every row of the namespace.
@@ -1625,17 +1627,19 @@ or state rows reach the caller.
   namespace's mount is `independent_mount` when any of its mounts of the
   dataset is neither a slave (`master` set) nor a peer of a host mount
   (`shared`, at the `mount_point` and `root` of an entry of `host_peers`,
-  with its parent mount's `parent_shared` equal to that entry's): the kernel
+  with its parent mount's `parent_shared`, `parent_mount_point` and
+  `parent_root` equal to that entry's): the kernel
   propagates an unmount by the PARENT mount's peer group at the corresponding
   mountpoint, so the mount's own group is not what is compared. A private
   mount (Docker's default `rprivate` bind) is independent, and so is a shared
   mount at another mount point or root or with a parent outside the host
-  parent's group, such as `-v /tank/app:/tank/app:rshared`, which puts the
+  parent's group or whose parent copy is a bind of another subtree, such as `-v /tank/app:/tank/app:rshared`, which puts the
   container's mount in the host mount's own group at the same path and root
   but under the container's rootfs, and a bind made inside the namespace from
   the peer copy. It is also `independent_mount` when no propagation was
-  reported, when a shared mount has no reported `mount_point`, `root` or
-  `parent_shared`, or when the host peer has no `parent_shared`, or the
+  reported, when a shared mount has no reported `mount_point`, `root`,
+  `parent_shared`, `parent_mount_point` or `parent_root`, or when the host peer
+  lacks any of the parent fields, or the
   helper reported no `host_peers` and the mount is not a slave (fails
   closed). A slave, or a shared peer whose parent copy is a peer of the host
   mount's parent at the host mount's mount point and root (a systemd

@@ -1179,18 +1179,20 @@ not a blocker, because the destroy releases it (step 3).
 A namespace's mount is independent of the host's, and blocks, unless it is a
 slave (`master:N`) or a peer of one of the host's own mounts of the hierarchy:
 at that mount's mount point and root, with its PARENT mount in the same
-`shared:N` group as the host mount's parent (the helper's `host_peers` and each
-mount's `parent_shared`). The kernel propagates an unmount by the parent's peer
-group, so the preflight assumes only such a copy goes with the host's unmount.
+`shared:N` group as the host mount's parent and the parent at the same mount
+point and root (the helper's `host_peers` and each mount's `parent_shared`,
+`parent_mount_point` and `parent_root`). The kernel propagates an unmount by the
+parent's peer group at the mountpoint dentry, so the preflight assumes only such a copy goes with the host's unmount.
 A private mount, a shared mount at another mount point or root, and one whose
-parent is outside the host parent's group do not: that includes
+parent is outside the host parent's group, or is a bind of another subtree
+(another root), do not: that includes
 `-v /tank/app:/tank/app:rshared` (the container's mount is in the host mount's
 own group at the same path and root, under the container's rootfs) and a bind
 made inside the namespace from the peer copy. The assumption is not a
 guarantee: the post-unmount re-read of the holders decides, and refuses to
 destroy while a namespace still mounts the hierarchy. Missing propagation, a
-shared mount without a reported mount point, root or parent group, a host peer
-without a parent group, or a helper that reported no host peers, fails closed.
+shared mount without a reported mount point, root or parent (group, mount point
+or root), a host peer without any of those, or a helper that reported no host peers, fails closed.
 A locked mount (`MNT_LOCKED`, copied into a less-privileged user namespace such
 as rootless podman or unprivileged LXC) is not unmounted by the host's unmount,
 and mountinfo does not show the lock, so the preflight cannot see it; the
