@@ -29,6 +29,7 @@ fn which_result() {
                 image: "jellyfin/jellyfin:latest".to_string(),
                 compose_path: "/docker/jellyfin/docker-compose.yml".to_string(),
                 ports: vec!["8096/tcp".to_string()],
+                root: None,
             },
             ServiceMatch {
                 project: "jellyfin-test".to_string(),
@@ -40,6 +41,7 @@ fn which_result() {
                 image: "jellyfin/jellyfin:10.9".to_string(),
                 compose_path: String::new(),
                 ports: vec![],
+                root: None,
             },
         ],
         skipped: vec![],

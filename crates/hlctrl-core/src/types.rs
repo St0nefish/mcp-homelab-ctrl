@@ -40,6 +40,13 @@ pub struct ServiceMatch {
     pub image: String,
     pub compose_path: String,
     pub ports: Vec<String>,
+    /// The node policy root the project lives in, as the node's helper
+    /// reports it ([`crate::discovery::project_roots`], or `compose.locate`
+    /// for a project with no container). Filled only where it is needed:
+    /// the MCP server's authorization of a grant with a `root` rule. Not
+    /// part of the result shape.
+    #[serde(skip)]
+    pub root: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -332,6 +339,7 @@ mod tests {
                 image: "jellyfin/jellyfin:10.9.6".into(),
                 compose_path: "/fast/docker/data/jellyfin/compose.yaml".into(),
                 ports: vec!["8096/tcp".into()],
+                root: None,
             }],
             skipped: Vec::new(),
         };

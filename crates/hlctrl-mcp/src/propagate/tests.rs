@@ -383,7 +383,7 @@ async fn a_state_pull_is_audited_as_state_pull() {
         rows.iter().all(|r| r.record.tool == STATE_PULL_TOOL),
         "{rows:#?}"
     );
-    assert_eq!(rows[0].record.target.as_ref().unwrap()["kind"], "state");
+    assert_eq!(rows[0].record.target.as_ref().unwrap()["type"], "state");
 }
 
 #[tokio::test]
@@ -1842,7 +1842,7 @@ mod helper_update {
         assert!(rows.iter().all(|r| {
             r.record.tool == HELPER_UPDATE_TOOL
                 && r.record.principal_kind == PrincipalKind::System
-                && r.record.target.as_ref().unwrap()["kind"] == "helper"
+                && r.record.target.as_ref().unwrap()["type"] == "helper"
         }));
     }
 }

@@ -65,6 +65,7 @@ pub fn matched() -> ServiceMatch {
         image: "myimage".into(),
         compose_path: String::new(),
         ports: vec![],
+        root: None,
     }
 }
 

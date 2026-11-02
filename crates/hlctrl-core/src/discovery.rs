@@ -8,11 +8,14 @@
 //! the controller, and a caller that must not get it (a grant principal)
 //! asks with [`NameMatch::Exact`].
 
+use std::collections::BTreeMap;
+
 use futures::future::join_all;
 
 use hlctrl_priv::proto::ErrorKind;
 use hlctrl_priv::proto::docker_ops::{
-    ComposeLocate, ContainerName, ContainerRow, DockerPs, DockerPsParams, ProjectParams, PsFilter,
+    ComposeDiscover, ComposeLocate, ContainerName, ContainerRow, DiscoverParams, DockerPs,
+    DockerPsParams, ProjectParams, PsFilter,
 };
 use hlctrl_priv::proto::types::{PathRef, ProjectName, RelPath, ServiceName};
 
@@ -91,6 +94,7 @@ fn service_match(
         image: row.image.clone(),
         compose_path: compose_path(row, docker_root, queried),
         ports: row.ports.clone(),
+        root: None,
     }
 }
 
@@ -447,6 +451,7 @@ async fn defined_projects<'a>(
                     image: String::new(),
                     compose_path: paths.join(","),
                     ports: Vec::new(),
+                    root: Some(located.dir.root.to_string()),
                 }))
             }
             .await;
@@ -485,6 +490,54 @@ pub async fn project_containers(
         .iter()
         .filter(|row| row.project.as_deref() == Some(project))
         .map(|row| service_match(row, node, entry.docker_root.as_deref(), project))
+        .collect())
+}
+
+/// The policy root of every compose project on `node`, as its helper
+/// enumerates them (`compose.discover`: the probes of its `projects` roots
+/// and its containers' labels), keyed by project name. A name the helper
+/// finds in more than one root is left out: which one it denotes is not
+/// known, so it is in none. A node that is disabled or has no helper is not
+/// asked and has none, as a scan skips it; a node with docker absent
+/// (`unavailable`) has none; every other failure is returned as it is.
+pub async fn project_roots(
+    runner: &dyn SshRunner,
+    inv: &Inventory,
+    cfg: &Config,
+    node: &str,
+) -> Result<BTreeMap<String, String>> {
+    let entry = inv.get(node).ok_or_else(|| HlError::UnknownNode {
+        node: node.to_string(),
+    })?;
+    if !(entry.enabled && entry.has_helper()) {
+        return Ok(BTreeMap::new());
+    }
+    let found = match runner
+        .priv_client(&entry.ssh_host, &cfg.deploy_user)
+        .call::<ComposeDiscover>(&DiscoverParams { root: None })
+        .await
+    {
+        Ok(found) => found,
+        Err(HlError::Helper { error, .. }) if error.kind == ErrorKind::Unavailable => {
+            return Ok(BTreeMap::new());
+        }
+        Err(e) => return Err(e),
+    };
+    let mut roots: BTreeMap<String, Option<String>> = BTreeMap::new();
+    for p in found.projects {
+        let root = p.root.to_string();
+        roots
+            .entry(p.project.to_string())
+            .and_modify(|held| {
+                if held.as_deref() != Some(root.as_str()) {
+                    *held = None;
+                }
+            })
+            .or_insert(Some(root));
+    }
+    Ok(roots
+        .into_iter()
+        .filter_map(|(project, root)| root.map(|r| (project, r)))
         .collect())
 }
 
@@ -1112,6 +1165,97 @@ nodes:
             assert_eq!(m.state, STATE_ABSENT);
             assert!(m.container.is_empty());
             assert_eq!(m.compose_path, "/data/docker/traefik/docker-compose.yml");
+            assert_eq!(m.root.as_deref(), Some("docker"));
+        }
+    }
+
+    /// `project_roots` maps each project to the root the helper found it
+    /// in, leaves out a name found in two roots, and reads docker being
+    /// absent as no projects.
+    #[tokio::test]
+    async fn project_roots_maps_each_project_to_its_one_root() {
+        use hlctrl_priv::proto::docker_ops::{DiscoverResult, DiscoveredProject as HelperProject};
+        let project = |name: &str, root: &str| HelperProject {
+            project: ProjectName::parse(name).unwrap(),
+            root: RootName::parse(root).unwrap(),
+            dir: PathRef {
+                root: RootName::parse(root).unwrap(),
+                rel: RelPath::parse(name).unwrap(),
+            },
+            files: vec![],
+            from: ProjectSource::Probe,
+        };
+        let a = empty();
+        a.on::<ComposeDiscover, _>(move |p| {
+            assert_eq!(p.root, None);
+            Ok(DiscoverResult {
+                projects: vec![
+                    project("web", "docker"),
+                    project("db", "apps"),
+                    project("twice", "docker"),
+                    project("twice", "apps"),
+                ],
+                skipped: vec![],
+            })
+        });
+        let b = empty();
+        b.on::<ComposeDiscover, _>(|_| {
+            Err(HelperError::new(ErrorKind::Unavailable, "docker absent"))
+        });
+        let runner = Nodes::new().up("nodea.host", a).up("nodeb.host", b);
+        let roots = project_roots(&runner, &test_inv(), &test_cfg(), "nodeA")
+            .await
+            .unwrap();
+        assert_eq!(
+            roots,
+            BTreeMap::from([
+                ("db".to_string(), "apps".to_string()),
+                ("web".to_string(), "docker".to_string()),
+            ])
+        );
+        let none = project_roots(&runner, &test_inv(), &test_cfg(), "nodeB")
+            .await
+            .unwrap();
+        assert!(none.is_empty());
+        let unknown = project_roots(&runner, &test_inv(), &test_cfg(), "nodeZ").await;
+        assert!(matches!(unknown, Err(HlError::UnknownNode { .. })));
+    }
+
+    /// A node that is disabled, or has no helper, is never asked for its
+    /// project roots: it has none.
+    #[tokio::test]
+    async fn project_roots_never_asks_a_disabled_or_helperless_node() {
+        let inv = Inventory::from_str(
+            r#"
+nodes:
+    nodeA:
+        ssh_host: nodea.host
+        ssh_user: alice
+        docker_root: /data/docker
+        zfs: false
+        enabled: false
+    nodeB:
+        ssh_host: nodeb.host
+        ssh_user: bob
+        docker_root: /srv/docker
+        zfs: false
+        enabled: true
+        helper: false
+"#,
+        )
+        .expect("fixture must parse");
+        let runner = Nodes::new()
+            .up("nodea.host", empty())
+            .up("nodeb.host", empty());
+        for node in ["nodeA", "nodeB"] {
+            let roots = project_roots(&runner, &inv, &test_cfg(), node)
+                .await
+                .unwrap();
+            assert!(roots.is_empty(), "{node}");
+        }
+        for host in ["nodea.host", "nodeb.host"] {
+            let h = runner.helper(host).expect("helper");
+            assert!(h.calls_of(Method::ComposeDiscover).is_empty(), "{host}");
         }
     }
 
@@ -2051,6 +2195,7 @@ nodes:
             image: "img:latest".to_string(),
             compose_path: compose_path.to_string(),
             ports: vec![],
+            root: None,
         }
     }
 

@@ -50,8 +50,8 @@
 //! node rule `logs.host_read`.
 //! A tool whose [`ToolOps::node_rule`] is false is further refused on a
 //! `node` rule: `homelab_docker_exec`, whose op runs an arbitrary command,
-//! is granted only on a container or a project, never on every container
-//! of a node.
+//! is granted only on a container, a project or a root rule, never on
+//! every container of a node.
 //!
 //! An ungrantable op is reserved to operator principals: secret writes, and
 //! (as `grants.rs` also refuses whole categories) the administration of
@@ -635,7 +635,7 @@ mod tests {
     fn a_grant_sees_the_tools_of_its_ops_only() {
         let spec: crate::grants::GrantSpec = serde_json::from_value(serde_json::json!({
             "allow": [{"ops": ["compose.restart", "logs.read"],
-                       "target": {"kind": "project", "node": "charlie", "project": "jellyfin"}}]
+                       "target": {"type": "project", "node": "charlie", "project": "jellyfin"}}]
         }))
         .unwrap();
         let seen: Vec<&str> = TOOL_OPS
@@ -648,7 +648,7 @@ mod tests {
         assert!(!grant_sees("homelab_inspect", &spec));
         let inspect: crate::grants::GrantSpec = serde_json::from_value(serde_json::json!({
             "allow": [{"ops": ["container.inspect"],
-                       "target": {"kind": "container", "node": "charlie", "container": "jellyfin"}}]
+                       "target": {"type": "container", "node": "charlie", "container": "jellyfin"}}]
         }))
         .unwrap();
         let seen: Vec<&str> = TOOL_OPS
@@ -781,7 +781,7 @@ mod tests {
         let on_container = |ops: serde_json::Value| {
             serde_json::from_value::<crate::grants::GrantSpec>(serde_json::json!({
                 "allow": [{"ops": ops,
-                           "target": {"kind": "container", "node": "alpha",
+                           "target": {"type": "container", "node": "alpha",
                                       "container": "authelia"}}]
             }))
         };
@@ -800,36 +800,38 @@ mod tests {
         }
         let project: crate::grants::GrantSpec = serde_json::from_value(serde_json::json!({
             "allow": [{"ops": ["compose.rm", "compose.rmi"],
-                       "target": {"kind": "project", "node": "alpha", "project": "authelia"}}]
+                       "target": {"type": "project", "node": "alpha", "project": "authelia"}}]
         }))
         .expect("rm and rmi on a project rule");
         assert!(grant_sees("homelab_compose_remove", &project));
         assert!(!grant_sees("homelab_compose", &project));
         let down: crate::grants::GrantSpec = serde_json::from_value(serde_json::json!({
             "allow": [{"ops": ["compose.down"],
-                       "target": {"kind": "project", "node": "alpha", "project": "authelia"}}]
+                       "target": {"type": "project", "node": "alpha", "project": "authelia"}}]
         }))
         .expect("down on a project rule");
         assert!(grant_sees("homelab_compose_remove", &down));
     }
 
-    /// `docker.exec` may be granted on a container or a project rule only:
-    /// a node rule is refused, as is anything that cannot cover a container.
+    /// `docker.exec` may be granted on a container, a project or a root
+    /// rule only: a node rule is refused, as is anything that cannot cover
+    /// a container.
     #[test]
-    fn docker_exec_is_grantable_on_containers_and_projects() {
+    fn docker_exec_is_grantable_on_containers_projects_and_roots() {
         let spec = |target: serde_json::Value| {
             serde_json::from_value::<crate::grants::GrantSpec>(serde_json::json!({
                 "allow": [{"ops": ["docker.exec"], "target": target}]
             }))
         };
         for target in [
-            serde_json::json!({"kind": "container", "node": "alpha", "container": "authelia"}),
-            serde_json::json!({"kind": "project", "node": "alpha", "project": "authelia"}),
+            serde_json::json!({"type": "container", "node": "alpha", "container": "authelia"}),
+            serde_json::json!({"type": "project", "node": "alpha", "project": "authelia"}),
+            serde_json::json!({"type": "root", "node": "alpha", "root": "docker"}),
         ] {
             let s = spec(target.clone()).unwrap_or_else(|e| panic!("{target}: {e}"));
             assert!(grant_sees("homelab_docker_exec", &s), "{target}");
         }
-        let node = spec(serde_json::json!({"kind": "node", "node": "alpha"})).unwrap_err();
+        let node = spec(serde_json::json!({"type": "node", "node": "alpha"})).unwrap_err();
         assert!(
             node.to_string().contains("docker.exec")
                 && node
@@ -838,8 +840,8 @@ mod tests {
             "{node}"
         );
         for target in [
-            serde_json::json!({"kind": "global"}),
-            serde_json::json!({"kind": "dataset", "node": "alpha", "prefix": "scratch/x"}),
+            serde_json::json!({"type": "global"}),
+            serde_json::json!({"type": "dataset", "node": "alpha", "prefix": "scratch/x"}),
         ] {
             assert!(spec(target.clone()).is_err(), "{target}");
         }
@@ -895,7 +897,7 @@ mod tests {
             }
         }
         let spec: crate::grants::GrantSpec = serde_json::from_value(serde_json::json!({
-            "allow": [{"ops": ["changelog.list"], "target": {"kind": "global"}}]
+            "allow": [{"ops": ["changelog.list"], "target": {"type": "global"}}]
         }))
         .unwrap();
         assert!(!grant_sees("homelab_grant_list", &spec));
@@ -938,7 +940,7 @@ mod tests {
             }
         }
         let spec: crate::grants::GrantSpec = serde_json::from_value(serde_json::json!({
-            "allow": [{"ops": ["issue.infra_file"], "target": {"kind": "global"}}]
+            "allow": [{"ops": ["issue.infra_file"], "target": {"type": "global"}}]
         }))
         .unwrap();
         assert!(grant_sees("homelab_infra_issue_file", &spec));
@@ -971,7 +973,7 @@ mod tests {
         }
         assert!(!every_grant_op("changelog.list") && !every_grant_op("no.such"));
         let spec: crate::grants::GrantSpec = serde_json::from_value(serde_json::json!({
-            "allow": [{"ops": ["docker.df"], "target": {"kind": "node", "node": "charlie"}}]
+            "allow": [{"ops": ["docker.df"], "target": {"type": "node", "node": "charlie"}}]
         }))
         .unwrap();
         let seen: Vec<&str> = TOOL_OPS
@@ -1033,7 +1035,7 @@ mod tests {
         };
         let node = spec(
             serde_json::json!(["logs.host_read"]),
-            serde_json::json!({"kind": "node", "node": "charlie"}),
+            serde_json::json!({"type": "node", "node": "charlie"}),
         )
         .expect("host logs on a node rule");
         let seen: Vec<&str> = TOOL_OPS
@@ -1043,8 +1045,8 @@ mod tests {
             .collect();
         assert_eq!(seen, ["homelab_logs", "homelab_usage"]);
         for target in [
-            serde_json::json!({"kind": "container", "node": "charlie", "container": "app"}),
-            serde_json::json!({"kind": "project", "node": "charlie", "project": "app"}),
+            serde_json::json!({"type": "container", "node": "charlie", "container": "app"}),
+            serde_json::json!({"type": "project", "node": "charlie", "project": "app"}),
         ] {
             let err = spec(serde_json::json!(["logs.host_read"]), target.clone())
                 .expect_err("host logs on a narrower rule");
@@ -1058,7 +1060,7 @@ mod tests {
         }
         let both = spec(
             serde_json::json!(["logs.read", "logs.host_read"]),
-            serde_json::json!({"kind": "node", "node": "charlie"}),
+            serde_json::json!({"type": "node", "node": "charlie"}),
         )
         .expect("both log ops on a node rule");
         assert!(grant_sees("homelab_logs", &both));
@@ -1084,7 +1086,7 @@ mod tests {
             }
         }
         let spec: crate::grants::GrantSpec = serde_json::from_value(serde_json::json!({
-            "allow": [{"ops": ["report.status"], "target": {"kind": "global"}}]
+            "allow": [{"ops": ["report.status"], "target": {"type": "global"}}]
         }))
         .unwrap();
         assert!(grant_sees("homelab_report_status", &spec));

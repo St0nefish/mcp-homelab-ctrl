@@ -67,7 +67,7 @@ impl HomelabServer {
     /// before the inventory is read; any other, known or not, is the
     /// uniform refusal.
     async fn issue_node(&self, caller: &Principal, node: &str) -> Result<String, HlError> {
-        let named = json!({"kind": "node", "node": node});
+        let named = json!({"type": "node", "node": node});
         if let Principal::Grant(g) = caller
             && !g.spec.named_nodes().contains(node)
         {

@@ -3271,7 +3271,7 @@ impl HomelabServer {
             if matches!(principal, Principal::Grant(_)) && !authz::grant_may_set(&prop) {
                 return Err(self.refuse(
                     op,
-                    json!({"kind": "dataset", "dataset": dataset.to_string(), "prop": p.prop}),
+                    json!({"type": "dataset", "dataset": dataset.to_string(), "prop": p.prop}),
                     format!("property {} is not settable by a grant", prop.as_str()),
                 ));
             }
@@ -3417,7 +3417,7 @@ impl HomelabServer {
             {
                 return Err(self.refuse(
                     OP,
-                    json!({"kind": "dataset", "dataset": dataset.to_string()}),
+                    json!({"type": "dataset", "dataset": dataset.to_string()}),
                     "a grant may set use_template, autosnap and autoprune only",
                 ));
             }
@@ -6409,6 +6409,8 @@ mod tests {
             "build_storage_report",
             "which_with",
             "which_scoped",
+            "project_roots",
+            "project_containers",
             "status_with",
             "check_targets",
             "file_issue",
@@ -7392,7 +7394,7 @@ mod tests {
         async fn mint(&self, label: &str, ttl: chrono::Duration) -> grants::MintedGrant {
             let spec: grants::GrantSpec = serde_json::from_value(json!({
                 "allow": [{"ops": ["logs.read"],
-                           "target": {"kind": "container", "node": "charlie", "container": "app"}}]
+                           "target": {"type": "container", "node": "charlie", "container": "app"}}]
             }))
             .expect("spec");
             self.mint_spec(label, spec, ttl).await
@@ -11094,6 +11096,7 @@ nodes:
             image: "img:latest".to_string(),
             compose_path: compose_path.to_string(),
             ports: vec![],
+            root: None,
         }
     }
 
@@ -14247,7 +14250,7 @@ nodes:
         /// May restart (only) project `jellyfin` on nodeA.
         fn restart_jellyfin() -> Value {
             json!({"allow": [{"ops": ["compose.restart"],
-                "target": {"kind": "project", "node": "nodeA", "project": "jellyfin"}}]})
+                "target": {"type": "project", "node": "nodeA", "project": "jellyfin"}}]})
         }
 
         /// A one-node server whose helper lists `rows` for every exact
@@ -14519,14 +14522,14 @@ nodes:
             let rule =
                 |target: Value| json!({"allow": [{"ops": ["compose.up"], "target": target}]});
             let by_project =
-                rule(json!({"kind": "project", "node": "nodeA", "project": "traefik"}));
+                rule(json!({"type": "project", "node": "nodeA", "project": "traefik"}));
             let Json(out) =
                 principal::scope(grant(by_project), server.homelab_compose(up("traefik"))).await;
             assert_eq!(out.0["ok"], true, "{}", out.0);
             assert_eq!(h.calls_of(Method::ComposeRun).len(), 1);
 
             let by_container =
-                rule(json!({"kind": "container", "node": "nodeA", "container": "traefik"}));
+                rule(json!({"type": "container", "node": "nodeA", "container": "traefik"}));
             let Json(out) =
                 principal::scope(grant(by_container), server.homelab_compose(up("traefik"))).await;
             assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
@@ -14564,7 +14567,7 @@ nodes:
         async fn description_overrides_apply_to_every_principal() {
             let (_d, mut server, _h) = server_with(vec![]);
             let spec = json!({"allow": [{"ops": ["service.which"],
-                "target": {"kind": "project", "node": "nodeA", "project": "jellyfin"}}]});
+                "target": {"type": "project", "node": "nodeA", "project": "jellyfin"}}]});
             let shipped_op = server.tools_for(&operator_principal());
             let shipped_grant = server.tools_for(&grant(spec.clone()));
 
@@ -14686,7 +14689,7 @@ nodes:
             ];
             let (_d, server, _h) = server_with(rows);
             let spec = json!({"allow": [{"ops": ["service.status", "service.which"],
-                "target": {"kind": "project", "node": "nodeA", "project": "jellyfin"}}]});
+                "target": {"type": "project", "node": "nodeA", "project": "jellyfin"}}]});
 
             let Json(out) = principal::scope(
                 grant(spec.clone()),
@@ -14738,7 +14741,7 @@ nodes:
             ];
             let (_d, server, _h) = server_with(rows);
             let spec = json!({"allow": [{"ops": ["service.status"],
-                "target": {"kind": "project", "node": "nodeA", "project": "jellyfin"}}]});
+                "target": {"type": "project", "node": "nodeA", "project": "jellyfin"}}]});
             let me = grant(spec);
             let (Json(out), notes) = audit::collect(principal::scope(
                 me.clone(),
@@ -14783,13 +14786,13 @@ nodes:
             };
             assert_eq!(
                 seen(json!({"allow": [{"ops": ["node.list"],
-                    "target": {"kind": "node", "node": "nodeA"}}]}))
+                    "target": {"type": "node", "node": "nodeA"}}]}))
                 .await,
                 1
             );
             assert_eq!(
                 seen(json!({"allow": [{"ops": ["node.list"],
-                    "target": {"kind": "node", "node": "nodeB"}}]}))
+                    "target": {"type": "node", "node": "nodeB"}}]}))
                 .await,
                 0
             );
@@ -14801,7 +14804,7 @@ nodes:
         async fn a_node_tool_outside_the_grant_asks_nothing() {
             let (_d, server, h) = server_with(vec![]);
             let spec = json!({"allow": [{"ops": ["docker.df"],
-                "target": {"kind": "node", "node": "nodeB"}}]});
+                "target": {"type": "node", "node": "nodeB"}}]});
             let Json(out) = principal::scope(
                 grant(spec.clone()),
                 server.homelab_docker_usage(Parameters(DockerUsageParams {
@@ -14836,7 +14839,7 @@ nodes:
             let params = |v: Value| Parameters(serde_json::from_value(v).unwrap());
             let list_only = || {
                 grant(json!({"allow": [{"ops": ["changelog.list"],
-                    "target": {"kind": "global"}}]}))
+                    "target": {"type": "global"}}]}))
             };
             let Json(out) = principal::scope(
                 list_only(),
@@ -14928,7 +14931,7 @@ nodes:
             };
             let conf = n.app("conf").display().to_string();
             let spec = json!({"allow": [{"ops": ["file.read"],
-                "target": {"kind": "path", "node": "charlie", "path": conf}}]});
+                "target": {"type": "path", "node": "charlie", "path": conf}}]});
 
             let Json(out) = principal::scope(
                 grant(spec.clone()),
@@ -14968,7 +14971,7 @@ nodes:
             };
             let conf = n.app("conf").display().to_string();
             let spec = json!({"allow": [{"ops": ["file.rename"],
-                "target": {"kind": "path", "node": "charlie", "path": conf}}]});
+                "target": {"type": "path", "node": "charlie", "path": conf}}]});
             let mv = |from: &str, to: &str| {
                 Parameters(FileRenameParams {
                     changelog: true,
@@ -15118,13 +15121,13 @@ nodes:
 
         fn container_rule(ops: &[&str], containers: &[&str]) -> Value {
             json!({"allow": containers.iter().map(|c| json!({"ops": ops,
-                "target": {"kind": "container", "node": "alpha", "container": c}}))
+                "target": {"type": "container", "node": "alpha", "container": c}}))
                 .collect::<Vec<_>>()})
         }
 
         fn project_rule(ops: &[&str], project: &str) -> Value {
             json!({"allow": [{"ops": ops,
-                "target": {"kind": "project", "node": "alpha", "project": project}}]})
+                "target": {"type": "project", "node": "alpha", "project": project}}]})
         }
 
         fn logs(service: &str) -> Parameters<LogsParams> {
@@ -15208,6 +15211,261 @@ nodes:
                 .iter()
                 .map(|c| json!([c.params["project"], c.params["verb"], c.params["services"]]))
                 .collect()
+        }
+
+        /// [`authelia`], whose helper reports project `authelia` in policy
+        /// root `docker` and `auth` in root `apps` (`compose.discover`), and
+        /// defines project `later`, which has no container yet, in root
+        /// `docker` (`compose.locate`).
+        fn authelia_in_roots() -> (tempfile::TempDir, HomelabServer, FakeHelper) {
+            use hlctrl_priv::proto::docker_ops::{
+                ComposeDiscover, ComposeLocate, DiscoverResult, DiscoveredProject, LocateResult,
+                ProjectSource,
+            };
+            use hlctrl_priv::proto::types::{PathRef, ProjectName, RelPath, RootName};
+            let dir_of = |root: &str, project: &str| PathRef {
+                root: RootName::parse(root).unwrap(),
+                rel: RelPath::parse(project).unwrap(),
+            };
+            let (d, server, h) = authelia();
+            h.on::<ComposeDiscover, _>(move |_| {
+                Ok(DiscoverResult {
+                    projects: [
+                        ("authelia", "docker"),
+                        ("auth", "apps"),
+                        ("later", "docker"),
+                    ]
+                    .iter()
+                    .map(|(p, r)| DiscoveredProject {
+                        project: ProjectName::parse(p).unwrap(),
+                        root: RootName::parse(r).unwrap(),
+                        dir: dir_of(r, p),
+                        files: vec![RelPath::parse("compose.yaml").unwrap()],
+                        from: ProjectSource::Probe,
+                    })
+                    .collect(),
+                    skipped: vec![],
+                })
+            });
+            h.on::<ComposeLocate, _>(move |p| {
+                if p.project.as_str() != "later" {
+                    return Err(hlctrl_priv::proto::HelperError::new(
+                        hlctrl_priv::proto::ErrorKind::NotFound,
+                        "no project",
+                    ));
+                }
+                Ok(LocateResult {
+                    dir: dir_of("docker", "later"),
+                    files: vec![RelPath::parse("compose.yaml").unwrap()],
+                    from: ProjectSource::Probe,
+                })
+            });
+            h.with_policy(hlctrl_core::priv_client::testing::policy(
+                &[("docker", "/srv/docker", true), ("apps", "/srv/apps", true)],
+                Default::default(),
+            ));
+            (d, server, h)
+        }
+
+        /// A root rule covers every project the node's helper reports in its
+        /// root: their lifecycle, their containers' logs and inspection,
+        /// and a project defined there after the grant was made; a project
+        /// in another root is refused. The audit row names the root. An
+        /// operator's call never asks for the roots.
+        #[tokio::test]
+        async fn a_root_rule_covers_the_projects_in_its_root() {
+            let (_d, server, h) = authelia_in_roots();
+            h.with_container_env(&[]);
+            let me = grant(json!({"allow": [{
+                "ops": ["compose.restart", "logs.read", "container.inspect", "service.which",
+                        "service.status"],
+                "target": {"type": "root", "node": "alpha", "root": "docker"}}]}));
+
+            let (Json(out), notes) = audit::collect(principal::scope(
+                me.clone(),
+                server.homelab_compose(lifecycle(
+                    ComposeLifecycleOperation::Restart,
+                    "authelia",
+                    &[],
+                )),
+            ))
+            .await;
+            assert_eq!(out.0["ok"], true, "{}", out.0);
+            let row = audit::AuditRecord::for_call(&me, "homelab_compose", &notes);
+            assert_eq!(row.decision, audit::AuditDecision::Allow);
+            assert_eq!(
+                row.target,
+                Some(
+                    json!({"type": "project", "node": "alpha", "project": "authelia",
+                            "root": "docker"})
+                )
+            );
+
+            let Json(out) =
+                principal::scope(me.clone(), server.homelab_logs(logs("authelia-whoami"))).await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
+            let Json(out) = principal::scope(
+                me.clone(),
+                server.homelab_inspect(Parameters(InspectParams {
+                    service: "authelia-session-redis".into(),
+                    node: None,
+                })),
+            )
+            .await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
+
+            // Created after the grant: no container yet, found by name.
+            let Json(out) = principal::scope(
+                me.clone(),
+                server.homelab_compose(lifecycle(ComposeLifecycleOperation::Restart, "later", &[])),
+            )
+            .await;
+            assert_eq!(out.0["ok"], true, "{}", out.0);
+
+            // Another root's project.
+            let (Json(out), notes) = audit::collect(principal::scope(
+                me.clone(),
+                server.homelab_compose(lifecycle(ComposeLifecycleOperation::Restart, "auth", &[])),
+            ))
+            .await;
+            assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
+            let row = audit::AuditRecord::for_call(&me, "homelab_compose", &notes);
+            assert_eq!(row.decision, audit::AuditDecision::Deny);
+            assert_eq!(row.target.as_ref().unwrap()["root"], "apps");
+            let Json(out) = principal::scope(me.clone(), server.homelab_logs(logs("auth-a"))).await;
+            assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
+            assert_eq!(
+                runs(&h),
+                [
+                    json!(["authelia", "restart", null]),
+                    json!(["later", "restart", null])
+                ]
+            );
+
+            // Listing: only the root's containers.
+            let Json(out) = principal::scope(
+                me.clone(),
+                server.homelab_status(Parameters(StatusParams {
+                    node: None,
+                    match_name: None,
+                    all: false,
+                })),
+            )
+            .await;
+            let names: Vec<&str> = out.0["nodes"][0]["containers"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{}", out.0))
+                .iter()
+                .map(|c| c["name"].as_str().unwrap())
+                .collect();
+            assert_eq!(
+                names,
+                ["authelia", "authelia-session-redis", "authelia-whoami"]
+            );
+
+            // An operator never needs the roots.
+            let asked = h.calls_of(Method::ComposeDiscover).len();
+            let Json(out) = server
+                .homelab_compose(lifecycle(ComposeLifecycleOperation::Restart, "auth", &[]))
+                .await;
+            assert_eq!(out.0["ok"], true, "{}", out.0);
+            assert_eq!(h.calls_of(Method::ComposeDiscover).len(), asked);
+        }
+
+        /// A root rule covers the paths of a project in its root, decided on
+        /// the root the helper resolved the project's directory in; a rule
+        /// naming another root does not.
+        #[tokio::test]
+        async fn a_root_rule_covers_paths_in_its_root() {
+            let Some((_fx, _d, server, h)) = authelia_with_compose_file() else {
+                return;
+            };
+            let read = || {
+                let mut p = file_read_params("compose.yaml");
+                p.service = "authelia".into();
+                p.node = None;
+                Parameters(p)
+            };
+            let rule = |root: &str| {
+                grant(json!({"allow": [{"ops": ["file.read"],
+                    "target": {"type": "root", "node": "alpha", "root": root}}]}))
+            };
+            let me = rule("apps");
+            let (Json(out), notes) = audit::collect(principal::scope(
+                me.clone(),
+                server.homelab_file_read(read()),
+            ))
+            .await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
+            let row = audit::AuditRecord::for_call(&me, "homelab_file_read", &notes);
+            assert_eq!(row.target.as_ref().unwrap()["type"], "path", "{row:?}");
+            assert_eq!(row.target.as_ref().unwrap()["root"], "apps", "{row:?}");
+            let Json(out) = principal::scope(rule("other"), server.homelab_file_read(read())).await;
+            assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
+            // The path carries its root: the node is never asked for every
+            // project's.
+            assert!(h.calls_of(Method::ComposeDiscover).is_empty());
+        }
+
+        /// When the node's helper fails to enumerate its project roots, an
+        /// action call under a root rule is refused with the failure's code
+        /// in the audit row (never a bare "out of scope"), while a listing
+        /// degrades: the node's projects have no known root, so the root
+        /// rule covers none of them, and the listing still answers.
+        #[tokio::test]
+        async fn a_failed_root_enumeration_refuses_an_action_and_degrades_a_listing() {
+            let (_d, server, h) = authelia();
+            h.on::<hlctrl_priv::proto::docker_ops::ComposeDiscover, _>(|_| {
+                Err(hlctrl_priv::proto::HelperError::new(
+                    hlctrl_priv::proto::ErrorKind::Internal,
+                    "discover broke",
+                ))
+            });
+            let me = grant(json!({"allow": [{
+                "ops": ["compose.restart", "service.which"],
+                "target": {"type": "root", "node": "alpha", "root": "docker"}}]}));
+
+            let (Json(out), notes) = audit::collect(principal::scope(
+                me.clone(),
+                server.homelab_compose(lifecycle(
+                    ComposeLifecycleOperation::Restart,
+                    "authelia",
+                    &[],
+                )),
+            ))
+            .await;
+            assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
+            let row = audit::AuditRecord::for_call(&me, "homelab_compose", &notes);
+            assert_eq!(row.decision, audit::AuditDecision::Deny);
+            assert_eq!(row.target, Some(json!({"type": "node", "node": "alpha"})));
+            let reason = row.reason.as_deref().unwrap_or_default();
+            let code = hlctrl_core::error::envelope(&HlError::Helper {
+                node: "alpha".into(),
+                error: Box::new(hlctrl_priv::proto::HelperError::new(
+                    hlctrl_priv::proto::ErrorKind::Internal,
+                    "discover broke",
+                )),
+            })["error"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            assert!(
+                reason.starts_with(&format!("forbidden_by_grant: {code}: "))
+                    && reason.contains("discover broke"),
+                "{reason}"
+            );
+            assert!(runs(&h).is_empty());
+
+            let Json(out) = principal::scope(
+                me.clone(),
+                server.homelab_which(Parameters(WhichParams {
+                    service: "authelia".into(),
+                    node: None,
+                })),
+            )
+            .await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
+            assert_eq!(out.0["matches"], json!([]), "{}", out.0);
         }
 
         /// The live report: a grant whose container rule covers only
@@ -15470,7 +15728,7 @@ nodes:
         async fn a_node_rule_with_host_read_reads_host_logs_on_its_node_only() {
             let (_d, server, h, fake) = authelia_with_loki().await;
             let me = grant(json!({"allow": [{"ops": ["logs.host_read"],
-                "target": {"kind": "node", "node": "alpha"}}]}));
+                "target": {"type": "node", "node": "alpha"}}]}));
             let Json(out) = principal::scope(
                 me.clone(),
                 server.homelab_logs(logs_args(json!({"node": "alpha", "unit": "sshd"}))),
@@ -15874,7 +16132,7 @@ nodes:
             assert_eq!(row.decision, audit::AuditDecision::Allow);
             assert_eq!(row.op.as_deref(), Some("docker.exec"));
             let t = row.target.expect("target");
-            assert_eq!(t["kind"], "container", "{t}");
+            assert_eq!(t["type"], "container", "{t}");
             assert_eq!(t["container"], "authelia", "{t}");
             assert_eq!(t["argv"], json!(["sh", "-c", "echo hi"]), "{t}");
             assert_eq!(t["exit_code"], 3, "{t}");
@@ -16356,7 +16614,7 @@ nodes:
             assert_eq!(
                 row.target,
                 Some(
-                    json!({"kind": "project", "node": "alpha", "project": "authelia",
+                    json!({"type": "project", "node": "alpha", "project": "authelia",
                             "services": ["authelia"], "dependencies": [],
                             "containers": ["authelia"]})
                 )
@@ -16845,7 +17103,7 @@ nodes:
                 .map(|r| serde_json::to_value(r).unwrap())
                 .collect();
             assert_eq!(rows.len(), 4, "{rows:#?}");
-            let jellyfin2 = json!({"kind": "project", "node": "nodeA", "project": "jellyfin2"});
+            let jellyfin2 = json!({"type": "project", "node": "nodeA", "project": "jellyfin2"});
             assert_eq!(rows[0]["principal"], "static-token");
             assert_eq!(rows[0]["principal_kind"], "operator");
             assert_eq!(rows[0]["decision"], "allow");
@@ -16903,7 +17161,7 @@ nodes:
             let f = GrantFixture::new().await;
             let spec: grants::GrantSpec = serde_json::from_value(json!({
                 "allow": [{"ops": ["docker.exec"],
-                    "target": {"kind": "project", "node": "nodeA", "project": "jellyfin"}}],
+                    "target": {"type": "project", "node": "nodeA", "project": "jellyfin"}}],
                 "approval": {"homelab_docker_exec": "required"}
             }))
             .unwrap();
@@ -16941,7 +17199,7 @@ nodes:
             let f = GrantFixture::new().await;
             let spec: grants::GrantSpec = serde_json::from_value(json!({
                 "allow": [{"ops": ["compose.restart"],
-                    "target": {"kind": "project", "node": "nodeA", "project": "jellyfin"}}]
+                    "target": {"type": "project", "node": "nodeA", "project": "jellyfin"}}]
             }))
             .unwrap();
             let minted = f
@@ -16982,7 +17240,7 @@ nodes:
             let compose = router.get("homelab_compose");
             assert!(grant_changelog_opt_out(&operator, compose, off.as_object()).is_none());
             let g = grant(json!({"allow": [{"ops": ["compose.restart"],
-                "target": {"kind": "project", "node": "nodeA", "project": "jellyfin"}}]}));
+                "target": {"type": "project", "node": "nodeA", "project": "jellyfin"}}]}));
             assert!(grant_changelog_opt_out(&g, compose, off.as_object()).is_some());
             assert!(grant_changelog_opt_out(&g, compose, on.as_object()).is_none());
             assert!(grant_changelog_opt_out(&g, compose, None).is_none());
@@ -17028,7 +17286,7 @@ nodes:
             let f = GrantFixture::new().await;
             let spec: grants::GrantSpec = serde_json::from_value(json!({
                 "allow": [{"ops": ["compose.restart", "compose.down", "logs.read"],
-                    "target": {"kind": "project", "node": "nodeA", "project": "jellyfin"}}],
+                    "target": {"type": "project", "node": "nodeA", "project": "jellyfin"}}],
                 "approval": {"homelab_compose_down": "not_required",
                              "homelab_compose": "not_required",
                              "homelab_logs": "required"}
@@ -17256,11 +17514,11 @@ nodes:
                 scopes: Vec::new(),
             };
             let file_only = json!({"allow": [{"ops": ["issue.infra_file"],
-                "target": {"kind": "global"}}]});
+                "target": {"type": "global"}}]});
             // Labels an issue with a node only when a rule names the node.
             let file_on_a = json!({"allow": [
-                {"ops": ["issue.infra_file"], "target": {"kind": "global"}},
-                {"ops": ["docker.df"], "target": {"kind": "node", "node": "nodeA"}}]});
+                {"ops": ["issue.infra_file"], "target": {"type": "global"}},
+                {"ops": ["docker.df"], "target": {"type": "node", "node": "nodeA"}}]});
             let infra_tools = |server: &HomelabServer, p: &Principal| -> Vec<rmcp::model::Tool> {
                 server
                     .tools_for(p)
@@ -17379,9 +17637,53 @@ nodes:
             let f = GrantFixture::new().await;
             server.store = Some(Arc::clone(&f.store));
             let both = json!({"allow": [{"ops": ["issue.infra_file", "issue.infra_search"],
-                "target": {"kind": "global"}}]});
+                "target": {"type": "global"}}]});
             let out = as_admin(server.grant_create(create(both, 60))).await;
             assert!(out["token"].is_string(), "{out}");
+        }
+
+        /// A root rule names a root of the node's policy, as its helper
+        /// reports it, that holds projects: an unknown node, an unknown root
+        /// and a root without `projects: true` are refused, before anything
+        /// is stored; a projects root is granted.
+        #[tokio::test]
+        async fn grant_create_checks_a_root_rule_names_a_projects_root() {
+            let (_d, mut server, h) = server_with(vec![compose_row("jellyfin", "jellyfin")]);
+            h.with_policy(hlctrl_core::priv_client::testing::policy(
+                &[
+                    ("docker", "/tank/docker", true),
+                    ("data", "/tank/data", false),
+                ],
+                Default::default(),
+            ));
+            let f = GrantFixture::new().await;
+            server.store = Some(Arc::clone(&f.store));
+            let rule = |node: &str, root: &str| {
+                json!({"allow": [{"ops": ["compose.restart", "docker.exec"],
+                    "target": {"type": "root", "node": node, "root": root}}]})
+            };
+            let out = as_admin(server.grant_create(create(rule("nodeZ", "docker"), 60))).await;
+            assert_eq!(out["error"], "unknown_node", "{out}");
+            let out = as_admin(server.grant_create(create(rule("nodeA", "nowhere"), 60))).await;
+            assert_eq!(out["error"], "not_found", "{out}");
+            let out = as_admin(server.grant_create(create(rule("nodeA", "data"), 60))).await;
+            assert_eq!(out["error"], "invalid_input", "{out}");
+            assert!(
+                out["message"].as_str().unwrap().contains("projects: true"),
+                "{out}"
+            );
+            let out = as_admin(server.grant_create(create(rule("nodeA", "dock*"), 60))).await;
+            assert_eq!(out["error"], "invalid_input", "{out}");
+            // A legacy spelling is refused for a new spec.
+            let legacy = json!({"allow": [{"ops": ["compose.restart"],
+                "target": {"kind": "root", "node": "nodeA", "root": "docker"}}]});
+            let out = as_admin(server.grant_create(create(legacy, 60))).await;
+            assert_eq!(out["error"], "invalid_input", "{out}");
+            assert!(f.grants.list(true).await.unwrap().grants.is_empty());
+
+            let out = as_admin(server.grant_create(create(rule("nodeA", "docker"), 60))).await;
+            assert!(out["token"].is_string(), "{out}");
+            assert_eq!(out["grant"]["spec"], rule("nodeA", "docker"));
         }
 
         /// The grant lifecycle through the admin tools: a spec naming what
@@ -17409,14 +17711,14 @@ nodes:
             // What is named must exist now.
             let project = |node: &str, project: &str| {
                 json!({"allow": [{"ops": ["compose.restart"],
-                    "target": {"kind": "project", "node": node, "project": project}}]})
+                    "target": {"type": "project", "node": node, "project": project}}]})
             };
             let out = as_admin(server.grant_create(create(project("nodeZ", "jellyfin"), 60))).await;
             assert_eq!(out["error"], "unknown_node", "{out}");
             let out = as_admin(server.grant_create(create(project("nodeA", "jelly"), 60))).await;
             assert_eq!(out["error"], "not_found", "{out}");
             let ghost = json!({"allow": [{"ops": ["logs.read"],
-                "target": {"kind": "container", "node": "nodeA", "container": "ghost"}}]});
+                "target": {"type": "container", "node": "nodeA", "container": "ghost"}}]});
             let out = as_admin(server.grant_create(create(ghost, 60))).await;
             assert_eq!(out["error"], "not_found", "{out}");
             // Invalid specs and lifetimes.
@@ -17439,15 +17741,15 @@ nodes:
             let spec = json!({
                 "allow": [
                     {"ops": ["compose.restart"],
-                     "target": {"kind": "project", "node": "nodeA", "project": "jellyfin"}},
+                     "target": {"type": "project", "node": "nodeA", "project": "jellyfin"}},
                     {"ops": ["logs.read"],
-                     "target": {"kind": "container", "node": "nodeA",
+                     "target": {"type": "container", "node": "nodeA",
                                 "container": "jellyfin-jellyfin"}},
                     {"ops": ["file.read"],
-                     "target": {"kind": "path", "node": "nodeA", "project": "jellyfin",
+                     "target": {"type": "path", "node": "nodeA", "project": "jellyfin",
                                 "path": "/tank/docker/jellyfin"}},
-                    {"ops": ["dataset.list"], "target": {"kind": "node", "node": "nodeA"}},
-                    {"ops": ["changelog.list"], "target": {"kind": "global"}}
+                    {"ops": ["dataset.list"], "target": {"type": "node", "node": "nodeA"}},
+                    {"ops": ["changelog.list"], "target": {"type": "global"}}
                 ],
                 "approval": {"homelab_compose": "not_required"}
             });
@@ -17616,7 +17918,7 @@ nodes:
             assert_eq!(newest["principal"], "sandbox one");
             assert_eq!(
                 newest["target"],
-                json!({"kind": "forge_request", "method": "POST", "host": "git.example.org",
+                json!({"type": "forge_request", "method": "POST", "host": "git.example.org",
                        "path": "/api/v1/repos/o/other/issues"})
             );
 
@@ -17876,13 +18178,13 @@ nodes:
         fn on_node_z(kind: ops::TargetKind) -> Option<Value> {
             use ops::TargetKind as K;
             Some(match kind {
-                K::Project => json!({"kind": "project", "node": "nodeZ", "project": "jellyfin"}),
+                K::Project => json!({"type": "project", "node": "nodeZ", "project": "jellyfin"}),
                 K::Container => {
-                    json!({"kind": "container", "node": "nodeZ", "container": "jellyfin"})
+                    json!({"type": "container", "node": "nodeZ", "container": "jellyfin"})
                 }
-                K::Path | K::Mountpoint => json!({"kind": "path", "node": "nodeZ", "path": "/srv"}),
-                K::Dataset => json!({"kind": "dataset", "node": "nodeZ", "prefix": "scratch/test"}),
-                K::Node => json!({"kind": "node", "node": "nodeZ"}),
+                K::Path | K::Mountpoint => json!({"type": "path", "node": "nodeZ", "path": "/srv"}),
+                K::Dataset => json!({"type": "dataset", "node": "nodeZ", "prefix": "scratch/test"}),
+                K::Node => json!({"type": "node", "node": "nodeZ"}),
                 K::Global => return None,
             })
         }
@@ -17906,9 +18208,9 @@ nodes:
                 .filter(|e| e.grantable && !e.every_grant)
             {
                 let other_op = if e.ops.contains(&"changelog.list") {
-                    json!({"ops": ["node.list"], "target": {"kind": "node", "node": "nodeZ"}})
+                    json!({"ops": ["node.list"], "target": {"type": "node", "node": "nodeZ"}})
                 } else {
-                    json!({"ops": ["changelog.list"], "target": {"kind": "global"}})
+                    json!({"ops": ["changelog.list"], "target": {"type": "global"}})
                 };
                 let mut specs = vec![json!({"allow": [other_op]})];
                 // Each op on a rule of the kind it resolves to (an op may
@@ -17979,9 +18281,9 @@ nodes:
             };
             let with_path = json!({"allow": [
                 {"ops": ["dataset.create"],
-                 "target": {"kind": "dataset", "node": "charlie", "prefix": "scratch/test/devbox-a"}},
+                 "target": {"type": "dataset", "node": "charlie", "prefix": "scratch/test/devbox-a"}},
                 {"ops": ["dataset.create"],
-                 "target": {"kind": "path", "node": "charlie", "path": "/srv/devbox"}}]});
+                 "target": {"type": "path", "node": "charlie", "path": "/srv/devbox"}}]});
             let refused = [
                 // No path rule at all.
                 (
@@ -18345,7 +18647,7 @@ nodes:
             let f = GrantFixture::new().await;
             let spec = || -> grants::GrantSpec {
                 serde_json::from_value(json!({
-                    "allow": [{"ops": ["changelog.list"], "target": {"kind": "global"}}]
+                    "allow": [{"ops": ["changelog.list"], "target": {"type": "global"}}]
                 }))
                 .unwrap()
             };
@@ -18587,7 +18889,7 @@ nodes:
             for r in &rows {
                 assert_eq!(r["decision"], "allow", "{r}");
                 assert_eq!(r["op"], "usage.read", "{r}");
-                assert_eq!(r["target"], json!({"kind": "global"}), "{r}");
+                assert_eq!(r["target"], json!({"type": "global"}), "{r}");
                 assert_eq!(r["grant_id"], json!(silent.grant.id), "{r}");
             }
         }
@@ -18674,9 +18976,9 @@ nodes:
         /// May report its status and restart jellyfin.
         fn reporting_spec() -> Value {
             json!({"allow": [
-                {"ops": ["report.status"], "target": {"kind": "global"}},
+                {"ops": ["report.status"], "target": {"type": "global"}},
                 {"ops": ["compose.restart"],
-                 "target": {"kind": "project", "node": "nodeA", "project": "jellyfin"}}
+                 "target": {"type": "project", "node": "nodeA", "project": "jellyfin"}}
             ]})
         }
 
@@ -18793,7 +19095,7 @@ nodes:
                 .find(|r| r["decision"] == "allow")
                 .expect("allow");
             assert_eq!(allowed["op"], "report.status");
-            assert_eq!(allowed["target"], json!({"kind": "global"}));
+            assert_eq!(allowed["target"], json!({"type": "global"}));
             assert_eq!(allowed["grant_id"], json!(reporter.grant.id));
             assert!(rows.iter().any(|r| r["principal"] == "static-token"
                 && r["reason"] == "only a grant principal can call this tool"));
@@ -19136,7 +19438,7 @@ nodes:
         /// `ops` on the datasets at and beneath `scratch/test/devbox-a` of charlie.
         fn devbox_a(ops: &[&str]) -> Value {
             json!({"allow": [{"ops": ops,
-                "target": {"kind": "dataset", "node": "charlie", "prefix": "scratch/test/devbox-a"}}]})
+                "target": {"type": "dataset", "node": "charlie", "prefix": "scratch/test/devbox-a"}}]})
         }
 
         fn set_atime(dataset: &str) -> Parameters<DatasetSetParams> {
@@ -19203,7 +19505,7 @@ nodes:
 
             // A node rule covers every dataset on the node.
             let node_wide = json!({"allow": [{"ops": ["dataset.set"],
-                "target": {"kind": "node", "node": "charlie"}}]});
+                "target": {"type": "node", "node": "charlie"}}]});
             let Json(out) = principal::scope(
                 grant(node_wide),
                 server.homelab_dataset_set(set_atime("scratch/test/devbox-a2")),
@@ -19626,7 +19928,7 @@ nodes:
             );
 
             let node_wide = json!({"allow": [{"ops": ["dataset.list"],
-                "target": {"kind": "node", "node": "charlie"}}]});
+                "target": {"type": "node", "node": "charlie"}}]});
             let Json(out) =
                 principal::scope(grant(node_wide), server.homelab_dataset_list(list())).await;
             assert!(
@@ -19638,7 +19940,7 @@ nodes:
             // A rule on another node only: refused, nothing asked.
             let asked = h.calls().len();
             let elsewhere = json!({"allow": [{"ops": ["dataset.list"],
-                "target": {"kind": "dataset", "node": "nodeB", "prefix": "scratch/test"}}]});
+                "target": {"type": "dataset", "node": "nodeB", "prefix": "scratch/test"}}]});
             let Json(out) =
                 principal::scope(grant(elsewhere), server.homelab_dataset_list(list())).await;
             assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
@@ -19740,7 +20042,7 @@ nodes:
             server.store = Some(Arc::clone(&f.store));
             let rule = |node: &str, prefix: &str| {
                 json!({"allow": [{"ops": ["dataset.destroy"],
-                    "target": {"kind": "dataset", "node": node, "prefix": prefix}}]})
+                    "target": {"type": "dataset", "node": node, "prefix": prefix}}]})
             };
             for (spec, error) in [
                 (rule("charlie", "scratch/test/devbox"), "not_found"),
@@ -19759,7 +20061,7 @@ nodes:
             assert_eq!(out["grant"]["status"], "active", "{out}");
             assert_eq!(
                 out["grant"]["spec"]["allow"][0]["target"],
-                json!({"kind": "dataset", "node": "charlie", "prefix": "scratch/test/devbox-a"})
+                json!({"type": "dataset", "node": "charlie", "prefix": "scratch/test/devbox-a"})
             );
         }
 
@@ -19791,17 +20093,17 @@ nodes:
 
             let project = |p: &str| {
                 json!({"allow": [{"ops": ["compose.restart"],
-                    "target": {"kind": "project", "node": "nodeA", "project": p}}]})
+                    "target": {"type": "project", "node": "nodeA", "project": p}}]})
             };
             let widened = json!({"allow": [{"ops": ["compose.restart", "compose.down"],
-                "target": {"kind": "project", "node": "nodeA", "project": "jellyfin"}}]});
+                "target": {"type": "project", "node": "nodeA", "project": "jellyfin"}}]});
             for (params, error) in [
                 (update(&id, project("jelly*"), &hash), "invalid_input"),
                 (update(&id, json!({"allow": []}), &hash), "invalid_input"),
                 (
                     update(
                         &id,
-                        json!({"allow": [{"ops": ["secret.set"], "target": {"kind": "global"}}]}),
+                        json!({"allow": [{"ops": ["secret.set"], "target": {"type": "global"}}]}),
                         &hash,
                     ),
                     "invalid_input",
@@ -19905,7 +20207,7 @@ nodes:
                 .expect("hash")
                 .to_string();
             let widened = json!({"allow": [{"ops": ["compose.restart", "logs.read"],
-                "target": {"kind": "project", "node": "nodeA", "project": "jellyfin"}}]});
+                "target": {"type": "project", "node": "nodeA", "project": "jellyfin"}}]});
             let args = json!({"id": minted.grant.id, "spec": widened,
                               "expected_spec_hash": hash});
 
@@ -20194,7 +20496,7 @@ nodes:
                 (sa.stream().await, sb.stream().await, so.stream().await);
 
             let widened = json!({"allow": [{"ops": ["compose.restart", "logs.read"],
-                "target": {"kind": "project", "node": "nodeA", "project": "jellyfin"}}]});
+                "target": {"type": "project", "node": "nodeA", "project": "jellyfin"}}]});
             let hash = spec_hash(&f, &a.grant.id).await;
             let out =
                 as_admin(server.grant_update(update(a.grant.id.as_str(), widened, &hash))).await;
@@ -20235,7 +20537,7 @@ nodes:
             assert_eq!(server.sessions.count(id), 1);
 
             let spec = json!({"allow": [{"ops": ["logs.read"],
-                "target": {"kind": "project", "node": "nodeA", "project": "jellyfin"}}]});
+                "target": {"type": "project", "node": "nodeA", "project": "jellyfin"}}]});
             let hash = spec_hash(&f, id).await;
             let out = as_admin(server.grant_update(update(id.as_str(), spec, &hash))).await;
             assert_eq!(out["sessions_notified"], 0, "{out}");
@@ -20418,7 +20720,7 @@ nodes:
             assert!(text.contains(goal), "{text}");
 
             let bad = json!({"allow": [{"ops": ["compose.restart"],
-                "target": {"kind": "project", "node": "nodeA", "project": "jelly*"}}]});
+                "target": {"type": "project", "node": "nodeA", "project": "jelly*"}}]});
             for spec in [bad.to_string(), "{not json".to_string()] {
                 let answer = rpc(
                     &srv.base,
@@ -20440,7 +20742,7 @@ nodes:
                 get_prompt(
                     "sandbox_plan",
                     json!({"goal": goal, "spec": json!({"allow": [{"ops": ["secret.set"],
-                        "target": {"kind": "global"}}]}).to_string()}),
+                        "target": {"type": "global"}}]}).to_string()}),
                 ),
             )
             .await;
