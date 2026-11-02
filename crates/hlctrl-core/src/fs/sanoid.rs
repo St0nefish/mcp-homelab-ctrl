@@ -2,7 +2,7 @@
 //! `sanoid.remove`, one helper call each, on parsed request types.
 //!
 //! The helper owns the file, the lock, the validation with sanoid and the
-//! compare-and-swap on the file's sha256 (§11.11). This module owns what the
+//! compare-and-swap on the file's sha256 (§11.12). This module owns what the
 //! controller adds: the argument parsers both ingress paths share, so a value
 //! is refused for the same reason by the tool and the CLI, and the one-line
 //! changelog subject that records a change with the section before and after.

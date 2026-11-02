@@ -142,7 +142,7 @@ pub enum PolicyError {
 /// The file name sanoid reads inside its `--configdir`.
 pub const SANOID_CONF_NAME: &str = "sanoid.conf";
 
-/// The validated `sanoid` section (§11.11).
+/// The validated `sanoid` section (§11.12).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sanoid {
     dir: NormPath,

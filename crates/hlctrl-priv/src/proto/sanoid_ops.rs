@@ -1,4 +1,4 @@
-//! Typed params and results of the `sanoid.*` ops (§11.11).
+//! Typed params and results of the `sanoid.*` ops (§11.12).
 //!
 //! The ops read and edit the node's `sanoid.conf`, the file named by the
 //! policy's `sanoid.config`. A mutation is a compare-and-swap on the sha256

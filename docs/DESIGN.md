@@ -673,7 +673,7 @@ prompt (§6.2):
 
 `homelab_compose_remove`, `homelab_secret_set`, `homelab_dataset_destroy`,
 `homelab_dataset_rollback`, `homelab_snapshot_destroy`, `homelab_docker_image_prune`,
-`homelab_helper_update`, `homelab_file_remove` and `homelab_dataset_set` are the only write tools
+`homelab_helper_update`, `homelab_file_remove`, `homelab_dataset_set`, `homelab_sanoid_set` and `homelab_sanoid_remove` are the only write tools
 that carry `_meta["anthropic/requiresUserInteraction"]`; the four grant
 administration tools carry it too (§6.2).
 
@@ -941,10 +941,11 @@ write tool.
 
 ### 6.2 Approval — client-enforced
 
-Mutating tools carry no server-side approval gate. Instead, exactly nine tools
+Mutating tools carry no server-side approval gate. Instead, exactly eleven tools
 — `homelab_compose_remove`, `homelab_secret_set`, `homelab_dataset_destroy`,
 `homelab_dataset_rollback`, `homelab_snapshot_destroy`, `homelab_docker_image_prune`,
-`homelab_helper_update`, `homelab_file_remove` and `homelab_dataset_set` — set
+`homelab_helper_update`, `homelab_file_remove`, `homelab_dataset_set`,
+`homelab_sanoid_set` and `homelab_sanoid_remove` — set
 `_meta["anthropic/requiresUserInteraction"]: true` in the `tools/list`
 response (`crates/hlctrl-mcp/src/main.rs`, `requires_user_interaction()`), as
 do the administration tools `homelab_grant_create`, `homelab_grant_revoke`,

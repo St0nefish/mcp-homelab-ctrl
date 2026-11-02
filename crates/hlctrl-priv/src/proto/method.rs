@@ -111,7 +111,7 @@ methods! {
     ComposeConfig => "compose.config",
     ComposeRun => "compose.run",
     ComposePs => "compose.ps",
-    // §11.11
+    // §11.12
     SanoidGet => "sanoid.get",
     SanoidSet => "sanoid.set",
     SanoidRemove => "sanoid.remove",

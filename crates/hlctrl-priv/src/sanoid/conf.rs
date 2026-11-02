@@ -1,5 +1,5 @@
 //! `sanoid.conf`: reading it, working out what applies to a dataset, and
-//! editing one dataset's section without touching a byte elsewhere (§11.11).
+//! editing one dataset's section without touching a byte elsewhere (§11.12).
 //!
 //! # Lines and whitespace
 //!

@@ -1,4 +1,4 @@
-//! The `sanoid.*` op handlers (§11.11): read and edit the node's
+//! The `sanoid.*` op handlers (§11.12): read and edit the node's
 //! `sanoid.conf`, one dataset's section at a time.
 //!
 //! Every handler first needs the policy's `sanoid` section: without it the

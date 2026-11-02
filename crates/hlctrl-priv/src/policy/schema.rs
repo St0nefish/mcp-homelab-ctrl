@@ -54,7 +54,7 @@ pub struct PolicyFile {
     /// Absent, the built-in defaults. Not part of `meta.policy_get`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshots: Option<SnapshotsSection>,
-    /// `sanoid.*` (§11.11): the node's opt-in to the sanoid configuration
+    /// `sanoid.*` (§11.12): the node's opt-in to the sanoid configuration
     /// ops, and where its `sanoid.conf` lives. Absent, every `sanoid.*` op is
     /// refused. Not part of `meta.policy_get`.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -1,4 +1,4 @@
-//! Validating a candidate `sanoid.conf` with `sanoid` itself (§11.11).
+//! Validating a candidate `sanoid.conf` with `sanoid` itself (§11.12).
 //!
 //! sanoid has no configuration-check flag: it reads and checks its whole
 //! configuration (`init`) on every run, and dies on a file it cannot parse or

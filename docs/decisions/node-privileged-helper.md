@@ -779,6 +779,9 @@ update:                          # optional; absent, helper.update is unavailabl
 
 snapshots:                       # optional
   pre_ttl: 14d                   # SnapshotTtl; default 14d: the dredge:ttl of every pre-op ZFS snapshot whose request names no ttl and whose dataset sets or inherits none
+
+sanoid:                          # optional; absent, every sanoid.* op is denied (§11.12)
+  config: /etc/sanoid/sanoid.conf   # absolute, normalized, a file named sanoid.conf; its directory also holds sanoid.defaults.conf
 ```
 
 A value that begins with `&` or `*` is refused even when quoted (§5.1); every path and
@@ -811,6 +814,8 @@ pattern in the policy is absolute, so none begins with either. The `fs` mapping 
 | `update.channel` | `release`, the default and the only value: the released `hlctrl-priv/<version>` packages (`UpdateChannel`, `crates/hlctrl-priv/src/policy/schema.rs`) |
 | `snapshots` | Optional (`SnapshotsSection`, `crates/hlctrl-priv/src/policy/schema.rs`); unknown members are refused. It is not part of `meta.policy_get` |
 | `snapshots.pre_ttl` | A `SnapshotTtl` (`crates/hlctrl-priv/src/proto/zfs_ops.rs`, re-exported by the policy module; the same type as `zfs.snapshot`'s `ttl` param): 1 to 6 ASCII digits with no leading `0`, then exactly one unit of `s`, `m`, `h`, `d`, `w` or `y` (e.g. `14d`); `never`, a bare number and anything else fail the load (`PolicyError::PreTtl`). Absent, `14d` (`DEFAULT_PRE_SNAPSHOT_TTL`). `zfs.snapshot` without a `ttl` param creates every pre-op snapshot whose dataset sets or inherits no `dredge:ttl` with it as the snapshot's own `dredge:ttl`; one whose dataset has the property inherits that instead (§11.6). A request's `ttl` overrides both. The grammar is a strict subset of `fs-dredge`'s duration, whose meaning is `fs-dredge`'s contract |
+| `sanoid` | Optional (`SanoidSection`, `crates/hlctrl-priv/src/policy/schema.rs`); unknown members are refused. It is not part of `meta.policy_get`. It is the node's opt-in to the `sanoid.*` ops: absent, each is `denied` (rule `sanoid_not_configured`). On NixOS, where sanoid.conf is generated from the system configuration, the ops are `unavailable` (`data.reason = "nixos"`) whatever the policy says |
+| `sanoid.config` | An absolute, normalized path (no `.`, `..`, empty or trailing component, at most 4096 bytes) to a file named exactly `sanoid.conf` (sanoid reads `<configdir>/sanoid.conf`), in a directory other than `/`; the load fails otherwise (`PolicyError::Sanoid`). The directory is opened at each call from `/` with no symlink in any component and must be owned by the helper's user and not group- or other-writable (`denied`, `sanoid_dir_untrusted`). It must also hold `sanoid.defaults.conf` (a regular file owned by the helper's user, not group- or other-writable, read through a symlink if it is one) for a mutation |
 
 ### 5.3 Defaults
 
@@ -1009,6 +1014,7 @@ Two gaps the method ban cannot see are closed separately:
 | `zpool` | `/usr/sbin/zpool`, `/sbin/zpool` | `/run/current-system/sw/bin/zpool` |
 | `btrfs` | `/usr/bin/btrfs`, `/bin/btrfs`, `/usr/sbin/btrfs` | `/run/current-system/sw/bin/btrfs` |
 | `docker` | `/usr/bin/docker` | `/run/current-system/sw/bin/docker` |
+| `sanoid` | `/usr/sbin/sanoid`, `/usr/bin/sanoid`, `/usr/local/sbin/sanoid` | `/run/current-system/sw/bin/sanoid` |
 
 - **Platform.** `nixos` when `/etc/NIXOS` exists, otherwise `debian`.
 - **Choosing a candidate.** Programs are resolved once per process (`exec::Programs::probe`).
@@ -1451,6 +1457,7 @@ and `ProjectName` stays the type of compose project resolution (§10.1) only.
 | Dataset op that is SH on target `D` (`zfs.snapshot`, `zfs.hold`) | SH `D`, SH every proper ancestor |
 | `zfs.rollback` on `D` | EX `project(p)` for every project whose directory lives on `D`; EX `D`; SH ancestors |
 | `zfs.destroy` (and the destroy session) on `D` | EX `project(p)` for every project whose directory lives on `D` or any descendant; EX `D` and every descendant; SH every proper ancestor |
+| `sanoid.set`, `sanoid.remove` | EX project key `.sanoid` (no real project has a name starting with `.`; it serialises the read-compare-validate-replace of `sanoid.conf` between helper processes) |
 
 **Which projects live on a dataset.** A project lives on dataset `X` when the
 `st_dev` of its directory equals the `st_dev` of one of `X`'s mounts, with mounts read from
@@ -2795,6 +2802,76 @@ a node.
    `createtxg`; a non-`pre-*` one among them makes the rollback impossible), then
    `zfs.rollback{snapshot, destroy_later}`. Stopping and restarting the project's
    containers around it is the caller's decision.
+
+### 11.12 `sanoid.*`
+
+Read and edit the node's `sanoid.conf`, the file named by the policy's `sanoid.config` (§5.2).
+The ops need that section (absent: `denied`, rule `sanoid_not_configured`) and a Debian-family
+platform (NixOS: `unavailable`, `data.reason = "nixos"`).
+
+| op | params | result | locks | stream | ctrl caller | argv | safety |
+|---|---|---|---|---|---|---|---|
+| `sanoid.get` | `dataset?: Dataset` | `{sha256, sections: [{name, keys: [{key, value}]}], templates: [{name, keys}], effective?: {dataset, source?: {section, inherited, recursive?}, contributors, template_chain, autosnap?, autoprune?, notes}}` | - | - | `ZfsManager::sanoid_get` (`crates/hlctrl-core/src/fs/sanoid.rs`), via `homelab_sanoid_get` (`crates/hlctrl-mcp/src/main.rs`) and `sanoid get` (`crates/hlctrl-cli/src/node_cmds.rs`) | none | Read. The dataset, when given, is checked as `Read`; the file's parsed content is returned whole whatever the dataset rules say, because the `sanoid` section is the operator's opt-in to exposing it |
+| `sanoid.set` | `dataset: Dataset`; `expected_sha256`; `use_template?: [TemplateName]` (1..=8); `autosnap?`, `autoprune?`, `process_children_only?`: bool; `recursive?: yes\|zfs\|no` | `{changed, sha256_before, sha256_after, before, after, kept_keys}` | EX `.sanoid` | - | `ZfsManager::sanoid_set` (`SetRequest`), via `homelab_sanoid_set` and `sanoid set` | `$SANOID --configdir /proc/self/fd/N --cache-dir /proc/self/fd/N/cache --run-dir /proc/self/fd/N/run --take-snapshots --readonly`, over a private scratch directory | See below |
+| `sanoid.remove` | `dataset: Dataset`; `expected_sha256` | as `sanoid.set` | EX `.sanoid` | - | `ZfsManager::sanoid_remove`, via `homelab_sanoid_remove` and `sanoid remove` | as `sanoid.set` | See below |
+
+- **Closed key set.** A section is edited through five keys only: `use_template`, `autosnap`,
+  `autoprune`, `recursive`, `process_children_only`. `sanoid.set` makes the section hold
+  exactly the given ones: a managed key left out is removed; every other key of the section is
+  kept in place (`kept_keys` names them); at least one key is required. Booleans are written
+  `yes`/`no`; `use_template` is the names joined by `,`, each an existing `[template_NAME]`
+  (`schema`, field `use_template`, otherwise). The dataset is the section's name, so a
+  component with a space at its start or end (which the file's reader would trim) and a name
+  starting `template_` (which sanoid reads as a template) are `schema`, field `dataset`.
+- **Refusals before anything is written** (`conflict`): `reason = "zfs_recursion"` for a
+  dataset under a section with `recursive = zfs` (sanoid ignores such a section) and for
+  `recursive = zfs` on a dataset that has descendant sections; `reason = "sanoid_conf"` for a
+  target section that appears twice, has a `path` key (sanoid then names the dataset by it),
+  or uses a continuation line or a `<<` block. The dataset is checked as `Mutate`
+  (`allow_datasets` minus `block_datasets`).
+- **Compare-and-swap.** Under the lock the file is read and its sha256 compared with
+  `expected_sha256`: `stale_read` with `expected` and `actual` on a difference. It is read
+  again after sanoid's check, immediately before the rename, with the same rule; a writer that
+  does not take the lock can still slip in after that comparison, which is why the file is
+  replaced by a rename of a complete, synced file and not edited in place.
+- **Parsing.** The file is split with `split_inclusive('\n')`, which keeps every terminator;
+  one line ending is removed from a segment by `line::strip_line_ending`, and nothing else is
+  stripped from a stream. The `.trim()` calls are on **values**: an INI grammar line's padding
+  around `[`, `]` and `=` (which the parser sanoid uses, Config::IniFiles, ignores), a key and
+  a value. An edit splices byte ranges, so every byte outside the edited section is the
+  original's, CRLF files stay CRLF, and the section's text in the result (`before`, `after`)
+  is the file's own. A section runs from its header to the next header, less the trailing
+  blank and comment lines of that range, which are the next section's preamble.
+- **Validation by sanoid.** sanoid has no check-only option: it reads and validates its whole
+  configuration (`init`) on every run and dies on a key it does not know or a file it cannot
+  parse. The check runs it in the one mode that changes nothing: `--take-snapshots --readonly`
+  prints what it would do and takes no snapshot and runs no `pre_snapshot_script` or
+  `post_snapshot_script`; an action flag is required, because with only the directory options
+  sanoid defaults to `--cron --verbose`, which takes and prunes snapshots. The candidate and a
+  copy of the real `sanoid.defaults.conf` are written to a fresh mode-0700 directory under
+  `/run/hlctrl-priv`, which is also sanoid's `--cache-dir` and `--run-dir`, so the node's
+  `/var/cache/sanoid` and `/var/run/sanoid` are untouched; the directory and everything sanoid
+  put in it are removed afterwards. sanoid still reads the pools' snapshot lists. A non-zero
+  exit is `command_failed` with `data.reason = "sanoid_check"`, the argv, `exit_code` and
+  sanoid's stderr excerpt in `data.stderr`, and the file is not touched. Without `sanoid`
+  (§6.5) the op is `unavailable`, so a mutation fails closed.
+- **Replacement.** A new file is created beside `sanoid.conf` (`O_CREAT|O_EXCL|O_NOFOLLOW`,
+  `.sanoid.conf.hlctrl-<hex>.tmp`), written, given the original's uid, gid and mode, synced,
+  renamed over `sanoid.conf`, and the directory synced; a failure removes the temp file. ACLs
+  and extended attributes are not copied. No backup is written: `before` and `after` are
+  returned so the controller can log them. A request that leaves the file as it is writes
+  nothing and does not run sanoid (`changed: false`).
+- **Effective policy.** `sanoid.get`'s `effective` replays sanoid's configuration pass over the
+  file's sections in file order for the keys `autosnap` and `autoprune`: the defaults file's
+  `[template_default]`, the file's own `[template_default]`, the section's `use_template`
+  templates in order (their `template` and `recursive` keys ignored), then the section's own
+  keys other than `template`, `recursive` and `skip_children`; toggles are normalised the way
+  sanoid normalises them; a section with `recursive` true hands every descendant its values,
+  and one with `recursive = zfs` all but `autosnap`, which becomes false, and marks the
+  subtree as a zfs recursion, in which any later `autosnap` is forced false. Because sanoid
+  walks the sections in order, a recursive ancestor after a descendant's section overwrites
+  it. `skip_children` is not modelled; a `notes` entry says so.
+
 
 ## 12. Controller integration
 

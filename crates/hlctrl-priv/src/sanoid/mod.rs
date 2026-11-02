@@ -1,4 +1,4 @@
-//! The `sanoid.*` ops' pieces that are not the handlers (§11.11):
+//! The `sanoid.*` ops' pieces that are not the handlers (§11.12):
 //!
 //! - [`conf`] — reading `sanoid.conf`, the effective policy of a dataset, and
 //!   the section edits, as pure functions over text.

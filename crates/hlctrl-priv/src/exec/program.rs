@@ -52,7 +52,7 @@ pub enum Program {
     /// `systemctl`, for `helper.update` and `helper.update_status` on NixOS:
     /// `nixos-upgrade.service` only. No `meta.hello` feature.
     Systemctl,
-    /// `sanoid` (a Perl script), for `sanoid.set` and `sanoid.remove` (§11.11):
+    /// `sanoid` (a Perl script), for `sanoid.set` and `sanoid.remove` (§11.12):
     /// only to check a candidate configuration, with `--readonly` and a private
     /// `--configdir`, `--cache-dir` and `--run-dir`. No `meta.hello` feature.
     Sanoid,
