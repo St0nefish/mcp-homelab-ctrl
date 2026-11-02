@@ -3971,6 +3971,8 @@ impl HomelabServer {
                 image_status: None,
                 lock_busy: false,
                 lock_failed: false,
+                stage: None,
+                dropped_lines: 0,
                 error: None,
             }
         });
@@ -3994,7 +3996,7 @@ impl HomelabServer {
                     "homelab_compose: compose.run failed before compose ran"
                 );
                 if result.lock_failed {
-                    return Json(ToolOutput::ok(json!({
+                    let mut body = json!({
                         "ok": false,
                         "operation": op_str(&p.operation),
                         "service": p.service,
@@ -4003,9 +4005,13 @@ impl HomelabServer {
                         "error": "lock_acquire_failed",
                         "message": result.stderr,
                         "duration_ms": result.duration_ms,
-                    })));
+                    });
+                    echo_request(&mut body, &p, result.stage);
+                    return Json(ToolOutput::ok(body));
                 }
-                return Json(ToolOutput((**error).clone()));
+                let mut body = (**error).clone();
+                echo_request(&mut body, &p, result.stage);
+                return Json(ToolOutput(body));
             }
             // MC-10 fix: do NOT echo raw stdout/stderr from the compose command
             // itself to the MCP client.  Docker stderr may contain internal
@@ -4022,9 +4028,11 @@ impl HomelabServer {
                 stdout = %result.stdout,
                 stderr = %result.stderr,
                 duration_ms = result.duration_ms,
+                stage = ?result.stage,
+                dropped_lines = result.dropped_lines,
                 "homelab_compose: compose operation failed"
             );
-            return Json(ToolOutput::ok(with_image_status(
+            let mut body = with_image_status(
                 json!({
                     "ok": false,
                     "operation": op_str(&p.operation),
@@ -4041,7 +4049,10 @@ impl HomelabServer {
                     "duration_ms": result.duration_ms,
                 }),
                 &result,
-            )));
+            );
+            // `stage` says whether the separate build or the `up` failed.
+            echo_request(&mut body, &p, result.stage);
+            return Json(ToolOutput::ok(body));
         }
 
         // ---- Step 5: synchronous changelog (non-fatal on failure) ----
@@ -4064,18 +4075,7 @@ impl HomelabServer {
 
         let mut body =
             build_compose_success(op_str, &p.service, &target_node, &result, changelog_result);
-        if !p.services.is_empty() {
-            body["services"] = json!(p.services);
-        }
-        if let Some(s) = p.signal {
-            body["signal"] = json!(s);
-        }
-        if p.no_cache {
-            body["no_cache"] = json!(true);
-        }
-        if p.pull {
-            body["pull"] = json!(true);
-        }
+        echo_request(&mut body, &p, result.stage);
         Json(ToolOutput::ok(body))
     }
 
@@ -4680,6 +4680,34 @@ fn build_compose_success(
         }),
         result,
     )
+}
+
+/// Put the request's options (and, for a rebuild with a separate build, the
+/// `stage` its result is about) on a `homelab_compose` body: the success body,
+/// the failure body and the call-failure envelopes alike.
+fn echo_request(
+    body: &mut Value,
+    p: &ComposeParams,
+    stage: Option<hlctrl_compose::event::ComposeStage>,
+) {
+    let Some(obj) = body.as_object_mut() else {
+        return;
+    };
+    if !p.services.is_empty() {
+        obj.insert("services".into(), json!(p.services));
+    }
+    if let Some(s) = p.signal {
+        obj.insert("signal".into(), json!(s));
+    }
+    if p.no_cache {
+        obj.insert("no_cache".into(), json!(true));
+    }
+    if p.pull {
+        obj.insert("pull".into(), json!(true));
+    }
+    if let Some(stage) = stage {
+        obj.insert("stage".into(), json!(stage));
+    }
 }
 
 /// `body` with `image_status` (which containers `up -d` would put on a new
@@ -7897,6 +7925,9 @@ mod tests {
             })
         });
         h.on::<ComposeRun, _>(|_| Ok(ExitResult { exit_code: 0 }));
+        h.on::<hlctrl_priv::proto::docker_ops::ComposeBuild, _>(|_| {
+            Ok(ExitResult { exit_code: 0 })
+        });
         h.on::<hlctrl_priv::proto::docker_ops::ComposeLocate, _>(|_| {
             Err(hlctrl_priv::proto::HelperError::new(
                 hlctrl_priv::proto::ErrorKind::NotFound,
@@ -8269,10 +8300,12 @@ mod tests {
         );
     }
 
-    /// #176: `rebuild` forwards `no_cache` and `pull` to the helper as typed
-    /// fields; every other operation refuses them before any helper call.
+    /// #176: `rebuild` with `no_cache` and/or `pull` is a `compose.build`
+    /// followed by the ordinary `compose.run` rebuild; the options are echoed
+    /// and the body says it is the `up` stage. Every other operation refuses
+    /// the options before any helper call, naming the one that was set.
     #[tokio::test]
-    async fn rebuild_forwards_no_cache_and_pull_and_other_operations_refuse_them() {
+    async fn rebuild_with_options_builds_then_runs_and_other_operations_refuse_them() {
         use hlctrl_priv::proto::method::Method;
         let (_d, server, h) = compose_server_fixture();
         let mut p = compose_params(ComposeLifecycleOperation::Rebuild, &["web"], None);
@@ -8282,6 +8315,16 @@ mod tests {
         assert_eq!(out.0["ok"], true, "{}", out.0);
         assert_eq!(out.0["no_cache"], true, "{}", out.0);
         assert_eq!(out.0["pull"], true, "{}", out.0);
+        assert_eq!(out.0["stage"], "up", "{}", out.0);
+        let builds: Vec<serde_json::Value> = h
+            .calls_of(Method::ComposeBuild)
+            .iter()
+            .map(|c| c.params.clone())
+            .collect();
+        assert_eq!(
+            builds,
+            [json!({"project": "myapp", "services": ["web"], "no_cache": true, "pull": true})]
+        );
         let runs: Vec<serde_json::Value> = h
             .calls_of(Method::ComposeRun)
             .iter()
@@ -8289,11 +8332,14 @@ mod tests {
             .collect();
         assert_eq!(
             runs,
-            [
-                json!({"project": "myapp", "verb": "rebuild", "services": ["web"],
-                    "no_cache": true, "pull": true})
-            ]
+            [json!({"project": "myapp", "verb": "rebuild", "services": ["web"]})]
         );
+        let order: Vec<Method> = h
+            .methods()
+            .into_iter()
+            .filter(|m| matches!(m, Method::ComposeBuild | Method::ComposeRun))
+            .collect();
+        assert_eq!(order, [Method::ComposeBuild, Method::ComposeRun]);
 
         let (_d, server, h) = compose_server_fixture();
         for op in [
@@ -8305,8 +8351,81 @@ mod tests {
             p.0.pull = true;
             let Json(out) = server.homelab_compose(p).await;
             assert_eq!(out.0["error"], "invalid_input", "{op:?}: {}", out.0);
+            let msg = out.0["message"].as_str().unwrap_or_default();
+            assert!(
+                msg.contains("`pull`") && !msg.contains("`no_cache`"),
+                "{msg}"
+            );
         }
         assert!(h.methods().is_empty(), "{:?}", h.methods());
+    }
+
+    /// A failed build ends the operation before the `up`: the body names the
+    /// stage and still echoes the options.
+    #[tokio::test]
+    async fn a_failed_build_reports_stage_build_with_the_options_and_sends_no_up() {
+        use hlctrl_priv::proto::docker_ops::{ComposeBuild, ExitResult};
+        use hlctrl_priv::proto::method::Method;
+        let (_d, server, h) = compose_server_fixture();
+        h.on::<ComposeBuild, _>(|_| Ok(ExitResult { exit_code: 2 }));
+        let mut p = compose_params(ComposeLifecycleOperation::Rebuild, &["web"], None);
+        p.0.no_cache = true;
+        let Json(out) = server.homelab_compose(p).await;
+        assert_eq!(out.0["ok"], false, "{}", out.0);
+        assert_eq!(out.0["stage"], "build", "{}", out.0);
+        assert_eq!(out.0["exit_code"], 2, "{}", out.0);
+        assert_eq!(out.0["no_cache"], true, "{}", out.0);
+        assert!(out.0.get("pull").is_none(), "{}", out.0);
+        assert_eq!(out.0["services"], json!(["web"]), "{}", out.0);
+        assert!(h.calls_of(Method::ComposeRun).is_empty());
+    }
+
+    /// A helper without `compose.build` fails the build stage with its typed
+    /// error, which keeps its code and gains the stage and the options.
+    #[tokio::test]
+    async fn a_helper_without_compose_build_fails_the_build_stage_with_its_code() {
+        use hlctrl_priv::proto::docker_ops::ComposeBuild;
+        use hlctrl_priv::proto::method::Method;
+        let (_d, server, h) = compose_server_fixture();
+        h.on::<ComposeBuild, _>(|_| {
+            Err(hlctrl_priv::proto::HelperError::new(
+                hlctrl_priv::proto::ErrorKind::UnsupportedOperation,
+                "compose.build is not served",
+            ))
+        });
+        let mut p = compose_params(ComposeLifecycleOperation::Rebuild, &[], None);
+        p.0.pull = true;
+        let Json(out) = server.homelab_compose(p).await;
+        assert_eq!(out.0["error"], "unsupported_operation", "{}", out.0);
+        assert_eq!(out.0["stage"], "build", "{}", out.0);
+        assert_eq!(out.0["pull"], true, "{}", out.0);
+        assert!(h.calls_of(Method::ComposeRun).is_empty());
+    }
+
+    /// A failed `up` after a good build is stage `up`; a failed plain run has
+    /// no stage and still echoes its options.
+    #[tokio::test]
+    async fn a_failed_up_reports_stage_up_and_a_plain_failure_has_no_stage() {
+        use hlctrl_priv::proto::docker_ops::{ComposeRun, ExitResult};
+        let (_d, server, h) = compose_server_fixture();
+        h.on::<ComposeRun, _>(|_| Ok(ExitResult { exit_code: 4 }));
+        let mut p = compose_params(ComposeLifecycleOperation::Rebuild, &[], None);
+        p.0.pull = true;
+        let Json(out) = server.homelab_compose(p).await;
+        assert_eq!(out.0["ok"], false, "{}", out.0);
+        assert_eq!(out.0["stage"], "up", "{}", out.0);
+        assert_eq!(out.0["pull"], true, "{}", out.0);
+
+        let Json(out) = server
+            .homelab_compose(compose_params(
+                ComposeLifecycleOperation::Rebuild,
+                &["web"],
+                None,
+            ))
+            .await;
+        assert_eq!(out.0["ok"], false, "{}", out.0);
+        assert!(out.0.get("stage").is_none(), "{}", out.0);
+        assert_eq!(out.0["services"], json!(["web"]), "{}", out.0);
     }
 
     /// `down` and `rmi` act on the whole project: naming `services` is

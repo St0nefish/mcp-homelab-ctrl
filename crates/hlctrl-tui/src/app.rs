@@ -730,6 +730,8 @@ mod tests {
             image_status: None,
             lock_busy: false,
             lock_failed: false,
+            stage: None,
+            dropped_lines: 0,
             error: None,
         }
     }
@@ -1432,6 +1434,8 @@ mod tests {
                 image_status: None,
                 lock_busy: false,
                 lock_failed: false,
+                stage: None,
+                dropped_lines: 0,
                 error: None,
             },
         });

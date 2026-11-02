@@ -1879,48 +1879,98 @@ fn run_up_checks_binds_then_runs_on_the_real_files() {
 }
 
 #[test]
-fn run_rebuild_with_no_cache_and_pull_builds_first_with_static_flags() {
+fn build_runs_compose_build_with_static_flags() {
     let Some(fx) = Fx::new(true) else { return };
     if !fx.locks_ok {
         return;
     }
     let (_, _, r) = fx.call_in(
-        "compose.run",
-        json!({"project": "web", "verb": "rebuild", "no_cache": true, "pull": true}),
+        "compose.build",
+        json!({"project": "web", "no_cache": true, "pull": true}),
         None,
     );
     assert_eq!(ok(&r)["exit_code"], 0);
     let runs = fx.runs();
     let compose: Vec<&Run> = runs.iter().filter(|r| r.argv[0] == "compose").collect();
-    assert_eq!(compose.len(), 3, "config, build, up: {runs:?}");
+    assert_eq!(compose.len(), 2, "config, build: {runs:?}");
     let mut build = compose_prefix(&["compose.yml"]);
     build.extend(strs(&["build", "--no-cache", "--pull"]));
-    assert_eq!(compose[1].argv, build);
-    let mut up = compose_prefix(&["compose.yml"]);
-    up.extend(strs(&["up", "-d", "--build"]));
-    assert_eq!(compose[2].argv, up);
+    assert_eq!(
+        compose[1].argv, build,
+        "no services: no --, no dependencies"
+    );
 
-    // Only one of them, and a named service builds with its dependencies.
+    // One flag only.
     fx.clear_log();
     let (_, _, r) = fx.call_in(
-        "compose.run",
-        json!({"project": "web", "verb": "rebuild", "pull": true, "services": ["web"]}),
+        "compose.build",
+        json!({"project": "web", "pull": true}),
         None,
     );
     assert_eq!(ok(&r)["exit_code"], 0);
     let runs = fx.runs();
-    let build = runs
+    let b = runs
+        .iter()
+        .find(|r| r.argv.contains(&"build".to_string()))
+        .expect("a build ran");
+    assert_eq!(b.argv[b.argv.len() - 2..], strs(&["build", "--pull"])[..]);
+
+    // A named service builds with its dependencies, after `--`.
+    fx.clear_log();
+    let (_, _, r) = fx.call_in(
+        "compose.build",
+        json!({"project": "web", "pull": true, "services": ["web"]}),
+        None,
+    );
+    assert_eq!(ok(&r)["exit_code"], 0);
+    let runs = fx.runs();
+    let b = runs
         .iter()
         .find(|r| r.argv.contains(&"build".to_string()))
         .expect("a build ran");
     assert_eq!(
-        build.argv[build.argv.len() - 4..],
-        strs(&["--pull", "--with-dependencies", "--", "web"])[..]
+        b.argv[b.argv.len() - 5..],
+        strs(&["build", "--pull", "--with-dependencies", "--", "web"])[..]
     );
 }
 
 #[test]
-fn run_rebuild_without_the_options_does_not_build_separately() {
+fn build_refuses_bad_services_and_unknown_members_before_compose_runs() {
+    let Some(fx) = Fx::new(true) else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    let res = fx.call("compose.build", json!({"project": "web", "services": []}));
+    assert_eq!(err_kind(&res), "schema", "{res}");
+    assert!(!fx.runs().iter().any(|r| r.argv[0] == "compose"));
+    // The op has no `verb`.
+    let res = fx.call("compose.build", json!({"project": "web", "verb": "up"}));
+    assert_eq!(err_kind(&res), "schema", "{res}");
+    assert!(!fx.runs().iter().any(|r| r.argv[0] == "compose"));
+}
+
+#[test]
+fn run_takes_no_build_options() {
+    let Some(fx) = Fx::new(true) else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    for field in ["no_cache", "pull"] {
+        fx.clear_log();
+        let res = fx.call(
+            "compose.run",
+            json!({"project": "web", "verb": "rebuild", field: true}),
+        );
+        assert_eq!(err_kind(&res), "schema", "{field}: {res}");
+        assert!(
+            !fx.runs().iter().any(|r| r.argv[0] == "compose"),
+            "compose never ran for {field}"
+        );
+    }
+}
+
+#[test]
+fn rebuild_runs_up_build_and_no_separate_build() {
     let Some(fx) = Fx::new(true) else { return };
     if !fx.locks_ok {
         return;
@@ -1932,35 +1982,39 @@ fn run_rebuild_without_the_options_does_not_build_separately() {
     );
     assert_eq!(ok(&r)["exit_code"], 0);
     assert!(
-        !fx.runs()
-            .iter()
-            .any(|r| r.argv.contains(&"build".to_string())),
+        !fx.runs().iter().any(|r| {
+            r.argv.contains(&"build".to_string()) && !r.argv.contains(&"up".to_string())
+        }),
         "no separate build"
     );
 }
 
 #[test]
-fn run_refuses_no_cache_and_pull_for_every_verb_but_rebuild() {
-    let Some(fx) = Fx::new(true) else { return };
-    if !fx.locks_ok {
-        return;
-    }
-    for verb in [
-        "up", "start", "stop", "restart", "down", "rm", "rmi", "pull",
+fn compose_children_are_bounded_by_verb() {
+    use crate::compose::{
+        BUILD_TIMEOUT, STREAM_OUTPUT_MAX, VERB_TIMEOUT, stream_options, verb_timeout,
+    };
+    use crate::proto::docker_ops::ComposeVerb;
+    assert_eq!(verb_timeout(ComposeVerb::Rebuild), BUILD_TIMEOUT);
+    assert_eq!(BUILD_TIMEOUT, std::time::Duration::from_secs(7200));
+    for v in [
+        ComposeVerb::Up,
+        ComposeVerb::Start,
+        ComposeVerb::Stop,
+        ComposeVerb::Restart,
+        ComposeVerb::Down,
+        ComposeVerb::Rm,
+        ComposeVerb::Rmi,
+        ComposeVerb::Pull,
     ] {
-        for field in ["no_cache", "pull"] {
-            fx.clear_log();
-            let res = fx.call(
-                "compose.run",
-                json!({"project": "web", "verb": verb, field: true}),
-            );
-            assert_eq!(err_kind(&res), "schema", "{verb} {field}: {res}");
-            assert!(
-                !fx.runs().iter().any(|r| r.argv[0] == "compose"),
-                "compose never ran for {verb} {field}"
-            );
-        }
+        assert_eq!(verb_timeout(v), VERB_TIMEOUT, "{v:?}");
     }
+    assert_eq!(VERB_TIMEOUT, std::time::Duration::from_secs(3600));
+    let o = stream_options(VERB_TIMEOUT);
+    assert_eq!(o.timeout, Some(VERB_TIMEOUT));
+    assert_eq!(o.output_max, Some(STREAM_OUTPUT_MAX));
+    assert_eq!(STREAM_OUTPUT_MAX, 64 * 1024 * 1024);
+    assert!(o.stderr_lines.is_some());
 }
 
 #[test]

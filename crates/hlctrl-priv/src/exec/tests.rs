@@ -908,6 +908,50 @@ fn stream_output_over_the_cap_is_cut_and_killed() {
     h.join().unwrap();
 }
 
+/// `timeout` bounds a streaming child too: it is killed with its group and
+/// the run ends in the typed timeout, which reaches the peer as
+/// `limit_exceeded` (`child_timeout_ms`).
+#[test]
+fn a_stream_timeout_kills_the_child_and_is_limit_exceeded() {
+    let programs = std::sync::Arc::new(sh_programs());
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut d = Dispatcher::new();
+    d.register::<Logs, _>(move |ctx, NoParams {}| {
+        let r = Cmd::new(programs.get(Program::Docker)?)
+            .lit("-c")
+            .lit("printf 0123; sleep 30")
+            .stream(
+                ctx,
+                &RunOptions {
+                    timeout: Some(Duration::from_millis(400)),
+                    ..fast()
+                },
+            );
+        let e = r.expect_err("the timeout passed");
+        let _ = tx.send(matches!(e, ExecError::Timeout { .. }));
+        Err(e.into())
+    });
+    let (client, h) = spawn_server(server(d));
+    let started = Instant::now();
+    (&client).write_all(&req(1, "docker.logs")).unwrap();
+    let mut r = Reader {
+        sock: client,
+        buf: Vec::new(),
+    };
+    let mut seen = Seen::default();
+    let fin = loop {
+        let v = r.next().expect("the server closed before responding");
+        if let Some(fin) = seen.take(v) {
+            break fin;
+        }
+    };
+    assert!(rx.recv().unwrap(), "unexpected error shape");
+    assert_eq!(fin["error"]["data"]["limit"], "child_timeout_ms", "{fin}");
+    assert_eq!(seen.out, b"0123");
+    assert!(started.elapsed() < Duration::from_secs(10));
+    drop(r);
+    h.join().unwrap();
+}
 #[test]
 fn a_vanished_peer_terminates_a_streaming_child() {
     vanished_peer(false);

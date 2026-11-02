@@ -3,7 +3,7 @@
 //! Every op resolves its project through the helper's enumeration
 //! (`compose::project`), and every compose invocation is preceded by the
 //! pre-check of what compose reads (`compose::precheck`). `compose.run`'s
-//! container-creating verbs (`up`, `rebuild`) also render the config and run
+//! container-creating verbs (`up`, `rebuild`) and `compose.build` also render the config and run
 //! the bind check (§10.2) under the same EX project lock as the verb, which
 //! then runs on the **real** files (never the rendered config on stdin, so
 //! the `config_files` label keeps naming them).
@@ -16,9 +16,10 @@ use crate::compose::{self, CandidateDir, Files, bind, validation_failed};
 use crate::docker::{self, args::ProfileName, argv_err, bad_output, parse};
 use crate::lock::KeySet;
 use crate::proto::docker_ops::{
-    ComposeConfig, ComposeDiscover, ComposeLocate, ComposePs, ComposePsRow, ComposeRun,
-    ComposeVerb, ConfigParams, ConfigReport, DiscoverParams, DiscoverResult, ExitResult,
-    LocateResult, ProjectParams, RUN_SERVICES_MAX, RunParams, SkippedDir,
+    BuildParams, ComposeBuild, ComposeConfig, ComposeDiscover, ComposeLocate, ComposePs,
+    ComposePsRow, ComposeRun, ComposeVerb, ConfigParams, ConfigReport, DiscoverParams,
+    DiscoverResult, ExitResult, LocateResult, ProjectParams, RUN_SERVICES_MAX, RunParams,
+    SkippedDir,
 };
 use crate::proto::error::{ErrorKind, HelperError};
 use crate::proto::ops::LockMode;
@@ -33,6 +34,8 @@ pub fn register(d: &mut Dispatcher, rt: &Arc<Runtime>) {
     d.register::<ComposeConfig, _>(move |ctx, p| config(&r, ctx, p));
     let r = rt.clone();
     d.register::<ComposeRun, _>(move |ctx, p| run(&r, ctx, &p));
+    let r = rt.clone();
+    d.register::<ComposeBuild, _>(move |ctx, p| build(&r, ctx, &p));
     let r = rt.clone();
     d.register::<ComposePs, _>(move |_ctx, p| ps(&r, &p));
 }
@@ -207,17 +210,88 @@ fn run(rt: &Runtime, ctx: &mut CallContext<'_>, p: &RunParams) -> Result<ExitRes
             ));
         }
     }
-    if (p.no_cache || p.pull) && p.verb != ComposeVerb::Rebuild {
+    let o = compose::open(rt, &p.project)?;
+    let keys = KeySet::project(&o.project.dir_name, LockMode::Ex);
+    let _scope = rt.locker.scope(ctx, &keys)?;
+
+    let profiles = prepare(rt, &o, p.services.as_deref(), p.verb.creates_containers())?;
+
+    let program = docker::docker(&rt.programs)?;
+    let c = compose::compose_cmd(program, &o, &Files::Real, true)?;
+    let mut c = compose::with_profiles(c, &profiles)?.lits(p.verb.words());
+    if let Some(s) = &p.services {
+        // `restart <service>` also restarts the services it depends on;
+        // naming services means only those.
+        if p.verb == ComposeVerb::Restart {
+            c = c.lit("--no-deps");
+        }
+        c = c.end_of_options().args(s.iter()).map_err(argv_err)?;
+    }
+    let status = c.stream(ctx, &compose::stream_options(compose::verb_timeout(p.verb)))?;
+    Ok(ExitResult {
+        exit_code: status.exit_code(),
+    })
+}
+
+/// `compose.build`: `docker compose build [--no-cache] [--pull]
+/// [--with-dependencies -- <service>…]` under the project's EX lock, after
+/// the same pre-check and bind check a `compose.run` that creates containers
+/// makes (a build reads the project's files and contexts like `up --build`
+/// does).
+fn build(
+    rt: &Runtime,
+    ctx: &mut CallContext<'_>,
+    p: &BuildParams,
+) -> Result<ExitResult, HelperError> {
+    if let Some(s) = &p.services
+        && (s.is_empty() || s.len() > RUN_SERVICES_MAX)
+    {
         return Err(HelperError::schema(
-            "no_cache",
-            "no_cache and pull are valid for rebuild only",
+            "services",
+            format!("services must have 1 to {RUN_SERVICES_MAX} elements"),
         ));
     }
     let o = compose::open(rt, &p.project)?;
     let keys = KeySet::project(&o.project.dir_name, LockMode::Ex);
     let _scope = rt.locker.scope(ctx, &keys)?;
 
-    compose::precheck(rt, &o, None)?.into_result()?;
+    let profiles = prepare(rt, &o, p.services.as_deref(), true)?;
+
+    let program = docker::docker(&rt.programs)?;
+    let c = compose::compose_cmd(program, &o, &Files::Real, true)?;
+    let mut c = compose::with_profiles(c, &profiles)?.lit("build");
+    if p.no_cache {
+        c = c.lit("--no-cache");
+    }
+    if p.pull {
+        c = c.lit("--pull");
+    }
+    if let Some(s) = &p.services {
+        // `build <service>` builds only that service; the services it
+        // depends on are built too so that what `up` recreates is fresh.
+        c = c
+            .lit("--with-dependencies")
+            .end_of_options()
+            .args(s.iter())
+            .map_err(argv_err)?;
+    }
+    let status = c.stream(ctx, &compose::stream_options(compose::BUILD_TIMEOUT))?;
+    Ok(ExitResult {
+        exit_code: status.exit_code(),
+    })
+}
+
+/// What both `compose.run` and `compose.build` do under the project lock
+/// before their child runs: the pre-check, the services resolved against the
+/// project (the profiles they enable), and, when the run `creates` containers
+/// or builds images, the bind check. Returns the profiles to enable.
+fn prepare(
+    rt: &Runtime,
+    o: &compose::Opened<'_>,
+    services: Option<&[crate::proto::types::ServiceName]>,
+    creates: bool,
+) -> Result<Vec<ProfileName>, HelperError> {
+    compose::precheck(rt, o, None)?.into_result()?;
 
     // Each named service is a lookup key into the project's services with
     // every profile enabled, so a service gated by a profile is addressable;
@@ -228,11 +302,11 @@ fn run(rt: &Runtime, ctx: &mut CallContext<'_>, p: &RunParams) -> Result<ExitRes
     // default (`COMPOSE_PROFILES`) applies.
     let refused =
         |stderr: &str| validation_failed("docker compose config refused the project", stderr);
-    let (profiles, graph) = match &p.services {
+    let (profiles, graph) = match services {
         None => (Vec::new(), None),
-        Some(wanted) => match compose::service_graph(rt, &o)? {
+        Some(wanted) => match compose::service_graph(rt, o)? {
             Ok(graph) => {
-                let default_enabled = || compose::services(rt, &o)?.map_err(|e| refused(&e));
+                let default_enabled = || compose::services(rt, o)?.map_err(|e| refused(&e));
                 (
                     needed_profiles(&o.project.name, &graph, wanted, default_enabled)?,
                     Some(graph),
@@ -246,8 +320,8 @@ fn run(rt: &Runtime, ctx: &mut CallContext<'_>, p: &RunParams) -> Result<ExitRes
             // a service behind a profile cannot be addressed while the
             // project fails to render; a service it does not list (gated, or
             // not the project's at all) is the render's failure, saying so.
-            Err(stderr) if !p.verb.creates_containers() => {
-                let listed = compose::services(rt, &o)?.map_err(|e| refused(&e))?;
+            Err(stderr) if !creates => {
+                let listed = compose::services(rt, o)?.map_err(|e| refused(&e))?;
                 if let Some(s) = wanted.iter().find(|s| !listed.contains(s.as_str())) {
                     return Err(validation_failed(
                         format!(
@@ -265,64 +339,22 @@ fn run(rt: &Runtime, ctx: &mut CallContext<'_>, p: &RunParams) -> Result<ExitRes
             Err(stderr) => return Err(refused(&stderr)),
         },
     };
-    if p.verb.creates_containers() {
+    if creates {
         // The bind check judges the config as this run renders it: with the
         // run's profiles, so a profiled service's binds are checked. The
         // lookup's render already is that config when the run enables every
         // profile.
         let rendered = match graph {
             Some(g) if g.profiles == profiles => g.rendered,
-            _ => compose::render(rt, &o, &Files::Real, &profiles)?.map_err(|e| refused(&e))?,
+            _ => compose::render(rt, o, &Files::Real, &profiles)?.map_err(|e| refused(&e))?,
         };
-        let (_, reports) = compose::full_check(rt, &o, &rendered)?;
+        let (_, reports) = compose::full_check(rt, o, &rendered)?;
         let v = bind::violations(&reports);
         if !v.is_empty() {
             return Err(bind::denied(v));
         }
     }
-
-    let program = docker::docker(&rt.programs)?;
-    if p.no_cache || p.pull {
-        // `up --build` has no `--no-cache` or `--pull`: build first with
-        // them (the dependencies too, as `up --build` rebuilds those), then
-        // the usual `up -d --build` below recreates the containers from the
-        // fresh images (its own build is all cache hits).
-        let c = compose::compose_cmd(program, &o, &Files::Real, true)?;
-        let mut c = compose::with_profiles(c, &profiles)?.lit("build");
-        if p.no_cache {
-            c = c.lit("--no-cache");
-        }
-        if p.pull {
-            c = c.lit("--pull");
-        }
-        if let Some(s) = &p.services {
-            c = c
-                .lit("--with-dependencies")
-                .end_of_options()
-                .args(s.iter())
-                .map_err(argv_err)?;
-        }
-        let status = c.stream(ctx, &compose::stream_options())?;
-        if status.exit_code() != 0 {
-            return Ok(ExitResult {
-                exit_code: status.exit_code(),
-            });
-        }
-    }
-    let c = compose::compose_cmd(program, &o, &Files::Real, true)?;
-    let mut c = compose::with_profiles(c, &profiles)?.lits(p.verb.words());
-    if let Some(s) = &p.services {
-        // `restart <service>` also restarts the services it depends on;
-        // naming services means only those.
-        if p.verb == ComposeVerb::Restart {
-            c = c.lit("--no-deps");
-        }
-        c = c.end_of_options().args(s.iter()).map_err(argv_err)?;
-    }
-    let status = c.stream(ctx, &compose::stream_options())?;
-    Ok(ExitResult {
-        exit_code: status.exit_code(),
-    })
+    Ok(profiles)
 }
 
 /// The profiles a run naming `wanted` enables, each service resolved against

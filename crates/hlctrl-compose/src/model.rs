@@ -21,7 +21,8 @@ pub enum ComposeCmd {
 }
 
 /// The image-build options of a `rebuild`: `docker compose build --no-cache`
-/// and `--pull`. The helper turns each set flag into a static argv word.
+/// and `--pull`. They travel as the typed fields of the helper's `compose.build`,
+/// which turns each set flag into a static argv word.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct BuildOpts {
     pub no_cache: bool,
@@ -44,12 +45,14 @@ impl BuildOpts {
 /// [`HlError::InvalidInput`] for `no_cache` or `pull` given to an operation
 /// other than `rebuild`.
 pub fn build_opts_for(op: &str, no_cache: bool, pull: bool) -> Result<BuildOpts, HlError> {
-    if op != "rebuild" && (no_cache || pull) {
-        return Err(HlError::InvalidInput {
-            message: format!(
-                "`no_cache` and `pull` are valid for operation rebuild only, not {op}"
-            ),
-        });
+    if op != "rebuild" {
+        for (name, set) in [("no_cache", no_cache), ("pull", pull)] {
+            if set {
+                return Err(HlError::InvalidInput {
+                    message: format!("`{name}` is valid for operation rebuild only, not {op}"),
+                });
+            }
+        }
     }
     Ok(BuildOpts { no_cache, pull })
 }
@@ -239,6 +242,14 @@ mod tests {
         );
         assert!(!build_opts_for("rebuild", false, false).unwrap().any());
         assert!(build_opts_for("rebuild", false, true).unwrap().any());
+        // The refusal names the option that was set, not the other one.
+        for (n, p, named, other) in [
+            (true, false, "`no_cache`", "`pull`"),
+            (false, true, "`pull`", "`no_cache`"),
+        ] {
+            let msg = build_opts_for("up", n, p).unwrap_err().to_string();
+            assert!(msg.contains(named) && !msg.contains(other), "{msg}");
+        }
         for op in ["up", "pull", "stop", "kill", "down", "rm"] {
             for (n, p) in [(true, false), (false, true), (true, true)] {
                 let e = build_opts_for(op, n, p).unwrap_err();

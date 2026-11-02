@@ -1684,12 +1684,31 @@ pub struct RunParams {
     /// 1..=64; refused for `down` and `rmi` (checked by the handler).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub services: Option<Vec<ServiceName>>,
-    /// `rebuild` only: build with `--no-cache`. Absent is false; refused for
-    /// every other verb (checked by the handler).
+}
+
+/// `compose.build`: streams 1 and 2, then `{exit_code}`.
+pub struct ComposeBuild;
+
+impl Op for ComposeBuild {
+    const METHOD: Method = Method::ComposeBuild;
+    type Params = BuildParams;
+    type Result = ExitResult;
+}
+
+/// `compose.build`: `docker compose build` of the project, or of the named
+/// services and the services they depend on. Nothing is created or started.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct BuildParams {
+    pub project: ProjectName,
+    /// 1..=64 ([`RUN_SERVICES_MAX`]); absent builds the whole project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub services: Option<Vec<ServiceName>>,
+    /// Build with `--no-cache`. Absent is false.
     #[serde(default, skip_serializing_if = "is_false")]
     pub no_cache: bool,
-    /// `rebuild` only: build with `--pull`. Absent is false; refused for
-    /// every other verb (checked by the handler).
+    /// Build with `--pull`. Absent is false.
     #[serde(default, skip_serializing_if = "is_false")]
     pub pull: bool,
 }

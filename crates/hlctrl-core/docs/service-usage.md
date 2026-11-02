@@ -206,6 +206,11 @@ grant as sharing the host's.
   `up` neither pulls nor builds; use `pull` first, and `rebuild` for `build:` services.
   `rebuild` uses the layer cache; pass `no_cache` (no cache) and/or `pull` (refresh base
   images) to build from scratch first. Both are for `rebuild` only and refused elsewhere.
+  With either, naming `services` builds them with their dependencies
+  (`docker compose build --with-dependencies`), which needs Docker Compose 2.24.0 or newer
+  on the node. A failed build stops the run before any container is touched; the result's
+  `stage` says whether the `build` or the `up` failed.
+- A compose run is killed after one hour (two for `rebuild`) or 64 MiB of output.
 - `kill` sends `signal` (`KILL`, the default, or `TERM`, `HUP`, `INT`, `USR1`, `USR2`,
   `STOP`, `CONT`) to the named `services`, which it requires. It removes nothing: a
   killed container stays for `start` or `up`. Each container's state afterwards is in

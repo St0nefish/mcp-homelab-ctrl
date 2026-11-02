@@ -433,7 +433,7 @@ Streams are NDJSON notifications. Stream ids are small integers, fixed per op in
 - The final response always comes last and ends the stream.
 - Output streams carry raw bytes. The client splits lines with `hlctrl_core::line`.
 - Each chunk's `data` decodes to at most 64 KiB.
-- There is no total cap on the output of `docker.logs` or `compose.run`; `docker.exec`'s
+- `docker.logs` has no total cap. `compose.run` and `compose.build` end in `limit_exceeded` (`child_timeout_ms`, `child_stdout`, `child_stderr`) after 1 hour (2 hours for `rebuild` and `compose.build`) or 64 MiB of output, stdout and stderr together; the child's group is killed. `docker.exec`'s cap
   is its `max_output_bytes` (§10.5). Backpressure is the socket: a slow reader blocks the helper, which blocks the child's pipe.
 - A child's output is forwarded as raw chunks as it is read from the pipe, stdout on
   stream 1 and stderr on stream 2; `docker.exec` output is scrubbed first (§10.5); the relative order of the two streams is the order the
@@ -1444,7 +1444,7 @@ and `ProjectName` stays the type of compose project resolution (§10.1) only.
 |---|---|
 | Path mutation inside a project directory (`<root with projects=true>/<project>/…`) | EX `project(<project>)` |
 | Path mutation outside any project directory | None (the CAS still applies) |
-| `compose.run` (every verb) | EX `project(p)` |
+| `compose.run` (every verb), `compose.build` | EX `project(p)` |
 | `compose.config` | SH `project(p)` |
 | Dataset op that is EX on target `D` (set, inherit, share, destroy_snapshot, release_hold) | EX `D`, SH every proper ancestor of `D` |
 | `zfs.create` of `D` | EX `project(p)` when its mountpoint (given or inherited) lies in project directory `p`; EX `D`; SH every proper ancestor of `D` |
@@ -1603,7 +1603,7 @@ verbatim.
     dropped silently. A directory holding none of `COMPOSE_FILENAMES` is still a project,
     with an empty `files`: it is where the project's first compose file is written, so
     `compose.locate` resolves it and the file tools reach it. What needs the files
-    (`compose.config`, `compose.run`, `compose.ps`) refuses it as `not_found` with
+    (`compose.config`, `compose.run`, `compose.build`, `compose.ps`) refuses it as `not_found` with
     `data.reason: no_compose_file`, and the controller's bulk listing
     (`discover_on_node`) leaves it out. When two directories claim one project name and only
     one holds compose files, `compose.locate` resolves to that one;
@@ -2012,7 +2012,7 @@ as `deployer`, could still change a file between the two reads. That race is acc
 - **Environment.** `compose` runs with the cleared child environment (§3.5). Interpolation
   sees the project's `.env` and the `env_file` entries, read as root. The `deployer` login
   environment no longer contributes (see §15).
-- **Exit and progress.** `compose.run` streams `--progress json` stdout on stream 1 and
+- **Exit and progress.** `compose.run` and `compose.build` stream `--progress json` stdout on stream 1 and
   stderr on stream 2. The final response carries `{exit_code}`.
 
 ### 10.5 `docker.exec`
@@ -2695,12 +2695,13 @@ container that exits between the two is left out; docker being absent is
 | `compose.locate` | `project: ProjectName` | `{dir: PathRef, files: [rel], from}` | - | - | `resolve_matched` (`crates/hlctrl-core/src/files/target.rs`) and `fetch_compose_yaml` (`crates/hlctrl-compose/src/discovery.rs`) | native | §10.1 |
 | `compose.config` | `project`; `candidate?: {file: rel, content: {stream, length ≤ 1 MiB, sha256}}` | `{ok, error?, services: [ServiceName], host_paths: [{service?, kind, path, read_only, allowed, rule}]}`; `rule` is the rule that allowed or refused the path (§10.3). When the pre-check refuses, compose is not run: `ok` is false and `host_paths` holds the pre-check's verdicts | SH P | in (0) | `validate_compose` and `validate_compose_in` (`crates/hlctrl-core/src/files/validate.rs`), via `write_validated` (`crates/hlctrl-mcp/src/main.rs`) | `$DOCKER compose -p <p> --project-directory . -f <file>… config --format json`, cwd `<fd:dir>` (§6.5). With a candidate (`candidate.file` must be one of the project's files, else `schema`), the project files are copied into a fresh directory `/run/hlctrl-priv/compose-<16 hex>` (mode 0700; the parent must be owned by the helper's uid with no group or other bits), named `<index>-<file name>`, with `candidate.file`'s content replaced; each `-f` is then `<fd:copy dir>/<index>-<file name>`, and the cwd (so `--project-directory`) is still the real directory. The copy directory is removed when the op ends. An `include` or `extends.file` path relative to a compose file resolves against the copy directory and fails validation | Reports and never refuses. **The rendered config is never returned**, because interpolation can expand secrets: only services, host paths and the error text (bounded) leave the helper |
 | `compose.run` | `project`; `verb: up\|rebuild\|start\|stop\|restart\|down\|rm\|rmi\|pull\|{kill: Signal}`, `Signal` one of `KILL`, `TERM`, `HUP`, `INT`, `USR1`, `USR2`, `STOP`, `CONT`; `services?: [ServiceName]` (1..=64; refused for `down` and `rmi`, required for `kill`) | streams 1/2; final `{exit_code}` | EX P (session or own) | out (1, 2) | `run_compose_streaming` (`crates/hlctrl-compose/src/dispatch.rs`), via `Scheduler::run` (`crates/hlctrl-compose/src/scheduler.rs`), `homelab_compose`, `homelab_compose_remove` and `run_compose` (`crates/hlctrl-mcp/src/main.rs`) and `run_compose_cmd` (`crates/hlctrl-cli/src/main.rs`) | `$DOCKER compose --progress json -p <p> --project-directory . -f <file>… [--profile <profile>…] <verb words> [--no-deps] [-- <svc>…]`, cwd `<fd:dir>` (§6.5). Verb words as `ComposeVerb::words` (`crates/hlctrl-priv/src/proto/docker_ops.rs`): `up -d`, `up -d --build`, `start`, `stop`, `restart`, `down`, `rm -f`, `down --rmi all`, `pull`, `kill -s SIG<signal>` (one static fragment per signal; no `--remove-orphans`, nothing removed). `--profile` only with `services`, for the profiles they are gated by (§10.1 "Services"); `--no-deps` only for `restart` with `services` | The pre-check (§10.2 step 1) runs for every verb, and the full bind check and the capability check (§10.10) for `up` and `rebuild`; a refusal is `bind_denied`, a config compose refuses is `validation_failed`. Services are resolved per §10.1. The final `{exit_code}` is compose's (or 128 + signal); a non-zero exit is not an error. The self-target refusal stays on the controller (`run_compose`, `crates/hlctrl-mcp/src/main.rs`) |
+| `compose.build` | `project`; `services?: [ServiceName]` (1..=64); `no_cache?: bool`; `pull?: bool` | streams 1/2; final `{exit_code}` | EX P (session or own) | out (1, 2) | `run_compose_streaming` (`crates/hlctrl-compose/src/dispatch.rs`), before `compose.run`, for a `rebuild` with `no_cache` or `pull` | `$DOCKER compose --progress json -p <p> --project-directory . -f <file>… [--profile <profile>…] build [--no-cache] [--pull] [--with-dependencies -- <svc>…]`, cwd `<fd:dir>` (§6.5); `--with-dependencies` and the services only when services are named (Docker Compose 2.24.0 or newer) | The same pre-check, service resolution, bind check and capability check as `compose.run` `up`/`rebuild`; a refusal is `bind_denied`, a config compose refuses is `validation_failed`. The final `{exit_code}` is compose's; a non-zero exit is not an error. Killed after 2 hours or 64 MiB of output (`limit_exceeded`) |
 | `compose.ps` | `project` | `[{name, service, state, image}]` | - | - | `check_project_with` (`crates/hlctrl-compose/src/checker.rs`), via `homelab_check` and `hlctrl compose check` (`check_report`, `crates/hlctrl-cli/src/main.rs`) | `$DOCKER compose -p <p> --project-directory . -f <file>… ps -a --format json`, cwd `<fd:dir>` (§6.5) | Read. The pre-check (§10.2 step 1) runs first. Both output shapes are read: one JSON array (older compose) or one object per line |
 
 **Compose's stderr is redacted** (`compose::redact`). compose reads every `env_file` itself,
 and its dotenv parser quotes the offending line when it fails, value included. Its stderr
 reaches the caller as `compose.config`'s `error`, `validation_failed.data.stderr`,
-`command_failed.data.stderr` (`compose.ps`) and stream 2 of `compose.run`, so every line, on
+`command_failed.data.stderr` (`compose.ps`) and stream 2 of `compose.run` and `compose.build`, so every line, on
 every channel alike (`compose::redact::line`), is rewritten:
 
 - a **parse error naming a file in a `secrets` directory** — a line with a path that has a

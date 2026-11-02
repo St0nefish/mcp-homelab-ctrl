@@ -75,7 +75,7 @@ controller (hlctrl-mcp / hlctrl)                         node
   discovery, compose-file reads, the file/secret/dataset tool layers, the
   changelog, `HlError`. The single source of truth for shared behaviour.
 - **`hlctrl-compose`** (library) — parallel compose engine over `hlctrl-core`.
-  Dispatch is one `compose.run` call per target to the node helper (no docker
+  Dispatch is one `compose.run` call per target to the node helper, preceded by `compose.build` for a `rebuild` with build options (no docker
   contexts, no bind mounts, no remote shell). Streams `RunEvent`s for live
   progress. Two-level concurrency: a global semaphore plus per-node
   semaphores, always acquired global-then-node to prevent deadlock. A

@@ -5,21 +5,29 @@
 //! `docs/decisions/node-privileged-helper.md`) locates the project, takes its
 //! project lock, and runs `docker compose --progress json` with the verb's
 //! fixed words. Its stdout and stderr come back as streams 1 and 2, then
-//! `{exit_code}`. The JSON-progress parsing below is the controller's.
+//! `{exit_code}`. A `rebuild` with build options is preceded by the op
+//! `compose.build`, which runs `docker compose build` the same way. The
+//! JSON-progress parsing below is the controller's.
 
+use std::collections::VecDeque;
 use std::time::Instant;
 
 use tokio::sync::mpsc;
 
 use hlctrl_core::error::{HlError, Result};
+use hlctrl_core::priv_client::PrivClient;
 use hlctrl_core::ssh::SshRunner;
 use hlctrl_core::stream_lines::{LineSink, StreamLine};
-use hlctrl_priv::proto::docker_ops::{ComposeRun, RunParams};
+use hlctrl_priv::proto::Op;
+use hlctrl_priv::proto::docker_ops::{BuildParams, ComposeBuild, ComposeRun, RunParams};
 use hlctrl_priv::proto::types::{ProjectName, ServiceName};
 
-use crate::event::{ComposeResult, RunEvent};
+use crate::event::{
+    ComposeResult, ComposeStage, ContainerOutcome, ImageStatus, OUTPUT_TAIL_LINES, RunEvent,
+};
 use crate::model::{ComposeCmd, ComposeTarget};
 use crate::outcome::{OutcomeFold, attach_state, image_status};
+use crate::scheduler::call_failure;
 
 // ---------------------------------------------------------------------------
 // Docker progress / warning wire types
@@ -99,8 +107,6 @@ pub fn run_params(target: &ComposeTarget, cmd: ComposeCmd) -> Result<RunParams> 
         project,
         verb,
         services,
-        no_cache: cmd.build_opts().no_cache,
-        pull: cmd.build_opts().pull,
     })
 }
 // ---------------------------------------------------------------------------
@@ -157,12 +163,127 @@ fn parse_line(key: &str, line: &str, is_stderr: bool) -> Option<RunEvent> {
 // Public entry point
 // ---------------------------------------------------------------------------
 
+/// The `compose.build` request that precedes a `rebuild` with build options:
+/// the target's project and services and the options. `None` for every
+/// command that has no separate build (a `rebuild` without options included).
+///
+/// # Errors
+///
+/// As [`run_params`] for the names.
+pub fn build_params(target: &ComposeTarget, cmd: ComposeCmd) -> Result<Option<BuildParams>> {
+    let opts = cmd.build_opts();
+    if !opts.any() {
+        return Ok(None);
+    }
+    let run = run_params(target, cmd)?;
+    Ok(Some(BuildParams {
+        project: run.project,
+        services: run.services,
+        no_cache: opts.no_cache,
+        pull: opts.pull,
+    }))
+}
+
+/// The last [`OUTPUT_TAIL_LINES`] lines of one stream, and how many older
+/// ones were dropped.
+#[derive(Default)]
+struct Tail {
+    lines: VecDeque<String>,
+    dropped: u64,
+}
+
+impl Tail {
+    fn push(&mut self, line: String) {
+        if self.lines.len() == OUTPUT_TAIL_LINES {
+            self.lines.pop_front();
+            self.dropped += 1;
+        }
+        self.lines.push_back(line);
+    }
+
+    fn text(&self) -> String {
+        self.lines
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+/// What a run keeps of its output for the terminal result.
+#[derive(Default)]
+struct Tails {
+    stdout: Tail,
+    stderr: Tail,
+}
+
+/// One streaming helper call: each output line is parsed and sent to `tx` as
+/// it completes while the call still runs, folded into `fold` when given (a
+/// build's progress is not a container's), and kept in `tails`.
+async fn stream_op<O: Op>(
+    client: &PrivClient,
+    params: &O::Params,
+    key: &str,
+    tx: &mpsc::Sender<RunEvent>,
+    mut fold: Option<&mut OutcomeFold>,
+    tails: &mut Tails,
+) -> Result<O::Result> {
+    let (line_tx, mut line_rx) = mpsc::unbounded_channel::<StreamLine>();
+    let call_fut = async move {
+        let mut sink = LineSink::new(line_tx);
+        let r = client.call_streaming::<O>(params, None, &mut sink).await;
+        // A last line without a line ending is still a line; dropping the
+        // sink then ends the drain.
+        sink.finish();
+        r
+    };
+    let drain_fut = async {
+        let mut tx_alive = true;
+        while let Some(StreamLine { line, is_stderr }) = line_rx.recv().await {
+            if let Some(ev) = parse_line(key, &line, is_stderr) {
+                if let (
+                    Some(fold),
+                    RunEvent::Progress {
+                        id, status, text, ..
+                    },
+                ) = (fold.as_deref_mut(), &ev)
+                {
+                    fold.record(id, status, text);
+                }
+                // Only stop sending if the caller's receiver has gone away;
+                // keep draining so the remote op completes regardless.
+                if tx_alive && tx.send(ev).await.is_err() {
+                    tx_alive = false;
+                }
+            }
+            if is_stderr {
+                tails.stderr.push(line);
+            } else {
+                tails.stdout.push(line);
+            }
+        }
+    };
+    let (call_result, ()) = tokio::join!(call_fut, drain_fut);
+    call_result
+}
+
 /// Run one compose op against one target through its node's helper,
 /// streaming parsed `RunEvent`s to `tx` as output arrives, and returning the
 /// terminal `ComposeResult`.
 ///
 /// Emits `Output` and `Progress` events during the run; does NOT emit
 /// `Started`/`Completed` (the scheduler owns those).
+///
+/// A `rebuild` with build options is two helper calls on the one event
+/// stream: `compose.build`, then `compose.run`. A build that exits non-zero
+/// or fails to run ends the operation: the `up` is not sent, and the result
+/// has `stage: build`. Otherwise the result is the `up`'s, with `stage: up`.
+/// A call failure of such a two-step run is returned as an `Ok` result
+/// (with its `error` and the `stage`); of any other run, as `Err`.
+///
+/// The result keeps the last [`OUTPUT_TAIL_LINES`] lines of each of stdout
+/// and stderr (`dropped_lines` counts the rest); the event stream carries
+/// every line.
 ///
 /// # Exit-code contract
 ///
@@ -184,58 +305,49 @@ pub async fn run_compose_streaming(
     tx: mpsc::Sender<RunEvent>,
 ) -> Result<ComposeResult> {
     let params = run_params(target, cmd)?;
+    let build = build_params(target, cmd)?;
     let client = runner.priv_client(&target.ssh_host, &target.ssh_user);
     let start = Instant::now();
+    let key = target.key.as_str();
+    let mut tails = Tails::default();
 
-    // The helper call and the line drain run together: each line is parsed
-    // and sent to the caller as it completes, while the call still runs.
-    let (line_tx, mut line_rx) = mpsc::unbounded_channel::<StreamLine>();
-    let call_fut = async move {
-        let mut sink = LineSink::new(line_tx);
-        let r = client
-            .call_streaming::<ComposeRun>(&params, None, &mut sink)
-            .await;
-        // A last line without a line ending is still a line; dropping the
-        // sink then ends the drain.
-        sink.finish();
-        r
-    };
-
-    let key = target.key.clone();
-    let drain_fut = async {
-        let mut fold = OutcomeFold::default();
-        let mut stdout: Vec<String> = Vec::new();
-        let mut stderr: Vec<String> = Vec::new();
-        let mut tx_alive = true;
-        while let Some(StreamLine { line, is_stderr }) = line_rx.recv().await {
-            if let Some(ev) = parse_line(&key, &line, is_stderr) {
-                if let RunEvent::Progress {
-                    ref id,
-                    ref status,
-                    ref text,
-                    ..
-                } = ev
-                {
-                    fold.record(id, status, text);
-                }
-                // Only stop sending if the caller's receiver has gone away;
-                // keep draining so the remote op completes regardless.
-                if tx_alive && tx.send(ev).await.is_err() {
-                    tx_alive = false;
-                }
+    // The build step. The stage is reported only for a run that has one.
+    let two_step = build.is_some();
+    if let Some(bp) = &build {
+        let built = stream_op::<ComposeBuild>(&client, bp, key, &tx, None, &mut tails).await;
+        match built {
+            Err(e) => return Ok(call_failure(target, &e, Some(ComposeStage::Build))),
+            Ok(exit) if exit.exit_code != 0 => {
+                return Ok(finished(
+                    target,
+                    start,
+                    exit.exit_code,
+                    &tails,
+                    Some(ComposeStage::Build),
+                    Vec::new(),
+                    None,
+                ));
             }
-            if is_stderr {
-                stderr.push(line);
-            } else {
-                stdout.push(line);
-            }
+            Ok(_) => {}
         }
-        (fold, stdout, stderr)
-    };
+    }
 
-    let (call_result, (fold, stdout, stderr)) = tokio::join!(call_fut, drain_fut);
-    let exit = call_result?;
-    let duration_ms = start.elapsed().as_millis() as u64;
+    let stage = two_step.then_some(ComposeStage::Up);
+    let mut fold = OutcomeFold::default();
+    let exit = match stream_op::<ComposeRun>(
+        &client,
+        &params,
+        key,
+        &tx,
+        Some(&mut fold),
+        &mut tails,
+    )
+    .await
+    {
+        Ok(exit) => exit,
+        Err(e) if two_step => return Ok(call_failure(target, &e, stage)),
+        Err(e) => return Err(e),
+    };
     let mut containers = fold.finish();
     attach_state(runner, target, &mut containers).await;
     // A pull changes images, not containers: say which containers `up -d`
@@ -244,22 +356,44 @@ pub async fn run_compose_streaming(
         ComposeCmd::Pull => Some(image_status(runner, target).await),
         _ => None,
     };
+    Ok(finished(
+        target,
+        start,
+        exit.exit_code,
+        &tails,
+        stage,
+        containers,
+        image_status,
+    ))
+}
 
-    Ok(ComposeResult {
+/// The terminal result of a run whose last helper call returned `exit_code`.
+fn finished(
+    target: &ComposeTarget,
+    start: Instant,
+    exit_code: i32,
+    tails: &Tails,
+    stage: Option<ComposeStage>,
+    containers: Vec<ContainerOutcome>,
+    image_status: Option<ImageStatus>,
+) -> ComposeResult {
+    ComposeResult {
         key: target.key.clone(),
         node: target.node.clone(),
         project: target.project.clone(),
-        success: exit.exit_code == 0,
-        exit_code: exit.exit_code,
-        stdout: stdout.join("\n"),
-        stderr: stderr.join("\n"),
-        duration_ms,
+        success: exit_code == 0,
+        exit_code,
+        stdout: tails.stdout.text(),
+        stderr: tails.stderr.text(),
+        duration_ms: start.elapsed().as_millis() as u64,
         containers,
         image_status,
         lock_busy: false,
         lock_failed: false,
+        stage,
+        dropped_lines: tails.stdout.dropped + tails.stderr.dropped,
         error: None,
-    })
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -421,30 +555,189 @@ mod tests {
         );
     }
 
+    // -----------------------------------------------------------------------
+    // rebuild with build options: compose.build, then compose.run
+    // -----------------------------------------------------------------------
+
+    use crate::model::BuildOpts;
+
+    const BOTH: BuildOpts = BuildOpts {
+        no_cache: true,
+        pull: true,
+    };
+
+    /// A helper answering `compose.build` with `build_code` and
+    /// `compose.run` with `run_code`, each writing a line naming itself.
+    fn two_step_helper(build_code: i32, run_code: i32) -> FakeHelper {
+        let h = FakeHelper::new();
+        h.on_ctx::<ComposeBuild, _>(move |ctx, _p| {
+            ctx.write_output(STREAM_ERR, b"build output\n")?;
+            Ok(ExitResult {
+                exit_code: build_code,
+            })
+        });
+        h.on_ctx::<ComposeRun, _>(move |ctx, _p| {
+            ctx.write_output(STREAM_ERR, b"up output\n")?;
+            Ok(ExitResult {
+                exit_code: run_code,
+            })
+        });
+        h
+    }
+
     #[tokio::test]
-    async fn rebuild_build_options_travel_as_typed_fields_and_default_to_absent() {
-        use crate::model::BuildOpts;
-        let h = helper("", "", 0);
+    async fn rebuild_without_options_is_one_compose_run_and_no_stage() {
+        let h = two_step_helper(0, 0);
+        let (r, _) = run(&h, ComposeCmd::Rebuild(BuildOpts::default())).await;
+        let r = r.unwrap();
+        assert_eq!(h.methods(), [Method::ComposeRun]);
+        assert_eq!(r.stage, None);
+        assert_eq!(
+            h.calls_of(Method::ComposeRun)[0].params,
+            serde_json::json!({"project": "myapp", "verb": "rebuild"})
+        );
+    }
+
+    #[tokio::test]
+    async fn rebuild_with_options_builds_then_runs_on_one_event_stream() {
+        let h = two_step_helper(0, 0);
+        let t = make_target().with_services(vec!["web".into()]);
+        let (tx, rx) = mpsc::channel(64);
+        let r = run_compose_streaming(&h, &t, ComposeCmd::Rebuild(BOTH), tx)
+            .await
+            .unwrap();
+        assert_eq!(h.methods(), [Method::ComposeBuild, Method::ComposeRun]);
+        assert_eq!(
+            h.calls_of(Method::ComposeBuild)[0].params,
+            serde_json::json!({
+                "project": "myapp", "services": ["web"], "no_cache": true, "pull": true
+            })
+        );
+        // The run carries no options: its params are master's shape.
+        assert_eq!(
+            h.calls_of(Method::ComposeRun)[0].params,
+            serde_json::json!({"project": "myapp", "verb": "rebuild", "services": ["web"]})
+        );
+        assert!(r.success);
+        assert_eq!(r.stage, Some(ComposeStage::Up));
+        let lines: Vec<String> = drain(rx)
+            .await
+            .into_iter()
+            .filter_map(|e| match e {
+                RunEvent::Output { line, .. } => Some(line),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lines, ["build output", "up output"]);
+    }
+
+    #[tokio::test]
+    async fn only_the_set_option_is_sent_to_the_build() {
+        let h = two_step_helper(0, 0);
         let opts = BuildOpts {
-            no_cache: true,
+            no_cache: false,
             pull: true,
         };
         run(&h, ComposeCmd::Rebuild(opts)).await.0.unwrap();
         assert_eq!(
-            h.calls_of(Method::ComposeRun)[0].params,
-            serde_json::json!({"project": "myapp", "verb": "rebuild", "no_cache": true, "pull": true})
+            h.calls_of(Method::ComposeBuild)[0].params,
+            serde_json::json!({"project": "myapp", "pull": true})
         );
-        let p = run_params(
-            &make_target(),
-            ComposeCmd::Rebuild(BuildOpts {
-                no_cache: false,
-                pull: true,
-            }),
-        )
-        .unwrap();
-        assert!(!p.no_cache && p.pull);
-        let p = run_params(&make_target(), ComposeCmd::Up).unwrap();
-        assert!(!p.no_cache && !p.pull);
+        assert!(
+            build_params(&make_target(), ComposeCmd::Up)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            build_params(&make_target(), ComposeCmd::Rebuild(BuildOpts::default()))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_build_stops_before_the_up_and_reports_stage_build() {
+        let h = two_step_helper(3, 0);
+        let (r, _) = run(&h, ComposeCmd::Rebuild(BOTH)).await;
+        let r = r.unwrap();
+        assert_eq!(
+            h.methods(),
+            [Method::ComposeBuild],
+            "compose.run never sent"
+        );
+        assert!(!r.success);
+        assert_eq!(r.exit_code, 3);
+        assert_eq!(r.stage, Some(ComposeStage::Build));
+        assert_eq!(r.stderr, "build output");
+        assert!(r.containers.is_empty() && r.error.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_failed_up_after_a_good_build_reports_stage_up() {
+        let h = two_step_helper(0, 5);
+        let (r, _) = run(&h, ComposeCmd::Rebuild(BOTH)).await;
+        let r = r.unwrap();
+        assert_eq!(h.methods(), [Method::ComposeBuild, Method::ComposeRun]);
+        assert!(!r.success);
+        assert_eq!(r.exit_code, 5);
+        assert_eq!(r.stage, Some(ComposeStage::Up));
+        assert_eq!(r.stderr, "build output\nup output");
+    }
+
+    /// A helper that predates `compose.build` answers
+    /// `unsupported_operation`: the run ends at the build stage with the typed
+    /// error, and the `up` is not sent.
+    #[tokio::test]
+    async fn a_build_the_helper_cannot_run_is_a_build_stage_error() {
+        let h = FakeHelper::new();
+        h.on::<ComposeBuild, _>(|_| {
+            Err(HelperError::new(
+                ErrorKind::UnsupportedOperation,
+                "compose.build is not served",
+            ))
+        });
+        h.on::<ComposeRun, _>(|_| Ok(ExitResult { exit_code: 0 }));
+        let (r, _) = run(&h, ComposeCmd::Rebuild(BOTH)).await;
+        let r = r.unwrap();
+        assert_eq!(h.methods(), [Method::ComposeBuild]);
+        assert!(!r.success);
+        assert_eq!(r.stage, Some(ComposeStage::Build));
+        let e = r.error.expect("the call's error");
+        assert_eq!(e["error"], "unsupported_operation", "{e}");
+    }
+
+    #[tokio::test]
+    async fn the_result_keeps_the_last_lines_of_each_stream_and_counts_the_rest() {
+        let total = OUTPUT_TAIL_LINES + 500;
+        let h = FakeHelper::new();
+        h.on_ctx::<ComposeRun, _>(move |ctx, _p| {
+            let out: String = (0..total).map(|i| format!("o{i}\n")).collect();
+            ctx.write_output(STREAM_OUT, out.as_bytes())?;
+            ctx.write_output(STREAM_ERR, b"e0\ne1\n")?;
+            Ok(ExitResult { exit_code: 1 })
+        });
+        let (tx, rx) = mpsc::channel(total + 16);
+        let r = run_compose_streaming(&h, &make_target(), ComposeCmd::Up, tx)
+            .await
+            .unwrap();
+        let kept: Vec<&str> = r.stdout.lines().collect();
+        assert_eq!(kept.len(), OUTPUT_TAIL_LINES);
+        assert_eq!(kept[0], "o500");
+        assert_eq!(kept[OUTPUT_TAIL_LINES - 1], format!("o{}", total - 1));
+        assert_eq!(r.stderr, "e0\ne1");
+        assert_eq!(r.dropped_lines, 500);
+        // The event stream carries every line.
+        let events = drain(rx).await;
+        assert_eq!(events.len(), total + 2);
+    }
+
+    #[tokio::test]
+    async fn a_run_that_dropped_nothing_says_nothing() {
+        let (r, _) = run(&helper("a\n", "b\n", 0), ComposeCmd::Up).await;
+        let r = r.unwrap();
+        assert_eq!(r.dropped_lines, 0);
+        let v = serde_json::to_value(&r).unwrap();
+        assert!(v.get("dropped_lines").is_none() && v.get("stage").is_none());
     }
 
     // 1. Progress JSON parsed → RunEvent::Progress with correct fields

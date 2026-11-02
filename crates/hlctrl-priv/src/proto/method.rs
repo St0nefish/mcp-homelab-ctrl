@@ -110,6 +110,7 @@ methods! {
     ComposeLocate => "compose.locate",
     ComposeConfig => "compose.config",
     ComposeRun => "compose.run",
+    ComposeBuild => "compose.build",
     ComposePs => "compose.ps",
 }
 
@@ -187,7 +188,8 @@ impl Method {
             | Method::NfsdUnlockFilesystem
             | Method::DockerExec
             | Method::DockerImagePrune
-            | Method::ComposeRun => true,
+            | Method::ComposeRun
+            | Method::ComposeBuild => true,
         }
     }
 }
@@ -267,6 +269,7 @@ mod tests {
             Method::DockerExec,
             Method::DockerImagePrune,
             Method::ComposeRun,
+            Method::ComposeBuild,
         ] {
             assert!(m.is_mutating(), "{m} mutates");
         }

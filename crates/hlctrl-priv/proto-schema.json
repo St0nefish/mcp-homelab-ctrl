@@ -712,6 +712,47 @@
         "type": "object"
       }
     },
+    "compose.build": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "no_cache": {
+            "type": "boolean"
+          },
+          "project": {
+            "type": "string"
+          },
+          "pull": {
+            "type": "boolean"
+          },
+          "services": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "project"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "exit_code": {
+            "format": "int32",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "exit_code"
+        ],
+        "type": "object"
+      }
+    },
     "compose.config": {
       "params": {
         "additionalProperties": false,
@@ -1140,14 +1181,8 @@
       "params": {
         "additionalProperties": false,
         "properties": {
-          "no_cache": {
-            "type": "boolean"
-          },
           "project": {
             "type": "string"
-          },
-          "pull": {
-            "type": "boolean"
           },
           "services": {
             "items": {

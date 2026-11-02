@@ -45,6 +45,45 @@ pub struct ComposeResult {
     /// never compose output.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<Box<serde_json::Value>>,
+    /// Which step of a two-step run this result is about: `build` when the
+    /// run's separate `docker compose build` was the step that failed (the
+    /// `up` never ran), `up` when the build succeeded and the result is the
+    /// `up`'s. Absent for a run that has no separate build, which is every
+    /// run but a `rebuild` with build options.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<ComposeStage>,
+    /// How many lines of output were dropped from `stdout` and `stderr`
+    /// together: each keeps only its last [`OUTPUT_TAIL_LINES`] lines. Zero
+    /// when nothing was dropped.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub dropped_lines: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+/// How many lines of each of stdout and stderr a [`ComposeResult`] retains
+/// (the last ones; the live `RunEvent` stream carries every line).
+pub const OUTPUT_TAIL_LINES: usize = 2000;
+
+/// The step of a two-step compose run ([`ComposeResult::stage`]).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ComposeStage {
+    /// `docker compose build`.
+    Build,
+    /// The verb itself (`up -d --build` for a `rebuild`).
+    Up,
+}
+
+impl ComposeStage {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ComposeStage::Build => "build",
+            ComposeStage::Up => "up",
+        }
+    }
 }
 
 impl ComposeResult {
@@ -221,6 +260,8 @@ mod tests {
             image_status: None,
             lock_busy: false,
             lock_failed: false,
+            stage: None,
+            dropped_lines: 0,
             error: None,
         }
     }

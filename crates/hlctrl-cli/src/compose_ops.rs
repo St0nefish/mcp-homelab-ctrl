@@ -531,8 +531,14 @@ pub fn render_event(ev: &RunEvent) -> Option<String> {
                     result.key, result.duration_ms
                 ))
             } else {
+                // A rebuild with build options is two steps: say which one
+                // failed.
+                let stage = result
+                    .stage
+                    .map(|s| format!(" in the {} step", s.as_str()))
+                    .unwrap_or_default();
                 let mut line = format!(
-                    "[{}] FAILED (exit {}): {}",
+                    "[{}] FAILED{stage} (exit {}): {}",
                     result.key, result.exit_code, result.stderr
                 );
                 // A policy refusal's hints, one per line under the failure.
@@ -1297,6 +1303,8 @@ nodes:
                 image_status: None,
                 lock_busy: false,
                 lock_failed: false,
+                stage: None,
+                dropped_lines: 0,
                 error: None,
             },
         };
@@ -1304,6 +1312,61 @@ nodes:
         assert!(s.contains("charlie/myapp"));
         assert!(s.contains("OK") || s.contains("completed"));
         assert!(s.contains("1234"));
+    }
+
+    /// #176: the CLI's `rebuild --no-cache --pull` reaches the helper as a
+    /// `compose.build` and then the ordinary `compose.run` rebuild; a failed
+    /// build stops before the `up`, and the failure line names the step.
+    #[tokio::test]
+    async fn rebuild_with_options_builds_then_runs_and_a_failed_build_names_its_step() {
+        use hlctrl_compose::event::{ComposeResult, ComposeStage};
+        use hlctrl_priv::proto::docker_ops::{ComposeBuild, ComposeRun, ExitResult};
+        use hlctrl_priv::proto::method::Method;
+
+        let target = ComposeTarget::new(
+            "charlie",
+            "myapp",
+            "charlie.lan",
+            "deploy",
+            "/opt/myapp/docker-compose.yml",
+        );
+        let opts = BuildOpts {
+            no_cache: true,
+            pull: true,
+        };
+        let cmd = op_to_cmd(ComposeOp::Rebuild, None, opts).unwrap();
+
+        let h = FakeHelper::new();
+        h.on::<ComposeBuild, _>(|_| Ok(ExitResult { exit_code: 0 }));
+        h.on::<ComposeRun, _>(|_| Ok(ExitResult { exit_code: 0 }));
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        let r: ComposeResult =
+            hlctrl_compose::dispatch::run_compose_streaming(&h, &target, cmd, tx)
+                .await
+                .unwrap();
+        assert!(r.success);
+        assert_eq!(h.methods(), [Method::ComposeBuild, Method::ComposeRun]);
+        assert_eq!(
+            h.calls_of(Method::ComposeBuild)[0].params,
+            serde_json::json!({"project": "myapp", "no_cache": true, "pull": true})
+        );
+
+        let h = FakeHelper::new();
+        h.on::<ComposeBuild, _>(|_| Ok(ExitResult { exit_code: 2 }));
+        h.on::<ComposeRun, _>(|_| Ok(ExitResult { exit_code: 0 }));
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        let r = hlctrl_compose::dispatch::run_compose_streaming(&h, &target, cmd, tx)
+            .await
+            .unwrap();
+        assert!(!r.success);
+        assert_eq!(r.stage, Some(ComposeStage::Build));
+        assert_eq!(
+            h.methods(),
+            [Method::ComposeBuild],
+            "no up after a failed build"
+        );
+        let line = render_event(&RunEvent::Completed { result: r }).unwrap();
+        assert!(line.contains("FAILED in the build step (exit 2)"), "{line}");
     }
 
     #[test]
@@ -1323,6 +1386,8 @@ nodes:
                 image_status: None,
                 lock_busy: false,
                 lock_failed: false,
+                stage: None,
+                dropped_lines: 0,
                 error: None,
             },
         };
@@ -1362,6 +1427,8 @@ nodes:
                 image_status: None,
                 lock_busy: false,
                 lock_failed: false,
+                stage: None,
+                dropped_lines: 0,
                 error: Some(Box::new(hlctrl_core::error::envelope(&refusal))),
             },
         };

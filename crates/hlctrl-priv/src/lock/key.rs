@@ -197,7 +197,7 @@ impl KeySet {
     // -- Implied keys (§9.3) ------------------------------------------------
 
     /// `mode` on project `p`: a path mutation inside a project directory,
-    /// `compose.run` (EX), `compose.config` (SH).
+    /// `compose.run` and `compose.build` (EX), `compose.config` (SH).
     pub fn project(p: &LockName, mode: LockMode) -> Self {
         KeySet::new().with(LockTarget::project(p), mode)
     }

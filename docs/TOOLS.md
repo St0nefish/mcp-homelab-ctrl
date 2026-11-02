@@ -2177,7 +2177,8 @@ Prompt arguments are strings.
 ## Write tools — tier: write — phase: v2
 
 Compose mutation goes through three tools, all backed by `hlctrl-compose`'s
-scheduler (the engine powering `hlctrl compose`), which sends `compose.run` to
+scheduler (the engine powering `hlctrl compose`), which sends `compose.run`
+(and, for a `rebuild` with build options, `compose.build` before it) to
 the node's helper, and all fixed-shape: a bounded `operation` — no per-container verbs, no passthrough. The destructive
 verbs are split into their own tool, `homelab_compose_remove` (`down`, `rm`,
 `rmi`), so they alone carry the client-enforced
@@ -2207,10 +2208,13 @@ helper locates the project's compose files and runs `docker compose`).
     renders the project and applies the node's bind policy first (the build
     context included), and it brings the dependencies of the named services up
     with them. With `no_cache` and/or `pull` it first runs `docker compose
-    build [--no-cache] [--pull]` (the named services with their dependencies,
-    or the whole project) under the same lock and bind check, and stops at the
+    build [--no-cache] [--pull]` (the named services with
+    `--with-dependencies`, or the whole project; naming `services` needs
+    Docker Compose 2.24.0 or newer on the node) as the helper's `compose.build`
+    under the same lock and bind check, and stops at the
     build's exit status when that fails, before any container is touched;
-    the `up -d --build` then recreates containers from the fresh images. `up`
+    the `up -d --build` (a separate `compose.run`) then recreates containers
+    from the fresh images. `up`
     always runs `docker compose up -d` — there is no `pull` or `build` flag on it. `down` has its own tool, below, and `rm`/`rmi` have
     theirs (`homelab_compose_remove`); `hlctrl compose check` is
     `homelab_check`.
@@ -2242,9 +2246,16 @@ helper locates the project's compose files and runs `docker compose`).
   - `no_cache`, `pull` (bool, optional, default `false`, `rebuild` only) —
     build without the layer cache (`--no-cache`) and always attempt to pull
     newer base images (`--pull`) before the containers are recreated. They are
-    typed fields of `compose.run`; the helper turns each into a static argv
-    word. Given as `true` with any other operation they are `invalid_input`
-    before anything is resolved. The response echoes each that was set.
+    typed fields of the helper's `compose.build`, which turns each into a
+    static argv word; `compose.run` carries no such field, so a plain
+    `rebuild` is one `compose.run` exactly as without the options. A helper
+    that predates `compose.build` refuses the build step (`unsupported_operation`,
+    `stage: build`) and nothing runs; every other operation still works against
+    it. A grant covering `compose.rebuild` covers the build step too: `compose.build`
+    is a helper op, not an operation key. Given as `true` with any other
+    operation they are `invalid_input` before anything is resolved, naming the
+    option that was set. The response echoes each that was set, on success and on
+    every failure body.
   - `reason` (string, optional unless `require_reason` is set for the op —
     `up` requires one by default; `pull`, `rebuild` and `kill` do not) — when present
     and non-blank, auto-writes a changelog entry (below), whatever the
@@ -2411,6 +2422,23 @@ helper locates the project's compose files and runs `docker compose`).
   stable code — `stdout`/`stderr` from the compose command are deliberately
   **not** returned to the client (they may contain internal hostnames, paths,
   or registry URLs); the real detail is logged server-side at `warn` level.
+  The body echoes the request's `services`, `signal`, `no_cache` and `pull`
+  when given. For a `rebuild` with build options it also carries `stage`:
+  `build` when the separate build failed (the `up` was not sent and no
+  container was touched), `up` when the build succeeded and the `up` failed;
+  the success body carries `stage: up`. `stage` is absent for every run
+  without a separate build. The call-failure shapes above (the standard
+  envelope and `lock_acquire_failed`) carry `stage` and the echoed options
+  as well.
+- **Limits.** Every compose child the helper runs is killed after a time
+  limit and an output cap: `build` (`compose.build`) and `rebuild` (its
+  `compose.run`) after 2 hours, every other operation after 1 hour; any of them
+  after 64 MiB of output (stdout and stderr together). The call then fails with
+  the helper's `limit_exceeded` (`data.limit` `child_timeout_ms`,
+  `child_stdout` or `child_stderr`) and the project lock is released. The
+  server keeps the last 2000 lines of each of a run's stdout and stderr for
+  the result and its log entry (the response's `stdout` is that tail); the CLI
+  event stream carries every line.
 
 ### `homelab_compose_remove`
 
@@ -3518,6 +3546,11 @@ operation to those services, as `homelab_compose`'s `services`.
 required, and `--signal` refused for any other operation.
 `hlctrl compose rebuild <service> [--no-cache] [--pull]` is `homelab_compose`'s
 `rebuild` with `no_cache` and `pull`; both are refused for any other operation.
+With either, the helper's `compose.build` runs first on the same event stream;
+a failed build ends the run with `FAILED in the build step`, and the
+`--json` `Completed` event's result carries `stage` (`build` or `up`) and
+`dropped_lines` (lines beyond the last 2000 per stream that the result does
+not keep).
 `hlctrl compose <op> ... --reason R` writes one entry per project the
 operation succeeded on (tags `docker` and the operation, node of that project,
 summary `R`, as `homelab_compose` does), after the run and in every output
