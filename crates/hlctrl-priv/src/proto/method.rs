@@ -111,6 +111,10 @@ methods! {
     ComposeConfig => "compose.config",
     ComposeRun => "compose.run",
     ComposePs => "compose.ps",
+    // §11.11
+    SanoidGet => "sanoid.get",
+    SanoidSet => "sanoid.set",
+    SanoidRemove => "sanoid.remove",
 }
 
 impl Method {
@@ -159,6 +163,7 @@ impl Method {
             | Method::ComposeDiscover
             | Method::ComposeLocate
             | Method::ComposeConfig
+            | Method::SanoidGet
             | Method::ComposePs => false,
             Method::PolicySync
             | Method::HelperUpdate
@@ -187,6 +192,8 @@ impl Method {
             | Method::NfsdUnlockFilesystem
             | Method::DockerExec
             | Method::DockerImagePrune
+            | Method::SanoidSet
+            | Method::SanoidRemove
             | Method::ComposeRun => true,
         }
     }

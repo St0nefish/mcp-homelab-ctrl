@@ -17,6 +17,7 @@ pub mod path;
 pub mod policy;
 pub mod proc;
 pub mod project;
+pub mod sanoid;
 pub mod secret;
 pub mod update;
 pub mod zfs;
@@ -107,6 +108,7 @@ pub fn register_all(d: &mut Dispatcher, rt: &Arc<Runtime>) {
     docker::register(d, rt);
     compose::register(d, rt);
     update::register(d, rt);
+    sanoid::register(d, rt);
 }
 
 // ---------------------------------------------------------------------------

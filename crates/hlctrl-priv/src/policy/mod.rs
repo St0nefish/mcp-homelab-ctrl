@@ -133,6 +133,48 @@ pub enum PolicyError {
     /// `snapshots.pre_ttl` is not a [`SnapshotTtl`].
     #[error("snapshots.pre_ttl {value:?} {rule}")]
     PreTtl { value: String, rule: &'static str },
+    /// `sanoid.config` is not an absolute, normalized path to a file named
+    /// `sanoid.conf`.
+    #[error("sanoid.config {value:?} {rule}")]
+    Sanoid { value: String, rule: &'static str },
+}
+
+/// The file name sanoid reads inside its `--configdir`.
+pub const SANOID_CONF_NAME: &str = "sanoid.conf";
+
+/// The validated `sanoid` section (§11.11).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sanoid {
+    dir: NormPath,
+}
+
+impl Sanoid {
+    /// Validate the section.
+    ///
+    /// # Errors
+    ///
+    /// [`PolicyError::Sanoid`] naming the rule `config` broke.
+    pub fn from_section(s: &schema::SanoidSection) -> Result<Self, PolicyError> {
+        let refuse = |rule: &'static str| PolicyError::Sanoid {
+            value: s.config.clone(),
+            rule,
+        };
+        let path = normalized_abs(&s.config).map_err(refuse)?;
+        if path.file_name() != Some(SANOID_CONF_NAME) {
+            return Err(refuse("must name a file called sanoid.conf"));
+        }
+        let dir = path
+            .parent()
+            .filter(|d| d.depth() > 0)
+            .ok_or_else(|| refuse("must be inside a directory other than /"))?;
+        Ok(Self { dir })
+    }
+
+    /// The directory holding `sanoid.conf` and `sanoid.defaults.conf`: the
+    /// `--configdir` sanoid reads.
+    pub fn dir(&self) -> &NormPath {
+        &self.dir
+    }
 }
 
 /// The `dredge:ttl` stamped on a pre-op snapshot (one whose dataset sets or
@@ -467,6 +509,7 @@ pub struct Policy {
     bind: Bind,
     compose: Compose,
     update: Option<Update>,
+    sanoid: Option<Sanoid>,
     pre_snapshot_ttl: SnapshotTtl,
 }
 
@@ -532,6 +575,7 @@ impl Policy {
         let bind = validate_bind(&file.bind)?;
         let compose = validate_compose(&file.compose)?;
         let update = file.update.as_ref().map(Update::from_section).transpose()?;
+        let sanoid = file.sanoid.as_ref().map(Sanoid::from_section).transpose()?;
         let raw_ttl = file
             .snapshots
             .as_ref()
@@ -551,6 +595,7 @@ impl Policy {
             bind,
             compose,
             update,
+            sanoid,
             pre_snapshot_ttl,
         })
     }
@@ -566,6 +611,12 @@ impl Policy {
     /// `unavailable` without it.
     pub fn update(&self) -> Option<&Update> {
         self.update.as_ref()
+    }
+
+    /// The `sanoid` section, when the policy has one: every `sanoid.*` op is
+    /// refused without it.
+    pub fn sanoid(&self) -> Option<&Sanoid> {
+        self.sanoid.as_ref()
     }
 
     pub fn peer_uid(&self) -> u32 {
@@ -1608,6 +1659,50 @@ pub(crate) mod tests {
                 .contains_key("update")
         );
         assert!(Policy::from_file(file).unwrap().update().is_none());
+    }
+
+    #[test]
+    fn the_sanoid_section_is_optional_and_names_a_sanoid_conf() {
+        assert!(policy(base()).unwrap().sanoid().is_none());
+        let mut v = base();
+        v["sanoid"] = serde_json::json!({"config": "/etc/sanoid/sanoid.conf"});
+        let p = policy(v).unwrap();
+        assert_eq!(p.sanoid().unwrap().dir().to_string(), "/etc/sanoid");
+        for bad in [
+            "sanoid.conf",
+            "/etc/sanoid/other.conf",
+            "/etc/sanoid/",
+            "/etc/../sanoid/sanoid.conf",
+            "/etc//sanoid/sanoid.conf",
+            "/sanoid.conf",
+        ] {
+            let mut v = base();
+            v["sanoid"] = serde_json::json!({"config": bad});
+            assert!(
+                matches!(policy(v), Err(PolicyError::Sanoid { .. })),
+                "{bad} should be refused"
+            );
+        }
+        let mut v = base();
+        v["sanoid"] = serde_json::json!({"config": "/etc/sanoid/sanoid.conf", "extra": 1});
+        assert!(serde_json::from_value::<PolicyFile>(v).is_err());
+    }
+
+    #[test]
+    fn policy_get_never_carries_the_sanoid_section() {
+        let mut v = base();
+        v["sanoid"] = serde_json::json!({"config": "/etc/sanoid/sanoid.conf"});
+        let p = policy(v).unwrap();
+        let get = crate::proto::ops::PolicyGetResult {
+            digest: "sha256:00".into(),
+            peer_uid: p.peer_uid(),
+            exec_into_privileged: p.exec_into_privileged(),
+            roots: p.file().roots.clone(),
+            fs: p.file().fs.clone(),
+            bind: p.file().bind.clone(),
+            compose: p.file().compose.clone(),
+        };
+        assert!(get.to_file().sanoid.is_none());
     }
 
     #[test]

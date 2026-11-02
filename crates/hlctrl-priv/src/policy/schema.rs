@@ -54,6 +54,22 @@ pub struct PolicyFile {
     /// Absent, the built-in defaults. Not part of `meta.policy_get`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshots: Option<SnapshotsSection>,
+    /// `sanoid.*` (§11.11): the node's opt-in to the sanoid configuration
+    /// ops, and where its `sanoid.conf` lives. Absent, every `sanoid.*` op is
+    /// refused. Not part of `meta.policy_get`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sanoid: Option<SanoidSection>,
+}
+
+/// `sanoid`: the opt-in of the `sanoid.*` ops.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct SanoidSection {
+    /// Absolute, normalized path of the node's `sanoid.conf`: a regular file
+    /// named exactly `sanoid.conf` (sanoid reads `<configdir>/sanoid.conf`),
+    /// in a directory that also holds `sanoid.defaults.conf`.
+    pub config: String,
 }
 
 /// `snapshots`: the pre-op snapshot stamp.

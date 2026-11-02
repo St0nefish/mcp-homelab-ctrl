@@ -52,6 +52,10 @@ pub enum Program {
     /// `systemctl`, for `helper.update` and `helper.update_status` on NixOS:
     /// `nixos-upgrade.service` only. No `meta.hello` feature.
     Systemctl,
+    /// `sanoid` (a Perl script), for `sanoid.set` and `sanoid.remove` (§11.11):
+    /// only to check a candidate configuration, with `--readonly` and a private
+    /// `--configdir`, `--cache-dir` and `--run-dir`. No `meta.hello` feature.
+    Sanoid,
     /// A downloaded helper release staged next to the installed binary, run
     /// by `helper.update` (`--version`, `check-policy`) after its signature
     /// verified and before it is installed. It has no candidates, so
@@ -62,7 +66,7 @@ pub enum Program {
 }
 
 impl Program {
-    pub const ALL: [Program; 8] = [
+    pub const ALL: [Program; 9] = [
         Program::Zfs,
         Program::Zpool,
         Program::Btrfs,
@@ -70,6 +74,7 @@ impl Program {
         Program::Git,
         Program::Curl,
         Program::Systemctl,
+        Program::Sanoid,
         Program::StagedHelper,
     ];
 
@@ -83,6 +88,7 @@ impl Program {
             Program::Git => "git",
             Program::Curl => "curl",
             Program::Systemctl => "systemctl",
+            Program::Sanoid => "sanoid",
             Program::StagedHelper => "hlctrl-priv (staged)",
         }
     }
@@ -98,6 +104,7 @@ impl Program {
             Program::Git => "git",
             Program::Curl => "curl",
             Program::Systemctl => "systemctl",
+            Program::Sanoid => "sanoid",
             Program::StagedHelper => "update",
         }
     }
@@ -121,6 +128,12 @@ impl Program {
             (Program::Curl, Platform::Nixos) => &["/run/current-system/sw/bin/curl"],
             (Program::Systemctl, Platform::Debian) => &["/usr/bin/systemctl", "/bin/systemctl"],
             (Program::Systemctl, Platform::Nixos) => &["/run/current-system/sw/bin/systemctl"],
+            (Program::Sanoid, Platform::Debian) => &[
+                "/usr/sbin/sanoid",
+                "/usr/bin/sanoid",
+                "/usr/local/sbin/sanoid",
+            ],
+            (Program::Sanoid, Platform::Nixos) => &["/run/current-system/sw/bin/sanoid"],
             (Program::StagedHelper, _) => &[],
         }
     }
@@ -134,7 +147,8 @@ impl Program {
             Program::Git => 4,
             Program::Curl => 5,
             Program::Systemctl => 6,
-            Program::StagedHelper => 7,
+            Program::Sanoid => 7,
+            Program::StagedHelper => 8,
         }
     }
 }

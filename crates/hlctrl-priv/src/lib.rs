@@ -40,6 +40,8 @@ pub mod exec;
 pub mod fsops;
 #[cfg(feature = "server")]
 pub mod ops;
+#[cfg(feature = "server")]
+pub mod sanoid;
 
 #[cfg(feature = "server")]
 pub mod lock;
