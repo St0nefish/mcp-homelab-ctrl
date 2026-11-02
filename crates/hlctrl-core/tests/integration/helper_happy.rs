@@ -741,7 +741,7 @@ async fn helper_sanoid_get_set_remove_and_refusal() {
     let effective = first.effective.expect("effective for the dataset");
     assert!(
         effective.notes.iter().all(|n| !n.contains("was not used")),
-        "sanoid.defaults.conf failed the helper's ownership/mode check: {:?}",
+        "sanoid.defaults.conf is missing or failed the helper's ownership/mode check: {:?}",
         effective.notes
     );
 

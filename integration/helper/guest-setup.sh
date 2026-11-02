@@ -334,9 +334,11 @@ if ! command -v sanoid >/dev/null 2>&1; then
 fi
 # The policy's sanoid.config. The package may ship no sanoid.conf: then a minimal one
 # (a template and a recursive section for the suite's files dataset) is made. An existing
-# one is left alone. sanoid.defaults.conf and the directory's ownership and modes are NEVER
-# adjusted here: the helper refuses an untrusted defaults file, and the sanoid case then
-# fails loudly instead of the setup hiding it (docs: integration/README.md).
+# one is left alone. When the package did not place its defaults file in /etc/sanoid, the
+# package's copy is installed there, as managed nodes have it. An existing file's ownership
+# and mode are never changed, and the directory's are never adjusted here: the helper refuses
+# an untrusted defaults file, and the sanoid case then fails loudly instead of the setup
+# hiding it (docs: integration/README.md).
 step "sanoid.conf"
 install -d -o root -g root -m 0755 /etc/sanoid
 if [[ ! -e /etc/sanoid/sanoid.conf ]]; then
@@ -356,6 +358,10 @@ if [[ ! -e /etc/sanoid/sanoid.conf ]]; then
 EOF
   chown root:root /etc/sanoid/sanoid.conf
   chmod 0644 /etc/sanoid/sanoid.conf
+fi
+if [[ ! -e /etc/sanoid/sanoid.defaults.conf && -e /usr/share/sanoid/sanoid.defaults.conf ]]; then
+  echo "placing the package's sanoid.defaults.conf in /etc/sanoid"
+  install -o root -g root -m 0644 /usr/share/sanoid/sanoid.defaults.conf /etc/sanoid/sanoid.defaults.conf
 fi
 
 # ---------------------------------------------------------------------------
