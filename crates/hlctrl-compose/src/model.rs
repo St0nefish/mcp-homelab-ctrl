@@ -2,6 +2,7 @@
 
 use hlctrl_core::error::HlError;
 use hlctrl_priv::proto::docker_ops::{ComposeVerb, Signal};
+use hlctrl_priv::proto::ops::HolderTool;
 
 /// A `docker compose` subcommand the engine knows how to run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -160,6 +161,10 @@ pub struct ComposeTarget {
     /// service. The helper resolves each against the project's own compose
     /// config and refuses a name it does not have.
     pub services: Vec<String>,
+    /// The surface the op runs for: recorded as the holder (`lock.status`) of
+    /// the project lock a two-step run holds across its steps. The CLI unless
+    /// set otherwise.
+    pub holder_tool: HolderTool,
 }
 
 impl ComposeTarget {
@@ -181,7 +186,15 @@ impl ComposeTarget {
             ssh_user: ssh_user.into(),
             compose_path: compose_path.into(),
             services: Vec::new(),
+            holder_tool: HolderTool::Cli,
         }
+    }
+
+    /// Name the surface the op runs for (the lock holder of a two-step run).
+    #[must_use]
+    pub fn with_holder_tool(mut self, tool: HolderTool) -> Self {
+        self.holder_tool = tool;
+        self
     }
 
     /// Limit the op to `services` of the project (empty is every service).

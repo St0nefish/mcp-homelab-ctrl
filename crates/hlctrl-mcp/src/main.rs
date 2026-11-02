@@ -1862,13 +1862,16 @@ fn build_check_targets(
         let node_entry = inv.get(&m.node).ok_or_else(|| HlError::UnknownNode {
             node: m.node.clone(),
         })?;
-        targets.push(SchedulerTarget::new(
-            &m.node,
-            &m.project,
-            &node_entry.ssh_host,
-            deploy_user,
-            &m.compose_path,
-        ));
+        targets.push(
+            SchedulerTarget::new(
+                &m.node,
+                &m.project,
+                &node_entry.ssh_host,
+                deploy_user,
+                &m.compose_path,
+            )
+            .with_holder_tool(hlctrl_priv::proto::ops::HolderTool::Mcp),
+        );
     }
 
     Ok(targets)
@@ -4666,7 +4669,7 @@ fn build_compose_success(
     result: &hlctrl_compose::event::ComposeResult,
     changelog: Value,
 ) -> Value {
-    with_image_status(
+    let mut body = with_image_status(
         json!({
             "ok": true,
             "operation": op_str,
@@ -4679,7 +4682,14 @@ fn build_compose_success(
             "changelog": changelog,
         }),
         result,
-    )
+    );
+    // `stdout` is the last lines only; say when older ones were dropped.
+    if result.dropped_lines > 0
+        && let Some(obj) = body.as_object_mut()
+    {
+        obj.insert("dropped_lines".into(), json!(result.dropped_lines));
+    }
+    body
 }
 
 /// Put the request's options (and, for a rebuild with a separate build, the
@@ -7804,6 +7814,31 @@ mod tests {
         assert_eq!(v["containers"], json!([]));
     }
 
+    /// The success body says when `stdout` is only the last lines of the
+    /// output (`dropped_lines`, as the CLI's `--json` result does) and omits
+    /// the key when nothing was dropped.
+    #[test]
+    fn compose_success_says_how_many_output_lines_were_dropped() {
+        use hlctrl_compose::event::ComposeResult;
+        let mut result: ComposeResult = serde_json::from_value(json!({
+            "key": "alpha/monitoring",
+            "node": "alpha",
+            "project": "monitoring",
+            "success": true,
+            "exit_code": 0,
+            "stdout": "tail",
+            "stderr": "",
+            "duration_ms": 1,
+        }))
+        .expect("a ComposeResult");
+        let v = build_compose_success("up", "monitoring", "alpha", &result, json!({}));
+        assert!(v.get("dropped_lines").is_none());
+        result.dropped_lines = 1234;
+        let v = build_compose_success("up", "monitoring", "alpha", &result, json!({}));
+        assert_eq!(v["dropped_lines"], 1234);
+        assert_eq!(v["stdout"], "tail");
+    }
+
     /// A pull's result says which containers `up -d` would put on a new image;
     /// every other verb has no `image_status` key at all.
     #[test]
@@ -8243,6 +8278,18 @@ mod tests {
             &format!("nodes:\n{}", zfs_node_yaml("nodeA", "nodea-host")),
         );
         let h = compose_helper(vec![compose_row("myapp", "web")]);
+        // A rebuild with build options locates the project to lock it.
+        h.on::<hlctrl_priv::proto::docker_ops::ComposeLocate, _>(|_| {
+            use hlctrl_priv::proto::types::{PathRef, RelPath, RootName};
+            Ok(hlctrl_priv::proto::docker_ops::LocateResult {
+                dir: PathRef {
+                    root: RootName::parse("apps").unwrap(),
+                    rel: RelPath::parse("myapp").unwrap(),
+                },
+                files: vec![RelPath::parse("compose.yaml").unwrap()],
+                from: hlctrl_priv::proto::docker_ops::ProjectSource::Probe,
+            })
+        });
         let server = test_server(dir.path(), Arc::new(h.clone()));
         (dir, server, h)
     }

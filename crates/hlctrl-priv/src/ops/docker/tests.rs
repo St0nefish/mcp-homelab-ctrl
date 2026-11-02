@@ -1995,17 +1995,17 @@ fn compose_children_are_bounded_by_verb() {
         BUILD_TIMEOUT, STREAM_OUTPUT_MAX, VERB_TIMEOUT, stream_options, verb_timeout,
     };
     use crate::proto::docker_ops::ComposeVerb;
-    assert_eq!(verb_timeout(ComposeVerb::Rebuild), BUILD_TIMEOUT);
+    for v in [ComposeVerb::Up, ComposeVerb::Pull, ComposeVerb::Rebuild] {
+        assert_eq!(verb_timeout(v), BUILD_TIMEOUT, "{v:?}");
+    }
     assert_eq!(BUILD_TIMEOUT, std::time::Duration::from_secs(7200));
     for v in [
-        ComposeVerb::Up,
         ComposeVerb::Start,
         ComposeVerb::Stop,
         ComposeVerb::Restart,
         ComposeVerb::Down,
         ComposeVerb::Rm,
         ComposeVerb::Rmi,
-        ComposeVerb::Pull,
     ] {
         assert_eq!(verb_timeout(v), VERB_TIMEOUT, "{v:?}");
     }

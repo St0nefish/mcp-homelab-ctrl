@@ -210,7 +210,12 @@ grant as sharing the host's.
   (`docker compose build --with-dependencies`), which needs Docker Compose 2.24.0 or newer
   on the node. A failed build stops the run before any container is touched; the result's
   `stage` says whether the `build` or the `up` failed.
-- A compose run is killed after one hour (two for `rebuild`) or 64 MiB of output.
+- A compose run is killed after two hours for `up`, `pull` and `rebuild` (one hour for
+  the other operations) or 64 MiB of output. The result keeps the last 2000 lines of
+  output; `dropped_lines` counts the older ones left out.
+- A `rebuild` with `no_cache` or `pull` holds the project lock across its build and its
+  `up`. On a node whose helper predates the build step the error carries a hint to update
+  the helper (`homelab_helper_update`).
 - `kill` sends `signal` (`KILL`, the default, or `TERM`, `HUP`, `INT`, `USR1`, `USR2`,
   `STOP`, `CONT`) to the named `services`, which it requires. It removes nothing: a
   killed container stays for `start` or `up`. Each container's state afterwards is in

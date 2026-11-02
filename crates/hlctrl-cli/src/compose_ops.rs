@@ -1320,8 +1320,22 @@ nodes:
     #[tokio::test]
     async fn rebuild_with_options_builds_then_runs_and_a_failed_build_names_its_step() {
         use hlctrl_compose::event::{ComposeResult, ComposeStage};
-        use hlctrl_priv::proto::docker_ops::{ComposeBuild, ComposeRun, ExitResult};
+        use hlctrl_priv::proto::docker_ops::{
+            ComposeBuild, ComposeLocate, ComposeRun, ExitResult, LocateResult, ProjectSource,
+        };
         use hlctrl_priv::proto::method::Method;
+        let locate = |h: &FakeHelper| {
+            h.on::<ComposeLocate, _>(|_| {
+                Ok(LocateResult {
+                    dir: PathRef {
+                        root: RootName::parse("apps").unwrap(),
+                        rel: RelPath::parse("myapp").unwrap(),
+                    },
+                    files: vec![RelPath::parse("compose.yaml").unwrap()],
+                    from: ProjectSource::Probe,
+                })
+            });
+        };
 
         let target = ComposeTarget::new(
             "charlie",
@@ -1337,6 +1351,7 @@ nodes:
         let cmd = op_to_cmd(ComposeOp::Rebuild, None, opts).unwrap();
 
         let h = FakeHelper::new();
+        locate(&h);
         h.on::<ComposeBuild, _>(|_| Ok(ExitResult { exit_code: 0 }));
         h.on::<ComposeRun, _>(|_| Ok(ExitResult { exit_code: 0 }));
         let (tx, _rx) = tokio::sync::mpsc::channel(64);
@@ -1345,13 +1360,21 @@ nodes:
                 .await
                 .unwrap();
         assert!(r.success);
-        assert_eq!(h.methods(), [Method::ComposeBuild, Method::ComposeRun]);
+        assert_eq!(
+            h.methods(),
+            [
+                Method::ComposeLocate,
+                Method::ComposeBuild,
+                Method::ComposeRun
+            ]
+        );
         assert_eq!(
             h.calls_of(Method::ComposeBuild)[0].params,
             serde_json::json!({"project": "myapp", "no_cache": true, "pull": true})
         );
 
         let h = FakeHelper::new();
+        locate(&h);
         h.on::<ComposeBuild, _>(|_| Ok(ExitResult { exit_code: 2 }));
         h.on::<ComposeRun, _>(|_| Ok(ExitResult { exit_code: 0 }));
         let (tx, _rx) = tokio::sync::mpsc::channel(64);
@@ -1362,7 +1385,7 @@ nodes:
         assert_eq!(r.stage, Some(ComposeStage::Build));
         assert_eq!(
             h.methods(),
-            [Method::ComposeBuild],
+            [Method::ComposeLocate, Method::ComposeBuild],
             "no up after a failed build"
         );
         let line = render_event(&RunEvent::Completed { result: r }).unwrap();

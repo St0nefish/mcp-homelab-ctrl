@@ -15,12 +15,16 @@ use std::time::Instant;
 use tokio::sync::mpsc;
 
 use hlctrl_core::error::{HlError, Result};
-use hlctrl_core::priv_client::PrivClient;
+use hlctrl_core::files::apply::write_holder;
+use hlctrl_core::priv_client::{PrivClient, PrivSession, StreamSink};
 use hlctrl_core::ssh::SshRunner;
 use hlctrl_core::stream_lines::{LineSink, StreamLine};
 use hlctrl_priv::proto::Op;
-use hlctrl_priv::proto::docker_ops::{BuildParams, ComposeBuild, ComposeRun, RunParams};
-use hlctrl_priv::proto::types::{ProjectName, ServiceName};
+use hlctrl_priv::proto::docker_ops::{
+    BuildParams, ComposeBuild, ComposeLocate, ComposeRun, ProjectParams, RunParams,
+};
+use hlctrl_priv::proto::ops::{LockKey, LockKind, LockMode};
+use hlctrl_priv::proto::types::{LockName, ProjectName, ServiceName};
 
 use crate::event::{
     ComposeResult, ComposeStage, ContainerOutcome, ImageStatus, OUTPUT_TAIL_LINES, RunEvent,
@@ -217,11 +221,32 @@ struct Tails {
     stderr: Tail,
 }
 
+/// Where a streaming helper call is made: on the node's pooled client (the
+/// helper takes and drops the project lock inside the op), or inside a
+/// session that already holds it.
+enum Conn<'a> {
+    Client(&'a PrivClient),
+    Session(&'a mut PrivSession),
+}
+
+impl Conn<'_> {
+    async fn call_streaming<O: Op>(
+        &mut self,
+        params: &O::Params,
+        sink: &mut dyn StreamSink,
+    ) -> Result<O::Result> {
+        match self {
+            Conn::Client(c) => c.call_streaming::<O>(params, None, sink).await,
+            Conn::Session(s) => s.call_streaming::<O>(params, None, sink).await,
+        }
+    }
+}
+
 /// One streaming helper call: each output line is parsed and sent to `tx` as
 /// it completes while the call still runs, folded into `fold` when given (a
 /// build's progress is not a container's), and kept in `tails`.
 async fn stream_op<O: Op>(
-    client: &PrivClient,
+    conn: &mut Conn<'_>,
     params: &O::Params,
     key: &str,
     tx: &mpsc::Sender<RunEvent>,
@@ -231,7 +256,7 @@ async fn stream_op<O: Op>(
     let (line_tx, mut line_rx) = mpsc::unbounded_channel::<StreamLine>();
     let call_fut = async move {
         let mut sink = LineSink::new(line_tx);
-        let r = client.call_streaming::<O>(params, None, &mut sink).await;
+        let r = conn.call_streaming::<O>(params, &mut sink).await;
         // A last line without a line ending is still a line; dropping the
         // sink then ends the drain.
         sink.finish();
@@ -275,24 +300,25 @@ async fn stream_op<O: Op>(
 /// `Started`/`Completed` (the scheduler owns those).
 ///
 /// A `rebuild` with build options is two helper calls on the one event
-/// stream: `compose.build`, then `compose.run`. A build that exits non-zero
-/// or fails to run ends the operation: the `up` is not sent, and the result
-/// has `stage: build`. Otherwise the result is the `up`'s, with `stage: up`.
-/// A call failure of such a two-step run is returned as an `Ok` result
-/// (with its `error` and the `stage`); of any other run, as `Err`.
+/// stream: `compose.build`, then `compose.run`. Both are made inside one
+/// `lock.session` holding the project's EX lock ([`BUILD_LOCK_WAIT_MS`], the
+/// wait an op's own lock takes), so no file edit or other compose op lands
+/// between the build and the `up`. A build that exits non-zero or fails to
+/// run ends the operation: the `up` is not sent, and the result has
+/// `stage: build`. Otherwise the result is the `up`'s, with `stage: up`. Any
+/// other run is one `compose.run` call, which takes and drops the lock itself.
 ///
 /// The result keeps the last [`OUTPUT_TAIL_LINES`] lines of each of stdout
 /// and stderr (`dropped_lines` counts the rest); the event stream carries
 /// every line.
 ///
-/// # Exit-code contract
+/// # Result contract
 ///
-/// | `compose.run` outcome              | Return value                          |
+/// | Outcome                            | Return value                          |
 /// |------------------------------------|---------------------------------------|
 /// | `{exit_code: 0}`                   | `Ok(ComposeResult{success:true, ..})` |
 /// | `{exit_code: n}`, `n != 0`         | `Ok(ComposeResult{success:false, exit_code:n, ..})` |
-/// | the project lock is held           | `Err(HlError::Locked{..})`            |
-/// | node unreachable, helper refusal   | `Err(..)`, the error as it is         |
+/// | a helper call failed (the project lock held, node unreachable, a refusal) | `Ok(ComposeResult{success:false, ..})` with `error` (the typed envelope), `lock_busy` / `lock_failed` and, for a two-step run, the `stage`; `stdout` and `dropped_lines` keep what was streamed |
 /// | project outside the name grammar   | `Err(HlError::InvalidInput)`, nothing sent |
 ///
 /// A non-zero compose exit is NOT propagated as an error — the operation ran;
@@ -311,12 +337,22 @@ pub async fn run_compose_streaming(
     let key = target.key.as_str();
     let mut tails = Tails::default();
 
-    // The build step. The stage is reported only for a run that has one.
+    // The build step, inside the session that holds the project lock for the
+    // `up` as well. The stage is reported only for a run that has one.
     let two_step = build.is_some();
+    let mut session = None;
     if let Some(bp) = &build {
-        let built = stream_op::<ComposeBuild>(&client, bp, key, &tx, None, &mut tails).await;
+        let mut s = match open_build_session(&client, target, &params.project).await {
+            Ok(s) => s,
+            Err(e) => {
+                return Ok(failed(target, start, &e, Some(ComposeStage::Build), &tails));
+            }
+        };
+        let built =
+            stream_op::<ComposeBuild>(&mut Conn::Session(&mut s), bp, key, &tx, None, &mut tails)
+                .await;
         match built {
-            Err(e) => return Ok(call_failure(target, &e, Some(ComposeStage::Build))),
+            Err(e) => return Ok(failed(target, start, &e, Some(ComposeStage::Build), &tails)),
             Ok(exit) if exit.exit_code != 0 => {
                 return Ok(finished(
                     target,
@@ -330,23 +366,22 @@ pub async fn run_compose_streaming(
             }
             Ok(_) => {}
         }
+        session = Some(s);
     }
 
     let stage = two_step.then_some(ComposeStage::Up);
     let mut fold = OutcomeFold::default();
-    let exit = match stream_op::<ComposeRun>(
-        &client,
-        &params,
-        key,
-        &tx,
-        Some(&mut fold),
-        &mut tails,
-    )
-    .await
-    {
+    let mut conn = match session.as_mut() {
+        Some(s) => Conn::Session(s),
+        None => Conn::Client(&client),
+    };
+    let ran =
+        stream_op::<ComposeRun>(&mut conn, &params, key, &tx, Some(&mut fold), &mut tails).await;
+    // The lock is released with the `up`, before the state reads below.
+    drop(session);
+    let exit = match ran {
         Ok(exit) => exit,
-        Err(e) if two_step => return Ok(call_failure(target, &e, stage)),
-        Err(e) => return Err(e),
+        Err(e) => return Ok(failed(target, start, &e, stage, &tails)),
     };
     let mut containers = fold.finish();
     attach_state(runner, target, &mut containers).await;
@@ -365,6 +400,63 @@ pub async fn run_compose_streaming(
         containers,
         image_status,
     ))
+}
+
+/// How long the session of a two-step run waits for the project lock: 30
+/// seconds, the protocol's maximum `wait_ms` and the wait the helper gives an
+/// op's own lock (`lock::OP_WAIT`, which is that maximum), so a busy project
+/// fails as `locked` after the same time whether the run is one step or two.
+pub const BUILD_LOCK_WAIT_MS: u32 = 30_000;
+
+/// Open the session a two-step run makes both its calls in: EX on the
+/// project's lock, which the helper reuses for each op's own lock instead of
+/// taking it again. The key is the project's top-level directory, as the
+/// helper locates it (`compose.locate`), never the caller's string. A busy
+/// project is `HlError::Locked`.
+async fn open_build_session(
+    client: &PrivClient,
+    target: &ComposeTarget,
+    project: &ProjectName,
+) -> Result<PrivSession> {
+    let located = client
+        .call::<ComposeLocate>(&ProjectParams {
+            project: project.clone(),
+        })
+        .await?;
+    let name = LockName::parse(located.dir.rel.first()).map_err(|e| HlError::InvalidInput {
+        message: format!("project '{}': lock name: {e}", target.project),
+    })?;
+    let holder = write_holder(target.holder_tool, "compose.rebuild", None);
+    client
+        .session(
+            vec![LockKey {
+                kind: LockKind::Project,
+                name: name.as_str().to_ascii_lowercase(),
+                mode: LockMode::Ex,
+            }],
+            BUILD_LOCK_WAIT_MS,
+            holder,
+        )
+        .await
+}
+
+/// The result of a run whose helper call failed: the typed error in
+/// `error`, and what was streamed before it kept in `stdout` and
+/// `dropped_lines` (`stderr` stays hlctrl's own diagnostic, never compose
+/// output).
+fn failed(
+    target: &ComposeTarget,
+    start: Instant,
+    e: &HlError,
+    stage: Option<ComposeStage>,
+    tails: &Tails,
+) -> ComposeResult {
+    ComposeResult {
+        stdout: tails.stdout.text(),
+        duration_ms: start.elapsed().as_millis() as u64,
+        dropped_lines: tails.stdout.dropped + tails.stderr.dropped,
+        ..call_failure(target, e, stage)
+    }
 }
 
 /// The terminal result of a run whose last helper call returned `exit_code`.
@@ -406,10 +498,11 @@ mod tests {
     use crate::event::{Completion, ContainerAction};
     use hlctrl_core::priv_client::testing::FakeHelper;
     use hlctrl_core::test_nodes::Nodes;
-    use hlctrl_priv::proto::docker_ops::{ComposeVerb, ExitResult};
+    use hlctrl_priv::proto::docker_ops::{ComposeVerb, ExitResult, LocateResult, ProjectSource};
     use hlctrl_priv::proto::error::{ErrorKind, HelperError};
     use hlctrl_priv::proto::method::Method;
     use hlctrl_priv::proto::stream::{STREAM_ERR, STREAM_OUT};
+    use hlctrl_priv::proto::types::{PathRef, RelPath, RootName};
 
     /// Build a test target with predictable fields.
     fn make_target() -> ComposeTarget {
@@ -570,6 +663,16 @@ mod tests {
     /// `compose.run` with `run_code`, each writing a line naming itself.
     fn two_step_helper(build_code: i32, run_code: i32) -> FakeHelper {
         let h = FakeHelper::new();
+        h.on::<ComposeLocate, _>(|_| {
+            Ok(LocateResult {
+                dir: PathRef {
+                    root: RootName::parse("apps").unwrap(),
+                    rel: RelPath::parse("myapp").unwrap(),
+                },
+                files: vec![RelPath::parse("compose.yaml").unwrap()],
+                from: ProjectSource::Probe,
+            })
+        });
         h.on_ctx::<ComposeBuild, _>(move |ctx, _p| {
             ctx.write_output(STREAM_ERR, b"build output\n")?;
             Ok(ExitResult {
@@ -606,7 +709,14 @@ mod tests {
         let r = run_compose_streaming(&h, &t, ComposeCmd::Rebuild(BOTH), tx)
             .await
             .unwrap();
-        assert_eq!(h.methods(), [Method::ComposeBuild, Method::ComposeRun]);
+        assert_eq!(
+            h.methods(),
+            [
+                Method::ComposeLocate,
+                Method::ComposeBuild,
+                Method::ComposeRun
+            ]
+        );
         assert_eq!(
             h.calls_of(Method::ComposeBuild)[0].params,
             serde_json::json!({
@@ -662,7 +772,7 @@ mod tests {
         let r = r.unwrap();
         assert_eq!(
             h.methods(),
-            [Method::ComposeBuild],
+            [Method::ComposeLocate, Method::ComposeBuild],
             "compose.run never sent"
         );
         assert!(!r.success);
@@ -677,7 +787,14 @@ mod tests {
         let h = two_step_helper(0, 5);
         let (r, _) = run(&h, ComposeCmd::Rebuild(BOTH)).await;
         let r = r.unwrap();
-        assert_eq!(h.methods(), [Method::ComposeBuild, Method::ComposeRun]);
+        assert_eq!(
+            h.methods(),
+            [
+                Method::ComposeLocate,
+                Method::ComposeBuild,
+                Method::ComposeRun
+            ]
+        );
         assert!(!r.success);
         assert_eq!(r.exit_code, 5);
         assert_eq!(r.stage, Some(ComposeStage::Up));
@@ -689,21 +806,29 @@ mod tests {
     /// error, and the `up` is not sent.
     #[tokio::test]
     async fn a_build_the_helper_cannot_run_is_a_build_stage_error() {
-        let h = FakeHelper::new();
+        let h = two_step_helper(0, 0);
         h.on::<ComposeBuild, _>(|_| {
             Err(HelperError::new(
                 ErrorKind::UnsupportedOperation,
                 "compose.build is not served",
             ))
         });
-        h.on::<ComposeRun, _>(|_| Ok(ExitResult { exit_code: 0 }));
         let (r, _) = run(&h, ComposeCmd::Rebuild(BOTH)).await;
         let r = r.unwrap();
-        assert_eq!(h.methods(), [Method::ComposeBuild]);
+        assert_eq!(h.methods(), [Method::ComposeLocate, Method::ComposeBuild]);
         assert!(!r.success);
         assert_eq!(r.stage, Some(ComposeStage::Build));
         let e = r.error.expect("the call's error");
         assert_eq!(e["error"], "unsupported_operation", "{e}");
+        // The envelope tells the caller to update the node's helper.
+        assert_eq!(e["hints"][0]["rule"], "compose.build", "{e}");
+        assert!(
+            e["hints"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("homelab_helper_update"),
+            "{e}"
+        );
     }
 
     #[tokio::test]
@@ -868,16 +993,18 @@ mod tests {
         assert_eq!(r.exit_code, 2);
     }
 
-    // 6. Unreachable node → Err(Unreachable)
+    // 6. Unreachable node → a failed result carrying the typed `unreachable` error
     #[tokio::test]
-    async fn test_unreachable_node_returns_err() {
+    async fn test_unreachable_node_is_a_failed_result_with_the_typed_error() {
         let nodes = Nodes::new().down("charlie.lan", "Connection refused", "refused");
         let (tx, _rx) = mpsc::channel(64);
-        let result = run_compose_streaming(&nodes, &make_target(), ComposeCmd::Up, tx).await;
-        assert!(
-            matches!(result, Err(HlError::Unreachable { .. })),
-            "unreachable node must propagate as Err; got: {result:?}"
-        );
+        let r = run_compose_streaming(&nodes, &make_target(), ComposeCmd::Up, tx)
+            .await
+            .expect("a call failure is a result");
+        assert!(!r.success);
+        assert_eq!(r.stage, None);
+        let e = r.error.expect("the call's error");
+        assert_eq!(e["error"], "unreachable", "{e}");
     }
 
     /// The helper's project lock held by another operation: `Locked`, as the
@@ -892,10 +1019,95 @@ mod tests {
             ))
         });
         let (r, _) = run(&h, ComposeCmd::Up).await;
-        match r {
-            Err(HlError::Locked { message, .. }) => assert!(message.contains("held"), "{message}"),
-            other => panic!("expected Locked; got: {other:?}"),
-        }
+        let r = r.expect("a call failure is a result");
+        assert!(!r.success && r.lock_busy && !r.lock_failed);
+        assert_eq!(r.stage, None);
+        let e = r.error.expect("the call's error");
+        assert_eq!(e["error"], "locked", "{e}");
+        assert!(e["message"].as_str().unwrap().contains("held"), "{e}");
+    }
+
+    /// A two-step run on a busy project fails as `locked` when the session
+    /// cannot take the lock, at the build stage, and runs nothing.
+    #[tokio::test]
+    async fn a_busy_project_fails_a_two_step_run_as_locked_before_the_build() {
+        let h = two_step_helper(0, 0);
+        h.fail_sessions(HelperError::new(
+            ErrorKind::Locked,
+            "project lock myapp is held",
+        ));
+        let (r, _) = run(&h, ComposeCmd::Rebuild(BOTH)).await;
+        let r = r.expect("a call failure is a result");
+        assert!(!r.success && r.lock_busy);
+        assert_eq!(r.stage, Some(ComposeStage::Build));
+        let e = r.error.expect("the call's error");
+        assert_eq!(e["error"], "locked", "{e}");
+        assert_eq!(h.methods(), [Method::ComposeLocate]);
+        assert_eq!(h.sessions().len(), 1);
+    }
+
+    /// Both steps of a two-step run are made inside the one session that
+    /// holds the project's EX lock, waiting as long as an op's own lock does;
+    /// a run of one step opens no session.
+    #[tokio::test]
+    async fn a_two_step_run_makes_both_calls_in_one_session_holding_the_lock() {
+        let h = two_step_helper(0, 0);
+        let (r, _) = run(&h, ComposeCmd::Rebuild(BOTH)).await;
+        assert!(r.unwrap().success);
+        let sessions = h.sessions();
+        assert_eq!(sessions.len(), 1);
+        let p = &sessions[0].params;
+        assert_eq!(p.keys.len(), 1);
+        assert_eq!(p.keys[0].name, "myapp");
+        assert_eq!(p.keys[0].kind, hlctrl_priv::proto::ops::LockKind::Project);
+        assert_eq!(p.keys[0].mode, hlctrl_priv::proto::ops::LockMode::Ex);
+        assert_eq!(p.wait_ms, BUILD_LOCK_WAIT_MS);
+        assert_eq!(p.holder.op, "compose.rebuild");
+        assert_eq!(p.holder.tool, hlctrl_priv::proto::ops::HolderTool::Cli);
+        let in_session = |m| h.calls_of(m)[0].in_session;
+        assert!(in_session(Method::ComposeBuild));
+        assert!(in_session(Method::ComposeRun));
+        assert!(!in_session(Method::ComposeLocate), "the lookup is outside");
+
+        let h = two_step_helper(0, 0);
+        run(&h, ComposeCmd::Up).await.0.unwrap();
+        assert!(h.sessions().is_empty());
+        assert!(!h.calls_of(Method::ComposeRun)[0].in_session);
+    }
+
+    /// The lock is the project's top-level directory as the helper locates
+    /// it, lowercased, not the compose project name.
+    #[tokio::test]
+    async fn the_session_locks_the_directory_the_helper_names() {
+        let h = two_step_helper(0, 0);
+        h.on::<ComposeLocate, _>(|_| {
+            Ok(LocateResult {
+                dir: PathRef {
+                    root: RootName::parse("apps").unwrap(),
+                    rel: RelPath::parse("Stacks/other").unwrap(),
+                },
+                files: vec![RelPath::parse("compose.yaml").unwrap()],
+                from: ProjectSource::Probe,
+            })
+        });
+        run(&h, ComposeCmd::Rebuild(BOTH)).await.0.unwrap();
+        assert_eq!(h.sessions()[0].params.keys[0].name, "stacks");
+    }
+
+    /// A call that fails after output was streamed keeps the stdout it
+    /// collected beside the typed error.
+    #[tokio::test]
+    async fn a_failed_call_keeps_the_stdout_already_streamed() {
+        let h = FakeHelper::new();
+        h.on_ctx::<ComposeRun, _>(|ctx, _p| {
+            ctx.write_output(STREAM_OUT, b"partial\n")?;
+            Err(HelperError::new(ErrorKind::LimitExceeded, "too long"))
+        });
+        let (r, _) = run(&h, ComposeCmd::Up).await;
+        let r = r.unwrap();
+        assert!(!r.success);
+        assert_eq!(r.stdout, "partial");
+        assert!(r.error.is_some());
     }
 
     // 6b. A project outside the grammar is refused before any call
