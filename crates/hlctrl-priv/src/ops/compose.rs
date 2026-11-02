@@ -207,6 +207,12 @@ fn run(rt: &Runtime, ctx: &mut CallContext<'_>, p: &RunParams) -> Result<ExitRes
             ));
         }
     }
+    if (p.no_cache || p.pull) && p.verb != ComposeVerb::Rebuild {
+        return Err(HelperError::schema(
+            "no_cache",
+            "no_cache and pull are valid for rebuild only",
+        ));
+    }
     let o = compose::open(rt, &p.project)?;
     let keys = KeySet::project(&o.project.dir_name, LockMode::Ex);
     let _scope = rt.locker.scope(ctx, &keys)?;
@@ -276,6 +282,33 @@ fn run(rt: &Runtime, ctx: &mut CallContext<'_>, p: &RunParams) -> Result<ExitRes
     }
 
     let program = docker::docker(&rt.programs)?;
+    if p.no_cache || p.pull {
+        // `up --build` has no `--no-cache` or `--pull`: build first with
+        // them (the dependencies too, as `up --build` rebuilds those), then
+        // the usual `up -d --build` below recreates the containers from the
+        // fresh images (its own build is all cache hits).
+        let c = compose::compose_cmd(program, &o, &Files::Real, true)?;
+        let mut c = compose::with_profiles(c, &profiles)?.lit("build");
+        if p.no_cache {
+            c = c.lit("--no-cache");
+        }
+        if p.pull {
+            c = c.lit("--pull");
+        }
+        if let Some(s) = &p.services {
+            c = c
+                .lit("--with-dependencies")
+                .end_of_options()
+                .args(s.iter())
+                .map_err(argv_err)?;
+        }
+        let status = c.stream(ctx, &compose::stream_options())?;
+        if status.exit_code() != 0 {
+            return Ok(ExitResult {
+                exit_code: status.exit_code(),
+            });
+        }
+    }
     let c = compose::compose_cmd(program, &o, &Files::Real, true)?;
     let mut c = compose::with_profiles(c, &profiles)?.lits(p.verb.words());
     if let Some(s) = &p.services {

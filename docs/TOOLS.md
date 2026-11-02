@@ -2200,8 +2200,12 @@ helper locates the project's compose files and runs `docker compose`).
     images not refreshed) and recreates changed containers; like `up` it
     renders the project and applies the node's bind policy first (the build
     context included), and it brings the dependencies of the named services up
-    with them. `up` always runs `docker compose up -d` — there is no `pull` or
-    `build` flag on it. `down` has its own tool, below, and `rm`/`rmi` have
+    with them. With `no_cache` and/or `pull` it first runs `docker compose
+    build [--no-cache] [--pull]` (the named services with their dependencies,
+    or the whole project) under the same lock and bind check, and stops at the
+    build's exit status when that fails, before any container is touched;
+    the `up -d --build` then recreates containers from the fresh images. `up`
+    always runs `docker compose up -d` — there is no `pull` or `build` flag on it. `down` has its own tool, below, and `rm`/`rmi` have
     theirs (`homelab_compose_remove`); `hlctrl compose check` is
     `homelab_check`.
   - `service` (required), `node` (optional — required if ambiguous).
@@ -2229,6 +2233,12 @@ helper locates the project's compose files and runs `docker compose`).
     USR2 | STOP | CONT`, default `KILL`. No number, `SIG` prefix or other name
     is accepted. Given with any other operation it is `invalid_input`. The
     response echoes it for a kill.
+  - `no_cache`, `pull` (bool, optional, default `false`, `rebuild` only) —
+    build without the layer cache (`--no-cache`) and always attempt to pull
+    newer base images (`--pull`) before the containers are recreated. They are
+    typed fields of `compose.run`; the helper turns each into a static argv
+    word. Given as `true` with any other operation they are `invalid_input`
+    before anything is resolved. The response echoes each that was set.
   - `reason` (string, optional unless `require_reason` is set for the op —
     `up` requires one by default; `pull`, `rebuild` and `kill` do not) — when present
     and non-blank, auto-writes a changelog entry (below), whatever the
@@ -3500,6 +3510,8 @@ operation to those services, as `homelab_compose`'s `services`.
 `hlctrl compose kill <service> --services a,b [--signal SIG]` is
 `homelab_compose`'s `kill`: the same signal names and default, `--services`
 required, and `--signal` refused for any other operation.
+`hlctrl compose rebuild <service> [--no-cache] [--pull]` is `homelab_compose`'s
+`rebuild` with `no_cache` and `pull`; both are refused for any other operation.
 `hlctrl compose <op> ... --reason R` writes one entry per project the
 operation succeeded on (tags `docker` and the operation, node of that project,
 summary `R`, as `homelab_compose` does), after the run and in every output

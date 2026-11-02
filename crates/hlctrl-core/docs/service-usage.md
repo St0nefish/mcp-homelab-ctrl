@@ -204,6 +204,8 @@ grant as sharing the host's.
 
 - `homelab_compose` runs `up`, `pull`, `start`, `stop`, `restart`, `rebuild` and `kill`.
   `up` neither pulls nor builds; use `pull` first, and `rebuild` for `build:` services.
+  `rebuild` uses the layer cache; pass `no_cache` (no cache) and/or `pull` (refresh base
+  images) to build from scratch first. Both are for `rebuild` only and refused elsewhere.
 - `kill` sends `signal` (`KILL`, the default, or `TERM`, `HUP`, `INT`, `USR1`, `USR2`,
   `STOP`, `CONT`) to the named `services`, which it requires. It removes nothing: a
   killed container stays for `start` or `up`. Each container's state afterwards is in

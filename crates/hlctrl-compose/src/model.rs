@@ -8,7 +8,8 @@ use hlctrl_priv::proto::docker_ops::{ComposeVerb, Signal};
 pub enum ComposeCmd {
     Pull,
     Up,
-    Rebuild,
+    /// `up -d --build`, preceded by a `build` when [`BuildOpts`] ask for one.
+    Rebuild(BuildOpts),
     Start,
     Stop,
     Down,
@@ -17,6 +18,40 @@ pub enum ComposeCmd {
     Rmi,
     /// Send `Signal` to named services; nothing is removed.
     Kill(Signal),
+}
+
+/// The image-build options of a `rebuild`: `docker compose build --no-cache`
+/// and `--pull`. The helper turns each set flag into a static argv word.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BuildOpts {
+    pub no_cache: bool,
+    pub pull: bool,
+}
+
+impl BuildOpts {
+    /// Whether a separate `build` runs before the `up`.
+    pub fn any(self) -> bool {
+        self.no_cache || self.pull
+    }
+}
+
+/// The build options of the compose operation `op` (the tools' spelling),
+/// the one rule both edges apply: `rebuild` takes them; every other operation
+/// refuses them.
+///
+/// # Errors
+///
+/// [`HlError::InvalidInput`] for `no_cache` or `pull` given to an operation
+/// other than `rebuild`.
+pub fn build_opts_for(op: &str, no_cache: bool, pull: bool) -> Result<BuildOpts, HlError> {
+    if op != "rebuild" && (no_cache || pull) {
+        return Err(HlError::InvalidInput {
+            message: format!(
+                "`no_cache` and `pull` are valid for operation rebuild only, not {op}"
+            ),
+        });
+    }
+    Ok(BuildOpts { no_cache, pull })
 }
 
 /// The signal a `kill` sends when the caller names none.
@@ -64,7 +99,7 @@ impl ComposeCmd {
         match self {
             ComposeCmd::Pull => ComposeVerb::Pull,
             ComposeCmd::Up => ComposeVerb::Up,
-            ComposeCmd::Rebuild => ComposeVerb::Rebuild,
+            ComposeCmd::Rebuild(_) => ComposeVerb::Rebuild,
             ComposeCmd::Start => ComposeVerb::Start,
             ComposeCmd::Stop => ComposeVerb::Stop,
             ComposeCmd::Down => ComposeVerb::Down,
@@ -74,11 +109,18 @@ impl ComposeCmd {
             ComposeCmd::Kill(s) => ComposeVerb::Kill(*s),
         }
     }
+    /// The build options this command carries (none unless a `Rebuild`).
+    pub fn build_opts(&self) -> BuildOpts {
+        match self {
+            ComposeCmd::Rebuild(b) => *b,
+            _ => BuildOpts::default(),
+        }
+    }
     /// Ops that must run AFTER their dependencies (start order).
     pub fn needs_forward_deps(&self) -> bool {
         matches!(
             self,
-            ComposeCmd::Up | ComposeCmd::Rebuild | ComposeCmd::Start | ComposeCmd::Restart
+            ComposeCmd::Up | ComposeCmd::Rebuild(_) | ComposeCmd::Start | ComposeCmd::Restart
         )
     }
     /// Ops that must run in REVERSE dependency order (stop order).
@@ -158,7 +200,7 @@ mod tests {
         for (cmd, words) in [
             (ComposeCmd::Pull, "pull"),
             (ComposeCmd::Up, "up -d"),
-            (ComposeCmd::Rebuild, "up -d --build"),
+            (ComposeCmd::Rebuild(BuildOpts::default()), "up -d --build"),
             (ComposeCmd::Start, "start"),
             (ComposeCmd::Stop, "stop"),
             (ComposeCmd::Down, "down"),
@@ -187,6 +229,26 @@ mod tests {
     }
 
     #[test]
+    fn build_options_are_for_rebuild_only() {
+        assert_eq!(
+            build_opts_for("rebuild", true, false).unwrap(),
+            BuildOpts {
+                no_cache: true,
+                pull: false
+            }
+        );
+        assert!(!build_opts_for("rebuild", false, false).unwrap().any());
+        assert!(build_opts_for("rebuild", false, true).unwrap().any());
+        for op in ["up", "pull", "stop", "kill", "down", "rm"] {
+            for (n, p) in [(true, false), (false, true), (true, true)] {
+                let e = build_opts_for(op, n, p).unwrap_err();
+                assert!(matches!(e, HlError::InvalidInput { .. }), "{op}: {e:?}");
+            }
+            assert!(build_opts_for(op, false, false).is_ok());
+        }
+    }
+
+    #[test]
     fn kill_needs_named_services_and_no_other_op_does() {
         let kill = ComposeCmd::Kill(Signal::Kill);
         assert!(matches!(
@@ -208,7 +270,7 @@ mod tests {
 
     #[test]
     fn needs_forward_deps_rebuild() {
-        assert!(ComposeCmd::Rebuild.needs_forward_deps());
+        assert!(ComposeCmd::Rebuild(BuildOpts::default()).needs_forward_deps());
     }
 
     #[test]
@@ -272,7 +334,7 @@ mod tests {
         let cmds = [
             ComposeCmd::Pull,
             ComposeCmd::Up,
-            ComposeCmd::Rebuild,
+            ComposeCmd::Rebuild(BuildOpts::default()),
             ComposeCmd::Start,
             ComposeCmd::Stop,
             ComposeCmd::Down,

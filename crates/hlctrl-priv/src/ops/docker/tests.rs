@@ -1879,6 +1879,91 @@ fn run_up_checks_binds_then_runs_on_the_real_files() {
 }
 
 #[test]
+fn run_rebuild_with_no_cache_and_pull_builds_first_with_static_flags() {
+    let Some(fx) = Fx::new(true) else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    let (_, _, r) = fx.call_in(
+        "compose.run",
+        json!({"project": "web", "verb": "rebuild", "no_cache": true, "pull": true}),
+        None,
+    );
+    assert_eq!(ok(&r)["exit_code"], 0);
+    let runs = fx.runs();
+    let compose: Vec<&Run> = runs.iter().filter(|r| r.argv[0] == "compose").collect();
+    assert_eq!(compose.len(), 3, "config, build, up: {runs:?}");
+    let mut build = compose_prefix(&["compose.yml"]);
+    build.extend(strs(&["build", "--no-cache", "--pull"]));
+    assert_eq!(compose[1].argv, build);
+    let mut up = compose_prefix(&["compose.yml"]);
+    up.extend(strs(&["up", "-d", "--build"]));
+    assert_eq!(compose[2].argv, up);
+
+    // Only one of them, and a named service builds with its dependencies.
+    fx.clear_log();
+    let (_, _, r) = fx.call_in(
+        "compose.run",
+        json!({"project": "web", "verb": "rebuild", "pull": true, "services": ["web"]}),
+        None,
+    );
+    assert_eq!(ok(&r)["exit_code"], 0);
+    let runs = fx.runs();
+    let build = runs
+        .iter()
+        .find(|r| r.argv.contains(&"build".to_string()))
+        .expect("a build ran");
+    assert_eq!(
+        build.argv[build.argv.len() - 4..],
+        strs(&["--pull", "--with-dependencies", "--", "web"])[..]
+    );
+}
+
+#[test]
+fn run_rebuild_without_the_options_does_not_build_separately() {
+    let Some(fx) = Fx::new(true) else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    let (_, _, r) = fx.call_in(
+        "compose.run",
+        json!({"project": "web", "verb": "rebuild"}),
+        None,
+    );
+    assert_eq!(ok(&r)["exit_code"], 0);
+    assert!(
+        !fx.runs()
+            .iter()
+            .any(|r| r.argv.contains(&"build".to_string())),
+        "no separate build"
+    );
+}
+
+#[test]
+fn run_refuses_no_cache_and_pull_for_every_verb_but_rebuild() {
+    let Some(fx) = Fx::new(true) else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    for verb in [
+        "up", "start", "stop", "restart", "down", "rm", "rmi", "pull",
+    ] {
+        for field in ["no_cache", "pull"] {
+            fx.clear_log();
+            let res = fx.call(
+                "compose.run",
+                json!({"project": "web", "verb": verb, field: true}),
+            );
+            assert_eq!(err_kind(&res), "schema", "{verb} {field}: {res}");
+            assert!(
+                !fx.runs().iter().any(|r| r.argv[0] == "compose"),
+                "compose never ran for {verb} {field}"
+            );
+        }
+    }
+}
+
+#[test]
 fn run_up_with_a_bad_bind_is_refused_before_compose_runs_the_verb() {
     let Some(fx) = Fx::new(true) else { return };
     if !fx.locks_ok {

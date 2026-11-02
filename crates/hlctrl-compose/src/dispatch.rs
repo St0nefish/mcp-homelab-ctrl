@@ -99,6 +99,8 @@ pub fn run_params(target: &ComposeTarget, cmd: ComposeCmd) -> Result<RunParams> 
         project,
         verb,
         services,
+        no_cache: cmd.build_opts().no_cache,
+        pull: cmd.build_opts().pull,
     })
 }
 // ---------------------------------------------------------------------------
@@ -406,7 +408,10 @@ mod tests {
     #[tokio::test]
     async fn the_request_names_the_project_and_verb() {
         let h = helper("", "", 0);
-        run(&h, ComposeCmd::Rebuild).await.0.unwrap();
+        run(&h, ComposeCmd::Rebuild(Default::default()))
+            .await
+            .0
+            .unwrap();
         let calls = h.calls_of(Method::ComposeRun);
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].host, "charlie.lan");
@@ -414,6 +419,32 @@ mod tests {
             calls[0].params,
             serde_json::json!({"project": "myapp", "verb": "rebuild"})
         );
+    }
+
+    #[tokio::test]
+    async fn rebuild_build_options_travel_as_typed_fields_and_default_to_absent() {
+        use crate::model::BuildOpts;
+        let h = helper("", "", 0);
+        let opts = BuildOpts {
+            no_cache: true,
+            pull: true,
+        };
+        run(&h, ComposeCmd::Rebuild(opts)).await.0.unwrap();
+        assert_eq!(
+            h.calls_of(Method::ComposeRun)[0].params,
+            serde_json::json!({"project": "myapp", "verb": "rebuild", "no_cache": true, "pull": true})
+        );
+        let p = run_params(
+            &make_target(),
+            ComposeCmd::Rebuild(BuildOpts {
+                no_cache: false,
+                pull: true,
+            }),
+        )
+        .unwrap();
+        assert!(!p.no_cache && p.pull);
+        let p = run_params(&make_target(), ComposeCmd::Up).unwrap();
+        assert!(!p.no_cache && !p.pull);
     }
 
     // 1. Progress JSON parsed → RunEvent::Progress with correct fields

@@ -71,7 +71,7 @@ impl HomeAction {
         match self {
             HomeAction::Pull => ComposeCmd::Pull,
             HomeAction::Up => ComposeCmd::Up,
-            HomeAction::Rebuild => ComposeCmd::Rebuild,
+            HomeAction::Rebuild => ComposeCmd::Rebuild(Default::default()),
             HomeAction::Stop => ComposeCmd::Stop,
             HomeAction::Down => ComposeCmd::Down,
             HomeAction::Restart => ComposeCmd::Restart,
@@ -454,7 +454,10 @@ mod tests {
     fn test_home_action_to_compose_cmd() {
         assert_eq!(HomeAction::Pull.to_compose_cmd(), ComposeCmd::Pull);
         assert_eq!(HomeAction::Up.to_compose_cmd(), ComposeCmd::Up);
-        assert_eq!(HomeAction::Rebuild.to_compose_cmd(), ComposeCmd::Rebuild);
+        assert_eq!(
+            HomeAction::Rebuild.to_compose_cmd(),
+            ComposeCmd::Rebuild(Default::default())
+        );
         assert_eq!(HomeAction::Stop.to_compose_cmd(), ComposeCmd::Stop);
         assert_eq!(HomeAction::Down.to_compose_cmd(), ComposeCmd::Down);
         assert_eq!(HomeAction::Restart.to_compose_cmd(), ComposeCmd::Restart);
