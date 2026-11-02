@@ -213,6 +213,7 @@ fn project_of(m: &ServiceMatch) -> OpTarget {
     OpTarget::Project {
         node: m.node.clone(),
         project: m.project.clone(),
+        root: m.root.clone(),
     }
 }
 
@@ -221,8 +222,13 @@ fn container_of(m: &ServiceMatch) -> OpTarget {
         node: m.node.clone(),
         project: m.project.clone(),
         container: m.container.clone(),
+        root: m.root.clone(),
     }
 }
+
+/// The policy root of each compose project, by node and then project name,
+/// as the nodes' helpers enumerate them ([`discovery::project_roots`]).
+type RootIndex = std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>;
 
 fn dataset_of(node: &str, dataset: &str) -> OpTarget {
     OpTarget::Dataset {
@@ -313,6 +319,7 @@ impl Subject for ResolvedFile {
             node: self.node.clone(),
             project: self.project.as_str().to_string(),
             path: self.path.clone(),
+            root: Some(self.dir_ref.root.to_string()),
         }]
     }
 }
@@ -424,7 +431,7 @@ impl Drop for ListGate {
         let (shown, filtered) = (*self.shown.get_mut(), *self.filtered.get_mut());
         audit::note_listed(
             self.op,
-            json!({"kind": "list", "shown": shown, "filtered": filtered,
+            json!({"type": "list", "shown": shown, "filtered": filtered,
                    "filtered_kinds": kinds}),
             shown,
             filtered,
@@ -618,7 +625,27 @@ impl HomelabServer {
         node: Option<&str>,
         mode: NameMatch,
     ) -> Result<(Inventory, Vec<ServiceMatch>), HlError> {
-        let named = json!({"kind": "service", "service": service, "node": node});
+        let (inv, mut matches) = self
+            .discover_unrooted(principal, op, service, node, mode)
+            .await?;
+        self.fill_roots(principal, op, &inv, &mut matches, false)
+            .await?;
+        Ok((inv, matches))
+    }
+
+    /// [`Self::discover_with`] without asking any node for its project
+    /// roots: each match keeps the root discovery itself reported (a
+    /// container's is `None`). For a caller whose target carries its root
+    /// from elsewhere (a file target, from the path its helper resolved).
+    async fn discover_unrooted(
+        &self,
+        principal: &Principal,
+        op: &'static str,
+        service: &str,
+        node: Option<&str>,
+        mode: NameMatch,
+    ) -> Result<(Inventory, Vec<ServiceMatch>), HlError> {
+        let named = json!({"type": "service", "service": service, "node": node});
         let scope: Option<BTreeSet<String>> = match principal {
             Principal::Operator { .. } => None,
             Principal::Grant(g) => {
@@ -647,6 +674,79 @@ impl HomelabServer {
         .await;
         let found = self.conceal(principal, op, &named, found)?;
         Ok((inv, found.matches))
+    }
+
+    /// The project roots `principal`'s root rules listing `op` need to
+    /// decide a target on any of `nodes`: every project's root on each of
+    /// them a root rule names ([`discovery::project_roots`]). Empty, and
+    /// nothing asked, for an operator or a grant with no root rule listing
+    /// `op` there; a node that is disabled or has no helper is never asked.
+    ///
+    /// On an action path (`listing` false) a failure to enumerate the roots
+    /// decides the call ([`Self::fail_closed`]): a node that cannot be
+    /// reached keeps its error, and any other failure refuses the call with
+    /// the error's code in the audit row. A listing (`listing` true) warns
+    /// and degrades instead: the node's projects have no known root, which
+    /// no root rule covers, and the rest of the listing goes on.
+    async fn root_index(
+        &self,
+        principal: &Principal,
+        op: &str,
+        inv: &Inventory,
+        nodes: &BTreeSet<String>,
+        listing: bool,
+    ) -> Result<RootIndex, HlError> {
+        let mut index = RootIndex::new();
+        let Principal::Grant(g) = principal else {
+            return Ok(index);
+        };
+        let wanted = g.spec.root_rule_nodes(op);
+        for node in nodes {
+            let node = node.as_str();
+            let askable = inv.get(node).is_some_and(|e| e.enabled && e.has_helper());
+            if !wanted.contains(node) || !askable {
+                continue;
+            }
+            let found = discovery::project_roots(self.runner.as_ref(), inv, &self.cfg, node).await;
+            let roots = match found {
+                Ok(roots) => roots,
+                Err(e) if listing => {
+                    warn!(grant = %g.id, op, node, error = %e,
+                          "project roots unknown; no root rule covers a project there");
+                    Default::default()
+                }
+                Err(e) => self.fail_closed(op, json!({"type": "node", "node": node}), Err(e))?,
+            };
+            index.insert(node.to_string(), roots);
+        }
+        Ok(index)
+    }
+
+    /// Set the policy root of each of `matches` whose root is not yet known
+    /// and that a root rule of `principal` listing `op` could decide
+    /// ([`Self::root_index`], `listing` as there); every other match keeps
+    /// `None`.
+    async fn fill_roots(
+        &self,
+        principal: &Principal,
+        op: &str,
+        inv: &Inventory,
+        matches: &mut [ServiceMatch],
+        listing: bool,
+    ) -> Result<(), HlError> {
+        let nodes: BTreeSet<String> = matches
+            .iter()
+            .filter(|m| m.root.is_none())
+            .map(|m| m.node.clone())
+            .collect();
+        let index = self.root_index(principal, op, inv, &nodes, listing).await?;
+        for m in matches.iter_mut().filter(|m| m.root.is_none()) {
+            m.root = index
+                .get(&m.node)
+                .and_then(|roots| roots.get(&m.project))
+                .cloned();
+        }
+        Ok(())
     }
 
     /// A grant's call acts on the whole set its name denotes, never on a
@@ -714,7 +814,7 @@ impl HomelabServer {
         service: &str,
         node: Option<&str>,
     ) -> Result<(Inventory, Authorized<Project>), HlError> {
-        let named = json!({"kind": "service", "service": service, "node": node});
+        let named = json!({"type": "service", "service": service, "node": node});
         let (inv, matches) = self.discover(principal, op, service, node).await?;
         self.require_in_scope(
             principal,
@@ -744,7 +844,7 @@ impl HomelabServer {
         service: &str,
         node: Option<&str>,
     ) -> Result<(Inventory, Authorized<Container>), HlError> {
-        let named = json!({"kind": "service", "service": service, "node": node});
+        let named = json!({"type": "service", "service": service, "node": node});
         let (inv, matches) = self.discover(principal, op, service, node).await?;
         self.require_in_scope(
             principal,
@@ -784,7 +884,7 @@ impl HomelabServer {
         service: &str,
         node: Option<&str>,
     ) -> Result<(Inventory, Authorized<Container>), HlError> {
-        let named = json!({"kind": "service", "service": service, "node": node});
+        let named = json!({"type": "service", "service": service, "node": node});
         let (inv, matches) = self
             .discover_with(principal, op, service, node, NameMatch::Exact)
             .await?;
@@ -822,16 +922,18 @@ impl HomelabServer {
     /// call of `op` on `services` of it (none: the whole project), and
     /// authorize it:
     ///
-    /// - a project rule listing `op` covers the project: the whole project,
-    ///   or any of its services;
+    /// - a project rule, a root rule naming the project's policy root or a
+    ///   node rule listing `op` covers the project: the whole project, or
+    ///   any of its services;
     /// - otherwise, for a lifecycle op ([`crate::ops::container_scopable`])
     ///   naming services, container rules listing `op` must cover every
     ///   container of every named service and, for `up`/`start`, of every
     ///   service they depend on ([`Self::compose_containers`]);
-    /// - nothing else: the whole project needs a project rule.
+    /// - nothing else: the whole project needs a project, root or node rule.
     ///
     /// The name itself must denote only what the grant may reach: every
-    /// match is a container of a project a project rule covers, a container
+    /// match is a container of a project a project, root or node rule
+    /// covers, a container
     /// a container rule covers, or (when the name is the project's own) a
     /// container of a project holding a covered container. A match that is
     /// this server's own project refuses the call (`self_target`), whoever
@@ -844,7 +946,7 @@ impl HomelabServer {
         node: Option<&str>,
         services: &[String],
     ) -> Result<(Inventory, Authorized<Compose>), HlError> {
-        let named = json!({"kind": "service", "service": service, "node": node,
+        let named = json!({"type": "service", "service": service, "node": node,
                            "services": services});
         let (inv, matches) = self.discover(principal, op, service, node).await?;
         if matches.is_empty() && matches!(principal, Principal::Operator { .. }) {
@@ -902,7 +1004,7 @@ impl HomelabServer {
             return Err(self.refuse(
                 op,
                 json!(project_of(&m)),
-                "out of scope (the whole project needs a project rule)",
+                "out of scope (the whole project needs a project, root or node rule)",
             ));
         };
         let subject = Compose {
@@ -928,7 +1030,7 @@ impl HomelabServer {
         services: &[String],
     ) -> Result<ComposeScope, HlError> {
         let concerned = || {
-            json!({"kind": "project", "node": m.node, "project": m.project,
+            json!({"type": "project", "node": m.node, "project": m.project,
                                   "services": services})
         };
         let runner = self.runner.as_ref();
@@ -942,7 +1044,11 @@ impl HomelabServer {
                 services.iter().cloned().collect()
             };
         let all = discovery::project_containers(runner, inv, &self.cfg, &m.node, &m.project).await;
-        let all = self.fail_closed(op, concerned(), all)?;
+        let mut all = self.fail_closed(op, concerned(), all)?;
+        // Every container of the project is in the project's root.
+        for c in &mut all {
+            c.root.clone_from(&m.root);
+        }
         let mut containers = Vec::new();
         for svc in &acting {
             let of: Vec<ServiceMatch> = all.iter().filter(|c| &c.service == svc).cloned().collect();
@@ -1034,9 +1140,11 @@ impl HomelabServer {
             [one] => format!("{one:?}"),
             many => format!("{many:?}"),
         };
-        let named = json!({"kind": "service", "service": service, "node": node,
+        let named = json!({"type": "service", "service": service, "node": node,
                            "selector": selector});
-        let (inv, matches) = self.discover(principal, op, service, node).await?;
+        let (inv, matches) = self
+            .discover_unrooted(principal, op, service, node, principal.name_match())
+            .await?;
         self.require_in_scope(
             principal,
             op,
@@ -1224,7 +1332,7 @@ impl HomelabServer {
         node: Option<&str>,
         verify: bool,
     ) -> Result<(DatasetName, ZfsManager, String), HlError> {
-        let named = json!({"kind": "dataset", "dataset": dataset, "node": node});
+        let named = json!({"type": "dataset", "dataset": dataset, "node": node});
         resolve::reject_wildcard("dataset", dataset)?;
         let name = DatasetName::parse(dataset).map_err(|e| HlError::InvalidInput {
             message: e.to_string(),
@@ -1247,7 +1355,7 @@ impl HomelabServer {
         node: Option<&str>,
     ) -> Result<Authorized<NewZfsDataset>, HlError> {
         let new = req.dataset.name().clone();
-        let named = json!({"kind": "dataset", "dataset": new.to_string(), "node": node,
+        let named = json!({"type": "dataset", "dataset": new.to_string(), "node": node,
                            "mountpoint": req.params().mountpoint.as_ref().map(|m| m.as_str())});
         let Some(parent) = new.parent() else {
             return Err(HlError::InvalidInput {
@@ -1893,7 +2001,7 @@ impl HomelabServer {
         match why {
             Some(why) => Err(self.refuse(
                 op,
-                json!({"kind": "dataset", "dataset": dataset.to_string()}),
+                json!({"type": "dataset", "dataset": dataset.to_string()}),
                 why,
             )),
             None => Ok(()),
@@ -2471,7 +2579,7 @@ impl HomelabServer {
         node: Option<&str>,
     ) -> Result<hlctrl_core::types::WhichResult, HlError> {
         let principal = gate.principal();
-        let named = json!({"kind": "service", "service": service, "node": node});
+        let named = json!({"type": "service", "service": service, "node": node});
         let scope = self.list_scope(gate, node, &named)?;
         let inv = self.load_inventory().await?;
         let found = discovery::which_scoped(
@@ -2485,6 +2593,8 @@ impl HomelabServer {
         )
         .await;
         let mut found = self.conceal(principal, gate.op, &named, found)?;
+        self.fill_roots(principal, gate.op, &inv, &mut found.matches, true)
+            .await?;
         found.matches.retain(|m| gate.keep(&container_of(m)));
         // A skipped node is reported only to a caller that may see the node:
         // the same scope the search was confined to.
@@ -2503,10 +2613,16 @@ impl HomelabServer {
         all: bool,
     ) -> Result<hlctrl_core::types::StatusResult, HlError> {
         let principal = gate.principal();
-        let named = json!({"kind": "status", "node": node, "match": match_name});
+        let named = json!({"type": "status", "node": node, "match": match_name});
         let scope = self.list_scope(gate, node, &named)?;
         let inv = self.load_inventory().await?;
         let op = gate.op;
+        let nodes: BTreeSet<String> = node
+            .map(str::to_string)
+            .into_iter()
+            .chain(scope.iter().flatten().cloned())
+            .collect();
+        let roots = self.root_index(principal, op, &inv, &nodes, true).await?;
         let result = discovery::status_with(
             self.runner.as_ref(),
             &inv,
@@ -2518,10 +2634,13 @@ impl HomelabServer {
                 mode: principal.name_match(),
                 node: &|n| scope.as_ref().is_none_or(|s| s.contains(n)),
                 container: &|n, row| {
+                    let project = discovery::resolved_project(row);
+                    let root = roots.get(n).and_then(|r| r.get(&project)).cloned();
                     gate.keep(&OpTarget::Container {
                         node: n.to_string(),
-                        project: discovery::resolved_project(row),
+                        project,
                         container: row.name.clone(),
+                        root,
                     })
                 },
             },
@@ -2539,7 +2658,7 @@ impl HomelabServer {
     ) -> Result<hlctrl_core::types::NodesResult, HlError> {
         // A grant naming a node no rule names is refused, the same whether
         // the inventory has it or not.
-        self.list_scope(gate, node, &json!({"kind": "node", "node": node}))?;
+        self.list_scope(gate, node, &json!({"type": "node", "node": node}))?;
         let _guard = self.state_guard.read().await;
         let inv = Inventory::load(&self.cfg.inventory_path())?;
         let mut result = inv.as_nodes_result(enabled_only);
@@ -2566,7 +2685,7 @@ impl HomelabServer {
     ) -> Result<Vec<Result<hlctrl_compose::checker::ProjectCheck, HlError>>, HlError> {
         let principal = gate.principal();
         let op = gate.op;
-        let named = json!({"kind": "service", "service": service, "node": node});
+        let named = json!({"type": "service", "service": service, "node": node});
         let scope = self.list_scope(gate, node, &named)?;
         let targets = {
             // The inventory is read under the data guard, which is released
@@ -2583,6 +2702,8 @@ impl HomelabServer {
             )
             .await;
             let mut found = self.conceal(principal, op, &named, found)?;
+            self.fill_roots(principal, op, &inv, &mut found.matches, true)
+                .await?;
             found.matches.retain(|m| gate.keep(&project_of(m)));
             if found.matches.is_empty() {
                 return Err(match principal {
@@ -2623,7 +2744,7 @@ impl HomelabServer {
     ) -> Result<Value, HlError> {
         let principal = gate.principal();
         let op = gate.op;
-        let named = json!({"kind": "dataset_list", "node": node, "pool": pool});
+        let named = json!({"type": "dataset_list", "node": node, "pool": pool});
         let candidates: BTreeSet<String> = match gate.grant() {
             None => BTreeSet::new(),
             Some(g) => {
@@ -2769,7 +2890,7 @@ impl HomelabServer {
             // needs a rule covering the node.
             report::NodeVolumesResult::Btrfs { .. } => Err(self.refuse(
                 op,
-                json!({"kind": "node", "node": target_node}),
+                json!({"type": "node", "node": target_node}),
                 "a btrfs listing needs a node rule",
             )),
             report::NodeVolumesResult::Error { .. } => {

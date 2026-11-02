@@ -1710,7 +1710,7 @@ behave, and what each refusal means. The text is
   (`ops::ToolOps::every_grant`, honoured by `ops::grant_sees` and
   `authz::permits` for the global target only). Every call still goes through
   the authorization and leaves an audit row (`usage.read`, target
-  `{"kind": "global"}`). No approval flag; needs no state directory or other
+  `{"type": "global"}`). No approval flag; needs no state directory or other
   configuration.
 - **Args:** `section` (string, optional) — one section's slug, matched
   exactly but ignoring ASCII case: `principles`, `layout`, `bind-mounts`,
@@ -1983,6 +1983,11 @@ principal name (`oauth:<sub>`). `spec_hash` is the lowercase hex SHA-256 of
 the spec's canonical JSON, the server's own serialization as stored (fields
 in the order shown, the approval map sorted by tool, no whitespace);
 `homelab_grant_update` takes it back as `expected_spec_hash`.
+A stored spec whose rule targets name their type under `kind` rather than
+`type` is read as if they said `type`, and shown with `type`; its
+`spec_hash` is that of the stored text until the spec is next replaced, when
+it is written with `type`. A spec given to `homelab_grant_create` or
+`homelab_grant_update` must say `type`.
 
 ### `homelab_grant_create`
 
@@ -1995,16 +2000,17 @@ in the order shown, the approval map sorted by tool, no whitespace);
   "approval": {<tool>: "required" | "not_required"}}`. At least one rule,
   each with at least one op; unknown fields anywhere are refused. Op keys are
   the grantable keys of §Routes and principals, *Operation keys*. A target is
-  exactly one of `{"kind": "project", "node", "project"}`, `{"kind":
-  "container", "node", "container"}`, `{"kind": "path", "node", "path",
-  "project"?}` (an absolute path in normal form, not `/`), `{"kind":
+  exactly one of `{"type": "project", "node", "project"}`, `{"type": "root",
+  "node", "root"}` (a policy root's name: `[a-z][a-z0-9_-]{0,31}`), `{"type":
+  "container", "node", "container"}`, `{"type": "path", "node", "path",
+  "project"?}` (an absolute path in normal form, not `/`), `{"type":
   "dataset", "node", "prefix"}` (a ZFS dataset name in canonical spelling:
   relative, no empty, `.` or `..` component, no leading or trailing `/`, no
-  component starting with `-`), `{"kind": "node", "node"}` or `{"kind":
+  component starting with `-`), `{"type": "node", "node"}` or `{"type":
   "global"}`. Names are exact; `*`, `?` and `[` are refused, never expanded.
-  Every op must be one some tool performs, and the rule's target kind must
+  Every op must be one some tool performs, and the rule's target type must
   be able to cover what that tool acts on (the *target* column of
-  *Operation keys*: a `project` op on a `project` or `node` rule, a
+  *Operation keys*: a `project` op on a `project`, `root` or `node` rule, a
   `container` op also on a `container` rule, a `path` op also on a `path`
   rule, a `dataset` op on a `dataset` or `node` rule, `dataset.create` also
   on a `path` rule without `project`, for its mountpoint; a `global` op on a
@@ -2016,7 +2022,9 @@ in the order shown, the approval map sorted by tool, no whitespace);
 - **Behavior:** the spec is validated whole, then everything it names is
   looked up now: each node in the inventory (exact name); each `project` (and
   a path rule's `project`) and `container` on its node, asked of the node's
-  helper and compared exactly; each dataset rule's `prefix`, which must be a
+  helper and compared exactly; each `root` rule's `root`, which must be a root
+  of its node's policy (as the node's helper reports it, `meta.policy_get`)
+  with `projects: true`; each dataset rule's `prefix`, which must be a
   dataset its node (an enabled ZFS node with a helper) lists under exactly
   that name. A path is not checked; it is matched against what each call
   resolves. Then the grant is stored with only the SHA-256 of its token,
@@ -2025,8 +2033,9 @@ in the order shown, the approval map sorted by tool, no whitespace);
   "/mcp/grant", "note": "…" }`. The token is not retrievable again.
 - **Errors:** `invalid_input` (label, spec, approval map, `ttl_minutes`, or
   not exactly one of `ttl_minutes` and `no_expiry`; a
-  dataset rule on a node that is not ZFS), `unknown_node`, `not_found` (a
-  project, container or dataset that does not exist, or a disabled or
+  dataset rule on a node that is not ZFS; a `root` rule naming a root
+  without `projects: true`), `unknown_node`, `not_found` (a
+  project, container, root or dataset that does not exist, or a disabled or
   helper-less node), `unreachable` and the other helper errors of the lookup,
   `state_store_failed`.
 - Carries `_meta["anthropic/requiresUserInteraction"]: true`.
@@ -2487,7 +2496,7 @@ compose files and runs `docker compose`.
 - **Grants:** the op is `compose.<operation>` (`compose.down`, `compose.rm`,
   `compose.rmi`), picked from `operation` before policy and grant are checked;
   all three act on the
-  whole project, so a grant rule needs a `project` or `node` target — never a
+  whole project, so a grant rule needs a `project`, `root` or `node` target — never a
   `container` target (refused when the grant is created; §Grant principals).
 - **Returns, gate errors, target-resolution errors, helper-call failures and
   compose-command failure:** identical in shape to `homelab_compose` above,
@@ -3518,8 +3527,8 @@ that is. `hlctrl docker-exec` is the CLI counterpart (see *CLI* below).
   project the policy is resolved for is the resolved container's compose
   project, and the check runs after resolution, so a missing reason on a
   service that does not resolve is that resolution's error.
-- **Grants.** Grantable on a container or a project target only (§Routes and
-  principals). A node rule listing `docker.exec` is refused when a spec is
+- **Grants.** Grantable on a container, project or root target only (§Routes
+  and principals). A node rule listing `docker.exec` is refused when a spec is
   created or replaced (`homelab_grant_create` and `homelab_grant_update`
   answer `invalid_input`: the op may be granted only on a rule naming a
   container or a compose project). A stored grant whose node rule lists it
@@ -3528,7 +3537,8 @@ that is. `hlctrl docker-exec` is the CLI counterpart (see *CLI* below).
   authorizes no `docker.exec` call and does not make `homelab_docker_exec`
   visible to the grant; its other ops on the node take effect. A container
   rule reaches its own container only, never its project by the project's
-  name; a project rule reaches every container of the project. A grant may
+  name; a project rule reaches every container of the project, a root rule
+  every container of the projects in its root. A grant may
   name the `hlctrl-mcp` container or its project in a rule, but the call is
   still refused (below).
 - **Self-target refusal.** A resolved container of the server's own compose
@@ -3605,7 +3615,7 @@ that is. `hlctrl docker-exec` is the CLI counterpart (see *CLI* below).
   boundary: the control on exec is not granting `docker.exec` broadly.
 - **Audit and changelog record different things.** The audit row (local to
   the server, in its state directory) has the container as its target
-  (`{kind: container, node, project, container}`) and `argv` as supplied: the
+  (`{type: container, node, project, container, root?}`) and `argv` as supplied: the
   array, or, when its JSON passes 1024 bytes, that JSON text cut there (`…`
   marks the cut) with `argv_truncated: true`. Once the run returns it also
   carries `exit_code`, `duration_ms`, `stdout_bytes`, `stderr_bytes`,
@@ -4238,21 +4248,21 @@ authorization (`crates/hlctrl-mcp/src/authz.rs`):
   `homelab_inspect` — its container is covered (a read of that container from
   Loki needs the same `logs.read`); `homelab_secret_list` — its project is covered; the file tools —
   a rule listing the operation could cover a path in its project (a `node`
-  rule, its `project` rule, or a `path` rule on its node not tied to another
-  project); `homelab_compose` — below. `homelab_docker_exec` is the one
+  rule, its `project` rule, a `root` rule on its node, or a `path` rule on its
+  node not tied to another project; the resolved path then decides); `homelab_compose` — below. `homelab_docker_exec` is the one
   exception: only the container the name resolves to, and the candidates of
   an ambiguity, must be in scope (§`homelab_docker_exec`).
 - **Host logs: a node.** `homelab_logs` without a `service` reads a node's
   host journal and is the op `logs.host_read`, which only a `node` rule may
   list; it covers every unit of that node (a rule cannot name one).
-  `logs.read` on a container, project or node rule never covers a host
+  `logs.read` on a container, project, root or node rule never covers a host
   journal, and `logs.host_read` never covers a container's logs. The node is
   authorized by its name before the request is checked against the inventory
   or Loki, so a grant learns nothing of a node outside its rules: any other
   node is `forbidden_by_grant`.
 - **Compose: a project or its services.** `homelab_compose`
-  (`up`/`start`/`stop`/`restart`/`pull`/`rebuild`/`kill`) may be granted on a `project` rule or on
-  `container` rules. A `project` rule (or a `node` rule) covering the
+  (`up`/`start`/`stop`/`restart`/`pull`/`rebuild`/`kill`) may be granted on a `project` or `root` rule or on
+  `container` rules. A `project` or `root` rule (or a `node` rule) covering the
   resolved project allows the whole project and any of its `services`.
   Otherwise the call must name `services`, and the containers it would act
   on must each be covered by a `container` rule listing the operation: the
@@ -4274,7 +4284,7 @@ authorization (`crates/hlctrl-mcp/src/authz.rs`):
   service. Here the name locates the project: in
   scope per match is its project covered, its container covered, or (when
   the name is the project's own) a container of the project covered.
-  `homelab_compose_remove` acts on the whole project and needs a `project` or `node` rule; no `container` rule grants
+  `homelab_compose_remove` acts on the whole project and needs a `project`, `root` or `node` rule; no `container` rule grants
   them.
 - **One refusal.** Every refusal of a grant, by name or after resolution, and
   every failure before authorization that would tell whether something
@@ -4295,10 +4305,12 @@ authorization (`crates/hlctrl-mcp/src/authz.rs`):
   | --- | --- |
   | `node` | every target on that node, every dataset on it included; a `node` rule may not list `docker.exec` (refused when a spec is created or replaced; one a stored grant carries authorizes nothing) |
   | `project` | that project, every one of its containers and compose services, and paths inside its directory |
+  | `root` | what a `project` rule covers, for every project on that node whose policy root is the named one, as the node's helper reports it (`compose.discover`; for a project with no container, `compose.locate`; for a path, the root the helper resolved the project's directory in), projects created after the grant included. A project the helper reports in more than one root is in none. Never a dataset or a mountpoint |
   | `container` | that container only: never its project, another container of the project, or a path |
 
-  Which rule kinds each tool's operations may be listed on, and what they
-  allow:
+  Which rule types each tool's operations may be listed on, and what they
+  allow (a `root` rule allows, for each project of its root, what a `project`
+  rule allows for that project):
 
   | tool | `project` rule | `container` rule |
   | --- | --- | --- |
@@ -4345,7 +4357,8 @@ authorization (`crates/hlctrl-mcp/src/authz.rs`):
   the grant's rules. An exact name also reaches a project defined on disk
   with no container (§Target resolution), on the nodes the grant has a rule
   for, so a grant can learn that such a project exists by its name; a
-  `project` rule covers it, a `container` rule never does.
+  `project` rule covers it, and a `root` rule when the helper locates it in
+  that root; a `container` rule never does.
 - **List tools filter per item.** Unlike an action tool, a list tool shows
   a grant the part of what it names that the grant may see; it acts on
   nothing. `homelab_which` and `homelab_status` drop
@@ -4415,7 +4428,7 @@ A liveness poll leaves none. A row:
   "grant_id": "grt_…" | null,
   "tool": "homelab_compose" | "sandbox-agent/log" | "config/apply" | "config/reconcile" | "state/pull",
   "op": "compose.restart" | null,
-  "target": { "kind": "project", "node": "charlie", "project": "jellyfin" } | null,
+  "target": { "type": "project", "node": "charlie", "project": "jellyfin" } | null,
   "decision": "allow" | "deny",
   "reason": "forbidden_by_grant: out of scope" | "allow (3 filtered)" | null }
 ```
@@ -4436,28 +4449,39 @@ A liveness poll leaves none. A row:
   of scope; no rule lists the op on that node; `not_found: …`,
   `unknown_node: …` and the like for a failure concealed from the grant),
   and whose `target` is what the call resolved to, or what it named when
-  nothing resolved; otherwise the row is an `allow` of the operations
-  decided (comma-separated) on the last target decided. A refusal because
+  nothing resolved; a resolved project, container or path target carries
+  `root`, the project's policy root, when it is known: a path's always; a
+  project's with no container always (from `compose.locate`); any other
+  project's or container's when a grant's `root` rule listing the op on
+  that node had it asked of the node (`compose.discover`); otherwise the
+  row is an `allow` of the operations decided (comma-separated) on the
+  last target decided. When asking a node for its project roots fails on
+  an action call, a node that cannot be reached keeps its `unreachable`
+  or `busy` error, and any other failure refuses the call with the reason
+  `forbidden_by_grant:` followed by the error's code and message, and a
+  `node` target; a listing (`homelab_which`, `homelab_check`,
+  `homelab_status`) instead treats that node's projects as having no
+  known root, which no `root` rule covers. A refusal because
   some of a name's matches are out of scope has the reason `out of scope
   (some matches are in scope)` and lists the out-of-scope targets. A
   `homelab_compose` call naming `services` has the project target with
   `services` added and, when `container` rules decided it, `dependencies`
   (the services `up`/`start` brings up with them) and `containers` (every
-  container authorized): `{"kind": "project", "node", "project",
+  container authorized): `{"type": "project", "node", "project",
   "services", "dependencies", "containers"}`. A list call's row
-  has the target `{"kind": "list", "shown", "filtered", "filtered_kinds"}`
+  has the target `{"type": "list", "shown", "filtered", "filtered_kinds"}`
   (the kinds of the items dropped) and, when anything was dropped, the
   reason `allow (<n> filtered)`. A call that decided nothing (one that failed
   before its target resolved) carries the tool's operation keys and no
   target.
   `homelab_grant_create`, `_revoke`, `_extend` and `_update` record the
-  grant they changed as `target` (`{"kind": "grant", "id", …}`; create's
+  grant they changed as `target` (`{"type": "grant", "id", …}`; create's
   includes the label, the spec with its `approval` map, and the expiry;
   update's `before` and `after`, each `{"spec", "spec_hash"}`).
 - A call refused before its tool ran (a tool the caller does not see) is a
   `deny` whose `reason` says why, with the tool's operation keys.
 - A forge-request row has `tool` `sandbox-agent/log`, no `op`, `target`
-  `{"kind": "forge_request", "method", "host", "path"}`, and the sidecar's
+  `{"type": "forge_request", "method", "host", "path"}`, and the sidecar's
   `decision` and (for a `deny`) `reason`.
 - `decision` records authorization, not the outcome: an allowed call that
   then failed is an `allow`.
@@ -4470,7 +4494,7 @@ A liveness poll leaves none. A row:
   leaves no row, and `delivery` is `startup`), and `state/pull` for the pull
   of the state clone (a state-repo push, or `startup`). `op` is the step
   (`pull`, `diff`, `inventory`, `server_config`, `policy_sync`); `target` is
-  `{"kind": "config" | "state", "action", "outcome", "node"?, "digest"?, "error"?, "delivery"?,
+  `{"type": "config" | "state", "action", "outcome", "node"?, "digest"?, "error"?, "delivery"?,
   "old_head"?, "new_head"?}`. Here `decision` is the outcome: `allow` when
   the step took effect or had nothing to do, `deny` when it did not, with
   the error message as `reason`.
@@ -4492,7 +4516,7 @@ aborts startup):
 - **Refusals.** At most `HOMELAB_MCP_AUDIT_MAX_DENIALS_PER_MINUTE` (default
   60) refused tool calls of one grant are stored one by one per minute; the
   rest are counted into one row once the minute is over: `tool`
-  `audit/suppressed`, `decision` `deny`, `target` `{"kind": "suppressed",
+  `audit/suppressed`, `decision` `deny`, `target` `{"type": "suppressed",
   "minute", "count"}`.
 - **Forge log.** A grant's sidecar may send at most
   `HOMELAB_MCP_FORGE_LOG_MAX_LINES_PER_MINUTE` (default 600) lines per

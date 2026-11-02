@@ -38,6 +38,7 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use hlctrl_core::op_target::OpTarget;
+use hlctrl_core::priv_client::proto::types::RootName;
 use hlctrl_core::priv_client::proto::zfs_ops::Dataset;
 use rusqlite::{OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
@@ -223,6 +224,50 @@ name_newtype!(
     ContainerName,
     "container"
 );
+
+/// A node policy root's name, in the helper's grammar
+/// (`hlctrl_priv::proto::types::RootName`: `[a-z][a-z0-9_-]{0,31}`), with
+/// wildcards refused by name first.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct GrantRoot(RootName);
+
+impl GrantRoot {
+    pub fn parse(value: &str) -> Result<Self, InvalidGrant> {
+        reject_wildcards("root", value)?;
+        RootName::parse(value)
+            .map(Self)
+            .map_err(|e| malformed("root", value, e.rule))
+    }
+
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+
+    /// The helper's root name.
+    pub fn root_name(&self) -> &RootName {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for GrantRoot {
+    type Error = InvalidGrant;
+    fn try_from(value: String) -> Result<Self, InvalidGrant> {
+        Self::parse(&value)
+    }
+}
+
+impl From<GrantRoot> for String {
+    fn from(v: GrantRoot) -> String {
+        v.0.into()
+    }
+}
+
+impl fmt::Display for GrantRoot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 /// An operation key, `category.action` (e.g. `compose.restart`), each part
 /// `[a-z0-9_]+`.
@@ -529,15 +574,21 @@ fn random_hex<const N: usize>() -> Result<String, GrantError> {
 // Spec
 // ---------------------------------------------------------------------------
 
-/// What an allow rule applies to. Exactly one kind per rule.
+/// What an allow rule applies to. Exactly one type per rule, named by the
+/// `type` field. A stored spec written with the field's former name `kind`
+/// is read through [`stored_spec`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Target {
     /// A compose project on a node.
     Project {
         node: NodeName,
         project: ProjectName,
     },
+    /// Every compose project on a node whose policy root, as the node's
+    /// helper reports it, is `root`: projects created after the grant
+    /// included.
+    Root { node: NodeName, root: GrantRoot },
     /// A container on a node.
     Container {
         node: NodeName,
@@ -560,16 +611,47 @@ pub enum Target {
     Node { node: NodeName },
     /// Not tied to any node (changelog reads, infra issues). A struct variant
     /// rather than a unit one so that `deny_unknown_fields` applies to it and
-    /// a stray field (`{"kind": "global", "node": ...}`) is refused.
+    /// a stray field (`{"type": "global", "node": ...}`) is refused.
     Global {},
 }
 
 /// One allow rule: these ops on this target.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, try_from = "RawRule")]
 pub struct AllowRule {
     pub ops: Vec<OpKey>,
     pub target: Target,
+}
+
+/// An allow rule as written, its target not yet read: a target that names
+/// its type under the field's former name `kind` (and has no `type`) is
+/// refused with a message saying so, rather than serde's bare "missing
+/// field `type`". A stored spec never reaches this with `kind`
+/// ([`stored_spec`] renames it first).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRule {
+    ops: Vec<OpKey>,
+    target: serde_json::Value,
+}
+
+impl TryFrom<RawRule> for AllowRule {
+    type Error = String;
+    fn try_from(raw: RawRule) -> Result<Self, String> {
+        if let Some(t) = raw.target.as_object()
+            && t.contains_key("kind")
+            && !t.contains_key("type")
+        {
+            return Err("a rule target's field `kind` was renamed `type`: \
+                        write {\"type\": ...} instead of {\"kind\": ...}"
+                .to_string());
+        }
+        let target = serde_json::from_value(raw.target).map_err(|e| e.to_string())?;
+        Ok(Self {
+            ops: raw.ops,
+            target,
+        })
+    }
 }
 
 /// Whether a tool is advertised to a grant as needing the user's approval
@@ -608,6 +690,27 @@ impl TryFrom<RawSpec> for GrantSpec {
     fn try_from(raw: RawSpec) -> Result<Self, InvalidGrant> {
         Self::new(raw.allow)?.with_approval(raw.approval)
     }
+}
+
+/// A spec as stored, before validation. A rule target that names its type
+/// under the field's former name `kind` (and has no `type`) is read as if
+/// it said `type`: serde's `alias` does not apply to an internal tag, so the
+/// field is renamed in the JSON before it is deserialized. Only stored
+/// specs are read this way; a spec being created or replaced must say
+/// `type`, and every spec is written with `type`.
+fn stored_spec(text: &str) -> Result<RawSpec, serde_json::Error> {
+    let mut v: serde_json::Value = serde_json::from_str(text)?;
+    if let Some(rules) = v.get_mut("allow").and_then(|a| a.as_array_mut()) {
+        for rule in rules {
+            if let Some(target) = rule.get_mut("target").and_then(|t| t.as_object_mut())
+                && !target.contains_key("type")
+                && let Some(kind) = target.remove("kind")
+            {
+                target.insert("type".to_string(), kind);
+            }
+        }
+    }
+    serde_json::from_value(v)
 }
 
 /// `approval` keyed by current tool names: a former name
@@ -709,7 +812,7 @@ impl GrantSpec {
     /// A spec read back from the store: as deserializing, with
     /// [`Check::Stored`].
     fn from_stored(text: &str) -> Result<Self, CorruptGrant> {
-        let raw: RawSpec = serde_json::from_str(text).map_err(CorruptGrant::Spec)?;
+        let raw = stored_spec(text).map_err(CorruptGrant::Spec)?;
         Self::checked(raw.allow, Check::Stored)
             .and_then(|s| s.approval_checked(raw.approval, Check::Stored))
             .map_err(CorruptGrant::Rules)
@@ -817,11 +920,13 @@ impl GrantSpec {
     }
 
     /// Whether some rule listing `op` could cover a path inside compose
-    /// project `project` on `node`: a node rule, that project's rule, or a
-    /// path rule on the node not tied to another project.
+    /// project `project` on `node`: a node rule, that project's rule, a
+    /// root rule on the node (the project's root is not known by name; the
+    /// resolved path's decides), or a path rule on the node not tied to
+    /// another project.
     pub fn may_reach_project_paths(&self, op: &str, node: &str, project: &str) -> bool {
         self.rules_for(op).any(|r| match &r.target {
-            Target::Node { node: n } => n.as_str() == node,
+            Target::Node { node: n } | Target::Root { node: n, .. } => n.as_str() == node,
             Target::Project {
                 node: n,
                 project: p,
@@ -870,6 +975,17 @@ impl GrantSpec {
                 _ => None,
             })
             .filter(|n| node.is_none_or(|want| want == *n))
+            .collect()
+    }
+
+    /// The nodes some root rule listing `op` is on: where a project's policy
+    /// root must be known before a target there can be decided.
+    pub fn root_rule_nodes(&self, op: &str) -> std::collections::BTreeSet<&str> {
+        self.rules_for(op)
+            .filter_map(|r| match &r.target {
+                Target::Root { node, .. } => Some(node.as_str()),
+                _ => None,
+            })
             .collect()
     }
 
@@ -930,6 +1046,7 @@ impl Target {
     pub fn node(&self) -> Option<&str> {
         match self {
             Target::Project { node, .. }
+            | Target::Root { node, .. }
             | Target::Container { node, .. }
             | Target::Path { node, .. }
             | Target::Dataset { node, .. }
@@ -946,6 +1063,7 @@ impl Target {
     /// |-------------|---------------------------------------------------------------|
     /// | `node`      | every target on that node, every dataset included             |
     /// | `project`   | the project, its containers, and paths inside its directory  |
+    /// | `root`      | as `project`, for every project whose resolved policy root is it |
     /// | `container` | that container only: never its project, a sibling container or a path |
     /// | `path`      | paths at or beneath it on that node (and in its project, if set); without a project, also mountpoints at or beneath it |
     /// | `dataset`   | that dataset and its descendants on that node                 |
@@ -960,6 +1078,7 @@ impl Target {
                 OpTarget::Project {
                     node: n,
                     project: p,
+                    ..
                 }
                 | OpTarget::Container {
                     node: n,
@@ -972,6 +1091,24 @@ impl Target {
                     ..
                 },
             ) => node.as_str() == n && project.as_str() == p,
+            (
+                Target::Root { node, root },
+                OpTarget::Project {
+                    node: n,
+                    root: Some(r),
+                    ..
+                }
+                | OpTarget::Container {
+                    node: n,
+                    root: Some(r),
+                    ..
+                }
+                | OpTarget::Path {
+                    node: n,
+                    root: Some(r),
+                    ..
+                },
+            ) => node.as_str() == n && root.as_str() == r,
             (
                 Target::Container { node, container },
                 OpTarget::Container {
@@ -990,6 +1127,7 @@ impl Target {
                     node: n,
                     project: p,
                     path: resolved,
+                    ..
                 },
             ) => {
                 node.as_str() == n
@@ -1392,7 +1530,7 @@ impl GrantStore {
             .await?;
         let mut n = 0;
         for (id, text) in specs {
-            let Ok(raw) = serde_json::from_str::<RawSpec>(&text) else {
+            let Ok(raw) = stored_spec(&text) else {
                 continue;
             };
             for d in current_approval_keys(raw.approval).1 {
@@ -1762,6 +1900,10 @@ fn describe_target(target: &Target) -> String {
             "compose project `{project}` on node `{node}`, its containers and the paths inside \
              its directory"
         ),
+        Target::Root { node, root } => format!(
+            "every compose project in policy root `{root}` on node `{node}` (projects created \
+             later included), their containers and the paths inside their directories"
+        ),
         Target::Container { node, container } => {
             format!("container `{container}` on node `{node}`")
         }
@@ -1805,6 +1947,7 @@ fn describe_kind(kind: crate::ops::TargetKind) -> &'static str {
 fn rule_kind_name(target: &Target) -> &'static str {
     match target {
         Target::Project { .. } => "project",
+        Target::Root { .. } => "root",
         Target::Container { .. } => "container",
         Target::Path { .. } => "path",
         Target::Dataset { .. } => "dataset",
@@ -1820,7 +1963,9 @@ fn rule_kind_covers(target: &Target, kind: crate::ops::TargetKind) -> bool {
     match target {
         Target::Global {} => kind == K::Global,
         Target::Node { .. } => kind != K::Global,
-        Target::Project { .. } => matches!(kind, K::Project | K::Container | K::Path),
+        Target::Project { .. } | Target::Root { .. } => {
+            matches!(kind, K::Project | K::Container | K::Path)
+        }
         Target::Container { .. } => kind == K::Container,
         Target::Path { project, .. } => {
             kind == K::Path || (kind == K::Mountpoint && project.is_none())
@@ -1936,13 +2081,13 @@ mod tests {
         serde_json::from_value(json!({
             "allow": [
                 {"ops": ["compose.restart", "file.read"],
-                 "target": {"kind": "project", "node": "charlie", "project": "jellyfin"}},
+                 "target": {"type": "project", "node": "charlie", "project": "jellyfin"}},
                 {"ops": ["file.edit"],
-                 "target": {"kind": "path", "node": "charlie", "path": "/tank/docker/jellyfin"}},
+                 "target": {"type": "path", "node": "charlie", "path": "/tank/docker/jellyfin"}},
                 {"ops": ["logs.read"],
-                 "target": {"kind": "container", "node": "charlie", "container": "jellyfin"}},
-                {"ops": ["dataset.list"], "target": {"kind": "node", "node": "charlie"}},
-                {"ops": ["changelog.list"], "target": {"kind": "global"}}
+                 "target": {"type": "container", "node": "charlie", "container": "jellyfin"}},
+                {"ops": ["dataset.list"], "target": {"type": "node", "node": "charlie"}},
+                {"ops": ["changelog.list"], "target": {"type": "global"}}
             ]
         }))
         .unwrap()
@@ -2219,17 +2364,17 @@ mod tests {
             let w = format!("jelly{ch}");
             for v in [
                 json!({"allow": [{"ops": [format!("compose.{ch}")],
-                    "target": {"kind": "global"}}]}),
+                    "target": {"type": "global"}}]}),
                 json!({"allow": [{"ops": ["compose.up"],
-                    "target": {"kind": "node", "node": w}}]}),
+                    "target": {"type": "node", "node": w}}]}),
                 json!({"allow": [{"ops": ["compose.up"],
-                    "target": {"kind": "project", "node": "charlie", "project": w}}]}),
+                    "target": {"type": "project", "node": "charlie", "project": w}}]}),
                 json!({"allow": [{"ops": ["logs.read"],
-                    "target": {"kind": "container", "node": "charlie", "container": w}}]}),
+                    "target": {"type": "container", "node": "charlie", "container": w}}]}),
                 json!({"allow": [{"ops": ["file.read"],
-                    "target": {"kind": "path", "node": "charlie", "path": format!("/srv/{w}")}}]}),
+                    "target": {"type": "path", "node": "charlie", "path": format!("/srv/{w}")}}]}),
                 json!({"allow": [{"ops": ["file.read"],
-                    "target": {"kind": "path", "node": "charlie", "project": w, "path": "/srv"}}]}),
+                    "target": {"type": "path", "node": "charlie", "project": w, "path": "/srv"}}]}),
             ] {
                 let err = spec_err(v.clone());
                 assert!(err.contains("wildcard"), "{v}: {err}");
@@ -2246,24 +2391,24 @@ mod tests {
         // Each rule carries exactly one target; extra keys are refused.
         for v in [
             json!({"allow": []}),
-            json!({"allow": [{"ops": [], "target": {"kind": "global"}}]}),
+            json!({"allow": [{"ops": [], "target": {"type": "global"}}]}),
             json!({"allow": [{"ops": ["compose.up"]}]}),
-            json!({"allow": [{"ops": ["compose.up"], "target": {"kind": "global", "node": "charlie"}}]}),
+            json!({"allow": [{"ops": ["compose.up"], "target": {"type": "global", "node": "charlie"}}]}),
             json!({"allow": [{"ops": ["compose.up"],
-                "target": {"kind": "node", "node": "charlie", "project": "x"}}]}),
-            json!({"allow": [{"ops": ["compose.up"], "target": {"kind": "everything"}}]}),
-            json!({"allow": [{"ops": ["compose.up"], "target": {"kind": "global"}, "extra": 1}]}),
-            json!({"allow": [{"ops": ["compose.up"], "target": {"kind": "global"}}], "deny": []}),
-            json!({"allow": [{"ops": ["secret.set"], "target": {"kind": "global"}}]}),
-            json!({"allow": [{"ops": ["grant.create"], "target": {"kind": "global"}}]}),
-            json!({"allow": [{"ops": ["sandbox.destroy"], "target": {"kind": "global"}}]}),
-            json!({"allow": [{"ops": ["Compose.up"], "target": {"kind": "global"}}]}),
-            json!({"allow": [{"ops": ["compose"], "target": {"kind": "global"}}]}),
-            json!({"allow": [{"ops": ["compose.up"], "target": {"kind": "node", "node": ""}}]}),
-            json!({"allow": [{"ops": ["compose.up"], "target": {"kind": "node", "node": "charlie "}}]}),
-            json!({"allow": [{"ops": ["compose.up"], "target": {"kind": "node", "node": "-charlie"}}]}),
+                "target": {"type": "node", "node": "charlie", "project": "x"}}]}),
+            json!({"allow": [{"ops": ["compose.up"], "target": {"type": "everything"}}]}),
+            json!({"allow": [{"ops": ["compose.up"], "target": {"type": "global"}, "extra": 1}]}),
+            json!({"allow": [{"ops": ["compose.up"], "target": {"type": "global"}}], "deny": []}),
+            json!({"allow": [{"ops": ["secret.set"], "target": {"type": "global"}}]}),
+            json!({"allow": [{"ops": ["grant.create"], "target": {"type": "global"}}]}),
+            json!({"allow": [{"ops": ["sandbox.destroy"], "target": {"type": "global"}}]}),
+            json!({"allow": [{"ops": ["Compose.up"], "target": {"type": "global"}}]}),
+            json!({"allow": [{"ops": ["compose"], "target": {"type": "global"}}]}),
+            json!({"allow": [{"ops": ["compose.up"], "target": {"type": "node", "node": ""}}]}),
+            json!({"allow": [{"ops": ["compose.up"], "target": {"type": "node", "node": "charlie "}}]}),
+            json!({"allow": [{"ops": ["compose.up"], "target": {"type": "node", "node": "-charlie"}}]}),
             json!({"allow": [{"ops": ["compose.up"],
-                "target": {"kind": "project", "node": "charlie", "project": "a/b"}}]}),
+                "target": {"type": "project", "node": "charlie", "project": "a/b"}}]}),
         ] {
             assert!(
                 serde_json::from_value::<GrantSpec>(v.clone()).is_err(),
@@ -2418,7 +2563,7 @@ mod tests {
         // A new spec may name a former tool too; it is stored under the
         // current name.
         let new: GrantSpec = serde_json::from_value(json!({
-            "allow": [{"ops": ["changelog.show"], "target": {"kind": "global"}}],
+            "allow": [{"ops": ["changelog.show"], "target": {"type": "global"}}],
             "approval": {"homelab_changelog_show": "required"}
         }))
         .expect("a former name in a new spec");
@@ -2453,14 +2598,14 @@ mod tests {
             ),
         ] {
             let stored = json!({
-                "allow": [{"ops": ops, "target": {"kind": "node", "node": "charlie"}}],
+                "allow": [{"ops": ops, "target": {"type": "node", "node": "charlie"}}],
                 "approval": {former: "not_required"}
             })
             .to_string();
             let spec = GrantSpec::from_stored(&stored).expect(former);
             assert_eq!(spec.approval(current), None, "{former} relaxed {current}");
             let stored = json!({
-                "allow": [{"ops": ops, "target": {"kind": "node", "node": "charlie"}}],
+                "allow": [{"ops": ops, "target": {"type": "node", "node": "charlie"}}],
                 "approval": {former: "required"}
             })
             .to_string();
@@ -2514,6 +2659,7 @@ mod tests {
         OpTarget::Project {
             node: node.into(),
             project: project.into(),
+            root: None,
         }
     }
 
@@ -2522,6 +2668,7 @@ mod tests {
             node: node.into(),
             project: project.into(),
             path: p.into(),
+            root: None,
         }
     }
 
@@ -2530,6 +2677,7 @@ mod tests {
             node: node.into(),
             project: project.into(),
             container: c.into(),
+            root: None,
         }
     }
 
@@ -2585,7 +2733,7 @@ mod tests {
     #[test]
     fn a_path_rule_with_a_project_needs_that_project() {
         let spec: GrantSpec = serde_json::from_value(json!({"allow": [
-            {"ops": ["file.read"], "target": {"kind": "path", "node": "charlie",
+            {"ops": ["file.read"], "target": {"type": "path", "node": "charlie",
              "project": "jellyfin", "path": "/tank/docker/jellyfin"}}
         ]}))
         .unwrap();
@@ -2639,7 +2787,7 @@ mod tests {
     /// other ops on the node keep working. A new spec with it is refused.
     #[tokio::test]
     async fn a_stored_node_rule_for_docker_exec_loads_and_authorizes_no_exec() {
-        let legacy = r#"{"allow":[{"ops":["docker.exec","logs.read"],"target":{"kind":"node","node":"charlie"}}],"approval":{"homelab_docker_exec":"not_required"}}"#;
+        let legacy = r#"{"allow":[{"ops":["docker.exec","logs.read"],"target":{"type":"node","node":"charlie"}}],"approval":{"homelab_docker_exec":"not_required"}}"#;
         assert!(matches!(
             serde_json::from_str::<GrantSpec>(legacy),
             Err(e) if e.to_string().contains("a container or a compose project")
@@ -2685,7 +2833,7 @@ mod tests {
     #[test]
     fn only_an_entry_refusing_node_rules_drops_one_and_named_nodes_follows() {
         let rule: AllowRule = serde_json::from_value(json!(
-            {"ops": ["no_such.op", "docker.exec"], "target": {"kind": "node", "node": "charlie"}}
+            {"ops": ["no_such.op", "docker.exec"], "target": {"type": "node", "node": "charlie"}}
         ))
         .unwrap();
         assert!(crate::ops::for_op("no_such.op").is_none());
@@ -2787,7 +2935,7 @@ mod tests {
         }
         assert!(
             serde_json::from_value::<GrantSpec>(json!({"allow": [{"ops": ["dataset.destroy"],
-                "target": {"kind": "dataset", "node": "charlie", "prefix": "scratch/*"}}]}))
+                "target": {"type": "dataset", "node": "charlie", "prefix": "scratch/*"}}]}))
             .unwrap_err()
             .to_string()
             .contains("wildcard")
@@ -2795,7 +2943,7 @@ mod tests {
         // A dataset rule takes exactly its two fields.
         assert!(
             serde_json::from_value::<GrantSpec>(json!({"allow": [{"ops": ["dataset.destroy"],
-                "target": {"kind": "dataset", "node": "charlie", "prefix": "scratch/a",
+                "target": {"type": "dataset", "node": "charlie", "prefix": "scratch/a",
                            "path": "/x"}}]}))
             .is_err()
         );
@@ -2805,8 +2953,8 @@ mod tests {
     fn a_dataset_rule_covers_datasets_on_its_node_only_and_a_node_rule_covers_all() {
         let spec: GrantSpec = serde_json::from_value(json!({"allow": [
             {"ops": ["dataset.destroy", "snapshot.destroy"],
-             "target": {"kind": "dataset", "node": "charlie", "prefix": "scratch/test/devbox-a"}},
-            {"ops": ["dataset.list"], "target": {"kind": "node", "node": "charlie"}}
+             "target": {"type": "dataset", "node": "charlie", "prefix": "scratch/test/devbox-a"}},
+            {"ops": ["dataset.list"], "target": {"type": "node", "node": "charlie"}}
         ]}))
         .unwrap();
         assert!(spec.allows("dataset.destroy", &dataset("charlie", "scratch/test/devbox-a")));
@@ -2836,7 +2984,7 @@ mod tests {
         serde_json::from_value(json!({
             "allow": [
                 {"ops": ["compose.restart", "compose.up", "file.read"],
-                 "target": {"kind": "project", "node": "charlie", "project": "jellyfin"}}
+                 "target": {"type": "project", "node": "charlie", "project": "jellyfin"}}
             ],
             "approval": {"homelab_compose": "required"}
         }))
@@ -2874,6 +3022,7 @@ mod tests {
         let project = OpTarget::Project {
             node: "charlie".into(),
             project: "jellyfin".into(),
+            root: None,
         };
         let before = f.grants.verify(token).await.unwrap();
         assert!(!before.spec.allows("compose.up", &project));
@@ -2941,7 +3090,7 @@ mod tests {
         let expected = hash_of(&minted.grant);
         let narrowed: GrantSpec = serde_json::from_value(json!({"allow": [
             {"ops": ["logs.read"],
-             "target": {"kind": "container", "node": "charlie", "container": "jellyfin"}}
+             "target": {"type": "container", "node": "charlie", "container": "jellyfin"}}
         ]}))
         .unwrap();
         let (a, b) = tokio::join!(
@@ -3004,7 +3153,7 @@ mod tests {
     fn describe_a_project_rule() {
         assert_eq!(
             described(json!({"allow": [{"ops": ["compose.restart", "logs.read"],
-                "target": {"kind": "project", "node": "charlie", "project": "jellyfin"}}]})),
+                "target": {"type": "project", "node": "charlie", "project": "jellyfin"}}]})),
             "Rule 1: may `compose.restart` (tool `homelab_compose`) on compose project \
              `jellyfin` on node `charlie`, its containers and the paths inside its directory.\n\
              Rule 1: may `logs.read` (tool `homelab_logs`) on compose project `jellyfin` on \
@@ -3016,7 +3165,7 @@ mod tests {
     fn describe_a_container_rule() {
         assert_eq!(
             described(json!({"allow": [{"ops": ["logs.read"],
-                "target": {"kind": "container", "node": "charlie", "container": "app"}}]})),
+                "target": {"type": "container", "node": "charlie", "container": "app"}}]})),
             "Rule 1: may `logs.read` (tool `homelab_logs`) on container `app` on node `charlie`."
         );
     }
@@ -3027,7 +3176,7 @@ mod tests {
     fn describe_compose_ops_on_a_container_rule() {
         assert_eq!(
             described(json!({"allow": [{"ops": ["compose.restart", "compose.up"],
-                "target": {"kind": "container", "node": "alpha", "container": "authelia"}}]})),
+                "target": {"type": "container", "node": "alpha", "container": "authelia"}}]})),
             "Rule 1: may `compose.restart` (tool `homelab_compose`) on container `authelia` on \
              node `alpha`: only a call naming, in `services`, the compose services of \
              containers such rules cover, never the whole compose project.\n\
@@ -3043,9 +3192,9 @@ mod tests {
         assert_eq!(
             described(json!({"allow": [
                 {"ops": ["file.read"],
-                 "target": {"kind": "path", "node": "charlie", "path": "/srv/app/conf"}},
+                 "target": {"type": "path", "node": "charlie", "path": "/srv/app/conf"}},
                 {"ops": ["file.edit"],
-                 "target": {"kind": "path", "node": "charlie", "project": "app",
+                 "target": {"type": "path", "node": "charlie", "project": "app",
                             "path": "/srv/app/conf"}}]})),
             "Rule 1: may `file.read` (tool `homelab_file_read`) on paths at or beneath \
              `/srv/app/conf` on node `charlie`.\n\
@@ -3058,7 +3207,7 @@ mod tests {
     fn describe_a_dataset_rule() {
         assert_eq!(
             described(json!({"allow": [{"ops": ["dataset.destroy"],
-                "target": {"kind": "dataset", "node": "charlie", "prefix": "scratch/test/a"}}]})),
+                "target": {"type": "dataset", "node": "charlie", "prefix": "scratch/test/a"}}]})),
             "Rule 1: may `dataset.destroy` (tool `homelab_dataset_destroy`) on ZFS dataset \
              `scratch/test/a` on node `charlie` and its descendants."
         );
@@ -3068,7 +3217,7 @@ mod tests {
     fn describe_a_mountpoint_rule() {
         assert_eq!(
             described(json!({"allow": [{"ops": ["dataset.create"],
-                "target": {"kind": "path", "node": "charlie", "path": "/srv/devbox"}}]})),
+                "target": {"type": "path", "node": "charlie", "path": "/srv/devbox"}}]})),
             "Rule 1: may `dataset.create` (tool `homelab_dataset_create`) with a mountpoint \
              among the paths at or beneath `/srv/devbox` on node `charlie`."
         );
@@ -3078,7 +3227,7 @@ mod tests {
     fn describe_a_node_rule() {
         assert_eq!(
             described(json!({"allow": [{"ops": ["docker.df"],
-                "target": {"kind": "node", "node": "charlie"}}]})),
+                "target": {"type": "node", "node": "charlie"}}]})),
             "Rule 1: may `docker.df` (tool `homelab_docker_usage`) on everything on node \
              `charlie`, every dataset included."
         );
@@ -3090,7 +3239,7 @@ mod tests {
     fn describe_a_node_rule_for_host_logs() {
         assert_eq!(
             described(json!({"allow": [{"ops": ["logs.host_read"],
-                "target": {"kind": "node", "node": "charlie"}}]})),
+                "target": {"type": "node", "node": "charlie"}}]})),
             "Rule 1: may `logs.host_read` (tool `homelab_logs`) on node `charlie`: read its host \
              journal, any unit, from Loki."
         );
@@ -3100,7 +3249,7 @@ mod tests {
     fn describe_a_global_rule() {
         assert_eq!(
             described(json!({"allow": [{"ops": ["issue.infra_file"],
-                "target": {"kind": "global"}}]})),
+                "target": {"type": "global"}}]})),
             "Rule 1: may `issue.infra_file` (tool `homelab_infra_issue_file`) on what is tied \
              to no node (changelog, infra issues, its own status report)."
         );
@@ -3115,10 +3264,10 @@ mod tests {
             serde_json::from_value::<GrantSpec>(json!({"allow": [{"ops": [op], "target": target}]}))
         };
         for target in [
-            json!({"kind": "container", "node": "charlie", "container": "app"}),
-            json!({"kind": "project", "node": "charlie", "project": "app"}),
-            json!({"kind": "path", "node": "charlie", "path": "/srv"}),
-            json!({"kind": "global"}),
+            json!({"type": "container", "node": "charlie", "container": "app"}),
+            json!({"type": "project", "node": "charlie", "project": "app"}),
+            json!({"type": "path", "node": "charlie", "path": "/srv"}),
+            json!({"type": "global"}),
         ] {
             let e = parse("logs.host_read", target.clone())
                 .expect_err("host logs on a narrower rule")
@@ -3129,22 +3278,22 @@ mod tests {
                 "{target}: {e}"
             );
         }
-        let node = parse("logs.host_read", json!({"kind": "node", "node": "charlie"}))
+        let node = parse("logs.host_read", json!({"type": "node", "node": "charlie"}))
             .expect("host logs on a node rule");
         assert!(node.covers_node("logs.host_read", "charlie"));
         assert!(!node.covers_node("logs.host_read", "delta"));
         assert!(!node.covers_node("logs.read", "charlie"));
         for target in [
-            json!({"kind": "container", "node": "charlie", "container": "app"}),
-            json!({"kind": "project", "node": "charlie", "project": "app"}),
-            json!({"kind": "node", "node": "charlie"}),
+            json!({"type": "container", "node": "charlie", "container": "app"}),
+            json!({"type": "project", "node": "charlie", "project": "app"}),
+            json!({"type": "node", "node": "charlie"}),
         ] {
             parse("logs.read", target.clone()).unwrap_or_else(|e| panic!("{target}: {e}"));
         }
         // A container rule's `logs.read` covers no node-wide target.
         let container = parse(
             "logs.read",
-            json!({"kind": "container", "node": "charlie", "container": "app"}),
+            json!({"type": "container", "node": "charlie", "container": "app"}),
         )
         .unwrap();
         assert!(!container.covers_node("logs.read", "charlie"));
@@ -3158,28 +3307,28 @@ mod tests {
     fn a_rule_that_could_grant_nothing_is_refused() {
         let parse = |v: serde_json::Value| serde_json::from_value::<GrantSpec>(v);
         let e = parse(json!({"allow": [{"ops": ["issue.infra_file", "made.up"],
-            "target": {"kind": "global"}}]}))
+            "target": {"type": "global"}}]}))
         .unwrap_err()
         .to_string();
         assert!(e.contains("\"made.up\", which no tool performs"), "{e}");
         for (op, target) in [
             (
                 "compose.down",
-                json!({"kind": "container", "node": "charlie", "container": "app"}),
+                json!({"type": "container", "node": "charlie", "container": "app"}),
             ),
             (
                 "secret.list",
-                json!({"kind": "container", "node": "charlie", "container": "app"}),
+                json!({"type": "container", "node": "charlie", "container": "app"}),
             ),
-            ("changelog.list", json!({"kind": "node", "node": "charlie"})),
-            ("logs.read", json!({"kind": "global"})),
+            ("changelog.list", json!({"type": "node", "node": "charlie"})),
+            ("logs.read", json!({"type": "global"})),
             (
                 "dataset.destroy",
-                json!({"kind": "path", "node": "charlie", "path": "/srv"}),
+                json!({"type": "path", "node": "charlie", "path": "/srv"}),
             ),
             (
                 "dataset.create",
-                json!({"kind": "path", "node": "charlie", "project": "app", "path": "/srv"}),
+                json!({"type": "path", "node": "charlie", "project": "app", "path": "/srv"}),
             ),
         ] {
             let e = parse(json!({"allow": [{"ops": [op], "target": target}]}))
@@ -3209,7 +3358,7 @@ mod tests {
         assert_eq!(
             described(json!({
                 "allow": [{"ops": ["compose.down", "logs.read"],
-                    "target": {"kind": "project", "node": "charlie", "project": "app"}}],
+                    "target": {"type": "project", "node": "charlie", "project": "app"}}],
                 "approval": {"homelab_compose_down": "required",
                              "homelab_logs": "required"}})),
             "Rule 1: may `compose.down` (tool `homelab_compose_remove`) on compose project `app` \
@@ -3221,5 +3370,275 @@ mod tests {
              Approval: `homelab_logs` is listed to this grant as needing the user's approval, \
              so the client asks before every call, whatever the tool's default."
         );
+    }
+}
+
+#[cfg(test)]
+mod root_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    use serde_json::json;
+
+    fn root_spec(ops: &[&str], node: &str, root: &str) -> Result<GrantSpec, serde_json::Error> {
+        serde_json::from_value(json!({"allow": [{"ops": ops,
+            "target": {"type": "root", "node": node, "root": root}}]}))
+    }
+
+    fn project(node: &str, project: &str, root: Option<&str>) -> OpTarget {
+        OpTarget::Project {
+            node: node.into(),
+            project: project.into(),
+            root: root.map(str::to_string),
+        }
+    }
+
+    fn container(node: &str, root: Option<&str>) -> OpTarget {
+        OpTarget::Container {
+            node: node.into(),
+            project: "web".into(),
+            container: "web-app-1".into(),
+            root: root.map(str::to_string),
+        }
+    }
+
+    fn path(node: &str, root: Option<&str>) -> OpTarget {
+        OpTarget::Path {
+            node: node.into(),
+            project: "web".into(),
+            path: "/srv/docker/web/compose.yaml".into(),
+            root: root.map(str::to_string),
+        }
+    }
+
+    /// A root rule covers the projects, containers and paths whose resolved
+    /// root is its own on its node, and nothing else: not another root,
+    /// another node, an unknown root, a dataset, a mountpoint, the node or
+    /// the global scope.
+    #[test]
+    fn a_root_rule_covers_what_a_project_rule_would_in_its_root() {
+        let spec = root_spec(
+            &["compose.restart", "logs.read", "file.read"],
+            "charlie",
+            "docker",
+        )
+        .unwrap();
+        assert!(spec.allows("compose.restart", &project("charlie", "web", Some("docker"))));
+        assert!(spec.allows(
+            "compose.restart",
+            &project("charlie", "new-later", Some("docker"))
+        ));
+        assert!(spec.allows("logs.read", &container("charlie", Some("docker"))));
+        assert!(spec.allows("file.read", &path("charlie", Some("docker"))));
+        assert!(!spec.allows("compose.restart", &project("charlie", "web", Some("apps"))));
+        assert!(!spec.allows("compose.restart", &project("charlie", "web", None)));
+        assert!(!spec.allows("compose.restart", &project("alpha", "web", Some("docker"))));
+        assert!(!spec.allows("logs.read", &container("charlie", None)));
+        assert!(!spec.allows("file.read", &path("alpha", Some("docker"))));
+        assert!(!spec.allows("compose.up", &project("charlie", "web", Some("docker"))));
+        let others = [
+            OpTarget::Dataset {
+                node: "charlie".into(),
+                dataset: "tank/docker".into(),
+            },
+            OpTarget::Mountpoint {
+                node: "charlie".into(),
+                path: "/srv/docker".into(),
+            },
+            OpTarget::Node {
+                node: "charlie".into(),
+            },
+            OpTarget::Global,
+        ];
+        for t in &others {
+            assert!(!spec.rules()[0].target.covers(t), "{t}");
+        }
+        assert_eq!(spec.rules()[0].target.node(), Some("charlie"));
+    }
+
+    /// The name-level queries: a root rule names its node, may reach any
+    /// project's paths there (the resolved root decides), and is the one
+    /// rule that needs a project's root.
+    #[test]
+    fn name_level_queries_of_a_root_rule() {
+        let spec = root_spec(&["file.read"], "charlie", "docker").unwrap();
+        assert!(spec.nodes_for("file.read").contains("charlie"));
+        assert!(spec.may_reach_project_paths("file.read", "charlie", "anything"));
+        assert!(!spec.may_reach_project_paths("file.read", "alpha", "anything"));
+        assert!(!spec.may_reach_project_paths("file.edit", "charlie", "anything"));
+        assert_eq!(
+            spec.root_rule_nodes("file.read")
+                .into_iter()
+                .collect::<Vec<_>>(),
+            ["charlie"]
+        );
+        assert!(spec.root_rule_nodes("file.edit").is_empty());
+        assert!(
+            spec.dataset_nodes("file.read", None, "tank/docker")
+                .is_empty()
+        );
+        let project_rule: GrantSpec =
+            serde_json::from_value(json!({"allow": [{"ops": ["file.read"],
+            "target": {"type": "project", "node": "charlie", "project": "web"}}]}))
+            .unwrap();
+        assert!(project_rule.root_rule_nodes("file.read").is_empty());
+    }
+
+    /// The spelling: it round-trips, refuses unknown fields, a missing root,
+    /// wildcards and a name outside the helper's root grammar; it takes
+    /// project, container and path ops (`docker.exec` included) but no
+    /// dataset, host-journal or global op.
+    #[test]
+    fn a_root_rule_parses_and_is_checked() {
+        let spec = root_spec(&["docker.exec", "compose.down"], "charlie", "docker").unwrap();
+        let text = serde_json::to_string(&spec).unwrap();
+        assert!(text.contains(r#""type":"root""#), "{text}");
+        assert_eq!(serde_json::from_str::<GrantSpec>(&text).unwrap(), spec);
+
+        let err = |v: serde_json::Value| {
+            serde_json::from_value::<GrantSpec>(v)
+                .unwrap_err()
+                .to_string()
+        };
+        let e = err(json!({"allow": [{"ops": ["logs.read"],
+            "target": {"type": "root", "node": "charlie", "root": "docker", "project": "x"}}]}));
+        assert!(e.contains("unknown field"), "{e}");
+        let e = err(json!({"allow": [{"ops": ["logs.read"],
+            "target": {"type": "root", "node": "charlie"}}]}));
+        assert!(e.contains("missing field `root`"), "{e}");
+        for w in ["dock*", "d?", "[d]"] {
+            let e = root_spec(&["logs.read"], "charlie", w)
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("wildcard"), "{w}: {e}");
+        }
+        let long = "r".repeat(33);
+        for bad in ["", "Docker", "1docker", "doc ker", "a/b", long.as_str()] {
+            let e = root_spec(&["logs.read"], "charlie", bad)
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("root"), "{bad}: {e}");
+        }
+        for op in ["dataset.list", "changelog.list", "logs.host_read"] {
+            let e = root_spec(&[op], "charlie", "docker").unwrap_err().to_string();
+            assert!(e.contains("never covers"), "{op}: {e}");
+            assert!(e.contains("a root target"), "{op}: {e}");
+        }
+    }
+
+    #[test]
+    fn describe_a_root_rule() {
+        let spec = root_spec(&["compose.restart"], "charlie", "docker").unwrap();
+        assert_eq!(
+            describe(&spec),
+            "Rule 1: may `compose.restart` (tool `homelab_compose`) on every compose project in \
+             policy root `docker` on node `charlie` (projects created later included), their \
+             containers and the paths inside their directories."
+        );
+    }
+
+    /// A spec being created whose target says `kind` and no `type` is
+    /// refused with a message naming the rename; one with neither is
+    /// refused as missing `type`.
+    #[test]
+    fn a_new_spec_with_kind_is_told_of_the_rename() {
+        let e = serde_json::from_value::<GrantSpec>(json!({"allow": [{"ops": ["logs.read"],
+            "target": {"kind": "node", "node": "charlie"}}]}))
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("`kind` was renamed `type`"), "{e}");
+        let e = serde_json::from_value::<GrantSpec>(json!({"allow": [{"ops": ["logs.read"],
+            "target": {"node": "charlie"}}]}))
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("missing field `type`"), "{e}");
+    }
+
+    /// A grant stored when the target's type field was named `kind` loads,
+    /// is shown and verified as it was, and is written back with `type`
+    /// when replaced; a spec being created must say `type`; a stored target
+    /// naming both fields is corrupt.
+    #[tokio::test]
+    async fn a_grant_stored_with_kind_still_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path()).await.unwrap());
+        let now = Arc::new(Mutex::new(
+            DateTime::from_timestamp(1_800_000_000, 0).unwrap(),
+        ));
+        let clock = Arc::clone(&now);
+        let grants =
+            GrantStore::with_clock(Arc::clone(&store), Arc::new(move || *clock.lock().unwrap()));
+        let current = root_spec(&["logs.read"], "charlie", "docker").unwrap();
+        let minted = grants
+            .create(NewGrant {
+                label: GrantLabel::parse("legacy").unwrap(),
+                spec: current.clone(),
+                expires_at: None,
+                created_by: "operator".into(),
+            })
+            .await
+            .unwrap();
+        let id = minted.grant.id.clone();
+
+        let legacy = r#"{"allow":[{"ops":["compose.restart"],"target":{"kind":"project","node":"charlie","project":"jellyfin"}},{"ops":["changelog.list"],"target":{"kind":"global"}}]}"#;
+        let e = serde_json::from_str::<GrantSpec>(legacy)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("`kind` was renamed `type`"), "{e}");
+        let set = |text: &'static str| {
+            let key = id.clone();
+            store.call(move |c| {
+                c.execute(
+                    "UPDATE grants SET spec = ?2 WHERE id = ?1",
+                    params![key.as_str(), text],
+                )?;
+                Ok::<_, GrantError>(())
+            })
+        };
+        set(legacy).await.unwrap();
+
+        let shown = grants.show(&id).await.expect("a kind grant loads");
+        let verified = grants.verify(minted.token.expose()).await.unwrap();
+        for spec in [&shown.spec, &verified.spec] {
+            assert!(spec.allows(
+                "compose.restart",
+                &OpTarget::Project {
+                    node: "charlie".into(),
+                    project: "jellyfin".into(),
+                    root: None,
+                }
+            ));
+            assert!(spec.allows("changelog.list", &OpTarget::Global));
+        }
+        assert_eq!(shown.spec_hash, spec_sha256(legacy));
+        let shown_json = serde_json::to_value(&shown.spec).unwrap();
+        assert_eq!(shown_json["allow"][0]["target"]["type"], "project");
+        assert!(shown_json["allow"][0]["target"].get("kind").is_none());
+
+        let changed = grants
+            .update(
+                &id,
+                current.clone(),
+                &SpecHash::parse(&shown.spec_hash).unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(changed.after.spec, current);
+        let stored: String = store
+            .call(move |c| {
+                Ok::<_, GrantError>(c.query_row("SELECT spec FROM grants", [], |r| r.get(0))?)
+            })
+            .await
+            .unwrap();
+        assert!(stored.contains(r#""type":"root""#), "{stored}");
+        assert!(!stored.contains("kind"), "{stored}");
+
+        set(r#"{"allow":[{"ops":["changelog.list"],"target":{"kind":"global","type":"global"}}]}"#)
+            .await
+            .unwrap();
+        assert!(matches!(
+            grants.show(&id).await,
+            Err(GrantError::Corrupt { .. })
+        ));
     }
 }

@@ -16,22 +16,37 @@ use serde::Serialize;
 /// A resolved operation target. Every name is the resolved one: the inventory
 /// node name, the compose project label, the container name `docker ps`
 /// reported, the path the node's helper resolved.
+///
+/// `root`, on the project-scoped variants, is the node policy root the
+/// node's helper reports the project in (`compose.discover`,
+/// `compose.locate`), never one guessed from a path. `None` when it was not
+/// asked for or the helper named none; a grant's `root` rule covers nothing
+/// whose root is `None`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum OpTarget {
     /// A compose project on a node.
-    Project { node: String, project: String },
+    Project {
+        node: String,
+        project: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        root: Option<String>,
+    },
     /// One container on a node, and the compose project it belongs to.
     Container {
         node: String,
         project: String,
         container: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        root: Option<String>,
     },
     /// A file or directory on a node, inside a compose project's directory.
     Path {
         node: String,
         project: String,
         path: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        root: Option<String>,
     },
     /// A ZFS dataset on a node, as the node's helper listed it (for a
     /// snapshot op, the snapshot's dataset; for a create, the parent the
@@ -62,20 +77,41 @@ impl OpTarget {
     }
 }
 
+/// ` in root <root>` when `root` is known, else nothing.
+fn in_root(root: &Option<String>) -> String {
+    root.as_deref()
+        .map(|r| format!(" in root {r}"))
+        .unwrap_or_default()
+}
+
 impl fmt::Display for OpTarget {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            OpTarget::Project { node, project } => write!(f, "project {project} on {node}"),
+            OpTarget::Project {
+                node,
+                project,
+                root,
+            } => write!(f, "project {project}{} on {node}", in_root(root)),
             OpTarget::Container {
                 node,
                 project,
                 container,
-            } => write!(f, "container {container} (project {project}) on {node}"),
+                root,
+            } => write!(
+                f,
+                "container {container} (project {project}{}) on {node}",
+                in_root(root)
+            ),
             OpTarget::Path {
                 node,
                 project,
                 path,
-            } => write!(f, "path {path} (project {project}) on {node}"),
+                root,
+            } => write!(
+                f,
+                "path {path} (project {project}{}) on {node}",
+                in_root(root)
+            ),
             OpTarget::Dataset { node, dataset } => write!(f, "dataset {dataset} on {node}"),
             OpTarget::Mountpoint { node, path } => write!(f, "mountpoint {path} on {node}"),
             OpTarget::Node { node } => write!(f, "node {node}"),
@@ -90,18 +126,19 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn serializes_with_its_kind() {
+    fn serializes_with_its_type() {
         assert_eq!(
             serde_json::to_value(OpTarget::Project {
                 node: "charlie".into(),
-                project: "jellyfin".into()
+                project: "jellyfin".into(),
+                root: None,
             })
             .unwrap(),
-            json!({"kind": "project", "node": "charlie", "project": "jellyfin"})
+            json!({"type": "project", "node": "charlie", "project": "jellyfin"})
         );
         assert_eq!(
             serde_json::to_value(OpTarget::Global).unwrap(),
-            json!({"kind": "global"})
+            json!({"type": "global"})
         );
         let dataset = OpTarget::Dataset {
             node: "charlie".into(),
@@ -109,10 +146,45 @@ mod tests {
         };
         assert_eq!(
             serde_json::to_value(&dataset).unwrap(),
-            json!({"kind": "dataset", "node": "charlie", "dataset": "scratch/test/devbox-a"})
+            json!({"type": "dataset", "node": "charlie", "dataset": "scratch/test/devbox-a"})
         );
         assert_eq!(dataset.node(), Some("charlie"));
         assert_eq!(dataset.to_string(), "dataset scratch/test/devbox-a on charlie");
+    }
+
+    #[test]
+    fn a_known_root_is_serialized_and_shown() {
+        let c = OpTarget::Container {
+            node: "charlie".into(),
+            project: "web".into(),
+            container: "web-app-1".into(),
+            root: Some("docker".into()),
+        };
+        assert_eq!(
+            serde_json::to_value(&c).unwrap(),
+            json!({"type": "container", "node": "charlie", "project": "web",
+                   "container": "web-app-1", "root": "docker"})
+        );
+        assert_eq!(
+            c.to_string(),
+            "container web-app-1 (project web in root docker) on charlie"
+        );
+        let p = OpTarget::Path {
+            node: "charlie".into(),
+            project: "web".into(),
+            path: "/srv/docker/web/compose.yaml".into(),
+            root: None,
+        };
+        assert_eq!(
+            p.to_string(),
+            "path /srv/docker/web/compose.yaml (project web) on charlie"
+        );
+        let project = OpTarget::Project {
+            node: "charlie".into(),
+            project: "web".into(),
+            root: Some("docker".into()),
+        };
+        assert_eq!(project.to_string(), "project web in root docker on charlie");
     }
 
     #[test]
@@ -132,7 +204,7 @@ mod tests {
         assert_eq!(mp.node(), Some("charlie"));
         assert_eq!(
             serde_json::to_value(&mp).unwrap(),
-            serde_json::json!({"kind": "mountpoint", "node": "charlie", "path": "/srv/data"})
+            serde_json::json!({"type": "mountpoint", "node": "charlie", "path": "/srv/data"})
         );
     }
 }

@@ -870,6 +870,7 @@ mod tests {
             image: "img".into(),
             compose_path: "/srv/app/compose.yaml".into(),
             ports: vec![],
+            root: None,
         }
     }
 

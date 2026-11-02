@@ -676,7 +676,7 @@ fn suppressed_row(grant_id: &str, principal: &str, minute: i64, count: u32) -> A
         grant_id: Some(grant_id.to_string()),
         tool: SUPPRESSED_TOOL.to_string(),
         op: None,
-        target: Some(json!({"kind": "suppressed", "minute": minute * 60, "count": count})),
+        target: Some(json!({"type": "suppressed", "minute": minute * 60, "count": count})),
         decision: AuditDecision::Deny,
         reason: Some(format!(
             "{count} further refused call(s) in this minute not recorded one by one (rate cap)"
@@ -1084,7 +1084,7 @@ impl ForgeLogLine {
         AuditRecord {
             op: None,
             target: Some(json!({
-                "kind": "forge_request",
+                "type": "forge_request",
                 "method": self.method,
                 "host": self.host,
                 "path": self.path,
@@ -1189,9 +1189,9 @@ mod tests {
         assert_eq!(cut.chars().count(), MAX_TEXT_CHARS + 1);
         assert!(cut.ends_with('…'));
 
-        let small = json!({"kind": "service", "service": "jellyfin"});
+        let small = json!({"type": "service", "service": "jellyfin"});
         assert_eq!(target_text(&small), small.to_string());
-        let big = json!({"kind": "service", "service": "x".repeat(MAX_TARGET_BYTES)});
+        let big = json!({"type": "service", "service": "x".repeat(MAX_TARGET_BYTES)});
         let stub: Value = serde_json::from_str(&target_text(&big)).expect("still JSON");
         assert_eq!(stub["truncated"], true);
         assert!(stub["prefix"].as_str().unwrap().chars().count() <= MAX_TEXT_CHARS + 1);
@@ -1235,7 +1235,7 @@ mod tests {
             id: GrantId::parse("grt_00000000000000aa").unwrap(),
             label: GrantLabel::parse("sandbox one").unwrap(),
             spec: serde_json::from_value(json!({"allow": [{"ops": ["logs.read"],
-                "target": {"kind": "node", "node": "charlie"}}]}))
+                "target": {"type": "node", "node": "charlie"}}]}))
             .unwrap(),
             spec_hash: String::new(),
             created_at: now,
@@ -1330,9 +1330,9 @@ mod tests {
     async fn notes_are_collected_per_call_only() {
         note_allowed("compose.up", json!({})); // outside any call: dropped
         let ((), notes) = collect(async {
-            note_allowed("logs.read", json!({"kind": "global"}));
-            note_denied("logs.read", json!({"kind": "global"}), "out of scope");
-            note_listed("service.which", json!({"kind": "list"}), 1, 2);
+            note_allowed("logs.read", json!({"type": "global"}));
+            note_denied("logs.read", json!({"type": "global"}), "out of scope");
+            note_listed("service.which", json!({"type": "list"}), 1, 2);
         })
         .await;
         assert_eq!(notes.len(), 3);
@@ -1361,14 +1361,14 @@ mod tests {
         let ok = AuditRecord::system(
             CONFIG_APPLY_TOOL,
             "policy_sync",
-            json!({"kind": "node", "node": "charlie", "delivery": "d-1"}),
+            json!({"type": "node", "node": "charlie", "delivery": "d-1"}),
             true,
             None,
         );
         let failed = AuditRecord::system(
             CONFIG_APPLY_TOOL,
             "server_config",
-            json!({"kind": "server_config", "delivery": "d-1"}),
+            json!({"type": "server_config", "delivery": "d-1"}),
             false,
             Some("invalid server.yaml: did not find expected key".into()),
         );
@@ -1413,13 +1413,13 @@ mod tests {
         let g = grant();
         let listed = |shown, filtered| Noted {
             op: "service.which".into(),
-            target: json!({"kind": "list"}),
+            target: json!({"type": "list"}),
             outcome: Outcome::Listed { shown, filtered },
         };
         let r = AuditRecord::for_call(&g, "homelab_which", &[listed(1, 3)]);
         assert_eq!(r.decision, AuditDecision::Allow);
         assert_eq!(r.reason.as_deref(), Some("allow (3 filtered)"));
-        assert_eq!(r.target, Some(json!({"kind": "list"})));
+        assert_eq!(r.target, Some(json!({"type": "list"})));
         let r = AuditRecord::for_call(&g, "homelab_which", &[listed(2, 0)]);
         assert_eq!(r.reason, None);
     }
@@ -1441,7 +1441,7 @@ mod tests {
         assert_eq!(r.principal, "oauth:op");
         assert_eq!(r.grant_id, None);
 
-        let t = json!({"kind": "project", "node": "charlie", "project": "jellyfin"});
+        let t = json!({"type": "project", "node": "charlie", "project": "jellyfin"});
         let allowed = Noted {
             op: "compose.restart".into(),
             target: t.clone(),
@@ -1594,7 +1594,7 @@ mod tests {
         assert_eq!(r.tool, FORGE_LOG_TOOL);
         assert_eq!(r.decision, AuditDecision::Deny);
         assert_eq!(r.reason.as_deref(), Some("repo not in spec"));
-        assert_eq!(r.target.as_ref().unwrap()["kind"], "forge_request");
+        assert_eq!(r.target.as_ref().unwrap()["type"], "forge_request");
     }
 
     // ---- retention and rate limits, on an injected clock ----

@@ -657,7 +657,7 @@ prompt (§6.2):
   values the controller names) from the output, best-effort. The server's own container
   is refused (`self_target`) when the self identity is configured. Its
   changelog entry names the container and the program only. Grantable on a
-  container or a project rule, never a node rule.
+  container, project or root rule, never a node rule.
 - `homelab_changelog_add` — a git write (direct push to the changelog branch)
   rather than an infra mutation. No approval flag: entries are append-only,
   git-tracked and revertible, so a bad one is corrected rather than gated.
@@ -855,7 +855,9 @@ server's hand-written `tools/list` and `tools/call` (`ServerHandler` for
   only the nodes the grant has a rule for the op on. It resolves its
   arguments, then calls `HomelabServer::authorize(principal, op, subject)`
   on what resolution produced (an `OpTarget`, `hlctrl-core` `op_target.rs`:
-  project, container, path, dataset, mountpoint, node or global), and acts
+  project, container, path, dataset, mountpoint, node or global; a project,
+  container or path target carries the project's policy root when it is
+  known), and acts
   only through the functions of `authz.rs` that take the `Authorized<T>`
   witness `authorize` returns (its constructor is private to that module).
   Resolution is read-only, so a refusal changed nothing.
@@ -868,14 +870,21 @@ server's hand-written `tools/list` and `tools/call` (`ServerHandler` for
   an ambiguity included. `homelab_docker_exec` resolves first, over every
   match, and requires only the resolved container, or every candidate of
   an ambiguity, to be in scope (`HomelabServer::exec_target`). A `project` rule covers the project, every
-  container and service of it, and the paths in its directory; a
+  container and service of it, and the paths in its directory; a `root`
+  rule covers the same for every project whose policy root, as the node's
+  helper reports it (`compose.discover`, `compose.locate`, or the root a
+  path resolved in), is the named one, projects created after the grant
+  included, and no dataset; a
   `container` rule covers that container only. `homelab_compose`'s
   lifecycle ops may be granted on either: a `project` rule allows the whole
   project, `container` rules only a call naming `services` whose containers
   they cover, with, for `up`, `start` and `rebuild`, the containers of every
   service the named ones depend on (read from the project's compose file,
   `compose_read::ServiceGraph`; a file it cannot follow refuses the call).
-  `homelab_compose_remove` needs a `project` rule.
+  `homelab_compose_remove` needs a `project` or `root` rule. A project's
+  root is asked of its node only for a grant with a `root` rule listing the
+  op there (`HomelabServer::root_index`); a project whose root the helper
+  does not report in exactly one root is covered by no `root` rule.
 - Every refusal of a grant, and every failure before authorization that
   would tell whether something exists (not found, unknown node, refused by
   the path guard: `HomelabServer::conceal`), is the same
@@ -1062,7 +1071,7 @@ operator stays in the loop through §6.2. See
   grantable op can be scoped to the narrowest thing it acts on: the dataset
   and snapshot ops by a `dataset` rule (a dataset and its descendants, e.g.
   `scratch/test/devbox-a`), the file ops by a `path` rule, the compose ops by a
-  `project` rule, the compose lifecycle ops, `logs.read` and
+  `project` rule (or a `root` rule, for every project of one policy root), the compose lifecycle ops, `logs.read` and
   `container.inspect` down to single
   containers by `container` rules; a `node` rule is the explicit way to
   grant them node-wide. A node's host journal (`logs.host_read`) is

@@ -876,7 +876,7 @@ impl Propagator {
                 HELPER_UPDATE_TOOL => "helper",
                 _ => "config",
             };
-            let mut t = json!({"kind": kind, "action": s.action, "outcome": s.outcome.as_str()});
+            let mut t = json!({"type": kind, "action": s.action, "outcome": s.outcome.as_str()});
             if let Some(node) = &s.target {
                 t["node"] = json!(node);
             }

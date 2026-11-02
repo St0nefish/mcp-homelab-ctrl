@@ -56,13 +56,15 @@ pub struct GrantCreateParams {
     /// leading or trailing whitespace.
     pub label: String,
     /// The grant spec: `{"allow": [{"ops": ["compose.restart"], "target":
-    /// {"kind": "project", "node": "charlie", "project": "jellyfin"}}],
-    /// "approval": {"homelab_compose": "not_required"}}`. Target kinds:
-    /// project, container, path, dataset (`{"kind": "dataset", "node":
-    /// "charlie", "prefix": "scratch/test/devbox-a"}`: that dataset and its
-    /// descendants), node, global. `docker.exec` takes a container or a
-    /// project target only, never a node. Every name is exact and must
-    /// exist now.
+    /// {"type": "project", "node": "charlie", "project": "jellyfin"}}],
+    /// "approval": {"homelab_compose": "not_required"}}`. Target types:
+    /// project, root (`{"type": "root", "node": "charlie", "root": "docker"}`:
+    /// every project in that `projects: true` policy root, as for a project
+    /// target, projects created later included), container, path, dataset
+    /// (`{"type": "dataset", "node": "charlie", "prefix":
+    /// "scratch/test/devbox-a"}`: that dataset and its descendants), node,
+    /// global. `docker.exec` takes a container, project or root target
+    /// only, never a node. Every name is exact and must exist now.
     pub spec: serde_json::Map<String, Value>,
     /// Lifetime in minutes, 1 to 10080 (7 days). Give exactly one of
     /// `ttl_minutes` and `no_expiry: true`.
@@ -296,10 +298,11 @@ impl HomelabServer {
 
     /// Check that everything `spec` names exists now: each node in the
     /// inventory, each project and container on its node (asked of the
-    /// node's helper, compared exactly), the project of a path rule, and the
-    /// dataset a dataset rule is scoped to (listed by its ZFS node's helper
-    /// under exactly that name). A path itself is not checked: it is matched
-    /// against what each call resolves.
+    /// node's helper, compared exactly), the root of a root rule (in the
+    /// node's policy as its helper reports it, and a `projects: true` root),
+    /// the project of a path rule, and the dataset a dataset rule is scoped
+    /// to (listed by its ZFS node's helper under exactly that name). A path
+    /// itself is not checked: it is matched against what each call resolves.
     async fn verify_grant_targets(&self, spec: &GrantSpec) -> Result<(), HlError> {
         let inv = self.load_inventory().await?;
         for rule in spec.rules() {
@@ -311,6 +314,30 @@ impl HomelabServer {
                 Target::Project { node, project } => {
                     self.project_exists(&inv, node.as_str(), project.as_str())
                         .await?;
+                }
+                Target::Root { node, root } => {
+                    let entry = helper_node(&inv, node.as_str(), "root")?;
+                    let policy = self
+                        .runner
+                        .priv_client(&entry.ssh_host, &self.cfg.deploy_user)
+                        .policy()
+                        .await?;
+                    match policy.roots().get(root.root_name()) {
+                        None => {
+                            return Err(HlError::not_found(format!(
+                                "policy root '{root}' not found on node {node}"
+                            )));
+                        }
+                        Some(r) if !r.projects => {
+                            return Err(HlError::InvalidInput {
+                                message: format!(
+                                    "policy root '{root}' on node {node} is not a projects root \
+                                     (projects: true); a root rule needs one"
+                                ),
+                            });
+                        }
+                        Some(_) => {}
+                    }
                 }
                 Target::Container { node, container } => {
                     let entry = helper_node(&inv, node.as_str(), "container")?;
@@ -416,7 +443,7 @@ impl HomelabServer {
         let g = &minted.grant;
         audit::note_allowed(
             "grant.create",
-            json!({"kind": "grant", "id": g.id, "label": g.label,
+            json!({"type": "grant", "id": g.id, "label": g.label,
                        "spec": g.spec, "expires_at": g.expires_at}),
         );
         Ok(json!({
@@ -490,7 +517,7 @@ impl HomelabServer {
             .revoke(&id, &caller.audit_name(), p.reason.as_deref())
             .await
             .map_err(|e| grant_err_json(&e))?;
-        audit::note_allowed("grant.revoke", json!({"kind": "grant", "id": g.id}));
+        audit::note_allowed("grant.revoke", json!({"type": "grant", "id": g.id}));
         let notified = self.sessions.notify_and_forget(&g.id).await;
         Ok(json!({
             "grant": grant_json(&g, Utc::now()),
@@ -528,7 +555,7 @@ impl HomelabServer {
             .map_err(|e| grant_err_json(&e))?;
         audit::note_allowed(
             "grant.extend",
-            json!({"kind": "grant", "id": g.id, "expires_at": g.expires_at}),
+            json!({"type": "grant", "id": g.id, "expires_at": g.expires_at}),
         );
         Ok(json!({ "grant": grant_json(&g, Utc::now()) }))
     }
@@ -551,7 +578,7 @@ impl HomelabServer {
         let (before, after) = (&changed.before, &changed.after);
         audit::note_allowed(
             "grant.update",
-            json!({"kind": "grant", "id": after.id,
+            json!({"type": "grant", "id": after.id,
                        "before": {"spec": before.spec, "spec_hash": before.spec_hash},
                        "after": {"spec": after.spec, "spec_hash": after.spec_hash}}),
         );
