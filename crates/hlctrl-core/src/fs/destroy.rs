@@ -2965,6 +2965,8 @@ mod tests {
         prop.mount_point = Some(mount_point.to_string());
         prop.root = Some(root.to_string());
         prop.parent_shared = parent_shared;
+        prop.parent_mount_point = Some("/pool".to_string());
+        prop.parent_root = Some("/".to_string());
         peer.mounts = vec![prop];
         n.holders = vec![peer];
         n.host_peers = Some(vec![HostPeer {
@@ -2972,6 +2974,8 @@ mod tests {
             mount_point: "/pool/app".to_string(),
             root: "/".to_string(),
             parent_shared: Some(50),
+            parent_mount_point: Some("/pool".to_string()),
+            parent_root: Some("/".to_string()),
         }]);
         n
     }
