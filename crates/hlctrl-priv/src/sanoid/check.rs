@@ -202,8 +202,9 @@ pub fn run(
         Err(e @ ExecError::Failed { .. }) => {
             let status = e.to_string();
             let mut h = HelperError::from(e).with("reason", "sanoid_check");
-            h.message =
-                format!("sanoid rejected the candidate configuration ({status}); nothing was written");
+            h.message = format!(
+                "sanoid rejected the candidate configuration ({status}); nothing was written"
+            );
             Err(h)
         }
         Err(e) => Err(HelperError::from(e)),

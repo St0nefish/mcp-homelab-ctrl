@@ -130,6 +130,7 @@ use hlctrl_core::{
 use hlctrl_core::files::remove as file_remove;
 use hlctrl_core::files::target::ResolvedFile;
 
+use hlctrl_core::fs::sanoid;
 use hlctrl_core::fs::zfs_mutate;
 use hlctrl_core::node_ops;
 use principal::Principal;
@@ -1335,6 +1336,67 @@ struct DatasetSetParams {
     /// Why — recorded in the changelog when supplied.
     #[serde(default)]
     reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct SanoidGetParams {
+    /// ZFS dataset to work the effective sanoid policy out for, e.g.
+    /// `tank/app`. It must exist on the node. Wildcards are rejected.
+    dataset: String,
+    /// Node hosting the pool. When omitted, resolved from the pool.
+    #[serde(default)]
+    node: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct SanoidSetParams {
+    /// ZFS dataset whose `[section]` in sanoid.conf is set, e.g.
+    /// `tank/app`. It must exist on the node. Wildcards are rejected.
+    dataset: String,
+    /// Node hosting the pool. When omitted, resolved from the pool.
+    #[serde(default)]
+    node: Option<String>,
+    /// The `sha256` the last `homelab_sanoid_get` returned. A file that has
+    /// changed since is refused (`stale_read`).
+    expected_sha256: String,
+    /// Existing `[template_NAME]` sections to use, in order (at most 8;
+    /// names without the `template_` prefix). Left out, the section has no
+    /// `use_template`.
+    #[serde(default)]
+    use_template: Option<Vec<String>>,
+    /// `autosnap`: take snapshots of this dataset. Left out, the key is
+    /// removed from the section.
+    #[serde(default)]
+    autosnap: Option<bool>,
+    /// `autoprune`: prune this dataset's snapshots. Left out, the key is
+    /// removed from the section.
+    #[serde(default)]
+    autoprune: Option<bool>,
+    /// `recursive`: `yes`, `zfs` or `no`. `zfs` takes one recursive `zfs
+    /// snapshot` of the subtree and makes sanoid ignore every section under
+    /// it. Left out, the key is removed from the section.
+    #[serde(default)]
+    recursive: Option<String>,
+    /// `process_children_only`: leave this dataset itself out and manage only
+    /// its descendants. Left out, the key is removed from the section.
+    #[serde(default)]
+    process_children_only: Option<bool>,
+    /// Why — recorded in the changelog with the section before and after.
+    reason: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct SanoidRemoveParams {
+    /// ZFS dataset whose `[section]` is removed, e.g. `tank/app`. It must
+    /// exist on the node. Wildcards are rejected.
+    dataset: String,
+    /// Node hosting the pool. When omitted, resolved from the pool.
+    #[serde(default)]
+    node: Option<String>,
+    /// The `sha256` the last `homelab_sanoid_get` returned.
+    expected_sha256: String,
+    /// Why — recorded in the changelog with the section that was removed.
+    reason: String,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -3241,6 +3303,149 @@ impl HomelabServer {
             let out = self.dataset_share_of(&auth).await?;
             let changelog = self
                 .log_change("zfs", OP, &auth.node, &auth.name.to_string(), &p.reason)
+                .await;
+            Ok(node_body(&auth.node, &out, Some(changelog)))
+        }
+        .await;
+        reply(result)
+    }
+
+    #[tool(
+        name = "homelab_sanoid_get",
+        description = "Read the node's sanoid configuration (`/etc/sanoid/sanoid.conf`) and \
+                       what applies to one ZFS dataset: every dataset section and every \
+                       `[template_NAME]` with its keys (in file order), the file's `sha256` \
+                       (pass it as `expected_sha256` to homelab_sanoid_set or \
+                       homelab_sanoid_remove), and `effective` for the dataset: the section \
+                       that applies (its own, or an ancestor's `recursive = yes|zfs` that \
+                       reaches it; `source.inherited`), the sections that touch it in the \
+                       order sanoid applies them, the `use_template` chain, and the \
+                       resulting `autosnap` and `autoprune` (absent when no section, \
+                       template or default sets them). Worked out the way sanoid itself reads \
+                       the file, so the order of sections matters. Read-only. A node whose \
+                       policy has no `sanoid` section is `denied` (rule \
+                       `sanoid_not_configured`); on NixOS the file is generated and this is \
+                       `unavailable`."
+    )]
+    async fn homelab_sanoid_get(
+        &self,
+        Parameters(p): Parameters<SanoidGetParams>,
+    ) -> Json<ToolOutput> {
+        const OP: &str = "sanoid.get";
+        let result = async {
+            let dataset = zfs_mutate::parse_dataset(&p.dataset)?;
+            let principal = Self::caller()?;
+            let auth = self
+                .dataset_target(&principal, OP, &dataset.to_string(), p.node.as_deref())
+                .await?;
+            let out = self.sanoid_get_of(&auth).await?;
+            Ok(node_body(&auth.node, &out, None))
+        }
+        .await;
+        reply(result)
+    }
+
+    #[tool(
+        name = "homelab_sanoid_set",
+        description = "Create or change one ZFS dataset's section in the node's sanoid.conf. \
+                       Call homelab_sanoid_get first and pass its `sha256` as \
+                       `expected_sha256`; a file that changed since is `stale_read`. The \
+                       section ends up with exactly the managed keys you give: \
+                       `use_template` (existing `[template_NAME]` names), `autosnap`, \
+                       `autoprune`, `recursive` (`yes`, `zfs` or `no`) and \
+                       `process_children_only`; a managed key you leave out is removed, \
+                       any other key the section has is kept, and at least one key is \
+                       required. Everything else in the file, comments included, is kept \
+                       byte for byte. Refused: a section under an ancestor with `recursive = \
+                       zfs` (sanoid ignores it) and `recursive = zfs` on a dataset that has \
+                       descendant sections (`conflict`, reason `zfs_recursion`). The result \
+                       is checked by sanoid itself before it replaces the file atomically \
+                       (owner, group and mode kept, no backup file); sanoid's rejection \
+                       leaves the file alone and is `command_failed` (reason \
+                       `sanoid_check`, sanoid's output in `data.stderr`). Returns the section \
+                       before and after, the new `sha256_after`, and `kept_keys`. A request \
+                       that changes nothing writes nothing (`changed: false`). `reason` is \
+                       required and recorded in the changelog with the section before and \
+                       after. A grant may set `use_template`, `autosnap` and `autoprune` \
+                       only. Flagged for user approval, which the client enforces (the \
+                       server has no approval gate): turning snapshots or pruning off \
+                       or on changes what is kept.",
+        meta = requires_user_interaction()
+    )]
+    async fn homelab_sanoid_set(
+        &self,
+        Parameters(p): Parameters<SanoidSetParams>,
+    ) -> Json<ToolOutput> {
+        const OP: &str = "sanoid.set";
+        let result = async {
+            self.enforce_policy(OP, None, Some(p.reason.as_str()))?;
+            let dataset = zfs_mutate::parse_dataset(&p.dataset)?;
+            let req = sanoid::SetRequest::parse(
+                &dataset,
+                &p.expected_sha256,
+                p.use_template.as_deref(),
+                p.autosnap,
+                p.autoprune,
+                p.recursive.as_deref(),
+                p.process_children_only,
+            )?;
+            let principal = Self::caller()?;
+            // A grant's dataset is one name; `recursive` and
+            // `process_children_only` reach beyond it.
+            if matches!(principal, Principal::Grant(_))
+                && (p.recursive.is_some() || p.process_children_only.is_some())
+            {
+                return Err(self.refuse(
+                    OP,
+                    json!({"kind": "dataset", "dataset": dataset.to_string()}),
+                    "a grant may set use_template, autosnap and autoprune only",
+                ));
+            }
+            let auth = self
+                .dataset_target(&principal, OP, &dataset.to_string(), p.node.as_deref())
+                .await?;
+            let out = self.sanoid_set_of(&auth, &req).await?;
+            let changelog = self
+                .sanoid_changelog(OP, &auth, &dataset, &out, &p.reason)
+                .await;
+            Ok(node_body(&auth.node, &out, Some(changelog)))
+        }
+        .await;
+        reply(result)
+    }
+
+    #[tool(
+        name = "homelab_sanoid_remove",
+        description = "Remove one ZFS dataset's section from the node's sanoid.conf, so \
+                       sanoid manages that dataset only through an ancestor's \
+                       `recursive = yes|zfs`, or not at all. Pass the `sha256` of your last \
+                       homelab_sanoid_get as `expected_sha256`; a file that changed since is \
+                       `stale_read`. A dataset without a section of its own is `not_found`. \
+                       Everything else in the file is kept byte for byte; the result is \
+                       checked by sanoid before it replaces the file atomically (as for \
+                       homelab_sanoid_set). Returns the section that was removed, the new \
+                       `sha256_after` and `kept_keys`. `reason` is required and recorded in \
+                       the changelog with the removed section. Flagged for user approval, \
+                       which the client enforces (the server has no approval gate): the \
+                       dataset may start or stop being snapshotted and pruned.",
+        meta = requires_user_interaction()
+    )]
+    async fn homelab_sanoid_remove(
+        &self,
+        Parameters(p): Parameters<SanoidRemoveParams>,
+    ) -> Json<ToolOutput> {
+        const OP: &str = "sanoid.remove";
+        let result = async {
+            self.enforce_policy(OP, None, Some(p.reason.as_str()))?;
+            let dataset = zfs_mutate::parse_dataset(&p.dataset)?;
+            sanoid::parse_expected_sha256(&p.expected_sha256)?;
+            let principal = Self::caller()?;
+            let auth = self
+                .dataset_target(&principal, OP, &dataset.to_string(), p.node.as_deref())
+                .await?;
+            let out = self.sanoid_remove_of(&auth, &p.expected_sha256).await?;
+            let changelog = self
+                .sanoid_changelog(OP, &auth, &dataset, &out, &p.reason)
                 .await;
             Ok(node_body(&auth.node, &out, Some(changelog)))
         }
@@ -10380,6 +10585,8 @@ mod tests {
             "homelab_helper_update",
             "homelab_file_remove",
             "homelab_dataset_set",
+            "homelab_sanoid_set",
+            "homelab_sanoid_remove",
             // Minting, revoking, extending or widening a credential.
             "homelab_grant_create",
             "homelab_grant_revoke",
@@ -11419,6 +11626,217 @@ nodes:
                 }))
                 .await;
             assert_eq!(out.0["error"], "not_found", "{:?}", out.0);
+        }
+
+        // ---- homelab_sanoid_* ------------------------------------------------
+
+        fn sanoid_sha(c: char) -> String {
+            c.to_string().repeat(64)
+        }
+
+        pub(crate) fn sanoid_change(
+            changed: bool,
+            before: &str,
+            after: &str,
+        ) -> hlctrl_core::priv_client::proto::sanoid_ops::SanoidChangeResult {
+            use hlctrl_core::priv_client::proto::stream::Sha256Hex;
+            hlctrl_core::priv_client::proto::sanoid_ops::SanoidChangeResult {
+                changed,
+                sha256_before: Sha256Hex::parse(&sanoid_sha('a')).unwrap(),
+                sha256_after: Sha256Hex::parse(&sanoid_sha('b')).unwrap(),
+                before: before.into(),
+                after: after.into(),
+                kept_keys: vec![],
+            }
+        }
+
+        pub(crate) fn sanoid_set_params(dataset: &str) -> SanoidSetParams {
+            SanoidSetParams {
+                dataset: dataset.into(),
+                node: None,
+                expected_sha256: sanoid_sha('a'),
+                use_template: None,
+                autosnap: Some(false),
+                autoprune: None,
+                recursive: None,
+                process_children_only: None,
+                reason: "stop snapshots of the test dataset".into(),
+            }
+        }
+
+        #[tokio::test]
+        async fn sanoid_get_returns_the_file_and_the_effective_policy() {
+            use hlctrl_core::priv_client::proto::sanoid_ops::{
+                Effective, EffectiveSource, SanoidGet, SanoidGetResult,
+            };
+            let h = app_node(&["pool/*"]);
+            h.on::<SanoidGet, _>(|p| {
+                let dataset = p.dataset.expect("the tool always names a dataset");
+                assert_eq!(dataset.to_string(), "pool/app");
+                Ok(SanoidGetResult {
+                    sha256: hlctrl_core::priv_client::proto::stream::Sha256Hex::parse(&sanoid_sha(
+                        'a',
+                    ))
+                    .unwrap(),
+                    sections: vec![],
+                    templates: vec![],
+                    effective: Some(Effective {
+                        dataset,
+                        source: Some(EffectiveSource {
+                            section: "pool".into(),
+                            inherited: true,
+                            recursive: None,
+                        }),
+                        contributors: vec!["pool".into()],
+                        template_chain: vec![],
+                        autosnap: Some(true),
+                        autoprune: Some(true),
+                        notes: vec![],
+                    }),
+                })
+            });
+            let (_dir, server) = zfs_server(&h);
+            let Json(out) = server
+                .homelab_sanoid_get(Parameters(SanoidGetParams {
+                    dataset: "pool/app".into(),
+                    node: None,
+                }))
+                .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_eq!(out.0["sha256"], sanoid_sha('a'));
+            assert_eq!(out.0["node"], "charlie");
+            assert_eq!(out.0["effective"]["source"]["inherited"], true);
+            assert_eq!(out.0["effective"]["autosnap"], true);
+            // A dataset the node does not list never reaches the helper.
+            let Json(out) = server
+                .homelab_sanoid_get(Parameters(SanoidGetParams {
+                    dataset: "pool/nope".into(),
+                    node: None,
+                }))
+                .await;
+            assert_eq!(out.0["error"], "not_found", "{:?}", out.0);
+            assert_eq!(h.calls_of(Method::SanoidGet).len(), 1);
+        }
+
+        #[tokio::test]
+        async fn sanoid_set_sends_typed_params_and_records_the_change() {
+            use hlctrl_core::priv_client::proto::sanoid_ops::SanoidSet;
+            let h = app_node(&["pool/*"]);
+            h.on::<SanoidSet, _>(|p| {
+                assert_eq!(p.dataset.to_string(), "pool/app");
+                assert_eq!(p.expected_sha256.to_string(), sanoid_sha('a'));
+                assert_eq!(p.autosnap, Some(false));
+                assert!(p.autoprune.is_none() && p.recursive.is_none());
+                Ok(sanoid_change(true, "", "[pool/app]\nautosnap = no\n"))
+            });
+            let (_dir, server) = zfs_server(&h);
+            let Json(out) = server
+                .homelab_sanoid_set(Parameters(sanoid_set_params("pool/app")))
+                .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_eq!(out.0["changed"], true);
+            assert_eq!(out.0["after"], "[pool/app]\nautosnap = no\n");
+            assert!(out.0["changelog"].get("logged").is_some(), "{:?}", out.0);
+            assert_eq!(h.calls_of(Method::SanoidSet).len(), 1);
+        }
+
+        #[tokio::test]
+        async fn sanoid_set_and_remove_refuse_bad_arguments_before_the_helper() {
+            let h = app_node(&["pool/*"]);
+            let (_dir, server) = zfs_server(&h);
+            let set = |f: &dyn Fn(&mut SanoidSetParams)| {
+                let mut p = sanoid_set_params("pool/app");
+                f(&mut p);
+                p
+            };
+            for p in [
+                set(&|p| p.dataset = "pool/*".into()),
+                set(&|p| p.expected_sha256 = "abc".into()),
+                set(&|p| p.autosnap = None),
+                set(&|p| p.recursive = Some("maybe".into())),
+                set(&|p| p.use_template = Some(vec!["a,b".into()])),
+                set(&|p| p.use_template = Some(vec![])),
+                set(&|p| p.reason = "   ".into()),
+            ] {
+                let Json(out) = server.homelab_sanoid_set(Parameters(p)).await;
+                assert!(
+                    matches!(
+                        out.0["error"].as_str(),
+                        Some("invalid_input" | "reason_required")
+                    ),
+                    "{:?}",
+                    out.0
+                );
+            }
+            for (sha, reason) in [("abc", "r"), (sanoid_sha('a').as_str(), "")] {
+                let Json(out) = server
+                    .homelab_sanoid_remove(Parameters(SanoidRemoveParams {
+                        dataset: "pool/app".into(),
+                        node: None,
+                        expected_sha256: sha.into(),
+                        reason: reason.into(),
+                    }))
+                    .await;
+                assert!(out.0.get("error").is_some(), "{:?}", out.0);
+            }
+            assert!(h.calls().is_empty(), "{:?}", h.methods());
+        }
+
+        #[tokio::test]
+        async fn sanoid_remove_logs_what_it_removed_and_an_unchanged_set_logs_nothing() {
+            use hlctrl_core::priv_client::proto::sanoid_ops::{SanoidRemove, SanoidSet};
+            let h = app_node(&["pool/*"]);
+            h.on::<SanoidRemove, _>(|p| {
+                assert_eq!(p.dataset.to_string(), "pool/app");
+                Ok(sanoid_change(true, "[pool/app]\nautosnap = no\n", ""))
+            });
+            h.on::<SanoidSet, _>(|_| {
+                Ok(sanoid_change(
+                    false,
+                    "[pool/app]\nautosnap = no\n",
+                    "[pool/app]\nautosnap = no\n",
+                ))
+            });
+            let (_dir, server) = zfs_server(&h);
+            let Json(out) = server
+                .homelab_sanoid_remove(Parameters(SanoidRemoveParams {
+                    dataset: "pool/app".into(),
+                    node: None,
+                    expected_sha256: sanoid_sha('a'),
+                    reason: "no longer needed".into(),
+                }))
+                .await;
+            assert_eq!(
+                out.0["before"], "[pool/app]\nautosnap = no\n",
+                "{:?}",
+                out.0
+            );
+            assert!(out.0["changelog"].get("logged").is_some());
+            let Json(out) = server
+                .homelab_sanoid_set(Parameters(sanoid_set_params("pool/app")))
+                .await;
+            assert_eq!(out.0["changed"], false);
+            assert_eq!(out.0["changelog"]["reason"], "unchanged");
+        }
+
+        #[tokio::test]
+        async fn a_helper_refusal_reaches_the_caller_with_its_structure() {
+            use hlctrl_core::priv_client::proto::sanoid_ops::SanoidSet;
+            let h = app_node(&["pool/*"]);
+            h.on::<SanoidSet, _>(|_| {
+                Err(
+                    HelperError::new(ErrorKind::CommandFailed, "sanoid rejected it")
+                        .with("reason", "sanoid_check")
+                        .with("stderr", "FATAL ERROR: bad key"),
+                )
+            });
+            let (_dir, server) = zfs_server(&h);
+            let Json(out) = server
+                .homelab_sanoid_set(Parameters(sanoid_set_params("pool/app")))
+                .await;
+            let text = out.0.to_string();
+            assert!(text.contains("sanoid_check"), "{text}");
+            assert!(text.contains("FATAL ERROR: bad key"), "{text}");
         }
 
         #[tokio::test]
@@ -17025,6 +17443,11 @@ nodes:
                 "homelab_dataset_destroy" | "homelab_dataset_share" => ds.clone(),
                 "homelab_dataset_create" => ds.clone(),
                 "homelab_dataset_set" => ds_with(json!({"prop": "atime", "value": "off"})),
+                "homelab_sanoid_get" => ds.clone(),
+                "homelab_sanoid_set" => {
+                    ds_with(json!({"expected_sha256": "0".repeat(64), "autosnap": false}))
+                }
+                "homelab_sanoid_remove" => ds_with(json!({"expected_sha256": "0".repeat(64)})),
                 "homelab_dataset_rollback" | "homelab_snapshot_destroy" => {
                     json!({"snapshot": "scratch/test/x@s", "node": "nodeA", "reason": "r"})
                 }
@@ -17073,6 +17496,9 @@ nodes:
                 "homelab_dataset_destroy" => server.homelab_dataset_destroy(p(args)).await,
                 "homelab_dataset_create" => server.homelab_dataset_create(p(args)).await,
                 "homelab_dataset_set" => server.homelab_dataset_set(p(args)).await,
+                "homelab_sanoid_get" => server.homelab_sanoid_get(p(args)).await,
+                "homelab_sanoid_set" => server.homelab_sanoid_set(p(args)).await,
+                "homelab_sanoid_remove" => server.homelab_sanoid_remove(p(args)).await,
                 "homelab_dataset_share" => server.homelab_dataset_share(p(args)).await,
                 "homelab_dataset_rollback" => server.homelab_dataset_rollback(p(args)).await,
                 "homelab_snapshot_list" => server.homelab_snapshot_list(p(args)).await,
@@ -17319,6 +17745,47 @@ nodes:
                 "only the atime set ran"
             );
             assert!(h.calls_of(Method::ZfsInherit).is_empty());
+        }
+
+        /// A grant listing `sanoid.set` for its dataset may set the dataset's
+        /// own snapshot keys, never `recursive` or `process_children_only`
+        /// (which reach beyond the one name it covers), and not outside it.
+        #[tokio::test]
+        async fn a_grant_sanoid_set_is_limited_to_its_dataset_and_keys() {
+            use hlctrl_core::priv_client::proto::sanoid_ops::SanoidSet;
+            let (_d, server, h) = devbox_node();
+            h.on::<SanoidSet, _>(|_| Ok(super::node_op_tools::sanoid_change(true, "", "[x]\n")));
+            let call = |dataset: &str, f: &dyn Fn(&mut SanoidSetParams)| {
+                let mut p = super::node_op_tools::sanoid_set_params(dataset);
+                f(&mut p);
+                Parameters(p)
+            };
+            let g = || grant(devbox_a(&["sanoid.set"]));
+            let Json(out) = principal::scope(
+                g(),
+                server.homelab_sanoid_set(call("scratch/test/devbox-a", &|_| {})),
+            )
+            .await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
+            for f in [
+                (&|p: &mut SanoidSetParams| p.recursive = Some("yes".into()))
+                    as &dyn Fn(&mut SanoidSetParams),
+                &|p| p.process_children_only = Some(true),
+            ] {
+                let Json(out) = principal::scope(
+                    g(),
+                    server.homelab_sanoid_set(call("scratch/test/devbox-a", f)),
+                )
+                .await;
+                assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
+            }
+            let Json(out) = principal::scope(
+                g(),
+                server.homelab_sanoid_set(call("scratch/test/devbox-a2", &|_| {})),
+            )
+            .await;
+            assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
+            assert_eq!(h.calls_of(Method::SanoidSet).len(), 1);
         }
 
         /// One tool, two ops: a grant listing only `dataset.set` may not
