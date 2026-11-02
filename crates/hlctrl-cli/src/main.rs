@@ -4115,11 +4115,13 @@ mod tests {
         }
 
         // An invalid section is an error naming the rule, never the URL.
-        let (r, _) = cli_loki(Some("loki:\n  url: http://u:pw@loki:3100\n"), &[]);
+        let (r, _) = cli_loki(Some("loki:\n  url: http://u:hunter22@loki:3100\n"), &[]);
         let err = format!("{:#}", r.err().expect("refused"));
         assert!(err.contains("could not be read as a Loki setting"), "{err}");
         assert!(err.contains("loki.url"), "{err}");
-        assert!(!err.contains("pw"), "{err}");
+        // The error quotes the random tempdir path, so the secret must be too
+        // long to occur in a 6-character random name by chance.
+        assert!(!err.contains("hunter22"), "{err}");
         let (r, _) = cli_loki(Some("loki:\n  url: http://loki:3100\n  extra: 1\n"), &[]);
         assert!(r.is_err());
 
