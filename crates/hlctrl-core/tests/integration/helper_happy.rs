@@ -470,13 +470,107 @@ async fn helper_zfs_create_snapshot_rollback_destroy() {
     assert!(!guest_exists(&mnt), "the mountpoint went with the dataset");
 }
 
+/// The controller's ZFS manager over the suite's helper and policy guard.
+async fn zfs_manager(client: &hlctrl_core::priv_client::PrivClient) -> ZfsManager {
+    let policy = client.policy().await.expect("meta.policy_get");
+    let runner: Arc<dyn SshRunner> = helper::runner();
+    ZfsManager::new(runner, vm_node().host.clone(), helper::helper_user())
+        .with_guard(policy.guard().clone())
+}
+
+/// Destroys the dataset (forcibly, by `zfs`) on drop, so a failed assertion
+/// leaves nothing behind. Declare it before any container that holds the
+/// dataset: locals drop in reverse order, so the container goes first.
+struct DatasetCleanup(String);
+
+impl Drop for DatasetCleanup {
+    fn drop(&mut self) {
+        let _ = guest_root(&format!("zfs destroy -rf '{}'", self.0));
+    }
+}
+
+/// A container whose bind of the dataset's *parent* mount is `rshared`, at
+/// the same path, receives the dataset's mount as a shared peer of the
+/// host's: same mount point, same root, parent in the host parent's peer
+/// group. The destroy preflight classifies that copy as following the host
+/// (`follows_host`), so it must not block, and the kernel must then drop the
+/// copy when the host unmounts the dataset, or `zfs destroy` would hit a busy
+/// dataset (the destroy's post-unmount re-read stops it if the copy survives).
+#[tokio::test]
+#[ignore]
+#[serial]
+async fn a_peer_container_mount_follows_the_host_unmount() {
+    use hlctrl_core::fs::destroy::Blocker;
+
+    let client = helper::client();
+    let leaf = unique("peer");
+    let ds = format!("testpool/hl/files/{leaf}");
+    let mnt = format!("/testpool/hl/files/{leaf}");
+    let parent = "/testpool/hl/files";
+
+    call::<ZfsCreate>(&client, json!({"dataset": ds}))
+        .await
+        .expect("zfs.create");
+    let _cleanup = DatasetCleanup(ds.clone());
+
+    // The bind is of the parent dataset's mount, which must be shared on the
+    // host for `rshared` to give a peer.
+    let prop = guest_root_ok(&format!("findmnt -n -o PROPAGATION '{parent}'"));
+    assert!(
+        prop.trim().starts_with("shared"),
+        "parent propagation: {prop}"
+    );
+
+    let c = GuestContainer::start("peer", &format!("-v {parent}:{parent}:rshared"));
+    let in_container = || {
+        guest_root(&format!(
+            "docker exec {} grep -c ' {mnt} ' /proc/self/mountinfo",
+            c.0
+        ))
+    };
+    assert!(
+        in_container().status == 0,
+        "the container has its own copy of the dataset mount"
+    );
+
+    let mgr = zfs_manager(&client).await;
+    let name = DatasetName::parse(&ds).expect("dataset name");
+    let pre = mgr
+        .dataset_destroy_preflight(&name)
+        .await
+        .expect("preflight");
+    let ours: Vec<_> = pre
+        .holders
+        .holders
+        .iter()
+        .filter(|h| h.container.as_ref().is_some_and(|x| x.name == c.0))
+        .collect();
+    assert!(
+        ours.iter()
+            .any(|h| h.namespace_mount && !h.independent_mount),
+        "the container's mount is seen and judged to follow the host: {:?}",
+        pre.holders
+    );
+    assert!(
+        !pre.blockers.iter().any(|b| matches!(
+            b,
+            Blocker::ContainerHolder { .. } | Blocker::NamespaceHolder { .. }
+        )),
+        "no holder blocks: {:?}",
+        pre.blockers
+    );
+
+    destroy_with_controller(&client, &ds).await;
+    assert!(
+        in_container().status != 0,
+        "the kernel dropped the container's copy with the host's unmount"
+    );
+}
+
 /// The destroy flow of the controller for `ds` (which unshares an NFS-shared
 /// hierarchy itself).
 async fn destroy_with_controller(client: &hlctrl_core::priv_client::PrivClient, ds: &str) {
-    let policy = client.policy().await.expect("meta.policy_get");
-    let runner: Arc<dyn SshRunner> = helper::runner();
-    let mgr = ZfsManager::new(runner, vm_node().host.clone(), helper::helper_user())
-        .with_guard(policy.guard().clone());
+    let mgr = zfs_manager(client).await;
     let name = DatasetName::parse(ds).expect("dataset name");
     let outcome = mgr
         .destroy_dataset(&name, &DestroyOptions::default())
