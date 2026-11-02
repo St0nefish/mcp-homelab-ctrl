@@ -1684,6 +1684,18 @@ pub struct RunParams {
     /// 1..=64; refused for `down` and `rmi` (checked by the handler).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub services: Option<Vec<ServiceName>>,
+    /// `rebuild` only: build with `--no-cache`. Absent is false; refused for
+    /// every other verb (checked by the handler).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub no_cache: bool,
+    /// `rebuild` only: build with `--pull`. Absent is false; refused for
+    /// every other verb (checked by the handler).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pull: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 /// `compose.ps`.

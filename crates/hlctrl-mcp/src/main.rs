@@ -1684,6 +1684,10 @@ struct ComposeParams {
     /// The signal a `kill` sends (`hlctrl_compose::model::signal_for`
     /// resolved it); `None` for every other operation.
     signal: Option<Signal>,
+    /// A `rebuild`'s `--no-cache` and `--pull` (`build_opts_for` validated
+    /// them); false for every other operation.
+    no_cache: bool,
+    pull: bool,
     reason: Option<String>,
     /// Write the changelog entry (`changelog: false` suppresses it).
     changelog: bool,
@@ -1714,6 +1718,16 @@ struct ComposeLifecycleParams {
     /// USR2, STOP, CONT (default KILL). Refused for any other operation.
     #[serde(default)]
     signal: Option<ComposeSignal>,
+    /// `rebuild` only: build the images without the layer cache
+    /// (`docker compose build --no-cache`) before recreating the containers
+    /// (default false). Refused for any other operation.
+    #[serde(default)]
+    no_cache: bool,
+    /// `rebuild` only: always attempt to pull newer base images
+    /// (`docker compose build --pull`) before recreating the containers
+    /// (default false). Refused for any other operation.
+    #[serde(default)]
+    pull: bool,
     /// Human-readable reason for the operation.  Required for `up`; for any
     /// operation, a reason is written as a changelog entry on success.
     #[serde(default)]
@@ -3756,7 +3770,11 @@ impl HomelabServer {
                        on a service's compose project, or only on the named `services` of it. \
                        `pull` pulls images without recreating containers; `rebuild` is \
                        `up -d --build` (rebuilds images from the project's build contexts, \
-                       with the layer cache, and recreates changed containers). `kill` sends \
+                       with the layer cache, and recreates changed containers); with \
+                       `no_cache` and/or `pull` (rebuild only, default false; refused for any \
+                       other operation) it first runs `docker compose build --no-cache \
+                       --pull` for the project or the named services and their dependencies. \
+                       `kill` sends \
                        `signal` (KILL, TERM, HUP, INT, USR1, USR2, STOP or CONT; default \
                        KILL) to the named `services`, which it requires; nothing is removed, \
                        and each container's state afterwards is reported; `signal` is \
@@ -3780,12 +3798,19 @@ impl HomelabServer {
             Ok(s) => s,
             Err(e) => return Json(ToolOutput::err(&e)),
         };
+        if let Err(e) =
+            hlctrl_compose::model::build_opts_for(op_str(&operation), p.no_cache, p.pull)
+        {
+            return Json(ToolOutput::err(&e));
+        }
         self.run_compose(ComposeParams {
             service: p.service,
             node: p.node,
             operation,
             services: p.services,
             signal,
+            no_cache: p.no_cache,
+            pull: p.pull,
             reason: p.reason,
             changelog: p.changelog,
         })
@@ -3825,6 +3850,8 @@ impl HomelabServer {
             operation: p.operation.as_operation(),
             services: p.services,
             signal: None,
+            no_cache: false,
+            pull: false,
             reason: p.reason,
             changelog: p.changelog,
         })
@@ -3913,7 +3940,18 @@ impl HomelabServer {
         };
 
         // ---- Step 4: run the compose operation ----
-        let run = match self.compose_run(&inv, &auth, p.signal).await {
+        let run = match self
+            .compose_run(
+                &inv,
+                &auth,
+                p.signal,
+                hlctrl_compose::model::BuildOpts {
+                    no_cache: p.no_cache,
+                    pull: p.pull,
+                },
+            )
+            .await
+        {
             Ok(r) => r,
             Err(e) => return Json(ToolOutput::err(&e)),
         };
@@ -4031,6 +4069,12 @@ impl HomelabServer {
         }
         if let Some(s) = p.signal {
             body["signal"] = json!(s);
+        }
+        if p.no_cache {
+            body["no_cache"] = json!(true);
+        }
+        if p.pull {
+            body["pull"] = json!(true);
         }
         Json(ToolOutput::ok(body))
     }
@@ -7893,6 +7937,8 @@ mod tests {
         let Json(out) = server
             .homelab_compose(Parameters(ComposeLifecycleParams {
                 signal: None,
+                no_cache: false,
+                pull: false,
                 changelog: true,
                 service: "web".to_string(),
                 node: None,
@@ -7935,6 +7981,8 @@ mod tests {
         let Json(out) = server
             .homelab_compose(Parameters(ComposeLifecycleParams {
                 signal: None,
+                no_cache: false,
+                pull: false,
                 changelog: true,
                 service: "web".to_string(),
                 node: None,
@@ -7968,6 +8016,8 @@ mod tests {
         let call = |services: &[&str], signal: Option<ComposeSignal>, op| {
             Parameters(ComposeLifecycleParams {
                 signal,
+                no_cache: false,
+                pull: false,
                 changelog: true,
                 service: "web".to_string(),
                 node: None,
@@ -8084,6 +8134,8 @@ mod tests {
             let Json(out) = server
                 .homelab_compose(Parameters(ComposeLifecycleParams {
                     signal: None,
+                    no_cache: false,
+                    pull: false,
                     changelog: true,
                     service: "web".to_string(),
                     node: None,
@@ -8123,6 +8175,8 @@ mod tests {
     ) -> Parameters<ComposeLifecycleParams> {
         Parameters(ComposeLifecycleParams {
             signal: None,
+            no_cache: false,
+            pull: false,
             changelog: true,
             service: "web".to_string(),
             node: None,
@@ -8213,6 +8267,46 @@ mod tests {
                 json!({"project": "myapp", "verb": "rmi"}),
             ]
         );
+    }
+
+    /// #176: `rebuild` forwards `no_cache` and `pull` to the helper as typed
+    /// fields; every other operation refuses them before any helper call.
+    #[tokio::test]
+    async fn rebuild_forwards_no_cache_and_pull_and_other_operations_refuse_them() {
+        use hlctrl_priv::proto::method::Method;
+        let (_d, server, h) = compose_server_fixture();
+        let mut p = compose_params(ComposeLifecycleOperation::Rebuild, &["web"], None);
+        p.0.no_cache = true;
+        p.0.pull = true;
+        let Json(out) = server.homelab_compose(p).await;
+        assert_eq!(out.0["ok"], true, "{}", out.0);
+        assert_eq!(out.0["no_cache"], true, "{}", out.0);
+        assert_eq!(out.0["pull"], true, "{}", out.0);
+        let runs: Vec<serde_json::Value> = h
+            .calls_of(Method::ComposeRun)
+            .iter()
+            .map(|c| c.params.clone())
+            .collect();
+        assert_eq!(
+            runs,
+            [
+                json!({"project": "myapp", "verb": "rebuild", "services": ["web"],
+                    "no_cache": true, "pull": true})
+            ]
+        );
+
+        let (_d, server, h) = compose_server_fixture();
+        for op in [
+            ComposeLifecycleOperation::Up,
+            ComposeLifecycleOperation::Pull,
+            ComposeLifecycleOperation::Stop,
+        ] {
+            let mut p = compose_params(op, &["web"], Some("r"));
+            p.0.pull = true;
+            let Json(out) = server.homelab_compose(p).await;
+            assert_eq!(out.0["error"], "invalid_input", "{op:?}: {}", out.0);
+        }
+        assert!(h.methods().is_empty(), "{:?}", h.methods());
     }
 
     /// `down` and `rmi` act on the whole project: naming `services` is
@@ -8352,6 +8446,8 @@ mod tests {
             let Json(out) = server
                 .homelab_compose(Parameters(ComposeLifecycleParams {
                     signal: None,
+                    no_cache: false,
+                    pull: false,
                     changelog: true,
                     service: "mcp".to_string(),
                     node: None,
@@ -8420,6 +8516,8 @@ mod tests {
         let Json(out) = server
             .homelab_compose(Parameters(ComposeLifecycleParams {
                 signal: None,
+                no_cache: false,
+                pull: false,
                 changelog: true,
                 service: "mcp".to_string(),
                 node: None,
@@ -8445,6 +8543,8 @@ mod tests {
         let Json(out) = server
             .homelab_compose(Parameters(ComposeLifecycleParams {
                 signal: None,
+                no_cache: false,
+                pull: false,
                 changelog: true,
                 service: "web".to_string(),
                 node: None,
@@ -8471,6 +8571,8 @@ mod tests {
         let Json(out) = server
             .homelab_compose(Parameters(ComposeLifecycleParams {
                 signal: None,
+                no_cache: false,
+                pull: false,
                 changelog: true,
                 service: "app".to_string(),
                 node: None,
@@ -12588,6 +12690,8 @@ nodes:
             let Json(out) = server
                 .homelab_compose(Parameters(ComposeLifecycleParams {
                     signal: None,
+                    no_cache: false,
+                    pull: false,
                     changelog: true,
                     service: "web".into(),
                     node: None,
@@ -12622,6 +12726,8 @@ nodes:
             let server = test_server(dir.path(), Arc::new(h.clone()));
             let call = |services: &[&str]| ComposeLifecycleParams {
                 signal: None,
+                no_cache: false,
+                pull: false,
                 changelog: true,
                 service: "web".into(),
                 node: None,
@@ -13519,6 +13625,8 @@ nodes:
         fn restart(service: &str) -> Parameters<ComposeLifecycleParams> {
             Parameters(ComposeLifecycleParams {
                 signal: None,
+                no_cache: false,
+                pull: false,
                 changelog: true,
                 service: service.to_string(),
                 node: None,
@@ -14420,6 +14528,8 @@ nodes:
         ) -> Parameters<ComposeLifecycleParams> {
             Parameters(ComposeLifecycleParams {
                 signal: None,
+                no_cache: false,
+                pull: false,
                 changelog: true,
                 service: service.into(),
                 node: None,
@@ -15712,6 +15822,8 @@ nodes:
                         grant(spec),
                         server.homelab_compose(Parameters(ComposeLifecycleParams {
                             signal: Some(ComposeSignal::Term),
+                            no_cache: false,
+                            pull: false,
                             changelog: true,
                             service: "authelia".into(),
                             node: None,

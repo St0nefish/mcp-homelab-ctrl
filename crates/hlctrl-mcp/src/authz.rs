@@ -1370,8 +1370,15 @@ impl HomelabServer {
         inv: &Inventory,
         auth: &Authorized<Compose>,
         signal: Option<hlctrl_core::priv_client::proto::docker_ops::Signal>,
+        build: hlctrl_compose::model::BuildOpts,
     ) -> Result<ComposeRun, HlError> {
         use hlctrl_compose::model::ComposeCmd;
+        if build.any() && auth.op() != "compose.rebuild" {
+            return Err(HlError::denied(format!(
+                "internal: build options cannot run with {}",
+                auth.op()
+            )));
+        }
         let cmd = match (auth.op(), signal) {
             ("compose.up", None) => ComposeCmd::Up,
             ("compose.start", None) => ComposeCmd::Start,
@@ -1379,7 +1386,7 @@ impl HomelabServer {
             ("compose.restart", None) => ComposeCmd::Restart,
             ("compose.down", None) => ComposeCmd::Down,
             ("compose.pull", None) => ComposeCmd::Pull,
-            ("compose.rebuild", None) => ComposeCmd::Rebuild,
+            ("compose.rebuild", None) => ComposeCmd::Rebuild(build),
             ("compose.rm", None) => ComposeCmd::Rm,
             ("compose.rmi", None) => ComposeCmd::Rmi,
             ("compose.kill", Some(s)) => ComposeCmd::Kill(s),
