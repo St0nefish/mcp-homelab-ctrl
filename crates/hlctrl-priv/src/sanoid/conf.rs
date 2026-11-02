@@ -641,9 +641,7 @@ impl<'a> Conf<'a> {
                 cfg.autosnap = Some("0".to_string());
             }
             let rec = self.recursive_of(sec);
-            let skip = self
-                .first_value(sec, "skip_children")
-                .is_some_and(|v| is_true(v));
+            let skip = self.first_value(sec, "skip_children").is_some_and(is_true);
             if skip && is_ancestor(&sec.name, dataset) {
                 notes.push(format!(
                     "[{}] sets skip_children, which this replay does not model",
