@@ -4385,12 +4385,14 @@ impl HomelabServer {
     #[tool(
         name = "homelab_grant_create",
         description = "Mint a scoped grant and return its token (hlg_…) once. The spec lists \
-                       allow rules (ops × one exact target: project, container, path, \
-                       dataset, node or global) and an optional per-tool approval map. Every \
-                       node, project, container and dataset it names must exist now. Give \
-                       exactly one of ttl_minutes (1-10080) or no_expiry: true (the grant \
-                       then lasts until it is revoked). Requires an operator OAuth token \
-                       with scope hlctrl:grants.",
+                       allow rules (ops × one exact target, named by its `type`: project, \
+                       root, container, path, dataset, node or global) and an optional \
+                       per-tool approval map; homelab_grant_schema describes every field and \
+                       op, and homelab_grant_validate checks a draft without minting. Every \
+                       node, project, container, root and dataset it names must exist now. \
+                       Give exactly one of ttl_minutes (1-10080) or no_expiry: true (the \
+                       grant then lasts until it is revoked). Requires an operator OAuth \
+                       token with scope hlctrl:grants.",
         meta = requires_user_interaction()
     )]
     async fn homelab_grant_create(
@@ -4454,12 +4456,15 @@ impl HomelabServer {
 
     #[tool(
         name = "homelab_grant_update",
-        description = "Replace the whole spec (allow rules and approval map) of an active grant \
-                       in place; its id, token and expiry are unchanged and the new spec applies \
-                       from the grant's next request. Pass expected_spec_hash, the spec_hash \
-                       homelab_grant_show returned: a grant whose spec has changed since is \
-                       refused (spec_changed). The spec is validated and checked as for \
-                       homelab_grant_create. Requires scope hlctrl:grants.",
+        description = "Change the spec (allow rules and approval map) of an active grant in \
+                       place; its id, token and expiry are unchanged and the new spec applies \
+                       from the grant's next request. Give either spec (the whole new spec, \
+                       with expected_spec_hash, the spec_hash homelab_grant_show returned) or \
+                       patch (add_rules, remove_rules, set_approval, remove_approval, applied \
+                       by the server to the stored spec; expected_spec_hash optional). A grant \
+                       whose spec has changed since is refused (spec_changed). The result is \
+                       validated and checked as for homelab_grant_create; \
+                       homelab_grant_validate previews it. Requires scope hlctrl:grants.",
         meta = requires_user_interaction()
     )]
     async fn homelab_grant_update(
@@ -4467,6 +4472,38 @@ impl HomelabServer {
         Parameters(p): Parameters<admin::GrantUpdateParams>,
     ) -> Json<ToolOutput> {
         settle(self.grant_update(p).await)
+    }
+
+    #[tool(
+        name = "homelab_grant_schema",
+        description = "The grant spec schema, built from the server's own validation: every \
+                       target type and its fields, every grantable op with its tool, the target \
+                       types a rule listing it may name and its default approval, the patch \
+                       shape, value grammars, limits and refusal codes, with a schema_hash \
+                       that changes when any of it does. Requires scope hlctrl:grants."
+    )]
+    async fn homelab_grant_schema(
+        &self,
+        Parameters(p): Parameters<admin::GrantSchemaParams>,
+    ) -> Json<ToolOutput> {
+        settle(self.grant_schema(p).await)
+    }
+
+    #[tool(
+        name = "homelab_grant_validate",
+        description = "Check a grant draft exactly as homelab_grant_create (no id: spec, and \
+                       optionally label, ttl_minutes, no_expiry) or homelab_grant_update (id \
+                       with spec or patch, optional expected_spec_hash) would, writing \
+                       nothing. Answers ok: false with the refusal those tools would give \
+                       (code, message, index), or ok: true with the spec they would store, its \
+                       spec_hash, the rules added and removed, the approval changes and a \
+                       plain-language description. Requires scope hlctrl:grants."
+    )]
+    async fn homelab_grant_validate(
+        &self,
+        Parameters(p): Parameters<admin::GrantValidateParams>,
+    ) -> Json<ToolOutput> {
+        settle(self.grant_validate(p).await)
     }
 
     #[tool(
@@ -17340,7 +17377,7 @@ nodes:
                 .filter(|e| e.is_admin())
                 .map(|e| e.tool)
                 .collect();
-            assert_eq!(admin_tools.len(), 7);
+            assert_eq!(admin_tools.len(), 9);
             let plain = oauth_token("user-1", "mcp:read mcp:write");
             let legacy = oauth_token("user-2", "mcp:read mcp:write hlctrl:admin");
             for (token, who) in [(&plain, "plain"), (&legacy, "hlctrl:admin")] {
@@ -17365,6 +17402,8 @@ nodes:
             assert!(flagged(&listed, "homelab_grant_revoke"));
             assert!(flagged(&listed, "homelab_grant_extend"));
             assert!(!flagged(&listed, "homelab_grant_list"));
+            assert!(!flagged(&listed, "homelab_grant_schema"));
+            assert!(!flagged(&listed, "homelab_grant_validate"));
             assert!(!flagged(&listed, "homelab_audit_list"));
 
             // Calling an admin tool without the grant scope, `hlctrl:admin`
@@ -20070,8 +20109,34 @@ nodes:
         fn update(id: &str, spec: Value, hash: &str) -> admin::GrantUpdateParams {
             admin::GrantUpdateParams {
                 id: id.into(),
-                spec: spec.as_object().expect("spec object").clone(),
-                expected_spec_hash: hash.into(),
+                spec: Some(spec.as_object().expect("spec object").clone()),
+                patch: None,
+                expected_spec_hash: Some(hash.into()),
+            }
+        }
+
+        fn patch_update(id: &str, patch: Value, hash: Option<&str>) -> admin::GrantUpdateParams {
+            admin::GrantUpdateParams {
+                id: id.into(),
+                spec: None,
+                patch: Some(patch.as_object().expect("patch object").clone()),
+                expected_spec_hash: hash.map(str::to_string),
+            }
+        }
+
+        fn validate(
+            id: Option<&str>,
+            spec: Option<Value>,
+            patch: Option<Value>,
+        ) -> admin::GrantValidateParams {
+            admin::GrantValidateParams {
+                id: id.map(str::to_string),
+                spec: spec.map(|s| s.as_object().expect("spec object").clone()),
+                patch: patch.map(|p| p.as_object().expect("patch object").clone()),
+                expected_spec_hash: None,
+                label: None,
+                ttl_minutes: None,
+                no_expiry: false,
             }
         }
 
@@ -20279,6 +20344,379 @@ nodes:
             assert_eq!(row["target"]["after"]["spec"], widened);
             // The refused call without the scope is audited as a denial.
             assert!(rows.iter().any(|r| r["decision"] == "deny"), "{rows:#?}");
+        }
+
+        // ---- patch, validate, schema ----------------------------------------
+
+        /// A server over the jellyfin fixture with a state store, and an
+        /// active grant made with `restart_jellyfin()`: its id and spec hash.
+        async fn with_restart_grant() -> (
+            tempfile::TempDir,
+            HomelabServer,
+            FakeHelper,
+            GrantFixture,
+            String,
+            String,
+        ) {
+            let (d, mut server, h) = server_with(vec![
+                compose_row("jellyfin", "jellyfin"),
+                compose_row("sonarr", "sonarr"),
+            ]);
+            let f = GrantFixture::new().await;
+            server.store = Some(Arc::clone(&f.store));
+            let out = as_admin(server.grant_create(create(restart_jellyfin(), 60))).await;
+            let id = out["grant"]["id"].as_str().expect("id").to_string();
+            let hash = out["grant"]["spec_hash"]
+                .as_str()
+                .expect("hash")
+                .to_string();
+            (d, server, h, f, id, hash)
+        }
+
+        /// A patch is applied to the stored spec: without a hash the write
+        /// is conditional on the one it read, with a stale one it is refused,
+        /// and a patch that cannot apply leaves the spec as it was.
+        #[tokio::test]
+        async fn grant_update_applies_a_patch_to_the_stored_spec() {
+            let (_d, server, _h, f, id, hash) = with_restart_grant().await;
+            let jellyfin = json!({"type": "project", "node": "nodeA", "project": "jellyfin"});
+            let sonarr = json!({"type": "project", "node": "nodeA", "project": "sonarr"});
+
+            let out = as_admin(server.grant_update(patch_update(
+                &id,
+                json!({"add_rules": [{"ops": ["logs.read"], "target": jellyfin},
+                                     {"ops": ["compose.restart"], "target": sonarr}],
+                       "set_approval": {"homelab_compose": "required"}}),
+                None,
+            )))
+            .await;
+            assert_eq!(
+                out["grant"]["spec"],
+                json!({"allow": [
+                    {"ops": ["compose.restart", "logs.read"], "target": jellyfin},
+                    {"ops": ["compose.restart"], "target": sonarr}],
+                    "approval": {"homelab_compose": "required"}}),
+                "{out}"
+            );
+            let new_hash = out["grant"]["spec_hash"].as_str().unwrap().to_string();
+            assert_ne!(new_hash, hash);
+
+            // Against the stale hash: refused, nothing written.
+            let out = as_admin(server.grant_update(patch_update(
+                &id,
+                json!({"remove_rules": [sonarr]}),
+                Some(&hash),
+            )))
+            .await;
+            assert_eq!(out["error"], "spec_changed", "{out}");
+            assert_eq!(out["current_spec_hash"], json!(new_hash));
+
+            for (patch, code, index) in [
+                (
+                    json!({"remove_rules": [{"type": "global"}]}),
+                    "patch_rule_not_found",
+                    Some(0),
+                ),
+                (json!({}), "patch_empty", None),
+                (
+                    json!({"add_rules": [{"ops": ["no_such.op"], "target": jellyfin}]}),
+                    "unknown_op",
+                    Some(0),
+                ),
+                (
+                    json!({"add_rules": [{"ops": ["compose.restart"],
+                    "target": {"type": "project", "node": "nodeA", "project": "jelly*"}}]}),
+                    "malformed_spec",
+                    None,
+                ),
+                (json!({"bogus": 1}), "malformed_spec", None),
+            ] {
+                let out =
+                    as_admin(server.grant_update(patch_update(&id, patch.clone(), None))).await;
+                assert_eq!(out["error"], "invalid_input", "{patch}: {out}");
+                assert_eq!(out["code"], code, "{patch}: {out}");
+                assert_eq!(
+                    out.get("index").and_then(Value::as_u64),
+                    index.map(|i| i as u64)
+                );
+            }
+            // A target that does not exist: as for a whole spec.
+            let out = as_admin(server.grant_update(patch_update(
+                &id,
+                json!({"add_rules": [{"ops": ["compose.restart"],
+                    "target": {"type": "project", "node": "nodeA", "project": "ghost"}}]}),
+                None,
+            )))
+            .await;
+            assert_eq!(out["error"], "not_found", "{out}");
+            // Exactly one of spec and patch; a whole spec needs its hash.
+            let mut both = update(&id, restart_jellyfin(), &new_hash);
+            both.patch = Some(serde_json::Map::new());
+            let out = as_admin(server.grant_update(both)).await;
+            assert_eq!(out["error"], "invalid_input", "{out}");
+            let mut neither = update(&id, restart_jellyfin(), &new_hash);
+            neither.spec = None;
+            let out = as_admin(server.grant_update(neither)).await;
+            assert_eq!(out["error"], "invalid_input", "{out}");
+            let mut unhashed = update(&id, restart_jellyfin(), &new_hash);
+            unhashed.expected_spec_hash = None;
+            let out = as_admin(server.grant_update(unhashed)).await;
+            assert_eq!(out["error"], "invalid_input", "{out}");
+
+            let stored = f
+                .grants
+                .show(&grants::GrantId::parse(&id).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(stored.spec_hash, new_hash);
+        }
+
+        /// A create preview: the spec checked as create checks it, nothing
+        /// minted; every rule is added. A refusal is the envelope create
+        /// would answer, with its code.
+        #[tokio::test]
+        async fn grant_validate_previews_a_create() {
+            let (_d, server, _h, f, _id, _hash) = with_restart_grant().await;
+            let spec = json!({"allow": [{"ops": ["compose.restart", "logs.read"],
+                "target": {"type": "project", "node": "nodeA", "project": "sonarr"}}]});
+            let out =
+                as_admin(server.grant_validate(validate(None, Some(spec.clone()), None))).await;
+            assert_eq!(out["ok"], true, "{out}");
+            assert_eq!(out["mode"], "create");
+            assert_eq!(out["spec"], spec);
+            assert_eq!(out["added"], spec["allow"]);
+            assert_eq!(out["removed"], json!([]));
+            assert_eq!(out["spec_hash"].as_str().unwrap().len(), 64);
+            assert!(out["description"].as_str().unwrap().contains("sonarr"));
+            assert_eq!(f.grants.list(true).await.unwrap().grants.len(), 1);
+
+            for (spec, refusal) in [
+                (
+                    json!({"allow": [{"ops": ["compose.restart"],
+                        "target": {"type": "project", "node": "nodeA", "project": "ghost"}}]}),
+                    "not_found",
+                ),
+                (
+                    json!({"allow": [{"ops": ["file.read"], "target": {"type": "global"}}]}),
+                    "op_target_mismatch",
+                ),
+            ] {
+                let out =
+                    as_admin(server.grant_validate(validate(None, Some(spec.clone()), None))).await;
+                assert_eq!(out["ok"], false, "{out}");
+                assert_eq!(out["refusal"]["code"], refusal, "{out}");
+                // The same refusal create gives.
+                let created = as_admin(server.grant_create(create(spec.clone(), 60))).await;
+                for k in ["error", "message"] {
+                    assert_eq!(out["refusal"][k], created[k], "{k}: {out} vs {created}");
+                }
+            }
+            assert_eq!(
+                as_admin(server.grant_validate(validate(
+                    None,
+                    Some(json!({"allow": [
+                    {"ops": ["file.read"], "target": {"type": "global"}}]})),
+                    None
+                )))
+                .await["refusal"]["index"],
+                0
+            );
+
+            // Create-only arguments: checked when given.
+            let mut p = validate(None, Some(spec.clone()), None);
+            p.label = Some(" padded".into());
+            let out = as_admin(server.grant_validate(p)).await;
+            assert_eq!(out["refusal"]["code"], "malformed", "{out}");
+            let mut p = validate(None, Some(spec.clone()), None);
+            p.ttl_minutes = Some(60);
+            p.no_expiry = true;
+            let out = as_admin(server.grant_validate(p)).await;
+            assert_eq!(out["refusal"]["code"], "invalid_input", "{out}");
+
+            // A call it cannot read is an error, not a refusal.
+            let out = as_admin(server.grant_validate(validate(None, None, None))).await;
+            assert_eq!(out["error"], "invalid_input", "{out}");
+            let out = as_admin(server.grant_validate(validate(None, None, Some(json!({}))))).await;
+            assert_eq!(out["error"], "invalid_input", "{out}");
+            // Not an admin.
+            let out = settled(server.grant_validate(validate(None, Some(spec), None))).await;
+            assert_eq!(out["error"], "denied", "{out}");
+        }
+
+        /// An update preview, by patch or whole spec: what the update would
+        /// store and what changes, against the stored spec, nothing written;
+        /// a refusal equals the one the update gives.
+        #[tokio::test]
+        async fn grant_validate_previews_an_update_and_writes_nothing() {
+            let (_d, server, _h, f, id, hash) = with_restart_grant().await;
+            let jellyfin = json!({"type": "project", "node": "nodeA", "project": "jellyfin"});
+            let patch = json!({"add_rules": [{"ops": ["logs.read"], "target": jellyfin}],
+                               "set_approval": {"homelab_compose": "not_required"}});
+            let out =
+                as_admin(server.grant_validate(validate(Some(&id), None, Some(patch.clone()))))
+                    .await;
+            assert_eq!(out["ok"], true, "{out}");
+            assert_eq!(out["mode"], "update");
+            assert_eq!(out["base_spec_hash"], json!(hash));
+            assert_eq!(
+                out["added"],
+                json!([{"ops": ["logs.read"], "target": jellyfin}])
+            );
+            assert_eq!(out["removed"], json!([]));
+            assert_eq!(
+                out["approval_changes"],
+                json!([{"tool": "homelab_compose", "before": null, "after": "not_required"}])
+            );
+            let preview_hash = out["spec_hash"].clone();
+            let stored = f
+                .grants
+                .show(&grants::GrantId::parse(&id).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(stored.spec_hash, hash, "the preview wrote nothing");
+
+            // A whole spec narrowing it: the removed ops.
+            let narrowed = json!({"allow": [{"ops": ["logs.read"], "target": jellyfin}]});
+            // Without `expected_spec_hash` a whole spec is refused, as by the update.
+            let out =
+                as_admin(server.grant_validate(validate(Some(&id), Some(narrowed.clone()), None)))
+                    .await;
+            assert_eq!(out["ok"], false, "{out}");
+            assert_eq!(out["refusal"]["error"], "invalid_input", "{out}");
+            let mut whole = validate(Some(&id), Some(narrowed), None);
+            whole.expected_spec_hash = Some(hash.clone());
+            let out = as_admin(server.grant_validate(whole)).await;
+            assert_eq!(
+                out["removed"],
+                json!([{"ops": ["compose.restart"], "target": jellyfin}])
+            );
+            assert_eq!(
+                out["added"],
+                json!([{"ops": ["logs.read"], "target": jellyfin}])
+            );
+
+            // The write matches the preview.
+            let written =
+                as_admin(server.grant_update(patch_update(&id, patch, Some(&hash)))).await;
+            assert_eq!(written["grant"]["spec_hash"], preview_hash, "{written}");
+
+            // Refusals equal the update's.
+            let bad = json!({"remove_rules": [{"type": "global"}]});
+            let out =
+                as_admin(server.grant_validate(validate(Some(&id), None, Some(bad.clone())))).await;
+            let updated = as_admin(server.grant_update(patch_update(&id, bad, None))).await;
+            assert_eq!(out["ok"], false);
+            assert_eq!(out["refusal"], updated, "{out} vs {updated}");
+            let mut stale = validate(
+                Some(&id),
+                None,
+                Some(json!({"remove_approval": ["homelab_compose"]})),
+            );
+            stale.expected_spec_hash = Some(hash.clone());
+            let out = as_admin(server.grant_validate(stale)).await;
+            assert_eq!(out["refusal"]["code"], "spec_changed", "{out}");
+            let out = as_admin(server.grant_validate(validate(
+                Some("grt_0000000000000000"),
+                None,
+                Some(json!({"remove_approval": ["homelab_compose"]})),
+            )))
+            .await;
+            assert_eq!(out["refusal"]["code"], "not_found", "{out}");
+            // Create-only arguments with an id: an error.
+            let mut p = validate(Some(&id), None, Some(json!({})));
+            p.ttl_minutes = Some(5);
+            let out = as_admin(server.grant_validate(p)).await;
+            assert_eq!(out["error"], "invalid_input", "{out}");
+
+            // Revoked: the update's refusal.
+            as_admin(server.grant_revoke(admin::GrantRevokeParams {
+                id: id.clone(),
+                reason: None,
+            }))
+            .await;
+            let out = as_admin(server.grant_validate(validate(
+                Some(&id),
+                None,
+                Some(json!({"remove_approval": ["homelab_compose"]})),
+            )))
+            .await;
+            assert_eq!(out["refusal"]["code"], "grant_inactive", "{out}");
+            assert_eq!(out["refusal"]["status"], "revoked");
+        }
+
+        /// What homelab_grant_show returns as `spec` is accepted back,
+        /// unchanged, as create's and update's `spec`.
+        #[tokio::test]
+        async fn a_shown_spec_round_trips_into_create_and_update() {
+            let (_d, server, _h, _f, id, hash) = with_restart_grant().await;
+            let patched = as_admin(server.grant_update(patch_update(
+                &id,
+                json!({"add_rules": [{"ops": ["file.read"],
+                    "target": {"type": "path", "node": "nodeA", "project": "jellyfin",
+                               "path": "/data/docker/jellyfin"}}],
+                       "set_approval": {"homelab_compose": "required"}}),
+                Some(&hash),
+            )))
+            .await;
+            assert!(patched.get("error").is_none(), "{patched}");
+            let shown =
+                as_admin(server.grant_show(admin::GrantShowParams { id: id.clone() })).await;
+            let spec = shown["grant"]["spec"].clone();
+            let spec_hash = shown["grant"]["spec_hash"].as_str().unwrap().to_string();
+
+            let created = as_admin(server.grant_create(create(spec.clone(), 60))).await;
+            assert_eq!(created["grant"]["spec"], spec, "{created}");
+            assert_eq!(created["grant"]["spec_hash"], json!(spec_hash));
+            let updated =
+                as_admin(server.grant_update(update(&id, spec.clone(), &spec_hash))).await;
+            assert_eq!(updated["grant"]["spec"], spec, "{updated}");
+            assert_eq!(updated["grant"]["spec_hash"], json!(spec_hash));
+        }
+
+        /// The schema is served to the grant administrator only, lists the
+        /// default approval each op's tool is registered with, and its hash
+        /// is stable across calls. Neither schema nor validate carries the
+        /// approval flag.
+        #[tokio::test]
+        async fn grant_schema_is_served_to_the_administrator() {
+            let (_d, server, _h, _f, _id, _hash) = with_restart_grant().await;
+            let a = as_admin(server.grant_schema(admin::GrantSchemaParams {})).await;
+            let b = as_admin(server.grant_schema(admin::GrantSchemaParams {})).await;
+            assert_eq!(a["schema_hash"], b["schema_hash"]);
+            assert_eq!(a["schema_version"], 1);
+            let op = |name: &str| {
+                a["ops"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|o| o["op"] == name)
+                    .unwrap_or_else(|| panic!("{name}"))
+                    .clone()
+            };
+            assert_eq!(op("compose.down")["approval_default"], "required");
+            assert_eq!(op("compose.down")["tool"], "homelab_compose_remove");
+            assert_eq!(op("compose.restart")["approval_default"], "not_required");
+            assert_eq!(op("dataset.destroy")["approval_default"], "required");
+            assert_eq!(
+                a["constraints"]["lifetime"]["ttl_minutes"]["max"],
+                admin::MAX_TTL_MINUTES
+            );
+            let out = settled(server.grant_schema(admin::GrantSchemaParams {})).await;
+            assert_eq!(out["error"], "denied", "{out}");
+
+            for tool in ["homelab_grant_schema", "homelab_grant_validate"] {
+                let t = HomelabServer::tool_router()
+                    .list_all()
+                    .into_iter()
+                    .find(|t| t.name == tool)
+                    .expect(tool);
+                assert!(
+                    t.meta
+                        .as_ref()
+                        .is_none_or(|m| !m.0.contains_key(REQUIRES_USER_INTERACTION)),
+                    "{tool}"
+                );
+            }
         }
 
         // ---- tools/list_changed ---------------------------------------------

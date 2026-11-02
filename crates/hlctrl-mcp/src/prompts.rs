@@ -191,19 +191,24 @@ impl HomelabServer {
         Ok(user(format!(
             "Launch a sandboxed agent on an approved grant spec (from the `sandbox_plan` \
              prompt).\n\n\
-             1. Call `homelab_grant_create` with a `label` naming the devbox, the approved \
+             1. Optionally check the draft first with `homelab_grant_validate` (the same \
+             `spec`, `label`, `ttl_minutes` / `no_expiry`, no `id`): it runs every check \
+             create runs, mints nothing, and answers `ok: false` with the refusal or `ok: \
+             true` with the spec as it would be stored. `homelab_grant_schema` describes every \
+             target type, op and limit.\n\
+             2. Call `homelab_grant_create` with a `label` naming the devbox, the approved \
              `spec`, and either `ttl_minutes` (1 to {MAX_TTL_MINUTES}) or `no_expiry: true`. The \
              answer carries the grant's `id` and its `token`. The token is shown only in that \
              answer and cannot be retrieved again.\n\
-             2. Hand the token to the devbox manager on standard input: `devbox create \
+             3. Hand the token to the devbox manager on standard input: `devbox create \
              <box-spec.yaml> --grant-token -`, as the agent-sandbox docs describe the command \
              (check `devbox create --help` for its current flags). Feed the token to the \
              command's stdin (a heredoc or here-string); never echo or print it, never write it \
              to a file, never pass it as a command-line argument, and never repeat it in your \
              reply. The box's sidecar presents it to `{}`.\n\
-             3. Confirm with `homelab_grant_show` (status `active`) and, once the agent has \
+             4. Confirm with `homelab_grant_show` (status `active`) and, once the agent has \
              started, `homelab_audit_list` with `principal` set to the grant's label or id.\n\
-             4. Tell the operator the grant id, label and expiry. Not the token.",
+             5. Tell the operator the grant id, label and expiry. Not the token.",
             principal::GRANT_PATH
         )))
     }
@@ -224,10 +229,16 @@ impl HomelabServer {
              - `homelab_grant_extend` moves an active grant's expiry later (`by_minutes`; at \
              most {MAX_TTL_MINUTES} minutes from now). A grant with no expiry cannot be \
              extended.\n\
-             - `homelab_grant_update` replaces an active grant's whole spec. Pass the \
-             `spec_hash` from `homelab_grant_show` as `expected_spec_hash`; the update is \
-             refused with `spec_changed` if the spec moved since. Review a new spec with the \
-             `sandbox_plan` prompt first. The change applies to the grant's next request, and \
+             - `homelab_grant_update` changes an active grant's spec: either `patch` \
+             (`add_rules`, `remove_rules`, `set_approval`, `remove_approval`), which the server \
+             applies to the stored spec, or a whole `spec` with the `spec_hash` from \
+             `homelab_grant_show` as `expected_spec_hash` (optional with a patch, but pass the preview's `base_spec_hash` to bind the update to the previewed result). The update \
+             is refused with `spec_changed` if the spec moved since. Preview it with \
+             `homelab_grant_validate` (the same `id` and `spec` or `patch`): it shows the spec \
+             the update would store and the rules added and removed, writing nothing; review a \
+             new whole spec with the `sandbox_plan` prompt. \
+             `homelab_grant_schema` describes every target type, op and limit. The change \
+             applies to the grant's next request, and \
              each live MCP session of the grant (up to {} recorded) is sent \
              `notifications/tools/list_changed` so the agent re-lists its tools.\n\
              - `homelab_grant_revoke` ends a grant (optional `reason`). Its live sessions are \

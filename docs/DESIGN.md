@@ -697,7 +697,7 @@ checklist, not a server guarantee.
 - [ ] `homelab_dataset_create`, `_set`, `_inherit`, `_share`, `_rollback`,
   `_destroy`: dataset mutations, two of them irreversible. Grantable.
 - [ ] `homelab_grant_create`, `_list`, `_show`, `_revoke`, `_extend`,
-  `_update`, `homelab_audit_list`: minting and managing grants, reading the
+  `_update`, `_schema`, `_validate`, `homelab_audit_list`: minting and managing grants, reading the
   audit log. *Enforced*: ungrantable, and served only to an operator whose
   OAuth token carries `hlctrl:grants` (§6.1).
 
@@ -795,7 +795,7 @@ to grant principals; the operator reads the reports through
 **Administration and `hlctrl:grants`.** Grants are minted, listed, shown,
 revoked, extended and updated, and the audit log read, by the administration
 tools (`homelab_grant_create`, `_list`, `_show`, `_revoke`, `_extend`,
-`_update`, `homelab_audit_list`; `admin.rs`). They exist only with
+`_update`, `_schema`, `_validate`, `homelab_audit_list`; `admin.rs`). They exist only with
 `HOMELAB_MCP_STATE_DIR` and only for an operator whose OAuth access token
 carries the scope `hlctrl:grants`; that is the server's one per-tool scope,
 recorded as data in `ops::TOOL_OPS` (`ToolOps::scope`) and enforced at the one
@@ -809,10 +809,24 @@ administration op is grantable. `homelab_grant_create`
 checks that every node, project, container and dataset a spec names exists at
 that moment (inventory and the node's helper, exact names), and is the only
 place a token is ever returned. `homelab_grant_update` replaces an active
-grant's whole spec in place (same id, token and expiry), after the same
+grant's spec in place (same id, token and expiry), after the same
 checks, as one compare-and-swap on the SHA-256 of the stored spec that the
 caller read (`spec_hash`); the grant's next request is held to the new spec,
-since every request reads the grant from the store.
+since every request reads the grant from the store. It takes either a whole
+spec or a patch (rules added and removed, approval overrides set and
+removed) that the server applies to the stored spec (`GrantSpec::patched`),
+the compare-and-swap then defaulting to the hash of the spec it patched.
+
+**The server is the spec's one definition.** Clients do not copy the spec
+shape or re-implement patching and diffing. `homelab_grant_schema` serves a
+document built from the validating code (`grants::schema`: every target
+type, every grantable op with the target types it accepts and its default
+approval, the limits and refusal codes) with a `schema_hash` that changes
+with its content; `homelab_grant_validate` runs a create or update draft
+through the same path as the write (`update_draft` in `admin.rs` is shared by
+the update and its preview) and answers the refusal or the spec it would
+store with the rules added and removed (`grants::diff_specs`), writing
+nothing.
 
 **Telling live agents.** The server advertises `tools.listChanged`. A grant
 principal's `tools/list` and `tools/call` record its MCP session under the
