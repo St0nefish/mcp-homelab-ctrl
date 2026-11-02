@@ -272,6 +272,7 @@ pub(super) fn scan_project_secrets(
         scan: SecretScan::empty(),
         files: 0,
         cap_warned: false,
+        warnings: 0,
     };
     for secrets in read_dir_names(root, &dir.rel, &target, "project", NonUtf8::Skip)? {
         if !secrets.eq_ignore_ascii_case(SECRETS_DIR) {
@@ -298,11 +299,17 @@ struct Walk<'a> {
     root: &'a RootFd,
     target: &'a str,
     scan: SecretScan,
-    /// Files read so far, against [`SECRET_SCAN_MAX`].
+    /// Files read and subdirectories entered so far, against
+    /// [`SECRET_SCAN_MAX`]: a tree of many empty directories is bounded too.
     files: usize,
     /// The file cap's warning has been emitted (once per walk).
     cap_warned: bool,
+    /// Skip warnings emitted so far, against [`SECRET_WARN_MAX`].
+    warnings: usize,
 }
+
+/// The most skip warnings one walk logs; the rest are counted in one line.
+const SECRET_WARN_MAX: usize = 16;
 
 impl Walk<'_> {
     /// Walk the directory `dir_rel` (`prefix` is its path under `secrets/`,
@@ -360,6 +367,16 @@ impl Walk<'_> {
                 self.skipped(&shown, true, &e);
                 continue;
             }
+            if self.files >= SECRET_SCAN_MAX {
+                let e = HelperError::limit_exceeded(
+                    "secrets files and directories",
+                    SECRET_SCAN_MAX as u64,
+                    SECRET_SCAN_MAX as u64 + 1,
+                );
+                self.skipped(&shown, true, &e);
+                continue;
+            }
+            self.files += 1;
             self.dir(&sub_rel, &format!("{shown}/"), depth + 1)?;
         }
         Ok(())
@@ -440,7 +457,15 @@ impl Walk<'_> {
 
     /// Skip a nested entry: warn, and forget the names when `unknown_names`.
     fn skipped(&mut self, shown: &str, unknown_names: bool, e: &HelperError) {
-        eprintln!("hlctrl-priv: warning: skipping secrets/{shown} ({e})");
+        self.warnings += 1;
+        if self.warnings <= SECRET_WARN_MAX {
+            eprintln!("hlctrl-priv: warning: skipping secrets/{shown} ({e})");
+        } else if self.warnings == SECRET_WARN_MAX + 1 {
+            eprintln!(
+                "hlctrl-priv: warning: {}: further skipped secrets entries are not logged",
+                self.target
+            );
+        }
         if unknown_names {
             self.scan.names = None;
         }

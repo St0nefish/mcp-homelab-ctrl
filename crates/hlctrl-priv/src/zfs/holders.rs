@@ -316,7 +316,7 @@ pub fn scan_bounded(
                 return None;
             }
             Some(HostPeer {
-                shared: propagation(&host_table, m).shared?,
+                shared: MountPropagation::from_tags(m.optional.iter().map(String::as_str)).shared?,
                 mount_point: m.mount_point.text.clone(),
                 root: m.root.text.clone(),
                 parent_shared: parent_propagation(&host_table, m).and_then(|p| p.shared),

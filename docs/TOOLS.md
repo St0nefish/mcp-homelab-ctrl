@@ -742,7 +742,7 @@ Never `docker exec`.
   cannot be listed, a `*.env` file anywhere in the tree is not UTF-8, does not
   parse as dotenv or cannot be read (a symlink, special file or file over
   1 MiB included), or the tree is deeper than 16 levels or holds more than
-  4096 files — it withholds **every** env value and still
+  4096 files and directories — it withholds **every** env value and still
   returns the rest of the detail; no reason is reported for that. The number
   of entries the helper withheld is `env_withheld` (omitted when 0); they are
   also counted in `env_masked`.
