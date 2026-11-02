@@ -424,6 +424,8 @@ pub const TOOL_OPS: &[ToolOps] = &[
     admin("homelab_grant_revoke", &["grant.revoke"]),
     admin("homelab_grant_extend", &["grant.extend"]),
     admin("homelab_grant_update", &["grant.update"]),
+    admin("homelab_grant_schema", &["grant.schema"]),
+    admin("homelab_grant_validate", &["grant.validate"]),
     admin("homelab_audit_list", &["audit.list"]),
 ];
 
@@ -922,6 +924,8 @@ mod tests {
                 ("homelab_grant_revoke", grant_scope),
                 ("homelab_grant_extend", grant_scope),
                 ("homelab_grant_update", grant_scope),
+                ("homelab_grant_schema", grant_scope),
+                ("homelab_grant_validate", grant_scope),
                 ("homelab_audit_list", grant_scope),
             ]
         );

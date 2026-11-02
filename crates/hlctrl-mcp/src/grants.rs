@@ -30,7 +30,10 @@
 //!
 //! [`GrantStore::update`] replaces an active grant's whole spec in place,
 //! compare-and-swap on [`Grant::spec_hash`], the SHA-256 of the stored spec
-//! JSON ([`spec_sha256`]).
+//! JSON ([`spec_sha256`]). [`GrantSpec::patched`] applies a [`GrantPatch`] to
+//! a spec with the checks of a new one, [`diff_specs`] says what changes
+//! between two specs, and [`schema`] describes the spec from the code that
+//! validates it.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -118,6 +121,126 @@ pub enum InvalidGrant {
     UnknownTool { tool: String },
     #[error("approval names {tool:?}, which this grant cannot call")]
     ApprovalForHiddenTool { tool: String },
+    #[error(
+        "the patch changes nothing: give add_rules, remove_rules, set_approval or remove_approval"
+    )]
+    PatchEmpty,
+    #[error("patch add_rules[{index}] lists no ops")]
+    PatchRuleNoOps { index: usize },
+    #[error("patch remove_rules[{index}] matches no rule's target")]
+    PatchRuleNotFound { index: usize },
+    #[error("patch remove_approval names {tool:?}, which the spec sets no approval for")]
+    PatchApprovalNotFound { tool: String },
+    #[error("patch both sets and removes the approval of {tool:?}")]
+    PatchApprovalConflict { tool: String },
+}
+
+impl InvalidGrant {
+    /// The refusal's code: a stable snake_case name for the variant, which
+    /// the tools report beside the message
+    /// ([`REFUSAL_CODES`] lists them all).
+    pub fn code(&self) -> &'static str {
+        match self {
+            InvalidGrant::Wildcard { .. } => "wildcard",
+            InvalidGrant::Malformed { .. } => "malformed",
+            InvalidGrant::Ungrantable { .. } => "ungrantable",
+            InvalidGrant::NoRules => "no_rules",
+            InvalidGrant::NoOps { .. } => "no_ops",
+            InvalidGrant::UnknownOp { .. } => "unknown_op",
+            InvalidGrant::OpTargetMismatch { .. } => "op_target_mismatch",
+            InvalidGrant::NodeRuleRefused { .. } => "node_rule_refused",
+            InvalidGrant::UnknownTool { .. } => "unknown_tool",
+            InvalidGrant::ApprovalForHiddenTool { .. } => "approval_for_hidden_tool",
+            InvalidGrant::PatchEmpty => "patch_empty",
+            InvalidGrant::PatchRuleNoOps { .. } => "patch_rule_no_ops",
+            InvalidGrant::PatchRuleNotFound { .. } => "patch_rule_not_found",
+            InvalidGrant::PatchApprovalNotFound { .. } => "patch_approval_not_found",
+            InvalidGrant::PatchApprovalConflict { .. } => "patch_approval_conflict",
+        }
+    }
+
+    /// Whether the refusal is of the patch itself (it cannot apply), not of
+    /// the spec the patch produced.
+    pub fn is_patch_refusal(&self) -> bool {
+        matches!(
+            self,
+            InvalidGrant::PatchEmpty
+                | InvalidGrant::PatchRuleNoOps { .. }
+                | InvalidGrant::PatchRuleNotFound { .. }
+                | InvalidGrant::PatchApprovalNotFound { .. }
+                | InvalidGrant::PatchApprovalConflict { .. }
+        )
+    }
+
+    /// The index the refusal names, if any: a rule of the spec for the
+    /// spec checks, an entry of `add_rules` or `remove_rules` for the patch
+    /// checks.
+    pub fn index(&self) -> Option<usize> {
+        match self {
+            InvalidGrant::NoOps { index }
+            | InvalidGrant::UnknownOp { index, .. }
+            | InvalidGrant::OpTargetMismatch { index, .. }
+            | InvalidGrant::NodeRuleRefused { index, .. }
+            | InvalidGrant::PatchRuleNoOps { index }
+            | InvalidGrant::PatchRuleNotFound { index } => Some(*index),
+            _ => None,
+        }
+    }
+}
+
+/// The code of a spec or patch that does not deserialize: a missing or
+/// unknown field, a value of the wrong type, or a value its newtype refuses
+/// (a wildcard, a malformed name, an ungrantable op).
+pub const MALFORMED_SPEC: &str = "malformed_spec";
+
+/// Every refusal code a spec, a patch or a grant argument can be refused
+/// with: [`MALFORMED_SPEC`] and each [`InvalidGrant::code`].
+pub const REFUSAL_CODES: &[&str] = &[
+    MALFORMED_SPEC,
+    "wildcard",
+    "malformed",
+    "ungrantable",
+    "no_rules",
+    "no_ops",
+    "unknown_op",
+    "op_target_mismatch",
+    "node_rule_refused",
+    "unknown_tool",
+    "approval_for_hidden_tool",
+    "patch_empty",
+    "patch_rule_no_ops",
+    "patch_rule_not_found",
+    "patch_approval_not_found",
+    "patch_approval_conflict",
+];
+
+/// Why a spec or a patch being written was refused: it did not deserialize
+/// ([`SpecRefusal::Malformed`], whose message is serde's, carrying a
+/// newtype's [`InvalidGrant`] text), or it did and the spec checks refused
+/// it ([`SpecRefusal::Invalid`]).
+#[derive(Debug, thiserror::Error)]
+pub enum SpecRefusal {
+    #[error(transparent)]
+    Malformed(#[from] serde_json::Error),
+    #[error(transparent)]
+    Invalid(#[from] InvalidGrant),
+}
+
+impl SpecRefusal {
+    /// [`MALFORMED_SPEC`] or the [`InvalidGrant::code`].
+    pub fn code(&self) -> &'static str {
+        match self {
+            SpecRefusal::Malformed(_) => MALFORMED_SPEC,
+            SpecRefusal::Invalid(e) => e.code(),
+        }
+    }
+
+    pub fn index(&self) -> Option<usize> {
+        match self {
+            SpecRefusal::Malformed(_) => None,
+            SpecRefusal::Invalid(e) => e.index(),
+        }
+    }
 }
 
 fn malformed(kind: &'static str, value: &str, why: &'static str) -> InvalidGrant {
@@ -889,6 +1012,95 @@ impl GrantSpec {
         Ok(self)
     }
 
+    /// A spec being created or replaced, from its JSON: deserialized, then
+    /// checked as [`Self::new`] and [`Self::with_approval`] check it. The
+    /// same checks as deserializing a [`GrantSpec`], with the stage that
+    /// refused it kept apart ([`SpecRefusal`]).
+    pub fn parse(value: serde_json::Value) -> Result<Self, SpecRefusal> {
+        let raw: RawSpec = serde_json::from_value(value)?;
+        Ok(Self::new(raw.allow)?.with_approval(raw.approval)?)
+    }
+
+    /// This spec with `patch` applied, checked as a new spec
+    /// ([`Self::new`], [`Self::with_approval`]): the same refusals a whole
+    /// spec with the patched rules and approval map gets. In order:
+    ///
+    /// 1. `remove_rules`: every rule whose target equals the given one is
+    ///    removed; a target matching no rule is refused
+    ///    ([`InvalidGrant::PatchRuleNotFound`]), never skipped.
+    /// 2. `add_rules`: a rule whose target equals an existing rule's has its
+    ///    ops added to that rule (each op once); any other is appended.
+    /// 3. `remove_approval`, then `set_approval`: a tool in both is refused
+    ///    ([`InvalidGrant::PatchApprovalConflict`]), and removing an
+    ///    override the spec does not set is refused
+    ///    ([`InvalidGrant::PatchApprovalNotFound`]).
+    ///
+    /// An empty patch is refused ([`InvalidGrant::PatchEmpty`]).
+    pub fn patched(&self, patch: GrantPatch) -> Result<Self, InvalidGrant> {
+        if patch.is_empty() {
+            return Err(InvalidGrant::PatchEmpty);
+        }
+        let mut allow = self.allow.clone();
+        for (index, target) in patch.remove_rules.iter().enumerate() {
+            let before = allow.len();
+            allow.retain(|r| r.target != *target);
+            if allow.len() == before {
+                return Err(InvalidGrant::PatchRuleNotFound { index });
+            }
+        }
+        for (index, rule) in patch.add_rules.into_iter().enumerate() {
+            if rule.ops.is_empty() {
+                return Err(InvalidGrant::PatchRuleNoOps { index });
+            }
+            match allow.iter_mut().find(|r| r.target == rule.target) {
+                Some(existing) => {
+                    for op in rule.ops {
+                        if !existing.ops.contains(&op) {
+                            existing.ops.push(op);
+                        }
+                    }
+                }
+                None => {
+                    let mut ops: Vec<OpKey> = Vec::with_capacity(rule.ops.len());
+                    for op in rule.ops {
+                        if !ops.contains(&op) {
+                            ops.push(op);
+                        }
+                    }
+                    allow.push(AllowRule {
+                        ops,
+                        target: rule.target,
+                    });
+                }
+            }
+        }
+        let mut approval = self.approval.clone();
+        // A stored spec holds current tool names; a former name in the
+        // patch is read as the tool that replaced it.
+        let set: std::collections::BTreeSet<&str> = patch
+            .set_approval
+            .keys()
+            .map(|t| crate::ops::current_tool_name(t))
+            .collect();
+        for tool in &patch.remove_approval {
+            let current = crate::ops::current_tool_name(tool);
+            if set.contains(current) {
+                return Err(InvalidGrant::PatchApprovalConflict { tool: tool.clone() });
+            }
+            if approval.remove(current).is_none() {
+                return Err(InvalidGrant::PatchApprovalNotFound { tool: tool.clone() });
+            }
+        }
+        approval.extend(patch.set_approval);
+        Self::new(allow)?.with_approval(approval)
+    }
+
+    /// [`spec_sha256`] of this spec's canonical JSON: the `spec_hash` a
+    /// grant would carry with it.
+    pub fn hash(&self) -> String {
+        spec_sha256(&spec_text(self))
+    }
+
     pub fn rules(&self) -> &[AllowRule] {
         &self.allow
     }
@@ -1154,6 +1366,40 @@ impl Target {
             ) => node.as_str() == n && prefix.covers(d),
             _ => false,
         }
+    }
+}
+
+/// A change to a stored spec, applied by [`GrantSpec::patched`]. Every field
+/// defaults to empty; a patch that sets none is refused.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GrantPatch {
+    /// Rules to add: ops on a target an existing rule names join that rule;
+    /// any other rule is appended.
+    #[serde(default)]
+    pub add_rules: Vec<AllowRule>,
+    /// Targets whose rules are removed, compared exactly (every field).
+    #[serde(default)]
+    pub remove_rules: Vec<Target>,
+    /// Approval overrides to set, tool to [`Approval`].
+    #[serde(default)]
+    pub set_approval: BTreeMap<String, Approval>,
+    /// Tools whose approval override is removed.
+    #[serde(default)]
+    pub remove_approval: Vec<String>,
+}
+
+impl GrantPatch {
+    /// A patch from its JSON.
+    pub fn parse(value: serde_json::Value) -> Result<Self, serde_json::Error> {
+        serde_json::from_value(value)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.add_rules.is_empty()
+            && self.remove_rules.is_empty()
+            && self.set_approval.is_empty()
+            && self.remove_approval.is_empty()
     }
 }
 
@@ -2021,6 +2267,311 @@ fn check_rule_op(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Spec diff
+// ---------------------------------------------------------------------------
+
+/// What changes between two specs: the ops each target gains and loses,
+/// and every approval override that differs. Rules are compared by target
+/// equality and op, so two rules on one target count as one.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct SpecDiff {
+    /// Per target, the ops `after` allows there that `before` does not.
+    pub added: Vec<AllowRule>,
+    /// Per target, the ops `before` allows there that `after` does not.
+    pub removed: Vec<AllowRule>,
+    /// Each tool whose approval override differs.
+    pub approval_changes: Vec<ApprovalChange>,
+}
+
+/// One tool's approval override before and after; `None` (`null`) for no
+/// override, the tool's default.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ApprovalChange {
+    pub tool: String,
+    pub before: Option<Approval>,
+    pub after: Option<Approval>,
+}
+
+/// The diff from `before` (none, for a spec being created: everything is
+/// added) to `after`.
+pub fn diff_specs(before: Option<&GrantSpec>, after: &GrantSpec) -> SpecDiff {
+    let empty = BTreeMap::new();
+    let (b_rules, b_approval) = match before {
+        Some(s) => (by_target(s), &s.approval),
+        None => (Vec::new(), &empty),
+    };
+    let a_rules = by_target(after);
+    let mut tools: std::collections::BTreeSet<&String> = b_approval.keys().collect();
+    tools.extend(after.approval.keys());
+    SpecDiff {
+        added: ops_missing(&a_rules, &b_rules),
+        removed: ops_missing(&b_rules, &a_rules),
+        approval_changes: tools
+            .into_iter()
+            .filter_map(|tool| {
+                let (b, a) = (
+                    b_approval.get(tool).copied(),
+                    after.approval.get(tool).copied(),
+                );
+                (b != a).then(|| ApprovalChange {
+                    tool: tool.clone(),
+                    before: b,
+                    after: a,
+                })
+            })
+            .collect(),
+    }
+}
+
+/// `spec`'s ops grouped by target, in first-appearance order, each op once.
+fn by_target(spec: &GrantSpec) -> Vec<(&Target, Vec<&OpKey>)> {
+    let mut out: Vec<(&Target, Vec<&OpKey>)> = Vec::new();
+    for rule in &spec.allow {
+        let i = match out.iter().position(|(t, _)| **t == rule.target) {
+            Some(i) => i,
+            None => {
+                out.push((&rule.target, Vec::new()));
+                out.len() - 1
+            }
+        };
+        for op in &rule.ops {
+            if !out[i].1.contains(&op) {
+                out[i].1.push(op);
+            }
+        }
+    }
+    out
+}
+
+/// Per target of `from`, the ops `other` does not list on that target.
+fn ops_missing(
+    from: &[(&Target, Vec<&OpKey>)],
+    other: &[(&Target, Vec<&OpKey>)],
+) -> Vec<AllowRule> {
+    from.iter()
+        .filter_map(|(target, ops)| {
+            let there = other.iter().find(|(t, _)| t == target).map(|(_, o)| o);
+            let missing: Vec<OpKey> = ops
+                .iter()
+                .filter(|op| there.is_none_or(|o| !o.contains(op)))
+                .map(|op| (*op).clone())
+                .collect();
+            (!missing.is_empty()).then(|| AllowRule {
+                ops: missing,
+                target: (*target).clone(),
+            })
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Schema
+// ---------------------------------------------------------------------------
+
+/// The version of [`schema`]'s document layout. Its content (the ops, the
+/// limits) is fingerprinted by `schema_hash` instead.
+pub const SCHEMA_VERSION: u32 = 1;
+
+/// One target of every type, its values placeholders: what [`schema`]
+/// describes. A path target here has no project, the form that covers the
+/// most kinds.
+fn every_target_type() -> Vec<Target> {
+    let node = || NodeName("n".into());
+    vec![
+        Target::Project {
+            node: node(),
+            project: ProjectName("p".into()),
+        },
+        Target::Root {
+            node: node(),
+            root: GrantRoot::parse("r").expect("a valid root name"),
+        },
+        Target::Container {
+            node: node(),
+            container: ContainerName("c".into()),
+        },
+        Target::Path {
+            node: node(),
+            project: None,
+            path: GrantPath("/p".into()),
+        },
+        Target::Dataset {
+            node: node(),
+            prefix: DatasetPrefix("pool/d".into()),
+        },
+        Target::Node { node: node() },
+        Target::Global {},
+    ]
+}
+
+/// A target type's fields and what a rule of it covers.
+fn target_type_schema(target: &Target) -> serde_json::Value {
+    use serde_json::json;
+    let node = json!({"type": "name", "required": true, "note": "an inventory node, exactly"});
+    match target {
+        Target::Project { .. } => json!({
+            "fields": {"node": node, "project": {"type": "name", "required": true}},
+            "covers": "the compose project, its containers, and the paths inside its directory",
+            "must_exist": "the project runs on the node",
+        }),
+        Target::Root { .. } => json!({
+            "fields": {"node": node, "root": {"type": "root", "required": true}},
+            "covers": "as a project target, for every compose project whose policy root on the \
+                       node is this root (projects created later included)",
+            "must_exist": "the node's helper policy has this root, with projects: true",
+        }),
+        Target::Container { .. } => json!({
+            "fields": {"node": node, "container": {"type": "name", "required": true}},
+            "covers": "that container only: never its project, a sibling container or a path",
+            "must_exist": "the container exists on the node",
+        }),
+        Target::Path { .. } => json!({
+            "fields": {"node": node, "project": {"type": "name", "required": false},
+                       "path": {"type": "path", "required": true}},
+            "covers": "paths at or beneath it on the node (and in its project, if set); \
+                       without a project, also mountpoints at or beneath it",
+            "must_exist": "the node is in the inventory, and the project (if set) runs on it",
+        }),
+        Target::Dataset { .. } => json!({
+            "fields": {"node": node, "prefix": {"type": "dataset", "required": true}},
+            "covers": "that ZFS dataset and its descendants on the node",
+            "must_exist": "the node is a ZFS node and its helper lists the dataset",
+        }),
+        Target::Node { .. } => json!({
+            "fields": {"node": node},
+            "covers": "every target on the node, every dataset included",
+            "must_exist": "the node is in the inventory",
+        }),
+        Target::Global {} => json!({
+            "fields": {},
+            "covers": "what is tied to no node (changelog, infra issues, the grant's own \
+                       status report)",
+            "must_exist": "nothing",
+        }),
+    }
+}
+
+fn kind_name(kind: crate::ops::TargetKind) -> &'static str {
+    use crate::ops::TargetKind as K;
+    match kind {
+        K::Project => "project",
+        K::Container => "container",
+        K::Path => "path",
+        K::Dataset => "dataset",
+        K::Mountpoint => "mountpoint",
+        K::Node => "node",
+        K::Global => "global",
+    }
+}
+
+/// The grant spec schema, built from the code that validates specs: every
+/// target type with its fields, every grantable op with its tool and the
+/// target types a rule listing it may name, and the constraints and
+/// refusal codes. `requires_approval` answers whether a tool is advertised
+/// with the approval flag by default; `max_ttl_minutes` is the longest
+/// lifetime a grant may be created with. `schema_hash` is the SHA-256 of
+/// the document's JSON without it, so it changes exactly when the content
+/// does.
+pub fn schema(requires_approval: impl Fn(&str) -> bool, max_ttl_minutes: u32) -> serde_json::Value {
+    use serde_json::json;
+    let types = every_target_type();
+    let target_types: serde_json::Map<String, serde_json::Value> = types
+        .iter()
+        .map(|t| (rule_kind_name(t).to_string(), target_type_schema(t)))
+        .collect();
+    let ops: Vec<serde_json::Value> = crate::ops::TOOL_OPS
+        .iter()
+        .filter(|e| e.grantable)
+        .flat_map(|e| e.ops.iter().map(move |op| (e, *op)))
+        .map(|(e, op)| {
+            let kinds = e.kinds_of(op);
+            let accepted: Vec<&str> = types
+                .iter()
+                .filter(|t| check_rule_op(0, t, op, Check::New).is_ok())
+                .map(rule_kind_name)
+                .collect();
+            json!({
+                "op": op,
+                "tool": e.tool,
+                "acts_on": kinds.iter().map(|k| kind_name(*k)).collect::<Vec<_>>(),
+                "target_types": accepted,
+                "node_rule": e.node_rule,
+                "approval_default":
+                    if requires_approval(e.tool) { Approval::Required } else { Approval::NotRequired },
+                "every_grant": e.every_grant,
+                "grant_only": e.grant_only,
+            })
+        })
+        .collect();
+    let mut doc = json!({
+        "schema_version": SCHEMA_VERSION,
+        "spec": {
+            "allow": "array of rules {ops: [op], target: target}; at least one rule, each \
+                      with at least one op; every op must accept the rule's target type \
+                      (ops[].target_types)",
+            "approval": "optional map tool -> approval value; every key a tool this grant can \
+                         call (some rule lists one of the tool's ops)",
+        },
+        "patch": {
+            "remove_rules": "array of targets; every rule whose target equals one is removed; \
+                             a target matching no rule is refused (patch_rule_not_found). \
+                             Applied first",
+            "add_rules": "array of rules; ops on a target an existing rule names join that \
+                          rule, any other rule is appended",
+            "remove_approval": "array of tools whose override is removed; one the spec does \
+                                not set is refused (patch_approval_not_found)",
+            "set_approval": "map tool -> approval value, applied last; a tool also in \
+                             remove_approval is refused (patch_approval_conflict)",
+            "result": "the patched spec is checked exactly as a whole spec",
+        },
+        "target_types": target_types,
+        "values": {
+            "name": {
+                "max_len": MAX_NAME_LEN,
+                "rules": "non-empty, no '/', whitespace or control character, no leading '-'",
+                "used_by": ["node", "project", "container"],
+            },
+            "root": {"pattern": "^[a-z][a-z0-9_-]{0,31}$"},
+            "path": {
+                "max_len": MAX_PATH_LEN,
+                "rules": "absolute, in normal form: no empty, '.' or '..' component, no \
+                          trailing '/', not '/' itself, no control character; matched \
+                          component-wise",
+            },
+            "dataset": {
+                "rules": "a canonical ZFS dataset name: relative, '/'-separated, no empty, \
+                          '.' or '..' component, no leading or trailing '/', no component \
+                          starting with '-'; matched component-wise with descendants",
+            },
+            "op": {"pattern": "^[a-z0-9_]+\\.[a-z0-9_]+$"},
+        },
+        "ops": ops,
+        "constraints": {
+            "names_exact": "every name is exact and is checked to exist when the spec is \
+                            written; wildcard characters are refused, never expanded",
+            "wildcard_characters": ["*", "?", "["],
+            "ungrantable_ops": UNGRANTABLE_OPS,
+            "ungrantable_categories": UNGRANTABLE_CATEGORIES,
+            "label": {
+                "min_chars": 1,
+                "max_chars": MAX_LABEL_LEN,
+                "rules": "no control character, no leading or trailing whitespace",
+            },
+            "lifetime": {
+                "ttl_minutes": {"min": 1, "max": max_ttl_minutes},
+                "no_expiry": "true: the grant has no expiry and lasts until it is revoked",
+                "rule": "give exactly one of ttl_minutes and no_expiry: true",
+            },
+            "approval_values": [Approval::Required, Approval::NotRequired],
+            "refusal_codes": REFUSAL_CODES,
+        },
+    });
+    let hash = hex::encode(Sha256::digest(doc.to_string().as_bytes()));
+    doc["schema_hash"] = json!(hash);
+    doc
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2077,7 +2628,7 @@ mod tests {
         }
     }
 
-    fn sample_spec() -> GrantSpec {
+    pub(super) fn sample_spec() -> GrantSpec {
         serde_json::from_value(json!({
             "allow": [
                 {"ops": ["compose.restart", "file.read"],
@@ -2093,7 +2644,7 @@ mod tests {
         .unwrap()
     }
 
-    fn spec_err(v: serde_json::Value) -> String {
+    pub(super) fn spec_err(v: serde_json::Value) -> String {
         serde_json::from_value::<GrantSpec>(v)
             .unwrap_err()
             .to_string()
@@ -2672,7 +3223,7 @@ mod tests {
         }
     }
 
-    fn container(node: &str, project: &str, c: &str) -> OpTarget {
+    pub(super) fn container(node: &str, project: &str, c: &str) -> OpTarget {
         OpTarget::Container {
             node: node.into(),
             project: project.into(),
@@ -2980,7 +3531,7 @@ mod tests {
 
     // ---- update -------------------------------------------------------------
 
-    fn widened_spec() -> GrantSpec {
+    pub(super) fn widened_spec() -> GrantSpec {
         serde_json::from_value(json!({
             "allow": [
                 {"ops": ["compose.restart", "compose.up", "file.read"],
@@ -3640,5 +4191,363 @@ mod root_tests {
             grants.show(&id).await,
             Err(GrantError::Corrupt { .. })
         ));
+    }
+}
+
+/// Patches, diffs and the schema.
+#[cfg(test)]
+mod patch_tests {
+    use super::tests::{container, sample_spec, spec_err, widened_spec};
+    use super::*;
+
+    use serde_json::json;
+
+    fn patch(v: serde_json::Value) -> GrantPatch {
+        GrantPatch::parse(v).unwrap()
+    }
+
+    fn rules(v: serde_json::Value) -> Vec<AllowRule> {
+        serde_json::from_value(v).unwrap()
+    }
+
+    /// Ops on a target a rule already names join it; a new target is
+    /// appended; a removed target takes every rule naming it; approval
+    /// overrides are removed, then set.
+    #[test]
+    fn a_patch_adds_removes_and_sets_approval() {
+        let base = sample_spec();
+        let out = base
+            .patched(patch(json!({
+                "add_rules": [
+                    {"ops": ["compose.up", "compose.restart"],
+                     "target": {"type": "project", "node": "charlie", "project": "jellyfin"}},
+                    {"ops": ["logs.read", "logs.read"],
+                     "target": {"type": "container", "node": "charlie", "container": "sonarr"}}
+                ],
+                "remove_rules": [{"type": "global"}],
+                "set_approval": {"homelab_compose": "required"}
+            })))
+            .unwrap();
+        let want: GrantSpec = serde_json::from_value(json!({
+            "allow": [
+                {"ops": ["compose.restart", "file.read", "compose.up"],
+                 "target": {"type": "project", "node": "charlie", "project": "jellyfin"}},
+                {"ops": ["file.edit"],
+                 "target": {"type": "path", "node": "charlie", "path": "/tank/docker/jellyfin"}},
+                {"ops": ["logs.read"],
+                 "target": {"type": "container", "node": "charlie", "container": "jellyfin"}},
+                {"ops": ["dataset.list"], "target": {"type": "node", "node": "charlie"}},
+                {"ops": ["logs.read"],
+                 "target": {"type": "container", "node": "charlie", "container": "sonarr"}}
+            ],
+            "approval": {"homelab_compose": "required"}
+        }))
+        .unwrap();
+        assert_eq!(out, want);
+
+        let diff = diff_specs(Some(&base), &out);
+        assert_eq!(
+            serde_json::to_value(&diff).unwrap(),
+            json!({
+                "added": [
+                    {"ops": ["compose.up"],
+                     "target": {"type": "project", "node": "charlie", "project": "jellyfin"}},
+                    {"ops": ["logs.read"],
+                     "target": {"type": "container", "node": "charlie", "container": "sonarr"}}
+                ],
+                "removed": [{"ops": ["changelog.list"], "target": {"type": "global"}}],
+                "approval_changes": [
+                    {"tool": "homelab_compose", "before": null, "after": "required"}
+                ]
+            })
+        );
+
+        let back = out
+            .patched(patch(json!({"remove_approval": ["homelab_compose"]})))
+            .unwrap();
+        assert_eq!(back.approval("homelab_compose"), None);
+        assert_eq!(
+            diff_specs(Some(&out), &back).approval_changes,
+            [ApprovalChange {
+                tool: "homelab_compose".into(),
+                before: Some(Approval::Required),
+                after: None,
+            }]
+        );
+        // Re-adding what is there changes nothing, and diffs empty.
+        let same = base
+            .patched(patch(json!({"add_rules": [
+                {"ops": ["file.read"],
+                 "target": {"type": "project", "node": "charlie", "project": "jellyfin"}}]})))
+            .unwrap();
+        assert_eq!(same, base);
+        assert_eq!(same.hash(), base.hash());
+        assert_eq!(diff_specs(Some(&base), &same), SpecDiff::default());
+    }
+
+    /// A create counts every rule as added.
+    #[test]
+    fn a_create_diff_adds_everything() {
+        let spec = widened_spec();
+        let diff = diff_specs(None, &spec);
+        assert_eq!(diff.added, spec.rules());
+        assert!(diff.removed.is_empty());
+        assert_eq!(diff.approval_changes.len(), 1);
+    }
+
+    /// A patch whose result breaks a spec rule is refused exactly as the
+    /// whole spec with the same rules is; a malformed value in a patch
+    /// fails with the same text as in a spec.
+    #[test]
+    fn patch_refusals_equal_whole_spec_refusals() {
+        let base = sample_spec();
+        for (rule, code) in [
+            (
+                json!({"ops": ["no_such.op"],
+                       "target": {"type": "container", "node": "charlie", "container": "sonarr"}}),
+                "unknown_op",
+            ),
+            (
+                json!({"ops": ["file.read"],
+                       "target": {"type": "dataset", "node": "charlie", "prefix": "tank/x"}}),
+                "op_target_mismatch",
+            ),
+            (
+                json!({"ops": ["docker.exec"], "target": {"type": "node", "node": "alpha"}}),
+                "node_rule_refused",
+            ),
+        ] {
+            let patched = base
+                .patched(patch(json!({"add_rules": [rule.clone()]})))
+                .unwrap_err();
+            let mut whole = base.rules().to_vec();
+            whole.extend(rules(json!([rule])));
+            let full = GrantSpec::new(whole).unwrap_err();
+            assert_eq!(patched, full, "{rule}");
+            assert_eq!(patched.code(), code);
+            assert_eq!(patched.index(), Some(base.rules().len()));
+        }
+        // A wildcard: refused while the patch is read, in the spec's words.
+        let bad = json!({"ops": ["compose.restart"],
+                         "target": {"type": "project", "node": "charlie", "project": "jelly*"}});
+        let in_patch = GrantPatch::parse(json!({"add_rules": [bad.clone()]}))
+            .unwrap_err()
+            .to_string();
+        let in_spec = spec_err(json!({"allow": [bad]}));
+        assert!(in_patch.contains("wildcard") && in_spec.contains("wildcard"));
+        assert_eq!(
+            SpecRefusal::from(GrantPatch::parse(json!({"add_rules": "x"})).unwrap_err()).code(),
+            MALFORMED_SPEC
+        );
+        assert!(GrantPatch::parse(json!({"add_rule": []})).is_err());
+    }
+
+    /// A patch fails closed: nothing to do, a target no rule names, an
+    /// override that is not set, a tool both set and removed, an empty
+    /// rule, and an override left for a tool the grant can no longer call.
+    #[test]
+    fn a_patch_that_cannot_apply_is_refused() {
+        let base = widened_spec();
+        let jellyfin = json!({"type": "project", "node": "charlie", "project": "jellyfin"});
+        let cases = [
+            (json!({}), InvalidGrant::PatchEmpty),
+            (
+                json!({"remove_rules": [jellyfin, {"type": "global"}]}),
+                InvalidGrant::PatchRuleNotFound { index: 1 },
+            ),
+            (
+                json!({"remove_approval": ["homelab_logs"]}),
+                InvalidGrant::PatchApprovalNotFound {
+                    tool: "homelab_logs".into(),
+                },
+            ),
+            (
+                json!({"remove_approval": ["homelab_compose"],
+                       "set_approval": {"homelab_compose": "not_required"}}),
+                InvalidGrant::PatchApprovalConflict {
+                    tool: "homelab_compose".into(),
+                },
+            ),
+            (
+                json!({"add_rules": [{"ops": [], "target": {"type": "global"}}]}),
+                InvalidGrant::PatchRuleNoOps { index: 0 },
+            ),
+            (
+                json!({"remove_rules": [jellyfin],
+                       "add_rules": [{"ops": ["file.read"], "target": jellyfin}]}),
+                InvalidGrant::ApprovalForHiddenTool {
+                    tool: "homelab_compose".into(),
+                },
+            ),
+            (
+                json!({"remove_rules": [jellyfin], "remove_approval": ["homelab_compose"]}),
+                InvalidGrant::NoRules,
+            ),
+        ];
+        for (p, want) in cases {
+            assert_eq!(base.patched(patch(p.clone())), Err(want), "{p}");
+        }
+        // A target matches only when every field does.
+        let err = sample_spec()
+            .patched(patch(json!({"remove_rules": [
+                {"type": "path", "node": "charlie", "path": "/tank/docker/jellyfin",
+                 "project": "jellyfin"}]})))
+            .unwrap_err();
+        assert_eq!(err, InvalidGrant::PatchRuleNotFound { index: 0 });
+    }
+
+    /// A stored spec read leniently can be patched: removing its node rule
+    /// for `docker.exec` gives a spec that passes the new-spec checks, and
+    /// leaving it is refused as a whole spec with it would be.
+    #[test]
+    fn a_leniently_stored_spec_can_be_patched_clean() {
+        let legacy = r#"{"allow":[{"ops":["docker.exec"],"target":{"type":"node","node":"charlie"}},{"ops":["logs.read"],"target":{"type":"container","node":"charlie","container":"app"}}],"approval":{"homelab_docker_exec":"not_required"}}"#;
+        let stored = GrantSpec::from_stored(legacy).expect("loads leniently");
+        let fixed = stored
+            .patched(patch(json!({
+                "remove_rules": [{"type": "node", "node": "charlie"}],
+                "add_rules": [{"ops": ["docker.exec"],
+                               "target": {"type": "container", "node": "charlie", "container": "app"}}]
+            })))
+            .unwrap();
+        assert!(fixed.allows("docker.exec", &container("charlie", "app", "app")));
+        assert_eq!(
+            fixed.approval("homelab_docker_exec"),
+            Some(Approval::NotRequired)
+        );
+        let kept = stored
+            .patched(patch(json!({"remove_approval": ["homelab_docker_exec"]})))
+            .unwrap_err();
+        assert_eq!(kept.code(), "node_rule_refused");
+    }
+
+    /// The schema names every target type and every grantable op, the
+    /// target types it lists for an op are exactly those a rule may name,
+    /// and its hash is stable and follows the content.
+    #[test]
+    fn the_schema_covers_every_type_and_grantable_op() {
+        let doc = schema(|t| t == "homelab_compose_remove", 10080);
+        let mut got: Vec<&str> = doc["target_types"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let mut want: Vec<&str> = every_target_type().iter().map(rule_kind_name).collect();
+        got.sort_unstable();
+        want.sort_unstable();
+        assert_eq!(got, want);
+        assert_eq!(want.len(), 7);
+
+        let ops = doc["ops"].as_array().unwrap();
+        let listed: Vec<&str> = ops.iter().map(|o| o["op"].as_str().unwrap()).collect();
+        let grantable: Vec<&str> = crate::ops::TOOL_OPS
+            .iter()
+            .filter(|e| e.grantable)
+            .flat_map(|e| e.ops.iter().copied())
+            .collect();
+        assert_eq!(listed, grantable);
+        assert!(!listed.contains(&"secret.set") && !listed.contains(&"grant.create"));
+        for o in ops {
+            let op = o["op"].as_str().unwrap();
+            for t in every_target_type() {
+                let name = rule_kind_name(&t);
+                let accepted = o["target_types"].as_array().unwrap().contains(&json!(name));
+                let spec = GrantSpec::new(vec![AllowRule {
+                    ops: vec![OpKey::parse(op).unwrap()],
+                    target: t.clone(),
+                }]);
+                assert_eq!(accepted, spec.is_ok(), "{op} on {name}: {spec:?}");
+            }
+        }
+        let by_op = |op: &str| ops.iter().find(|o| o["op"] == op).unwrap().clone();
+        assert_eq!(
+            by_op("docker.exec")["target_types"],
+            json!(["project", "root", "container"])
+        );
+        assert_eq!(by_op("logs.host_read")["target_types"], json!(["node"]));
+        assert_eq!(by_op("compose.down")["approval_default"], "required");
+        assert_eq!(by_op("compose.up")["approval_default"], "not_required");
+
+        let codes: Vec<&str> = doc["constraints"]["refusal_codes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c.as_str().unwrap())
+            .collect();
+        for e in [
+            malformed("x", "y", "z"),
+            InvalidGrant::Wildcard {
+                kind: "x",
+                value: "*".into(),
+                ch: '*',
+            },
+            InvalidGrant::Ungrantable { op: "x".into() },
+            InvalidGrant::NoRules,
+            InvalidGrant::NoOps { index: 0 },
+            InvalidGrant::UnknownOp {
+                index: 0,
+                op: "x".into(),
+            },
+            InvalidGrant::OpTargetMismatch {
+                index: 0,
+                op: "x".into(),
+                tool: "t",
+                acts_on: "a",
+                rule_kind: "r",
+            },
+            InvalidGrant::NodeRuleRefused {
+                index: 0,
+                op: "x".into(),
+                tool: "t",
+                acts_on: "a".into(),
+            },
+            InvalidGrant::UnknownTool { tool: "t".into() },
+            InvalidGrant::ApprovalForHiddenTool { tool: "t".into() },
+            InvalidGrant::PatchEmpty,
+            InvalidGrant::PatchRuleNoOps { index: 0 },
+            InvalidGrant::PatchRuleNotFound { index: 0 },
+            InvalidGrant::PatchApprovalNotFound { tool: "t".into() },
+            InvalidGrant::PatchApprovalConflict { tool: "t".into() },
+        ] {
+            assert!(codes.contains(&e.code()), "{}", e.code());
+        }
+        assert_eq!(codes.len(), REFUSAL_CODES.len());
+        assert!(codes.contains(&MALFORMED_SPEC));
+
+        // Stable, and following the content.
+        let hash = doc["schema_hash"].as_str().unwrap();
+        assert_eq!(hash.len(), 64);
+        assert_eq!(
+            schema(|t| t == "homelab_compose_remove", 10080)["schema_hash"],
+            doc["schema_hash"]
+        );
+        let mut without = doc.clone();
+        without.as_object_mut().unwrap().remove("schema_hash");
+        assert_eq!(hash, hex::encode(Sha256::digest(without.to_string())));
+        assert_ne!(schema(|_| false, 10080)["schema_hash"], doc["schema_hash"]);
+        assert_ne!(
+            schema(|t| t == "homelab_compose_remove", 60)["schema_hash"],
+            doc["schema_hash"]
+        );
+    }
+
+    /// `GrantSpec::parse` keeps the stage apart: a spec that does not
+    /// deserialize is `malformed_spec`, one the checks refuse carries their
+    /// code and index, and an accepted one equals the deserialized spec.
+    #[test]
+    fn parse_tells_malformed_from_invalid() {
+        let e = GrantSpec::parse(json!({"allow": [], "extra": 1})).unwrap_err();
+        assert_eq!(e.code(), MALFORMED_SPEC);
+        let e = GrantSpec::parse(json!({"allow": []})).unwrap_err();
+        assert_eq!(e.code(), "no_rules");
+        let e = GrantSpec::parse(json!({"allow": [
+            {"ops": ["changelog.list"], "target": {"type": "global"}},
+            {"ops": ["dataset.list"], "target": {"type": "node", "node": "a"}},
+            {"ops": ["file.read"], "target": {"type": "global"}}]}))
+        .unwrap_err();
+        assert_eq!((e.code(), e.index()), ("op_target_mismatch", Some(2)));
+        let v = serde_json::to_value(sample_spec()).unwrap();
+        assert_eq!(GrantSpec::parse(v).unwrap(), sample_spec());
     }
 }

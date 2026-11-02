@@ -12,6 +12,13 @@
 //! No tool returns token material except `homelab_grant_create`, which
 //! returns the new grant's token exactly once.
 //!
+//! `homelab_grant_schema` serves the spec schema built from the validating
+//! code (`grants::schema`), and `homelab_grant_validate` runs a create or
+//! update draft through the same checks as the write, writing nothing. An
+//! update takes a whole spec or a patch the server applies to the stored
+//! spec (`GrantSpec::patched`); both go through `update_draft`, which the
+//! preview shares.
+//!
 //! Once `homelab_grant_update` or `homelab_grant_revoke` has committed, the
 //! grant's live MCP sessions are sent `notifications/tools/list_changed`
 //! (`sessions.rs`); the answer says how many took it (`sessions_notified`).
@@ -34,8 +41,8 @@ use serde_json::{Value, json};
 use crate::audit::{self, AuditLog, AuditQuery};
 use crate::grant_report::{REPORTS_SHOWN, report_err_json};
 use crate::grants::{
-    Grant, GrantError, GrantId, GrantLabel, GrantSpec, GrantStatus, GrantStore, NewGrant, SpecHash,
-    Target,
+    self, Grant, GrantError, GrantId, GrantLabel, GrantPatch, GrantSpec, GrantStatus, GrantStore,
+    InvalidGrant, NewGrant, SpecHash, SpecRefusal, Target,
 };
 use crate::principal::{self, GRANT_SCOPE, Principal};
 use crate::{HomelabServer, err_json};
@@ -83,13 +90,62 @@ pub struct GrantUpdateParams {
     pub id: String,
     /// The new spec, replacing the whole current one (allow rules and
     /// approval map); validated, and checked to name only what exists now,
-    /// exactly as for homelab_grant_create.
-    pub spec: serde_json::Map<String, Value>,
+    /// exactly as for homelab_grant_create. Give exactly one of `spec` and
+    /// `patch`.
+    #[serde(default)]
+    pub spec: Option<serde_json::Map<String, Value>>,
+    /// A change to the stored spec, applied by the server: `{"remove_rules":
+    /// [target], "add_rules": [{"ops": [...], "target": {...}}],
+    /// "remove_approval": [tool], "set_approval": {tool: "required" |
+    /// "not_required"}}`, every field optional, applied in that order.
+    /// Removing a target no rule names, or an override the spec does not
+    /// set, is refused. The patched spec is checked as a whole spec. Give
+    /// exactly one of `spec` and `patch`.
+    #[serde(default)]
+    pub patch: Option<serde_json::Map<String, Value>>,
     /// The `spec_hash` of the spec being replaced, as homelab_grant_show or
     /// homelab_grant_list returned it (64 lowercase hex digits). The update
     /// is refused with `spec_changed` when the grant's spec is no longer
-    /// that one.
-    pub expected_spec_hash: String,
+    /// that one. Required with `spec`; optional with `patch`, which is then
+    /// applied to the spec the server reads and checked against its hash.
+    #[serde(default)]
+    pub expected_spec_hash: Option<String>,
+}
+
+/// `homelab_grant_schema` takes no argument.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GrantSchemaParams {}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GrantValidateParams {
+    /// A grant id (`grt_` + 16 hex digits): preview an update of that grant
+    /// (give `spec` or `patch`). Omitted: preview a create (give `spec`).
+    #[serde(default)]
+    pub id: Option<String>,
+    /// A whole spec, as for homelab_grant_create or homelab_grant_update.
+    #[serde(default)]
+    pub spec: Option<serde_json::Map<String, Value>>,
+    /// A patch of the grant's stored spec, as for homelab_grant_update
+    /// (needs `id`).
+    #[serde(default)]
+    pub patch: Option<serde_json::Map<String, Value>>,
+    /// Update preview only: refused with `spec_changed` unless the grant's
+    /// spec still has this hash.
+    #[serde(default)]
+    pub expected_spec_hash: Option<String>,
+    /// Create preview only: a label, checked as homelab_grant_create checks
+    /// it.
+    #[serde(default)]
+    pub label: Option<String>,
+    /// Create preview only: a lifetime, checked as homelab_grant_create
+    /// checks it (with `no_expiry`) when either is given.
+    #[serde(default)]
+    pub ttl_minutes: Option<u32>,
+    /// Create preview only: see `ttl_minutes`.
+    #[serde(default)]
+    pub no_expiry: bool,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -178,8 +234,8 @@ pub(crate) fn chain(e: &(dyn std::error::Error + 'static)) -> String {
 /// [`GrantError`] becomes text.
 fn grant_err_json(e: &GrantError) -> Value {
     match e {
-        GrantError::Invalid(_)
-        | GrantError::ExpiryNotLater { .. }
+        GrantError::Invalid(i) => invalid_grant_json(i.to_string(), i.code(), i.index()),
+        GrantError::ExpiryNotLater { .. }
         | GrantError::TokenMalformed
         | GrantError::TokenUnknown => invalid_input(e.to_string()),
         GrantError::NotFound { id } => json!({
@@ -217,6 +273,52 @@ fn grant_err_json(e: &GrantError) -> Value {
     }
 }
 
+/// An `invalid_input` envelope for a refused spec, patch or grant argument:
+/// `code` is the refusal's own ([`grants::REFUSAL_CODES`]), `index` the
+/// rule or patch entry it names, if any.
+fn invalid_grant_json(message: String, code: &str, index: Option<usize>) -> Value {
+    let mut v = invalid_input(message);
+    v["code"] = json!(code);
+    if let Some(i) = index {
+        v["index"] = json!(i);
+    }
+    v
+}
+
+/// The envelope of a refused `spec` (or `patch`, by `field`).
+fn spec_err_json(field: &str, e: &SpecRefusal) -> Value {
+    invalid_grant_json(format!("{field}: {e}"), e.code(), e.index())
+}
+
+/// A grant argument (label, id) its newtype refused.
+fn arg_err_json(e: &InvalidGrant) -> Value {
+    invalid_grant_json(e.to_string(), e.code(), e.index())
+}
+
+/// A whole spec being created or replaced, from the tool's `spec` argument.
+fn parse_spec(spec: serde_json::Map<String, Value>) -> Result<GrantSpec, Value> {
+    GrantSpec::parse(Value::Object(spec)).map_err(|e| spec_err_json("spec", &e))
+}
+
+/// `base` with the tool's `patch` argument applied: a patch that does not
+/// deserialize or cannot apply is refused as `patch: …`, a patched spec the
+/// spec checks refuse as `spec: …`, exactly as the same whole spec would be.
+fn apply_patch(
+    base: &GrantSpec,
+    patch: serde_json::Map<String, Value>,
+) -> Result<GrantSpec, Value> {
+    let patch = GrantPatch::parse(Value::Object(patch))
+        .map_err(|e| spec_err_json("patch", &SpecRefusal::Malformed(e)))?;
+    base.patched(patch).map_err(|e| {
+        let field = if e.is_patch_refusal() {
+            "patch"
+        } else {
+            "spec"
+        };
+        spec_err_json(field, &SpecRefusal::Invalid(e))
+    })
+}
+
 pub(crate) fn state_unavailable() -> Value {
     json!({
         "error": "state_unavailable",
@@ -234,7 +336,36 @@ fn grant_json(g: &Grant, now: DateTime<Utc>) -> Value {
 }
 
 fn parse_id(id: &str) -> Result<GrantId, Value> {
-    GrantId::parse(id).map_err(|e| invalid_input(e.to_string()))
+    GrantId::parse(id).map_err(|e| arg_err_json(&e))
+}
+
+/// What an update (or its preview) is asked to write: exactly one of a
+/// whole spec and a patch.
+enum SpecChange {
+    Spec(serde_json::Map<String, Value>),
+    Patch(serde_json::Map<String, Value>),
+}
+
+impl SpecChange {
+    fn of(
+        spec: Option<serde_json::Map<String, Value>>,
+        patch: Option<serde_json::Map<String, Value>>,
+    ) -> Result<Self, Value> {
+        match (spec, patch) {
+            (Some(s), None) => Ok(Self::Spec(s)),
+            (None, Some(p)) => Ok(Self::Patch(p)),
+            (Some(_), Some(_)) => Err(invalid_input("give either spec or patch, not both")),
+            (None, None) => Err(invalid_input("give spec or patch")),
+        }
+    }
+}
+
+/// [`HomelabServer::update_draft`]'s answer: the grant as read, the spec to
+/// write and the hash the write is conditional on.
+struct UpdateDraft {
+    base: Grant,
+    spec: GrantSpec,
+    expected: SpecHash,
 }
 
 fn ttl(minutes: u32, what: &str) -> Result<Duration, Value> {
@@ -424,9 +555,8 @@ impl HomelabServer {
     pub(crate) async fn grant_create(&self, p: GrantCreateParams) -> Result<Value, Value> {
         let caller = Self::admin_caller()?;
         let grants = self.grant_store()?;
-        let label = GrantLabel::parse(&p.label).map_err(|e| invalid_input(e.to_string()))?;
-        let spec: GrantSpec = serde_json::from_value(Value::Object(p.spec))
-            .map_err(|e| invalid_input(format!("spec: {e}")))?;
+        let label = GrantLabel::parse(&p.label).map_err(|e| arg_err_json(&e))?;
+        let spec = parse_spec(p.spec)?;
         let lifetime = lifetime(p.ttl_minutes, p.no_expiry)?;
         self.verify_grant_targets(&spec)
             .await
@@ -564,15 +694,17 @@ impl HomelabServer {
         Self::admin_caller()?;
         let grants = self.grant_store()?;
         let id = parse_id(&p.id)?;
-        let expected = SpecHash::parse(&p.expected_spec_hash)
-            .map_err(|e| invalid_input(format!("expected_spec_hash: {e}")))?;
-        let spec: GrantSpec = serde_json::from_value(Value::Object(p.spec))
-            .map_err(|e| invalid_input(format!("spec: {e}")))?;
-        self.verify_grant_targets(&spec)
-            .await
-            .map_err(|e| err_json(&e))?;
+        let draft = self
+            .update_draft(
+                &grants,
+                &id,
+                SpecChange::of(p.spec, p.patch)?,
+                p.expected_spec_hash.as_deref(),
+                true,
+            )
+            .await?;
         let changed = grants
-            .update(&id, spec, &expected)
+            .update(&id, draft.spec, &draft.expected)
             .await
             .map_err(|e| grant_err_json(&e))?;
         let (before, after) = (&changed.before, &changed.after);
@@ -587,6 +719,178 @@ impl HomelabServer {
             "grant": grant_json(after, Utc::now()),
             "sessions_notified": notified.sent,
         }))
+    }
+
+    /// The spec an update of grant `id` would write, and the hash the
+    /// write is conditional on: the path `homelab_grant_update` and its
+    /// preview (`homelab_grant_validate`) share, so the preview cannot
+    /// disagree with the write. The grant must exist and be active, and
+    /// `expected` (required with a whole spec when `require_expected`)
+    /// must be its spec's hash; a patch is applied to the stored spec, and
+    /// without `expected` the write is conditional on the hash of the spec
+    /// it was applied to. The result is checked to name only what exists
+    /// now.
+    async fn update_draft(
+        &self,
+        grants: &GrantStore,
+        id: &GrantId,
+        change: SpecChange,
+        expected: Option<&str>,
+        require_expected: bool,
+    ) -> Result<UpdateDraft, Value> {
+        let expected = expected
+            .map(|h| {
+                SpecHash::parse(h).map_err(|e| {
+                    invalid_grant_json(format!("expected_spec_hash: {e}"), e.code(), None)
+                })
+            })
+            .transpose()?;
+        if require_expected && expected.is_none() && matches!(change, SpecChange::Spec(_)) {
+            return Err(invalid_input(
+                "expected_spec_hash is required with spec: pass the spec_hash \
+                 homelab_grant_show returned",
+            ));
+        }
+        let base = grants.show(id).await.map_err(|e| grant_err_json(&e))?;
+        let inactive = match base.status(grants.now_utc()) {
+            GrantStatus::Active => None,
+            GrantStatus::Revoked => Some(GrantError::Revoked { id: id.clone() }),
+            GrantStatus::Expired => Some(GrantError::Expired { id: id.clone() }),
+        };
+        if let Some(e) = inactive {
+            return Err(grant_err_json(&e));
+        }
+        if let Some(want) = &expected
+            && want.as_str() != base.spec_hash
+        {
+            return Err(grant_err_json(&GrantError::SpecChanged {
+                id: id.clone(),
+                current: base.spec_hash.clone(),
+            }));
+        }
+        let spec = match change {
+            SpecChange::Spec(s) => parse_spec(s)?,
+            SpecChange::Patch(p) => apply_patch(&base.spec, p)?,
+        };
+        self.verify_grant_targets(&spec)
+            .await
+            .map_err(|e| err_json(&e))?;
+        let expected = match expected {
+            Some(h) => h,
+            None => SpecHash::parse(&base.spec_hash).map_err(|e| arg_err_json(&e))?,
+        };
+        Ok(UpdateDraft {
+            base,
+            spec,
+            expected,
+        })
+    }
+
+    pub(crate) async fn grant_schema(&self, _p: GrantSchemaParams) -> Result<Value, Value> {
+        Self::admin_caller()?;
+        let flagged: std::collections::BTreeSet<String> = Self::tool_router()
+            .list_all()
+            .into_iter()
+            .filter(|t| {
+                t.meta
+                    .as_ref()
+                    .and_then(|m| m.0.get(crate::REQUIRES_USER_INTERACTION))
+                    == Some(&Value::Bool(true))
+            })
+            .map(|t| t.name.to_string())
+            .collect();
+        Ok(grants::schema(
+            |tool| flagged.contains(tool),
+            MAX_TTL_MINUTES,
+        ))
+    }
+
+    /// A dry run of `homelab_grant_create` (no `id`) or
+    /// `homelab_grant_update` (`id`): the same checks, nothing written. A
+    /// draft those tools would refuse is answered `{"ok": false, "refusal":
+    /// <the envelope they would answer, with its code>}`; one they would
+    /// accept, with the spec they would store and what it changes. Only a
+    /// call this tool cannot read (no draft, or arguments for the other
+    /// mode) is an error.
+    pub(crate) async fn grant_validate(&self, p: GrantValidateParams) -> Result<Value, Value> {
+        Self::admin_caller()?;
+        let grants = self.grant_store()?;
+        let change = SpecChange::of(p.spec, p.patch)?;
+        let outcome = match &p.id {
+            None => {
+                let SpecChange::Spec(spec) = change else {
+                    return Err(invalid_input("patch needs the id of the grant it patches"));
+                };
+                if p.expected_spec_hash.is_some() {
+                    return Err(invalid_input(
+                        "expected_spec_hash is for an update preview: give id too",
+                    ));
+                }
+                self.create_draft(spec, p.label.as_deref(), p.ttl_minutes, p.no_expiry)
+                    .await
+                    .map(|spec| (None, spec))
+            }
+            Some(id) => {
+                if p.label.is_some() || p.ttl_minutes.is_some() || p.no_expiry {
+                    return Err(invalid_input(
+                        "label, ttl_minutes and no_expiry are for a create preview: an update \
+                         keeps the grant's own",
+                    ));
+                }
+                let id = parse_id(id)?;
+                self.update_draft(&grants, &id, change, p.expected_spec_hash.as_deref(), true)
+                    .await
+                    .map(|d| (Some(d.base), d.spec))
+            }
+        };
+        Ok(match outcome {
+            Err(mut refusal) => {
+                if refusal.get("code").is_none() {
+                    refusal["code"] = refusal["error"].clone();
+                }
+                json!({"ok": false, "refusal": refusal})
+            }
+            Ok((base, spec)) => {
+                let diff = grants::diff_specs(base.as_ref().map(|g| &g.spec), &spec);
+                let mut v = json!({
+                    "ok": true,
+                    "mode": if base.is_some() { "update" } else { "create" },
+                    "spec": spec,
+                    "spec_hash": spec.hash(),
+                    "added": diff.added,
+                    "removed": diff.removed,
+                    "approval_changes": diff.approval_changes,
+                    "description": grants::describe(&spec),
+                });
+                if let Some(b) = &base {
+                    v["base_spec_hash"] = json!(b.spec_hash);
+                }
+                v
+            }
+        })
+    }
+
+    /// The checks `homelab_grant_create` makes of a draft, in its order:
+    /// the label (when given), the spec, the lifetime (when either part is
+    /// given), and that every name exists now.
+    async fn create_draft(
+        &self,
+        spec: serde_json::Map<String, Value>,
+        label: Option<&str>,
+        ttl_minutes: Option<u32>,
+        no_expiry: bool,
+    ) -> Result<GrantSpec, Value> {
+        if let Some(l) = label {
+            GrantLabel::parse(l).map_err(|e| arg_err_json(&e))?;
+        }
+        let spec = parse_spec(spec)?;
+        if ttl_minutes.is_some() || no_expiry {
+            lifetime(ttl_minutes, no_expiry)?;
+        }
+        self.verify_grant_targets(&spec)
+            .await
+            .map_err(|e| err_json(&e))?;
+        Ok(spec)
     }
 
     pub(crate) async fn audit_list(&self, p: AuditListParams) -> Result<Value, Value> {
