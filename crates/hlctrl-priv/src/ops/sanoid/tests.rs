@@ -360,11 +360,11 @@ fn a_candidate_sanoid_rejects_changes_nothing_and_carries_sanoids_output() {
         "sanoid.set",
         json!({"dataset": "tank/x", "expected_sha256": fx.sha(), "autosnap": false}),
     );
-    assert_eq!(kind(&r), "validation_failed", "{r}");
+    assert_eq!(kind(&r), "command_failed", "{r}");
     assert_eq!(r["error"]["data"]["reason"], "sanoid_check");
     assert_eq!(r["error"]["data"]["exit_code"], 255);
     assert!(
-        r["error"]["data"]["output"]
+        r["error"]["data"]["stderr"]
             .as_str()
             .unwrap()
             .contains("bogus")

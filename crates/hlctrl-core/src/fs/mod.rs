@@ -19,6 +19,7 @@
 //! - `zfs_extras` / `btrfs_extras` — enumeration and property reads.
 //! - `snapshots` — the snapshot listing with holds; `dataset_diff` — what
 //!   changed between two snapshots of one dataset (`zfs.diff`).
+//! - `sanoid` — the node's `sanoid.conf`: get, set a dataset's section, remove it.
 //! - `zfs_mutate` — dataset create, property set/inherit, share, rollback and
 //!   snapshot destroy: one helper call each, on parsed request types.
 //! - `resolve` — turns node/dataset identifiers into concrete backend handles.
@@ -47,6 +48,7 @@ pub mod path;
 pub mod preop;
 pub mod report;
 pub mod resolve;
+pub mod sanoid;
 pub mod snapshots;
 #[cfg(test)]
 pub(crate) mod testing;

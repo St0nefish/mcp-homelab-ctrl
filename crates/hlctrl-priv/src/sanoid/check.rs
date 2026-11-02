@@ -27,7 +27,7 @@ use std::path::Path;
 use rustix::fs::{AtFlags, Dir, Mode, OFlags};
 
 use crate::exec::cmd::{ArgValue, sealed};
-use crate::exec::{CaptureLimits, Cmd, ExecError, Program, Programs};
+use crate::exec::{CaptureLimits, Captured, Cmd, ExecError, Program, Programs};
 use crate::fsops::resolve::DIR_RDONLY;
 use crate::proto::error::{ErrorKind, HelperError};
 
@@ -187,37 +187,27 @@ pub fn command<'a>(programs: &'a Programs, scratch: &'a Scratch) -> Result<Cmd<'
 ///
 /// # Errors
 ///
-/// `unavailable` without `sanoid`; `validation_failed` (`data.reason =
-/// "sanoid_check"`) when sanoid exits non-zero, carrying its exit code, its
-/// stderr excerpt and the argv; the usual child errors otherwise.
+/// `unavailable` without `sanoid`; `command_failed` (`data.reason =
+/// "sanoid_check"`, with the program, the argv, `exit_code` or `signal`, and
+/// sanoid's stderr excerpt in `data.stderr`) when sanoid exits non-zero; the
+/// usual child errors otherwise.
 pub fn run(
     programs: &Programs,
     scratch: &Scratch,
     limits: &CaptureLimits,
 ) -> Result<(), HelperError> {
     let cmd = command(programs, scratch)?;
-    let out = cmd.capture(limits).map_err(HelperError::from)?;
-    if out.status().success() {
-        return Ok(());
+    match cmd.capture(limits).and_then(Captured::success) {
+        Ok(_) => Ok(()),
+        Err(e @ ExecError::Failed { .. }) => {
+            let status = e.to_string();
+            let mut h = HelperError::from(e).with("reason", "sanoid_check");
+            h.message =
+                format!("sanoid rejected the candidate configuration ({status}); nothing was written");
+            Err(h)
+        }
+        Err(e) => Err(HelperError::from(e)),
     }
-    let mut e = HelperError::new(
-        ErrorKind::ValidationFailed,
-        format!(
-            "sanoid rejected the candidate configuration ({}); nothing was written",
-            out.status()
-        ),
-    )
-    .with("reason", "sanoid_check")
-    .with("argv", cmd.summary().0)
-    .with("output", out.stderr().text.clone());
-    e = match out.status().code() {
-        Some(c) => e.with("exit_code", c),
-        None => e,
-    };
-    if out.stderr().truncated {
-        e = e.with("output_truncated", true);
-    }
-    Err(e)
 }
 
 #[cfg(test)]

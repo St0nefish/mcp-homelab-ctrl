@@ -108,11 +108,11 @@ exit 255
     );
     let scratch = fx.scratch("[a]\nhourlyy = 3\n");
     let e = run(&fx.programs, &scratch, &limits()).unwrap_err();
-    assert_eq!(e.kind, ErrorKind::ValidationFailed);
+    assert_eq!(e.kind, ErrorKind::CommandFailed);
     assert_eq!(e.data_str("reason"), Some("sanoid_check"));
     assert_eq!(e.data["exit_code"], 255);
     assert!(
-        e.data_str("output").unwrap().contains("hourlyy"),
+        e.data_str("stderr").unwrap().contains("hourlyy"),
         "{:?}",
         e.data
     );
