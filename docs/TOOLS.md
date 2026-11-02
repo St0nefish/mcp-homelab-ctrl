@@ -4289,8 +4289,9 @@ aborts startup):
   is refused whole with `429`, a `Retry-After` header and `{"error": "rate_limited",
   "message", "retry_after"}` (both the seconds to the next minute), and
   stores nothing.
-- **Row size.** A row's `tool`, `reason` and `client_id` keep at most 1024 characters
-  (cut with a trailing `…`), and a `target` over 8 KiB is stored as
+- **Row size.** A row's `principal`, `tool`, `reason` and `client_id` keep at most 1024
+  characters (cut with a trailing `…`; the list tool's `principal` and `tool`
+  filters are cut the same way before matching), and a `target` over 8 KiB is stored as
   `{"truncated": true, "prefix"}` holding its first 1024 characters, so what
   a refused call named before validation cannot make a row arbitrarily large.
 

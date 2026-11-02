@@ -613,8 +613,9 @@ fn log_call(r: &AuditRecord) {
     }
     let client_id = clipped(r.client_id.as_deref().unwrap_or("-"));
     let tool = clipped(&r.tool);
+    let principal = clipped(&r.principal);
     tracing::info!(
-        principal = %r.principal,
+        principal = %principal,
         client_id = &*client_id,
         tool = %tool,
         outcome = r.decision.as_str(),
@@ -624,6 +625,7 @@ fn log_call(r: &AuditRecord) {
 
 fn insert(tx: &rusqlite::Connection, r: &AuditRecord) -> rusqlite::Result<()> {
     let tool = clipped(&r.tool);
+    let principal = clipped(&r.principal);
     let reason = r.reason.as_deref().map(clipped);
     let client_id = r.client_id.as_deref().map(clipped);
     tx.execute(
@@ -631,7 +633,7 @@ fn insert(tx: &rusqlite::Connection, r: &AuditRecord) -> rusqlite::Result<()> {
         params![
             r.at.timestamp(),
             r.principal_kind.as_str(),
-            r.principal,
+            &*principal,
             r.grant_id,
             &*tool,
             r.op,
@@ -889,6 +891,10 @@ impl AuditLog {
     /// The rows matching `q`, newest first.
     pub async fn list(&self, q: AuditQuery) -> Result<AuditPage, AuditError> {
         let limit = q.limit.clamp(1, MAX_PAGE);
+        // Stored values are clipped on write, so the exact-match filters
+        // are clipped the same way to still find them.
+        let principal = q.principal.as_deref().map(|p| clipped(p).into_owned());
+        let tool = q.tool.as_deref().map(|t| clipped(t).into_owned());
         let mut rows = self
             .store
             .call(move |c| {
@@ -903,8 +909,8 @@ impl AuditLog {
                 )?;
                 let raw = stmt.query_map(
                     params![
-                        q.principal,
-                        q.tool,
+                        principal,
+                        tool,
                         q.since.map(|t| t.timestamp()),
                         q.before_id,
                         i64::from(limit) + 1,
@@ -1189,6 +1195,38 @@ mod tests {
         let stub: Value = serde_json::from_str(&target_text(&big)).expect("still JSON");
         assert_eq!(stub["truncated"], true);
         assert!(stub["prefix"].as_str().unwrap().chars().count() <= MAX_TEXT_CHARS + 1);
+    }
+
+    /// An oversized principal (an OAuth `sub` is the token's to choose) is
+    /// clipped when stored, and the same filter value still finds the row.
+    #[tokio::test]
+    async fn an_oversized_principal_is_clipped_and_still_filterable() {
+        let (_dir, log) = log().await;
+        let sub = "s".repeat(MAX_TEXT_CHARS * 3);
+        let p = Principal::Operator {
+            credential: OperatorCredential::OAuth,
+            sub: Some(sub),
+            client_id: None,
+            scopes: vec![],
+        };
+        let full = p.audit_name();
+        assert!(full.chars().count() > MAX_TEXT_CHARS + 1);
+        log.record(AuditRecord::for_call(&p, "homelab_status", &[]))
+            .await;
+        for filter in [full.clone(), clipped(&full).into_owned()] {
+            let page = log
+                .list(AuditQuery {
+                    principal: Some(filter),
+                    limit: 10,
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            assert_eq!(page.entries.len(), 1);
+            let stored = &page.entries[0].record.principal;
+            assert_eq!(stored.chars().count(), MAX_TEXT_CHARS + 1);
+            assert!(stored.ends_with('…'));
+        }
     }
 
     fn grant() -> Principal {
