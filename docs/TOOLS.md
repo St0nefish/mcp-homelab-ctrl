@@ -1572,9 +1572,11 @@ or state rows reach the caller.
     `parent_root`, each absent when the parent is not in the namespace's
     table or, for the paths, not valid UTF-8), and `host_peers` the host's own mounts of the
     hierarchy in a peer group, each `{ shared, mount_point, root,
-    parent_shared, parent_mount_point, parent_root }` (each parent field
-    absent when the host mount's parent is not found, not shared or, for the
-    paths, not valid UTF-8), that `independent_mount` was
+    parent_shared, parent_mount_point, parent_root }` (`parent_shared` is
+    absent when the host mount's parent is not found or not shared;
+    `parent_mount_point` and `parent_root` are absent when the parent is not
+    found or its mount point or root is not valid UTF-8, and are filled even
+    when the parent is not shared), that `independent_mount` was
     judged against (`null` from a helper that does not report them). The
     first `mount` row's `mounts` are shown, while `independent_mount` is
     judged over every row of the namespace.

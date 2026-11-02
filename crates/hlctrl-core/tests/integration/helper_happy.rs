@@ -522,14 +522,28 @@ async fn a_peer_container_mount_follows_the_host_unmount() {
     );
 
     let c = GuestContainer::start("peer", &format!("-v {parent}:{parent}:rshared"));
-    let in_container = || {
-        guest_root(&format!(
+    // Counts the container's own mounts of the dataset. `grep -c` exits 1 with
+    // a printed `0` when nothing matches; any other status, or no count printed
+    // (a stopped container makes `docker exec` print nothing), fails here.
+    let copies_in_container = || -> u64 {
+        let out = guest_root(&format!(
             "docker exec {} grep -c ' {mnt} ' /proc/self/mountinfo",
             c.0
-        ))
+        ));
+        assert!(
+            out.status == 0 || out.status == 1,
+            "docker exec in {} failed (exit {}): {}",
+            c.0,
+            out.status,
+            out.stderr
+        );
+        out.stdout
+            .trim()
+            .parse()
+            .unwrap_or_else(|_| panic!("no count from {}: {:?}", c.0, out.stdout))
     };
     assert!(
-        in_container().status == 0,
+        copies_in_container() >= 1,
         "the container has its own copy of the dataset mount"
     );
 
@@ -561,8 +575,9 @@ async fn a_peer_container_mount_follows_the_host_unmount() {
     );
 
     destroy_with_controller(&client, &ds).await;
-    assert!(
-        in_container().status != 0,
+    assert_eq!(
+        copies_in_container(),
+        0,
         "the kernel dropped the container's copy with the host's unmount"
     );
 }

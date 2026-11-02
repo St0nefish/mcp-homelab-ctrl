@@ -67,6 +67,12 @@
 //! see it; the post-unmount re-read catches such a survivor before anything is
 //! destroyed.
 //!
+//! The kernel likewise does not unmount a propagated copy that has submounts of
+//! its own (a container that mounted a tmpfs on a directory inside its copy, for
+//! example). The scan sees only mounts of the dataset, so such a copy is
+//! classified as following the host; the post-unmount re-read then stops the
+//! destroy before `zfs destroy`, leaving the dataset unmounted.
+//!
 //! # Overlays
 //!
 //! The helper also reports every overlay mount whose `upperdir`, `workdir`
