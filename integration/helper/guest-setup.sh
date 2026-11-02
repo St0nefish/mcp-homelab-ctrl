@@ -323,6 +323,42 @@ if ! command -v exportfs >/dev/null 2>&1; then
 fi
 
 # ---------------------------------------------------------------------------
+# sanoid, for the sanoid.* ops (optional: the base image may lack it)
+# ---------------------------------------------------------------------------
+if ! command -v sanoid >/dev/null 2>&1; then
+  step "sanoid (not in the base image; installing)"
+  if ! timeout 300 bash -c 'DEBIAN_FRONTEND=noninteractive apt-get -qq update &&
+      DEBIAN_FRONTEND=noninteractive apt-get -qq install -y sanoid' >/dev/null; then
+    echo "WARNING: sanoid could not be installed; the sanoid case will fail" >&2
+  fi
+fi
+# The policy's sanoid.config. The package may ship no sanoid.conf: then a minimal one
+# (a template and a recursive section for the suite's files dataset) is made. An existing
+# one is left alone. sanoid.defaults.conf and the directory's ownership and modes are NEVER
+# adjusted here: the helper refuses an untrusted defaults file, and the sanoid case then
+# fails loudly instead of the setup hiding it (docs: integration/README.md).
+step "sanoid.conf"
+install -d -o root -g root -m 0755 /etc/sanoid
+if [[ ! -e /etc/sanoid/sanoid.conf ]]; then
+  cat >/etc/sanoid/sanoid.conf <<'EOF'
+# hlctrl helper VM suite
+[template_itest]
+	autosnap = yes
+	autoprune = yes
+	hourly = 2
+	daily = 1
+	monthly = 0
+	yearly = 0
+
+[testpool/hl/files]
+	use_template = itest
+	recursive = yes
+EOF
+  chown root:root /etc/sanoid/sanoid.conf
+  chmod 0644 /etc/sanoid/sanoid.conf
+fi
+
+# ---------------------------------------------------------------------------
 # Start
 # ---------------------------------------------------------------------------
 step "hardlink to /etc/shadow inside the local root"

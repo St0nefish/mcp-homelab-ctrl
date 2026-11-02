@@ -84,6 +84,7 @@ integration/
 | `hlpeer` | a second local user in group `hlctrl`, for the wrong-peer-uid case |
 | `fs.protected_hardlinks` | `1` |
 | NFS server | from the base image; `guest-setup.sh` installs it when an older image lacks it |
+| sanoid | `guest-setup.sh` installs the Ubuntu package when the image lacks it, and writes `/etc/sanoid/sanoid.conf` (a template and a recursive section for `testpool/hl/files`) only when the package ships none; the policy has `sanoid: {config: /etc/sanoid/sanoid.conf}`. It never changes the ownership or modes of `sanoid.defaults.conf` or `/etc/sanoid`: the helper refuses a defaults file that is group- or other-writable (or not root's), and `helper_sanoid_get_set_remove_and_refusal` then fails on the `sanoid.get` note instead of the setup hiding it |
 
 ---
 
@@ -231,7 +232,7 @@ HLCTRL_BIN=target/debug/hlctrl cargo test -p hlctrl-cli --test integration -- --
 The helper suite (`crates/hlctrl-core/tests/integration/helper_happy.rs`,
 `helper_adversarial.rs`) covers §14.4 of the helper spec: file ownership, secrets,
 compose up/down, ZFS create/snapshot/rollback/destroy, NFS share/unshare under the
-unit's `RestrictAddressFamilies` filter, btrfs snapshots, lock contention, and the
+unit's `RestrictAddressFamilies` filter, sanoid get/set/remove with the `recursive = zfs` refusal, btrfs snapshots, lock contention, and the
 adversarial cases (escapes, a hardlink to `/etc/shadow`, setuid, chown outside
 policy, secrets, forbidden compose binds, the policy file, oversized payloads,
 version skew, a wrong peer uid, and what the `hlctrl` key cannot do over SSH). Each

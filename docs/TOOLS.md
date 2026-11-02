@@ -2905,9 +2905,13 @@ Read-only: `sanoid.get` on the node's helper (§11.12 of
   that wrote the dataset and `contributors` lists every section that touched it.
   `source` is absent when no section reaches the dataset; `autosnap` and
   `autoprune` are absent when nothing sets them (or the value is not one sanoid
-  reads as true or false). `notes` says what could not be worked out (an
-  unreadable defaults file, an ancestor's `skip_children`, which is not
-  modelled).
+  reads as true or false). A dataset whose own section has
+  `process_children_only` true is neither snapshotted nor pruned by sanoid
+  (only what lies under it is; the key is not passed down), so `autosnap` and
+  `autoprune` are both false and a note says why. `notes` says what could not
+  be worked out: a `sanoid.defaults.conf` that was not used, naming the reason
+  (for instance its mode, when it is group- or other-writable, or that it is
+  missing), and an ancestor's `skip_children`, which is not modelled.
 - **Errors:** `invalid_input`, `unknown_node`, `not_found`, `ambiguous`,
   `denied` (`data.rule` `sanoid_not_configured`: the node's policy has no
   `sanoid` section; `sanoid_dir_untrusted`; or the dataset rules), `helper`
@@ -2933,15 +2937,28 @@ the file.
   helper's grammar refuses, a `use_template` list with a name containing a
   comma, an empty list or more than 8 names, and a blank `reason` are
   `invalid_input` before any node is asked.
+- **The dataset must exist.** Both ingress paths resolve it against the node's
+  own ZFS listing first (`ZfsManager::sanoid_set`) and send the helper the
+  listed name; a dataset the node does not list is `not_found`.
 - **Checks on the node,** in this order, all under one helper lock (the
   project key `.sanoid`, EX): the dataset must be allowed for a mutation by the
   node policy; the file's sha256 must equal `expected_sha256` (`stale_read`);
   each `use_template` must name an existing `[template_NAME]` (`invalid_input`,
   field `use_template`); the dataset must not lie under a section with `recursive
-  = zfs`, which sanoid ignores, and `recursive = zfs` must not be set on a
-  dataset that has descendant sections (`helper`, `kind: conflict`,
+  = zfs` (sanoid turns `autosnap` off for such a section, so it would never
+  snapshot, though it still prunes by it), and `recursive = zfs` must not be set
+  on a dataset that has descendant sections (`helper`, `kind: conflict`,
   `data.reason: zfs_recursion`); a section that appears twice, has a `path` key,
   or uses a continuation line is `conflict` (`sanoid_conf`): edit it by hand.
+- **Node requirements.** sanoid 2.1.0 or newer (the check passes `--cache-dir`
+  and `--run-dir`, which older releases do not know): the helper runs `sanoid
+  --version` first, and an older or unreadable version is `helper` with `kind:
+  unavailable`, `data.reason` `sanoid_too_old` or `sanoid_version_unknown`,
+  `data.minimum: "2.1.0"` and, for the first, `data.found`; nothing is written.
+  The sanoid binary, the config directory and `sanoid.defaults.conf` must be
+  owned by root and not group- or other-writable (the helper fails closed:
+  `denied`, `data.rule` `sanoid_dir_untrusted` or `sanoid_defaults_untrusted`,
+  or the program is not found); see `docs/filesystem-privileges.md`.
 - **Write.** The candidate file is checked by sanoid itself in a private
   scratch directory (`sanoid --configdir … --cache-dir … --run-dir …
   --take-snapshots --readonly`, which takes no snapshot and runs no script;
@@ -2951,9 +2968,10 @@ the file.
   the op is `unavailable`. Then the candidate is written beside the file,
   given its owner, group and mode, synced and renamed over it. No backup file
   is written. Every byte outside the edited section is the original's, line
-  endings included.
+  endings included. If syncing the directory fails after the rename, the file
+  has changed and the call succeeds with a `warnings` entry saying so.
 - **Returns:** `{ "node", "changed", "sha256_before", "sha256_after",
-  "before", "after", "kept_keys", "changelog" }`. `before` and `after` are the
+  "before", "after", "kept_keys", "warnings"?, "changelog" }`. `before` and `after` are the
   section's text exactly as in the file (empty when it did not exist, or no
   longer does). A request that changes nothing writes nothing (`changed:
   false`, no changelog entry, `changelog` is `{"logged": false, "reason":
@@ -2969,7 +2987,12 @@ the file.
   `forbidden_by_grant`.
 - Grantable, on a `dataset` or `node` rule. A grant may set `use_template`,
   `autosnap` and `autoprune` only: `recursive` and `process_children_only`
-  reach datasets the grant does not name and are `forbidden_by_grant`.
+  reach datasets the grant does not name and are `forbidden_by_grant`. A set
+  drops every managed key it does not pass, so a grant is also refused
+  (`forbidden_by_grant`) on a section that already carries `recursive` or
+  `process_children_only`: it could not leave them as they are. The server
+  reads the section with `sanoid.get` under the same file sha256 the set is
+  compared against, so what was checked is what is changed.
 - **CLI.** `hlctrl sanoid set DATASET --expected-sha256 SHA [--use-template T]…
   [--autosnap true|false] [--autoprune true|false] [--recursive yes|zfs|no]
   [--process-children-only true|false] --reason R [--node N] [--yes]`: the
@@ -2984,15 +3007,20 @@ Remove one dataset's section from the node's sanoid.conf (`sanoid.remove`,
 `homelab_sanoid_set`.
 
 - **Args:** `dataset`, `node?`, `expected_sha256`, `reason`.
-- A dataset without a section of its own is `not_found`. Removing a section
-  never changes a byte outside it; comments and blank lines directly above the
-  next section stay where they are.
+- The name is resolved by the shared function (`ZfsManager::sanoid_remove`):
+  against the node's ZFS listing, or, for a dataset the node no longer lists,
+  against the sections of the file, so a stale section can be removed. A name
+  that is neither a listed dataset nor a section is `not_found`, and so is a
+  listed dataset without a section of its own. Removing a section never
+  changes a byte outside it; comments and blank lines directly above the next
+  section stay where they are.
 - **Returns:** as `homelab_sanoid_set`, with `after` empty. The changelog
   subject is `<dataset> sanoid section: <removed text> -> (none)`.
 - Carries `_meta["anthropic/requiresUserInteraction"]: true`. Tier: write.
   Policy key `sanoid.remove`, `require_reason` true.
 - **Errors:** as `homelab_sanoid_set`.
-- Grantable, on a `dataset` or `node` rule.
+- Grantable, on a `dataset` or `node` rule. A grant may not remove a section
+  that carries `recursive` or `process_children_only` (`forbidden_by_grant`).
 - **CLI.** `hlctrl sanoid remove DATASET --expected-sha256 SHA --reason R
   [--node N] [--yes]`.
 

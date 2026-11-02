@@ -277,6 +277,16 @@ nodes and on NixOS.
   candidate, with sanoid's cache and run directories inside it. The ops serialise on the
   helper lock `.sanoid`. The target dataset must pass `fs.allow_datasets` for `sanoid.set` and
   `sanoid.remove`. NixOS generates sanoid's config, so the ops answer `unavailable`.
+  The mutations need sanoid 2.1.0 or newer (`--cache-dir` and `--run-dir` exist from that
+  release): the helper runs `sanoid --version` first and refuses an older or unreadable one
+  (`unavailable`, `sanoid_too_old` or `sanoid_version_unknown`). The checks fail closed and are
+  never relaxed: the `sanoid` binary must be root-owned and not group/other-writable (as every
+  program the helper runs), and the config directory and `sanoid.defaults.conf` must be owned by
+  root and not group/other-writable. `sanoid.get` still answers when the defaults file fails
+  its check, but its `effective` note names the refusal (for instance its mode). Scratch
+  directories a killed helper left in `/run/hlctrl-priv` are removed at the start of the next
+  validation (real directories named `sanoid-<16 hex>` owned by the helper's user, never
+  following a symlink).
 - **ZFS** is the primary backend. The helper runs `zfs`/`zpool` as root, so no ZFS delegation
   is needed. Which datasets it may change is `fs.allow_datasets` minus `fs.block_datasets`
   in the policy, outside the compiled-in floor.

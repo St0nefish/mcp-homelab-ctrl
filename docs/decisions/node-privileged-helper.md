@@ -2813,7 +2813,7 @@ platform (NixOS: `unavailable`, `data.reason = "nixos"`).
 | op | params | result | locks | stream | ctrl caller | argv | safety |
 |---|---|---|---|---|---|---|---|
 | `sanoid.get` | `dataset?: Dataset` | `{sha256, sections: [{name, keys: [{key, value}]}], templates: [{name, keys}], effective?: {dataset, source?: {section, inherited, recursive?}, contributors, template_chain, autosnap?, autoprune?, notes}}` | - | - | `ZfsManager::sanoid_get` (`crates/hlctrl-core/src/fs/sanoid.rs`), via `homelab_sanoid_get` (`crates/hlctrl-mcp/src/main.rs`) and `sanoid get` (`crates/hlctrl-cli/src/node_cmds.rs`) | none | Read. The dataset, when given, is checked as `Read`; the file's parsed content is returned whole whatever the dataset rules say, because the `sanoid` section is the operator's opt-in to exposing it |
-| `sanoid.set` | `dataset: Dataset`; `expected_sha256`; `use_template?: [TemplateName]` (1..=8); `autosnap?`, `autoprune?`, `process_children_only?`: bool; `recursive?: yes\|zfs\|no` | `{changed, sha256_before, sha256_after, before, after, kept_keys}` | EX `.sanoid` | - | `ZfsManager::sanoid_set` (`SetRequest`), via `homelab_sanoid_set` and `sanoid set` | `$SANOID --configdir /proc/self/fd/N --cache-dir /proc/self/fd/N/cache --run-dir /proc/self/fd/N/run --take-snapshots --readonly`, over a private scratch directory | See below |
+| `sanoid.set` | `dataset: Dataset`; `expected_sha256`; `use_template?: [TemplateName]` (1..=8); `autosnap?`, `autoprune?`, `process_children_only?`: bool; `recursive?: yes\|zfs\|no` | `{changed, sha256_before, sha256_after, before, after, kept_keys, warnings?}` | EX `.sanoid` | - | `ZfsManager::sanoid_set` (`SetRequest`), via `homelab_sanoid_set` and `sanoid set` | `$SANOID --configdir /proc/self/fd/N --cache-dir /proc/self/fd/N/cache --run-dir /proc/self/fd/N/run --take-snapshots --readonly`, over a private scratch directory | See below |
 | `sanoid.remove` | `dataset: Dataset`; `expected_sha256` | as `sanoid.set` | EX `.sanoid` | - | `ZfsManager::sanoid_remove`, via `homelab_sanoid_remove` and `sanoid remove` | as `sanoid.set` | See below |
 
 - **Closed key set.** A section is edited through five keys only: `use_template`, `autosnap`,
@@ -2825,7 +2825,8 @@ platform (NixOS: `unavailable`, `data.reason = "nixos"`).
   component with a space at its start or end (which the file's reader would trim) and a name
   starting `template_` (which sanoid reads as a template) are `schema`, field `dataset`.
 - **Refusals before anything is written** (`conflict`): `reason = "zfs_recursion"` for a
-  dataset under a section with `recursive = zfs` (sanoid ignores such a section) and for
+  dataset under a section with `recursive = zfs` (sanoid turns `autosnap` off for such a section
+and still prunes by it) and for
   `recursive = zfs` on a dataset that has descendant sections; `reason = "sanoid_conf"` for a
   target section that appears twice, has a `path` key (sanoid then names the dataset by it),
   or uses a continuation line or a `<<` block. The dataset is checked as `Mutate`
@@ -2852,7 +2853,10 @@ platform (NixOS: `unavailable`, `data.reason = "nixos"`).
   copy of the real `sanoid.defaults.conf` are written to a fresh mode-0700 directory under
   `/run/hlctrl-priv`, which is also sanoid's `--cache-dir` and `--run-dir`, so the node's
   `/var/cache/sanoid` and `/var/run/sanoid` are untouched; the directory and everything sanoid
-  put in it are removed afterwards. sanoid still reads the pools' snapshot lists. A non-zero
+  put in it are removed afterwards. Before it, `sanoid --version` is run and a sanoid older
+  than 2.1.0 (which has no `--cache-dir`/`--run-dir`) or one whose version cannot be read is
+  `unavailable` (`reason = "sanoid_too_old"` or `"sanoid_version_unknown"`, `minimum = "2.1.0"`);
+  scratch directories an earlier, killed helper left behind are swept first (still under the lock). sanoid still reads the pools' snapshot lists. A non-zero
   exit is `command_failed` with `data.reason = "sanoid_check"`, the argv, `exit_code` and
   sanoid's stderr excerpt in `data.stderr`, and the file is not touched. Without `sanoid`
   (§6.5) the op is `unavailable`, so a mutation fails closed.
@@ -2860,7 +2864,9 @@ platform (NixOS: `unavailable`, `data.reason = "nixos"`).
   `.sanoid.conf.hlctrl-<hex>.tmp`), written, given the original's uid, gid and mode, synced,
   renamed over `sanoid.conf`, and the directory synced; a failure removes the temp file. ACLs
   and extended attributes are not copied. No backup is written: `before` and `after` are
-  returned so the controller can log them. A request that leaves the file as it is writes
+  returned so the controller can log them. A failed sync of the directory after the rename
+  does not undo the replacement: the call succeeds with a `warnings` entry. A request that leaves
+  the file as it is writes
   nothing and does not run sanoid (`changed: false`).
 - **Effective policy.** `sanoid.get`'s `effective` replays sanoid's configuration pass over the
   file's sections in file order for the keys `autosnap` and `autoprune`: the defaults file's
@@ -2871,7 +2877,13 @@ platform (NixOS: `unavailable`, `data.reason = "nixos"`).
   and one with `recursive = zfs` all but `autosnap`, which becomes false, and marks the
   subtree as a zfs recursion, in which any later `autosnap` is forced false. Because sanoid
   walks the sections in order, a recursive ancestor after a descendant's section overwrites
-  it. `skip_children` is not modelled; a `notes` entry says so.
+  it. `skip_children` is not modelled; a `notes` entry says so. A dataset whose own section has
+  `process_children_only` true is skipped by sanoid for both snapshots and pruning (the key is not
+  passed to descendants), so `autosnap` and `autoprune` are reported false with a note. A
+  `sanoid.defaults.conf` that fails its ownership/mode check does not fail the call: a note names
+  the refusal. The controller resolves the dataset of `sanoid.set` against the node's ZFS listing
+  before the call; `sanoid.remove` also accepts the name of an existing section of a dataset the
+  node no longer lists.
 
 
 ## 12. Controller integration

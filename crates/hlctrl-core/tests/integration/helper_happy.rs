@@ -676,6 +676,159 @@ async fn helper_zfs_nfs_share_unshare_destroy_under_the_unit() {
     assert!(!exported(&mnt), "unexported by the destroy");
 }
 
+/// The guest's `sanoid.conf` (the policy's `sanoid.config`) and where the
+/// original is kept while a test edits it.
+const SANOID_CONF: &str = "/etc/sanoid/sanoid.conf";
+const SANOID_CONF_KEPT: &str = "/run/hlctrl-sanoid-itest.orig";
+
+/// Keeps the guest's `sanoid.conf` as it was and puts it back (in place, so
+/// owner and mode stay) on drop, so a failed assertion leaves it as found.
+struct SanoidConfGuard;
+
+impl SanoidConfGuard {
+    fn new() -> Self {
+        guest_root_ok(&format!("cp -p '{SANOID_CONF}' '{SANOID_CONF_KEPT}'"));
+        Self
+    }
+}
+
+impl Drop for SanoidConfGuard {
+    fn drop(&mut self) {
+        let _ = guest_root(&format!(
+            "cat '{SANOID_CONF_KEPT}' > '{SANOID_CONF}' && rm -f '{SANOID_CONF_KEPT}'"
+        ));
+    }
+}
+
+/// `sanoid.get`, `sanoid.set` and `sanoid.remove` against the guest's real
+/// sanoid and `sanoid.conf`: the effective policy, a section written and
+/// removed behind the sha256 compare-and-swap and sanoid's own check, and the
+/// `recursive = zfs` refusal. A `sanoid.defaults.conf` that is group- or
+/// other-writable (or not root's) fails the `notes` assertion loudly; the setup
+/// never repairs it.
+#[tokio::test]
+#[ignore]
+#[serial]
+async fn helper_sanoid_get_set_remove_and_refusal() {
+    use hlctrl_core::HlError;
+    use hlctrl_core::fs::sanoid::SetRequest;
+    use hlctrl_core::priv_client::proto::ErrorKind;
+    use hlctrl_core::priv_client::proto::zfs_ops::Dataset;
+
+    assert!(
+        guest_root("command -v sanoid").status == 0,
+        "the guest has no sanoid; guest-setup installs it"
+    );
+    let client = helper::client();
+    let mgr = zfs_manager(&client).await;
+    let leaf = unique("sanoid");
+    let ds = format!("testpool/hl/files/{leaf}");
+    let _conf = SanoidConfGuard::new();
+    let _ds = DatasetCleanup(ds.clone());
+    call::<ZfsCreate>(&client, json!({"dataset": ds}))
+        .await
+        .expect("zfs.create");
+    call::<ZfsCreate>(&client, json!({"dataset": format!("{ds}/child")}))
+        .await
+        .expect("zfs.create child");
+    let dataset = Dataset::parse(&ds).unwrap();
+    let child = Dataset::parse(&format!("{ds}/child")).unwrap();
+
+    // get: the file's sha256 and the effective policy of a dataset the file
+    // reaches only through its parent.
+    let first = mgr.sanoid_get(&dataset).await.expect("sanoid.get");
+    assert_eq!(first.sha256.to_string(), guest_sha256(SANOID_CONF));
+    let effective = first.effective.expect("effective for the dataset");
+    assert!(
+        effective.notes.iter().all(|n| !n.contains("was not used")),
+        "sanoid.defaults.conf failed the helper's ownership/mode check: {:?}",
+        effective.notes
+    );
+
+    // set autosnap=no, autoprune=no: a section of its own, checked by sanoid.
+    let req = |d: &Dataset, sha: &str, snap: bool, prune: bool, recursive: Option<&str>| {
+        SetRequest::parse(d, sha, None, Some(snap), Some(prune), recursive, None).unwrap()
+    };
+    let changed = mgr
+        .sanoid_set(&req(
+            &dataset,
+            &first.sha256.to_string(),
+            false,
+            false,
+            None,
+        ))
+        .await
+        .expect("sanoid.set");
+    assert!(changed.changed, "{changed:?}");
+    assert_eq!(changed.before, "");
+    assert!(changed.after.contains("autosnap = no"), "{}", changed.after);
+    assert_eq!(changed.sha256_after.to_string(), guest_sha256(SANOID_CONF));
+    let on_disk = guest_root_ok(&format!("cat '{SANOID_CONF}'"));
+    assert!(on_disk.contains(&format!("[{ds}]")), "{on_disk}");
+
+    // get shows the policy now in force.
+    let second = mgr.sanoid_get(&dataset).await.expect("sanoid.get again");
+    assert_eq!(second.sha256, changed.sha256_after);
+    let effective = second.effective.expect("effective");
+    let source = effective.source.expect("a section reaches the dataset");
+    assert_eq!(source.section, ds);
+    assert!(!source.inherited);
+    assert_eq!(
+        (effective.autosnap, effective.autoprune),
+        (Some(false), Some(false))
+    );
+
+    // Refusal: a dataset under a section with `recursive = zfs`.
+    let zfs = mgr
+        .sanoid_set(&req(
+            &dataset,
+            &second.sha256.to_string(),
+            false,
+            false,
+            Some("zfs"),
+        ))
+        .await
+        .expect("recursive = zfs on a dataset with no descendant section");
+    let before_refusal = guest_sha256(SANOID_CONF);
+    let refused = mgr
+        .sanoid_set(&req(
+            &child,
+            &zfs.sha256_after.to_string(),
+            false,
+            false,
+            None,
+        ))
+        .await
+        .expect_err("a section under recursive = zfs is refused");
+    match refused {
+        HlError::Helper { error, .. } => {
+            assert_eq!(error.kind, ErrorKind::Conflict, "{error:?}");
+            assert_eq!(error.data_str("reason"), Some("zfs_recursion"), "{error:?}");
+        }
+        other => panic!("expected the helper's conflict, got {other:?}"),
+    }
+    assert_eq!(guest_sha256(SANOID_CONF), before_refusal, "file untouched");
+
+    // remove: the section is gone, and a second remove finds none.
+    let removed = mgr
+        .sanoid_remove(&dataset, &zfs.sha256_after.to_string())
+        .await
+        .expect("sanoid.remove");
+    assert!(removed.changed, "{removed:?}");
+    assert!(
+        removed.before.contains("recursive = zfs"),
+        "{}",
+        removed.before
+    );
+    let on_disk = guest_root_ok(&format!("cat '{SANOID_CONF}'"));
+    assert!(!on_disk.contains(&format!("[{ds}]")), "{on_disk}");
+    let again = mgr
+        .sanoid_remove(&dataset, &removed.sha256_after.to_string())
+        .await
+        .expect_err("no section left to remove");
+    assert!(matches!(again, HlError::NotFound { .. }), "{again:?}");
+}
+
 /// `btrfs.snapshot` takes a read-only `pre-<slug>-<ts>` snapshot in the
 /// subvolume's `.snapshots`.
 #[tokio::test]
