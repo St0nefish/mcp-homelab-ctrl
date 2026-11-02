@@ -2211,10 +2211,14 @@ helper locates the project's compose files and runs `docker compose`).
     build [--no-cache] [--pull]` (the named services with
     `--with-dependencies`, or the whole project; naming `services` needs
     Docker Compose 2.24.0 or newer on the node) as the helper's `compose.build`
-    under the same lock and bind check, and stops at the
+    with the same pre-check and bind check as the `up`, and stops at the
     build's exit status when that fails, before any container is touched;
     the `up -d --build` (a separate `compose.run`) then recreates containers
-    from the fresh images. `up`
+    from the fresh images. Both calls are made in one helper lock session
+    holding the project's exclusive lock, so no file write or other compose
+    operation lands between the build and the `up`; the session waits up to
+    30 seconds for the lock, as a single operation does, and a busy project is
+    `locked` (`stage: build`) with nothing run. `up`
     always runs `docker compose up -d` — there is no `pull` or `build` flag on it. `down` has its own tool, below, and `rm`/`rmi` have
     theirs (`homelab_compose_remove`); `hlctrl compose check` is
     `homelab_check`.
@@ -2250,8 +2254,9 @@ helper locates the project's compose files and runs `docker compose`).
     static argv word; `compose.run` carries no such field, so a plain
     `rebuild` is one `compose.run` exactly as without the options. A helper
     that predates `compose.build` refuses the build step (`unsupported_operation`,
-    `stage: build`) and nothing runs; every other operation still works against
-    it. A grant covering `compose.rebuild` covers the build step too: `compose.build`
+    `stage: build`, with a `hints` entry for rule `compose.build` that says to
+    update the node's helper with `homelab_helper_update`) and nothing runs;
+    every other operation still works against it. A grant covering `compose.rebuild` covers the build step too: `compose.build`
     is a helper op, not an operation key. Given as `true` with any other
     operation they are `invalid_input` before anything is resolved, naming the
     option that was set. The response echoes each that was set, on success and on
@@ -2431,14 +2436,16 @@ helper locates the project's compose files and runs `docker compose`).
   envelope and `lock_acquire_failed`) carry `stage` and the echoed options
   as well.
 - **Limits.** Every compose child the helper runs is killed after a time
-  limit and an output cap: `build` (`compose.build`) and `rebuild` (its
-  `compose.run`) after 2 hours, every other operation after 1 hour; any of them
-  after 64 MiB of output (stdout and stderr together). The call then fails with
-  the helper's `limit_exceeded` (`data.limit` `child_timeout_ms`,
-  `child_stdout` or `child_stderr`) and the project lock is released. The
-  server keeps the last 2000 lines of each of a run's stdout and stderr for
-  the result and its log entry (the response's `stdout` is that tail); the CLI
-  event stream carries every line.
+  limit and an output cap: `build` (`compose.build`), `up`, `pull` and
+  `rebuild` (they may build or pull images) after 2 hours, every other
+  operation after 1 hour; any of them after 64 MiB of output (stdout and
+  stderr together). The call then fails with the helper's `limit_exceeded`
+  (`data.limit` `child_timeout_ms`, `child_stdout` or `child_stderr`) and the
+  project lock is released. The server keeps the last 2000 lines of each of a
+  run's stdout and stderr for the result and its log entry (the response's
+  `stdout` is that tail, and the success body carries `dropped_lines`, the
+  number of older lines left out, when it is not zero); the CLI event stream
+  carries every line.
 
 ### `homelab_compose_remove`
 

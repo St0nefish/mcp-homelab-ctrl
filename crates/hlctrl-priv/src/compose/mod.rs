@@ -527,8 +527,9 @@ pub fn capture_ok(c: &Cmd<'_>) -> Result<crate::exec::Captured, HelperError> {
         .map_err(|e| HelperError::from(e).with("stderr", stderr))
 }
 
-/// The longest a streamed `build` or `rebuild` child may run before it is
-/// killed.
+/// The longest a streamed child that may build an image or pull images
+/// (`compose.build`, and `up`, `pull` and `rebuild`) may run before it is
+/// killed; a timeout kills the child mid-recreate.
 pub const BUILD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2 * 60 * 60);
 
 /// The longest a streamed compose child of any other verb may run.
@@ -539,10 +540,12 @@ pub const VERB_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60 
 pub const STREAM_OUTPUT_MAX: usize = 64 * 1024 * 1024;
 
 /// How long a streamed compose child of `verb` may run: [`BUILD_TIMEOUT`]
-/// for `rebuild`, [`VERB_TIMEOUT`] for every other verb.
+/// for `up`, `pull` and `rebuild` (they build or pull images), [`VERB_TIMEOUT`]
+/// for every other verb.
 pub const fn verb_timeout(verb: crate::proto::docker_ops::ComposeVerb) -> std::time::Duration {
+    use crate::proto::docker_ops::ComposeVerb;
     match verb {
-        crate::proto::docker_ops::ComposeVerb::Rebuild => BUILD_TIMEOUT,
+        ComposeVerb::Up | ComposeVerb::Pull | ComposeVerb::Rebuild => BUILD_TIMEOUT,
         _ => VERB_TIMEOUT,
     }
 }
