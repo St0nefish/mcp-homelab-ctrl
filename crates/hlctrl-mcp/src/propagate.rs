@@ -92,7 +92,9 @@ use crate::audit::{
     AuditLog, AuditRecord, CONFIG_APPLY_TOOL, CONFIG_RECONCILE_TOOL, HELPER_UPDATE_TOOL,
     STATE_PULL_TOOL,
 };
+use crate::fleet::LiveFleet;
 use crate::policy::{SERVER_CONFIG_PATH, SharedPolicy};
+use crate::sessions::GrantSessions;
 use hlctrl_core::helper_update::{NodeUpdate, UpdateOpts, update_node};
 use hlctrl_core::priv_client::proto::method::Method;
 use hlctrl_core::priv_client::proto::ops::HelperVersion;
@@ -329,6 +331,10 @@ pub struct Propagator {
     helper_target: Option<HelperVersion>,
     /// How [`Propagator::update_helpers`] waits for a started update.
     update_opts: UpdateOpts,
+    /// The server's fleet capabilities, refreshed from the inventory after
+    /// every config pull, and the grant sessions told when they change
+    /// (`notifications/tools/list_changed`). `None` refreshes nothing.
+    fleet: Option<(LiveFleet, GrantSessions)>,
 }
 
 /// What a node step works on: the node's name and its helper client.
@@ -359,6 +365,40 @@ impl Propagator {
             retry: Arc::default(),
             helper_target: hlctrl_core::helper_update::parse_target(None).ok(),
             update_opts: UpdateOpts::default(),
+            fleet: None,
+        }
+    }
+
+    /// This propagator refreshing `fleet` from the inventory after every
+    /// config pull, and telling `sessions` when it changes.
+    pub fn with_fleet(mut self, fleet: LiveFleet, sessions: GrantSessions) -> Self {
+        self.fleet = Some((fleet, sessions));
+        self
+    }
+
+    /// Recompute the fleet capabilities from the inventory just pulled (read
+    /// under the data guard's read side); when they changed, every recorded
+    /// grant session is sent `notifications/tools/list_changed`, since a
+    /// storage tool may have appeared or gone. An inventory that does not
+    /// load changes nothing: its failure is already the `inventory` step.
+    async fn refresh_fleet(&self) {
+        let Some((fleet, sessions)) = &self.fleet else {
+            return;
+        };
+        let changed = {
+            let _guard = self.state_guard.read().await;
+            match Inventory::load(&self.cfg.inventory_path()) {
+                Ok(inv) => fleet.set_from(&inv),
+                Err(_) => false,
+            }
+        };
+        if changed {
+            let notified = sessions.notify_all_tools_changed().await;
+            info!(
+                sent = notified.sent,
+                pruned = notified.pruned,
+                "fleet storage capabilities changed; grant sessions notified"
+            );
         }
     }
 
@@ -406,6 +446,7 @@ impl Propagator {
     pub async fn apply(&self, delivery: &str) -> ApplyReport {
         let at = Utc::now();
         let (old_head, new_head, mut actions, syncs) = self.pull_and_route(true).await;
+        self.refresh_fleet().await;
 
         // The node syncs run after the write guard is released. The guard
         // keeps tool calls from reading the clone while the pull rewrites it;
@@ -483,6 +524,7 @@ impl Propagator {
     pub async fn reconcile(&self) -> ApplyReport {
         let at = Utc::now();
         let (old_head, new_head, mut actions, _) = self.pull_and_route(false).await;
+        self.refresh_fleet().await;
         let _nodes = self.node_sync.lock().await;
         self.extend_with_reconcile(&mut actions).await;
         self.remember_failures(&actions);

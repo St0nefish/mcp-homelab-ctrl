@@ -4036,7 +4036,7 @@ mod tests {
     fn a_broken_server_yaml_degrades_auto_to_docker() {
         let inv = Inventory::from_str(
             "nodes:\n  nodeA:\n    ssh_host: nodea.host\n    ssh_user: alice\n    \
-             docker_root: /data/docker\n    zfs: false\n    enabled: true\n",
+             docker_root: /data/docker\n    enabled: true\n",
         )
         .unwrap();
         for text in [

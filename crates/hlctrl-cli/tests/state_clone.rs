@@ -9,7 +9,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-const NODES_YAML: &str = "nodes:\n  alpha:\n    ssh_host: alpha.invalid\n    ssh_user: hlctrl\n    context: null\n    docker_root: /srv/docker\n    zfs: false\n    roles: []\n    enabled: true\n";
+const NODES_YAML: &str = "nodes:\n  alpha:\n    ssh_host: alpha.invalid\n    ssh_user: hlctrl\n    context: null\n    docker_root: /srv/docker\n    roles: []\n    enabled: true\n";
 
 fn git(dir: &Path, args: &[&str]) {
     let st = Command::new("git")

@@ -232,9 +232,15 @@ pub async fn run(
     runner: Arc<dyn SshRunner>,
     req: Request<'_>,
 ) -> Result<bool> {
-    let (name, mgr, node) =
-        resolve::resolve_destroy_target(inv, &runner, &cfg.deploy_user, req.dataset, req.node)
-            .await?;
+    let (name, mgr, node) = resolve::resolve_destroy_target(
+        inv,
+        &runner,
+        &cfg.deploy_user,
+        req.dataset,
+        req.node,
+        hlctrl_core::fs::capability::Capability::Datasets,
+    )
+    .await?;
     let mgr = mgr
         .with_observer(Arc::new(StderrObserver))
         .with_lock_holder(write_holder(HolderTool::Cli, "dataset_destroy", req.reason));

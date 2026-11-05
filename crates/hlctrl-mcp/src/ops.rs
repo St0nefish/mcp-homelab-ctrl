@@ -65,6 +65,14 @@
 //! could scope. [`TOOL_OPS`] is the one place a tool
 //! is assigned its ops; the tests hold it to the registered tool list and to
 //! the op-key rules of `grants.rs`.
+//!
+//! The dataset, snapshot and sanoid tools each need a storage capability on
+//! their node ([`ToolOps::fs_need`]): such a tool is served only when some
+//! enabled node of the inventory has it, and a call naming a node without it
+//! is `unsupported`. Grants are unaffected: what a grant may list is decided
+//! by the op-key rules alone.
+
+use hlctrl_core::fs::capability::Capability;
 
 /// What a tool call resolves to. See the module doc.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,6 +129,12 @@ pub struct ToolOps {
     /// with the kinds it resolves to. An op not listed resolves to every
     /// kind of the tool ([`Self::kinds_of`]).
     pub op_kinds: &'static [(&'static str, &'static [TargetKind])],
+    /// The storage capability every call of this tool needs on its node:
+    /// the tool is served only when some enabled node of the inventory has
+    /// it ([`hlctrl_core::fs::capability::FleetCaps`]), and a call on a node
+    /// without it is `unsupported`. `None` for a tool that works on any
+    /// filesystem.
+    pub fs_need: Option<Capability>,
 }
 
 #[cfg(test)]
@@ -151,6 +165,7 @@ const fn entry(
         node_rule: true,
         every_grant: false,
         op_kinds: &[],
+        fs_need: None,
     }
 }
 
@@ -168,6 +183,7 @@ const fn admin(tool: &'static str, ops: &'static [&'static str]) -> ToolOps {
         node_rule: true,
         every_grant: false,
         op_kinds: &[],
+        fs_need: None,
     }
 }
 
@@ -185,6 +201,7 @@ const fn infra(tool: &'static str, ops: &'static [&'static str]) -> ToolOps {
         node_rule: true,
         every_grant: false,
         op_kinds: &[],
+        fs_need: None,
     }
 }
 
@@ -203,6 +220,7 @@ const fn own_grant(tool: &'static str, ops: &'static [&'static str]) -> ToolOps 
         node_rule: true,
         every_grant: false,
         op_kinds: &[],
+        fs_need: None,
     }
 }
 
@@ -234,6 +252,24 @@ const fn also(e: ToolOps, kind: TargetKind) -> ToolOps {
         also: Some(kind),
         ..e
     }
+}
+
+/// `e`, which needs `capability` on its node ([`ToolOps::fs_need`]).
+const fn needs(e: ToolOps, capability: Capability) -> ToolOps {
+    ToolOps {
+        fs_need: Some(capability),
+        ..e
+    }
+}
+
+/// The storage capability `op` needs, from the tool that performs it
+/// ([`ToolOps::fs_need`]); `None` for an op that works on any filesystem or
+/// that no tool performs.
+pub fn capability_of_op(op: &str) -> Option<Capability> {
+    TOOL_OPS
+        .iter()
+        .find(|e| e.ops.contains(&op))
+        .and_then(|e| e.fs_need)
 }
 
 impl ToolOps {
@@ -324,59 +360,102 @@ pub const TOOL_OPS: &[ToolOps] = &[
     // Secrets: listing names is grantable, writing a value is not.
     entry("homelab_secret_list", &["secret.list"], Project, true),
     entry("homelab_secret_set", &["secret.set"], Project, false),
-    // Datasets and snapshots.
-    entry("homelab_dataset_list", &["dataset.list"], Dataset, true),
-    entry(
-        "homelab_dataset_destroy_preflight",
-        &["dataset.destroy_preflight"],
-        Dataset,
-        true,
+    // Datasets and snapshots: each needs its storage capability, so none is
+    // served on a fleet without a node that has it.
+    needs(
+        entry("homelab_dataset_list", &["dataset.list"], Dataset, true),
+        Capability::StorageReport,
     ),
-    entry(
-        "homelab_dataset_destroy",
-        &["dataset.destroy"],
-        Dataset,
-        true,
+    needs(
+        entry(
+            "homelab_dataset_destroy_preflight",
+            &["dataset.destroy_preflight"],
+            Dataset,
+            true,
+        ),
+        Capability::Datasets,
     ),
-    also(
-        entry("homelab_dataset_create", &["dataset.create"], Dataset, true),
-        Mountpoint,
+    needs(
+        entry(
+            "homelab_dataset_destroy",
+            &["dataset.destroy"],
+            Dataset,
+            true,
+        ),
+        Capability::Datasets,
+    ),
+    needs(
+        also(
+            entry("homelab_dataset_create", &["dataset.create"], Dataset, true),
+            Mountpoint,
+        ),
+        Capability::Datasets,
     ),
     // A property set to a value, or (`inherit: true`) returned to its
     // inherited one.
-    entry(
-        "homelab_dataset_set",
-        &["dataset.set", "dataset.inherit"],
-        Dataset,
-        true,
+    needs(
+        entry(
+            "homelab_dataset_set",
+            &["dataset.set", "dataset.inherit"],
+            Dataset,
+            true,
+        ),
+        Capability::Datasets,
     ),
-    entry("homelab_dataset_share", &["dataset.share"], Dataset, true),
+    needs(
+        entry("homelab_dataset_share", &["dataset.share"], Dataset, true),
+        Capability::Share,
+    ),
     // The node's sanoid.conf: read it (and what applies to a dataset), set
     // or remove one dataset's section.
-    entry("homelab_sanoid_get", &["sanoid.get"], Dataset, true),
-    entry("homelab_sanoid_set", &["sanoid.set"], Dataset, true),
-    entry("homelab_sanoid_remove", &["sanoid.remove"], Dataset, true),
-    entry(
-        "homelab_dataset_rollback",
-        &["dataset.rollback"],
-        Dataset,
-        true,
+    needs(
+        entry("homelab_sanoid_get", &["sanoid.get"], Dataset, true),
+        Capability::Retention,
     ),
-    entry("homelab_snapshot_list", &["snapshot.list"], Dataset, true),
-    entry("homelab_dataset_diff", &["dataset.diff"], Dataset, true),
+    needs(
+        entry("homelab_sanoid_set", &["sanoid.set"], Dataset, true),
+        Capability::Retention,
+    ),
+    needs(
+        entry("homelab_sanoid_remove", &["sanoid.remove"], Dataset, true),
+        Capability::Retention,
+    ),
+    needs(
+        entry(
+            "homelab_dataset_rollback",
+            &["dataset.rollback"],
+            Dataset,
+            true,
+        ),
+        Capability::Rollback,
+    ),
+    needs(
+        entry("homelab_snapshot_list", &["snapshot.list"], Dataset, true),
+        Capability::Snapshots,
+    ),
+    needs(
+        entry("homelab_dataset_diff", &["dataset.diff"], Dataset, true),
+        Capability::Diff,
+    ),
     // A new snapshot, or (`snapshot` named) a hold on an existing one.
-    entry(
-        "homelab_snapshot_create",
-        &["snapshot.create", "snapshot.hold"],
-        Dataset,
-        true,
+    needs(
+        entry(
+            "homelab_snapshot_create",
+            &["snapshot.create", "snapshot.hold"],
+            Dataset,
+            true,
+        ),
+        Capability::Snapshots,
     ),
     // A snapshot destroyed, or (`release_hold`) one hold released from it.
-    entry(
-        "homelab_snapshot_destroy",
-        &["snapshot.destroy", "snapshot.release"],
-        Dataset,
-        true,
+    needs(
+        entry(
+            "homelab_snapshot_destroy",
+            &["snapshot.destroy", "snapshot.release"],
+            Dataset,
+            true,
+        ),
+        Capability::Snapshots,
     ),
     // Docker and locks.
     entry(
@@ -882,6 +961,31 @@ mod tests {
                 e.target
             );
         }
+    }
+
+    /// Exactly the dataset, snapshot and sanoid tools need a storage
+    /// capability, so the classifier cannot drift from the op names; only
+    /// `homelab_dataset_list` is served by the storage report alone.
+    #[test]
+    fn storage_tools_and_only_they_need_a_capability() {
+        for e in TOOL_OPS {
+            let storage_op = e.ops.iter().any(|op| {
+                op.starts_with("dataset.")
+                    || op.starts_with("snapshot.")
+                    || op.starts_with("sanoid.")
+            });
+            assert_eq!(e.fs_need.is_some(), storage_op, "{}", e.tool);
+            for op in e.ops {
+                assert_eq!(capability_of_op(op), e.fs_need, "{op}");
+            }
+        }
+        let report_only: Vec<&str> = TOOL_OPS
+            .iter()
+            .filter(|e| e.fs_need == Some(Capability::StorageReport))
+            .map(|e| e.tool)
+            .collect();
+        assert_eq!(report_only, ["homelab_dataset_list"]);
+        assert_eq!(capability_of_op("file.write"), None);
     }
 
     /// Every administration tool is ungrantable, and every grant- or

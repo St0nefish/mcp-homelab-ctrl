@@ -12,6 +12,7 @@ use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{HlError, Result};
+pub use crate::fs::capability::Filesystem;
 use crate::node_policy::NODE_POLICY_PATH;
 use crate::types::{NodeInfo, NodesResult};
 
@@ -36,9 +37,12 @@ pub use hlctrl_priv::policy::schema::{InlineSecrets, RedactRule};
 /// Unknown keys are **tolerated**, deliberately: the real `nodes.yaml` lives
 /// in another repository and carries fields this tool has no opinion about,
 /// so `deny_unknown_fields` here would make an inventory this code can read
-/// perfectly well fail to load. Two keys are refused: `fs_rules`, which moved
-/// to the node policy ([`NODE_POLICY_PATH`]), and a key spelled close to it —
-/// see the hand-written [`Deserialize`] below.
+/// perfectly well fail to load. Three keys are refused: `fs_rules`, which
+/// moved to the node policy ([`NODE_POLICY_PATH`]), a key spelled close to it,
+/// and the boolean `zfs`, which `filesystem` replaced — see the hand-written
+/// [`Deserialize`] below. A `filesystem` value outside `zfs | btrfs |
+/// directory` fails the load too: read as "no snapshots", a typo would turn
+/// off the node's pre-write snapshots without a word.
 #[derive(Debug, Clone, Serialize)]
 pub struct NodeEntry {
     /// Docker context name, or `null` for non-docker nodes (e.g. firewall).
@@ -54,14 +58,15 @@ pub struct NodeEntry {
     /// Absolute path to docker data root, or `null` for non-docker nodes.
     #[serde(default)]
     pub docker_root: Option<String>,
-    /// Whether the docker root lives on ZFS.  Defaults to `false` when absent.
+    /// What the node's project roots live on: `zfs`, `btrfs` or
+    /// `directory` (any other filesystem, with no snapshots or datasets).
+    /// Defaults to `directory` when absent; any other value fails the load.
+    /// This declaration is the only source: nothing detects it at runtime
+    /// (the helper's `meta.hello` features are only cross-checked against
+    /// it, [`crate::fs::capability::features_mismatch`]). What it lets the
+    /// node do is [`Filesystem::supports`].
     #[serde(default)]
-    pub zfs: bool,
-    /// Filesystem backend for storage operations: "zfs", "btrfs", or other.
-    /// Optional; inventory is advisory — runtime detection takes precedence.
-    /// Defaults to `None` when absent.
-    #[serde(default)]
-    pub filesystem: Option<String>,
+    pub filesystem: Filesystem,
     /// High-level workload classifications.
     #[serde(default)]
     pub roles: Vec<String>,
@@ -156,8 +161,8 @@ struct NodeEntryDe {
     ssh_aliases: Vec<String>,
     #[serde(default)]
     docker_root: Option<String>,
-    #[serde(default)]
-    zfs: bool,
+    /// Read as a string first, so an unknown value gets an error naming the
+    /// accepted ones ([`parse_filesystem`]).
     #[serde(default)]
     filesystem: Option<String>,
     #[serde(default)]
@@ -167,7 +172,8 @@ struct NodeEntryDe {
     #[serde(default = "default_true")]
     helper: bool,
     /// Every key above that is not one of the above. Tolerated, except for
-    /// `fs_rules` and a near-miss of it; see [`is_fs_rules_typo`].
+    /// `fs_rules` and a near-miss of it (see [`is_fs_rules_typo`]) and the
+    /// legacy `zfs` boolean.
     #[serde(flatten)]
     unknown: std::collections::BTreeMap<String, serde_yaml_ng::Value>,
 }
@@ -194,19 +200,56 @@ impl<'de> Deserialize<'de> for NodeEntry {
                  near-miss."
             )));
         }
+        if de.unknown.contains_key(LEGACY_ZFS_KEY) {
+            return Err(serde::de::Error::custom(format!(
+                "the `{LEGACY_ZFS_KEY}` key is no longer read from nodes.yaml. To fix: remove \
+                 it and declare what the node's project roots live on with \
+                 `filesystem: {FILESYSTEM_VALUES}` (absent means `directory`: no snapshots, \
+                 no datasets)."
+            )));
+        }
+        let filesystem = de
+            .filesystem
+            .as_deref()
+            .map(parse_filesystem)
+            .transpose()
+            .map_err(serde::de::Error::custom)?
+            .unwrap_or_default();
         Ok(NodeEntry {
             context: de.context,
             ssh_host: de.ssh_host,
             ssh_user: de.ssh_user,
             ssh_aliases: de.ssh_aliases,
             docker_root: de.docker_root,
-            zfs: de.zfs,
-            filesystem: de.filesystem,
+            filesystem,
             roles: de.roles,
             enabled: de.enabled,
             helper: de.helper,
         })
     }
+}
+
+/// The boolean key `filesystem` replaced.
+const LEGACY_ZFS_KEY: &str = "zfs";
+
+/// The accepted `filesystem` values, as an error message lists them.
+const FILESYSTEM_VALUES: &str = "zfs | btrfs | directory";
+
+/// `value` as a [`Filesystem`], or the error naming the accepted values.
+///
+/// A configured value compared exactly, never trimmed or lowercased, so what
+/// loads is what the operator wrote.
+fn parse_filesystem(value: &str) -> std::result::Result<Filesystem, String> {
+    Filesystem::ALL
+        .into_iter()
+        .find(|fs| fs.as_str() == value)
+        .ok_or_else(|| {
+            format!(
+                "unknown filesystem {value:?}: expected one of {FILESYSTEM_VALUES} (`directory` \
+                 for any filesystem whose snapshots and datasets are not used, such as ext4 \
+                 or xfs)"
+            )
+        })
 }
 
 // ---------------------------------------------------------------------------
@@ -306,8 +349,8 @@ impl Inventory {
                 ssh_user: e.ssh_user.clone(),
                 ssh_aliases: e.ssh_aliases.clone(),
                 docker_root: e.docker_root.clone(),
-                zfs: e.zfs,
-                filesystem: e.filesystem.clone(),
+                filesystem: e.filesystem,
+                capabilities: e.filesystem.capabilities(),
                 roles: e.roles.clone(),
                 enabled: e.enabled,
             })
@@ -336,7 +379,6 @@ nodes:
         ssh_user: alice
         ssh_aliases: [10.0.0.1, normal-alias]
         docker_root: /data/docker
-        zfs: true
         filesystem: zfs
         roles: [media, auth]
         enabled: true
@@ -347,7 +389,6 @@ nodes:
         ssh_user: bob
         ssh_aliases: []
         docker_root: null
-        zfs: false
         roles: [edge-firewall]
         enabled: false
 
@@ -357,7 +398,6 @@ nodes:
         ssh_user: carol
         ssh_aliases: [192.168.1.50]
         docker_root: /mnt/docker
-        zfs: false
         roles: [monitoring]
 "#;
 
@@ -468,162 +508,89 @@ nodes:
         assert_eq!(n.roles, vec!["media", "auth"]);
     }
 
-    #[test]
-    fn zfs_field() {
-        let inv = load_fixture();
-        assert!(inv.get("normal").unwrap().zfs);
-        assert!(!inv.get("disabled").unwrap().zfs);
-        assert!(!inv.get("implicit").unwrap().zfs);
+    // -----------------------------------------------------------------------
+    // filesystem: zfs | btrfs | directory
+    // -----------------------------------------------------------------------
+
+    fn node_with(extra: &str) -> std::result::Result<Inventory, HlError> {
+        Inventory::from_str(&format!(
+            "nodes:\n    host-a:\n        ssh_host: host-a.example.org\n        \
+             ssh_user: jane\n{extra}"
+        ))
     }
 
-    /// Omitting `zfs` from a node entry must not be a hard deserialize error;
-    /// the field should default to `false` via `#[serde(default)]`.
+    /// Absent means `directory`: a node that declares nothing gets no
+    /// snapshots and no datasets, and says so.
     #[test]
-    fn zfs_defaults_to_false_when_absent() {
-        let yaml = r#"
-nodes:
-    no-zfs-field:
-        ssh_host: nozfs.host
-        ssh_user: dave
-"#;
-        let inv = Inventory::from_str(yaml).expect("must parse without zfs field");
-        let node = inv.get("no-zfs-field").expect("node must exist");
-        assert!(!node.zfs, "zfs must default to false when omitted");
-    }
-
-    /// Backward compatibility: YAML without the new `filesystem` field must parse.
-    #[test]
-    fn filesystem_absent_defaults_to_none() {
+    fn filesystem_absent_is_directory() {
         let inv = load_fixture();
-        // disabled and implicit nodes don't have filesystem field
-        let disabled = inv.get("disabled").expect("disabled must exist");
-        assert!(
-            disabled.filesystem.is_none(),
-            "filesystem must default to None when omitted"
-        );
-
-        let implicit = inv.get("implicit").expect("implicit must exist");
-        assert!(
-            implicit.filesystem.is_none(),
-            "filesystem must default to None when omitted"
-        );
-    }
-
-    /// Forward compatibility: YAML with the new `filesystem` field parses correctly.
-    #[test]
-    fn filesystem_present_when_specified() {
-        let inv = load_fixture();
-        let normal = inv.get("normal").expect("normal must exist");
         assert_eq!(
-            normal.filesystem.as_deref(),
-            Some("zfs"),
-            "filesystem must be set when specified in YAML"
+            inv.get("disabled").unwrap().filesystem,
+            Filesystem::Directory
         );
-    }
-
-    /// NodeEntry to NodeInfo mapping must carry the filesystem field.
-    #[test]
-    fn as_nodes_result_carries_filesystem_field() {
-        let inv = load_fixture();
-        let result = inv.as_nodes_result(false);
-
-        // Find the normal node in the result
-        let normal = result
-            .nodes
-            .iter()
-            .find(|n| n.name == "normal")
-            .expect("normal must be in result");
         assert_eq!(
-            normal.filesystem.as_deref(),
-            Some("zfs"),
-            "filesystem field must be carried to NodeInfo"
+            inv.get("implicit").unwrap().filesystem,
+            Filesystem::Directory
         );
-
-        // Check that disabled node has None for filesystem
-        let disabled = result
-            .nodes
-            .iter()
-            .find(|n| n.name == "disabled")
-            .expect("disabled must be in result");
-        assert!(
-            disabled.filesystem.is_none(),
-            "filesystem must be None in NodeInfo when absent in NodeEntry"
-        );
+        assert_eq!(inv.get("normal").unwrap().filesystem, Filesystem::Zfs);
     }
 
-    /// YAML without filesystem field must parse (backward compatibility).
     #[test]
-    fn yaml_without_filesystem_field_parses() {
-        let yaml = r#"
-nodes:
-    backward-compat-node:
-        ssh_host: compat.host
-        ssh_user: eve
-"#;
-        let inv = Inventory::from_str(yaml).expect("must parse without filesystem field");
-        let node = inv.get("backward-compat-node").expect("node must exist");
-        assert!(
-            node.filesystem.is_none(),
-            "filesystem must be None when field is absent"
-        );
+    fn every_filesystem_value_parses() {
+        for fs in Filesystem::ALL {
+            let inv = node_with(&format!("        filesystem: {fs}\n")).expect("parses");
+            assert_eq!(inv.get("host-a").unwrap().filesystem, fs);
+        }
     }
 
-    /// YAML with filesystem field must parse (forward compatibility).
+    /// A typo is a load error naming the accepted values, never a silent
+    /// `directory` that would turn the node's pre-write snapshots off.
     #[test]
-    fn yaml_with_filesystem_field_parses() {
-        let yaml = r#"
-nodes:
-    btrfs-node:
-        ssh_host: btrfs.host
-        ssh_user: frank
-        filesystem: btrfs
-"#;
-        let inv = Inventory::from_str(yaml).expect("must parse with filesystem field");
-        let node = inv.get("btrfs-node").expect("node must exist");
-        assert_eq!(
-            node.filesystem.as_deref(),
-            Some("btrfs"),
-            "filesystem must be parsed correctly"
-        );
+    fn an_unknown_filesystem_is_a_load_error() {
+        for bad in ["zsf", "ZFS", "ext4", "xfs", "plain", " zfs", ""] {
+            let Err(err) = node_with(&format!("        filesystem: {bad:?}\n")) else {
+                panic!("{bad:?} must not load");
+            };
+            let rendered = err.to_string();
+            assert!(
+                rendered.contains("zfs | btrfs | directory"),
+                "{bad:?}: {rendered}"
+            );
+        }
     }
 
-    /// Existing zfs: bool field must continue to work independently of filesystem.
+    /// The legacy boolean is refused with what replaces it, whatever its
+    /// value: `zfs: false` beside `filesystem: zfs` would otherwise read as
+    /// a contradiction nothing resolves.
     #[test]
-    fn zfs_bool_field_independent_of_filesystem() {
-        let yaml = r#"
-nodes:
-    zfs-true-explicit-fs:
-        ssh_host: zfs.host
-        ssh_user: grace
-        zfs: true
-        filesystem: zfs
+    fn the_legacy_zfs_key_is_a_load_error_pointing_at_filesystem() {
+        for extra in [
+            "        zfs: true\n",
+            "        zfs: false\n",
+            "        zfs: true\n        filesystem: zfs\n",
+        ] {
+            let Err(err) = node_with(extra) else {
+                panic!("{extra:?} must not load");
+            };
+            let rendered = err.to_string();
+            assert!(rendered.contains("`zfs` key"), "{rendered}");
+            assert!(
+                rendered.contains("filesystem: zfs | btrfs | directory"),
+                "{rendered}"
+            );
+        }
+    }
 
-    zfs-true-no-fs:
-        ssh_host: zfs2.host
-        ssh_user: helen
-        zfs: true
-
-    zfs-false-with-fs:
-        ssh_host: btrfs.host
-        ssh_user: ivan
-        zfs: false
-        filesystem: btrfs
-"#;
-        let inv = Inventory::from_str(yaml).expect("must parse");
-
-        // Both nodes with zfs: true should have zfs field set, regardless of filesystem
-        let zfs_explicit = inv.get("zfs-true-explicit-fs").expect("node must exist");
-        assert!(zfs_explicit.zfs, "zfs field should be true");
-        assert_eq!(zfs_explicit.filesystem.as_deref(), Some("zfs"));
-
-        let zfs_no_fs = inv.get("zfs-true-no-fs").expect("node must exist");
-        assert!(zfs_no_fs.zfs, "zfs field should be true");
-        assert!(zfs_no_fs.filesystem.is_none(), "filesystem may be absent");
-
-        // Node with zfs: false and filesystem: btrfs
-        let btrfs_node = inv.get("zfs-false-with-fs").expect("node must exist");
-        assert!(!btrfs_node.zfs, "zfs field should be false");
-        assert_eq!(btrfs_node.filesystem.as_deref(), Some("btrfs"));
+    /// `homelab_nodes` carries the resolved filesystem and what it can do.
+    #[test]
+    fn as_nodes_result_carries_filesystem_and_capabilities() {
+        use crate::fs::capability::Capability;
+        let result = load_fixture().as_nodes_result(false);
+        let by = |name: &str| result.nodes.iter().find(|n| n.name == name).unwrap();
+        assert_eq!(by("normal").filesystem, Filesystem::Zfs);
+        assert_eq!(by("normal").capabilities, Capability::ALL.to_vec());
+        assert_eq!(by("disabled").filesystem, Filesystem::Directory);
+        assert!(by("disabled").capabilities.is_empty());
     }
 
     // -----------------------------------------------------------------------

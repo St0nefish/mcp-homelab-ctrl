@@ -265,6 +265,20 @@ pub enum HlError {
     /// `docs/decisions/node-privileged-helper.md`).
     #[error("unsupported_operation: {node}: {op}")]
     UnsupportedOperation { node: String, op: String },
+    /// The node's declared filesystem cannot serve `capability`
+    /// ([`crate::fs::capability::Filesystem::supports`]), so nothing was
+    /// asked of it. `node` is `None` when no enabled node of the inventory
+    /// serves the capability at all. Not retryable: only an inventory change
+    /// alters it.
+    #[error(
+        "unsupported: {}",
+        unsupported_message(node.as_deref(), *filesystem, *capability)
+    )]
+    Unsupported {
+        node: Option<String>,
+        filesystem: Option<crate::fs::capability::Filesystem>,
+        capability: crate::fs::capability::Capability,
+    },
     /// The client refused to call `op` on `node`'s helper because their
     /// schemas for it differ (§4.6): the helper's `meta.hello` reported a
     /// params digest (`params`), or a result digest this client cannot
@@ -360,6 +374,45 @@ impl HlError {
             node: node.into(),
             message: message.into(),
             outcome_unknown: false,
+        }
+    }
+
+    /// `unsupported`: `node`, on `filesystem`, cannot serve `capability`.
+    pub fn unsupported(
+        node: impl Into<String>,
+        filesystem: crate::fs::capability::Filesystem,
+        capability: crate::fs::capability::Capability,
+    ) -> Self {
+        HlError::Unsupported {
+            node: Some(node.into()),
+            filesystem: Some(filesystem),
+            capability,
+        }
+    }
+
+    /// `unsupported`: no enabled node of the inventory serves `capability`.
+    pub fn unsupported_anywhere(capability: crate::fs::capability::Capability) -> Self {
+        HlError::Unsupported {
+            node: None,
+            filesystem: None,
+            capability,
+        }
+    }
+}
+
+/// The prose of an [`HlError::Unsupported`].
+fn unsupported_message(
+    node: Option<&str>,
+    filesystem: Option<crate::fs::capability::Filesystem>,
+    capability: crate::fs::capability::Capability,
+) -> String {
+    match (node, filesystem) {
+        (Some(node), Some(fs)) => format!(
+            "node {node:?} is declared `filesystem: {fs}`, which does not support {capability}"
+        ),
+        (Some(node), None) => format!("node {node:?} does not support {capability}"),
+        (None, _) => {
+            format!("no enabled node in the inventory has a filesystem that supports {capability}")
         }
     }
 }
@@ -827,6 +880,17 @@ fn body(e: &HlError) -> Value {
             "op": op,
             "message": format!("the helper on {node} does not serve {op}"),
         }),
+        HlError::Unsupported {
+            node,
+            filesystem,
+            capability,
+        } => json!({
+            "error": "unsupported",
+            "node": node,
+            "filesystem": filesystem,
+            "capability": capability,
+            "message": unsupported_message(node.as_deref(), *filesystem, *capability),
+        }),
         HlError::HelperSchemaMismatch {
             node,
             op,
@@ -937,6 +1001,25 @@ mod tests {
                 .get("outcome_unknown")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn unsupported_envelope_names_the_node_filesystem_and_capability() {
+        use crate::fs::capability::{Capability, Filesystem};
+        let e = HlError::unsupported("host-a", Filesystem::Directory, Capability::Snapshots);
+        assert!(e.to_string().starts_with("unsupported: "), "got: {e}");
+        let body = envelope(&e);
+        assert_eq!(body["error"], "unsupported");
+        assert_eq!(body["node"], "host-a");
+        assert_eq!(body["filesystem"], "directory");
+        assert_eq!(body["capability"], "snapshots");
+        let msg = body["message"].as_str().unwrap();
+        assert!(msg.contains("filesystem: directory"), "{msg}");
+
+        let anywhere = envelope(&HlError::unsupported_anywhere(Capability::Datasets));
+        assert_eq!(anywhere["error"], "unsupported");
+        assert_eq!(anywhere["node"], Value::Null);
+        assert_eq!(anywhere["capability"], "datasets");
     }
 
     #[test]

@@ -69,6 +69,7 @@ mod admin;
 mod audit;
 mod authz;
 mod descriptions;
+mod fleet;
 mod grant_report;
 mod grants;
 mod health;
@@ -260,6 +261,10 @@ struct HomelabServer {
     /// How `homelab_helper_update` waits for a started update
     /// ([`TOOL_UPDATE_OPTS`]; tests shorten it).
     helper_update_opts: hlctrl_core::helper_update::UpdateOpts,
+    /// The storage capabilities of the inventory's enabled nodes, read at
+    /// startup and after every config-repo pull (`fleet.rs`). A tool whose
+    /// [`ops::ToolOps::fs_need`] no node has is hidden from every caller.
+    fleet: fleet::LiveFleet,
 }
 
 /// The compose project (and the inventory node it runs on) that hosts this
@@ -334,6 +339,7 @@ impl HomelabServer {
             infra_issues,
             sessions: sessions::GrantSessions::default(),
             helper_update_opts: TOOL_UPDATE_OPTS,
+            fleet: fleet::LiveFleet::default(),
         })
     }
 
@@ -4597,7 +4603,9 @@ impl HomelabServer {
     /// the administration tools' [`principal::GRANT_SCOPE`]), an operator
     /// whose OAuth token carries it, which no grant, static token or
     /// unauthenticated caller does; an infra-issue tool, the Gitea
-    /// configuration; a grant-only tool, a grant. Otherwise an operator sees
+    /// configuration; a grant-only tool, a grant; a storage tool
+    /// ([`ops::ToolOps::fs_need`]), an enabled node whose filesystem has its
+    /// capability. Otherwise an operator sees
     /// every tool, and a grant the tools whose ops one of its allow rules
     /// lists, and `homelab_usage`, which every grant sees
     /// ([`ops::grant_sees`]).
@@ -4605,6 +4613,11 @@ impl HomelabServer {
         let entry = ops::for_tool(tool);
         if entry.is_some_and(|e| e.infra_issue) && self.infra_issues.is_none() {
             return Err("infra issues are not configured");
+        }
+        if let Some(need) = entry.and_then(|e| e.fs_need)
+            && !self.fleet.has(need)
+        {
+            return Err("no enabled node has a filesystem that supports this tool");
         }
         if entry.is_some_and(|e| e.needs_store) && self.store.is_none() {
             return Err("the state directory is not configured");
@@ -5992,6 +6005,9 @@ async fn main() -> anyhow::Result<()> {
         .with_descriptions(descriptions)
         .with_audit(audit_log)
         .with_state_auth(state_auth);
+    // The storage tools the inventory's nodes can serve; refreshed after
+    // every config pull below.
+    server.fleet.refresh(&server.cfg.inventory_path());
 
     // Applies config-repo pushes (the webhook), pulls the state clone on a
     // state-repo push, and reconciles node policy, through the server's own
@@ -6006,7 +6022,8 @@ async fn main() -> anyhow::Result<()> {
             state: ReadOnlyClone::new(&server.cfg.state_root, server.state_auth.clone()),
         },
         server.audit.clone(),
-    );
+    )
+    .with_fleet(server.fleet.clone(), server.sessions.clone());
     let health_state = Arc::new(
         health_state
             .with_last_apply(propagator.last_apply())
@@ -9103,6 +9120,9 @@ mod tests {
                 timeout: std::time::Duration::from_millis(400),
                 poll_interval: std::time::Duration::from_millis(10),
             },
+            // Every capability, as before an inventory is read: a test that
+            // is about the fleet gate refreshes it from its inventory.
+            fleet: fleet::LiveFleet::default(),
         }
     }
 
@@ -9124,15 +9144,211 @@ mod tests {
     fn zfs_node_yaml(name: &str, host: &str) -> String {
         format!(
             "  {name}:\n    ssh_host: {host}\n    ssh_user: admin\n    \
-             docker_root: /tank/docker\n    zfs: true\n    filesystem: zfs\n    enabled: true\n"
+             docker_root: /tank/docker\n    filesystem: zfs\n    enabled: true\n"
         )
     }
 
     fn btrfs_node_yaml(name: &str, host: &str, docker_root: &str) -> String {
         format!(
             "  {name}:\n    ssh_host: {host}\n    ssh_user: admin\n    docker_root: \
-             {docker_root}\n    zfs: false\n    filesystem: btrfs\n    enabled: true\n"
+             {docker_root}\n    filesystem: btrfs\n    enabled: true\n"
         )
+    }
+
+    fn directory_node_yaml(name: &str, host: &str) -> String {
+        format!(
+            "  {name}:\n    ssh_host: {host}\n    ssh_user: admin\n    \
+             docker_root: /srv/docker\n    filesystem: directory\n    enabled: true\n"
+        )
+    }
+
+    // ---- the fleet capability gate ---------------------------------------
+
+    mod fleet_gate {
+        use super::*;
+
+        /// A server whose inventory is `nodes`, its fleet capabilities read
+        /// from it as `main` reads them at startup.
+        fn server_for(nodes: &[String]) -> (tempfile::TempDir, HomelabServer) {
+            let dir = tempfile::tempdir().expect("tempdir");
+            write_inventory(dir.path(), &format!("nodes:\n{}", nodes.concat()));
+            let server = test_server(dir.path(), Arc::new(FakeHelper::new()));
+            server.fleet.refresh(&server.cfg.inventory_path());
+            (dir, server)
+        }
+
+        fn operator() -> Principal {
+            Principal::Operator {
+                credential: principal::OperatorCredential::StaticToken,
+                sub: None,
+                client_id: None,
+                scopes: Vec::new(),
+            }
+        }
+
+        /// The storage tools an operator is served.
+        fn storage_tools(server: &HomelabServer) -> Vec<String> {
+            server
+                .tools_for(&operator())
+                .into_iter()
+                .map(|t| t.name.to_string())
+                .filter(|n| ops::for_tool(n).is_some_and(|e| e.fs_need.is_some()))
+                .collect()
+        }
+
+        fn every_storage_tool() -> Vec<String> {
+            let mut all: Vec<String> = HomelabServer::tool_router()
+                .list_all()
+                .into_iter()
+                .map(|t| t.name.to_string())
+                .filter(|n| ops::for_tool(n).is_some_and(|e| e.fs_need.is_some()))
+                .collect();
+            all.sort();
+            all
+        }
+
+        fn sorted(mut v: Vec<String>) -> Vec<String> {
+            v.sort();
+            v
+        }
+
+        /// An all-directory fleet is served no dataset, snapshot or sanoid
+        /// tool, while every other tool stays.
+        #[test]
+        fn a_directory_only_fleet_hides_every_storage_tool() {
+            let (_d, server) = server_for(&[
+                directory_node_yaml("host-a", "host-a.example.org"),
+                directory_node_yaml("host-b", "host-b.example.org"),
+            ]);
+            assert!(storage_tools(&server).is_empty());
+            let names: Vec<String> = server
+                .tools_for(&operator())
+                .into_iter()
+                .map(|t| t.name.to_string())
+                .collect();
+            for kept in [
+                "homelab_file_write",
+                "homelab_compose",
+                "homelab_docker_exec",
+                "homelab_secret_set",
+                "homelab_nodes",
+            ] {
+                assert!(names.iter().any(|n| n == kept), "{kept} must stay");
+            }
+            assert_eq!(
+                server.tool_visibility(&operator(), "homelab_snapshot_create"),
+                Err("no enabled node has a filesystem that supports this tool")
+            );
+        }
+
+        /// btrfs serves the storage report only.
+        #[test]
+        fn a_btrfs_only_fleet_is_served_the_storage_report_only() {
+            let (_d, server) = server_for(&[
+                btrfs_node_yaml("host-a", "host-a.example.org", "/srv/docker"),
+                directory_node_yaml("host-b", "host-b.example.org"),
+            ]);
+            assert_eq!(storage_tools(&server), ["homelab_dataset_list"]);
+        }
+
+        /// One ZFS node anywhere in the fleet serves every storage tool.
+        #[test]
+        fn a_zfs_or_mixed_fleet_is_served_every_storage_tool() {
+            for nodes in [
+                vec![zfs_node_yaml("host-a", "host-a.example.org")],
+                vec![
+                    zfs_node_yaml("host-a", "host-a.example.org"),
+                    btrfs_node_yaml("host-b", "host-b.example.org", "/srv/docker"),
+                    directory_node_yaml("host-c", "host-c.example.org"),
+                ],
+            ] {
+                let (_d, server) = server_for(&nodes);
+                assert_eq!(sorted(storage_tools(&server)), every_storage_tool());
+            }
+        }
+
+        /// A disabled ZFS node does not count.
+        #[test]
+        fn a_disabled_zfs_node_serves_nothing() {
+            let off = zfs_node_yaml("host-a", "host-a.example.org")
+                .replace("enabled: true", "enabled: false");
+            let (_d, server) = server_for(&[off, directory_node_yaml("host-b", "host-b")]);
+            assert!(storage_tools(&server).is_empty());
+        }
+
+        /// In a mixed fleet the tool is served, and a call naming the
+        /// directory node is `unsupported` before its helper is asked.
+        #[tokio::test]
+        async fn a_call_on_a_directory_node_in_a_mixed_fleet_is_unsupported() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            write_inventory(
+                dir.path(),
+                &format!(
+                    "nodes:\n{}{}",
+                    zfs_node_yaml("host-a", "host-a.example.org"),
+                    directory_node_yaml("host-b", "host-b.example.org")
+                ),
+            );
+            let h = FakeHelper::new();
+            let server = test_server(dir.path(), Arc::new(h.clone()));
+            server.fleet.refresh(&server.cfg.inventory_path());
+            let Json(out) = server
+                .homelab_snapshot_list(Parameters(SnapshotListParams {
+                    dataset: "tank/app".into(),
+                    node: Some("host-b".into()),
+                    recursive: None,
+                }))
+                .await;
+            assert_eq!(out.0["error"], "unsupported", "{}", out.0);
+            assert_eq!(out.0["node"], "host-b");
+            assert_eq!(out.0["filesystem"], "directory");
+            assert_eq!(out.0["capability"], "snapshots");
+            assert!(h.logged().is_empty(), "the helper was never asked");
+        }
+
+        /// `homelab_nodes` carries each node's filesystem and capabilities.
+        #[tokio::test]
+        async fn homelab_nodes_reports_the_filesystem_and_capabilities() {
+            let (_d, server) = server_for(&[
+                zfs_node_yaml("host-a", "host-a.example.org"),
+                directory_node_yaml("host-b", "host-b.example.org"),
+            ]);
+            let Json(out) = server
+                .homelab_nodes(Parameters(NodesParams {
+                    node: None,
+                    enabled_only: false,
+                }))
+                .await;
+            let nodes = out.0["nodes"].as_array().expect("nodes");
+            let by = |n: &str| nodes.iter().find(|x| x["name"] == n).unwrap().clone();
+            assert_eq!(by("host-a")["filesystem"], "zfs");
+            assert!(
+                by("host-a")["capabilities"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("rollback"))
+            );
+            assert_eq!(by("host-b")["filesystem"], "directory");
+            assert_eq!(by("host-b")["capabilities"], json!([]));
+        }
+
+        /// A config pull that changes the fleet's capabilities is picked
+        /// up by the propagator, which refreshes the shared value.
+        #[test]
+        fn the_fleet_value_is_shared_with_the_propagator() {
+            let (dir, server) = server_for(&[zfs_node_yaml("host-a", "host-a.example.org")]);
+            assert!(server.fleet.has(Capability::Datasets));
+            write_inventory(
+                dir.path(),
+                &format!("nodes:\n{}", directory_node_yaml("host-a", "host-a")),
+            );
+            let clone = server.fleet.clone();
+            assert!(clone.refresh(&server.cfg.inventory_path()));
+            assert!(!server.fleet.has(Capability::Datasets), "one shared value");
+            assert!(storage_tools(&server).is_empty());
+        }
+
+        use hlctrl_core::fs::capability::Capability;
     }
 
     use hlctrl_core::priv_client::proto::btrfs_ops::{
@@ -10275,7 +10491,7 @@ mod tests {
                 data.path(),
                 &format!(
                     "nodes:\n  charlie:\n    ssh_host: charlie-host\n    ssh_user: admin\n    \
-                     docker_root: {}\n    zfs: false\n    enabled: true\n",
+                     docker_root: {}\n    enabled: true\n",
                     root.display()
                 ),
             );
@@ -11101,13 +11317,11 @@ nodes:
         ssh_host: nodea.host
         ssh_user: alice
         docker_root: /data/docker
-        zfs: false
         enabled: true
     nodeB:
         ssh_host: nodeb.host
         ssh_user: bob
         docker_root: /srv/docker
-        zfs: false
         enabled: true
 "#;
 
@@ -11673,9 +11887,14 @@ nodes:
                 .homelab_file_rename(Parameters(mv("compose.yaml", "compose.yaml.off")))
                 .await;
             assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            // The test node declares no filesystem (`directory`), so the
+            // rename also says no snapshot was taken.
             assert_eq!(
                 out.0["warnings"],
-                json!([{"warning": "compose_file_removed", "file": "compose.yaml"}])
+                json!([
+                    {"warning": "no_snapshot_backend", "filesystem": "directory"},
+                    {"warning": "compose_file_removed", "file": "compose.yaml"}
+                ])
             );
             assert!(!n.app("compose.yaml").exists());
         }
@@ -15093,7 +15312,7 @@ nodes:
                 dir.path(),
                 &format!(
                     "nodes:\n  alpha:\n    ssh_host: alpha-host\n    ssh_user: admin\n    \
-                     docker_root: {docker_root}\n    zfs: false\n    enabled: true\n"
+                     docker_root: {docker_root}\n    enabled: true\n"
                 ),
             );
             let rows = authelia_rows(docker_root);

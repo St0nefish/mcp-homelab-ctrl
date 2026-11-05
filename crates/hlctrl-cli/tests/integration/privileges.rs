@@ -30,7 +30,7 @@ fn state_root(tag: &str, host: &str) -> PathBuf {
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(root.join("inventory")).expect("inventory dir");
     let yaml = format!(
-        "nodes:\n  {NODE}:\n    ssh_host: {host}\n    ssh_user: {user}\n    context: null\n    docker_root: null\n    zfs: true\n    roles: []\n    enabled: true\n",
+        "nodes:\n  {NODE}:\n    ssh_host: {host}\n    ssh_user: {user}\n    context: null\n    docker_root: null\n    filesystem: zfs\n    roles: []\n    enabled: true\n",
         user = helper::helper_user(),
     );
     std::fs::write(root.join("inventory/nodes.yaml"), yaml).expect("nodes.yaml");

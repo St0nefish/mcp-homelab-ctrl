@@ -37,6 +37,7 @@ use hlctrl_core::HlError;
 use hlctrl_core::changelog::{ChangeRecord, EntryMode, log_change};
 use hlctrl_core::config::Config;
 use hlctrl_core::error::envelope;
+use hlctrl_core::fs::capability::{Filesystem, features_mismatch};
 use hlctrl_core::git::GitRepo;
 use hlctrl_core::helper_update::{NodeUpdate, UpdateOpts};
 use hlctrl_core::inventory::{Inventory, NodeEntry};
@@ -56,6 +57,9 @@ pub const SKIPPED_NO_HELPER: &str = "helper: false";
 pub struct NodeReport {
     pub node: String,
     pub host: String,
+    /// The filesystem the inventory declares for the node, cross-checked
+    /// against the helper's reported features ([`Self::warnings`]).
+    pub filesystem: Filesystem,
     pub result: NodeCheck,
 }
 
@@ -83,11 +87,17 @@ impl NodeReport {
 
     /// The real incompatibilities between this client and the node's helper
     /// (protocol out of range, catalogue ops missing, no schema digests,
-    /// differing op schemas), as display text. A build-version difference
-    /// alone is not one.
+    /// differing op schemas), as display text, then a disagreement between
+    /// the inventory's `filesystem` and the binaries the helper reports
+    /// ([`features_mismatch`]). A build-version difference alone is not one.
     pub fn warnings(&self) -> Vec<String> {
         match &self.result {
-            NodeCheck::Answered(info) => info.skew.iter().map(ToString::to_string).collect(),
+            NodeCheck::Answered(info) => info
+                .skew
+                .iter()
+                .map(ToString::to_string)
+                .chain(features_mismatch(self.filesystem, &info.hello.features))
+                .collect(),
             NodeCheck::Failed(_) | NodeCheck::Skipped { .. } => Vec::new(),
         }
     }
@@ -155,6 +165,7 @@ pub async fn check_nodes(
         NodeReport {
             node: node.to_string(),
             host: entry.ssh_host.clone(),
+            filesystem: entry.filesystem,
             result,
         }
     });
@@ -1231,8 +1242,28 @@ mod tests {
         vec![NodeReport {
             node: "charlie".into(),
             host: "charlie-host".into(),
+            filesystem: Filesystem::Directory,
             result: NodeCheck::Answered(Arc::new(HelloInfo::new(hello))),
         }]
+    }
+
+    /// The inventory's filesystem is cross-checked against the binaries the
+    /// helper reports: a disagreement is a warning, never a failure.
+    #[test]
+    fn a_declared_filesystem_the_helper_cannot_serve_is_a_warning() {
+        let mut reports = answered("0.0.1", PROTOCOL, PROTOCOL, Method::ALL);
+        reports[0].filesystem = Filesystem::Zfs;
+        let w = reports[0].warnings();
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].contains("filesystem: zfs"), "{w:?}");
+        assert!(check_passed(&reports));
+
+        let mut reports = answered_with("0.0.1", PROTOCOL, PROTOCOL, Method::ALL, |h| {
+            h.features.zfs = true;
+        });
+        assert!(reports[0].warnings()[0].contains("filesystem: directory"));
+        reports[0].filesystem = Filesystem::Zfs;
+        assert!(reports[0].warnings().is_empty());
     }
 
     /// Same protocol, every op, another build: no warning, both versions

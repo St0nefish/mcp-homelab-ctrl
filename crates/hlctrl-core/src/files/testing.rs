@@ -48,7 +48,7 @@ pub fn inventory(docker_root: &str, filesystem: Option<&str>) -> Inventory {
         .unwrap_or_default();
     Inventory::from_str(&format!(
         "nodes:\n    charlie:\n        ssh_host: charlie\n        ssh_user: admin\n        \
-         docker_root: {docker_root}\n        zfs: false\n        enabled: true\n{fs}"
+         docker_root: {docker_root}\n        enabled: true\n{fs}"
     ))
     .unwrap()
 }

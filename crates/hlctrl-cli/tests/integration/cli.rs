@@ -94,13 +94,12 @@ fn make_state_root(tag: &str) -> PathBuf {
     //       ssh_user: ...
     //       context: <optional>
     //       docker_root: <optional, unused: projects come from the node's helper>
-    //       zfs: false
     //       roles: []
     //       enabled: true
     //
     // `context` and `docker_root` are Option<String>; `zfs` is required bool.
     let nodes_yaml = format!(
-        "nodes:\n  {node}:\n    ssh_host: {host}\n    ssh_user: {user}\n    context: null\n    docker_root: {dr}\n    zfs: false\n    roles: []\n    enabled: true\n",
+        "nodes:\n  {node}:\n    ssh_host: {host}\n    ssh_user: {user}\n    context: null\n    docker_root: {dr}\n    roles: []\n    enabled: true\n",
         node = TEST_NODE_NAME,
         host = vm.host,
         user = helper_user(),

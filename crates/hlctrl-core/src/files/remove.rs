@@ -27,7 +27,7 @@ use crate::error::{ErrorData, HlError, Result};
 use crate::files::apply::WRITE_LOCK_WAIT_MS;
 use crate::files::attrs::AttrRequest;
 use crate::files::model::{self, EntryKind};
-use crate::files::snapshot::capture_pre_write;
+use crate::files::snapshot::{capture_pre_write, no_snapshot_warning};
 use crate::files::target::ResolvedFile;
 use crate::files::validate::{ContentKind, kind_for};
 use crate::inventory::NodeEntry;
@@ -72,12 +72,14 @@ pub struct Change {
 }
 
 impl Change {
-    fn new(snapshot: Option<Vec<String>>, m: &Mutated) -> Self {
+    /// The change, with [`ChangeWarning::NoSnapshotBackend`] when `entry`'s
+    /// node takes no pre-write snapshot.
+    fn new(entry: &NodeEntry, snapshot: Option<Vec<String>>, m: &Mutated) -> Self {
         Self {
             snapshot,
             before: m.before.as_ref().map(Observed::from),
             after: m.after.as_ref().map(Observed::from),
-            warnings: Vec::new(),
+            warnings: no_snapshot_warning(entry).into_iter().collect(),
         }
     }
 }
@@ -90,6 +92,12 @@ pub enum ChangeWarning {
     /// has no `file` (relative to its directory) until one is put back, and
     /// compose cannot render or deploy it.
     ComposeFileRemoved { file: String },
+    /// The node's declared filesystem takes no pre-write snapshot (a
+    /// `directory` node): `snapshot` is null, and there is nothing to roll
+    /// this change back to.
+    NoSnapshotBackend {
+        filesystem: crate::fs::capability::Filesystem,
+    },
 }
 
 /// What a file removal requires of the file's content.
@@ -149,7 +157,7 @@ pub async fn remove_file(
             expect,
         })
         .await?;
-    Ok(Change::new(snapshot, &removed))
+    Ok(Change::new(entry, snapshot, &removed))
 }
 
 /// Remove the empty directory `resolved` names.
@@ -175,7 +183,7 @@ pub async fn remove_dir(
             path: resolved.path_ref.clone(),
         })
         .await?;
-    Ok(Change::new(snapshot, &removed))
+    Ok(Change::new(entry, snapshot, &removed))
 }
 
 /// Create the directory `resolved` names, whose parent exists (that is what
@@ -226,7 +234,12 @@ pub async fn create_dir(
         before: made.before,
         after: made.after,
     };
-    Ok((Change::new(snapshot, &mutated), created))
+    let mut change = Change::new(entry, snapshot, &mutated);
+    if resolved.exists {
+        // Nothing changed, so there was nothing to snapshot either way.
+        change.warnings.clear();
+    }
+    Ok((change, created))
 }
 
 /// Refuse a rename onto a name a write validates (§11.11): one of the
@@ -302,7 +315,7 @@ pub async fn rename_file(
             to: to.path_ref.clone(),
         })
         .await?;
-    let mut change = Change::new(snapshot, &moved);
+    let mut change = Change::new(entry, snapshot, &moved);
     if let Some(file) = removed_compose {
         change.warnings.push(ChangeWarning::ComposeFileRemoved {
             file: file.to_string(),
@@ -558,8 +571,43 @@ mod tests {
             .await
             .unwrap();
         assert!(c.before.is_some() && c.after.is_some());
-        assert!(c.warnings.is_empty());
+        // The canned node declares no filesystem: a directory node, so no
+        // snapshot was taken, and the change says so.
+        assert_eq!(c.snapshot, None);
+        assert_eq!(
+            serde_json::to_value(&c.warnings).unwrap(),
+            serde_json::json!([{"warning": "no_snapshot_backend", "filesystem": "directory"}])
+        );
         assert_eq!(h.sessions().len(), 1);
+    }
+
+    /// On a node that takes snapshots, there is no `no_snapshot_backend`
+    /// warning, even when the path is on no dataset.
+    #[tokio::test]
+    async fn a_zfs_node_gets_no_snapshot_warning() {
+        use hlctrl_priv::proto::zfs_ops::{ZfsResolvePath, ZfsResolvePathResult};
+        let h = canned_helper();
+        h.on::<ZfsResolvePath, _>(|_| {
+            Ok(ZfsResolvePathResult {
+                dataset: None,
+                snapshot: None,
+                mountpoint: None,
+            })
+        });
+        h.on::<FileRename, _>(|_| {
+            Ok(Mutated {
+                before: Some(stat(Kind::File, 3)),
+                after: Some(stat(Kind::File, 3)),
+            })
+        });
+        let zfs = inventory(CANNED_ROOT, Some("zfs"))
+            .get("charlie")
+            .unwrap()
+            .clone();
+        let (from, to) = (at(&h, "conf/a.yml").await, at(&h, "conf/b.yml").await);
+        let c = rename_file(&h, &zfs, &from, &to, holder()).await.unwrap();
+        assert_eq!(c.snapshot, None);
+        assert!(c.warnings.is_empty(), "{:?}", c.warnings);
     }
 
     /// Content renamed onto a compose or env file name would skip the
@@ -606,15 +654,16 @@ mod tests {
         let c = rename_file(&h, &entry(), &from, &to, holder())
             .await
             .unwrap();
-        assert_eq!(
-            c.warnings,
-            [ChangeWarning::ComposeFileRemoved {
+        assert!(
+            c.warnings.contains(&ChangeWarning::ComposeFileRemoved {
                 file: "compose.yaml".into()
-            }]
+            }),
+            "{:?}",
+            c.warnings
         );
         assert_eq!(
-            serde_json::to_value(&c.warnings).unwrap(),
-            serde_json::json!([{"warning": "compose_file_removed", "file": "compose.yaml"}])
+            serde_json::to_value(&c.warnings).unwrap()[1],
+            serde_json::json!({"warning": "compose_file_removed", "file": "compose.yaml"})
         );
     }
 }

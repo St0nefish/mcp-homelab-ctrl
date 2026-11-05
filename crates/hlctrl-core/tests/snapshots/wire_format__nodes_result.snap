@@ -13,7 +13,18 @@ expression: resp
         "10.0.0.10"
       ],
       "docker_root": "/fast/docker",
-      "zfs": true,
+      "filesystem": "zfs",
+      "capabilities": [
+        "pre_write_snapshot",
+        "storage_report",
+        "datasets",
+        "snapshots",
+        "rollback",
+        "diff",
+        "quotas",
+        "share",
+        "retention"
+      ],
       "roles": [
         "media",
         "storage"
@@ -25,7 +36,8 @@ expression: resp
       "ssh_host": "gateway.lan",
       "ssh_user": "admin",
       "ssh_aliases": [],
-      "zfs": false,
+      "filesystem": "directory",
+      "capabilities": [],
       "roles": [
         "firewall"
       ],

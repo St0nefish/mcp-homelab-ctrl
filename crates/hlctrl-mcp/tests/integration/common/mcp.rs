@@ -54,10 +54,22 @@ use super::vm::VmNode;
 ///   containers with config_files label, but set for documentation / fallback)
 /// - `ssh_user` = the helper account
 /// - `enabled` = true
-/// - `zfs` = false (directory-backend test fixture)
+/// - no `filesystem` (a `directory` node: no snapshots, no datasets)
 ///
 /// Creates `<config_root>/inventory/` if it does not exist.
 pub fn write_inventory(config_root: &Path, vm: &VmNode, node_name: &str, docker_root: &str) {
+    write_inventory_with(config_root, vm, node_name, docker_root, "");
+}
+
+/// [`write_inventory`], with `extra` appended under `nodes:` (further node
+/// entries, each indented two spaces).
+pub fn write_inventory_with(
+    config_root: &Path,
+    vm: &VmNode,
+    node_name: &str,
+    docker_root: &str,
+    extra: &str,
+) {
     let inventory_dir = config_root.join("inventory");
     fs::create_dir_all(&inventory_dir).expect("failed to create inventory dir");
 
@@ -67,9 +79,8 @@ pub fn write_inventory(config_root: &Path, vm: &VmNode, node_name: &str, docker_
     ssh_host: {ssh_host}
     ssh_user: {ssh_user}
     docker_root: {docker_root}
-    zfs: false
     enabled: true
-"#,
+{extra}"#,
         node_name = node_name,
         ssh_host = vm.host,
         ssh_user = helper_user(),
@@ -100,7 +111,6 @@ pub fn write_inventory_no_docker_root(config_root: &Path, vm: &VmNode, node_name
   {node_name}:
     ssh_host: {ssh_host}
     ssh_user: {ssh_user}
-    zfs: false
     enabled: true
 "#,
         node_name = node_name,
@@ -364,6 +374,32 @@ impl McpClient {
         // payload out of the `data:` frame.
         let text = resp.text().expect("tools/call response body read failed");
         sse_extract_json(&text)
+    }
+
+    /// The names of the tools `tools/list` serves this session.
+    pub fn list_tools(&self, session_id: &str) -> Vec<String> {
+        let body = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/list",
+            "params": {}
+        });
+        let resp = self
+            .client
+            .post(format!("{}/", self.base_url))
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json, text/event-stream")
+            .header("Mcp-Session-Id", session_id)
+            .json(&body)
+            .send()
+            .expect("tools/list POST failed");
+        let text = resp.text().expect("tools/list response body read failed");
+        sse_extract_json(&text)["result"]["tools"]
+            .as_array()
+            .expect("tools/list result has tools")
+            .iter()
+            .filter_map(|t| t["name"].as_str().map(str::to_string))
+            .collect()
     }
 
     /// Extract the tool result content from a `tools/call` JSON-RPC response.

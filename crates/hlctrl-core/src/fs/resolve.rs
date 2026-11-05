@@ -51,6 +51,7 @@ use std::sync::Arc;
 use futures::future::join_all;
 
 use crate::error::HlError;
+use crate::fs::capability::{Capability, Filesystem};
 use crate::fs::model::Backend;
 use crate::fs::path::DatasetName;
 use crate::fs::traits::ZfsExtras;
@@ -100,23 +101,44 @@ pub fn reject_wildcard(kind: &str, value: &str) -> Result<(), HlError> {
 // Backend detection
 // ---------------------------------------------------------------------------
 
-/// Which backend, if any, a node's inventory entry declares.
-///
-/// [`NodeEntry::filesystem`] (`"zfs"`/`"btrfs"`/anything else) is
-/// authoritative when present. The legacy [`NodeEntry::zfs`] boolean is
-/// consulted only when `filesystem` is absent, for inventories written
-/// before that field existed. A node with neither signal, or an
-/// unrecognised `filesystem` string, has no resolvable backend — `None`,
-/// never guessed. (This mirrors `fs::report::node_backend`, which this
-/// module cannot import — `report` is a sibling module owned separately —
-/// so the two-line match is intentionally duplicated rather than shared.)
+/// The copy-on-write backend of a node's declared filesystem:
+/// [`NodeEntry::filesystem`]'s [`Filesystem::backend`], `None` for a
+/// `directory` node. The one resolver: the storage report and the pre-write
+/// snapshot both ask it.
 pub fn backend_for_node(entry: &NodeEntry) -> Option<Backend> {
-    match entry.filesystem.as_deref() {
-        Some("zfs") => Some(Backend::Zfs),
-        Some("btrfs") => Some(Backend::Btrfs),
-        Some(_) => None,
-        None if entry.zfs => Some(Backend::Zfs),
-        None => None,
+    entry.filesystem.backend()
+}
+
+/// `entry` (inventory name `node`) can serve `capability`, or the
+/// [`HlError::Unsupported`] naming both.
+///
+/// # Errors
+/// [`HlError::Unsupported`] when the node's filesystem does not support it.
+pub fn require_capability(
+    node: &str,
+    entry: &NodeEntry,
+    capability: Capability,
+) -> Result<(), HlError> {
+    if entry.filesystem.supports(capability) {
+        Ok(())
+    } else {
+        Err(HlError::unsupported(node, entry.filesystem, capability))
+    }
+}
+
+/// Some enabled node of `inv` can serve `capability`, or the
+/// [`HlError::Unsupported`] that says none can.
+///
+/// # Errors
+/// [`HlError::Unsupported`] (no node) when none can.
+pub fn require_fleet_capability(inv: &Inventory, capability: Capability) -> Result<(), HlError> {
+    if inv
+        .enabled_nodes()
+        .any(|(_, e)| e.filesystem.supports(capability))
+    {
+        Ok(())
+    } else {
+        Err(HlError::unsupported_anywhere(capability))
     }
 }
 
@@ -168,7 +190,7 @@ pub async fn resolve_node_for_pool(
 /// The enabled, ZFS-backed nodes of `inv`: the only ones a pool can be on.
 fn zfs_nodes(inv: &Inventory) -> impl Iterator<Item = (&str, &NodeEntry)> {
     inv.enabled_nodes()
-        .filter(|(_, entry)| backend_for_node(entry) == Some(Backend::Zfs))
+        .filter(|(_, entry)| entry.filesystem == Filesystem::Zfs)
 }
 
 /// A [`ZfsManager`] for `entry`'s node, carrying the node policy's path guard
@@ -274,9 +296,15 @@ fn unique_node(pool: &str, mut matched: Vec<String>) -> Result<String, HlError> 
 ///   that cannot be reached is [`HlError::Unreachable`]: the caller asked
 ///   about that node specifically, and "not found" would be the wrong answer.
 ///
+/// `need` is the capability the caller's operation requires. It is checked
+/// before any node is asked: a named node whose filesystem lacks it, or an
+/// inventory where no enabled node has it, is [`HlError::Unsupported`].
+///
 /// # Errors
-/// - [`HlError::InvalidInput`] for an empty or wildcard `pool`/`node`, a
-///   disabled node, or a node that is not ZFS-backed.
+/// - [`HlError::InvalidInput`] for an empty or wildcard `pool`/`node`, or a
+///   disabled node.
+/// - [`HlError::Unsupported`] for a named node that is not ZFS or lacks
+///   `need`, or (no node named) when no enabled node has `need`.
 /// - [`HlError::UnknownNode`] for a node not in the inventory.
 /// - [`HlError::NotFound`] when no (named) node has a visible pool of that
 ///   name.
@@ -290,9 +318,11 @@ pub async fn resolve_pool_on_node(
     user: &str,
     node: Option<&str>,
     pool: &str,
+    need: Capability,
 ) -> Result<String, HlError> {
     reject_wildcard("pool", pool)?;
     let Some(node) = node else {
+        require_fleet_capability(inv, need)?;
         let mut matched = Vec::new();
         for (name, hosted) in ask_zfs_nodes(inv, runner, user, pool).await {
             if hosted.map_err(|e| unaskable(&name, pool, e))? {
@@ -310,10 +340,11 @@ pub async fn resolve_pool_on_node(
             message: format!("node {node:?} is disabled in the inventory"),
         });
     }
-    if backend_for_node(entry) != Some(Backend::Zfs) {
-        return Err(HlError::InvalidInput {
-            message: format!("node {node:?} is not a ZFS node"),
-        });
+    require_capability(node, entry, need)?;
+    // Pools are ZFS's: a filesystem that serves `need` without being ZFS
+    // (none does yet) resolves its targets elsewhere, never through a pool.
+    if entry.filesystem != Filesystem::Zfs {
+        return Err(HlError::unsupported(node, entry.filesystem, need));
     }
     if hosts_pool(entry, runner, user, pool).await? {
         Ok(node.to_string())
@@ -424,6 +455,7 @@ fn unaskable(node: &str, pool: &str, e: HlError) -> HlError {
         | HlError::Ssh(_)
         | HlError::Unreadable { .. }
         | HlError::UnsupportedOperation { .. }
+        | HlError::Unsupported { .. }
         | HlError::HelperSchemaMismatch { .. }
         | HlError::Helper { .. }
         | HlError::Busy { .. }
@@ -459,6 +491,8 @@ struct OnNode {
 ///   ([`zfs_manager_for`]).
 ///
 /// Returns the parsed name, the manager and the node's inventory name.
+/// `need` is the capability of the operation about to run on it (the CLI's
+/// dataset, snapshot and sanoid commands all resolve through here).
 ///
 /// # Errors
 /// As [`resolve_pool_on_node`], plus [`HlError::InvalidInput`] for a `dataset`
@@ -469,12 +503,13 @@ pub async fn resolve_destroy_target(
     user: &str,
     dataset: &str,
     node: Option<&str>,
+    need: Capability,
 ) -> Result<(DatasetName, ZfsManager, String), HlError> {
     reject_wildcard("dataset", dataset)?;
     let name = DatasetName::parse(dataset).map_err(|e| HlError::InvalidInput {
         message: e.to_string(),
     })?;
-    let node = resolve_pool_on_node(inv, runner, user, node, name.pool()).await?;
+    let node = resolve_pool_on_node(inv, runner, user, node, name.pool(), need).await?;
     let entry = inv
         .get(&node)
         .ok_or_else(|| HlError::UnknownNode { node: node.clone() })?;
@@ -541,8 +576,7 @@ mod tests {
             ssh_user: "admin".to_string(),
             ssh_aliases: vec![],
             docker_root: None,
-            zfs: true,
-            filesystem: Some("zfs".to_string()),
+            filesystem: Filesystem::Zfs,
             roles: vec![],
             enabled: true,
             helper: true,
@@ -556,8 +590,7 @@ mod tests {
             ssh_user: "admin".to_string(),
             ssh_aliases: vec![],
             docker_root: None,
-            zfs: false,
-            filesystem: Some("btrfs".to_string()),
+            filesystem: Filesystem::Btrfs,
             roles: vec![],
             enabled: true,
             helper: true,
@@ -571,8 +604,7 @@ mod tests {
             ssh_user: "admin".to_string(),
             ssh_aliases: vec![],
             docker_root: None,
-            zfs: false,
-            filesystem: None,
+            filesystem: Filesystem::Directory,
             roles: vec![],
             enabled: true,
             helper: true,
@@ -585,10 +617,7 @@ mod tests {
             yaml.push_str(&format!("  {name}:\n"));
             yaml.push_str(&format!("    ssh_host: {}\n", entry.ssh_host));
             yaml.push_str(&format!("    ssh_user: {}\n", entry.ssh_user));
-            yaml.push_str(&format!("    zfs: {}\n", entry.zfs));
-            if let Some(fs) = &entry.filesystem {
-                yaml.push_str(&format!("    filesystem: {fs}\n"));
-            }
+            yaml.push_str(&format!("    filesystem: {}\n", entry.filesystem));
             yaml.push_str(&format!("    enabled: {}\n", entry.enabled));
         }
         Inventory::from_str(&yaml).expect("test inventory must parse")
@@ -643,21 +672,100 @@ mod tests {
     // ---- backend_for_node ----
 
     #[test]
-    fn backend_for_node_prefers_filesystem_field() {
+    fn backend_for_node_follows_the_declared_filesystem() {
         assert_eq!(backend_for_node(&zfs_node("a")), Some(Backend::Zfs));
         assert_eq!(backend_for_node(&btrfs_node("b")), Some(Backend::Btrfs));
-    }
-
-    #[test]
-    fn backend_for_node_falls_back_to_legacy_zfs_bool() {
-        let mut entry = unsupported_node("a");
-        entry.zfs = true;
-        assert_eq!(backend_for_node(&entry), Some(Backend::Zfs));
-    }
-
-    #[test]
-    fn backend_for_node_none_for_unsupported() {
         assert_eq!(backend_for_node(&unsupported_node("a")), None);
+    }
+
+    // ---- capability checks ----
+
+    #[test]
+    fn require_capability_names_the_node_filesystem_and_capability() {
+        assert!(require_capability("a", &zfs_node("a"), Capability::Datasets).is_ok());
+        let err = require_capability("host-a", &unsupported_node("a"), Capability::Snapshots)
+            .unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                HlError::Unsupported {
+                    node: Some(n),
+                    filesystem: Some(Filesystem::Directory),
+                    capability: Capability::Snapshots,
+                } if n == "host-a"
+            ),
+            "{err:?}"
+        );
+        // btrfs takes pre-write snapshots, but has no snapshot tools yet.
+        assert!(require_capability("b", &btrfs_node("b"), Capability::Snapshots).is_err());
+    }
+
+    #[test]
+    fn require_fleet_capability_asks_the_enabled_nodes_only() {
+        let mut off = zfs_node("hostz");
+        off.enabled = false;
+        let inv = inv_with(vec![("dir", unsupported_node("hostd")), ("off", off)]);
+        let err = require_fleet_capability(&inv, Capability::Datasets).unwrap_err();
+        assert!(
+            matches!(err, HlError::Unsupported { node: None, .. }),
+            "{err:?}"
+        );
+        let inv = inv_with(vec![
+            ("dir", unsupported_node("hostd")),
+            ("zfs", zfs_node("hostz")),
+        ]);
+        assert!(require_fleet_capability(&inv, Capability::Datasets).is_ok());
+    }
+
+    /// A directory node named in a mixed fleet is `unsupported` before any
+    /// call; an all-directory fleet is `unsupported` with no node named.
+    #[tokio::test]
+    async fn a_directory_node_is_unsupported_without_a_call() {
+        let inv = inv_with(vec![
+            ("dir", unsupported_node("hostd")),
+            ("zfs", zfs_node("hostz")),
+        ]);
+        let (d, z) = (node(&["tank"]), node(&["tank"]));
+        let runner = hosts(&[("hostd", &d), ("hostz", &z)]);
+        let err = resolve_pool_on_node(
+            &inv,
+            &runner,
+            "deployer",
+            Some("dir"),
+            "tank",
+            Capability::Rollback,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                HlError::Unsupported {
+                    node: Some(n),
+                    filesystem: Some(Filesystem::Directory),
+                    capability: Capability::Rollback,
+                } if n == "dir"
+            ),
+            "{err:?}"
+        );
+        assert!(untouched(&[&d, &z]));
+
+        let only_dir = inv_with(vec![("dir", unsupported_node("hostd"))]);
+        let err = resolve_pool_on_node(
+            &only_dir,
+            &runner,
+            "deployer",
+            None,
+            "tank",
+            Capability::Datasets,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, HlError::Unsupported { node: None, .. }),
+            "{err:?}"
+        );
+        assert!(untouched(&[&d, &z]));
     }
 
     // ---- reject_wildcard ----
@@ -801,6 +909,7 @@ mod tests {
             "deployer",
             Some("charlie"),
             "zpool",
+            Capability::Datasets,
         )
         .await
         .expect("zpool is on charlie");
@@ -822,6 +931,7 @@ mod tests {
             "deployer",
             Some("charlie"),
             "zpool",
+            Capability::Datasets,
         )
         .await
         .expect_err("no zpool on charlie");
@@ -840,9 +950,16 @@ mod tests {
     async fn named_node_that_is_down_is_unreachable_not_not_found() {
         let inv = inv_with(vec![("charlie", zfs_node("charlie-host"))]);
         let runner = Hosts::with_down(&FakeHelper::new(), &["charlie-host"]);
-        let err = resolve_pool_on_node(&inv, &runner, "deployer", Some("charlie"), "zpool")
-            .await
-            .expect_err("down");
+        let err = resolve_pool_on_node(
+            &inv,
+            &runner,
+            "deployer",
+            Some("charlie"),
+            "zpool",
+            Capability::Datasets,
+        )
+        .await
+        .expect_err("down");
         assert!(matches!(err, HlError::Unreachable { .. }), "got: {err:?}");
     }
 
@@ -860,13 +977,22 @@ mod tests {
             ("at*", "zpool"),
             ("charlie", "z?"),
         ] {
-            let err = resolve_pool_on_node(&inv, &runner, "deployer", Some(node), pool)
-                .await
-                .expect_err("must be refused");
+            let err = resolve_pool_on_node(
+                &inv,
+                &runner,
+                "deployer",
+                Some(node),
+                pool,
+                Capability::Datasets,
+            )
+            .await
+            .expect_err("must be refused");
             assert!(
                 matches!(
                     err,
-                    HlError::UnknownNode { .. } | HlError::InvalidInput { .. }
+                    HlError::UnknownNode { .. }
+                        | HlError::InvalidInput { .. }
+                        | HlError::Unsupported { .. }
                 ),
                 "{node}/{pool}: {err:?}"
             );
@@ -884,6 +1010,7 @@ mod tests {
             "deployer",
             None,
             "zpool",
+            Capability::Datasets,
         )
         .await
         .unwrap();
@@ -906,9 +1033,16 @@ mod tests {
         // caller may not have meant.
         let good = node(&["tank"]);
         let runner = Hosts::per_host(&FakeHelper::new(), &[("good-host", &good)], &["bad-host"]);
-        let err = resolve_pool_on_node(&two_nodes(), &runner, "deployer", None, "tank")
-            .await
-            .expect_err("the search has no unique answer");
+        let err = resolve_pool_on_node(
+            &two_nodes(),
+            &runner,
+            "deployer",
+            None,
+            "tank",
+            Capability::Datasets,
+        )
+        .await
+        .expect_err("the search has no unique answer");
         let HlError::Unreachable { message, .. } = &err else {
             panic!("a down node stays classifiable as unreachable, got: {err:?}");
         };
@@ -929,9 +1063,16 @@ mod tests {
         });
         let good = node(&["tank"]);
         let runner = hosts(&[("bad-host", &bad), ("good-host", &good)]);
-        let err = resolve_pool_on_node(&two_nodes(), &runner, "deployer", None, "tank")
-            .await
-            .expect_err("the search has no unique answer");
+        let err = resolve_pool_on_node(
+            &two_nodes(),
+            &runner,
+            "deployer",
+            None,
+            "tank",
+            Capability::Datasets,
+        )
+        .await
+        .expect_err("the search has no unique answer");
         assert!(
             !matches!(err, HlError::Unreachable { .. }),
             "the command ran; the node is not unreachable: {err:?}"
@@ -979,9 +1120,16 @@ mod tests {
     async fn without_a_node_every_node_answering_resolves_the_unique_match() {
         let (bad, good) = (node(&["other"]), node(&["tank"]));
         let runner = hosts(&[("bad-host", &bad), ("good-host", &good)]);
-        let node = resolve_pool_on_node(&two_nodes(), &runner, "deployer", None, "tank")
-            .await
-            .unwrap();
+        let node = resolve_pool_on_node(
+            &two_nodes(),
+            &runner,
+            "deployer",
+            None,
+            "tank",
+            Capability::Datasets,
+        )
+        .await
+        .unwrap();
         assert_eq!(node, "good");
     }
 
@@ -989,16 +1137,30 @@ mod tests {
     async fn without_a_node_two_matches_are_ambiguous_and_no_match_is_not_found() {
         let (bad, good) = (node(&["tank"]), node(&["tank"]));
         let runner = hosts(&[("bad-host", &bad), ("good-host", &good)]);
-        let err = resolve_pool_on_node(&two_nodes(), &runner, "deployer", None, "tank")
-            .await
-            .unwrap_err();
+        let err = resolve_pool_on_node(
+            &two_nodes(),
+            &runner,
+            "deployer",
+            None,
+            "tank",
+            Capability::Datasets,
+        )
+        .await
+        .unwrap_err();
         assert!(matches!(err, HlError::Ambiguous { .. }), "got: {err:?}");
 
         let (bad, good) = (node(&["other"]), node(&["other"]));
         let runner = hosts(&[("bad-host", &bad), ("good-host", &good)]);
-        let err = resolve_pool_on_node(&two_nodes(), &runner, "deployer", None, "tank")
-            .await
-            .unwrap_err();
+        let err = resolve_pool_on_node(
+            &two_nodes(),
+            &runner,
+            "deployer",
+            None,
+            "tank",
+            Capability::Datasets,
+        )
+        .await
+        .unwrap_err();
         assert!(matches!(err, HlError::NotFound { .. }), "got: {err:?}");
     }
 
@@ -1033,9 +1195,16 @@ mod tests {
                 hidden: 0,
             })
         });
-        let err = resolve_pool_on_node(&charlie(), &hosts(&[("charlie-host", &h)]), "d", None, "tank")
-            .await
-            .unwrap_err();
+        let err = resolve_pool_on_node(
+            &charlie(),
+            &hosts(&[("charlie-host", &h)]),
+            "d",
+            None,
+            "tank",
+            Capability::Datasets,
+        )
+        .await
+        .unwrap_err();
         assert!(matches!(err, HlError::NotFound { .. }), "{err:?}");
     }
 
@@ -1051,9 +1220,16 @@ mod tests {
         ));
         let runner = hosts(&[("charlie-host", &h)]);
         for node in [Some("charlie"), None] {
-            let err = resolve_pool_on_node(&charlie(), &runner, "deployer", node, "tank")
-                .await
-                .expect_err("the node's policy does not validate");
+            let err = resolve_pool_on_node(
+                &charlie(),
+                &runner,
+                "deployer",
+                node,
+                "tank",
+                Capability::Datasets,
+            )
+            .await
+            .expect_err("the node's policy does not validate");
             assert!(
                 matches!(err, HlError::NodePolicy { .. } | HlError::Config(_)),
                 "{node:?}: {err:?}"
@@ -1078,20 +1254,34 @@ mod tests {
             ("-r", None),
         ] {
             // (`ZfsManager` is not `Debug`, so `expect_err` is not available.)
-            let err = resolve_destroy_target(&charlie(), &runner, "deployer", dataset, node)
-                .await
-                .err()
-                .expect("must be refused");
+            let err = resolve_destroy_target(
+                &charlie(),
+                &runner,
+                "deployer",
+                dataset,
+                node,
+                Capability::Datasets,
+            )
+            .await
+            .err()
+            .expect("must be refused");
             // A bad parameter is `invalid_input`, however it is bad.
             assert!(
                 matches!(err, HlError::InvalidInput { .. }),
                 "{dataset:?} on {node:?}: {err:?}"
             );
         }
-        let err = resolve_destroy_target(&charlie(), &runner, "deployer", "tank/a", Some("nope"))
-            .await
-            .err()
-            .expect("no such node");
+        let err = resolve_destroy_target(
+            &charlie(),
+            &runner,
+            "deployer",
+            "tank/a",
+            Some("nope"),
+            Capability::Datasets,
+        )
+        .await
+        .err()
+        .expect("no such node");
         assert!(matches!(err, HlError::UnknownNode { .. }), "{err:?}");
         assert!(untouched(&[&h]));
     }
@@ -1102,10 +1292,16 @@ mod tests {
 
         let h = node_with(&["tank/app"], &["tank"]);
         let runner = hosts(&[("charlie-host", &h)]);
-        let (name, mgr, node) =
-            resolve_destroy_target(&charlie(), &runner, "deployer", "tank/app/db", None)
-                .await
-                .unwrap();
+        let (name, mgr, node) = resolve_destroy_target(
+            &charlie(),
+            &runner,
+            "deployer",
+            "tank/app/db",
+            None,
+            Capability::Datasets,
+        )
+        .await
+        .unwrap();
         assert_eq!(
             (name.to_string(), node.as_str()),
             ("tank/app/db".into(), "charlie")
@@ -1150,9 +1346,16 @@ mod tests {
             Ok(ZfsListResult { rows, hidden: 0 })
         });
         let runner = hosts(&[("charlie-host", &h)]);
-        let (_, mgr, node) = resolve_destroy_target(&charlie(), &runner, "deployer", "tank", None)
-            .await
-            .unwrap();
+        let (_, mgr, node) = resolve_destroy_target(
+            &charlie(),
+            &runner,
+            "deployer",
+            "tank",
+            None,
+            Capability::Datasets,
+        )
+        .await
+        .unwrap();
         let name = |s: &str| DatasetName::parse(s).unwrap();
 
         let got = lookup_dataset(&mgr, &node, &name("tank/app"))

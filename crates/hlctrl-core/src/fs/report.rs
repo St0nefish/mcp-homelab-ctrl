@@ -8,14 +8,14 @@
 //!
 //! ## Capability filtering
 //!
-//! A node is a candidate only when [`NodeEntry::filesystem`] names a
-//! supported backend (`"zfs"` or `"btrfs"`), falling back to the legacy
-//! [`NodeEntry::zfs`] boolean when `filesystem` is unset. Everything else —
-//! an absent value, `false`, or an unrecognised `filesystem` string — is
+//! A node is a candidate only when its [`NodeEntry::filesystem`] serves
+//! [`Capability::StorageReport`] (`zfs` or `btrfs`). A `directory` node is
 //! filtered out *before* any manager is constructed or any SSH call is
-//! made: a non-capable node costs nothing. If every enabled node (or the
-//! single `--node` target) fails this filter, the whole call is
-//! [`HlError::NotFound`] rather than a silently-empty report.
+//! made: a non-capable node costs nothing. A `--node` target that fails this
+//! filter, or an inventory where every enabled node does, is
+//! [`HlError::Unsupported`] rather than a silently-empty report. A usage
+//! report for a `directory` node (free space under its policy roots) would
+//! need a new helper op and is not built.
 //!
 //! ## btrfs's mount limitation
 //!
@@ -48,7 +48,9 @@ use serde::Serialize;
 use crate::config::Config;
 use crate::error::{HlError, Result};
 use crate::fs::btrfs::BtrfsManager;
+use crate::fs::capability::Capability;
 use crate::fs::model::Backend;
+use crate::fs::resolve::backend_for_node;
 use crate::fs::traits::{BtrfsExtras, ZfsExtras};
 use crate::fs::zfs::ZfsManager;
 use crate::fs::zfs_extras::Mountpoint;
@@ -238,20 +240,15 @@ pub struct BtrfsSubvolumeReport {
 // Capability filtering
 // ---------------------------------------------------------------------------
 
-/// Which backend, if any, `hlctrl storage` should query for this node.
-///
-/// `filesystem` takes precedence when set; the legacy `zfs` boolean is the
-/// fallback for inventory entries that predate the `filesystem` field. An
-/// unrecognised `filesystem` string (anything but `"zfs"`/`"btrfs"`) is
-/// `None`, same as an entry with neither field set — this command reports
-/// capability, it does not guess at it.
+/// Which backend `hlctrl storage` should query for this node: the node's
+/// [`backend_for_node`], when its filesystem serves
+/// [`Capability::StorageReport`]. A `directory` node has neither — this
+/// command reports capability, it does not guess at it.
 fn node_backend(entry: &NodeEntry) -> Option<Backend> {
-    match entry.filesystem.as_deref() {
-        Some("zfs") => Some(Backend::Zfs),
-        Some("btrfs") => Some(Backend::Btrfs),
-        Some(_) => None,
-        None if entry.zfs => Some(Backend::Zfs),
-        None => None,
+    if entry.filesystem.supports(Capability::StorageReport) {
+        backend_for_node(entry)
+    } else {
+        None
     }
 }
 
@@ -406,8 +403,8 @@ async fn btrfs_report(
 /// Per-node failures — a node that cannot be reached, a policy that cannot be
 /// read, a helper op that fails — are captured as [`NodeVolumesResult::Error`]
 /// entries and do not fail the overall call; only an empty *candidate* set
-/// (no enabled node — or the single `--node` target — has a supported
-/// filesystem) is an `Err`.
+/// (no enabled node — or the single `--node` target — has a filesystem
+/// that serves the report) is an `Err`, [`HlError::Unsupported`].
 pub async fn build_storage_report(
     runner: Arc<dyn SshRunner>,
     inv: &Inventory,
@@ -427,18 +424,16 @@ pub async fn build_storage_report(
         None => inv.enabled_nodes().collect(),
     };
 
+    if let (Some(name), [(_, entry)]) = (node, candidates.as_slice()) {
+        crate::fs::resolve::require_capability(name, entry, Capability::StorageReport)?;
+    }
     let targets: Vec<(&str, &NodeEntry, Backend)> = candidates
         .into_iter()
         .filter_map(|(name, entry)| node_backend(entry).map(|backend| (name, entry, backend)))
         .collect();
 
     if targets.is_empty() {
-        return Err(HlError::NotFound {
-            data: Default::default(),
-            message: "no enabled nodes with a supported filesystem backend (zfs/btrfs) found \
-                      in inventory"
-                .to_string(),
-        });
+        return Err(HlError::unsupported_anywhere(Capability::StorageReport));
     }
 
     let user = cfg.deploy_user.clone();
@@ -516,6 +511,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::fs::capability::Filesystem;
     use crate::fs::testing::Hosts;
     use crate::priv_client::testing::{FakeHelper, policy};
 
@@ -657,8 +653,7 @@ mod tests {
             ssh_user: "admin".to_string(),
             ssh_aliases: vec![],
             docker_root: Some("/tank/docker".to_string()),
-            zfs: true,
-            filesystem: Some("zfs".to_string()),
+            filesystem: Filesystem::Zfs,
             roles: vec![],
             enabled: true,
             helper: true,
@@ -672,8 +667,7 @@ mod tests {
             ssh_user: "admin".to_string(),
             ssh_aliases: vec![],
             docker_root: docker_root.map(|s| s.to_string()),
-            zfs: false,
-            filesystem: Some("btrfs".to_string()),
+            filesystem: Filesystem::Btrfs,
             roles: vec![],
             enabled: true,
             helper: true,
@@ -687,8 +681,7 @@ mod tests {
             ssh_user: "admin".to_string(),
             ssh_aliases: vec![],
             docker_root: None,
-            zfs: false,
-            filesystem: None,
+            filesystem: Filesystem::Directory,
             roles: vec![],
             enabled: true,
             helper: true,
@@ -706,10 +699,7 @@ mod tests {
             if let Some(root) = &entry.docker_root {
                 yaml.push_str(&format!("    docker_root: {root}\n"));
             }
-            yaml.push_str(&format!("    zfs: {}\n", entry.zfs));
-            if let Some(fs) = &entry.filesystem {
-                yaml.push_str(&format!("    filesystem: {fs}\n"));
-            }
+            yaml.push_str(&format!("    filesystem: {}\n", entry.filesystem));
             yaml.push_str(&format!("    enabled: {}\n", entry.enabled));
         }
         Inventory::from_str(&yaml).expect("test inventory must parse")
@@ -718,28 +708,51 @@ mod tests {
     // ---- node_backend ----
 
     #[test]
-    fn node_backend_prefers_filesystem_field() {
+    fn node_backend_follows_the_filesystem() {
         assert_eq!(node_backend(&zfs_node("a")), Some(Backend::Zfs));
         assert_eq!(node_backend(&btrfs_node("b", None)), Some(Backend::Btrfs));
-    }
-
-    #[test]
-    fn node_backend_falls_back_to_legacy_zfs_bool() {
-        let mut entry = unsupported_node("a");
-        entry.zfs = true;
-        assert_eq!(node_backend(&entry), Some(Backend::Zfs));
-    }
-
-    #[test]
-    fn node_backend_none_for_unsupported() {
         assert_eq!(node_backend(&unsupported_node("a")), None);
     }
 
+    /// The report's resolver and the pre-write snapshot's resolver agree
+    /// for every filesystem that serves the report: there is one answer to
+    /// "which backend is this node".
     #[test]
-    fn node_backend_none_for_unrecognised_filesystem_string() {
-        let mut entry = unsupported_node("a");
-        entry.filesystem = Some("xfs".to_string());
-        assert_eq!(node_backend(&entry), None);
+    fn node_backend_agrees_with_backend_for_node() {
+        for fs in Filesystem::ALL {
+            let mut entry = unsupported_node("a");
+            entry.filesystem = fs;
+            if fs.supports(Capability::StorageReport) {
+                assert_eq!(node_backend(&entry), backend_for_node(&entry), "{fs}");
+            } else {
+                assert_eq!(node_backend(&entry), None, "{fs}");
+            }
+        }
+    }
+
+    /// A directory node named alone is `unsupported`, naming it.
+    #[tokio::test]
+    async fn a_named_directory_node_is_unsupported() {
+        let inv = inv_with(vec![
+            ("nodeA", zfs_node("hosta")),
+            ("nodeB", unsupported_node("hostb")),
+        ]);
+        let h = helper(&[], &[], &[]);
+        let err = build_storage_report(Arc::new(h.clone()), &inv, &test_cfg(), Some("nodeB"), 1)
+            .await
+            .expect_err("directory");
+        assert!(
+            matches!(
+                &err,
+                HlError::Unsupported {
+                    node: Some(n),
+                    capability: Capability::StorageReport,
+                    ..
+                } if n == "nodeB"
+            ),
+            "{err:?}"
+        );
+        assert!(h.logged().is_empty());
     }
 
     // ---- capability filtering: zero SSH calls, empty-set error ----
@@ -756,7 +769,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn all_non_capable_inventory_is_not_found_error() {
+    async fn all_non_capable_inventory_is_unsupported() {
         let inv = inv_with(vec![
             ("nodeA", unsupported_node("hosta")),
             ("nodeB", unsupported_node("hostb")),
@@ -767,7 +780,10 @@ mod tests {
         let err = build_storage_report(runner, &inv, &cfg, None, 1)
             .await
             .expect_err("must error on empty capable-node set");
-        assert!(matches!(err, HlError::NotFound { .. }), "got {err:?}");
+        assert!(
+            matches!(err, HlError::Unsupported { node: None, .. }),
+            "got {err:?}"
+        );
     }
 
     #[tokio::test]
@@ -1209,7 +1225,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn single_non_capable_node_flag_is_not_found() {
+    async fn single_non_capable_node_flag_is_unsupported() {
         let inv = inv_with(vec![("nodeA", unsupported_node("hosta"))]);
         let cfg = test_cfg();
         let runner = Arc::new(FakeHelper::new());
@@ -1217,6 +1233,9 @@ mod tests {
         let err = build_storage_report(runner, &inv, &cfg, Some("nodeA"), 1)
             .await
             .expect_err("non-capable --node target must error");
-        assert!(matches!(err, HlError::NotFound { .. }), "got {err:?}");
+        assert!(
+            matches!(err, HlError::Unsupported { node: Some(_), .. }),
+            "got {err:?}"
+        );
     }
 }

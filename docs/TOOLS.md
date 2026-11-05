@@ -25,6 +25,19 @@ Gitea repository is configured (§Configuration, *Infrastructure issues*);
 grant included (§Service usage). The server also serves three prompts to
 operators (§Prompts).
 
+**Storage tools follow the fleet's filesystems.** Each dataset, snapshot and
+sanoid tool needs one storage capability (`ops::ToolOps::fs_need`), and is
+listed to no one, operators included, when no enabled inventory node's
+`filesystem` has it: `homelab_dataset_list` needs `storage_report` (zfs or
+btrfs), the others a ZFS-only capability (`datasets`, `snapshots`,
+`rollback`, `diff`, `share`, `retention`). So an all-`directory` fleet is
+served none of them, and a btrfs-only one only `homelab_dataset_list`. The
+fleet's capabilities are read from the inventory at startup and after every
+config-repo pull; a change sends `notifications/tools/list_changed` to every
+recorded grant session. In a mixed fleet a call naming a node that lacks the
+capability is `unsupported` (§Errors). The table of which filesystem serves
+which capability is `docs/decisions/filesystem-capabilities.md`.
+
 | Tier | Tools |
 | --- | --- |
 | base | `homelab_which`, `homelab_status`, `homelab_nodes`, `homelab_logs`, `homelab_inspect`, `homelab_check`, `homelab_dataset_list`, `homelab_dataset_destroy_preflight`, `homelab_snapshot_list`, `homelab_dataset_diff`, `homelab_sanoid_get`, `homelab_file_read`, `homelab_secret_list`, `homelab_docker_usage`, `homelab_helper_status`, `homelab_lock_status`, `homelab_changelog_list`, `homelab_infra_issue_search`, `homelab_usage` |
@@ -211,6 +224,15 @@ and disagree resolve to `required`.
     answer: the operation may or may not have taken effect, so re-read the
     target before retrying a mutation.
   - `reason_required` — the operation requires `reason` and none was given.
+  - `unsupported` (+`node`, `filesystem`, `capability`) — the node's
+    inventory `filesystem` cannot serve the storage `capability` the call
+    needs (`datasets`, `snapshots`, `rollback`, `diff`, `share`,
+    `retention`, `storage_report`; see
+    `docs/decisions/filesystem-capabilities.md`): a dataset, snapshot or
+    sanoid call naming a `directory` or btrfs node, or `homelab_dataset_list`
+    on a `directory` node. With `node` and `filesystem` null, no enabled
+    node of the inventory serves it at all. Raised before the node's helper
+    is asked; nothing ran. Not retryable: only an inventory change alters it.
   - `schema` (+`field`) — changelog frontmatter/body validation failure (see
     `homelab_changelog_add`).
   - `unknown_node` (+`node`) — a node name isn't in the inventory (e.g. a
@@ -562,13 +584,21 @@ Static inventory from `nodes.yaml`. No node access required (pure data).
     "nodes": [
       { "name": "charlie", "context": "charlie", "ssh_host": "charlie",
         "ssh_user": "stonefish", "ssh_aliases": [],
-        "docker_root": "/fast/docker/data", "zfs": true,
+        "docker_root": "/fast/docker/data",
         "filesystem": "zfs",
+        "capabilities": ["pre_write_snapshot", "storage_report", "datasets",
+                         "snapshots", "rollback", "diff", "quotas", "share",
+                         "retention"],
         "roles": ["media", "ai-inference", "..."], "enabled": true }
     ]
   }
   ```
 
+- `filesystem` is the node's declared `filesystem: zfs | btrfs | directory`
+  (`directory` when the inventory names none; any other value, or the
+  former `zfs` boolean, fails the inventory load). `capabilities` is what it
+  lets the node do (`docs/decisions/filesystem-capabilities.md`); empty for
+  a `directory` node, whose writes have no snapshot to roll back to.
 - `ssh_user` is inventory data only: the controller reaches every node as
   `HL_SSH_USER` (default `hlctrl`), whose only command is the node helper's
   relay.
@@ -1346,8 +1376,9 @@ same `fs::report::build_storage_report` builder `hlctrl storage` uses, and — i
   - At least one of `node`/`pool` is required (`invalid_input` if both are
     omitted).
 - **Backend dispatch:** the target node's backend is read from inventory
-  (`filesystem: "zfs"|"btrfs"`, falling back to the legacy `zfs: true` boolean
-  when `filesystem` is unset). `pool` has no meaning on a btrfs-backed node —
+  (`filesystem: zfs | btrfs | directory`). A `directory` node has no storage
+  report: naming one is `unsupported`, before its helper is asked.
+  `pool` has no meaning on a btrfs-backed node —
   btrfs has no pool concept — so supplying it together with a btrfs `node` is
   `invalid_input` rather than being silently ignored.
 - **btrfs's mount limitation:** btrfs has no whole-node "list every
@@ -1660,7 +1691,8 @@ or state rows reach the caller.
   blocker, not an error: the mutation of a dataset that no `allow_datasets`
   entry of the node policy's `fs` mapping covers is denied by default.
 - **Errors:** `invalid_input` (a bad `dataset` or `node`, as above; a node that
-  is disabled or not ZFS-backed), `unknown_node` (`node` is not in the
+  is disabled), `unsupported` (a node that is not ZFS, or no enabled ZFS node
+  at all), `unknown_node` (`node` is not in the
   inventory), `not_found` (the dataset does not exist, or no node — the named
   one, or any enabled ZFS node when none is named — has a visible pool of that
   name), `ambiguous` (+`candidates`, each `{"node": ..., "pool": ...}`: no

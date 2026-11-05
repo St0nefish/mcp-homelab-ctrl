@@ -41,7 +41,9 @@ policy are changed only by the human admin, in the config repo.
   refused, and a hard-linked file cannot be modified.
 - Do not leave `.bak`, `.orig` or timestamped copies in the project. The directory is the
   deployed state; a write takes a `pre-` snapshot you can roll back to when the path is on
-  a dataset that can be snapshotted.
+  a dataset that can be snapshotted. On a node declared `filesystem: directory` (see
+  `homelab_nodes`) no snapshot is taken: the write's `snapshot` is null, its `warnings`
+  carry `no_snapshot_backend`, and there is nothing to roll the change back to.
 
 ## bind-mounts
 
