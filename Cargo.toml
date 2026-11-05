@@ -17,7 +17,7 @@ members = [
 # The single source of truth for the release version and shared package metadata.
 version = "0.3.32"
 edition = "2024"
-license = "MIT OR Apache-2.0"
+license = "AGPL-3.0-only"
 # CI publishes nothing unless this names the repository it runs in (.gitea/scripts/crate-meta.sh).
 repository = "https://github.com/St0nefish/mcp-homelab-ctrl"
 
