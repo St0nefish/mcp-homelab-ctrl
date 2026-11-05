@@ -104,6 +104,16 @@ compose:
 #  # The only channel: released versions.
 #  channel: release
 
+# btrfs: on a node declared `filesystem: btrfs`, where dataset.create,
+# dataset.destroy and snapshot.destroy may make and delete subvolumes and
+# snapshots. Each entry is an absolute path beneath a root and covers it and
+# everything below it; a target outside every entry is refused as denied (rule
+# btrfs_subvolumes). Absent, nothing is created or deleted that way. Taking a
+# snapshot (the pre-write snapshot, snapshot.create) needs only the path policy.
+#btrfs:
+#  subvolumes:
+#    - /srv/volumes
+
 # sanoid: opts this node in to sanoid.get, sanoid.set and sanoid.remove (the dataset
 # sections of sanoid.conf). Absent, they are refused as denied; on NixOS they are
 # unavailable. config is the absolute path of sanoid.conf; its file name must be

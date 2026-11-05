@@ -36,8 +36,9 @@ decided.
 |----------------------|-----|-------|-----------|--------------------|
 | `pre_write_snapshot` | yes | yes   | no        | (file writes take one when they can) |
 | `storage_report`     | yes | yes   | no        | `homelab_dataset_list`, `hlctrl storage` |
-| `datasets`           | yes | no    | no        | dataset create, set/inherit, destroy, destroy preflight |
-| `snapshots`          | yes | no    | no        | snapshot list, create (hold), destroy (release) |
+| `datasets`           | yes | yes   | no        | dataset create, destroy, destroy preflight |
+| `properties`         | yes | no    | no        | `homelab_dataset_set` (set and inherit) |
+| `snapshots`          | yes | yes   | no        | snapshot list, create (hold), destroy (release) |
 | `rollback`           | yes | no    | no        | `homelab_dataset_rollback` |
 | `diff`               | yes | no    | no        | `homelab_dataset_diff` |
 | `quotas`             | yes | no    | no        | (a `quota` property set through `homelab_dataset_set`) |
@@ -68,14 +69,73 @@ changelog are not capabilities: they work on every filesystem.
   secret set on a `directory` node succeeds with `snapshot: null` and the
   warning `{"warning": "no_snapshot_backend", "filesystem": "directory"}`.
 
+## btrfs
+
+On a node declared `btrfs`, a subvolume is what a dataset is on ZFS, and the
+dataset and snapshot tools and commands take it by its **absolute path** on
+the node (`/srv/data/web`). A name starting with `/` is a btrfs path; a ZFS
+name never starts with one.
+
+- **Node.** The node the call names, which must be a btrfs node (a ZFS node
+  is `invalid_input`, a `directory` node `unsupported`); without one, the
+  only enabled btrfs node, and `ambiguous` when there are several.
+- **Grants.** A grant reaches a btrfs path through a node rule only. A
+  dataset rule's prefix is a ZFS name and never covers a path.
+- **Node policy.** Creating and deleting a subvolume, and deleting a
+  snapshot, also need the path in the policy's `btrfs.subvolumes` list
+  (absolute paths beneath a root, each covering its subtree). Without a
+  `btrfs` section they are refused (`denied`, rule `btrfs_subvolumes`). The
+  first level of a projects root (a project's own directory) is never
+  deleted.
+- **Create.** `btrfs subvolume create`, never `-p`: the parent must exist.
+  The new subvolume gets a root-owned 0700 `.snapshots` directory, where
+  its `pre-` snapshots go. Mountpoint, owner, group, mode and properties are
+  ZFS-only and refused.
+- **Snapshots.** Read-only `pre-<slug>-<timestamp>` snapshots in the
+  subvolume's `.snapshots`, named by path
+  (`<subvolume>/.snapshots/pre-...`). Only `pre-` snapshots are destroyed,
+  and only one that is a read-only snapshot of that subvolume.
+- **Destroy.** One subvolume, by the id the preflight read
+  (`btrfs subvolume delete --subvolid`), never recursive. The helper
+  recomputes the blockers under its lock and refuses (`conflict`, reason
+  `blocked`, the blockers in `data.blockers`) while any stands: the
+  filesystem's top level or default subvolume, a nested subvolume (its own
+  snapshots included: destroy them first), a mount of it or beneath it, an
+  overlay over it, another mount namespace mounting it, a process whose
+  cwd, root or executable is on it, a project directory, a process scan cut
+  short, or a policy refusal. Nothing is remediated for the caller.
+
+What btrfs does not do here, and why:
+
+- **Properties** (`homelab_dataset_set`): btrfs has no counterpart of the
+  ZFS property set, and no user properties.
+- **Quotas.** btrfs limits sizes with qgroups. Their documentation does not
+  recommend them together with frequent snapshot creation and deletion,
+  which every file write here does (the pre-write snapshot), and warns of
+  slow deletes and limits that can be inconsistent. Turning quotas on is
+  filesystem-wide, not per subvolume. Simple quotas (squota) avoid the
+  snapshot cost but are newer, and telling the mode apart from the tool's
+  output is not verified. **OPEN**: whether to offer squota-only limits.
+- **Rollback.** Not atomic on btrfs: it is a delete and a snapshot back to
+  the same path, which gives the subvolume a new id, breaks every mount of
+  it, and needs everything using it stopped first.
+- **Diff** (`btrfs send --no-data` between two snapshots): not built.
+- **Share.** btrfs has no `sharenfs`; an export is `/etc/exports`.
+- **Retention** (sanoid): sanoid is ZFS-only. A btrfs snapshot has no user
+  property to carry a TTL, so `ttl` and `hold` are refused on a btrfs
+  snapshot, and so is `recursive` on a btrfs snapshot list.
+
+A ZFS-only tool or command given a btrfs path answers `unsupported` on the
+btrfs node before anything is asked.
+
 ## Not built
 
 - A storage report for a `directory` node (free space under its policy
   roots): it needs a new helper op (`statvfs` on a root). Until then
   `storage_report` is gated like the rest.
-- The btrfs backend beyond the pre-write snapshot and the read-only report:
-  subvolume create/delete, a destroy preflight, snapshot listing and
-  destroy, quotas. Each lands by flipping its row in `Filesystem::supports`
-  together with the btrfs implementation behind it.
+- The btrfs rows still `no` above (properties, rollback, diff, quotas,
+  share, retention), for the reasons in [btrfs](#btrfs). Each lands by
+  flipping its row in `Filesystem::supports` together with the btrfs
+  implementation behind it.
 - Size limits on a `directory` node (xfs/ext4 project quotas). **OPEN**:
   not decided whether to build them.

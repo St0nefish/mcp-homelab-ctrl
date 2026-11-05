@@ -782,6 +782,10 @@ snapshots:                       # optional
 
 sanoid:                          # optional; absent, every sanoid.* op is denied (§11.12)
   config: /etc/sanoid/sanoid.conf   # absolute, normalized, a file named sanoid.conf; its directory also holds sanoid.defaults.conf
+
+btrfs:                           # optional; absent, no btrfs subvolume is created or deleted (§11.7)
+  subvolumes:                    # allow patterns beneath a root; each covers its subtree
+    - /srv/volumes
 ```
 
 A value that begins with `&` or `*` is refused even when quoted (§5.1); every path and
@@ -814,6 +818,8 @@ pattern in the policy is absolute, so none begins with either. The `fs` mapping 
 | `update.channel` | `release`, the default and the only value: the released `hlctrl-priv/<version>` packages (`UpdateChannel`, `crates/hlctrl-priv/src/policy/schema.rs`) |
 | `snapshots` | Optional (`SnapshotsSection`, `crates/hlctrl-priv/src/policy/schema.rs`); unknown members are refused. It is not part of `meta.policy_get` |
 | `snapshots.pre_ttl` | A `SnapshotTtl` (`crates/hlctrl-priv/src/proto/zfs_ops.rs`, re-exported by the policy module; the same type as `zfs.snapshot`'s `ttl` param): 1 to 6 ASCII digits with no leading `0`, then exactly one unit of `s`, `m`, `h`, `d`, `w` or `y` (e.g. `14d`); `never`, a bare number and anything else fail the load (`PolicyError::PreTtl`). Absent, `14d` (`DEFAULT_PRE_SNAPSHOT_TTL`). `zfs.snapshot` without a `ttl` param creates every pre-op snapshot whose dataset sets or inherits no `dredge:ttl` with it as the snapshot's own `dredge:ttl`; one whose dataset has the property inherits that instead (§11.6). A request's `ttl` overrides both. The grammar is a strict subset of `fs-dredge`'s duration, whose meaning is `fs-dredge`'s contract |
+| `btrfs` | Optional (`BtrfsSection`, `crates/hlctrl-priv/src/policy/schema.rs`); unknown members are refused. It is not part of `meta.policy_get`. Absent, `btrfs.subvolume_create`, `btrfs.subvolume_delete` and `btrfs.snapshot_delete` are `denied` (rule `btrfs_subvolumes`); `btrfs.snapshot` does not consult it |
+| `btrfs.subvolumes` entry | A `PathPattern` allow entry that lies beneath a policy root (`PolicyError::BtrfsOutsideRoots` otherwise, `PolicyError::BtrfsPattern` for a bad pattern). An entry covers its path and everything below it. Evaluated in addition to `allow_paths`/`block_paths`, never instead |
 | `sanoid` | Optional (`SanoidSection`, `crates/hlctrl-priv/src/policy/schema.rs`); unknown members are refused. It is not part of `meta.policy_get`. It is the node's opt-in to the `sanoid.*` ops: absent, each is `denied` (rule `sanoid_not_configured`). On NixOS, where sanoid.conf is generated from the system configuration, the ops are `unavailable` (`data.reason = "nixos"`) whatever the policy says |
 | `sanoid.config` | An absolute, normalized path (no `.`, `..`, empty or trailing component, at most 4096 bytes) to a file named exactly `sanoid.conf` (sanoid reads `<configdir>/sanoid.conf`), in a directory other than `/`; the load fails otherwise (`PolicyError::Sanoid`). The directory is opened at each call from `/` with no symlink in any component and must be owned by the helper's user and not group- or other-writable (`denied`, `sanoid_dir_untrusted`). It must also hold `sanoid.defaults.conf` (a regular file owned by the helper's user, not group- or other-writable, read through a symlink if it is one) for a mutation |
 
@@ -2564,8 +2570,13 @@ ZFS is the primary backend. These ops keep btrfs nodes working.
 | `btrfs.subvolumes` | `mount: PathRef` | `{subvolumes: [{id, gen, top_level, rel_path}], hidden, unreadable}`; `rel_path` is relative to `mount` | - | - | `list_subvolumes` (`crates/hlctrl-core/src/fs/btrfs.rs`), via `btrfs_report` (`crates/hlctrl-core/src/fs/report.rs`) | `$BTRFS subvolume show -- <fd:mount>`, then `$BTRFS subvolume list -- <fd:mount>` | Read; rows are filtered by policy |
 | `btrfs.subvolume_show` | `path: PathRef` | `{uuid, parent_uuid?, …}` or `null` when the path is not a subvolume | - | - | `subvolume_show` (`crates/hlctrl-core/src/fs/btrfs.rs`), via `capture` (`crates/hlctrl-core/src/files/snapshot.rs`) | `$BTRFS subvolume show -- <fd:path>` | Read; allowed under `.snapshots` (below) |
 | `btrfs.snapshot` | `subvolume: PathRef`; `slug: PreOpSlug` | `{snapshot: PathRef, before, after}` (`before` absent, `after` the new snapshot's stat) | EX P (session or own); none outside a `projects: true` root (§9.3) | - | `capture` (`crates/hlctrl-core/src/files/snapshot.rs`) | `$BTRFS subvolume snapshot -r -- <fd:src> <fd:src>/.snapshots/pre-<slug>-<ts>` | Read-only snapshot. The helper composes the name, and `.snapshots` must already exist as a real directory |
+| `btrfs.snapshots` | `subvolume: PathRef` | `{snapshot_dir, snapshots: [{name, subvolume_id, uuid, creation_time?}], other, hidden, unreadable, truncated?}` | - | - | `BtrfsManager::list_snapshots` (`crates/hlctrl-core/src/fs/btrfs_mutate.rs`) | `$BTRFS subvolume show -- <fd:subvolume>`, then per entry of `.snapshots` `$BTRFS subvolume show -- <fd:.snapshots>/<name>` | Read; at most 4096 entries (`truncated`) |
+| `btrfs.subvolume_create` | `subvolume: PathRef` | `{subvolume, subvolume_id?, uuid?, snapshot_dir: PathRef, after}` | the target's mutation keys | - | `BtrfsManager::create_subvolume` | `$BTRFS subvolume create -- <fd:parent>/<leaf>`, then `mkdirat` of `.snapshots` (root, 0700) and `$BTRFS subvolume show` | Path allowed for mutate and in `btrfs.subvolumes`; never `-p`; an existing name is `conflict` (`exists`) |
+| `btrfs.destroy_preflight` | `subvolume: PathRef` | `{subvolume_id, uuid, fs_path, snapshots, containers_known, blockers: [{kind, …}]}` | - | - | `BtrfsManager::destroy_preflight` | `$BTRFS subvolume show`, `$BTRFS subvolume get-default -- <fd>`, `$BTRFS subvolume list -- <fd>`; mountinfo and `/proc` read natively | Read; `blockers` as `btrfs.subvolume_delete` would find them |
+| `btrfs.subvolume_delete` | `subvolume: PathRef`; `subvolume_id: u64` | `{deleted: PathRef, subvolume_id, before}` | the target's mutation keys | - | `BtrfsManager::destroy_subvolume` | `$BTRFS subvolume delete --commit-after --subvolid <id> -- <fd:parent>` | Irreversible. Refused (`conflict`) unless the subvolume at the path still has `subvolume_id` (`changed`) and the checks of `btrfs.destroy_preflight`, rerun under the lock, find no blocker (`blocked`, `data.blockers`); afterwards the path must be gone |
+| `btrfs.snapshot_delete` | `snapshot: PathRef` (`<subvolume>/.snapshots/pre-*`) | `{deleted, subvolume_id, before}` | the subvolume's mutation keys | - | `BtrfsManager::destroy_snapshot` | `$BTRFS subvolume delete --commit-after --subvolid <id> -- <fd:.snapshots>` | Irreversible. Only a read-only `pre-` snapshot whose parent UUID is the subvolume's (`not_read_only`, `not_a_snapshot_of`), in `btrfs.subvolumes`, and with no mount, namespace or process on it (`blocked`) |
 
-How the five ops behave:
+How the ops behave:
 
 - **Paths.** Each `PathRef` is resolved by the openat2 resolver (§6.1) and handed to `btrfs` as
   `/proc/self/fd/N` after `--`. The mount or subvolume must be a directory: a symlink is
@@ -2601,6 +2612,26 @@ How the five ops behave:
   a directory (`not_found`, `denied`/`symlink`, `conflict`/`kind`); a name that already exists is
   `conflict` (`exists`). The one new entry is `<fd:.snapshots>/<name>`. `btrfs` itself refuses a
   source that is not a subvolume (`command_failed`).
+- **`btrfs.subvolume_create`.** The parent is opened beneath the root and the new leaf is
+  `<fd:parent>/<leaf>`; the leaf cannot be `.snapshots`. The path must be in the policy's
+  `btrfs.subvolumes` (absent section: `denied`, rule `btrfs_subvolumes`). After the create the
+  helper makes `.snapshots` (root-owned, 0700) for the pre-op snapshots; a failure after the
+  subvolume exists says so (`data.created: true`).
+- **`btrfs.destroy_preflight` and `btrfs.subvolume_delete`.** Blockers: the top level (id 5),
+  the default subvolume (`get-default`), every subvolume below it in the filesystem-wide
+  `subvolume list` (a non-UTF-8 row fails the check: it may be below), the first level of a
+  projects root (a project directory), a policy refusal, a mount of the subvolume (a btrfs
+  mount of the same mountinfo device whose root is at or below the subvolume's top-level path;
+  a root that cannot be placed counts), a mount at or beneath its path, an overlay with a
+  directory on it, another mount namespace whose table has either, and a process whose `cwd`,
+  `root` or `exe` has the subvolume's `st_dev`, with its container when known. The `/proc`
+  walk is bounded; past the bound `scan_truncated` is a blocker. The delete is by id, with the
+  parent directory as the filesystem handle, so it deletes exactly the subvolume the checks
+  read; `-R`/recursive cannot be expressed.
+- **`btrfs.snapshots` and `btrfs.snapshot_delete`.** A row is an entry of `.snapshots` that
+  `subvolume show` reports read-only with the subvolume's UUID as its parent UUID; `other`
+  counts the rest. The snapshot delete reads its subvolume as a read (the floor refuses
+  `.snapshots` for path ops) and checks the snapshot path itself for destroy.
 - **Output.** Rows are split once, one line ending per row (`hlctrl_priv::line`), and no parser
   strips the end of a row: a subvolume name with a trailing space keeps it. A `subvolume list`
   row that is not UTF-8 is dropped, never mangled; output that is not UTF-8 elsewhere, or a row

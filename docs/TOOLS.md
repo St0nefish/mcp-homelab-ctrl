@@ -29,9 +29,12 @@ operators (§Prompts).
 sanoid tool needs one storage capability (`ops::ToolOps::fs_need`), and is
 listed to no one, operators included, when no enabled inventory node's
 `filesystem` has it: `homelab_dataset_list` needs `storage_report` (zfs or
-btrfs), the others a ZFS-only capability (`datasets`, `snapshots`,
-`rollback`, `diff`, `share`, `retention`). So an all-`directory` fleet is
-served none of them, and a btrfs-only one only `homelab_dataset_list`. The
+btrfs), dataset create, destroy and destroy preflight `datasets` and the
+snapshot tools `snapshots` (zfs or btrfs), and the rest a ZFS-only capability
+(`properties`, `rollback`, `diff`, `share`, `retention`). So an
+all-`directory` fleet is served none of them, and a btrfs-only one the
+listing, dataset create, destroy and destroy preflight, and snapshot list,
+create and destroy (§btrfs subvolumes). The
 fleet's capabilities are read from the inventory at startup and after every
 config-repo pull; a change sends `notifications/tools/list_changed` to every
 recorded grant session. In a mixed fleet a call naming a node that lacks the
@@ -226,11 +229,12 @@ and disagree resolve to `required`.
   - `reason_required` — the operation requires `reason` and none was given.
   - `unsupported` (+`node`, `filesystem`, `capability`) — the node's
     inventory `filesystem` cannot serve the storage `capability` the call
-    needs (`datasets`, `snapshots`, `rollback`, `diff`, `share`,
-    `retention`, `storage_report`; see
+    needs (`datasets`, `properties`, `snapshots`, `rollback`, `diff`,
+    `share`, `retention`, `storage_report`; see
     `docs/decisions/filesystem-capabilities.md`): a dataset, snapshot or
-    sanoid call naming a `directory` or btrfs node, or `homelab_dataset_list`
-    on a `directory` node. With `node` and `filesystem` null, no enabled
+    sanoid call naming a `directory` node, a ZFS-only call (set, share,
+    rollback, diff, sanoid) naming a btrfs node or given a btrfs path, or
+    `homelab_dataset_list` on a `directory` node. With `node` and `filesystem` null, no enabled
     node of the inventory serves it at all. Raised before the node's helper
     is asked; nothing ran. Not retryable: only an inventory change alters it.
   - `schema` (+`field`) — changelog frontmatter/body validation failure (see
@@ -1486,6 +1490,8 @@ same `fs::report::build_storage_report` builder `hlctrl storage` uses, and — i
 
 ### `homelab_dataset_destroy_preflight`
 
+On a btrfs node it takes a subvolume path instead (§btrfs subvolumes).
+
 Report everything that stands between a ZFS dataset and `zfs destroy -r`.
 **Read-only** — every read is a node-helper op (`zfs.list`, `zfs.snapshots`,
 `zfs.holds`, `proc.mounts`, `nfsd.clients`, `proc.mount_holders`), plus the
@@ -2636,6 +2642,8 @@ compose files and runs `docker compose`.
 
 ### `homelab_dataset_destroy`
 
+On a btrfs node it takes a subvolume path instead (§btrfs subvolumes).
+
 Destroy a ZFS dataset with its snapshots and descendants (`zfs destroy -r`).
 **IRREVERSIBLE**, and no pre-operation snapshot is taken (it would be destroyed
 with the dataset). Re-runs `homelab_dataset_destroy_preflight` and refuses
@@ -2928,7 +2936,87 @@ Errors common to the dataset tools: `reason_required`, `invalid_input`,
 A helper `conflict` is `helper` with `kind: conflict` and the reason in
 `data.reason`.
 
+### btrfs subvolumes
+
+On a node declared `filesystem: btrfs`, `homelab_dataset_create`,
+`homelab_dataset_destroy`, `homelab_dataset_destroy_preflight`,
+`homelab_snapshot_list`, `homelab_snapshot_create` and
+`homelab_snapshot_destroy` take a subvolume by its **absolute path** on the
+node (`/srv/data/web`) as `dataset`, and a snapshot by its path
+(`/srv/data/web/.snapshots/pre-...`) as `snapshot`. A leading `/` is what
+makes a name btrfs. The path must be normalized, at least two components
+deep, wildcard-free, and (for a subvolume) not inside a `.snapshots`
+directory; anything else is `invalid_input` before any node is asked.
+
+- **Node.** `node` names a btrfs node (a ZFS node is `invalid_input`, a
+  `directory` node `unsupported`); without it, the one enabled btrfs node,
+  `ambiguous` when there are several. Nothing is listed first: the helper
+  refuses a path that is not a subvolume (`helper`, `kind: conflict`,
+  reason `not_a_subvolume`).
+- **Grants.** Only a node rule covers a btrfs path; a dataset rule names a
+  ZFS dataset.
+- **Node policy.** Create, destroy and snapshot destroy need the path in the
+  policy's `btrfs.subvolumes` (else `denied`, rule `btrfs_subvolumes`), on
+  top of the path rules.
+- **ZFS-only arguments are refused, never ignored** (`invalid_input`):
+  `mountpoint`, `owner`, `group`, `mode` and `props` on create;
+  `release_holds` on destroy; `recursive` on list; `hold`, `ttl` and
+  `snapshot` on snapshot create; `release_hold` on snapshot destroy. The
+  ZFS-only tools (`homelab_dataset_set`, `homelab_dataset_share`,
+  `homelab_dataset_rollback`, `homelab_dataset_diff`, the sanoid tools)
+  given a btrfs path are `unsupported` on the btrfs node.
+- **create** (`btrfs.subvolume_create`): `btrfs subvolume create` of an
+  empty subvolume, never `-p` (the parent must exist; an existing name is
+  `conflict`, reason `exists`), plus a root-owned 0700 `.snapshots`. Returns
+  `dataset`, `subvolume_id`, `uuid`, `snapshot_dir` (absolute), `after`,
+  `node`, `changelog`. A failure after the subvolume was made says so
+  (`data.created: true`).
+- **destroy_preflight** (`btrfs.destroy_preflight`, read-only): returns
+  `backend: "btrfs"`, `dataset`, `subvolume_id`, `uuid`, `fs_path` (from the
+  filesystem's top level), `snapshots` (absolute paths of its `pre-`
+  snapshots), `containers_known`, `node`, and `blockers`, each with a
+  `kind`: `denied` (`rule`, `reason`), `top_level`, `default_subvolume`,
+  `nested_subvolume` (`path`, `subvolume_id`; its own snapshots are
+  these), `mounted` (`mount_point`, `root`), `mount_beneath`
+  (`mount_point`, `fs_type`; an overlay over it too), `namespace_mount`
+  (`pid`, `comm`, `mnt_ns`, `container`), `open_reference` (`pid`, `comm`,
+  `container`: a cwd, root or executable on it), `project_directory`
+  (`project`), `scan_truncated`.
+- **destroy** (`btrfs.destroy_preflight`, then `btrfs.subvolume_delete`):
+  deletes that one subvolume by the id the preflight read (`btrfs subvolume
+  delete --commit-after --subvolid <id>`), never recursive. The helper
+  recomputes the blockers under its lock and refuses while any stands
+  (`helper`, `kind: conflict`, reason `blocked`, `data.blockers`), and
+  refuses a different subvolume at the path (`changed`). Nothing is
+  remediated: destroy its snapshots first, stop what uses it. Returns
+  `dataset`, `subvolume_id`, `destroyed: true`, `before`, `node`,
+  `changelog`.
+- **snapshot_list** (`btrfs.snapshots`, read-only): the read-only snapshots
+  in its `.snapshots`, in creation order: `name` (absolute path),
+  `creation` (epoch seconds), `creation_time` (as btrfs prints it),
+  `age_seconds`, `subvolume_id`, `uuid`; and `backend`, `dataset`,
+  `snapshot_dir` (whether it exists), `other` (entries that are not
+  read-only snapshots of it), `hidden`, `unreadable`, `truncated`. No holds.
+- **snapshot_create** (`btrfs.snapshot`, the pre-write snapshot's op): a
+  read-only `pre-<slug>-<UTC timestamp>` snapshot in `.snapshots`, which
+  must exist (`not_found` otherwise). Returns `snapshot` (absolute path),
+  `dataset`, `backend`, `node`, `changelog`.
+- **snapshot_destroy** (`btrfs.snapshot_delete`): a `pre-*` snapshot
+  directly in a `.snapshots` (anything else is `invalid_input`), which must
+  be read-only (`conflict`, `not_read_only`) and a snapshot of that
+  subvolume (`not_a_snapshot_of`), and which nothing mounts or uses
+  (`blocked`). Returns `snapshot`, `subvolume_id`, `destroyed: true`,
+  `backend`, `node`, `changelog`.
+
+The changelog area of a btrfs change is `btrfs`. The `hlctrl` commands of the
+same names (`dataset-create`, `dataset-destroy`, `snapshot-list`,
+`snapshot-create`, `snapshot-destroy`) take the same paths with the same
+refusals; `hlctrl dataset-destroy --dry-run` prints the btrfs preflight and
+exits 1 when anything blocks.
+
 ### `homelab_dataset_create`
+
+On a btrfs node it takes a subvolume path instead (§btrfs subvolumes).
 
 Create a ZFS dataset (`zfs create`, never `-p`: the parent must exist).
 
@@ -3194,6 +3282,8 @@ stopped or restarted; that is the caller's decision.
 
 ### `homelab_snapshot_list`
 
+On a btrfs node it takes a subvolume path instead (§btrfs subvolumes).
+
 List a dataset's snapshots with their age, transaction group and user holds.
 **Read-only**: the node-helper ops `zfs.snapshots` and `zfs.holds` (and
 `zfs.list`, for `recursive`). Carries no approval flag and needs no `reason`.
@@ -3319,6 +3409,8 @@ against a newer one taken now.
 
 ### `homelab_snapshot_create`
 
+On a btrfs node it takes a subvolume path instead (§btrfs subvolumes).
+
 Take a snapshot of one dataset (`zfs snapshot`, never `-r`). The node-helper
 op `zfs.snapshot` names it `pre-<slug>-<UTC YYYYmmddTHHMMSS>`: only the `pre-`
 form can be made, so every snapshot this tool takes is a target for
@@ -3404,6 +3496,8 @@ destroy, nor `fs-dredge` — until every hold on it is released
   (`zfs_mutate::unheld_snapshot`, `zfs_mutate::with_changelog`).
 
 ### `homelab_snapshot_destroy`
+
+On a btrfs node it takes a snapshot path instead (§btrfs subvolumes).
 
 Destroy one `pre-*` snapshot (`zfs destroy pool/ds@snap`, never `-r`, `-R` or
 `-d`). **IRREVERSIBLE**.

@@ -644,6 +644,12 @@ prompt (§6.2):
   descendants, after a fresh preflight and the caller's named remediations
   (held snapshots). It withdraws NFS shares and releases NFSv4 client state on
   the hierarchy itself.
+- On a btrfs node, `homelab_dataset_create`, `_destroy`, `_destroy_preflight`
+  and the snapshot tools take a subvolume by its absolute path: one
+  subvolume created or deleted (never recursive, refused while anything
+  mounts or uses it), and `pre-` snapshots in its `.snapshots`. Properties,
+  quotas, rollback, diff, share and sanoid are ZFS-only
+  (`docs/decisions/filesystem-capabilities.md`).
 - `homelab_docker_image_prune` — images only.
 - `homelab_helper_update` — update a node's helper to a release (§2.3, *Helper updates*); the
   signed binary is verified on the node, the previous one kept as `.prev`.

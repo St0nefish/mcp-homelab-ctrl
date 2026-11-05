@@ -192,10 +192,10 @@ Every operation falls in one class. The class is a property of the verb:
 
 | Class | Meaning | Operations |
 |---|---|---|
-| Read-only | Changes nothing | `meta.*`, `helper.update_status`, `lock.status`, `path.*`, `dir.list`, `file.read`, `secret.env_keys`, `zfs.{pools,list,snapshots,holds,diff,get,resolve_path,destroy_keys}`, `btrfs.{filesystems,usage,subvolumes,subvolume_show}`, `proc.*`, `nfsd.clients`, `docker.{ps,container_inspect,container_detail,image_inspect,logs,image_ls,df}`, `compose.{discover,locate,config,ps}` |
+| Read-only | Changes nothing | `meta.*`, `helper.update_status`, `lock.status`, `path.*`, `dir.list`, `file.read`, `secret.env_keys`, `zfs.{pools,list,snapshots,holds,diff,get,resolve_path,destroy_keys}`, `btrfs.{filesystems,usage,subvolumes,subvolume_show,snapshots,destroy_preflight}`, `proc.*`, `nfsd.clients`, `docker.{ps,container_inspect,container_detail,image_inspect,logs,image_ls,df}`, `compose.{discover,locate,config,ps}` |
 | Reversible | A pre-operation snapshot can undo it (§5) | `file.write`, `file.attrs`, `file.remove`, `file.rename`, `dir.create`, `dir.remove`, `secret.set`, `secret.env_set` (the file tools take the snapshot) |
-| Recoverable by hand | Changes configuration or running state; not snapshotted | `zfs.create`, `zfs.set`, `zfs.inherit`, `zfs.share`, `zfs.snapshot` (with or without a hold on the new snapshot), `zfs.hold` (`zfs.release_hold` removes it), `compose.run` (all verbs), `compose.build`, `policy.sync`, `helper.update` (Debian: the previous binary is kept as `<binary>.prev` and the new one is synced to disk and renamed over the old atomically; the downloaded file is signature-verified before it runs. NixOS: starts `nixos-upgrade.service`, whose previous system generation stays bootable) |
-| Irreversible | Nothing undoes it | `zfs.destroy`, `zfs.rollback`, `zfs.destroy_snapshot`, `zfs.release`, `zfs.release_hold` (the tag can be placed again, but an unheld snapshot is open to `fs-dredge` and to a destroy as soon as the hold is gone), `zfs.unshare`, `zfs.unmount`, `nfsd.unlock_filesystem`, `docker.image_prune`, `docker.exec` (the command's effects in the container are unknown to the server); `compose.run` `down`/`rm`/`rmi` remove containers or images |
+| Recoverable by hand | Changes configuration or running state; not snapshotted | `zfs.create`, `btrfs.subvolume_create`, `zfs.set`, `zfs.inherit`, `zfs.share`, `zfs.snapshot` (with or without a hold on the new snapshot), `zfs.hold` (`zfs.release_hold` removes it), `compose.run` (all verbs), `compose.build`, `policy.sync`, `helper.update` (Debian: the previous binary is kept as `<binary>.prev` and the new one is synced to disk and renamed over the old atomically; the downloaded file is signature-verified before it runs. NixOS: starts `nixos-upgrade.service`, whose previous system generation stays bootable) |
+| Irreversible | Nothing undoes it | `zfs.destroy`, `zfs.rollback`, `zfs.destroy_snapshot`, `btrfs.subvolume_delete`, `btrfs.snapshot_delete`, `zfs.release`, `zfs.release_hold` (the tag can be placed again, but an unheld snapshot is open to `fs-dredge` and to a destroy as soon as the hold is gone), `zfs.unshare`, `zfs.unmount`, `nfsd.unlock_filesystem`, `docker.image_prune`, `docker.exec` (the command's effects in the container are unknown to the server); `compose.run` `down`/`rm`/`rmi` remove containers or images |
 
 `btrfs.snapshot` takes a read-only snapshot and is recoverable by hand.
 Classify by whether an action can be undone, not by whether it deletes bytes:
@@ -304,18 +304,18 @@ means the tool opens a `lock.session` and holds it across the operations listed.
 | `homelab_file_rename` | session: snapshot, `file.rename` | reversible |
 | `homelab_secret_list` | `dir.list`, `secret.env_keys` | read |
 | `homelab_secret_set` | session: snapshot, `secret.set` or `secret.env_set`, `file.attrs` | reversible; approval |
-| `homelab_dataset_create` | `zfs.create` | recoverable by hand |
+| `homelab_dataset_create` | `zfs.create`; on btrfs `btrfs.subvolume_create` | recoverable by hand |
 | `homelab_dataset_set` | `zfs.set`, or `zfs.inherit` with `inherit: true` | recoverable by hand; approval |
 | `homelab_dataset_share` | `zfs.share` | recoverable by hand |
 | `homelab_sanoid_get` | `zfs.list` (resolution), `sanoid.get` | read |
 | `homelab_sanoid_set`, `homelab_sanoid_remove` | `zfs.list` (resolution), `sanoid.set` / `sanoid.remove`: under the helper's `.sanoid` lock, a compare-and-swap on the file's sha256, a check of the candidate by sanoid itself, an atomic replace; no pre-operation snapshot, no backup file | recoverable by hand (the result and the changelog entry carry the section before and after); approval |
-| `homelab_snapshot_create` | `zfs.snapshot` (a `pre-` snapshot of one dataset, with `hold` also `zfs hold` of it, with `ttl` stamped with that `dredge:ttl`; a pool root is refused by the tool); with `snapshot`: `zfs.snapshots`, `zfs.hold` | recoverable by hand |
+| `homelab_snapshot_create` | `zfs.snapshot` (a `pre-` snapshot of one dataset, with `hold` also `zfs hold` of it, with `ttl` stamped with that `dredge:ttl`; a pool root is refused by the tool); with `snapshot`: `zfs.snapshots`, `zfs.hold`; on btrfs `btrfs.snapshot` | recoverable by hand |
 | `homelab_dataset_rollback` | session: `zfs.snapshots`, `zfs.rollback` | irreversible; approval |
-| `homelab_snapshot_destroy` | `zfs.snapshots`, `zfs.holds`, `zfs.destroy_snapshot`; with `release_hold`: `zfs.snapshots`, `zfs.release_hold` (which reads `zfs.holds` itself) | irreversible; approval |
-| `homelab_dataset_destroy_preflight` | `zfs.list`, `zfs.snapshots`, `zfs.holds`, `zfs.destroy{dry_run}`, `proc.mounts`, `nfsd.clients`, `proc.mount_holders`, `meta.policy_get` | read |
-| `homelab_snapshot_list` | `zfs.list` (with `recursive`), `zfs.snapshots`, `zfs.holds` | read |
+| `homelab_snapshot_destroy` | `zfs.snapshots`, `zfs.holds`, `zfs.destroy_snapshot`; with `release_hold`: `zfs.snapshots`, `zfs.release_hold` (which reads `zfs.holds` itself); on btrfs `btrfs.snapshot_delete` | irreversible; approval |
+| `homelab_dataset_destroy_preflight` | `zfs.list`, `zfs.snapshots`, `zfs.holds`, `zfs.destroy{dry_run}`, `proc.mounts`, `nfsd.clients`, `proc.mount_holders`, `meta.policy_get`; on btrfs `btrfs.destroy_preflight` | read |
+| `homelab_snapshot_list` | `zfs.list` (with `recursive`), `zfs.snapshots`, `zfs.holds`; on btrfs `btrfs.snapshots` | read |
 | `homelab_dataset_diff` | `zfs.snapshots`, `zfs.diff` (two listed snapshots of one dataset; never the live filesystem) | read |
-| `homelab_dataset_destroy` | session on `zfs.destroy_keys`; the preflight again; `zfs.unshare`, `nfsd.unlock_filesystem`, `nfsd.clients`, `zfs.unmount`, `zfs.release`, `zfs.destroy`, `zfs.list{names}` | irreversible; approval |
+| `homelab_dataset_destroy` | session on `zfs.destroy_keys`; the preflight again; `zfs.unshare`, `nfsd.unlock_filesystem`, `nfsd.clients`, `zfs.unmount`, `zfs.release`, `zfs.destroy`, `zfs.list{names}`; on btrfs `btrfs.destroy_preflight`, then `btrfs.subvolume_delete`, which re-checks under its lock | irreversible; approval |
 | `homelab_compose` | `compose.discover`, `compose.run` (`up`, `rebuild`, `start`, `stop`, `restart`, `pull`, `kill` of named services with one signal of a closed set) and, before a `rebuild` with `no_cache`/`pull`, `compose.build` | recoverable by hand |
 | `homelab_compose_remove` | `compose.discover`, `compose.run` (`down`, `rm`, `rmi`) | irreversible (`rmi` removes images; they return by pull or rebuild); approval |
 | `homelab_docker_usage` | `docker.image_ls` or `docker.df` | read |
@@ -422,7 +422,7 @@ Reversibility is a **static property of the verb** (§4.1).
 | Backend | Irreversible operations |
 |---|---|
 | **ZFS** | `zfs.destroy` (dataset), `zfs.destroy_snapshot`, `zfs.rollback` |
-| **btrfs** | none exposed: no operation deletes a subvolume or snapshot |
+| **btrfs** | `btrfs.subvolume_delete` (one subvolume, never recursive), `btrfs.snapshot_delete` (one `pre-` snapshot) |
 
 Everything else is snapshot-recoverable or recoverable by hand and proceeds
 without per-call approval. `zfs.rollback` is irreversible because it destroys
@@ -1089,10 +1089,24 @@ found by device, not by mountpoint prefix. btrfs uses `btrfs subvolume show`.
 - **btrfs has no per-subvolume space accounting without qgroups**, normally
   disabled for their performance cost. Per-subvolume `used`/`avail` are not
   offered. **Qgroups are never auto-enabled.**
-- btrfs has no user properties, no holds, no dry-run destroy and no exposed
-  delete. `dredge:ttl` and hold-based pinning are ZFS-only: a btrfs pre-op
-  snapshot carries no TTL stamp. No operation
-  deletes a btrfs subvolume or snapshot.
+- btrfs has no user properties, no holds and no dry-run destroy.
+  `dredge:ttl` and hold-based pinning are ZFS-only: a btrfs pre-op snapshot
+  carries no TTL stamp, and `ttl`/`hold` are refused on a btrfs snapshot.
+- **The btrfs delete is checked, not dry-run.** `btrfs.destroy_preflight`
+  reports the blockers (top level, default subvolume, nested subvolumes,
+  mounts of it or beneath it, overlays, other mount namespaces, processes
+  with a cwd, root or executable on it, a project directory, a cut-short
+  process scan); `btrfs.subvolume_delete` takes the id the preflight read,
+  recomputes the blockers under the helper's lock, and refuses while any
+  stands. A process holding an open file descriptor on the subvolume (but
+  no cwd, root or executable there) is not looked for; what the kernel does
+  with a delete under an open file is not verified here.
+  Creation and deletion are bounded by the policy's `btrfs.subvolumes`.
+- **No btrfs quotas, rollback, diff, share or retention.** Qgroups do not
+  sit well with a snapshot on every write and are filesystem-wide to turn
+  on; a btrfs rollback is a delete-and-resnapshot that changes the
+  subvolume's id and needs its users stopped. The reasons are in
+  `docs/decisions/filesystem-capabilities.md`.
 - Snapshot identity differs structurally: ZFS `dataset@name` versus a btrfs
   path under `.snapshots/`. On the helper's wire a ZFS snapshot is a
   `SnapshotName` and a btrfs one a `PathRef`; on the controller an opaque
@@ -1115,8 +1129,10 @@ What each filesystem serves is one exhaustive table, `Filesystem::supports`
 (`hlctrl_core::fs::capability`; the table is in
 `docs/decisions/filesystem-capabilities.md`). A storage tool needs one
 capability; it is not served when no enabled node has it, and a call naming a
-node without it is `unsupported` before the node is asked. btrfs today serves
-the pre-write snapshot and the storage report only.
+node without it is `unsupported` before the node is asked. btrfs serves the
+pre-write snapshot, the storage report, subvolume create/destroy (and its
+preflight), and snapshot list/create/destroy, addressing a subvolume by its
+absolute path.
 
 These follow from the stated posture — **ZFS first-class, btrfs fallback** — and
 are accepted boundaries, not defects. A btrfs backend that reported a
@@ -1364,7 +1380,7 @@ unless marked unverified.
 | Compose build and limits | Done. `compose.build` (`docker compose build [--no-cache] [--pull] [--with-dependencies -- <service>…]`, Compose 2.24.0 or newer when services are named) is its own op with the pre-check, bind check and EX project lock of `compose.run`; `homelab_compose`/`hlctrl compose rebuild` with `no_cache`/`pull` call it before the `rebuild` in one lock session that holds the project lock across both steps (30 s wait, `locked` when busy) and report which `stage` failed. A helper without the op is answered with a hint to update it. Every streamed compose child is killed after 2 hours (`build`, `up`, `pull`, `rebuild`) or 1 hour (every other verb), or 64 MiB of output (`limit_exceeded`), and the controller keeps the last 2000 lines of each stream. |
 | Locks | Done. Helper `flock` keys, global order, `lock.session`, implied keys, destroy set, `lock.status`; the controller holds no lock of its own. |
 | Pre-operation snapshots | Done for the file tools and `homelab_secret_set` (`files::snapshot::capture_pre_write`): fail-closed, `Ok(None)` only when there is nothing to snapshot. Not taken for dataset operations, `homelab_compose` or `homelab_compose_remove`. No `RecoveryProof` type exists. Each ZFS `pre-` snapshot inherits the `dredge:ttl` its dataset sets or inherits, and is otherwise created with its own (`snapshots.pre_ttl`, default `14d`; btrfs snapshots carry none); one taken by `homelab_snapshot_create` / `hlctrl snapshot-create` with `ttl` is stamped with that instead (unit-tested with a fake `zfs`; the VM suite checks the stamp on real ZFS). `fs-dredge` lives in a separate repo; whether it reads the per-snapshot property is not verified here. |
-| Filesystem capabilities | Done for `zfs` and `directory`; `btrfs` is parsed and reported but serves only the pre-write snapshot and the storage report. Each node declares `filesystem: zfs \| btrfs \| directory` (absent means `directory`; the legacy `zfs` key and unknown values fail the load); `Filesystem::supports` maps it to capabilities, shown by `homelab_nodes`. Storage tools are hidden when no enabled node supports their capability (recomputed at startup and on a config pull) and answer `unsupported` for a node that lacks it; file writes on a `directory` node carry `snapshot: null` and a `no_snapshot_backend` warning. `meta.hello` features that disagree with the declaration are a warning only. No storage report for `directory` nodes (it would need a new helper op). Unit-tested; the VM suite case `directory_node` is not yet run. |
+| Filesystem capabilities | Done for `zfs` and `directory`; `btrfs` serves the pre-write snapshot, the storage report, subvolume create/destroy/preflight and snapshot list/create/destroy (unit-tested against fixture `btrfs` output, not captured from a live system; the VM suite case `btrfs_node` is written but not yet run), and not properties, quotas, rollback, diff, share or retention. Each node declares `filesystem: zfs \| btrfs \| directory` (absent means `directory`; the legacy `zfs` key and unknown values fail the load); `Filesystem::supports` maps it to capabilities, shown by `homelab_nodes`. Storage tools are hidden when no enabled node supports their capability (recomputed at startup and on a config pull) and answer `unsupported` for a node that lacks it; file writes on a `directory` node carry `snapshot: null` and a `no_snapshot_backend` warning. `meta.hello` features that disagree with the declaration are a warning only. No storage report for `directory` nodes (it would need a new helper op). Unit-tested; the VM suite case `directory_node` is not yet run. |
 | Operation catalogue | Helper side: done, a closed enum with typed params and results. Tools are hand-written over the catalogue (§4.4); there is no generated surface and no `OpClass`/`DataFlow` type: the classes in §4.1 are documentation. `homelab_compose` resolves `service` through discovery and takes `operation` as an enum. |
 | Attribute validation | Done. Owner, group and mode are validated types (`Account`, `ModeBits`); setuid is refused on every kind, setgid and sticky on non-directories; numeric ids and names are accepted. |
 | Approval | Client-enforced only: fifteen tools carry `requiresUserInteraction` by default (§6), pinned by a test; a grant's `approval` map overrides it per tool in the list served to that grant (`advertise_approval`, tested through the MCP service). The server holds no approval credential. `require_reason` is server-enforced (`policy.rs`). `PlanHash` binding and atomic consumption are not implemented. |
