@@ -22088,6 +22088,43 @@ nodes:
             assert!(h.calls().is_empty(), "{:?}", h.methods());
         }
 
+        /// In a fleet with a ZFS node and a btrfs node every storage tool is
+        /// served, and a ZFS-only one aimed at the btrfs node is `unsupported`
+        /// with the node, its filesystem and the capability it lacks, before
+        /// the helper is asked. (In a btrfs-only fleet the tool is hidden
+        /// instead: `a_btrfs_only_fleet_is_served_the_btrfs_storage_tools_only`.)
+        #[tokio::test]
+        async fn dataset_set_on_the_btrfs_node_of_a_mixed_fleet_is_unsupported() {
+            let h = helper();
+            let (_dir, server) = server(&h);
+            server.fleet.refresh(&server.cfg.inventory_path());
+            let operator = Principal::Operator {
+                credential: principal::OperatorCredential::StaticToken,
+                sub: None,
+                client_id: None,
+                scopes: Vec::new(),
+            };
+            assert_eq!(
+                server.tool_visibility(&operator, "homelab_dataset_set"),
+                Ok(())
+            );
+            let Json(out) = server
+                .homelab_dataset_set(Parameters(DatasetSetParams {
+                    dataset: "/mnt/data/web".into(),
+                    node: Some("desk".into()),
+                    prop: "compression".into(),
+                    value: Some("zstd".into()),
+                    inherit: false,
+                    reason: None,
+                }))
+                .await;
+            assert_eq!(out.0["error"], "unsupported", "{:?}", out.0);
+            assert_eq!(out.0["node"], "desk");
+            assert_eq!(out.0["filesystem"], "btrfs");
+            assert_eq!(out.0["capability"], "properties");
+            assert!(h.calls().is_empty(), "{:?}", h.methods());
+        }
+
         /// A grant reaches a btrfs subvolume through a node rule only: a
         /// dataset rule names a ZFS dataset, and never covers a path.
         #[tokio::test]

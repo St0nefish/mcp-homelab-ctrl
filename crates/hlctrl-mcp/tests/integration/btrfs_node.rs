@@ -21,7 +21,8 @@
 //!   mount of it or a process whose cwd is in it stands, and succeeds once
 //!   none does (this checks that mountinfo names the filesystem's device and
 //!   that a subvolume has its own `st_dev`);
-//! - a ZFS-only tool given the path is `unsupported`.
+//! - the ZFS-only tools are not served on a btrfs-only fleet (the typed
+//!   `unsupported` answer is for a mixed fleet, a unit test in `hlctrl-mcp`);
 //!
 //! `#[ignore]`d like every VM suite; it was written without a run against
 //! the VM, so its first run is also the first check of those assumptions.
@@ -89,6 +90,45 @@ fn test_btrfs_subvolume_lifecycle_e2e() {
     let client = McpClient::new(&server.base_url);
     let session = client.initialize();
     let node = json!(NODE_NAME);
+
+    // The fleet is this one btrfs node, so a tool no node can serve is not
+    // offered at all (`tools/list`), and calling it is `tool not found`; the
+    // typed `unsupported` answer is for a mixed fleet (a unit test).
+    let served = client.list_tools(&session);
+    for tool in [
+        "homelab_dataset_create",
+        "homelab_dataset_destroy",
+        "homelab_dataset_destroy_preflight",
+        "homelab_dataset_list",
+        "homelab_snapshot_create",
+        "homelab_snapshot_destroy",
+        "homelab_snapshot_list",
+    ] {
+        assert!(
+            served.iter().any(|t| t == tool),
+            "{tool} is served: {served:?}"
+        );
+    }
+    for tool in [
+        "homelab_dataset_set",
+        "homelab_dataset_rollback",
+        "homelab_dataset_diff",
+        "homelab_dataset_share",
+        "homelab_sanoid_get",
+        "homelab_sanoid_set",
+        "homelab_sanoid_remove",
+    ] {
+        assert!(
+            !served.iter().any(|t| t == tool),
+            "{tool} is hidden: {served:?}"
+        );
+    }
+    let hidden = client.call_tool(
+        "homelab_dataset_set",
+        json!({"dataset": SUBVOLUME, "node": node, "prop": "compression", "value": "zstd"}),
+        &session,
+    );
+    assert_eq!(hidden["error"]["message"], "tool not found", "{hidden}");
 
     // Create.
     let created = call(
@@ -182,20 +222,13 @@ fn test_btrfs_subvolume_lifecycle_e2e() {
         "homelab_dataset_destroy_preflight",
         json!({"dataset": SUBVOLUME, "node": node}),
     );
-    let _ = guest_root("pkill -x -f 'sleep 300'");
+    let _ = guest_root(
+        "pkill -x -f 'sleep 300'; while pgrep -x -f 'sleep 300' >/dev/null; do sleep 0.1; done",
+    );
     assert!(
         blocker_kinds(&pre).contains(&"open_reference".to_string()),
         "{pre}"
     );
-
-    // A ZFS-only tool: unsupported on the btrfs node.
-    let set = call(
-        &client,
-        &session,
-        "homelab_dataset_set",
-        json!({"dataset": SUBVOLUME, "node": node, "prop": "compression", "value": "zstd"}),
-    );
-    assert_eq!(set["error"], "unsupported", "{set}");
 
     // Nothing blocks it now: destroyed.
     let pre = call(
