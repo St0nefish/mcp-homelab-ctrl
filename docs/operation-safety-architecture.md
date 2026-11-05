@@ -412,7 +412,11 @@ command there runs beside the server's credentials and secrets (§6, *Reach of
 
 ## 5. Reversibility
 
-Every administered node runs ZFS or btrfs. macOS is not an administered target.
+An administered node declares in the inventory what its project roots live on:
+`filesystem: zfs | btrfs | directory` (§9). A `directory` node (ext4, xfs, or
+any filesystem whose snapshots are not used) has no rollback net: its writes
+take no `pre-` snapshot and its irreversible operations are only the file
+writes themselves. macOS is not an administered target.
 Reversibility is a **static property of the verb** (§4.1).
 
 | Backend | Irreversible operations |
@@ -462,9 +466,13 @@ no proceed-with-warning and no per-operation exception:
 - Snapshot succeeded: proceed.
 - Snapshot attempted and failed: the tool call fails; the write does not run. A
   failed snapshot is not "irreversible, so ask a human".
-- No snapshot capability (a node with no ZFS or btrfs backend in the inventory,
-  or a path no ZFS dataset owns): skipped, reported as `"snapshot": null`. There
-  is nothing to snapshot, so this is not a failure.
+- No snapshot capability (a node declared `filesystem: directory`, or a path no
+  ZFS dataset owns): skipped, reported as `"snapshot": null`. There is nothing
+  to snapshot, so this is not a failure. On a `directory` node the response
+  also carries the `no_snapshot_backend` warning, so the caller is told the
+  change has no rollback point. An unknown `filesystem` value fails the
+  inventory load rather than reading as `directory`, so a typo cannot turn
+  snapshots off.
 
 This is enforced in `capture_pre_write`: it returns `Ok(None)` only for "nothing
 to snapshot", and any attempted snapshot that fails is an `Err` that aborts the
@@ -1100,6 +1108,15 @@ found by device, not by mountpoint prefix. btrfs uses `btrfs subvolume show`.
   whole filesystem.
 - **Pool is a ZFS concept.** Surfaces accepting a `pool` argument reject it for a
   btrfs target; btrfs targets are addressed by node.
+- **A `directory` node has no backend at all**: no snapshot, no dataset, no
+  storage report. Absence is the honest encoding here too.
+
+What each filesystem serves is one exhaustive table, `Filesystem::supports`
+(`hlctrl_core::fs::capability`; the table is in
+`docs/decisions/filesystem-capabilities.md`). A storage tool needs one
+capability; it is not served when no enabled node has it, and a call naming a
+node without it is `unsupported` before the node is asked. btrfs today serves
+the pre-write snapshot and the storage report only.
 
 These follow from the stated posture — **ZFS first-class, btrfs fallback** — and
 are accepted boundaries, not defects. A btrfs backend that reported a
@@ -1347,6 +1364,7 @@ unless marked unverified.
 | Compose build and limits | Done. `compose.build` (`docker compose build [--no-cache] [--pull] [--with-dependencies -- <service>…]`, Compose 2.24.0 or newer when services are named) is its own op with the pre-check, bind check and EX project lock of `compose.run`; `homelab_compose`/`hlctrl compose rebuild` with `no_cache`/`pull` call it before the `rebuild` in one lock session that holds the project lock across both steps (30 s wait, `locked` when busy) and report which `stage` failed. A helper without the op is answered with a hint to update it. Every streamed compose child is killed after 2 hours (`build`, `up`, `pull`, `rebuild`) or 1 hour (every other verb), or 64 MiB of output (`limit_exceeded`), and the controller keeps the last 2000 lines of each stream. |
 | Locks | Done. Helper `flock` keys, global order, `lock.session`, implied keys, destroy set, `lock.status`; the controller holds no lock of its own. |
 | Pre-operation snapshots | Done for the file tools and `homelab_secret_set` (`files::snapshot::capture_pre_write`): fail-closed, `Ok(None)` only when there is nothing to snapshot. Not taken for dataset operations, `homelab_compose` or `homelab_compose_remove`. No `RecoveryProof` type exists. Each ZFS `pre-` snapshot inherits the `dredge:ttl` its dataset sets or inherits, and is otherwise created with its own (`snapshots.pre_ttl`, default `14d`; btrfs snapshots carry none); one taken by `homelab_snapshot_create` / `hlctrl snapshot-create` with `ttl` is stamped with that instead (unit-tested with a fake `zfs`; the VM suite checks the stamp on real ZFS). `fs-dredge` lives in a separate repo; whether it reads the per-snapshot property is not verified here. |
+| Filesystem capabilities | Done for `zfs` and `directory`; `btrfs` is parsed and reported but serves only the pre-write snapshot and the storage report. Each node declares `filesystem: zfs \| btrfs \| directory` (absent means `directory`; the legacy `zfs` key and unknown values fail the load); `Filesystem::supports` maps it to capabilities, shown by `homelab_nodes`. Storage tools are hidden when no enabled node supports their capability (recomputed at startup and on a config pull) and answer `unsupported` for a node that lacks it; file writes on a `directory` node carry `snapshot: null` and a `no_snapshot_backend` warning. `meta.hello` features that disagree with the declaration are a warning only. No storage report for `directory` nodes (it would need a new helper op). Unit-tested; the VM suite case `directory_node` is not yet run. |
 | Operation catalogue | Helper side: done, a closed enum with typed params and results. Tools are hand-written over the catalogue (§4.4); there is no generated surface and no `OpClass`/`DataFlow` type: the classes in §4.1 are documentation. `homelab_compose` resolves `service` through discovery and takes `operation` as an enum. |
 | Attribute validation | Done. Owner, group and mode are validated types (`Account`, `ModeBits`); setuid is refused on every kind, setgid and sticky on non-directories; numeric ids and names are accepted. |
 | Approval | Client-enforced only: fifteen tools carry `requiresUserInteraction` by default (§6), pinned by a test; a grant's `approval` map overrides it per tool in the list served to that grant (`advertise_approval`, tested through the MCP service). The server holds no approval credential. `require_reason` is server-enforced (`policy.rs`). `PlanHash` binding and atomic consumption are not implemented. |
