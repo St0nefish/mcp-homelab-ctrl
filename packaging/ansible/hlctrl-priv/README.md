@@ -18,7 +18,8 @@ alone breaks it.
 |---|---|---|
 | `hlctrl_priv_version` | required | `X.Y.Z` of the release to install |
 | `hlctrl_priv_sha256` | required | sha256 of the binary (the release's `.sha256` file) |
-| `hlctrl_priv_url` | Gitea generic registry URL for `hlctrl-priv/{{ hlctrl_priv_version }}/hlctrl-priv-x86_64-unknown-linux-musl` | download location |
+| `hlctrl_priv_registry_base` | required unless `hlctrl_priv_url` is set | the generic package base the release publishes to (Gitea: `https://<host>/api/packages/<owner>/generic`) |
+| `hlctrl_priv_url` | `<hlctrl_priv_registry_base>/hlctrl-priv/{{ hlctrl_priv_version }}/hlctrl-priv-x86_64-unknown-linux-musl` | download location |
 | `hlctrl_priv_registry_token` | unset | token for the download, sent as `Authorization: token <value>` |
 | `hlctrl_priv_uid` | required | uid and gid of `hlctrl`; must equal `peer_uid` in the policy |
 | `hlctrl_priv_authorized_keys` | `[]` | controller public keys, each installed with `restrict,from="<hlctrl_priv_allowed_sources>"` |

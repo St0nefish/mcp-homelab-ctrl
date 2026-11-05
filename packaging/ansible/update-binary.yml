@@ -4,7 +4,9 @@
 # the version; by hand, from the repository root:
 #   ansible-playbook -i "$(hlctrl config path)/ansible/inventory" packaging/ansible/update-binary.yml \
 #     -e hlctrl_priv_version=X.Y.Z --ask-become-pass --check --diff
-# Needs the 1Password CLI (`op`) signed in on the controller.
+# The registry token is hlctrl_priv_registry_token, or read with `op read` from the
+# 1Password reference hlctrl_deploy_op_registry_token (then the `op` CLI must be signed in
+# on the controller), or absent for an anonymous download; as in deploy.yml.
 #
 # The helper is one process per connection (socket Accept=yes), so the renamed binary
 # serves the next connection; nothing is restarted. The relay is the same binary, so a
@@ -31,6 +33,9 @@
       ansible.builtin.set_fact:
         hlctrl_priv_registry_token: "{{ lookup('ansible.builtin.pipe', 'op read ' ~ (hlctrl_deploy_op_registry_token | quote)) }}"
       no_log: true
+      when:
+        - hlctrl_priv_registry_token is not defined
+        - hlctrl_deploy_op_registry_token is defined
 
     # hlctrl_priv_sha256 is a lookup of the release's .sha256 file, evaluated anew on
     # every use. Pinned here once per node, so the check below and the download verify
@@ -43,9 +48,11 @@
       ansible.builtin.assert:
         that:
           - hlctrl_priv_version is match('^[0-9]+\.[0-9]+\.[0-9]+$')
+          - hlctrl_priv_url is match('^https?://')
           - hlctrl_update_sha256 is match('^[0-9a-f]{64}$')
         fail_msg: >-
-          hlctrl_priv_version must be X.Y.Z, and the .sha256 of release
+          hlctrl_priv_version must be X.Y.Z, hlctrl_priv_registry_base (or hlctrl_priv_url)
+          must name the generic package registry, and the .sha256 of release
           {{ hlctrl_priv_version }} must be published.
 
   tasks:
@@ -98,7 +105,7 @@
             url: "{{ hlctrl_priv_url }}"
             dest: "{{ hlctrl_update_new_path }}"
             checksum: "sha256:{{ hlctrl_update_sha256 }}"
-            headers: "{{ {'Authorization': 'token ' ~ hlctrl_priv_registry_token} }}"
+            headers: "{{ {'Authorization': 'token ' ~ hlctrl_priv_registry_token} if hlctrl_priv_registry_token is defined else {} }}"
             owner: root
             group: root
             mode: "0755"

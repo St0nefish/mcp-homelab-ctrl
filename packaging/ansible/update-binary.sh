@@ -5,8 +5,11 @@
 #   packaging/ansible/update-binary.sh [--version X.Y.Z] [--check] [--diff] [--limit HOSTS]
 #                                      [--no-become-pass]
 #
-# Needs the 1Password CLI (`op`) signed in, as deploy.yml does. The version, when not
-# given, is the highest X.Y.Z of the generic package hlctrl-priv in the Gitea registry.
+# The version, when not given, is the highest X.Y.Z of the generic package hlctrl-priv in
+# the Gitea registry HLCTRL_REGISTRY_URL (e.g. https://git.example.org) under the owner
+# HLCTRL_REGISTRY_OWNER, read with the token HLCTRL_REGISTRY_TOKEN, or with `op read` of
+# the 1Password reference HLCTRL_REGISTRY_TOKEN_OP, or anonymously when neither is set.
+# The playbook reads its own registry settings from the inventory, as deploy.yml does.
 # --no-become-pass skips the sudo password prompt, for nodes with passwordless sudo.
 # The inventory is HLCTRL_ANSIBLE_INVENTORY, default $(hlctrl config path)/ansible/inventory
 # (homelab-ctrl-config).
@@ -15,12 +18,11 @@ shopt -s inherit_errexit
 
 here=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")
 inventory=${HLCTRL_ANSIBLE_INVENTORY:-}
-registry=https://git.example.org
-owner=stonefish
-op_token=op://vault/registry-user/registry-pull-token
+registry=${HLCTRL_REGISTRY_URL:-}
+owner=${HLCTRL_REGISTRY_OWNER:-}
 
 usage() {
-  sed -n '2,12p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  sed -n '2,16p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
 version=
@@ -68,11 +70,18 @@ done
 # matches hlctrl-priv-tree, so the name is matched exactly; the list is paged.
 latest_version() {
   local token page body versions=""
-  token=$(op read "${op_token}")
+  if [ -z "${registry}" ] || [ -z "${owner}" ]; then
+    echo "set HLCTRL_REGISTRY_URL and HLCTRL_REGISTRY_OWNER to find the latest release, or pass --version X.Y.Z" >&2
+    return 1
+  fi
+  token=${HLCTRL_REGISTRY_TOKEN:-}
+  if [ -z "${token}" ] && [ -n "${HLCTRL_REGISTRY_TOKEN_OP:-}" ]; then
+    token=$(op read "${HLCTRL_REGISTRY_TOKEN_OP}")
+  fi
   for ((page = 1; page <= 20; page++)); do
     # The header goes in on stdin (`-K -`) so the token never appears in argv.
-    body=$(printf 'header = "Authorization: token %s"\n' "${token}" | curl -fsS -K - \
-      "${registry}/api/v1/packages/${owner}?type=generic&q=hlctrl-priv&limit=50&page=${page}")
+    body=$({ [ -z "${token}" ] || printf 'header = "Authorization: token %s"\n' "${token}"; } | curl -fsS -K - \
+      "${registry%/}/api/v1/packages/${owner}?type=generic&q=hlctrl-priv&limit=50&page=${page}")
     [ "$(jq length <<<"${body}")" -gt 0 ] || break
     versions+=$(jq -r '.[] | select(.name == "hlctrl-priv") | .version' <<<"${body}")$'\n'
   done

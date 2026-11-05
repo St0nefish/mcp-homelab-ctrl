@@ -132,7 +132,7 @@
             policyPath = lib.mkOption {
               type = lib.types.nullOr lib.types.str;
               default = null;
-              example = "/var/lib/hlctrl-config/nodes/delta/policy.yaml";
+              example = "/var/lib/hlctrl-config/nodes/host-1/policy.yaml";
               description = ''
                 Absolute path of a policy file the helper reads at run time instead of
                 /etc/hlctrl/policy.yaml, set as HLCTRL_POLICY_PATH on the service. Nothing

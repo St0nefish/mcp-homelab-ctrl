@@ -14,7 +14,7 @@ command of its own. The design is in `docs/decisions/node-privileged-helper.md`.
 | `systemd/hlctrl-priv.tmpfiles.conf` | Creates `/run/hlctrl-priv` and `/run/hlctrl-priv/{locks,holders}` (tmpfs, root 0700). |
 | `sshd/50-hlctrl.conf` | The `Match User hlctrl` block: `ForceCommand /usr/local/libexec/hlctrl-priv relay`, TCP and stream-local forwarding, tunnels, X11 and agent forwarding off, `PermitOpen none`, `PermitListen none`, no TTY, no user rc. Nothing outside the block changes, so other users keep their forwarding. The Nix module and the Ansible role substitute the binary path. |
 | `ansible/hlctrl-priv/` | The Ubuntu role. Variables: `ansible/hlctrl-priv/README.md`. |
-| `ansible/deploy.yml`, `ansible/ansible.cfg` | The deployment of the role to the owner's Ubuntu nodes (charlie, alpha): a playbook that reads the private values from 1Password at run time. |
+| `ansible/deploy.yml`, `ansible/ansible.cfg` | The deployment of the role to the Ubuntu nodes of an inventory: a playbook that takes the registry credentials as plain (or vaulted) inventory values, or reads them from 1Password at run time. |
 | `ansible/update-binary.yml`, `ansible/update-binary.sh` | Binary-only update of the helper on those nodes (see Updating the helper binary). |
 | `../flake.nix` | `packages.x86_64-linux.hlctrl-priv` (built from source with the toolchain in `rust-toolchain.toml`) and `nixosModules.hlctrl-priv`. |
 
@@ -36,7 +36,7 @@ Add the flake as an input and import the module:
 
 ```nix
 {
-  inputs.hlctrl.url = "git+https://github.com/St0nefish/mcp-homelab-ctrl";
+  inputs.hlctrl.url = "git+https://git.example.org/acme/homelab-ctrl";
   # ...
   modules = [
     hlctrl.nixosModules.hlctrl-priv
@@ -84,16 +84,17 @@ The policy comes from exactly one of two options; the module asserts that one is
   regular file, 0444, `peer_uid` set from `uid`) and validated with `hlctrl-priv
   check-policy` at build time, so an invalid policy fails the build.
 
-### delta
+### Example: a shared module in a NixOS configuration repo
 
-delta is configured from `nix-config`. The flake input, in `nix-config/flake.nix`:
+A configuration repo with several NixOS hosts can pin the flake as an input, in its
+`flake.nix`:
 
 ```nix
-    homelab-ctrl.url = "git+https://github.com/St0nefish/mcp-homelab-ctrl?ref=master";
+    homelab-ctrl.url = "git+https://git.example.org/acme/homelab-ctrl?ref=refs/tags/vX.Y.Z";
 ```
 
-`modules/hlctrl-priv.nix`, imported by each host's `hosts/<host>/hlctrl-priv.nix` (`inputs`
-is in the hosts' `specialArgs`), in outline:
+and keep one module, e.g. `modules/hlctrl-priv.nix`, that each host imports (`inputs` in
+the hosts' `specialArgs`), in outline:
 
 ```nix
 { config, inputs, lib, ... }:
@@ -106,22 +107,23 @@ in
   services.hlctrl-priv = {
     enable = true;
     uid = 950;
-    allowedSourceRanges = [ "198.18.0.0/16" "100.64.0.0/10" ];
+    allowedSourceRanges = [ "192.168.1.0/24" "100.64.0.0/10" ];
     # A copy of hlctrl_key.pub from homelab-ctrl-config, committed beside the module.
     authorizedKeys = [ (lib.removeSuffix "\n" (builtins.readFile ./hlctrl-controller.pub)) ];
     policyPath = "/var/lib/hlctrl-config/nodes/${host}/policy.yaml";
     # The helper clones the config repo itself on its first policy.sync.
-    configRepoUrl = "https://github.com/St0nefish/mcp-homelab-ctrl-config.git";
+    configRepoUrl = "https://git.example.org/acme/homelab-ctrl-config.git";
     # Root's registry auth: an agenix secret holding the docker config.json, e.g.
-    #   age.secrets.hlctrl-docker-config.file = inputs.nix-secrets + "/delta/hlctrl-docker-config.age";
+    #   age.secrets.hlctrl-docker-config.file = ./secrets/hlctrl-docker-config.age;
     # registryAuthFile = config.age.secrets.hlctrl-docker-config.path;
   };
 }
 ```
 
 A policy change reaches the node when its clone is updated, with no rebuild. A new controller key
-is a commit to `nix-config` and a rebuild; `nix flake update homelab-ctrl` picks up a new
-module or helper.
+is a commit to the configuration repo and a rebuild; `nix flake update homelab-ctrl` picks up a
+new module or helper. The release workflow can open that bump as a pull request
+(`nixbump`, see Binary below).
 
 ## Source ranges
 
@@ -133,43 +135,50 @@ refused from any other address. Set them to the LAN plus the Tailnet (`100.64.0.
 ## Ubuntu
 
 Use the role in `ansible/hlctrl-priv/`. It downloads the pinned static binary from the Gitea
-generic package registry
+generic package registry the release publishes to (`hlctrl_priv_registry_base`)
 
 ```text
-https://git.example.org/api/packages/stonefish/generic/hlctrl-priv/<version>/hlctrl-priv-x86_64-unknown-linux-musl
+<hlctrl_priv_registry_base>/hlctrl-priv/<version>/hlctrl-priv-x86_64-unknown-linux-musl
+e.g. https://git.example.org/api/packages/acme/generic/hlctrl-priv/<version>/hlctrl-priv-x86_64-unknown-linux-musl
 ```
 
 (with the sibling `.sha256` file holding its checksum), verifies the checksum given in
 `hlctrl_priv_sha256`, and installs the user, keys, units, sshd drop-in (checked with
 `sshd -t`, and keyword by keyword with `sshd -T`), sysctl, policy and root's registry auth.
 
-### Deploying to charlie and alpha
+### Deploying with `deploy.yml`
 
 `ansible/deploy.yml` applies the role to the `hlctrl_nodes` group of the inventory in
 `homelab-ctrl-config` (`ansible/inventory/`). The settings are in its
-`group_vars/hlctrl_nodes.yml`:
+`group_vars/hlctrl_nodes.yml`, for example:
 
-- `hlctrl_priv_version`: the pinned release `deploy.yml` installs (currently `0.3.4`;
-  override with `-e hlctrl_priv_version=X.Y.Z`). `update-binary.sh` overrides it. The
-  checksum is read from the release's published `.sha256` file at run time.
-- `hlctrl_priv_uid`: 950, the uid and gid of `hlctrl`, equal to `peer_uid` in each policy. The
-  playbook refuses to run on a node where another account holds 950.
-- `hlctrl_priv_allowed_sources`: `198.18.0.0/16` and `100.64.0.0/10`.
+- `hlctrl_priv_version`: the pinned release `deploy.yml` installs (override with
+  `-e hlctrl_priv_version=X.Y.Z`). `update-binary.sh` overrides it. The checksum
+  (`hlctrl_priv_sha256`) can be read from the release's published `.sha256` file at run time.
+- `hlctrl_priv_registry_base`: the generic package base, e.g.
+  `https://git.example.org/api/packages/acme/generic`.
+- `hlctrl_priv_uid`: e.g. 950, the uid and gid of `hlctrl`, equal to `peer_uid` in each policy.
+  The playbook refuses to run on a node where another account holds that number.
+- `hlctrl_priv_allowed_sources`: the controller's addresses, e.g. the LAN and `100.64.0.0/10`.
 - The keys from `hlctrl_key.pub` and the policy from `nodes/<node>/policy.yaml` in `homelab-ctrl-config`.
-- 1Password references, read with `op read` on the controller once per run:
-  `op://vault/registry-user/username` and `op://vault/registry-user/registry-pull-token`
-  (scoped `read:package`). The token downloads the binary and the checksum, and with the
-  user name it becomes root's `/root/.docker/config.json` (an `auths` entry for
-  `git.example.org`). The file is replaced, not merged.
+- Registry credentials, all optional (without them the download is anonymous and root's
+  docker config is left alone): `hlctrl_deploy_registry_host` (e.g. `git.example.org`),
+  and the user and a `read:package` token either as plain or vaulted values
+  (`hlctrl_deploy_registry_user`, `hlctrl_priv_registry_token`) or as 1Password references
+  read with `op read` on the controller once per run (`hlctrl_deploy_op_registry_user`,
+  `hlctrl_deploy_op_registry_token`, e.g. `op://vault/item/field`; the `op` CLI must then be
+  signed in). The token downloads the binary and the checksum, and with the host and user
+  it becomes root's `/root/.docker/config.json` (an `auths` entry for the host). The file is
+  replaced, not merged.
 
-The `op` CLI must be signed in. From the repository root, preview first, then apply:
+From the repository root, preview first, then apply:
 
 ```bash
 ansible-playbook -i "$(hlctrl config path)/ansible/inventory" packaging/ansible/deploy.yml --ask-become-pass --check --diff
 ansible-playbook -i "$(hlctrl config path)/ansible/inventory" packaging/ansible/deploy.yml --ask-become-pass
 ```
 
-`--limit charlie` deploys one node.
+`--limit host-1` deploys one node.
 
 ### Updating the helper: `helper.update`
 
@@ -178,7 +187,7 @@ A helper that has the `helper.update` op updates itself; no Ansible run is neede
 helper to move to a release (default: the controller's own version), and `hlctrl-mcp` does
 the same at startup for every helper older than itself. The node opts in with an `update`
 section in its policy (`policy.example.yaml`, commented): `registry_url`, the generic
-package base (`https://git.example.org/api/packages/stonefish/generic`), and `public_key`,
+package base (e.g. `https://git.example.org/api/packages/acme/generic`), and `public_key`,
 the base64 of the raw 32-byte Ed25519 public key that releases are signed with (the release
 workflow prints it when it signs; the secret is `HLCTRL_SIGNING_KEY`). Without the section
 the op is `unavailable`. `helper.update_status` works without it.
@@ -187,7 +196,7 @@ On Ubuntu the helper downloads `hlctrl-priv/<version>/hlctrl-priv-x86_64-unknown
 and its `.sig` with `curl`, verifies the signature against the pinned key before running
 anything, runs the release's `--version` and `check-policy` on the node's policy, keeps
 `<binary>.prev`, and renames the new binary over its own. The next connection runs it; nothing is
-restarted. The download is anonymous (the `stonefish` generic packages need no token) unless the root-only file
+restarted. The download is anonymous (public generic packages need no token) unless the root-only file
 `/root/.config/hlctrl/registry-token` (mode 0600) exists, as it may for a registry that requires auth; it then supplies a bearer
 token. Neither the update block nor the token file is placed by the Ansible role: the policy
 text is the role's input, so the block can be part of it (or of the node's policy in the
@@ -198,20 +207,22 @@ Spec: §11.2 of `docs/decisions/node-privileged-helper.md`.
 ### Updating the helper binary with Ansible
 
 `ansible/update-binary.sh` bootstraps a helper that predates `helper.update` and is the
-break-glass path when `helper.update` cannot run. It replaces the binary on charlie and alpha and touches nothing else
-(no policy, sshd, unit or key changes). It runs `ansible/update-binary.yml`, which reads the
-same 1Password registry token as `deploy.yml`, so the `op` CLI must be signed in. From the
-repository root:
+break-glass path when `helper.update` cannot run. It replaces the binary on the inventory's
+Ubuntu nodes and touches nothing else (no policy, sshd, unit or key changes). It runs
+`ansible/update-binary.yml`, which takes the registry token as `deploy.yml` does (a plain
+value, a 1Password reference, or none). From the repository root:
 
 ```bash
 packaging/ansible/update-binary.sh --check --diff   # preview
 packaging/ansible/update-binary.sh                  # roll the latest published release
-packaging/ansible/update-binary.sh --version 0.3.6 --limit charlie
+packaging/ansible/update-binary.sh --version 0.3.6 --limit host-1
 packaging/ansible/update-binary.sh --no-become-pass   # nodes with passwordless sudo
 ```
 
 The version is the highest `X.Y.Z` published as generic package `hlctrl-priv`, or
-`--version`. It is passed as `-e hlctrl_priv_version=`, so it overrides the pin in
+`--version`. Finding the latest needs `HLCTRL_REGISTRY_URL` (e.g. `https://git.example.org`)
+and `HLCTRL_REGISTRY_OWNER`, plus `HLCTRL_REGISTRY_TOKEN` or the 1Password reference
+`HLCTRL_REGISTRY_TOKEN_OP` when the packages are private. It is passed as `-e hlctrl_priv_version=`, so it overrides the pin in
 `group_vars/hlctrl_nodes.yml`, which only `deploy.yml` uses. On each node the play downloads
 the release next to the installed binary (checksum from the published `.sha256` file), runs
 it with `--version` and `check-policy` against the node's installed policy
@@ -229,11 +240,11 @@ Afterwards the script runs `hlctrl privileges --check --all-nodes` (or prints it
 
 **Rollback.** Re-run with the previous release (`--version X.Y.Z`), or on the node as root
 `mv -f /usr/local/libexec/hlctrl-priv.prev /usr/local/libexec/hlctrl-priv`. If the
-controller is locked out, log in over ssh as the admin user (`stonefish`, not `hlctrl`)
+controller is locked out, log in over ssh as the node's admin user (not `hlctrl`)
 and do the latter.
 
-**delta** (NixOS) is not covered: it updates with `nix flake update homelab-ctrl` in
-`nix-config` and a rebuild.
+NixOS nodes are not covered: they update with `nix flake update homelab-ctrl` in their
+configuration repo and a rebuild.
 
 **Ship order.** When deploying a new server release, roll the helpers with
 `update-binary.sh`, then check `hlctrl privileges --check --all-nodes`; it lists the ops whose
@@ -255,5 +266,6 @@ fetches the file tested for the released tree (`fetch-tested-priv.sh`, never a r
 signs it (`.gitea/scripts/sign-priv-binary.sh`: a raw Ed25519 signature with the
 `HLCTRL_SIGNING_KEY` secret) and publishes it with its `.sha256` and `.sig` as
 `hlctrl-priv/<X.Y.Z>` (`.gitea/scripts/publish-priv-binary.sh`). The release workflow's
-`nixbump` job then opens a pull request on `nix-config` that moves its `homelab-ctrl` flake
-input to the tag (secret `NIX_CONFIG_PAT`; skipped with a warning when unset).
+`nixbump` job then opens a pull request on the GitHub flake repo named by the
+`NIX_CONFIG_REPO` variable that moves its `homelab-ctrl` flake input to the tag (secret
+`NIX_CONFIG_PAT`; skipped when either is unset).
