@@ -158,6 +158,9 @@ exit {exit}
             policy_path: POLICY.into(),
             token_path: self.path("token"),
             token_anchor: self.dir.path().to_str().unwrap().to_string(),
+            // A lock fd held by a child another test thread forked is not
+            // released until that child execs: wait it out.
+            lock_wait: Duration::from_secs(5),
             trust: StagingTrust::for_tests(own_uid(), vec![self.tmp_root.clone()]),
         }
     }
@@ -494,7 +497,9 @@ fn a_second_update_is_locked() {
     let key = signing_key(7);
     let held = fixed::open_nofollow(&fx.path("bin"), OFlags::RDONLY | OFlags::DIRECTORY).unwrap();
     rustix::fs::flock(&held, rustix::fs::FlockOperation::LockExclusive).unwrap();
-    let e = update(&fx.debian(&key, "200", 0), &v(NEW)).unwrap_err();
+    let mut cfg = fx.debian(&key, "200", 0);
+    cfg.lock_wait = Duration::ZERO;
+    let e = update(&cfg, &v(NEW)).unwrap_err();
     assert!(matches!(e, UpdateError::Busy { .. }), "{e}");
     let h = HelperError::from(e);
     assert_eq!(h.kind, ErrorKind::Locked);
