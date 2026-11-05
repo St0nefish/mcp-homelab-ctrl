@@ -4,6 +4,7 @@
 //! accidental field renames, skip_serializing_if changes, or serde-attribute
 //! drift are caught immediately.  All construction is pure — no SSH, no IO.
 
+use hlctrl_core::fs::capability::Filesystem;
 use hlctrl_core::types::{
     ChangelogAddResult, ChangelogEntrySummary, ChangelogListResult, ComposeReadResult,
     ContainerInfo, LogsResult, LogsSource, NodeInfo, NodeStatus, NodesResult, ServiceMatch,
@@ -130,8 +131,8 @@ fn nodes_result() {
                 ssh_user: "deploy".to_string(),
                 ssh_aliases: vec!["10.0.0.10".to_string()],
                 docker_root: Some("/fast/docker".to_string()),
-                zfs: true,
-                filesystem: None,
+                filesystem: Filesystem::Zfs,
+                capabilities: Filesystem::Zfs.capabilities(),
                 roles: vec!["media".to_string(), "storage".to_string()],
                 enabled: true,
             },
@@ -142,8 +143,8 @@ fn nodes_result() {
                 ssh_user: "admin".to_string(),
                 ssh_aliases: vec![],
                 docker_root: None,
-                zfs: false,
-                filesystem: None,
+                filesystem: Filesystem::Directory,
+                capabilities: Filesystem::Directory.capabilities(),
                 roles: vec!["firewall".to_string()],
                 enabled: true,
             },

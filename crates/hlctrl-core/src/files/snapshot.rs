@@ -14,7 +14,10 @@
 //!   `btrfs.snapshot` of it. A project directory that is not a subvolume
 //!   cannot be snapshotted, and the write is refused.
 //!
-//! The node's inventory `filesystem` decides which pair is asked.
+//! The node's inventory `filesystem` decides which pair is asked. A
+//! `directory` node is asked neither: it has no snapshot backend, the write
+//! goes ahead with `snapshot: null`, and its response carries the
+//! `no_snapshot_backend` warning ([`no_snapshot_warning`]).
 //!
 //! # Fail-closed, per §5
 //!
@@ -34,7 +37,9 @@ use hlctrl_priv::proto::zfs_ops::{
 };
 
 use crate::error::{HlError, Result};
+use crate::files::remove::ChangeWarning;
 use crate::files::target::ResolvedFile;
+use crate::fs::capability::Capability;
 use crate::fs::model::Backend;
 use crate::fs::preop::PreOpSlug;
 use crate::fs::resolve::backend_for_node;
@@ -100,8 +105,7 @@ pub(crate) async fn capture(
     anchor: &PathRef,
     subvolume: &PathRef,
 ) -> Result<Option<Vec<String>>> {
-    // Checked before any call: a node with neither `filesystem: zfs|btrfs`
-    // nor the legacy `zfs: true` has nothing to snapshot.
+    // Checked before any call: a `directory` node has nothing to snapshot.
     let Some(backend) = backend_for_node(entry) else {
         return Ok(None);
     };
@@ -159,6 +163,19 @@ pub(crate) async fn capture(
             ]))
         }
     }
+}
+
+/// The warning a write response carries when `entry`'s node takes no
+/// pre-write snapshot (its filesystem lacks
+/// [`Capability::PreWriteSnapshot`]): `snapshot` is null and the change has
+/// no rollback point. `None` on a node that takes one, including a ZFS path
+/// that happens to be on no dataset.
+pub fn no_snapshot_warning(entry: &NodeEntry) -> Option<ChangeWarning> {
+    (!entry.filesystem.supports(Capability::PreWriteSnapshot)).then_some(
+        ChangeWarning::NoSnapshotBackend {
+            filesystem: entry.filesystem,
+        },
+    )
 }
 
 /// Parse `service` as the helper's slug, per the "Slug handling" contract
@@ -235,6 +252,29 @@ mod tests {
         assert_eq!(run(&h, None).await.unwrap(), None);
         assert!(h.calls_of(Method::ZfsResolvePath).is_empty());
         assert!(h.calls_of(Method::BtrfsSubvolumeShow).is_empty());
+        let h = testing::canned_helper();
+        assert_eq!(run(&h, Some("directory")).await.unwrap(), None);
+        assert!(h.calls_of(Method::ZfsResolvePath).is_empty());
+    }
+
+    /// A directory node's write is warned about; a node that takes
+    /// snapshots is not, even when one write happens to take none.
+    #[test]
+    fn only_a_directory_node_gets_the_no_snapshot_backend_warning() {
+        use crate::fs::capability::Filesystem;
+        let w = no_snapshot_warning(&entry(None)).expect("directory is warned about");
+        assert_eq!(
+            serde_json::to_value(&w).unwrap(),
+            serde_json::json!({"warning": "no_snapshot_backend", "filesystem": "directory"})
+        );
+        assert_eq!(
+            w,
+            ChangeWarning::NoSnapshotBackend {
+                filesystem: Filesystem::Directory
+            }
+        );
+        assert!(no_snapshot_warning(&entry(Some("zfs"))).is_none());
+        assert!(no_snapshot_warning(&entry(Some("btrfs"))).is_none());
     }
 
     #[tokio::test]

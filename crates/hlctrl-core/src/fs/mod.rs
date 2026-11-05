@@ -11,6 +11,9 @@
 //!   `types.rs` — that name is already `hlctrl_core::types`).
 //! - `traits` — the object-safe `FsBase` / `ZfsExtras` / `BtrfsExtras` trait
 //!   family.
+//! - `capability` — the inventory's declared `Filesystem` (zfs, btrfs,
+//!   directory), the `Capability` set derived from it, and the fleet-wide
+//!   union that decides which storage tools are served.
 //! - `zfs` / `btrfs` — the per-node backend handles.
 //! - `observer` — event-sink seam so library code never prints to stdout.
 //! - `preop` — pre-operation snapshots: the `pre-` rollback point taken
@@ -35,6 +38,7 @@
 
 pub mod btrfs;
 pub mod btrfs_extras;
+pub mod capability;
 pub mod dataset_diff;
 pub mod destroy;
 pub mod error;

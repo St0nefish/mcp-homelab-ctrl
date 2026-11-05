@@ -70,6 +70,7 @@ use hlctrl_core::files::secrets::{SecretWrite, list_secrets, secret_set_matched}
 use hlctrl_core::files::target::{
     FileSelector, ResolvedFile, resolve_dir_matched, resolve_file_matched,
 };
+use hlctrl_core::fs::capability::Capability;
 use hlctrl_core::fs::destroy::DestroyOptions;
 use hlctrl_core::fs::guard::Operation;
 use hlctrl_core::fs::path::DatasetName;
@@ -1216,8 +1217,11 @@ impl HomelabServer {
         named: &Value,
     ) -> Result<String, HlError> {
         let user = &self.cfg.deploy_user;
+        // Every op that reaches here is a dataset, snapshot or sanoid op, each
+        // with its capability (`ops` tests hold the table to that).
+        let need = crate::ops::capability_of_op(op).unwrap_or(Capability::Datasets);
         let Some(candidates) = candidates.filter(|_| node.is_none()) else {
-            let r = resolve::resolve_pool_on_node(inv, &self.runner, user, node, pool).await;
+            let r = resolve::resolve_pool_on_node(inv, &self.runner, user, node, pool, need).await;
             return match candidates {
                 None => r,
                 Some(_) => self.conceal_from_grant(op, named, r),
@@ -1229,7 +1233,8 @@ impl HomelabServer {
         // here".
         let mut unreachable = None;
         for n in candidates {
-            match resolve::resolve_pool_on_node(inv, &self.runner, user, Some(n), pool).await {
+            match resolve::resolve_pool_on_node(inv, &self.runner, user, Some(n), pool, need).await
+            {
                 Ok(_) => hits.push(n.clone()),
                 Err(e @ HlError::Unreachable { .. }) => unreachable = Some(e),
                 Err(_) => {}

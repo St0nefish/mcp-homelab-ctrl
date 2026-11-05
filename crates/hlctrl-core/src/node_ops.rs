@@ -105,6 +105,13 @@ pub struct HelperStatus {
     pub state: Option<UpdateState>,
     /// On NixOS, the upgrade unit's `ActiveState`, `SubState` and `Result`.
     pub detail: Option<String>,
+    /// The filesystem the inventory declares for the node.
+    pub filesystem: crate::fs::capability::Filesystem,
+    /// Why `filesystem` and the binaries the helper reports in `meta.hello`
+    /// disagree ([`crate::fs::capability::features_mismatch`]); `None` when
+    /// they agree. A warning only: the features say what is installed, not
+    /// where the project roots live.
+    pub filesystem_warning: Option<String>,
 }
 
 /// `meta.hello` (fresh) and `helper.update_status` on `node`'s helper, set
@@ -135,7 +142,14 @@ pub async fn helper_status(
     } else {
         None
     };
+    // `node_client` resolved the node, so it is in the inventory.
+    let filesystem = inv.get(node).map(|e| e.filesystem).unwrap_or_default();
     Ok(HelperStatus {
+        filesystem,
+        filesystem_warning: crate::fs::capability::features_mismatch(
+            filesystem,
+            &hello.hello.features,
+        ),
         plan: plan(&hello.hello.helper_version, client_version),
         helper_version: hello.hello.helper_version.clone(),
         client_version: client_version.to_string(),
@@ -610,9 +624,9 @@ mod tests {
     fn inv() -> Inventory {
         Inventory::from_str(
             "nodes:\n  charlie:\n    ssh_host: charlie-host\n    ssh_user: admin\n    \
-             docker_root: /srv\n    zfs: false\n    enabled: true\n  \
+             docker_root: /srv\n    enabled: true\n  \
              off:\n    ssh_host: off-host\n    ssh_user: admin\n    docker_root: /srv\n    \
-             zfs: false\n    enabled: false\n",
+             enabled: false\n",
         )
         .unwrap()
     }

@@ -173,6 +173,20 @@ impl GrantSessions {
         result
     }
 
+    /// [`notify_tools_changed`](Self::notify_tools_changed) for every grant
+    /// with a recorded session: for a change that alters every caller's tool
+    /// list (the fleet's storage capabilities), not one grant's rules.
+    pub async fn notify_all_tools_changed(&self) -> Notified {
+        let grants: Vec<GrantId> = self.lock().keys().cloned().collect();
+        let mut total = Notified::default();
+        for grant in grants {
+            let n = self.notify_tools_changed(&grant).await;
+            total.sent += n.sent;
+            total.pruned += n.pruned;
+        }
+        total
+    }
+
     /// [`notify_tools_changed`](Self::notify_tools_changed), then forget the
     /// grant's sessions: for a grant that no longer admits any request.
     pub async fn notify_and_forget(&self, grant: &GrantId) -> Notified {

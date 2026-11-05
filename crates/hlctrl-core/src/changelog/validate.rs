@@ -67,11 +67,10 @@ nodes:
     charlie:
         ssh_host: charlie.local
         ssh_user: deploy
-        zfs: false
     bravo:
         ssh_host: bravo.local
         ssh_user: deploy
-        zfs: true
+        filesystem: zfs
 "#;
 
     fn make_inv() -> Inventory {

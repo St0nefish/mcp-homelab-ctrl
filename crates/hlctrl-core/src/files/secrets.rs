@@ -500,6 +500,9 @@ pub struct SecretWritten {
     /// Attribute steps after the write that failed: the secret is on the
     /// node, but these attributes are not what they should be.
     pub warnings: Vec<AttrWarning>,
+    /// What the write left that the caller must know about
+    /// (`no_snapshot_backend` on a node that takes no snapshot).
+    pub change_warnings: Vec<crate::files::remove::ChangeWarning>,
 }
 
 impl SecretWritten {
@@ -519,6 +522,9 @@ impl SecretWritten {
             serde_json::to_value(&self.result).unwrap_or_else(|_| serde_json::json!({}));
         value["attr_warnings"] = crate::files::change::attr_warnings_value(&self.warnings);
         value["snapshot"] = serde_json::json!(self.snapshot);
+        if !self.change_warnings.is_empty() {
+            value["warnings"] = serde_json::json!(self.change_warnings);
+        }
         value["changelog"] = changelog;
         value
     }
@@ -756,6 +762,9 @@ pub async fn secret_set_matched(
         },
         snapshot,
         warnings,
+        change_warnings: crate::files::snapshot::no_snapshot_warning(&entry)
+            .into_iter()
+            .collect(),
     })
 }
 

@@ -22,6 +22,8 @@ use crate::files::attrs::{AttrRequest, AttrWarning, Attrs};
 use crate::files::edit::{Edit, unified_diff};
 use crate::files::read::served_digest;
 use crate::files::redact;
+use crate::files::remove::ChangeWarning;
+use crate::files::snapshot::no_snapshot_warning;
 use crate::files::target::{FileSelector, ResolvedFile};
 use crate::files::validate::{kind_for, validate_local};
 use crate::inventory::NodeEntry;
@@ -110,15 +112,18 @@ pub struct FileChange {
     pub warnings: Vec<AttrWarning>,
     /// The pre-write snapshot ids, `None` when there was nothing to snapshot.
     pub snapshot: Option<Vec<String>>,
+    /// What the change left that the caller must know about, as a remove's
+    /// (`no_snapshot_backend` on a node that takes no snapshot).
+    pub change_warnings: Vec<ChangeWarning>,
     /// Replacements an edit made; `None` for a whole-file write.
     pub replacements: Option<usize>,
 }
 
 impl FileChange {
     /// The response body of a whole-file write, `changelog` being the
-    /// changelog outcome.
+    /// changelog outcome. `warnings` is present only when there is one.
     pub fn to_value(&self, changelog: Value) -> Value {
-        json!({
+        let mut body = json!({
             "node": self.node,
             "path": self.path,
             "diff": self.diff,
@@ -129,7 +134,11 @@ impl FileChange {
             "attr_warnings": attr_warnings_value(&self.warnings),
             "snapshot": self.snapshot,
             "changelog": changelog,
-        })
+        });
+        if !self.change_warnings.is_empty() {
+            body["warnings"] = json!(self.change_warnings);
+        }
+        body
     }
 
     /// [`to_value`](Self::to_value) with the edit's `replacements` (`null`
@@ -227,6 +236,7 @@ async fn write_validated(
         attrs: commit.attrs,
         warnings: commit.warnings,
         snapshot,
+        change_warnings: no_snapshot_warning(entry).into_iter().collect(),
         replacements,
     })
 }
@@ -619,10 +629,42 @@ mod tests {
             },
             warnings: vec![],
             snapshot: None,
+            change_warnings: vec![],
             replacements: Some(2),
         };
         let log = json!({"logged": false});
         assert!(change.to_value(log.clone()).get("replacements").is_none());
+        assert!(change.to_value(log.clone()).get("warnings").is_none());
         assert_eq!(change.to_edit_value(log)["replacements"], 2);
+    }
+
+    /// A write to a directory node keeps `snapshot: null` and says why.
+    #[test]
+    fn a_write_without_a_snapshot_backend_carries_the_warning() {
+        let change = FileChange {
+            node: "host-a".into(),
+            path: "/srv/docker/web/compose.yaml".into(),
+            diff: None,
+            sha256: "h".into(),
+            size: Some(3),
+            created: false,
+            attrs: crate::files::apply::AttrsReport {
+                before: None,
+                after: None,
+                applied: vec![],
+            },
+            warnings: vec![],
+            snapshot: None,
+            change_warnings: vec![ChangeWarning::NoSnapshotBackend {
+                filesystem: crate::fs::capability::Filesystem::Directory,
+            }],
+            replacements: None,
+        };
+        let body = change.to_value(json!({"logged": false}));
+        assert_eq!(body["snapshot"], Value::Null);
+        assert_eq!(
+            body["warnings"],
+            json!([{"warning": "no_snapshot_backend", "filesystem": "directory"}])
+        );
     }
 }

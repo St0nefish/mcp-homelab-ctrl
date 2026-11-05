@@ -104,9 +104,13 @@ pub struct NodeInfo {
     pub ssh_aliases: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub docker_root: Option<String>,
-    pub zfs: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub filesystem: Option<String>,
+    /// What the node's project roots live on, as the inventory declares it
+    /// (`directory` when it declares nothing).
+    pub filesystem: crate::fs::capability::Filesystem,
+    /// What `filesystem` lets the node do
+    /// ([`crate::fs::capability::Filesystem::capabilities`]); empty for a
+    /// `directory` node, which has no snapshot to roll back to.
+    pub capabilities: Vec<crate::fs::capability::Capability>,
     #[serde(default)]
     pub roles: Vec<String>,
     pub enabled: bool,

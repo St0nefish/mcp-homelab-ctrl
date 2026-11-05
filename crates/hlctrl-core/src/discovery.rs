@@ -972,13 +972,11 @@ nodes:
         ssh_host: nodea.host
         ssh_user: alice
         docker_root: /data/docker
-        zfs: false
         enabled: true
     nodeB:
         ssh_host: nodeb.host
         ssh_user: bob
         docker_root: /srv/docker
-        zfs: false
         enabled: true
 "#;
 
@@ -1232,13 +1230,11 @@ nodes:
         ssh_host: nodea.host
         ssh_user: alice
         docker_root: /data/docker
-        zfs: false
         enabled: false
     nodeB:
         ssh_host: nodeb.host
         ssh_user: bob
         docker_root: /srv/docker
-        zfs: false
         enabled: true
         helper: false
 "#,
@@ -1997,7 +1993,7 @@ nodes:
     async fn which_finds_containers_on_a_node_without_docker_root() {
         let inv = Inventory::from_str(
             "nodes:\n    plain:\n        ssh_host: plain.host\n        ssh_user: dave\n        \
-             zfs: false\n        enabled: true\n",
+             enabled: true\n",
         )
         .expect("fixture must parse");
         let h = ps_helper(|f| match f {

@@ -66,6 +66,7 @@ use hlctrl_core::files::secrets::{
     validate_secret_set_target,
 };
 use hlctrl_core::files::target::{FileSelector, ResolvedFile, resolve_file};
+use hlctrl_core::fs::capability::Capability;
 use hlctrl_core::fs::dataset_diff::DiffRequest;
 use hlctrl_core::fs::guard::Operation;
 use hlctrl_core::fs::{resolve, sanoid, zfs_mutate};
@@ -1534,8 +1535,13 @@ pub async fn execute(
             recursive,
         } => {
             let dataset = zfs_mutate::parse_dataset(&dataset)?;
-            let (name, mgr, node) =
-                dataset_target(env, &dataset.to_string(), node.as_deref()).await?;
+            let (name, mgr, node) = dataset_target(
+                env,
+                &dataset.to_string(),
+                node.as_deref(),
+                Capability::Snapshots,
+            )
+            .await?;
             let listing = mgr
                 .list_snapshots_with_holds(&name, recursive, |_| true)
                 .await?;
@@ -1550,8 +1556,13 @@ pub async fn execute(
             limit,
         } => {
             let req = DiffRequest::parse(&dataset, &from, &to, limit)?;
-            let (name, mgr, node) =
-                dataset_target(env, &req.dataset.to_string(), node.as_deref()).await?;
+            let (name, mgr, node) = dataset_target(
+                env,
+                &req.dataset.to_string(),
+                node.as_deref(),
+                Capability::Diff,
+            )
+            .await?;
             let diff = mgr.dataset_diff(&name, &req).await?;
             Ok(with_node(&node, &diff))
         }
@@ -1580,8 +1591,13 @@ pub async fn execute(
                     hold,
                     ttl,
                 } => {
-                    let (name, mgr, node) =
-                        dataset_target(env, &dataset.to_string(), node.as_deref()).await?;
+                    let (name, mgr, node) = dataset_target(
+                        env,
+                        &dataset.to_string(),
+                        node.as_deref(),
+                        Capability::Snapshots,
+                    )
+                    .await?;
                     let out = match mgr
                         .create_snapshot(&Dataset::from(name), &slug, hold.as_ref(), ttl.as_ref())
                         .await
@@ -1621,9 +1637,13 @@ pub async fn execute(
                     (subject, body, node)
                 }
                 zfs_mutate::SnapshotCreateRequest::Hold { snapshot, tag } => {
-                    let (_, mgr, node) =
-                        dataset_target(env, &snapshot.dataset().to_string(), node.as_deref())
-                            .await?;
+                    let (_, mgr, node) = dataset_target(
+                        env,
+                        &snapshot.dataset().to_string(),
+                        node.as_deref(),
+                        Capability::Snapshots,
+                    )
+                    .await?;
                     let held = mgr.hold_snapshot(&snapshot, &tag).await?;
                     let body = json!({
                         "node": node,
@@ -1667,8 +1687,13 @@ pub async fn execute(
                 mode.as_deref(),
                 &props,
             )?;
-            let (_, mgr, node) =
-                dataset_target(env, &req.dataset.to_string(), node.as_deref()).await?;
+            let (_, mgr, node) = dataset_target(
+                env,
+                &req.dataset.to_string(),
+                node.as_deref(),
+                Capability::Datasets,
+            )
+            .await?;
             let out = mgr.create_dataset(&req).await?;
             let changelog = env
                 .log(
@@ -1696,7 +1721,13 @@ pub async fn execute(
         } => {
             let dataset = zfs_mutate::parse_dataset(&dataset)?;
             let (prop, parsed) = zfs_mutate::parse_set(&prop, &value)?;
-            let (_, mgr, node) = dataset_target(env, &dataset.to_string(), node.as_deref()).await?;
+            let (_, mgr, node) = dataset_target(
+                env,
+                &dataset.to_string(),
+                node.as_deref(),
+                Capability::Datasets,
+            )
+            .await?;
             confirmed(yes, &dataset.to_string(), confirm)?;
             let out = mgr.set_property(&dataset, prop, parsed).await?;
             // The raw value the caller gave, as the tool records it.
@@ -1727,7 +1758,13 @@ pub async fn execute(
         } => {
             let dataset = zfs_mutate::parse_dataset(&dataset)?;
             let prop = zfs_mutate::parse_prop(&prop)?;
-            let (_, mgr, node) = dataset_target(env, &dataset.to_string(), node.as_deref()).await?;
+            let (_, mgr, node) = dataset_target(
+                env,
+                &dataset.to_string(),
+                node.as_deref(),
+                Capability::Datasets,
+            )
+            .await?;
             confirmed(yes, &dataset.to_string(), confirm)?;
             let out = mgr.inherit_property(&dataset, prop).await?;
             let changelog = env
@@ -1752,7 +1789,13 @@ pub async fn execute(
             reason,
         } => {
             let dataset = zfs_mutate::parse_dataset(&dataset)?;
-            let (_, mgr, node) = dataset_target(env, &dataset.to_string(), node.as_deref()).await?;
+            let (_, mgr, node) = dataset_target(
+                env,
+                &dataset.to_string(),
+                node.as_deref(),
+                Capability::Share,
+            )
+            .await?;
             let out = mgr.share_dataset(&dataset).await?;
             let changelog = env
                 .log(
@@ -1778,8 +1821,13 @@ pub async fn execute(
             yes,
         } => {
             let snapshot = zfs_mutate::parse_snapshot(&snapshot)?;
-            let (_, mgr, node) =
-                dataset_target(env, &snapshot.dataset().to_string(), node.as_deref()).await?;
+            let (_, mgr, node) = dataset_target(
+                env,
+                &snapshot.dataset().to_string(),
+                node.as_deref(),
+                Capability::Rollback,
+            )
+            .await?;
             confirmed(yes, &snapshot.to_string(), confirm)?;
             let out = mgr.rollback_to(&snapshot, destroy_later).await?;
             let changelog = env
@@ -1807,8 +1855,13 @@ pub async fn execute(
         } => {
             let snapshot = zfs_mutate::parse_snapshot(&snapshot)?;
             let tag = zfs_mutate::parse_hold_tag(&tag)?;
-            let (_, mgr, node) =
-                dataset_target(env, &snapshot.dataset().to_string(), node.as_deref()).await?;
+            let (_, mgr, node) = dataset_target(
+                env,
+                &snapshot.dataset().to_string(),
+                node.as_deref(),
+                Capability::Snapshots,
+            )
+            .await?;
             confirmed(yes, &snapshot.to_string(), confirm)?;
             let released = mgr.release_hold(&snapshot, &tag).await?;
             let changelog = env
@@ -1839,8 +1892,13 @@ pub async fn execute(
             yes,
         } => {
             let snapshot = zfs_mutate::parse_snapshot(&snapshot)?;
-            let (_, mgr, node) =
-                dataset_target(env, &snapshot.dataset().to_string(), node.as_deref()).await?;
+            let (_, mgr, node) = dataset_target(
+                env,
+                &snapshot.dataset().to_string(),
+                node.as_deref(),
+                Capability::Snapshots,
+            )
+            .await?;
             confirmed(yes, &snapshot.to_string(), confirm)?;
             mgr.destroy_snapshot(&snapshot).await?;
             let changelog = env
@@ -2188,7 +2246,13 @@ async fn sanoid_command(
     match cmd {
         SanoidCmd::Get { dataset, node } => {
             let dataset = zfs_mutate::parse_dataset(&dataset)?;
-            let (_, mgr, node) = dataset_target(env, &dataset.to_string(), node.as_deref()).await?;
+            let (_, mgr, node) = dataset_target(
+                env,
+                &dataset.to_string(),
+                node.as_deref(),
+                Capability::Retention,
+            )
+            .await?;
             let out = mgr.sanoid_get(&dataset).await?;
             Ok(with_node(&node, &out))
         }
@@ -2216,7 +2280,13 @@ async fn sanoid_command(
                 recursive.as_deref(),
                 process_children_only,
             )?;
-            let (_, mgr, node) = dataset_target(env, &dataset.to_string(), node.as_deref()).await?;
+            let (_, mgr, node) = dataset_target(
+                env,
+                &dataset.to_string(),
+                node.as_deref(),
+                Capability::Retention,
+            )
+            .await?;
             confirmed(yes, &dataset.to_string(), confirm)?;
             let out = mgr.sanoid_set(&req).await?;
             let changelog =
@@ -2236,7 +2306,13 @@ async fn sanoid_command(
             let reason = reason_of(&reason)?;
             let dataset = zfs_mutate::parse_dataset(&dataset)?;
             sanoid::parse_expected_sha256(&expected_sha256)?;
-            let (_, mgr, node) = dataset_target(env, &dataset.to_string(), node.as_deref()).await?;
+            let (_, mgr, node) = dataset_target(
+                env,
+                &dataset.to_string(),
+                node.as_deref(),
+                Capability::Retention,
+            )
+            .await?;
             confirmed(yes, &dataset.to_string(), confirm)?;
             let out = mgr.sanoid_remove(&dataset, &expected_sha256).await?;
             let changelog =
@@ -2273,19 +2349,28 @@ async fn sanoid_changelog(
     .await
 }
 
+/// The dataset a command acts on, its manager and node, for an operation
+/// that needs `need`: a node whose filesystem cannot serve it is
+/// `unsupported`, as it is for the matching tool.
 async fn dataset_target(
     env: &Env<'_>,
     dataset: &str,
     node: Option<&str>,
+    need: Capability,
 ) -> Result<(
     hlctrl_core::fs::path::DatasetName,
     hlctrl_core::fs::zfs::ZfsManager,
     String,
 )> {
-    Ok(
-        resolve::resolve_destroy_target(env.inv, &env.runner, &env.cfg.deploy_user, dataset, node)
-            .await?,
+    Ok(resolve::resolve_destroy_target(
+        env.inv,
+        &env.runner,
+        &env.cfg.deploy_user,
+        dataset,
+        node,
+        need,
     )
+    .await?)
 }
 
 /// `name=value` pairs into a map; a repeated name is refused.
@@ -2637,7 +2722,7 @@ mod tests {
 
     fn inventory() -> Inventory {
         Inventory::from_str(
-            "nodes:\n  charlie:\n    ssh_host: charlie-host\n    ssh_user: admin\n    zfs: true\n    \
+            "nodes:\n  charlie:\n    ssh_host: charlie-host\n    ssh_user: admin\n    \
              filesystem: zfs\n    enabled: true\n",
         )
         .unwrap()
@@ -2696,6 +2781,47 @@ mod tests {
 
     fn hl(e: &anyhow::Error) -> &HlError {
         e.downcast_ref::<HlError>().expect("an HlError")
+    }
+
+    /// The CLI answers a storage command on a node that cannot serve it as
+    /// the tool does: `unsupported`, naming the node, its filesystem and the
+    /// capability, before the helper is asked. Never hidden.
+    #[tokio::test]
+    async fn a_storage_command_on_a_directory_node_is_unsupported() {
+        let inv = Inventory::from_str(
+            "nodes:\n  charlie:\n    ssh_host: charlie-host\n    ssh_user: admin\n    \
+             filesystem: zfs\n  host-b:\n    ssh_host: host-b\n    ssh_user: admin\n    \
+             filesystem: directory\n",
+        )
+        .unwrap();
+        let h = zfs_helper();
+        let cfg = Config::with_state_root("/nonexistent");
+        let env = Env {
+            inv: &inv,
+            cfg: &cfg,
+            runner: Arc::new(h.clone()),
+            op_resolver: None,
+            infra_issues: None,
+            infra_missing: Vec::new(),
+        };
+        for (args, capability) in [
+            (
+                &["snapshot-list", "pool/app", "--node", "host-b"][..],
+                "snapshots",
+            ),
+            (
+                &["dataset-rollback", "pool/app@pre-a", "--node", "host-b"][..],
+                "rollback",
+            ),
+        ] {
+            let err = execute(parse(args), &env, &never_asked).await.unwrap_err();
+            let body = envelope(hl(&err));
+            assert_eq!(body["error"], "unsupported", "{args:?}: {body}");
+            assert_eq!(body["node"], "host-b");
+            assert_eq!(body["filesystem"], "directory");
+            assert_eq!(body["capability"], capability);
+        }
+        assert!(h.logged().is_empty(), "the helper was never asked");
     }
 
     #[tokio::test]
@@ -3424,7 +3550,7 @@ mod tests {
         });
         let inv = Inventory::from_str(
             "nodes:\n  charlie:\n    ssh_host: charlie-host\n    ssh_user: admin\n    \
-             docker_root: /srv/apps\n    zfs: false\n    enabled: true\n",
+             docker_root: /srv/apps\n    enabled: true\n",
         )
         .unwrap();
         (h, inv)

@@ -224,7 +224,6 @@ nodes:
         ssh_host: nodea.host
         ssh_user: alice
         docker_root: /data/docker
-        zfs: false
         enabled: true
 "#;
 
@@ -234,13 +233,11 @@ nodes:
         ssh_host: nodea.host
         ssh_user: alice
         docker_root: /data/docker
-        zfs: false
         enabled: true
     nodeB:
         ssh_host: nodeb.host
         ssh_user: bob
         docker_root: /srv/docker
-        zfs: false
         enabled: true
 "#;
 

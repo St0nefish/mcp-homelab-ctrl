@@ -816,25 +816,21 @@ nodes:
     ssh_host: charlie.lan
     ssh_user: alice
     docker_root: /docker
-    zfs: false
     enabled: true
   nodeB:
     ssh_host: nodeb.lan
     ssh_user: bob
     docker_root: /srv/docker
-    zfs: false
     enabled: true
   nodisroot:
     ssh_host: nodisroot.lan
     ssh_user: carol
     docker_root: null
-    zfs: false
     enabled: true
   disabled:
     ssh_host: disabled.lan
     ssh_user: dave
     docker_root: /docker
-    zfs: false
     enabled: false
 "#;
 
