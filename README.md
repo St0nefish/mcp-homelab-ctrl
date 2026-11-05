@@ -54,3 +54,7 @@ where `X.Y.Z` is `[workspace.package] version` at that commit; it promotes the t
 PR that rolls master to the next patch. The pipeline runs on Gitea Actions and reads its
 deployment values (registry, owner and bot logins, VM host, deploy endpoints) from
 repository variables and secrets. Details, including that list: `CLAUDE.md` → Workflow.
+
+## License
+
+AGPL-3.0-or-later. See [`LICENSE`](LICENSE).
