@@ -9241,14 +9241,26 @@ mod tests {
             );
         }
 
-        /// btrfs serves the storage report only.
+        /// btrfs serves the report, subvolumes and snapshots, and none of
+        /// the ZFS-only tools.
         #[test]
-        fn a_btrfs_only_fleet_is_served_the_storage_report_only() {
+        fn a_btrfs_only_fleet_is_served_the_btrfs_storage_tools_only() {
             let (_d, server) = server_for(&[
                 btrfs_node_yaml("host-a", "host-a.example.org", "/srv/docker"),
                 directory_node_yaml("host-b", "host-b.example.org"),
             ]);
-            assert_eq!(storage_tools(&server), ["homelab_dataset_list"]);
+            assert_eq!(
+                storage_tools(&server),
+                [
+                    "homelab_dataset_create",
+                    "homelab_dataset_destroy",
+                    "homelab_dataset_destroy_preflight",
+                    "homelab_dataset_list",
+                    "homelab_snapshot_create",
+                    "homelab_snapshot_destroy",
+                    "homelab_snapshot_list",
+                ]
+            );
         }
 
         /// One ZFS node anywhere in the fleet serves every storage tool.

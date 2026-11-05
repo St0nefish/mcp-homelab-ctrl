@@ -400,7 +400,7 @@ pub const TOOL_OPS: &[ToolOps] = &[
             Dataset,
             true,
         ),
-        Capability::Datasets,
+        Capability::Properties,
     ),
     needs(
         entry("homelab_dataset_share", &["dataset.share"], Dataset, true),

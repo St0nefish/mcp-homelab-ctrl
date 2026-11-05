@@ -9,10 +9,11 @@
 //! capability forces every row to be decided.
 //!
 //! - **zfs** — every capability.
-//! - **btrfs** — the pre-write `pre-` snapshot and the read-only storage
-//!   report. Datasets (subvolumes), snapshot tools, rollback, diff, quotas,
-//!   NFS share and retention are not built for btrfs, so they are
-//!   `unsupported` there.
+//! - **btrfs** — the pre-write `pre-` snapshot, the read-only storage
+//!   report, datasets (subvolume create, destroy and its preflight) and
+//!   snapshots (list, take, destroy `pre-*`). Not properties, quotas,
+//!   rollback, diff, NFS share or retention, which are `unsupported` there
+//!   (`docs/decisions/filesystem-capabilities.md` says why for each).
 //! - **directory** — a plain directory tree on any filesystem (ext4, xfs, or
 //!   a CoW filesystem whose features are not used). Nothing in this table:
 //!   no snapshot is taken before a write, there are no datasets, and no
@@ -76,6 +77,7 @@ impl Filesystem {
                 C::PreWriteSnapshot
                 | C::StorageReport
                 | C::Datasets
+                | C::Properties
                 | C::Snapshots
                 | C::Rollback
                 | C::Diff
@@ -84,19 +86,16 @@ impl Filesystem {
                 | C::Retention => true,
             },
             Filesystem::Btrfs => match capability {
-                C::PreWriteSnapshot | C::StorageReport => true,
-                C::Datasets
-                | C::Snapshots
-                | C::Rollback
-                | C::Diff
-                | C::Quotas
-                | C::Share
-                | C::Retention => false,
+                C::PreWriteSnapshot | C::StorageReport | C::Datasets | C::Snapshots => true,
+                C::Properties | C::Rollback | C::Diff | C::Quotas | C::Share | C::Retention => {
+                    false
+                }
             },
             Filesystem::Directory => match capability {
                 C::PreWriteSnapshot
                 | C::StorageReport
                 | C::Datasets
+                | C::Properties
                 | C::Snapshots
                 | C::Rollback
                 | C::Diff
@@ -142,9 +141,11 @@ pub enum Capability {
     PreWriteSnapshot,
     /// The read-only storage report (`homelab_dataset_list`, `hlctrl storage`).
     StorageReport,
-    /// Dataset create, property set and inherit, destroy and its preflight.
+    /// Dataset (btrfs: subvolume) create, destroy and its preflight.
     Datasets,
-    /// Snapshot list, create (and hold), destroy (and release).
+    /// Dataset property set and inherit.
+    Properties,
+    /// Snapshot list, create, destroy; on ZFS also hold and release.
     Snapshots,
     /// Rolling a dataset back to a snapshot.
     Rollback,
@@ -160,10 +161,11 @@ pub enum Capability {
 
 impl Capability {
     /// Every capability, in declaration order.
-    pub const ALL: [Capability; 9] = [
+    pub const ALL: [Capability; 10] = [
         Capability::PreWriteSnapshot,
         Capability::StorageReport,
         Capability::Datasets,
+        Capability::Properties,
         Capability::Snapshots,
         Capability::Rollback,
         Capability::Diff,
@@ -178,6 +180,7 @@ impl Capability {
             Capability::PreWriteSnapshot => "pre_write_snapshot",
             Capability::StorageReport => "storage_report",
             Capability::Datasets => "datasets",
+            Capability::Properties => "properties",
             Capability::Snapshots => "snapshots",
             Capability::Rollback => "rollback",
             Capability::Diff => "diff",
@@ -299,10 +302,15 @@ mod tests {
     }
 
     #[test]
-    fn btrfs_supports_the_pre_write_snapshot_and_the_report_only() {
+    fn btrfs_supports_subvolumes_and_snapshots_and_nothing_zfs_only() {
         assert_eq!(
             Filesystem::Btrfs.capabilities(),
-            [Capability::PreWriteSnapshot, Capability::StorageReport]
+            [
+                Capability::PreWriteSnapshot,
+                Capability::StorageReport,
+                Capability::Datasets,
+                Capability::Snapshots,
+            ]
         );
     }
 
@@ -333,7 +341,9 @@ mod tests {
 
         let btrfs = FleetCaps::from_filesystems([Filesystem::Directory, Filesystem::Btrfs]);
         assert!(btrfs.has(Capability::StorageReport));
-        assert!(!btrfs.has(Capability::Datasets));
+        assert!(btrfs.has(Capability::Datasets));
+        assert!(!btrfs.has(Capability::Properties));
+        assert!(!btrfs.has(Capability::Rollback));
 
         let mixed = FleetCaps::from_filesystems(Filesystem::ALL);
         assert_eq!(mixed, FleetCaps::all());

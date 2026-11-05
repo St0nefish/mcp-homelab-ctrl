@@ -411,6 +411,7 @@ fn unsupported_message(
             "node {node:?} is declared `filesystem: {fs}`, which does not support {capability}"
         ),
         (Some(node), None) => format!("node {node:?} does not support {capability}"),
+        (None, Some(fs)) => format!("`filesystem: {fs}` does not support {capability}"),
         (None, _) => {
             format!("no enabled node in the inventory has a filesystem that supports {capability}")
         }

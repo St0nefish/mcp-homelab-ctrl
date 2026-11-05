@@ -18,6 +18,7 @@ expression: resp
         "pre_write_snapshot",
         "storage_report",
         "datasets",
+        "properties",
         "snapshots",
         "rollback",
         "diff",

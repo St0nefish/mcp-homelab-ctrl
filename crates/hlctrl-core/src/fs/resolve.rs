@@ -341,10 +341,16 @@ pub async fn resolve_pool_on_node(
         });
     }
     require_capability(node, entry, need)?;
-    // Pools are ZFS's: a filesystem that serves `need` without being ZFS
-    // (none does yet) resolves its targets elsewhere, never through a pool.
+    // Pools are ZFS's: a btrfs node serves `need` on subvolumes named by
+    // their absolute path (`fs::btrfs_target`), never through a pool.
     if entry.filesystem != Filesystem::Zfs {
-        return Err(HlError::unsupported(node, entry.filesystem, need));
+        return Err(HlError::InvalidInput {
+            message: format!(
+                "node {node:?} is declared `filesystem: {}`: it has no ZFS pools; name a \
+                 subvolume by its absolute path on the node",
+                entry.filesystem
+            ),
+        });
     }
     if hosts_pool(entry, runner, user, pool).await? {
         Ok(node.to_string())
@@ -505,6 +511,11 @@ pub async fn resolve_destroy_target(
     node: Option<&str>,
     need: Capability,
 ) -> Result<(DatasetName, ZfsManager, String), HlError> {
+    if crate::fs::btrfs_target::is_btrfs_name(dataset) {
+        // A btrfs path reaching a ZFS-named operation: the operations btrfs
+        // serves dispatch before this, so this one is not served there.
+        return Err(crate::fs::btrfs_target::refuse_btrfs_name(inv, node, need));
+    }
     reject_wildcard("dataset", dataset)?;
     let name = DatasetName::parse(dataset).map_err(|e| HlError::InvalidInput {
         message: e.to_string(),
@@ -696,8 +707,56 @@ mod tests {
             ),
             "{err:?}"
         );
-        // btrfs takes pre-write snapshots, but has no snapshot tools yet.
-        assert!(require_capability("b", &btrfs_node("b"), Capability::Snapshots).is_err());
+        // btrfs has snapshot tools, but no rollback.
+        assert!(require_capability("b", &btrfs_node("b"), Capability::Snapshots).is_ok());
+        assert!(require_capability("b", &btrfs_node("b"), Capability::Rollback).is_err());
+    }
+
+    /// A pool named on a btrfs node is `invalid_input` that says how btrfs
+    /// targets are named; a btrfs path given to a ZFS-only resolution is
+    /// `unsupported` on the btrfs node, before any call.
+    #[tokio::test]
+    async fn a_btrfs_node_has_no_pools_and_a_btrfs_path_is_not_a_dataset() {
+        let inv = inv_with(vec![("b", btrfs_node("hostb")), ("z", zfs_node("hostz"))]);
+        let (b, z) = (node(&[]), node(&["tank"]));
+        let runner = hosts(&[("hostb", &b), ("hostz", &z)]);
+        let err = resolve_pool_on_node(
+            &inv,
+            &runner,
+            "deployer",
+            Some("b"),
+            "tank",
+            Capability::Datasets,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&err, HlError::InvalidInput { message } if message.contains("absolute path")),
+            "{err:?}"
+        );
+        let err = resolve_destroy_target(
+            &inv,
+            &runner,
+            "deployer",
+            "/srv/data/web",
+            None,
+            Capability::Rollback,
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(
+            matches!(
+                &err,
+                HlError::Unsupported {
+                    node: Some(n),
+                    filesystem: Some(Filesystem::Btrfs),
+                    capability: Capability::Rollback,
+                } if n == "b"
+            ),
+            "{err:?}"
+        );
+        assert!(b.methods().is_empty() && z.methods().is_empty());
     }
 
     #[test]
