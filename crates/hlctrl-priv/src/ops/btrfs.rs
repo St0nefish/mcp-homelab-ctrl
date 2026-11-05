@@ -586,13 +586,15 @@ fn create_cmd<'a>(
         .fd_child(parent, leaf)
 }
 
-/// `$BTRFS subvolume get-default -- <fd:path>`.
+/// `$BTRFS subvolume get-default <fd:path>`. No `--`: btrfs-progs' `get-default`
+/// does not parse options, so it takes `--` as the path. The operand is always
+/// `/proc/self/fd/N`, which can never begin with a dash.
 fn get_default_cmd<'a>(
     prog: &'a ResolvedProgram,
     path: BorrowedFd<'a>,
 ) -> Result<Cmd<'a>, ArgvError> {
     Cmd::new(prog)
-        .lits(&["subvolume", "get-default", "--"])
+        .lits(&["subvolume", "get-default"])
         .fd_path(path)
 }
 

@@ -1081,7 +1081,7 @@ fn argv_of_the_subvolume_commands() {
     );
     assert_eq!(
         strs(get_default_cmd(prog, a.as_fd()).unwrap()),
-        ["subvolume", "get-default", "--", fa.as_str()]
+        ["subvolume", "get-default", fa.as_str()]
     );
     assert_eq!(
         strs(delete_cmd(prog, 300, a.as_fd()).unwrap()),
@@ -1213,7 +1213,7 @@ fn a_free_subvolume_has_no_blockers() {
     let argvs = bx.argvs();
     assert_eq!(argvs.len(), 3, "{argvs:?}");
     assert!(argvs[0].starts_with("ARGV [subvolume] [show] [--]"));
-    assert!(argvs[1].starts_with("ARGV [subvolume] [get-default] [--]"));
+    assert!(argvs[1].starts_with("ARGV [subvolume] [get-default] [/proc/self/fd/"));
     assert!(argvs[2].starts_with("ARGV [subvolume] [list] [--]"));
 }
 
