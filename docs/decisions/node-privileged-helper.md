@@ -2885,7 +2885,6 @@ and still prunes by it) and for
   before the call; `sanoid.remove` also accepts the name of an existing section of a dataset the
   node no longer lists.
 
-
 ## 12. Controller integration
 
 ### 12.1 Crate layout
@@ -3455,7 +3454,7 @@ every op against a fake `docker`, so these cover what only the real CLI can show
    the key is refused outside `from=` (`helper_ssh_hlctrl_gets_no_tcp_forward`,
    `helper_ssh_hlctrl_gets_no_stream_local_forward`, `helper_ssh_hlctrl_gets_no_shell`,
    `helper_ssh_hlctrl_key_is_refused_outside_its_source_ranges`).
-6. **Program paths on live nodes.** **Unverified** on charlie, alpha, delta and bravo: the §6.5
+6. **Program paths on live nodes.** **Unverified** on live nodes: the §6.5
    candidates, and the location of the docker compose plugin for root. S10 verifies them on
    the Ubuntu guest only.
 7. **sshd Match block in a drop-in.** **Unverified:** that a `Match` block in

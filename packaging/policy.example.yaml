@@ -97,7 +97,7 @@ compose:
 # read from /root/.config/hlctrl/registry-token (root-owned, mode 0600).
 #update:
 #  # https only; no user:password@, query, fragment or trailing slash.
-#  registry_url: https://git.example.org/api/packages/stonefish/generic
+#  registry_url: https://git.example.org/api/packages/acme/generic
 #  # Standard base64 of the raw 32-byte Ed25519 public key (the last 32 bytes of
 #  # `openssl pkey -pubin -in release.pub.pem -outform DER`).
 #  public_key: REPLACE-WITH-44-CHARACTERS-OF-BASE64=

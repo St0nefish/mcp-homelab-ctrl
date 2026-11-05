@@ -2,8 +2,7 @@
 
 Rust workspace implementing the control plane for the homelab: SSH-driven
 Docker Compose operations, service discovery, a changelog subsystem, and an
-MCP server that lets agents drive homelab ops. It supersedes the older
-shell-based `homelab-admin` repo.
+MCP server that lets agents drive homelab ops.
 
 ## Structure
 
@@ -50,6 +49,8 @@ shell-based `homelab-admin` repo.
   `HL_STATE_SYNC`: the changelog). `*_SYNC=auto|off`, unset = sync only when
   the matching `*_REPO` is unset. It clones/pulls config then state before each
   command (`hlctrl_core::state`); `hlctrl config|state sync|path` for scripts.
+  The `*_URL`s have no default: a clone that must be made without one is a
+  config error naming the variable; an existing clone pulls from its `origin`.
   Never edit those clones by hand; the server clones its own at startup when
   missing (`HL_CONFIG_URL` with the read-only `HL_CONFIG_TOKEN`, `HL_STATE_URL`
   with `HL_STATE_TOKEN`) and the webhook keeps them current.
@@ -111,7 +112,7 @@ docker/dev/run.sh --shell                     # interactive shell
 
 `flake.nix` (NixOS module, `hlctrl-priv` package, checks) is validated without a
 host Nix install by `docker/dev/nix-check.sh`, which runs the flake's checks in a
-pinned `nixos/nix` container (same approach as nix-config's `tools/check.sh`).
+pinned `nixos/nix` container.
 `git add` new files first; flakes only see tracked files:
 
 ```bash
@@ -287,8 +288,9 @@ behaviour and leaves the docs describing the old behaviour is incomplete.
   bind policy, the secrets floor, the path guard, file validation, discovery or a
   refusal rule. A new refusal rule id also needs its entry in `hints`; for bind rules
   the build enforces it (`BindRule` in `hlctrl_priv::proto::docker_ops` is their one
-  definition, and `hints` matches it exhaustively). The KB points at this tool and
-  does not copy its rules.
+  definition, and `hints` matches it exhaustively). Other documentation (a
+  knowledge base, a deployment's runbooks) points at this tool and does not copy
+  its rules.
 
 Two rules for how, not just whether:
 
@@ -400,11 +402,17 @@ position.
 
 ## Workflow
 
-**At a glance (`pr-manual-release`; KB `dev/tools/repo-workflow-patterns.md`,
-detail in `dev/tools/merge-train-pattern.md`).**
+The pipeline reads every deployment value (registry host, owner and bot logins, VM
+host, deploy endpoints) from Gitea repository variables and secrets, listed under
+**Settings** below; the workflow files name none. Account names and other notes
+that apply only to the upstream deployment are in **This deployment** at the end
+of this section.
 
-- PR open -> `ci-fast`; armed (authored by `stonefish`/`ci-bot`, or `automerge`
-  label) -> `ci-slow` (gate over parallel `test`/`vm`/`image`, incl. the VM suite)
+**At a glance (`pr-manual-release`).**
+
+- PR open -> `ci-fast`; armed (authored by an `ARM_AUTHORS` login — the owner or
+  the CI bot — or carrying the `automerge` label added by a `LABEL_ARMERS` login)
+  -> `ci-slow` (gate over parallel `test`/`vm`/`image`, incl. the VM suite)
   -> merge commit.
   Never push to master; no squash/rebase.
 - **Minimize the number of PRs: one PR per working session or task, however many
@@ -416,7 +424,7 @@ detail in `dev/tools/merge-train-pattern.md`).**
   rule, not a preference to weigh.
 - A master merge ships images only: `:dev`, `:sha-<commit>`, `:x.y.z-dev.N`, plus a
   `verified` commit status. `:latest` = last release; `:dev` = every code merge.
-- Release is MANUAL, owner-only: `tea releases create --repo stonefish/homelab-ctrl
+- Release is MANUAL, owner-only: `tea releases create --repo <owner>/homelab-ctrl
   --tag vX.Y.Z --target <full verified master sha> --title vX.Y.Z`. Tag must equal
   `[workspace.package] version` in the root `Cargo.toml`, which on master always holds
   the NEXT version. The release workflow never builds: it promotes the tested image,
@@ -427,9 +435,8 @@ This is a **Gitea** repository — use the `tea` CLI for remote operations
 (issues, PRs, CI). `gh` talks only to GitHub and will not work against this
 host.
 
-**Workflow: `pr-manual-release`** (KB `dev/tools/repo-workflow-patterns.md`,
-mechanics in `dev/tools/merge-train-pattern.md`; source of truth: the Gitea
-template `stonefish/template-pr-manual-release`). `master` is protected and
+**Workflow: `pr-manual-release`** (see **This deployment** for where the pattern
+is documented). `master` is protected and
 takes no direct pushes. All work goes on a branch and lands through a PR as a
 **merge commit** titled `<PR title> (#<number>)` (squash and rebase off; read
 history with `git log --first-parent`); the branch is deleted on merge. A merge
@@ -452,10 +459,10 @@ labeled; concurrency `pr-<n>`), three jobs:
   tests, a compile of every test target and `cargo publish --workspace --dry-run`.
 - **`prepare`, `test`, `vm`, `image`, `ci-slow`** — start alongside `ci-fast`
   (the heavy stages do not wait for it). `prepare` requires the PR to be
-  **armed**: authored by `stonefish` or `ci-bot` (opening is the intent to
-  merge; the roll PR is `ci-bot`'s), or carrying the `automerge` label last
-  added by `stonefish` (the owner's approval of someone else's PR, workflow
-  edits included); then it merges the head onto current master (`merge-tree.sh`)
+  **armed**: authored by a login in `ARM_AUTHORS` (the owner and the CI bot:
+  opening is the intent to merge; the roll PR is the bot's), or carrying the
+  `automerge` label last added by a login in `LABEL_ARMERS` (the owner's approval
+  of someone else's PR, workflow edits included); then it merges the head onto current master (`merge-tree.sh`)
   and reports the tree. The other three need `prepare` (so nothing touching a
   secret, the VM host or the registry runs unarmed), each re-creates that tree
   (`enter-merged-tree.sh`) and, when a code path changed, runs in parallel:
@@ -469,7 +476,7 @@ labeled; concurrency `pr-<n>`), three jobs:
   never skips**, unless ci-fast, prepare and (code path changed) test, vm and
   image succeeded; then it retags the staged digest `:tree-<tree>`
   (`--promote`). No code path → green without a build.
-- **`merge`** — merge commit as `ci-bot`, pinned to the tested head.
+- **`merge`** — merge commit as the CI bot (`GIT_PUSH_TOKEN`), pinned to the tested head.
 
 Required checks: exactly `CI / ci-fast (pull_request)` and
 `CI / ci-slow (pull_request)`. PR branches need **not** be up to date with
@@ -487,7 +494,7 @@ docs-only commit reuses its parent's digest; `none` — a version-only commit
 release requires. It also rebuilds the `ci-test` image and the VM base image
 (`base-ubuntu-zfs-ctrl-<ver>`) when their sources changed.
 
-**Image tags** (`git.example.org/stonefish/hlctrl-mcp`): **`:dev`** is the
+**Image tags** (`<REGISTRY>/<REGISTRY_OWNER>/hlctrl-mcp`): **`:dev`** is the
 newest tested master commit (moves on every code merge); **`:latest`** is the
 current release (moves only when the owner releases); `:vX.Y.Z` is immutable
 (pin it to roll back); `:sha-<commit>` is what a release promotes;
@@ -509,7 +516,7 @@ release**. Every crate inherits it (`version.workspace = true`); the internal
 both enforce this. To release, the owner runs:
 
 ```bash
-tea releases create --repo stonefish/homelab-ctrl \
+tea releases create --repo <owner>/homelab-ctrl \
   --tag vX.Y.Z --target <full sha of a verified master commit> --title vX.Y.Z
 ```
 
@@ -520,7 +527,7 @@ Nothing else ever creates a release.
 
 **`.gitea/workflows/release.yml`** (`release: published` only; runs from the
 tagged commit; never builds, runs no suite): `check` fails closed unless the
-sender is `stonefish` (`RELEASE_SENDERS`), not draft/prerelease, tag ==
+sender is in `RELEASE_SENDERS` (the owner), not draft/prerelease, tag ==
 workspace version with every member inheriting it and every pin equal, commit
 on master, highest stable tag, `verified`, and `:sha-<commit>`'s revision label
 is the commit's code; `notes` fills an empty body with the first-parent PR
@@ -529,11 +536,12 @@ retags it `:vX.Y.Z` + `:latest`; `crate` publishes every publishable crate
 (`--no-verify`, dependency order) to the Gitea cargo registry; `binaries`
 signs the `hlctrl-priv` the VM suite tested for that tree (Ed25519,
 `HLCTRL_SIGNING_KEY`) and publishes it with its `.sha256` and `.sig` as generic package
-`hlctrl-priv/<X.Y.Z>`; `nixbump` then opens a bump PR on `St0nefish/nix-config`
-(optional, never gates `roll`); `deploy` (which waits for `image` and `binaries`, so the
+`hlctrl-priv/<X.Y.Z>`; `nixbump` then opens a bump PR on the GitHub flake repo
+`NIX_CONFIG_REPO` (optional: skipped when that variable is unset; never gates
+`roll`); `deploy` (which waits for `image` and `binaries`, so the
 new server's startup helper update finds the published `hlctrl-priv`) pokes Watchtower and
 gates on `/healthz`; then
-**`roll`** opens the **roll PR** as `ci-bot` (`release/roll-v<next>`,
+**`roll`** opens the **roll PR** as the CI bot (`release/roll-v<next>`,
 `release: roll version to <next>`, `cargo release version patch`), which merges
 itself. A roll PR that conflicts with a hand bump is closed by `ci-slow`.
 
@@ -542,29 +550,40 @@ warrants it — `cargo release version minor --execute --no-confirm` (moves the
 workspace version, every pin and `Cargo.lock`; never edit them by hand).
 
 Recovery: re-run failed jobs (all idempotent). A broken release is not
-repaired: `tea releases delete --repo stonefish/homelab-ctrl --confirm
+repaired: `tea releases delete --repo <owner>/homelab-ctrl --confirm
 --delete-tag vX.Y.Z`, merge the fix (master still names X.Y.Z), release again.
 
 **Settings** (Gitea API): merge commits only, delete branch on merge; branch
 protection `master` with `enable_push=false`, the two required checks,
-`block_on_outdated_branch=false`, 0 approvals; `ci-bot` collaborator; label
-`automerge`; tag protection `v*` whitelisting `stonefish` and `ci-bot`
+`block_on_outdated_branch=false`, 0 approvals; the CI bot as collaborator; label
+`automerge`; tag protection `v*` whitelisting the owner and the CI bot
 (a resume path only — no workflow creates a tag).
 
 | Name | Kind | Purpose |
 |------|------|---------|
-| `GIT_PUSH_TOKEN` | secret (repo) | `ci-bot` token (`write:repository`, `write:package`): merges PRs, posts `verified`, fills release notes, opens the roll PR |
+| `REGISTRY` | variable (required) | Container registry host (the Gitea host), e.g. `git.example.org`; images are `<REGISTRY>/<REGISTRY_OWNER>/hlctrl-mcp` and `.../homelab-ctrl/ci-test` |
+| `REGISTRY_OWNER` | variable (optional) | Registry namespace and `docker login` user; unset, the repository owner |
+| `ARM_AUTHORS` | variable (required) | Space-separated logins whose PRs are armed when opened: the owner and the CI bot |
+| `LABEL_ARMERS` | variable (required) | Space-separated logins whose `automerge` label arms someone else's PR: the owner |
+| `RELEASE_SENDERS` | variable (required) | Space-separated logins allowed to publish a release: the owner. Unset, every release fails closed |
+| `CI_COMMIT_EMAIL` | variable (optional) | Commit e-mail of the roll PR's and the `nixbump` commits (the bot account's address) |
+| `GIT_PUSH_TOKEN` | secret (repo) | CI bot token (`write:repository`, `write:package`): merges PRs, posts `verified`, fills release notes, opens the roll PR |
 | `PACKAGE_REGISTRY_TOKEN` | secret (user-level) | owner token: images, cargo registry (`Bearer` prefix), generic packages |
 | `HLCTRL_SIGNING_KEY` | secret | PKCS#8 PEM Ed25519 private key: the release signs `hlctrl-priv` with it; the public half is the `update.public_key` in node policies. An empty key fails the release |
-| `NIX_CONFIG_PAT` | secret (optional) | GitHub PAT that can push branches and open PRs on `St0nefish/nix-config`, for the `nixbump` bump PR; unset, the job warns and skips |
-| `VM_HOST_SSH_KEY` | secret | `deployer@charlie`, for the VM suite and the base-image build |
-| `VM_IMAGE_DIR`, `VM_RUN_DIR` (+ optional `VM_HOST_ADDR`, `VM_HOST_USER`, `VM_EXTRA_SSH_KEY`, `VM_DEBUG`) | variables | VM host paths and overrides |
-| `WATCHTOWER_ALPHA_URL` | variable (user-level, shared) | Full URL of Watchtower's `/v1/update` endpoint |
-| `WATCHTOWER_ALPHA_TOKEN` | secret | Watchtower HTTP API token |
+| `NIX_CONFIG_REPO` | variable (optional) | `owner/name` of a GitHub repo whose `flake.nix` pins `homelab-ctrl.url = "git+<this repo's URL>?ref=refs/tags/vX.Y.Z"`; unset, the `nixbump` job is skipped |
+| `NIX_CONFIG_PAT` | secret (optional) | GitHub PAT that can push branches and open PRs on `NIX_CONFIG_REPO`; unset, the job warns and skips |
+| `VM_HOST_SSH_KEY` | secret | Private key of `VM_HOST_USER@VM_HOST_ADDR`, for the VM suite and the base-image build |
+| `VM_HOST_ADDR` | variable (required for the VM suite) | KVM host the suite boots its VM on |
+| `VM_HOST_USER` | variable (optional) | SSH login on the VM host; unset, `integration/vm.conf`'s `deployer` |
+| `VM_BRIDGE` | variable | Host bridge the guest's second NIC joins; unset, user-mode networking only |
+| `VM_GUEST_SUFFIX` | variable | LAN domain, with its leading dot, under which the guest's DHCP hostname `hlctrl-testvm-ci-<run>` resolves (e.g. `.lan.example.org`); unset, the bare hostname |
+| `VM_IMAGE_DIR`, `VM_RUN_DIR` (+ optional `VM_EXTRA_SSH_KEY`, `VM_DEBUG`) | variables | VM host paths and overrides |
+| `WATCHTOWER_URL` | variable (user-level, shared) | Full URL of Watchtower's `/v1/update` endpoint |
+| `WATCHTOWER_TOKEN` | secret | Watchtower HTTP API token |
 | `DEPLOY_CONTAINER` | variable | Container to update (anchored regex `^name$`) |
 | `DEPLOY_HEALTHZ_URL` | variable | Deployed `/healthz`; the deploy gate: it must report the release's version and the promoted image's short tree |
 
-Without `WATCHTOWER_ALPHA_URL` and `WATCHTOWER_ALPHA_TOKEN` the deploy job warns and skips
+Without `WATCHTOWER_URL` and `WATCHTOWER_TOKEN` the deploy job warns and skips
 the redeploy. Watchtower is poked asynchronously (`async=true`, HTTP 202); a 401/403 fails
 the job, any other answer only warns, and the `/healthz` poll (5s interval, one re-poke at
 120s, 300s deadline) decides. Without `DEPLOY_HEALTHZ_URL` the job warns that the rollout
@@ -576,3 +595,17 @@ Known gaps: Gitea has no environments or OIDC, so the registry token is readable
 by any of the owner's workflows (the boundary is who can push a branch); a PR's
 own `ci.yml` defines its gate; pruned `tree-` images / `hlctrl-priv-tree`
 helpers (newest 10 / 20 kept) make old commits fall back or unreleasable.
+
+### This deployment
+
+Notes that hold only for the upstream repository; a copy sets its own values in
+the variables above.
+
+- The owner (`ARM_AUTHORS`, `LABEL_ARMERS`, `RELEASE_SENDERS`) is `stonefish`;
+  the CI bot is `ci-bot` (also the roll PR's default commit name in
+  `open-roll-pr.sh`, and the author `ci.yml` closes a conflicting roll PR for).
+- The repo supersedes the owner's older shell-based `homelab-admin` repo.
+- The `pr-manual-release` pattern is described in the owner's knowledge base
+  (`dev/tools/repo-workflow-patterns.md`, mechanics in
+  `dev/tools/merge-train-pattern.md`); its source of truth is the Gitea template
+  repo `stonefish/template-pr-manual-release`.

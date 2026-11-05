@@ -29,7 +29,9 @@
 
 services:
   ci-test:
-    image: ${CI_TEST_IMAGE:-github.com/St0nefish/mcp-homelab-ctrl/ci-test:latest}
+    # vm-suite.sh exports CI_TEST_IMAGE (<CI_TEST_IMAGE_REPO>:latest or a local build); the
+    # fallback is a local name only, so `compose down` before that still interpolates.
+    image: ${CI_TEST_IMAGE:-hlctrl-ci-test:latest}
     # Stable ci-hlctrl-<job>-citest-<run> name, exported by vm-test.sh
     container_name: ${CONTAINER_CI_TEST:?CONTAINER_CI_TEST is required (set by vm-test.sh)}
     volumes:

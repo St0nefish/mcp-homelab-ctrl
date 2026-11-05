@@ -2,7 +2,15 @@
 # Install hlctrl-priv on the Ubuntu nodes. From the repository root:
 #   ansible-playbook -i "$(hlctrl config path)/ansible/inventory" packaging/ansible/deploy.yml --ask-become-pass --check --diff
 #   ansible-playbook -i "$(hlctrl config path)/ansible/inventory" packaging/ansible/deploy.yml --ask-become-pass
-# Needs the 1Password CLI (`op`) signed in on the controller.
+#
+# Registry credentials (all optional; without them the download is anonymous and root's
+# docker config is left alone), from the inventory:
+#   hlctrl_deploy_registry_host       registry host for root's docker config, e.g. git.example.org
+#   hlctrl_deploy_registry_user       registry login   } plain (or ansible-vault) values, or:
+#   hlctrl_priv_registry_token        registry token   }
+#   hlctrl_deploy_op_registry_user    1Password references (op://vault/item/field) read with
+#   hlctrl_deploy_op_registry_token   `op read` on the controller (needs the `op` CLI signed
+#                                     in); used only for a value not set directly
 - name: Deploy the hlctrl-priv node helper
   hosts: hlctrl_nodes
   become: true
@@ -11,14 +19,26 @@
   pre_tasks:
     # The 1Password reads happen once per run, on the controller; nothing private is
     # stored in this repository.
-    - name: Read the registry credentials from 1Password # noqa: run-once[task]
+    - name: Read the registry user from 1Password # noqa: run-once[task]
       ansible.builtin.set_fact:
         hlctrl_deploy_registry_user: "{{ lookup('ansible.builtin.pipe', 'op read ' ~ (hlctrl_deploy_op_registry_user | quote)) }}"
+      run_once: true
+      no_log: true
+      when:
+        - hlctrl_deploy_registry_user is not defined
+        - hlctrl_deploy_op_registry_user is defined
+
+    - name: Read the registry token from 1Password # noqa: run-once[task]
+      ansible.builtin.set_fact:
         hlctrl_priv_registry_token: "{{ lookup('ansible.builtin.pipe', 'op read ' ~ (hlctrl_deploy_op_registry_token | quote)) }}"
       run_once: true
       no_log: true
+      when:
+        - hlctrl_priv_registry_token is not defined
+        - hlctrl_deploy_op_registry_token is defined
 
-    # Root's docker config.json: pull access to the Gitea container registry.
+    # Root's docker config.json: pull access to the container registry. Only with a host,
+    # a user and a token, and never over an explicit hlctrl_priv_registry_auth_json.
     - name: Build root's registry auth # noqa: run-once[task]
       ansible.builtin.set_fact:
         hlctrl_priv_registry_auth_json: >-
@@ -27,6 +47,11 @@
              | to_nice_json }}
       run_once: true
       no_log: true
+      when:
+        - hlctrl_priv_registry_auth_json is not defined
+        - hlctrl_deploy_registry_host is defined
+        - hlctrl_deploy_registry_user is defined
+        - hlctrl_priv_registry_token is defined
 
     - name: Require a controller key and a published checksum # noqa: run-once[task]
       ansible.builtin.assert:

@@ -39,7 +39,7 @@ Break-glass and the accepted residual risk are in `DESIGN.md` §6.1.
   - *Resource-URL audience (deployed).* Authelia never puts the `client_id` in
     `aud`; it holds only the client's configured `audience` values and ignores
     the RFC 8707 `resource` parameter. The `mcp-hl-ctrl` client sets
-    `audience: [https://hl-ctrl.alpha.example.org/mcp]` with
+    `audience: [https://hl-ctrl.example.org/mcp]` with
     `requested_audience_mode: implicit`, and the server sets `AUDIENCE` to that
     same URL (equal to `RESOURCE`).
   - *Client-ID audience.* Providers that stamp the `client_id` into `aud` and

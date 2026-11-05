@@ -58,12 +58,20 @@ env:
   CARGO_INCREMENTAL: "0"
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
   CARGO_PROFILE_TEST_DEBUG: line-tables-only
-  REGISTRY: git.example.org
-  OWNER: stonefish
-  # Space-separated Gitea logins whose PRs are armed when opened (the roll PR is ci-bot's).
-  ARM_AUTHORS: "stonefish ci-bot"
+  # Deployment values are repository (or user/org) variables, never written here:
+  #   REGISTRY        container registry host, e.g. git.example.org
+  #   REGISTRY_OWNER  registry namespace and login; default: the repository owner
+  #   ARM_AUTHORS     space-separated logins whose PRs are armed when opened (the owner
+  #                   and the CI bot, which authors the roll PR)
+  #   LABEL_ARMERS    space-separated logins whose ARM_LABEL arms someone else's PR
+  #   VM_HOST_ADDR, VM_HOST_USER, VM_BRIDGE, VM_GUEST_SUFFIX, VM_IMAGE_DIR, VM_RUN_DIR
+  #                   the VM suite's host (see the vm job)
+  REGISTRY: ${{ vars.REGISTRY }}
+  OWNER: ${{ vars.REGISTRY_OWNER || github.repository_owner }}
+  CI_TEST_IMAGE_REPO: ${{ vars.REGISTRY }}/${{ vars.REGISTRY_OWNER || github.repository_owner }}/homelab-ctrl/ci-test
+  ARM_AUTHORS: ${{ vars.ARM_AUTHORS }}
   ARM_LABEL: automerge
-  LABEL_ARMERS: "stonefish"
+  LABEL_ARMERS: ${{ vars.LABEL_ARMERS }}
 
 jobs:
   # ci-fast is the required check and a gate over two jobs that run side by side: `lint`
@@ -372,7 +380,7 @@ jobs:
   vm:
     needs: [prepare]
     if: needs.prepare.outputs.code == 'true'
-    # heavy: Rust builds, the host docker daemon, and SSH to the VM host (charlie).
+    # heavy: Rust builds, the host docker daemon, and SSH to the VM host (vars.VM_HOST_ADDR).
     runs-on: heavy
     timeout-minutes: 150
     env:
@@ -428,17 +436,18 @@ jobs:
           HLCTRL_PRIV_BIN: ${{ github.workspace }}/dist/hlctrl-priv/hlctrl-priv-x86_64-unknown-linux-musl
           CI_TEST_BASE: ${{ needs.prepare.outputs.base }}
           VM_HOST_SSH_KEY_CONTENT: ${{ secrets.VM_HOST_SSH_KEY }}
-          VM_HOST_ADDR: ${{ vars.VM_HOST_ADDR || 'charlie.local.example.org' }}
-          VM_HOST_USER: ${{ vars.VM_HOST_USER || 'deployer' }}
+          VM_HOST_ADDR: ${{ vars.VM_HOST_ADDR }}
+          VM_HOST_USER: ${{ vars.VM_HOST_USER }}
           VM_IMAGE_DIR: ${{ vars.VM_IMAGE_DIR }}
           VM_RUN_DIR: ${{ vars.VM_RUN_DIR }}
-          # The guest joins the LAN on br-ci0 and is reached by its DHCP-registered
-          # hostname hlctrl-testvm-<VM_NAMESPACE> (infra-tracker#39).
-          VM_BRIDGE: "br-ci0"
+          # The guest joins the LAN on the VM_BRIDGE bridge and is reached by its
+          # DHCP-registered hostname hlctrl-testvm-<VM_NAMESPACE><VM_GUEST_SUFFIX>
+          # (VM_GUEST_SUFFIX is the LAN domain with its leading dot, e.g. .lan.example.org).
+          VM_BRIDGE: ${{ vars.VM_BRIDGE }}
           VM_EXTRA_SSH_KEY: ${{ vars.VM_EXTRA_SSH_KEY }}
           VM_DEBUG: ${{ vars.VM_DEBUG || '1' }}
           VM_NAMESPACE: ci-${{ github.run_id }}
-          VM_GUEST_ADDR: hlctrl-testvm-ci-${{ github.run_id }}.local.example.org
+          VM_GUEST_ADDR: hlctrl-testvm-ci-${{ github.run_id }}${{ vars.VM_GUEST_SUFFIX }}
           VM_GUEST_PORT: "22"
         run: .gitea/scripts/vm-suite.sh
 
@@ -464,7 +473,7 @@ jobs:
       digest: ${{ steps.build.outputs.digest }}
       reused: ${{ steps.build.outputs.reused }}
     env:
-      IMAGE: git.example.org/stonefish/hlctrl-mcp
+      IMAGE: ${{ vars.REGISTRY }}/${{ vars.REGISTRY_OWNER || github.repository_owner }}/hlctrl-mcp
       TOKEN: ${{ secrets.PACKAGE_REGISTRY_TOKEN }} # owner-scoped; the bot token gets 401 on packages
     steps:
       - uses: actions/checkout@v4
@@ -505,7 +514,7 @@ jobs:
     timeout-minutes: 30
     env:
       # ── module: image ──
-      IMAGE: git.example.org/stonefish/hlctrl-mcp
+      IMAGE: ${{ vars.REGISTRY }}/${{ vars.REGISTRY_OWNER || github.repository_owner }}/hlctrl-mcp
       TOKEN: ${{ secrets.PACKAGE_REGISTRY_TOKEN }} # owner-scoped; the bot token gets 401 on packages
       # ── end module ──
     steps:

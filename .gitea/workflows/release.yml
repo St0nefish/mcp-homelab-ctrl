@@ -3,7 +3,7 @@ name: Release
 # pr-manual-release, release half. A release is the OWNER's act; nothing creates one
 # automatically and a version change never does:
 #
-#   tea releases create --repo stonefish/homelab-ctrl \
+#   tea releases create --repo <owner>/homelab-ctrl \
 #     --tag vX.Y.Z --target <full sha> --title vX.Y.Z
 #
 # X.Y.Z is the [workspace.package] version at the target commit (on master: the version
@@ -34,27 +34,37 @@ name: Release
 #               tree (fetch-tested-priv.sh, never rebuilt) published to the generic package
 #               registry as hlctrl-priv/<X.Y.Z>, with its Ed25519 signature
 #               (sign-priv-binary.sh, secrets.HLCTRL_SIGNING_KEY; publish-priv-binary.sh)
-#     nixbump   after binaries: opens the nix-config PR bumping its homelab-ctrl input
-#               (open-nix-config-bump.sh, secrets.NIX_CONFIG_PAT; optional, never gates roll)
+#     nixbump   after binaries: opens a PR on the NixOS flake repo vars.NIX_CONFIG_REPO
+#               bumping its homelab-ctrl input (open-nix-config-bump.sh,
+#               secrets.NIX_CONFIG_PAT; optional: skipped when the variable is unset,
+#               never gates roll)
 #     deploy    after image and binaries (the new server's startup helper update fetches the
 #               published hlctrl-priv/<X.Y.Z>): Watchtower poke + /healthz gate
 #               (deploy-watchtower.sh)
 #   roll      after everything shipped: opens the PR moving master's manifest to the next
 #             patch, as ci-bot (open-roll-pr.sh), which merges itself through ci.yml
 #
-# Security on Gitea (no environments, no OIDC): `v*` tag protection whitelists stonefish
-# and ci-bot; any writer can still publish a release on an EXISTING tag, so the sender
+# Security on Gitea (no environments, no OIDC): `v*` tag protection whitelists the owner
+# and the CI bot; any writer can still publish a release on an EXISTING tag, so the sender
 # check is what admits only the owner. The registry token is a user-level secret any of
 # the owner's workflows can read; the real boundary is who can push a branch.
 #
 # Recovery: transient failure -> re-run the failed jobs (all idempotent). A broken commit
-# is not repaired: `tea releases delete --repo stonefish/homelab-ctrl --confirm
+# is not repaired: `tea releases delete --repo <owner>/homelab-ctrl --confirm
 # --delete-tag vX.Y.Z`, merge the fix (master still says X.Y.Z, since the roll only runs
 # after everything shipped), release again.
 #
+# Release configuration (repository or user/org variables):
+#   vars.RELEASE_SENDERS             space-separated logins allowed to publish a release
+#                                    (required: the check fails closed without it)
+#   vars.REGISTRY                    container registry host, e.g. git.example.org
+#   vars.REGISTRY_OWNER              registry namespace and login (default: repo owner)
+#   vars.CI_COMMIT_EMAIL             commit e-mail of the roll and nixbump commits
+#   vars.NIX_CONFIG_REPO             owner/name of a GitHub flake repo for nixbump (optional)
+#
 # Deploy configuration (repository variables / secrets):
-#   vars.WATCHTOWER_ALPHA_URL        full URL of Watchtower's /v1/update endpoint (user-level)
-#   secrets.WATCHTOWER_ALPHA_TOKEN   Watchtower HTTP API token
+#   vars.WATCHTOWER_URL               full URL of Watchtower's /v1/update endpoint (user-level)
+#   secrets.WATCHTOWER_TOKEN          Watchtower HTTP API token
 #   vars.DEPLOY_CONTAINER             container to update, matched as the anchored regex ^name$
 #   vars.DEPLOY_HEALTHZ_URL           deployed /healthz; the gate: it must report the
 #                                     release's version and the promoted image's short tree
@@ -72,12 +82,12 @@ concurrency:
 
 env:
   # Space-separated Gitea logins whose published release may run this workflow: the owner.
-  RELEASE_SENDERS: "stonefish"
+  RELEASE_SENDERS: ${{ vars.RELEASE_SENDERS }}
   # generated (default; Gitea has no notes API) | changelog (opt-in: CHANGELOG.md)
   RELEASE_NOTES_FROM: generated
   VERIFIED_CONTEXT: verified
-  REGISTRY: git.example.org
-  OWNER: stonefish
+  REGISTRY: ${{ vars.REGISTRY }}
+  OWNER: ${{ vars.REGISTRY_OWNER || github.repository_owner }}
   NAME: hlctrl-mcp
 
 jobs:
@@ -128,7 +138,7 @@ jobs:
           GITEA_TOKEN: ${{ secrets.GIT_PUSH_TOKEN }} # ci-bot: read commit statuses
         run: .gitea/scripts/release-check.sh
 
-      # False in a fork or copy: the modules skip (the package names are stonefish's).
+      # False in a fork or copy: the modules skip (the package names are the upstream owner's).
       - name: Read crate metadata at the tagged commit
         id: meta
         run: .gitea/scripts/crate-meta.sh
@@ -143,7 +153,7 @@ jobs:
         id: image
         if: steps.meta.outputs.initialised == 'true'
         env:
-          IMAGE: git.example.org/stonefish/hlctrl-mcp
+          IMAGE: ${{ vars.REGISTRY }}/${{ vars.REGISTRY_OWNER || github.repository_owner }}/hlctrl-mcp
           COMMIT: ${{ steps.verify.outputs.commit }}
         run: .gitea/scripts/release-image.sh
       # ── end module ──
@@ -174,7 +184,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
-      IMAGE: git.example.org/stonefish/hlctrl-mcp
+      IMAGE: ${{ vars.REGISTRY }}/${{ vars.REGISTRY_OWNER || github.repository_owner }}/hlctrl-mcp
       TAG: ${{ needs.check.outputs.tag }}
       DIGEST: ${{ needs.check.outputs.digest }}
       TOKEN: ${{ secrets.PACKAGE_REGISTRY_TOKEN }} # owner-scoped; the bot token gets 401 on packages
@@ -308,12 +318,13 @@ jobs:
   # ── end module ──
 
   # ── module: nixbump ──
-  # Opens a PR on St0nefish/nix-config moving its homelab-ctrl input to this tag. Not a
-  # deliverable: `roll` does not wait for it, and a failure here blocks nothing. Runs only
-  # after the helper binary is published.
+  # Opens a PR on the GitHub flake repo vars.NIX_CONFIG_REPO (owner/name) moving its
+  # homelab-ctrl input to this tag. Not a deliverable: `roll` does not wait for it, and a
+  # failure here blocks nothing. Runs only after the helper binary is published, and only
+  # when NIX_CONFIG_REPO is set.
   nixbump:
     needs: [check, binaries]
-    if: ${{ !cancelled() && needs.check.result == 'success' && needs.binaries.result == 'success' && needs.check.outputs.initialised == 'true' }}
+    if: ${{ !cancelled() && vars.NIX_CONFIG_REPO != '' && needs.check.result == 'success' && needs.binaries.result == 'success' && needs.check.outputs.initialised == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -325,6 +336,8 @@ jobs:
       - name: Open the nix-config bump PR
         env:
           NIX_CONFIG_PAT: ${{ secrets.NIX_CONFIG_PAT }}
+          NIX_CONFIG_REPO: ${{ vars.NIX_CONFIG_REPO }}
+          BUMP_AUTHOR_EMAIL: ${{ vars.CI_COMMIT_EMAIL }}
           VERSION: ${{ needs.check.outputs.version }}
         run: .gitea/scripts/open-nix-config-bump.sh
   # ── end module ──
@@ -348,11 +361,11 @@ jobs:
       - name: Redeploy and verify
         shell: bash
         env:
-          WATCHTOWER_URL: ${{ vars.WATCHTOWER_ALPHA_URL }}
-          WATCHTOWER_TOKEN: ${{ secrets.WATCHTOWER_ALPHA_TOKEN }}
+          WATCHTOWER_URL: ${{ vars.WATCHTOWER_URL }}
+          WATCHTOWER_TOKEN: ${{ secrets.WATCHTOWER_TOKEN }}
           DEPLOY_CONTAINER: ${{ vars.DEPLOY_CONTAINER }}
           DEPLOY_HEALTHZ_URL: ${{ vars.DEPLOY_HEALTHZ_URL }}
-          MCP_IMAGE: git.example.org/stonefish/hlctrl-mcp
+          MCP_IMAGE: ${{ vars.REGISTRY }}/${{ vars.REGISTRY_OWNER || github.repository_owner }}/hlctrl-mcp
           REVISION: ${{ needs.check.outputs.revision }}
           VERSION: ${{ needs.check.outputs.version }}
         run: SHORT_SHA="${REVISION:0:7}" .gitea/scripts/deploy-watchtower.sh
@@ -440,6 +453,7 @@ jobs:
       - name: Open the roll PR
         env:
           GITEA_TOKEN: ${{ secrets.GIT_PUSH_TOKEN }} # ci-bot: author of the roll PR
+          ROLL_AUTHOR_EMAIL: ${{ vars.CI_COMMIT_EMAIL }}
           RELEASED: ${{ needs.check.outputs.version }}
           COMMIT: ${{ needs.check.outputs.commit }}
         run: .gitea/scripts/open-roll-pr.sh

@@ -223,7 +223,7 @@ QEMU_ARGS=(
 )
 
 # NIC 2: tap on the LAN bridge. Present whenever VM_BRIDGE is set, which CI
-# does (br-ci0) -- this is the interface the suite actually reaches the guest
+# does (the VM_BRIDGE repository variable) -- this is the interface the suite actually reaches the guest
 # on, via the DHCP-registered hostname, not just a local debugging aid.
 #
 # Unlike NIC 1 above, this MAC must be unique: NIC 1 is user-mode (SLIRP), whose

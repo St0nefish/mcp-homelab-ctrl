@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Runs the VM-backed integration suites against the checked-out tree: boots a fresh test
-# VM on the VM host (charlie) on the LAN bridge, installs the node helper in it, and runs
+# VM on the VM host (VM_HOST_ADDR) on the LAN bridge, installs the node helper in it, and runs
 # the core (with the helper suite), mcp, compose and cli suites inside the ci-test
 # container. The one definition of the VM suite: ci.yml `ci-slow` runs it on the PR
 # merged onto master, master.yml's fallback on a merge commit nobody tested.
@@ -24,16 +24,18 @@
 #   private key itself; vm.conf's VM_HOST_SSH_KEY is an identity FILE path, so the content
 #   must not travel under that name), VM_HOST_ADDR, VM_HOST_USER,
 #   VM_IMAGE_DIR, VM_RUN_DIR, VM_BRIDGE, VM_NAMESPACE, VM_GUEST_ADDR, VM_GUEST_PORT, and
-#   optionally VM_EXTRA_SSH_KEY, VM_DEBUG, CI_TEST_BASE, CI_TEST_IMAGE_REPO. Run from the
+#   CI_TEST_IMAGE_REPO, and optionally VM_EXTRA_SSH_KEY, VM_DEBUG, CI_TEST_BASE. Run from the
 #   repository root after a registry login and with the toolchain (musl target) installed.
 set -euo pipefail
 shopt -s inherit_errexit
 
-: "${HLCTRL_PRIV_BIN:?}" "${VM_HOST_SSH_KEY_CONTENT:?the VM_HOST_SSH_KEY secret is not set}" "${VM_HOST_ADDR:?}"
+: "${HLCTRL_PRIV_BIN:?}" "${VM_HOST_SSH_KEY_CONTENT:?the VM_HOST_SSH_KEY secret is not set}"
+: "${VM_HOST_ADDR:?set the VM_HOST_ADDR repository variable to the KVM host the suite boots its VM on}"
 : "${VM_NAMESPACE:?}" "${VM_GUEST_ADDR:?}"
+: "${CI_TEST_IMAGE_REPO:?CI_TEST_IMAGE_REPO (the ci-test image repository, from the REGISTRY variable) is not set}"
 workspace=${GITHUB_WORKSPACE:-$(pwd)}
 export GITHUB_WORKSPACE=$workspace
-ci_test_repo=${CI_TEST_IMAGE_REPO:-github.com/St0nefish/mcp-homelab-ctrl/ci-test}
+ci_test_repo=$CI_TEST_IMAGE_REPO
 [[ -x "$HLCTRL_PRIV_BIN" ]] || {
   echo "::error::HLCTRL_PRIV_BIN '${HLCTRL_PRIV_BIN}' is not an executable file."
   exit 1
