@@ -50,6 +50,8 @@ shell-based `homelab-admin` repo.
   `HL_STATE_SYNC`: the changelog). `*_SYNC=auto|off`, unset = sync only when
   the matching `*_REPO` is unset. It clones/pulls config then state before each
   command (`hlctrl_core::state`); `hlctrl config|state sync|path` for scripts.
+  The `*_URL`s have no default: a clone that must be made without one is a
+  config error naming the variable; an existing clone pulls from its `origin`.
   Never edit those clones by hand; the server clones its own at startup when
   missing (`HL_CONFIG_URL` with the read-only `HL_CONFIG_TOKEN`, `HL_STATE_URL`
   with `HL_STATE_TOKEN`) and the webhook keeps them current.

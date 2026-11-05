@@ -1339,11 +1339,11 @@ other repo settings are in TOOLS.md §Configuration):
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `HL_CONFIG_REPO` | `$XDG_DATA_HOME/hlctrl/homelab-ctrl-config`, else `~/.local/share/hlctrl/homelab-ctrl-config` | Path of the config clone. |
-| `HL_CONFIG_URL` | `ssh://git@git.example.org:222/stonefish/homelab-ctrl-config.git` | Remote cloned when the path is missing (empty means the default). Anything `git clone` accepts, including a local path. |
+| `HL_CONFIG_URL` | none | Remote cloned when the path is missing, e.g. `ssh://git@git.example.org/acme/homelab-ctrl-config.git`. Anything `git clone` accepts, including a local path. Unset or empty: a missing clone is a configuration error naming this variable; an existing clone pulls from its own `origin` and does not need it. |
 | `HL_CONFIG_SYNC` | `auto` when `HL_CONFIG_REPO` is unset, else `off` | As `HL_STATE_SYNC`, for the config clone. |
 | `HL_CONFIG_BRANCH` | `master` | Branch of the config repo that is cloned. |
 | `HL_STATE_REPO` | `$XDG_DATA_HOME/hlctrl/homelab-state`, else `~/.local/share/hlctrl/homelab-state` | Path of the state clone. |
-| `HL_STATE_URL` | `ssh://git@git.example.org:222/stonefish/homelab-state.git` | Remote cloned when the path is missing (empty means the default). Anything `git clone` accepts, including a local path. |
+| `HL_STATE_URL` | none | Remote cloned when the path is missing, e.g. `ssh://git@git.example.org/acme/homelab-state.git`. Anything `git clone` accepts, including a local path. Unset or empty: as `HL_CONFIG_URL`. |
 | `HL_STATE_SYNC` | `auto` when `HL_STATE_REPO` is unset, else `off` | `auto` or `off`, case-insensitive; empty means unset; any other value is a configuration error. `off` disables syncing everywhere; `auto` enables it even for an explicit `HL_STATE_REPO`. |
 
 - **Every command** other than `hlctrl state` and `hlctrl config` syncs the

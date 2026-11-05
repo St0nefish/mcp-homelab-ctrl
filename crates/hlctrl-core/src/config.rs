@@ -12,10 +12,10 @@
 //! | Variable | Default | Notes |
 //! |---|---|---|
 //! | `HL_STATE_REPO` | `$XDG_DATA_HOME/hlctrl/homelab-state` (else `$HOME/.local/share/hlctrl/homelab-state`) | Path to the `homelab-state` clone (changelog) |
-//! | `HL_STATE_URL` | `ssh://git@git.example.org:222/stonefish/homelab-state.git` | Remote the standalone CLI clones from when the path is missing |
+//! | `HL_STATE_URL` | _(none)_ | Git remote of the state repo (e.g. `ssh://git@git.example.org/acme/homelab-state.git`). Required only when the CLI has to clone the path because it is missing; an existing clone pulls from its own `origin` |
 //! | `HL_STATE_SYNC` | `auto` for the default path, `off` when `HL_STATE_REPO` is set | `auto`/`off` forces the CLI to clone/pull the state repo or not (the server ignores it) |
 //! | `HL_CONFIG_REPO` | `$XDG_DATA_HOME/hlctrl/homelab-ctrl-config` (else `$HOME/.local/share/hlctrl/homelab-ctrl-config`) | Path to the `homelab-ctrl-config` clone (inventory, `server.yaml`, `nodes/<host>/policy.yaml`) |
-//! | `HL_CONFIG_URL` | `ssh://git@git.example.org:222/stonefish/homelab-ctrl-config.git` | Remote the standalone CLI clones the config repo from when the path is missing |
+//! | `HL_CONFIG_URL` | _(none)_ | Git remote of the config repo (e.g. `ssh://git@git.example.org/acme/homelab-ctrl-config.git`). Required only when the CLI has to clone the path because it is missing, as for `HL_STATE_URL` |
 //! | `HL_CONFIG_SYNC` | `auto` for the default path, `off` when `HL_CONFIG_REPO` is set | As `HL_STATE_SYNC`, for the config clone |
 //! | `HL_CONFIG_BRANCH` | `master` | Branch of the config repo that is cloned and applied |
 //! | `HL_SSH_USER` | `hlctrl` | SSH login user (DESIGN §3.1) |
@@ -45,13 +45,6 @@ use std::path::PathBuf;
 
 use crate::error::{HlError, Result};
 use crate::ssh::SshOpts;
-
-/// Remote of the `homelab-state` repo, over the Gitea SSH port.
-pub const DEFAULT_STATE_URL: &str = "ssh://git@git.example.org:222/stonefish/homelab-state.git";
-
-/// Remote of the `homelab-ctrl-config` repo, over the Gitea SSH port.
-pub const DEFAULT_CONFIG_URL: &str =
-    "ssh://git@git.example.org:222/stonefish/homelab-ctrl-config.git";
 
 /// Where the server's policy lives, relative to the config clone. YAML is the
 /// only format; no other file name is read.
@@ -85,9 +78,10 @@ pub struct Config {
     /// nothing in this codebase commits or pushes to it.
     pub config_root: PathBuf,
     /// Remote the standalone CLI clones `config_root` from when it does not
-    /// exist (`HL_CONFIG_URL`). As for `state_url`, the server clones only
-    /// when `HL_CONFIG_URL` itself is set.
-    pub config_url: String,
+    /// exist (`HL_CONFIG_URL`; `None` when unset or empty, and then a missing
+    /// clone is a config error). As for `state_url`, the server reads the
+    /// variable itself.
+    pub config_url: Option<String>,
     /// Whether the standalone CLI keeps `config_root` current, with the
     /// semantics of [`state_sync`](Self::state_sync) (`HL_CONFIG_SYNC`,
     /// `HL_CONFIG_REPO`).
@@ -96,9 +90,11 @@ pub struct Config {
     /// `"master"`). Set via `HL_CONFIG_BRANCH`.
     pub config_branch: String,
     /// Remote the standalone CLI clones `state_root` from when it does not
-    /// exist (`HL_STATE_URL`).  The server does not read this field: it
-    /// clones only when `HL_STATE_URL` itself is set, never from the default.
-    pub state_url: String,
+    /// exist (`HL_STATE_URL`; `None` when unset or empty, and then a missing
+    /// clone is a config error). An existing clone pulls from its own
+    /// `origin` and needs no URL. The server does not read this field: it
+    /// clones only when `HL_STATE_URL` itself is set.
+    pub state_url: Option<String>,
     /// Whether the standalone CLI keeps `state_root` current — cloning it when
     /// missing and pulling before commands (default `true` only for the managed
     /// default path; an explicit `HL_STATE_REPO` needs `HL_STATE_SYNC=auto`;
@@ -171,12 +167,12 @@ impl Config {
     pub fn with_roots(state_root: impl Into<PathBuf>, config_root: impl Into<PathBuf>) -> Self {
         Self {
             state_root: state_root.into(),
-            state_url: DEFAULT_STATE_URL.to_string(),
+            state_url: None,
             // An explicit path is used as given: tests and read-only callers
             // never want a network clone or pull behind their back.
             state_sync: false,
             config_root: config_root.into(),
-            config_url: DEFAULT_CONFIG_URL.to_string(),
+            config_url: None,
             config_sync: false,
             config_branch: "master".to_string(),
             deploy_user: "hlctrl".to_string(),
@@ -221,8 +217,8 @@ impl Config {
         // ── state_root / config_root, their URLs and sync modes ──────────────
         // The defaults live under the XDG data dir, outside any project
         // checkout, so nothing edits the files by hand: the tools own them.
-        let state = clone_settings(&get, "HL_STATE", "homelab-state", DEFAULT_STATE_URL)?;
-        let config = clone_settings(&get, "HL_CONFIG", "homelab-ctrl-config", DEFAULT_CONFIG_URL)?;
+        let state = clone_settings(&get, "HL_STATE", "homelab-state")?;
+        let config = clone_settings(&get, "HL_CONFIG", "homelab-ctrl-config")?;
         let config_branch = get("HL_CONFIG_BRANCH")
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "master".to_string());
@@ -366,18 +362,17 @@ impl Config {
 /// `<PREFIX>_URL` and `<PREFIX>_SYNC`.
 struct CloneSettings {
     root: PathBuf,
-    url: String,
+    url: Option<String>,
     sync: bool,
 }
 
 /// Read the [`CloneSettings`] of the clone whose variables start with
 /// `prefix` (`HL_STATE`, `HL_CONFIG`). The default path is
-/// `<data home>/hlctrl/<dir_name>`; the default URL is `default_url`.
+/// `<data home>/hlctrl/<dir_name>`; the URL has no default.
 fn clone_settings(
     get: &impl Fn(&str) -> Option<String>,
     prefix: &str,
     dir_name: &str,
-    default_url: &str,
 ) -> Result<CloneSettings> {
     let repo_var = format!("{prefix}_REPO");
     let root = match get(&repo_var) {
@@ -395,9 +390,7 @@ fn clone_settings(
             data_home.join("hlctrl").join(dir_name)
         }
     };
-    let url = get(&format!("{prefix}_URL"))
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| default_url.to_string());
+    let url = get(&format!("{prefix}_URL")).filter(|s| !s.is_empty());
     let sync_var = format!("{prefix}_SYNC");
     let sync = match get(&sync_var).map(|v| v.to_ascii_lowercase()).as_deref() {
         // A path given explicitly is used as is (fixtures, the server's
@@ -511,7 +504,7 @@ mod tests {
             PathBuf::from("/x/data/hlctrl/homelab-ctrl-config")
         );
         assert!(cfg.config_sync, "managed default path syncs");
-        assert_eq!(cfg.config_url, DEFAULT_CONFIG_URL);
+        assert_eq!(cfg.config_url, None, "the URL has no default");
         assert_eq!(cfg.config_branch, "master");
     }
 
@@ -529,7 +522,7 @@ mod tests {
         assert_eq!(cfg.state_root, PathBuf::from("/s"));
         assert!(!cfg.state_sync, "an explicit HL_STATE_REPO does not sync");
         assert_eq!(cfg.config_root, PathBuf::from("/c"));
-        assert_eq!(cfg.config_url, "ssh://example/config.git");
+        assert_eq!(cfg.config_url.as_deref(), Some("ssh://example/config.git"));
         assert!(cfg.config_sync);
         assert_eq!(cfg.config_branch, "main");
     }
@@ -698,7 +691,7 @@ mod tests {
             PathBuf::from("/home/user/.local/share/hlctrl/homelab-state")
         );
         assert!(cfg.state_sync, "managed default path syncs");
-        assert_eq!(cfg.state_url, DEFAULT_STATE_URL);
+        assert_eq!(cfg.state_url, None, "the URL has no default");
     }
 
     #[test]
@@ -720,7 +713,7 @@ mod tests {
         ]);
         let cfg = Config::from_getter(map_getter(map)).expect("should succeed");
         assert!(!cfg.state_sync);
-        assert_eq!(cfg.state_url, "ssh://example/state.git");
+        assert_eq!(cfg.state_url.as_deref(), Some("ssh://example/state.git"));
     }
 
     #[test]
@@ -738,19 +731,21 @@ mod tests {
     }
 
     #[test]
-    fn from_getter_state_url_defaults_and_overrides() {
+    fn from_getter_state_url_is_unset_unless_given() {
+        // Unset is not an error here: only a clone that must be made needs
+        // the URL, and `state::sync` reports that.
         let unset = HashMap::from([("HL_STATE_REPO", "/d")]);
         let cfg = Config::from_getter(map_getter(unset)).expect("should succeed");
-        assert_eq!(cfg.state_url, DEFAULT_STATE_URL);
+        assert_eq!(cfg.state_url, None);
 
         // An empty value is absent, as for the other path/URL variables.
         let empty = HashMap::from([("HL_STATE_REPO", "/d"), ("HL_STATE_URL", "")]);
         let cfg = Config::from_getter(map_getter(empty)).expect("should succeed");
-        assert_eq!(cfg.state_url, DEFAULT_STATE_URL);
+        assert_eq!(cfg.state_url, None);
 
         let set = HashMap::from([("HL_STATE_REPO", "/d"), ("HL_STATE_URL", "/srv/origin.git")]);
         let cfg = Config::from_getter(map_getter(set)).expect("should succeed");
-        assert_eq!(cfg.state_url, "/srv/origin.git");
+        assert_eq!(cfg.state_url.as_deref(), Some("/srv/origin.git"));
     }
 
     #[test]

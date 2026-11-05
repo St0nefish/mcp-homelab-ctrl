@@ -79,9 +79,14 @@ pub async fn sync(cfg: &Config, force: bool) -> Result<SyncOutcome, SyncError> {
     }
     sync_clone(
         &cfg.state_root,
-        &cfg.state_url,
+        cfg.state_url.as_deref(),
         &cfg.changelog_branch,
-        "HL_STATE_REPO",
+        CloneVars {
+            repo: "HL_STATE_REPO",
+            url: "HL_STATE_URL",
+            sync: "HL_STATE_SYNC",
+            what: "state repo (the changelog)",
+        },
         force,
     )
     .await
@@ -96,22 +101,37 @@ pub async fn sync_config(cfg: &Config, force: bool) -> Result<SyncOutcome, SyncE
     }
     sync_clone(
         &cfg.config_root,
-        &cfg.config_url,
+        cfg.config_url.as_deref(),
         &cfg.config_branch,
-        "HL_CONFIG_REPO",
+        CloneVars {
+            repo: "HL_CONFIG_REPO",
+            url: "HL_CONFIG_URL",
+            sync: "HL_CONFIG_SYNC",
+            what: "config repo (inventory, server.yaml, node policies)",
+        },
         force,
     )
     .await
 }
 
+/// The variables that configure one clone, and what the clone holds, for
+/// the errors that tell the user which one to set.
+struct CloneVars {
+    repo: &'static str,
+    url: &'static str,
+    sync: &'static str,
+    what: &'static str,
+}
+
 /// Clone `url`'s `branch` into `dir` when there is no clone, else
-/// fast-forward it (see [`sync`]). `repo_var` names the variable that moves
-/// `dir`, for the error about a directory that is not a clone.
+/// fast-forward it (see [`sync`]). A missing clone with no `url` is a config
+/// error naming the variables to set; an existing clone pulls from its own
+/// `origin` and needs no `url`.
 async fn sync_clone(
     dir: &Path,
-    url: &str,
+    url: Option<&str>,
     branch: &str,
-    repo_var: &str,
+    vars: CloneVars,
     force: bool,
 ) -> Result<SyncOutcome, SyncError> {
     if !dir.join(".git").exists() {
@@ -122,10 +142,24 @@ async fn sync_clone(
                 .unwrap_or(true)
         {
             return Err(SyncError::Clone(HlError::Config(format!(
-                "{} exists but is not a git clone; move it aside or set {repo_var}",
-                dir.display()
+                "{} exists but is not a git clone; move it aside or set {}",
+                dir.display(),
+                vars.repo
             ))));
         }
+        let Some(url) = url else {
+            return Err(SyncError::Clone(HlError::Config(format!(
+                "{url_var} is unset and there is no clone at {dir}: set {url_var} to the git \
+                 remote of the {what} (for example ssh://git@git.example.org/acme/<repo>.git) \
+                 so it can be cloned there, set {repo_var} to an existing clone, or set \
+                 {sync_var}=off",
+                url_var = vars.url,
+                dir = dir.display(),
+                what = vars.what,
+                repo_var = vars.repo,
+                sync_var = vars.sync,
+            ))));
+        };
         if let Some(parent) = dir.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| HlError::Config(format!("cannot create {}: {e}", parent.display())))?;
@@ -175,7 +209,7 @@ mod tests {
 
     fn cfg(origin: &Path, root: &Path) -> Config {
         let mut c = Config::with_state_root(root);
-        c.state_url = origin.display().to_string();
+        c.state_url = Some(origin.display().to_string());
         c.state_sync = true;
         c
     }
@@ -220,7 +254,7 @@ mod tests {
         sync(&c, false).await.unwrap();
 
         let mut gone = c.clone();
-        gone.state_url = "unused".into();
+        gone.state_url = Some("unused".into());
         drop(o); // origin disappears
         assert!(matches!(
             sync(&gone, true).await,
@@ -305,8 +339,8 @@ mod tests {
 
         let t = tempfile::tempdir().unwrap();
         let mut c = Config::with_roots(t.path().join("state"), t.path().join("config"));
-        c.state_url = state_origin.path().display().to_string();
-        c.config_url = config_origin.path().display().to_string();
+        c.state_url = Some(state_origin.path().display().to_string());
+        c.config_url = Some(config_origin.path().display().to_string());
 
         // Off by default for explicit paths.
         assert_eq!(sync_config(&c, false).await.unwrap(), SyncOutcome::Disabled);
@@ -331,12 +365,47 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         std::fs::write(t.path().join("stray"), "x").unwrap();
         let mut c = Config::with_roots(t.path().join("unused"), t.path());
-        c.config_url = o.path().display().to_string();
+        c.config_url = Some(o.path().display().to_string());
         c.config_sync = true;
         assert!(matches!(
             sync_config(&c, false).await,
             Err(SyncError::Clone(HlError::Config(m))) if m.contains("HL_CONFIG_REPO")
         ));
+    }
+
+    /// A clone that must be made but has no URL is a config error naming the
+    /// URL variable; nothing is created.
+    #[tokio::test]
+    async fn a_missing_clone_without_a_url_names_the_url_variable() {
+        let t = tempfile::tempdir().unwrap();
+        let mut c = Config::with_roots(t.path().join("state"), t.path().join("config"));
+        c.state_sync = true;
+        c.config_sync = true;
+        assert!(matches!(
+            sync(&c, false).await,
+            Err(SyncError::Clone(HlError::Config(m)))
+                if m.contains("HL_STATE_URL is unset") && m.contains("HL_STATE_REPO")
+        ));
+        assert!(matches!(
+            sync_config(&c, false).await,
+            Err(SyncError::Clone(HlError::Config(m)))
+                if m.contains("HL_CONFIG_URL is unset") && m.contains("HL_CONFIG_REPO")
+        ));
+        assert!(!t.path().join("state").exists());
+        assert!(!t.path().join("config").exists());
+    }
+
+    /// An existing clone pulls from its own `origin`: no URL is needed.
+    #[tokio::test]
+    async fn an_existing_clone_syncs_without_a_url() {
+        let o = origin();
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("clone");
+        let c = cfg(o.path(), &root);
+        assert_eq!(sync(&c, false).await.unwrap(), SyncOutcome::Cloned);
+        let mut no_url = c.clone();
+        no_url.state_url = None;
+        assert_eq!(sync(&no_url, true).await.unwrap(), SyncOutcome::Updated);
     }
 
     #[tokio::test]
