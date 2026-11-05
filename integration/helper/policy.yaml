@@ -4,7 +4,9 @@
 #
 #   apps   ZFS dataset testpool/hl/apps, compose projects directly inside it
 #   files  ZFS dataset testpool/hl/files, plain files and child datasets
-#   bt     btrfs subvolume /testbtrfs/hl on the guest's btrfs disk
+#   bt     btrfs subvolume /testbtrfs/hl on the guest's btrfs disk; subvolumes may be
+#          created and deleted beneath /testbtrfs/hl/itest (`btrfs.subvolumes`, the mcp
+#          suite's btrfs_node)
 #   local  a directory on the root filesystem, the one /etc is on, so a hardlink to
 #          /etc/shadow can be planted inside a root
 #   itest  the projects root of the compose, cli and mcp suites (owned by the login
@@ -40,6 +42,10 @@ fs:
     - testpool/hl
   block_datasets:
     - testpool/hl/blocked
+
+btrfs:
+  subvolumes:
+    - /testbtrfs/hl/itest
 
 sanoid:
   config: /etc/sanoid/sanoid.conf

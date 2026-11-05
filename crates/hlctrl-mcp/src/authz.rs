@@ -70,6 +70,8 @@ use hlctrl_core::files::secrets::{SecretWrite, list_secrets, secret_set_matched}
 use hlctrl_core::files::target::{
     FileSelector, ResolvedFile, resolve_dir_matched, resolve_file_matched,
 };
+use hlctrl_core::fs::btrfs::BtrfsManager;
+use hlctrl_core::fs::btrfs_target::{self, BtrfsSnapshotPath, SubvolumePath};
 use hlctrl_core::fs::capability::Capability;
 use hlctrl_core::fs::destroy::DestroyOptions;
 use hlctrl_core::fs::guard::Operation;
@@ -207,6 +209,22 @@ pub(crate) struct NewZfsDataset {
     pub would_be: DatasetName,
     pub req: CreateRequest,
     pub mgr: ZfsManager,
+    pub node: String,
+}
+
+/// A btrfs subvolume, named by its absolute path on its node, with that
+/// node's manager. Unlike a ZFS dataset it is not listed first: the helper
+/// itself refuses a path that is not a subvolume.
+pub(crate) struct BtrfsSubvolume {
+    pub path: SubvolumePath,
+    pub mgr: BtrfsManager,
+    pub node: String,
+}
+
+/// A `pre-` snapshot of a btrfs subvolume; authorized on its subvolume.
+pub(crate) struct BtrfsSnapshot {
+    pub snapshot: BtrfsSnapshotPath,
+    pub mgr: BtrfsManager,
     pub node: String,
 }
 
@@ -348,6 +366,21 @@ impl Subject for ZfsDataset {
 impl Subject for ZfsSnapshot {
     fn targets(&self) -> Vec<OpTarget> {
         vec![dataset_of(&self.node, &self.snapshot.dataset().to_string())]
+    }
+}
+
+impl Subject for BtrfsSubvolume {
+    fn targets(&self) -> Vec<OpTarget> {
+        vec![dataset_of(&self.node, &self.path.to_string())]
+    }
+}
+
+impl Subject for BtrfsSnapshot {
+    fn targets(&self) -> Vec<OpTarget> {
+        vec![dataset_of(
+            &self.node,
+            &self.snapshot.subvolume().to_string(),
+        )]
     }
 }
 
@@ -1339,6 +1372,7 @@ impl HomelabServer {
     ) -> Result<(DatasetName, ZfsManager, String), HlError> {
         let named = json!({"type": "dataset", "dataset": dataset, "node": node});
         resolve::reject_wildcard("dataset", dataset)?;
+        self.zfs_only(principal, op, dataset, node).await?;
         let name = DatasetName::parse(dataset).map_err(|e| HlError::InvalidInput {
             message: e.to_string(),
         })?;
@@ -1430,6 +1464,100 @@ impl HomelabServer {
         };
         let listed = self.conceal(principal, op, named, listed)?;
         Ok((listed, mgr, found))
+    }
+
+    /// Refuse a btrfs path (`name` starting with `/`) given to an op that
+    /// takes a ZFS name: `unsupported` on the btrfs node, or what resolving
+    /// the node refuses first. A grant is pre-checked by name first, and
+    /// sees only its own nodes. Anything else passes.
+    pub(crate) async fn zfs_only(
+        &self,
+        principal: &Principal,
+        op: &str,
+        name: &str,
+        node: Option<&str>,
+    ) -> Result<(), HlError> {
+        if !btrfs_target::is_btrfs_name(name) {
+            return Ok(());
+        }
+        let named = json!({"type": "dataset", "dataset": name, "node": node});
+        let candidates = self.dataset_candidates(principal, op, node, name, &named)?;
+        let inv = self.load_inventory().await?;
+        let need = crate::ops::capability_of_op(op).unwrap_or(Capability::Datasets);
+        let e = match btrfs_target::resolve_btrfs_node(&inv, node, need, candidates.as_ref()) {
+            Err(e) => e,
+            // The op's capability is one btrfs has: the caller should have
+            // dispatched to its btrfs command.
+            Ok(n) => HlError::InvalidInput {
+                message: format!("internal: {op} on btrfs node {n:?} reached its ZFS command"),
+            },
+        };
+        self.conceal(principal, op, &named, Err(e))
+    }
+
+    /// The node and manager of a btrfs path: checked by name (a grant needs
+    /// a node rule listing `op`: a dataset rule names a ZFS dataset), then
+    /// its node resolved ([`btrfs_target::resolve_btrfs_node`], among a
+    /// grant's own nodes).
+    async fn btrfs_lookup(
+        &self,
+        principal: &Principal,
+        op: &str,
+        path: &str,
+        node: Option<&str>,
+    ) -> Result<(BtrfsManager, String), HlError> {
+        let named = json!({"type": "dataset", "dataset": path, "node": node});
+        let candidates = self.dataset_candidates(principal, op, node, path, &named)?;
+        let inv = self.load_inventory().await?;
+        let need = crate::ops::capability_of_op(op).unwrap_or(Capability::Datasets);
+        let found = btrfs_target::resolve_btrfs_node(&inv, node, need, candidates.as_ref());
+        let found = self.conceal(principal, op, &named, found)?;
+        let entry = inv.get(&found).ok_or_else(|| HlError::UnknownNode {
+            node: found.clone(),
+        });
+        let entry = self.conceal(principal, op, &named, entry)?;
+        let mgr =
+            btrfs_target::btrfs_manager_for(entry, &self.runner, &self.cfg.deploy_user).await?;
+        Ok((mgr, found))
+    }
+
+    /// A btrfs subvolume path, resolved to its node and authorized for `op`.
+    pub(crate) async fn btrfs_target(
+        &self,
+        principal: &Principal,
+        op: &'static str,
+        path: &str,
+        node: Option<&str>,
+    ) -> Result<Authorized<BtrfsSubvolume>, HlError> {
+        let path = SubvolumePath::parse(path)?;
+        let (mgr, node) = self
+            .btrfs_lookup(principal, op, &path.to_string(), node)
+            .await?;
+        self.authorize(principal, op, BtrfsSubvolume { path, mgr, node })
+    }
+
+    /// A btrfs `pre-` snapshot path, resolved to its node and authorized for
+    /// `op` on its subvolume.
+    pub(crate) async fn btrfs_snapshot_target(
+        &self,
+        principal: &Principal,
+        op: &'static str,
+        snapshot: &str,
+        node: Option<&str>,
+    ) -> Result<Authorized<BtrfsSnapshot>, HlError> {
+        let snapshot = BtrfsSnapshotPath::parse(snapshot)?;
+        let (mgr, node) = self
+            .btrfs_lookup(principal, op, &snapshot.subvolume().to_string(), node)
+            .await?;
+        self.authorize(
+            principal,
+            op,
+            BtrfsSnapshot {
+                snapshot,
+                mgr,
+                node,
+            },
+        )
     }
 }
 
@@ -2091,6 +2219,57 @@ impl HomelabServer {
     ) -> Result<(), HlError> {
         auth.require("snapshot.destroy")?;
         auth.mgr.destroy_snapshot(&auth.snapshot).await.map(|_| ())
+    }
+
+    // ---- btrfs subvolumes ---------------------------------------------------
+
+    pub(crate) async fn btrfs_create_of(
+        &self,
+        auth: &Authorized<BtrfsSubvolume>,
+    ) -> Result<hlctrl_core::fs::btrfs_mutate::SubvolumeCreated, HlError> {
+        auth.require("dataset.create")?;
+        auth.mgr.create_subvolume(&auth.path).await
+    }
+
+    pub(crate) async fn btrfs_preflight_of(
+        &self,
+        auth: &Authorized<BtrfsSubvolume>,
+    ) -> Result<hlctrl_core::fs::btrfs_mutate::SubvolumePreflight, HlError> {
+        auth.require("dataset.destroy_preflight")?;
+        auth.mgr.destroy_preflight(&auth.path).await
+    }
+
+    pub(crate) async fn btrfs_destroy_of(
+        &self,
+        auth: &Authorized<BtrfsSubvolume>,
+    ) -> Result<hlctrl_core::fs::btrfs_mutate::SubvolumeDestroyed, HlError> {
+        auth.require("dataset.destroy")?;
+        auth.mgr.destroy_subvolume(&auth.path).await
+    }
+
+    pub(crate) async fn btrfs_snapshot_list_of(
+        &self,
+        auth: &Authorized<BtrfsSubvolume>,
+    ) -> Result<hlctrl_core::fs::btrfs_mutate::SnapshotListing, HlError> {
+        auth.require("snapshot.list")?;
+        auth.mgr.list_snapshots(&auth.path).await
+    }
+
+    pub(crate) async fn btrfs_snapshot_create_of(
+        &self,
+        auth: &Authorized<BtrfsSubvolume>,
+        slug: &hlctrl_core::priv_client::proto::types::PreOpSlug,
+    ) -> Result<String, HlError> {
+        auth.require("snapshot.create")?;
+        auth.mgr.create_snapshot(&auth.path, slug).await
+    }
+
+    pub(crate) async fn btrfs_snapshot_destroy_of(
+        &self,
+        auth: &Authorized<BtrfsSnapshot>,
+    ) -> Result<u64, HlError> {
+        auth.require("snapshot.destroy")?;
+        auth.mgr.destroy_snapshot(&auth.snapshot).await
     }
 
     // ---- node operations ---------------------------------------------------

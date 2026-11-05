@@ -202,7 +202,7 @@ impl BtrfsExtras for BtrfsManager {
 
 impl BtrfsManager {
     /// The node helper's client for this manager's node.
-    fn helper(&self) -> PrivClient {
+    pub(crate) fn helper(&self) -> PrivClient {
         self.runner.priv_client(&self.host, &self.user)
     }
 

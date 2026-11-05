@@ -318,8 +318,17 @@ enum Cmd {
     /// A remediation flag applies to everything the preflight lists of that
     /// kind; the destroy re-checks each against a fresh preflight and refuses
     /// anything the node no longer reports.
+    ///
+    /// On a btrfs node name the subvolume by its absolute path: the btrfs
+    /// preflight (top level, default subvolume, nested subvolumes and
+    /// snapshots, mounts, processes and other namespaces using it, a project
+    /// directory) is printed, and `btrfs subvolume delete` deletes
+    /// that one subvolume once nothing blocks it; the helper re-checks under
+    /// its lock. No remediation applies: `--release-holds` is refused.
     DatasetDestroy {
-        /// Dataset to destroy, e.g. `tank/app`. Wildcards are rejected.
+        /// Dataset to destroy, e.g. `tank/app`, or a btrfs subvolume's
+        /// absolute path (that subvolume alone, never recursive). Wildcards
+        /// are rejected.
         dataset: String,
         /// Node hosting the dataset [default: the one node hosting its pool].
         #[arg(long)]

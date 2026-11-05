@@ -66,6 +66,7 @@ use hlctrl_core::files::secrets::{
     validate_secret_set_target,
 };
 use hlctrl_core::files::target::{FileSelector, ResolvedFile, resolve_file};
+use hlctrl_core::fs::btrfs_target::{self, BtrfsSnapshotPath, SubvolumePath};
 use hlctrl_core::fs::capability::Capability;
 use hlctrl_core::fs::dataset_diff::DiffRequest;
 use hlctrl_core::fs::guard::Operation;
@@ -578,9 +579,14 @@ pub enum NodeCmd {
 
     /// List a ZFS dataset's snapshots in creation order, with age, createtxg,
     /// userrefs and user holds (read-only).
+    ///
+    /// On a btrfs node name the subvolume by its absolute path: its
+    /// read-only snapshots in its `.snapshots` directory (btrfs has no
+    /// holds; `--recursive` is refused).
     #[command(name = "snapshot-list")]
     SnapshotList {
-        /// Dataset, e.g. `tank/app`. Wildcards are rejected.
+        /// Dataset, e.g. `tank/app`, or a btrfs subvolume's absolute path.
+        /// Wildcards are rejected.
         dataset: String,
         /// Node hosting the pool [default: the one node hosting it].
         #[arg(long)]
@@ -626,10 +632,14 @@ pub enum NodeCmd {
     /// `--snapshot NAME` (and no dataset or `--slug`) nothing is created: the
     /// hold is placed on that existing snapshot, and `--hold` is required.
     /// `--reason` is recorded in the changelog.
+    ///
+    /// On a btrfs node name the subvolume by its absolute path: a read-only
+    /// snapshot `<subvolume>/.snapshots/pre-<slug>-<timestamp>`; `--hold`,
+    /// `--ttl` and `--snapshot` are refused.
     #[command(name = "snapshot-create")]
     SnapshotCreate {
-        /// Dataset, e.g. `tank/app`. Wildcards are rejected. Required unless
-        /// `--snapshot`.
+        /// Dataset, e.g. `tank/app`, or a btrfs subvolume's absolute path.
+        /// Wildcards are rejected. Required unless `--snapshot`.
         dataset: Option<String>,
         /// The slug of the snapshot name. Required unless `--snapshot`.
         #[arg(long)]
@@ -664,9 +674,16 @@ pub enum NodeCmd {
 
     /// Create a ZFS dataset (`zfs create`; its parent must exist).
     /// `--reason` is recorded in the changelog.
+    ///
+    /// On a btrfs node name the subvolume by its absolute path (`btrfs
+    /// subvolume create`, never `-p`): it must lie within the node policy's
+    /// `btrfs.subvolumes`, and it gets a root-owned `.snapshots` directory.
+    /// `--mountpoint`, `--owner`, `--group`, `--mode` and `--prop` are
+    /// refused.
     #[command(name = "dataset-create")]
     DatasetCreate {
-        /// Dataset to create, e.g. `tank/app`. Wildcards are rejected.
+        /// Dataset to create, e.g. `tank/app`, or a btrfs subvolume's
+        /// absolute path. Wildcards are rejected.
         dataset: String,
         /// Node hosting the pool [default: the one node hosting it].
         #[arg(long)]
@@ -789,10 +806,16 @@ pub enum NodeCmd {
     /// released from the snapshot (any snapshot, not only `pre-*`). The
     /// snapshot name must be retyped to confirm, unless `--yes`. `--reason`
     /// is recorded in the changelog.
+    ///
+    /// On a btrfs node name the snapshot by its path,
+    /// `<subvolume>/.snapshots/pre-...`: it must be a read-only snapshot of
+    /// that subvolume that nothing mounts or uses. `--release-hold` is
+    /// refused.
     #[command(name = "snapshot-destroy")]
     SnapshotDestroy {
-        /// Snapshot to destroy, `pool/dataset@pre-...` (or to release a hold
-        /// from, `pool/dataset@name`).
+        /// Snapshot to destroy, `pool/dataset@pre-...` or
+        /// `<subvolume>/.snapshots/pre-...` (or to release a hold from,
+        /// `pool/dataset@name`).
         snapshot: String,
         /// Release the user hold with this tag instead of destroying.
         #[arg(long)]
@@ -1533,6 +1556,24 @@ pub async fn execute(
             dataset,
             node,
             recursive,
+        } if btrfs_target::is_btrfs_name(&dataset) => {
+            if recursive {
+                return Err(invalid(
+                    "--recursive is ZFS-only: a btrfs subvolume's snapshots are the ones in its \
+                     own `.snapshots` directory",
+                ));
+            }
+            let path = SubvolumePath::parse(&dataset)?;
+            let (mgr, node) =
+                btrfs_node_target(env, node.as_deref(), Capability::Snapshots).await?;
+            let listing = mgr.list_snapshots(&path).await?;
+            Ok(with_node(&node, &listing))
+        }
+
+        NodeCmd::SnapshotList {
+            dataset,
+            node,
+            recursive,
         } => {
             let dataset = zfs_mutate::parse_dataset(&dataset)?;
             let (name, mgr, node) = dataset_target(
@@ -1555,6 +1596,7 @@ pub async fn execute(
             node,
             limit,
         } => {
+            zfs_only(env, &dataset, node.as_deref(), Capability::Diff)?;
             let req = DiffRequest::parse(&dataset, &from, &to, limit)?;
             let (name, mgr, node) = dataset_target(
                 env,
@@ -1565,6 +1607,52 @@ pub async fn execute(
             .await?;
             let diff = mgr.dataset_diff(&name, &req).await?;
             Ok(with_node(&node, &diff))
+        }
+
+        NodeCmd::SnapshotCreate {
+            dataset,
+            slug,
+            hold,
+            ttl,
+            snapshot,
+            node,
+            reason,
+        } if dataset.as_deref().is_some_and(btrfs_target::is_btrfs_name)
+            || snapshot.as_deref().is_some_and(btrfs_target::is_btrfs_name) =>
+        {
+            btrfs_target::refuse_zfs_snapshot_extras(
+                hold.as_deref(),
+                ttl.as_deref(),
+                snapshot.as_deref(),
+            )?;
+            let (Some(dataset), Some(slug)) = (dataset, slug) else {
+                return Err(invalid(
+                    "a dataset and --slug are required to take a snapshot",
+                ));
+            };
+            let path = SubvolumePath::parse(&dataset)?;
+            let slug = zfs_mutate::parse_slug(&slug)?;
+            let (mgr, node) =
+                btrfs_node_target(env, node.as_deref(), Capability::Snapshots).await?;
+            let taken = mgr.create_snapshot(&path, &slug).await?;
+            let changelog = env
+                .log(
+                    ChangeRecord {
+                        area: "btrfs",
+                        op: "snapshot.create",
+                        node: &node,
+                        subject: &taken,
+                    },
+                    reason.as_deref(),
+                )
+                .await;
+            Ok(json!({
+                "node": node,
+                "backend": "btrfs",
+                "dataset": path.to_string(),
+                "snapshot": taken,
+                "changelog": changelog,
+            }))
         }
 
         NodeCmd::SnapshotCreate {
@@ -1677,6 +1765,49 @@ pub async fn execute(
             mode,
             props,
             reason,
+        } if btrfs_target::is_btrfs_name(&dataset) => {
+            for (arg, given) in [
+                ("--mountpoint", mountpoint.is_some()),
+                ("--owner", owner.is_some()),
+                ("--group", group.is_some()),
+                ("--mode", mode.is_some()),
+                ("--prop", !props.is_empty()),
+            ] {
+                if given {
+                    return Err(invalid(format!(
+                        "{arg} is ZFS-only: a btrfs subvolume is created where its path is, owned \
+                         by root, with no properties"
+                    )));
+                }
+            }
+            let path = SubvolumePath::parse(&dataset)?;
+            let (mgr, node) = btrfs_node_target(env, node.as_deref(), Capability::Datasets).await?;
+            let out = mgr.create_subvolume(&path).await?;
+            let changelog = env
+                .log(
+                    ChangeRecord {
+                        area: "btrfs",
+                        op: "dataset.create",
+                        node: &node,
+                        subject: &path.to_string(),
+                    },
+                    reason.as_deref(),
+                )
+                .await;
+            let mut body = with_node(&node, &out);
+            body["changelog"] = changelog;
+            Ok(body)
+        }
+
+        NodeCmd::DatasetCreate {
+            dataset,
+            node,
+            mountpoint,
+            owner,
+            group,
+            mode,
+            props,
+            reason,
         } => {
             let props = parse_props(&props)?;
             let req = zfs_mutate::CreateRequest::parse(
@@ -1719,13 +1850,14 @@ pub async fn execute(
             reason,
             yes,
         } => {
+            zfs_only(env, &dataset, node.as_deref(), Capability::Properties)?;
             let dataset = zfs_mutate::parse_dataset(&dataset)?;
             let (prop, parsed) = zfs_mutate::parse_set(&prop, &value)?;
             let (_, mgr, node) = dataset_target(
                 env,
                 &dataset.to_string(),
                 node.as_deref(),
-                Capability::Datasets,
+                Capability::Properties,
             )
             .await?;
             confirmed(yes, &dataset.to_string(), confirm)?;
@@ -1756,13 +1888,14 @@ pub async fn execute(
             reason,
             yes,
         } => {
+            zfs_only(env, &dataset, node.as_deref(), Capability::Properties)?;
             let dataset = zfs_mutate::parse_dataset(&dataset)?;
             let prop = zfs_mutate::parse_prop(&prop)?;
             let (_, mgr, node) = dataset_target(
                 env,
                 &dataset.to_string(),
                 node.as_deref(),
-                Capability::Datasets,
+                Capability::Properties,
             )
             .await?;
             confirmed(yes, &dataset.to_string(), confirm)?;
@@ -1788,6 +1921,7 @@ pub async fn execute(
             node,
             reason,
         } => {
+            zfs_only(env, &dataset, node.as_deref(), Capability::Share)?;
             let dataset = zfs_mutate::parse_dataset(&dataset)?;
             let (_, mgr, node) = dataset_target(
                 env,
@@ -1820,6 +1954,7 @@ pub async fn execute(
             reason,
             yes,
         } => {
+            zfs_only(env, &snapshot, node.as_deref(), Capability::Rollback)?;
             let snapshot = zfs_mutate::parse_snapshot(&snapshot)?;
             let (_, mgr, node) = dataset_target(
                 env,
@@ -1844,6 +1979,47 @@ pub async fn execute(
             let mut body = with_node(&node, &out);
             body["changelog"] = changelog;
             Ok(body)
+        }
+
+        NodeCmd::SnapshotDestroy {
+            snapshot,
+            release_hold: Some(_),
+            ..
+        } if btrfs_target::is_btrfs_name(&snapshot) => Err(invalid(
+            "--release-hold is ZFS-only: btrfs has no user holds",
+        )),
+
+        NodeCmd::SnapshotDestroy {
+            snapshot,
+            release_hold: None,
+            node,
+            reason,
+            yes,
+        } if btrfs_target::is_btrfs_name(&snapshot) => {
+            let snapshot = BtrfsSnapshotPath::parse(&snapshot)?;
+            let (mgr, node) =
+                btrfs_node_target(env, node.as_deref(), Capability::Snapshots).await?;
+            confirmed(yes, &snapshot.to_string(), confirm)?;
+            let subvolume_id = mgr.destroy_snapshot(&snapshot).await?;
+            let changelog = env
+                .log(
+                    ChangeRecord {
+                        area: "btrfs",
+                        op: "snapshot.destroy",
+                        node: &node,
+                        subject: &snapshot.to_string(),
+                    },
+                    reason.as_deref(),
+                )
+                .await;
+            Ok(json!({
+                "node": node,
+                "backend": "btrfs",
+                "snapshot": snapshot.to_string(),
+                "subvolume_id": subvolume_id,
+                "destroyed": true,
+                "changelog": changelog,
+            }))
         }
 
         NodeCmd::SnapshotDestroy {
@@ -2245,6 +2421,7 @@ async fn sanoid_command(
     };
     match cmd {
         SanoidCmd::Get { dataset, node } => {
+            zfs_only(env, &dataset, node.as_deref(), Capability::Retention)?;
             let dataset = zfs_mutate::parse_dataset(&dataset)?;
             let (_, mgr, node) = dataset_target(
                 env,
@@ -2270,6 +2447,7 @@ async fn sanoid_command(
             yes,
         } => {
             let reason = reason_of(&reason)?;
+            zfs_only(env, &dataset, node.as_deref(), Capability::Retention)?;
             let dataset = zfs_mutate::parse_dataset(&dataset)?;
             let req = sanoid::SetRequest::parse(
                 &dataset,
@@ -2304,6 +2482,7 @@ async fn sanoid_command(
             yes,
         } => {
             let reason = reason_of(&reason)?;
+            zfs_only(env, &dataset, node.as_deref(), Capability::Retention)?;
             let dataset = zfs_mutate::parse_dataset(&dataset)?;
             sanoid::parse_expected_sha256(&expected_sha256)?;
             let (_, mgr, node) = dataset_target(
@@ -2371,6 +2550,37 @@ async fn dataset_target(
         need,
     )
     .await?)
+}
+
+/// Refuse a btrfs path (`name` starting with `/`) given to a command that
+/// takes a ZFS name: `unsupported` on the btrfs node, or what resolving the
+/// node refuses first, before anything is asked. As the tools do.
+fn zfs_only(env: &Env<'_>, name: &str, node: Option<&str>, need: Capability) -> Result<()> {
+    if btrfs_target::is_btrfs_name(name) {
+        return Err(btrfs_target::refuse_btrfs_name(env.inv, node, need).into());
+    }
+    Ok(())
+}
+
+/// The btrfs node a subvolume path is on and its manager, for an operation
+/// needing `need` ([`btrfs_target::resolve_btrfs_target`]).
+async fn btrfs_node_target(
+    env: &Env<'_>,
+    node: Option<&str>,
+    need: Capability,
+) -> Result<(hlctrl_core::fs::btrfs::BtrfsManager, String)> {
+    Ok(
+        btrfs_target::resolve_btrfs_target(env.inv, &env.runner, &env.cfg.deploy_user, node, need)
+            .await?,
+    )
+}
+
+/// An `invalid_input` error, typed as the tools' is.
+fn invalid(message: impl Into<String>) -> anyhow::Error {
+    HlError::InvalidInput {
+        message: message.into(),
+    }
+    .into()
 }
 
 /// `name=value` pairs into a map; a repeated name is refused.
@@ -5931,5 +6141,191 @@ mod tests {
         assert!(op_resolver_for(&list).unwrap().is_none());
         let snap = parse(&["snapshot-list", "tank/app"]);
         assert!(op_resolver_for(&snap).unwrap().is_none());
+    }
+}
+
+/// The dataset and snapshot commands on a btrfs node, against a fake helper
+/// (fixture results, not captured from a live node).
+#[cfg(test)]
+mod btrfs_tests {
+    use clap::Parser;
+
+    use hlctrl_core::priv_client::proto::btrfs_ops::{
+        BtrfsDeleteResult, BtrfsSnapshot, BtrfsSnapshotDelete, BtrfsSnapshotResult,
+        BtrfsSubvolumeCreate, BtrfsSubvolumeCreateResult,
+    };
+    use hlctrl_core::priv_client::proto::method::Method;
+    use hlctrl_core::priv_client::proto::types::PathRef;
+    use hlctrl_core::priv_client::testing::{FakeHelper, policy};
+    use hlctrl_priv::policy::schema::FsSection;
+
+    use super::*;
+
+    #[derive(Debug, Parser)]
+    struct Harness {
+        #[command(subcommand)]
+        cmd: NodeCmd,
+    }
+
+    fn helper() -> FakeHelper {
+        let h = FakeHelper::new();
+        h.with_policy(policy(
+            &[("data", "/mnt/data", false)],
+            FsSection {
+                allow_paths: vec!["/mnt/data/**".into()],
+                ..FsSection::default()
+            },
+        ));
+        h
+    }
+
+    async fn run(h: &FakeHelper, args: &[&str]) -> Result<Value> {
+        let inv = Inventory::from_str(
+            "nodes:\n  desk:\n    ssh_host: desk-host\n    ssh_user: admin\n    \
+             filesystem: btrfs\n    enabled: true\n",
+        )
+        .unwrap();
+        let cfg = Config::with_state_root("/nonexistent");
+        let env = Env {
+            inv: &inv,
+            cfg: &cfg,
+            runner: Arc::new(h.clone()),
+            op_resolver: None,
+            infra_issues: None,
+            infra_missing: Vec::new(),
+        };
+        let mut argv = vec!["hlctrl"];
+        argv.extend_from_slice(args);
+        let cmd = Harness::try_parse_from(argv).expect("parses").cmd;
+        execute(cmd, &env, &|_| Ok(())).await
+    }
+
+    fn code(r: Result<Value>) -> Value {
+        error_json(&r.expect_err("an error"))["error"].clone()
+    }
+
+    #[tokio::test]
+    async fn dataset_create_makes_a_subvolume() {
+        let h = helper();
+        h.on::<BtrfsSubvolumeCreate, _>(|p| {
+            Ok(BtrfsSubvolumeCreateResult {
+                snapshot_dir: PathRef {
+                    root: p.subvolume.root.clone(),
+                    rel: p.subvolume.rel.join(".snapshots").unwrap(),
+                },
+                subvolume: p.subvolume,
+                subvolume_id: Some(310),
+                uuid: None,
+                after: None,
+            })
+        });
+        let out = run(&h, &["dataset-create", "/mnt/data/web"]).await.unwrap();
+        assert_eq!(out["node"], "desk");
+        assert_eq!(out["snapshot_dir"], "/mnt/data/web/.snapshots");
+        assert_eq!(
+            h.calls_of(Method::BtrfsSubvolumeCreate)[0].params,
+            json!({"subvolume": {"root": "data", "rel": "web"}})
+        );
+    }
+
+    #[tokio::test]
+    async fn the_zfs_only_arguments_and_commands_are_refused_before_any_call() {
+        let h = helper();
+        for args in [
+            &["dataset-create", "/mnt/data/web", "--mode", "0755"][..],
+            &[
+                "dataset-create",
+                "/mnt/data/web",
+                "--prop",
+                "compression=zstd",
+            ],
+            &["snapshot-list", "/mnt/data/web", "--recursive"],
+            &[
+                "snapshot-create",
+                "/mnt/data/web",
+                "--slug",
+                "x",
+                "--ttl",
+                "14d",
+            ],
+            &["snapshot-create", "/mnt/data/web", "--slug", "x", "--hold"],
+            &[
+                "snapshot-destroy",
+                "/mnt/data/web/.snapshots/pre-x-20240101T000000",
+                "--release-hold",
+                "keep",
+            ],
+            &["snapshot-destroy", "/mnt/data/web/.snapshots/golden"],
+        ] {
+            assert_eq!(code(run(&h, args).await), "invalid_input", "{args:?}");
+        }
+        for args in [
+            &[
+                "dataset-set",
+                "/mnt/data/web",
+                "compression",
+                "zstd",
+                "--yes",
+            ][..],
+            &[
+                "dataset-rollback",
+                "/mnt/data/web/.snapshots/pre-x-20240101T000000",
+                "--yes",
+            ],
+            &["dataset-diff", "/mnt/data/web", "--from", "a", "--to", "b"],
+        ] {
+            assert_eq!(code(run(&h, args).await), "unsupported", "{args:?}");
+        }
+        assert!(h.calls().is_empty(), "{:?}", h.methods());
+    }
+
+    #[tokio::test]
+    async fn snapshot_create_and_destroy_by_path() {
+        let h = helper();
+        h.on::<BtrfsSnapshot, _>(|p| {
+            Ok(BtrfsSnapshotResult {
+                snapshot: PathRef {
+                    root: p.subvolume.root.clone(),
+                    rel: p
+                        .subvolume
+                        .rel
+                        .join(".snapshots")
+                        .unwrap()
+                        .join(&format!("pre-{}-20240101T000000", p.slug))
+                        .unwrap(),
+                },
+                before: None,
+                after: None,
+            })
+        });
+        h.on::<BtrfsSnapshotDelete, _>(|p| {
+            Ok(BtrfsDeleteResult {
+                deleted: p.snapshot,
+                subvolume_id: 320,
+                before: None,
+            })
+        });
+        let out = run(
+            &h,
+            &["snapshot-create", "/mnt/data/web", "--slug", "upgrade"],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            out["snapshot"],
+            "/mnt/data/web/.snapshots/pre-upgrade-20240101T000000"
+        );
+        let out = run(
+            &h,
+            &[
+                "snapshot-destroy",
+                "/mnt/data/web/.snapshots/pre-upgrade-20240101T000000",
+                "--yes",
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["destroyed"], true);
+        assert_eq!(out["subvolume_id"], 320);
     }
 }

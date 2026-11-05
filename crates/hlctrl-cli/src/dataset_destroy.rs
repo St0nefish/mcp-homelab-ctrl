@@ -1,5 +1,7 @@
 //! `hlctrl dataset-destroy`: preflight a ZFS dataset destroy, then (unless
-//! `--dry-run`) perform it after the operator retypes the dataset name.
+//! `--dry-run`) perform it after the operator retypes the dataset name. A
+//! name starting with `/` is a btrfs subvolume path, destroyed the same way
+//! with the btrfs preflight ([`run_btrfs`]).
 //!
 //! This file is the CLI edge for the operation: it is where a typed
 //! [`DestroyError`] / [`DestroyPreflight`] becomes text. Everything it calls
@@ -16,6 +18,8 @@ use hlctrl_core::HlError;
 use hlctrl_core::changelog::ChangeRecord;
 use hlctrl_core::config::Config;
 use hlctrl_core::files::apply::{HolderTool, write_holder};
+use hlctrl_core::fs::btrfs_mutate::SubvolumePreflight;
+use hlctrl_core::fs::btrfs_target::{self, SubvolumePath};
 use hlctrl_core::fs::destroy::{Blocker, DestroyError, DestroyOptions, DestroyPreflight, HoldRef};
 use hlctrl_core::fs::observer::FsObserver;
 use hlctrl_core::fs::path::DatasetName;
@@ -23,6 +27,7 @@ use hlctrl_core::fs::resolve;
 use hlctrl_core::git::GitRepo;
 use hlctrl_core::inventory::Inventory;
 use hlctrl_core::line::strip_line_ending;
+use hlctrl_core::priv_client::proto::btrfs_ops::BtrfsBlocker;
 use hlctrl_core::ssh::SshRunner;
 
 /// The remediations the operator asked for on the command line. Each applies
@@ -232,6 +237,9 @@ pub async fn run(
     runner: Arc<dyn SshRunner>,
     req: Request<'_>,
 ) -> Result<bool> {
+    if btrfs_target::is_btrfs_name(req.dataset) {
+        return run_btrfs(inv, cfg, runner, req).await;
+    }
     let (name, mgr, node) = resolve::resolve_destroy_target(
         inv,
         &runner,
@@ -337,6 +345,168 @@ pub async fn run(
         // The `Display` carries the cause and the completed steps.
         Err(e) => Err(anyhow!(e)),
     }
+}
+
+/// One line per btrfs blocker, as the preflight text shows it.
+fn btrfs_blocker_line(b: &BtrfsBlocker) -> String {
+    match b {
+        BtrfsBlocker::Denied { rule, reason } => {
+            format!("denied by the node policy ({rule}): {reason}")
+        }
+        BtrfsBlocker::TopLevel => "it is the filesystem's top level".to_string(),
+        BtrfsBlocker::DefaultSubvolume => "it is the filesystem's default subvolume".to_string(),
+        BtrfsBlocker::NestedSubvolume { path, subvolume_id } => {
+            format!("nested subvolume {path} (id {subvolume_id})")
+        }
+        BtrfsBlocker::Mounted { mount_point, root } => {
+            format!("mounted at {mount_point} (root {root})")
+        }
+        BtrfsBlocker::MountBeneath {
+            mount_point,
+            fs_type,
+        } => format!("{fs_type} mount at or beneath it: {mount_point}"),
+        BtrfsBlocker::NamespaceMount {
+            pid,
+            comm,
+            container,
+            ..
+        } => format!(
+            "mounted in another mount namespace (pid {pid} {comm}{})",
+            container
+                .as_deref()
+                .map(|c| format!(", container {c}"))
+                .unwrap_or_default()
+        ),
+        BtrfsBlocker::OpenReference {
+            pid,
+            comm,
+            container,
+        } => format!(
+            "in use by pid {pid} {comm}{}",
+            container
+                .as_deref()
+                .map(|c| format!(", container {c}"))
+                .unwrap_or_default()
+        ),
+        BtrfsBlocker::ProjectDirectory { project } => {
+            format!("it is compose project {project}'s directory")
+        }
+        BtrfsBlocker::ScanTruncated => {
+            "the process scan was cut short; not every user could be checked".to_string()
+        }
+    }
+}
+
+/// A human-readable btrfs destroy preflight on the inventory node `node`.
+pub fn render_btrfs_preflight(pre: &SubvolumePreflight, node: &str) -> String {
+    let mut s = String::new();
+    let _ = writeln!(
+        s,
+        "Destroy preflight for btrfs subvolume {} on {node} (id {}, uuid {})",
+        pre.dataset, pre.subvolume_id, pre.uuid
+    );
+    let _ = writeln!(s, "\nSnapshots ({}):", pre.snapshots.len());
+    for snap in &pre.snapshots {
+        let _ = writeln!(s, "  {snap}");
+    }
+    if !pre.containers_known {
+        let _ = writeln!(
+            s,
+            "\nContainer names could not be read; processes are listed by pid."
+        );
+    }
+    if pre.blockers.is_empty() {
+        let _ = writeln!(s, "\nNo blockers.");
+    } else {
+        let _ = writeln!(s, "\nBlockers ({}):", pre.blockers.len());
+        for b in &pre.blockers {
+            let _ = writeln!(s, "  - {}", btrfs_blocker_line(b));
+        }
+    }
+    s
+}
+
+/// [`run`] for a btrfs subvolume path: no remediation is offered (btrfs has
+/// no holds, and the helper refuses while any blocker stands), and the
+/// subvolume alone is deleted, never recursively.
+async fn run_btrfs(
+    inv: &Inventory,
+    cfg: &Config,
+    runner: Arc<dyn SshRunner>,
+    req: Request<'_>,
+) -> Result<bool> {
+    if req.remediations.release_holds {
+        return Err(HlError::InvalidInput {
+            message: "--release-holds is ZFS-only: btrfs has no user holds".to_string(),
+        }
+        .into());
+    }
+    let path = SubvolumePath::parse(req.dataset)?;
+    let (mgr, node) = btrfs_target::resolve_btrfs_target(
+        inv,
+        &runner,
+        &cfg.deploy_user,
+        req.node,
+        hlctrl_core::fs::capability::Capability::Datasets,
+    )
+    .await?;
+    let pre = mgr.destroy_preflight(&path).await?;
+    if req.dry_run {
+        if req.json {
+            let mut v = serde_json::to_value(&pre)?;
+            v["node"] = json!(node);
+            println!("{}", serde_json::to_string_pretty(&v)?);
+        } else {
+            print!("{}", render_btrfs_preflight(&pre, &node));
+        }
+        return Ok(pre.blockers.is_empty());
+    }
+    if req.json {
+        eprint!("{}", render_btrfs_preflight(&pre, &node));
+    } else {
+        print!("{}", render_btrfs_preflight(&pre, &node));
+    }
+    if !req.yes {
+        if !std::io::stdin().is_terminal() {
+            bail!("refusing to destroy {path} without --yes: stdin is not a terminal");
+        }
+        eprint!("\nThis deletes btrfs subvolume {path} on {node}. Type its path to confirm: ");
+        std::io::stderr().flush()?;
+        let mut typed = String::new();
+        std::io::stdin().read_line(&mut typed)?;
+        if strip_line_ending(&typed) != path.to_string() {
+            bail!("confirmation did not match {path}; nothing was destroyed");
+        }
+    }
+    let out = mgr.destroy_subvolume(&path).await?;
+    // The delete already happened: a changelog failure is reported, never a
+    // failed destroy.
+    let changelog = hlctrl_core::changelog::log_change(
+        cfg,
+        &GitRepo::new(&cfg.state_root),
+        &tokio::sync::RwLock::new(()),
+        ChangeRecord {
+            area: "btrfs",
+            op: "dataset.destroy",
+            node: &node,
+            subject: &out.dataset,
+        },
+        req.reason,
+        hlctrl_core::changelog::EntryMode::Write,
+    )
+    .await;
+    if req.json {
+        let mut v = serde_json::to_value(&out)?;
+        v["node"] = json!(node);
+        v["changelog"] = changelog;
+        println!("{}", serde_json::to_string_pretty(&v)?);
+    } else {
+        println!("Destroyed btrfs subvolume {} on {node}.", out.dataset);
+        if let Some(error) = changelog.get("error") {
+            eprintln!("warning: changelog entry not written: {error}");
+        }
+    }
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -601,5 +771,40 @@ mod tests {
         };
         let v = error_json(&e);
         assert_eq!(v["blockers"][0]["kind"], "pool_root");
+    }
+
+    #[test]
+    fn the_btrfs_preflight_names_each_blocker() {
+        let pre = SubvolumePreflight {
+            backend: "btrfs",
+            dataset: "/mnt/data/web".into(),
+            subvolume_id: 300,
+            uuid: "u-300".into(),
+            fs_path: "@data/web".into(),
+            snapshots: vec!["/mnt/data/web/.snapshots/pre-x-20240101T000000".into()],
+            containers_known: false,
+            blockers: vec![
+                BtrfsBlocker::NestedSubvolume {
+                    path: ".snapshots/pre-x-20240101T000000".into(),
+                    subvolume_id: 301,
+                },
+                BtrfsBlocker::OpenReference {
+                    pid: 7,
+                    comm: "sh".into(),
+                    container: Some("web-1".into()),
+                },
+            ],
+        };
+        let text = render_btrfs_preflight(&pre, "desk");
+        assert!(text.contains("/mnt/data/web on desk (id 300"), "{text}");
+        assert!(
+            text.contains("nested subvolume .snapshots/pre-x-20240101T000000 (id 301)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("in use by pid 7 sh, container web-1"),
+            "{text}"
+        );
+        assert!(text.contains("Container names could not be read"), "{text}");
     }
 }

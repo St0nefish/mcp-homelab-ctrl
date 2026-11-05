@@ -131,6 +131,7 @@ use hlctrl_core::{
 use hlctrl_core::files::remove as file_remove;
 use hlctrl_core::files::target::ResolvedFile;
 
+use hlctrl_core::fs::btrfs_target;
 use hlctrl_core::fs::sanoid;
 use hlctrl_core::fs::zfs_mutate;
 use hlctrl_core::node_ops;
@@ -831,8 +832,9 @@ struct DatasetListParams {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct DatasetDestroyPreflightParams {
-    /// ZFS dataset to inspect, e.g. `tank/app`. The pool is its first path
-    /// component. Wildcards are rejected.
+    /// ZFS dataset to inspect, e.g. `tank/app` (the pool is its first path
+    /// component), or a btrfs subvolume's absolute path. Wildcards are
+    /// rejected.
     dataset: String,
     /// Node hosting the dataset. When omitted, the node is resolved from the
     /// dataset's pool (`ambiguous`/`not_found` unless exactly one enabled
@@ -843,8 +845,8 @@ struct DatasetDestroyPreflightParams {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct SnapshotListParams {
-    /// ZFS dataset whose snapshots to list, e.g. `tank/app`. Wildcards are
-    /// rejected.
+    /// ZFS dataset whose snapshots to list, e.g. `tank/app`, or a btrfs
+    /// subvolume's absolute path. Wildcards are rejected.
     dataset: String,
     /// Node hosting the dataset. When omitted, the node is resolved from the
     /// dataset's pool (`ambiguous`/`not_found` unless exactly one enabled
@@ -891,7 +893,8 @@ struct HoldRefParams {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct DatasetDestroyParams {
     /// ZFS dataset to destroy, together with its snapshots and descendants
-    /// (`zfs destroy -r`). The pool is its first path component. Wildcards are
+    /// (`zfs destroy -r`). The pool is its first path component. Or a btrfs
+    /// subvolume's absolute path (that subvolume alone). Wildcards are
     /// rejected.
     dataset: String,
     /// Node hosting the dataset. When omitted, resolved from the pool.
@@ -1284,8 +1287,9 @@ struct FileRenameParams {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct DatasetCreateParams {
-    /// ZFS dataset to create, e.g. `tank/app`. Its parent must exist. The
-    /// pool is its first path component. Wildcards are rejected.
+    /// ZFS dataset to create, e.g. `tank/app`, or a btrfs subvolume's
+    /// absolute path. Its parent must exist. A ZFS pool is its first path
+    /// component. Wildcards are rejected.
     dataset: String,
     /// Node hosting the pool. When omitted, resolved from the pool.
     #[serde(default)]
@@ -1438,8 +1442,8 @@ struct DatasetRollbackParams {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct SnapshotCreateParams {
-    /// ZFS dataset to snapshot, e.g. `tank/app`; not a pool root. Wildcards
-    /// are rejected. Required unless `snapshot` is given; then it must be
+    /// ZFS dataset to snapshot, e.g. `tank/app`; not a pool root. Or a btrfs
+    /// subvolume's absolute path. Wildcards are rejected. Required unless `snapshot` is given; then it must be
     /// absent.
     #[serde(default)]
     dataset: Option<String>,
@@ -1478,7 +1482,8 @@ struct SnapshotCreateParams {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct SnapshotDestroyParams {
     /// The `pre-*` snapshot to destroy, `pool/dataset@pre-...` (with
-    /// `release_hold`, any snapshot). Wildcards are rejected.
+    /// `release_hold`, any snapshot), or a btrfs one,
+    /// `<subvolume>/.snapshots/pre-...`. Wildcards are rejected.
     snapshot: String,
     /// Release the user hold with this tag from the snapshot instead of
     /// destroying it (op `snapshot.release`). Nothing is destroyed.
@@ -2141,7 +2146,13 @@ impl HomelabServer {
                        snapshots, user holds, the `zfs destroy -r -nv` dry run, mounts, \
                        mount-holding processes, and the `blockers` that would refuse the \
                        destroy. NFS client state is not reported and is not a blocker: the \
-                       destroy releases it itself. Nothing is changed."
+                       destroy releases it itself. Nothing is changed. On a btrfs node name \
+                       the subvolume by its absolute path (`/srv/data/web`): the report has \
+                       `backend: btrfs`, the subvolume id and uuid, its `.snapshots`, whether \
+                       container names are known, and the `blockers` (top level, default \
+                       subvolume, nested subvolumes, mounts of or beneath it, other mount \
+                       namespaces and processes using it, a project directory, a truncated \
+                       process scan)."
     )]
     async fn homelab_dataset_destroy_preflight(
         &self,
@@ -2150,6 +2161,13 @@ impl HomelabServer {
         const OP: &str = "dataset.destroy_preflight";
         let result = async {
             let principal = Self::caller()?;
+            if btrfs_target::is_btrfs_name(&p.dataset) {
+                let auth = self
+                    .btrfs_target(&principal, OP, &p.dataset, p.node.as_deref())
+                    .await?;
+                let pre = self.btrfs_preflight_of(&auth).await?;
+                return Ok(node_body(&auth.node, &pre, None));
+            }
             let auth = self
                 .dataset_target(&principal, OP, &p.dataset, p.node.as_deref())
                 .await?;
@@ -2176,7 +2194,11 @@ impl HomelabServer {
         description = "List a ZFS dataset's snapshots in creation order: name, creation (epoch \
                        seconds), age_seconds, createtxg, userrefs and the user holds (tag, \
                        timestamp) on each. `recursive` adds the snapshots of descendant \
-                       datasets. Read-only: nothing is changed."
+                       datasets. Read-only: nothing is changed. On a btrfs node name the \
+                       subvolume by its absolute path: its read-only snapshots in its \
+                       `.snapshots` directory (name as an absolute path, creation, age_seconds, \
+                       subvolume_id, uuid); btrfs has no holds, and `recursive` is \
+                       `invalid_input`."
     )]
     async fn homelab_snapshot_list(
         &self,
@@ -2185,6 +2207,20 @@ impl HomelabServer {
         const OP: &str = "snapshot.list";
         let result = async {
             let principal = Self::caller()?;
+            if btrfs_target::is_btrfs_name(&p.dataset) {
+                if p.recursive == Some(true) {
+                    return Err(HlError::InvalidInput {
+                        message: "`recursive` is ZFS-only: a btrfs subvolume's snapshots are \
+                                  the ones in its own `.snapshots` directory"
+                            .to_string(),
+                    });
+                }
+                let auth = self
+                    .btrfs_target(&principal, OP, &p.dataset, p.node.as_deref())
+                    .await?;
+                let listing = self.btrfs_snapshot_list_of(&auth).await?;
+                return Ok(node_body(&auth.node, &listing, None));
+            }
             let auth = self
                 .dataset_target(&principal, OP, &p.dataset, p.node.as_deref())
                 .await?;
@@ -2224,10 +2260,12 @@ impl HomelabServer {
     ) -> Json<ToolOutput> {
         const OP: &str = "dataset.diff";
         let result = async {
+            let principal = Self::caller()?;
+            self.zfs_only(&principal, OP, &p.dataset, p.node.as_deref())
+                .await?;
             let req = hlctrl_core::fs::dataset_diff::DiffRequest::parse(
                 &p.dataset, &p.from, &p.to, p.limit,
             )?;
-            let principal = Self::caller()?;
             let auth = self
                 .dataset_target(&principal, OP, &p.dataset, p.node.as_deref())
                 .await?;
@@ -2257,7 +2295,15 @@ impl HomelabServer {
                        with nfsd's per-filesystem `unlock_filesystem` itself, and fails before \
                        unmounting anything only if state survives that. Errors carry \
                        `completed_steps` when something was changed before the failure. A \
-                       successful destroy with a `reason` is recorded in the changelog.",
+                       successful destroy with a `reason` is recorded in the changelog. On a \
+                       btrfs node name the subvolume by its absolute path: that one subvolume \
+                       is deleted (`btrfs subvolume delete --subvolid`, never recursive: its \
+                       snapshots are nested subvolumes and block it, so destroy them first \
+                       with homelab_snapshot_destroy), and the helper refuses while any \
+                       blocker of \
+                       homelab_dataset_destroy_preflight stands (`conflict`, reason \
+                       `blocked`, `data.blockers`); nothing is remediated for you, and \
+                       `release_holds` is `invalid_input`.",
         meta = requires_user_interaction()
     )]
     async fn homelab_dataset_destroy(
@@ -2265,6 +2311,9 @@ impl HomelabServer {
         Parameters(p): Parameters<DatasetDestroyParams>,
     ) -> Json<ToolOutput> {
         const OP: &str = "dataset.destroy";
+        if btrfs_target::is_btrfs_name(&p.dataset) {
+            return self.btrfs_destroy(p).await;
+        }
         let auth = async {
             self.enforce_policy(OP, None, p.reason.as_deref())?;
             let principal = Self::caller()?;
@@ -3173,13 +3222,21 @@ impl HomelabServer {
                        says so. A grant may give a mountpoint only where a node rule or a path \
                        rule listing dataset.create covers it, and only the properties \
                        compression, recordsize, atime, relatime, quota, refquota, xattr and \
-                       acltype."
+                       acltype. On a btrfs node name the subvolume by its absolute path \
+                       (`btrfs subvolume create`, never `-p`): its parent must exist, it must \
+                       lie within the node policy's `btrfs.subvolumes`, and it gets a \
+                       root-owned `.snapshots` directory; mountpoint, owner, group, mode and \
+                       props are `invalid_input`. A grant reaches btrfs through a node rule \
+                       only (a dataset rule names a ZFS dataset)."
     )]
     async fn homelab_dataset_create(
         &self,
         Parameters(p): Parameters<DatasetCreateParams>,
     ) -> Json<ToolOutput> {
         const OP: &str = "dataset.create";
+        if btrfs_target::is_btrfs_name(&p.dataset) {
+            return reply(self.btrfs_create(OP, p).await);
+        }
         let auth = async {
             self.enforce_policy(OP, None, p.reason.as_deref())?;
             let req = zfs_mutate::CreateRequest::parse(
@@ -3263,6 +3320,8 @@ impl HomelabServer {
         };
         let result = async {
             self.enforce_policy(op, None, p.reason.as_deref())?;
+            self.zfs_only(&Self::caller()?, op, &p.dataset, p.node.as_deref())
+                .await?;
             let dataset = zfs_mutate::parse_dataset(&p.dataset)?;
             let (prop, value) = match p.value.as_deref() {
                 Some(v) => {
@@ -3318,6 +3377,8 @@ impl HomelabServer {
         const OP: &str = "dataset.share";
         let result = async {
             self.enforce_policy(OP, None, p.reason.as_deref())?;
+            self.zfs_only(&Self::caller()?, OP, &p.dataset, p.node.as_deref())
+                .await?;
             let dataset = zfs_mutate::parse_dataset(&p.dataset)?;
             let principal = Self::caller()?;
             let auth = self
@@ -3356,6 +3417,8 @@ impl HomelabServer {
     ) -> Json<ToolOutput> {
         const OP: &str = "sanoid.get";
         let result = async {
+            self.zfs_only(&Self::caller()?, OP, &p.dataset, p.node.as_deref())
+                .await?;
             let dataset = zfs_mutate::parse_dataset(&p.dataset)?;
             let principal = Self::caller()?;
             let auth = self
@@ -3405,6 +3468,8 @@ impl HomelabServer {
         const OP: &str = "sanoid.set";
         let result = async {
             self.enforce_policy(OP, None, Some(p.reason.as_str()))?;
+            self.zfs_only(&Self::caller()?, OP, &p.dataset, p.node.as_deref())
+                .await?;
             let dataset = zfs_mutate::parse_dataset(&p.dataset)?;
             let req = sanoid::SetRequest::parse(
                 &dataset,
@@ -3467,6 +3532,8 @@ impl HomelabServer {
         const OP: &str = "sanoid.remove";
         let result = async {
             self.enforce_policy(OP, None, Some(p.reason.as_str()))?;
+            self.zfs_only(&Self::caller()?, OP, &p.dataset, p.node.as_deref())
+                .await?;
             let dataset = zfs_mutate::parse_dataset(&p.dataset)?;
             sanoid::parse_expected_sha256(&p.expected_sha256)?;
             let principal = Self::caller()?;
@@ -3508,6 +3575,8 @@ impl HomelabServer {
         const OP: &str = "dataset.rollback";
         let result = async {
             self.enforce_policy(OP, None, p.reason.as_deref())?;
+            self.zfs_only(&Self::caller()?, OP, &p.snapshot, p.node.as_deref())
+                .await?;
             let snapshot = zfs_mutate::parse_snapshot(&p.snapshot)?;
             let principal = Self::caller()?;
             let auth = self
@@ -3541,7 +3610,11 @@ impl HomelabServer {
                        dataset's own or the node policy's `pre_ttl`. Name an existing \
                        `snapshot` (with `hold`, without `dataset` and `slug`) to hold it \
                        instead of taking a new one (op snapshot.hold); a tag it already \
-                       carries is `conflict` (`already_held`). Returns the snapshot's full name."
+                       carries is `conflict` (`already_held`). Returns the snapshot's full name. \
+                       On a btrfs node name the subvolume by its absolute path: a read-only \
+                       snapshot `<subvolume>/.snapshots/pre-<slug>-<timestamp>`; `hold`, `ttl` \
+                       and `snapshot` are `invalid_input` (btrfs has no holds or user \
+                       properties)."
     )]
     async fn homelab_snapshot_create(
         &self,
@@ -3550,6 +3623,15 @@ impl HomelabServer {
         // The op follows from the arguments, before anything is authorized:
         // a new snapshot (`snapshot.create`) or a hold on an existing one
         // (`snapshot.hold`).
+        if p.dataset
+            .as_deref()
+            .is_some_and(btrfs_target::is_btrfs_name)
+            || p.snapshot
+                .as_deref()
+                .is_some_and(btrfs_target::is_btrfs_name)
+        {
+            return reply(self.btrfs_snapshot_create(p).await);
+        }
         let req = match zfs_mutate::SnapshotCreateRequest::parse(
             p.dataset.as_deref(),
             p.slug.as_deref(),
@@ -3642,13 +3724,20 @@ impl HomelabServer {
                        snapshot that is not `pre-*` is `invalid_input`. With `release_hold` \
                        nothing is destroyed: the user hold with that tag is released from the \
                        snapshot (any snapshot, op snapshot.release), so it can be destroyed \
-                       once it has no other hold; a tag it does not carry is `not_found`.",
+                       once it has no other hold; a tag it does not carry is `not_found`. On a \
+                       btrfs node name the snapshot by its path, \
+                       `<subvolume>/.snapshots/pre-...`: it must be a read-only snapshot of \
+                       that subvolume, and nothing may mount or use it (`conflict`, reason \
+                       `blocked`); `release_hold` is `invalid_input`.",
         meta = requires_user_interaction()
     )]
     async fn homelab_snapshot_destroy(
         &self,
         Parameters(p): Parameters<SnapshotDestroyParams>,
     ) -> Json<ToolOutput> {
+        if btrfs_target::is_btrfs_name(&p.snapshot) {
+            return reply(self.btrfs_snapshot_destroy(p).await);
+        }
         // The op follows from `release_hold`, before anything is authorized.
         let op: &'static str = match p.release_hold {
             Some(_) => "snapshot.release",
@@ -4593,6 +4682,151 @@ fn advertise_approval(tool: &mut rmcp::model::Tool, principal: &Principal) {
                 }
             }
         }
+    }
+}
+
+/// The btrfs side of the dataset and snapshot tools: a `dataset` or
+/// `snapshot` starting with `/` is a btrfs subvolume path. The tools'
+/// ZFS-only arguments are refused, never ignored.
+impl HomelabServer {
+    /// `homelab_dataset_create` on a btrfs path: an empty subvolume with its
+    /// `.snapshots` directory.
+    async fn btrfs_create(
+        &self,
+        op: &'static str,
+        p: DatasetCreateParams,
+    ) -> Result<Value, HlError> {
+        for (arg, given) in [
+            ("mountpoint", p.mountpoint.is_some()),
+            ("owner", p.owner.is_some()),
+            ("group", p.group.is_some()),
+            ("mode", p.mode.is_some()),
+            ("props", !p.props.is_empty()),
+        ] {
+            if given {
+                return Err(HlError::InvalidInput {
+                    message: format!(
+                        "`{arg}` is ZFS-only: a btrfs subvolume is created where its path is, \
+                         owned by root, with no properties"
+                    ),
+                });
+            }
+        }
+        self.enforce_policy(op, None, p.reason.as_deref())?;
+        let principal = Self::caller()?;
+        let auth = self
+            .btrfs_target(&principal, op, &p.dataset, p.node.as_deref())
+            .await?;
+        let out = self.btrfs_create_of(&auth).await?;
+        let changelog = self
+            .log_change("btrfs", op, &auth.node, &auth.path.to_string(), &p.reason)
+            .await;
+        Ok(node_body(&auth.node, &out, Some(changelog)))
+    }
+
+    /// `homelab_dataset_destroy` on a btrfs path: one subvolume, never
+    /// recursive, refused by the helper while anything blocks it.
+    async fn btrfs_destroy(&self, p: DatasetDestroyParams) -> Json<ToolOutput> {
+        const OP: &str = "dataset.destroy";
+        let result = async {
+            if !p.release_holds.is_empty() {
+                return Err(HlError::InvalidInput {
+                    message: "`release_holds` is ZFS-only: btrfs has no user holds".to_string(),
+                });
+            }
+            self.enforce_policy(OP, None, p.reason.as_deref())?;
+            let principal = Self::caller()?;
+            let auth = self
+                .btrfs_target(&principal, OP, &p.dataset, p.node.as_deref())
+                .await?;
+            info!(
+                subvolume = %auth.path,
+                node = %auth.node,
+                reason = ?p.reason,
+                "homelab_dataset_destroy: destroying a btrfs subvolume"
+            );
+            let out = self.btrfs_destroy_of(&auth).await?;
+            info!(subvolume = %auth.path, node = %auth.node, "homelab_dataset_destroy: destroyed");
+            // The delete already happened: a changelog failure is reported in
+            // the response, never as a failed destroy.
+            let changelog = self
+                .log_change("btrfs", OP, &auth.node, &out.dataset, &p.reason)
+                .await;
+            Ok(node_body(&auth.node, &out, Some(changelog)))
+        }
+        .await;
+        reply(result)
+    }
+
+    /// `homelab_snapshot_create` on a btrfs path: a read-only `pre-`
+    /// snapshot into the subvolume's `.snapshots` directory.
+    async fn btrfs_snapshot_create(&self, p: SnapshotCreateParams) -> Result<Value, HlError> {
+        const OP: &str = "snapshot.create";
+        btrfs_target::refuse_zfs_snapshot_extras(
+            p.hold.as_deref(),
+            p.ttl.as_deref(),
+            p.snapshot.as_deref(),
+        )?;
+        let Some(dataset) = p.dataset.as_deref() else {
+            return Err(HlError::InvalidInput {
+                message: "`dataset` is required to take a snapshot".to_string(),
+            });
+        };
+        let Some(slug) = p.slug.as_deref() else {
+            return Err(HlError::InvalidInput {
+                message: "`slug` is required to take a snapshot".to_string(),
+            });
+        };
+        let slug = zfs_mutate::parse_slug(slug)?;
+        self.enforce_policy(OP, None, p.reason.as_deref())?;
+        let principal = Self::caller()?;
+        let auth = self
+            .btrfs_target(&principal, OP, dataset, p.node.as_deref())
+            .await?;
+        let snapshot = self.btrfs_snapshot_create_of(&auth, &slug).await?;
+        let changelog = self
+            .log_change("btrfs", OP, &auth.node, &snapshot, &p.reason)
+            .await;
+        Ok(json!({
+            "node": auth.node,
+            "backend": "btrfs",
+            "dataset": auth.path.to_string(),
+            "snapshot": snapshot,
+            "changelog": changelog,
+        }))
+    }
+
+    /// `homelab_snapshot_destroy` on a btrfs path: one `pre-` snapshot.
+    async fn btrfs_snapshot_destroy(&self, p: SnapshotDestroyParams) -> Result<Value, HlError> {
+        const OP: &str = "snapshot.destroy";
+        if p.release_hold.is_some() {
+            return Err(HlError::InvalidInput {
+                message: "`release_hold` is ZFS-only: btrfs has no user holds".to_string(),
+            });
+        }
+        self.enforce_policy(OP, None, p.reason.as_deref())?;
+        let principal = Self::caller()?;
+        let auth = self
+            .btrfs_snapshot_target(&principal, OP, &p.snapshot, p.node.as_deref())
+            .await?;
+        let subvolume_id = self.btrfs_snapshot_destroy_of(&auth).await?;
+        let changelog = self
+            .log_change(
+                "btrfs",
+                OP,
+                &auth.node,
+                &auth.snapshot.to_string(),
+                &p.reason,
+            )
+            .await;
+        Ok(json!({
+            "node": auth.node,
+            "backend": "btrfs",
+            "snapshot": auth.snapshot.to_string(),
+            "subvolume_id": subvolume_id,
+            "destroyed": true,
+            "changelog": changelog,
+        }))
     }
 }
 
@@ -9241,14 +9475,26 @@ mod tests {
             );
         }
 
-        /// btrfs serves the storage report only.
+        /// btrfs serves the report, subvolumes and snapshots, and none of
+        /// the ZFS-only tools.
         #[test]
-        fn a_btrfs_only_fleet_is_served_the_storage_report_only() {
+        fn a_btrfs_only_fleet_is_served_the_btrfs_storage_tools_only() {
             let (_d, server) = server_for(&[
                 btrfs_node_yaml("host-a", "host-a.example.org", "/srv/docker"),
                 directory_node_yaml("host-b", "host-b.example.org"),
             ]);
-            assert_eq!(storage_tools(&server), ["homelab_dataset_list"]);
+            assert_eq!(
+                storage_tools(&server),
+                [
+                    "homelab_dataset_create",
+                    "homelab_dataset_destroy",
+                    "homelab_dataset_destroy_preflight",
+                    "homelab_dataset_list",
+                    "homelab_snapshot_create",
+                    "homelab_snapshot_destroy",
+                    "homelab_snapshot_list",
+                ]
+            );
         }
 
         /// One ZFS node anywhere in the fleet serves every storage tool.
@@ -21420,6 +21666,510 @@ nodes:
             let text = prompt_text(&answer);
             assert!(text.contains("`homelab_compose`: `compose.up`"), "{text}");
             assert!(!text.contains("homelab_secret_set"), "{text}");
+        }
+    }
+
+    /// The dataset and snapshot tools on a btrfs node: a path starting with
+    /// `/` is a subvolume, served by the btrfs helper ops; the ZFS-only
+    /// tools and arguments are refused before anything is asked.
+    mod btrfs_dataset_tools {
+        use super::*;
+        use hlctrl_core::priv_client::proto::btrfs_ops::{
+            BtrfsBlocker, BtrfsDeleteResult, BtrfsDestroyCheck, BtrfsDestroyPreflight,
+            BtrfsSnapshot, BtrfsSnapshotDelete, BtrfsSnapshotResult, BtrfsSnapshotRow,
+            BtrfsSnapshots, BtrfsSnapshotsResult, BtrfsSubvolumeCreate, BtrfsSubvolumeCreateResult,
+            BtrfsSubvolumeDelete,
+        };
+        use hlctrl_core::priv_client::proto::types::PathRef;
+        use hlctrl_priv::policy::schema::FsSection;
+
+        /// A btrfs node `desk` whose policy roots `data` at `/mnt/data` and
+        /// allows paths beneath it.
+        fn helper() -> FakeHelper {
+            let h = FakeHelper::new();
+            h.with_policy(helper_policy(
+                &[("data", "/mnt/data", false)],
+                FsSection {
+                    allow_paths: vec!["/mnt/data/**".into()],
+                    ..FsSection::default()
+                },
+            ));
+            h
+        }
+
+        fn server(h: &FakeHelper) -> (tempfile::TempDir, HomelabServer) {
+            let dir = tempfile::tempdir().expect("tempdir");
+            write_inventory(
+                dir.path(),
+                &format!(
+                    "nodes:\n{}{}",
+                    btrfs_node_yaml("desk", "desk-host", "/mnt/data"),
+                    zfs_node_yaml("charlie", "charlie-host")
+                ),
+            );
+            let server = test_server(dir.path(), Arc::new(h.clone()));
+            (dir, server)
+        }
+
+        fn pref(rel: &str) -> Value {
+            json!({"root": "data", "rel": rel})
+        }
+
+        fn check(blockers: Vec<BtrfsBlocker>) -> BtrfsDestroyCheck {
+            BtrfsDestroyCheck {
+                subvolume_id: 300,
+                uuid: "u-300".into(),
+                fs_path: "@data/web".into(),
+                snapshots: vec![],
+                containers_known: true,
+                blockers,
+            }
+        }
+
+        fn create(dataset: &str) -> DatasetCreateParams {
+            DatasetCreateParams {
+                dataset: dataset.into(),
+                node: None,
+                mountpoint: None,
+                owner: None,
+                group: None,
+                mode: None,
+                props: Default::default(),
+                reason: Some("new app".into()),
+            }
+        }
+
+        fn destroy(dataset: &str) -> DatasetDestroyParams {
+            DatasetDestroyParams {
+                dataset: dataset.into(),
+                node: None,
+                release_holds: vec![],
+                reason: None,
+            }
+        }
+
+        fn snap(dataset: &str, slug: &str) -> SnapshotCreateParams {
+            SnapshotCreateParams {
+                dataset: Some(dataset.into()),
+                slug: Some(slug.into()),
+                hold: None,
+                ttl: None,
+                snapshot: None,
+                node: None,
+                reason: None,
+            }
+        }
+
+        fn snap_destroy(snapshot: &str) -> SnapshotDestroyParams {
+            SnapshotDestroyParams {
+                snapshot: snapshot.into(),
+                release_hold: None,
+                node: None,
+                reason: None,
+            }
+        }
+
+        #[tokio::test]
+        async fn create_makes_a_subvolume_on_the_btrfs_node() {
+            let h = helper();
+            h.on::<BtrfsSubvolumeCreate, _>(|p| {
+                Ok(BtrfsSubvolumeCreateResult {
+                    snapshot_dir: PathRef {
+                        root: p.subvolume.root.clone(),
+                        rel: p.subvolume.rel.join(".snapshots").unwrap(),
+                    },
+                    subvolume: p.subvolume,
+                    subvolume_id: Some(310),
+                    uuid: Some("u-310".into()),
+                    after: None,
+                })
+            });
+            let (_dir, server) = server(&h);
+            let Json(out) = server
+                .homelab_dataset_create(Parameters(create("/mnt/data/web")))
+                .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_eq!(out.0["node"], "desk");
+            assert_eq!(out.0["dataset"], "/mnt/data/web");
+            assert_eq!(out.0["snapshot_dir"], "/mnt/data/web/.snapshots");
+            assert_eq!(out.0["subvolume_id"], 310);
+            assert_eq!(
+                h.calls_of(Method::BtrfsSubvolumeCreate)[0].params,
+                json!({"subvolume": pref("web")})
+            );
+        }
+
+        #[tokio::test]
+        async fn create_refuses_the_zfs_only_arguments_before_any_call() {
+            let h = helper();
+            let (_dir, server) = server(&h);
+            for p in [
+                DatasetCreateParams {
+                    mountpoint: Some("/mnt/data/x".into()),
+                    ..create("/mnt/data/web")
+                },
+                DatasetCreateParams {
+                    owner: Some("1000".into()),
+                    ..create("/mnt/data/web")
+                },
+                DatasetCreateParams {
+                    mode: Some("0755".into()),
+                    ..create("/mnt/data/web")
+                },
+                DatasetCreateParams {
+                    props: [("compression".to_string(), "zstd".to_string())].into(),
+                    ..create("/mnt/data/web")
+                },
+                // Not a subvolume path: relative after the root, in
+                // `.snapshots`, or the root of the filesystem tree.
+                create("/mnt/data/web/.snapshots/x"),
+                create("/mnt"),
+                create("/mnt/data/../etc"),
+            ] {
+                let Json(out) = server.homelab_dataset_create(Parameters(p)).await;
+                assert_eq!(out.0["error"], "invalid_input", "{:?}", out.0);
+            }
+            assert!(h.calls().is_empty(), "{:?}", h.methods());
+        }
+
+        #[tokio::test]
+        async fn a_btrfs_path_on_a_zfs_node_is_invalid_input() {
+            let h = helper();
+            let (_dir, server) = server(&h);
+            let Json(out) = server
+                .homelab_dataset_create(Parameters(DatasetCreateParams {
+                    node: Some("charlie".into()),
+                    ..create("/mnt/data/web")
+                }))
+                .await;
+            assert_eq!(out.0["error"], "invalid_input", "{:?}", out.0);
+            assert!(h.calls().is_empty(), "{:?}", h.methods());
+        }
+
+        #[tokio::test]
+        async fn preflight_reports_the_helpers_blockers() {
+            let h = helper();
+            h.on::<BtrfsDestroyPreflight, _>(|_| {
+                Ok(check(vec![BtrfsBlocker::Mounted {
+                    mount_point: "/srv/web".into(),
+                    root: "/@data/web".into(),
+                }]))
+            });
+            let (_dir, server) = server(&h);
+            let Json(out) = server
+                .homelab_dataset_destroy_preflight(Parameters(DatasetDestroyPreflightParams {
+                    dataset: "/mnt/data/web".into(),
+                    node: None,
+                }))
+                .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_eq!(out.0["backend"], "btrfs");
+            assert_eq!(out.0["node"], "desk");
+            assert_eq!(out.0["subvolume_id"], 300);
+            assert_eq!(out.0["blockers"][0]["kind"], "mounted");
+        }
+
+        #[tokio::test]
+        async fn destroy_deletes_the_preflighted_id_and_passes_a_blocked_refusal() {
+            let h = helper();
+            h.on::<BtrfsDestroyPreflight, _>(|_| Ok(check(vec![])));
+            h.on::<BtrfsSubvolumeDelete, _>(|p| {
+                Ok(BtrfsDeleteResult {
+                    deleted: p.subvolume,
+                    subvolume_id: p.subvolume_id,
+                    before: None,
+                })
+            });
+            let (_dir, server) = server(&h);
+            let Json(out) = server
+                .homelab_dataset_destroy(Parameters(destroy("/mnt/data/web")))
+                .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_eq!(out.0["destroyed"], true);
+            assert_eq!(out.0["subvolume_id"], 300);
+            assert_eq!(
+                h.calls_of(Method::BtrfsSubvolumeDelete)[0].params,
+                json!({"subvolume": pref("web"), "subvolume_id": 300})
+            );
+
+            h.on::<BtrfsSubvolumeDelete, _>(|_| {
+                Err(HelperError::new(ErrorKind::Conflict, "in use")
+                    .with("reason", "blocked")
+                    .with(
+                        "blockers",
+                        json!([{"kind": "open_reference", "pid": 7,
+                                              "comm": "sh"}]),
+                    ))
+            });
+            let Json(out) = server
+                .homelab_dataset_destroy(Parameters(destroy("/mnt/data/web")))
+                .await;
+            assert_eq!(out.0["error"], "helper", "{:?}", out.0);
+            assert_eq!(out.0["kind"], "conflict", "{:?}", out.0);
+        }
+
+        #[tokio::test]
+        async fn destroy_refuses_release_holds() {
+            let h = helper();
+            let (_dir, server) = server(&h);
+            let Json(out) = server
+                .homelab_dataset_destroy(Parameters(DatasetDestroyParams {
+                    release_holds: vec![HoldRefParams {
+                        snapshot: "/mnt/data/web/.snapshots/pre-x-20240101T000000".into(),
+                        tag: "keep".into(),
+                    }],
+                    ..destroy("/mnt/data/web")
+                }))
+                .await;
+            assert_eq!(out.0["error"], "invalid_input", "{:?}", out.0);
+            assert!(h.calls().is_empty(), "{:?}", h.methods());
+        }
+
+        #[tokio::test]
+        async fn snapshots_are_listed_taken_and_destroyed_by_path() {
+            let h = helper();
+            h.on::<BtrfsSnapshots, _>(|_| {
+                Ok(BtrfsSnapshotsResult {
+                    snapshot_dir: true,
+                    snapshots: vec![BtrfsSnapshotRow {
+                        name: "pre-web-20240101T000000".into(),
+                        subvolume_id: 320,
+                        uuid: "u-320".into(),
+                        creation_time: Some("2024-01-01 00:00:00 +0000".into()),
+                    }],
+                    ..BtrfsSnapshotsResult::default()
+                })
+            });
+            h.on::<BtrfsSnapshot, _>(|p| {
+                Ok(BtrfsSnapshotResult {
+                    snapshot: PathRef {
+                        root: p.subvolume.root.clone(),
+                        rel: p
+                            .subvolume
+                            .rel
+                            .join(".snapshots")
+                            .unwrap()
+                            .join(&format!("pre-{}-20240101T000000", p.slug))
+                            .unwrap(),
+                    },
+                    before: None,
+                    after: None,
+                })
+            });
+            h.on::<BtrfsSnapshotDelete, _>(|p| {
+                Ok(BtrfsDeleteResult {
+                    deleted: p.snapshot,
+                    subvolume_id: 320,
+                    before: None,
+                })
+            });
+            let (_dir, server) = server(&h);
+
+            let Json(out) = server
+                .homelab_snapshot_list(Parameters(SnapshotListParams {
+                    dataset: "/mnt/data/web".into(),
+                    node: None,
+                    recursive: None,
+                }))
+                .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_eq!(out.0["backend"], "btrfs");
+            assert_eq!(
+                out.0["snapshots"][0]["name"],
+                "/mnt/data/web/.snapshots/pre-web-20240101T000000"
+            );
+            assert_eq!(out.0["snapshots"][0]["creation"], 1_704_067_200);
+
+            let Json(out) = server
+                .homelab_snapshot_create(Parameters(snap("/mnt/data/web", "upgrade")))
+                .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_eq!(
+                out.0["snapshot"],
+                "/mnt/data/web/.snapshots/pre-upgrade-20240101T000000"
+            );
+
+            let Json(out) = server
+                .homelab_snapshot_destroy(Parameters(snap_destroy(
+                    "/mnt/data/web/.snapshots/pre-upgrade-20240101T000000",
+                )))
+                .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_eq!(out.0["destroyed"], true);
+            assert_eq!(out.0["subvolume_id"], 320);
+            assert_eq!(
+                h.calls_of(Method::BtrfsSnapshotDelete)[0].params,
+                json!({"snapshot": pref("web/.snapshots/pre-upgrade-20240101T000000")})
+            );
+        }
+
+        #[tokio::test]
+        async fn the_zfs_only_snapshot_arguments_are_refused_before_any_call() {
+            let h = helper();
+            let (_dir, server) = server(&h);
+            let Json(out) = server
+                .homelab_snapshot_list(Parameters(SnapshotListParams {
+                    dataset: "/mnt/data/web".into(),
+                    node: None,
+                    recursive: Some(true),
+                }))
+                .await;
+            assert_eq!(out.0["error"], "invalid_input", "{:?}", out.0);
+            for p in [
+                SnapshotCreateParams {
+                    hold: Some("keep".into()),
+                    ..snap("/mnt/data/web", "x")
+                },
+                SnapshotCreateParams {
+                    ttl: Some("14d".into()),
+                    ..snap("/mnt/data/web", "x")
+                },
+                SnapshotCreateParams {
+                    slug: None,
+                    ..snap("/mnt/data/web", "x")
+                },
+                snap("/mnt/data/web", "bad slug"),
+            ] {
+                let Json(out) = server.homelab_snapshot_create(Parameters(p)).await;
+                assert_eq!(out.0["error"], "invalid_input", "{:?}", out.0);
+            }
+            for p in [
+                SnapshotDestroyParams {
+                    release_hold: Some("keep".into()),
+                    ..snap_destroy("/mnt/data/web/.snapshots/pre-x-20240101T000000")
+                },
+                // Only `pre-` snapshots, directly in `.snapshots`.
+                snap_destroy("/mnt/data/web/.snapshots/golden"),
+                snap_destroy("/mnt/data/web"),
+            ] {
+                let Json(out) = server.homelab_snapshot_destroy(Parameters(p)).await;
+                assert_eq!(out.0["error"], "invalid_input", "{:?}", out.0);
+            }
+            assert!(h.calls().is_empty(), "{:?}", h.methods());
+        }
+
+        /// The ZFS-only tools answer a btrfs path with `unsupported` on the
+        /// btrfs node, before anything is asked.
+        #[tokio::test]
+        async fn the_zfs_only_tools_are_unsupported_on_a_btrfs_path() {
+            let h = helper();
+            let (_dir, server) = server(&h);
+            let Json(out) = server
+                .homelab_dataset_set(Parameters(DatasetSetParams {
+                    dataset: "/mnt/data/web".into(),
+                    node: None,
+                    prop: "compression".into(),
+                    value: Some("zstd".into()),
+                    inherit: false,
+                    reason: None,
+                }))
+                .await;
+            assert_eq!(out.0["error"], "unsupported", "{:?}", out.0);
+            assert_eq!(out.0["node"], "desk", "{:?}", out.0);
+            let Json(out) = server
+                .homelab_dataset_rollback(Parameters(DatasetRollbackParams {
+                    snapshot: "/mnt/data/web/.snapshots/pre-x-20240101T000000".into(),
+                    node: None,
+                    destroy_later: false,
+                    reason: None,
+                }))
+                .await;
+            assert_eq!(out.0["error"], "unsupported", "{:?}", out.0);
+            let Json(out) = server
+                .homelab_dataset_diff(Parameters(DatasetDiffParams {
+                    dataset: "/mnt/data/web".into(),
+                    from: "a".into(),
+                    to: "b".into(),
+                    node: None,
+                    limit: None,
+                }))
+                .await;
+            assert_eq!(out.0["error"], "unsupported", "{:?}", out.0);
+            assert!(h.calls().is_empty(), "{:?}", h.methods());
+        }
+
+        /// In a fleet with a ZFS node and a btrfs node every storage tool is
+        /// served, and a ZFS-only one aimed at the btrfs node is `unsupported`
+        /// with the node, its filesystem and the capability it lacks, before
+        /// the helper is asked. (In a btrfs-only fleet the tool is hidden
+        /// instead: `a_btrfs_only_fleet_is_served_the_btrfs_storage_tools_only`.)
+        #[tokio::test]
+        async fn dataset_set_on_the_btrfs_node_of_a_mixed_fleet_is_unsupported() {
+            let h = helper();
+            let (_dir, server) = server(&h);
+            server.fleet.refresh(&server.cfg.inventory_path());
+            let operator = Principal::Operator {
+                credential: principal::OperatorCredential::StaticToken,
+                sub: None,
+                client_id: None,
+                scopes: Vec::new(),
+            };
+            assert_eq!(
+                server.tool_visibility(&operator, "homelab_dataset_set"),
+                Ok(())
+            );
+            let Json(out) = server
+                .homelab_dataset_set(Parameters(DatasetSetParams {
+                    dataset: "/mnt/data/web".into(),
+                    node: Some("desk".into()),
+                    prop: "compression".into(),
+                    value: Some("zstd".into()),
+                    inherit: false,
+                    reason: None,
+                }))
+                .await;
+            assert_eq!(out.0["error"], "unsupported", "{:?}", out.0);
+            assert_eq!(out.0["node"], "desk");
+            assert_eq!(out.0["filesystem"], "btrfs");
+            assert_eq!(out.0["capability"], "properties");
+            assert!(h.calls().is_empty(), "{:?}", h.methods());
+        }
+
+        /// A grant reaches a btrfs subvolume through a node rule only: a
+        /// dataset rule names a ZFS dataset, and never covers a path.
+        #[tokio::test]
+        async fn a_grant_needs_a_node_rule_for_a_btrfs_path() {
+            fn grant(spec: Value) -> Principal {
+                let now = chrono::Utc::now();
+                Principal::Grant(Arc::new(grants::Grant {
+                    id: grants::GrantId::parse("grt_00000000000000ab").unwrap(),
+                    label: grants::GrantLabel::parse("test").unwrap(),
+                    spec: serde_json::from_value(spec).expect("spec"),
+                    spec_hash: String::new(),
+                    created_at: now,
+                    created_by: "operator".into(),
+                    expires_at: Some(now + chrono::Duration::hours(1)),
+                    revoked: None,
+                }))
+            }
+            let h = helper();
+            h.on::<BtrfsDestroyPreflight, _>(|_| Ok(check(vec![])));
+            let (_dir, server) = server(&h);
+            let preflight = || {
+                Parameters(DatasetDestroyPreflightParams {
+                    dataset: "/mnt/data/web".into(),
+                    node: None,
+                })
+            };
+            let by_dataset = json!({"allow": [{"ops": ["dataset.destroy_preflight"],
+                "target": {"type": "dataset", "node": "desk", "prefix": "tank/web"}}]});
+            let Json(out) = principal::scope(
+                grant(by_dataset),
+                server.homelab_dataset_destroy_preflight(preflight()),
+            )
+            .await;
+            assert_eq!(out.0["error"], "forbidden_by_grant", "{:?}", out.0);
+            assert!(h.calls().is_empty(), "{:?}", h.methods());
+
+            let by_node = json!({"allow": [{"ops": ["dataset.destroy_preflight"],
+                "target": {"type": "node", "node": "desk"}}]});
+            let Json(out) = principal::scope(
+                grant(by_node),
+                server.homelab_dataset_destroy_preflight(preflight()),
+            )
+            .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_eq!(out.0["node"], "desk");
         }
     }
 }

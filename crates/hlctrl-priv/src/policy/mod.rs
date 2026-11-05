@@ -137,6 +137,14 @@ pub enum PolicyError {
     /// `sanoid.conf`.
     #[error("sanoid.config {value:?} {rule}")]
     Sanoid { value: String, rule: &'static str },
+    /// A `btrfs.subvolumes` entry that is not in the allow grammar.
+    #[error("btrfs.subvolumes: {source}")]
+    BtrfsPattern {
+        #[source]
+        source: PatternError,
+    },
+    #[error("btrfs.subvolumes entry {pattern:?} lies under no root")]
+    BtrfsOutsideRoots { pattern: String },
 }
 
 /// The file name sanoid reads inside its `--configdir`.
@@ -510,6 +518,7 @@ pub struct Policy {
     compose: Compose,
     update: Option<Update>,
     sanoid: Option<Sanoid>,
+    btrfs_subvolumes: Option<RuleSet>,
     pre_snapshot_ttl: SnapshotTtl,
 }
 
@@ -576,6 +585,11 @@ impl Policy {
         let compose = validate_compose(&file.compose)?;
         let update = file.update.as_ref().map(Update::from_section).transpose()?;
         let sanoid = file.sanoid.as_ref().map(Sanoid::from_section).transpose()?;
+        let btrfs_subvolumes = file
+            .btrfs
+            .as_ref()
+            .map(|b| compile_btrfs(&b.subvolumes, &roots))
+            .transpose()?;
         let raw_ttl = file
             .snapshots
             .as_ref()
@@ -596,6 +610,7 @@ impl Policy {
             compose,
             update,
             sanoid,
+            btrfs_subvolumes,
             pre_snapshot_ttl,
         })
     }
@@ -617,6 +632,13 @@ impl Policy {
     /// refused without it.
     pub fn sanoid(&self) -> Option<&Sanoid> {
         self.sanoid.as_ref()
+    }
+
+    /// The compiled `btrfs.subvolumes` allow-list, when the policy has a
+    /// `btrfs` section: every btrfs subvolume create and delete is refused
+    /// without one. Evaluate with [`RuleSet::evaluate_closed`].
+    pub fn btrfs_subvolumes(&self) -> Option<&RuleSet> {
+        self.btrfs_subvolumes.as_ref()
     }
 
     pub fn peer_uid(&self) -> u32 {
@@ -735,6 +757,26 @@ fn compile_fs(fs: &FsSection, roots: &BTreeMap<RootName, Root>) -> Result<Compil
         redact.push((pattern, rule.clone()));
     }
     Ok((paths, datasets, redact))
+}
+
+/// `btrfs.subvolumes`: allow patterns, each beneath a root.
+fn compile_btrfs(
+    entries: &[String],
+    roots: &BTreeMap<RootName, Root>,
+) -> Result<RuleSet, PolicyError> {
+    let bad = |source: PatternError| PolicyError::BtrfsPattern { source };
+    let mut rules = RuleSet::new();
+    for entry in entries {
+        let rule = Rule::allow_pattern(Namespace::Path, entry).map_err(bad)?;
+        let pattern = Pattern::parse(Namespace::Path, entry).map_err(bad)?;
+        if !roots.values().any(|r| pattern_under(&pattern, &r.path)) {
+            return Err(PolicyError::BtrfsOutsideRoots {
+                pattern: entry.clone(),
+            });
+        }
+        rules.push(rule);
+    }
+    Ok(rules)
 }
 
 /// Whether every target `pattern` can match lies at or beneath `root`: its
@@ -1062,6 +1104,54 @@ pub(crate) mod tests {
             v["fs"]["allow_paths"] = serde_json::json!([ok]);
             assert!(policy(v).is_ok(), "{ok:?}");
         }
+    }
+
+    #[test]
+    fn btrfs_subvolumes_is_an_optional_allow_list_beneath_the_roots() {
+        // Absent: no allow-list, so every subvolume mutation is refused.
+        assert!(policy(base()).unwrap().btrfs_subvolumes().is_none());
+        let mut v = base();
+        v["btrfs"] = serde_json::json!({"subvolumes": ["/fast/docker/*"]});
+        let p = policy(v).unwrap();
+        let rules = p.btrfs_subvolumes().unwrap();
+        // An entry is a subtree, as `fs.allow_paths` entries are.
+        for ok in ["/fast/docker/web", "/fast/docker/web/data"] {
+            let ok = NormPath::parse(ok).unwrap();
+            assert!(
+                rules
+                    .evaluate_closed(Target::Path(&ok), Operation::Destroy)
+                    .is_allowed()
+            );
+        }
+        let root = NormPath::parse("/fast/docker").unwrap();
+        assert!(
+            !rules
+                .evaluate_closed(Target::Path(&root), Operation::Destroy)
+                .is_allowed()
+        );
+        for bad in ["/scratch/x", "/**"] {
+            let mut v = base();
+            v["btrfs"] = serde_json::json!({"subvolumes": [bad]});
+            assert!(
+                matches!(
+                    policy(v).unwrap_err(),
+                    PolicyError::BtrfsOutsideRoots { .. }
+                ),
+                "{bad:?}"
+            );
+        }
+        let mut v = base();
+        v["btrfs"] = serde_json::json!({"subvolumes": ["/fast/docker/*.env"]});
+        assert!(matches!(
+            policy(v).unwrap_err(),
+            PolicyError::BtrfsPattern { .. }
+        ));
+        let mut v = base();
+        v["btrfs"] = serde_json::json!({"subvolume": []});
+        assert!(
+            serde_json::from_value::<PolicyFile>(v).is_err(),
+            "unknown key"
+        );
     }
 
     #[test]

@@ -39,6 +39,7 @@
 
 pub mod common;
 
+mod btrfs_node;
 mod compose_ops;
 mod directory_node;
 mod discovery;

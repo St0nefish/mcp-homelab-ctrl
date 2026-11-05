@@ -216,24 +216,34 @@ pub fn filesystem_usage(output: &[u8]) -> Result<BtrfsUsageResult, ParseError> {
 
 const SV_LIST: &str = "subvolume list";
 
-/// One row of `btrfs subvolume list`, with its path relative to the
-/// filesystem's top level.
+/// One row of `btrfs subvolume list`.
+///
+/// Without `-a`, btrfs-progs prints the listed subvolume and its ancestors
+/// with paths from the filesystem's top level, and every subvolume below it
+/// with a path already relative to it, always (checked against btrfs-progs
+/// v7.3, including a descendant at `hl/web/hl/web/foo` under `hl/web`, which
+/// prints as `hl/web/foo`). With `-a`, ancestors carry `<FS_TREE>/` (removed by
+/// [`list_row`]) and descendants are top-level paths. Which rows lie below a
+/// subvolume is decided by id, with [`descendants`], never by the path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListRow {
     pub id: u64,
     pub generation: u64,
+    /// The id of the subvolume this one lies in (`top level`).
     pub top_level: u64,
     pub path: String,
 }
 
 /// `ID <n> gen <n> top level <n> path <path>`. The path is the last field
 /// and runs to end-of-line, so it is taken verbatim, including a trailing
-/// space and a path that itself contains ` path `.
+/// space and a path that itself contains ` path `. One leading `<FS_TREE>/`
+/// (printed by `-a`) is removed.
 pub fn list_row(row: &str) -> Option<ListRow> {
     let rest = row.strip_prefix("ID ")?;
     let (id, rest) = rest.split_once(" gen ")?;
     let (generation, rest) = rest.split_once(" top level ")?;
     let (top_level, path) = rest.split_once(" path ")?;
+    let path = path.strip_prefix("<FS_TREE>/").unwrap_or(path);
     if path.is_empty() {
         return None;
     }
@@ -243,6 +253,30 @@ pub fn list_row(row: &str) -> Option<ListRow> {
         top_level: uint(top_level)?,
         path: path.to_string(),
     })
+}
+
+/// The rows of `rows` that lie below the subvolume `own_id`, at any depth,
+/// each with its path relative to that subvolume.
+///
+/// Membership is by id: the transitive closure of the rows whose `top level`
+/// is `own_id`, so the subvolume itself, its ancestors and its siblings (which
+/// the listing also prints, with top-level paths) are never included. The
+/// listing is made without `-a`, where a descendant's path is already
+/// relative to the subvolume (see [`ListRow`]); it is not stripped again.
+pub fn descendants(rows: &[ListRow], own_id: u64) -> Vec<&ListRow> {
+    let mut below: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    loop {
+        let before = below.len();
+        for r in rows {
+            if r.id != own_id && (r.top_level == own_id || below.contains(&r.top_level)) {
+                below.insert(r.id);
+            }
+        }
+        if below.len() == before {
+            break;
+        }
+    }
+    rows.iter().filter(|r| below.contains(&r.id)).collect()
 }
 
 /// The rows of `btrfs subvolume list`. A blank row is skipped. A row that is
@@ -353,9 +387,51 @@ pub fn subvolume_show(output: &[u8]) -> Result<Shown, ParseError> {
     Ok(Shown { fs_path, info })
 }
 
+// ---------------------------------------------------------------------------
+// subvolume get-default
+// ---------------------------------------------------------------------------
+
+const SV_DEFAULT: &str = "subvolume get-default";
+
+/// The default subvolume's id from `btrfs subvolume get-default`, whose one
+/// row is `ID 5 (FS_TREE)` for the top level, or a `subvolume list` row
+/// (`ID <n> gen <n> top level <n> path <path>`).
+pub fn default_id(output: &[u8]) -> Result<u64, ParseError> {
+    let rows = utf8_rows(output, SV_DEFAULT)?;
+    let row = rows
+        .iter()
+        .find(|r| !r.is_empty())
+        .ok_or(ParseError::Missing {
+            command: SV_DEFAULT,
+            what: "ID row",
+        })?;
+    let bad = ParseError::Row {
+        command: SV_DEFAULT,
+        row: 1,
+    };
+    let rest = row.strip_prefix("ID ").ok_or(bad.clone())?;
+    let (id, tail) = rest.split_once(' ').ok_or(bad.clone())?;
+    if tail != "(FS_TREE)" && list_row(row).is_none() {
+        return Err(bad);
+    }
+    uint(id).ok_or(bad)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_id_reads_the_top_level_and_a_subvolume_row() {
+        assert_eq!(default_id(b"ID 5 (FS_TREE)\n").unwrap(), 5);
+        assert_eq!(
+            default_id(b"ID 256 gen 1500 top level 5 path @root\n").unwrap(),
+            256
+        );
+        for bad in [&b""[..], b"ID x (FS_TREE)\n", b"ID 5 something\n", b"5\n"] {
+            assert!(default_id(bad).is_err(), "{bad:?}");
+        }
+    }
 
     // ---- fixtures: the formats of btrfs-progs 6.x ------------------------
 
@@ -596,6 +672,38 @@ ID 301 gen 100 top level 256 path @data/a path b
         let (rows, unreadable) = subvolume_list(&out).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(unreadable, 1);
+    }
+
+    #[test]
+    fn list_removes_the_fs_tree_prefix_of_dash_a() {
+        let (rows, _) = subvolume_list(
+            b"ID 256 gen 9 top level 5 path <FS_TREE>/hl\nID 258 gen 9 top level 257 path hl/web/x y\n",
+        )
+        .unwrap();
+        assert_eq!(rows[0].path, "hl");
+        assert_eq!(rows[1].path, "hl/web/x y");
+    }
+
+    #[test]
+    fn descendants_are_the_closure_by_parent_id() {
+        let (rows, _) = subvolume_list(
+            b"ID 256 gen 9 top level 5 path hl\n\
+              ID 257 gen 9 top level 256 path hl/web\n\
+              ID 258 gen 9 top level 257 path .snapshots/pre-1\n\
+              ID 259 gen 9 top level 258 path .snapshots/pre-1/deep\n\
+              ID 260 gen 9 top level 256 path hl/other\n",
+        )
+        .unwrap();
+        let ids = |own| {
+            descendants(&rows, own)
+                .iter()
+                .map(|r| r.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(257), [258, 259]);
+        assert_eq!(ids(256), [257, 258, 259, 260]);
+        assert_eq!(ids(259), Vec::<u64>::new());
+        assert_eq!(ids(5), [256, 257, 258, 259, 260]);
     }
 
     #[test]

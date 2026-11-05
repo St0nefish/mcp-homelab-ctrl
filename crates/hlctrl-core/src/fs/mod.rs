@@ -15,6 +15,9 @@
 //!   directory), the `Capability` set derived from it, and the fleet-wide
 //!   union that decides which storage tools are served.
 //! - `zfs` / `btrfs` — the per-node backend handles.
+//! - `btrfs_target` — how a dataset or snapshot tool names a btrfs subvolume
+//!   (an absolute path) and which node it is on; `btrfs_mutate` — subvolume
+//!   create, destroy and its preflight, snapshot list, take and destroy.
 //! - `observer` — event-sink seam so library code never prints to stdout.
 //! - `preop` — pre-operation snapshots: the `pre-` rollback point taken
 //!   before a mutating operation, and the skip-vs-fail distinction a caller
@@ -38,6 +41,8 @@
 
 pub mod btrfs;
 pub mod btrfs_extras;
+pub mod btrfs_mutate;
+pub mod btrfs_target;
 pub mod capability;
 pub mod dataset_diff;
 pub mod destroy;
