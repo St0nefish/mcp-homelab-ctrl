@@ -159,6 +159,9 @@ if ! btrfs subvolume show /testbtrfs/hl/vol1 >/dev/null 2>&1; then
   btrfs subvolume create /testbtrfs/hl/vol1
 fi
 install -d -o root -g root -m 0755 /testbtrfs/hl/vol1/.snapshots
+# Where the mcp suite's btrfs_node creates and deletes subvolumes
+# (`btrfs.subvolumes` in policy.yaml).
+install -d -o root -g root -m 0755 /testbtrfs/hl/itest
 printf 'btrfs data\n' >/testbtrfs/hl/vol1/data.txt
 
 # ---------------------------------------------------------------------------
