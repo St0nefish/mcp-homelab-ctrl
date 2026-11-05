@@ -27,7 +27,7 @@ name: Master
 #             (or build the next base-ubuntu-zfs-ctrl-<ver>.qcow2 on the VM host). The VM
 #             suite uses both; ci-slow builds a changed ci-test image locally instead.
 #
-# Image tags (git.example.org/stonefish/hlctrl-mcp), all naming one digest per tree:
+# Image tags (<REGISTRY>/<REGISTRY_OWNER>/hlctrl-mcp), all naming one digest per tree:
 #   :tree-<tree>        ci-slow (or the fallback); the tested build of that tree
 #   :build-<tree>       staging, before the smoke test
 #   :sha-<commit>       immutable; what a release promotes
@@ -54,8 +54,11 @@ env:
   CARGO_INCREMENTAL: "0"
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
   CARGO_PROFILE_TEST_DEBUG: line-tables-only
-  REGISTRY: git.example.org
-  OWNER: stonefish
+  # Repository variables, as in ci.yml: REGISTRY (registry host), REGISTRY_OWNER (default:
+  # the repository owner) and the VM host's VM_* variables.
+  REGISTRY: ${{ vars.REGISTRY }}
+  OWNER: ${{ vars.REGISTRY_OWNER || github.repository_owner }}
+  CI_TEST_IMAGE_REPO: ${{ vars.REGISTRY }}/${{ vars.REGISTRY_OWNER || github.repository_owner }}/homelab-ctrl/ci-test
   NAME: hlctrl-mcp
   KEEP_VERSIONS: 10
   KEEP_HELPERS: 20
@@ -78,7 +81,7 @@ jobs:
       GITEA_TOKEN: ${{ secrets.GIT_PUSH_TOKEN }}
       COMMIT: ${{ github.sha }}
       # ── module: image ──
-      IMAGE: git.example.org/stonefish/hlctrl-mcp
+      IMAGE: ${{ vars.REGISTRY }}/${{ vars.REGISTRY_OWNER || github.repository_owner }}/hlctrl-mcp
       TOKEN: ${{ secrets.PACKAGE_REGISTRY_TOKEN }} # owner-scoped; the bot token gets 401 on packages
       # ── end module ──
     steps:
@@ -166,15 +169,15 @@ jobs:
           # A ci-test change in this commit is tested with an image built from it.
           CI_TEST_BASE: ${{ github.sha }}^1
           VM_HOST_SSH_KEY_CONTENT: ${{ secrets.VM_HOST_SSH_KEY }}
-          VM_HOST_ADDR: ${{ vars.VM_HOST_ADDR || 'charlie.local.example.org' }}
-          VM_HOST_USER: ${{ vars.VM_HOST_USER || 'deployer' }}
+          VM_HOST_ADDR: ${{ vars.VM_HOST_ADDR }}
+          VM_HOST_USER: ${{ vars.VM_HOST_USER }}
           VM_IMAGE_DIR: ${{ vars.VM_IMAGE_DIR }}
           VM_RUN_DIR: ${{ vars.VM_RUN_DIR }}
-          VM_BRIDGE: "br-ci0"
+          VM_BRIDGE: ${{ vars.VM_BRIDGE }}
           VM_EXTRA_SSH_KEY: ${{ vars.VM_EXTRA_SSH_KEY }}
           VM_DEBUG: ${{ vars.VM_DEBUG || '1' }}
           VM_NAMESPACE: ci-${{ github.run_id }}
-          VM_GUEST_ADDR: hlctrl-testvm-ci-${{ github.run_id }}.local.example.org
+          VM_GUEST_ADDR: hlctrl-testvm-ci-${{ github.run_id }}${{ vars.VM_GUEST_SUFFIX }}
           VM_GUEST_PORT: "22"
         run: .gitea/scripts/vm-suite.sh
 
@@ -196,7 +199,7 @@ jobs:
     runs-on: heavy
     timeout-minutes: 60
     env:
-      IMAGE: git.example.org/stonefish/hlctrl-mcp
+      IMAGE: ${{ vars.REGISTRY }}/${{ vars.REGISTRY_OWNER || github.repository_owner }}/hlctrl-mcp
       TOKEN: ${{ secrets.PACKAGE_REGISTRY_TOKEN }}
       MODE: ${{ needs.prepare.outputs.mode }}
       COMMIT: ${{ github.sha }}
@@ -352,9 +355,9 @@ jobs:
         run: |
           docker buildx build \
             --push \
-            --cache-from "type=registry,ref=${REGISTRY}/stonefish/homelab-ctrl/ci-test:buildcache" \
-            --cache-to "type=registry,ref=${REGISTRY}/stonefish/homelab-ctrl/ci-test:buildcache,mode=max" \
-            --tag "${REGISTRY}/stonefish/homelab-ctrl/ci-test:latest" \
+            --cache-from "type=registry,ref=${CI_TEST_IMAGE_REPO}:buildcache" \
+            --cache-to "type=registry,ref=${CI_TEST_IMAGE_REPO}:buildcache,mode=max" \
+            --tag "${CI_TEST_IMAGE_REPO}:latest" \
             --file integration/ci-test-image/Dockerfile \
             .
 
@@ -362,10 +365,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
-      VM_HOST_ADDR: ${{ vars.VM_HOST_ADDR || 'charlie.local.example.org' }}
-      VM_HOST_USER: ${{ vars.VM_HOST_USER || 'deployer' }}
+      VM_HOST_ADDR: ${{ vars.VM_HOST_ADDR }}
+      VM_HOST_USER: ${{ vars.VM_HOST_USER }}
       VM_IMAGE_DIR: ${{ vars.VM_IMAGE_DIR }}
-      # Repo-unique prefix: homelab-deployer builds base-ubuntu-zfs-deployer-* into the same dir.
+      # Repo-unique prefix: other projects may build their base images into the same dir.
       VM_BASE_IMAGE_NAME: base-ubuntu-zfs-ctrl
     steps:
       - uses: actions/checkout@v4

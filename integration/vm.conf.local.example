@@ -3,19 +3,20 @@
 # COPY this file to vm.conf.local and fill in your values.
 # vm.conf.local is gitignored and MUST NOT be committed.
 #
-# Example for the 'charlie' KVM host (charlie-deployer user, br-ci0 bridge):
+# Example for a KVM host reached as 'kvm-host-1' (an ~/.ssh/config alias), with a
+# 'deployer' login and a 'br0' bridge:
 
-VM_HOST_ADDR="charlie-deployer"
+VM_HOST_ADDR="kvm-host-1"
 VM_HOST_USER="deployer"
-VM_IMAGE_DIR="/scratch/vms/images"
-VM_RUN_DIR="/fast/vms/transient"
+VM_IMAGE_DIR="/srv/vms/images"
+VM_RUN_DIR="/srv/vms/transient"
 
 # For interactive debugging only - gives guest a LAN IP.
 # Leave empty in CI (user-mode-only networking is correct for CI).
-VM_BRIDGE="br-ci0"
+VM_BRIDGE="br0"
 
 # Point at the QEMU host so the SSH port-forward is reachable.
-VM_GUEST_ADDR="charlie-deployer"
+VM_GUEST_ADDR="kvm-host-1"
 
 # Pick any unused high port (must be the same in QEMU forward and test env var).
 VM_QEMU_FWD_PORT="29999"

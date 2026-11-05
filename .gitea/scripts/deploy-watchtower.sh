@@ -27,7 +27,7 @@ poll_s="${DEPLOY_POLL_S:-5}"
 repoke_s="${DEPLOY_REPOKE_S:-120}"
 
 if [ -z "${WATCHTOWER_URL}" ] || [ -z "${WATCHTOWER_TOKEN}" ]; then
-  echo "::warning::WATCHTOWER_ALPHA_URL (variable) or WATCHTOWER_ALPHA_TOKEN (secret) is not set; redeploy skipped. :latest was moved; pull it manually."
+  echo "::warning::WATCHTOWER_URL (variable) or WATCHTOWER_TOKEN (secret) is not set; redeploy skipped. :latest was moved; pull it manually."
   exit 0
 fi
 
@@ -53,7 +53,7 @@ poke() {
   case "${status}" in
     200 | 202) echo "Watchtower accepted the update request (HTTP ${status})." ;;
     401 | 403)
-      echo "::error::Watchtower rejected the token (HTTP ${status}); check WATCHTOWER_ALPHA_TOKEN."
+      echo "::error::Watchtower rejected the token (HTTP ${status}); check WATCHTOWER_TOKEN."
       return 1
       ;;
     *) echo "::warning::Watchtower answered HTTP ${status}; /healthz decides." ;;

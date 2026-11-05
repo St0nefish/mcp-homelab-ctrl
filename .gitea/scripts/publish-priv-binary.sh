@@ -16,7 +16,7 @@
 #
 # Inputs (env):
 #   VERSION         X.Y.Z (no leading v)
-#   OWNER           registry owner, e.g. stonefish
+#   OWNER           registry owner, e.g. acme
 #   REGISTRY_URL    e.g. https://git.example.org
 #   REGISTRY_TOKEN  PACKAGE_REGISTRY_TOKEN
 #   OUT_DIR         the build script's staging dir (default: dist/hlctrl-priv)

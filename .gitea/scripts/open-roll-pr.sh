@@ -78,9 +78,10 @@ else
       echo "::warning::CHANGELOG.md left alone: master's [Unreleased] differs from the released one."
     fi
   fi
-  # Fixed identity (ci-bot's account email): its token has no user scope to look itself up.
+  # Configured identity (the bot account's email, vars.CI_COMMIT_EMAIL): its token has no
+  # user scope to look itself up.
   git -c user.name="${ROLL_AUTHOR_NAME:-ci-bot}" \
-    -c user.email="${ROLL_AUTHOR_EMAIL:-ci-bot@example.org}" \
+    -c user.email="${ROLL_AUTHOR_EMAIL:-ci-bot@noreply.invalid}" \
     -c commit.gpgsign=false commit --quiet -am "$title"
   git push --quiet origin "HEAD:refs/heads/${branch}"
 fi

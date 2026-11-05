@@ -31,7 +31,8 @@ here=$(dirname "${BASH_SOURCE[0]}")
 # shellcheck source=.gitea/scripts/lib/gitea.sh
 source "${here}/lib/gitea.sh"
 
-: "${TAG:?}" "${EVENT_SHA:?}" "${RELEASE_SENDERS:?}" "${VERIFIED_CONTEXT:?}"
+: "${TAG:?}" "${EVENT_SHA:?}" "${VERIFIED_CONTEXT:?}"
+: "${RELEASE_SENDERS:?set the RELEASE_SENDERS repository variable (space-separated logins allowed to publish a release)}"
 SENDER=${SENDER:-} DRAFT=${DRAFT:-} PRERELEASE=${PRERELEASE:-}
 fail() {
   echo "::error::release check: $*"

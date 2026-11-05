@@ -2,7 +2,7 @@
 # Decides whether a PR is armed for auto-merge — Gitea has no auto-merge event, so
 # "armed" is defined here, and ci.yml `ci-slow` fails (never skips) when it is not:
 #
-#   - the PR's author is in ARM_AUTHORS (the owner, and ci-bot for the roll PR):
+#   - the PR's author is in ARM_AUTHORS (the owner, and the CI bot for the roll PR):
 #     opening the PR is the intent to merge; or
 #   - the PR currently carries the label ARM_LABEL, and the most recent time that label
 #     was added (issue timeline: type "label", body "1") it was added by an account in
@@ -21,7 +21,9 @@ shopt -s inherit_errexit
 # shellcheck source=.gitea/scripts/lib/gitea.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib/gitea.sh"
 
-: "${PR_NUMBER:?}" "${PR_AUTHOR:?}" "${ARM_AUTHORS:?}" "${ARM_LABEL:?}" "${LABEL_ARMERS:?}"
+: "${PR_NUMBER:?}" "${PR_AUTHOR:?}" "${ARM_LABEL:?}"
+: "${ARM_AUTHORS:?set the ARM_AUTHORS repository variable (space-separated logins whose PRs are armed when opened)}"
+: "${LABEL_ARMERS:?set the LABEL_ARMERS repository variable (space-separated logins whose label arms a PR)}"
 
 in_list() {
   local who=$1 s

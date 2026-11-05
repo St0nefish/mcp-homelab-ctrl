@@ -119,8 +119,8 @@ Override paths via `VM_IMAGE_DIR` / `VM_RUN_DIR`.
 
 ### Passwordless sudo (tap devices — bridge mode only)
 
-Only needed when `VM_BRIDGE` is set (CI sets `br-ci0`; locally, leave it
-empty to skip this):
+Only needed when `VM_BRIDGE` is set (CI sets it from the `VM_BRIDGE` repository
+variable; locally, leave it empty to skip this):
 
 ```text
 # /etc/sudoers.d/deployer
@@ -130,8 +130,8 @@ deployer ALL=(root) NOPASSWD: /usr/bin/ip link set tap-vm-* master *
 deployer ALL=(root) NOPASSWD: /usr/bin/ip link set tap-vm-* up
 ```
 
-CI's VM suite (`.gitea/scripts/vm-suite.sh`) runs with `VM_BRIDGE=br-ci0`,
-so it exercises these rules.
+CI's VM suite (`.gitea/scripts/vm-suite.sh`) runs with a bridge when the
+`VM_BRIDGE` variable is set, and then exercises these rules.
 
 ### Disk space
 
@@ -295,10 +295,10 @@ or environment variables.
 | `VM_RUN_DIR` | `/var/lib/qemu/transient` | Ephemeral disk storage on hypervisor |
 | `VM_QEMU_MEMORY` | `4096` | VM RAM in MiB |
 | `VM_QEMU_CPUS` | `2` | VM vCPU count |
-| `VM_BRIDGE` | `br0` | Bridge for optional NIC2 (empty = user-mode-only; CI sets `br-ci0`) |
+| `VM_BRIDGE` | `br0` | Bridge for optional NIC2 (empty = user-mode-only; CI passes the `VM_BRIDGE` repository variable) |
 | `VM_HOSTNAME` | `hlctrl-testvm` | VM hostname (DHCP registration) |
 | `VM_EXTRA_SSH_KEY` | _(empty)_ | Additional SSH public key to inject (local debugging) |
-| `VM_BASE_IMAGE_NAME` | `base-ubuntu-zfs-ctrl` | Image name prefix (repo-unique; homelab-deployer uses `base-ubuntu-zfs-deployer` in the same dir) |
+| `VM_BASE_IMAGE_NAME` | `base-ubuntu-zfs-ctrl` | Image name prefix (repo-unique, so other projects can keep base images in the same dir) |
 | `VM_BASE_IMAGE` | _(empty)_ | Pin a specific image path (empty = auto-pick latest) |
 
 ---
@@ -316,13 +316,13 @@ never runs QEMU itself.
 | `release.yml` | Runs no suite: it promotes the tested tree's image and publishes the helper binary that suite tested. |
 
 ```text
-ubuntu-latest runner  --SSH-->  charlie (KVM host, user: deployer)
+ubuntu-latest runner  --SSH-->  VM_HOST_ADDR (KVM host, user: VM_HOST_USER)
                                    runs: vm-test.sh --boot
-                                         (QEMU: NIC1 user-mode + NIC2 tap on br-ci0)
-guest gets a DHCP lease on the LAN; pfSense Unbound registers
-  hlctrl-testvm-ci-<run_id>.local.example.org
+                                         (QEMU: NIC1 user-mode + NIC2 tap on VM_BRIDGE)
+guest gets a DHCP lease on the LAN; the LAN's DNS registers
+  hlctrl-testvm-ci-<run_id><VM_GUEST_SUFFIX>
 runner runs: vm-test.sh --wait-ssh, --provision-helper, --compose-up, --compose-test
-  ci-test container --SSH:22--> hlctrl-testvm-ci-<run_id>.local.example.org
+  ci-test container --SSH:22--> hlctrl-testvm-ci-<run_id><VM_GUEST_SUFFIX>
 ```
 
 ### The VM suite step (`.gitea/scripts/vm-suite.sh`)
@@ -331,23 +331,24 @@ Step environment (identical in `ci.yml` `ci-slow` and `master.yml` `test`):
 
 | Variable | Value |
 |----------|-------|
-| `VM_HOST_ADDR` | `vars.VM_HOST_ADDR`, default `charlie.local.example.org` |
-| `VM_HOST_USER` | `vars.VM_HOST_USER`, default `deployer` |
+| `VM_HOST_ADDR` | `vars.VM_HOST_ADDR` (required: the step fails if unset) |
+| `VM_HOST_USER` | `vars.VM_HOST_USER` (unset: `vm.conf`'s `deployer`) |
 | `VM_IMAGE_DIR` / `VM_RUN_DIR` | `vars.VM_IMAGE_DIR` / `vars.VM_RUN_DIR` (no default in the workflow; `vm.conf` supplies one if unset) |
-| `VM_BRIDGE` | `br-ci0` |
+| `VM_BRIDGE` | `vars.VM_BRIDGE` (unset: user-mode only, which needs a reachable `VM_GUEST_ADDR` some other way) |
 | `VM_EXTRA_SSH_KEY` | `vars.VM_EXTRA_SSH_KEY` |
 | `VM_DEBUG` | `vars.VM_DEBUG`, default `1` |
 | `VM_NAMESPACE` | `ci-<run_id>` |
-| `VM_GUEST_ADDR` | `hlctrl-testvm-ci-<run_id>.local.example.org` (`VM_HOSTNAME` + `-` + `VM_NAMESPACE`) |
+| `VM_GUEST_ADDR` | `hlctrl-testvm-ci-<run_id>` + `vars.VM_GUEST_SUFFIX` (`VM_HOSTNAME` + `-` + `VM_NAMESPACE`, then the LAN domain with its leading dot, e.g. `.lan.example.org`) |
 | `VM_GUEST_PORT` | `22` (no port-forward, `VM_QEMU_FWD_PORT` unset) |
+| `CI_TEST_IMAGE_REPO` | `<vars.REGISTRY>/<vars.REGISTRY_OWNER or the repo owner>/homelab-ctrl/ci-test` |
 
 Secrets and variables the job reads:
 
 | Name | Kind | Purpose |
 |------|------|---------|
-| `VM_HOST_SSH_KEY` | secret | Private key for `deployer@charlie`; the step fails if unset |
+| `VM_HOST_SSH_KEY` | secret | Private key for `VM_HOST_USER@VM_HOST_ADDR`; the step fails if unset |
 | `PACKAGE_REGISTRY_TOKEN` | secret | Registry login to pull the `ci-test` image |
-| `VM_HOST_ADDR`, `VM_HOST_USER`, `VM_IMAGE_DIR`, `VM_RUN_DIR`, `VM_EXTRA_SSH_KEY`, `VM_DEBUG` | variables | See above |
+| `REGISTRY`, `REGISTRY_OWNER`, `VM_HOST_ADDR`, `VM_HOST_USER`, `VM_BRIDGE`, `VM_GUEST_SUFFIX`, `VM_IMAGE_DIR`, `VM_RUN_DIR`, `VM_EXTRA_SSH_KEY`, `VM_DEBUG` | variables | See above |
 
 Steps, in order:
 
@@ -357,8 +358,7 @@ Steps, in order:
    binaries (`integration-core`, `-mcp`, `-compose`, `-cli`).
 2. The `ci-test` image: built from the tree into the local daemon when
    `integration/ci-test-image/` changed against the PR's base (or the commit's
-   parent), otherwise `github.com/St0nefish/mcp-homelab-ctrl/ci-test:latest`
-   is pulled.
+   parent), otherwise `<CI_TEST_IMAGE_REPO>:latest` is pulled.
 3. Set up SSH to the KVM host; clean up any leftover compose project and VM
    for the namespace (`--compose-down`, `--stop`).
 4. Generate an ephemeral ed25519 key; `vm-test.sh --boot`, then
@@ -372,7 +372,7 @@ Steps, in order:
 
 ### Requirements
 
-- `VM_BRIDGE=br-ci0` requires the tap sudoers rules on the KVM host (see
+- A `VM_BRIDGE` requires the tap sudoers rules on the KVM host (see
   Host prerequisites), and DHCP plus DNS registration of the guest hostname on
   that VLAN.
 - The `ci-test:latest` image and a base image in `VM_IMAGE_DIR` must exist;
@@ -399,12 +399,13 @@ Steps, in order:
 
 ### Bridge networking in CI
 
-CI sets `VM_BRIDGE=br-ci0`:
+With `VM_BRIDGE` set (CI: the `VM_BRIDGE` repository variable):
 
 - NIC1 (user-mode, `eth-internal`, MAC `52:54:00:00:00:01`) is always created.
 - NIC2 (`eth-lan`, a MAC derived from `VM_NAMESPACE`, see below) is added via
-  tap+bridge; the guest gets a real LAN IP from external DHCP and pfSense Unbound registers its
-  hostname (`<VM_HOSTNAME>-<VM_NAMESPACE>.local.example.org`).
+  tap+bridge; the guest gets a real LAN IP from external DHCP and the LAN's DNS
+  (for example a DHCP server that registers leases) resolves its hostname
+  (`<VM_HOSTNAME>-<VM_NAMESPACE><VM_GUEST_SUFFIX>`).
 - The netplan route metrics make `eth-lan` (200) the preferred default route
   over `eth-internal` (300), so traffic to the guest uses the LAN NIC.
 - No `VM_QEMU_FWD_PORT`, so no port-forward is bound; the suites reach the
@@ -425,8 +426,8 @@ NIC1 (user-mode) keeps the fixed MAC `52:54:00:00:00:01`, hardcoded in
 `packer/scripts/provision.sh` (netplan) and the QEMU args: user-mode networking
 is private to each QEMU process, so it cannot collide.
 
-NIC2 (bridge) must be unique per running VM: pfSense keys DHCP leases by MAC and
-Unbound registers one hostname per lease, so two VMs on `br-ci0` with the same
+NIC2 (bridge) must be unique per running VM: a DHCP server keys leases by MAC and
+registers one hostname per lease, so two VMs on the bridge with the same
 MAC share a lease and only one hostname resolves (the other waits in `--wait-ssh`
 until it gives up). `vm-test.sh` and `qemu/launch-vm.sh` both derive it from
 `VM_NAMESPACE` (`52:54:00:` plus three bytes of its md5) and tell the guest through

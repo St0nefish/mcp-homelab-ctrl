@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# release.yml `nixbump`: opens the PR on the GitHub repo St0nefish/nix-config that moves
+# release.yml `nixbump`: opens the PR on the GitHub flake repo NIX_CONFIG_REPO that moves
 # its `homelab-ctrl` flake input to the release just published, so the nodes pick the
-# new hlctrl-priv up through the normal nix-config flow.
+# new hlctrl-priv up through that repo's normal flow.
 #
 # The PR changes exactly two things on branch release/homelab-ctrl-v<VERSION>:
 #   - flake.nix: the line
-#       homelab-ctrl.url = "git+https://github.com/St0nefish/mcp-homelab-ctrl?ref=refs/tags/vX.Y.Z";
+#       homelab-ctrl.url = "git+<FLAKE_SOURCE_URL>?ref=refs/tags/vX.Y.Z";
 #     now names v<VERSION>;
 #   - flake.lock: `nix flake update homelab-ctrl` only, run in the pinned nixos/nix image
 #     (it touches no other input and needs no nix-secrets access). The run is refused if
@@ -16,9 +16,9 @@
 # bump) rather than failing.
 #
 # Not a release deliverable: release.yml's `roll` does not wait for this job, and an
-# empty NIX_CONFIG_PAT only warns and exits 0.
+# empty NIX_CONFIG_REPO or NIX_CONFIG_PAT only warns and exits 0.
 #
-# Before the bump is safe to merge, nix-config's modules/hlctrl-priv.nix must set a
+# Before the bump is safe to merge, the flake repo's modules/hlctrl-priv.nix must set a
 # `.yaml` policy path (the helper requires .yaml/.yml); the PR body says so.
 #
 # Inputs (env):
@@ -26,7 +26,9 @@
 #   NIX_CONFIG_PAT   GitHub token that can push branches and open PRs on the repo (never
 #                    put in argv: git gets it through GIT_CONFIG_*, curl through a 0600
 #                    header file)
-#   NIX_CONFIG_REPO  owner/name (default St0nefish/nix-config)
+#   NIX_CONFIG_REPO  owner/name of the flake repo on GitHub (no default)
+#   FLAKE_SOURCE_URL this repo's URL as the flake input names it after `git+`
+#                    (default ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY})
 #   NIX_BASE_BRANCH  default main
 #   NIX_IMAGE        default nixos/nix:2.34.7
 #   BUMP_AUTHOR_NAME / BUMP_AUTHOR_EMAIL  commit identity
@@ -38,19 +40,26 @@ if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
   echo "::error::VERSION '${VERSION}' is not x.y.z"
   exit 1
 fi
+if [[ -z "${NIX_CONFIG_REPO:-}" ]]; then
+  echo "::warning::NIX_CONFIG_REPO is not set; not opening a flake bump PR for v${VERSION}."
+  exit 0
+fi
 if [[ -z "${NIX_CONFIG_PAT:-}" ]]; then
-  echo "::warning::NIX_CONFIG_PAT is not set; not opening the nix-config bump PR for v${VERSION}."
+  echo "::warning::NIX_CONFIG_PAT is not set; not opening the ${NIX_CONFIG_REPO} bump PR for v${VERSION}."
   exit 0
 fi
 
-repo="${NIX_CONFIG_REPO:-St0nefish/nix-config}"
+repo="$NIX_CONFIG_REPO"
 base="${NIX_BASE_BRANCH:-main}"
 image="${NIX_IMAGE:-nixos/nix:2.34.7}"
 tag="v${VERSION}"
 branch="release/homelab-ctrl-${tag}"
 title="chore(deps): bump homelab-ctrl to ${tag}"
 api="https://api.github.com/repos/${repo}"
-url_re='homelab-ctrl\.url = "git\+https://git\.stonefish\.tech/stonefish/homelab-ctrl\?ref=refs/tags/(v[0-9]+\.[0-9]+\.[0-9]+)";'
+source_url="${FLAKE_SOURCE_URL:-${GITHUB_SERVER_URL:?}/${GITHUB_REPOSITORY:?}}"
+# The URL as an ERE literal (it is spliced into the grep and sed patterns below).
+source_re=$(printf '%s' "$source_url" | sed -E 's/[][\.|(){}?+*^$\\]/\\&/g')
+url_re="homelab-ctrl\\.url = \"git\\+${source_re}\\?ref=refs/tags/(v[0-9]+\\.[0-9]+\\.[0-9]+)\";"
 
 tmp=$(mktemp -d)
 container="nixbump-${GITHUB_RUN_ID:-$$}-$$"
@@ -110,7 +119,7 @@ if git -C "$work" ls-remote --exit-code --heads origin "$branch" >/dev/null 2>&1
 fi
 git -C "$work" checkout --quiet -B "$branch"
 
-sed -E -i "s|(homelab-ctrl\.url = \"git\+https://git\.stonefish\.tech/stonefish/homelab-ctrl\?ref=refs/tags/)v[0-9]+\.[0-9]+\.[0-9]+(\";)|\1${tag}\2|" "${work}/flake.nix"
+sed -E -i "s|(homelab-ctrl\\.url = \"git\\+${source_re}\\?ref=refs/tags/)v[0-9]+\\.[0-9]+\\.[0-9]+(\";)|\\1${tag}\\2|" "${work}/flake.nix"
 if [[ "$(grep -cF "?ref=refs/tags/${tag}\";" "${work}/flake.nix")" -ne 1 ]]; then
   echo "::error::flake.nix edit did not produce exactly one ${tag} homelab-ctrl.url line"
   exit 1
@@ -144,7 +153,7 @@ fi
 
 git -C "$work" add flake.nix flake.lock
 git -C "$work" -c user.name="${BUMP_AUTHOR_NAME:-homelab-ctrl release}" \
-  -c user.email="${BUMP_AUTHOR_EMAIL:-ci@example.org}" \
+  -c user.email="${BUMP_AUTHOR_EMAIL:-ci@noreply.invalid}" \
   -c commit.gpgsign=false commit --quiet -m "$title"
 git -C "$work" push --quiet --force origin "HEAD:refs/heads/${branch}"
 
