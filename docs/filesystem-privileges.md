@@ -261,9 +261,9 @@ system directories, `$DOCKER_CONFIG/cli-plugins` and `cliPluginsExtraDirs` from 
 only the operations that need it fail with `unavailable` (`feature`: `zfs`, `btrfs` or
 `docker`); the rest of the helper works. `meta.hello` reports which features resolved.
 
-**Unverified:** the candidate lists on charlie, alpha, delta and bravo (they are exercised on
-the Ubuntu 24.04 VM guest only), and the docker compose plugin location for root on those
-nodes and on NixOS.
+**Unverified:** the candidate lists on live nodes (they are exercised on the Ubuntu 24.04
+VM guest only), and the docker compose plugin location for root on live nodes and on
+NixOS.
 
 ### 2.8 ZFS, btrfs, NFS
 

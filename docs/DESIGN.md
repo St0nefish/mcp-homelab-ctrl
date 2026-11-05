@@ -4,33 +4,29 @@
 **Scope:** the `hlctrl` CLI, the MCP server, and the node helper `hlctrl-priv` —
 the homelab control plane. `hlctrl-deploy` is archived and out of scope (see
 `archive/hlctrl-deploy/ARCHIVED.md`).
-**Supersedes:** the shell-based `homelab-admin` repo (`hl` scripts + skills);
-the changelog lives in `homelab-state`, the inventory and policy in
-`homelab-ctrl-config` (§11).
-**Related (separate) project:** the `devbox` dev host — a container on charlie
+**Data:** the changelog lives in a `homelab-state` repo, the inventory and policy
+in a `homelab-ctrl-config` repo (§11).
+**Related (separate) project:** an agent dev host (for example an agent sandbox)
 that is *where* Claude Code runs and a *consumer* of this control plane. Out of
-scope here; tracked in `infra-tracker#144`.
+scope here.
 
 ---
 
 ## 1. Overview & motivation
 
-`homelab-admin` is really a **control plane**, not just a repo. It holds the
-knowledge and capabilities agents in *other* projects need to do basic ops
-("fix the config and deploy the latest version to alpha"): node inventory,
-service discovery, deploy conventions, and the changelog. Locked inside one
+Agents in many projects need the same knowledge and capabilities to do basic ops
+("fix the config and deploy the latest version to node-1"): node inventory,
+service discovery, deploy conventions, and the changelog. Kept inside one
 repo's `CLAUDE.md` + shell tooling, a foreign project's agent cannot consume it
-without cloning the whole repo (context bloat + drift). Its 1Password/`op`
-dependency also ties it to workstations.
+without cloning the whole repo (context bloat + drift), and tooling that needs
+a password manager CLI on the caller is tied to workstations.
 
-**`homelab-ctrl`** replaces that with a Rust control plane exposed two ways from
-one codebase:
+**`homelab-ctrl`** is a Rust control plane exposed two ways from one codebase:
 
 - **`hlctrl`** — a CLI for humans and scripts.
 - **the MCP server** — usable by agents in any project, on any machine.
 
-The MCP is the primary cross-repo control surface; `homelab-admin`'s CLI/skills
-retire behind it.
+The MCP is the primary cross-repo control surface.
 
 ---
 
@@ -251,7 +247,8 @@ On every managed node:
   update that changed the node without ending clean (the new binary not answering as the
   version, or the upgrade unit failing after the switch) is reported `unverified` with a
   rollback hint and logged in the changelog, as a completed one is. The release workflow signs the helper it
-  publishes (`HLCTRL_SIGNING_KEY`) and opens a bump PR on `nix-config`. Because the pinned
+  publishes (`HLCTRL_SIGNING_KEY`) and, when configured, opens a bump PR on a NixOS
+  configuration repo (`NIX_CONFIG_REPO`). Because the pinned
   key is in the node policy, which `policy.sync` can change, it is as pinned as write
   access to the config repo. At startup, after the policy reconcile, the server updates each
   helper that is older than its own version, so a server release brings its nodes with it;
@@ -274,28 +271,28 @@ On every managed node:
 
 ## 3. Deployment
 
-Runs as a **Docker container on alpha** (the `control-plane`-role node) — a
-flat compose service like everything else, **not** a bare-host process. Own ZFS
-dataset `store/docker/data/homelab-ctrl-mcp`; the deployment `compose.yaml` lives
-on alpha's share (the deployed state), per the homelab model.
+Runs as a **Docker container on a control-plane node** — a flat compose service
+like everything else, **not** a bare-host process, with its own data directory
+(e.g. a ZFS dataset) for its state; the deployment `compose.yaml` lives with the
+node's other deployed services.
 
-- **Network:** internal-only HTTP/SSE, **never internet-exposed** — behind
-  alpha's Traefik at `homelab-ctrl.alpha.example.org` (HAProxy-fronted,
-  internal DNS only; tailnet/LAN reachable). The name is the *service*, not the
-  protocol. The existing `*.alpha.example.org` wildcard and its TLS cert
-  already cover it, and HAProxy forwards unmatched hosts to alpha's Traefik.
+- **Network:** internal-only HTTP/SSE, **never internet-exposed** — behind the
+  node's reverse proxy under an internal host name (e.g.
+  `homelab-ctrl.node-1.example.org`; internal DNS only, tailnet/LAN reachable).
+  The name is the *service*, not the protocol; a wildcard certificate for the
+  node's subdomain covers it.
 - **Packaging:** the `homelab-ctrl` repo holds the source + `docker/mcp/Dockerfile`;
   CI builds and pushes the image to the Gitea registry on every source change to `master`
   (`:dev`, `:sha-<commit>`) and moves `:latest` only when a release is
-  published; alpha's compose pulls it. The node helper is a separate artifact:
+  published; the deployment's compose pulls it. The node helper is a separate artifact:
   the release workflow publishes a static musl `hlctrl-priv` binary and its
   checksum to the Gitea generic package registry for the Ansible role; the NixOS
   module builds it from source (`flake.nix`). Node packaging lives in
   `packaging/`.
 - **Health:** the image ships a Docker `HEALTHCHECK` against the unauthenticated
   `GET /healthz` route (§6.1, TOOLS.md's Configuration section). The same
-  route is the target for a Traefik backend health check; that wiring lives
-  in alpha's compose, not in this repo.
+  route is the target for a reverse-proxy backend health check; that wiring
+  lives in the deployment's compose, not in this repo.
 
 ### 3.1 How it reaches nodes — through the helper, as `hlctrl`
 
@@ -470,10 +467,10 @@ key remains possible with a per-node `IdentityFile` in the container's
   the helper, with `DOCKER_CONFIG=/root/.docker`; the credentials are those of
   `/root/.docker/config.json` there, installed by the module's `registryAuthFile`
   or the role's `hlctrl_priv_registry_auth_json`. The Gitea registry
-  (`git.example.org`) credential is a `read:package`-only token owned by
-  `stonefish` (package namespaces are per-owner), separate from CI's image-push
-  token so rotating one never touches the other. The token's name and where it
-  is stored are operator records and are not verified here.
+  credential should be a `read:package`-only token owned by the package owner
+  (package namespaces are per-owner), separate from CI's image-push token so
+  rotating one never touches the other. The token's name and where it is stored
+  are operator records and are not verified here.
 - **The update check's registry auth is the controller's.** `hlctrl compose
   check --registry` and `homelab_check` with `registry` ask each image's
   registry for its manifest from the controller process itself (the CLI's
@@ -1208,7 +1205,7 @@ node it meant to reach.
   (§3.1) on the MCP host, or a manual `git pull` for a CLI user. `changelog_list`
   and `changelog_show` read the working tree, so they will not report a
   just-added entry until then.
-- Needs only **push access** to the changelog repo on the alpha MCP host — a
+- Needs only **push access** to the changelog repo on the MCP host — a
   git push credential (deploy key or push token), **not** a Gitea API token.
 - The changelog is controller-local: it is written after a helper session
   closes and never touches a node.
@@ -1236,8 +1233,8 @@ node it meant to reach.
 4. **`hlctrl-deploy`** — archived, not built or released
    (`archive/hlctrl-deploy/ARCHIVED.md`).
 
-The MCP server and CLI deploy as the **alpha container** (§3) — image built
-by CI to the Gitea registry, pulled by alpha's `compose.yaml`.
+The MCP server deploys as a **container on the control-plane node** (§3) — image
+built by CI to the Gitea registry, pulled by that node's `compose.yaml`.
 
 ---
 
@@ -1373,7 +1370,8 @@ other repo settings are in TOOLS.md §Configuration):
 - Git runs with `GIT_TERMINAL_PROMPT=0`; authentication is the user's own
   git/ssh configuration.
 
-The server does not clone or read `homelab-admin`. Durable conventions (TLS,
-ZFS, deploy patterns) belong in the **knowledge-base**, not in this repo.
+The server clones and reads only these two repos. Durable deployment conventions
+(TLS, ZFS, deploy patterns) belong in the operator's own documentation, not in
+this repo.
 
 <!-- verify-merge-a: inert doc comment for concurrent-PR verification test -->

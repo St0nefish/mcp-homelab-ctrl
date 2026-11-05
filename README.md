@@ -22,7 +22,18 @@ A Rust control plane for the homelab. Crate layout:
   machine, drive homelab ops: inventory, discovery, deploys, and the changelog.
 
 `hlctrl` and `hlctrl-mcp` are thin wrappers over the shared libraries; neither
-shells out to the other. It supersedes the shell-based `homelab-admin` repo.
+shells out to the other.
+
+## Configuration
+
+The CLI and the server read their settings from the environment. Two git repos hold
+the data: a config repo (inventory, `server.yaml`, `nodes/<host>/policy.yaml`) and a
+state repo (the changelog). Point the CLI at them with `HL_CONFIG_URL` and
+`HL_STATE_URL` (it clones them under `$XDG_DATA_HOME/hlctrl/` when missing), or at
+existing clones with `HL_CONFIG_REPO` and `HL_STATE_REPO`. There is no default remote.
+The full list is the module documentation of `hlctrl_core::config` and
+[`docs/DESIGN.md`](docs/DESIGN.md) §11; the server's is in
+[`docs/TOOLS.md`](docs/TOOLS.md) (Configuration).
 
 See [`docs/DESIGN.md`](docs/DESIGN.md) for the full architecture, auth model, and
 build phasing.
@@ -30,14 +41,16 @@ build phasing.
 ## CI and releases
 
 `pr-manual-release`: a PR runs `ci-fast`, then `ci-slow` (the PR merged onto master:
-workspace tests, the VM suite, the `hlctrl-mcp` image as `:tree-<tree>`), then `ci-bot`
+workspace tests, the VM suite, the `hlctrl-mcp` image as `:tree-<tree>`), then the CI bot
 merge-commits it. Every merge retags the tested image `:sha-<commit>`, `:x.y.z-dev.N` and
 `:dev` and ships nothing else. A release is the owner's act:
 
 ```bash
-tea releases create --repo stonefish/homelab-ctrl --tag vX.Y.Z --target <full sha> --title vX.Y.Z
+tea releases create --repo <owner>/homelab-ctrl --tag vX.Y.Z --target <full sha> --title vX.Y.Z
 ```
 
 where `X.Y.Z` is `[workspace.package] version` at that commit; it promotes the tested image to
 `:vX.Y.Z`/`:latest`, publishes the crates and the tested `hlctrl-priv`, deploys, and opens the
-PR that rolls master to the next patch. Details: `CLAUDE.md` → Workflow.
+PR that rolls master to the next patch. The pipeline runs on Gitea Actions and reads its
+deployment values (registry, owner and bot logins, VM host, deploy endpoints) from
+repository variables and secrets. Details, including that list: `CLAUDE.md` → Workflow.

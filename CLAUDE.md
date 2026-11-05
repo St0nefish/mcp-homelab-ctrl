@@ -2,8 +2,7 @@
 
 Rust workspace implementing the control plane for the homelab: SSH-driven
 Docker Compose operations, service discovery, a changelog subsystem, and an
-MCP server that lets agents drive homelab ops. It supersedes the older
-shell-based `homelab-admin` repo.
+MCP server that lets agents drive homelab ops.
 
 ## Structure
 
@@ -113,7 +112,7 @@ docker/dev/run.sh --shell                     # interactive shell
 
 `flake.nix` (NixOS module, `hlctrl-priv` package, checks) is validated without a
 host Nix install by `docker/dev/nix-check.sh`, which runs the flake's checks in a
-pinned `nixos/nix` container (same approach as nix-config's `tools/check.sh`).
+pinned `nixos/nix` container.
 `git add` new files first; flakes only see tracked files:
 
 ```bash
@@ -289,8 +288,9 @@ behaviour and leaves the docs describing the old behaviour is incomplete.
   bind policy, the secrets floor, the path guard, file validation, discovery or a
   refusal rule. A new refusal rule id also needs its entry in `hints`; for bind rules
   the build enforces it (`BindRule` in `hlctrl_priv::proto::docker_ops` is their one
-  definition, and `hints` matches it exhaustively). The KB points at this tool and
-  does not copy its rules.
+  definition, and `hints` matches it exhaustively). Other documentation (a
+  knowledge base, a deployment's runbooks) points at this tool and does not copy
+  its rules.
 
 Two rules for how, not just whether:
 
@@ -604,6 +604,7 @@ the variables above.
 - The owner (`ARM_AUTHORS`, `LABEL_ARMERS`, `RELEASE_SENDERS`) is `stonefish`;
   the CI bot is `ci-bot` (also the roll PR's default commit name in
   `open-roll-pr.sh`, and the author `ci.yml` closes a conflicting roll PR for).
+- The repo supersedes the owner's older shell-based `homelab-admin` repo.
 - The `pr-manual-release` pattern is described in the owner's knowledge base
   (`dev/tools/repo-workflow-patterns.md`, mechanics in
   `dev/tools/merge-train-pattern.md`); its source of truth is the Gitea template
