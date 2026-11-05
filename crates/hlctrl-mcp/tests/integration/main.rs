@@ -40,4 +40,5 @@
 pub mod common;
 
 mod compose_ops;
+mod directory_node;
 mod discovery;
