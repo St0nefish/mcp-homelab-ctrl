@@ -92,7 +92,7 @@ pub struct BtrfsSubvolumesParams {
 /// The subvolumes below the mount, and what the listing left out.
 ///
 /// `hidden` counts rows the path policy dropped (their names are not given).
-/// `unreadable` counts rows of the filesystem-wide `btrfs subvolume list`
+/// `unreadable` counts rows of `btrfs subvolume list`
 /// whose path is not UTF-8: they cannot be carried, and since their place
 /// cannot be read they are not attributed to the mount.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

@@ -622,12 +622,12 @@ fn grandchildren_and_snapshots_inside_a_snapshots_subvolume_are_listed() {
     // pre-op snapshots, two levels below the mount.
     fx.out(
         "subvolume_list",
-        "ID 300 gen 1 top level 256 path @vol/mnt/.snapshots\n\
-         ID 301 gen 2 top level 300 path @vol/mnt/.snapshots/pre-web-20240101T000000\n\
-         ID 302 gen 3 top level 300 path @vol/mnt/.snapshots/pre-web-20240102T000000\n\
-         ID 303 gen 4 top level 256 path @vol/mnt/a\n\
-         ID 304 gen 5 top level 303 path @vol/mnt/a/b\n\
-         ID 305 gen 6 top level 304 path @vol/mnt/a/b/c\n",
+        "ID 300 gen 1 top level 256 path .snapshots\n\
+         ID 301 gen 2 top level 300 path .snapshots/pre-web-20240101T000000\n\
+         ID 302 gen 3 top level 300 path .snapshots/pre-web-20240102T000000\n\
+         ID 303 gen 4 top level 256 path a\n\
+         ID 304 gen 5 top level 303 path a/b\n\
+         ID 305 gen 6 top level 304 path a/b/c\n",
     );
     let r = subvolumes(&fx.rt, &list_params()).unwrap();
     let paths: Vec<&str> = r.subvolumes.iter().map(|s| s.rel_path.as_str()).collect();
@@ -663,30 +663,14 @@ fn subvolumes_below_a_mounted_subvolume_are_relative_to_the_mount() {
     fx.out("subvolume_show", SHOW);
     fx.out(
         "subvolume_list",
-        "ID 300 gen 1 top level 256 path @vol/mnt/a\n\
-         ID 301 gen 1 top level 256 path @vol/mnt/hidden/b\n\
-         ID 302 gen 1 top level 300 path @vol/mnt/a/b c\n",
+        "ID 300 gen 1 top level 256 path a\n\
+         ID 301 gen 1 top level 256 path hidden/b\n\
+         ID 302 gen 1 top level 300 path a/b c\n",
     );
     let r = subvolumes(&fx.rt, &list_params()).unwrap();
     let paths: Vec<&str> = r.subvolumes.iter().map(|r| r.rel_path.as_str()).collect();
     assert_eq!(paths, ["a", "a/b c"]);
     assert_eq!(r.hidden, 1);
-}
-
-#[test]
-fn rows_elsewhere_in_the_filesystem_are_not_the_mounts() {
-    let Some(fx) = Fx::new(true) else { return };
-    fx.out("subvolume_show", SHOW);
-    fx.out(
-        "subvolume_list",
-        "ID 1 gen 1 top level 5 path @other/x\n\
-         ID 2 gen 1 top level 5 path @vol/mnt2/x\n\
-         ID 3 gen 1 top level 5 path @vol/mnt\n\
-         ID 4 gen 1 top level 5 path @vol\n",
-    );
-    let r = subvolumes(&fx.rt, &list_params()).unwrap();
-    // Neither listed nor counted as hidden: they are not below the mount.
-    assert_eq!(r, BtrfsSubvolumesResult::default());
 }
 
 #[test]
@@ -985,10 +969,7 @@ impl Bx {
             &show_block("@vol/mnt", SUB_UUID, "-", 300, "-"),
         );
         bx.out("subvolume_get-default", "ID 5 (FS_TREE)\n");
-        bx.out(
-            "subvolume_list",
-            "ID 257 gen 9 top level 5 path @vol\nID 300 gen 10 top level 257 path @vol/mnt\n",
-        );
+        bx.out("subvolume_list", "");
         Some(bx)
     }
 
@@ -1222,11 +1203,8 @@ fn nested_subvolumes_and_snapshots_block_and_are_named() {
     let Some(bx) = Bx::new() else { return };
     bx.out(
         "subvolume_list",
-        "ID 257 gen 9 top level 5 path @vol\n\
-         ID 300 gen 10 top level 257 path @vol/mnt\n\
-         ID 301 gen 11 top level 300 path @vol/mnt/.snapshots/pre-web-20240101T000000\n\
-         ID 302 gen 12 top level 300 path @vol/mnt/inner\n\
-         ID 303 gen 13 top level 257 path @vol/mnt-2\n",
+        "ID 301 gen 11 top level 300 path .snapshots/pre-web-20240101T000000\n\
+         ID 302 gen 12 top level 300 path inner\n",
     );
     let c = destroy_preflight(&bx.env, &sub("data", "mnt")).unwrap();
     assert_eq!(c.snapshots, ["pre-web-20240101T000000"]);
@@ -1242,7 +1220,7 @@ fn nested_subvolumes_and_snapshots_block_and_are_named() {
                 subvolume_id: 302
             },
         ],
-        "@vol/mnt-2 is a sibling, not nested"
+        "the listing holds only what is below the subvolume"
     );
 }
 
@@ -1339,10 +1317,7 @@ fn a_project_directory_blocks_and_a_policy_refusal_is_reported() {
         "subvolume_show@web",
         &show_block("@apps/web", SUB_UUID, "-", 300, "-"),
     );
-    bx.out(
-        "subvolume_list",
-        "ID 300 gen 10 top level 257 path @apps/web\n",
-    );
+    bx.out("subvolume_list", "");
     let c = destroy_preflight(&bx.env, &sub("apps", "web")).unwrap();
     assert_eq!(
         c.blockers,
@@ -1419,11 +1394,7 @@ fn delete_refuses_a_changed_id_and_any_blocker_before_deleting() {
     let e = kind_and(subvolume_delete(&bx.env, &del("mnt", 999)));
     assert_eq!(e.data_str("reason"), Some("changed"));
 
-    bx.out(
-        "subvolume_list",
-        "ID 300 gen 10 top level 257 path @vol/mnt\n\
-         ID 301 gen 11 top level 300 path @vol/mnt/inner\n",
-    );
+    bx.out("subvolume_list", "ID 301 gen 11 top level 300 path inner\n");
     let e = kind_and(subvolume_delete(&bx.env, &del("mnt", 300)));
     assert_eq!(e.kind, ErrorKind::Conflict);
     assert_eq!(e.data_str("reason"), Some("blocked"));
@@ -1539,13 +1510,8 @@ fn snap_del(rel: &str) -> BtrfsSnapshotDeleteParams {
 fn snapshot_delete_deletes_a_pre_snapshot_by_id() {
     let Some(bx) = Bx::new() else { return };
     with_snapshots(&bx);
-    bx.out(
-        "subvolume_list",
-        &format!(
-            "ID 300 gen 10 top level 257 path @vol/mnt\n\
-             ID 301 gen 11 top level 300 path @vol/mnt/.snapshots/{SNAP}\n"
-        ),
-    );
+    // Listed from the snapshot, nothing is below it.
+    bx.out("subvolume_list", "");
     std::fs::write(
         bx.path("canned/rm"),
         bx.real(&format!("data/mnt/.snapshots/{SNAP}")),

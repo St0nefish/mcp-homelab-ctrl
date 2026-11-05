@@ -212,10 +212,12 @@ fn usage_cmd<'a>(prog: &'a ResolvedProgram, mount: BorrowedFd<'a>) -> Result<Cmd
         .fd_path(mount)
 }
 
-/// `$BTRFS subvolume list -- <fd:mount>`: every subvolume of the filesystem
-/// that holds `mount`. `-o` would stop at its direct children and miss a
-/// grandchild, or the snapshots inside a `.snapshots` subvolume; the caller
-/// keeps the rows below the mount.
+/// `$BTRFS subvolume list -- <fd:mount>`: every subvolume below `mount` (a
+/// subvolume root), at any depth, each `path` relative to `mount`'s own
+/// subvolume, not to the filesystem's top level: without `-a`, btrfs-progs
+/// lists only what is below the subvolume the path is in. `-o` would stop at
+/// the direct children and miss a grandchild, or the snapshots inside a
+/// `.snapshots` subvolume.
 fn list_cmd<'a>(prog: &'a ResolvedProgram, mount: BorrowedFd<'a>) -> Result<Cmd<'a>, ArgvError> {
     Cmd::new(prog)
         .lits(&["subvolume", "list", "--"])
@@ -375,14 +377,11 @@ pub fn subvolume_show(
 
 /// The subvolumes below `mount` at any depth, with `rel_path` relative to it.
 ///
-/// `btrfs subvolume list` prints every subvolume of the filesystem, with
-/// paths from its top level, which is not where `mount` is unless it is the
-/// top level itself. The mount's own top-level path comes from `btrfs
-/// subvolume show` (its first row); the rows under it are the answer, and
-/// each one's remainder is its path below the mount. That remainder, joined
-/// to the mount, is what the policy sees: a row the policy refuses is dropped
-/// and counted in `hidden`. `mount` must be a subvolume root, which a mount
-/// point always is.
+/// `btrfs subvolume list` on a subvolume root prints the subvolumes below it
+/// with paths relative to it, which is the answer as it stands. Joined to the
+/// mount, each path is what the policy sees: a row the policy refuses is
+/// dropped and counted in `hidden`. `mount` must be a subvolume root, which a
+/// mount point always is (`btrfs subvolume show` checks it).
 pub fn subvolumes(
     rt: &Runtime,
     p: &BtrfsSubvolumesParams,
@@ -393,7 +392,7 @@ pub fn subvolumes(
     let (fd, kind) = open_target(&c, &p.mount.rel)?;
     require_dir(kind, "the mount", &target)?;
 
-    let Some(shown) = show_fd(prog, fd.as_fd())? else {
+    if show_fd(prog, fd.as_fd())?.is_none() {
         return Err(helper_error(
             FsOpError::WrongKind {
                 what: "the mount",
@@ -406,24 +405,13 @@ pub fn subvolumes(
     let out = run(&list_cmd(prog, fd.as_fd()).map_err(argv)?)?.success()?;
     let (listed, skipped) = parse::subvolume_list(out.stdout_bytes()).map_err(unreadable)?;
 
-    let top = shown.fs_path;
     let mut result = BtrfsSubvolumesResult {
         unreadable: u32::try_from(skipped).unwrap_or(u32::MAX),
         ..BtrfsSubvolumesResult::default()
     };
     for row in &listed {
-        // Rows elsewhere in the filesystem are not this mount's. The mount
-        // itself, or a path that merely shares its prefix, is not below it.
-        let tail = if top.is_empty() {
-            Some(row.path.as_str())
-        } else {
-            row.path
-                .strip_prefix(top.as_str())
-                .and_then(|r| r.strip_prefix('/'))
-        };
-        let Some(tail) = tail.filter(|t| !t.is_empty()) else {
-            continue;
-        };
+        // Listed from a subvolume root, a row's path is already relative to it.
+        let tail = row.path.as_str();
         if visible(rt, &c, &p.mount, tail) {
             result
                 .subvolumes
@@ -712,14 +700,8 @@ fn destroy_check(
     let top = s.shown.fs_path.as_str();
     let mut snapshots = Vec::new();
     for row in &listed {
-        let tail = if top.is_empty() {
-            Some(row.path.as_str())
-        } else {
-            row.path.strip_prefix(top).and_then(|r| r.strip_prefix('/'))
-        };
-        let Some(tail) = tail.filter(|t| !t.is_empty()) else {
-            continue;
-        };
+        // Listed from a subvolume root, a row's path is already relative to it.
+        let tail = row.path.as_str();
         if let Some(leaf) = tail.strip_prefix(".snapshots/")
             && !leaf.contains('/')
         {
