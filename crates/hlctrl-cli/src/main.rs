@@ -322,7 +322,7 @@ enum Cmd {
     /// On a btrfs node name the subvolume by its absolute path: the btrfs
     /// preflight (top level, default subvolume, nested subvolumes and
     /// snapshots, mounts, processes and other namespaces using it, a project
-    /// directory) is printed, and `btrfs subvolume delete --subvolid` deletes
+    /// directory) is printed, and `btrfs subvolume delete` deletes
     /// that one subvolume once nothing blocks it; the helper re-checks under
     /// its lock. No remediation applies: `--release-holds` is refused.
     DatasetDestroy {

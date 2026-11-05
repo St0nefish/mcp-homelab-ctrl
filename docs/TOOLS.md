@@ -2983,8 +2983,8 @@ directory; anything else is `invalid_input` before any node is asked.
   `container`: a cwd, root or executable on it), `project_directory`
   (`project`), `scan_truncated`.
 - **destroy** (`btrfs.destroy_preflight`, then `btrfs.subvolume_delete`):
-  deletes that one subvolume by the id the preflight read (`btrfs subvolume
-  delete --commit-after --subvolid <id>`), never recursive. The helper
+  deletes that one subvolume once the id at the path is the one the preflight read
+  (`btrfs subvolume delete --commit-after`), never recursive. The helper
   recomputes the blockers under its lock and refuses while any stands
   (`helper`, `kind: conflict`, reason `blocked`, `data.blockers`), and
   refuses a different subvolume at the path (`changed`). Nothing is

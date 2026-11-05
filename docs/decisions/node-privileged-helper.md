@@ -2573,8 +2573,8 @@ ZFS is the primary backend. These ops keep btrfs nodes working.
 | `btrfs.snapshots` | `subvolume: PathRef` | `{snapshot_dir, snapshots: [{name, subvolume_id, uuid, creation_time?}], other, hidden, unreadable, truncated?}` | - | - | `BtrfsManager::list_snapshots` (`crates/hlctrl-core/src/fs/btrfs_mutate.rs`) | `$BTRFS subvolume show -- <fd:subvolume>`, then per entry of `.snapshots` `$BTRFS subvolume show -- <fd:.snapshots>/<name>` | Read; at most 4096 entries (`truncated`) |
 | `btrfs.subvolume_create` | `subvolume: PathRef` | `{subvolume, subvolume_id?, uuid?, snapshot_dir: PathRef, after}` | the target's mutation keys | - | `BtrfsManager::create_subvolume` | `$BTRFS subvolume create -- <fd:parent>/<leaf>`, then `mkdirat` of `.snapshots` (root, 0700) and `$BTRFS subvolume show` | Path allowed for mutate and in `btrfs.subvolumes`; never `-p`; an existing name is `conflict` (`exists`) |
 | `btrfs.destroy_preflight` | `subvolume: PathRef` | `{subvolume_id, uuid, fs_path, snapshots, containers_known, blockers: [{kind, …}]}` | - | - | `BtrfsManager::destroy_preflight` | `$BTRFS subvolume show`, `$BTRFS subvolume get-default -- <fd>`, `$BTRFS subvolume list -- <fd>`; mountinfo and `/proc` read natively | Read; `blockers` as `btrfs.subvolume_delete` would find them |
-| `btrfs.subvolume_delete` | `subvolume: PathRef`; `subvolume_id: u64` | `{deleted: PathRef, subvolume_id, before}` | the target's mutation keys | - | `BtrfsManager::destroy_subvolume` | `$BTRFS subvolume delete --commit-after --subvolid <id> -- <fd:parent>` | Irreversible. Refused (`conflict`) unless the subvolume at the path still has `subvolume_id` (`changed`) and the checks of `btrfs.destroy_preflight`, rerun under the lock, find no blocker (`blocked`, `data.blockers`); afterwards the path must be gone |
-| `btrfs.snapshot_delete` | `snapshot: PathRef` (`<subvolume>/.snapshots/pre-*`) | `{deleted, subvolume_id, before}` | the subvolume's mutation keys | - | `BtrfsManager::destroy_snapshot` | `$BTRFS subvolume delete --commit-after --subvolid <id> -- <fd:.snapshots>` | Irreversible. Only a read-only `pre-` snapshot whose parent UUID is the subvolume's (`not_read_only`, `not_a_snapshot_of`), in `btrfs.subvolumes`, and with no mount, namespace or process on it (`blocked`) |
+| `btrfs.subvolume_delete` | `subvolume: PathRef`; `subvolume_id: u64` | `{deleted: PathRef, subvolume_id, before}` | the target's mutation keys | - | `BtrfsManager::destroy_subvolume` | `$BTRFS subvolume delete --commit-after -- <fd:parent>/<leaf>` | Irreversible. Refused (`conflict`) unless the subvolume at the path still has `subvolume_id` (`changed`) and the checks of `btrfs.destroy_preflight`, rerun under the lock, find no blocker (`blocked`, `data.blockers`); afterwards the path must be gone |
+| `btrfs.snapshot_delete` | `snapshot: PathRef` (`<subvolume>/.snapshots/pre-*`) | `{deleted, subvolume_id, before}` | the subvolume's mutation keys | - | `BtrfsManager::destroy_snapshot` | `$BTRFS subvolume delete --commit-after -- <fd:.snapshots>/<leaf>` | Irreversible. Only a read-only `pre-` snapshot whose parent UUID is the subvolume's (`not_read_only`, `not_a_snapshot_of`), in `btrfs.subvolumes`, and with no mount, namespace or process on it (`blocked`) |
 
 How the ops behave:
 
@@ -2625,9 +2625,10 @@ How the ops behave:
   a root that cannot be placed counts), a mount at or beneath its path, an overlay with a
   directory on it, another mount namespace whose table has either, and a process whose `cwd`,
   `root` or `exe` has the subvolume's `st_dev`, with its container when known. The `/proc`
-  walk is bounded; past the bound `scan_truncated` is a blocker. The delete is by id, with the
-  parent directory as the filesystem handle, so it deletes exactly the subvolume the checks
-  read; `-R`/recursive cannot be expressed.
+  walk is bounded; past the bound `scan_truncated` is a blocker. The delete names the leaf of
+  the parent directory fd, after the id read from the subvolume's own fd is compared (not
+  `--subvolid`: btrfs-progs wants that path to be a subvolume root, and the parent may be a
+  plain directory such as `.snapshots`); `-R`/recursive cannot be expressed.
 - **`btrfs.snapshots` and `btrfs.snapshot_delete`.** A row is an entry of `.snapshots` that
   `subvolume show` reports read-only with the subvolume's UUID as its parent UUID; `other`
   counts the rest. The snapshot delete reads its subvolume as a read (the floor refuses
@@ -3368,7 +3369,7 @@ can show (S4's handoff to S10):
 - `btrfs.subvolume_show` on a subvolume root returns its UUID, and on a plain directory or a file
   returns `null`. On a snapshot, `parent_uuid` is the source's `uuid`.
 - `btrfs.subvolumes` on the top-level mount and on a mount of a non-top-level subvolume
-  (`subvol=@data`): `rel_path` is relative to the mount in both. A nested subvolume whose name
+  (`subvol=@data`): `rel_path` is relative to the mount in both. The listing prints the mount's subvolume and its ancestors with top-level paths and everything below it with paths relative to it, so the helper takes the descendants by id (`top level` is the parent id, transitively), not by path. A nested subvolume whose name
   has a trailing space, one with a space inside, and one with `path` in the name are reported
   byte for byte; one under a `block_paths` entry is absent.
 - `btrfs.snapshot` with `.snapshots` present: the snapshot is read-only (`btrfs subvolume show`

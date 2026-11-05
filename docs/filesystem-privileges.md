@@ -291,8 +291,7 @@ NixOS.
   is needed. Which datasets it may change is `fs.allow_datasets` minus `fs.block_datasets`
   in the policy, outside the compiled-in floor.
 - **btrfs** is the secondary backend: `filesystem show`, `usage`, `subvolume
-  list/show/get-default`, read-only snapshots, and `subvolume create` and `subvolume delete
-  --subvolid`, all as root. `btrfs filesystem show` needs root to see anything. Which
+  list/show/get-default`, read-only snapshots, and `subvolume create` and `subvolume delete`, all as root. `btrfs filesystem show` needs root to see anything. Which
   subvolumes it may create and delete (and which snapshots it may delete) is the policy's
   `btrfs.subvolumes`, on top of the path rules; without that section it creates and deletes
   none. The delete's holder scan reads `/proc` as `proc.mount_holders` does.

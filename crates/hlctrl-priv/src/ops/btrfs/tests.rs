@@ -569,6 +569,9 @@ fn show_works_under_snapshots_but_the_policy_still_applies() {
     assert_eq!(fx.ran(), 1);
 }
 
+/// `btrfs subvolume show` of the filesystem's top level.
+const TOP_SHOW: &str = "/\n\tName: \t\t\t<FS_TREE>\n\tUUID: \t\t\taa\n\tSubvolume ID: \t\t5\n";
+
 fn list_params() -> BtrfsSubvolumesParams {
     BtrfsSubvolumesParams {
         mount: pref("data", "mnt"),
@@ -580,7 +583,7 @@ fn subvolumes_at_the_top_level_are_filtered_by_policy() {
     let Some(fx) = Fx::new(true) else { return };
     fx.out(
         "subvolume_show",
-        "/\n\tName: \t\t\t<FS_TREE>\n\tUUID: \t\t\taa-bb\n",
+        "/\n\tName: \t\t\t<FS_TREE>\n\tUUID: \t\t\taa-bb\n\tSubvolume ID: \t\t5\n",
     );
     fx.out(
         "subvolume_list",
@@ -648,7 +651,7 @@ fn grandchildren_and_snapshots_inside_a_snapshots_subvolume_are_listed() {
 #[test]
 fn a_non_utf8_row_is_counted_not_listed() {
     let Some(fx) = Fx::new(true) else { return };
-    fx.out("subvolume_show", "/\n\tUUID: \t\taa\n");
+    fx.out("subvolume_show", TOP_SHOW);
     let mut out = b"ID 1 gen 1 top level 5 path ok\n".to_vec();
     out.extend_from_slice(b"ID 2 gen 1 top level 5 path bad\xff\n");
     std::fs::write(fx.path("canned/subvolume_list.out"), out).unwrap();
@@ -676,7 +679,7 @@ fn subvolumes_below_a_mounted_subvolume_are_relative_to_the_mount() {
 #[test]
 fn an_unreadable_row_refuses_the_listing() {
     let Some(fx) = Fx::new(true) else { return };
-    fx.out("subvolume_show", "/\n\tUUID: \t\taa\n");
+    fx.out("subvolume_show", TOP_SHOW);
     fx.out(
         "subvolume_list",
         "ID 1 gen 1 top level 5 path a\nWARNING: x\n",
@@ -1065,15 +1068,13 @@ fn argv_of_the_subvolume_commands() {
         ["subvolume", "get-default", fa.as_str()]
     );
     assert_eq!(
-        strs(delete_cmd(prog, 300, a.as_fd()).unwrap()),
+        strs(delete_cmd(prog, a.as_fd(), &Leaf("vol".into())).unwrap()),
         [
-            "subvolume",
-            "delete",
-            "--commit-after",
-            "--subvolid",
-            "300",
-            "--",
-            fa.as_str()
+            "subvolume".to_string(),
+            "delete".into(),
+            "--commit-after".into(),
+            "--".into(),
+            format!("{fa}/vol")
         ]
     );
     for bad in ["", ".", "..", "a/b"] {
@@ -1365,9 +1366,10 @@ fn del(rel: &str, id: u64) -> BtrfsSubvolumeDeleteParams {
 }
 
 #[test]
-fn delete_deletes_by_the_checked_id_with_the_parent_as_the_filesystem() {
+fn delete_names_the_leaf_of_the_parent_after_comparing_the_id() {
     let Some(bx) = Bx::new() else { return };
-    std::fs::write(bx.path("canned/rm"), bx.real("data/mnt")).unwrap();
+    let real = bx.real("data/mnt");
+    std::fs::write(bx.path("canned/rm"), &real).unwrap();
     let r = subvolume_delete(&bx.env, &del("mnt", 300)).unwrap();
     assert_eq!(r.deleted, pref("data", "mnt"));
     assert_eq!(r.subvolume_id, 300);
@@ -1375,14 +1377,13 @@ fn delete_deletes_by_the_checked_id_with_the_parent_as_the_filesystem() {
     let argvs = bx.argvs();
     let last = argvs.last().unwrap();
     assert!(
-        last.starts_with(
-            "ARGV [subvolume] [delete] [--commit-after] [--subvolid] [300] [--] [/proc/self/fd/"
-        ),
+        last.starts_with("ARGV [subvolume] [delete] [--commit-after] [--] [/proc/self/fd/"),
         "{last}"
     );
+    assert!(!last.contains("--subvolid"), "{last}");
     assert!(
-        bx.log().ends_with(&format!("REAL {}\n", bx.real("data"))),
-        "the path names the parent, which is on the filesystem: {}",
+        bx.log().ends_with(&format!("REAL {real}\n")),
+        "the path is the leaf of the parent fd: {}",
         bx.log()
     );
     assert!(!bx.path("data/mnt").exists());
@@ -1507,27 +1508,21 @@ fn snap_del(rel: &str) -> BtrfsSnapshotDeleteParams {
 }
 
 #[test]
-fn snapshot_delete_deletes_a_pre_snapshot_by_id() {
+fn snapshot_delete_deletes_a_pre_snapshot_by_name() {
     let Some(bx) = Bx::new() else { return };
     with_snapshots(&bx);
     // Listed from the snapshot, nothing is below it.
     bx.out("subvolume_list", "");
-    std::fs::write(
-        bx.path("canned/rm"),
-        bx.real(&format!("data/mnt/.snapshots/{SNAP}")),
-    )
-    .unwrap();
+    let real = bx.real(&format!("data/mnt/.snapshots/{SNAP}"));
+    std::fs::write(bx.path("canned/rm"), &real).unwrap();
     let r = snapshot_delete(&bx.env, &snap_del(&format!("mnt/.snapshots/{SNAP}"))).unwrap();
     assert_eq!(r.subvolume_id, 301);
     let last = bx.argvs().pop().unwrap();
     assert!(
-        last.starts_with("ARGV [subvolume] [delete] [--commit-after] [--subvolid] [301] [--]"),
+        last.starts_with("ARGV [subvolume] [delete] [--commit-after] [--] [/proc/self/fd/"),
         "{last}"
     );
-    assert!(
-        bx.log()
-            .ends_with(&format!("REAL {}\n", bx.real("data/mnt/.snapshots")))
-    );
+    assert!(bx.log().ends_with(&format!("REAL {real}\n")),);
     assert_eq!(
         snapshot_delete_keys(&bx.env.rt, &snap_del(&format!("mnt/.snapshots/{SNAP}")))
             .unwrap()
@@ -1588,4 +1583,150 @@ fn a_mounted_snapshot_is_not_deleted() {
     ));
     assert_eq!(e.data_str("reason"), Some("blocked"));
     assert!(!bx.log().contains("[delete]"));
+}
+
+// ---------------------------------------------------------------------------
+// Real `btrfs subvolume list` output (btrfs-progs v7.3, a real filesystem)
+// ---------------------------------------------------------------------------
+//
+// Layout: subvolumes `hl` (256), `hl/web` (257), `hl/web/.snapshots/pre-1`
+// (258, a read-only snapshot) and `hl/web/inner` (259). Listing a subvolume
+// prints it and its ancestors with top-level paths and everything below it
+// with paths relative to it.
+
+/// `btrfs subvolume list -- <web>`.
+const LIST_WEB: &str = "\
+ID 256 gen 9 top level 5 path hl
+ID 257 gen 9 top level 256 path hl/web
+ID 258 gen 9 top level 257 path .snapshots/pre-1
+ID 259 gen 10 top level 257 path inner
+";
+
+fn names(r: &BtrfsSubvolumesResult) -> Vec<&str> {
+    r.subvolumes.iter().map(|s| s.rel_path.as_str()).collect()
+}
+
+fn web_params() -> BtrfsSubvolumesParams {
+    BtrfsSubvolumesParams {
+        mount: pref("data", "mnt"),
+    }
+}
+
+#[test]
+fn real_listing_of_a_nested_subvolume_excludes_it_and_its_ancestors() {
+    let Some(fx) = Fx::new(true) else { return };
+    fx.out(
+        "subvolume_show",
+        &show_block("hl/web", SUB_UUID, "-", 257, "-"),
+    );
+    fx.out("subvolume_list", LIST_WEB);
+    let r = subvolumes(&fx.rt, &web_params()).unwrap();
+    assert_eq!(names(&r), [".snapshots/pre-1", "inner"]);
+    assert_eq!(
+        r.subvolumes.iter().map(|s| s.id).collect::<Vec<_>>(),
+        [258, 259]
+    );
+    assert_eq!((r.hidden, r.unreadable), (0, 0));
+}
+
+#[test]
+fn real_listing_names_deeper_nesting_and_skips_siblings() {
+    let Some(fx) = Fx::new(true) else { return };
+    // `x` (273) holds `y` (274); listed from `x`, its siblings and ancestors
+    // carry top-level paths and `y` a path relative to `x`.
+    fx.out(
+        "subvolume_show",
+        &show_block("hl/web/x", SUB_UUID, "-", 273, "-"),
+    );
+    fx.out(
+        "subvolume_list",
+        "ID 256 gen 9 top level 5 path hl\n\
+         ID 257 gen 25 top level 256 path hl/web\n\
+         ID 258 gen 9 top level 257 path hl/web/.snapshots/pre-1\n\
+         ID 259 gen 10 top level 257 path hl/web/inner\n\
+         ID 273 gen 25 top level 257 path hl/web/x\n\
+         ID 274 gen 25 top level 273 path y\n\
+         ID 275 gen 25 top level 274 path y/z w \n",
+    );
+    let r = subvolumes(&fx.rt, &web_params()).unwrap();
+    assert_eq!(names(&r), ["y", "y/z w "]);
+}
+
+#[test]
+fn a_descendant_path_that_repeats_the_subvolume_path_is_not_stripped_again() {
+    let Some(fx) = Fx::new(true) else { return };
+    // Real: a plain directory `hl/web/hl/web` inside `hl/web` holding
+    // subvolume `foo` is printed `hl/web/foo`, already relative.
+    fx.out(
+        "subvolume_show",
+        &show_block("hl/web", SUB_UUID, "-", 257, "-"),
+    );
+    fx.out(
+        "subvolume_list",
+        "ID 256 gen 9 top level 5 path hl\n\
+         ID 257 gen 25 top level 256 path hl/web\n\
+         ID 276 gen 26 top level 257 path hl/web/foo\n",
+    );
+    let r = subvolumes(&fx.rt, &web_params()).unwrap();
+    assert_eq!(names(&r), ["hl/web/foo"]);
+}
+
+#[test]
+fn a_subvolume_at_the_filesystem_top_level_has_everything_below_it() {
+    let Some(fx) = Fx::new(true) else { return };
+    fx.out("subvolume_show", TOP_SHOW);
+    fx.out(
+        "subvolume_list",
+        "ID 256 gen 9 top level 5 path hl\n\
+         ID 257 gen 9 top level 256 path hl/web\n\
+         ID 258 gen 9 top level 257 path hl/web/.snapshots/pre-1\n",
+    );
+    let r = subvolumes(&fx.rt, &web_params()).unwrap();
+    assert_eq!(names(&r), ["hl", "hl/web", "hl/web/.snapshots/pre-1"]);
+}
+
+#[test]
+fn real_preflight_of_a_nested_subvolume_reports_only_what_is_below() {
+    let Some(bx) = Bx::new() else { return };
+    bx.out(
+        "subvolume_show@mnt",
+        &show_block("hl/web", SUB_UUID, "-", 257, "-"),
+    );
+    bx.out("subvolume_list", LIST_WEB);
+    let c = destroy_preflight(&bx.env, &sub("data", "mnt")).unwrap();
+    assert_eq!(c.snapshots, ["pre-1"]);
+    assert_eq!(
+        c.blockers,
+        [
+            BtrfsBlocker::NestedSubvolume {
+                path: ".snapshots/pre-1".into(),
+                subvolume_id: 258
+            },
+            BtrfsBlocker::NestedSubvolume {
+                path: "inner".into(),
+                subvolume_id: 259
+            },
+        ],
+        "`hl` and `hl/web` are ancestors and itself, not nested"
+    );
+}
+
+#[test]
+fn real_preflight_of_a_leaf_subvolume_has_no_nested_blocker() {
+    let Some(bx) = Bx::new() else { return };
+    // `inner` (259) listed from itself: only itself and its ancestors.
+    bx.out(
+        "subvolume_show@mnt",
+        &show_block("hl/web/inner", SUB_UUID, "-", 259, "-"),
+    );
+    bx.out(
+        "subvolume_list",
+        "ID 256 gen 9 top level 5 path hl\n\
+         ID 257 gen 10 top level 256 path hl/web\n\
+         ID 258 gen 9 top level 257 path hl/web/.snapshots/pre-1\n\
+         ID 259 gen 10 top level 257 path hl/web/inner\n",
+    );
+    let c = destroy_preflight(&bx.env, &sub("data", "mnt")).unwrap();
+    assert!(c.blockers.is_empty(), "{:?}", c.blockers);
+    assert!(c.snapshots.is_empty());
 }

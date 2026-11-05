@@ -13,9 +13,9 @@
 //! - the snapshot's name is composed here
 //!   (`pre-<slug>-<UTC YYYYmmddTHHMMSS>`) and is the only new entry, placed
 //!   directly inside the `.snapshots` directory the helper opened;
-//! - a delete names the subvolume by the id `btrfs subvolume show` read
-//!   from the fd the helper opened (`--subvolid`), never by a path btrfs
-//!   would resolve again, and never recurses (`-R` is not representable);
+//! - a delete names the subvolume as a leaf of the parent directory fd the
+//!   helper opened, after comparing the id `btrfs subvolume show` read from
+//!   the subvolume's own fd, and never recurses (`-R` is not representable);
 //! - a delete first computes its blockers ([`destroy_check`]) under its own
 //!   lock and refuses while there is one: nested subvolumes, the top level,
 //!   the default subvolume, a mount of it in any namespace, a mount or
@@ -212,12 +212,12 @@ fn usage_cmd<'a>(prog: &'a ResolvedProgram, mount: BorrowedFd<'a>) -> Result<Cmd
         .fd_path(mount)
 }
 
-/// `$BTRFS subvolume list -- <fd:mount>`: every subvolume below `mount` (a
-/// subvolume root), at any depth, each `path` relative to `mount`'s own
-/// subvolume, not to the filesystem's top level: without `-a`, btrfs-progs
-/// lists only what is below the subvolume the path is in. `-o` would stop at
-/// the direct children and miss a grandchild, or the snapshots inside a
-/// `.snapshots` subvolume.
+/// `$BTRFS subvolume list -- <fd:mount>`: the subvolume `mount` is, its
+/// ancestors (paths from the filesystem's top level), every subvolume below it
+/// at any depth (paths relative to it) and the filesystem's other subvolumes
+/// (top-level paths). `-o` would stop at the direct children and miss a grandchild or the
+/// snapshots inside a `.snapshots` subvolume. What is below `mount` is decided
+/// by id, with [`parse::descendants`], never by reading the paths.
 fn list_cmd<'a>(prog: &'a ResolvedProgram, mount: BorrowedFd<'a>) -> Result<Cmd<'a>, ArgvError> {
     Cmd::new(prog)
         .lits(&["subvolume", "list", "--"])
@@ -392,16 +392,20 @@ pub fn subvolumes(
     let (fd, kind) = open_target(&c, &p.mount.rel)?;
     require_dir(kind, "the mount", &target)?;
 
-    if show_fd(prog, fd.as_fd())?.is_none() {
-        return Err(helper_error(
-            FsOpError::WrongKind {
-                what: "the mount",
-                expected: "subvolume root",
-                found: Kind::Dir,
-            },
-            &target,
-        ));
-    };
+    let (_, id) = show_subvolume(prog, fd.as_fd(), &target).map_err(|e| {
+        if e.data_str("reason") == Some("not_a_subvolume") {
+            helper_error(
+                FsOpError::WrongKind {
+                    what: "the mount",
+                    expected: "subvolume root",
+                    found: Kind::Dir,
+                },
+                &target,
+            )
+        } else {
+            e
+        }
+    })?;
     let out = run(&list_cmd(prog, fd.as_fd()).map_err(argv)?)?.success()?;
     let (listed, skipped) = parse::subvolume_list(out.stdout_bytes()).map_err(unreadable)?;
 
@@ -409,8 +413,7 @@ pub fn subvolumes(
         unreadable: u32::try_from(skipped).unwrap_or(u32::MAX),
         ..BtrfsSubvolumesResult::default()
     };
-    for row in &listed {
-        // Listed from a subvolume root, a row's path is already relative to it.
+    for row in parse::descendants(&listed, id) {
         let tail = row.path.as_str();
         if visible(rt, &c, &p.mount, tail) {
             result
@@ -586,21 +589,22 @@ fn get_default_cmd<'a>(
         .fd_path(path)
 }
 
-/// `$BTRFS subvolume delete --commit-after --subvolid <id> -- <fd:dir>`:
-/// the subvolume with that id, on the filesystem `dir` is on. Deleting by
-/// id deletes exactly the subvolume the checks read, whatever is at its
-/// path by then; `--commit-after` makes the delete durable before the
-/// command returns. `-R` (recursive) has no builder.
+/// `$BTRFS subvolume delete --commit-after -- <fd:parent>/<leaf>`. The parent is
+/// pinned by the fd and the leaf is one validated component; btrfs refuses a
+/// leaf that is not a subvolume root. `--subvolid` is not used: btrfs-progs
+/// v7.3 wants its path operand to be a subvolume root (a plain parent such as
+/// `.snapshots` fails with "Not a Btrfs subvolume"), and the subvolume being
+/// deleted cannot be that anchor (the delete succeeds, then the commit fails
+/// on the vanished path). The id the checks read is compared before the
+/// delete, under the project lock. `-R` (recursive) has no builder.
 fn delete_cmd<'a>(
     prog: &'a ResolvedProgram,
-    id: u64,
-    dir: BorrowedFd<'a>,
+    parent: BorrowedFd<'a>,
+    leaf: &Leaf,
 ) -> Result<Cmd<'a>, ArgvError> {
     Cmd::new(prog)
-        .lits(&["subvolume", "delete", "--commit-after", "--subvolid"])
-        .arg(&id)?
-        .lit("--")
-        .fd_path(dir)
+        .lits(&["subvolume", "delete", "--commit-after", "--"])
+        .fd_child(parent, leaf)
 }
 
 fn conflict(reason: &str, target: &str, message: impl Into<String>) -> HelperError {
@@ -699,8 +703,8 @@ fn destroy_check(
     }
     let top = s.shown.fs_path.as_str();
     let mut snapshots = Vec::new();
-    for row in &listed {
-        // Listed from a subvolume root, a row's path is already relative to it.
+    // By id: the listing also holds this subvolume and its ancestors.
+    for row in parse::descendants(&listed, s.id) {
         let tail = row.path.as_str();
         if let Some(leaf) = tail.strip_prefix(".snapshots/")
             && !leaf.contains('/')
@@ -936,7 +940,8 @@ pub fn subvolume_delete(
     }
     let before = Some(rt.stat(&st));
     drop(fd);
-    run(&delete_cmd(prog, id, loc.parent.as_fd()).map_err(argv)?)?.success()?;
+    run(&delete_cmd(prog, loc.parent.as_fd(), &Leaf(loc.name.clone())).map_err(argv)?)?
+        .success()?;
     verify_gone(loc.parent.as_fd(), &loc.name, &target)?;
     Ok(BtrfsDeleteResult {
         deleted: p.subvolume.clone(),
@@ -1151,7 +1156,7 @@ pub fn snapshot_delete(
     }
     let before = Some(rt.stat(&st));
     drop(fd);
-    run(&delete_cmd(prog, id, snapdir.as_fd()).map_err(argv)?)?.success()?;
+    run(&delete_cmd(prog, snapdir.as_fd(), &Leaf(place.leaf.clone())).map_err(argv)?)?.success()?;
     verify_gone(snapdir.as_fd(), &place.leaf, &target)?;
     Ok(BtrfsDeleteResult {
         deleted: p.snapshot.clone(),
@@ -1160,5 +1165,7 @@ pub fn snapshot_delete(
     })
 }
 
+#[cfg(test)]
+mod lab;
 #[cfg(test)]
 mod tests;

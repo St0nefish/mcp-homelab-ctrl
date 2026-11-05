@@ -374,8 +374,8 @@ impl Op for BtrfsSubvolumeDelete {
     type Result = BtrfsDeleteResult;
 }
 
-/// `subvolume_id` is the id the caller's preflight read: the helper deletes
-/// by that id, and refuses (`conflict`, reason `changed`) when the path no
+/// `subvolume_id` is the id the caller's preflight read: the helper compares it with
+/// the subvolume at the path before deleting, and refuses (`conflict`, reason `changed`) when the path no
 /// longer names it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]

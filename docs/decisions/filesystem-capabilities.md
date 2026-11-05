@@ -95,8 +95,8 @@ name never starts with one.
   subvolume's `.snapshots`, named by path
   (`<subvolume>/.snapshots/pre-...`). Only `pre-` snapshots are destroyed,
   and only one that is a read-only snapshot of that subvolume.
-- **Destroy.** One subvolume, by the id the preflight read
-  (`btrfs subvolume delete --subvolid`), never recursive. The helper
+- **Destroy.** One subvolume, after comparing the id the preflight read
+  (`btrfs subvolume delete --commit-after`, by path), never recursive. The helper
   recomputes the blockers under its lock and refuses (`conflict`, reason
   `blocked`, the blockers in `data.blockers`) while any stands: the
   filesystem's top level or default subvolume, a nested subvolume (its own
