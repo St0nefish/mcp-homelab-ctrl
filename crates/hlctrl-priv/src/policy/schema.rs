@@ -59,6 +59,25 @@ pub struct PolicyFile {
     /// refused. Not part of `meta.policy_get`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sanoid: Option<SanoidSection>,
+    /// `btrfs` (§11.7): where the btrfs subvolume ops may create and delete.
+    /// Absent, `btrfs.subvolume_create`, `btrfs.subvolume_delete` and
+    /// `btrfs.snapshot_delete` are refused (`denied`, rule
+    /// `btrfs_subvolumes`); the reads and the pre-op `btrfs.snapshot` are not
+    /// affected. Not part of `meta.policy_get`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub btrfs: Option<BtrfsSection>,
+}
+
+/// `btrfs`: the opt-in of the btrfs subvolume ops.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct BtrfsSection {
+    /// Path subtrees (allow grammar, each at or beneath a root) in which a
+    /// subvolume may be created or deleted and a `pre-` snapshot deleted.
+    /// The `fs` path rules apply as well; this list only narrows them.
+    #[serde(default)]
+    pub subvolumes: Vec<String>,
 }
 
 /// `sanoid`: the opt-in of the `sanoid.*` ops.

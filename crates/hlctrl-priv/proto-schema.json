@@ -183,6 +183,269 @@
     }
   },
   "ops": {
+    "btrfs.destroy_preflight": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "subvolume": {
+            "additionalProperties": false,
+            "properties": {
+              "rel": {
+                "type": "string"
+              },
+              "root": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "rel",
+              "root"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "subvolume"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "blockers": {
+            "items": {
+              "oneOf": [
+                {
+                  "properties": {
+                    "kind": {
+                      "const": "denied",
+                      "type": "string"
+                    },
+                    "reason": {
+                      "type": "string"
+                    },
+                    "rule": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "reason",
+                    "rule"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "kind": {
+                      "const": "top_level",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "kind": {
+                      "const": "default_subvolume",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "kind": {
+                      "const": "nested_subvolume",
+                      "type": "string"
+                    },
+                    "path": {
+                      "type": "string"
+                    },
+                    "subvolume_id": {
+                      "format": "uint64",
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "path",
+                    "subvolume_id"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "kind": {
+                      "const": "mounted",
+                      "type": "string"
+                    },
+                    "mount_point": {
+                      "type": "string"
+                    },
+                    "root": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "mount_point",
+                    "root"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "fs_type": {
+                      "type": "string"
+                    },
+                    "kind": {
+                      "const": "mount_beneath",
+                      "type": "string"
+                    },
+                    "mount_point": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "fs_type",
+                    "kind",
+                    "mount_point"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "comm": {
+                      "type": "string"
+                    },
+                    "container": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "kind": {
+                      "const": "namespace_mount",
+                      "type": "string"
+                    },
+                    "mnt_ns": {
+                      "format": "uint64",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "pid": {
+                      "format": "uint32",
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "comm",
+                    "kind",
+                    "mnt_ns",
+                    "pid"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "comm": {
+                      "type": "string"
+                    },
+                    "container": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "kind": {
+                      "const": "open_reference",
+                      "type": "string"
+                    },
+                    "pid": {
+                      "format": "uint32",
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "comm",
+                    "kind",
+                    "pid"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "kind": {
+                      "const": "project_directory",
+                      "type": "string"
+                    },
+                    "project": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "project"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "kind": {
+                      "const": "scan_truncated",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind"
+                  ],
+                  "type": "object"
+                }
+              ]
+            },
+            "type": "array"
+          },
+          "containers_known": {
+            "type": "boolean"
+          },
+          "fs_path": {
+            "type": "string"
+          },
+          "snapshots": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "subvolume_id": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "uuid": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "blockers",
+          "containers_known",
+          "fs_path",
+          "snapshots",
+          "subvolume_id",
+          "uuid"
+        ],
+        "type": "object"
+      }
+    },
     "btrfs.filesystems": {
       "params": {
         "additionalProperties": false,
@@ -470,6 +733,535 @@
         },
         "required": [
           "snapshot"
+        ],
+        "type": "object"
+      }
+    },
+    "btrfs.snapshot_delete": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "snapshot": {
+            "additionalProperties": false,
+            "properties": {
+              "rel": {
+                "type": "string"
+              },
+              "root": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "rel",
+              "root"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "snapshot"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "before": {
+            "properties": {
+              "dev": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "gid": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "group": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "ino": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "kind": {
+                "enum": [
+                  "dir",
+                  "file",
+                  "other",
+                  "symlink"
+                ],
+                "type": "string"
+              },
+              "mode": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "mtime_ns": {
+                "format": "int128",
+                "type": "integer"
+              },
+              "nlink": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "owner": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "size": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "uid": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "dev",
+              "gid",
+              "ino",
+              "kind",
+              "mode",
+              "mtime_ns",
+              "nlink",
+              "size",
+              "uid"
+            ],
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "deleted": {
+            "additionalProperties": false,
+            "properties": {
+              "rel": {
+                "type": "string"
+              },
+              "root": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "rel",
+              "root"
+            ],
+            "type": "object"
+          },
+          "subvolume_id": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "deleted",
+          "subvolume_id"
+        ],
+        "type": "object"
+      }
+    },
+    "btrfs.snapshots": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "subvolume": {
+            "additionalProperties": false,
+            "properties": {
+              "rel": {
+                "type": "string"
+              },
+              "root": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "rel",
+              "root"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "subvolume"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "hidden": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "other": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "snapshot_dir": {
+            "type": "boolean"
+          },
+          "snapshots": {
+            "items": {
+              "properties": {
+                "creation_time": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "name": {
+                  "type": "string"
+                },
+                "subvolume_id": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "uuid": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "name",
+                "subvolume_id",
+                "uuid"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "truncated": {
+            "type": "boolean"
+          },
+          "unreadable": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "hidden",
+          "other",
+          "snapshot_dir",
+          "snapshots",
+          "unreadable"
+        ],
+        "type": "object"
+      }
+    },
+    "btrfs.subvolume_create": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "subvolume": {
+            "additionalProperties": false,
+            "properties": {
+              "rel": {
+                "type": "string"
+              },
+              "root": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "rel",
+              "root"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "subvolume"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "after": {
+            "properties": {
+              "dev": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "gid": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "group": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "ino": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "kind": {
+                "enum": [
+                  "dir",
+                  "file",
+                  "other",
+                  "symlink"
+                ],
+                "type": "string"
+              },
+              "mode": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "mtime_ns": {
+                "format": "int128",
+                "type": "integer"
+              },
+              "nlink": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "owner": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "size": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "uid": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "dev",
+              "gid",
+              "ino",
+              "kind",
+              "mode",
+              "mtime_ns",
+              "nlink",
+              "size",
+              "uid"
+            ],
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "snapshot_dir": {
+            "additionalProperties": false,
+            "properties": {
+              "rel": {
+                "type": "string"
+              },
+              "root": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "rel",
+              "root"
+            ],
+            "type": "object"
+          },
+          "subvolume": {
+            "additionalProperties": false,
+            "properties": {
+              "rel": {
+                "type": "string"
+              },
+              "root": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "rel",
+              "root"
+            ],
+            "type": "object"
+          },
+          "subvolume_id": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "uuid": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "snapshot_dir",
+          "subvolume"
+        ],
+        "type": "object"
+      }
+    },
+    "btrfs.subvolume_delete": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "subvolume": {
+            "additionalProperties": false,
+            "properties": {
+              "rel": {
+                "type": "string"
+              },
+              "root": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "rel",
+              "root"
+            ],
+            "type": "object"
+          },
+          "subvolume_id": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "subvolume",
+          "subvolume_id"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "before": {
+            "properties": {
+              "dev": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "gid": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "group": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "ino": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "kind": {
+                "enum": [
+                  "dir",
+                  "file",
+                  "other",
+                  "symlink"
+                ],
+                "type": "string"
+              },
+              "mode": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "mtime_ns": {
+                "format": "int128",
+                "type": "integer"
+              },
+              "nlink": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "owner": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "size": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "uid": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "dev",
+              "gid",
+              "ino",
+              "kind",
+              "mode",
+              "mtime_ns",
+              "nlink",
+              "size",
+              "uid"
+            ],
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "deleted": {
+            "additionalProperties": false,
+            "properties": {
+              "rel": {
+                "type": "string"
+              },
+              "root": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "rel",
+              "root"
+            ],
+            "type": "object"
+          },
+          "subvolume_id": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "deleted",
+          "subvolume_id"
         ],
         "type": "object"
       }

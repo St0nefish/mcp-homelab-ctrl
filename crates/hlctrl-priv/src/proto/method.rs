@@ -90,6 +90,11 @@ methods! {
     BtrfsSubvolumes => "btrfs.subvolumes",
     BtrfsSubvolumeShow => "btrfs.subvolume_show",
     BtrfsSnapshot => "btrfs.snapshot",
+    BtrfsSnapshots => "btrfs.snapshots",
+    BtrfsSubvolumeCreate => "btrfs.subvolume_create",
+    BtrfsDestroyPreflight => "btrfs.destroy_preflight",
+    BtrfsSubvolumeDelete => "btrfs.subvolume_delete",
+    BtrfsSnapshotDelete => "btrfs.snapshot_delete",
     // §11.8
     ProcMounts => "proc.mounts",
     ProcMountHolders => "proc.mount_holders",
@@ -151,6 +156,8 @@ impl Method {
             | Method::BtrfsUsage
             | Method::BtrfsSubvolumes
             | Method::BtrfsSubvolumeShow
+            | Method::BtrfsSnapshots
+            | Method::BtrfsDestroyPreflight
             | Method::ProcMounts
             | Method::ProcMountHolders
             | Method::NfsdClients
@@ -190,6 +197,9 @@ impl Method {
             | Method::ZfsUnmount
             | Method::ZfsDestroy
             | Method::BtrfsSnapshot
+            | Method::BtrfsSubvolumeCreate
+            | Method::BtrfsSubvolumeDelete
+            | Method::BtrfsSnapshotDelete
             | Method::NfsdUnlockFilesystem
             | Method::DockerExec
             | Method::DockerImagePrune

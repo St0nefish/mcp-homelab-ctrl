@@ -353,9 +353,51 @@ pub fn subvolume_show(output: &[u8]) -> Result<Shown, ParseError> {
     Ok(Shown { fs_path, info })
 }
 
+// ---------------------------------------------------------------------------
+// subvolume get-default
+// ---------------------------------------------------------------------------
+
+const SV_DEFAULT: &str = "subvolume get-default";
+
+/// The default subvolume's id from `btrfs subvolume get-default`, whose one
+/// row is `ID 5 (FS_TREE)` for the top level, or a `subvolume list` row
+/// (`ID <n> gen <n> top level <n> path <path>`).
+pub fn default_id(output: &[u8]) -> Result<u64, ParseError> {
+    let rows = utf8_rows(output, SV_DEFAULT)?;
+    let row = rows
+        .iter()
+        .find(|r| !r.is_empty())
+        .ok_or(ParseError::Missing {
+            command: SV_DEFAULT,
+            what: "ID row",
+        })?;
+    let bad = ParseError::Row {
+        command: SV_DEFAULT,
+        row: 1,
+    };
+    let rest = row.strip_prefix("ID ").ok_or(bad.clone())?;
+    let (id, tail) = rest.split_once(' ').ok_or(bad.clone())?;
+    if tail != "(FS_TREE)" && list_row(row).is_none() {
+        return Err(bad);
+    }
+    uint(id).ok_or(bad)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_id_reads_the_top_level_and_a_subvolume_row() {
+        assert_eq!(default_id(b"ID 5 (FS_TREE)\n").unwrap(), 5);
+        assert_eq!(
+            default_id(b"ID 256 gen 1500 top level 5 path @root\n").unwrap(),
+            256
+        );
+        for bad in [&b""[..], b"ID x (FS_TREE)\n", b"ID 5 something\n", b"5\n"] {
+            assert!(default_id(bad).is_err(), "{bad:?}");
+        }
+    }
 
     // ---- fixtures: the formats of btrfs-progs 6.x ------------------------
 

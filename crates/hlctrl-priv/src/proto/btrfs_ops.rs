@@ -203,6 +203,215 @@ impl BtrfsSnapshotResult {
     }
 }
 
+/// `btrfs.subvolume_create`: a new, empty subvolume (and its `.snapshots`
+/// directory).
+pub struct BtrfsSubvolumeCreate;
+
+impl Op for BtrfsSubvolumeCreate {
+    const METHOD: Method = Method::BtrfsSubvolumeCreate;
+    type Params = BtrfsSubvolumeParams;
+    type Result = BtrfsSubvolumeCreateResult;
+}
+
+/// One subvolume, by its path beneath a policy root.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct BtrfsSubvolumeParams {
+    pub subvolume: PathRef,
+}
+
+/// The new subvolume. `subvolume_id` and `uuid` are what `btrfs subvolume
+/// show` reported for it afterwards (absent when that read failed: the
+/// subvolume exists either way). `after` is its root directory's stat.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct BtrfsSubvolumeCreateResult {
+    pub subvolume: PathRef,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subvolume_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uuid: Option<String>,
+    /// The `.snapshots` directory the pre-op snapshots go in, created with
+    /// the subvolume (mode 0700, root-owned).
+    pub snapshot_dir: PathRef,
+    pub after: Option<super::types::Stat>,
+}
+
+/// `btrfs.snapshots`: the read-only snapshots of one subvolume in its
+/// `.snapshots` directory.
+pub struct BtrfsSnapshots;
+
+impl Op for BtrfsSnapshots {
+    const METHOD: Method = Method::BtrfsSnapshots;
+    type Params = BtrfsSubvolumeParams;
+    type Result = BtrfsSnapshotsResult;
+}
+
+/// The snapshots of a subvolume, in creation order (ascending subvolume id).
+///
+/// A row is an entry of `<subvolume>/.snapshots` that `btrfs subvolume
+/// show` reports as a read-only subvolume whose `Parent UUID` is the
+/// subvolume's own UUID. `other` counts the entries that are not (a plain
+/// directory, a file, a writable subvolume, a snapshot of something else);
+/// `hidden` the entries the path policy does not show; `unreadable` the
+/// names that are not UTF-8. `snapshot_dir` is false when the subvolume has
+/// no `.snapshots` directory (and so no snapshots this tooling took).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct BtrfsSnapshotsResult {
+    pub snapshot_dir: bool,
+    pub snapshots: Vec<BtrfsSnapshotRow>,
+    pub other: u32,
+    pub hidden: u32,
+    pub unreadable: u32,
+    /// The directory held more entries than one call reads.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+}
+
+/// One snapshot of a subvolume.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct BtrfsSnapshotRow {
+    /// The entry's name in `.snapshots` (every byte of it).
+    pub name: String,
+    pub subvolume_id: u64,
+    pub uuid: String,
+    /// `Creation time` as `btrfs subvolume show` prints it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creation_time: Option<String>,
+}
+
+/// `btrfs.destroy_preflight`: everything that would refuse a
+/// `btrfs.subvolume_delete` of the subvolume. Read-only.
+pub struct BtrfsDestroyPreflight;
+
+impl Op for BtrfsDestroyPreflight {
+    const METHOD: Method = Method::BtrfsDestroyPreflight;
+    type Params = BtrfsSubvolumeParams;
+    type Result = BtrfsDestroyCheck;
+}
+
+/// What stands between a subvolume (or a snapshot) and its deletion. The
+/// delete ops compute the same value again, under their lock, and refuse
+/// while `blockers` is not empty: no request argument can waive one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct BtrfsDestroyCheck {
+    pub subvolume_id: u64,
+    pub uuid: String,
+    /// The path from the filesystem's top level, as `btrfs subvolume show`
+    /// prints it (no leading `/`).
+    pub fs_path: String,
+    /// The `pre-` snapshots in its `.snapshots` directory (by name). Each is
+    /// also a `nested_subvolume` blocker: they go first, one by one.
+    pub snapshots: Vec<String>,
+    /// Whether the running containers could be named: false leaves a
+    /// container's holder reported as a plain process.
+    pub containers_known: bool,
+    pub blockers: Vec<BtrfsBlocker>,
+}
+
+/// One reason a subvolume or snapshot cannot be deleted. None has a
+/// remediation in the tool: each is something to stop, unmount or delete
+/// first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum BtrfsBlocker {
+    /// The path policy, the compiled-in floor or the `btrfs.subvolumes`
+    /// allow-list refuses the delete.
+    Denied { rule: String, reason: String },
+    /// The filesystem's top level (id 5): it cannot be deleted.
+    TopLevel,
+    /// The filesystem's default subvolume (`btrfs subvolume get-default`):
+    /// btrfs refuses it, and it is what a plain mount mounts.
+    DefaultSubvolume,
+    /// A subvolume below it (a snapshot in `.snapshots` included). A delete
+    /// never recurses: delete the nested ones first. `path` is relative to
+    /// the subvolume.
+    NestedSubvolume { path: String, subvolume_id: u64 },
+    /// A mount in the helper's (host) namespace of the subvolume or of a
+    /// directory in it: the subvolume is a mounted root, or is bind-mounted
+    /// somewhere. `root` is the mount's root within the filesystem.
+    Mounted { mount_point: String, root: String },
+    /// Something is mounted at or beneath the subvolume's path.
+    MountBeneath {
+        mount_point: String,
+        fs_type: String,
+    },
+    /// Another mount namespace (a container's, typically) mounts the
+    /// subvolume or a directory in it: a bind mount keeps it in use after
+    /// the host's mounts are gone.
+    NamespaceMount {
+        pid: u32,
+        comm: String,
+        mnt_ns: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        container: Option<String>,
+    },
+    /// A process has its working directory, root or executable on it.
+    OpenReference {
+        pid: u32,
+        comm: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        container: Option<String>,
+    },
+    /// The subvolume is a compose project's directory.
+    ProjectDirectory { project: String },
+    /// The process walk stopped at its bound: holders may be missing, so
+    /// nothing is concluded from it.
+    ScanTruncated,
+}
+
+/// `btrfs.subvolume_delete`: delete one subvolume, never recursively.
+pub struct BtrfsSubvolumeDelete;
+
+impl Op for BtrfsSubvolumeDelete {
+    const METHOD: Method = Method::BtrfsSubvolumeDelete;
+    type Params = BtrfsSubvolumeDeleteParams;
+    type Result = BtrfsDeleteResult;
+}
+
+/// `subvolume_id` is the id the caller's preflight read: the helper deletes
+/// by that id, and refuses (`conflict`, reason `changed`) when the path no
+/// longer names it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct BtrfsSubvolumeDeleteParams {
+    pub subvolume: PathRef,
+    pub subvolume_id: u64,
+}
+
+/// A deleted subvolume or snapshot. btrfs removes the directory at once and
+/// frees the data in the background (`btrfs subvolume sync` waits for it).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct BtrfsDeleteResult {
+    pub deleted: PathRef,
+    pub subvolume_id: u64,
+    pub before: Option<super::types::Stat>,
+}
+
+/// `btrfs.snapshot_delete`: delete one read-only `pre-` snapshot of a
+/// subvolume (`<subvolume>/.snapshots/pre-…`).
+pub struct BtrfsSnapshotDelete;
+
+impl Op for BtrfsSnapshotDelete {
+    const METHOD: Method = Method::BtrfsSnapshotDelete;
+    type Params = BtrfsSnapshotDeleteParams;
+    type Result = BtrfsDeleteResult;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct BtrfsSnapshotDeleteParams {
+    pub snapshot: PathRef,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

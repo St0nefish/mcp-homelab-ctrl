@@ -147,7 +147,7 @@ pub fn devices_within(table: &[MountEntry], dataset: &str) -> BTreeSet<DevId> {
         .collect()
 }
 
-fn read_table(proc: &ProcRoot, rel: &str) -> Result<Option<Vec<MountEntry>>, ScanError> {
+pub(crate) fn read_table(proc: &ProcRoot, rel: &str) -> Result<Option<Vec<MountEntry>>, ScanError> {
     match proc.read(rel, MOUNTINFO_MAX)? {
         None => Ok(None),
         Some(bytes) => Ok(Some(mountinfo::parse(&bytes)?)),
@@ -156,7 +156,7 @@ fn read_table(proc: &ProcRoot, rel: &str) -> Result<Option<Vec<MountEntry>>, Sca
 
 /// The pids under `/proc`, ascending, and whether there were more than
 /// `max_pids`.
-fn pids(proc: &ProcRoot, max_pids: usize) -> Result<(Vec<u32>, bool), ScanError> {
+pub(crate) fn pids(proc: &ProcRoot, max_pids: usize) -> Result<(Vec<u32>, bool), ScanError> {
     // /proc holds ~70 non-pid entries; read enough to see past the bound.
     let entries = proc
         .list(".", max_pids + 1024)?

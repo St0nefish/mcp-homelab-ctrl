@@ -12,7 +12,7 @@
 )]
 
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::PathBuf;
 
 use super::*;
@@ -40,6 +40,11 @@ impl Fx {
     /// policy allows both, and blocks `data/mnt/hidden/**` and the
     /// snapshots of `data/mnt/blocksnap`.
     fn new(with_btrfs: bool) -> Option<Fx> {
+        Self::new_with(with_btrfs, true)
+    }
+
+    /// [`Fx::new`], with or without the policy's `btrfs` section.
+    fn new_with(with_btrfs: bool, btrfs_section: bool) -> Option<Fx> {
         let dir = tempfile::tempdir().unwrap();
         let t = dir.path();
         for d in ["data", "data/mnt", "apps", "apps/web", "canned", "bin"] {
@@ -59,18 +64,34 @@ impl Fx {
 D='{canned}'
 L='{log}'
 {{ printf 'ARGV'; for a in "$@"; do printf ' [%s]' "$a"; done; printf '\n'; }} >> "$L"
+real=""
 for a in "$@"; do
-  case "$a" in /proc/self/fd/*) printf 'REAL %s\n' "$(readlink -f "$a")" >> "$L" ;; esac
+  case "$a" in /proc/self/fd/*) real="$(readlink -f "$a")"; printf 'REAL %s\n' "$real" >> "$L" ;; esac
 done
 k="$1_$2"
+b=""
+[ -n "$real" ] && b="$(basename "$real")"
+if [ -n "$b" ] && [ -f "$D/$k@$b.rc" ]; then
+  [ -f "$D/$k@$b.err" ] && cat "$D/$k@$b.err" >&2
+  exit "$(cat "$D/$k@$b.rc")"
+fi
 [ -f "$D/$k.err" ] && cat "$D/$k.err" >&2
-[ -f "$D/$k.out" ] && cat "$D/$k.out"
+if [ -n "$b" ] && [ -f "$D/$k@$b.out" ]; then
+  cat "$D/$k@$b.out"
+elif [ -f "$D/$k.out" ]; then
+  cat "$D/$k.out"
+fi
 if [ -f "$D/$k.rc" ]; then
   exit "$(cat "$D/$k.rc")"
 fi
-if [ "$k" = subvolume_snapshot ] && [ -f "$D/mk" ]; then
-  for last; do :; done
-  mkdir "$(readlink -f "$last")"
+if [ "$k" = subvolume_snapshot ] || [ "$k" = subvolume_create ]; then
+  if [ -f "$D/mk" ]; then
+    for last; do :; done
+    mkdir "$(readlink -f "$last")"
+  fi
+fi
+if [ "$k" = subvolume_delete ] && [ -f "$D/rm" ]; then
+  rm -rf "$(cat "$D/rm")"
 fi
 exit 0
 "#,
@@ -95,7 +116,14 @@ roots:
 fs:
   allow_paths: ["{td}/data/**", "{td}/apps/**"]
   block_paths: ["{td}/data/mnt/hidden/**", "{td}/data/mnt/blocksnap/.snapshots/**"]
-"#
+{btrfs}"#,
+            btrfs = if btrfs_section {
+                format!(
+                    "btrfs:\n  subvolumes: [\"{td}/data/mnt\", \"{td}/data/mnt/**\", \"{td}/data/vol1\", \"{td}/data/vol2\", \"{td}/data/vol3/*\", \"{td}/data/.snapshots\", \"{td}/apps/*\"]\n"
+                )
+            } else {
+                String::new()
+            },
         );
         let policy = parse_policy(&yaml).expect("fixture policy is valid");
         let roots = match Roots::open(&policy) {
@@ -879,7 +907,7 @@ fn a_hostile_name_cannot_reach_argv() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn the_five_ops_are_registered() {
+fn every_btrfs_op_is_registered() {
     let Some(fx) = Fx::new(true) else { return };
     let rt = Arc::new(fx.rt);
     let mut d = Dispatcher::new();
@@ -891,8 +919,707 @@ fn the_five_ops_are_registered() {
         crate::proto::Method::BtrfsSubvolumes,
         crate::proto::Method::BtrfsSubvolumeShow,
         crate::proto::Method::BtrfsSnapshot,
+        crate::proto::Method::BtrfsSnapshots,
+        crate::proto::Method::BtrfsSubvolumeCreate,
+        crate::proto::Method::BtrfsDestroyPreflight,
+        crate::proto::Method::BtrfsSubvolumeDelete,
+        crate::proto::Method::BtrfsSnapshotDelete,
     ]
     .into_iter()
     .collect();
     assert_eq!(got, want);
+}
+
+// ---------------------------------------------------------------------------
+// Subvolume create, delete, snapshots: fixtures
+// ---------------------------------------------------------------------------
+//
+// The `btrfs` output below is fixture text in the formats the btrfs-progs
+// man pages document (`btrfs-subvolume(8)`), not output captured from a live
+// filesystem: none can be made here. `data` is reached through a btrfs
+// mount of `@vol` (device 0:42), so `data/mnt` is `@vol/mnt` from the top
+// level.
+
+const SUB_UUID: &str = "11111111-aaaa-bbbb-cccc-000000000300";
+const SNAP_UUID: &str = "11111111-aaaa-bbbb-cccc-000000000301";
+
+fn show_block(fs_path: &str, uuid: &str, parent: &str, id: u64, flags: &str) -> String {
+    format!(
+        "{fs_path}\n\tName: \t\t\tx\n\tUUID: \t\t\t{uuid}\n\tParent UUID: \t\t{parent}\n\
+         \tReceived UUID: \t\t-\n\tCreation time: \t\t2024-01-01 00:00:00 +0000\n\
+         \tSubvolume ID: \t\t{id}\n\tGeneration: \t\t10\n\tGen at creation: \t10\n\
+         \tParent ID: \t\t257\n\tTop level ID: \t\t257\n\tFlags: \t\t\t{flags}\n\
+         \tSnapshot(s):\n"
+    )
+}
+
+/// The fixture as a [`BtrfsEnv`], with a `/proc` stand-in.
+struct Bx {
+    dir: tempfile::TempDir,
+    env: BtrfsEnv,
+}
+
+impl Bx {
+    fn new() -> Option<Bx> {
+        Self::with_policy(true)
+    }
+
+    fn with_policy(btrfs_section: bool) -> Option<Bx> {
+        let Fx { dir, rt } = Fx::new_with(true, btrfs_section)?;
+        let proc = dir.path().join("proc");
+        std::fs::create_dir_all(proc.join("self/ns")).unwrap();
+        std::fs::write(proc.join("self/ns/mnt"), b"").unwrap();
+        let bx = Bx {
+            env: BtrfsEnv {
+                rt: Arc::new(rt),
+                proc_base: proc.display().to_string(),
+                containers: Arc::new(crate::zfs::holders::NoContainers),
+                max_pids: 64,
+            },
+            dir,
+        };
+        bx.mounts("");
+        // A plain subvolume, not the default, with nothing below it.
+        bx.out(
+            "subvolume_show@mnt",
+            &show_block("@vol/mnt", SUB_UUID, "-", 300, "-"),
+        );
+        bx.out("subvolume_get-default", "ID 5 (FS_TREE)\n");
+        bx.out(
+            "subvolume_list",
+            "ID 257 gen 9 top level 5 path @vol\nID 300 gen 10 top level 257 path @vol/mnt\n",
+        );
+        Some(bx)
+    }
+
+    fn path(&self, rel: &str) -> PathBuf {
+        self.dir.path().join(rel)
+    }
+
+    fn real(&self, rel: &str) -> String {
+        std::fs::canonicalize(self.path(rel))
+            .unwrap()
+            .display()
+            .to_string()
+    }
+
+    fn mkdir(&self, rel: &str) {
+        std::fs::create_dir_all(self.path(rel)).unwrap();
+    }
+
+    fn out(&self, key: &str, stdout: &str) {
+        std::fs::write(self.path(&format!("canned/{key}.out")), stdout).unwrap();
+    }
+
+    fn fail(&self, key: &str, rc: i32, stderr: &str) {
+        std::fs::write(self.path(&format!("canned/{key}.rc")), rc.to_string()).unwrap();
+        std::fs::write(self.path(&format!("canned/{key}.err")), stderr).unwrap();
+    }
+
+    fn log(&self) -> String {
+        std::fs::read_to_string(self.path("log")).unwrap_or_default()
+    }
+
+    fn argvs(&self) -> Vec<String> {
+        self.log()
+            .lines()
+            .filter(|l| l.starts_with("ARGV"))
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// The helper's mount table: `/` on ext4, `data` and `apps` reached
+    /// through btrfs mounts of `@vol` and `@apps`, and `extra` rows.
+    fn mounts(&self, extra: &str) {
+        let enc = crate::zfs::mountinfo::encode_octal;
+        let s = format!(
+            "22 1 0:30 / / rw - ext4 /dev/vda rw\n\
+             30 22 0:42 /@vol {} rw,relatime shared:2 - btrfs /dev/vdb rw,subvol=/@vol\n\
+             31 22 0:42 /@apps {} rw,relatime shared:3 - btrfs /dev/vdb rw,subvol=/@apps\n\
+             {extra}",
+            enc(&self.real("data")),
+            enc(&self.real("apps")),
+        );
+        std::fs::write(self.path("proc/self/mountinfo"), s).unwrap();
+    }
+
+    /// A process `pid` in its own mount namespace with table `mountinfo`.
+    fn process(&self, pid: u32, comm: &str, mountinfo: &str) {
+        let base = self.path(&format!("proc/{pid}"));
+        std::fs::create_dir_all(base.join("ns")).unwrap();
+        std::fs::write(base.join("ns/mnt"), b"").unwrap();
+        std::fs::write(base.join("comm"), format!("{comm}\n")).unwrap();
+        std::fs::write(base.join("mountinfo"), mountinfo).unwrap();
+    }
+}
+
+fn sub(root: &str, rel: &str) -> BtrfsSubvolumeParams {
+    BtrfsSubvolumeParams {
+        subvolume: pref(root, rel),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// argv of the new shapes
+// ---------------------------------------------------------------------------
+
+#[test]
+fn argv_of_the_subvolume_commands() {
+    let Some(fx) = Fx::new(true) else { return };
+    let prog = fx.rt.programs.get(Program::Btrfs).unwrap();
+    let a = std::fs::File::open(fx.path("data")).unwrap();
+    let fa = format!("/proc/self/fd/{}", a.as_raw_fd());
+    let strs = |c: Cmd<'_>| c.summary().0;
+    assert_eq!(
+        strs(create_cmd(prog, a.as_fd(), &Leaf("vol".into())).unwrap()),
+        [
+            "subvolume".to_string(),
+            "create".into(),
+            "--".into(),
+            format!("{fa}/vol")
+        ]
+    );
+    assert_eq!(
+        strs(get_default_cmd(prog, a.as_fd()).unwrap()),
+        ["subvolume", "get-default", "--", fa.as_str()]
+    );
+    assert_eq!(
+        strs(delete_cmd(prog, 300, a.as_fd()).unwrap()),
+        [
+            "subvolume",
+            "delete",
+            "--commit-after",
+            "--subvolid",
+            "300",
+            "--",
+            fa.as_str()
+        ]
+    );
+    for bad in ["", ".", "..", "a/b"] {
+        assert!(
+            create_cmd(prog, a.as_fd(), &Leaf(bad.into())).is_err(),
+            "{bad:?}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// btrfs.subvolume_create
+// ---------------------------------------------------------------------------
+
+#[test]
+fn create_makes_the_subvolume_and_its_snapshots_directory() {
+    let Some(bx) = Bx::new() else { return };
+    std::fs::write(bx.path("canned/mk"), "").unwrap();
+    bx.out(
+        "subvolume_show@vol1",
+        &show_block("@vol/vol1", SUB_UUID, "-", 310, "-"),
+    );
+    let r = subvolume_create(&bx.env, &sub("data", "vol1")).unwrap();
+    assert_eq!(r.subvolume, pref("data", "vol1"));
+    assert_eq!(r.subvolume_id, Some(310));
+    assert_eq!(r.uuid.as_deref(), Some(SUB_UUID));
+    assert_eq!(r.snapshot_dir, pref("data", "vol1/.snapshots"));
+    assert!(r.after.is_some());
+    let meta = std::fs::metadata(bx.path("data/vol1/.snapshots")).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(meta.permissions().mode() & 0o7777, 0o700);
+    let argvs = bx.argvs();
+    assert!(
+        argvs[0].starts_with("ARGV [subvolume] [create] [--] [/proc/self/fd/"),
+        "{}",
+        argvs[0]
+    );
+    assert!(argvs[0].ends_with("/vol1]"), "{}", argvs[0]);
+    // The new entry is made inside the parent the helper resolved.
+    assert!(
+        bx.log()
+            .contains(&format!("REAL {}/vol1\n", bx.real("data")))
+    );
+    assert!(argvs[1].starts_with("ARGV [subvolume] [show] [--]"));
+}
+
+#[test]
+fn create_refuses_before_running_btrfs() {
+    let Some(bx) = Bx::new() else { return };
+    bx.mkdir("data/vol2");
+    let reason = |e: HelperError| (e.kind, e.data_str("reason").map(str::to_string));
+    // An existing name.
+    assert_eq!(
+        reason(kind_and(subvolume_create(&bx.env, &sub("data", "vol2")))),
+        (ErrorKind::Conflict, Some("exists".into()))
+    );
+    // `.snapshots` is reserved.
+    assert_eq!(
+        kind_and(subvolume_create(&bx.env, &sub("data", "mnt/.snapshots"))).kind,
+        ErrorKind::Denied,
+        "the floor refuses a path under .snapshots"
+    );
+    // Outside `btrfs.subvolumes`.
+    let e = kind_and(subvolume_create(&bx.env, &sub("data", "other")));
+    assert_eq!(e.kind, ErrorKind::Denied);
+    assert_eq!(e.data_str("rule"), Some("btrfs_subvolumes"));
+    // A missing parent: never `-p`.
+    assert_eq!(
+        kind_and(subvolume_create(&bx.env, &sub("data", "vol3/child"))).kind,
+        ErrorKind::NotFound
+    );
+    assert!(bx.argvs().is_empty(), "{}", bx.log());
+
+    // No `btrfs` section: nothing is created anywhere.
+    let Some(bare) = Bx::with_policy(false) else {
+        return;
+    };
+    let e = kind_and(subvolume_create(&bare.env, &sub("data", "vol1")));
+    assert_eq!(e.data_str("rule"), Some("btrfs_subvolumes"));
+    assert!(bare.argvs().is_empty());
+}
+
+#[test]
+fn a_subvolume_cannot_be_called_snapshots() {
+    let Some(bx) = Bx::new() else { return };
+    // `data/.snapshots` is allowed, so the name rule is what refuses it.
+    let e = kind_and(subvolume_create(&bx.env, &sub("data", ".snapshots")));
+    assert!(
+        matches!(e.kind, ErrorKind::InvalidInput | ErrorKind::Denied),
+        "{e:?}"
+    );
+    assert!(bx.argvs().is_empty());
+}
+
+#[test]
+fn a_failed_create_is_command_failed_and_makes_no_snapshots_directory() {
+    let Some(bx) = Bx::new() else { return };
+    bx.fail("subvolume_create", 1, "ERROR: cannot create subvolume\n");
+    let e = kind_and(subvolume_create(&bx.env, &sub("data", "vol1")));
+    assert_eq!(e.kind, ErrorKind::CommandFailed);
+    assert!(!bx.path("data/vol1").exists());
+}
+
+// ---------------------------------------------------------------------------
+// btrfs.destroy_preflight
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_free_subvolume_has_no_blockers() {
+    let Some(bx) = Bx::new() else { return };
+    let c = destroy_preflight(&bx.env, &sub("data", "mnt")).unwrap();
+    assert_eq!(c.subvolume_id, 300);
+    assert_eq!(c.uuid, SUB_UUID);
+    assert_eq!(c.fs_path, "@vol/mnt");
+    assert!(c.blockers.is_empty(), "{:?}", c.blockers);
+    assert!(!c.containers_known);
+    // Read-only: show, get-default and list, nothing else.
+    let argvs = bx.argvs();
+    assert_eq!(argvs.len(), 3, "{argvs:?}");
+    assert!(argvs[0].starts_with("ARGV [subvolume] [show] [--]"));
+    assert!(argvs[1].starts_with("ARGV [subvolume] [get-default] [--]"));
+    assert!(argvs[2].starts_with("ARGV [subvolume] [list] [--]"));
+}
+
+#[test]
+fn nested_subvolumes_and_snapshots_block_and_are_named() {
+    let Some(bx) = Bx::new() else { return };
+    bx.out(
+        "subvolume_list",
+        "ID 257 gen 9 top level 5 path @vol\n\
+         ID 300 gen 10 top level 257 path @vol/mnt\n\
+         ID 301 gen 11 top level 300 path @vol/mnt/.snapshots/pre-web-20240101T000000\n\
+         ID 302 gen 12 top level 300 path @vol/mnt/inner\n\
+         ID 303 gen 13 top level 257 path @vol/mnt-2\n",
+    );
+    let c = destroy_preflight(&bx.env, &sub("data", "mnt")).unwrap();
+    assert_eq!(c.snapshots, ["pre-web-20240101T000000"]);
+    assert_eq!(
+        c.blockers,
+        [
+            BtrfsBlocker::NestedSubvolume {
+                path: ".snapshots/pre-web-20240101T000000".into(),
+                subvolume_id: 301
+            },
+            BtrfsBlocker::NestedSubvolume {
+                path: "inner".into(),
+                subvolume_id: 302
+            },
+        ],
+        "@vol/mnt-2 is a sibling, not nested"
+    );
+}
+
+#[test]
+fn the_top_level_and_the_default_subvolume_block() {
+    let Some(bx) = Bx::new() else { return };
+    bx.out(
+        "subvolume_get-default",
+        "ID 300 gen 10 top level 257 path @vol/mnt\n",
+    );
+    let c = destroy_preflight(&bx.env, &sub("data", "mnt")).unwrap();
+    assert_eq!(c.blockers, [BtrfsBlocker::DefaultSubvolume]);
+
+    bx.out(
+        "subvolume_show@mnt",
+        &show_block("/", SUB_UUID, "-", 5, "-"),
+    );
+    bx.out("subvolume_get-default", "ID 5 (FS_TREE)\n");
+    let c = destroy_preflight(&bx.env, &sub("data", "mnt")).unwrap();
+    assert!(
+        c.blockers.contains(&BtrfsBlocker::TopLevel),
+        "{:?}",
+        c.blockers
+    );
+    assert!(c.blockers.contains(&BtrfsBlocker::DefaultSubvolume));
+}
+
+#[test]
+fn a_mounted_subvolume_blocks() {
+    let Some(bx) = Bx::new() else { return };
+    bx.mounts("40 22 0:42 /@vol/mnt /srv/web rw,relatime - btrfs /dev/vdb rw,subvol=/@vol/mnt\n");
+    let c = destroy_preflight(&bx.env, &sub("data", "mnt")).unwrap();
+    assert_eq!(
+        c.blockers,
+        [BtrfsBlocker::Mounted {
+            mount_point: "/srv/web".into(),
+            root: "/@vol/mnt".into()
+        }]
+    );
+}
+
+#[test]
+fn a_path_not_on_btrfs_is_a_conflict() {
+    let Some(bx) = Bx::new() else { return };
+    // `data` reached through ext4 only.
+    std::fs::write(
+        bx.path("proc/self/mountinfo"),
+        "22 1 0:30 / / rw - ext4 /dev/vda rw\n",
+    )
+    .unwrap();
+    let e = kind_and(destroy_preflight(&bx.env, &sub("data", "mnt")));
+    assert_eq!(e.kind, ErrorKind::Conflict);
+    assert_eq!(e.data_str("reason"), Some("not_btrfs"));
+}
+
+#[test]
+fn a_namespace_mount_and_an_open_process_block() {
+    let Some(bx) = Bx::new() else { return };
+    bx.process(
+        200,
+        "nginx",
+        "50 49 0:42 /@vol/mnt/html /usr/share/nginx/html rw - btrfs /dev/vdb rw\n",
+    );
+    // A process whose working directory is in the subvolume.
+    bx.process(300, "sh", "");
+    std::os::unix::fs::symlink(bx.path("data/mnt"), bx.path("proc/300/cwd")).unwrap();
+    let c = destroy_preflight(&bx.env, &sub("data", "mnt")).unwrap();
+    assert_eq!(
+        c.blockers
+            .iter()
+            .find(|b| matches!(b, BtrfsBlocker::NamespaceMount { .. })),
+        Some(&BtrfsBlocker::NamespaceMount {
+            pid: 200,
+            comm: "nginx".into(),
+            mnt_ns: std::fs::metadata(bx.path("proc/200/ns/mnt")).unwrap().ino(),
+            container: None
+        })
+    );
+    assert!(
+        c.blockers.contains(&BtrfsBlocker::OpenReference {
+            pid: 300,
+            comm: "sh".into(),
+            container: None
+        }),
+        "{:?}",
+        c.blockers
+    );
+}
+
+#[test]
+fn a_project_directory_blocks_and_a_policy_refusal_is_reported() {
+    let Some(bx) = Bx::new() else { return };
+    bx.out(
+        "subvolume_show@web",
+        &show_block("@apps/web", SUB_UUID, "-", 300, "-"),
+    );
+    bx.out(
+        "subvolume_list",
+        "ID 300 gen 10 top level 257 path @apps/web\n",
+    );
+    let c = destroy_preflight(&bx.env, &sub("apps", "web")).unwrap();
+    assert_eq!(
+        c.blockers,
+        [BtrfsBlocker::ProjectDirectory {
+            project: "web".into()
+        }]
+    );
+
+    // `data/other` is outside `btrfs.subvolumes`: reported, not an error.
+    bx.mkdir("data/other");
+    bx.out(
+        "subvolume_show@other",
+        &show_block("@vol/other", SUB_UUID, "-", 300, "-"),
+    );
+    let c = destroy_preflight(&bx.env, &sub("data", "other")).unwrap();
+    assert!(
+        matches!(&c.blockers[0], BtrfsBlocker::Denied { rule, .. } if rule == "btrfs_subvolumes"),
+        "{:?}",
+        c.blockers
+    );
+}
+
+#[test]
+fn a_directory_that_is_not_a_subvolume_is_a_conflict() {
+    let Some(bx) = Bx::new() else { return };
+    std::fs::write(bx.path("canned/subvolume_show@mnt.rc"), "1").unwrap();
+    std::fs::write(
+        bx.path("canned/subvolume_show@mnt.err"),
+        "ERROR: Not a Btrfs subvolume: Invalid argument\n",
+    )
+    .unwrap();
+    let e = kind_and(destroy_preflight(&bx.env, &sub("data", "mnt")));
+    assert_eq!(e.data_str("reason"), Some("not_a_subvolume"));
+}
+
+// ---------------------------------------------------------------------------
+// btrfs.subvolume_delete
+// ---------------------------------------------------------------------------
+
+fn del(rel: &str, id: u64) -> BtrfsSubvolumeDeleteParams {
+    BtrfsSubvolumeDeleteParams {
+        subvolume: pref("data", rel),
+        subvolume_id: id,
+    }
+}
+
+#[test]
+fn delete_deletes_by_the_checked_id_with_the_parent_as_the_filesystem() {
+    let Some(bx) = Bx::new() else { return };
+    std::fs::write(bx.path("canned/rm"), bx.real("data/mnt")).unwrap();
+    let r = subvolume_delete(&bx.env, &del("mnt", 300)).unwrap();
+    assert_eq!(r.deleted, pref("data", "mnt"));
+    assert_eq!(r.subvolume_id, 300);
+    assert!(r.before.is_some());
+    let argvs = bx.argvs();
+    let last = argvs.last().unwrap();
+    assert!(
+        last.starts_with(
+            "ARGV [subvolume] [delete] [--commit-after] [--subvolid] [300] [--] [/proc/self/fd/"
+        ),
+        "{last}"
+    );
+    assert!(
+        bx.log().ends_with(&format!("REAL {}\n", bx.real("data"))),
+        "the path names the parent, which is on the filesystem: {}",
+        bx.log()
+    );
+    assert!(!bx.path("data/mnt").exists());
+}
+
+#[test]
+fn delete_refuses_a_changed_id_and_any_blocker_before_deleting() {
+    let Some(bx) = Bx::new() else { return };
+    let e = kind_and(subvolume_delete(&bx.env, &del("mnt", 999)));
+    assert_eq!(e.data_str("reason"), Some("changed"));
+
+    bx.out(
+        "subvolume_list",
+        "ID 300 gen 10 top level 257 path @vol/mnt\n\
+         ID 301 gen 11 top level 300 path @vol/mnt/inner\n",
+    );
+    let e = kind_and(subvolume_delete(&bx.env, &del("mnt", 300)));
+    assert_eq!(e.kind, ErrorKind::Conflict);
+    assert_eq!(e.data_str("reason"), Some("blocked"));
+    assert_eq!(
+        e.data["blockers"],
+        serde_json::json!([{"kind": "nested_subvolume", "path": "inner", "subvolume_id": 301}])
+    );
+    assert!(
+        !bx.log().contains("[delete]"),
+        "nothing is deleted while a blocker stands: {}",
+        bx.log()
+    );
+    assert!(bx.path("data/mnt").exists());
+}
+
+#[test]
+fn delete_needs_the_allow_list_and_reports_a_survivor() {
+    let Some(bare) = Bx::with_policy(false) else {
+        return;
+    };
+    let e = kind_and(subvolume_delete(&bare.env, &del("mnt", 300)));
+    assert_eq!(e.data_str("rule"), Some("btrfs_subvolumes"));
+    assert!(bare.argvs().is_empty());
+
+    // btrfs exits 0 but the subvolume is still there.
+    let Some(bx) = Bx::new() else { return };
+    let e = kind_and(subvolume_delete(&bx.env, &del("mnt", 300)));
+    assert_eq!(e.kind, ErrorKind::Internal);
+    assert!(e.message.contains("still present"), "{}", e.message);
+}
+
+// ---------------------------------------------------------------------------
+// btrfs.snapshots and btrfs.snapshot_delete
+// ---------------------------------------------------------------------------
+
+const SNAP: &str = "pre-web-20240101T000000";
+
+/// `data/mnt/.snapshots` with one snapshot of `data/mnt`, a plain
+/// directory, and a read-only snapshot of something else.
+fn with_snapshots(bx: &Bx) {
+    for d in [SNAP, "plain", "foreign"] {
+        bx.mkdir(&format!("data/mnt/.snapshots/{d}"));
+    }
+    bx.out(
+        &format!("subvolume_show@{SNAP}"),
+        &show_block(
+            &format!("@vol/mnt/.snapshots/{SNAP}"),
+            SNAP_UUID,
+            SUB_UUID,
+            301,
+            "readonly",
+        ),
+    );
+    std::fs::write(bx.path("canned/subvolume_show@plain.rc"), "1").unwrap();
+    std::fs::write(
+        bx.path("canned/subvolume_show@plain.err"),
+        "ERROR: Not a Btrfs subvolume: Invalid argument\n",
+    )
+    .unwrap();
+    bx.out(
+        "subvolume_show@foreign",
+        &show_block(
+            "@vol/mnt/.snapshots/foreign",
+            "22222222-0000-0000-0000-000000000000",
+            "33333333-0000-0000-0000-000000000000",
+            320,
+            "readonly",
+        ),
+    );
+}
+
+#[test]
+fn snapshots_lists_the_read_only_snapshots_of_the_subvolume() {
+    let Some(bx) = Bx::new() else { return };
+    with_snapshots(&bx);
+    let r = snapshots(&bx.env, &sub("data", "mnt")).unwrap();
+    assert!(r.snapshot_dir);
+    assert_eq!(
+        r.snapshots,
+        [BtrfsSnapshotRow {
+            name: SNAP.into(),
+            subvolume_id: 301,
+            uuid: SNAP_UUID.into(),
+            creation_time: Some("2024-01-01 00:00:00 +0000".into()),
+        }]
+    );
+    assert_eq!(r.other, 2);
+    assert_eq!(r.hidden, 0);
+    assert!(
+        bx.argvs()
+            .iter()
+            .all(|a| a.starts_with("ARGV [subvolume] [show]")),
+        "read-only: {:?}",
+        bx.argvs()
+    );
+}
+
+#[test]
+fn snapshots_without_a_snapshots_directory_is_empty() {
+    let Some(bx) = Bx::new() else { return };
+    let r = snapshots(&bx.env, &sub("data", "mnt")).unwrap();
+    assert!(!r.snapshot_dir);
+    assert!(r.snapshots.is_empty());
+}
+
+fn snap_del(rel: &str) -> BtrfsSnapshotDeleteParams {
+    BtrfsSnapshotDeleteParams {
+        snapshot: pref("data", rel),
+    }
+}
+
+#[test]
+fn snapshot_delete_deletes_a_pre_snapshot_by_id() {
+    let Some(bx) = Bx::new() else { return };
+    with_snapshots(&bx);
+    bx.out(
+        "subvolume_list",
+        &format!(
+            "ID 300 gen 10 top level 257 path @vol/mnt\n\
+             ID 301 gen 11 top level 300 path @vol/mnt/.snapshots/{SNAP}\n"
+        ),
+    );
+    std::fs::write(
+        bx.path("canned/rm"),
+        bx.real(&format!("data/mnt/.snapshots/{SNAP}")),
+    )
+    .unwrap();
+    let r = snapshot_delete(&bx.env, &snap_del(&format!("mnt/.snapshots/{SNAP}"))).unwrap();
+    assert_eq!(r.subvolume_id, 301);
+    let last = bx.argvs().pop().unwrap();
+    assert!(
+        last.starts_with("ARGV [subvolume] [delete] [--commit-after] [--subvolid] [301] [--]"),
+        "{last}"
+    );
+    assert!(
+        bx.log()
+            .ends_with(&format!("REAL {}\n", bx.real("data/mnt/.snapshots")))
+    );
+    assert_eq!(
+        snapshot_delete_keys(&bx.env.rt, &snap_del(&format!("mnt/.snapshots/{SNAP}")))
+            .unwrap()
+            .len(),
+        0,
+        "data is not a projects root"
+    );
+}
+
+#[test]
+fn snapshot_delete_refuses_what_is_not_a_read_only_pre_snapshot_of_its_subvolume() {
+    let Some(bx) = Bx::new() else { return };
+    with_snapshots(&bx);
+    let kind = |r| kind_and(r);
+    // Not in `.snapshots`, or not `pre-`.
+    for bad in ["mnt/pre-x", "mnt/.snapshots/plain", "mnt/.snapshots/keep-1"] {
+        let e = kind(snapshot_delete(&bx.env, &snap_del(bad)));
+        assert_eq!(e.kind, ErrorKind::InvalidInput, "{bad}");
+    }
+    // A snapshot of another subvolume.
+    bx.mkdir("data/mnt/.snapshots/pre-foreign");
+    bx.out(
+        "subvolume_show@pre-foreign",
+        &show_block(
+            "@vol/x",
+            SNAP_UUID,
+            "33333333-0000-0000-0000-000000000000",
+            330,
+            "readonly",
+        ),
+    );
+    let e = kind(snapshot_delete(
+        &bx.env,
+        &snap_del("mnt/.snapshots/pre-foreign"),
+    ));
+    assert_eq!(e.data_str("reason"), Some("not_a_snapshot_of"));
+    // A writable subvolume.
+    bx.mkdir("data/mnt/.snapshots/pre-rw");
+    bx.out(
+        "subvolume_show@pre-rw",
+        &show_block("@vol/x", SNAP_UUID, SUB_UUID, 331, "-"),
+    );
+    let e = kind(snapshot_delete(&bx.env, &snap_del("mnt/.snapshots/pre-rw")));
+    assert_eq!(e.data_str("reason"), Some("not_read_only"));
+    assert!(!bx.log().contains("[delete]"), "{}", bx.log());
+}
+
+#[test]
+fn a_mounted_snapshot_is_not_deleted() {
+    let Some(bx) = Bx::new() else { return };
+    with_snapshots(&bx);
+    bx.mounts(&format!(
+        "40 22 0:42 /@vol/mnt/.snapshots/{SNAP} /mnt/restore ro - btrfs /dev/vdb ro\n"
+    ));
+    let e = kind_and(snapshot_delete(
+        &bx.env,
+        &snap_del(&format!("mnt/.snapshots/{SNAP}")),
+    ));
+    assert_eq!(e.data_str("reason"), Some("blocked"));
+    assert!(!bx.log().contains("[delete]"));
 }

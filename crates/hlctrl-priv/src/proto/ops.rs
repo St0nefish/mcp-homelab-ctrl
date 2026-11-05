@@ -191,6 +191,7 @@ impl PolicyGetResult {
             update: None,
             snapshots: None,
             sanoid: None,
+            btrfs: None,
         }
     }
 }
