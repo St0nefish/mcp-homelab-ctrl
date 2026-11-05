@@ -214,6 +214,9 @@ pub struct UpdateConfig {
     /// The topmost directory checked when the token file is a symlink: `/`
     /// in production.
     token_anchor: String,
+    /// How long `install` waits for the binary directory's lock before
+    /// refusing as busy: zero in production.
+    pub lock_wait: Duration,
     /// Who may own the binary's directory, the staged files and the
     /// directories above them: root in production.
     trust: StagingTrust,
@@ -231,6 +234,7 @@ impl UpdateConfig {
             policy_path: rt.policy_path.clone(),
             token_path: REGISTRY_TOKEN_PATH.to_string(),
             token_anchor: "/".to_string(),
+            lock_wait: Duration::ZERO,
             trust: StagingTrust::root(),
         }
     }
@@ -802,7 +806,7 @@ fn install(
     // The lock is a second open of the directory, so that the fd curl is
     // given for its output does not carry the lock into the child.
     let lock = open_dir(&bin.dir, owner)?;
-    lock_dir(&lock, Duration::ZERO).map_err(|e| match e {
+    lock_dir(&lock, cfg.lock_wait).map_err(|e| match e {
         DirLockError::Busy => UpdateError::Busy {
             path: bin.dir.clone(),
         },
