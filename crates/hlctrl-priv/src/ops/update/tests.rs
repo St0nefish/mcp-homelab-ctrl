@@ -210,7 +210,7 @@ fn usable(fx: &Fx) -> bool {
     ) {
         Ok(_) => true,
         Err(e) => {
-            eprintln!("skipping: the temp directory's ancestors fail §6.5 ({e})");
+            crate::test_require::skip(format!("the temp directory's ancestors fail §6.5 ({e})"));
             false
         }
     }

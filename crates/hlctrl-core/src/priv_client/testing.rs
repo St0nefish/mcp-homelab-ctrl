@@ -656,13 +656,26 @@ pub struct RuntimeFixture {
 /// every Linux host and in every container these tests run in.
 pub const LOCK_TMPFS: &str = "/dev/shm";
 
+/// A fixture cannot be built here: print why and let the test return, or, when
+/// `HLCTRL_REQUIRE_FULL_TESTS` is set (CI; any value but empty or `0`), panic so
+/// that a skipped test is a failure, not a pass. The same rule as
+/// `hlctrl-priv`'s `tests/support/require.rs`.
+fn skip(reason: impl std::fmt::Display) {
+    if std::env::var("HLCTRL_REQUIRE_FULL_TESTS").is_ok_and(|v| !v.is_empty() && v != "0") {
+        panic!(
+            "test cannot run: {reason}. HLCTRL_REQUIRE_FULL_TESTS is set, so a skipped test fails"
+        );
+    }
+    eprintln!("skipping: {reason}");
+}
+
 impl RuntimeFixture {
     /// Build a runtime from `policy_yaml`, in which every `{root}` is
     /// replaced by the tempdir's path. `layout` runs first, with that path, to
     /// create the roots and their contents. `version` and `peer_uid` are
     /// supplied; the text must not set them.
     ///
-    /// `None` (with a note on stderr) when the tempdir is reached through a
+    /// `None` (after [`skip`]'s note, or a panic under `HLCTRL_REQUIRE_FULL_TESTS`) when the tempdir is reached through a
     /// symlink, which the helper's roots refuse.
     ///
     /// # Panics
@@ -700,7 +713,7 @@ impl RuntimeFixture {
         let roots = match Roots::open(&policy) {
             Ok(r) => r,
             Err((name, e)) => {
-                eprintln!("skipping: root {name} did not open ({e})");
+                skip(format!("root {name} did not open ({e})"));
                 return None;
             }
         };

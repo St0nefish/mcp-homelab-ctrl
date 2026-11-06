@@ -57,3 +57,10 @@ pub mod zfs;
 #[cfg(all(test, feature = "server"))]
 #[path = "../tests/support/tmpfs.rs"]
 mod test_tmpfs;
+
+/// How a unit test reports a missing precondition: a skip that fails when
+/// `HLCTRL_REQUIRE_FULL_TESTS` is set; shared by path with the integration
+/// tests (`tests/support/require.rs`).
+#[cfg(all(test, feature = "server"))]
+#[path = "../tests/support/require.rs"]
+mod test_require;

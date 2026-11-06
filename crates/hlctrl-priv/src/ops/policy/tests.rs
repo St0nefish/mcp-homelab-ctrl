@@ -49,7 +49,7 @@ struct Fx {
 impl Fx {
     fn new() -> Option<Self> {
         if fixed::lstat(GIT).is_err() {
-            eprintln!("skipping: no {GIT}");
+            crate::test_require::skip(format!("no {GIT}"));
             return None;
         }
         let dir = tempfile::tempdir().unwrap();
@@ -835,7 +835,7 @@ fn object_ids_are_hex_of_one_of_the_two_lengths() {
 #[test]
 fn git_never_rewrites_the_credentials_file() {
     if fixed::lstat(GIT).is_err() {
-        eprintln!("skipping: no {GIT}");
+        crate::test_require::skip(format!("no {GIT}"));
         return;
     }
     let dir = tempfile::tempdir().unwrap();

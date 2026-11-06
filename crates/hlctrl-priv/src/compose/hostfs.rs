@@ -438,7 +438,7 @@ mod tests {
             return;
         };
         if !meta.file_type().is_symlink() {
-            eprintln!("skipping: /bin is not a symlink here");
+            crate::test_require::skip("/bin is not a symlink here");
             return;
         }
         let want = std::fs::canonicalize("/bin/sh").unwrap();

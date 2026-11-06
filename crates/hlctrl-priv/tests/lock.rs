@@ -32,6 +32,8 @@ use hlctrl_priv::server::{Dispatcher, NoLog, Server, StaticHost, StaticPolicy, p
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
+#[path = "support/require.rs"]
+mod require;
 #[path = "support/tmpfs.rs"]
 mod tmpfs;
 
@@ -66,7 +68,9 @@ impl Fx {
         let dirs = LockDirs::new(locks.path(), holders.keep());
         if let Err(e) = dirs.check() {
             assert_eq!(e.data_str("reason"), Some("locks_not_tmpfs"), "{e}");
-            eprintln!("skipping: the temp directory is not on tmpfs ({e}); set TMPDIR to a tmpfs");
+            require::skip(format!(
+                "the temp directory is not on tmpfs ({e}); set TMPDIR to a tmpfs"
+            ));
             return None;
         }
         Some(Self { root, locks, dirs })
@@ -181,7 +185,9 @@ fn a_lock_directory_off_tmpfs_is_refused() {
     let (locks, holders) = dirs_in(root.path());
     let dirs = LockDirs::new(locks.path(), holders.path());
     let Err(e) = dirs.check() else {
-        eprintln!("skipping: CARGO_TARGET_TMPDIR is itself on tmpfs");
+        require::skip(
+            "CARGO_TARGET_TMPDIR is itself on tmpfs: build with a target directory on a disk filesystem",
+        );
         return;
     };
     assert_eq!(e.kind, ErrorKind::Internal);
@@ -465,7 +471,7 @@ fn raise_nofile_limit(want: u64) -> bool {
         return true;
     }
     if now.maximum.is_some_and(|m| m < want) {
-        eprintln!("skipping: the hard RLIMIT_NOFILE is below {want}");
+        require::skip(format!("the hard RLIMIT_NOFILE is below {want}"));
         return false;
     }
     let raised = Rlimit {
