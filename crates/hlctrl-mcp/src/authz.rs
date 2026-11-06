@@ -3010,33 +3010,16 @@ impl HomelabServer {
             return Err(HlError::Fs(message.clone()));
         }
 
+        // A pool the node does not list is concealed from a grant like any
+        // other miss; the btrfs-with-pool refusal is about the input, not
+        // the node's contents, and is returned as is.
         if let Some(pool) = pool {
-            match &mut volume.result {
-                // `hidden_pools` is left exactly as the report computed it:
-                // narrowing to one pool must not rewrite the count of what
-                // the guard hid from the node's full listing.
-                report::NodeVolumesResult::Zfs { pools, .. } => {
-                    let Some(idx) = pools.iter().position(|pr| pr.name == pool) else {
-                        let missing = Err(HlError::NotFound {
-                            data: Default::default(),
-                            message: format!("node {target_node:?} has no pool named {pool:?}"),
-                        });
-                        return self.conceal(principal, op, &named, missing);
-                    };
-                    let matched = pools.swap_remove(idx);
-                    *pools = vec![matched];
+            match report::narrow_to_pool(&mut volume, pool) {
+                Ok(()) => {}
+                Err(missing @ HlError::NotFound { .. }) => {
+                    return self.conceal(principal, op, &named, Err(missing));
                 }
-                report::NodeVolumesResult::Btrfs { .. } => {
-                    return Err(HlError::InvalidInput {
-                        message: format!(
-                            "node {target_node:?} is btrfs-backed; pool has no meaning there \
-                             (btrfs has no pool concept) — omit pool"
-                        ),
-                    });
-                }
-                report::NodeVolumesResult::Error { .. } => {
-                    unreachable!("handled above before the pool-filter match is reached")
-                }
+                Err(e) => return Err(e),
             }
         }
 

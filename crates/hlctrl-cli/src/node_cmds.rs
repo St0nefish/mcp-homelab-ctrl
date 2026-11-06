@@ -724,8 +724,9 @@ pub enum NodeCmd {
         /// refquota, reservation, refreservation, xattr, acltype, sharenfs,
         /// or `ns:name`.
         prop: String,
-        /// New value (sizes in plain decimal bytes, or `none`; sharenfs `off`,
-        /// `on` or NFS options such as `rw=@10.0.0.0/8,no_root_squash`).
+        /// New value (sizes in plain decimal bytes, or `none`; sharenfs `off`
+        /// or NFS options such as `rw=@10.0.0.0/8,no_root_squash` (must name
+        /// clients with rw= or ro=)).
         value: String,
         /// Node hosting the pool [default: the one node hosting it].
         #[arg(long)]
@@ -883,7 +884,8 @@ pub enum NodeCmd {
     },
 
     /// Run a command inside one container (`docker exec`, no TTY, no stdin).
-    /// NOT undoable; the output is not redacted.
+    /// NOT undoable; known secret values in the output are replaced (the
+    /// count is `redactions`).
     ///
     /// The command is the argv after `--`, never a shell string: for a
     /// pipeline pass `-- sh -c '...'`. `service` is resolved to one running
