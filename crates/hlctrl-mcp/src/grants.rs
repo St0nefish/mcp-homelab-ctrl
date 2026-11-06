@@ -1158,10 +1158,10 @@ impl GrantSpec {
     /// or a path rule on the node not tied to a project. A project rule (or
     /// a project-tied path rule) does not admit the root form: its paths
     /// are reached through its service.
-    pub fn may_reach_root_paths(&self, op: &str, node: &str, root: &str) -> bool {
+    pub fn may_reach_root_paths(&self, op: &str, node: &str, root: &RootName) -> bool {
         self.rules_for(op).any(|r| match &r.target {
             Target::Node { node: n } => n.as_str() == node,
-            Target::Root { node: n, root: r } => n.as_str() == node && r.as_str() == root,
+            Target::Root { node: n, root: r } => n.as_str() == node && r.root_name() == root,
             Target::Path {
                 node: n,
                 project: None,
@@ -4074,20 +4074,40 @@ mod root_tests {
             serde_json::from_value(json!({"allow": [{"ops": ["file.read"], "target": t}]})).unwrap()
         };
         let root = spec(json!({"type": "root", "node": "charlie", "root": "work"}));
-        assert!(root.may_reach_root_paths("file.read", "charlie", "work"));
-        assert!(!root.may_reach_root_paths("file.read", "charlie", "docker"));
-        assert!(!root.may_reach_root_paths("file.read", "alpha", "work"));
-        assert!(!root.may_reach_root_paths("file.edit", "charlie", "work"));
+        assert!(root.may_reach_root_paths("file.read", "charlie", &RootName::parse("work").unwrap()));
+        assert!(!root.may_reach_root_paths(
+            "file.read",
+            "charlie",
+            &RootName::parse("docker").unwrap()
+        ));
+        assert!(!root.may_reach_root_paths(
+            "file.read",
+            "alpha",
+            &RootName::parse("work").unwrap()
+        ));
+        assert!(!root.may_reach_root_paths(
+            "file.edit",
+            "charlie",
+            &RootName::parse("work").unwrap()
+        ));
         let path = spec(json!({"type": "path", "node": "charlie", "path": "/srv/work"}));
-        assert!(path.may_reach_root_paths("file.read", "charlie", "work"));
+        assert!(path.may_reach_root_paths("file.read", "charlie", &RootName::parse("work").unwrap()));
         let node = spec(json!({"type": "node", "node": "charlie"}));
-        assert!(node.may_reach_root_paths("file.read", "charlie", "anything"));
+        assert!(node.may_reach_root_paths(
+            "file.read",
+            "charlie",
+            &RootName::parse("anything").unwrap()
+        ));
         for t in [
             json!({"type": "project", "node": "charlie", "project": "web"}),
             json!({"type": "path", "node": "charlie", "project": "web", "path": "/srv/work"}),
         ] {
             assert!(
-                !spec(t.clone()).may_reach_root_paths("file.read", "charlie", "work"),
+                !spec(t.clone()).may_reach_root_paths(
+                    "file.read",
+                    "charlie",
+                    &RootName::parse("work").unwrap()
+                ),
                 "{t}"
             );
         }

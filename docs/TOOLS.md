@@ -15,7 +15,7 @@ never on the host.
 
 ## Tool index
 
-52 tools: 19 base, 24 write, 9 admin. `*` marks
+54 tools: 19 base, 26 write, 9 admin. `*` marks
 `_meta["anthropic/requiresUserInteraction"]: true` by default (the fifteen
 tools in Conventions; a grant's `approval` map can override it, §Routes and
 principals). Tier is `base` for reads, `write` for the rest, and `admin` for
@@ -261,8 +261,10 @@ and disagree resolve to `required`.
   - `self_target` — the service resolves to the MCP server's own compose project
     (`homelab_compose` / `homelab_compose_remove`),
     or to a container of it
-    (`homelab_docker_exec`), or matches it (`homelab_compose_run`). Refused
-    before any `compose.run`, `docker.exec` or `compose.oneshot` is sent; for compose, `message` names the supported path (a published
+    (`homelab_docker_exec`), or matches it (`homelab_compose_run`,
+    `homelab_secret_generate`, either service of `homelab_secret_copy`). Refused
+    before any `compose.run`, `docker.exec`, `compose.oneshot`,
+    `secret.generate` or `secret.copy` is sent; for compose, `message` names the supported path (a published
     release, or the `hlctrl` CLI from a workstation).
   - `forbidden_by_grant` (+`op`) — the caller is a grant (on `/mcp/grant`)
     and may not perform `op` on what the call named. The envelope is exactly
@@ -393,7 +395,9 @@ and disagree resolve to `required`.
     `loki.url` in `server.yaml`, §Loki); nothing was asked of any node or of
     Loki.
   - `unsupported_operation` (+`node`, `op`) — the node's privileged helper
-    (`hlctrl-priv`) does not serve the operation `op`.
+    (`hlctrl-priv`) does not serve the operation `op`. It carries a `hints`
+    entry (rule `op`) saying to update the helper (`homelab_helper_update`,
+    `hlctrl privileges --update`).
   - `helper_schema_mismatch` (+`node`, `op`, `helper_version`,
     `client_version`, `params`, `result`) — the server refused to call helper
     op `op` on `node` because the helper's schema digests for it (reported in
@@ -465,7 +469,10 @@ and disagree resolve to `required`.
     whose violations have `kind` `capability`) and the `denied` rules `secret_dir`, `secret_name`,
     `snapshot_dir`, `symlink`, `validated_name`, `redacted`,
     `docker_system`, `run_secrets`, `block_paths` and `allow_paths`; and, for
-    `unsupported_operation`, the rule `compose.build`. *CLI:*
+    `unsupported_operation`, the op itself as the rule (every op: the
+    node's helper is older than this server, and the hint says to update it
+    with `homelab_helper_update` / `hlctrl privileges --update`; usage
+    section `refusals`, or `compose-operations` for `compose.build`). *CLI:*
     `-o json` prints the same body; the human rendering prints `hints_note`
     and one `hint (<rule>): <text> (hlctrl usage --section <slug>)` line per
     hint on stderr after the error, and `hlctrl compose --no-tui` prints them
@@ -1422,9 +1429,10 @@ row or the changelog.
   hash. The changelog subject is the secret's path, with `(key K)` for a key.
 - **Errors:** `invalid_input` (a bad `name`, `key` or pairing, `bytes`
   outside 16..64, all before any node is contacted), `reason_required`,
-  `forbidden_by_grant`, `ambiguous`, `not_found`, `locked`, `helper`
-  (`conflict` `exists`); an env file `homelab_secret_set` would refuse to
-  splice is `invalid_input`.
+  `forbidden_by_grant`, `self_target` (the server's own project, whoever
+  calls, before the helper is asked), `ambiguous`, `not_found`, `locked`,
+  `helper` (`conflict` `exists`); an env file `homelab_secret_set` would
+  refuse to splice is `invalid_input`.
 - **CLI.** `hlctrl secret-generate <service> [--node N] --name NAME [--key K]
   [--bytes N] [--alphabet hex|base64url] [--replace] [--reason R]
   [--no-changelog] [--yes]`: the same function (`secret_generate_matched`)
@@ -1446,9 +1454,10 @@ already holds.
 - Two shapes, never mixed: a whole secret file to a whole secret file (the
   bytes verbatim, trailing newline included), or an env-file key to an
   env-file key (`from_key` and `to_key`, each name ending `.env`). A mixed
-  pair, a bad name, key or pairing, and the same secret on both sides are
-  `invalid_input` before any node is contacted; two services on different
-  nodes are `invalid_input` too. The source must be a secret in the source
+  pair and a bad name, key or pairing are `invalid_input` before any node is
+  contacted; two services on different nodes, and the same secret (or the
+  same key of the same env file) on both sides, are `invalid_input` before
+  anything is written. The source must be a secret in the source
   service's `secrets/`: nothing else can be named.
 - An env value is copied only when its meaning is unambiguous: `'v'` (no `'`
   inside), `"v"` (no `\`, `$` or `"` inside) or a bare `v` (no whitespace,
@@ -1471,8 +1480,13 @@ already holds.
   secret is a guessing oracle). The changelog subject is `<dest path> (key K)
   from <source path> (key K)`.
 - **Errors:** `invalid_input` (including a source value that is not copied),
-  `reason_required`, `forbidden_by_grant`, `ambiguous`, `not_found` (a
-  missing source file or key), `locked`, `helper` (`conflict` `exists`).
+  `reason_required`, `forbidden_by_grant`, `self_target` (either service is
+  the server's own project, whoever calls, before the helper is asked),
+  `ambiguous`, `not_found` (a missing source file or key), `locked`, `helper`
+  (`conflict` `exists`).
+- **Audit.** The call's audit row names both projects: `target` is
+  `{"type": "pair", "from": <source project>, "to": <destination project>}`
+  (§Routes and principals, *Audit log*); never a value.
 - **CLI.** `hlctrl secret-copy <from-service> <to-service> [--node N]
   --from-name NAME [--from-key K] --to-name NAME [--to-key K] [--replace]
   [--reason R] [--no-changelog] [--yes]`: the same function
@@ -4249,8 +4263,11 @@ node whose helper predates it is `unsupported_operation` until it is updated
   the `violations`, and nothing runs. With the node policy's
   `exec_into_privileged: false`, the rendered service is judged as
   `homelab_docker_exec` judges a container (*Node policy* there: privileged,
-  `pid`/`network_mode: host`, a listed capability, a device, a mount reaching
-  the docker socket, a writable bind of a listed host directory) and refused as
+  `pid`/`network_mode: host`, a listed capability, a host device (a `devices`
+  host path or a `device_cgroup_rules` entry; a CDI device is not one), a
+  mount reaching the docker socket (a bind, a device-binding volume, or a
+  `secrets:`/`configs:` file source the service references), a writable bind
+  of a listed host directory) and refused as
   `denied`, `rule: exec_into_privileged` (`reason: unjudgeable_mount` for a
   mount it cannot judge). Then it runs `docker compose -p <project>
   --project-directory . -f <files> [--profile <p>…] run --rm --no-deps -T
@@ -4581,8 +4598,9 @@ Environment variables read once at startup (`crates/hlctrl-mcp/src/main.rs`,
 `main()`) that tell the server which compose project hosts it, so
 `homelab_compose` / `homelab_compose_remove` can
 refuse to act on it, `homelab_docker_exec` can refuse to run a command in
-any of its containers, and `homelab_compose_run` in any of its services
-(`self_target`):
+any of its containers, `homelab_compose_run` in any of its services, and
+`homelab_secret_generate` and `homelab_secret_copy` (either side) to write or
+read its secrets (`self_target`):
 
 - **`HLCTRL_MCP_SELF_PROJECT`** — the compose project name (the
   `com.docker.compose.project` label) this server runs in, e.g. `mcp-hl-ctrl`.
@@ -4590,9 +4608,9 @@ any of its containers, and `homelab_compose_run` in any of its services
 
 Set both or neither; setting one alone aborts startup. Surrounding whitespace
 is trimmed and a blank value counts as unset. With neither set the guard is off
-for all four tools (`homelab_compose`, `homelab_compose_remove`,
-`homelab_docker_exec` and `homelab_compose_run` alike reach the server's own
-project) and startup logs a warning naming both; startup is
+for every guarded tool (`homelab_compose`, `homelab_compose_remove`,
+`homelab_docker_exec`, `homelab_compose_run`, `homelab_secret_generate` and
+`homelab_secret_copy` alike reach the server's own project) and startup logs a warning naming both; startup is
 not refused. The match is on both project and node: the same
 project name on another node is not refused.
 
@@ -5167,7 +5185,10 @@ A liveness poll leaves none. A row:
   project's or container's when a grant's `root` rule listing the op on
   that node had it asked of the node (`compose.discover`); otherwise the
   row is an `allow` of the operations decided (comma-separated) on the
-  last target decided. When asking a node for its project roots fails on
+  last target decided. A call that acts on two subjects
+  (`homelab_file_rename`, `homelab_secret_copy`) decides both and then
+  records them together, so its target is `{"type": "pair", "from": …,
+  "to": …}`, each side as its own decision recorded it. When asking a node for its project roots fails on
   an action call, a node that cannot be reached keeps its `unreachable`
   or `busy` error, and any other failure refuses the call with the reason
   `forbidden_by_grant:` followed by the error's code and message, and a

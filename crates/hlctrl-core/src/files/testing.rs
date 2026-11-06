@@ -75,7 +75,7 @@ pub async fn resolve_root(
         &inv,
         &cfg(),
         "charlie",
-        root,
+        &RootName::parse(root).expect("a root name"),
         &FileSelector::Relative(rel.into()),
         op,
     )

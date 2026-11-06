@@ -15,6 +15,9 @@ use std::sync::Arc;
 use super::Runtime;
 use crate::compose::{self, CandidateDir, Files, bind, validation_failed};
 use crate::docker::args::OneshotName;
+use crate::docker::parse::{
+    MountFact, MountJudgement, PrivilegeFacts, SocketReach, is_privileged_cap, judge_mounts,
+};
 use crate::docker::{self, args::ProfileName, argv_err, bad_output, parse};
 use crate::lock::KeySet;
 use crate::proto::docker_ops::{
@@ -393,57 +396,23 @@ fn oneshot(
 }
 
 /// `exec_into_privileged: false` (§10.6) for a container that does not yet
-/// exist: the service's rendered definition is judged as
-/// `docker::parse::container_inspect_with` judges a container. Refused when
-/// it is privileged, shares the host's pid or network namespace, adds a
-/// privileged capability, maps a device, mounts a path that reaches a docker
-/// socket, or binds a privileged host directory writable; and, as
-/// `unjudgeable_mount`, when a mount's reach to the socket cannot be judged.
+/// exist: the service's rendered definition is judged by the predicate
+/// `docker::parse::container_inspect_with` judges a container by
+/// ([`PrivilegeFacts`], [`judge_mounts`]), over the facts the container
+/// would have ([`service_privilege`]). Refused when it is privileged, shares
+/// the host's pid or network namespace, adds a privileged capability, maps a
+/// host device, mounts a path that reaches a docker socket, or binds a
+/// privileged host directory writable; and, as `unjudgeable_mount`, when a
+/// mount's reach to the socket cannot be judged.
 fn refuse_privileged_service(
     service: &crate::proto::types::ServiceName,
     facts: &compose::extract::ServiceFacts,
     host_paths: &[compose::extract::HostPath],
 ) -> Result<(), HelperError> {
-    use crate::docker::parse::{SocketReach, covers_host_dir, covers_socket, is_privileged_cap};
-    use crate::proto::docker_ops::HostPathKind;
-    let mounts = host_paths.iter().filter(|h| {
-        h.service.as_deref() == Some(service.as_str())
-            && matches!(
-                h.kind,
-                HostPathKind::VolumeBind
-                    | HostPathKind::VolumeDriverOpts
-                    | HostPathKind::VolumeExisting
-            )
+    let (privilege, mounts) = service_privilege(service, facts, host_paths, &|p| {
+        docker::exposes_docker_socket(p, &compose::hostfs::RealHostFs)
     });
-    let (mut socket, mut host_dir, mut unjudged) = (false, false, Vec::new());
-    for m in mounts {
-        if !m.read_only && covers_host_dir(&m.path) {
-            host_dir = true;
-        }
-        if covers_socket(&m.path) {
-            socket = true;
-            continue;
-        }
-        match docker::exposes_docker_socket(&m.path, &compose::hostfs::RealHostFs) {
-            SocketReach::Yes => socket = true,
-            SocketReach::Unjudged => unjudged.push(m.path.clone()),
-            SocketReach::No => {}
-        }
-    }
-    let host_mode = |key: &str| {
-        facts
-            .host_modes
-            .iter()
-            .any(|(k, v)| *k == key && v == "host")
-    };
-    let privileged = facts.privileged
-        || host_mode("pid")
-        || host_mode("network_mode")
-        || facts.cap_add.iter().any(|c| is_privileged_cap(c))
-        || facts.devices
-        || socket
-        || host_dir;
-    if privileged {
+    if privilege.is_privileged(&mounts) {
         return Err(super::denied(
             "exec_into_privileged",
             service.as_str(),
@@ -453,7 +422,8 @@ fn refuse_privileged_service(
             ),
         ));
     }
-    if !unjudged.is_empty() {
+    if !mounts.unjudged.is_empty() {
+        let unjudged = mounts.unjudged;
         return Err(super::denied(
             "exec_into_privileged",
             service.as_str(),
@@ -468,6 +438,65 @@ fn refuse_privileged_service(
         .with("mounts", unjudged));
     }
     Ok(())
+}
+
+/// The privileged-judgement facts of `service`'s container-to-be, from its
+/// rendered definition: what `docker inspect` would report of it.
+///
+/// - Its mounts are every host source the service mounts: its volume binds,
+///   the device-binding volumes it uses, and the top-level `secrets:` and
+///   `configs:` file sources it references (compose bind-mounts those,
+///   read-only). A device-binding volume (`VolumeDriverOpts`,
+///   `VolumeExisting`) is judged as a bind here although docker reports it
+///   as a `volume` mount, which the host-directory rule skips: a one-shot
+///   is judged more strictly than `docker.exec` there, deliberately.
+/// - It maps a host device when a `devices:` entry is a host path
+///   (`HostPathKind::Device`) or a `device_cgroup_rules` entry is set. A
+///   `devices:` entry naming a CDI device is a device request
+///   (`compose.grants.devices`), not a mapping, and does not count.
+fn service_privilege(
+    service: &crate::proto::types::ServiceName,
+    facts: &compose::extract::ServiceFacts,
+    host_paths: &[compose::extract::HostPath],
+    exposes: &dyn Fn(&str) -> SocketReach,
+) -> (PrivilegeFacts, MountJudgement) {
+    use crate::proto::docker_ops::HostPathKind;
+    let own = host_paths
+        .iter()
+        .filter(|h| h.service.as_deref() == Some(service.as_str()));
+    let mounts = judge_mounts(
+        own.clone()
+            .filter(|h| {
+                matches!(
+                    h.kind,
+                    HostPathKind::VolumeBind
+                        | HostPathKind::VolumeDriverOpts
+                        | HostPathKind::VolumeExisting
+                        | HostPathKind::SecretFile
+                        | HostPathKind::ConfigFile
+                )
+            })
+            .map(|h| MountFact {
+                source: &h.path,
+                writable_bind: !h.read_only,
+            }),
+        exposes,
+    );
+    let host_mode = |key: &str| {
+        facts
+            .host_modes
+            .iter()
+            .any(|(k, v)| *k == key && v == "host")
+    };
+    let privilege = PrivilegeFacts {
+        privileged: facts.privileged,
+        host_pid: host_mode("pid"),
+        host_network: host_mode("network_mode"),
+        privileged_cap: facts.cap_add.iter().any(|c| is_privileged_cap(c)),
+        devices: own.clone().any(|h| h.kind == HostPathKind::Device)
+            || !facts.device_cgroup_rules.is_empty(),
+    };
+    (privilege, mounts)
 }
 
 /// The values `compose.oneshot` scrubs from its output (§10.5): the content
@@ -698,4 +727,99 @@ fn ps(rt: &Runtime, p: &ProjectParams) -> Result<Vec<ComposePsRow>, HelperError>
         .lits(&["ps", "-a", "--format", "json"]);
     let out = compose::capture_ok(&c)?;
     parse::compose_ps(out.stdout_bytes()).map_err(|e| bad_output(&e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compose::extract::{HostPath, ServiceFacts};
+    use crate::proto::docker_ops::HostPathKind as K;
+    use crate::proto::types::ServiceName;
+
+    fn judged(facts: &ServiceFacts, paths: &[HostPath]) -> bool {
+        let app = ServiceName::parse("app").unwrap();
+        let (p, m) = service_privilege(&app, facts, paths, &|_| SocketReach::No);
+        p.is_privileged(&m)
+    }
+
+    /// A daemon socket reached through a top-level `configs:` or `secrets:`
+    /// file source the service references is privileged, as `docker.exec`
+    /// judges the bind compose makes of it.
+    #[test]
+    fn a_socket_through_a_config_or_secret_file_source_is_privileged() {
+        for kind in [K::ConfigFile, K::SecretFile] {
+            let paths = [HostPath::new(
+                Some("app"),
+                kind,
+                "/var/run/docker.sock",
+                true,
+            )];
+            assert!(judged(&ServiceFacts::default(), &paths), "{kind:?}");
+            // A project-level entry is not the service's mount.
+            let paths = [HostPath::new(None, kind, "/var/run/docker.sock", true)];
+            assert!(!judged(&ServiceFacts::default(), &paths), "{kind:?}");
+        }
+    }
+
+    /// A service whose only device is a CDI device (a device request, which
+    /// `compose.grants.devices` grants) maps no host device; a `/dev/` path
+    /// or a device cgroup rule does.
+    #[test]
+    fn only_a_host_device_or_a_cgroup_rule_counts_as_a_device() {
+        let cdi = ServiceFacts {
+            devices: true,
+            ..ServiceFacts::default()
+        };
+        assert!(
+            !judged(&cdi, &[]),
+            "a CDI-only GPU service is not privileged"
+        );
+        let dev = [HostPath::new(Some("app"), K::Device, "/dev/dri", false)];
+        assert!(judged(&cdi, &dev), "a /dev/ device is privileged");
+        let rules = ServiceFacts {
+            devices: true,
+            device_cgroup_rules: vec!["c 226:* rmw".into()],
+            ..ServiceFacts::default()
+        };
+        assert!(judged(&rules, &[]), "a device cgroup rule is privileged");
+    }
+
+    /// The service judgement and `docker inspect`'s agree on a table of
+    /// cases: both are the one predicate (`PrivilegeFacts`,
+    /// `judge_mounts`), fed the same facts.
+    #[test]
+    fn the_service_and_the_inspect_judgements_agree() {
+        // (bind source, writable, a host device mapped, privileged)
+        let cases: &[(&str, bool, bool, bool)] = &[
+            ("/srv/data", true, false, false),
+            ("/var/run/docker.sock", false, false, true),
+            ("/etc", true, false, true),
+            ("/etc", false, false, false),
+            ("/srv/data", true, true, true),
+        ];
+        for &(source, rw, device, want) in cases {
+            let devices = if device {
+                r#"[{"PathOnHost":"/dev/dri"}]"#
+            } else {
+                "[]"
+            };
+            let line = format!(
+                r#"{{"id":"{}","name":"/a","image":"sha256:1","config_image":"x","state":"running","pid":1,"privileged":false,"pid_mode":"","network_mode":"bridge","cap_add":null,"devices":{devices},"mounts":[{{"Type":"bind","Source":"{source}","Destination":"/m","RW":{rw}}}],"labels":null}}"#,
+                "a".repeat(64)
+            );
+            let inspect = parse::container_inspect_with(line.as_bytes(), &|_| SocketReach::No)
+                .expect("inspect parses");
+            let mut paths = vec![HostPath::new(Some("app"), K::VolumeBind, source, !rw)];
+            if device {
+                paths.push(HostPath::new(Some("app"), K::Device, "/dev/dri", false));
+            }
+            let case = format!("{source} rw={rw} device={device}");
+            assert_eq!(inspect.privileged, want, "inspect: {case}");
+            assert_eq!(
+                judged(&ServiceFacts::default(), &paths),
+                want,
+                "service: {case}"
+            );
+        }
+    }
 }

@@ -639,7 +639,8 @@ prompt (§6.2):
   node's helper draws, or one service's secret copied to another's on the
   same node by the helper; the value never leaves the node. Both are
   grantable; a copy needs both projects in scope and is never on a `node`
-  rule.
+  rule. The server's own project, on either side, is refused
+  (`self_target`).
 - `homelab_dataset_create` / `_set` / `_share` — dataset changes from a
   closed property set (`_set` also returns a property to its inherited value);
   `sharenfs` is in the set, with a closed option grammar, for the operator

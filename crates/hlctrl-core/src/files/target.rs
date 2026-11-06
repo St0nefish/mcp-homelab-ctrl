@@ -71,7 +71,7 @@ pub enum FileAddress {
     },
     /// A path relative to policy root `root` of node `node`. The root name
     /// is a lookup key into the node's policy, never trusted beyond that.
-    Root { node: String, root: String },
+    Root { node: String, root: RootName },
 }
 
 impl FileAddress {
@@ -80,8 +80,8 @@ impl FileAddress {
     ///
     /// # Errors
     ///
-    /// [`HlError::InvalidInput`] for both, neither, or `root` without
-    /// `node`.
+    /// [`HlError::InvalidInput`] for both, neither, `root` without `node`,
+    /// or a `root` that is not a well-formed root name ([`RootName`]).
     pub fn parse(service: Option<&str>, root: Option<&str>, node: Option<&str>) -> Result<Self> {
         match (service, root) {
             (Some(service), None) => Ok(Self::Service {
@@ -91,7 +91,7 @@ impl FileAddress {
             (None, Some(root)) => match node {
                 Some(node) => Ok(Self::Root {
                     node: node.to_string(),
-                    root: root.to_string(),
+                    root: RootName::parse(root).map_err(invalid)?,
                 }),
                 None => Err(HlError::InvalidInput {
                     message: format!("`root` {root} needs `node`: a root name is per node"),
@@ -483,11 +483,11 @@ pub async fn resolve_addressed(
 /// The denial rule of a compose file written outside any compose project.
 pub const UNVALIDATED_COMPOSE_RULE: &str = "unvalidated_compose";
 
-/// Resolve `selector`, a path relative to policy root `root` of `node`, and
+/// Resolve `selector`, a path relative to policy root `wanted` of `node`, and
 /// check it against `op`: the same containment, guard, secret floor and
 /// symlink refusal as a service's path, with the root itself as the base.
 ///
-/// `root` is a lookup key: it must name a root the node's helper reports in
+/// `wanted` is a lookup key: it must name a root the node's helper reports in
 /// its policy, and the policy's own name and path are used from there on.
 /// Only a relative path is taken (`..` and an absolute path are refused);
 /// the `compose` and `env` keywords name a service's files and are refused.
@@ -505,7 +505,7 @@ pub async fn resolve_root_file(
     inv: &Inventory,
     cfg: &Config,
     node: &str,
-    root: &str,
+    wanted: &RootName,
     selector: &FileSelector,
     op: Operation,
 ) -> Result<ResolvedFile> {
@@ -519,20 +519,22 @@ pub async fn resolve_root_file(
             });
         }
     };
-    let wanted = RootName::parse(root).map_err(invalid)?;
-    let entry = inv.get(node).ok_or_else(|| HlError::UnknownNode {
-        node: node.to_string(),
-    })?;
-    let host = entry.ssh_host.clone();
+    // An enabled node with a helper, as for a service's path.
+    let client = crate::node_ops::node_client(runner, inv, &cfg.deploy_user, node)?;
+    let host = inv
+        .get(node)
+        .map(|e| e.ssh_host.clone())
+        .ok_or_else(|| HlError::UnknownNode {
+            node: node.to_string(),
+        })?;
     let user = cfg.deploy_user.clone();
-    let client = runner.priv_client(&host, &user);
     let policy = client.policy().await?;
 
     // The policy's own root, found by the caller's name.
     let (root_name, root_path, projects_root) = policy
         .roots()
         .iter()
-        .find(|(name, _)| **name == wanted)
+        .find(|(name, _)| *name == wanted)
         .map(|(name, r)| (name.clone(), r.path.to_string(), r.projects))
         .ok_or_else(|| HlError::NotFound {
             data: Default::default(),
@@ -958,17 +960,60 @@ mod tests {
             FileAddress::parse(None, Some("work"), Some("charlie")).unwrap(),
             FileAddress::Root {
                 node: "charlie".into(),
-                root: "work".into()
+                root: RootName::parse("work").unwrap()
             }
         );
         for (service, root, node) in [
             (Some("web"), Some("work"), Some("charlie")),
             (None, None, Some("charlie")),
             (None, Some("work"), None),
+            // A malformed root name is refused at parse, before any lookup.
+            (None, Some("Work"), Some("charlie")),
+            (None, Some("../etc"), Some("charlie")),
+            (None, Some("w*"), Some("charlie")),
         ] {
             let err = FileAddress::parse(service, root, node).unwrap_err();
             assert!(matches!(err, HlError::InvalidInput { .. }), "{err:?}");
         }
+    }
+
+    /// The root form reaches only an enabled node with a helper, as the
+    /// service form does: a disabled node is `unknown_node`, a node marked
+    /// `helper: false` is `not_found` (`no_helper`), and neither is asked.
+    #[tokio::test]
+    async fn a_root_path_on_a_disabled_or_helperless_node_is_refused() {
+        let h = testing::canned_helper();
+        let root = RootName::parse("work").unwrap();
+        for (flag, want_no_helper) in [("enabled: false", false), ("helper: false", true)] {
+            let inv = Inventory::from_str(&format!(
+                "nodes:\n    charlie:\n        ssh_host: charlie\n        ssh_user: admin\n        \
+                 {flag}\n"
+            ))
+            .unwrap();
+            let err = resolve_root_file(
+                &h,
+                &inv,
+                &testing::cfg(),
+                "charlie",
+                &root,
+                &FileSelector::Relative("a.txt".into()),
+                Operation::Read,
+            )
+            .await
+            .unwrap_err();
+            if want_no_helper {
+                assert!(
+                    matches!(&err, HlError::NotFound { data, .. } if data["reason"] == "no_helper"),
+                    "{flag}: {err:?}"
+                );
+            } else {
+                assert!(
+                    matches!(err, HlError::UnknownNode { .. }),
+                    "{flag}: {err:?}"
+                );
+            }
+        }
+        assert!(h.calls().is_empty(), "a refused node is never asked");
     }
 
     /// A nested path in a root that holds no projects: no project, no lock,
@@ -1084,8 +1129,9 @@ mod tests {
         assert_eq!(rule_of(&err), Some("symlink"), "{err:?}");
     }
 
-    /// The root name is a lookup key into the node's policy: an unknown one
-    /// is not found, a malformed one invalid, and the service keywords are
+    /// The root name is a lookup key into the node's policy: a well-formed
+    /// one the helper does not list is not found (a malformed one is refused
+    /// at parse, [`FileAddress::parse`]), and the service keywords are
     /// refused with a root.
     #[tokio::test]
     async fn the_root_name_is_looked_up_in_the_policy() {
@@ -1099,7 +1145,7 @@ mod tests {
                     inv,
                     &testing::cfg(),
                     "charlie",
-                    root,
+                    &RootName::parse(root).unwrap(),
                     &selector,
                     Operation::Read,
                 )
@@ -1110,10 +1156,6 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, HlError::NotFound { .. }), "{err:?}");
-        let err = at("Apps*", FileSelector::Relative("x".into()))
-            .await
-            .unwrap_err();
-        assert!(matches!(err, HlError::InvalidInput { .. }), "{err:?}");
         for keyword in [FileSelector::Compose, FileSelector::Env] {
             let err = at("apps", keyword).await.unwrap_err();
             assert!(matches!(err, HlError::InvalidInput { .. }), "{err:?}");

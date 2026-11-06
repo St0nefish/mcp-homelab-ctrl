@@ -295,6 +295,13 @@ pub fn hints_for(e: &HlError) -> Vec<RuleHint> {
             usage_section: "compose-operations",
             text: OLD_HELPER_BUILD_TEXT,
         }],
+        // Any other op the node's helper does not serve: the helper is
+        // older than this server, and updating it is the fix.
+        HlError::UnsupportedOperation { op, .. } => vec![RuleHint {
+            rule: op.clone(),
+            usage_section: "refusals",
+            text: OLD_HELPER_TEXT,
+        }],
         _ => Vec::new(),
     }
 }
@@ -304,6 +311,9 @@ const COMPOSE_BUILD_OP: &str = "compose.build";
 
 const OLD_HELPER_BUILD_TEXT: &str = "Update the node's helper with `homelab_helper_update` \
      (`hlctrl privileges --update`), then run the rebuild again.";
+
+const OLD_HELPER_TEXT: &str = "Update the node's helper with `homelab_helper_update` \
+     (`hlctrl privileges --update`), then retry.";
 
 /// Said once beside the hints of an `unsupported_operation`: the node's
 /// helper is older than this server, which is not a policy refusal.
@@ -440,12 +450,28 @@ mod tests {
         assert_eq!(body["error"], "unsupported_operation");
         assert_eq!(body["hints"][0]["rule"], "compose.build");
         assert_eq!(body["hints_note"], OLD_HELPER_NOTE);
-        // Another op the helper does not serve has no hint.
-        let other = HlError::UnsupportedOperation {
-            node: "charlie".into(),
-            op: "zfs.pools".into(),
-        };
-        assert!(hints_for(&other).is_empty());
+        // Every other op the helper does not serve is told to update too.
+        for op in [
+            "compose.oneshot",
+            "secret.generate",
+            "secret.copy",
+            "zfs.pools",
+        ] {
+            let other = HlError::UnsupportedOperation {
+                node: "charlie".into(),
+                op: op.into(),
+            };
+            let hints = hints_for(&other);
+            assert_eq!(hints.len(), 1, "{op}");
+            assert_eq!(hints[0].rule, op);
+            assert!(hints[0].text.contains("homelab_helper_update"), "{op}");
+            assert!(hints[0].text.contains("hlctrl privileges --update"), "{op}");
+            assert!(hints[0].text.len() <= 160 && hints[0].text.ends_with('.'));
+            assert!(crate::usage::usage(Some(hints[0].usage_section)).is_ok());
+            let body = crate::error::envelope(&other);
+            assert_eq!(body["hints"][0]["rule"], op);
+            assert_eq!(body["hints_note"], OLD_HELPER_NOTE);
+        }
     }
 
     #[test]

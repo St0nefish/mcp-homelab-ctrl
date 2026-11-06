@@ -376,6 +376,81 @@ pub fn covers_socket(source: &str) -> bool {
     })
 }
 
+/// One mount, as the privileged judgement (§10.6) sees it: its host source,
+/// and whether it is a writable bind (only those are judged by the
+/// host-directory rule).
+#[derive(Debug, Clone, Copy)]
+pub struct MountFact<'a> {
+    pub source: &'a str,
+    pub writable_bind: bool,
+}
+
+/// What a container's mounts contribute to the privileged judgement.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MountJudgement {
+    /// A mount is a daemon socket or a directory holding one.
+    pub socket: bool,
+    /// A writable bind reaches a privileged host directory.
+    pub host_dir: bool,
+    /// The sources whose reach to a daemon socket could not be judged.
+    pub unjudged: Vec<String>,
+}
+
+/// Judge `mounts` as [`container_inspect_with`] does: a mount, writable or
+/// not, that is a daemon socket or holds one ([`covers_socket`], or
+/// `exposes` says [`SocketReach::Yes`]); a writable bind reaching a
+/// privileged host directory ([`covers_host_dir`]); and the sources
+/// `exposes` could not judge. A mount with an empty source is skipped.
+pub fn judge_mounts<'a>(
+    mounts: impl IntoIterator<Item = MountFact<'a>>,
+    exposes: &dyn Fn(&str) -> SocketReach,
+) -> MountJudgement {
+    let mut j = MountJudgement::default();
+    for m in mounts.into_iter().filter(|m| !m.source.is_empty()) {
+        if m.writable_bind && covers_host_dir(m.source) {
+            j.host_dir = true;
+        }
+        if covers_socket(m.source) {
+            j.socket = true;
+            continue;
+        }
+        match exposes(m.source) {
+            SocketReach::Yes => j.socket = true,
+            SocketReach::Unjudged => j.unjudged.push(m.source.to_string()),
+            SocketReach::No => {}
+        }
+    }
+    j
+}
+
+/// The non-mount facts of the privileged judgement (§10.6), however they
+/// were learnt: from `docker inspect` of a container, or from a compose
+/// service's rendered definition before its container exists.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PrivilegeFacts {
+    pub privileged: bool,
+    pub host_pid: bool,
+    pub host_network: bool,
+    /// A capability added is one of [`PRIVILEGED_CAPS`].
+    pub privileged_cap: bool,
+    /// A host device is mapped into the container (or a device cgroup rule
+    /// grants one). A CDI device request is not a mapping.
+    pub devices: bool,
+}
+
+impl PrivilegeFacts {
+    /// Whether these facts and `mounts` make the container privileged.
+    pub fn is_privileged(&self, mounts: &MountJudgement) -> bool {
+        self.privileged
+            || self.host_pid
+            || self.host_network
+            || self.privileged_cap
+            || self.devices
+            || mounts.socket
+            || mounts.host_dir
+    }
+}
+
 /// As [`container_inspect`], with `exposes` deciding (beyond
 /// [`covers_socket`]) whether a mount source reaches a daemon socket — the
 /// runner passes one that follows root-owned links on the host.
@@ -411,32 +486,23 @@ pub fn container_inspect_with(
         });
     }
     let l = lines.remove(0);
-    let mut socket = false;
-    let mut host_dir = false;
-    let mut unjudged_mounts = Vec::new();
-    for m in l.mounts.iter().flatten().filter(|m| !m.source.is_empty()) {
-        if m.rw && m.judged_as_bind() && covers_host_dir(&m.source) {
-            host_dir = true;
-        }
-        if covers_socket(&m.source) {
-            socket = true;
-            continue;
-        }
-        match exposes(&m.source) {
-            SocketReach::Yes => socket = true,
-            SocketReach::Unjudged => unjudged_mounts.push(m.source.clone()),
-            SocketReach::No => {}
-        }
+    let mounts = judge_mounts(
+        l.mounts.iter().flatten().map(|m| MountFact {
+            source: &m.source,
+            writable_bind: m.rw && m.judged_as_bind(),
+        }),
+        exposes,
+    );
+    let privileged = PrivilegeFacts {
+        privileged: l.privileged,
+        host_pid: l.pid_mode == "host",
+        host_network: l.network_mode == "host",
+        privileged_cap: l.cap_add.iter().flatten().any(|c| is_privileged_cap(c)),
+        devices: l.devices.as_ref().is_some_and(|d| !d.is_empty()),
     }
-    let privileged = l.privileged
-        || l.pid_mode == "host"
-        || l.network_mode == "host"
-        || l.cap_add.iter().flatten().any(|c| is_privileged_cap(c))
-        || l.devices.as_ref().is_some_and(|d| !d.is_empty())
-        || socket
-        || host_dir;
+    .is_privileged(&mounts);
     Ok(ContainerInspect {
-        unjudged_mounts,
+        unjudged_mounts: mounts.unjudged,
         id: l.id,
         name: l.name.strip_prefix('/').unwrap_or(&l.name).to_string(),
         image_id: l.image,

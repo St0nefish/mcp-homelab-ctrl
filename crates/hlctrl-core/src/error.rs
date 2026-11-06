@@ -662,8 +662,9 @@ pub fn with_context(context: &str, e: HlError) -> HlError {
 /// - A policy refusal whose rule has a hint ([`crate::hints`]) carries
 ///   `hints` (`[{rule, usage_section, text}]`, one per distinct rule, in the
 ///   order the rules appear) and `hints_note`, beside its own fields. So does
-///   an `unsupported_operation` for `compose.build` (rule `compose.build`: the
-///   node's helper predates build options).
+///   every `unsupported_operation`, with the op as its rule: the node's
+///   helper is older than this server and is to be updated
+///   (`homelab_helper_update`, `hlctrl privileges --update`).
 pub fn envelope(e: &HlError) -> Value {
     let mut body = body(e);
     let hints = crate::hints::hints_for(e);

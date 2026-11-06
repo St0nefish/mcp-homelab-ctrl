@@ -3183,7 +3183,7 @@ impl HomelabServer {
             target.check()?;
             let bytes = secret_bytes(p.bytes)?;
             let (inv, project) = self
-                .project_target(&principal, OP, &p.service, p.node.as_deref())
+                .secret_project_target(&principal, OP, &p.service, p.node.as_deref())
                 .await?;
             self.enforce_policy(OP, Some(&project.0.project), p.reason.as_deref())?;
             let req = GenerateRequest {
@@ -3249,10 +3249,10 @@ impl HomelabServer {
             // cover both projects, and either one outside it is the uniform
             // refusal.
             let (inv, source) = self
-                .project_target(&principal, OP, &p.from_service, p.node.as_deref())
+                .secret_project_target(&principal, OP, &p.from_service, p.node.as_deref())
                 .await?;
             let (_, dest) = self
-                .project_target(&principal, OP, &p.to_service, p.node.as_deref())
+                .secret_project_target(&principal, OP, &p.to_service, p.node.as_deref())
                 .await?;
             for side in [&source, &dest] {
                 self.enforce_policy(OP, Some(&side.0.project), p.reason.as_deref())?;
@@ -12631,6 +12631,38 @@ nodes:
             assert_eq!(out.0["error"], "not_found", "{:?}", out.0);
         }
 
+        /// A rename's audit row names both paths, not only the destination.
+        #[tokio::test]
+        async fn a_rename_audit_row_names_both_paths() {
+            let Some(n) = FileNode::writable(layout, "") else {
+                return;
+            };
+            let me = Principal::Operator {
+                credential: principal::OperatorCredential::StaticToken,
+                sub: None,
+                client_id: None,
+                scopes: Vec::new(),
+            };
+            let (Json(out), notes) = audit::collect(principal::scope(
+                me.clone(),
+                n.server
+                    .homelab_file_rename(Parameters(mv("conf/a.yml", "conf/b.yml"))),
+            ))
+            .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            let row = audit::AuditRecord::for_call(&me, "homelab_file_rename", &notes);
+            let target = row.target.expect("a target");
+            assert_eq!(target["type"], "pair", "{target}");
+            let path = |side: &str| {
+                target[side]["path"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string()
+            };
+            assert!(path("from").ends_with("conf/a.yml"), "{target}");
+            assert!(path("to").ends_with("conf/b.yml"), "{target}");
+        }
+
         #[tokio::test]
         async fn file_rename_moves_the_file_and_never_replaces() {
             let Some(n) = FileNode::writable(layout, "") else {
@@ -14744,6 +14776,58 @@ nodes:
                 std::fs::read(seerr(&n, "secrets/api_key")).unwrap(),
                 b"CANARY-whole"
             );
+        }
+
+        /// This server's own project is refused (`self_target`) as the
+        /// target of a generate and as either side of a copy, for an
+        /// operator too, before any secret op reaches the helper.
+        #[tokio::test]
+        async fn the_servers_own_project_is_refused_on_every_side() {
+            for own in ["myapp", "seerr"] {
+                let Some(mut n) = node() else { return };
+                n.server.self_identity = Some(SelfIdentity {
+                    project: own.into(),
+                    node: "charlie".into(),
+                });
+                let Json(copy) = n
+                    .server
+                    .homelab_secret_copy(Parameters(copy_params(
+                        ("api_key", None),
+                        ("api_key", None),
+                    )))
+                    .await;
+                assert_eq!(copy.0["error"], "self_target", "{own}: {:?}", copy.0);
+                let mut generate = generate_params("token", None);
+                generate.service = own.into();
+                let Json(out) = n.server.homelab_secret_generate(Parameters(generate)).await;
+                assert_eq!(out.0["error"], "self_target", "{own}: {:?}", out.0);
+                assert!(!n.ran("secret.copy") && !n.ran("secret.generate"), "{own}");
+                assert!(n.helper.sessions().is_empty(), "{own}");
+                assert!(!seerr(&n, "secrets/api_key").exists());
+            }
+        }
+
+        /// A copy's audit row names both projects, never a value.
+        #[tokio::test]
+        async fn a_copy_audit_row_names_both_projects() {
+            let Some(n) = node() else { return };
+            let me = grant(copy_rule(&["myapp", "seerr"]));
+            let (Json(out), notes) = audit::collect(principal::scope(
+                me.clone(),
+                n.server.homelab_secret_copy(Parameters(copy_params(
+                    ("api_key", None),
+                    ("api_key", None),
+                ))),
+            ))
+            .await;
+            assert_eq!(out.0["created"], true, "{:?}", out.0);
+            let row = audit::AuditRecord::for_call(&me, "homelab_secret_copy", &notes);
+            assert_eq!(row.decision, audit::AuditDecision::Allow);
+            let target = row.target.expect("a target");
+            assert_eq!(target["type"], "pair", "{target}");
+            assert_eq!(target["from"]["project"], "myapp", "{target}");
+            assert_eq!(target["to"]["project"], "seerr", "{target}");
+            assert!(!target.to_string().contains("CANARY"), "{target}");
         }
 
         /// The grant may carry `secret.copy` on projects, never on a node.

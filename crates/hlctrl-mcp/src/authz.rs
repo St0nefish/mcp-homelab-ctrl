@@ -89,6 +89,7 @@ use hlctrl_core::logs::{ContainerLogs, HostLogs, read_container_logs, read_host_
 use hlctrl_core::node_ops;
 use hlctrl_core::op_target::OpTarget;
 use hlctrl_core::priv_client::proto::ops::Holder;
+use hlctrl_core::priv_client::proto::types::RootName;
 use hlctrl_core::priv_client::proto::zfs_ops::{
     Dataset, HoldTag, SetProp, SnapshotName, ZfsDepthN,
 };
@@ -133,6 +134,31 @@ impl<T> Authorized<T> {
             )))
         }
     }
+}
+
+impl<T: Subject> Authorized<T> {
+    /// What the audit row records for this decision: the subject's
+    /// [`Subject::audit`] value, else its one target (an array of them when
+    /// it has several).
+    fn audit_value(&self) -> Value {
+        self.subject
+            .audit()
+            .unwrap_or_else(|| match self.subject.targets().as_slice() {
+                [one] => json!(one),
+                many => json!(many),
+            })
+    }
+}
+
+/// Note, for the audit row, that one call acts on two authorized subjects
+/// (`file.rename`, `secret.copy`): `{"type": "pair", "from", "to"}`, each
+/// side as its own decision recorded it. Noted last, so the row names both
+/// sides rather than only the destination ([`audit::AuditRecord::for_call`]).
+fn note_pair<A: Subject, B: Subject>(from: &Authorized<A>, to: &Authorized<B>) {
+    audit::note_allowed(
+        from.op,
+        json!({"type": "pair", "from": from.audit_value(), "to": to.audit_value()}),
+    );
 }
 
 impl<T> std::ops::Deref for Authorized<T> {
@@ -843,6 +869,29 @@ impl HomelabServer {
         }
     }
 
+    /// Refuse `service` (`self_target`) when any of its `matches` is this
+    /// server's own compose project, whoever calls. Called before the
+    /// matches are resolved: every match is checked, so an ambiguous result
+    /// that includes this server's own project cannot be disambiguated into
+    /// it. Compares the discovered compose project label, so a service-name
+    /// alias is covered. `why` says what acting on it would do.
+    fn refuse_self_target(
+        &self,
+        service: &str,
+        matches: &[ServiceMatch],
+        why: &str,
+    ) -> Result<(), HlError> {
+        match &self.self_identity {
+            Some(id) if matches.iter().any(|m| id.matches(m)) => Err(HlError::SelfTarget {
+                message: format!(
+                    "'{service}' resolves to this server's own compose project '{}' on {}: {why}",
+                    id.project, id.node
+                ),
+            }),
+            _ => Ok(()),
+        }
+    }
+
     /// Resolve `service` to one compose project location and authorize `op`
     /// on it: every match must be in a project a rule listing `op` covers.
     pub(crate) async fn project_target(
@@ -851,6 +900,43 @@ impl HomelabServer {
         op: &'static str,
         service: &str,
         node: Option<&str>,
+    ) -> Result<(Inventory, Authorized<Project>), HlError> {
+        self.project_target_guarded(principal, op, service, node, None)
+            .await
+    }
+
+    /// As [`Self::project_target`], for a secret write (`secret.generate`,
+    /// either side of `secret.copy`): a match that is this server's own
+    /// project refuses the call (`self_target`), whoever calls, before
+    /// resolving. Its `secrets/` hold this server's credentials, which no
+    /// tool may read out or overwrite.
+    pub(crate) async fn secret_project_target(
+        &self,
+        principal: &Principal,
+        op: &'static str,
+        service: &str,
+        node: Option<&str>,
+    ) -> Result<(Inventory, Authorized<Project>), HlError> {
+        self.project_target_guarded(
+            principal,
+            op,
+            service,
+            node,
+            Some(
+                "its secrets are this server's own credentials. \
+                 Manage them on the node directly",
+            ),
+        )
+        .await
+    }
+
+    async fn project_target_guarded(
+        &self,
+        principal: &Principal,
+        op: &'static str,
+        service: &str,
+        node: Option<&str>,
+        refuse_self: Option<&str>,
     ) -> Result<(Inventory, Authorized<Project>), HlError> {
         let named = json!({"type": "service", "service": service, "node": node});
         let (inv, matches) = self.discover(principal, op, service, node).await?;
@@ -862,6 +948,9 @@ impl HomelabServer {
             |m| permits(principal, op, &project_of(m)),
             project_of,
         )?;
+        if let Some(why) = refuse_self {
+            self.refuse_self_target(service, &matches, why)?;
+        }
         let m = self.resolved(
             principal,
             op,
@@ -991,18 +1080,12 @@ impl HomelabServer {
             |m| permits(principal, op, &project_of(m)),
             project_of,
         )?;
-        if let Some(id) = &self.self_identity
-            && matches.iter().any(|m| id.matches(m))
-        {
-            return Err(HlError::SelfTarget {
-                message: format!(
-                    "'{service}' resolves to this server's own compose project '{}' on {}: \
-                     a container of it runs with this server's credentials and secrets. \
-                     Use `docker compose run` on the node directly",
-                    id.project, id.node
-                ),
-            });
-        }
+        self.refuse_self_target(
+            service,
+            &matches,
+            "a container of it runs with this server's credentials and secrets. \
+             Use `docker compose run` on the node directly",
+        )?;
         let m = self.resolved(
             principal,
             op,
@@ -1067,23 +1150,13 @@ impl HomelabServer {
             },
             project_of,
         )?;
-        // Refuse before resolving: every match is checked, so an ambiguous
-        // result that includes this server's own project cannot be
-        // disambiguated into it. Compares the discovered compose project
-        // label, so a service-name alias is covered.
-        if let Some(id) = &self.self_identity
-            && matches.iter().any(|m| id.matches(m))
-        {
-            return Err(HlError::SelfTarget {
-                message: format!(
-                    "'{service}' resolves to this server's own compose project '{}' on {}: \
-                     recreating or stopping it would kill the process running the operation. \
-                     Redeploy through a published release (release.yml, Watchtower), or run \
-                     `hlctrl compose` from a workstation",
-                    id.project, id.node
-                ),
-            });
-        }
+        self.refuse_self_target(
+            service,
+            &matches,
+            "recreating or stopping it would kill the process running the operation. \
+             Redeploy through a published release (release.yml, Watchtower), or run \
+             `hlctrl compose` from a workstation",
+        )?;
         let m = self.resolved(
             principal,
             op,
@@ -1293,7 +1366,7 @@ impl HomelabServer {
         principal: &Principal,
         op: &'static str,
         node: &str,
-        root: &str,
+        root: &RootName,
         selectors: &[FileSelector],
         guard_op: Operation,
         reason: Option<&str>,
@@ -1302,7 +1375,8 @@ impl HomelabServer {
             [one] => format!("{one:?}"),
             many => format!("{many:?}"),
         };
-        let named = json!({"type": "root", "root": root, "node": node, "selector": selector});
+        let named =
+            json!({"type": "root", "root": root.as_str(), "node": node, "selector": selector});
         if let Principal::Grant(g) = principal
             && !g.spec.may_reach_root_paths(op, node, root)
         {
@@ -2117,6 +2191,7 @@ impl HomelabServer {
     ) -> Result<file_remove::Change, HlError> {
         from.require("file.rename")?;
         to.require("file.rename")?;
+        note_pair(from, to);
         let entry = node_entry(inv, &from.node)?;
         file_remove::rename_file(self.runner.as_ref(), entry, from, to, holder).await
     }
@@ -2165,6 +2240,7 @@ impl HomelabServer {
     ) -> Result<hlctrl_core::files::secrets::SecretWritten, HlError> {
         from.require("secret.copy")?;
         to.require("secret.copy")?;
+        note_pair(&from, &to);
         secret_copy_matched(
             self.runner.as_ref(),
             inv,

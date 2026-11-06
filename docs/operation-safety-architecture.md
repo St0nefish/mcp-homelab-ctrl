@@ -450,7 +450,11 @@ its node, the call fails with `self_target` before any helper call, since a
 command there runs beside the server's credentials and secrets (§6, *Reach of
 `homelab_docker_exec`*).
 `compose.oneshot` is refused the same way when any project the name
-`homelab_compose_run` was given matches is the server's own on its node.
+`homelab_compose_run` was given matches is the server's own on its node, and
+so are `secret.generate` and both sides of `secret.copy`
+(`homelab_secret_generate`, `homelab_secret_copy`): the server's own
+`secrets/` hold its credentials, which no tool may copy out or overwrite.
+`homelab_secret_list` and `homelab_secret_set` are not guarded this way.
 
 ---
 

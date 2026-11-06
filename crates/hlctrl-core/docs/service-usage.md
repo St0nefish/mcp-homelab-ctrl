@@ -319,8 +319,9 @@ grant as sharing the host's.
 ## refusals
 
 Errors are `{"error": "<code>", "message": "..."}` plus per-code fields.
-A `denied` or `bind_denied` refusal whose rule has a known fix also carries `hints`:
-the fix and the section of this document that explains it.
+A `denied` or `bind_denied` refusal whose rule has a known fix, and every
+`unsupported_operation`, also carries `hints`: the fix and the section of this
+document that explains it.
 
 | Code | Meaning | What to do |
 |---|---|---|
@@ -335,6 +336,7 @@ the fix and the section of this document that explains it.
 | `limit_exceeded` | Content over 1 MiB. | Split the file. |
 | `reason_required` | Server policy requires a `reason`. | Pass one. |
 | `unreachable` | The node is down or unreachable. | Skip it; do not retry in a loop. |
+| `unsupported_operation` | The node's helper is older than this server and does not serve `op`. | Update the helper (`homelab_helper_update`, `hlctrl privileges --update`), then retry. |
 
 ## limits
 
