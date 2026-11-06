@@ -1530,22 +1530,34 @@ fn secret_copy_inside_a_session_needs_both_project_locks() {
     second_project(&fx, "alpha");
     mkdir(&fx.path("apps/web/secrets"), 0o700);
     std::fs::write(fx.path("apps/web/secrets/pw"), b"v").unwrap();
+    // Requests in a session are strictly sequential: the copy is sent only
+    // once the session's own response has been read.
     let run = |keys: Value| {
-        let mut input = req(
+        let (client, handle) = spawn(fx.server());
+        let mut writer = client.try_clone().unwrap();
+        let mut reader = std::io::BufReader::new(client);
+        let mut call = |id, method, params| {
+            writer.write_all(&req(id, method, params)).unwrap();
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            serde_json::from_str::<Value>(&line).unwrap()
+        };
+        let session = call(
             1,
             "lock.session",
             json!({"keys": keys, "wait_ms": 0, "holder": {"tool": "cli", "op": "secret.copy"}}),
         );
-        input.extend(req(
+        assert!(session.get("result").is_some(), "{session}");
+        let copy = call(
             2,
             "secret.copy",
             json!({"from": {"project": "web", "name": "pw"},
                    "to": {"project": "alpha", "name": "pw"}}),
-        ));
-        let out = exchange(fx.server(), &input);
-        out.into_iter()
-            .find(|l| l["id"] == 2)
-            .expect("the copy's response")
+        );
+        drop(writer);
+        drop(reader);
+        handle.join().expect("server thread panicked");
+        copy
     };
     let r = run(json!([{"kind": "project", "name": "web", "mode": "ex"}]));
     assert_eq!(kind(&r), "lock_violation", "{r}");
