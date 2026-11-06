@@ -183,8 +183,8 @@ grant as sharing the host's.
   `KEY='value'` and the value may not contain `'`, `\`, CR, LF or NUL.
 - Put only regular files in `secrets/` itself, each at most 1 MiB, with no symlinks, fifos
   or other special files: the node reads every entry there to scrub secret values from
-  `homelab_docker_exec` output, and one it cannot read makes `homelab_docker_exec` fail for
-  every container of the project. Subdirectories are read too (to depth 16, 4096 files and directories in
+  `homelab_docker_exec` and `homelab_compose_run` output, and one it cannot read makes
+  both fail for every container and service of the project. Subdirectories are read too (to depth 16, 4096 files and directories in
   all), but an unreadable entry in one (a symlink, a special file, a file over 1 MiB) is
   skipped for scrubbing instead. An unreadable, non-UTF-8 or unparseable `*.env` file
   anywhere under `secrets/` (or a tree past those limits) makes `homelab_inspect` withhold
@@ -194,7 +194,8 @@ grant as sharing the host's.
   `acme.json` and `.htpasswd` are read-denied everywhere under a projects root, not only
   in `secrets/`.
 - A compose `secrets:` file kept outside `secrets/` works but is neither protected nor
-  scrubbed from `homelab_docker_exec` output. Keep every secret in `secrets/`.
+  scrubbed from `homelab_docker_exec` or `homelab_compose_run` output. Keep every secret
+  in `secrets/`.
 - A config file that mixes settings and credentials may be marked redacted by node
   policy: it reads with values replaced by `<redacted>`, cannot be written whole, and
   takes secrets as `{{ secret "..." }}` references.
@@ -266,6 +267,18 @@ grant as sharing the host's.
   `homelab_status` and `homelab_inspect` for the cause. Render and bind errors come
   back with their reason. Host (journald) logs and older history are read with
   `node` and `unit`, or `grep` or a day-unit `since` (`7d`), which use Loki.
+- One-shot jobs (a migration, an admin CLI, a backup run) go through
+  `homelab_compose_run`: a new container of one service, removed when the command
+  ends, never left running. Define the job as a service (behind a `profiles:` entry,
+  so `up` leaves it alone); everything the container gets comes from that definition,
+  which must pass the same bind and capability checks as `up`. `docker compose run`
+  takes no `--tmpfs`, so a fixed-size tmpfs belongs in the service definition
+  (`tmpfs:` with a `size=`). The image is never pulled by the run: `pull` it first, naming the
+  service in `services` when it is behind a profile.
+  Dependencies are not started. The run holds the project lock until the command ends,
+  so other compose operations and file writes on the project wait for it or are
+  refused as `locked`. A node needs a helper that serves
+  `compose.oneshot` (`homelab_helper_update`).
 - The MCP server's own project cannot be operated on (`self_target`).
 - For why something is down, look before changing anything.
 

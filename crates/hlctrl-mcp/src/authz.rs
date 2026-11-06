@@ -955,6 +955,62 @@ impl HomelabServer {
         Ok((inv, self.authorize(principal, op, Container(m))?))
     }
 
+    /// Resolve `service` to the compose project a one-shot command runs in
+    /// (`compose.oneshot`), and authorize it. The name is matched exactly
+    /// for every principal (never a substring, an operator's included), as
+    /// for `docker.exec`; a project with no container is found through its
+    /// helper's enumeration. Every match must be in a project a project or
+    /// root rule listing `op` covers: a container rule never does, since the
+    /// run creates a container no rule names. A match that is this server's
+    /// own project refuses the call (`self_target`), whoever calls, before
+    /// resolving: a container of it runs with this server's credentials and
+    /// secrets.
+    pub(crate) async fn oneshot_target(
+        &self,
+        principal: &Principal,
+        op: &'static str,
+        service: &str,
+        node: Option<&str>,
+    ) -> Result<(Inventory, Authorized<Project>), HlError> {
+        let named = json!({"type": "service", "service": service, "node": node});
+        let (inv, matches) = self
+            .discover_with(principal, op, service, node, NameMatch::Exact)
+            .await?;
+        if matches.is_empty() && matches!(principal, Principal::Operator { .. }) {
+            return Err(HlError::NotFound {
+                data: Default::default(),
+                message: format!("service '{service}' not found on any node"),
+            });
+        }
+        self.require_in_scope(
+            principal,
+            op,
+            &named,
+            &matches,
+            |m| permits(principal, op, &project_of(m)),
+            project_of,
+        )?;
+        if let Some(id) = &self.self_identity
+            && matches.iter().any(|m| id.matches(m))
+        {
+            return Err(HlError::SelfTarget {
+                message: format!(
+                    "'{service}' resolves to this server's own compose project '{}' on {}: \
+                     a container of it runs with this server's credentials and secrets. \
+                     Use `docker compose run` on the node directly",
+                    id.project, id.node
+                ),
+            });
+        }
+        let m = self.resolved(
+            principal,
+            op,
+            &named,
+            discovery::resolve_target(matches, node),
+        )?;
+        Ok((inv, self.authorize(principal, op, Project(m))?))
+    }
+
     /// Resolve `service` to one compose project location for a compose
     /// call of `op` on `services` of it (none: the whole project), and
     /// authorize it:
@@ -1790,7 +1846,7 @@ impl HomelabServer {
         inv: &Inventory,
         auth: &Authorized<Container>,
         req: node_ops::ExecRequest,
-    ) -> Result<node_ops::DockerExecResult, HlError> {
+    ) -> Result<node_ops::CommandResult, HlError> {
         auth.require("docker.exec")?;
         let m = &auth.subject.0;
         if let Some(id) = &self.self_identity
@@ -1833,6 +1889,55 @@ impl HomelabServer {
         noted["stderr_bytes"] = json!(out.stderr.len());
         noted["timed_out"] = json!(out.timed_out);
         noted["truncated"] = json!(out.truncated);
+        audit::note_allowed(auth.op, noted);
+        Ok(out)
+    }
+
+    /// Run `req` in a new container of compose service `service` of the
+    /// authorized project (`compose.oneshot`). The project sent is the one
+    /// discovery resolved, never the caller's string; the helper resolves
+    /// `service` against the project's own rendered services.
+    ///
+    /// The call's audit row records the project target with the compose
+    /// service and the argv (as [`Self::docker_exec_on`]), noted before the
+    /// run and again after it with the exit code, duration, output size, the
+    /// timeout and truncation flags and `container_left`.
+    pub(crate) async fn compose_oneshot_on(
+        &self,
+        inv: &Inventory,
+        auth: &Authorized<Project>,
+        service: hlctrl_core::priv_client::proto::types::ServiceName,
+        req: node_ops::ExecRequest,
+    ) -> Result<node_ops::CommandResult, HlError> {
+        auth.require("compose.oneshot")?;
+        let m = &auth.subject.0;
+        let mut noted = json!(project_of(m));
+        noted["compose_service"] = json!(service.as_str());
+        let argv: Vec<&str> = req.argv.iter().map(|a| a.as_str()).collect();
+        let (argv, cut) = crate::exec_recorded_argv(&argv);
+        noted["argv"] = argv;
+        if cut {
+            noted["argv_truncated"] = json!(true);
+        }
+        audit::note_allowed(auth.op, noted.clone());
+        let project = node_ops::oneshot_project(m)?;
+        let out = node_ops::compose_oneshot(
+            self.runner.as_ref(),
+            inv,
+            &self.cfg.deploy_user,
+            &m.node,
+            project,
+            service,
+            req,
+        )
+        .await?;
+        noted["exit_code"] = json!(out.exit_code);
+        noted["duration_ms"] = json!(out.duration_ms);
+        noted["stdout_bytes"] = json!(out.stdout.len());
+        noted["stderr_bytes"] = json!(out.stderr.len());
+        noted["timed_out"] = json!(out.timed_out);
+        noted["truncated"] = json!(out.truncated);
+        noted["container_left"] = json!(out.container_left);
         audit::note_allowed(auth.op, noted);
         Ok(out)
     }

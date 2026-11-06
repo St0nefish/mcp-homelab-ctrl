@@ -672,6 +672,14 @@ prompt (§6.2):
   is refused (`self_target`) when the self identity is configured. Its
   changelog entry names the container and the program only. Grantable on a
   container, project or root rule, never a node rule.
+- `homelab_compose_run` — an argv array run in a new container of one compose
+  service (`compose.oneshot`: `docker compose run --rm --no-deps -T --pull
+  never`, every flag static), the project resolved through discovery by exact
+  name and the service by the helper against the project's own config. The
+  service definition passes the bind and capability checks of `up` first;
+  bounded, scrubbed and recorded as `homelab_docker_exec` is, the helper
+  removing a killed run's container. The server's own project is refused
+  (`self_target`). Grantable on a project or root rule only.
 - `homelab_changelog_add` — a git write (direct push to the changelog branch)
   rather than an infra mutation. No approval flag: entries are append-only,
   git-tracked and revertible, so a bad one is corrected rather than gated.
@@ -1093,8 +1101,10 @@ operator stays in the loop through §6.2. See
   the inventory (§11). The key's reach is bounded by the helper: it can call
   only the typed ops, as each node's policy allows, and only from the
   controller's source ranges. The node account opens no shell, command, TTY or
-  forward; the one command-running op is `docker.exec`, an argv inside a
-  container the controller resolved (`homelab_docker_exec`), never on the host. The
+  forward; the command-running ops are `docker.exec`, an argv inside a
+  container the controller resolved (`homelab_docker_exec`), and
+  `compose.oneshot`, an argv inside a new container of a compose service of a
+  project it resolved (`homelab_compose_run`), never on the host. The
   auth layer gates *callers*, not the container's own capability, so a compromise
   of the container **from inside the tailnet** yields every op on every node, as
   policy allows. **Accepted** as a homelab risk given the internal-only posture.
@@ -1113,7 +1123,9 @@ operator stays in the loop through §6.2. See
     a client version, that does not honour the approval flag.
 - There is no read-only docker-socket-proxy: write verbs (restart/deploy) are
   required, and the helper exposes no docker passthrough. `docker.exec` is not
-  one: it runs an argv in a resolved container only, with no flag that widens it.
+  one: it runs an argv in a resolved container only, with no flag that widens it;
+  nor is `compose.oneshot`, whose container is the service as its definition
+  renders it, with no flag that adds a mount, port, env, entrypoint or privilege.
 - A **grant principal** (§6.1) is bounded by its spec, checked on the server
   against resolved targets; the node helper knows nothing of grants and
   enforces only the node policy. A grant's reach is therefore at most what the

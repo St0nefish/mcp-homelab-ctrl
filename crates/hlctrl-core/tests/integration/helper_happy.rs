@@ -38,8 +38,8 @@ use crate::common::helper::{
 };
 use crate::common::vm::vm_node;
 use crate::helper_util::{
-    GuestContainer, call, call_with_input, content_decl, exec, read_file, sha256_hex, unique,
-    write_file,
+    GuestContainer, call, call_with_input, content_decl, exec, oneshot, read_file, sha256_hex,
+    unique, write_file,
 };
 
 fn holder(op: &str) -> Holder {
@@ -1068,6 +1068,114 @@ async fn helper_docker_exec_scrubs_named_env_values() {
     .expect("docker.exec without scrub_env");
     assert_eq!(r.redactions, 0, "{r:?}");
     assert_eq!(out.out, b"hunter22secret\n");
+}
+
+/// `compose.oneshot` in project `oneshot`: the argv runs in a new container
+/// of the service, stdout and stderr come back byte for byte, and a
+/// non-zero exit is a result; `-u` and `-w` reach the container; the value
+/// of the service's `secrets/` env file is scrubbed on both streams; a
+/// service behind a profile runs; a run past its timeout or its output cap
+/// is killed and reported. No container of the project is left: `--rm`
+/// removes one that exited, the helper one it killed (§10.5).
+#[tokio::test]
+#[ignore]
+#[serial]
+async fn helper_compose_oneshot_runs_reports_and_leaves_no_container() {
+    let client = helper::client();
+    // `--pull never`: the image must already be on the node.
+    guest_root_ok("docker image inspect alpine:3.21 >/dev/null || docker pull -q alpine:3.21");
+    let run = |service: &str, extra: serde_json::Value| {
+        let mut v = json!({"project": "oneshot", "service": service});
+        v.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        v
+    };
+
+    let (r, out) = oneshot(
+        &client,
+        run(
+            "app",
+            json!({"argv": ["sh", "-c", r"printf 'out \n\n'; printf 'err\t' >&2; exit 3"]}),
+        ),
+    )
+    .await
+    .expect("compose.oneshot");
+    assert_eq!(
+        r.exit_code,
+        3,
+        "{r:?} {}",
+        String::from_utf8_lossy(&out.err)
+    );
+    assert!(!r.timed_out && !r.truncated && !r.container_left, "{r:?}");
+    assert_eq!(out.out, b"out \n\n");
+    assert_eq!(out.err, b"err\t");
+
+    let (r, out) = oneshot(
+        &client,
+        run(
+            "app",
+            json!({"argv": ["sh", "-c", "id -u; pwd"], "user": "nobody", "workdir": "/tmp"}),
+        ),
+    )
+    .await
+    .expect("compose.oneshot -u -w");
+    assert_eq!(r.exit_code, 0, "{}", String::from_utf8_lossy(&out.err));
+    assert_eq!(out.out, b"65534\n/tmp\n");
+
+    let (r, out) = oneshot(
+        &client,
+        run(
+            "app",
+            json!({"argv": ["sh", "-c",
+                r#"echo true && printenv ONESHOT_TOKEN; echo "k=$ONESHOT_TOKEN" >&2"#]}),
+        ),
+    )
+    .await
+    .expect("compose.oneshot scrub");
+    assert_eq!(r.exit_code, 0, "{r:?}");
+    assert_eq!(r.redactions, 2, "{r:?}");
+    assert_eq!(out.out, b"true\n<redacted>\n");
+    assert_eq!(out.err, b"k=<redacted>\n");
+
+    let (r, out) = oneshot(&client, run("tool", json!({"argv": ["true"]})))
+        .await
+        .expect("a profiled service");
+    assert_eq!(r.exit_code, 0, "{}", String::from_utf8_lossy(&out.err));
+
+    let started = std::time::Instant::now();
+    let (r, _) = oneshot(
+        &client,
+        run("app", json!({"argv": ["sleep", "60"], "timeout_secs": 1})),
+    )
+    .await
+    .expect("a timed-out run is a result");
+    assert!(r.timed_out && !r.truncated && !r.container_left, "{r:?}");
+    assert!(
+        started.elapsed() < Duration::from_secs(45),
+        "killed at its timeout: {:?}",
+        started.elapsed()
+    );
+
+    let (r, out) = oneshot(
+        &client,
+        run(
+            "app",
+            json!({"argv": ["sh", "-c",
+                "head -c 600 /dev/zero; head -c 600 /dev/zero >&2; sleep 60"],
+                   "max_output_bytes": 1000}),
+        ),
+    )
+    .await
+    .expect("a truncated run is a result");
+    assert!(r.truncated && !r.timed_out && !r.container_left, "{r:?}");
+    assert_eq!(out.out.len() + out.err.len(), 1000, "{r:?}");
+
+    assert_eq!(
+        compose_containers("oneshot").trim(),
+        "",
+        "no container left"
+    );
 }
 
 /// Brings `project` down on drop, so a failed assertion leaves no container.

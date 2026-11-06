@@ -120,6 +120,8 @@
 //!   default.)
 //! - `docker.exec` — `homelab_docker_exec`. Its project is the resolved
 //!   container's compose project.
+//! - `compose.oneshot` — `homelab_compose_run`. Its project is the resolved
+//!   compose project.
 //! - `changelog.add` — `homelab_changelog_add`. (`changelog.list`/`.show` are
 //!   read-only and untracked here; they fall back to the global default,
 //!   which matches their current unauthenticated behaviour.)
@@ -177,6 +179,7 @@
 //! | `snapshot.create`, `.hold`, `.destroy`, `.release`, `docker.image_prune`, `helper.update` | `false` |
 //! | `sanoid.set`, `sanoid.remove` | `true` |
 //! | `docker.exec`    | `true`            |
+//! | `compose.oneshot` | `true`           |
 //! | *(everything else)* | `false`        |
 //!
 //! `changelog.add`'s `require_reason` is `false` here because its `reason`
@@ -725,6 +728,7 @@ const BUILTIN_OPS: &[(&str, bool)] = &[
     ("docker.image_prune", false),
     ("helper.update", false),
     ("docker.exec", true),
+    ("compose.oneshot", true),
 ];
 
 /// The op keys [`BUILTIN_OPS`] sets a default for.

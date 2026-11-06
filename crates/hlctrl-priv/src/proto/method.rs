@@ -118,6 +118,7 @@ methods! {
     ComposeConfig => "compose.config",
     ComposeRun => "compose.run",
     ComposeBuild => "compose.build",
+    ComposeOneshot => "compose.oneshot",
     ComposePs => "compose.ps",
     // §11.12
     SanoidGet => "sanoid.get",
@@ -210,7 +211,8 @@ impl Method {
             | Method::SanoidSet
             | Method::SanoidRemove
             | Method::ComposeRun
-            | Method::ComposeBuild => true,
+            | Method::ComposeBuild
+            | Method::ComposeOneshot => true,
         }
     }
 }
@@ -293,6 +295,7 @@ mod tests {
             Method::DockerImagePrune,
             Method::ComposeRun,
             Method::ComposeBuild,
+            Method::ComposeOneshot,
         ] {
             assert!(m.is_mutating(), "{m} mutates");
         }

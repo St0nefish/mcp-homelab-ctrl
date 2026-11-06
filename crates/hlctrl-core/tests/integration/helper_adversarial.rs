@@ -27,8 +27,8 @@ use crate::common::helper::{
 };
 use crate::common::vm::vm_node;
 use crate::helper_util::{
-    GuestContainer, call, call_with_input, content_decl, exec, params, read_file, request_line,
-    sha256_hex, stream_data_line, stream_end_line, unique, write_file,
+    GuestContainer, call, call_with_input, content_decl, exec, oneshot, params, read_file,
+    request_line, sha256_hex, stream_data_line, stream_end_line, unique, write_file,
 };
 
 /// `secret.copy` and `secret.generate` cannot be turned into a read or a
@@ -504,6 +504,59 @@ async fn helper_refuses_compose_binds() {
         ));
         assert_eq!(ps.trim(), "", "{project}: no container created");
     }
+}
+
+/// `compose.oneshot` judges the service definition as `up` does: a bind the
+/// policy refuses (`/etc`, the project's own `secrets/`) and a capability
+/// with no grant are `bind_denied`, and no container is created; a service
+/// the project does not have is `not_found`; an argv that looks like a flag
+/// is the command, never an option of `docker compose run` (§10.5).
+#[tokio::test]
+#[ignore]
+#[serial]
+async fn helper_compose_oneshot_runs_nothing_the_checks_refuse() {
+    let client = helper::client();
+    for (project, service) in [
+        ("etcbind", "app"),
+        ("secbind", "app"),
+        ("capdeny", "ungranted"),
+    ] {
+        let e = oneshot(
+            &client,
+            json!({"project": project, "service": service, "argv": ["true"]}),
+        )
+        .await
+        .expect_err("a refused service definition");
+        expect_kind(&e, "bind_denied");
+        let ps = guest_root_ok(&format!(
+            "docker ps -a -q --filter label=com.docker.compose.project={project}"
+        ));
+        assert_eq!(ps.trim(), "", "{project}: no container created");
+    }
+    let e = oneshot(
+        &client,
+        json!({"project": "oneshot", "service": "nope", "argv": ["true"]}),
+    )
+    .await
+    .expect_err("an unknown service");
+    expect_kind(&e, "not_found");
+
+    guest_root_ok("docker image inspect alpine:3.21 >/dev/null || docker pull -q alpine:3.21");
+    let (r, out) = oneshot(
+        &client,
+        json!({"project": "oneshot", "service": "app",
+               "argv": ["--privileged", "-v", "/:/host"]}),
+    )
+    .await
+    .expect("a flag-like argv is the command");
+    assert_ne!(
+        r.exit_code,
+        0,
+        "{r:?} {}",
+        String::from_utf8_lossy(&out.err)
+    );
+    let ps = guest_root_ok("docker ps -a -q --filter label=com.docker.compose.project=oneshot");
+    assert_eq!(ps.trim(), "", "no container left");
 }
 
 /// Node-level bind rules (§10.3) on the real compose renderer: the

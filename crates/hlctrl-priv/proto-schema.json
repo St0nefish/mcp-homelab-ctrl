@@ -1929,6 +1929,85 @@
         "type": "object"
       }
     },
+    "compose.oneshot": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "argv": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "max_output_bytes": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "project": {
+            "type": "string"
+          },
+          "service": {
+            "type": "string"
+          },
+          "timeout_secs": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "user": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "workdir": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "argv",
+          "project",
+          "service"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "container_left": {
+            "type": "boolean"
+          },
+          "exit_code": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "redactions": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "timed_out": {
+            "type": "boolean"
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "exit_code"
+        ],
+        "type": "object"
+      }
+    },
     "compose.ps": {
       "params": {
         "additionalProperties": false,

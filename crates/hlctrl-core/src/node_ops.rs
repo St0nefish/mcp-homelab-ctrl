@@ -1,6 +1,7 @@
 //! Node-scoped helper ops that name no service and no dataset: the docker
 //! image surface (`docker.image_ls`, `docker.df`, `docker.image_prune`),
-//! `docker.exec` into an already-resolved container, and `lock.status`.
+//! `docker.exec` into an already-resolved container, `compose.oneshot` in a
+//! service of an already-resolved compose project, and `lock.status`.
 //!
 //! The caller names a node of the inventory; it is a lookup key, never a
 //! host. Every value a caller adds becomes the helper's own newtype in this
@@ -10,15 +11,15 @@ use std::time::Instant;
 
 use hlctrl_priv::proto::Method;
 use hlctrl_priv::proto::docker_ops::{
-    ContainerRef, DfResult, DockerDf, DockerExec, DockerImageLs, DockerImagePrune, EXEC_ARGV_MAX,
-    ExecArg, ExecOutputMax, ExecParams, ExecTimeoutSecs, ExecUser, ExecWorkdir, ImagePruneParams,
-    ImagePruneResult, ImageRow, PruneHours, PruneMode,
+    ComposeOneshot, ContainerRef, DfResult, DockerDf, DockerExec, DockerImageLs, DockerImagePrune,
+    EXEC_ARGV_MAX, ExecArg, ExecOutputMax, ExecParams, ExecTimeoutSecs, ExecUser, ExecWorkdir,
+    ImagePruneParams, ImagePruneResult, ImageRow, OneshotParams, PruneHours, PruneMode,
 };
 use hlctrl_priv::proto::ops::{
     HelperVersion, LockHolder, LockKind, LockRef, LockStatus, LockStatusParams, NoParams, Platform,
     UpdateState,
 };
-use hlctrl_priv::proto::types::LockName;
+use hlctrl_priv::proto::types::{LockName, ProjectName, ServiceName};
 use hlctrl_priv::proto::zfs_ops::Dataset;
 use serde::Serialize;
 
@@ -287,12 +288,13 @@ pub fn exec_request(
     })
 }
 
-/// How a [`docker_exec`] ended. `stdout` and `stderr` are the bytes the
-/// helper streamed, exactly: nothing is trimmed, split or decoded.
+/// How a [`docker_exec`] or a [`compose_oneshot`] ended. `stdout` and
+/// `stderr` are the bytes the helper streamed, exactly: nothing is trimmed,
+/// split or decoded.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DockerExecResult {
+pub struct CommandResult {
     /// The command's exit code, or 128 + signal; for a killed run, how the
-    /// killed `docker exec` ended.
+    /// killed `docker exec` or `docker compose run` client ended.
     pub exit_code: i32,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
@@ -306,6 +308,9 @@ pub struct DockerExecResult {
     pub redactions: u32,
     /// Wall time of the call, as the controller measured it.
     pub duration_ms: u64,
+    /// A [`compose_oneshot`] only: after killing the run, the helper could
+    /// not remove its one-off container, which may still be running.
+    pub container_left: bool,
 }
 
 /// Run `req` in `container` on `node` (`docker.exec`, no stdin).
@@ -319,7 +324,7 @@ pub struct DockerExecResult {
 /// [`HlError::UnknownNode`]; the helper's errors (`not_found`, `denied` for
 /// `exec_into_privileged`, `unreachable`, `helper_unavailable`, ...) as they
 /// are. A run killed at its timeout or output cap is not an error: see
-/// [`DockerExecResult::timed_out`] and [`DockerExecResult::truncated`].
+/// [`CommandResult::timed_out`] and [`CommandResult::truncated`].
 pub async fn docker_exec(
     runner: &dyn SshRunner,
     inv: &Inventory,
@@ -327,7 +332,7 @@ pub async fn docker_exec(
     node: &str,
     container: ContainerRef,
     req: ExecRequest,
-) -> Result<DockerExecResult> {
+) -> Result<CommandResult> {
     let client = node_client(runner, inv, user, node)?;
     // The env vars the controller judges secret, by name: the helper scrubs
     // their values (and those of the project's `secrets/`) from the output.
@@ -349,7 +354,7 @@ pub async fn docker_exec(
         .call_streaming::<DockerExec>(&params, None, &mut out)
         .await?;
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    Ok(DockerExecResult {
+    Ok(CommandResult {
         exit_code: r.exit_code,
         stdout: out.out,
         stderr: out.err,
@@ -357,6 +362,90 @@ pub async fn docker_exec(
         truncated: r.truncated,
         redactions: r.redactions,
         duration_ms,
+        container_left: false,
+    })
+}
+
+/// Run `req` in a new container of compose service `service` of project
+/// `project` on `node` (`compose.oneshot`: `docker compose run --rm`, no
+/// stdin, no TTY).
+///
+/// `project` must be the project this codebase resolved itself (the one
+/// discovery returned for the caller's name), never the caller's string.
+/// `service` is a lookup key the helper resolves against the project's own
+/// rendered services. Both are already the helper's newtypes.
+///
+/// # Errors
+///
+/// [`HlError::UnknownNode`]; the helper's errors (`not_found` for a project
+/// or service it does not have, `bind_denied` for a service definition the
+/// bind or capability checks refuse, `denied` for `exec_into_privileged`,
+/// `locked`, `unreachable`, `helper_unavailable`, ...) as they are. A run
+/// killed at its timeout or output cap is not an error: see
+/// [`CommandResult::timed_out`], [`CommandResult::truncated`] and
+/// [`CommandResult::container_left`].
+pub async fn compose_oneshot(
+    runner: &dyn SshRunner,
+    inv: &Inventory,
+    user: &str,
+    node: &str,
+    project: ProjectName,
+    service: ServiceName,
+    req: ExecRequest,
+) -> Result<CommandResult> {
+    let client = node_client(runner, inv, user, node)?;
+    let params = OneshotParams {
+        project,
+        service,
+        argv: req.argv,
+        user: req.user,
+        workdir: req.workdir,
+        timeout_secs: req.timeout_secs,
+        max_output_bytes: req.max_output_bytes,
+    };
+    let mut out = StreamBuffers::default();
+    let started = Instant::now();
+    let r = client
+        .call_streaming::<ComposeOneshot>(&params, None, &mut out)
+        .await?;
+    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    Ok(CommandResult {
+        exit_code: r.exit_code,
+        stdout: out.out,
+        stderr: out.err,
+        timed_out: r.timed_out,
+        truncated: r.truncated,
+        redactions: r.redactions,
+        duration_ms,
+        container_left: r.container_left,
+    })
+}
+
+/// The project of the resolved match `m` as the helper's newtype: the
+/// project label discovery read (or the name its helper enumerated), never
+/// the caller's string.
+///
+/// # Errors
+///
+/// [`HlError::InvalidInput`] for a project label the helper's grammar
+/// refuses (a container not started by compose).
+pub fn oneshot_project(m: &ServiceMatch) -> Result<ProjectName> {
+    ProjectName::parse(&m.project).map_err(|e| HlError::InvalidInput {
+        message: format!("project {:?}: {e}", m.project),
+    })
+}
+
+/// The compose service a [`compose_oneshot`] runs in, as the helper's
+/// newtype.
+///
+/// # Errors
+///
+/// [`HlError::InvalidInput`] for a wildcard or a name the helper's grammar
+/// refuses; nothing is stripped or rewritten.
+pub fn oneshot_service(service: &str) -> Result<ServiceName> {
+    reject_wildcard("compose_service", service)?;
+    ServiceName::parse(service).map_err(|e| HlError::InvalidInput {
+        message: format!("compose_service: {e}"),
     })
 }
 
@@ -395,10 +484,58 @@ pub fn exec_changelog_program<S: AsRef<str>>(argv: &[S]) -> &str {
     }
 }
 
-/// The subject of an exec's changelog entry: `<container>: <program>`
+/// What a killed compose one-shot leaves behind, said in its response.
+pub const ONESHOT_KILLED_NOTE: &str = "the helper killed the `docker compose run` client and \
+                                       removed its one-off container";
+
+/// What a killed compose one-shot whose container could not be removed
+/// leaves behind, said in its response.
+pub const ONESHOT_LEFT_NOTE: &str = "the helper killed the `docker compose run` client but could \
+                                     not remove its one-off container, which may still be \
+                                     running; it is named <project>-<service>-oneshot-<hex>";
+
+/// Where a recorded command ran: the one path ([`run_recorded_exec`]) both
+/// `docker.exec` and `compose.oneshot` take through the changelog and the
+/// response body.
+#[derive(Debug, Clone, Copy)]
+pub enum ExecSite<'a> {
+    /// An existing container, as discovery resolved it (`docker.exec`).
+    Container(&'a ServiceMatch),
+    /// A new container of compose service `service` of the resolved
+    /// project `project` (`compose.oneshot`).
+    Oneshot {
+        project: &'a ServiceMatch,
+        service: &'a str,
+    },
+}
+
+impl ExecSite<'_> {
+    fn node(&self) -> &str {
+        match self {
+            ExecSite::Container(m) | ExecSite::Oneshot { project: m, .. } => &m.node,
+        }
+    }
+
+    /// The changelog op tag (area `docker`).
+    fn changelog_op(&self) -> &'static str {
+        match self {
+            ExecSite::Container(_) => "exec",
+            ExecSite::Oneshot { .. } => "compose_run",
+        }
+    }
+}
+
+/// The subject of an exec's changelog entry: `<container>: <program>`, or
+/// for a compose one-shot `<project>/<service>: <program>`
 /// ([`exec_changelog_program`]). Nothing else of the argv.
-pub fn exec_changelog_subject<S: AsRef<str>>(m: &ServiceMatch, argv: &[S]) -> String {
-    format!("{}: {}", m.container, exec_changelog_program(argv))
+pub fn exec_changelog_subject<S: AsRef<str>>(site: ExecSite<'_>, argv: &[S]) -> String {
+    let program = exec_changelog_program(argv);
+    match site {
+        ExecSite::Container(m) => format!("{}: {program}", m.container),
+        ExecSite::Oneshot { project, service } => {
+            format!("{}/{service}: {program}", project.project)
+        }
+    }
 }
 
 /// `argv` as a JSON array, cut at a char boundary to
@@ -418,73 +555,93 @@ pub fn exec_cut_argv<S: AsRef<str>>(argv: &[S]) -> (String, bool) {
 }
 
 /// Whether a failed exec may have run its command: false only for a refusal
-/// made before the helper started `docker exec` (bad input, not found,
-/// denied, out of scope, this server's own container, a busy lock, a helper
-/// schema mismatch refused client-side, a node that was never reached).
-/// `Unreachable` counts as run only when `outcome_unknown` says the
-/// connection was lost after the request was sent.
+/// made before the helper started `docker exec` or `docker compose run` (bad
+/// input, not found, denied, a service definition the bind or capability
+/// checks refuse, a project compose cannot render, out of scope, this
+/// server's own container or project, a busy lock, a helper schema mismatch
+/// refused client-side, a node that was never reached). `Unreachable` counts
+/// as run only when `outcome_unknown` says the connection was lost after the
+/// request was sent.
 pub fn exec_may_have_run(e: &HlError) -> bool {
-    if let HlError::Unreachable {
-        outcome_unknown, ..
-    } = e
-    {
-        return *outcome_unknown;
+    match e {
+        HlError::Unreachable {
+            outcome_unknown, ..
+        } => *outcome_unknown,
+        HlError::Helper { error, .. } => {
+            error.kind != hlctrl_priv::proto::error::ErrorKind::BindDenied
+        }
+        _ => !matches!(
+            e,
+            HlError::NotFound { .. }
+                | HlError::HelperSchemaMismatch { .. }
+                | HlError::Ambiguous { .. }
+                | HlError::ReasonRequired
+                | HlError::Schema { .. }
+                | HlError::InvalidInput { .. }
+                | HlError::Denied { .. }
+                | HlError::SelfTarget { .. }
+                | HlError::ForbiddenByGrant { .. }
+                | HlError::UnknownNode { .. }
+                | HlError::Locked { .. }
+                | HlError::Busy { .. }
+                | HlError::UnsupportedOperation { .. }
+                | HlError::ValidationFailed { .. }
+        ),
     }
-    !matches!(
-        e,
-        HlError::NotFound { .. }
-            | HlError::HelperSchemaMismatch { .. }
-            | HlError::Ambiguous { .. }
-            | HlError::ReasonRequired
-            | HlError::Schema { .. }
-            | HlError::InvalidInput { .. }
-            | HlError::Denied { .. }
-            | HlError::SelfTarget { .. }
-            | HlError::ForbiddenByGrant { .. }
-            | HlError::UnknownNode { .. }
-            | HlError::Locked { .. }
-            | HlError::Busy { .. }
-            | HlError::UnsupportedOperation { .. }
-    )
 }
 
-/// The response body of an exec that ran in the container `m`. Bytes become
-/// text here, at the edge, and nowhere below: invalid UTF-8 is replaced
-/// (U+FFFD), nothing is trimmed. `note` is present only for a killed run.
+/// The response body of a command that ran at `site`. Bytes become text
+/// here, at the edge, and nowhere below: invalid UTF-8 is replaced (U+FFFD),
+/// nothing is trimmed. `note` is present only for a killed run. An exec
+/// names its `service` and `container`; a compose one-shot its `project`,
+/// `service` and `container_left`.
 pub fn exec_response_body(
-    m: &ServiceMatch,
-    out: &DockerExecResult,
+    site: ExecSite<'_>,
+    out: &CommandResult,
     changelog: serde_json::Value,
 ) -> serde_json::Value {
-    let mut body = serde_json::json!({
-        "node": m.node,
-        "service": m.service,
-        "container": m.container,
-        "exit_code": out.exit_code,
-        "stdout": String::from_utf8_lossy(&out.stdout),
-        "stderr": String::from_utf8_lossy(&out.stderr),
-        "timed_out": out.timed_out,
-        "truncated": out.truncated,
-        "redactions": out.redactions,
-        "duration_ms": out.duration_ms,
-        "changelog": changelog,
-    });
+    let mut body = match site {
+        ExecSite::Container(m) => serde_json::json!({
+            "node": m.node,
+            "service": m.service,
+            "container": m.container,
+        }),
+        ExecSite::Oneshot { project, service } => serde_json::json!({
+            "node": project.node,
+            "project": project.project,
+            "service": service,
+            "container_left": out.container_left,
+        }),
+    };
+    body["exit_code"] = serde_json::json!(out.exit_code);
+    body["stdout"] = serde_json::json!(String::from_utf8_lossy(&out.stdout));
+    body["stderr"] = serde_json::json!(String::from_utf8_lossy(&out.stderr));
+    body["timed_out"] = serde_json::json!(out.timed_out);
+    body["truncated"] = serde_json::json!(out.truncated);
+    body["redactions"] = serde_json::json!(out.redactions);
+    body["duration_ms"] = serde_json::json!(out.duration_ms);
+    body["changelog"] = changelog;
     if out.timed_out || out.truncated {
-        body["note"] = serde_json::json!(EXEC_KILLED_NOTE);
+        body["note"] = serde_json::json!(match site {
+            ExecSite::Container(_) => EXEC_KILLED_NOTE,
+            ExecSite::Oneshot { .. } if out.container_left => ONESHOT_LEFT_NOTE,
+            ExecSite::Oneshot { .. } => ONESHOT_KILLED_NOTE,
+        });
     }
     body
 }
 
-/// Run an exec in the resolved container `m` through `run` and record it in
-/// the changelog (`docker` / `exec`, subject `<container>: <program>`, the
-/// program being [`exec_changelog_program`], never the arguments), the one
-/// path both the CLI and the MCP server take.
+/// Run a command at `site` through `run` and record it in the changelog
+/// (area `docker`, op `exec` or `compose_run`, subject
+/// [`exec_changelog_subject`]: the program being [`exec_changelog_program`],
+/// never the arguments), the one path both the CLI and the MCP server take
+/// for `docker.exec` and `compose.oneshot`.
 ///
-/// `run` is the call itself (the caller's own gate, then [`docker_exec`]).
-/// A failed call that [`exec_may_have_run`] is still recorded, its subject
-/// suffixed `(outcome unknown: the call failed)`, and its error returned
-/// unchanged. A completed call is recorded and answered with
-/// [`exec_response_body`].
+/// `run` is the call itself (the caller's own gate, then [`docker_exec`] or
+/// [`compose_oneshot`]). A failed call that [`exec_may_have_run`] is still
+/// recorded, its subject suffixed `(outcome unknown: the call failed)`, and
+/// its error returned unchanged. A completed call is recorded and answered
+/// with [`exec_response_body`].
 ///
 /// # Errors
 ///
@@ -493,12 +650,18 @@ pub async fn run_recorded_exec(
     cfg: &crate::config::Config,
     git: &crate::git::GitRepo,
     guard: &tokio::sync::RwLock<()>,
-    m: &ServiceMatch,
+    site: ExecSite<'_>,
     argv: &[String],
     reason: Option<&str>,
-    run: impl std::future::Future<Output = Result<DockerExecResult>>,
+    run: impl std::future::Future<Output = Result<CommandResult>>,
 ) -> Result<serde_json::Value> {
-    let subject = exec_changelog_subject(m, argv);
+    let subject = exec_changelog_subject(site, argv);
+    let record = |subject| crate::changelog::ChangeRecord {
+        area: "docker",
+        op: site.changelog_op(),
+        node: site.node(),
+        subject,
+    };
     let out = match run.await {
         Ok(out) => out,
         Err(e) => {
@@ -510,12 +673,7 @@ pub async fn run_recorded_exec(
                     cfg,
                     git,
                     guard,
-                    crate::changelog::ChangeRecord {
-                        area: "docker",
-                        op: "exec",
-                        node: &m.node,
-                        subject: &subject,
-                    },
+                    record(&subject),
                     reason,
                     crate::changelog::EntryMode::Write,
                 )
@@ -528,17 +686,12 @@ pub async fn run_recorded_exec(
         cfg,
         git,
         guard,
-        crate::changelog::ChangeRecord {
-            area: "docker",
-            op: "exec",
-            node: &m.node,
-            subject: &subject,
-        },
+        record(&subject),
         reason,
         crate::changelog::EntryMode::Write,
     )
     .await;
-    Ok(exec_response_body(m, &out, changelog))
+    Ok(exec_response_body(site, &out, changelog))
 }
 
 /// A held lock with how long it has been held.
@@ -799,11 +952,14 @@ mod tests {
         assert_eq!(exec_changelog_program(&[longest.as_str()]), longest);
         assert_eq!(exec_changelog_program::<&str>(&[]), EXEC_PROGRAM_WITHHELD);
         assert_eq!(
-            exec_changelog_subject(&matched(), &["sh", "-c", "echo $TOKEN"]),
+            exec_changelog_subject(
+                ExecSite::Container(&matched()),
+                &["sh", "-c", "echo $TOKEN"]
+            ),
             "app-web-1: sh"
         );
         assert_eq!(
-            exec_changelog_subject(&matched(), &["x`y", "secret"]),
+            exec_changelog_subject(ExecSite::Container(&matched()), &["x`y", "secret"]),
             "app-web-1: <withheld>"
         );
     }
@@ -859,6 +1015,15 @@ mod tests {
             HlError::ForbiddenByGrant { op: "x".into() },
             HlError::UnknownNode { node: "x".into() },
             HlError::unreachable("charlie", "never reached"),
+            // A compose one-shot's service definition refused, or a project
+            // compose cannot render: judged before `docker compose run`.
+            HlError::Helper {
+                node: "charlie".into(),
+                error: Box::new(HelperError::new(ErrorKind::BindDenied, "x")),
+            },
+            HlError::ValidationFailed {
+                message: "x".into(),
+            },
         ] {
             assert!(!exec_may_have_run(&refused), "{refused:?}");
         }
@@ -868,8 +1033,9 @@ mod tests {
             outcome_unknown: true,
         };
         assert!(exec_may_have_run(&lost));
-        assert!(exec_may_have_run(&HlError::ValidationFailed {
-            message: "x".into(),
+        assert!(exec_may_have_run(&HlError::Helper {
+            node: "charlie".into(),
+            error: Box::new(HelperError::new(ErrorKind::Internal, "x")),
         }));
     }
 
@@ -888,8 +1054,8 @@ mod tests {
         }
     }
 
-    fn result(timed_out: bool, truncated: bool) -> DockerExecResult {
-        DockerExecResult {
+    fn result(timed_out: bool, truncated: bool) -> CommandResult {
+        CommandResult {
             exit_code: 3,
             stdout: b"out \xff\n".to_vec(),
             stderr: b"err\n\n".to_vec(),
@@ -897,13 +1063,14 @@ mod tests {
             truncated,
             redactions: 0,
             duration_ms: 12,
+            container_left: false,
         }
     }
 
     #[test]
     fn exec_response_body_has_the_documented_shape_and_a_note_only_for_a_kill() {
         let body = exec_response_body(
-            &matched(),
+            ExecSite::Container(&matched()),
             &result(false, false),
             serde_json::json!({"a": 1}),
         );
@@ -920,7 +1087,11 @@ mod tests {
         assert!(body.get("note").is_none(), "{body}");
 
         for (t, c) in [(true, false), (false, true), (true, true)] {
-            let body = exec_response_body(&matched(), &result(t, c), serde_json::json!({}));
+            let body = exec_response_body(
+                ExecSite::Container(&matched()),
+                &result(t, c),
+                serde_json::json!({}),
+            );
             assert_eq!(body["note"], EXEC_KILLED_NOTE, "{t} {c}");
         }
     }
@@ -936,7 +1107,7 @@ mod tests {
             &cfg,
             &git,
             &guard,
-            &matched(),
+            ExecSite::Container(&matched()),
             &argv,
             Some("look around"),
             async { Ok(result(false, true)) },
@@ -949,12 +1120,20 @@ mod tests {
         assert_eq!(body["changelog"]["logged"], false);
         assert!(body["changelog"].get("error").is_some(), "{body}");
 
-        let e = run_recorded_exec(&cfg, &git, &guard, &matched(), &argv, None, async {
-            Err(HlError::Denied {
-                message: "no".into(),
-                data: Default::default(),
-            })
-        })
+        let e = run_recorded_exec(
+            &cfg,
+            &git,
+            &guard,
+            ExecSite::Container(&matched()),
+            &argv,
+            None,
+            async {
+                Err(HlError::Denied {
+                    message: "no".into(),
+                    data: Default::default(),
+                })
+            },
+        )
         .await
         .unwrap_err();
         assert!(matches!(e, HlError::Denied { .. }), "{e:?}");
@@ -1045,7 +1224,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(out.redactions, 3);
-        let body = exec_response_body(&matched(), &out, serde_json::json!({}));
+        let body = exec_response_body(ExecSite::Container(&matched()), &out, serde_json::json!({}));
         assert_eq!(body["redactions"], 3);
         let sent = &h.calls_of(Method::DockerExec)[0].params;
         assert!(!sent.to_string().contains("hunter22"), "{sent}");
@@ -1154,6 +1333,119 @@ mod tests {
                 "{user:?} {workdir:?} {t:?} {m:?}: {r:?}"
             );
         }
+    }
+
+    fn project() -> ProjectName {
+        ProjectName::parse("app").unwrap()
+    }
+
+    #[tokio::test]
+    async fn oneshot_sends_our_project_and_service_and_keeps_output_bytes_exact() {
+        let h = FakeHelper::new();
+        h.on_ctx::<ComposeOneshot, _>(|ctx, p| {
+            assert_eq!(p.project.as_str(), "app");
+            assert_eq!(p.service.as_str(), "migrate");
+            let argv: Vec<&str> = p.argv.iter().map(ExecArg::as_str).collect();
+            assert_eq!(argv, ["manage", "migrate", " --plan "]);
+            assert_eq!(p.user.as_ref().map(ExecUser::as_str), Some("app"));
+            assert_eq!(p.workdir.as_ref().map(ExecWorkdir::as_str), Some("/srv"));
+            assert_eq!(p.timeout_secs.map(ExecTimeoutSecs::get), Some(30));
+            assert_eq!(p.max_output_bytes, None);
+            ctx.write_output(STREAM_OUT, b"done \r\r\n")?;
+            ctx.write_output(STREAM_ERR, b"\twarn ")?;
+            Ok(hlctrl_priv::proto::docker_ops::OneshotResult {
+                exit_code: 1,
+                timed_out: true,
+                truncated: false,
+                redactions: 2,
+                container_left: true,
+            })
+        });
+        let req = exec_request(
+            &strings(&["manage", "migrate", " --plan "]),
+            Some("app"),
+            Some("/srv"),
+            Some(30),
+            None,
+        )
+        .unwrap();
+        let service = oneshot_service("migrate").unwrap();
+        let out = compose_oneshot(&h, &inv(), "hlctrl", "charlie", project(), service, req)
+            .await
+            .unwrap();
+        assert_eq!(out.exit_code, 1);
+        assert_eq!(out.stdout, b"done \r\r\n", "no byte trimmed");
+        assert_eq!(out.stderr, b"\twarn ");
+        assert!(out.timed_out && !out.truncated && out.container_left);
+        assert_eq!(out.redactions, 2);
+        assert_eq!(h.calls_of(Method::ComposeOneshot).len(), 1);
+        // Nothing else was asked of the helper: no container to read.
+        assert_eq!(h.calls_of(Method::DockerContainerDetail).len(), 0);
+
+        let m = matched();
+        let site = ExecSite::Oneshot {
+            project: &m,
+            service: "migrate",
+        };
+        let body = exec_response_body(site, &out, serde_json::json!({}));
+        assert_eq!(body["node"], "charlie");
+        assert_eq!(body["project"], "app");
+        assert_eq!(body["service"], "migrate");
+        assert_eq!(body["container_left"], true);
+        assert!(body.get("container").is_none(), "{body}");
+        assert_eq!(body["stdout"], "done \r\r\n");
+        assert_eq!(body["note"], ONESHOT_LEFT_NOTE);
+        let removed = CommandResult {
+            container_left: false,
+            ..out
+        };
+        let body = exec_response_body(site, &removed, serde_json::json!({}));
+        assert_eq!(body["note"], ONESHOT_KILLED_NOTE);
+        assert_eq!(
+            exec_changelog_subject(site, &["manage", "secret-arg"]),
+            "app/migrate: manage"
+        );
+    }
+
+    #[test]
+    fn oneshot_service_is_the_helpers_newtype_or_refused_whole() {
+        assert_eq!(
+            oneshot_service("db-migrate").unwrap().as_str(),
+            "db-migrate"
+        );
+        for bad in ["", "web*", "we?b", "[w]", "-web", "a b", " web", "a/b"] {
+            assert!(
+                matches!(oneshot_service(bad), Err(HlError::InvalidInput { .. })),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn oneshot_keeps_a_helper_refusal_typed() {
+        let h = FakeHelper::new();
+        h.on::<ComposeOneshot, _>(|_| {
+            Err(HelperError::new(
+                ErrorKind::BindDenied,
+                "the bind policy refuses",
+            ))
+        });
+        let e = compose_oneshot(
+            &h,
+            &inv(),
+            "hlctrl",
+            "charlie",
+            project(),
+            oneshot_service("web").unwrap(),
+            exec_req(&["id"]),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&e, HlError::Helper { error, .. } if error.kind == ErrorKind::BindDenied),
+            "{e:?}"
+        );
+        assert!(!exec_may_have_run(&e));
     }
 
     #[test]

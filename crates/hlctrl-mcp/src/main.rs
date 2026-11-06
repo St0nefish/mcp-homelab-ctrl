@@ -237,8 +237,9 @@ struct HomelabServer {
     /// `HLCTRL_MCP_SELF_PROJECT` / `HLCTRL_MCP_SELF_NODE`. Compose operations
     /// resolving to it are refused (`self_target`): recreating or stopping the
     /// container would kill the process carrying out the operation. So is
-    /// `homelab_docker_exec` into one of its containers: the command would run
-    /// with this server's credentials and secrets.
+    /// `homelab_docker_exec` into one of its containers, and
+    /// `homelab_compose_run` in a service of it: the command would run with
+    /// this server's credentials and secrets.
     ///
     /// `None` when unconfigured, which disables the guard.
     self_identity: Option<SelfIdentity>,
@@ -1687,6 +1688,47 @@ struct DockerExecParams {
     #[serde(default)]
     max_output_bytes: Option<u32>,
     /// Why. Required unless server.yaml turns require_reason off for docker.exec; recorded in the changelog.
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+/// Unknown fields are refused, not ignored: a caller passing `env`,
+/// `volumes`, `ports`, `entrypoint`, `tty` or `privileged` must learn that
+/// the call does not do what it asked.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ComposeRunParams {
+    /// The compose project to run in: a project, service or container name,
+    /// matched exactly (never a substring). A project with no container is
+    /// found too.
+    service: String,
+    /// The compose service of that project the command runs in, a new
+    /// container of it (`docker compose run --rm`). Resolved by the node
+    /// against the project's own compose config, profiled services
+    /// included; a name it does not have is not_found.
+    compose_service: String,
+    /// Needed only when the service exists on more than one node (optional).
+    #[serde(default)]
+    node: Option<String>,
+    /// The command as an argv array: 1 to 64 elements, each 1 to 4096 bytes
+    /// with no NUL; the first is the program. Never a shell string: for a
+    /// pipeline or redirection pass ["sh", "-c", "..."].
+    argv: Vec<String>,
+    /// Run as this user (`-u`; a name or uid[:gid]) (optional).
+    #[serde(default)]
+    user: Option<String>,
+    /// Absolute working directory inside the container (optional).
+    #[serde(default)]
+    workdir: Option<String>,
+    /// Kill the run after this many seconds, 1 to 3600 (default 60); the
+    /// node then removes the container.
+    #[serde(default)]
+    timeout_secs: Option<u32>,
+    /// Kill the run once stdout and stderr together pass this many bytes,
+    /// 1 to 16777216 (default 1048576); the node then removes the container.
+    #[serde(default)]
+    max_output_bytes: Option<u32>,
+    /// Why. Required unless server.yaml turns require_reason off for compose.oneshot; recorded in the changelog.
     #[serde(default)]
     reason: Option<String>,
 }
@@ -4221,10 +4263,77 @@ impl HomelabServer {
                 &self.cfg,
                 &self.state_git(),
                 &self.state_guard,
-                &container.0,
+                node_ops::ExecSite::Container(&container.0),
                 &p.argv,
                 p.reason.as_deref(),
                 self.docker_exec_on(&inv, &container, req),
+            )
+            .await
+        }
+        .await;
+        reply(result)
+    }
+
+    #[tool(
+        name = "homelab_compose_run",
+        description = "Run a one-shot command in a NEW container of one compose service \
+                       (`docker compose run --rm --no-deps -T --pull never`, no TTY, no stdin) \
+                       through the node helper: a migration, an admin CLI, a job that is not \
+                       left running. `service` names the compose project (matched exactly, \
+                       never a substring); `compose_service` the service of it to run, \
+                       resolved against the project's own compose config, profiled services \
+                       included. `argv` is an array, never a shell string. The container is \
+                       the service exactly as its definition renders it: no volume, port, \
+                       env, entrypoint, label or privilege can be added, and the definition \
+                       must pass the same bind and capability checks as `up` (bind_denied \
+                       otherwise; nothing runs). The image is never pulled: pull first with \
+                       homelab_compose `pull`. Dependencies are not started. Takes the \
+                       project lock for the run. Unknown arguments are refused. Requires a \
+                       reason, auto-logged as a changelog entry naming the project, service \
+                       and the program (argv[0]) only. Returns exit_code, stdout, stderr, \
+                       timed_out, truncated, redactions, container_left and duration_ms; a \
+                       non-zero exit is a result, not an error. The run is killed at \
+                       timeout_secs (default 60) or once stdout and stderr together pass \
+                       max_output_bytes (default 1 MiB), and the node then removes the \
+                       container (container_left: it could not). The node replaces known \
+                       secret values in the output (the project's secrets/ files and the \
+                       service's values of the env vars they assign) with <redacted> and \
+                       counts them in `redactions`; a value the command transforms first is \
+                       not recognized, and values under 6 bytes are not replaced. Needs a \
+                       node helper that serves compose.oneshot. NOT undoable."
+    )]
+    async fn homelab_compose_run(
+        &self,
+        Parameters(p): Parameters<ComposeRunParams>,
+    ) -> Json<ToolOutput> {
+        const OP: &str = "compose.oneshot";
+        let result = async {
+            let principal = Self::caller()?;
+            // The caller's values first: a bad argv or service name costs no
+            // round trip.
+            let req = node_ops::exec_request(
+                &p.argv,
+                p.user.as_deref(),
+                p.workdir.as_deref(),
+                p.timeout_secs,
+                p.max_output_bytes,
+            )?;
+            let compose_service = node_ops::oneshot_service(&p.compose_service)?;
+            let (inv, project) = self
+                .oneshot_target(&principal, OP, &p.service, p.node.as_deref())
+                .await?;
+            self.enforce_policy(OP, Some(&project.0.project), p.reason.as_deref())?;
+            node_ops::run_recorded_exec(
+                &self.cfg,
+                &self.state_git(),
+                &self.state_guard,
+                node_ops::ExecSite::Oneshot {
+                    project: &project.0,
+                    service: compose_service.as_str(),
+                },
+                &p.argv,
+                p.reason.as_deref(),
+                self.compose_oneshot_on(&inv, &project, compose_service.clone(), req),
             )
             .await
         }
@@ -6359,13 +6468,14 @@ async fn main() -> anyhow::Result<()> {
         Some(id) => info!(
             project = %id.project,
             node = %id.node,
-            "compose operations and docker exec on this server's own project will be refused"
+            "compose operations, docker exec and compose one-shots on this server's own \
+             project will be refused"
         ),
         None => warn!(
             "HLCTRL_MCP_SELF_PROJECT and HLCTRL_MCP_SELF_NODE are not set — the server \
              will not refuse compose operations on its own project, nor homelab_docker_exec \
-             into its own containers (a command there runs with this server's credentials \
-             and secrets)"
+             into its own containers or homelab_compose_run in its services (a command \
+             there runs with this server's credentials and secrets)"
         ),
     }
 
@@ -6937,6 +7047,7 @@ mod tests {
             "helper_update",
             "helper_status",
             "docker_exec",
+            "compose_oneshot",
             "lock_status",
             "zfs_manager_for",
             "lookup_dataset",
@@ -17979,6 +18090,313 @@ nodes:
             );
         }
 
+        // ---- homelab_compose_run ---------------------------------------------
+
+        fn oneshot(
+            service: &str,
+            compose_service: &str,
+            argv: &[&str],
+        ) -> Parameters<ComposeRunParams> {
+            Parameters(ComposeRunParams {
+                service: service.into(),
+                compose_service: compose_service.into(),
+                node: None,
+                argv: argv.iter().map(|a| a.to_string()).collect(),
+                user: None,
+                workdir: None,
+                timeout_secs: None,
+                max_output_bytes: None,
+                reason: Some("migrating".into()),
+            })
+        }
+
+        fn oneshot_result(
+            exit_code: i32,
+            timed_out: bool,
+            container_left: bool,
+        ) -> hlctrl_priv::proto::docker_ops::OneshotResult {
+            hlctrl_priv::proto::docker_ops::OneshotResult {
+                exit_code,
+                timed_out,
+                truncated: false,
+                redactions: 0,
+                container_left,
+            }
+        }
+
+        /// `h` answers `compose.oneshot` with `result` after writing `out`
+        /// to stdout and `err` to stderr.
+        fn on_oneshot(
+            h: &FakeHelper,
+            out: &'static [u8],
+            err: &'static [u8],
+            result: hlctrl_priv::proto::docker_ops::OneshotResult,
+        ) {
+            use hlctrl_priv::proto::docker_ops::ComposeOneshot;
+            use hlctrl_priv::proto::stream::{STREAM_ERR, STREAM_OUT};
+            h.on_ctx::<ComposeOneshot, _>(move |ctx, _| {
+                ctx.write_output(STREAM_OUT, out)?;
+                ctx.write_output(STREAM_ERR, err)?;
+                Ok(result)
+            });
+        }
+
+        /// What every `compose.oneshot` was sent: `[project, service, argv]`.
+        fn oneshots(h: &FakeHelper) -> Vec<Value> {
+            h.calls_of(Method::ComposeOneshot)
+                .iter()
+                .map(|c| json!([c.params["project"], c.params["service"], c.params["argv"]]))
+                .collect()
+        }
+
+        /// The resolved project and the named compose service get the argv
+        /// as given; the output comes back byte for byte, a non-zero exit is
+        /// a result, and the audit row records the project, the compose
+        /// service, the argv and the outcome. No container is read first.
+        #[tokio::test]
+        async fn compose_run_sends_the_argv_to_the_resolved_project() {
+            let (_d, server, h) = authelia();
+            on_oneshot(
+                &h,
+                b"migrated \r\n",
+                b"\twarn ",
+                oneshot_result(3, false, false),
+            );
+            let me = principal::Principal::Operator {
+                credential: principal::OperatorCredential::Unauthenticated,
+                sub: None,
+                client_id: None,
+                scopes: Vec::new(),
+            };
+            // `authelia-whoami` is a container of project `authelia`: the
+            // project is what it resolves to.
+            let (Json(out), notes) = audit::collect(principal::scope(
+                me.clone(),
+                server.homelab_compose_run(oneshot(
+                    "authelia-whoami",
+                    "migrate",
+                    &["manage", "--", "-x"],
+                )),
+            ))
+            .await;
+            let out = out.0;
+            assert!(out.get("error").is_none(), "{out}");
+            assert_eq!(out["node"], "alpha");
+            assert_eq!(out["project"], "authelia");
+            assert_eq!(out["service"], "migrate");
+            assert!(out.get("container").is_none(), "{out}");
+            assert_eq!(out["exit_code"], 3);
+            assert_eq!(out["stdout"], "migrated \r\n");
+            assert_eq!(out["stderr"], "\twarn ");
+            assert_eq!(out["container_left"], false);
+            assert!(out.get("note").is_none(), "{out}");
+            assert!(out["changelog"].is_object(), "{out}");
+            assert_eq!(
+                oneshots(&h),
+                [json!(["authelia", "migrate", ["manage", "--", "-x"]])]
+            );
+            assert!(h.calls_of(Method::DockerContainerDetail).is_empty());
+
+            let row = audit::AuditRecord::for_call(&me, "homelab_compose_run", &notes);
+            assert_eq!(row.decision, audit::AuditDecision::Allow);
+            assert_eq!(row.op.as_deref(), Some("compose.oneshot"));
+            let t = row.target.expect("target");
+            assert_eq!(t["type"], "project", "{t}");
+            assert_eq!(t["project"], "authelia", "{t}");
+            assert_eq!(t["compose_service"], "migrate", "{t}");
+            assert_eq!(t["argv"], json!(["manage", "--", "-x"]), "{t}");
+            assert_eq!(t["exit_code"], 3, "{t}");
+            assert_eq!(t["container_left"], false, "{t}");
+        }
+
+        /// A killed run is a result, with a note on what is left behind.
+        #[tokio::test]
+        async fn compose_run_reports_a_kill_and_a_container_left() {
+            for left in [false, true] {
+                let (_d, server, h) = authelia();
+                on_oneshot(&h, b"partial", b"", oneshot_result(143, true, left));
+                let Json(out) = server
+                    .homelab_compose_run(oneshot("authelia", "authelia", &["sleep", "100"]))
+                    .await;
+                let out = out.0;
+                assert_eq!(out["timed_out"], true, "{out}");
+                assert_eq!(out["container_left"], left, "{out}");
+                let note = if left {
+                    hlctrl_core::node_ops::ONESHOT_LEFT_NOTE
+                } else {
+                    hlctrl_core::node_ops::ONESHOT_KILLED_NOTE
+                };
+                assert_eq!(out["note"], note, "{out}");
+            }
+        }
+
+        /// Bad argv, compose service, user, workdir or bounds are
+        /// `invalid_input` before any node is asked; an unknown project is
+        /// `not_found`, matched exactly; a missing reason is
+        /// `reason_required`. None reaches `compose.oneshot`.
+        #[tokio::test]
+        async fn compose_run_refusals_never_reach_the_helper() {
+            let (_d, server, h) = authelia();
+            on_oneshot(&h, b"", b"", oneshot_result(0, false, false));
+            let asked = h.calls().len();
+            let bad: [fn(&mut ComposeRunParams); 9] = [
+                |p| p.argv.clear(),
+                |p| p.argv = vec!["a\0b".into()],
+                |p| p.compose_service = "web*".into(),
+                |p| p.compose_service = "-web".into(),
+                |p| p.compose_service = String::new(),
+                |p| p.user = Some("-u".into()),
+                |p| p.workdir = Some("relative".into()),
+                |p| p.timeout_secs = Some(3601),
+                |p| p.max_output_bytes = Some(16 * 1024 * 1024 + 1),
+            ];
+            for (i, f) in bad.iter().enumerate() {
+                let Parameters(mut p) = oneshot("authelia", "authelia", &["id"]);
+                f(&mut p);
+                let Json(out) = server.homelab_compose_run(Parameters(p)).await;
+                assert_eq!(out.0["error"], "invalid_input", "case {i}: {}", out.0);
+            }
+            assert_eq!(h.calls().len(), asked, "{:?}", h.methods());
+
+            for service in ["nothing-here", "authelia-whoa", "uthelia"] {
+                let Json(out) = server
+                    .homelab_compose_run(oneshot(service, "authelia", &["id"]))
+                    .await;
+                assert_eq!(out.0["error"], "not_found", "{service}: {}", out.0);
+            }
+            for reason in [None, Some("  ".to_string())] {
+                let Parameters(mut p) = oneshot("authelia", "authelia", &["id"]);
+                p.reason = reason;
+                let Json(out) = server.homelab_compose_run(Parameters(p)).await;
+                assert_eq!(out.0["error"], "reason_required", "{}", out.0);
+            }
+            assert!(oneshots(&h).is_empty(), "{:?}", h.methods());
+        }
+
+        /// An argument the tool does not take is refused when the call is
+        /// decoded, never silently ignored.
+        #[test]
+        fn compose_run_params_refuse_unknown_fields() {
+            let base = json!({"service": "authelia", "compose_service": "authelia",
+                              "argv": ["id"], "reason": "r"});
+            assert!(serde_json::from_value::<ComposeRunParams>(base.clone()).is_ok());
+            for (k, v) in [
+                ("env", json!({"A": "b"})),
+                ("volumes", json!(["/:/host"])),
+                ("ports", json!(["80:80"])),
+                ("entrypoint", json!("sh")),
+                ("stdin", json!("data")),
+                ("tty", json!(true)),
+                ("privileged", json!(true)),
+                ("build", json!(true)),
+            ] {
+                let mut p = base.clone();
+                p[k] = v;
+                let e = serde_json::from_value::<ComposeRunParams>(p).unwrap_err();
+                assert!(e.to_string().contains("unknown field"), "{k}: {e}");
+            }
+            let mut p = base;
+            p.as_object_mut().unwrap().remove("compose_service");
+            assert!(serde_json::from_value::<ComposeRunParams>(p).is_err());
+        }
+
+        /// The helper's refusal of the service definition keeps its code and
+        /// is no changelog entry: nothing ran.
+        #[tokio::test]
+        async fn compose_run_keeps_a_bind_denial_typed() {
+            use hlctrl_priv::proto::docker_ops::ComposeOneshot;
+            let (_d, server, h) = authelia();
+            h.on::<ComposeOneshot, _>(|_| {
+                Err(hlctrl_priv::proto::HelperError::new(
+                    hlctrl_priv::proto::ErrorKind::BindDenied,
+                    "the bind policy refuses",
+                ))
+            });
+            let Json(out) = server
+                .homelab_compose_run(oneshot("authelia", "authelia", &["id"]))
+                .await;
+            assert_eq!(out.0["error"], "helper", "{}", out.0);
+            assert_eq!(out.0["kind"], "bind_denied", "{}", out.0);
+            let e = hlctrl_core::priv_client::map_helper_error(
+                "alpha",
+                hlctrl_priv::proto::HelperError::new(
+                    hlctrl_priv::proto::ErrorKind::BindDenied,
+                    "x",
+                ),
+            );
+            assert!(!exec_may_have_run(&e), "{e:?}");
+        }
+
+        /// A service of this server's own project is refused (`self_target`)
+        /// before the helper is asked.
+        #[tokio::test]
+        async fn compose_run_refuses_this_servers_own_project() {
+            let (_d, mut server, h) = authelia();
+            on_oneshot(&h, b"", b"", oneshot_result(0, false, false));
+            server.self_identity = Some(SelfIdentity {
+                project: "authelia".into(),
+                node: "alpha".into(),
+            });
+            let Json(out) = server
+                .homelab_compose_run(oneshot("authelia-whoami", "whoami", &["id"]))
+                .await;
+            assert_eq!(out.0["error"], "self_target", "{}", out.0);
+            assert!(oneshots(&h).is_empty(), "{:?}", h.methods());
+        }
+
+        /// A project rule covers its project; a root rule every project of
+        /// its root, one with no container included. A container rule never
+        /// does, even on the service's own container, and neither does a
+        /// rule for another op.
+        #[tokio::test]
+        async fn compose_run_grants_cover_projects_and_roots_only() {
+            let (_d, server, h) = authelia_in_roots();
+            on_oneshot(&h, b"ok", b"", oneshot_result(0, false, false));
+            let call = |service: &'static str, who: Principal| {
+                let server = server.clone();
+                async move {
+                    let Json(out) = principal::scope(
+                        who,
+                        server.homelab_compose_run(oneshot(service, "migrate", &["id"])),
+                    )
+                    .await;
+                    out.0
+                }
+            };
+            let project = grant(project_rule(&["compose.oneshot"], "authelia"));
+            let out = call("authelia", project.clone()).await;
+            assert_eq!(out["project"], "authelia", "{out}");
+            let out = call("auth", project).await;
+            assert_eq!(out["error"], "forbidden_by_grant", "{out}");
+            assert_eq!(out["op"], "compose.oneshot");
+
+            let root = grant(json!({"allow": [{"ops": ["compose.oneshot"],
+                "target": {"type": "root", "node": "alpha", "root": "docker"}}]}));
+            let out = call("authelia", root.clone()).await;
+            assert_eq!(out["project"], "authelia", "{out}");
+            let out = call("later", root.clone()).await;
+            assert_eq!(out["project"], "later", "{out}");
+            let out = call("auth", root).await;
+            assert_eq!(out["error"], "forbidden_by_grant", "{out}");
+
+            for other in [
+                grant(json!({"allow": [{"ops": ["docker.exec"],
+                    "target": {"type": "container", "node": "alpha", "container": "authelia"}}]})),
+                grant(project_rule(&["docker.exec", "compose.up"], "authelia")),
+            ] {
+                let out = call("authelia", other).await;
+                assert_eq!(out["error"], "forbidden_by_grant", "{out}");
+            }
+            assert_eq!(
+                oneshots(&h),
+                [
+                    json!(["authelia", "migrate", ["id"]]),
+                    json!(["authelia", "migrate", ["id"]]),
+                    json!(["later", "migrate", ["id"]]),
+                ]
+            );
+        }
+
         // ---- through the MCP service ----------------------------------------
 
         /// POST one JSON-RPC request to `path` with a bearer `token`.
@@ -19191,6 +19609,9 @@ nodes:
                 "homelab_helper_update" => json!({"node": "nodeA", "reason": "r"}),
                 "homelab_helper_status" => json!({"node": "nodeA"}),
                 "homelab_docker_exec" => with(json!({"argv": ["id"]})),
+                "homelab_compose_run" => {
+                    with(json!({"compose_service": "jellyfin", "argv": ["id"]}))
+                }
                 "homelab_changelog_list" => json!({}),
                 "homelab_changelog_add" => json!({"summary": "s"}),
                 "homelab_infra_issue_file" => json!({"title": "t", "body": "b"}),
@@ -19246,6 +19667,7 @@ nodes:
                 "homelab_helper_update" => server.homelab_helper_update(p(args)).await,
                 "homelab_helper_status" => server.homelab_helper_status(p(args)).await,
                 "homelab_docker_exec" => server.homelab_docker_exec(p(args)).await,
+                "homelab_compose_run" => server.homelab_compose_run(p(args)).await,
                 "homelab_lock_status" => server.homelab_lock_status(p(args)).await,
                 "homelab_changelog_list" => server.homelab_changelog_list(p(args)).await,
                 "homelab_changelog_add" => server.homelab_changelog_add(p(args)).await,

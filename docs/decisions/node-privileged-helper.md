@@ -1475,7 +1475,7 @@ and `ProjectName` stays the type of compose project resolution (§10.1) only.
 |---|---|
 | Path mutation inside a project directory (`<root with projects=true>/<project>/…`) | EX `project(<project>)` |
 | Path mutation outside any project directory | None (the CAS still applies) |
-| `compose.run` (every verb), `compose.build` | EX `project(p)` |
+| `compose.run` (every verb), `compose.build`, `compose.oneshot` | EX `project(p)` |
 | `compose.config` | SH `project(p)` |
 | Dataset op that is EX on target `D` (set, inherit, share, destroy_snapshot, release_hold) | EX `D`, SH every proper ancestor of `D` |
 | `zfs.create` of `D` | EX `project(p)` when its mountpoint (given or inherited) lies in project directory `p`; EX `D`; SH every proper ancestor of `D` |
@@ -2119,6 +2119,41 @@ $DOCKER exec [-i] [-u <user>] [-w <workdir>] -- <full id> <argv…>
 - The exec is refused (`denied`, rule `exec_into_privileged`) when the target is privileged
   (§10.6) and `exec_into_privileged = false`.
 
+### 10.5.1 `compose.oneshot`
+
+Argv, cwd `<fd:dir>` (§6.5), after the pre-check, the service resolution of §10.1, the
+render and the bind and capability checks of `compose.run up` (§10.2, §10.10), all under
+EX `project(p)` held for the run:
+
+```text
+$DOCKER compose -p <p> --project-directory . -f <file>… [--profile <profile>…] run --rm
+  --no-deps -T --pull never --name <p>-<service>-oneshot-<16 hex> [-u <user>] [-w <workdir>]
+  -- <service> <argv…>
+```
+
+- `service`: a `ServiceName`, a lookup key into the project's services with every profile
+  enabled (`not_found` otherwise); the run enables the profiles §10.1 "Services" names.
+- `argv`, `user`, `workdir`, `timeout_secs?`, `max_output_bytes?`: as `docker.exec` (§10.5),
+  same newtypes and bounds. No stdin: stream 0 is `/dev/null`.
+- Every flag is a static fragment; no request field reaches a volume, port, env, env file,
+  entrypoint, label, build, detach, TTY or privilege flag. The `--name` is the helper's own
+  (`docker::args::OneshotName`, 8 bytes from `getrandom`), never a request's.
+- With `exec_into_privileged = false`, the rendered service is judged by the §10.6 rules
+  (`ops::compose::refuse_privileged_service`): `privileged`, `pid` or `network_mode: host`,
+  a listed `cap_add` entry, `devices` or `device_cgroup_rules`, a mount (bind, or named
+  volume binding a device) that reaches the socket, a writable mount of a listed host
+  directory. A refusal is `denied`, rule `exec_into_privileged` (reason `unjudgeable_mount`
+  for a mount the socket walk cannot judge); nothing runs.
+- **Output scrub.** As §10.5 (a), over the project's `secrets/`, and the rendered service's
+  `environment` values of every name a dotenv file there assigns (the values the container
+  gets); there is no `scrub_env`. A `secrets` directory or entry that cannot be read refuses
+  the run before the child starts.
+- At the timeout or output cap the helper kills the `docker compose run` client, then runs
+  `$DOCKER rm -f -- <name>`; the final response is `{exit_code, timed_out?, truncated?,
+  redactions?, container_left?}`, `container_left` true when that removal failed (a
+  `not_found` from docker counts as removed). A run that ended on its own is removed by
+  compose (`--rm`).
+
 ### 10.6 What "privileged" means
 
 For the exec toggle, a container is privileged when **any** of these holds in
@@ -2756,6 +2791,7 @@ container that exits between the two is left out; docker being absent is
 | `compose.config` | `project`; `candidate?: {file: rel, content: {stream, length ≤ 1 MiB, sha256}}` | `{ok, error?, services: [ServiceName], host_paths: [{service?, kind, path, read_only, allowed, rule}]}`; `rule` is the rule that allowed or refused the path (§10.3). When the pre-check refuses, compose is not run: `ok` is false and `host_paths` holds the pre-check's verdicts | SH P | in (0) | `validate_compose` and `validate_compose_in` (`crates/hlctrl-core/src/files/validate.rs`), via `write_validated` (`crates/hlctrl-mcp/src/main.rs`) | `$DOCKER compose -p <p> --project-directory . -f <file>… config --format json`, cwd `<fd:dir>` (§6.5). With a candidate (`candidate.file` must be one of the project's files, else `schema`), the project files are copied into a fresh directory `/run/hlctrl-priv/compose-<16 hex>` (mode 0700; the parent must be owned by the helper's uid with no group or other bits), named `<index>-<file name>`, with `candidate.file`'s content replaced; each `-f` is then `<fd:copy dir>/<index>-<file name>`, and the cwd (so `--project-directory`) is still the real directory. The copy directory is removed when the op ends. An `include` or `extends.file` path relative to a compose file resolves against the copy directory and fails validation | Reports and never refuses. **The rendered config is never returned**, because interpolation can expand secrets: only services, host paths and the error text (bounded) leave the helper |
 | `compose.run` | `project`; `verb: up\|rebuild\|start\|stop\|restart\|down\|rm\|rmi\|pull\|{kill: Signal}`, `Signal` one of `KILL`, `TERM`, `HUP`, `INT`, `USR1`, `USR2`, `STOP`, `CONT`; `services?: [ServiceName]` (1..=64; refused for `down` and `rmi`, required for `kill`) | streams 1/2; final `{exit_code}` | EX P (session or own) | out (1, 2) | `run_compose_streaming` (`crates/hlctrl-compose/src/dispatch.rs`), via `Scheduler::run` (`crates/hlctrl-compose/src/scheduler.rs`), `homelab_compose`, `homelab_compose_remove` and `run_compose` (`crates/hlctrl-mcp/src/main.rs`) and `run_compose_cmd` (`crates/hlctrl-cli/src/main.rs`) | `$DOCKER compose --progress json -p <p> --project-directory . -f <file>… [--profile <profile>…] <verb words> [--no-deps] [-- <svc>…]`, cwd `<fd:dir>` (§6.5). Verb words as `ComposeVerb::words` (`crates/hlctrl-priv/src/proto/docker_ops.rs`): `up -d`, `up -d --build`, `start`, `stop`, `restart`, `down`, `rm -f`, `down --rmi all`, `pull`, `kill -s SIG<signal>` (one static fragment per signal; no `--remove-orphans`, nothing removed). `--profile` only with `services`, for the profiles they are gated by (§10.1 "Services"); `--no-deps` only for `restart` with `services` | The pre-check (§10.2 step 1) runs for every verb, and the full bind check and the capability check (§10.10) for `up` and `rebuild`; a refusal is `bind_denied`, a config compose refuses is `validation_failed`. Services are resolved per §10.1. The final `{exit_code}` is compose's (or 128 + signal); a non-zero exit is not an error. The self-target refusal stays on the controller (`run_compose`, `crates/hlctrl-mcp/src/main.rs`) |
 | `compose.build` | `project`; `services?: [ServiceName]` (1..=64); `no_cache?: bool`; `pull?: bool` | streams 1/2; final `{exit_code}` | EX P (session or own) | out (1, 2) | `run_compose_streaming` (`crates/hlctrl-compose/src/dispatch.rs`), before `compose.run`, for a `rebuild` with `no_cache` or `pull`; both calls are made in one `lock.session` holding EX on the project (waiting 30 s, `locked` when busy), keyed on the top-level directory `compose.locate` names, so the ops reuse the held key | `$DOCKER compose --progress json -p <p> --project-directory . -f <file>… [--profile <profile>…] build [--no-cache] [--pull] [--with-dependencies -- <svc>…]`, cwd `<fd:dir>` (§6.5); `--with-dependencies` and the services only when services are named (Docker Compose 2.24.0 or newer) | The same pre-check, service resolution, bind check and capability check as `compose.run` `up`/`rebuild`; a refusal is `bind_denied`, a config compose refuses is `validation_failed`. The final `{exit_code}` is compose's; a non-zero exit is not an error. Killed after 2 hours or 64 MiB of output (`limit_exceeded`) |
+| `compose.oneshot` | `project`; `service: ServiceName`; `argv` (1..=64 `ExecArg`); `user?`; `workdir?`; `timeout_secs?`; `max_output_bytes?` | streams 1/2; final `{exit_code, timed_out?, truncated?, redactions?, container_left?}` | EX P (own) | out (1, 2) | `compose_oneshot` (`crates/hlctrl-core/src/node_ops.rs`), via `homelab_compose_run` (`crates/hlctrl-mcp/src/main.rs`) and `hlctrl compose-run` (`crates/hlctrl-cli/src/node_cmds.rs`) | §10.5.1 | The pre-check, service resolution, bind check and capability check of `compose.run` `up`, then the privileged judgement of the rendered service under `exec_into_privileged = false`; a refusal is `bind_denied`, `validation_failed` or `denied`, and nothing runs. Bounded and scrubbed as `docker.exec`; a killed run's container removed by name. The self-target refusal stays on the controller |
 | `compose.ps` | `project` | `[{name, service, state, image}]` | - | - | `check_project_with` (`crates/hlctrl-compose/src/checker.rs`), via `homelab_check` and `hlctrl compose check` (`check_report`, `crates/hlctrl-cli/src/main.rs`) | `$DOCKER compose -p <p> --project-directory . -f <file>… ps -a --format json`, cwd `<fd:dir>` (§6.5) | Read. The pre-check (§10.2 step 1) runs first. Both output shapes are read: one JSON array (older compose) or one object per line |
 
 **Compose's stderr is redacted** (`compose::redact`). compose reads every `env_file` itself,

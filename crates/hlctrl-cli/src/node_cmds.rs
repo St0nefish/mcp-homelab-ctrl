@@ -54,7 +54,7 @@ use serde_json::{Value, json};
 use hlctrl_core::HlError;
 use hlctrl_core::changelog::{ChangeRecord, EntryMode};
 use hlctrl_core::config::Config;
-use hlctrl_core::discovery::{exec_container, resolve_target, which};
+use hlctrl_core::discovery::{NameMatch, exec_container, resolve_target, which, which_with};
 use hlctrl_core::error::envelope;
 use hlctrl_core::files::apply::{HolderTool, write_holder};
 use hlctrl_core::files::attrs::AttrRequest;
@@ -211,6 +211,41 @@ pub struct SecretGenerateArgs {
     /// Skip the typed-name confirmation.
     #[arg(long, short = 'y')]
     yes: bool,
+}
+
+/// `compose-run`'s arguments, as [`SecretGenerateArgs`].
+#[derive(Debug, clap::Args)]
+pub struct ComposeRunArgs {
+    /// The compose project: a project, service or container name, matched
+    /// exactly.
+    service: String,
+    /// The compose service of that project to run the command in.
+    compose_service: String,
+    /// Limit to a single node.
+    #[arg(long)]
+    node: Option<String>,
+    /// User to run as inside the container.
+    #[arg(long)]
+    user: Option<String>,
+    /// Absolute working directory inside the container.
+    #[arg(long)]
+    workdir: Option<String>,
+    /// Kill the run after this many seconds, 1 to 3600 (default 60).
+    #[arg(long)]
+    timeout_secs: Option<u32>,
+    /// Kill the run once stdout and stderr together pass this many bytes,
+    /// 1 to 16777216 (default 1048576).
+    #[arg(long)]
+    max_output_bytes: Option<u32>,
+    /// Why; required, recorded in the changelog.
+    #[arg(long)]
+    reason: String,
+    /// Skip the typed-service confirmation.
+    #[arg(long, short = 'y')]
+    yes: bool,
+    /// The command and its arguments, after `--`.
+    #[arg(last = true, required = true, value_name = "ARGV")]
+    argv: Vec<String>,
 }
 
 /// `secret-copy`'s arguments, as [`SecretGenerateArgs`].
@@ -1050,6 +1085,29 @@ pub enum NodeCmd {
         #[arg(last = true, required = true, value_name = "ARGV")]
         argv: Vec<String>,
     },
+
+    /// Run a one-shot command in a new container of one compose service
+    /// (`homelab_compose_run`: `docker compose run --rm --no-deps -T --pull
+    /// never`, no TTY, no stdin). NOT undoable; known secret values in the
+    /// output are replaced (the count is `redactions`).
+    ///
+    /// `service` names the compose project, matched exactly (a project,
+    /// service or container name, never a substring; a project with no
+    /// container is found too); `compose_service` the service of it the
+    /// command runs in, resolved by the node against the project's own
+    /// compose config. The command is the argv after `--`, never a shell
+    /// string. The container is the service as its definition renders it,
+    /// which must pass the bind and capability checks `up` makes; the image
+    /// is never pulled, and dependencies are not started. A non-zero exit is
+    /// a result (`exit_code`), not an error; the run is killed at
+    /// `--timeout-secs` (default 60) or once stdout and stderr together pass
+    /// `--max-output-bytes` (default 1 MiB), and the node then removes the
+    /// container (`container_left`: it could not). `--reason` is required
+    /// and is recorded in the changelog. The compose service's name (shown
+    /// on stderr with its project and node) must be retyped to confirm,
+    /// unless `--yes`.
+    #[command(name = "compose-run")]
+    ComposeRun(ComposeRunArgs),
 
     /// File an infrastructure issue in the configured Gitea repository.
     ///
@@ -2458,7 +2516,7 @@ pub async fn execute(
                 env.cfg,
                 &GitRepo::new(&env.cfg.state_root),
                 &tokio::sync::RwLock::new(()),
-                &m,
+                node_ops::ExecSite::Container(&m),
                 &argv,
                 Some(&reason),
                 node_ops::docker_exec(
@@ -2467,6 +2525,80 @@ pub async fn execute(
                     &env.cfg.deploy_user,
                     &m.node,
                     container,
+                    req,
+                ),
+            )
+            .await
+            .map_err(Into::into)
+        }
+
+        NodeCmd::ComposeRun(ComposeRunArgs {
+            service,
+            compose_service,
+            node,
+            user,
+            workdir,
+            timeout_secs,
+            max_output_bytes,
+            reason,
+            yes,
+            argv,
+        }) => {
+            // The caller's values first, as the MCP tool does: a bad argv or
+            // service name costs no session.
+            let req = node_ops::exec_request(
+                &argv,
+                user.as_deref(),
+                workdir.as_deref(),
+                timeout_secs,
+                max_output_bytes,
+            )?;
+            let compose_service = node_ops::oneshot_service(&compose_service)?;
+            if reason.trim().is_empty() {
+                return Err(HlError::ReasonRequired.into());
+            }
+            // Exactly by name, to one project (as the MCP tool).
+            let m = resolve_target(
+                which_with(
+                    env.runner.as_ref(),
+                    env.inv,
+                    env.cfg,
+                    &service,
+                    node.as_deref(),
+                    NameMatch::Exact,
+                )
+                .await?
+                .matches,
+                node.as_deref(),
+            )?;
+            let project = node_ops::oneshot_project(&m)?;
+            if !yes {
+                eprintln!(
+                    "compose-run on node {} in project {}, service {}: {}",
+                    m.node,
+                    m.project,
+                    compose_service.as_str(),
+                    argv.first().map_or("", String::as_str),
+                );
+            }
+            confirmed(yes, compose_service.as_str(), confirm)?;
+            node_ops::run_recorded_exec(
+                env.cfg,
+                &GitRepo::new(&env.cfg.state_root),
+                &tokio::sync::RwLock::new(()),
+                node_ops::ExecSite::Oneshot {
+                    project: &m,
+                    service: compose_service.as_str(),
+                },
+                &argv,
+                Some(&reason),
+                node_ops::compose_oneshot(
+                    env.runner.as_ref(),
+                    env.inv,
+                    &env.cfg.deploy_user,
+                    &m.node,
+                    project,
+                    compose_service.clone(),
                     req,
                 ),
             )
@@ -3176,6 +3308,27 @@ mod tests {
                 "-la",
             ],
             &[
+                "compose-run",
+                "myapp",
+                "migrate",
+                "--node",
+                "charlie",
+                "--user",
+                "app",
+                "--workdir",
+                "/app",
+                "--timeout-secs",
+                "5",
+                "--max-output-bytes",
+                "4096",
+                "--reason",
+                "why",
+                "-y",
+                "--",
+                "manage",
+                "migrate",
+            ],
+            &[
                 "docker-image-prune",
                 "charlie",
                 "--unused-older-than-hours",
@@ -3193,11 +3346,15 @@ mod tests {
             let _ = parse(args);
         }
         assert!(Harness::try_parse_from(["hlctrl", "file-remove", "myapp"]).is_err());
-        // `docker-exec` needs a reason and an argv after `--`.
+        // `docker-exec` and `compose-run` need a reason and an argv after `--`,
+        // and `compose-run` a compose service.
         for bad in [
             &["docker-exec", "myapp", "--", "ls"][..],
             &["docker-exec", "myapp", "--reason", "why"],
             &["docker-exec", "myapp", "--reason", "why", "--"],
+            &["compose-run", "myapp", "migrate", "--", "ls"],
+            &["compose-run", "myapp", "migrate", "--reason", "why"],
+            &["compose-run", "myapp", "--reason", "why", "--", "ls"],
         ] {
             let mut args = vec!["hlctrl"];
             args.extend_from_slice(bad);
@@ -5742,6 +5899,287 @@ mod tests {
             &h,
             &inv,
             &["docker-exec", "myapp", "--reason", "r", "-y", "--", "ls"],
+            &never_asked,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(hl(&e), HlError::NotFound { .. }), "{e:?}");
+    }
+
+    // ---- compose-run, against a canned helper --------------------------------------
+
+    fn oneshot_helper() -> (FakeHelper, Inventory) {
+        use hlctrl_core::priv_client::proto::docker_ops::{ComposeOneshot, OneshotResult};
+        use hlctrl_core::priv_client::proto::stream::{STREAM_ERR, STREAM_OUT};
+        let (h, inv) = file_helper();
+        h.on_ctx::<ComposeOneshot, _>(|ctx, _| {
+            ctx.write_output(STREAM_OUT, b"out \r\n\n")?;
+            ctx.write_output(STREAM_ERR, b"err ")?;
+            Ok(OneshotResult {
+                exit_code: 2,
+                timed_out: false,
+                truncated: false,
+                redactions: 0,
+                container_left: false,
+            })
+        });
+        (h, inv)
+    }
+
+    #[tokio::test]
+    async fn compose_run_sends_our_project_and_the_argv_verbatim() {
+        use hlctrl_core::priv_client::proto::docker_ops::{ComposeOneshot, OneshotResult};
+        let (h, inv) = oneshot_helper();
+        h.on::<ComposeOneshot, _>(|p| {
+            assert_eq!(p.project.as_str(), "myapp");
+            assert_eq!(p.service.as_str(), "migrate");
+            let argv: Vec<&str> = p.argv.iter().map(|a| a.as_str()).collect();
+            assert_eq!(argv, ["sh", "-c", "--now", " -la "]);
+            assert_eq!(p.user.as_ref().map(|u| u.as_str()), Some("app"));
+            assert_eq!(p.workdir.as_ref().map(|w| w.as_str()), Some("/app"));
+            assert_eq!(p.timeout_secs.map(|t| t.get()), Some(5));
+            assert_eq!(p.max_output_bytes.map(|m| m.get()), Some(4096));
+            Ok(OneshotResult {
+                exit_code: 0,
+                timed_out: true,
+                truncated: false,
+                redactions: 0,
+                container_left: true,
+            })
+        });
+        let out = run_file_cmd(
+            &h,
+            &inv,
+            &[
+                "compose-run",
+                "myapp",
+                "migrate",
+                "--user",
+                "app",
+                "--workdir",
+                "/app",
+                "--timeout-secs",
+                "5",
+                "--max-output-bytes",
+                "4096",
+                "--reason",
+                "migrate",
+                "--yes",
+                "--",
+                "sh",
+                "-c",
+                "--now",
+                " -la ",
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["node"], "charlie");
+        assert_eq!(out["project"], "myapp");
+        assert_eq!(out["service"], "migrate");
+        assert_eq!(out["timed_out"], true);
+        assert_eq!(out["container_left"], true);
+        assert_eq!(out["note"], node_ops::ONESHOT_LEFT_NOTE);
+        assert_eq!(out["changelog"]["logged"], false);
+        assert_eq!(h.calls_of(Method::ComposeOneshot).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn compose_run_prints_the_bytes_the_command_wrote_and_its_exit_code() {
+        let (h, inv) = oneshot_helper();
+        let out = run_file_cmd(
+            &h,
+            &inv,
+            &[
+                "compose-run",
+                "myapp",
+                "myapp",
+                "--reason",
+                "r",
+                "-y",
+                "--",
+                "false",
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["exit_code"], 2, "a non-zero exit is a result");
+        assert_eq!(out["stdout"], "out \r\n\n", "nothing trimmed");
+        assert_eq!(out["stderr"], "err ");
+        assert!(out.get("note").is_none(), "{out}");
+    }
+
+    #[tokio::test]
+    async fn compose_run_refuses_a_blank_reason_and_bad_input_before_any_session() {
+        let (h, inv) = oneshot_helper();
+        for args in [
+            &[
+                "compose-run",
+                "myapp",
+                "myapp",
+                "--reason",
+                " ",
+                "-y",
+                "--",
+                "ls",
+            ][..],
+            &[
+                "compose-run",
+                "myapp",
+                "myapp",
+                "--reason",
+                "r",
+                "-y",
+                "--",
+                "",
+            ],
+            &[
+                "compose-run",
+                "myapp",
+                "web*",
+                "--reason",
+                "r",
+                "-y",
+                "--",
+                "ls",
+            ],
+            &[
+                "compose-run",
+                "myapp",
+                "a/b",
+                "--reason",
+                "r",
+                "-y",
+                "--",
+                "ls",
+            ],
+            &[
+                "compose-run",
+                "myapp",
+                "myapp",
+                "--reason",
+                "r",
+                "--timeout-secs",
+                "0",
+                "-y",
+                "--",
+                "ls",
+            ],
+        ] {
+            let e = run_file_cmd(&h, &inv, args, &never_asked)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    hl(&e),
+                    HlError::ReasonRequired | HlError::InvalidInput { .. }
+                ),
+                "{args:?}: {e:?}"
+            );
+        }
+        assert!(h.calls().is_empty(), "{:?}", h.methods());
+        assert!(h.sessions().is_empty());
+    }
+
+    #[tokio::test]
+    async fn compose_run_confirms_the_compose_service_and_never_resolves_a_substring() {
+        use hlctrl_core::priv_client::proto::docker_ops::{ComposeLocate, PsFilter};
+        let (h, inv) = oneshot_helper();
+        let asked = std::sync::Mutex::new(Vec::new());
+        let ask = |t: &str| -> Result<()> {
+            asked.lock().unwrap().push(t.to_string());
+            bail!("declined")
+        };
+        let e = run_file_cmd(
+            &h,
+            &inv,
+            &[
+                "compose-run",
+                "myapp",
+                "migrate",
+                "--reason",
+                "r",
+                "--",
+                "ls",
+            ],
+            &ask,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e.to_string(), "declined");
+        assert_eq!(*asked.lock().unwrap(), ["migrate"]);
+        assert!(h.calls_of(Method::ComposeOneshot).is_empty());
+
+        h.on::<DockerPs, _>(|p| {
+            Ok(match p.filter {
+                PsFilter::All => vec![myapp_row("myapp", "running")],
+                _ => vec![],
+            })
+        });
+        h.on::<ComposeLocate, _>(|_| Err(HelperError::new(ErrorKind::NotFound, "no project")));
+        let e = run_file_cmd(
+            &h,
+            &inv,
+            &[
+                "compose-run",
+                "myap",
+                "myapp",
+                "--reason",
+                "r",
+                "-y",
+                "--",
+                "ls",
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(hl(&e), HlError::NotFound { .. }), "{e:?}");
+        assert!(h.calls_of(Method::ComposeOneshot).is_empty());
+    }
+
+    #[tokio::test]
+    async fn compose_run_keeps_a_helper_refusal_typed() {
+        use hlctrl_core::priv_client::proto::docker_ops::ComposeOneshot;
+        let (h, inv) = oneshot_helper();
+        h.on::<ComposeOneshot, _>(|_| Err(HelperError::new(ErrorKind::BindDenied, "no")));
+        let e = run_file_cmd(
+            &h,
+            &inv,
+            &[
+                "compose-run",
+                "myapp",
+                "myapp",
+                "--reason",
+                "r",
+                "-y",
+                "--",
+                "ls",
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(hl(&e), HlError::Helper { error, .. } if error.kind == ErrorKind::BindDenied),
+            "{e:?}"
+        );
+        h.on::<ComposeOneshot, _>(|_| Err(HelperError::new(ErrorKind::NotFound, "no service")));
+        let e = run_file_cmd(
+            &h,
+            &inv,
+            &[
+                "compose-run",
+                "myapp",
+                "nope",
+                "--reason",
+                "r",
+                "-y",
+                "--",
+                "ls",
+            ],
             &never_asked,
         )
         .await

@@ -86,6 +86,7 @@ image)
   ls) cat "$T/fx/image_ls.out" ;;
   esac ;;
 system) cat "$T/fx/df.out" ;;
+rm) if [ -e "$T/fx/rm.fail" ]; then echo boom >&2; exit 1; fi ;;
 volume) case "$2" in ls) cat "$T/fx/volume_ls.out" ;; inspect) cat "$T/fx/volume_inspect.out" ;; esac ;;
 compose)
   secret() {
@@ -101,6 +102,13 @@ compose)
   *" config --profiles"*) if [ -e "$T/fx/profiles.out" ]; then cat "$T/fx/profiles.out"; fi ;;
   *" config --services"*) cat "$T/fx/services.out" ;;
   *" ps -a --format json"*) if secret; then exit 1; fi; cat "$T/fx/compose_ps.out" ;;
+  *" run --rm "*)
+    case "$*" in
+    *' sleepy') exec sleep 30 ;;
+    *' flood') head -c 100000 /dev/zero; exit 0 ;;
+    *' leak') cat "$T/fx/leak.out"; printf 'e %s\n' "$(cat "$T/fx/leak.out")" >&2; exit 0 ;;
+    *) printf 'out\n'; printf 'err\n' >&2; exit 4 ;;
+    esac ;;
   *) printf '{"status":"ok"}\n'; secret; printf 'progress\n' >&2 ;;
   esac ;;
 esac
@@ -132,6 +140,11 @@ struct Run {
 
 impl Fx {
     fn new(exec_into_privileged: bool) -> Option<Fx> {
+        Self::with_policy(exec_into_privileged, "")
+    }
+
+    /// As [`Fx::new`], with `extra` appended to the node policy.
+    fn with_policy(exec_into_privileged: bool, extra: &str) -> Option<Fx> {
         let uid = own_uid();
         if uid == 0 {
             eprintln!("skipping: peer_uid must not be 0");
@@ -239,7 +252,7 @@ roots:
     projects: true
 fs:
   allow_paths: ["{r}/apps/**"]
-"#
+{extra}"#
         );
         let policy = parse_policy(&yaml).unwrap();
         let roots = match Roots::open(&policy) {
@@ -2046,6 +2059,373 @@ fn run_up_with_a_bad_bind_is_refused_before_compose_runs_the_verb() {
     let res = fx.call("compose.run", json!({"project": "web", "verb": "up"}));
     assert_eq!(err_kind(&res), "validation_failed");
     assert_eq!(res["error"]["data"]["stderr"], "invalid compose file\n");
+}
+
+/// The compose argv of every `compose.oneshot` child, before its `run`.
+fn oneshot_prefix() -> Vec<String> {
+    strs(&[
+        "compose",
+        "-p",
+        "web",
+        "--project-directory",
+        ".",
+        "-f",
+        "compose.yml",
+    ])
+}
+
+/// The `run` invocations among the fake docker's runs.
+fn oneshot_runs(fx: &Fx) -> Vec<Run> {
+    fx.runs()
+        .into_iter()
+        .filter(|r| r.argv[0] == "compose" && r.argv.contains(&"run".to_string()))
+        .collect()
+}
+
+/// The `--name` a `compose.oneshot` run was given.
+fn oneshot_name(run: &Run) -> String {
+    let i = run.argv.iter().position(|a| a == "--name").expect("--name");
+    run.argv[i + 1].clone()
+}
+
+#[test]
+fn oneshot_runs_the_service_with_static_flags_only() {
+    let Some(fx) = Fx::new(true) else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    let (out, err, r) = fx.call_in(
+        "compose.oneshot",
+        json!({"project": "web", "service": "web", "argv": ["id", "--", "-u"],
+               "user": "www-data", "workdir": "/app"}),
+        None,
+    );
+    assert_eq!(ok(&r), &json!({"exit_code": 4}), "{r}");
+    assert_eq!(out, b"out\n");
+    assert_eq!(err, b"err\n");
+    let runs = oneshot_runs(&fx);
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    let name = oneshot_name(&runs[0]);
+    let suffix = name.strip_prefix("web-web-oneshot-").expect(&name);
+    assert!(
+        suffix.len() == 16 && suffix.bytes().all(|b| b.is_ascii_hexdigit()),
+        "{name}"
+    );
+    let mut want = oneshot_prefix();
+    want.extend(strs(&[
+        "run",
+        "--rm",
+        "--no-deps",
+        "-T",
+        "--pull",
+        "never",
+        "--name",
+        &name,
+        "-u",
+        "www-data",
+        "-w",
+        "/app",
+        "--",
+        "web",
+        "id",
+        "--",
+        "-u",
+    ]));
+    assert_eq!(runs[0].argv, want);
+    assert_eq!(runs[0].cwd, fx.path("apps/web").display().to_string());
+    // The config was rendered and judged first; nothing else ran, and a
+    // run that ended on its own removes nothing.
+    assert!(
+        fx.runs()
+            .iter()
+            .any(|r| r.argv.ends_with(&strs(&["config", "--format", "json"])))
+    );
+    assert!(!fx.runs().iter().any(|r| r.argv[0] == "rm"));
+
+    fx.clear_log();
+    let (_, _, r) = fx.call_in(
+        "compose.oneshot",
+        json!({"project": "web", "service": "web", "argv": ["true"]}),
+        None,
+    );
+    assert_eq!(ok(&r)["exit_code"], 4);
+    let run = &oneshot_runs(&fx)[0];
+    let mut want = oneshot_prefix();
+    want.extend(strs(&[
+        "run",
+        "--rm",
+        "--no-deps",
+        "-T",
+        "--pull",
+        "never",
+        "--name",
+        &oneshot_name(run),
+        "--",
+        "web",
+        "true",
+    ]));
+    assert_eq!(run.argv, want);
+    let at = |w: &str| run.argv.iter().position(|a| a == w).unwrap();
+    let before_service = &run.argv[at("run")..at("--")];
+    for flag in [
+        "-v",
+        "--volume",
+        "-p",
+        "--publish",
+        "-P",
+        "--service-ports",
+        "--cap-add",
+        "--entrypoint",
+        "--build",
+        "-l",
+        "--label",
+        "-e",
+        "--env",
+        "--env-file",
+        "-d",
+        "--detach",
+        "-t",
+        "--tty",
+        "--privileged",
+        "-i",
+    ] {
+        assert!(
+            !before_service.iter().any(|a| a == flag),
+            "{flag} in {run:?}"
+        );
+    }
+}
+
+#[test]
+fn oneshot_refuses_bad_input_and_holes_before_anything_runs() {
+    let Some(fx) = Fx::new(true) else { return };
+    let many: Vec<String> = (0..65).map(|i| format!("a{i}")).collect();
+    for params in [
+        json!({"project": "web", "service": "web", "argv": []}),
+        json!({"project": "web", "service": "web", "argv": many}),
+        json!({"project": "web", "service": "web", "argv": ["x"], "timeout_secs": 0}),
+        json!({"project": "web", "service": "web", "argv": ["x"],
+               "timeout_secs": crate::proto::frame::limits::EXEC_TIMEOUT_MAX_SECS + 1}),
+        json!({"project": "web", "service": "web", "argv": ["x"],
+               "max_output_bytes": crate::proto::frame::limits::EXEC_OUTPUT_MAX + 1}),
+        json!({"project": "web", "service": "web", "argv": ["x"], "user": "-u"}),
+        json!({"project": "web", "service": "web", "argv": ["x"], "workdir": "app"}),
+        json!({"project": "web", "service": "-web", "argv": ["x"]}),
+        json!({"project": "web", "service": "web", "argv": ["x"], "tty": true}),
+        json!({"project": "web", "service": "web", "argv": ["x"], "env": ["A=1"]}),
+        json!({"project": "web", "service": "web", "argv": ["x"], "volumes": ["/:/h"]}),
+        json!({"project": "web", "service": "web", "argv": ["x"], "entrypoint": "sh"}),
+        json!({"project": "web", "service": "web", "argv": ["x"], "stdin": true}),
+        json!({"project": "web", "service": "web", "argv": ["x"], "name": "n"}),
+    ] {
+        fx.clear_log();
+        let r = fx.call("compose.oneshot", params.clone());
+        assert_eq!(err_kind(&r), "schema", "{params}: {r}");
+        assert!(fx.runs().is_empty(), "{params}: docker ran");
+    }
+}
+
+#[test]
+fn oneshot_of_an_unknown_project_or_service_is_not_found() {
+    let Some(fx) = Fx::new(true) else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    for (project, service) in [("nope", "web"), ("web", "nope")] {
+        fx.clear_log();
+        let r = fx.call(
+            "compose.oneshot",
+            json!({"project": project, "service": service, "argv": ["id"]}),
+        );
+        assert_eq!(err_kind(&r), "not_found", "{project}/{service}: {r}");
+        assert!(oneshot_runs(&fx).is_empty(), "{project}/{service}");
+    }
+}
+
+#[test]
+fn oneshot_with_a_bad_bind_or_capability_runs_nothing() {
+    let Some(fx) = Fx::new(true) else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    let root = fx.root.display().to_string();
+    fx.set_config(config_json(&root, "/etc"));
+    let r = fx.call(
+        "compose.oneshot",
+        json!({"project": "web", "service": "web", "argv": ["id"]}),
+    );
+    assert_eq!(err_kind(&r), "bind_denied", "{r}");
+    assert_eq!(r["error"]["data"]["violations"][0]["rule"], "not_allowed");
+    assert!(oneshot_runs(&fx).is_empty());
+
+    let mut cfg: Value = serde_json::from_str(&config_json(&root, "./data")).unwrap();
+    cfg["services"]["web"]["privileged"] = json!(true);
+    fx.set_config(cfg.to_string());
+    let r = fx.call(
+        "compose.oneshot",
+        json!({"project": "web", "service": "web", "argv": ["id"]}),
+    );
+    assert_eq!(err_kind(&r), "bind_denied", "{r}");
+    assert_eq!(
+        r["error"]["data"]["violations"][0]["rule"],
+        "capability:privileged"
+    );
+    assert!(oneshot_runs(&fx).is_empty());
+}
+
+/// A granted privileged service, or one granted the host's network, is
+/// still a privileged container: under `exec_into_privileged: false` no
+/// command runs in it.
+#[test]
+fn oneshot_of_a_privileged_service_follows_exec_into_privileged() {
+    let cases: [(&str, &str, Value); 2] = [
+        ("privileged: true", "privileged", json!(true)),
+        ("host_network: true", "network_mode", json!("host")),
+    ];
+    for ((grant, key, value), allowed) in cases
+        .iter()
+        .flat_map(|c| [false, true].map(|a| (c.clone(), a)))
+    {
+        let grant = format!("compose:\n  grants:\n    web/web:\n      {grant}\n");
+        let Some(fx) = Fx::with_policy(allowed, &grant) else {
+            return;
+        };
+        if !fx.locks_ok {
+            return;
+        }
+        let root = fx.root.display().to_string();
+        let mut cfg: Value = serde_json::from_str(&config_json(&root, "./data")).unwrap();
+        cfg["services"]["web"][key] = value;
+        fx.set_config(cfg.to_string());
+        let r = fx.call(
+            "compose.oneshot",
+            json!({"project": "web", "service": "web", "argv": ["id"]}),
+        );
+        if allowed {
+            assert_eq!(ok(&r)["exit_code"], 4, "{r}");
+        } else {
+            assert_eq!(err_kind(&r), "denied", "{r}");
+            assert_eq!(r["error"]["data"]["rule"], "exec_into_privileged");
+            assert!(oneshot_runs(&fx).is_empty());
+        }
+    }
+}
+
+/// The output carries no value of the project's `secrets/` files, nor the
+/// service's rendered value of a variable they assign, on either stream.
+#[test]
+fn oneshot_scrubs_secret_values_from_both_streams() {
+    let Some(fx) = Fx::new(true) else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    std::fs::create_dir(fx.path("apps/web/secrets")).unwrap();
+    std::fs::write(fx.path("apps/web/secrets/db.env"), "PW=hunter22\n").unwrap();
+    std::fs::write(fx.path("fx/leak.out"), "a hunter22 b hunter2-rendered c").unwrap();
+    let (out, err, r) = fx.call_in(
+        "compose.oneshot",
+        json!({"project": "web", "service": "web", "argv": ["leak"]}),
+        None,
+    );
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        "a <redacted> b <redacted> c"
+    );
+    assert_eq!(
+        String::from_utf8(err).unwrap(),
+        "e a <redacted> b <redacted> c\n"
+    );
+    assert_eq!(ok(&r)["redactions"], 4, "{r}");
+
+    // A secrets directory that cannot be read in full runs nothing.
+    std::fs::remove_file(fx.path("apps/web/secrets/db.env")).unwrap();
+    std::os::unix::fs::symlink("/etc/hostname", fx.path("apps/web/secrets/db.env")).unwrap();
+    fx.clear_log();
+    let r = fx.call(
+        "compose.oneshot",
+        json!({"project": "web", "service": "web", "argv": ["leak"]}),
+    );
+    assert!(r.get("error").is_some(), "{r}");
+    assert!(oneshot_runs(&fx).is_empty());
+}
+
+/// A run killed at its timeout is a result, and its container is removed by
+/// the name the helper gave it; one that cannot be removed is reported.
+#[test]
+fn oneshot_timeout_kills_the_run_and_removes_its_container() {
+    let Some(fx) = Fx::new(true) else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    for fail in [false, true] {
+        if fail {
+            std::fs::write(fx.path("fx/rm.fail"), "").unwrap();
+        }
+        fx.clear_log();
+        let started = std::time::Instant::now();
+        let r = fx.call(
+            "compose.oneshot",
+            json!({"project": "web", "service": "web", "argv": ["sleepy"], "timeout_secs": 1}),
+        );
+        let res = ok(&r);
+        assert_eq!(res["timed_out"], true, "{r}");
+        assert_eq!(res["exit_code"], 128 + 15, "{r}");
+        assert_eq!(res.get("container_left").is_some(), fail, "{r}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        let name = oneshot_name(&oneshot_runs(&fx)[0]);
+        assert_eq!(fx.last().argv, ["rm", "-f", "--", name.as_str()]);
+    }
+}
+
+#[test]
+fn oneshot_output_cap_truncates_and_kills() {
+    let Some(fx) = Fx::new(true) else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    let (out, _, r) = fx.call_in(
+        "compose.oneshot",
+        json!({"project": "web", "service": "web", "argv": ["flood"], "max_output_bytes": 1000}),
+        None,
+    );
+    let res = ok(&r);
+    assert_eq!(res["truncated"], true, "{r}");
+    assert!(res.get("timed_out").is_none(), "{r}");
+    assert_eq!(out.len(), 1000);
+    assert_eq!(fx.last().argv[0], "rm");
+}
+
+/// The run holds the project's EX lock while its child runs.
+#[test]
+fn oneshot_holds_the_project_lock_while_it_runs() {
+    let Some(fx) = Fx::new(true) else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    let fx = Arc::new(fx);
+    let bg = fx.clone();
+    let h = thread::spawn(move || {
+        bg.call(
+            "compose.oneshot",
+            json!({"project": "web", "service": "web", "argv": ["sleepy"], "timeout_secs": 2}),
+        )
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let held = loop {
+        let r = fx.call("lock.status", json!({}));
+        let rows = ok(&r).as_array().cloned().unwrap_or_default();
+        if let Some(row) = rows.into_iter().find(|l| l["key"]["name"] == "web") {
+            break row;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the lock was never seen"
+        );
+        thread::sleep(std::time::Duration::from_millis(50));
+    };
+    assert_eq!(held["key"]["kind"], "project");
+    assert_eq!(held["mode"], "ex");
+    assert_eq!(ok(&h.join().unwrap())["timed_out"], true);
 }
 
 #[test]

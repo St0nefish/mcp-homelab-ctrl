@@ -102,6 +102,7 @@ pub const UNTRUSTED: &[(&str, &[&str])] = &[
     ("homelab_helper_update", &[]),
     ("homelab_helper_status", &[]),
     ("homelab_docker_exec", &["/stdout", "/stderr"]),
+    ("homelab_compose_run", &["/stdout", "/stderr"]),
     ("homelab_lock_status", &["/locks/*/holder/reason"]),
     (
         "homelab_changelog_list",
