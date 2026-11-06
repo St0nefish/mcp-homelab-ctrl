@@ -443,9 +443,32 @@ pub fn compose_cmd<'a>(
     files: &Files<'a>,
     progress: bool,
 ) -> Result<Cmd<'a>, HelperError> {
+    compose_cmd_with(program, o, files, progress.then_some("json"))
+}
+
+/// As [`compose_cmd`] with `--progress quiet`: compose prints nothing of its
+/// own, so a command run through it has its own streams and nothing else.
+///
+/// # Errors
+///
+/// `schema` for a file name the argv builder refuses.
+pub fn compose_cmd_quiet<'a>(
+    program: &'a ResolvedProgram,
+    o: &'a Opened<'_>,
+    files: &Files<'a>,
+) -> Result<Cmd<'a>, HelperError> {
+    compose_cmd_with(program, o, files, Some("quiet"))
+}
+
+fn compose_cmd_with<'a>(
+    program: &'a ResolvedProgram,
+    o: &'a Opened<'_>,
+    files: &Files<'a>,
+    progress: Option<&'static str>,
+) -> Result<Cmd<'a>, HelperError> {
     let mut c = docker::cmd(program).lit("compose");
-    if progress {
-        c = c.lits(&["--progress", "json"]);
+    if let Some(mode) = progress {
+        c = c.lit("--progress").lit(mode);
     }
     c = c
         .opt("-p", &o.project.name)

@@ -4284,8 +4284,10 @@ node whose helper predates it is `unsupported_operation` until it is updated
   "duration_ms", "changelog" }`, plus `"note"` when `timed_out` or
   `truncated` is true. `service` is the compose service run in. A non-zero
   exit is a result, not an error; when compose itself cannot start the
-  container (a missing image) its message is on `stderr`. Output is decoded as for
-  `homelab_docker_exec`: invalid UTF-8 replaced, nothing trimmed.
+  container (a missing image) its message is on `stderr`. Compose runs with
+  `--progress quiet`, so apart from such a message `stderr` is the command's own.
+  Output is decoded as for `homelab_docker_exec`: invalid UTF-8 replaced,
+  nothing trimmed.
 - **Timeout and output cap.** As `homelab_docker_exec` (default 60 s and
   1 MiB, at most 3600 s and 16 MiB, stdout and stderr together). At either
   bound the helper kills the `docker compose run` client and then removes the

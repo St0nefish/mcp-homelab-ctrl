@@ -2065,6 +2065,8 @@ fn run_up_with_a_bad_bind_is_refused_before_compose_runs_the_verb() {
 fn oneshot_prefix() -> Vec<String> {
     strs(&[
         "compose",
+        "--progress",
+        "quiet",
         "-p",
         "web",
         "--project-directory",

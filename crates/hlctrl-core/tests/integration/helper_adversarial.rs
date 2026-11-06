@@ -14,7 +14,7 @@ use hlctrl_core::priv_client::proto::HELPER_SOCKET_PATH;
 use hlctrl_core::priv_client::proto::docker_ops::{ComposeConfig, ComposeRun, HostPathKind};
 use hlctrl_core::priv_client::proto::frame::limits;
 use hlctrl_core::priv_client::proto::fs_ops::{
-    FileAttrs, FileRemove, FileRename, PathStat, SecretCopy, SecretGenerate, SecretSet,
+    FileAttrs, FileRemove, FileRename, PathStat, SecretCopy, SecretSet,
 };
 use hlctrl_core::priv_client::proto::method::Method;
 use hlctrl_core::priv_client::proto::version::skew;
@@ -41,36 +41,41 @@ use crate::helper_util::{
 async fn helper_secret_copy_and_generate_stay_in_secrets() {
     let client = helper::client();
     let compose = guest_sha256("/testpool/hl/apps/web/compose.yaml");
-    for (method_params, what) in [
+    // A name the client's own types refuse goes over a raw connection.
+    for (method, p, what) in [
         (
+            "secret.copy",
             json!({"from": {"project": "db", "name": "../compose.yaml"},
                    "to": {"project": "web", "name": "leak"}}),
             "a traversing source",
         ),
         (
+            "secret.copy",
             json!({"from": {"project": "db", "name": "x"},
                    "to": {"project": "web", "name": "../compose.yaml"}}),
             "a traversing destination",
         ),
         (
-            json!({"from": {"project": "db", "name": "x"},
-                   "to": {"project": "web", "name": "a.env", "key": "K"}}),
-            "a whole file into a key",
+            "secret.generate",
+            json!({"project": "web", "name": "../compose.yaml"}),
+            "a traversing generate",
         ),
     ] {
-        let e = call::<SecretCopy>(&client, method_params)
-            .await
-            .expect_err(what);
-        expect_kind(&e, "schema");
-        assert!(!format!("{e:?}").contains("existing-secret-value"), "{e:?}");
+        let lines = raw_exchange(&request_line(1, method, p.clone())).await;
+        let e = only_error(&lines);
+        assert_eq!(raw_error_kind(e), Some("schema"), "{what} {p}: {e}");
+        assert!(!e.to_string().contains("existing-secret-value"), "{e}");
     }
-    let e = call::<SecretGenerate>(
+    // Mixed shapes are the helper's own refusal.
+    let e = call::<SecretCopy>(
         &client,
-        json!({"project": "web", "name": "../compose.yaml"}),
+        json!({"from": {"project": "db", "name": "x"},
+               "to": {"project": "web", "name": "a.env", "key": "K"}}),
     )
     .await
-    .expect_err("a traversing generate");
+    .expect_err("a whole file into a key");
     expect_kind(&e, "schema");
+    assert!(!format!("{e:?}").contains("existing-secret-value"), "{e:?}");
     assert_eq!(guest_sha256("/testpool/hl/apps/web/compose.yaml"), compose);
     assert!(!guest_exists("/testpool/hl/apps/web/secrets/leak"));
 

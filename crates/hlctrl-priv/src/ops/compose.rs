@@ -372,7 +372,7 @@ fn oneshot(
 
     let name = OneshotName::generate(&p.project, &p.service)?;
     let program = docker::docker(&rt.programs)?;
-    let c = compose::compose_cmd(program, &o, &Files::Real, false)?;
+    let c = compose::compose_cmd_quiet(program, &o, &Files::Real)?;
     let c = oneshot_cmd(compose::with_profiles(c, &profiles)?, p, &name)?;
     let opts = crate::exec::RunOptions {
         timeout: Some(p.timeout()),
