@@ -974,6 +974,48 @@ these rules, in order, the first that decides winning:
 7. Otherwise `socket_proxy_write_not_allowed`, `read_only_required:<name>` or
    `not_allowed`.
 
+**Named volumes.** A named volume is judged by its driver and options, as
+rendered for one compose creates and as `docker volume inspect` reports for one
+that exists (`compose::extract::volume_opts`). The `local` driver passes
+`type`, `o` and `device` to mount(2) on the host as root, so only three shapes
+are admitted: no options; a bind (`type` absent, `none` or `bind`, `o` of
+`bind`, `rbind`, `ro`, `rw` only, a `device`), whose `device` is then judged
+by the rules above as a `volume_driver_opts` or `volume_existing` host path;
+and a `tmpfs` (`device` absent or `tmpfs`, `o` of mount flags and sizes). A
+driver other than `local`, any other `type` (a block-device filesystem,
+`overlay`, `nfs`, `cifs`, ...), any other option or `o` token, or options that
+are not strings are refused as `volume_driver`, whatever the policy; a
+declared volume no service mounts is refused at project level, since compose
+creates it too. A named volume is also judged by owner: one that exists
+labelled (`com.docker.compose.project`) with another project is
+`other_project_volume`; one that exists with no such label, or is `external`
+and does not exist, is `unowned_volume`. Both are admitted only by the
+mounting service's `compose.grants` entry listing the volume's docker name in
+`volumes` (§8.6). A volume this project's compose created, or one it will
+create, needs nothing.
+
+**Unjudged keys.** The rendered config is read against an explicit list of
+the keys the checks judge or know to set nothing beyond what they see
+(`compose::keys`): the top-level `name`, `services`, `volumes`, `networks`,
+`secrets`, `configs` and `x-*` extensions; the ordinary service keys (image,
+build, ports, environment, volumes, networks, healthcheck, logging, deploy
+resources, ulimits, and the rest of the compose service keys the content check
+judges or that only shape the container); and, below them, the sub-keys that
+carry host reach: `build` (not `privileged`, `entitlements` or `isolation`; a
+`network` other than `default`, `none` or `bridge`), `deploy.resources`
+(`limits`, and `reservations` of `cpus`, `memory`, `devices`), lifecycle hooks
+(`command`, `user`, `privileged`, `working_dir`, `environment`), a service's
+network attachment (no `driver_opts`), a long-form mount (types `bind`,
+`volume`, `tmpfs` only; bind `propagation` of `private`, `rprivate`, `slave`,
+`rslave` only; bind `recursive` other than `writable`), a top-level volume
+(`name`, `external`, `driver`, `driver_opts`, `labels`), a top-level network
+(driver `bridge` only, `ipam` driver `default` only), and a top-level secret or
+config (`file`, `environment`, `content`, `name`, `labels`). Any other key set
+to a non-empty value, or a judged key holding a value outside those, is a
+`capability` report refused as `unjudged_key`, whatever the policy: the check
+fails closed on what it does not read. `provider`, `use_api_socket`,
+`cgroup_parent` and `models` are among the keys refused so.
+
 **Node-level rules: classes and socket proxies.** Most services that reach
 outside their project directory do so by convention: a GPU, host metrics, the
 journal, a docker-socket proxy. These are node-level settings rather than
@@ -988,10 +1030,14 @@ the genuinely unusual:
   component by component in code; no class names a raw block device or the
   docker socket, and an unknown class name fails the load.
 - A **vetted socket proxy** — a `tecnativa/docker-socket-proxy` or
-  `wollomatic/socket-proxy` image from Docker Hub or `ghcr.io`, not built
-  locally, not privileged, with no added capabilities, devices, host
-  namespaces, unconfined security options or `volumes_from`, whose only host
-  mount is the docker socket — may mount the raw socket. One that forwards
+  `wollomatic/socket-proxy` image from Docker Hub or `ghcr.io` pinned by
+  digest (`<repo>:<tag>@sha256:<64 hex>`), not built locally, not privileged,
+  with no added capabilities, devices, host namespaces, unconfined security
+  options, `volumes_from` or lifecycle hooks, whose only host mount is the
+  docker socket — may mount the raw socket. A tag alone is a name any local
+  build or tag on the node can take, so a proxy image named by tag is no
+  vetted proxy: its socket mount is refused, and a `socket_proxy_unpinned`
+  report beside it says why. One that forwards
   only reads needs no policy line; one that forwards writes (or whose tier
   cannot be read from its rendered environment and command) needs its
   `project/service` in `bind.write_proxies`. Every other service mounting
@@ -1080,11 +1126,13 @@ a boundary; the control on exec is not granting `docker.exec` broadly.
 
 With `false`, `compose.oneshot` judges the service it would create the same way
 before anything runs (`ops::compose::refuse_privileged_service`), from the
-rendered config: `privileged`, `pid` or `network_mode` `host`, a listed
-`cap_add` entry, `devices` or `device_cgroup_rules`, a mount (bind or bound
-named volume) that reaches a docker socket, or a writable one of a listed host
-directory; a mount whose reach cannot be judged is refused as
-`unjudgeable_mount`.
+rendered config: `privileged` (or a `post_start`/`pre_stop` hook with
+`privileged: true`), `pid` or `network_mode` `host` (or an attachment to the
+`host` network), a listed `cap_add` entry, `devices` or
+`device_cgroup_rules`, a mount (bind or bound named volume) that reaches a
+docker socket, or a writable one of a listed host directory; a mount whose
+reach cannot be judged, a named volume with an unjudged driver or options
+included, is refused as `unjudgeable_mount`.
 
 This judgement is the node helper's: a node keeps the rule of the `hlctrl-priv` it runs until that helper is updated (`packaging/ansible/update-binary.sh`), and `hlctrl privileges --check` does not report a helper whose rule differs, since the rule changes no request schema.
 
@@ -1104,11 +1152,12 @@ and `compose.config` give one verdict). Each capability is a report of kind
 | Service sets | Refused as | Grant field |
 |---|---|---|
 | `privileged: true` | `capability:privileged` | `privileged` |
+| a `post_start` or `pre_stop` hook with `privileged: true` (path `<hook>[<i>].privileged`) | `capability:privileged` | `privileged` |
 | a `cap_add` entry | `capability:cap_add` | that name in `cap_add` |
-| `network_mode`: `host`, `container:<name>`, `service:<name>` whose `service:` chain ends at either | `capability:host_network` | `host_network` (the sharing service's own) |
+| `network_mode`: `host`, `container:<name>`, `service:<name>` whose `service:` chain ends at either; an attachment (`networks:`) to a network whose docker name is `host` (an external network `name: host`) | `capability:host_network` | `host_network` (the sharing service's own) |
 | `network_mode`: `service:<name>` naming no service of the rendered project, or a chain that loops | `capability:host_network` | none admits it |
 | `pid`, `ipc`, `uts`, `cgroup`, `userns_mode`: `host`, `container:<name>`, `service:<name>` | `capability:host_namespace` | `host_pid`, `host_ipc`, `host_uts`, `host_cgroup`, `host_userns` (the sharing service's own) |
-| an unconfining `security_opt` | `capability:unconfined` | `unconfined` |
+| a `security_opt` entry other than `no-new-privileges` (`[:=]true`/`false`), `seccomp=builtin` or `apparmor=docker-default` (either separator): any `label=`, a seccomp profile file, a named AppArmor profile, `systempaths=unconfined`, ... | `capability:unconfined` | `unconfined` |
 | a `device_cgroup_rules` entry | `capability:device_cgroup_rules` | `device_cgroup_rules` |
 | a `gpus` or `deploy.resources.reservations.devices` entry asking for any device (`count`, no `device_ids`, another driver, `options`), a `runtime` other than `runc` | `capability:gpu` | `gpu` |
 | a device a request names (`device_ids` with driver `cdi`, `nvidia` or none, no `count`), or a CDI name in `devices` | `capability:devices` | `gpu`, or that CDI name in `devices` |
@@ -1123,11 +1172,21 @@ the load; there is no global grant, wildcard or allow-everything flag); an
 admitted capability's rule is `compose_grant`, and anything the grant does not
 list is still refused. A grant may pin `image`: the service's rendered image
 must then equal it and the service may not `build`, or each capability the
-grant would admit is `capability:image_mismatch`. The grants live only in node
+grant would admit is `capability:image_mismatch`; and the pin must name a
+digest (`<repo>:<tag>@sha256:<64 hex>`), or each is `capability:image_unpinned`.
+A tag is a name: another service's `build`, a build of another project or a
+`docker tag` on the node can give it to any image, and compose runs a local
+image of that name without pulling, so only a digest keeps the granted image
+fixed. A grant's `volumes` lists, by docker name, the named volumes the
+service may mount that are not its project's own (§8.5 "Named volumes"),
+admitted under the same `image` pin. The grants live only in node
 policy, which the controller cannot write; no MCP grant token or tool argument
 carries or widens them. Residual risk: the compose file is writable through the
 file tools, so a compromised controller can change what an already-granted
-service runs (§1); pin a digest in `image` to keep its image fixed.
+service runs (§1) within what the grant admits.
+
+Keys the check does not judge are refused before any grant is consulted
+(`unjudged_key`, §8.5 "Unjudged keys"); no grant admits them.
 
 ---
 

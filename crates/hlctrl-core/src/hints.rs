@@ -194,6 +194,36 @@ fn bind_hint(rule: &str) -> Option<Hint> {
             "Set `image` to exactly the one this service's node-policy grant pins, with no \
              `build`.",
         ),
+        B::Fixed(F::CapImageUnpinned) => h(
+            "capabilities",
+            "Ask the human admin to pin this grant's `image` by digest (`repo:tag@sha256:...`), \
+             and set the service's `image` to exactly that.",
+        ),
+        B::Fixed(F::SocketProxyUnpinned) => h(
+            "bind-mounts",
+            "Pin the socket proxy's `image` by digest (`repo:tag@sha256:...`); a proxy named by \
+             tag alone is not vetted.",
+        ),
+        B::Fixed(F::UnjudgedKey) => h(
+            "capabilities",
+            "Remove this compose key or value; the check does not judge it, so no node policy \
+             admits it.",
+        ),
+        B::Fixed(F::VolumeDriver) => h(
+            "bind-mounts",
+            "Use a plain named volume or a bind mount; a volume with another driver or non-bind \
+             `driver_opts` is never admitted.",
+        ),
+        B::Fixed(F::OtherProjectVolume) => h(
+            "bind-mounts",
+            "Use a volume of this project; another project's volume is admitted only by this \
+             service's node-policy grant, so ask the human admin.",
+        ),
+        B::Fixed(F::UnownedVolume) => h(
+            "bind-mounts",
+            "Let compose create the volume (drop `external` and `name`), or ask the human admin \
+             to grant it in this service's `volumes`.",
+        ),
         // Not a policy refusal: the helper failed to inspect the path.
         B::Fixed(F::Io) => None,
         // Write-only floors: unreachable by construction, as `BindRule::parse`

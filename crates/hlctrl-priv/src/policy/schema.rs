@@ -333,6 +333,11 @@ pub struct CapGrant {
     /// exactly. A YAML integer (`44`) reads as its decimal text.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub group_add: Vec<String>,
+    /// Named volumes, by docker name, the service may mount although they
+    /// are not its project's own: external, created by hand (no compose
+    /// project label) or labelled with another project.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub volumes: Vec<String>,
 }
 
 /// A `bind.grants` key: a project, or a service of one.

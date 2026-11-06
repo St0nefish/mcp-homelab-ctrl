@@ -10,11 +10,12 @@
 //! | Service sets | `path` | Granted by | Refused as |
 //! |---|---|---|---|
 //! | `privileged: true` | `privileged` | `privileged` | `capability:privileged` |
+//! | a `post_start`/`pre_stop` hook with `privileged: true` | `<hook>[<i>].privileged` | `privileged` | `capability:privileged` |
 //! | a `cap_add` entry | `cap_add:<entry>` | that name in `cap_add` | `capability:cap_add` |
-//! | `network_mode: host`, `container:<name>`, or `service:<name>` whose chain ends at either | `network_mode:<value>` | `host_network` | `capability:host_network` |
+//! | `network_mode: host`, `container:<name>`, or `service:<name>` whose chain ends at either; an attachment to a network whose docker name is `host` | `network_mode:<value>` | `host_network` | `capability:host_network` |
 //! | `network_mode: service:<name>` naming no service of the project, or a chain that loops | `network_mode:<value>` | nothing | `capability:host_network` |
 //! | `pid`/`ipc`/`uts`/`cgroup`/`userns_mode: host`, `container:<name>` or `service:<name>` | `<key>:<value>` | `host_pid`/`host_ipc`/`host_uts`/`host_cgroup`/`host_userns` | `capability:host_namespace` |
-//! | an unconfining `security_opt` | `security_opt:<entry>` | `unconfined` | `capability:unconfined` |
+//! | a `security_opt` entry other than [`super::extract::CONFINING_SECURITY_OPTS`] | `security_opt:<entry>` | `unconfined` | `capability:unconfined` |
 //! | a `device_cgroup_rules` entry | `device_cgroup_rules:<entry>` | `device_cgroup_rules` | `capability:device_cgroup_rules` |
 //! | a `gpus` or `deploy.resources.reservations.devices` entry naming its devices ([`named_devices`]) | `<field>:<name>`, per device | `gpu`, or that name in `devices` | `capability:devices` |
 //! | any other entry of those (any device) | the field | `gpu` | `capability:gpu` |
@@ -39,8 +40,13 @@
 //! sharing service's own matching grant. A grant that pins `image`
 //! admits nothing unless the rendered `image` equals the pin and the service
 //! has no `build` section: each capability it would admit is then
-//! `capability:image_mismatch`. A service that sets none of these gets no
-//! report.
+//! `capability:image_mismatch`; and nothing unless the pin names a digest
+//! (`@sha256:`), since a tag is a name any local build or tag can take: each
+//! is then `capability:image_unpinned`. A service that sets none of these
+//! gets no report.
+//!
+//! [`volumes`] judges, under the same grant, the named volumes a service
+//! mounts that are not its project's own.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -50,7 +56,7 @@ use crate::policy::schema::CapGrant;
 use crate::proto::docker_ops::{FixedBindRule as Fixed, HostPathKind, HostPathReport};
 use crate::proto::types::{ProjectName, ServiceName};
 
-use super::extract::{DeviceCount, DeviceRequest, Reservation, ServiceFacts};
+use super::extract::{DeviceCount, DeviceRequest, Reservation, ServiceFacts, digest_pinned};
 
 /// The allow rule of a granted capability.
 pub const GRANTED: &str = "compose_grant";
@@ -140,6 +146,13 @@ fn items(f: &ServiceFacts, g: &CapGrant, net_end: impl Fn(&str) -> NetworkEnd) -
     if f.privileged {
         push("privileged".into(), g.privileged, Fixed::CapPrivileged);
     }
+    for hook in &f.privileged_hooks {
+        push(
+            format!("{hook}.privileged"),
+            g.privileged,
+            Fixed::CapPrivileged,
+        );
+    }
     for c in &f.cap_add {
         let bare = caps::bare(c);
         push(
@@ -226,18 +239,10 @@ pub fn check(
     let none = CapGrant::default();
     let mut out = Vec::new();
     for (svc, f) in facts {
-        let grant = ServiceName::parse(svc)
-            .ok()
-            .and_then(|s| compose.grant(project, &s));
-        let image_ok = grant
-            .and_then(|g| g.image.as_deref())
-            .is_none_or(|pin| !f.build && f.image.as_deref() == Some(pin));
+        let grant = grant_of(project, compose, svc);
+        let gate = image_gate(grant, f);
         for item in items(f, grant.unwrap_or(&none), |t| network_end(facts, t)) {
-            let (allowed, rule) = match (item.covered, image_ok) {
-                (true, true) => (true, GRANTED.to_string()),
-                (true, false) => (false, Fixed::CapImageMismatch.id().to_string()),
-                (false, _) => (false, item.refusal.id().to_string()),
-            };
+            let (allowed, rule) = verdict(item.covered, gate, item.refusal);
             out.push(HostPathReport {
                 service: Some(svc.clone()),
                 kind: HostPathKind::Capability,
@@ -249,6 +254,81 @@ pub fn check(
         }
     }
     out
+}
+
+fn grant_of<'c>(project: &ProjectName, compose: &'c Compose, svc: &str) -> Option<&'c CapGrant> {
+    ServiceName::parse(svc)
+        .ok()
+        .and_then(|s| compose.grant(project, &s))
+}
+
+/// Whether a grant's `image` pin lets it admit anything for this service:
+/// no pin; or the rendered `image` equals the pin, the service builds
+/// nothing, and the pin names a digest ([`digest_pinned`]), since a tag is
+/// a name any local build or tag can take. `Err` is the refusal of every
+/// item the grant would admit.
+fn image_gate(grant: Option<&CapGrant>, f: &ServiceFacts) -> Result<(), Fixed> {
+    let Some(pin) = grant.and_then(|g| g.image.as_deref()) else {
+        return Ok(());
+    };
+    if f.build || f.image.as_deref() != Some(pin) {
+        return Err(Fixed::CapImageMismatch);
+    }
+    if !digest_pinned(pin) {
+        return Err(Fixed::CapImageUnpinned);
+    }
+    Ok(())
+}
+
+fn verdict(covered: bool, gate: Result<(), Fixed>, refusal: Fixed) -> (bool, String) {
+    match (covered, gate) {
+        (true, Ok(())) => (true, GRANTED.to_string()),
+        (true, Err(r)) => (false, r.id().to_string()),
+        (false, _) => (false, refusal.id().to_string()),
+    }
+}
+
+/// A named volume a service mounts that is not this project's own (§10.3
+/// "Volumes of other projects"): it exists labelled with another compose
+/// project (`other_project_volume`), or it is external or exists with no
+/// compose project label (`unowned_volume`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForeignVolume {
+    pub service: String,
+    /// The volume's docker name.
+    pub name: String,
+    pub read_only: bool,
+    pub refusal: Fixed,
+}
+
+/// Judge every [`ForeignVolume`] against the service's grant: admitted
+/// (`compose_grant`) only when the grant's `volumes` names it, under the
+/// grant's `image` pin like any capability. Kind `volume_existing`, `path`
+/// the volume's name.
+pub fn volumes(
+    project: &ProjectName,
+    compose: &Compose,
+    facts: &BTreeMap<String, ServiceFacts>,
+    foreign: &[ForeignVolume],
+) -> Vec<HostPathReport> {
+    let none = ServiceFacts::default();
+    foreign
+        .iter()
+        .map(|v| {
+            let grant = grant_of(project, compose, &v.service);
+            let f = facts.get(&v.service).unwrap_or(&none);
+            let covered = grant.is_some_and(|g| g.volumes.contains(&v.name));
+            let (allowed, rule) = verdict(covered, image_gate(grant, f), v.refusal);
+            HostPathReport {
+                service: Some(v.service.clone()),
+                kind: HostPathKind::VolumeExisting,
+                path: v.name.clone(),
+                read_only: v.read_only,
+                allowed,
+                rule,
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]

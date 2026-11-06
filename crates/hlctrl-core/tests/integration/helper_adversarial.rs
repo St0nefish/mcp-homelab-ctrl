@@ -567,8 +567,9 @@ async fn helper_compose_oneshot_runs_nothing_the_checks_refuse() {
 /// Node-level bind rules (§10.3) on the real compose renderer: the
 /// `host-metrics` class admits read-only `/proc` and `/sys` and refuses a
 /// read-write `/proc`; a vetted read-tier socket proxy mounts the socket with
-/// no policy line, a write-tier one only when opted in, and a privileged one
-/// or a plain service not at all. `compose.run up` refuses the project with
+/// no policy line, a write-tier one only when opted in, and a privileged one,
+/// one named by tag alone (`socket_proxy_unpinned`) or a plain service not at
+/// all. `compose.run up` refuses the project with
 /// exactly the refusals, and creates no container.
 #[tokio::test]
 #[ignore]
@@ -600,6 +601,12 @@ async fn helper_judges_bind_classes_and_socket_proxies() {
         ("writeproxy", sock, "socket_proxy_write_not_allowed"),
         ("optedin", sock, "ok:socket_proxy:write"),
         ("privproxy", sock, "not_allowed"),
+        ("tagproxy", sock, "not_allowed"),
+        (
+            "tagproxy",
+            "image:tecnativa/docker-socket-proxy:0.3",
+            "socket_proxy_unpinned",
+        ),
         ("plain", sock, "not_allowed"),
     ] {
         assert_eq!(verdict(service, path), want, "{service} {path}");
@@ -636,6 +643,8 @@ async fn helper_judges_bind_classes_and_socket_proxies() {
             "privproxy capability:privileged",
             "privproxy not_allowed",
             "rwmetrics read_only_required:host-metrics",
+            "tagproxy not_allowed",
+            "tagproxy socket_proxy_unpinned",
             "writeproxy socket_proxy_write_not_allowed",
         ]
     );
@@ -646,9 +655,11 @@ async fn helper_judges_bind_classes_and_socket_proxies() {
 /// Compose capabilities (§10.10) on the real compose renderer, against the
 /// suite policy's `compose.grants`: a granted service is admitted exactly
 /// what its grant lists, another capability of a granted service, a grant
-/// whose pinned image differs and a service with no grant are refused.
-/// `compose.run up` refuses `capdeny` with exactly those refusals and creates
-/// no container; `capok`, granted all it sets, comes up and goes down.
+/// whose pinned image differs, a service with no grant and one attached to
+/// the external `host` network (host networking, as `network_mode: host`) are
+/// refused. `compose.run up` refuses `capdeny` with exactly those refusals and
+/// creates no container; `capok`, granted all it sets under a digest pin,
+/// comes up and goes down.
 #[tokio::test]
 #[ignore]
 #[serial]
@@ -677,6 +688,7 @@ async fn helper_judges_compose_capabilities() {
         [
             "granted cap_add:NET_ADMIN ok",
             "granted group_add:video ok",
+            "hostnet network_mode:host capability:host_network",
             "pinned network_mode:host capability:image_mismatch",
             "ungranted network_mode:host capability:host_network",
             "ungranted privileged capability:privileged",
@@ -713,6 +725,7 @@ async fn helper_judges_compose_capabilities() {
     assert_eq!(
         refused,
         [
+            "hostnet capability capability:host_network",
             "pinned capability capability:image_mismatch",
             "ungranted capability capability:host_network",
             "ungranted capability capability:privileged",

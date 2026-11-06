@@ -17,7 +17,7 @@ roots:
 compose:
   grants:
     media-curator/whisper:
-      image: ghcr.io/example/whisper:1.2@sha256:abcd
+      image: ghcr.io/example/whisper:1.2@sha256:9e4b9e7517a6b660f2cc903a19b257b1852d5b3344794e3ea334ff00ae677ac2
       gpu: true
       group_add: [video]
     net/vpn:
@@ -31,7 +31,7 @@ compose:
     net/side:
       host_network: true
     net/pinned:
-      image: ghcr.io/example/relay:1
+      image: ghcr.io/example/relay:1@sha256:9e4b9e7517a6b660f2cc903a19b257b1852d5b3344794e3ea334ff00ae677ac2
       host_network: true
     ns/side:
       host_network: true
@@ -42,7 +42,7 @@ compose:
       host_userns: true
       gpu: true
     box/infer:
-      image: ghcr.io/example/infer:2
+      image: ghcr.io/example/infer:2@sha256:9e4b9e7517a6b660f2cc903a19b257b1852d5b3344794e3ea334ff00ae677ac2
       devices: [nvidia.com/gpu=0, nvidia.com/gpu=GPU-abc, vendor.com/npu=1]
       group_add: ["44"]
 "#;
@@ -194,7 +194,7 @@ fn a_grant_admits_exactly_its_allowances() {
 #[test]
 fn a_grant_covers_only_its_own_project_and_service() {
     let gpu = json!({
-        "image": "ghcr.io/example/whisper:1.2@sha256:abcd",
+        "image": "ghcr.io/example/whisper:1.2@sha256:9e4b9e7517a6b660f2cc903a19b257b1852d5b3344794e3ea334ff00ae677ac2",
         "deploy": {"resources": {"reservations": {"devices": [{"capabilities": ["gpu"]}]}}},
         "group_add": ["video", "render"]
     });
@@ -239,14 +239,14 @@ fn a_pinned_image_must_match_and_not_be_built() {
             v("whisper", "group_add:render", "capability:group_add"),
         ]
     };
-    let pinned = "ghcr.io/example/whisper:1.2@sha256:abcd";
+    let pinned = "ghcr.io/example/whisper:1.2@sha256:9e4b9e7517a6b660f2cc903a19b257b1852d5b3344794e3ea334ff00ae677ac2";
     assert_eq!(
         verdicts("media-curator", svc(json!({"image": pinned}))),
         want(GRANTED)
     );
     for extra in [
         json!({"image": "ghcr.io/example/whisper:1.2"}),
-        json!({"image": "ghcr.io/evil/whisper:1.2@sha256:abcd"}),
+        json!({"image": "ghcr.io/evil/whisper:1.2@sha256:9e4b9e7517a6b660f2cc903a19b257b1852d5b3344794e3ea334ff00ae677ac2"}),
         json!({}),
         json!({"image": pinned, "build": {"context": "."}}),
     ] {
@@ -450,7 +450,12 @@ fn the_sharers_own_image_pin_is_enforced() {
         })
     };
     assert_eq!(
-        verdicts("net", services("ghcr.io/example/relay:1")),
+        verdicts(
+            "net",
+            services(
+                "ghcr.io/example/relay:1@sha256:9e4b9e7517a6b660f2cc903a19b257b1852d5b3344794e3ea334ff00ae677ac2"
+            )
+        ),
         [
             v("pinned", "network_mode:service:vpn", GRANTED),
             v("vpn", "network_mode:host", GRANTED),
@@ -542,7 +547,7 @@ fn a_runtime_other_than_runc_is_a_gpu_request() {
 
 /// `box/infer` lists exact devices; `ns/side` has the broad `gpu`.
 fn infer(extra: serde_json::Value) -> serde_json::Value {
-    let mut s = json!({"image": "ghcr.io/example/infer:2"});
+    let mut s = json!({"image": "ghcr.io/example/infer:2@sha256:9e4b9e7517a6b660f2cc903a19b257b1852d5b3344794e3ea334ff00ae677ac2"});
     s.as_object_mut()
         .unwrap()
         .extend(extra.as_object().unwrap().clone());
@@ -735,5 +740,140 @@ fn listed_devices_are_scoped_to_the_service_and_its_image() {
     assert_eq!(
         verdicts("box", json!({"infer": wrong})),
         want("capability:image_mismatch")
+    );
+}
+
+/// A grant pinning `image` by tag admits nothing even when the service runs
+/// exactly that tag: a tag is a name any local build or tag can take.
+#[test]
+fn a_tag_only_pin_admits_nothing() {
+    let yaml = r#"
+version: 1
+peer_uid: 991
+roots:
+  docker:
+    path: /fast/docker
+    projects: true
+compose:
+  grants:
+    net/vpn:
+      image: ghcr.io/example/relay:1
+      host_network: true
+"#;
+    let compose = parse_policy(yaml).unwrap().compose().clone();
+    let cfg =
+        json!({"services": {"vpn": {"image": "ghcr.io/example/relay:1", "network_mode": "host"}}});
+    let r = rendered(cfg.to_string().as_bytes(), "net").unwrap();
+    let got: Vec<(String, bool, String)> =
+        check(&ProjectName::parse("net").unwrap(), &compose, &r.facts)
+            .into_iter()
+            .map(|r| (r.path, r.allowed, r.rule))
+            .collect();
+    assert_eq!(
+        got,
+        [(
+            "network_mode:host".to_string(),
+            false,
+            "capability:image_unpinned".to_string()
+        )]
+    );
+}
+
+/// A privileged lifecycle hook needs the service's `privileged` grant.
+#[test]
+fn a_privileged_hook_needs_the_privileged_grant() {
+    let svc = json!({"image": "x", "post_start": [{"command": ["x"], "privileged": true}],
+                     "pre_stop": [{"command": ["y"]}]});
+    assert_eq!(
+        verdicts("web", json!({"app": svc.clone()})),
+        [v(
+            "app",
+            "post_start[0].privileged",
+            "capability:privileged"
+        )]
+    );
+    assert_eq!(
+        verdicts("mon", json!({"agent": svc})),
+        [v("agent", "post_start[0].privileged", GRANTED)]
+    );
+}
+
+/// An attachment to the `host` network is judged as `network_mode: host`.
+#[test]
+fn a_host_network_attachment_needs_the_host_network_grant() {
+    let cfg = |svc: &str| {
+        json!({
+            "services": {svc: {"image": "x", "networks": {"hostnet": null}}},
+            "networks": {"hostnet": {"name": "host", "external": true}}
+        })
+    };
+    for (project, svc, rule) in [
+        ("web", "app", "capability:host_network"),
+        ("net", "side", GRANTED),
+    ] {
+        let r = rendered(cfg(svc).to_string().as_bytes(), project).unwrap();
+        let got: Vec<(String, String)> =
+            check(&ProjectName::parse(project).unwrap(), &policy(), &r.facts)
+                .into_iter()
+                .map(|r| (r.path, r.rule))
+                .collect();
+        assert_eq!(got, [("network_mode:host".to_string(), rule.to_string())]);
+    }
+}
+
+/// A volume that is not the project's own is admitted only by the
+/// service's grant naming it, under the grant's image pin.
+#[test]
+fn a_foreign_volume_needs_a_grant_naming_it() {
+    let yaml = r#"
+version: 1
+peer_uid: 991
+roots:
+  docker:
+    path: /fast/docker
+    projects: true
+compose:
+  grants:
+    media/app:
+      volumes: [library]
+    media/pinned:
+      image: ghcr.io/example/x:1
+      volumes: [library]
+"#;
+    let compose = parse_policy(yaml).unwrap().compose().clone();
+    let cfg = json!({"services": {"app": {"image": "x"}, "pinned": {"image": "ghcr.io/example/x:1"},
+                                   "other": {"image": "x"}}});
+    let r = rendered(cfg.to_string().as_bytes(), "media").unwrap();
+    let foreign = |service: &str, name: &str, refusal| ForeignVolume {
+        service: service.into(),
+        name: name.into(),
+        read_only: false,
+        refusal,
+    };
+    let got: Vec<(String, String, String)> = volumes(
+        &ProjectName::parse("media").unwrap(),
+        &compose,
+        &r.facts,
+        &[
+            foreign("app", "library", Fixed::UnownedVolume),
+            foreign("app", "db_data", Fixed::OtherProjectVolume),
+            foreign("other", "library", Fixed::UnownedVolume),
+            foreign("pinned", "library", Fixed::OtherProjectVolume),
+        ],
+    )
+    .into_iter()
+    .map(|r| {
+        assert_eq!(r.kind, HostPathKind::VolumeExisting);
+        (r.service.unwrap(), r.path, r.rule)
+    })
+    .collect();
+    assert_eq!(
+        got,
+        [
+            v("app", "library", GRANTED),
+            v("app", "db_data", "other_project_volume"),
+            v("other", "library", "unowned_volume"),
+            v("pinned", "library", "capability:image_unpinned"),
+        ]
     );
 }

@@ -522,6 +522,20 @@ fn validate_compose(compose: &ComposeSection) -> Result<Compose, PolicyError> {
                 return Err(refuse(field, "is listed twice"));
             }
         }
+        let mut seen = BTreeSet::new();
+        for volume in &g.volumes {
+            let field = format!(".volumes entry {volume:?}");
+            if crate::docker::args::VolumeName::parse(volume).is_none() {
+                return Err(refuse(
+                    field,
+                    "must be a docker volume name: 1 to 255 of [A-Za-z0-9_.-], starting with a \
+                     letter or digit, no wildcard",
+                ));
+            }
+            if !seen.insert(volume) {
+                return Err(refuse(field, "is listed twice"));
+            }
+        }
         grants.insert((project.clone(), service.clone()), g.clone());
     }
     Ok(Compose { grants })
@@ -1556,7 +1570,8 @@ pub(crate) mod tests {
             "media-curator/whisper": {
                 "image": "ghcr.io/x/whisper@sha256:00",
                 "gpu": true,
-                "group_add": ["video", "44"]
+                "group_add": ["video", "44"],
+                "volumes": ["media-library", "models_cache"]
             },
             "net/vpn": {"cap_add": ["NET_ADMIN"], "host_network": true}
         }}))
@@ -1567,6 +1582,7 @@ pub(crate) mod tests {
         let w = c.grant(&proj("media-curator"), &svc("whisper")).unwrap();
         assert!(w.gpu && !w.privileged && w.cap_add.is_empty());
         assert_eq!(w.group_add, ["video", "44"]);
+        assert_eq!(w.volumes, ["media-library", "models_cache"]);
         assert_eq!(
             c.grant(&proj("net"), &svc("vpn")).unwrap().cap_add,
             ["NET_ADMIN"]
@@ -1616,6 +1632,18 @@ pub(crate) mod tests {
             (
                 serde_json::json!({"a/b": {"group_add": ["-x"]}}),
                 ".group_add entry \"-x\"",
+            ),
+            (
+                serde_json::json!({"a/b": {"volumes": ["shared*"]}}),
+                ".volumes entry \"shared*\"",
+            ),
+            (
+                serde_json::json!({"a/b": {"volumes": ["-v"]}}),
+                ".volumes entry \"-v\"",
+            ),
+            (
+                serde_json::json!({"a/b": {"volumes": ["media", "media"]}}),
+                ".volumes entry \"media\"",
             ),
             (
                 serde_json::json!({"a/b": {"group_add": ["a b"]}}),

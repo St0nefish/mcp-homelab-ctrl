@@ -5142,6 +5142,12 @@
                     },
                     "unconfined": {
                       "type": "boolean"
+                    },
+                    "volumes": {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
                     }
                   },
                   "type": "object"

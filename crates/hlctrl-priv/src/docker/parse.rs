@@ -79,8 +79,7 @@ pub const IMAGE_FORMAT: &str = concat!(
 pub const VOLUME_LS_FORMAT: &str = "{{json .Name}}";
 
 /// `docker volume inspect --format`.
-pub const VOLUME_INSPECT_FORMAT: &str =
-    r#"{"name":{{json .Name}},"driver":{{json .Driver}},"options":{{json .Options}}}"#;
+pub const VOLUME_INSPECT_FORMAT: &str = r#"{"name":{{json .Name}},"driver":{{json .Driver}},"options":{{json .Options}},"labels":{{json .Labels}}}"#;
 
 /// `--format '{{json .}}'` for `image ls` and `system df`.
 pub const JSON_ROW: &str = "{{json .}}";
@@ -966,13 +965,29 @@ pub fn volume_names(bytes: &[u8]) -> Result<Vec<VolumeName>, ParseError> {
         .collect()
 }
 
-/// An existing volume's options (`docker volume inspect`).
+/// An existing volume's driver, options and labels (`docker volume
+/// inspect`).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct VolumeInfo {
     pub name: String,
     pub driver: String,
     #[serde(default)]
     pub options: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    pub labels: Option<BTreeMap<String, String>>,
+}
+
+/// The label compose marks a volume it created with, naming its project.
+pub const COMPOSE_PROJECT_LABEL: &str = "com.docker.compose.project";
+
+impl VolumeInfo {
+    /// The compose project that created the volume, by its label.
+    pub fn compose_project(&self) -> Option<&str> {
+        self.labels
+            .as_ref()?
+            .get(COMPOSE_PROJECT_LABEL)
+            .map(String::as_str)
+    }
 }
 
 /// Parse `docker volume inspect --format VOLUME_INSPECT_FORMAT`.
@@ -1506,13 +1521,15 @@ mod tests {
         assert_eq!(v.len(), 2);
         assert!(volume_names(b"\"-bad\"\n").is_err());
         let i = volume_inspect(
-            br#"{"name":"web_data","driver":"local","options":{"device":"/srv/data","o":"bind","type":"none"}}
-{"name":"other","driver":"local","options":null}
+            br#"{"name":"web_data","driver":"local","options":{"device":"/srv/data","o":"bind","type":"none"},"labels":{"com.docker.compose.project":"web"}}
+{"name":"other","driver":"local","options":null,"labels":null}
 "#,
         )
         .unwrap();
         assert_eq!(i[0].options.as_ref().unwrap()["device"], "/srv/data");
+        assert_eq!(i[0].compose_project(), Some("web"));
         assert_eq!(i[1].options, None);
+        assert_eq!(i[1].compose_project(), None);
     }
 
     #[test]

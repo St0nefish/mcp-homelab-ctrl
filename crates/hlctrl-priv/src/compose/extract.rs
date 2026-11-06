@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::Value as Json;
 use serde_yaml_ng::Value as Yaml;
 
-use crate::proto::docker_ops::HostPathKind;
+use crate::proto::docker_ops::{FixedBindRule, HostPathKind};
 
 /// One host path a container gets or compose reads.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,6 +61,21 @@ pub struct NamedVolumeUse {
     /// The volume's docker name (top-level `volumes.<k>.name`, or `<k>`).
     pub name: String,
     pub read_only: bool,
+    /// The top-level volume is `external`: compose never creates it.
+    pub external: bool,
+}
+
+/// An entry of the rendered config refused outright, whatever the policy:
+/// an [`super::keys::Unjudged`] key (`unjudged_key`, kind
+/// [`HostPathKind::Capability`]) or a volume whose driver or options are not
+/// judged (`volume_driver`, kind [`HostPathKind::VolumeDriverOpts`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refused {
+    pub service: Option<String>,
+    pub kind: HostPathKind,
+    /// What is refused: the key's path, or `<volume name>:<what>`.
+    pub path: String,
+    pub rule: FixedBindRule,
 }
 
 /// What the rendered config yields.
@@ -73,6 +88,8 @@ pub struct Rendered {
     /// docker-socket proxy (§10.3) and what the content check judges
     /// (§10.10).
     pub facts: BTreeMap<String, ServiceFacts>,
+    /// What the check refuses whatever the policy ([`Refused`]).
+    pub refused: Vec<Refused>,
 }
 
 /// The service-level facts of one rendered service the bind and content
@@ -120,6 +137,15 @@ pub struct ServiceFacts {
     pub device_requests: Vec<DeviceRequest>,
     /// `volumes_from` is non-empty.
     pub volumes_from: bool,
+    /// The lifecycle hooks (`post_start[<i>]`, `pre_stop[<i>]`) that set
+    /// `privileged: true`: each runs a process with every capability in the
+    /// container.
+    pub privileged_hooks: Vec<String>,
+    /// `post_start` or `pre_stop` is set.
+    pub hooks: bool,
+    /// The named volumes the service mounts whose driver or `driver_opts`
+    /// are not judged ([`VolumeOpts::Unjudged`]), by docker name.
+    pub unjudged_volumes: Vec<String>,
 }
 
 /// One device request of a service, as the content check (§10.10) judges
@@ -313,7 +339,74 @@ fn non_empty(def: &Json, key: &str) -> bool {
     }
 }
 
-fn service_facts(def: &Json) -> ServiceFacts {
+/// The `security_opt` entries that keep the default confinement: setting
+/// `no-new-privileges`, or naming the default seccomp or AppArmor profile.
+/// Every other entry (`label=...` of any kind, a seccomp profile file, a
+/// named AppArmor profile, `systempaths=unconfined`, ...) is judged as
+/// unconfining (§10.10). Matched exactly.
+pub const CONFINING_SECURITY_OPTS: &[&str] = &[
+    "no-new-privileges",
+    "no-new-privileges:true",
+    "no-new-privileges=true",
+    "no-new-privileges:false",
+    "no-new-privileges=false",
+    "seccomp=builtin",
+    "seccomp:builtin",
+    "apparmor=docker-default",
+    "apparmor:docker-default",
+];
+
+/// The docker name of the top-level network `key` a service attaches to,
+/// as compose resolves it: its `name`, else `key` itself when external,
+/// else `<project>_<key>`.
+fn network_name(top: Option<&serde_json::Map<String, Json>>, key: &str, project: &str) -> String {
+    let def = top.and_then(|t| t.get(key));
+    if let Some(n) = def.and_then(|d| d.get("name")).and_then(as_str) {
+        return n.to_string();
+    }
+    let external = def
+        .and_then(|d| d.get("external"))
+        .is_some_and(|e| e.as_bool().unwrap_or(true));
+    if external {
+        key.to_string()
+    } else {
+        format!("{project}_{key}")
+    }
+}
+
+/// The docker name of the top-level volume `key` and whether it is
+/// external: its `name`, else `key` itself when external, else
+/// `<project>_<key>`.
+fn volume_name(
+    top: Option<&serde_json::Map<String, Json>>,
+    key: &str,
+    project: &str,
+) -> (String, bool) {
+    let def = top.and_then(|t| t.get(key));
+    let external = def
+        .and_then(|t| t.get("external"))
+        .is_some_and(|e| e.as_bool().unwrap_or(true));
+    let name = def
+        .and_then(|t| t.get("name"))
+        .and_then(as_str)
+        .map_or_else(
+            || {
+                if external {
+                    key.to_string()
+                } else {
+                    format!("{project}_{key}")
+                }
+            },
+            str::to_string,
+        );
+    (name, external)
+}
+
+fn service_facts(
+    def: &Json,
+    top_networks: Option<&serde_json::Map<String, Json>>,
+    project: &str,
+) -> ServiceFacts {
     let mut f = ServiceFacts {
         image: def.get("image").and_then(as_str).map(str::to_string),
         build: def.get("build").is_some_and(|b| !b.is_null()),
@@ -334,21 +427,51 @@ fn service_facts(def: &Json) -> ServiceFacts {
             shares_namespace(v).then(|| (k, v.to_string()))
         })
         .collect();
+    // An attachment to the predefined `host` network (a top-level network
+    // whose docker name is `host`) is host networking, as `network_mode:
+    // host` is; it takes that key's place in the order.
+    let attached: Vec<&str> = match def.get("networks") {
+        Some(Json::Object(m)) => m.keys().map(String::as_str).collect(),
+        Some(Json::Array(a)) => a.iter().filter_map(as_str).collect(),
+        _ => Vec::new(),
+    };
+    let on_host = attached
+        .iter()
+        .any(|k| network_name(top_networks, k, project) == "host");
+    if on_host && !f.host_modes.iter().any(|(k, _)| *k == "network_mode") {
+        let rank = |k: &str| HOST_MODE_KEYS.iter().position(|h| *h == k);
+        let pos = f
+            .host_modes
+            .iter()
+            .position(|(k, _)| rank(k) > rank("network_mode"))
+            .unwrap_or(f.host_modes.len());
+        f.host_modes
+            .insert(pos, ("network_mode", "host".to_string()));
+    }
     f.host_namespace = !f.host_modes.is_empty();
-    f.unconfined_opts = def
-        .get("security_opt")
-        .and_then(Json::as_array)
+    f.unconfined_opts = string_list(def, "security_opt")
         .into_iter()
-        .flatten()
-        .filter(|o| {
-            o.as_str().is_none_or(|s| {
-                let s = s.to_ascii_lowercase();
-                s.contains("unconfined") || s == "label=disable" || s == "label:disable"
-            })
-        })
-        .map(|o| o.as_str().map_or_else(|| o.to_string(), str::to_string))
+        .filter(|o| !CONFINING_SECURITY_OPTS.contains(&o.as_str()))
         .collect();
     f.unconfined = !f.unconfined_opts.is_empty();
+    for hook in ["post_start", "pre_stop"] {
+        f.hooks |= non_empty(def, hook);
+        for (i, e) in def
+            .get(hook)
+            .and_then(Json::as_array)
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            // Any value but absent, null or `false` is judged as `true`.
+            let privileged = e
+                .get("privileged")
+                .is_some_and(|p| !matches!(p, Json::Null | Json::Bool(false)));
+            if privileged {
+                f.privileged_hooks.push(format!("{hook}[{i}]"));
+            }
+        }
+    }
     let reserved = def
         .get("deploy")
         .and_then(|d| d.get("resources"))
@@ -440,32 +563,119 @@ pub fn is_remote_context(s: &str) -> bool {
         || s.starts_with("target:")
 }
 
-/// Whether bind options (`o` of a local volume's `driver_opts`) bind.
-fn opts_bind(o: &str) -> bool {
-    o.split(',').any(|t| t == "bind" || t == "rbind")
+/// What a named volume's driver and options give a container (§10.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VolumeOpts {
+    /// The `local` driver with no options: a directory docker owns.
+    Plain,
+    /// The `local` driver binding a host path, which the bind check judges
+    /// (`volume_driver_opts`, `volume_existing`).
+    Bind { device: String, read_only: bool },
+    /// The `local` driver mounting a fresh `tmpfs`: no host path.
+    Tmpfs,
+    /// Anything else, refused (`volume_driver`): a driver other than
+    /// `local`, which mounts whatever its plugin does, or options that mount
+    /// a filesystem (a block device, `overlay`, `nfs`, ...) or that are not
+    /// read. Says what: `driver=<d>` or `driver_opts`.
+    Unjudged(String),
 }
 
-fn opts_ro(o: &str) -> bool {
-    o.split(',').any(|t| t == "ro")
+/// The `o` tokens of a bind.
+const BIND_O: &[&str] = &["bind", "rbind", "ro", "rw"];
+
+/// An `o` token of a `tmpfs` mount: a flag, or a size or ownership.
+fn tmpfs_o(t: &str) -> bool {
+    matches!(t, "ro" | "rw" | "noexec" | "nosuid" | "nodev")
+        || ["size=", "mode=", "uid=", "gid=", "nr_inodes=", "nr_blocks="]
+            .iter()
+            .any(|p| t.starts_with(p))
 }
 
-/// The host device a local volume's options bind, if any: `device` when
-/// `type` is `bind` or `o` holds `bind`/`rbind`.
-pub fn bound_device(opts: &BTreeMap<String, String>) -> Option<(String, bool)> {
-    let o = opts.get("o").map_or("", String::as_str);
+/// Judge a named volume's `driver` and `driver_opts`. `opts` is `Err` when
+/// the options are not a map of strings, `Ok(None)` when absent.
+///
+/// The `local` driver hands `type`, `o` and `device` to mount(2) on the
+/// host, so only two shapes are admitted beside no options at all: a bind
+/// (`type` absent, `none` or `bind`; `o` of `bind`, `rbind`, `ro`, `rw`
+/// only, binding; a `device`), and a `tmpfs` (`type: tmpfs`, `device`
+/// absent or `tmpfs`, `o` of flags and sizes).
+pub fn volume_opts(
+    driver: Option<&str>,
+    opts: Result<Option<&BTreeMap<String, String>>, ()>,
+) -> VolumeOpts {
+    match driver {
+        None | Some("" | "local") => {}
+        Some(d) => return VolumeOpts::Unjudged(format!("driver={d}")),
+    }
+    let unjudged = || VolumeOpts::Unjudged("driver_opts".into());
+    let Ok(opts) = opts else {
+        return unjudged();
+    };
+    let Some(opts) = opts.filter(|m| !m.is_empty()) else {
+        return VolumeOpts::Plain;
+    };
+    if opts
+        .keys()
+        .any(|k| !matches!(k.as_str(), "type" | "o" | "device"))
+    {
+        return unjudged();
+    }
     let t = opts.get("type").map_or("", String::as_str);
-    let device = opts.get("device")?;
-    (t == "bind" || opts_bind(o)).then(|| (device.clone(), opts_ro(o)))
+    let o: Vec<&str> = opts
+        .get("o")
+        .map_or("", String::as_str)
+        .split(',')
+        .filter(|t| !t.is_empty())
+        .collect();
+    let device = opts.get("device").map_or("", String::as_str);
+    match t {
+        "" | "none" | "bind" => {
+            let binds = t == "bind" || o.iter().any(|t| *t == "bind" || *t == "rbind");
+            if binds && !device.is_empty() && o.iter().all(|t| BIND_O.contains(t)) {
+                VolumeOpts::Bind {
+                    device: device.to_string(),
+                    read_only: o.contains(&"ro"),
+                }
+            } else {
+                unjudged()
+            }
+        }
+        "tmpfs" if matches!(device, "" | "tmpfs") && o.iter().all(|t| tmpfs_o(t)) => {
+            VolumeOpts::Tmpfs
+        }
+        _ => unjudged(),
+    }
 }
 
-fn string_map(v: Option<&Json>) -> BTreeMap<String, String> {
-    v.and_then(Json::as_object)
-        .map(|m| {
-            m.iter()
-                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
-                .collect()
-        })
-        .unwrap_or_default()
+/// A map of strings: `Err` when it is not a map or a value is not a
+/// string, `Ok(None)` when absent or null.
+fn string_map(v: Option<&Json>) -> Result<Option<BTreeMap<String, String>>, ()> {
+    match v {
+        None | Some(Json::Null) => Ok(None),
+        Some(Json::Object(m)) => m
+            .iter()
+            .map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())).ok_or(()))
+            .collect::<Result<_, _>>()
+            .map(Some),
+        Some(_) => Err(()),
+    }
+}
+
+/// Whether `image` is pinned by digest (`<name>[:tag]@sha256:<64 hex>`):
+/// a reference that names content, which no local build or tag can take
+/// (§10.3, §10.10). A tag alone names whatever image last took it.
+pub fn digest_pinned(image: &str) -> bool {
+    let Some((name, digest)) = image.rsplit_once('@') else {
+        return false;
+    };
+    let Some(hex) = digest.strip_prefix("sha256:") else {
+        return false;
+    };
+    !name.is_empty()
+        && hex.len() == 64
+        && hex
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// A short-syntax volume `src:dst[:opts]`: the source and read-only flag
@@ -507,7 +717,63 @@ pub fn rendered(bytes: &[u8], project: &str) -> Result<Rendered, ExtractError> {
         .and_then(Json::as_object)
         .ok_or_else(|| ExtractError("no services map".into()))?;
     let top_volumes = doc.get("volumes").and_then(Json::as_object);
+    let top_networks = doc.get("networks").and_then(Json::as_object);
     let mut out = Rendered::default();
+    for u in super::keys::unjudged(&doc) {
+        out.refused.push(Refused {
+            service: u.service,
+            kind: HostPathKind::Capability,
+            path: u.key,
+            rule: FixedBindRule::UnjudgedKey,
+        });
+    }
+    // Each top-level volume's driver and options, judged once.
+    let volume_verdict = |key: &str| -> VolumeOpts {
+        let top = top_volumes.and_then(|t| t.get(key));
+        let driver = top.and_then(|t| t.get("driver"));
+        let opts = string_map(top.and_then(|t| t.get("driver_opts")));
+        let opts = opts.as_ref().map(Option::as_ref).map_err(|_| ());
+        match driver {
+            None | Some(Json::Null) => volume_opts(None, opts),
+            Some(Json::String(d)) => volume_opts(Some(d), opts),
+            Some(other) => VolumeOpts::Unjudged(format!("driver={other}")),
+        }
+    };
+    // A declared volume no service mounts is still created by compose: an
+    // unjudged one is refused at project level.
+    let mounted: BTreeSet<&str> = services
+        .values()
+        .flat_map(|def| {
+            def.get("volumes")
+                .and_then(Json::as_array)
+                .into_iter()
+                .flatten()
+        })
+        .filter_map(|v| match v {
+            Json::String(short) => match short_volume(short) {
+                ShortVolume::Named(src, _) => top_volumes
+                    .and_then(|t| t.get_key_value(src.as_str()))
+                    .map(|(k, _)| k.as_str()),
+                _ => None,
+            },
+            o if o.get("type").and_then(as_str).unwrap_or("volume") == "volume" => {
+                o.get("source").and_then(as_str)
+            }
+            _ => None,
+        })
+        .collect();
+    for (key, _) in top_volumes.into_iter().flatten() {
+        if let VolumeOpts::Unjudged(what) = volume_verdict(key)
+            && !mounted.contains(key.as_str())
+        {
+            out.refused.push(Refused {
+                service: None,
+                kind: HostPathKind::VolumeDriverOpts,
+                path: format!("{}:{what}", volume_name(top_volumes, key, project).0),
+                rule: FixedBindRule::VolumeDriver,
+            });
+        }
+    }
 
     // Top-level secrets and configs: checked once project-level, then once
     // per service that references them (§10.2 "Service scope").
@@ -561,7 +827,8 @@ pub fn rendered(bytes: &[u8], project: &str) -> Result<Rendered, ExtractError> {
 
     for (svc, def) in services {
         out.services.push(svc.clone());
-        out.facts.insert(svc.clone(), service_facts(def));
+        out.facts
+            .insert(svc.clone(), service_facts(def, top_networks, project));
         let s = Some(svc.as_str());
 
         // env_file: strings, or {path, required}.
@@ -641,36 +908,35 @@ pub fn rendered(bytes: &[u8], project: &str) -> Result<Rendered, ExtractError> {
                         .push(HostPath::new(s, HostPathKind::VolumeBind, &source, ro))
                 }
                 "volume" if !source.is_empty() => {
-                    let top = top_volumes.and_then(|t| t.get(&source));
-                    let external = top
-                        .and_then(|t| t.get("external"))
-                        .is_some_and(|e| e.as_bool().unwrap_or(true));
-                    let name = top
-                        .and_then(|t| t.get("name"))
-                        .and_then(as_str)
-                        .map_or_else(
-                            || {
-                                if external {
-                                    source.clone()
-                                } else {
-                                    format!("{project}_{source}")
-                                }
-                            },
-                            str::to_string,
-                        );
-                    let opts = string_map(top.and_then(|t| t.get("driver_opts")));
-                    if let Some((device, opt_ro)) = bound_device(&opts) {
-                        out.host_paths.push(HostPath::new(
+                    let (name, external) = volume_name(top_volumes, &source, project);
+                    match volume_verdict(&source) {
+                        VolumeOpts::Plain | VolumeOpts::Tmpfs => {}
+                        VolumeOpts::Bind {
+                            device,
+                            read_only: opt_ro,
+                        } => out.host_paths.push(HostPath::new(
                             s,
                             HostPathKind::VolumeDriverOpts,
                             &device,
                             ro || opt_ro,
-                        ));
+                        )),
+                        VolumeOpts::Unjudged(what) => {
+                            out.refused.push(Refused {
+                                service: Some(svc.clone()),
+                                kind: HostPathKind::VolumeDriverOpts,
+                                path: format!("{name}:{what}"),
+                                rule: FixedBindRule::VolumeDriver,
+                            });
+                            if let Some(f) = out.facts.get_mut(svc) {
+                                f.unjudged_volumes.push(name.clone());
+                            }
+                        }
                     }
                     out.named_volumes.push(NamedVolumeUse {
                         service: svc.clone(),
                         name,
                         read_only: ro,
+                        external,
                     });
                 }
                 _ => {}
@@ -1288,36 +1554,221 @@ mod tests {
     }
 
     #[test]
-    fn driver_opts_bind_detection() {
+    fn volume_opts_admit_only_binds_and_tmpfs() {
         let m = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
             pairs
                 .iter()
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect()
         };
+        let judge = |pairs: &[(&str, &str)]| volume_opts(Some("local"), Ok(Some(&m(pairs))));
+        let bind = |d: &str, ro| VolumeOpts::Bind {
+            device: d.into(),
+            read_only: ro,
+        };
+        let unjudged = VolumeOpts::Unjudged("driver_opts".into());
         assert_eq!(
-            bound_device(&m(&[("type", "none"), ("o", "bind"), ("device", "/x")])),
-            Some(("/x".into(), false))
+            judge(&[("type", "none"), ("o", "bind"), ("device", "/x")]),
+            bind("/x", false)
         );
         assert_eq!(
-            bound_device(&m(&[("o", "rbind,ro"), ("device", "/x")])),
-            Some(("/x".into(), true))
+            judge(&[("o", "rbind,ro"), ("device", "/x")]),
+            bind("/x", true)
         );
         assert_eq!(
-            bound_device(&m(&[("type", "bind"), ("device", "/x")])),
-            Some(("/x".into(), false))
+            judge(&[("type", "bind"), ("device", "/x")]),
+            bind("/x", false)
         );
         assert_eq!(
-            bound_device(&m(&[
+            judge(&[("type", "tmpfs"), ("device", "tmpfs")]),
+            VolumeOpts::Tmpfs
+        );
+        assert_eq!(
+            judge(&[("type", "tmpfs"), ("o", "size=100m,uid=1000,noexec")]),
+            VolumeOpts::Tmpfs
+        );
+        assert_eq!(judge(&[]), VolumeOpts::Plain);
+        assert_eq!(volume_opts(None, Ok(None)), VolumeOpts::Plain);
+        // A filesystem mounted from a device, overlay, a network share, a
+        // bind with options beyond ro/rw, a key not read, no bind at all.
+        for pairs in [
+            &[("type", "ext4"), ("device", "/dev/sda1")][..],
+            &[
+                ("type", "overlay"),
+                ("o", "lowerdir=/etc,upperdir=/u,workdir=/w"),
+                ("device", "overlay"),
+            ],
+            &[
                 ("type", "nfs"),
                 ("o", "addr=1.2.3.4"),
-                ("device", ":/export")
-            ])),
-            None
-        );
+                ("device", ":/export"),
+            ],
+            &[("type", "cifs"), ("o", "username=x"), ("device", "//h/s")],
+            &[("type", "none"), ("o", "bind,suid"), ("device", "/x")],
+            &[("type", "none"), ("device", "/x")],
+            &[("type", "none"), ("o", "bind")],
+            &[("type", "tmpfs"), ("device", "/dev/sda1")],
+            &[("type", "tmpfs"), ("o", "exec,suid")],
+            &[("type", "bind"), ("device", "/x"), ("extra", "1")],
+        ] {
+            assert_eq!(judge(pairs), unjudged, "{pairs:?}");
+        }
+        assert_eq!(volume_opts(Some("local"), Err(())), unjudged);
         assert_eq!(
-            bound_device(&m(&[("type", "tmpfs"), ("device", "tmpfs")])),
-            None
+            volume_opts(Some("rexray/ebs"), Ok(None)),
+            VolumeOpts::Unjudged("driver=rexray/ebs".into())
+        );
+    }
+
+    #[test]
+    fn only_a_sha256_digest_pins_an_image() {
+        let d = "sha256:9e4b9e7517a6b660f2cc903a19b257b1852d5b3344794e3ea334ff00ae677ac2";
+        for (image, want) in [
+            (format!("tecnativa/docker-socket-proxy:0.3@{d}"), true),
+            (format!("ghcr.io/x/y@{d}"), true),
+            ("tecnativa/docker-socket-proxy:0.3".into(), false),
+            ("x@sha256:abcd".into(), false),
+            (format!("x@{}", d.to_uppercase()), false),
+            (format!("@{d}"), false),
+            (format!("x@sha512:{}", &d[7..]), false),
+        ] {
+            assert_eq!(digest_pinned(&image), want, "{image}");
+        }
+    }
+
+    /// Volumes whose driver or options are not judged are refused, per
+    /// service that mounts them and at project level when none does; a
+    /// bind is still a host path.
+    #[test]
+    fn rendered_refuses_unjudged_volumes() {
+        let cfg = json!({
+            "services": {"app": {"image": "x", "volumes": [
+                {"type": "volume", "source": "disk", "target": "/d"},
+                {"type": "volume", "source": "plug", "target": "/p"},
+                {"type": "volume", "source": "data", "target": "/data"},
+                "fast:/f"
+            ]}},
+            "volumes": {
+                "disk": {"driver_opts": {"type": "ext4", "device": "/dev/sdb1"}},
+                "plug": {"name": "shared", "driver": "rexray/ebs"},
+                "data": {"driver_opts": {"type": "none", "o": "bind", "device": "/srv/data"}},
+                "fast": {"driver_opts": {"type": "tmpfs", "device": "tmpfs"}},
+                "idle": {"driver_opts": {"type": "nfs", "o": "addr=h", "device": ":/e"}},
+                "odd": {"driver_opts": {"type": "none", "o": 1, "device": "/x"}}
+            }
+        });
+        let r = rendered(cfg.to_string().as_bytes(), "web").unwrap();
+        let refused: Vec<(Option<&str>, HostPathKind, &str, FixedBindRule)> = r
+            .refused
+            .iter()
+            .map(|x| (x.service.as_deref(), x.kind, x.path.as_str(), x.rule))
+            .collect();
+        let k = HostPathKind::VolumeDriverOpts;
+        let rule = FixedBindRule::VolumeDriver;
+        assert_eq!(
+            refused,
+            [
+                (None, k, "web_idle:driver_opts", rule),
+                (None, k, "web_odd:driver_opts", rule),
+                (Some("app"), k, "web_disk:driver_opts", rule),
+                (Some("app"), k, "shared:driver=rexray/ebs", rule),
+            ]
+        );
+        assert_eq!(r.facts["app"].unjudged_volumes, ["web_disk", "shared"]);
+        assert!(kinds(&r).contains(&(Some("app"), k, "/srv/data", false)));
+    }
+
+    /// An attachment to a network whose docker name is `host` is host
+    /// networking; one to any other network is not.
+    #[test]
+    fn a_host_network_attachment_is_host_networking() {
+        let cfg = json!({
+            "services": {
+                "list": {"image": "x", "networks": ["hostnet"], "pid": "host", "ipc": "host"},
+                "map": {"image": "x", "networks": {"hostnet": null, "front": {"aliases": ["a"]}}},
+                "plain": {"image": "x", "networks": {"front": null, "default": null}},
+                "bare": {"image": "x", "networks": ["host"]}
+            },
+            "networks": {
+                "hostnet": {"name": "host", "external": true},
+                "front": {"name": "proxy", "external": true},
+                "default": {"name": "web_default"},
+                "host": {"external": true}
+            }
+        });
+        let r = rendered(cfg.to_string().as_bytes(), "web").unwrap();
+        let host = ("network_mode", "host".to_string());
+        assert_eq!(
+            r.facts["list"].host_modes,
+            [
+                ("pid", "host".to_string()),
+                host.clone(),
+                ("ipc", "host".to_string())
+            ]
+        );
+        assert_eq!(r.facts["map"].host_modes, std::slice::from_ref(&host));
+        assert!(r.facts["map"].host_namespace);
+        assert_eq!(r.facts["bare"].host_modes, [host]);
+        assert!(r.facts["plain"].host_modes.is_empty());
+    }
+
+    /// Lifecycle hooks: each privileged one is named, any hook is noted.
+    #[test]
+    fn privileged_hooks_are_facts() {
+        let cfg = json!({"services": {
+            "app": {"image": "x",
+                    "post_start": [{"command": ["a"]}, {"command": ["b"], "privileged": true}],
+                    "pre_stop": [{"command": ["c"], "privileged": "yes"}]},
+            "calm": {"image": "x", "post_start": [{"command": ["a"], "privileged": false}]},
+            "none": {"image": "x"}
+        }});
+        let r = rendered(cfg.to_string().as_bytes(), "web").unwrap();
+        assert_eq!(
+            r.facts["app"].privileged_hooks,
+            ["post_start[1]", "pre_stop[0]"]
+        );
+        assert!(r.facts["app"].hooks && !r.facts["app"].privileged);
+        assert!(r.facts["calm"].hooks && r.facts["calm"].privileged_hooks.is_empty());
+        assert!(!r.facts["none"].hooks);
+    }
+
+    /// Every `security_opt` but the confining ones is unconfining.
+    #[test]
+    fn security_opts_are_judged_by_allowlist() {
+        let opts = [
+            "no-new-privileges:true",
+            "no-new-privileges",
+            "seccomp=builtin",
+            "apparmor=docker-default",
+            "label=type:spc_t",
+            "label=level:s0:c100,c200",
+            "label=user:unconfined_u",
+            "label:disable",
+            "seccomp=/srv/allow-all.json",
+            "apparmor=permissive",
+            "systempaths=unconfined",
+            "writable-cgroups=true",
+            "Apparmor=Docker-Default",
+        ];
+        let cfg = json!({"services": {"app": {"image": "x", "security_opt": opts}}});
+        let r = rendered(cfg.to_string().as_bytes(), "web").unwrap();
+        assert_eq!(r.facts["app"].unconfined_opts, opts[4..]);
+        assert!(r.facts["app"].unconfined);
+    }
+
+    /// Unjudged keys are refused outright, as `capability` entries.
+    #[test]
+    fn rendered_refuses_unjudged_keys() {
+        let cfg = json!({"services": {"app": {"image": "x", "use_api_socket": true}}});
+        let r = rendered(cfg.to_string().as_bytes(), "web").unwrap();
+        assert_eq!(
+            r.refused,
+            [Refused {
+                service: Some("app".into()),
+                kind: HostPathKind::Capability,
+                path: "use_api_socket".into(),
+                rule: FixedBindRule::UnjudgedKey,
+            }]
         );
     }
 
