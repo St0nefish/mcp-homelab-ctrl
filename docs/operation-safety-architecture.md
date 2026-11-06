@@ -470,7 +470,9 @@ mutating op on a root-addressed path on the server's own node fails closed when
 the node could not say which project encloses the path (`compose.discover`
 answered `unavailable`): the server's own project cannot be ruled out, so the
 call is refused with the helper's `unavailable` error, naming the path and the
-cause, and may be retried once discovery works.
+cause, and may be retried once discovery works. It fails closed the same way
+(`self_target`) when several projects claim the path's directory equally and
+one of them is the server's own.
 
 ---
 

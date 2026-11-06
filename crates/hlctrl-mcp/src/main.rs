@@ -17576,6 +17576,90 @@ nodes:
             assert!(env.exists());
         }
 
+        /// A mutation of a root-addressed path in a directory that several
+        /// projects claim equally is refused (`self_target`) on this server's
+        /// own node when one claimant is this server's own project, since
+        /// which one encloses the path is not known; claimants that are not
+        /// this server's, and another node, are not refused.
+        #[tokio::test]
+        async fn an_ambiguous_enclosing_project_with_this_server_among_its_claimants_is_refused() {
+            use hlctrl_priv::proto::docker_ops::{
+                ComposeDiscover, DiscoverResult, DiscoveredProject, ProjectSource,
+            };
+            use hlctrl_priv::proto::types::{PathRef, ProjectName, RelPath, RootName};
+            let Some((fx, _d, mut server, h)) = authelia_with_compose_file() else {
+                return;
+            };
+            let claimed_by = |names: &'static [&'static str]| {
+                h.on::<ComposeDiscover, _>(move |_| {
+                    Ok(DiscoverResult {
+                        projects: names
+                            .iter()
+                            .map(|p| DiscoveredProject {
+                                project: ProjectName::parse(p).unwrap(),
+                                root: RootName::parse("apps").unwrap(),
+                                dir: PathRef {
+                                    root: RootName::parse("apps").unwrap(),
+                                    rel: RelPath::parse("authelia").unwrap(),
+                                },
+                                files: vec![RelPath::parse("compose.yaml").unwrap()],
+                                from: ProjectSource::Probe,
+                            })
+                            .collect(),
+                        skipped: vec![],
+                    })
+                });
+            };
+            server.self_identity = Some(SelfIdentity {
+                project: "authelia".into(),
+                node: "alpha".into(),
+            });
+            let write = || {
+                Parameters(FileWriteParams {
+                    changelog: true,
+                    service: None,
+                    root: Some("apps".into()),
+                    node: Some("alpha".into()),
+                    path: "authelia/.env".into(),
+                    kind: EntryKind::File,
+                    content: Some("X=1\n".into()),
+                    read_sha256: None,
+                    owner: None,
+                    group: None,
+                    mode: None,
+                    reason: None,
+                })
+            };
+            let env = fx.path().join("apps/authelia/.env");
+            claimed_by(&["authelia", "shadow"]);
+            let Json(out) = server.homelab_file_write(write()).await;
+            assert_eq!(out.0["error"], "self_target", "{}", out.0);
+            assert!(
+                out.0["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("authelia, shadow")),
+                "{}",
+                out.0
+            );
+            assert!(!env.exists(), "nothing was written");
+
+            // Claimants that are not this server's own.
+            claimed_by(&["other", "shadow"]);
+            let Json(out) = server.homelab_file_write(write()).await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
+            assert!(env.exists());
+            std::fs::remove_file(&env).unwrap();
+
+            // The same ambiguity on another node is not this server.
+            claimed_by(&["authelia", "shadow"]);
+            server.self_identity = Some(SelfIdentity {
+                project: "authelia".into(),
+                node: "elsewhere".into(),
+            });
+            let Json(out) = server.homelab_file_write(write()).await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
+        }
+
         /// When the node's helper fails to enumerate its project roots, an
         /// action call under a root rule is refused with the failure's code
         /// in the audit row (never a bare "out of scope"), while a listing

@@ -905,7 +905,9 @@ impl HomelabServer {
     /// of a root-addressed path on this server's own node, whose enclosing
     /// project the node could not say (`ResolvedFile::project_unknown`), is
     /// refused as well, with the helper's `unavailable` error: the project
-    /// cannot be ruled out as this server's own.
+    /// cannot be ruled out as this server's own. So is one in a directory that
+    /// several projects claim equally when this server's own project is one of
+    /// them (`ResolvedFile::project_claimants`), with `self_target`.
     pub(crate) fn refuse_self_file(&self, op: &str, target: &ResolvedFile) -> Result<(), HlError> {
         let Some(id) = &self.self_identity else {
             return Ok(());
@@ -931,6 +933,34 @@ impl HomelabServer {
             return Err(HlError::Helper {
                 node: target.node.clone(),
                 error: Box::new(error),
+            });
+        }
+        // Likewise when several projects claim the path's directory equally
+        // and one of them is this server's own: which project encloses the
+        // path is not known, so it cannot be ruled out.
+        if target.node == id.node
+            && !reads
+            && target
+                .project_claimants
+                .iter()
+                .any(|p| p.as_str() == id.project)
+        {
+            return Err(HlError::SelfTarget {
+                message: format!(
+                    "{} lies in a directory that several compose projects claim ({}), one of \
+                     them this server's own '{}' on {}, so it cannot be ruled out as part of it: \
+                     its files decide what this server runs with. Change them on the node \
+                     directly",
+                    target.path,
+                    target
+                        .project_claimants
+                        .iter()
+                        .map(|p| p.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    id.project,
+                    id.node
+                ),
             });
         }
         let ours = target.node == id.node

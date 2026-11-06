@@ -4688,8 +4688,10 @@ the node could not say which project encloses the path (`compose.discover`
 answered `unavailable`), is refused too, because the path cannot be ruled out
 as the server's own: the error is the helper's `unavailable` (`error: "helper"`,
 `kind: "unavailable"`), its message names the path and the cause, and the call
-can be retried once the node can discover its projects. A read is not refused
-for this. `homelab_secret_list` (names only) is not guarded. The variables:
+can be retried once the node can discover its projects. A mutating op on such
+a path in a directory that several projects claim equally, one of them the
+server's own, is refused with `self_target` as well, since which project
+encloses the path is not known. A read is not refused for either. `homelab_secret_list` (names only) is not guarded. The variables:
 
 - **`HLCTRL_MCP_SELF_PROJECT`** — the compose project name (the
   `com.docker.compose.project` label) this server runs in, e.g. `mcp-hl-ctrl`.

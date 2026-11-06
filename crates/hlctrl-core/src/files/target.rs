@@ -136,6 +136,12 @@ pub struct ResolvedFile {
     /// (the server's own) cannot, and refuses. Always `None` for a path in no
     /// project that the node did answer for, and for a service-addressed one.
     pub project_unknown: Option<hlctrl_priv::proto::HelperError>,
+    /// Set when [`project`](Self::project) is `None` only because several
+    /// projects claim the path's directory equally: the distinct names of
+    /// those claimants. Which one encloses the path is not known; a caller
+    /// that must rule one out (the server's own) checks them all. Empty
+    /// otherwise.
+    pub project_claimants: Vec<ProjectName>,
     pub node: String,
     /// SSH host for `node`, from inventory.
     pub host: String,
@@ -437,6 +443,7 @@ pub(crate) async fn resolve_matched(
         service: matched.service,
         project: Some(project),
         project_unknown: None,
+        project_claimants: Vec::new(),
         node: matched.node,
         host,
         user,
@@ -594,10 +601,11 @@ pub async fn resolve_root_file(
     } else {
         Enclosing::Absent
     };
-    let (enclosing, project_unknown) = match enclosing {
-        Enclosing::Project(p) => (Some(p), None),
-        Enclosing::Absent => (None, None),
-        Enclosing::Unknown(why) => (None, Some(*why)),
+    let (enclosing, project_unknown, project_claimants) = match enclosing {
+        Enclosing::Project(p) => (Some(p), None, Vec::new()),
+        Enclosing::Absent => (None, None, Vec::new()),
+        Enclosing::Unknown(why) => (None, Some(*why), Vec::new()),
+        Enclosing::Ambiguous(names) => (None, None, names),
     };
     let (project, service, dir_ref, compose_files) = match enclosing {
         Some(p) => (
@@ -641,6 +649,7 @@ pub async fn resolve_root_file(
         service,
         project,
         project_unknown,
+        project_claimants,
         node: node.to_string(),
         host,
         user,
@@ -665,10 +674,11 @@ fn is_compose_name(rel: &RelPath) -> bool {
 
 /// The compose project in root `root` whose directory holds `rel` (or is
 /// it), as `compose.discover` reports the root's projects: the deepest such
-/// directory: [`Enclosing::Absent`] when there is none or when two projects
-/// claim that one directory (which project it is is not known, so it is in
-/// none); [`Enclosing::Unknown`] when the node cannot say (`unavailable`: no
-/// docker to ask), so that a path in a project is not mistaken for one in none.
+/// directory: [`Enclosing::Absent`] when there is none;
+/// [`Enclosing::Ambiguous`] when two projects claim that one directory (which
+/// project it is is not known, so it is in none, and the claimants are kept);
+/// [`Enclosing::Unknown`] when the node cannot say (`unavailable`: no docker
+/// to ask), so that a path in a project is not mistaken for one in none.
 async fn enclosing_project(
     client: &crate::priv_client::PrivClient,
     root: &RootName,
@@ -701,9 +711,15 @@ async fn enclosing_project(
         .filter(|p| holds(p) && depth(p) == deepest)
         .collect();
     let one = at.iter().all(|p| p.project == at[0].project);
+    if !one {
+        let mut names: Vec<ProjectName> = at.into_iter().map(|p| p.project).collect();
+        names.sort();
+        names.dedup();
+        return Ok(Enclosing::Ambiguous(names));
+    }
     Ok(match at.pop() {
-        Some(p) if one => Enclosing::Project(p),
-        _ => Enclosing::Absent,
+        Some(p) => Enclosing::Project(p),
+        None => Enclosing::Absent,
     })
 }
 
@@ -711,8 +727,11 @@ async fn enclosing_project(
 enum Enclosing {
     /// The project whose directory holds the path.
     Project(DiscoveredProject),
-    /// The node answered and no single project holds it.
+    /// The node answered and no project holds it.
     Absent,
+    /// The node answered and several projects claim the directory equally:
+    /// their distinct names.
+    Ambiguous(Vec<ProjectName>),
     /// The node could not answer: the helper's error.
     Unknown(Box<hlctrl_priv::proto::HelperError>),
 }
@@ -1305,6 +1324,17 @@ mod tests {
             .expect("resolves");
         assert_eq!(r.project, None);
         assert_eq!(r.project_unknown, None);
+        // The claimants are kept, distinct and in order, for a caller that
+        // must rule one out.
+        let names: Vec<&str> = r.project_claimants.iter().map(|p| p.as_str()).collect();
+        assert_eq!(names, ["a", "b"]);
+        // An unambiguous path has none.
+        let h = discovering(&[("a", "solo", &[])]);
+        let r = testing::resolve_root(&h, "apps", "solo/x.txt", Operation::Read)
+            .await
+            .expect("resolves");
+        assert_eq!(r.project.as_ref().map(|p| p.as_str()), Some("a"));
+        assert!(r.project_claimants.is_empty());
     }
 
     /// A node that cannot say which project encloses a path (`compose.discover`
