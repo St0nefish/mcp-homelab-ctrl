@@ -1036,8 +1036,9 @@ network attachment (no `driver_opts`), a long-form mount (types `bind`,
 `rslave` only; bind `recursive` other than `writable`), a top-level volume
 (`name`, `external`, `driver`, `driver_opts`, `labels`), a top-level network
 (driver `bridge` only, `ipam` driver `default` only), and a top-level secret or
-config (`file`, `environment`, `content`, `name`, `labels`). Any other key set
-to a non-empty value, or a judged key holding a value outside those, is a
+config (`file`, `environment`, `content`, `name`, `labels`). An `x-*`
+extension is admitted in every one of those maps, as compose allows: it sets
+nothing. Any other key set to a non-empty value, or a judged key holding a value outside those, is a
 `capability` report refused as `unjudged_key`, whatever the policy: the check
 fails closed on what it does not read. `provider`, `use_api_socket`,
 `cgroup_parent` and `models` are among the keys refused so.

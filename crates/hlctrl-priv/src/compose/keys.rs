@@ -7,7 +7,11 @@
 //!
 //! A key whose value is empty (null, `false`, `""`, `[]`, `{}`) is never
 //! unjudged: it sets nothing. A key starting with `x-` (a compose extension)
-//! is never unjudged in a map that admits extensions.
+//! is never unjudged in any map this module walks: compose allows extensions
+//! at the top level and in every definition below it (a service, its
+//! `build`, `deploy` and its `resources`, a hook, a network attachment, a
+//! long-form mount and its `bind`/`volume`/`tmpfs`, a top-level volume,
+//! network, `ipam`, secret or config), and they set nothing.
 //!
 //! Pure: the caller supplies the rendered config.
 
@@ -255,13 +259,14 @@ impl Walk<'_> {
         });
     }
 
-    /// Every set key of `v` (a map) not in `known` is unjudged; a value
-    /// that is set but not a map is unjudged as a whole.
-    fn keys(&mut self, prefix: &str, v: &Json, known: &[&str], extensions: bool) {
+    /// Every set key of `v` (a map) not in `known` and not an `x-`
+    /// extension is unjudged; a value that is set but not a map is unjudged
+    /// as a whole.
+    fn keys(&mut self, prefix: &str, v: &Json, known: &[&str]) {
         match v {
             Json::Object(m) => {
                 for (k, val) in m {
-                    let known = known.contains(&k.as_str()) || (extensions && k.starts_with("x-"));
+                    let known = known.contains(&k.as_str()) || k.starts_with("x-");
                     if !known && set(val) {
                         self.push(format!("{prefix}{k}"));
                     }
@@ -289,20 +294,20 @@ impl Walk<'_> {
     }
 
     fn service(&mut self, def: &Json) {
-        self.keys("", def, SERVICE, true);
+        self.keys("", def, SERVICE);
         if let Some(b) = def.get("build").filter(|b| b.is_object()) {
-            self.keys("build.", b, BUILD, false);
+            self.keys("build.", b, BUILD);
             self.value("build.", b, "network", &["default", "none", "bridge"]);
         }
         if let Some(d) = def.get("deploy").filter(|d| d.is_object()) {
-            self.keys("deploy.", d, DEPLOY, false);
+            self.keys("deploy.", d, DEPLOY);
             if let Some(r) = d.get("resources").filter(|r| r.is_object()) {
-                self.keys("deploy.resources.", r, RESOURCES, false);
+                self.keys("deploy.resources.", r, RESOURCES);
                 if let Some(l) = r.get("limits") {
-                    self.keys("deploy.resources.limits.", l, LIMITS, false);
+                    self.keys("deploy.resources.limits.", l, LIMITS);
                 }
                 if let Some(l) = r.get("reservations") {
-                    self.keys("deploy.resources.reservations.", l, RESERVATIONS, false);
+                    self.keys("deploy.resources.reservations.", l, RESERVATIONS);
                 }
             }
         }
@@ -310,7 +315,7 @@ impl Walk<'_> {
             match def.get(hook) {
                 Some(Json::Array(a)) => {
                     for (i, e) in a.iter().enumerate() {
-                        self.keys(&format!("{hook}[{i}]."), e, HOOK, false);
+                        self.keys(&format!("{hook}[{i}]."), e, HOOK);
                     }
                 }
                 Some(other) if set(other) => self.push(hook.to_string()),
@@ -319,7 +324,7 @@ impl Walk<'_> {
         }
         if let Some(Json::Object(nets)) = def.get("networks") {
             for (name, attach) in nets {
-                self.keys(&format!("networks.{name}."), attach, NET_ATTACH, false);
+                self.keys(&format!("networks.{name}."), attach, NET_ATTACH);
             }
         }
         for (i, m) in def
@@ -333,19 +338,19 @@ impl Walk<'_> {
                 continue;
             }
             let p = format!("volumes[{i}].");
-            self.keys(&p, m, MOUNT, false);
+            self.keys(&p, m, MOUNT);
             self.value(&p, m, "type", MOUNT_TYPES);
             if let Some(b) = m.get("bind") {
                 let pb = format!("{p}bind.");
-                self.keys(&pb, b, MOUNT_BIND, false);
+                self.keys(&pb, b, MOUNT_BIND);
                 self.value(&pb, b, "propagation", PROPAGATION);
                 self.value(&pb, b, "recursive", RECURSIVE);
             }
             if let Some(v) = m.get("volume") {
-                self.keys(&format!("{p}volume."), v, MOUNT_VOLUME, false);
+                self.keys(&format!("{p}volume."), v, MOUNT_VOLUME);
             }
             if let Some(t) = m.get("tmpfs") {
-                self.keys(&format!("{p}tmpfs."), t, MOUNT_TMPFS, false);
+                self.keys(&format!("{p}tmpfs."), t, MOUNT_TMPFS);
             }
         }
     }
@@ -359,23 +364,23 @@ pub fn unjudged(doc: &Json) -> Vec<Unjudged> {
         service: None,
         out: &mut out,
     };
-    w.keys("", doc, TOP, true);
+    w.keys("", doc, TOP);
     for (name, v) in Walk::each(doc.get("volumes")) {
-        w.keys(&format!("volumes.{name}."), v, VOLUME, false);
+        w.keys(&format!("volumes.{name}."), v, VOLUME);
     }
     for (name, n) in Walk::each(doc.get("networks")) {
         let p = format!("networks.{name}.");
-        w.keys(&p, n, NETWORK, false);
+        w.keys(&p, n, NETWORK);
         w.value(&p, n, "driver", NET_DRIVERS);
         if let Some(ipam) = n.get("ipam") {
             let pi = format!("{p}ipam.");
-            w.keys(&pi, ipam, IPAM, false);
+            w.keys(&pi, ipam, IPAM);
             w.value(&pi, ipam, "driver", &["default"]);
         }
     }
     for section in ["secrets", "configs"] {
         for (name, v) in Walk::each(doc.get(section)) {
-            w.keys(&format!("{section}.{name}."), v, SECRET, false);
+            w.keys(&format!("{section}.{name}."), v, SECRET);
         }
     }
     for (svc, def) in Walk::each(doc.get("services")) {
@@ -463,6 +468,33 @@ mod tests {
             },
             "secrets": {"db": {"name": "web_db", "file": "/p/web/secrets/db"}},
             "configs": {"c": {"content": "x"}}
+        });
+        assert_eq!(keys(doc), Vec::<(Option<String>, String)>::new());
+    }
+
+    /// An `x-` extension sets nothing, wherever compose allows one.
+    #[test]
+    fn extensions_are_admitted_at_every_level() {
+        let x = || json!({"note": "anything"});
+        let doc = json!({
+            "x-top": x(),
+            "services": {"app": {
+                "image": "x",
+                "x-svc": x(),
+                "build": {"context": ".", "x-b": x()},
+                "deploy": {"x-d": x(), "resources": {"x-r": x(), "limits": {"x-l": x()},
+                           "reservations": {"x-v": x()}}},
+                "post_start": [{"command": ["x"], "x-h": x()}],
+                "networks": {"front": {"x-n": x()}},
+                "volumes": [{"type": "bind", "source": "/x", "target": "/x", "x-m": x(),
+                             "bind": {"x-b": x()}},
+                            {"type": "volume", "source": "v", "target": "/v", "volume": {"x-v": x()}},
+                            {"type": "tmpfs", "target": "/t", "tmpfs": {"x-t": x()}}]
+            }},
+            "volumes": {"v": {"x-v": x()}},
+            "networks": {"front": {"x-n": x(), "ipam": {"x-i": x()}}},
+            "secrets": {"s": {"file": "/x", "x-s": x()}},
+            "configs": {"c": {"content": "x", "x-c": x()}}
         });
         assert_eq!(keys(doc), Vec::<(Option<String>, String)>::new());
     }
