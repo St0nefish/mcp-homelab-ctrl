@@ -1433,6 +1433,17 @@ It obeys the `hlctrl_core::line` rule:
 - Lock files are opened `O_RDWR|O_CREAT|O_NOFOLLOW|O_CLOEXEC`, mode 0600, with `openat` on
   the directory's fd, and are never deleted. Anything but a regular file is `io`. `O_CLOEXEC`
   keeps a child from inheriting a lock (§3.5).
+- **The set of lock files is bounded only by the peer.** A lock name is checked for syntax
+  (`LockTarget::parse`), not resolved against the policy or an enumeration, and a lock file
+  is never deleted, so each distinct name a session has ever named leaves a tmpfs inode in
+  the lock directory until the node restarts. A session names at most 4096 keys
+  (`MAX_KEYS`); the number of sessions is bounded only by the connection and process limits.
+  The socket serves only root and the `hlctrl` uid (§3.4), so the names come from the
+  controller or from root, and the controller names only projects and datasets it
+  resolved or enumerated (`ResolvedFile::project_lock`, the dataset operations,
+  `hlctrl-compose`'s dispatch); no MCP tool passes a caller-chosen name to `lock.session`.
+  The helper does not defend against a trusted peer that names arbitrary keys: such a peer
+  can already run every op the policy allows, which is a larger power than filling `/run`.
 - **Holder records.** Each helper process that holds any lock writes
   `/run/hlctrl-priv/holders/<pid>-<starttime>.json`, holding `{pid, starttime, peer_uid,
   holder?: {tool, op, reason?}, since, keys: [{key: {kind, name}, mode}]}`:
