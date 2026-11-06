@@ -599,8 +599,11 @@ mod tests {
             }},
             "odd": {"driver_opts": "x"}
         }});
+        // Map order depends on serde_json's `preserve_order` feature.
+        let mut got = keys(doc);
+        got.sort();
         assert_eq!(
-            keys(doc),
+            got,
             [
                 top("networks.lan.driver_opts.com.docker.network.bridge.gateway_mode_ipv4"),
                 top("networks.lan.driver_opts.com.docker.network.bridge.name"),
