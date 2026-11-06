@@ -69,7 +69,8 @@ T='@T@'
 pinned=
 for a in "$@"; do case "$a" in */hlctrl-image-pins.yml) pinned=1; { printf '%s ' "$1"; cat "$a"; } >> "$T/pins.seen" ;; esac; done
 case "$1" in
-pull) if [ -e "$T/fx/pull.fail" ]; then echo 'Error response from daemon: manifest unknown' >&2; exit 1; fi; cat "$T/fx/pull.out" ;;
+pull) if [ -e "$T/fx/pull.sleep" ]; then sleep "$(cat "$T/fx/pull.sleep")"; fi
+  if [ -e "$T/fx/pull.fail" ]; then echo 'Error response from daemon: manifest unknown' >&2; exit 1; fi; cat "$T/fx/pull.out" ;;
 ps) case "$*" in *config-hash*) cat "$T/fx/hash_ps.out" ;; *) cat "$T/fx/ps.out" ;; esac ;;
 inspect)
   case "$*" in
@@ -3911,6 +3912,56 @@ fn a_run_pulls_only_the_images_of_the_services_it_starts() {
         json!({"project": "web", "service": "app", "argv": ["true"]}),
     );
     assert_eq!(r["error"]["data"]["reason"], "image_pull_failed", "{r}");
+}
+
+/// All the pulls of one run share one budget: two pulls that each fit it
+/// alone but not together are refused at the budget (`limit_exceeded`,
+/// `image_pull_budget_ms`, naming the image whose pull was killed), and a budget already spent
+/// starts no pull.
+#[test]
+fn the_pulls_of_one_run_share_one_budget() {
+    let Some(fx) = Fx::new(true) else { return };
+    let refs =
+        |names: &[&str]| -> std::collections::BTreeMap<String, crate::proto::docker_ops::ImageRef> {
+            names
+                .iter()
+                .enumerate()
+                .map(|(i, n)| {
+                    (
+                        format!("s{i}"),
+                        crate::proto::docker_ops::ImageRef::parse(n).unwrap(),
+                    )
+                })
+                .collect()
+        };
+    let two = refs(&[
+        "tecnativa/docker-socket-proxy:0.3",
+        "ghcr.io/example/relay:1",
+    ]);
+    std::fs::write(fx.path("fx/pull.sleep"), "0.6").unwrap();
+    let budget = Duration::from_millis(1000);
+    // Each pull fits the budget on its own.
+    for (svc, r) in &two {
+        let one = std::collections::BTreeMap::from([(svc.clone(), r.clone())]);
+        crate::compose::pull_pins(&fx.rt, &one, budget).expect("one pull fits");
+    }
+    fx.clear_log();
+    let e = crate::compose::pull_pins(&fx.rt, &two, budget).expect_err("two pulls do not");
+    assert_eq!(
+        e.kind,
+        crate::proto::error::ErrorKind::LimitExceeded,
+        "{e:?}"
+    );
+    let data = serde_json::to_value(&e).unwrap()["data"].clone();
+    assert_eq!(data["limit"], crate::compose::PULL_BUDGET_LIMIT, "{data}");
+    assert_eq!(data["max"], 1000, "{data}");
+    assert_eq!(data["image"], "ghcr.io/example/relay:1", "{data}");
+    assert_eq!(fx.runs().iter().filter(|r| r.argv[0] == "pull").count(), 2);
+
+    fx.clear_log();
+    let e = crate::compose::pull_pins(&fx.rt, &two, Duration::ZERO).expect_err("no budget");
+    assert_eq!(e.kind, crate::proto::error::ErrorKind::LimitExceeded);
+    assert!(fx.runs().is_empty(), "no pull started");
 }
 
 /// A grant's pinned image is judged as the helper pins it: admitted when

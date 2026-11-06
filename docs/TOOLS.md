@@ -2711,8 +2711,14 @@ it reads the label (`compose_path`, project location), so the label names the
 project's real files only.
 A pull that fails is `helper` kind `command_failed` with `reason:
 image_pull_failed` (+`image`, `stderr`); one that prints no single digest is
-`helper` kind `internal` with `reason: image_pull_digest` (+`image`). Either
-refuses the operation before compose runs.
+`helper` kind `internal` with `reason: image_pull_digest` (+`image`). The
+pulls of one operation share one five-minute budget (`PULL_BUDGET` in
+`hlctrl_priv::compose`), held under the project lock and not counted against
+a one-shot's `timeout`: a pull still running when it is spent is killed, and
+the operation is `helper` kind `limit_exceeded` with `limit:
+image_pull_budget_ms` (+`image`). An image too large to pull within it is
+pulled first with `pull` (no budget); the helper's own pull then only checks
+the tag. Any of these refuses the operation before compose runs.
 
 - **Args:**
   - `operation` (enum, required) — `up | start | stop | restart | pull |

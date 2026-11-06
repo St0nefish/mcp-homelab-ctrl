@@ -1094,30 +1094,41 @@ pub fn predicted_pins(
         .collect()
 }
 
-/// The longest one `docker pull` of a pinned image may run.
-pub const PULL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+/// The longest all the `docker pull`s of one run's pins ([`pull_pins`]) may
+/// take together. They run under the project's exclusive lock, before the
+/// verb; a one-shot's own timeout covers its `run` only.
+pub const PULL_BUDGET: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 
-/// `docker pull -- <name>`, once per image of `candidates`: each service
-/// pinned to `<repository>@<digest>`, the digest the registry served in that
-/// pull ([`image::pull_digest`]).
+/// The limit name of a [`PULL_BUDGET`] overrun (`limit_exceeded`).
+pub const PULL_BUDGET_LIMIT: &str = "image_pull_budget_ms";
+
+/// `docker pull -- <name>`, once per image of `candidates`, all within one
+/// `budget` ([`PULL_BUDGET`] for a run): each service pinned to
+/// `<repository>@<digest>`, the digest the registry served in that pull
+/// ([`image::pull_digest`]).
 ///
 /// # Errors
 ///
 /// Fails closed: `command_failed` (reason `image_pull_failed`, with the
 /// image and docker's redacted stderr) for a pull that fails; `internal`
 /// (reason `image_pull_digest`) for one that prints no digest, more than one,
-/// or another than the name pins; `unavailable`, `limit_exceeded`.
+/// or another than the name pins; `limit_exceeded` (limit
+/// [`PULL_BUDGET_LIMIT`], with the image) when the pulls outrun `budget`;
+/// `unavailable`, `limit_exceeded` for an output cap.
 pub fn pull_pins(
     rt: &Runtime,
     candidates: &BTreeMap<String, crate::proto::docker_ops::ImageRef>,
+    budget: std::time::Duration,
 ) -> Result<image::Pins, HelperError> {
     let program = docker::docker(&rt.programs)?;
+    let deadline = std::time::Instant::now() + budget;
     let mut digests: BTreeMap<&str, String> = BTreeMap::new();
     let mut pins = image::Pins::new();
     for (svc, r) in candidates {
         let name = r.as_str();
         if !digests.contains_key(name) {
-            digests.insert(name, pull_digest(program, r)?);
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            digests.insert(name, pull_digest(program, r, left, budget)?);
         }
         let pinned = image::pinned_reference(name, &digests[name]);
         crate::proto::docker_ops::ImageRef::parse(&pinned).map_err(|e| {
@@ -1134,22 +1145,35 @@ pub fn pull_pins(
     Ok(pins)
 }
 
-/// One `docker pull -- <r>`: the registry digest it printed.
+/// One `docker pull -- <r>`, killed after `left` (what remains of the run's
+/// `budget`): the registry digest it printed.
 fn pull_digest(
     program: &ResolvedProgram,
     r: &crate::proto::docker_ops::ImageRef,
+    left: std::time::Duration,
+    budget: std::time::Duration,
 ) -> Result<String, HelperError> {
     let name = r.as_str();
+    let overrun = || {
+        let ms = u64::try_from(budget.as_millis()).unwrap_or(u64::MAX);
+        HelperError::limit_exceeded(PULL_BUDGET_LIMIT, ms, ms).with("image", name)
+    };
+    if left.is_zero() {
+        return Err(overrun());
+    }
     let c = docker::cmd(program)
         .lit("pull")
         .end_of_options()
         .arg(r)
         .map_err(argv_err)?;
     let limits = crate::exec::CaptureLimits {
-        timeout: PULL_TIMEOUT,
+        timeout: left,
         ..crate::exec::CaptureLimits::default()
     };
-    let out = c.capture(&limits).map_err(HelperError::from)?;
+    let out = c.capture(&limits).map_err(|e| match e {
+        crate::exec::ExecError::Timeout { .. } => overrun(),
+        e => HelperError::from(e),
+    })?;
     let stderr = redacted_stderr(&out);
     let out = out.success().map_err(|e| {
         HelperError::from(e)

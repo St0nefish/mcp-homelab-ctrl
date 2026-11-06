@@ -730,7 +730,7 @@ fn prepare(
     let (rendered, mut pins, dir) = if pulled.is_empty() {
         (rendered, compose::image::Pins::new(), None)
     } else {
-        let pins = compose::pull_pins(rt, &pulled)?;
+        let pins = compose::pull_pins(rt, &pulled, compose::PULL_BUDGET)?;
         let dir = compose::pin_dir(rt, &pins)?;
         let rendered = compose::render(rt, o, &Files::with_pins(dir.as_ref()), &profiles)?
             .map_err(|e| refused(&e))?;

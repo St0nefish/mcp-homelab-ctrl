@@ -149,7 +149,9 @@ grant as sharing the host's.
   repository, or every granted capability is `capability:image_unverified`. Each operation
   that starts the service pulls the pinned tag itself and runs the digest the registry
   served for it (a pull that fails refuses the operation, reason `image_pull_failed`), so no
-  compose `pull` beforehand is needed. The pin is a helper-owned `-f` override; a
+  compose `pull` beforehand is needed. Those pulls share a five-minute budget per
+  operation (`limit_exceeded`, limit `image_pull_budget_ms`); for an image too large for
+  it, run `pull` first. The pin is a helper-owned `-f` override; a
   container's `config_files` label (`compose_path`) still shows the project's real files
   only. Do not change the image of a granted service; ask the
   human.
