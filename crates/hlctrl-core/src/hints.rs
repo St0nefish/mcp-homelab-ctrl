@@ -295,6 +295,12 @@ pub fn hints_for(e: &HlError) -> Vec<RuleHint> {
             usage_section: "compose-operations",
             text: OLD_HELPER_BUILD_TEXT,
         }],
+        // A helper that predates self-update cannot be told to update itself.
+        HlError::UnsupportedOperation { op, .. } if op == HELPER_UPDATE_OP => vec![RuleHint {
+            rule: HELPER_UPDATE_OP.to_string(),
+            usage_section: "refusals",
+            text: PRE_UPDATE_HELPER_TEXT,
+        }],
         // Any other op the node's helper does not serve: the helper is
         // older than this server, and updating it is the fix.
         HlError::UnsupportedOperation { op, .. } => vec![RuleHint {
@@ -314,6 +320,12 @@ const OLD_HELPER_BUILD_TEXT: &str = "Update the node's helper with `homelab_help
 
 const OLD_HELPER_TEXT: &str = "Update the node's helper with `homelab_helper_update` \
      (`hlctrl privileges --update`), then retry.";
+
+/// The op a helper that predates self-update does not serve.
+const HELPER_UPDATE_OP: &str = "helper.update";
+
+const PRE_UPDATE_HELPER_TEXT: &str = "This helper predates self-update: install the new helper by \
+     hand (`packaging/ansible/update-binary.sh`), then retry.";
 
 /// Said once beside the hints of an `unsupported_operation`: the node's
 /// helper is older than this server, which is not a policy refusal.
@@ -472,6 +484,22 @@ mod tests {
             assert_eq!(body["hints"][0]["rule"], op);
             assert_eq!(body["hints_note"], OLD_HELPER_NOTE);
         }
+    }
+
+    #[test]
+    fn a_helper_without_self_update_is_not_told_to_update_itself() {
+        let e = HlError::UnsupportedOperation {
+            node: "charlie".into(),
+            op: "helper.update".into(),
+        };
+        let hints = hints_for(&e);
+        assert_eq!(hints.len(), 1);
+        assert_eq!(hints[0].rule, "helper.update");
+        assert!(!hints[0].text.contains("homelab_helper_update"));
+        assert!(!hints[0].text.contains("privileges --update"));
+        assert!(hints[0].text.contains("update-binary.sh"));
+        assert!(hints[0].text.len() <= 160 && hints[0].text.ends_with('.'));
+        assert!(crate::usage::usage(Some(hints[0].usage_section)).is_ok());
     }
 
     #[test]

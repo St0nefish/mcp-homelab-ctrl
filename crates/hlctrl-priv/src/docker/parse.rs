@@ -433,8 +433,10 @@ pub struct PrivilegeFacts {
     pub host_network: bool,
     /// A capability added is one of [`PRIVILEGED_CAPS`].
     pub privileged_cap: bool,
-    /// A host device is mapped into the container (or a device cgroup rule
-    /// grants one). A CDI device request is not a mapping.
+    /// A host device is mapped into the container. A CDI device request is
+    /// not a mapping. A compose service's facts also set this for a device
+    /// cgroup rule; `docker inspect` of a container does not report one, so
+    /// the one-shot judgement is the stricter of the two there.
     pub devices: bool,
 }
 

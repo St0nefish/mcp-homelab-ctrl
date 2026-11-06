@@ -336,7 +336,7 @@ document that explains it.
 | `limit_exceeded` | Content over 1 MiB. | Split the file. |
 | `reason_required` | Server policy requires a `reason`. | Pass one. |
 | `unreachable` | The node is down or unreachable. | Skip it; do not retry in a loop. |
-| `unsupported_operation` | The node's helper is older than this server and does not serve `op`. | Update the helper (`homelab_helper_update`, `hlctrl privileges --update`), then retry. |
+| `unsupported_operation` | The node's helper is older than this server and does not serve `op`. | Update the helper (`homelab_helper_update`, `hlctrl privileges --update`), then retry. When `op` is `helper.update`, the helper predates self-update: install it by hand with `packaging/ansible/update-binary.sh`. |
 
 ## limits
 

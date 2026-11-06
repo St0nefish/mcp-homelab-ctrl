@@ -471,7 +471,9 @@ and disagree resolve to `required`.
     `docker_system`, `run_secrets`, `block_paths` and `allow_paths`; and, for
     `unsupported_operation`, the op itself as the rule (every op: the
     node's helper is older than this server, and the hint says to update it
-    with `homelab_helper_update` / `hlctrl privileges --update`; usage
+    with `homelab_helper_update` / `hlctrl privileges --update`, except for
+    `helper.update` itself, whose hint says to install the helper by hand
+    with `packaging/ansible/update-binary.sh`; usage
     section `refusals`, or `compose-operations` for `compose.build`). *CLI:*
     `-o json` prints the same body; the human rendering prints `hints_note`
     and one `hint (<rule>): <text> (hlctrl usage --section <slug>)` line per
