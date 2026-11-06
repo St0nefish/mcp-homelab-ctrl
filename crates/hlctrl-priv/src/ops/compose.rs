@@ -240,7 +240,22 @@ fn run(rt: &Runtime, ctx: &mut CallContext<'_>, p: &RunParams) -> Result<ExitRes
     let profiles = prepared.profiles;
     let files = Files::with_pins(prepared.pins.as_ref());
     if matches!(p.verb, ComposeVerb::Start | ComposeVerb::Restart) {
-        refuse_stale(rt, &o, &files, &profiles, p.services.as_deref())?;
+        // `restart <service>` runs with `--no-deps` (below); `start
+        // <service>` also starts what the named services depend on, so their
+        // dependency closure in the judged render is compared.
+        let judged = match (&p.services, p.verb) {
+            (None, _) => None,
+            (Some(s), ComposeVerb::Restart) => {
+                Some(s.iter().map(|n| n.as_str().to_string()).collect())
+            }
+            (Some(s), _) => {
+                let rendered = prepared.rendered.as_deref().ok_or_else(|| {
+                    HelperError::internal("a starting run judged no rendered config")
+                })?;
+                Some(compose::dependency_closure(rendered, s)?)
+            }
+        };
+        refuse_stale(rt, &o, &files, &profiles, judged.as_ref())?;
     }
 
     let program = docker::docker(&rt.programs)?;
@@ -270,7 +285,7 @@ fn refuse_stale(
     o: &compose::Opened<'_>,
     files: &Files<'_>,
     profiles: &[ProfileName],
-    services: Option<&[crate::proto::types::ServiceName]>,
+    services: Option<&BTreeSet<String>>,
 ) -> Result<(), HelperError> {
     let hashes = compose::config_hashes(rt, o, files, profiles)?.map_err(|stderr| {
         validation_failed("docker compose config refused the project", &stderr)

@@ -1258,8 +1258,12 @@ creates, against `docker compose config --hash '*'` of the same render
 older file or under an older helper or policy, is refused as
 `stale_container` (kind `capability`, path `container:<name>`), and nothing
 starts: `up` recreates it from the judged config. Only containers of services
-in the render are compared (compose starts no other); with `services`, only
-theirs. The hash covers the service definition compose renders, not the
+in the render are compared (compose starts no other); with `services`, for
+`start` those of the named services and of every service they depend on in
+the render, transitively and `required: false` edges included (compose
+starts those too, `compose::dependency_closure`), and for `restart`, which
+runs `--no-deps`, only the named services'. The render compared is the
+one judged, with the run's image pins (§8.5). The hash covers the service definition compose renders, not the
 policy: a container created under an older policy from the same file has the
 same hash and is not caught, so a policy that narrows what is admitted takes
 effect on running containers only at their next `up`. Compose's hash

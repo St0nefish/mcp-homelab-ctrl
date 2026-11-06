@@ -310,7 +310,8 @@ grant as sharing the host's.
   `homelab_compose_remove` (`down`, `rm`, `rmi`) is destructive and needs approval.
 - `start` and `restart` start existing containers as they were created. One created from
   another config than the current file renders (compose's config hash differs) is refused
-  as `stale_container`, and nothing starts: run `up`, which recreates it.
+  as `stale_container`, and nothing starts: run `up`, which recreates it. A `start` naming
+  services also judges every service they depend on, since compose starts those too.
 - To update images: `homelab_check`, `pull`, then `up`.
 - Compose operations take the project lock but no snapshot.
 - Pass `services` to target part of a project; each name must exist in the rendered

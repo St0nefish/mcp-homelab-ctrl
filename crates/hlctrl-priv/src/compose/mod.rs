@@ -690,7 +690,7 @@ fn parse_config_hashes(text: &str) -> Result<BTreeMap<String, String>, HelperErr
 /// The containers `start` or `restart` would start that compose created
 /// from another config than the one judged (§10.3 "Bind sources at every
 /// start"): a container of a rendered service (one of `services` when the
-/// run names some; not a `compose run` one-off) whose
+/// run is limited to some; not a `compose run` one-off) whose
 /// `com.docker.compose.config-hash` label differs from the service's hash
 /// in `hashes`. A container of a service the render does not hold (a
 /// profile not enabled, an orphan) is one compose does not start, and is
@@ -699,13 +699,13 @@ fn parse_config_hashes(text: &str) -> Result<BTreeMap<String, String>, HelperErr
 pub fn stale_containers(
     hashes: &BTreeMap<String, String>,
     containers: &[docker::parse::ContainerHash],
-    services: Option<&[crate::proto::types::ServiceName]>,
+    services: Option<&BTreeSet<String>>,
 ) -> Vec<HostPathReport> {
     use crate::proto::docker_ops::FixedBindRule as Fixed;
     containers
         .iter()
         .filter(|c| !c.oneoff.eq_ignore_ascii_case("true"))
-        .filter(|c| services.is_none_or(|s| s.iter().any(|n| n.as_str() == c.service)))
+        .filter(|c| services.is_none_or(|s| s.contains(&c.service)))
         .filter_map(|c| {
             let want = hashes.get(&c.service)?;
             (want != &c.config_hash).then(|| HostPathReport {
@@ -718,6 +718,33 @@ pub fn stale_containers(
             })
         })
         .collect()
+}
+
+/// `services` and every service they depend on, transitively, in the
+/// rendered config: what `docker compose start <service>…` starts. Every
+/// `depends_on` edge counts, `required: false` ones included (an optional
+/// dependency the render holds is started too). A dependency the render does
+/// not hold is kept by name; no container of it is judged.
+///
+/// # Errors
+///
+/// `internal` for a render that does not parse.
+pub fn dependency_closure(
+    rendered: &[u8],
+    services: &[crate::proto::types::ServiceName],
+) -> Result<BTreeSet<String>, HelperError> {
+    let graph = parse_service_graph(rendered)?;
+    let mut out = BTreeSet::new();
+    let mut todo: Vec<String> = services.iter().map(|s| s.as_str().to_string()).collect();
+    while let Some(s) = todo.pop() {
+        if !out.insert(s.clone()) {
+            continue;
+        }
+        if let Some(n) = graph.get(&s) {
+            todo.extend(n.depends_on.iter().chain(&n.optional).cloned());
+        }
+    }
+    Ok(out)
 }
 
 /// One service of a [`ServiceGraph`].
@@ -1359,10 +1386,39 @@ mod tests {
                 "stale_container".to_string()
             )]
         );
-        let app = [crate::proto::types::ServiceName::parse("app").unwrap()];
+        let app: BTreeSet<String> = ["app".to_string()].into();
         assert!(stale_containers(&hashes, &containers, Some(&app)).is_empty());
         assert!(parse_config_hashes("app\n").is_err());
         assert!(parse_config_hashes("app a b\n").is_err());
+    }
+
+    /// `start <service>` starts what it depends on, transitively and
+    /// optional edges included: a stale dependency of a named service is
+    /// judged, an unrelated one is not.
+    #[test]
+    fn a_named_start_judges_the_dependency_closure() {
+        let rendered = br#"{"services": {
+            "app": {"depends_on": {"db": {"condition": "service_started"}}},
+            "db": {"depends_on": {"vol": {"condition": "service_started", "required": false}}},
+            "vol": {}, "other": {}}}"#;
+        let app = [crate::proto::types::ServiceName::parse("app").unwrap()];
+        let closure = dependency_closure(rendered, &app).unwrap();
+        assert_eq!(
+            closure.iter().map(String::as_str).collect::<Vec<_>>(),
+            ["app", "db", "vol"]
+        );
+        let hashes = parse_config_hashes("app a\ndb b\nvol v\nother o\n").unwrap();
+        let containers = [
+            hashed("app", "False", "a"),
+            hashed("db", "False", "b"),
+            hashed("vol", "False", "old"),
+            hashed("other", "False", "old"),
+        ];
+        let got: Vec<String> = stale_containers(&hashes, &containers, Some(&closure))
+            .into_iter()
+            .map(|r| r.path)
+            .collect();
+        assert_eq!(got, ["container:web-vol-1"]);
     }
 
     /// An unknown YAML tag in an included file stops the check.

@@ -2685,7 +2685,10 @@ at each start; so `start` and `restart` also need a project that renders.
 `start` and `restart` also refuse, as `stale_container` (path
 `container:<name>`), an existing container whose compose config hash differs
 from the judged render's: it was created from another config, which they
-would start unjudged; `up` recreates it.
+would start unjudged; `up` recreates it. With `services`, `start` compares
+the containers of the named services and of every service they depend on
+(compose starts those too); `restart` runs `--no-deps` and compares only the
+named services'.
 For a service whose image qualifies it for something (a vetted socket proxy,
 or the image a node-policy grant pins), those verbs first run `docker pull`
 of the tag the compose file names and pin the run to the digest that pull

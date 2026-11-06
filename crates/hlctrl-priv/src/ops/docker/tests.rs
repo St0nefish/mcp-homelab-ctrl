@@ -3524,6 +3524,55 @@ fn start_refuses_a_container_created_from_another_config() {
     assert_eq!(ok(&r)["exit_code"], 0, "{r}");
 }
 
+/// `start <service>` also starts what it depends on, so a stale container
+/// of a dependency refuses it; `restart <service>` runs with `--no-deps` and
+/// judges only the named service.
+#[test]
+fn a_named_start_refuses_a_stale_dependency() {
+    let Some(fx) = Fx::new(true) else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    fx.set_config(
+        json!({"name": "web", "services": {
+            "app": {"image": "nginx", "depends_on": {"db": {"condition": "service_started"}}},
+            "db": {"image": "postgres"}}})
+        .to_string(),
+    );
+    std::fs::write(fx.path("fx/hashes.out"), "app aaa\ndb bbb\n").unwrap();
+    let row = |svc: &str, hash: &str| {
+        format!(
+            r#"{{"names":"web-{svc}-1","service":"{svc}","oneoff":"False","config_hash":"{hash}"}}"#
+        ) + "\n"
+    };
+    std::fs::write(
+        fx.path("fx/hash_ps.out"),
+        row("app", "aaa") + &row("db", "old"),
+    )
+    .unwrap();
+    let r = fx.call(
+        "compose.run",
+        json!({"project": "web", "verb": "start", "services": ["app"]}),
+    );
+    assert_eq!(err_kind(&r), "bind_denied", "{r}");
+    let v = &r["error"]["data"]["violations"][0];
+    assert_eq!(
+        (v["path"].as_str(), v["rule"].as_str()),
+        (Some("container:web-db-1"), Some("stale_container")),
+        "{r}"
+    );
+    assert!(
+        !fx.runs()
+            .iter()
+            .any(|c| c.argv.contains(&"start".to_string()))
+    );
+    let r = fx.call(
+        "compose.run",
+        json!({"project": "web", "verb": "restart", "services": ["app"]}),
+    );
+    assert_eq!(ok(&r)["exit_code"], 0, "{r}");
+}
+
 /// The digest the fake `docker pull` prints.
 const PULLED: &str = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
