@@ -494,9 +494,13 @@ labeled; concurrency `pr-<n>`), three jobs:
   user is the pusher) made by `ARM_AUTHORS`, or carrying the `automerge` label last
   added by a login in `LABEL_ARMERS` (the owner's approval of the head the PR had
   when the label was added, workflow edits included). A push after the label, by
-  anyone, disarms the PR until the label is removed and added again; so does a head
-  commit dated after the label. Commits a PR is opened with are not on the
-  timeline: on the author path, the author vouches for them by opening it. Then it
+  anyone, disarms the PR until the label is removed and added again; that rests on the
+  order of the timeline events. The head commit's date is checked against the label
+  too, but the pusher writes it, so it only catches a timeline read that raced a push.
+  Commits a PR is opened with are not on the timeline: on the author path, the author
+  vouches for them by opening it. A push made while the PR is closed is not recorded
+  (per Gitea's source), and whether reopening records one is unverified, so
+  close, push, reopen may not disarm an earlier label. Then it
   merges the head onto current master (`merge-tree.sh`) and reports the tree. The
   other three need `prepare` (so no job that holds a repository secret, reaches the
   VM host or writes to the registry runs unarmed), each re-creates that tree

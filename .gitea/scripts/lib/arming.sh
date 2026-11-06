@@ -16,16 +16,23 @@ in_list() {
 #   <head committer epoch>  the PR head commit's committer date, seconds since the epoch
 #   Exit 0 armed (reason on stdout); exit 1 not armed (::error:: on stdout).
 #
-# A push to the PR's branch is a timeline event of type "pull_push" whose user is the
-# pusher. Timeline events are numbered in the order Gitea wrote them (`id`).
+# A push to the PR's branch while the PR is open is a timeline event of type "pull_push"
+# whose user is the pusher. Timeline events are numbered in the order Gitea wrote them
+# (`id`). That order is the guarantee: the label approves the head only when no push event
+# is newer than the label add. Gitea's source writes the event only for an open PR's
+# head-branch push (read from the source, not tested against the deployed version); a push
+# made while the PR is closed leaves no event, and whether reopening records one is
+# unverified, so a close, push, reopen sequence may not disarm the label.
 #
 #   - Author path: the author is in ARM_AUTHORS and every push event on the PR was made by
 #     a login in ARM_AUTHORS. A push by anyone else needs the label path.
 #   - Label path: ARM_LABEL is on the PR; its most recent add (type "label", body "1") was
-#     made by a login in LABEL_ARMERS; that add is newer than every push event; and the
-#     head commit's committer date is not later than the add. The label approves the head
-#     as it was when it was added: a push after it (by anyone) disarms the PR until the
-#     label is removed and added again.
+#     made by a login in LABEL_ARMERS; and that add is newer than every push event. The
+#     label approves the head as it was when it was added: a push after it (by anyone)
+#     disarms the PR until the label is removed and added again. The head commit's
+#     committer date must also not be later than the add; the pusher writes that date, so
+#     it adds nothing against a deliberate push and only catches a head committed after the
+#     label whose push event a timeline read raced.
 arm_decide() {
   local author=$1 labels=$2 timeline=$3 head_epoch=$4
   local pushes foreign label_add added_by added_id added_at added_epoch last_push_id last_pusher
@@ -78,8 +85,9 @@ arm_decide() {
     echo "::error::not armed: the head commit's committer date '${head_epoch}' is not a time."
     return 1
   fi
-  # Independent of when Gitea writes the push event: a head committed after the label
-  # was added cannot be the head it approved.
+  # Not a defence against a deliberate push: the committer date is author-controlled. It
+  # refuses a head committed after the label was added whose push event a timeline read
+  # missed (the read racing the push); the guarantee is the event order above.
   if ((head_epoch > added_epoch)); then
     echo "::error::not armed: the head commit is dated after ${added_by} added '${ARM_LABEL}' (${added_at}), so the label does not cover it. To approve it, remove '${ARM_LABEL}' and add it again."
     return 1

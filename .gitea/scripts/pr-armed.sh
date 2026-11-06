@@ -7,14 +7,18 @@
 #     every push to the PR (issue timeline: type "pull_push", whose user is the pusher)
 #     was made by a login in ARM_AUTHORS: opening the PR is the intent to merge it; or
 #   - the PR carries the label ARM_LABEL, its most recent add (type "label", body "1") was
-#     made by a login in LABEL_ARMERS, no push to the PR came after that add, and the head
-#     commit is not dated after it. That is the owner approving someone else's PR at the
-#     head it had when the label was added, diff (including any workflow edit) and all. A
-#     push after the label disarms the PR until the label is removed and added again; a
+#     made by a login in LABEL_ARMERS, and no push to the PR came after that add (timeline
+#     event order; the head commit's own, author-set date is also checked but guarantees
+#     nothing against a deliberate push). That is the owner approving someone else's PR
+#     at the head it had when the label was added, diff (including any workflow edit) and
+#     all. A push after the label disarms the PR until the label is removed and added again; a
 #     label added by anyone else does not arm.
 #
 # The timeline records pushes made while the PR is open. The commits a PR is opened with
-# are the opener's: on the author path, the author vouches for them by opening it.
+# are the opener's: on the author path, the author vouches for them by opening it. A push
+# made while the PR is closed is not recorded (per Gitea's source), and whether reopening
+# records one is unverified: a close, push, reopen sequence may leave an earlier label
+# standing.
 #
 # Applying the label fires `pull_request` `labeled`, which re-runs ci.yml (verified on
 # Gitea 1.26.2), so ci-slow and merge then proceed in that run.
