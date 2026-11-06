@@ -1554,7 +1554,8 @@ just to *look* at whether an update is pending.
     has no credentials for), `unreachable` (connect, TLS or reset), `timeout`
     (a request, or the whole lookup, ran out of time), `not_found` (`404`),
     `rate_limited` (`429`), `registry_error` (any other HTTP status),
-    `protocol` (an answer this client does not understand, or a plain-HTTP
+    `protocol` (an answer this client does not understand, a manifest or
+    index body over 4 MiB or a token response over 64 KiB, or a plain-HTTP
     token realm for a registry not listed in `HL_REGISTRY_INSECURE`),
     `no_platform` (the index has no manifest for the local image's
     platform), `invalid_reference`, or `node_local_registry` (see below).
