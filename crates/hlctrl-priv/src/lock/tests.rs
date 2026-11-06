@@ -36,7 +36,7 @@ impl Fx {
 /// A private lock directory, or `None` (with a message) when the temp
 /// directory is not on tmpfs, which the lock layer requires (§9.1).
 fn fx() -> Option<Fx> {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::test_tmpfs::tmpfs_tempdir();
     let locks = root.path().join("locks");
     let holders = root.path().join("holders");
     for d in [&locks, &holders] {

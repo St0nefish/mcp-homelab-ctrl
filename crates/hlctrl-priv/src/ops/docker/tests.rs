@@ -117,6 +117,9 @@ fn id(c: char) -> String {
 
 struct Fx {
     _t: tempfile::TempDir,
+    /// The lock directories, which must be on tmpfs; the policy roots cannot be
+    /// (`/dev/shm` lies under the forbidden `/dev`).
+    _locks: tempfile::TempDir,
     root: PathBuf,
     rt: Arc<Runtime>,
     locker: Locker,
@@ -151,8 +154,6 @@ impl Fx {
         mk("apps", 0o755);
         mk("apps/web", 0o755);
         mk("apps/web/data", 0o755);
-        mk("locks", 0o700);
-        mk("holders", 0o700);
         mk("fx", 0o755);
         mk("bin", 0o755);
         std::fs::write(
@@ -249,7 +250,17 @@ fs:
                 return None;
             }
         };
-        let dirs = LockDirs::new(root.join("locks"), root.join("holders"));
+        let lock_root = crate::test_tmpfs::tmpfs_tempdir();
+        for d in ["locks", "holders"] {
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(lock_root.path().join(d))
+                .unwrap();
+        }
+        let dirs = LockDirs::new(
+            lock_root.path().join("locks"),
+            lock_root.path().join("holders"),
+        );
         let locks_ok = dirs.check().is_ok();
         let locker = Locker::new(dirs);
         let programs = Arc::new(Programs::for_tests(
@@ -271,6 +282,7 @@ fs:
         });
         Some(Fx {
             _t: t,
+            _locks: lock_root,
             root,
             rt,
             locker,

@@ -24,6 +24,10 @@ Group=root
 # PrivateMounts, ProtectKernel*, ProtectControlGroups, ProtectProc, ProcSubset,
 # ReadOnlyPaths, ReadWritePaths, InaccessiblePaths, TemporaryFileSystem,
 # BindPaths, RootDirectory or MountFlags.
+# A lock.session holds one file descriptor per key, up to MAX_KEYS (4096). systemd's
+# default soft limit of 1024 would refuse a session of more than about a thousand keys
+# with EMFILE.
+LimitNOFILE=8192
 NoNewPrivileges=yes
 SystemCallArchitectures=native
 SystemCallFilter=@system-service @mount

@@ -10,7 +10,7 @@ command of its own. The design is in `docs/decisions/node-privileged-helper.md`.
 
 | Path | Contents |
 |---|---|
-| `systemd/hlctrl-priv.socket`, `systemd/hlctrl-priv@.service` | The units. The single source: the Nix module and the Ansible role both install exactly these. The service's `ExecStart` is `/usr/local/libexec/hlctrl-priv serve`; the Nix module substitutes the store path. No mount namespace options, so ZFS mounts propagate. |
+| `systemd/hlctrl-priv.socket`, `systemd/hlctrl-priv@.service` | The units. The single source: the Nix module and the Ansible role both install exactly these. The service's `ExecStart` is `/usr/local/libexec/hlctrl-priv serve`; the Nix module substitutes the store path. No mount namespace options, so ZFS mounts propagate. `LimitNOFILE=8192` covers a `lock.session` of the maximum 4096 keys, which holds one descriptor per key. |
 | `systemd/hlctrl-priv.tmpfiles.conf` | Creates `/run/hlctrl-priv` and `/run/hlctrl-priv/{locks,holders}` (tmpfs, root 0700). |
 | `sshd/50-hlctrl.conf` | The `Match User hlctrl` block: `ForceCommand /usr/local/libexec/hlctrl-priv relay`, TCP and stream-local forwarding, tunnels, X11 and agent forwarding off, `PermitOpen none`, `PermitListen none`, no TTY, no user rc, public-key authentication only (`AuthorizedKeysFile /etc/ssh/authorized_keys.d/%u`), keepalives. Nothing outside the block changes, so other users keep their forwarding. The Nix module and the Ansible role substitute the binary path. |
 | `ansible/hlctrl-priv/` | The Ubuntu role. Variables: `ansible/hlctrl-priv/README.md`. |

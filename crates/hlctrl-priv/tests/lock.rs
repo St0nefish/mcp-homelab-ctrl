@@ -32,6 +32,9 @@ use hlctrl_priv::server::{Dispatcher, NoLog, Server, StaticHost, StaticPolicy, p
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
+#[path = "support/tmpfs.rs"]
+mod tmpfs;
+
 // ---------------------------------------------------------------------------
 // Fixtures
 // ---------------------------------------------------------------------------
@@ -58,7 +61,7 @@ impl Fx {
     /// A private lock directory, or `None` (with a message) when the temp
     /// directory is not on tmpfs, which the lock layer requires (§9.1).
     fn new() -> Option<Self> {
-        let root = tempfile::tempdir().unwrap();
+        let root = tmpfs::tmpfs_tempdir();
         let (locks, holders) = dirs_in(root.path());
         let dirs = LockDirs::new(locks.path(), holders.keep());
         if let Err(e) = dirs.check() {
@@ -448,9 +451,37 @@ fn session_only_ops_need_the_session_to_hold_the_key() {
     require_session(Some(&need), &need).unwrap();
 }
 
+/// The descriptor limit a session of `MAX_KEYS` keys needs: one per key, and room
+/// for the rest of the process. The service unit sets `LimitNOFILE` to this.
+const NOFILE_FOR_MAX_KEYS: u64 = 8192;
+
+/// Raise this process's soft `RLIMIT_NOFILE` to at least `want`, as the service
+/// unit's `LimitNOFILE` does for the helper. A CI container's soft limit can be
+/// 1024. `false` (with a message) when the hard limit is lower.
+fn raise_nofile_limit(want: u64) -> bool {
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+    let now = getrlimit(Resource::Nofile);
+    if now.current.is_none_or(|c| c >= want) {
+        return true;
+    }
+    if now.maximum.is_some_and(|m| m < want) {
+        eprintln!("skipping: the hard RLIMIT_NOFILE is below {want}");
+        return false;
+    }
+    let raised = Rlimit {
+        current: Some(want),
+        maximum: now.maximum,
+    };
+    setrlimit(Resource::Nofile, raised).is_ok()
+}
+
 #[test]
 fn session_params_are_validated() {
     let Some(fx) = Fx::new() else { return };
+    // The test holds a session of MAX_KEYS keys: one descriptor each.
+    if !raise_nofile_limit(NOFILE_FOR_MAX_KEYS) {
+        return;
+    }
     let l = fx.locker();
     let one = [(LockKind::Project, "web", LockMode::Ex)];
     let many: Vec<String> = (0..=hlctrl_priv::lock::MAX_KEYS)
