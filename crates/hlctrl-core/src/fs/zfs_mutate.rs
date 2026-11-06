@@ -572,7 +572,7 @@ mod tests {
     use crate::priv_client::testing::FakeHelper;
 
     fn manager(h: &FakeHelper) -> ZfsManager {
-        ZfsManager::new(Arc::new(h.clone()), "charlie", "hlctrl")
+        ZfsManager::new(Arc::new(h.clone()), "box4", "hlctrl")
     }
 
     fn props(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
@@ -1038,7 +1038,7 @@ mod tests {
     fn later_snapshots(e: &HlError) -> Vec<String> {
         match e {
             HlError::Helper { node, error } => {
-                assert_eq!(node, "charlie");
+                assert_eq!(node, "box4");
                 assert_eq!(error.kind, ErrorKind::Conflict, "{e:?}");
                 assert_eq!(error.data_str("reason"), Some("later_snapshots"), "{e:?}");
                 serde_json::from_value(error.data["later"].clone()).unwrap()

@@ -10,7 +10,7 @@ expression: resp
       "date": "2026-05-30",
       "summary": "Upgraded Jellyfin to 10.9",
       "nodes": [
-        "charlie"
+        "box4"
       ],
       "tags": [
         "jellyfin",

@@ -776,7 +776,7 @@ mod tests {
 
     fn inv() -> Inventory {
         Inventory::from_str(
-            "nodes:\n  charlie:\n    ssh_host: charlie-host\n    ssh_user: admin\n    \
+            "nodes:\n  box4:\n    ssh_host: box4-host\n    ssh_user: admin\n    \
              docker_root: /srv\n    enabled: true\n  \
              off:\n    ssh_host: off-host\n    ssh_user: admin\n    docker_root: /srv\n    \
              enabled: false\n",
@@ -801,7 +801,7 @@ mod tests {
         let target = HelperVersion::parse("0.2.0").unwrap();
         let h = FakeHelper::new();
         h.with_helper_version("0.1.0");
-        let st = helper_status(&h, &inv(), "hlctrl", "charlie", &target)
+        let st = helper_status(&h, &inv(), "hlctrl", "box4", &target)
             .await
             .unwrap();
         assert_eq!(st.helper_version, "0.1.0");
@@ -818,7 +818,7 @@ mod tests {
                 detail: Some("d".into()),
             })
         });
-        let st = helper_status(&h, &inv(), "hlctrl", "charlie", &target)
+        let st = helper_status(&h, &inv(), "hlctrl", "box4", &target)
             .await
             .unwrap();
         assert_eq!(st.state, Some(UpdateState::Idle));
@@ -831,7 +831,7 @@ mod tests {
     #[tokio::test]
     async fn a_helper_less_node_is_refused_before_any_call() {
         let inv = Inventory::from_str(
-            "nodes:\n  pfsense:\n    ssh_host: gate01\n    ssh_user: admin\n    \
+            "nodes:\n  firewall:\n    ssh_host: box3\n    ssh_user: admin\n    \
              context: null\n    docker_root: null\n    helper: false\n    enabled: true\n",
         )
         .unwrap();
@@ -841,14 +841,14 @@ mod tests {
             let body = crate::error::envelope(&e);
             assert_eq!(body["error"], "not_found", "{body}");
             assert_eq!(body["data"]["reason"], "no_helper", "{body}");
-            assert_eq!(body["data"]["node"], "pfsense", "{body}");
+            assert_eq!(body["data"]["node"], "firewall", "{body}");
         };
         check(
             helper_update(
                 &h,
                 &inv,
                 "hlctrl",
-                "pfsense",
+                "firewall",
                 &target,
                 &UpdateOpts::default(),
             )
@@ -856,12 +856,12 @@ mod tests {
             .unwrap_err(),
         );
         check(
-            helper_status(&h, &inv, "hlctrl", "pfsense", &target)
+            helper_status(&h, &inv, "hlctrl", "firewall", &target)
                 .await
                 .unwrap_err(),
         );
         check(
-            docker_image_ls(&h, &inv, "hlctrl", "pfsense")
+            docker_image_ls(&h, &inv, "hlctrl", "firewall")
                 .await
                 .unwrap_err(),
         );
@@ -883,18 +883,16 @@ mod tests {
                 ..Default::default()
             })
         });
-        let rows = docker_image_ls(&h, &inv(), "hlctrl", "charlie")
-            .await
-            .unwrap();
+        let rows = docker_image_ls(&h, &inv(), "hlctrl", "box4").await.unwrap();
         assert_eq!(rows[0].tag, "1.27");
-        let df = docker_df(&h, &inv(), "hlctrl", "charlie").await.unwrap();
+        let df = docker_df(&h, &inv(), "hlctrl", "box4").await.unwrap();
         assert_eq!(df.images.reclaimable, "500MB");
     }
 
     #[tokio::test]
     async fn an_unknown_or_disabled_node_is_unknown_node_and_nothing_is_called() {
         let h = FakeHelper::new();
-        for node in ["nope", "off", "charlie*"] {
+        for node in ["nope", "off", "box4*"] {
             let e = docker_df(&h, &inv(), "hlctrl", node).await.unwrap_err();
             assert!(matches!(e, HlError::UnknownNode { .. }), "{node}: {e:?}");
         }
@@ -916,13 +914,13 @@ mod tests {
             })
         });
         let mode = prune_mode(Some(72)).unwrap();
-        let out = docker_image_prune(&h, &inv(), "hlctrl", "charlie", mode)
+        let out = docker_image_prune(&h, &inv(), "hlctrl", "box4", mode)
             .await
             .unwrap();
         assert_eq!(out.space_reclaimed, "1.2GB");
 
         h.on::<DockerImagePrune, _>(|_| Err(HelperError::new(ErrorKind::Denied, "no docker")));
-        let e = docker_image_prune(&h, &inv(), "hlctrl", "charlie", PruneMode::Dangling)
+        let e = docker_image_prune(&h, &inv(), "hlctrl", "box4", PruneMode::Dangling)
             .await
             .unwrap_err();
         assert!(matches!(e, HlError::Denied { .. }), "{e:?}");
@@ -1014,11 +1012,11 @@ mod tests {
             },
             HlError::ForbiddenByGrant { op: "x".into() },
             HlError::UnknownNode { node: "x".into() },
-            HlError::unreachable("charlie", "never reached"),
+            HlError::unreachable("box4", "never reached"),
             // A compose one-shot's service definition refused, or a project
             // compose cannot render: judged before `docker compose run`.
             HlError::Helper {
-                node: "charlie".into(),
+                node: "box4".into(),
                 error: Box::new(HelperError::new(ErrorKind::BindDenied, "x")),
             },
             HlError::ValidationFailed {
@@ -1028,13 +1026,13 @@ mod tests {
             assert!(!exec_may_have_run(&refused), "{refused:?}");
         }
         let lost = HlError::Unreachable {
-            node: "charlie".into(),
+            node: "box4".into(),
             message: "dropped".into(),
             outcome_unknown: true,
         };
         assert!(exec_may_have_run(&lost));
         assert!(exec_may_have_run(&HlError::Helper {
-            node: "charlie".into(),
+            node: "box4".into(),
             error: Box::new(HelperError::new(ErrorKind::Internal, "x")),
         }));
     }
@@ -1043,7 +1041,7 @@ mod tests {
         ServiceMatch {
             project: "app".into(),
             service: "web".into(),
-            node: "charlie".into(),
+            node: "box4".into(),
             container: "app-web-1".into(),
             state: "running".into(),
             status: "Up".into(),
@@ -1074,7 +1072,7 @@ mod tests {
             &result(false, false),
             serde_json::json!({"a": 1}),
         );
-        assert_eq!(body["node"], "charlie");
+        assert_eq!(body["node"], "box4");
         assert_eq!(body["service"], "web");
         assert_eq!(body["container"], "app-web-1");
         assert_eq!(body["exit_code"], 3);
@@ -1183,7 +1181,7 @@ mod tests {
             Some(4096),
         )
         .unwrap();
-        let out = docker_exec(&h, &inv(), "hlctrl", "charlie", container(), req)
+        let out = docker_exec(&h, &inv(), "hlctrl", "box4", container(), req)
             .await
             .unwrap();
         assert_eq!(out.exit_code, 2);
@@ -1217,7 +1215,7 @@ mod tests {
             &h,
             &inv(),
             "hlctrl",
-            "charlie",
+            "box4",
             container(),
             exec_req(&["env"]),
         )
@@ -1240,7 +1238,7 @@ mod tests {
             &h,
             &inv(),
             "hlctrl",
-            "charlie",
+            "box4",
             container(),
             exec_req(&["env"]),
         )
@@ -1262,7 +1260,7 @@ mod tests {
                 redactions: 0,
             })
         });
-        let out = docker_exec(&h, &inv(), "hlctrl", "charlie", container(), exec_req(&["x"]))
+        let out = docker_exec(&h, &inv(), "hlctrl", "box4", container(), exec_req(&["x"]))
             .await
             .unwrap();
         assert!(out.timed_out && !out.truncated);
@@ -1276,19 +1274,19 @@ mod tests {
                 redactions: 0,
             })
         });
-        let out = docker_exec(&h, &inv(), "hlctrl", "charlie", container(), exec_req(&["x"]))
+        let out = docker_exec(&h, &inv(), "hlctrl", "box4", container(), exec_req(&["x"]))
             .await
             .unwrap();
         assert!(out.truncated && !out.timed_out);
 
         h.on::<DockerExec, _>(|_| Err(HelperError::new(ErrorKind::Denied, "privileged")));
-        let e = docker_exec(&h, &inv(), "hlctrl", "charlie", container(), exec_req(&["x"]))
+        let e = docker_exec(&h, &inv(), "hlctrl", "box4", container(), exec_req(&["x"]))
             .await
             .unwrap_err();
         assert!(matches!(e, HlError::Denied { .. }), "{e:?}");
 
         h.on::<DockerExec, _>(|_| Err(HelperError::new(ErrorKind::NotFound, "gone")));
-        let e = docker_exec(&h, &inv(), "hlctrl", "charlie", container(), exec_req(&["x"]))
+        let e = docker_exec(&h, &inv(), "hlctrl", "box4", container(), exec_req(&["x"]))
             .await
             .unwrap_err();
         assert!(matches!(e, HlError::NotFound { .. }), "{e:?}");
@@ -1370,7 +1368,7 @@ mod tests {
         )
         .unwrap();
         let service = oneshot_service("migrate").unwrap();
-        let out = compose_oneshot(&h, &inv(), "hlctrl", "charlie", project(), service, req)
+        let out = compose_oneshot(&h, &inv(), "hlctrl", "box4", project(), service, req)
             .await
             .unwrap();
         assert_eq!(out.exit_code, 1);
@@ -1388,7 +1386,7 @@ mod tests {
             service: "migrate",
         };
         let body = exec_response_body(site, &out, serde_json::json!({}));
-        assert_eq!(body["node"], "charlie");
+        assert_eq!(body["node"], "box4");
         assert_eq!(body["project"], "app");
         assert_eq!(body["service"], "migrate");
         assert_eq!(body["container_left"], true);
@@ -1434,7 +1432,7 @@ mod tests {
             &h,
             &inv(),
             "hlctrl",
-            "charlie",
+            "box4",
             project(),
             oneshot_service("web").unwrap(),
             exec_req(&["id"]),
@@ -1504,7 +1502,7 @@ mod tests {
             }])
         });
         let filter = lock_filter(&["myapp".into()], &[]).unwrap();
-        let held = lock_status(&h, &inv(), "hlctrl", "charlie", filter)
+        let held = lock_status(&h, &inv(), "hlctrl", "box4", filter)
             .await
             .unwrap();
         assert_eq!(held.len(), 1);
@@ -1525,7 +1523,7 @@ mod tests {
             Ok(vec![])
         });
         assert!(
-            lock_status(&h, &inv(), "hlctrl", "charlie", None)
+            lock_status(&h, &inv(), "hlctrl", "box4", None)
                 .await
                 .unwrap()
                 .is_empty()

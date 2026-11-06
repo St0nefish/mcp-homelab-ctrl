@@ -268,11 +268,11 @@ fn clients_are_counted_by_device() {
     assert!(!held(&[dev(0, 0x10)], &clients).any());
 }
 
-/// `info` and `states` captured from charlie (Ubuntu 24.04, kernel
+/// `info` and `states` captured from box4 (Ubuntu 24.04, kernel
 /// 7.0.0-34-generic, client bravo over NFSv4.2), client 15.
-const CHARLIE_INFO: &str = "clientid: 0xe013b96a71f21bdd\naddress: \"192.168.1.10:833\"\nname: \"Linux NFSv4.2 bravo\"\nminor version: 2\n";
+const BOX4_INFO: &str = "clientid: 0xe013b96a71f21bdd\naddress: \"192.168.1.10:833\"\nname: \"Linux NFSv4.2 bravo\"\nminor version: 2\n";
 
-const CHARLIE_STATES: &str = concat!(
+const BOX4_STATES: &str = concat!(
     r#"- 0x00000001e013b96a71f21bdd908d0000: { type: deleg, access: r, admin-revoked }"#,
     "\n",
     r#"- 0x00000001e013b96a71f21bdd8e150400: { type: deleg, access: r, superblock: "00:2c:34", filename: "/" }"#,
@@ -290,8 +290,8 @@ const CHARLIE_STATES: &str = concat!(
 );
 
 #[test]
-fn the_charlie_dump_parses_with_every_row_shape_the_kernel_printed() {
-    let s = states(CHARLIE_STATES);
+fn the_box4_dump_parses_with_every_row_shape_the_kernel_printed() {
+    let s = states(BOX4_STATES);
     assert_eq!(s.len(), 7);
     // Rows without a superblock are kept, with no device: nothing can
     // attribute them to a dataset.
@@ -305,15 +305,15 @@ fn the_charlie_dump_parses_with_every_row_shape_the_kernel_printed() {
     assert_eq!(s[5].kind.as_deref(), Some("open"));
     assert_eq!(s[6].dev, hdev(0, 0x5c));
 
-    let info = parse_info(CHARLIE_INFO.as_bytes()).unwrap();
+    let info = parse_info(BOX4_INFO.as_bytes()).unwrap();
     assert_eq!(info.clientid.as_deref(), Some("0xe013b96a71f21bdd"));
     assert_eq!(info.name.as_deref(), Some("Linux NFSv4.2 bravo"));
     assert_eq!(info.address.as_deref(), Some("192.168.1.10:833"));
 }
 
 #[test]
-fn the_charlie_rows_are_counted_on_the_requested_devices_only() {
-    let clients = [(15, CHARLIE_INFO, CHARLIE_STATES)];
+fn the_box4_rows_are_counted_on_the_requested_devices_only() {
+    let clients = [(15, BOX4_INFO, BOX4_STATES)];
 
     let a = answer(&[dev(0, 0x7a)], &clients);
     assert_eq!(

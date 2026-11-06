@@ -1082,7 +1082,7 @@ mod tests {
     // -----------------------------------------------------------------------
     // Test 2: Per-node cap respected — deterministic, non-vacuous
     // -----------------------------------------------------------------------
-    /// 6 targets all on "charlie", node_cap = 2.  Global cap is set high so the
+    /// 6 targets all on "box4", node_cap = 2.  Global cap is set high so the
     /// per-node semaphore is the only binding limit.  Uses the same barrier
     /// approach: poll until node in-flight reaches exactly the node cap, assert
     /// it equals the cap (not just `>= 1`), then release.
@@ -1093,9 +1093,9 @@ mod tests {
         let (state, release_tx) = RunnerState::new_with_barrier();
         let runner: Arc<dyn SshRunner> = Arc::new(InstrumentedRunner::new(Arc::clone(&state)));
 
-        // 6 targets all on "charlie".
+        // 6 targets all on "box4".
         let targets: Vec<ComposeTarget> = (0..6)
-            .map(|i| make_target("charlie", &format!("proj{}", i)))
+            .map(|i| make_target("box4", &format!("proj{}", i)))
             .collect();
 
         let keys: Vec<&str> = targets.iter().map(|t| t.key.as_str()).collect();
@@ -1113,7 +1113,7 @@ mod tests {
                 loop {
                     let cur = {
                         let nf = state_for_poll.node_inflight.lock().unwrap();
-                        *nf.get("charlie").unwrap_or(&0)
+                        *nf.get("box4").unwrap_or(&0)
                     };
                     if cur >= NODE_CAP {
                         break;
@@ -1124,7 +1124,7 @@ mod tests {
             .await;
             let node_max = {
                 let nm = state_for_poll.node_max.lock().unwrap();
-                nm.get("charlie").cloned().unwrap_or(0)
+                nm.get("box4").cloned().unwrap_or(0)
             };
             // Release all blocked ops so `scheduler.run()` can complete.
             let _ = release_tx.send(true);
@@ -1142,15 +1142,15 @@ mod tests {
 
         assert!(
             reached_cap,
-            "per-node in-flight for 'charlie' never reached cap={NODE_CAP}"
+            "per-node in-flight for 'box4' never reached cap={NODE_CAP}"
         );
         assert!(
             node_max <= NODE_CAP,
-            "per-node max for 'charlie' was {node_max}, expected <= {NODE_CAP}"
+            "per-node max for 'box4' was {node_max}, expected <= {NODE_CAP}"
         );
         assert_eq!(
             node_max, NODE_CAP,
-            "per-node max for 'charlie' should equal cap={NODE_CAP} (barrier test), got {node_max}"
+            "per-node max for 'box4' should equal cap={NODE_CAP} (barrier test), got {node_max}"
         );
 
         assert_eq!(results.len(), 6);
@@ -1186,19 +1186,19 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn test_panic_in_dep_does_not_deadlock() {
         let state = RunnerState::new(10);
-        // Mark "charlie/a" to panic on its scheduler task (in `priv_client`).
-        state.set_panic("charlie/a");
+        // Mark "box4/a" to panic on its scheduler task (in `priv_client`).
+        state.set_panic("box4/a");
         let runner: Arc<dyn SshRunner> = Arc::new(InstrumentedRunner::new(Arc::clone(&state)));
 
         // B depends on A.  Put B FIRST in the targets slice so its JoinHandle
         // is first in the `handles` Vec — this is exactly the ordering that
         // deadlocked the sequential loop.
-        let b = make_target("charlie", "b");
-        let a = make_target("charlie", "a");
+        let b = make_target("box4", "b");
+        let a = make_target("box4", "a");
         let targets = vec![b.clone(), a.clone()]; // B before A
 
         // Forward deps: B depends on A (Up command).
-        let graph = graph_with_deps(&[("charlie/b", &["charlie/a"]), ("charlie/a", &[])]);
+        let graph = graph_with_deps(&[("box4/b", &["box4/a"]), ("box4/a", &[])]);
 
         let scheduler = Scheduler::new(SchedulerConfig {
             global_concurrency: 4,
@@ -1219,7 +1219,7 @@ mod tests {
         assert_eq!(results.len(), 2, "expected 2 results; got: {:?}", results);
 
         // A's result should be failure (task panicked → synthesised result).
-        let a_result = results.iter().find(|r| r.key == "charlie/a").unwrap();
+        let a_result = results.iter().find(|r| r.key == "box4/a").unwrap();
         assert!(
             !a_result.success,
             "A should have failed (panicked); got: {:?}",
@@ -1227,7 +1227,7 @@ mod tests {
         );
 
         // B's result should be failure (dependency failed → skipped or failed).
-        let b_result = results.iter().find(|r| r.key == "charlie/b").unwrap();
+        let b_result = results.iter().find(|r| r.key == "box4/b").unwrap();
         assert!(
             !b_result.success,
             "B should not succeed when its dep panicked; got: {:?}",
@@ -1238,22 +1238,22 @@ mod tests {
         // its op ran).
         let starts = state.start_order.lock().unwrap().clone();
         assert!(
-            !starts.contains(&"charlie/b".to_string()),
+            !starts.contains(&"box4/b".to_string()),
             "B's streaming op should not have run; start_order: {starts:?}"
         );
 
         // The JoinError arm (FIX 5) must have emitted exactly one terminal
-        // Completed event for the panicked target "charlie/a".
+        // Completed event for the panicked target "box4/a".
         let events = drain_events(&mut rx).await;
         let completed_for_a: Vec<_> = events
             .iter()
-            .filter(|e| matches!(e, RunEvent::Completed { result } if result.key == "charlie/a"))
+            .filter(|e| matches!(e, RunEvent::Completed { result } if result.key == "box4/a"))
             .collect();
         assert_eq!(
             completed_for_a.len(),
             1,
             "JoinError arm must emit exactly one Completed event for the panicked \
-             target 'charlie/a'; events: {events:?}"
+             target 'box4/a'; events: {events:?}"
         );
     }
 
@@ -1267,12 +1267,12 @@ mod tests {
         let state = RunnerState::new(20);
         let runner: Arc<dyn SshRunner> = Arc::new(InstrumentedRunner::new(Arc::clone(&state)));
 
-        let a = make_target("charlie", "a");
-        let b = make_target("charlie", "b");
+        let a = make_target("box4", "a");
+        let b = make_target("box4", "b");
         let targets = vec![a.clone(), b.clone()];
 
         // b depends on a.
-        let graph = graph_with_deps(&[("charlie/b", &["charlie/a"]), ("charlie/a", &[])]);
+        let graph = graph_with_deps(&[("box4/b", &["box4/a"]), ("box4/a", &[])]);
 
         let scheduler = Scheduler::new(SchedulerConfig {
             global_concurrency: 4,
@@ -1294,11 +1294,11 @@ mod tests {
 
         let order = state.start_order.lock().unwrap().clone();
         assert_eq!(order.len(), 2, "expected 2 ops; got: {order:?}");
-        let a_pos = order.iter().position(|k| k == "charlie/a");
-        let b_pos = order.iter().position(|k| k == "charlie/b");
+        let a_pos = order.iter().position(|k| k == "box4/a");
+        let b_pos = order.iter().position(|k| k == "box4/b");
         assert!(
             a_pos < b_pos,
-            "charlie/a must start before charlie/b; start order: {order:?}"
+            "box4/a must start before box4/b; start order: {order:?}"
         );
     }
 
@@ -1312,14 +1312,14 @@ mod tests {
         let state = RunnerState::new(20);
         let runner: Arc<dyn SshRunner> = Arc::new(InstrumentedRunner::new(Arc::clone(&state)));
 
-        let a = make_target("charlie", "a");
-        let b = make_target("charlie", "b");
+        let a = make_target("box4", "a");
+        let b = make_target("box4", "b");
         let targets = vec![a.clone(), b.clone()];
 
         // Forward graph: b depends on a (b needs a to be up first).
         // For Down (reverse): a depends on b in the reversed graph,
         // meaning a must wait for b to stop first.
-        let graph = graph_with_deps(&[("charlie/b", &["charlie/a"]), ("charlie/a", &[])]);
+        let graph = graph_with_deps(&[("box4/b", &["box4/a"]), ("box4/a", &[])]);
 
         let scheduler = Scheduler::new(SchedulerConfig {
             global_concurrency: 4,
@@ -1343,11 +1343,11 @@ mod tests {
         assert_eq!(order.len(), 2, "expected 2 ops; got: {order:?}");
 
         // In Down, b must stop before a (reversed).
-        let a_pos = order.iter().position(|k| k == "charlie/a");
-        let b_pos = order.iter().position(|k| k == "charlie/b");
+        let a_pos = order.iter().position(|k| k == "box4/a");
+        let b_pos = order.iter().position(|k| k == "box4/b");
         assert!(
             b_pos < a_pos,
-            "charlie/b must stop before charlie/a in Down; start order: {order:?}"
+            "box4/b must stop before box4/a in Down; start order: {order:?}"
         );
     }
 
@@ -1359,14 +1359,14 @@ mod tests {
     #[tokio::test]
     async fn test_dep_failure_skips_dependent() {
         let state = RunnerState::new(20);
-        state.set_fail("charlie/a");
+        state.set_fail("box4/a");
         let runner: Arc<dyn SshRunner> = Arc::new(InstrumentedRunner::new(Arc::clone(&state)));
 
-        let a = make_target("charlie", "a");
-        let b = make_target("charlie", "b");
+        let a = make_target("box4", "a");
+        let b = make_target("box4", "b");
         let targets = vec![a.clone(), b.clone()];
 
-        let graph = graph_with_deps(&[("charlie/b", &["charlie/a"]), ("charlie/a", &[])]);
+        let graph = graph_with_deps(&[("box4/b", &["box4/a"]), ("box4/a", &[])]);
 
         let scheduler = Scheduler::new(SchedulerConfig {
             global_concurrency: 4,
@@ -1384,11 +1384,11 @@ mod tests {
         assert_eq!(results.len(), 2);
 
         // A must have run (and failed).
-        let a_result = results.iter().find(|r| r.key == "charlie/a").unwrap();
+        let a_result = results.iter().find(|r| r.key == "box4/a").unwrap();
         assert!(!a_result.success, "a should have failed");
 
         // B must be skipped (success=false, never ran the op).
-        let b_result = results.iter().find(|r| r.key == "charlie/b").unwrap();
+        let b_result = results.iter().find(|r| r.key == "box4/b").unwrap();
         assert!(!b_result.success, "b should not succeed");
         assert!(
             b_result.stderr.contains("skipped"),
@@ -1399,7 +1399,7 @@ mod tests {
         // B's streaming op must NOT have been called.
         let start_order = state.start_order.lock().unwrap().clone();
         assert!(
-            !start_order.contains(&"charlie/b".to_string()),
+            !start_order.contains(&"box4/b".to_string()),
             "b's op should never run; start_order: {start_order:?}"
         );
 
@@ -1408,8 +1408,8 @@ mod tests {
         assert!(
             events
                 .iter()
-                .any(|e| matches!(e, RunEvent::Skipped { key, .. } if key == "charlie/b")),
-            "RunEvent::Skipped for charlie/b not found in events: {events:?}"
+                .any(|e| matches!(e, RunEvent::Skipped { key, .. } if key == "box4/b")),
+            "RunEvent::Skipped for box4/b not found in events: {events:?}"
         );
     }
 
@@ -1424,11 +1424,11 @@ mod tests {
     #[tokio::test]
     async fn test_lock_acquire_unreachable_reports_real_cause() {
         let state = RunnerState::new(10);
-        state.set_lock_unreachable("charlie/offline");
+        state.set_lock_unreachable("box4/offline");
         let runner: Arc<dyn SshRunner> = Arc::new(InstrumentedRunner::new(Arc::clone(&state)));
 
-        let target = make_target("charlie", "offline");
-        let graph = graph_with_deps(&[("charlie/offline", &[])]);
+        let target = make_target("box4", "offline");
+        let graph = graph_with_deps(&[("box4/offline", &[])]);
 
         let scheduler = Scheduler::new(SchedulerConfig::default());
         let (tx, _rx) = mpsc::channel(64);
@@ -1442,8 +1442,8 @@ mod tests {
 
         let r = results
             .iter()
-            .find(|r| r.key == "charlie/offline")
-            .expect("result for charlie/offline");
+            .find(|r| r.key == "box4/offline")
+            .expect("result for box4/offline");
 
         assert!(!r.success, "unreachable target should not succeed");
         assert!(
@@ -1456,7 +1456,7 @@ mod tests {
         );
         let error = r.error.as_ref().expect("the call's error envelope");
         assert_eq!(error["error"], "unreachable", "{error}");
-        assert_eq!(error["node"], "offline.charlie.lan", "{error}");
+        assert_eq!(error["node"], "offline.box4.lan", "{error}");
         assert!(
             r.stderr.contains("failed to connect to the remote host"),
             "the real transport error must survive to the caller; got: {}",
@@ -1476,7 +1476,7 @@ mod tests {
         // The compose op itself must never have run.
         let starts = state.start_order.lock().unwrap().clone();
         assert!(
-            !starts.contains(&"charlie/offline".to_string()),
+            !starts.contains(&"box4/offline".to_string()),
             "unreachable target's op should not run; starts: {starts:?}"
         );
     }
@@ -1487,25 +1487,25 @@ mod tests {
     #[tokio::test]
     async fn a_failed_call_keeps_its_own_code() {
         let state = RunnerState::new(1);
-        state.set_no_helper("charlie/nohelper");
+        state.set_no_helper("box4/nohelper");
         state.set_refuse(
-            "charlie/gone",
+            "box4/gone",
             HelperError::new(ErrorKind::NotFound, "no project gone").with("target", "gone"),
         );
         state.set_refuse(
-            "charlie/refused",
+            "box4/refused",
             HelperError::new(ErrorKind::Denied, "policy refuses it")
                 .with("rule", "block_paths")
                 .with("target", "/srv/refused"),
         );
         state.set_refuse(
-            "charlie/violation",
+            "box4/violation",
             HelperError::new(ErrorKind::LockViolation, "the lock could not be taken"),
         );
         let runner: Arc<dyn SshRunner> = Arc::new(InstrumentedRunner::new(Arc::clone(&state)));
         let keys = ["nohelper", "gone", "refused", "violation"];
-        let targets = keys.iter().map(|p| make_target("charlie", p)).collect();
-        let full: Vec<String> = keys.iter().map(|p| format!("charlie/{p}")).collect();
+        let targets = keys.iter().map(|p| make_target("box4", p)).collect();
+        let full: Vec<String> = keys.iter().map(|p| format!("box4/{p}")).collect();
         let refs: Vec<&str> = full.iter().map(String::as_str).collect();
         let (tx, _rx) = mpsc::channel(64);
         let results = timeout(
@@ -1523,7 +1523,7 @@ mod tests {
         let by = |p: &str| {
             results
                 .iter()
-                .find(|r| r.key == format!("charlie/{p}"))
+                .find(|r| r.key == format!("box4/{p}"))
                 .unwrap()
                 .clone()
         };
@@ -1569,17 +1569,14 @@ mod tests {
     #[tokio::test]
     async fn test_lock_acquire_failure() {
         let state = RunnerState::new(10);
-        state.set_lock_fail("charlie/locked");
+        state.set_lock_fail("box4/locked");
         let runner: Arc<dyn SshRunner> = Arc::new(InstrumentedRunner::new(Arc::clone(&state)));
 
-        let locked = make_target("charlie", "locked");
-        let dependent = make_target("charlie", "dependent");
+        let locked = make_target("box4", "locked");
+        let dependent = make_target("box4", "dependent");
         let targets = vec![locked.clone(), dependent.clone()];
 
-        let graph = graph_with_deps(&[
-            ("charlie/locked", &[]),
-            ("charlie/dependent", &["charlie/locked"]),
-        ]);
+        let graph = graph_with_deps(&[("box4/locked", &[]), ("box4/dependent", &["box4/locked"])]);
 
         let scheduler = Scheduler::new(SchedulerConfig::default());
         let (tx, _rx) = mpsc::channel(64);
@@ -1593,7 +1590,7 @@ mod tests {
 
         assert_eq!(results.len(), 2);
 
-        let locked_result = results.iter().find(|r| r.key == "charlie/locked").unwrap();
+        let locked_result = results.iter().find(|r| r.key == "box4/locked").unwrap();
         assert!(
             !locked_result.success,
             "lock-failed target should not succeed"
@@ -1627,12 +1624,12 @@ mod tests {
         // Lock-failed target's op never ran.
         let starts = state.start_order.lock().unwrap().clone();
         assert!(
-            !starts.contains(&"charlie/locked".to_string()),
+            !starts.contains(&"box4/locked".to_string()),
             "locked target's op should not run; starts: {starts:?}"
         );
 
         // Dependent should be skipped.
-        let dep_result = results.iter().find(|r| r.key == "charlie/dependent").unwrap();
+        let dep_result = results.iter().find(|r| r.key == "box4/dependent").unwrap();
         assert!(!dep_result.success, "dependent should not succeed");
         assert!(
             dep_result.stderr.contains("skipped"),
@@ -1640,7 +1637,7 @@ mod tests {
             dep_result.stderr
         );
         assert!(
-            !starts.contains(&"charlie/dependent".to_string()),
+            !starts.contains(&"box4/dependent".to_string()),
             "dependent's op should not run; starts: {starts:?}"
         );
         // The dependent's skipped result is not a lock-busy condition.
@@ -1758,12 +1755,12 @@ mod tests {
         let runner: Arc<dyn SshRunner> = Arc::new(InstrumentedRunner::new(Arc::clone(&state)));
 
         // Same graph as the forward-dep test, but cmd = Pull.
-        let a = make_target("charlie", "a");
-        let b = make_target("charlie", "b");
+        let a = make_target("box4", "a");
+        let b = make_target("box4", "b");
         let targets = vec![a.clone(), b.clone()];
 
         // Graph says b depends on a, but Pull should ignore this.
-        let graph = graph_with_deps(&[("charlie/b", &["charlie/a"]), ("charlie/a", &[])]);
+        let graph = graph_with_deps(&[("box4/b", &["box4/a"]), ("box4/a", &[])]);
 
         let scheduler = Scheduler::new(SchedulerConfig {
             global_concurrency: 4,
@@ -1838,8 +1835,8 @@ mod tests {
         let state = RunnerState::new(5);
         let runner: Arc<dyn SshRunner> = Arc::new(InstrumentedRunner::new(Arc::clone(&state)));
 
-        let target = ComposeTarget::new("charlie", "My App", "x.charlie.lan", "deploy", "/p");
-        let graph = empty_graph(&["charlie/My App"]);
+        let target = ComposeTarget::new("box4", "My App", "x.box4.lan", "deploy", "/p");
+        let graph = empty_graph(&["box4/My App"]);
         let scheduler = Scheduler::new(SchedulerConfig::default());
         let (tx, _rx) = mpsc::channel(64);
 
@@ -1868,9 +1865,9 @@ mod tests {
     async fn test_op_is_one_compose_run_call() {
         let state = RunnerState::new(1);
         let runner = Arc::new(InstrumentedRunner::new(Arc::clone(&state)));
-        let target = make_target("charlie", "myapp");
+        let target = make_target("box4", "myapp");
         let host = target.ssh_host.clone();
-        let graph = empty_graph(&["charlie/myapp"]);
+        let graph = empty_graph(&["box4/myapp"]);
         let scheduler = Scheduler::new(SchedulerConfig::default());
         let (tx, _rx) = mpsc::channel(64);
 
@@ -1908,12 +1905,12 @@ mod tests {
         let state = RunnerState::new(10);
         let runner: Arc<dyn SshRunner> = Arc::new(InstrumentedRunner::new(Arc::clone(&state)));
 
-        let a = make_target("charlie", "a");
-        let b = make_target("charlie", "b");
+        let a = make_target("box4", "a");
+        let b = make_target("box4", "b");
         let targets = vec![a.clone(), b.clone()];
 
         // Cycle: a depends on b AND b depends on a.
-        let graph = graph_with_deps(&[("charlie/a", &["charlie/b"]), ("charlie/b", &["charlie/a"])]);
+        let graph = graph_with_deps(&[("box4/a", &["box4/b"]), ("box4/b", &["box4/a"])]);
 
         let scheduler = Scheduler::new(SchedulerConfig {
             global_concurrency: 4,
@@ -1960,12 +1957,12 @@ mod tests {
             })
             .collect();
         assert!(
-            completed_keys.contains(&"charlie/a"),
-            "charlie/a must have a Completed event; events: {events:?}"
+            completed_keys.contains(&"box4/a"),
+            "box4/a must have a Completed event; events: {events:?}"
         );
         assert!(
-            completed_keys.contains(&"charlie/b"),
-            "charlie/b must have a Completed event; events: {events:?}"
+            completed_keys.contains(&"box4/b"),
+            "box4/b must have a Completed event; events: {events:?}"
         );
     }
 
@@ -1979,12 +1976,12 @@ mod tests {
         let state = RunnerState::new(5);
         let runner: Arc<dyn SshRunner> = Arc::new(InstrumentedRunner::new(Arc::clone(&state)));
 
-        // Two targets with identical key "charlie/svc".
-        let t1 = make_target("charlie", "svc");
-        let t2 = make_target("charlie", "svc"); // same key
+        // Two targets with identical key "box4/svc".
+        let t1 = make_target("box4", "svc");
+        let t2 = make_target("box4", "svc"); // same key
         let targets = vec![t1, t2];
 
-        let graph = empty_graph(&["charlie/svc"]);
+        let graph = empty_graph(&["box4/svc"]);
         let scheduler = Scheduler::new(SchedulerConfig::default());
         let (tx, mut rx) = mpsc::channel(64);
 
@@ -2045,18 +2042,18 @@ mod tests {
     #[tokio::test]
     async fn test_skipped_target_emits_terminal_event() {
         let state = RunnerState::new(10);
-        state.set_fail("charlie/a");
+        state.set_fail("box4/a");
         let runner: Arc<dyn SshRunner> = Arc::new(InstrumentedRunner::new(Arc::clone(&state)));
 
-        let a = make_target("charlie", "a");
-        let b = make_target("charlie", "b");
-        let c = make_target("charlie", "c"); // c depends on b which depends on a
+        let a = make_target("box4", "a");
+        let b = make_target("box4", "b");
+        let c = make_target("box4", "c"); // c depends on b which depends on a
         let targets = vec![a.clone(), b.clone(), c.clone()];
 
         let graph = graph_with_deps(&[
-            ("charlie/a", &[]),
-            ("charlie/b", &["charlie/a"]),
-            ("charlie/c", &["charlie/b"]),
+            ("box4/a", &[]),
+            ("box4/b", &["box4/a"]),
+            ("box4/c", &["box4/b"]),
         ]);
 
         let scheduler = Scheduler::new(SchedulerConfig {
@@ -2091,24 +2088,24 @@ mod tests {
         assert!(
             events
                 .iter()
-                .any(|e| matches!(e, RunEvent::Completed { result } if result.key == "charlie/a" && !result.success)),
-            "charlie/a must have Completed(fail); events: {events:?}"
+                .any(|e| matches!(e, RunEvent::Completed { result } if result.key == "box4/a" && !result.success)),
+            "box4/a must have Completed(fail); events: {events:?}"
         );
 
         // b must have Skipped (dep a failed).
         assert!(
             events
                 .iter()
-                .any(|e| matches!(e, RunEvent::Skipped { key, .. } if key == "charlie/b")),
-            "charlie/b must have Skipped event; events: {events:?}"
+                .any(|e| matches!(e, RunEvent::Skipped { key, .. } if key == "box4/b")),
+            "box4/b must have Skipped event; events: {events:?}"
         );
 
         // c must have Skipped (dep b was skipped/failed).
         assert!(
             events
                 .iter()
-                .any(|e| matches!(e, RunEvent::Skipped { key, .. } if key == "charlie/c")),
-            "charlie/c must have Skipped event; events: {events:?}"
+                .any(|e| matches!(e, RunEvent::Skipped { key, .. } if key == "box4/c")),
+            "box4/c must have Skipped event; events: {events:?}"
         );
     }
 
@@ -2126,7 +2123,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn test_panic_result_key_without_slash() {
         let state = RunnerState::new(10);
-        // We use a normal key (charlie/noslash) so the instrumented runner can
+        // We use a normal key (box4/noslash) so the instrumented runner can
         // derive compose paths.  After the run we verify the synthetic result
         // structure from the JoinError arm by asserting the key splits correctly
         // when the key DOES contain a slash (normal path).
@@ -2153,12 +2150,12 @@ mod tests {
 
         // Also run the full scheduler path with a panicking target to confirm
         // the JoinError branch is exercised end-to-end with a real run.
-        state.set_panic("charlie/a");
+        state.set_panic("box4/a");
         let runner: Arc<dyn SshRunner> = Arc::new(InstrumentedRunner::new(Arc::clone(&state)));
 
-        let a = make_target("charlie", "a");
+        let a = make_target("box4", "a");
         let targets = vec![a];
-        let graph = empty_graph(&["charlie/a"]);
+        let graph = empty_graph(&["box4/a"]);
 
         let scheduler = Scheduler::new(SchedulerConfig {
             global_concurrency: 4,
@@ -2176,14 +2173,14 @@ mod tests {
         assert_eq!(results.len(), 1);
         let r = &results[0];
         // The synthetic result for the panicked target must have non-empty
-        // node and project fields (derived from key "charlie/a").
+        // node and project fields (derived from key "box4/a").
         assert!(!r.node.is_empty(), "node must not be empty in panic result");
         assert!(
             !r.project.is_empty(),
             "project must not be empty in panic result; got: {:?}",
             r
         );
-        assert_eq!(r.node, "charlie");
+        assert_eq!(r.node, "box4");
         assert_eq!(r.project, "a");
     }
 
@@ -2200,19 +2197,19 @@ mod tests {
     async fn test_multi_dep_second_fails_skips_dependent() {
         let state = RunnerState::new(20);
         // A succeeds (default), B fails.
-        state.set_fail("charlie/b");
+        state.set_fail("box4/b");
         let runner: Arc<dyn SshRunner> = Arc::new(InstrumentedRunner::new(Arc::clone(&state)));
 
-        let a = make_target("charlie", "a");
-        let b = make_target("charlie", "b");
-        let c = make_target("charlie", "c"); // depends on both a AND b
+        let a = make_target("box4", "a");
+        let b = make_target("box4", "b");
+        let c = make_target("box4", "c"); // depends on both a AND b
         let targets = vec![a.clone(), b.clone(), c.clone()];
 
         // C depends on A (succeeds) and B (fails).
         let graph = graph_with_deps(&[
-            ("charlie/a", &[]),
-            ("charlie/b", &[]),
-            ("charlie/c", &["charlie/a", "charlie/b"]),
+            ("box4/a", &[]),
+            ("box4/b", &[]),
+            ("box4/c", &["box4/a", "box4/b"]),
         ]);
 
         let scheduler = Scheduler::new(SchedulerConfig {
@@ -2231,7 +2228,7 @@ mod tests {
         assert_eq!(results.len(), 3);
 
         // A must have succeeded.
-        let a_result = results.iter().find(|r| r.key == "charlie/a").unwrap();
+        let a_result = results.iter().find(|r| r.key == "box4/a").unwrap();
         assert!(
             a_result.success,
             "A should have succeeded; got: {:?}",
@@ -2239,7 +2236,7 @@ mod tests {
         );
 
         // B must have failed.
-        let b_result = results.iter().find(|r| r.key == "charlie/b").unwrap();
+        let b_result = results.iter().find(|r| r.key == "box4/b").unwrap();
         assert!(
             !b_result.success,
             "B should have failed; got: {:?}",
@@ -2247,7 +2244,7 @@ mod tests {
         );
 
         // C must be skipped because B (one of its two deps) failed.
-        let c_result = results.iter().find(|r| r.key == "charlie/c").unwrap();
+        let c_result = results.iter().find(|r| r.key == "box4/c").unwrap();
         assert!(
             !c_result.success,
             "C must not succeed when a dep failed; got: {:?}",
@@ -2262,7 +2259,7 @@ mod tests {
         // C's streaming op must NOT have run.
         let starts = state.start_order.lock().unwrap().clone();
         assert!(
-            !starts.contains(&"charlie/c".to_string()),
+            !starts.contains(&"box4/c".to_string()),
             "C's op must never run when a dep failed; start_order: {starts:?}"
         );
 
@@ -2271,8 +2268,8 @@ mod tests {
         assert!(
             events
                 .iter()
-                .any(|e| matches!(e, RunEvent::Skipped { key, .. } if key == "charlie/c")),
-            "RunEvent::Skipped for charlie/c must be emitted; events: {events:?}"
+                .any(|e| matches!(e, RunEvent::Skipped { key, .. } if key == "box4/c")),
+            "RunEvent::Skipped for box4/c must be emitted; events: {events:?}"
         );
     }
 
@@ -2286,11 +2283,11 @@ mod tests {
     #[tokio::test]
     async fn test_lock_busy_target_completes_once() {
         let state = RunnerState::new(5);
-        state.set_lock_fail("charlie/locked");
+        state.set_lock_fail("box4/locked");
         let runner: Arc<dyn SshRunner> = Arc::new(InstrumentedRunner::new(Arc::clone(&state)));
 
-        let target = make_target("charlie", "locked");
-        let graph = empty_graph(&["charlie/locked"]);
+        let target = make_target("box4", "locked");
+        let graph = empty_graph(&["box4/locked"]);
         let scheduler = Scheduler::new(SchedulerConfig::default());
         let (tx, mut rx) = mpsc::channel(64);
 
@@ -2311,7 +2308,7 @@ mod tests {
         assert!(
             events
                 .iter()
-                .any(|e| matches!(e, RunEvent::Started { key, .. } if key == "charlie/locked")),
+                .any(|e| matches!(e, RunEvent::Started { key, .. } if key == "box4/locked")),
             "the dispatched target emits Started; events: {events:?}"
         );
         assert!(
@@ -2322,7 +2319,7 @@ mod tests {
         // Must have emitted exactly one terminal Completed(fail).
         let completed: Vec<_> = events
             .iter()
-            .filter(|e| matches!(e, RunEvent::Completed { result } if result.key == "charlie/locked"))
+            .filter(|e| matches!(e, RunEvent::Completed { result } if result.key == "box4/locked"))
             .collect();
         assert_eq!(
             completed.len(),

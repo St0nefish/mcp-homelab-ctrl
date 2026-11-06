@@ -757,7 +757,7 @@ mod tests {
     const EDIT_RECORD: ChangeRecord<'static> = ChangeRecord {
         area: "files",
         op: "file.edit",
-        node: "charlie",
+        node: "box4",
         subject: "/p",
     };
 
@@ -793,16 +793,7 @@ mod tests {
         let git = GitRepo::new(&cfg.state_root);
         let guard = tokio::sync::RwLock::new(());
         for reason in [None, Some(""), Some("  \n")] {
-            let v = log_compose(
-                &cfg,
-                &git,
-                &guard,
-                "charlie",
-                "pull",
-                reason,
-                EntryMode::Write,
-            )
-            .await;
+            let v = log_compose(&cfg, &git, &guard, "box4", "pull", reason, EntryMode::Write).await;
             assert_eq!(
                 v,
                 serde_json::json!({"logged": false, "reason": "no reason"})
@@ -812,7 +803,7 @@ mod tests {
             &cfg,
             &git,
             &guard,
-            "charlie",
+            "box4",
             "pull",
             Some("why"),
             EntryMode::Write,
@@ -849,7 +840,7 @@ mod tests {
                 &cfg,
                 &git,
                 &guard,
-                "charlie",
+                "box4",
                 "up",
                 reason,
                 EntryMode::Suppress,
@@ -866,8 +857,8 @@ mod tests {
 
     const INV_YAML: &str = r#"
 nodes:
-    charlie:
-        ssh_host: charlie.local
+    box4:
+        ssh_host: box4.local
         ssh_user: deploy
     bravo:
         ssh_host: bravo.local
@@ -1034,7 +1025,7 @@ nodes:
         write_entry(
             &changes,
             "2026-06-01-100000-a.md",
-            &entry("2026-06-01", "Charlie entry", vec!["charlie"], vec![]),
+            &entry("2026-06-01", "Box4 entry", vec!["box4"], vec![]),
         );
         write_entry(
             &changes,
@@ -1044,12 +1035,12 @@ nodes:
 
         let cfg = Config::with_state_root(tmp.path());
         let filter = ChangelogFilter {
-            node: Some("charlie".to_string()),
+            node: Some("box4".to_string()),
             ..Default::default()
         };
         let result = changelog_list(&cfg, &filter).unwrap();
         assert_eq!(result.count, 1);
-        assert_eq!(result.entries[0].summary, "Charlie entry");
+        assert_eq!(result.entries[0].summary, "Box4 entry");
     }
 
     #[test]
@@ -1340,7 +1331,7 @@ nodes:
         write_entry(
             &changes,
             "2026-06-01-100000-a.md",
-            &entry("2026-06-01", "Good entry", vec!["charlie"], vec![]),
+            &entry("2026-06-01", "Good entry", vec!["box4"], vec![]),
         );
         write_entry(
             &changes,
@@ -1408,8 +1399,8 @@ nodes:
             &inv,
             &git,
             ChangelogAddParams {
-                summary: "Add Jellyfin to charlie".to_string(),
-                nodes: vec!["charlie".to_string()],
+                summary: "Add Jellyfin to box4".to_string(),
+                nodes: vec!["box4".to_string()],
                 tags: vec!["media".to_string()],
                 issues: vec![42],
                 body: Some("Detailed body.".to_string()),
@@ -1429,8 +1420,8 @@ nodes:
         // The entry is in the REMOTE, and its content round-trips.
         let content = read_landed(&bare, &result.file);
         let parsed = frontmatter::parse(&content).expect("should parse");
-        assert_eq!(parsed.summary, "Add Jellyfin to charlie");
-        assert_eq!(parsed.nodes, vec!["charlie"]);
+        assert_eq!(parsed.summary, "Add Jellyfin to box4");
+        assert_eq!(parsed.nodes, vec!["box4"]);
         assert_eq!(parsed.tags, vec!["media"]);
         assert_eq!(parsed.issues, vec![42]);
 
@@ -1469,7 +1460,7 @@ nodes:
             &cfg,
             &git,
             &guard,
-            "charlie",
+            "box4",
             "rmi",
             Some("drop old images"),
             EntryMode::Write,
@@ -1479,7 +1470,7 @@ nodes:
         let file = v["file"].as_str().expect("file");
         let parsed = frontmatter::parse(&read_landed(&bare, file)).expect("should parse");
         assert_eq!(parsed.summary, "drop old images");
-        assert_eq!(parsed.nodes, vec!["charlie"]);
+        assert_eq!(parsed.nodes, vec!["box4"]);
         assert_eq!(parsed.tags, vec!["docker", "rmi"]);
         assert!(parsed.issues.is_empty());
         assert!(parsed.body.as_deref().is_none_or(|b| b.trim().is_empty()));
@@ -1518,7 +1509,7 @@ nodes:
             &GitRepo::new(&work),
             ChangelogAddParams {
                 summary: "Entry written beside uncommitted work".to_string(),
-                nodes: vec!["charlie".to_string()],
+                nodes: vec!["box4".to_string()],
                 tags: vec![],
                 issues: vec![],
                 body: None,
@@ -1732,7 +1723,7 @@ nodes:
             &git,
             ChangelogAddParams {
                 summary: "Messy body gets tidied".to_string(),
-                nodes: vec!["charlie".to_string()],
+                nodes: vec!["box4".to_string()],
                 tags: vec![],
                 issues: vec![],
                 // Trailing whitespace (MD009), a blank-line run (MD012), and a
@@ -1770,7 +1761,7 @@ nodes:
         // Frontmatter survived intact.
         let parsed = frontmatter::parse(&content).expect("should parse");
         assert_eq!(parsed.summary, "Messy body gets tidied");
-        assert_eq!(parsed.nodes, vec!["charlie"]);
+        assert_eq!(parsed.nodes, vec!["box4"]);
 
         // The stored bytes are a fixed point: re-fixing changes nothing.
         let refixed = mdfix::fix(&content).expect("refix");
@@ -1790,7 +1781,7 @@ nodes:
             &GitRepo::new(&work),
             ChangelogAddParams {
                 summary: "Already tidy".to_string(),
-                nodes: vec!["charlie".to_string()],
+                nodes: vec!["box4".to_string()],
                 tags: vec![],
                 issues: vec![],
                 body: Some("A single clean paragraph.".to_string()),

@@ -432,8 +432,8 @@ mod tests {
     const SECRET: &[u8] = b"config-secret";
     const STATE_SECRET: &[u8] = b"state-secret";
     const BRANCH: &str = "master";
-    const CONFIG_REPO: &str = "stonefish/homelab-ctrl-config";
-    const STATE_REPO: &str = "stonefish/homelab-state";
+    const CONFIG_REPO: &str = "example-org/homelab-ctrl-config";
+    const STATE_REPO: &str = "example-org/homelab-state";
 
     fn hooks() -> Vec<RepoHook> {
         vec![
@@ -758,7 +758,7 @@ mod tests {
 
     #[test]
     fn an_unknown_repository_is_forbidden() {
-        let body = repo_push("stonefish/something-else", BRANCH);
+        let body = repo_push("example-org/something-else", BRANCH);
         let sig = make_sig(SECRET, &body);
         assert_eq!(
             decide(Some(&sig), Some("push"), Some("uuid-u1"), &body),
@@ -795,7 +795,7 @@ mod tests {
 
     #[test]
     fn the_repository_name_matches_without_regard_to_ascii_case() {
-        let body = repo_push("Stonefish/Homelab-Ctrl-Config", BRANCH);
+        let body = repo_push("Example-Org/Homelab-Ctrl-Config", BRANCH);
         let sig = make_sig(SECRET, &body);
         assert_eq!(
             decide(Some(&sig), Some("push"), Some("uuid-c1"), &body),
@@ -846,12 +846,12 @@ mod tests {
     fn repo_full_name_table() {
         let cases: &[(&str, Option<&str>)] = &[
             (
-                "ssh://git@git.example.org:222/stonefish/homelab-ctrl-config.git",
-                Some("stonefish/homelab-ctrl-config"),
+                "ssh://git@git.example.org:222/example-org/homelab-ctrl-config.git",
+                Some("example-org/homelab-ctrl-config"),
             ),
             (
-                "https://git.example.org/stonefish/homelab-state.git",
-                Some("stonefish/homelab-state"),
+                "https://git.example.org/example-org/homelab-state.git",
+                Some("example-org/homelab-state"),
             ),
             ("https://git.example.com/sub/path/o/r/", Some("o/r")),
             ("git@git.example.com:o/r.git", Some("o/r")),

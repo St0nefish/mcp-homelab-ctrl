@@ -553,9 +553,9 @@ mod tests {
 
     fn target() -> ComposeTarget {
         ComposeTarget::new(
-            "charlie",
+            "box4",
             "myapp",
-            "charlie.lan",
+            "box4.lan",
             "deploy",
             "/opt/myapp/docker-compose.yml",
         )
@@ -710,7 +710,7 @@ mod tests {
         let result = check_project(&h, &target(), false).await.unwrap().checks;
         assert_eq!(result.len(), 1);
         let check = &result[0];
-        assert_eq!(check.key, "charlie/myapp");
+        assert_eq!(check.key, "box4/myapp");
         assert_eq!(check.service, "web");
         assert_eq!(check.container_name, "myapp-web-1");
         assert_eq!(check.container_digest, digest);
@@ -759,7 +759,7 @@ mod tests {
             ]
         );
         let calls = h.calls();
-        assert_eq!(calls[0].host, "charlie.lan");
+        assert_eq!(calls[0].host, "box4.lan");
         assert_eq!(calls[0].params, serde_json::json!({"project": "myapp"}));
         assert_eq!(
             calls[1].params,
@@ -849,9 +849,9 @@ mod tests {
     #[tokio::test]
     async fn a_compose_path_with_spaces_is_not_sent() {
         let t = ComposeTarget::new(
-            "charlie",
+            "box4",
             "myapp",
-            "charlie.lan",
+            "box4.lan",
             "deploy",
             "/opt/my project/docker-compose.yml",
         );
@@ -902,8 +902,8 @@ mod tests {
             ]
         );
         for e in &result.errors {
-            assert_eq!(e.key, "charlie/myapp");
-            assert_eq!(e.node, "charlie");
+            assert_eq!(e.key, "box4/myapp");
+            assert_eq!(e.node, "box4");
             // The helper's error is kept, classified, as the source: a
             // `not_found` from the helper stays `NotFound`.
             assert!(
@@ -981,11 +981,11 @@ mod tests {
 
     #[tokio::test]
     async fn ps_on_an_unreachable_node_is_unreachable() {
-        let nodes = Nodes::new().down("charlie.lan", "connection refused", "refused");
+        let nodes = Nodes::new().down("box4.lan", "connection refused", "refused");
         let err = check_project(&nodes, &target(), false).await.unwrap_err();
         match err {
             HlError::Unreachable { node, message, .. } => {
-                assert_eq!(node, "charlie.lan");
+                assert_eq!(node, "box4.lan");
                 assert!(message.contains("refused"), "{message}");
             }
             other => panic!("expected Unreachable; got {other:?}"),
@@ -1113,7 +1113,7 @@ mod tests {
     #[tokio::test]
     async fn a_project_outside_the_grammar_is_refused_before_any_call() {
         let h = helper(vec![], &[], &[]);
-        let t = ComposeTarget::new("charlie", "My App", "charlie.lan", "deploy", "/p");
+        let t = ComposeTarget::new("box4", "My App", "box4.lan", "deploy", "/p");
         let err = check_project(&h, &t, false).await.unwrap_err();
         assert!(matches!(err, HlError::InvalidInput { .. }), "{err:?}");
         assert!(h.calls().is_empty());

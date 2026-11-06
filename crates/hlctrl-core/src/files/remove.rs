@@ -357,7 +357,7 @@ mod tests {
     }
 
     fn entry() -> NodeEntry {
-        inventory(CANNED_ROOT, None).get("charlie").unwrap().clone()
+        inventory(CANNED_ROOT, None).get("box4").unwrap().clone()
     }
 
     async fn at(h: &FakeHelper, rel: &str) -> ResolvedFile {
@@ -598,7 +598,7 @@ mod tests {
             })
         });
         let zfs = inventory(CANNED_ROOT, Some("zfs"))
-            .get("charlie")
+            .get("box4")
             .unwrap()
             .clone();
         let (from, to) = (at(&h, "conf/a.yml").await, at(&h, "conf/b.yml").await);

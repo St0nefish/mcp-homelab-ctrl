@@ -100,7 +100,7 @@ fn per_op_kinds(e: &ops::ToolOps) -> String {
 const SPEC_SHAPE: &str = r#"A grant spec is JSON:
 
     {"allow": [{"ops": ["compose.restart", "logs.read"],
-                "target": {"type": "project", "node": "charlie", "project": "jellyfin"}}],
+                "target": {"type": "project", "node": "box4", "project": "jellyfin"}}],
      "approval": {"homelab_compose": "not_required"}}
 
 Each allow rule pairs op keys with exactly one target:

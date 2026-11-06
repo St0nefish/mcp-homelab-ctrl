@@ -18,16 +18,16 @@
 //! from a pool root a target sits.
 //!
 //! - An **allow** entry admits the object it names *and every descendant of
-//!   it, at any depth*. Allowing `fast/docker/data` admits
-//!   `fast/docker/data/hl-ctrl/db/wal`.
+//!   it, at any depth*. Allowing `pool1/docker/data` admits
+//!   `pool1/docker/data/hl-ctrl/db/wal`.
 //! - A **block** entry refuses the object it names and every descendant.
-//!   Blocking `fast/docker/data/hl-ctrl` refuses that subtree even though
-//!   `fast/docker/data` is allowed.
+//!   Blocking `pool1/docker/data/hl-ctrl` refuses that subtree even though
+//!   `pool1/docker/data` is allowed.
 //! - **Any block covering the target denies it**, whatever allow entries also
 //!   cover it and whatever shape either was written in. A block is not
 //!   outranked by a deeper allow, and a `**` segment does not weaken it:
-//!   `block_datasets: ["**/secrets"]` refuses `fast/apps/secrets` even under
-//!   `allow_datasets: ["fast/apps"]`. This is a safety deny-list, so the rule
+//!   `block_datasets: ["**/secrets"]` refuses `pool1/apps/secrets` even under
+//!   `allow_datasets: ["pool1/apps"]`. This is a safety deny-list, so the rule
 //!   states in one sentence, cannot be got the wrong way round, and fails
 //!   safe. The price is that an allowed exception cannot be carved *inside* a
 //!   blocked subtree — to reach one object under a block, narrow the block.
@@ -71,7 +71,7 @@
 //! - `**/docker/system/**` (both namespaces) — dockerd's own datasets. Their
 //!   numeric snapshots are live clone origins for the image layers of running
 //!   containers; destroying one breaks the image store. An operator allowing
-//!   `fast/**` is allowing their own data, not dockerd's internals, and this
+//!   `pool1/**` is allowing their own data, not dockerd's internals, and this
 //!   rule is what makes the two separable without them having to know.
 //! - `/run/secrets/**` — where a Docker secret is bind-mounted. §7: secret
 //!   paths are never readable, by any tool.
@@ -787,7 +787,7 @@ impl Pattern {
     ///
     /// Counted as the number of segments that must match a component of their
     /// own: `**` matches zero or more and therefore pins nothing, so it
-    /// contributes nothing. `fast/docker/data` scores 3, `fast/docker/**`
+    /// contributes nothing. `pool1/docker/data` scores 3, `pool1/docker/**`
     /// scores 2, `**` scores 0. A [`Segment::Glob`] pins one component and
     /// counts 1, like `*`.
     ///
@@ -978,7 +978,7 @@ pub struct HardBlock {
 /// allow-list's job — a compiled-in rule cannot know one homelab's layout from
 /// another's, and a table that tried would be policy masquerading as safety.
 /// An entry earns its place here only when a *broad* allow entry an operator
-/// would reasonably write, such as `fast/**`, would otherwise sweep in
+/// would reasonably write, such as `pool1/**`, would otherwise sweep in
 /// something that is not theirs to manage.
 ///
 /// Entries ship in namespace pairs wherever both namespaces can express the
@@ -1378,8 +1378,8 @@ mod tests {
     /// allow and block steps are the same code.
     #[test]
     fn closed_fallthrough_refuses_an_unlisted_read_and_open_permits_it() {
-        let rules = set(&["/fast/docker"], &["/fast/docker/hl-ctrl"]);
-        let unlisted = path("/scratch/other");
+        let rules = set(&["/pool1/docker"], &["/pool1/docker/hl-ctrl"]);
+        let unlisted = path("/pool3/other");
         assert!(
             rules
                 .evaluate(Target::Path(&unlisted), Operation::Read)
@@ -1394,13 +1394,13 @@ mod tests {
             Decision::Allow => panic!("closed evaluation permitted an unlisted read"),
         }
 
-        let listed = path("/fast/docker/app/compose.yaml");
+        let listed = path("/pool1/docker/app/compose.yaml");
         assert!(
             rules
                 .evaluate_closed(Target::Path(&listed), Operation::Read)
                 .is_allowed()
         );
-        let blocked = path("/fast/docker/hl-ctrl/x");
+        let blocked = path("/pool1/docker/hl-ctrl/x");
         assert!(
             !rules
                 .evaluate_closed(Target::Path(&blocked), Operation::Read)
@@ -1410,8 +1410,8 @@ mod tests {
 
     #[test]
     fn hard_blocks_apply_under_a_closed_evaluation_too() {
-        let rules = set(&["/fast"], &[]);
-        let p = path("/fast/docker/system/abc");
+        let rules = set(&["/pool1"], &[]);
+        let p = path("/pool1/docker/system/abc");
         match rules.evaluate_closed(Target::Path(&p), Operation::Read) {
             Decision::Deny(r) => assert_eq!(r.source, DenySource::Hardcoded),
             Decision::Allow => panic!("hard block lifted"),

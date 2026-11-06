@@ -729,7 +729,7 @@ mod tests {
 
     #[test]
     fn root_name_grammar() {
-        for ok in ["docker", "a", "zpool-media", "x_1", &"a".repeat(32)] {
+        for ok in ["docker", "a", "pool4-media", "x_1", &"a".repeat(32)] {
             assert!(RootName::parse(ok).is_ok(), "{ok:?}");
         }
         for bad in [

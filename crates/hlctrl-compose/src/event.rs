@@ -249,7 +249,7 @@ mod tests {
     fn make_result(key: &str) -> ComposeResult {
         ComposeResult {
             key: key.to_string(),
-            node: "charlie".to_string(),
+            node: "box4".to_string(),
             project: "myapp".to_string(),
             success: true,
             exit_code: 0,
@@ -269,7 +269,7 @@ mod tests {
     #[test]
     fn run_event_completed_serde_round_trip() {
         let ev = RunEvent::Completed {
-            result: make_result("charlie/myapp"),
+            result: make_result("box4/myapp"),
         };
         let json = serde_json::to_string(&ev).expect("serialize");
         let back: RunEvent = serde_json::from_str(&json).expect("deserialize");
@@ -279,7 +279,7 @@ mod tests {
     #[test]
     fn run_event_completed_has_event_tag() {
         let ev = RunEvent::Completed {
-            result: make_result("charlie/myapp"),
+            result: make_result("box4/myapp"),
         };
         let json = serde_json::to_string(&ev).expect("serialize");
         // The #[serde(tag = "event")] shape must produce {"event":"completed",...}
@@ -292,7 +292,7 @@ mod tests {
     #[test]
     fn run_event_progress_serde_round_trip() {
         let ev = RunEvent::Progress {
-            key: "charlie/myapp".to_string(),
+            key: "box4/myapp".to_string(),
             id: "sha256:abc".to_string(),
             parent_id: Some("sha256:parent".to_string()),
             status: "Pulling".to_string(),

@@ -1020,12 +1020,12 @@ pub(crate) mod tests {
         serde_json::json!({
             "version": 1,
             "peer_uid": 991,
-            "roots": {"docker": {"path": "/fast/docker", "projects": true}},
+            "roots": {"docker": {"path": "/pool1/docker", "projects": true}},
             "fs": {
-                "allow_paths": ["/fast/docker"],
-                "block_paths": ["/fast/docker/hl-ctrl"],
-                "allow_datasets": ["fast/docker/data"],
-                "block_datasets": ["fast/docker/data/hl-ctrl"]
+                "allow_paths": ["/pool1/docker"],
+                "block_paths": ["/pool1/docker/hl-ctrl"],
+                "allow_datasets": ["pool1/docker/data"],
+                "block_datasets": ["pool1/docker/data/hl-ctrl"]
             }
         })
     }
@@ -1036,15 +1036,15 @@ pub(crate) mod tests {
         assert_eq!(p.peer_uid(), 991);
         assert!(p.exec_into_privileged());
         let docker = p.root(&RootName::parse("docker").unwrap()).unwrap();
-        assert_eq!(docker.path.to_string(), "/fast/docker");
+        assert_eq!(docker.path.to_string(), "/pool1/docker");
         assert!(docker.projects);
-        let ok = NormPath::parse("/fast/docker/app/x").unwrap();
+        let ok = NormPath::parse("/pool1/docker/app/x").unwrap();
         assert!(
             p.path_rules()
                 .evaluate_closed(Target::Path(&ok), Operation::Read)
                 .is_allowed()
         );
-        let blocked = NormPath::parse("/fast/docker/hl-ctrl/x").unwrap();
+        let blocked = NormPath::parse("/pool1/docker/hl-ctrl/x").unwrap();
         assert!(
             !p.path_rules()
                 .evaluate_closed(Target::Path(&blocked), Operation::Read)
@@ -1078,11 +1078,11 @@ pub(crate) mod tests {
     #[test]
     fn root_paths_must_be_normalized_absolute() {
         for bad in [
-            "fast/docker",
-            "/fast//docker",
-            "/fast/docker/",
-            "/fast/./docker",
-            "/fast/../docker",
+            "pool1/docker",
+            "/pool1//docker",
+            "/pool1/docker/",
+            "/pool1/./docker",
+            "/pool1/../docker",
         ] {
             let mut v = base();
             v["roots"]["docker"]["path"] = bad.into();
@@ -1118,7 +1118,7 @@ pub(crate) mod tests {
                 "{bad:?} gave {e:?}"
             );
         }
-        for ok in ["/etcetera", "/fast", "/srv/run", "/var/lib/docker"] {
+        for ok in ["/etcetera", "/pool1", "/srv/run", "/var/lib/docker"] {
             let mut v = base();
             v["roots"]["docker"]["path"] = ok.into();
             v["fs"]["allow_paths"] = serde_json::json!([]);
@@ -1129,37 +1129,37 @@ pub(crate) mod tests {
             forbidden_root(&NormPath::parse("/etc/x").unwrap()),
             Some("/etc")
         );
-        assert_eq!(forbidden_root(&NormPath::parse("/fast").unwrap()), None);
+        assert_eq!(forbidden_root(&NormPath::parse("/pool1").unwrap()), None);
     }
 
     #[test]
     fn overlapping_roots() {
         let mut v = base();
-        v["roots"]["data"] = serde_json::json!({"path": "/fast/docker/data"});
+        v["roots"]["data"] = serde_json::json!({"path": "/pool1/docker/data"});
         assert!(matches!(
             policy(v).unwrap_err(),
             PolicyError::RootsOverlap { .. }
         ));
         let mut v = base();
-        v["roots"]["pool"] = serde_json::json!({"path": "/fast"});
+        v["roots"]["pool"] = serde_json::json!({"path": "/pool1"});
         assert!(matches!(
             policy(v).unwrap_err(),
             PolicyError::RootsOverlap { .. }
         ));
         let mut v = base();
-        v["roots"]["other"] = serde_json::json!({"path": "/fast/docker"});
+        v["roots"]["other"] = serde_json::json!({"path": "/pool1/docker"});
         assert!(matches!(
             policy(v).unwrap_err(),
             PolicyError::RootsOverlap { .. }
         ));
         let mut v = base();
-        v["roots"]["sibling"] = serde_json::json!({"path": "/fast/dockerx"});
+        v["roots"]["sibling"] = serde_json::json!({"path": "/pool1/dockerx"});
         assert!(policy(v).is_ok());
     }
 
     #[test]
     fn allow_paths_must_lie_under_a_root() {
-        for bad in ["/scratch", "/fast", "/*/docker", "/**", "/fast/*"] {
+        for bad in ["/pool3", "/pool1", "/*/docker", "/**", "/pool1/*"] {
             let mut v = base();
             v["fs"]["allow_paths"] = serde_json::json!([bad]);
             let e = policy(v).unwrap_err();
@@ -1168,7 +1168,7 @@ pub(crate) mod tests {
                 "{bad:?} gave {e:?}"
             );
         }
-        for ok in ["/fast/docker", "/fast/docker/*", "/fast/docker/**/x"] {
+        for ok in ["/pool1/docker", "/pool1/docker/*", "/pool1/docker/**/x"] {
             let mut v = base();
             v["fs"]["allow_paths"] = serde_json::json!([ok]);
             assert!(policy(v).is_ok(), "{ok:?}");
@@ -1180,11 +1180,11 @@ pub(crate) mod tests {
         // Absent: no allow-list, so every subvolume mutation is refused.
         assert!(policy(base()).unwrap().btrfs_subvolumes().is_none());
         let mut v = base();
-        v["btrfs"] = serde_json::json!({"subvolumes": ["/fast/docker/*"]});
+        v["btrfs"] = serde_json::json!({"subvolumes": ["/pool1/docker/*"]});
         let p = policy(v).unwrap();
         let rules = p.btrfs_subvolumes().unwrap();
         // An entry is a subtree, as `fs.allow_paths` entries are.
-        for ok in ["/fast/docker/web", "/fast/docker/web/data"] {
+        for ok in ["/pool1/docker/web", "/pool1/docker/web/data"] {
             let ok = NormPath::parse(ok).unwrap();
             assert!(
                 rules
@@ -1192,13 +1192,13 @@ pub(crate) mod tests {
                     .is_allowed()
             );
         }
-        let root = NormPath::parse("/fast/docker").unwrap();
+        let root = NormPath::parse("/pool1/docker").unwrap();
         assert!(
             !rules
                 .evaluate_closed(Target::Path(&root), Operation::Destroy)
                 .is_allowed()
         );
-        for bad in ["/scratch/x", "/**"] {
+        for bad in ["/pool3/x", "/**"] {
             let mut v = base();
             v["btrfs"] = serde_json::json!({"subvolumes": [bad]});
             assert!(
@@ -1210,7 +1210,7 @@ pub(crate) mod tests {
             );
         }
         let mut v = base();
-        v["btrfs"] = serde_json::json!({"subvolumes": ["/fast/docker/*.env"]});
+        v["btrfs"] = serde_json::json!({"subvolumes": ["/pool1/docker/*.env"]});
         assert!(matches!(
             policy(v).unwrap_err(),
             PolicyError::BtrfsPattern { .. }
@@ -1226,7 +1226,7 @@ pub(crate) mod tests {
     #[test]
     fn patterns_use_the_guard_grammar() {
         let mut v = base();
-        v["fs"]["allow_paths"] = serde_json::json!(["/fast/docker/*.env"]);
+        v["fs"]["allow_paths"] = serde_json::json!(["/pool1/docker/*.env"]);
         assert!(matches!(
             policy(v).unwrap_err(),
             PolicyError::Pattern {
@@ -1235,10 +1235,10 @@ pub(crate) mod tests {
             }
         ));
         let mut v = base();
-        v["fs"]["block_paths"] = serde_json::json!(["/fast/docker/**/*.env"]);
+        v["fs"]["block_paths"] = serde_json::json!(["/pool1/docker/**/*.env"]);
         assert!(policy(v).is_ok());
         let mut v = base();
-        v["fs"]["block_datasets"] = serde_json::json!(["fast/a@b"]);
+        v["fs"]["block_datasets"] = serde_json::json!(["pool1/a@b"]);
         assert!(matches!(
             policy(v).unwrap_err(),
             PolicyError::Pattern {
@@ -1247,7 +1247,7 @@ pub(crate) mod tests {
             }
         ));
         let mut v = base();
-        v["fs"]["redact"] = serde_json::json!([{"path": "/fast/docker/*/config.xml"}]);
+        v["fs"]["redact"] = serde_json::json!([{"path": "/pool1/docker/*/config.xml"}]);
         assert_eq!(policy(v).unwrap().redact().len(), 1);
         let mut v = base();
         v["fs"]["redact"] = serde_json::json!([{"path": "relative"}]);
@@ -1262,7 +1262,7 @@ pub(crate) mod tests {
         let mut v = base();
         v.as_object_mut().unwrap().remove("fs");
         let p = policy(v).unwrap();
-        let path = NormPath::parse("/fast/docker/app").unwrap();
+        let path = NormPath::parse("/pool1/docker/app").unwrap();
         assert!(
             !p.path_rules()
                 .evaluate_closed(Target::Path(&path), Operation::Read)
@@ -1279,7 +1279,7 @@ pub(crate) mod tests {
     #[test]
     fn bind_section_validates() {
         let p = with_bind(serde_json::json!({
-            "allow": ["/fast", "/scratch"],
+            "allow": ["/pool1", "/pool3"],
             "global_profiles": ["hw-transcode"],
             "profiles": {
                 "hw-transcode": {"devices": ["/dev/dri", "/dev/kfd/**"]},
@@ -1304,7 +1304,7 @@ pub(crate) mod tests {
     fn contains_secrets_profiles() {
         let backup = |read_only: bool| {
             serde_json::json!({
-                "sources": ["/fast", "/bulk", "/scratch"],
+                "sources": ["/pool1", "/pool4", "/pool3"],
                 "read_only": read_only,
                 "contains_secrets": true
             })
@@ -1325,7 +1325,7 @@ pub(crate) mod tests {
         assert!(rw.contains_secrets && !rw.read_only);
         // So is one that omits read_only.
         let p = with_bind(serde_json::json!({
-            "profiles": {"backup": {"sources": ["/fast"], "contains_secrets": true}},
+            "profiles": {"backup": {"sources": ["/pool1"], "contains_secrets": true}},
             "grants": {"kopia/kopia": ["backup"]}
         }))
         .unwrap();
@@ -1371,7 +1371,7 @@ pub(crate) mod tests {
         assert!(matches!(e, PolicyError::BindAllowForbidden { .. }), "{e:?}");
         let e = with_bind(serde_json::json!({"allow": ["/"]})).unwrap_err();
         assert!(matches!(e, PolicyError::BindAllowForbidden { .. }), "{e:?}");
-        let e = with_bind(serde_json::json!({"allow": ["fast"]})).unwrap_err();
+        let e = with_bind(serde_json::json!({"allow": ["pool1"]})).unwrap_err();
         assert!(matches!(e, PolicyError::BindAllow { .. }), "{e:?}");
         let e =
             with_bind(serde_json::json!({"profiles": {"p": {"devices": ["/sys/x"]}}})).unwrap_err();
@@ -1420,22 +1420,22 @@ pub(crate) mod tests {
     fn docker_state_paths() {
         let p = |s| NormPath::parse(s).unwrap();
         for ok in [
-            "/fast/docker/system/image",
-            "/fast/docker/system/image/zfs/layerdb",
+            "/pool1/docker/system/image",
+            "/pool1/docker/system/image/zfs/layerdb",
             "/var/lib/docker/system/containers/abc/abc-json.log",
             "/x/Docker/SYSTEM/containers",
         ] {
             assert!(is_docker_state_path(&p(ok)), "{ok}");
         }
         for no in [
-            "/fast/docker/system",
-            "/fast/docker/system/volumes",
-            "/fast/docker/system/overlay2/x",
-            "/fast/docker/system/buildkit",
-            "/fast/docker/system/Image",
-            "/fast/docker/system/image/docker/system/volumes",
+            "/pool1/docker/system",
+            "/pool1/docker/system/volumes",
+            "/pool1/docker/system/overlay2/x",
+            "/pool1/docker/system/buildkit",
+            "/pool1/docker/system/Image",
+            "/pool1/docker/system/image/docker/system/volumes",
             "/var/lib/docker/containers",
-            "/fast/media",
+            "/pool1/media",
         ] {
             assert!(!is_docker_state_path(&p(no)), "{no}");
         }
@@ -1445,7 +1445,7 @@ pub(crate) mod tests {
     fn docker_state_profiles() {
         let state = |extra: serde_json::Value| {
             let mut p = serde_json::json!({
-                "sources": ["/fast/docker/system/image/**", "/fast/docker/system/containers"],
+                "sources": ["/pool1/docker/system/image/**", "/pool1/docker/system/containers"],
                 "read_only": true,
                 "docker_state": true
             });
@@ -1477,12 +1477,12 @@ pub(crate) mod tests {
                 "contains_secrets",
             ),
             (
-                serde_json::json!({"profiles": {"s": state(serde_json::json!({"sources": ["/fast/docker/system/volumes/x"]}))},
+                serde_json::json!({"profiles": {"s": state(serde_json::json!({"sources": ["/pool1/docker/system/volumes/x"]}))},
                                    "grants": {"m/c": ["s"]}}),
                 "beneath",
             ),
             (
-                serde_json::json!({"profiles": {"s": state(serde_json::json!({"sources": ["/fast/docker/system/**"]}))},
+                serde_json::json!({"profiles": {"s": state(serde_json::json!({"sources": ["/pool1/docker/system/**"]}))},
                                    "grants": {"m/c": ["s"]}}),
                 "beneath",
             ),
@@ -1741,14 +1741,14 @@ pub(crate) mod tests {
     fn the_update_section_is_optional_and_validated() {
         assert!(policy(base()).unwrap().update().is_none());
         let p = with_update(serde_json::json!({
-            "registry_url": "https://git.example.org/api/packages/stonefish/generic",
+            "registry_url": "https://git.example.org/api/packages/example-org/generic",
             "public_key": KEY,
         }))
         .unwrap();
         let u = p.update().unwrap();
         assert_eq!(
             u.registry_url(),
-            "https://git.example.org/api/packages/stonefish/generic"
+            "https://git.example.org/api/packages/example-org/generic"
         );
         assert_eq!(u.public_key(), &[0; 32]);
         assert_eq!(u.channel(), schema::UpdateChannel::Release);

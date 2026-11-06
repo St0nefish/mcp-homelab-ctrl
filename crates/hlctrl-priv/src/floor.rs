@@ -254,7 +254,7 @@ mod tests {
 
     #[test]
     fn snapshot_components_fold_case() {
-        assert!(has_snapshot_component(["fast", ".zfs", "snapshot"]));
+        assert!(has_snapshot_component(["pool1", ".zfs", "snapshot"]));
         assert!(has_snapshot_component([".Snapshots"]));
         assert!(!has_snapshot_component(["zfs", "snapshots", ".zfsx"]));
     }
@@ -262,11 +262,11 @@ mod tests {
     #[test]
     fn floor_rules_by_precedence() {
         assert_eq!(
-            floor_for(&p("/fast/docker/app/.zfs/snapshot/x"), None),
+            floor_for(&p("/pool1/docker/app/.zfs/snapshot/x"), None),
             Some(FloorRule::SnapshotDir)
         );
         assert_eq!(
-            floor_for(&p("/fast/docker/system/abc"), None),
+            floor_for(&p("/pool1/docker/system/abc"), None),
             Some(FloorRule::DockerSystem)
         );
         assert_eq!(
@@ -275,27 +275,27 @@ mod tests {
         );
         assert_eq!(
             floor_for(
-                &p("/fast/docker/app/secrets/db"),
+                &p("/pool1/docker/app/secrets/db"),
                 Some(&["app", "secrets", "db"])
             ),
             Some(FloorRule::SecretDir)
         );
         assert_eq!(
-            floor_for(&p("/fast/docker/app/secrets"), Some(&["app", "secrets"])),
+            floor_for(&p("/pool1/docker/app/secrets"), Some(&["app", "secrets"])),
             Some(FloorRule::SecretDir)
         );
         // A project can lie at any depth below the top-level directory, so a
         // `secrets` directory at any depth below it is a secrets directory.
         assert_eq!(
             floor_for(
-                &p("/fast/docker/app/config/secrets/x"),
+                &p("/pool1/docker/app/config/secrets/x"),
                 Some(&["app", "config", "secrets", "x"])
             ),
             Some(FloorRule::SecretDir)
         );
         assert_eq!(
             floor_for(
-                &p("/fast/docker/games/valheim/secrets/pw"),
+                &p("/pool1/docker/games/valheim/secrets/pw"),
                 Some(&["games", "valheim", "secrets", "pw"])
             ),
             Some(FloorRule::SecretDir)
@@ -303,16 +303,16 @@ mod tests {
         // Not below the top-level directory: the first component is the
         // top-level directory itself, whatever it is called.
         assert_eq!(
-            floor_for(&p("/fast/docker/secrets/x"), Some(&["secrets", "x"])),
+            floor_for(&p("/pool1/docker/secrets/x"), Some(&["secrets", "x"])),
             None
         );
         // Not a projects root: no secret_dir rule.
-        assert_eq!(floor_for(&p("/scratch/app/secrets/db"), None), None);
+        assert_eq!(floor_for(&p("/pool3/app/secrets/db"), None), None);
         assert_eq!(
-            floor_for(&p("/scratch/app/server.key"), None),
+            floor_for(&p("/pool3/app/server.key"), None),
             Some(FloorRule::SecretName)
         );
-        assert_eq!(floor_for(&p("/scratch/app/.env"), None), None);
+        assert_eq!(floor_for(&p("/pool3/app/.env"), None), None);
     }
 
     #[test]

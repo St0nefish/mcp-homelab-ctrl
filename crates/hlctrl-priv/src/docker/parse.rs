@@ -1051,7 +1051,7 @@ mod tests {
     fn ps_rows() {
         let out = format!(
             concat!(
-                r#"{{"id":"{a}","names":"web-1","state":"running","status":"Up 2 hours","image":"nginx:1","ports":"0.0.0.0:80->80/tcp, :::80->80/tcp","project":"web","service":"web","working_dir":"/fast/docker/web","config_files":"/fast/docker/web/compose.yml,/fast/docker/web/override.yml"}}"#,
+                r#"{{"id":"{a}","names":"web-1","state":"running","status":"Up 2 hours","image":"nginx:1","ports":"0.0.0.0:80->80/tcp, :::80->80/tcp","project":"web","service":"web","working_dir":"/pool1/docker/web","config_files":"/pool1/docker/web/compose.yml,/pool1/docker/web/override.yml"}}"#,
                 "\n",
                 r#"{{"id":"{b}","names":"solo,x/alias","state":"exited","status":"Exited (0)","image":"busybox","ports":"","project":"","service":"","working_dir":"","config_files":""}}"#,
                 "\n"
@@ -1068,8 +1068,8 @@ mod tests {
         assert_eq!(
             w.config_files.as_deref().unwrap(),
             [
-                "/fast/docker/web/compose.yml",
-                "/fast/docker/web/override.yml"
+                "/pool1/docker/web/compose.yml",
+                "/pool1/docker/web/override.yml"
             ]
         );
         let s = &rows[1];

@@ -76,42 +76,42 @@ impl HostFs for FakeFs {
 fn fs() -> FakeFs {
     FakeFs {
         files: [
-            "/fast/docker/web/compose.yml",
-            "/fast/docker/web/secrets/db.env",
-            "/fast/docker/web/secrets/db",
-            "/fast/docker/web/app.env",
-            "/fast/docker/web/certs/server.key",
-            "/fast/docker/web/letsencrypt/acme.json",
-            "/fast/docker/db/compose.yml",
-            "/fast/docker/db/.env",
-            "/fast/docker/db/secrets/creds.env",
-            "/fast/docker/db/secrets/password",
-            "/fast/conf/x.env",
+            "/pool1/docker/web/compose.yml",
+            "/pool1/docker/web/secrets/db.env",
+            "/pool1/docker/web/secrets/db",
+            "/pool1/docker/web/app.env",
+            "/pool1/docker/web/certs/server.key",
+            "/pool1/docker/web/letsencrypt/acme.json",
+            "/pool1/docker/db/compose.yml",
+            "/pool1/docker/db/.env",
+            "/pool1/docker/db/secrets/creds.env",
+            "/pool1/docker/db/secrets/password",
+            "/pool1/conf/x.env",
             "/srv/conf/x.env",
             "/run/docker.sock",
         ]
         .into(),
         dirs: [
-            "/fast",
-            "/fast/docker",
-            "/fast/docker/web",
-            "/fast/docker/web/secrets",
-            "/fast/docker/web/data",
-            "/fast/docker/web/letsencrypt",
-            "/fast/docker/web/certs",
-            "/fast/docker/db",
-            "/fast/docker/db/secrets",
-            "/fast/docker/db/data",
-            "/fast/docker/nosec",
-            "/fast/docker/nosec/data",
-            "/fast/media",
-            "/scratch",
-            "/scratch/apps",
-            "/scratch/apps/blog",
-            "/bulk",
-            "/bulk/apps",
-            "/bulk/apps/vault",
-            "/bulk/apps/vault/secrets",
+            "/pool1",
+            "/pool1/docker",
+            "/pool1/docker/web",
+            "/pool1/docker/web/secrets",
+            "/pool1/docker/web/data",
+            "/pool1/docker/web/letsencrypt",
+            "/pool1/docker/web/certs",
+            "/pool1/docker/db",
+            "/pool1/docker/db/secrets",
+            "/pool1/docker/db/data",
+            "/pool1/docker/nosec",
+            "/pool1/docker/nosec/data",
+            "/pool1/media",
+            "/pool3",
+            "/pool3/apps",
+            "/pool3/apps/blog",
+            "/pool4",
+            "/pool4/apps",
+            "/pool4/apps/vault",
+            "/pool4/apps/vault/secrets",
             "/etc",
             "/dev/dri",
             "/proc",
@@ -119,10 +119,10 @@ fn fs() -> FakeFs {
             "/var/lib/docker",
         ]
         .into(),
-        untrusted: ["/fast/docker/web/sub/.env", "/fast/docker/web/link"].into(),
+        untrusted: ["/pool1/docker/web/sub/.env", "/pool1/docker/web/link"].into(),
         trusted: [("/var/run", "/run")].into(),
-        with_secrets: ["/fast/docker/web", "/fast/docker/db", "/bulk/apps/vault"].into(),
-        too_large: ["/scratch"].into(),
+        with_secrets: ["/pool1/docker/web", "/pool1/docker/db", "/pool4/apps/vault"].into(),
+        too_large: ["/pool3"].into(),
     }
 }
 
@@ -132,10 +132,10 @@ version: 1
 peer_uid: 991
 roots:
   docker:
-    path: /fast/docker
+    path: /pool1/docker
     projects: true
 bind:
-  allow: [/fast, /scratch]
+  allow: [/pool1, /pool3]
   global_profiles: [hw-transcode]
   profiles:
     hw-transcode:
@@ -146,7 +146,7 @@ bind:
     docker-socket:
       sources: [/var/run/docker.sock]
     backup:
-      sources: [/fast, /bulk, /scratch]
+      sources: [/pool1, /pool4, /pool3]
       read_only: true
       contains_secrets: true
   grants:
@@ -206,7 +206,7 @@ fn cases() -> Vec<Case> {
             "own secrets via env_file",
             APP,
             K::EnvFile,
-            "/fast/docker/web/secrets/db.env",
+            "/pool1/docker/web/secrets/db.env",
             true,
             "ok:secrets_delivery",
         ),
@@ -214,7 +214,7 @@ fn cases() -> Vec<Case> {
             "own secrets via compose secrets",
             None,
             K::SecretFile,
-            "/fast/docker/web/secrets/db",
+            "/pool1/docker/web/secrets/db",
             true,
             "ok:secrets_delivery",
         ),
@@ -230,7 +230,7 @@ fn cases() -> Vec<Case> {
             "other project's secrets via env_file",
             APP,
             K::EnvFile,
-            "/fast/docker/db/secrets/creds.env",
+            "/pool1/docker/db/secrets/creds.env",
             true,
             "floor:foreign_secret",
         ),
@@ -238,7 +238,7 @@ fn cases() -> Vec<Case> {
             "other project's secrets via compose secrets",
             None,
             K::SecretFile,
-            "/fast/docker/db/secrets/password",
+            "/pool1/docker/db/secrets/password",
             true,
             "floor:foreign_secret",
         ),
@@ -246,7 +246,7 @@ fn cases() -> Vec<Case> {
             "other project's secrets via configs",
             None,
             K::ConfigFile,
-            "/fast/docker/db/secrets/password",
+            "/pool1/docker/db/secrets/password",
             true,
             "floor:foreign_secret",
         ),
@@ -272,7 +272,7 @@ fn cases() -> Vec<Case> {
             "own secrets via include env_file",
             None,
             K::IncludeEnvFile,
-            "/fast/docker/web/secrets/db.env",
+            "/pool1/docker/web/secrets/db.env",
             true,
             "secrets_interpolation",
         ),
@@ -280,7 +280,7 @@ fn cases() -> Vec<Case> {
             "other project's secrets via include env_file",
             None,
             K::IncludeEnvFile,
-            "/fast/docker/db/secrets/creds.env",
+            "/pool1/docker/db/secrets/creds.env",
             true,
             "secrets_interpolation",
         ),
@@ -304,7 +304,7 @@ fn cases() -> Vec<Case> {
             "other project's secrets via a bind",
             APP,
             K::VolumeBind,
-            "/fast/docker/db/secrets",
+            "/pool1/docker/db/secrets",
             false,
             "floor:secret_dir",
         ),
@@ -312,7 +312,7 @@ fn cases() -> Vec<Case> {
             "a file in other secrets via a bind",
             APP,
             K::VolumeBind,
-            "/fast/docker/db/secrets/creds.env",
+            "/pool1/docker/db/secrets/creds.env",
             true,
             "floor:secret_dir",
         ),
@@ -336,7 +336,7 @@ fn cases() -> Vec<Case> {
             "own secrets via a device",
             APP,
             K::Device,
-            "/fast/docker/web/secrets/db",
+            "/pool1/docker/web/secrets/db",
             false,
             "floor:secret_dir",
         ),
@@ -361,7 +361,7 @@ fn cases() -> Vec<Case> {
             "other project's directory itself",
             APP,
             K::VolumeBind,
-            "/fast/docker/db",
+            "/pool1/docker/db",
             false,
             "floor:other_project",
         ),
@@ -369,7 +369,7 @@ fn cases() -> Vec<Case> {
             "other project's dir without secrets/ is still refused",
             APP,
             K::VolumeBind,
-            "/fast/docker/nosec",
+            "/pool1/docker/nosec",
             false,
             "floor:other_project",
         ),
@@ -377,7 +377,7 @@ fn cases() -> Vec<Case> {
             "other project's compose file",
             APP,
             K::VolumeBind,
-            "/fast/docker/db/compose.yml",
+            "/pool1/docker/db/compose.yml",
             true,
             "floor:other_project",
         ),
@@ -385,7 +385,7 @@ fn cases() -> Vec<Case> {
             "other project's .env via env_file",
             APP,
             K::EnvFile,
-            "/fast/docker/db/.env",
+            "/pool1/docker/db/.env",
             true,
             "floor:other_project",
         ),
@@ -393,7 +393,7 @@ fn cases() -> Vec<Case> {
             "a data dir of a project with secrets/",
             APP,
             K::VolumeBind,
-            "/fast/docker/db/data",
+            "/pool1/docker/db/data",
             false,
             "ok:bind_allow",
         ),
@@ -401,7 +401,7 @@ fn cases() -> Vec<Case> {
             "a data dir of a project without secrets/",
             APP,
             K::VolumeBind,
-            "/fast/docker/nosec/data",
+            "/pool1/docker/nosec/data",
             false,
             "ok:bind_allow",
         ),
@@ -409,7 +409,7 @@ fn cases() -> Vec<Case> {
             "the docker root as a build context holds secrets/",
             APP,
             K::BuildContext,
-            "/fast/docker",
+            "/pool1/docker",
             true,
             "floor:secret_dir",
         ),
@@ -417,7 +417,7 @@ fn cases() -> Vec<Case> {
             "a projects root with no secrets/",
             APP,
             K::VolumeBind,
-            "/scratch/apps",
+            "/pool3/apps",
             true,
             "ok:bind_allow",
         ),
@@ -425,7 +425,7 @@ fn cases() -> Vec<Case> {
             "above a projects root, too large to scan",
             APP,
             K::VolumeBind,
-            "/scratch",
+            "/pool3",
             true,
             "floor:scan_limit",
         ),
@@ -450,7 +450,7 @@ fn cases() -> Vec<Case> {
             "bind of the rendered project dir (${PWD})",
             APP,
             K::VolumeBind,
-            "/fast/docker/web",
+            "/pool1/docker/web",
             false,
             "floor:project_dir",
         ),
@@ -458,7 +458,7 @@ fn cases() -> Vec<Case> {
             "bind of the project dir, trailing slash",
             APP,
             K::VolumeBind,
-            "/fast/docker/web/",
+            "/pool1/docker/web/",
             true,
             "floor:project_dir",
         ),
@@ -474,15 +474,15 @@ fn cases() -> Vec<Case> {
             "bind of the docker root",
             APP,
             K::VolumeBind,
-            "/fast/docker",
+            "/pool1/docker",
             false,
             "floor:project_dir",
         ),
         case(
-            "bind of /fast",
+            "bind of /pool1",
             APP,
             K::VolumeBind,
-            "/fast",
+            "/pool1",
             true,
             "floor:project_dir",
         ),
@@ -498,7 +498,7 @@ fn cases() -> Vec<Case> {
             "driver_opts bind of the project dir",
             APP,
             K::VolumeDriverOpts,
-            "/fast/docker/web",
+            "/pool1/docker/web",
             false,
             "floor:project_dir",
         ),
@@ -602,58 +602,58 @@ fn cases() -> Vec<Case> {
         // The whole-pool exception: `backup` (contains_secrets) granted to
         // `web/kopia`.
         case(
-            "kopia binds /fast:ro",
+            "kopia binds /pool1:ro",
             KOPIA,
             K::VolumeBind,
-            "/fast",
+            "/pool1",
             true,
             "ok:profile:backup",
         ),
         case(
-            "kopia binds /bulk:ro, which holds secrets/",
+            "kopia binds /pool4:ro, which holds secrets/",
             KOPIA,
             K::VolumeBind,
-            "/bulk",
+            "/pool4",
             true,
             "ok:profile:backup",
         ),
         case(
-            "kopia binds /scratch:ro, too large to scan",
+            "kopia binds /pool3:ro, too large to scan",
             KOPIA,
             K::VolumeBind,
-            "/scratch",
+            "/pool3",
             true,
             "ok:profile:backup",
         ),
         case(
-            "kopia binds /fast rw",
+            "kopia binds /pool1 rw",
             KOPIA,
             K::VolumeBind,
-            "/fast",
+            "/pool1",
             false,
             "floor:project_dir",
         ),
         case(
-            "kopia binds /bulk rw",
+            "kopia binds /pool4 rw",
             KOPIA,
             K::VolumeBind,
-            "/bulk",
+            "/pool4",
             false,
             "floor:secret_dir",
         ),
         case(
-            "another service binds /bulk:ro",
+            "another service binds /pool4:ro",
             APP,
             K::VolumeBind,
-            "/bulk",
+            "/pool4",
             true,
             "floor:secret_dir",
         ),
         case(
-            "another service binds /fast:ro",
+            "another service binds /pool1:ro",
             APP,
             K::VolumeBind,
-            "/fast",
+            "/pool1",
             true,
             "floor:project_dir",
         ),
@@ -661,7 +661,7 @@ fn cases() -> Vec<Case> {
             "kopia still may not bind its project dir",
             KOPIA,
             K::VolumeBind,
-            "/fast/docker/web",
+            "/pool1/docker/web",
             true,
             "floor:project_dir",
         ),
@@ -669,7 +669,7 @@ fn cases() -> Vec<Case> {
             "kopia still may not bind a secrets dir",
             KOPIA,
             K::VolumeBind,
-            "/fast/docker/db/secrets",
+            "/pool1/docker/db/secrets",
             true,
             "floor:secret_dir",
         ),
@@ -677,7 +677,7 @@ fn cases() -> Vec<Case> {
             "kopia's profile is no build context",
             KOPIA,
             K::BuildContext,
-            "/bulk",
+            "/pool4",
             true,
             "floor:secret_dir",
         ),
@@ -685,7 +685,7 @@ fn cases() -> Vec<Case> {
             "kopia's profile is no device",
             KOPIA,
             K::Device,
-            "/fast",
+            "/pool1",
             true,
             "floor:project_dir",
         ),
@@ -726,7 +726,7 @@ fn cases() -> Vec<Case> {
             "a .pem outside the project via secrets",
             None,
             K::SecretFile,
-            "/fast/ssl/x.pem",
+            "/pool1/ssl/x.pem",
             true,
             "ok:bind_allow",
         ),
@@ -760,7 +760,7 @@ fn cases() -> Vec<Case> {
             "bind.allow subtree",
             APP,
             K::VolumeBind,
-            "/fast/media",
+            "/pool1/media",
             false,
             "ok:bind_allow",
         ),
@@ -776,7 +776,7 @@ fn cases() -> Vec<Case> {
             "absolute env_file under bind.allow",
             APP,
             K::EnvFile,
-            "/fast/conf/x.env",
+            "/pool1/conf/x.env",
             true,
             "ok:bind_allow",
         ),
@@ -801,7 +801,7 @@ fn cases() -> Vec<Case> {
             "a device is never under bind.allow",
             APP,
             K::Device,
-            "/fast/media/dev",
+            "/pool1/media/dev",
             false,
             "not_allowed",
         ),
@@ -907,7 +907,7 @@ fn cases() -> Vec<Case> {
             "a symlinked .env",
             None,
             K::Dotenv,
-            "/fast/docker/web/sub/.env",
+            "/pool1/docker/web/sub/.env",
             true,
             "symlink",
         ),
@@ -981,7 +981,7 @@ fn cases() -> Vec<Case> {
             "docker/system",
             APP,
             K::VolumeBind,
-            "/fast/docker/system/x",
+            "/pool1/docker/system/x",
             true,
             "floor:docker_system",
         ),
@@ -990,15 +990,15 @@ fn cases() -> Vec<Case> {
 
 fn scope_check(c: &Case, fs: &FakeFs, bind: &Bind) -> HostPathReport {
     let project = ProjectName::parse("web").unwrap();
-    let dir = NormPath::parse("/fast/docker/web").unwrap();
+    let dir = NormPath::parse("/pool1/docker/web").unwrap();
     let files = [
-        NormPath::parse("/fast/docker/web/compose.yml").unwrap(),
-        NormPath::parse("/fast/docker/web/.env").unwrap(),
+        NormPath::parse("/pool1/docker/web/compose.yml").unwrap(),
+        NormPath::parse("/pool1/docker/web/.env").unwrap(),
     ];
     let roots = [
-        NormPath::parse("/fast/docker").unwrap(),
-        NormPath::parse("/scratch/apps").unwrap(),
-        NormPath::parse("/bulk/apps").unwrap(),
+        NormPath::parse("/pool1/docker").unwrap(),
+        NormPath::parse("/pool3/apps").unwrap(),
+        NormPath::parse("/pool4/apps").unwrap(),
     ];
     let scope = Scope {
         project: &project,
@@ -1043,8 +1043,8 @@ fn the_table() {
 fn a_build_context_of_the_project_dir_without_secrets_is_local() {
     let fs = fs();
     let project = ProjectName::parse("nosec").unwrap();
-    let dir = NormPath::parse("/fast/docker/nosec").unwrap();
-    let roots = [NormPath::parse("/fast/docker").unwrap()];
+    let dir = NormPath::parse("/pool1/docker/nosec").unwrap();
+    let roots = [NormPath::parse("/pool1/docker").unwrap()];
     let scope = Scope {
         project: &project,
         dir: &dir,
@@ -1092,8 +1092,8 @@ fn raw_interpolation_is_refused_and_reported_as_written() {
 fn a_dockerfile_resolves_against_its_context() {
     let fs = fs();
     let project = ProjectName::parse("web").unwrap();
-    let dir = NormPath::parse("/fast/docker/web").unwrap();
-    let roots = [NormPath::parse("/fast/docker").unwrap()];
+    let dir = NormPath::parse("/pool1/docker/web").unwrap();
+    let roots = [NormPath::parse("/pool1/docker").unwrap()];
     let scope = Scope {
         project: &project,
         dir: &dir,
@@ -1106,13 +1106,13 @@ fn a_dockerfile_resolves_against_its_context() {
         service: Some("app".into()),
         kind: K::Dockerfile,
         path: "../../../etc/Dockerfile".into(),
-        base: Some("/fast/docker/web/src".into()),
+        base: Some("/pool1/docker/web/src".into()),
         read_only: true,
         raw: false,
         optional: false,
     };
     let r = check(&scope, &bind(), &[hp], &fs).remove(0);
-    assert_eq!(r.path, "/fast/etc/Dockerfile");
+    assert_eq!(r.path, "/pool1/etc/Dockerfile");
     assert_eq!(r.rule, "bind_allow");
 }
 
@@ -1163,7 +1163,7 @@ version: 1
 peer_uid: 991
 roots:
   docker:
-    path: /fast/docker
+    path: /pool1/docker
     projects: true
 bind:
   classes: [gpu, host-metrics, host-logs]
@@ -1188,15 +1188,15 @@ version: 1
 peer_uid: 991
 roots:
   docker:
-    path: /fast/docker
+    path: /pool1/docker
     projects: true
 bind:
   global_profiles: [anything]
   profiles:
     anything:
-      sources: ["/fast/docker/system/**"]
+      sources: ["/pool1/docker/system/**"]
     docker-state:
-      sources: ["/fast/docker/system/image/**", "/fast/docker/system/containers/**"]
+      sources: ["/pool1/docker/system/image/**", "/pool1/docker/system/containers/**"]
       read_only: true
       docker_state: true
   grants:
@@ -1204,17 +1204,17 @@ bind:
 "#;
     let b = parse_policy(yaml).expect("policy").bind().clone();
     let mut fs = fs();
-    fs.untrusted.insert("/fast/docker/system/image/link");
+    fs.untrusted.insert("/pool1/docker/system/image/link");
     fs.trusted.insert(
-        "/fast/docker/system/image/moved",
-        "/fast/docker/system/volumes",
+        "/pool1/docker/system/image/moved",
+        "/pool1/docker/system/volumes",
     );
     let verdict = |service: &str, kind: HostPathKind, path: &str, ro: bool| {
         let hp = HostPath::new(Some(service), kind, path, ro);
         web_scope_check(&b, &[hp], &BTreeMap::new(), &fs).remove(0)
     };
-    let image = "/fast/docker/system/image/zfs/layerdb";
-    let containers = "/fast/docker/system/containers/abc";
+    let image = "/pool1/docker/system/image/zfs/layerdb";
+    let containers = "/pool1/docker/system/containers/abc";
     for (service, kind, path, ro, want) in [
         (
             "cadvisor",
@@ -1251,21 +1251,21 @@ bind:
         (
             "cadvisor",
             K::VolumeBind,
-            "/fast/docker/system/volumes/x",
+            "/pool1/docker/system/volumes/x",
             true,
             "floor:docker_system",
         ),
         (
             "cadvisor",
             K::VolumeBind,
-            "/fast/docker/system/overlay2",
+            "/pool1/docker/system/overlay2",
             true,
             "floor:docker_system",
         ),
         (
             "cadvisor",
             K::VolumeBind,
-            "/fast/docker/system",
+            "/pool1/docker/system",
             true,
             "floor:docker_system",
         ),
@@ -1273,21 +1273,21 @@ bind:
         (
             "cadvisor",
             K::VolumeBind,
-            "/fast/docker/system/image/link/x",
+            "/pool1/docker/system/image/link/x",
             true,
             "symlink",
         ),
         (
             "cadvisor",
             K::VolumeBind,
-            "/fast/docker/system/image/moved/x",
+            "/pool1/docker/system/image/moved/x",
             true,
             "floor:docker_system",
         ),
         (
             "cadvisor",
             K::VolumeBind,
-            "/fast/docker/system/image/.zfs/snapshot/s",
+            "/pool1/docker/system/image/.zfs/snapshot/s",
             true,
             "floor:snapshot_dir",
         ),
@@ -1316,9 +1316,9 @@ fn web_scope_check(
     fs: &FakeFs,
 ) -> Vec<String> {
     let project = ProjectName::parse("web").unwrap();
-    let dir = NormPath::parse("/fast/docker/web").unwrap();
-    let files = [NormPath::parse("/fast/docker/web/compose.yml").unwrap()];
-    let roots = [NormPath::parse("/fast/docker").unwrap()];
+    let dir = NormPath::parse("/pool1/docker/web").unwrap();
+    let files = [NormPath::parse("/pool1/docker/web/compose.yml").unwrap()];
+    let roots = [NormPath::parse("/pool1/docker").unwrap()];
     let scope = Scope {
         project: &project,
         dir: &dir,
@@ -1487,11 +1487,11 @@ fn floors_and_symlinks_win_over_classes() {
     let mut fs = fs();
     fs.untrusted.insert("/run/udev");
     fs.trusted
-        .insert("/var/lib/node_exporter", "/fast/docker/system");
+        .insert("/var/lib/node_exporter", "/pool1/docker/system");
     fs.trusted
-        .insert("/var/log/journal", "/fast/docker/db/secrets");
+        .insert("/var/log/journal", "/pool1/docker/db/secrets");
     fs.trusted
-        .insert("/dev/dri", "/fast/docker/web/.zfs/snapshot");
+        .insert("/dev/dri", "/pool1/docker/web/.zfs/snapshot");
     let b = class_bind();
     assert_eq!(one(&b, K::VolumeBind, "/run/udev", true, &fs), "symlink");
     assert_eq!(
@@ -1564,7 +1564,7 @@ fn a_vetted_proxy_mounts_the_socket_by_tier() {
             "proxy",
             tecnativa(&[("POST", "0")]),
             sock,
-            &[(K::EnvFile, "/fast/docker/web/app.env")]
+            &[(K::EnvFile, "/pool1/docker/web/app.env")]
         ),
         "ok:socket_proxy:read"
     );
@@ -1615,22 +1615,22 @@ fn each_disqualifier_leaves_the_socket_to_the_profiles() {
     type Extra = Vec<(HostPathKind, &'static str)>;
     type Disqualify = fn(&mut ServiceFacts);
     let mut cases: Vec<(&str, ServiceFacts, Extra)> = vec![
-        ("extra bind", base(), vec![(K::VolumeBind, "/fast/media")]),
+        ("extra bind", base(), vec![(K::VolumeBind, "/pool1/media")]),
         (
             "project-local bind",
             base(),
-            vec![(K::VolumeBind, "/fast/docker/web/data")],
+            vec![(K::VolumeBind, "/pool1/docker/web/data")],
         ),
         ("a device", base(), vec![(K::Device, "/dev/dri")]),
         (
             "a build context",
             base(),
-            vec![(K::BuildContext, "/fast/docker/web/src")],
+            vec![(K::BuildContext, "/pool1/docker/web/src")],
         ),
         (
             "a secret file",
             base(),
-            vec![(K::SecretFile, "/fast/docker/web/secrets/db")],
+            vec![(K::SecretFile, "/pool1/docker/web/secrets/db")],
         ),
     ];
     let disqualifiers: [(&str, Disqualify); 11] = [
@@ -1686,17 +1686,17 @@ fn each_disqualifier_leaves_the_socket_to_the_profiles() {
 #[test]
 fn a_nested_project_is_judged_by_its_top_level_directory() {
     let mut fs = fs();
-    fs.files.insert("/fast/docker/games/valheim/compose.yml");
-    fs.files.insert("/fast/docker/games/valheim/secrets/pw");
+    fs.files.insert("/pool1/docker/games/valheim/compose.yml");
+    fs.files.insert("/pool1/docker/games/valheim/secrets/pw");
     fs.files
-        .insert("/fast/docker/games/valheim/secrets/pw.env");
-    fs.dirs.insert("/fast/docker/games");
-    fs.dirs.insert("/fast/docker/games/valheim");
-    fs.dirs.insert("/fast/docker/games/valheim/config");
-    fs.dirs.insert("/fast/docker/games/valheim/secrets");
+        .insert("/pool1/docker/games/valheim/secrets/pw.env");
+    fs.dirs.insert("/pool1/docker/games");
+    fs.dirs.insert("/pool1/docker/games/valheim");
+    fs.dirs.insert("/pool1/docker/games/valheim/config");
+    fs.dirs.insert("/pool1/docker/games/valheim/secrets");
     let project = ProjectName::parse("valheim").unwrap();
-    let dir = NormPath::parse("/fast/docker/games/valheim").unwrap();
-    let roots = [NormPath::parse("/fast/docker").unwrap()];
+    let dir = NormPath::parse("/pool1/docker/games/valheim").unwrap();
+    let roots = [NormPath::parse("/pool1/docker").unwrap()];
     let scope = Scope {
         project: &project,
         dir: &dir,
@@ -1725,7 +1725,7 @@ fn a_nested_project_is_judged_by_its_top_level_directory() {
     assert_eq!(
         run(
             K::EnvFile,
-            "/fast/docker/games/valheim/secrets/pw.env",
+            "/pool1/docker/games/valheim/secrets/pw.env",
             true
         ),
         "ok:secrets_delivery"
@@ -1736,17 +1736,17 @@ fn a_nested_project_is_judged_by_its_top_level_directory() {
     );
     // A secrets directory is no bind source.
     assert_eq!(
-        run(K::VolumeBind, "/fast/docker/games/valheim/secrets", true),
+        run(K::VolumeBind, "/pool1/docker/games/valheim/secrets", true),
         "floor:secret_dir"
     );
     // Another top-level directory is another project.
     assert_eq!(
-        run(K::VolumeBind, "/fast/docker/web", true),
+        run(K::VolumeBind, "/pool1/docker/web", true),
         "floor:other_project"
     );
     // Its own tree is its own.
     assert_eq!(
-        run(K::VolumeBind, "/fast/docker/games/valheim/config", false),
+        run(K::VolumeBind, "/pool1/docker/games/valheim/config", false),
         "ok:project_local"
     );
 }
@@ -1757,19 +1757,19 @@ fn a_nested_project_is_judged_by_its_top_level_directory() {
 fn a_parent_project_cannot_mount_a_directory_holding_a_nested_projects_secrets() {
     let mut fs = fs();
     for d in [
-        "/fast/docker/ctl",
-        "/fast/docker/ctl/boxes",
-        "/fast/docker/ctl/boxes/one",
-        "/fast/docker/ctl/boxes/one/secrets",
-        "/fast/docker/ctl/plain",
+        "/pool1/docker/ctl",
+        "/pool1/docker/ctl/boxes",
+        "/pool1/docker/ctl/boxes/one",
+        "/pool1/docker/ctl/boxes/one/secrets",
+        "/pool1/docker/ctl/plain",
     ] {
         fs.dirs.insert(d);
     }
-    fs.files.insert("/fast/docker/ctl/compose.yml");
+    fs.files.insert("/pool1/docker/ctl/compose.yml");
     let project = ProjectName::parse("ctl").unwrap();
-    let dir = NormPath::parse("/fast/docker/ctl").unwrap();
-    let roots = [NormPath::parse("/fast/docker").unwrap()];
-    let secrets = [NormPath::parse("/fast/docker/ctl/boxes/one/secrets").unwrap()];
+    let dir = NormPath::parse("/pool1/docker/ctl").unwrap();
+    let roots = [NormPath::parse("/pool1/docker").unwrap()];
+    let secrets = [NormPath::parse("/pool1/docker/ctl/boxes/one/secrets").unwrap()];
     let scope = Scope {
         project: &project,
         dir: &dir,
@@ -1805,7 +1805,7 @@ fn a_parent_project_cannot_mount_a_directory_holding_a_nested_projects_secrets()
 }
 
 /// A policy granting `web/writer` a read-write `contains_secrets` profile
-/// over `/fast` and `/bulk`, and `web/reader` a read-only one over the
+/// over `/pool1` and `/pool4`, and `web/reader` a read-only one over the
 /// same sources.
 fn writer_bind() -> Bind {
     let yaml = r#"
@@ -1813,15 +1813,15 @@ version: 1
 peer_uid: 991
 roots:
   docker:
-    path: /fast/docker
+    path: /pool1/docker
     projects: true
 bind:
   profiles:
     pools-rw:
-      sources: ["/fast/**", "/bulk/**"]
+      sources: ["/pool1/**", "/pool4/**"]
       contains_secrets: true
     pools-ro:
-      sources: ["/fast/**", "/bulk/**"]
+      sources: ["/pool1/**", "/pool4/**"]
       read_only: true
       contains_secrets: true
   grants:
@@ -1842,19 +1842,19 @@ fn a_read_write_contains_secrets_profile_admits_read_write_mounts() {
     let verdict = |service: &str, kind: HostPathKind, path: &str, ro: bool| {
         let hp = HostPath::new(Some(service), kind, path, ro);
         let project = ProjectName::parse("web").unwrap();
-        let dir = NormPath::parse("/fast/docker/web").unwrap();
+        let dir = NormPath::parse("/pool1/docker/web").unwrap();
         let files = [
-            NormPath::parse("/fast/docker/web/compose.yml").unwrap(),
-            NormPath::parse("/fast/docker/web/.env").unwrap(),
+            NormPath::parse("/pool1/docker/web/compose.yml").unwrap(),
+            NormPath::parse("/pool1/docker/web/.env").unwrap(),
         ];
         let roots = [
-            NormPath::parse("/fast/docker").unwrap(),
-            NormPath::parse("/bulk/apps").unwrap(),
+            NormPath::parse("/pool1/docker").unwrap(),
+            NormPath::parse("/pool4/apps").unwrap(),
         ];
         let secrets = [
-            NormPath::parse("/fast/docker/db/secrets").unwrap(),
-            NormPath::parse("/fast/docker/nosec/secrets").unwrap(),
-            NormPath::parse("/bulk/apps/vault/secrets").unwrap(),
+            NormPath::parse("/pool1/docker/db/secrets").unwrap(),
+            NormPath::parse("/pool1/docker/nosec/secrets").unwrap(),
+            NormPath::parse("/pool4/apps/vault/secrets").unwrap(),
         ];
         let scope = Scope {
             project: &project,
@@ -1876,28 +1876,28 @@ fn a_read_write_contains_secrets_profile_admits_read_write_mounts() {
         (
             "writer",
             K::VolumeBind,
-            "/fast",
+            "/pool1",
             false,
             "ok:profile:pools-rw",
         ),
         (
             "writer",
             K::VolumeBind,
-            "/fast",
+            "/pool1",
             true,
             "ok:profile:pools-rw",
         ),
         (
             "writer",
             K::VolumeBind,
-            "/bulk",
+            "/pool4",
             false,
             "ok:profile:pools-rw",
         ),
         (
             "writer",
             K::VolumeDriverOpts,
-            "/fast/docker",
+            "/pool1/docker",
             false,
             "ok:profile:pools-rw",
         ),
@@ -1905,7 +1905,7 @@ fn a_read_write_contains_secrets_profile_admits_read_write_mounts() {
         (
             "writer",
             K::VolumeBind,
-            "/fast/docker/db/data",
+            "/pool1/docker/db/data",
             false,
             "ok:profile:pools-rw",
         ),
@@ -1913,22 +1913,22 @@ fn a_read_write_contains_secrets_profile_admits_read_write_mounts() {
         (
             "reader",
             K::VolumeBind,
-            "/fast",
+            "/pool1",
             true,
             "ok:profile:pools-ro",
         ),
         (
             "reader",
             K::VolumeBind,
-            "/fast",
+            "/pool1",
             false,
             "floor:project_dir",
         ),
-        ("reader", K::VolumeBind, "/bulk", false, "floor:secret_dir"),
+        ("reader", K::VolumeBind, "/pool4", false, "floor:secret_dir"),
         (
             "reader",
             K::VolumeBind,
-            "/bulk/media",
+            "/pool4/media",
             false,
             "read_only_required:pools-ro",
         ),
@@ -1936,21 +1936,21 @@ fn a_read_write_contains_secrets_profile_admits_read_write_mounts() {
         (
             "writer",
             K::VolumeBind,
-            "/fast/docker/db/secrets",
+            "/pool1/docker/db/secrets",
             false,
             "floor:secret_dir",
         ),
         (
             "writer",
             K::VolumeBind,
-            "/fast/docker/web/secrets",
+            "/pool1/docker/web/secrets",
             false,
             "floor:secret_dir",
         ),
         (
             "writer",
             K::VolumeBind,
-            "/bulk/apps/vault/secrets/x",
+            "/pool4/apps/vault/secrets/x",
             false,
             "floor:secret_dir",
         ),
@@ -1958,21 +1958,21 @@ fn a_read_write_contains_secrets_profile_admits_read_write_mounts() {
         (
             "writer",
             K::VolumeBind,
-            "/fast/docker/db",
+            "/pool1/docker/db",
             false,
             "floor:other_project",
         ),
         (
             "writer",
             K::VolumeBind,
-            "/fast/docker/db/compose.yml",
+            "/pool1/docker/db/compose.yml",
             false,
             "floor:other_project",
         ),
         (
             "writer",
             K::VolumeBind,
-            "/fast/docker/db/.env",
+            "/pool1/docker/db/.env",
             false,
             "floor:other_project",
         ),
@@ -1980,21 +1980,21 @@ fn a_read_write_contains_secrets_profile_admits_read_write_mounts() {
         (
             "writer",
             K::VolumeBind,
-            "/fast/docker/web",
+            "/pool1/docker/web",
             false,
             "floor:project_dir",
         ),
         (
             "writer",
             K::VolumeBind,
-            "/fast/docker/web/compose.yml",
+            "/pool1/docker/web/compose.yml",
             false,
             "floor:project_file",
         ),
         (
             "writer",
             K::VolumeBind,
-            "/fast/docker/web/.env",
+            "/pool1/docker/web/.env",
             false,
             "floor:project_file",
         ),
@@ -2002,44 +2002,44 @@ fn a_read_write_contains_secrets_profile_admits_read_write_mounts() {
         (
             "writer",
             K::VolumeBind,
-            "/fast/docker/web/link/x",
+            "/pool1/docker/web/link/x",
             false,
             "symlink",
         ),
-        ("writer", K::Device, "/fast", false, "floor:project_dir"),
-        ("writer", K::Device, "/bulk", false, "floor:secret_dir"),
+        ("writer", K::Device, "/pool1", false, "floor:project_dir"),
+        ("writer", K::Device, "/pool4", false, "floor:secret_dir"),
         (
             "writer",
             K::BuildContext,
-            "/bulk",
+            "/pool4",
             false,
             "floor:secret_dir",
         ),
         (
             "writer",
             K::BuildContext,
-            "/fast/docker",
+            "/pool1/docker",
             false,
             "floor:secret_dir",
         ),
         (
             "writer",
             K::VolumeBind,
-            "/fast/docker/system/x",
+            "/pool1/docker/system/x",
             false,
             "floor:docker_system",
         ),
         (
             "writer",
             K::VolumeBind,
-            "/fast/x/.zfs/snapshot",
+            "/pool1/x/.zfs/snapshot",
             false,
             "floor:snapshot_dir",
         ),
         // Another service of the project.
-        ("app", K::VolumeBind, "/fast", false, "floor:project_dir"),
-        ("app", K::VolumeBind, "/bulk", false, "floor:secret_dir"),
-        ("app", K::VolumeBind, "/bulk", true, "floor:secret_dir"),
+        ("app", K::VolumeBind, "/pool1", false, "floor:project_dir"),
+        ("app", K::VolumeBind, "/pool4", false, "floor:secret_dir"),
+        ("app", K::VolumeBind, "/pool4", true, "floor:secret_dir"),
     ] {
         assert_eq!(
             verdict(service, kind, path, ro),
@@ -2058,24 +2058,24 @@ fn a_read_write_contains_secrets_profile_admits_read_write_mounts() {
 fn a_read_write_contains_secrets_profile_admits_a_group_of_nested_projects() {
     let mut fs = fs();
     for d in [
-        "/fast/docker/ctl",
-        "/fast/docker/ctl/boxes",
-        "/fast/docker/ctl/boxes/one",
-        "/fast/docker/ctl/boxes/two",
-        "/fast/docker/ctl/plain",
+        "/pool1/docker/ctl",
+        "/pool1/docker/ctl/boxes",
+        "/pool1/docker/ctl/boxes/one",
+        "/pool1/docker/ctl/boxes/two",
+        "/pool1/docker/ctl/plain",
     ] {
         fs.dirs.insert(d);
     }
-    fs.files.insert("/fast/docker/ctl/compose.yml");
-    fs.untrusted.insert("/fast/docker/ctl/boxes/two/link");
+    fs.files.insert("/pool1/docker/ctl/compose.yml");
+    fs.untrusted.insert("/pool1/docker/ctl/boxes/two/link");
     let project = ProjectName::parse("ctl").unwrap();
-    let dir = NormPath::parse("/fast/docker/ctl").unwrap();
-    let files = [NormPath::parse("/fast/docker/ctl/compose.yml").unwrap()];
-    let roots = [NormPath::parse("/fast/docker").unwrap()];
+    let dir = NormPath::parse("/pool1/docker/ctl").unwrap();
+    let files = [NormPath::parse("/pool1/docker/ctl/compose.yml").unwrap()];
+    let roots = [NormPath::parse("/pool1/docker").unwrap()];
     // Nominal: neither exists on the filesystem.
     let secrets = [
-        NormPath::parse("/fast/docker/ctl/boxes/one/secrets").unwrap(),
-        NormPath::parse("/fast/docker/ctl/boxes/two/secrets").unwrap(),
+        NormPath::parse("/pool1/docker/ctl/boxes/one/secrets").unwrap(),
+        NormPath::parse("/pool1/docker/ctl/boxes/two/secrets").unwrap(),
     ];
     let scope = Scope {
         project: &project,
@@ -2092,12 +2092,12 @@ version: 1
 peer_uid: 991
 roots:
   docker:
-    path: /fast/docker
+    path: /pool1/docker
     projects: true
 bind:
   profiles:
     boxes:
-      sources: ["/fast/docker/ctl/boxes/**"]
+      sources: ["/pool1/docker/ctl/boxes/**"]
       contains_secrets: true
 {profile}
   grants:
@@ -2168,7 +2168,7 @@ bind:
         "symlink"
     );
     assert_eq!(
-        run(&rw, "manager", K::Device, "/fast/docker/ctl/boxes", false),
+        run(&rw, "manager", K::Device, "/pool1/docker/ctl/boxes", false),
         "floor:secret_dir"
     );
     assert_eq!(
@@ -2270,8 +2270,8 @@ fn a_writable_mount_may_not_contain_another_mounts_source() {
     // Beneath a bind.allow tree as well.
     assert_eq!(
         run(&[
-            (APP, K::VolumeBind, "/fast/media", false),
-            (Some("db"), K::VolumeBind, "/fast/media/films", true),
+            (APP, K::VolumeBind, "/pool1/media", false),
+            (Some("db"), K::VolumeBind, "/pool1/media/films", true),
         ]),
         ["writable_contains_mount", "ok:bind_allow"]
     );
@@ -2307,10 +2307,10 @@ fn a_writable_mount_may_not_cover_a_file_compose_reads() {
     let fs = fs();
     let b = bind();
     let project = ProjectName::parse("web").unwrap();
-    let dir = NormPath::parse("/fast/docker/web").unwrap();
-    let files = [NormPath::parse("/fast/docker/web/compose.yml").unwrap()];
-    let roots = [NormPath::parse("/fast/docker").unwrap()];
-    let read = [NormPath::parse("/fast/docker/web/inc/base.yml").unwrap()];
+    let dir = NormPath::parse("/pool1/docker/web").unwrap();
+    let files = [NormPath::parse("/pool1/docker/web/compose.yml").unwrap()];
+    let roots = [NormPath::parse("/pool1/docker").unwrap()];
+    let read = [NormPath::parse("/pool1/docker/web/inc/base.yml").unwrap()];
     let scope = Scope {
         project: &project,
         dir: &dir,
@@ -2382,8 +2382,8 @@ fn a_writable_mount_may_not_cover_a_file_compose_reads() {
 fn compose_read_lists_every_file_compose_reads() {
     let fs = fs();
     let project = ProjectName::parse("web").unwrap();
-    let dir = NormPath::parse("/fast/docker/web").unwrap();
-    let roots = [NormPath::parse("/fast/docker").unwrap()];
+    let dir = NormPath::parse("/pool1/docker/web").unwrap();
+    let roots = [NormPath::parse("/pool1/docker").unwrap()];
     let scope = Scope {
         project: &project,
         dir: &dir,
@@ -2405,9 +2405,9 @@ fn compose_read_lists_every_file_compose_reads() {
     assert_eq!(
         got,
         [
-            "/fast/docker/web/inc/a.yml",
-            "/fast/docker/web/ext/b.yml",
-            "/fast/docker/web/app.env",
+            "/pool1/docker/web/inc/a.yml",
+            "/pool1/docker/web/ext/b.yml",
+            "/pool1/docker/web/app.env",
         ]
     );
 }
@@ -2419,7 +2419,7 @@ fn a_remote_include_or_extends_is_refused() {
     let fs = fs();
     let b = bind();
     let project = ProjectName::parse("web").unwrap();
-    let dir = NormPath::parse("/fast/docker/web").unwrap();
+    let dir = NormPath::parse("/pool1/docker/web").unwrap();
     let scope = Scope {
         project: &project,
         dir: &dir,

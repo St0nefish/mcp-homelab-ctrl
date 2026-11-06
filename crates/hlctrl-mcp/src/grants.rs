@@ -562,8 +562,8 @@ impl DatasetPrefix {
     }
 
     /// Whether `dataset` is this dataset or one of its descendants, comparing
-    /// whole components: `scratch/test/devbox-a` covers `scratch/test/devbox-a`
-    /// and `scratch/test/devbox-a/data`, never `scratch/test/devbox-a2`.
+    /// whole components: `pool3/test/devbox-a` covers `pool3/test/devbox-a`
+    /// and `pool3/test/devbox-a/data`, never `pool3/test/devbox-a2`.
     pub fn covers(&self, dataset: &str) -> bool {
         match dataset.strip_prefix(self.0.as_str()) {
             Some("") => true,
@@ -2653,12 +2653,12 @@ mod tests {
         serde_json::from_value(json!({
             "allow": [
                 {"ops": ["compose.restart", "file.read"],
-                 "target": {"type": "project", "node": "charlie", "project": "jellyfin"}},
+                 "target": {"type": "project", "node": "box4", "project": "jellyfin"}},
                 {"ops": ["file.edit"],
-                 "target": {"type": "path", "node": "charlie", "path": "/tank/docker/jellyfin"}},
+                 "target": {"type": "path", "node": "box4", "path": "/tank/docker/jellyfin"}},
                 {"ops": ["logs.read"],
-                 "target": {"type": "container", "node": "charlie", "container": "jellyfin"}},
-                {"ops": ["dataset.list"], "target": {"type": "node", "node": "charlie"}},
+                 "target": {"type": "container", "node": "box4", "container": "jellyfin"}},
+                {"ops": ["dataset.list"], "target": {"type": "node", "node": "box4"}},
                 {"ops": ["changelog.list"], "target": {"type": "global"}}
             ]
         }))
@@ -2940,13 +2940,13 @@ mod tests {
                 json!({"allow": [{"ops": ["compose.up"],
                     "target": {"type": "node", "node": w}}]}),
                 json!({"allow": [{"ops": ["compose.up"],
-                    "target": {"type": "project", "node": "charlie", "project": w}}]}),
+                    "target": {"type": "project", "node": "box4", "project": w}}]}),
                 json!({"allow": [{"ops": ["logs.read"],
-                    "target": {"type": "container", "node": "charlie", "container": w}}]}),
+                    "target": {"type": "container", "node": "box4", "container": w}}]}),
                 json!({"allow": [{"ops": ["file.read"],
-                    "target": {"type": "path", "node": "charlie", "path": format!("/srv/{w}")}}]}),
+                    "target": {"type": "path", "node": "box4", "path": format!("/srv/{w}")}}]}),
                 json!({"allow": [{"ops": ["file.read"],
-                    "target": {"type": "path", "node": "charlie", "project": w, "path": "/srv"}}]}),
+                    "target": {"type": "path", "node": "box4", "project": w, "path": "/srv"}}]}),
             ] {
                 let err = spec_err(v.clone());
                 assert!(err.contains("wildcard"), "{v}: {err}");
@@ -2965,9 +2965,9 @@ mod tests {
             json!({"allow": []}),
             json!({"allow": [{"ops": [], "target": {"type": "global"}}]}),
             json!({"allow": [{"ops": ["compose.up"]}]}),
-            json!({"allow": [{"ops": ["compose.up"], "target": {"type": "global", "node": "charlie"}}]}),
+            json!({"allow": [{"ops": ["compose.up"], "target": {"type": "global", "node": "box4"}}]}),
             json!({"allow": [{"ops": ["compose.up"],
-                "target": {"type": "node", "node": "charlie", "project": "x"}}]}),
+                "target": {"type": "node", "node": "box4", "project": "x"}}]}),
             json!({"allow": [{"ops": ["compose.up"], "target": {"type": "everything"}}]}),
             json!({"allow": [{"ops": ["compose.up"], "target": {"type": "global"}, "extra": 1}]}),
             json!({"allow": [{"ops": ["compose.up"], "target": {"type": "global"}}], "deny": []}),
@@ -2977,10 +2977,10 @@ mod tests {
             json!({"allow": [{"ops": ["Compose.up"], "target": {"type": "global"}}]}),
             json!({"allow": [{"ops": ["compose"], "target": {"type": "global"}}]}),
             json!({"allow": [{"ops": ["compose.up"], "target": {"type": "node", "node": ""}}]}),
-            json!({"allow": [{"ops": ["compose.up"], "target": {"type": "node", "node": "charlie "}}]}),
-            json!({"allow": [{"ops": ["compose.up"], "target": {"type": "node", "node": "-charlie"}}]}),
+            json!({"allow": [{"ops": ["compose.up"], "target": {"type": "node", "node": "box4 "}}]}),
+            json!({"allow": [{"ops": ["compose.up"], "target": {"type": "node", "node": "-box4"}}]}),
             json!({"allow": [{"ops": ["compose.up"],
-                "target": {"type": "project", "node": "charlie", "project": "a/b"}}]}),
+                "target": {"type": "project", "node": "box4", "project": "a/b"}}]}),
         ] {
             assert!(
                 serde_json::from_value::<GrantSpec>(v.clone()).is_err(),
@@ -3097,7 +3097,7 @@ mod tests {
         let store = Arc::new(Store::open(dir.path()).await.unwrap());
         let grants = GrantStore::new(Arc::clone(&store));
         assert_eq!(grants.warn_dropped_approvals().await.unwrap(), 0);
-        let stored = r#"{"allow":[{"ops":["compose.down","compose.rm"],"target":{"kind":"node","node":"charlie"}}],"approval":{"homelab_compose_down":"not_required"}}"#;
+        let stored = r#"{"allow":[{"ops":["compose.down","compose.rm"],"target":{"kind":"node","node":"box4"}}],"approval":{"homelab_compose_down":"not_required"}}"#;
         store
             .call(move |c| {
                 for (id, revoked) in [("g1", None), ("g2", Some(1_i64))] {
@@ -3120,7 +3120,7 @@ mod tests {
     /// hashed, so its `spec_hash` does not move.
     #[test]
     fn approval_under_former_tool_names_loads_as_the_current_tool() {
-        let stored = r#"{"allow":[{"ops":["compose.down","compose.rm","docker.df","docker.image_ls"],"target":{"kind":"node","node":"charlie"}}],"approval":{"homelab_compose_down":"not_required","homelab_compose_remove":"required","homelab_docker_df":"not_required","homelab_docker_image_ls":"not_required"}}"#;
+        let stored = r#"{"allow":[{"ops":["compose.down","compose.rm","docker.df","docker.image_ls"],"target":{"kind":"node","node":"box4"}}],"approval":{"homelab_compose_down":"not_required","homelab_compose_remove":"required","homelab_docker_df":"not_required","homelab_docker_image_ls":"not_required"}}"#;
         let spec = GrantSpec::from_stored(stored).expect("a spec under former names loads");
         assert_eq!(
             spec.approval("homelab_compose_remove"),
@@ -3170,14 +3170,14 @@ mod tests {
             ),
         ] {
             let stored = json!({
-                "allow": [{"ops": ops, "target": {"type": "node", "node": "charlie"}}],
+                "allow": [{"ops": ops, "target": {"type": "node", "node": "box4"}}],
                 "approval": {former: "not_required"}
             })
             .to_string();
             let spec = GrantSpec::from_stored(&stored).expect(former);
             assert_eq!(spec.approval(current), None, "{former} relaxed {current}");
             let stored = json!({
-                "allow": [{"ops": ops, "target": {"type": "node", "node": "charlie"}}],
+                "allow": [{"ops": ops, "target": {"type": "node", "node": "box4"}}],
                 "approval": {former: "required"}
             })
             .to_string();
@@ -3257,65 +3257,65 @@ mod tests {
     fn allows_checks_op_and_resolved_target_exactly() {
         let spec = sample_spec();
         // The project rule: its project, its containers, paths inside it.
-        assert!(spec.allows("compose.restart", &project("charlie", "jellyfin")));
-        assert!(!spec.allows("compose.restart", &project("charlie", "jellyfin2")));
+        assert!(spec.allows("compose.restart", &project("box4", "jellyfin")));
+        assert!(!spec.allows("compose.restart", &project("box4", "jellyfin2")));
         assert!(!spec.allows("compose.restart", &project("other", "jellyfin")));
-        assert!(!spec.allows("compose.up", &project("charlie", "jellyfin")));
+        assert!(!spec.allows("compose.up", &project("box4", "jellyfin")));
         assert!(spec.allows(
             "file.read",
-            &path("charlie", "jellyfin", "/tank/docker/jellyfin/config.xml")
+            &path("box4", "jellyfin", "/tank/docker/jellyfin/config.xml")
         ));
         assert!(!spec.allows(
             "file.read",
-            &path("charlie", "jellyfin2", "/tank/docker/jellyfin2/config.xml")
+            &path("box4", "jellyfin2", "/tank/docker/jellyfin2/config.xml")
         ));
         // The path rule: component-wise.
         assert!(spec.allows(
             "file.edit",
-            &path("charlie", "jellyfin", "/tank/docker/jellyfin/config.xml")
+            &path("box4", "jellyfin", "/tank/docker/jellyfin/config.xml")
         ));
         assert!(!spec.allows(
             "file.edit",
-            &path("charlie", "jellyfin2", "/tank/docker/jellyfin2/config.xml")
+            &path("box4", "jellyfin2", "/tank/docker/jellyfin2/config.xml")
         ));
         // The container rule: that container, not its siblings or project.
-        assert!(spec.allows("logs.read", &container("charlie", "jellyfin", "jellyfin")));
-        assert!(!spec.allows("logs.read", &container("charlie", "jellyfin", "jellyfin-db")));
-        assert!(!spec.allows("logs.read", &project("charlie", "jellyfin")));
+        assert!(spec.allows("logs.read", &container("box4", "jellyfin", "jellyfin")));
+        assert!(!spec.allows("logs.read", &container("box4", "jellyfin", "jellyfin-db")));
+        assert!(!spec.allows("logs.read", &project("box4", "jellyfin")));
         // The node rule: anything on the node, nothing elsewhere.
         assert!(spec.allows(
             "dataset.list",
             &OpTarget::Node {
-                node: "charlie".into()
+                node: "box4".into()
             }
         ));
         assert!(!spec.allows(
             "dataset.list",
             &OpTarget::Node {
-                node: "charlie2".into()
+                node: "box42".into()
             }
         ));
         // The global rule covers only the global target, and nothing else
         // covers it.
         assert!(spec.allows("changelog.list", &OpTarget::Global));
-        assert!(!spec.allows("changelog.list", &project("charlie", "jellyfin")));
+        assert!(!spec.allows("changelog.list", &project("box4", "jellyfin")));
         assert!(!spec.allows("dataset.list", &OpTarget::Global));
     }
 
     #[test]
     fn a_path_rule_with_a_project_needs_that_project() {
         let spec: GrantSpec = serde_json::from_value(json!({"allow": [
-            {"ops": ["file.read"], "target": {"type": "path", "node": "charlie",
+            {"ops": ["file.read"], "target": {"type": "path", "node": "box4",
              "project": "jellyfin", "path": "/tank/docker/jellyfin"}}
         ]}))
         .unwrap();
         assert!(spec.allows(
             "file.read",
-            &path("charlie", "jellyfin", "/tank/docker/jellyfin/a")
+            &path("box4", "jellyfin", "/tank/docker/jellyfin/a")
         ));
         assert!(!spec.allows(
             "file.read",
-            &path("charlie", "other", "/tank/docker/jellyfin/a")
+            &path("box4", "other", "/tank/docker/jellyfin/a")
         ));
     }
 
@@ -3324,9 +3324,9 @@ mod tests {
         let spec = sample_spec();
         assert!(spec.has_op("logs.read"));
         assert!(!spec.has_op("compose.up"));
-        assert!(spec.nodes_for("dataset.list").contains("charlie"));
-        assert!(!spec.nodes_for("dataset.list").contains("charlie2"));
-        assert!(!spec.nodes_for("changelog.list").contains("charlie"));
+        assert!(spec.nodes_for("dataset.list").contains("box4"));
+        assert!(!spec.nodes_for("dataset.list").contains("box42"));
+        assert!(!spec.nodes_for("changelog.list").contains("box4"));
     }
 
     #[tokio::test]
@@ -3359,7 +3359,7 @@ mod tests {
     /// other ops on the node keep working. A new spec with it is refused.
     #[tokio::test]
     async fn a_stored_node_rule_for_docker_exec_loads_and_authorizes_no_exec() {
-        let legacy = r#"{"allow":[{"ops":["docker.exec","logs.read"],"target":{"type":"node","node":"charlie"}}],"approval":{"homelab_docker_exec":"not_required"}}"#;
+        let legacy = r#"{"allow":[{"ops":["docker.exec","logs.read"],"target":{"type":"node","node":"box4"}}],"approval":{"homelab_docker_exec":"not_required"}}"#;
         assert!(matches!(
             serde_json::from_str::<GrantSpec>(legacy),
             Err(e) if e.to_string().contains("a container or a compose project")
@@ -3383,9 +3383,9 @@ mod tests {
         let shown = f.grants.show(&id).await.expect("a legacy grant loads");
         let verified = f.grants.verify(minted.token.expose()).await.unwrap();
         for spec in [&shown.spec, &verified.spec] {
-            let target = container("charlie", "app", "app-1");
+            let target = container("box4", "app", "app-1");
             assert!(!spec.allows("docker.exec", &target));
-            assert!(!spec.allows("docker.exec", &project("charlie", "app")));
+            assert!(!spec.allows("docker.exec", &project("box4", "app")));
             assert!(!spec.has_op("docker.exec"));
             assert!(!crate::ops::grant_sees("homelab_docker_exec", spec));
             assert!(spec.nodes_for("docker.exec").is_empty());
@@ -3405,7 +3405,7 @@ mod tests {
     #[test]
     fn only_an_entry_refusing_node_rules_drops_one_and_named_nodes_follows() {
         let rule: AllowRule = serde_json::from_value(json!(
-            {"ops": ["no_such.op", "docker.exec"], "target": {"type": "node", "node": "charlie"}}
+            {"ops": ["no_such.op", "docker.exec"], "target": {"type": "node", "node": "box4"}}
         ))
         .unwrap();
         assert!(crate::ops::for_op("no_such.op").is_none());
@@ -3419,18 +3419,12 @@ mod tests {
         assert!(unchecked.has_op("no_such.op"));
         assert!(!unchecked.has_op("docker.exec"));
 
-        let only_exec = r#"{"allow":[{"ops":["docker.exec"],"target":{"kind":"node","node":"charlie"}},{"ops":["logs.read"],"target":{"kind":"node","node":"alpha"}}]}"#;
+        let only_exec = r#"{"allow":[{"ops":["docker.exec"],"target":{"kind":"node","node":"box4"}},{"ops":["logs.read"],"target":{"kind":"node","node":"box1"}}]}"#;
         let spec = GrantSpec::from_stored(only_exec).expect("a legacy spec loads");
-        assert_eq!(
-            spec.named_nodes().into_iter().collect::<Vec<_>>(),
-            ["alpha"]
-        );
-        let mixed = r#"{"allow":[{"ops":["docker.exec","logs.read"],"target":{"kind":"node","node":"charlie"}}]}"#;
+        assert_eq!(spec.named_nodes().into_iter().collect::<Vec<_>>(), ["box1"]);
+        let mixed = r#"{"allow":[{"ops":["docker.exec","logs.read"],"target":{"kind":"node","node":"box4"}}]}"#;
         let spec = GrantSpec::from_stored(mixed).expect("a legacy spec loads");
-        assert_eq!(
-            spec.named_nodes().into_iter().collect::<Vec<_>>(),
-            ["charlie"]
-        );
+        assert_eq!(spec.named_nodes().into_iter().collect::<Vec<_>>(), ["box4"]);
     }
 
     /// A row that does not read back as a grant is named in the listing,
@@ -3472,42 +3466,42 @@ mod tests {
 
     #[test]
     fn a_dataset_prefix_matches_whole_components_and_descendants() {
-        let p = DatasetPrefix::parse("scratch/test/devbox-a").unwrap();
-        assert!(p.covers("scratch/test/devbox-a"));
-        assert!(p.covers("scratch/test/devbox-a/data"));
-        assert!(p.covers("scratch/test/devbox-a/data/deeper"));
-        assert!(!p.covers("scratch/test/devbox-a2"));
-        assert!(!p.covers("scratch/test/devbox-a2/data"));
-        assert!(!p.covers("scratch/test"));
-        assert!(!p.covers("scratch/test/devbox"));
+        let p = DatasetPrefix::parse("pool3/test/devbox-a").unwrap();
+        assert!(p.covers("pool3/test/devbox-a"));
+        assert!(p.covers("pool3/test/devbox-a/data"));
+        assert!(p.covers("pool3/test/devbox-a/data/deeper"));
+        assert!(!p.covers("pool3/test/devbox-a2"));
+        assert!(!p.covers("pool3/test/devbox-a2/data"));
+        assert!(!p.covers("pool3/test"));
+        assert!(!p.covers("pool3/test/devbox"));
     }
 
     #[test]
     fn a_dataset_prefix_must_be_an_exact_canonical_name() {
-        DatasetPrefix::parse("scratch").unwrap();
-        DatasetPrefix::parse("scratch/db:primary").unwrap();
+        DatasetPrefix::parse("pool3").unwrap();
+        DatasetPrefix::parse("pool3/db:primary").unwrap();
         for ch in ['*', '?', '['] {
             assert!(matches!(
-                DatasetPrefix::parse(&format!("scratch/test/devbox{ch}")),
+                DatasetPrefix::parse(&format!("pool3/test/devbox{ch}")),
                 Err(InvalidGrant::Wildcard { .. })
             ));
         }
         for bad in [
             "",
-            "/scratch/test",
-            "scratch/test/",
-            "scratch//test",
-            "scratch/./test",
-            "scratch/../etc",
-            "scratch/-r",
-            "scratch/a@snap",
-            "scratch/a\nb",
+            "/pool3/test",
+            "pool3/test/",
+            "pool3//test",
+            "pool3/./test",
+            "pool3/../etc",
+            "pool3/-r",
+            "pool3/a@snap",
+            "pool3/a\nb",
         ] {
             assert!(DatasetPrefix::parse(bad).is_err(), "{bad:?}");
         }
         assert!(
             serde_json::from_value::<GrantSpec>(json!({"allow": [{"ops": ["dataset.destroy"],
-                "target": {"type": "dataset", "node": "charlie", "prefix": "scratch/*"}}]}))
+                "target": {"type": "dataset", "node": "box4", "prefix": "pool3/*"}}]}))
             .unwrap_err()
             .to_string()
             .contains("wildcard")
@@ -3515,7 +3509,7 @@ mod tests {
         // A dataset rule takes exactly its two fields.
         assert!(
             serde_json::from_value::<GrantSpec>(json!({"allow": [{"ops": ["dataset.destroy"],
-                "target": {"type": "dataset", "node": "charlie", "prefix": "scratch/a",
+                "target": {"type": "dataset", "node": "box4", "prefix": "pool3/a",
                            "path": "/x"}}]}))
             .is_err()
         );
@@ -3525,28 +3519,28 @@ mod tests {
     fn a_dataset_rule_covers_datasets_on_its_node_only_and_a_node_rule_covers_all() {
         let spec: GrantSpec = serde_json::from_value(json!({"allow": [
             {"ops": ["dataset.destroy", "snapshot.destroy"],
-             "target": {"type": "dataset", "node": "charlie", "prefix": "scratch/test/devbox-a"}},
-            {"ops": ["dataset.list"], "target": {"type": "node", "node": "charlie"}}
+             "target": {"type": "dataset", "node": "box4", "prefix": "pool3/test/devbox-a"}},
+            {"ops": ["dataset.list"], "target": {"type": "node", "node": "box4"}}
         ]}))
         .unwrap();
-        assert!(spec.allows("dataset.destroy", &dataset("charlie", "scratch/test/devbox-a")));
+        assert!(spec.allows("dataset.destroy", &dataset("box4", "pool3/test/devbox-a")));
         assert!(spec.allows(
             "snapshot.destroy",
-            &dataset("charlie", "scratch/test/devbox-a/data")
+            &dataset("box4", "pool3/test/devbox-a/data")
         ));
-        assert!(!spec.allows("dataset.destroy", &dataset("charlie", "scratch/test/devbox-a2")));
-        assert!(!spec.allows("dataset.destroy", &dataset("other", "scratch/test/devbox-a")));
-        assert!(!spec.allows("dataset.set", &dataset("charlie", "scratch/test/devbox-a")));
+        assert!(!spec.allows("dataset.destroy", &dataset("box4", "pool3/test/devbox-a2")));
+        assert!(!spec.allows("dataset.destroy", &dataset("other", "pool3/test/devbox-a")));
+        assert!(!spec.allows("dataset.set", &dataset("box4", "pool3/test/devbox-a")));
         // A dataset rule covers no node-wide target.
         assert!(!spec.allows(
             "dataset.destroy",
             &OpTarget::Node {
-                node: "charlie".into()
+                node: "box4".into()
             }
         ));
         // A node rule covers every dataset on its node.
-        assert!(spec.allows("dataset.list", &dataset("charlie", "scratch/anything")));
-        assert!(spec.nodes_for("dataset.destroy").contains("charlie"));
+        assert!(spec.allows("dataset.list", &dataset("box4", "pool3/anything")));
+        assert!(spec.nodes_for("dataset.destroy").contains("box4"));
         assert!(!spec.nodes_for("dataset.destroy").contains("other"));
     }
 
@@ -3556,7 +3550,7 @@ mod tests {
         serde_json::from_value(json!({
             "allow": [
                 {"ops": ["compose.restart", "compose.up", "file.read"],
-                 "target": {"type": "project", "node": "charlie", "project": "jellyfin"}}
+                 "target": {"type": "project", "node": "box4", "project": "jellyfin"}}
             ],
             "approval": {"homelab_compose": "required"}
         }))
@@ -3592,7 +3586,7 @@ mod tests {
         let minted = f.mint(Duration::hours(1)).await;
         let token = minted.token.expose();
         let project = OpTarget::Project {
-            node: "charlie".into(),
+            node: "box4".into(),
             project: "jellyfin".into(),
             root: None,
         };
@@ -3662,7 +3656,7 @@ mod tests {
         let expected = hash_of(&minted.grant);
         let narrowed: GrantSpec = serde_json::from_value(json!({"allow": [
             {"ops": ["logs.read"],
-             "target": {"type": "container", "node": "charlie", "container": "jellyfin"}}
+             "target": {"type": "container", "node": "box4", "container": "jellyfin"}}
         ]}))
         .unwrap();
         let (a, b) = tokio::join!(
@@ -3725,11 +3719,11 @@ mod tests {
     fn describe_a_project_rule() {
         assert_eq!(
             described(json!({"allow": [{"ops": ["compose.restart", "logs.read"],
-                "target": {"type": "project", "node": "charlie", "project": "jellyfin"}}]})),
+                "target": {"type": "project", "node": "box4", "project": "jellyfin"}}]})),
             "Rule 1: may `compose.restart` (tool `homelab_compose`) on compose project \
-             `jellyfin` on node `charlie`, its containers and the paths inside its directory.\n\
+             `jellyfin` on node `box4`, its containers and the paths inside its directory.\n\
              Rule 1: may `logs.read` (tool `homelab_logs`) on compose project `jellyfin` on \
-             node `charlie`, its containers and the paths inside its directory."
+             node `box4`, its containers and the paths inside its directory."
         );
     }
 
@@ -3737,8 +3731,8 @@ mod tests {
     fn describe_a_container_rule() {
         assert_eq!(
             described(json!({"allow": [{"ops": ["logs.read"],
-                "target": {"type": "container", "node": "charlie", "container": "app"}}]})),
-            "Rule 1: may `logs.read` (tool `homelab_logs`) on container `app` on node `charlie`."
+                "target": {"type": "container", "node": "box4", "container": "app"}}]})),
+            "Rule 1: may `logs.read` (tool `homelab_logs`) on container `app` on node `box4`."
         );
     }
 
@@ -3748,12 +3742,12 @@ mod tests {
     fn describe_compose_ops_on_a_container_rule() {
         assert_eq!(
             described(json!({"allow": [{"ops": ["compose.restart", "compose.up"],
-                "target": {"type": "container", "node": "alpha", "container": "authelia"}}]})),
+                "target": {"type": "container", "node": "box1", "container": "authelia"}}]})),
             "Rule 1: may `compose.restart` (tool `homelab_compose`) on container `authelia` on \
-             node `alpha`: only a call naming, in `services`, the compose services of \
+             node `box1`: only a call naming, in `services`, the compose services of \
              containers such rules cover, never the whole compose project.\n\
              Rule 1: may `compose.up` (tool `homelab_compose`) on container `authelia` on node \
-             `alpha`: only a call naming, in `services`, the compose services of containers \
+             `box1`: only a call naming, in `services`, the compose services of containers \
              such rules cover, never the whole compose project, and only when every container \
              of the dependencies those services bring up is covered too."
         );
@@ -3764,14 +3758,14 @@ mod tests {
         assert_eq!(
             described(json!({"allow": [
                 {"ops": ["file.read"],
-                 "target": {"type": "path", "node": "charlie", "path": "/srv/app/conf"}},
+                 "target": {"type": "path", "node": "box4", "path": "/srv/app/conf"}},
                 {"ops": ["file.edit"],
-                 "target": {"type": "path", "node": "charlie", "project": "app",
+                 "target": {"type": "path", "node": "box4", "project": "app",
                             "path": "/srv/app/conf"}}]})),
             "Rule 1: may `file.read` (tool `homelab_file_read`) on paths at or beneath \
-             `/srv/app/conf` on node `charlie`.\n\
+             `/srv/app/conf` on node `box4`.\n\
              Rule 2: may `file.edit` (tool `homelab_file_edit`) on paths at or beneath \
-             `/srv/app/conf` on node `charlie`, within compose project `app`."
+             `/srv/app/conf` on node `box4`, within compose project `app`."
         );
     }
 
@@ -3779,9 +3773,9 @@ mod tests {
     fn describe_a_dataset_rule() {
         assert_eq!(
             described(json!({"allow": [{"ops": ["dataset.destroy"],
-                "target": {"type": "dataset", "node": "charlie", "prefix": "scratch/test/a"}}]})),
+                "target": {"type": "dataset", "node": "box4", "prefix": "pool3/test/a"}}]})),
             "Rule 1: may `dataset.destroy` (tool `homelab_dataset_destroy`) on ZFS dataset \
-             `scratch/test/a` on node `charlie` and its descendants."
+             `pool3/test/a` on node `box4` and its descendants."
         );
     }
 
@@ -3789,9 +3783,9 @@ mod tests {
     fn describe_a_mountpoint_rule() {
         assert_eq!(
             described(json!({"allow": [{"ops": ["dataset.create"],
-                "target": {"type": "path", "node": "charlie", "path": "/srv/devbox"}}]})),
+                "target": {"type": "path", "node": "box4", "path": "/srv/devbox"}}]})),
             "Rule 1: may `dataset.create` (tool `homelab_dataset_create`) with a mountpoint \
-             among the paths at or beneath `/srv/devbox` on node `charlie`."
+             among the paths at or beneath `/srv/devbox` on node `box4`."
         );
     }
 
@@ -3799,9 +3793,9 @@ mod tests {
     fn describe_a_node_rule() {
         assert_eq!(
             described(json!({"allow": [{"ops": ["docker.df"],
-                "target": {"type": "node", "node": "charlie"}}]})),
+                "target": {"type": "node", "node": "box4"}}]})),
             "Rule 1: may `docker.df` (tool `homelab_docker_usage`) on everything on node \
-             `charlie`, every dataset included."
+             `box4`, every dataset included."
         );
     }
 
@@ -3811,8 +3805,8 @@ mod tests {
     fn describe_a_node_rule_for_host_logs() {
         assert_eq!(
             described(json!({"allow": [{"ops": ["logs.host_read"],
-                "target": {"type": "node", "node": "charlie"}}]})),
-            "Rule 1: may `logs.host_read` (tool `homelab_logs`) on node `charlie`: read its host \
+                "target": {"type": "node", "node": "box4"}}]})),
+            "Rule 1: may `logs.host_read` (tool `homelab_logs`) on node `box4`: read its host \
              journal, any unit, from Loki."
         );
     }
@@ -3836,9 +3830,9 @@ mod tests {
             serde_json::from_value::<GrantSpec>(json!({"allow": [{"ops": [op], "target": target}]}))
         };
         for target in [
-            json!({"type": "container", "node": "charlie", "container": "app"}),
-            json!({"type": "project", "node": "charlie", "project": "app"}),
-            json!({"type": "path", "node": "charlie", "path": "/srv"}),
+            json!({"type": "container", "node": "box4", "container": "app"}),
+            json!({"type": "project", "node": "box4", "project": "app"}),
+            json!({"type": "path", "node": "box4", "path": "/srv"}),
             json!({"type": "global"}),
         ] {
             let e = parse("logs.host_read", target.clone())
@@ -3850,26 +3844,26 @@ mod tests {
                 "{target}: {e}"
             );
         }
-        let node = parse("logs.host_read", json!({"type": "node", "node": "charlie"}))
+        let node = parse("logs.host_read", json!({"type": "node", "node": "box4"}))
             .expect("host logs on a node rule");
-        assert!(node.covers_node("logs.host_read", "charlie"));
-        assert!(!node.covers_node("logs.host_read", "delta"));
-        assert!(!node.covers_node("logs.read", "charlie"));
+        assert!(node.covers_node("logs.host_read", "box4"));
+        assert!(!node.covers_node("logs.host_read", "box2"));
+        assert!(!node.covers_node("logs.read", "box4"));
         for target in [
-            json!({"type": "container", "node": "charlie", "container": "app"}),
-            json!({"type": "project", "node": "charlie", "project": "app"}),
-            json!({"type": "node", "node": "charlie"}),
+            json!({"type": "container", "node": "box4", "container": "app"}),
+            json!({"type": "project", "node": "box4", "project": "app"}),
+            json!({"type": "node", "node": "box4"}),
         ] {
             parse("logs.read", target.clone()).unwrap_or_else(|e| panic!("{target}: {e}"));
         }
         // A container rule's `logs.read` covers no node-wide target.
         let container = parse(
             "logs.read",
-            json!({"type": "container", "node": "charlie", "container": "app"}),
+            json!({"type": "container", "node": "box4", "container": "app"}),
         )
         .unwrap();
-        assert!(!container.covers_node("logs.read", "charlie"));
-        assert!(!container.covers_node("logs.host_read", "charlie"));
+        assert!(!container.covers_node("logs.read", "box4"));
+        assert!(!container.covers_node("logs.host_read", "box4"));
     }
 
     /// A rule must be able to let something through: an op no tool performs,
@@ -3886,21 +3880,21 @@ mod tests {
         for (op, target) in [
             (
                 "compose.down",
-                json!({"type": "container", "node": "charlie", "container": "app"}),
+                json!({"type": "container", "node": "box4", "container": "app"}),
             ),
             (
                 "secret.list",
-                json!({"type": "container", "node": "charlie", "container": "app"}),
+                json!({"type": "container", "node": "box4", "container": "app"}),
             ),
-            ("changelog.list", json!({"type": "node", "node": "charlie"})),
+            ("changelog.list", json!({"type": "node", "node": "box4"})),
             ("logs.read", json!({"type": "global"})),
             (
                 "dataset.destroy",
-                json!({"type": "path", "node": "charlie", "path": "/srv"}),
+                json!({"type": "path", "node": "box4", "path": "/srv"}),
             ),
             (
                 "dataset.create",
-                json!({"type": "path", "node": "charlie", "project": "app", "path": "/srv"}),
+                json!({"type": "path", "node": "box4", "project": "app", "path": "/srv"}),
             ),
         ] {
             let e = parse(json!({"allow": [{"ops": [op], "target": target}]}))
@@ -3930,13 +3924,13 @@ mod tests {
         assert_eq!(
             described(json!({
                 "allow": [{"ops": ["compose.down", "logs.read"],
-                    "target": {"type": "project", "node": "charlie", "project": "app"}}],
+                    "target": {"type": "project", "node": "box4", "project": "app"}}],
                 "approval": {"homelab_compose_down": "required",
                              "homelab_logs": "required"}})),
             "Rule 1: may `compose.down` (tool `homelab_compose_remove`) on compose project `app` \
-             on node `charlie`, its containers and the paths inside its directory.\n\
+             on node `box4`, its containers and the paths inside its directory.\n\
              Rule 1: may `logs.read` (tool `homelab_logs`) on compose project `app` on node \
-             `charlie`, its containers and the paths inside its directory.\n\
+             `box4`, its containers and the paths inside its directory.\n\
              Approval: `homelab_compose_remove` is listed to this grant as needing the user's \
              approval, so the client asks before every call, whatever the tool's default.\n\
              Approval: `homelab_logs` is listed to this grant as needing the user's approval, \
@@ -3991,41 +3985,41 @@ mod root_tests {
     fn a_root_rule_covers_what_a_project_rule_would_in_its_root() {
         let spec = root_spec(
             &["compose.restart", "logs.read", "file.read"],
-            "charlie",
+            "box4",
             "docker",
         )
         .unwrap();
-        assert!(spec.allows("compose.restart", &project("charlie", "web", Some("docker"))));
+        assert!(spec.allows("compose.restart", &project("box4", "web", Some("docker"))));
         assert!(spec.allows(
             "compose.restart",
-            &project("charlie", "new-later", Some("docker"))
+            &project("box4", "new-later", Some("docker"))
         ));
-        assert!(spec.allows("logs.read", &container("charlie", Some("docker"))));
-        assert!(spec.allows("file.read", &path("charlie", Some("docker"))));
-        assert!(!spec.allows("compose.restart", &project("charlie", "web", Some("apps"))));
-        assert!(!spec.allows("compose.restart", &project("charlie", "web", None)));
-        assert!(!spec.allows("compose.restart", &project("alpha", "web", Some("docker"))));
-        assert!(!spec.allows("logs.read", &container("charlie", None)));
-        assert!(!spec.allows("file.read", &path("alpha", Some("docker"))));
-        assert!(!spec.allows("compose.up", &project("charlie", "web", Some("docker"))));
+        assert!(spec.allows("logs.read", &container("box4", Some("docker"))));
+        assert!(spec.allows("file.read", &path("box4", Some("docker"))));
+        assert!(!spec.allows("compose.restart", &project("box4", "web", Some("apps"))));
+        assert!(!spec.allows("compose.restart", &project("box4", "web", None)));
+        assert!(!spec.allows("compose.restart", &project("box1", "web", Some("docker"))));
+        assert!(!spec.allows("logs.read", &container("box4", None)));
+        assert!(!spec.allows("file.read", &path("box1", Some("docker"))));
+        assert!(!spec.allows("compose.up", &project("box4", "web", Some("docker"))));
         let others = [
             OpTarget::Dataset {
-                node: "charlie".into(),
+                node: "box4".into(),
                 dataset: "tank/docker".into(),
             },
             OpTarget::Mountpoint {
-                node: "charlie".into(),
+                node: "box4".into(),
                 path: "/srv/docker".into(),
             },
             OpTarget::Node {
-                node: "charlie".into(),
+                node: "box4".into(),
             },
             OpTarget::Global,
         ];
         for t in &others {
             assert!(!spec.rules()[0].target.covers(t), "{t}");
         }
-        assert_eq!(spec.rules()[0].target.node(), Some("charlie"));
+        assert_eq!(spec.rules()[0].target.node(), Some("box4"));
     }
 
     /// A path in no project (reached through a policy root): a root rule
@@ -4035,7 +4029,7 @@ mod root_tests {
     #[test]
     fn a_path_in_no_project_is_covered_by_root_and_unscoped_path_rules_only() {
         let target = OpTarget::Path {
-            node: "charlie".into(),
+            node: "box4".into(),
             project: None,
             path: "/srv/work/runs/out.txt".into(),
             root: Some("work".into()),
@@ -4045,19 +4039,19 @@ mod root_tests {
                 .unwrap()
         };
         let covering = [
-            json!({"type": "root", "node": "charlie", "root": "work"}),
-            json!({"type": "path", "node": "charlie", "path": "/srv/work"}),
-            json!({"type": "node", "node": "charlie"}),
+            json!({"type": "root", "node": "box4", "root": "work"}),
+            json!({"type": "path", "node": "box4", "path": "/srv/work"}),
+            json!({"type": "node", "node": "box4"}),
         ];
         for t in covering {
             assert!(spec(t.clone()).allows("file.write", &target), "{t}");
         }
         let not_covering = [
-            json!({"type": "root", "node": "charlie", "root": "docker"}),
-            json!({"type": "root", "node": "alpha", "root": "work"}),
-            json!({"type": "project", "node": "charlie", "project": "work"}),
-            json!({"type": "path", "node": "charlie", "project": "web", "path": "/srv/work"}),
-            json!({"type": "path", "node": "charlie", "path": "/srv/work-old"}),
+            json!({"type": "root", "node": "box4", "root": "docker"}),
+            json!({"type": "root", "node": "box1", "root": "work"}),
+            json!({"type": "project", "node": "box4", "project": "work"}),
+            json!({"type": "path", "node": "box4", "project": "web", "path": "/srv/work"}),
+            json!({"type": "path", "node": "box4", "path": "/srv/work-old"}),
         ];
         for t in not_covering {
             assert!(!spec(t.clone()).allows("file.write", &target), "{t}");
@@ -4073,39 +4067,31 @@ mod root_tests {
         let spec = |t: serde_json::Value| -> GrantSpec {
             serde_json::from_value(json!({"allow": [{"ops": ["file.read"], "target": t}]})).unwrap()
         };
-        let root = spec(json!({"type": "root", "node": "charlie", "root": "work"}));
-        assert!(root.may_reach_root_paths("file.read", "charlie", &RootName::parse("work").unwrap()));
+        let root = spec(json!({"type": "root", "node": "box4", "root": "work"}));
+        assert!(root.may_reach_root_paths("file.read", "box4", &RootName::parse("work").unwrap()));
         assert!(!root.may_reach_root_paths(
             "file.read",
-            "charlie",
+            "box4",
             &RootName::parse("docker").unwrap()
         ));
-        assert!(!root.may_reach_root_paths(
-            "file.read",
-            "alpha",
-            &RootName::parse("work").unwrap()
-        ));
-        assert!(!root.may_reach_root_paths(
-            "file.edit",
-            "charlie",
-            &RootName::parse("work").unwrap()
-        ));
-        let path = spec(json!({"type": "path", "node": "charlie", "path": "/srv/work"}));
-        assert!(path.may_reach_root_paths("file.read", "charlie", &RootName::parse("work").unwrap()));
-        let node = spec(json!({"type": "node", "node": "charlie"}));
+        assert!(!root.may_reach_root_paths("file.read", "box1", &RootName::parse("work").unwrap()));
+        assert!(!root.may_reach_root_paths("file.edit", "box4", &RootName::parse("work").unwrap()));
+        let path = spec(json!({"type": "path", "node": "box4", "path": "/srv/work"}));
+        assert!(path.may_reach_root_paths("file.read", "box4", &RootName::parse("work").unwrap()));
+        let node = spec(json!({"type": "node", "node": "box4"}));
         assert!(node.may_reach_root_paths(
             "file.read",
-            "charlie",
+            "box4",
             &RootName::parse("anything").unwrap()
         ));
         for t in [
-            json!({"type": "project", "node": "charlie", "project": "web"}),
-            json!({"type": "path", "node": "charlie", "project": "web", "path": "/srv/work"}),
+            json!({"type": "project", "node": "box4", "project": "web"}),
+            json!({"type": "path", "node": "box4", "project": "web", "path": "/srv/work"}),
         ] {
             assert!(
                 !spec(t.clone()).may_reach_root_paths(
                     "file.read",
-                    "charlie",
+                    "box4",
                     &RootName::parse("work").unwrap()
                 ),
                 "{t}"
@@ -4118,16 +4104,16 @@ mod root_tests {
     /// rule that needs a project's root.
     #[test]
     fn name_level_queries_of_a_root_rule() {
-        let spec = root_spec(&["file.read"], "charlie", "docker").unwrap();
-        assert!(spec.nodes_for("file.read").contains("charlie"));
-        assert!(spec.may_reach_project_paths("file.read", "charlie", "anything"));
-        assert!(!spec.may_reach_project_paths("file.read", "alpha", "anything"));
-        assert!(!spec.may_reach_project_paths("file.edit", "charlie", "anything"));
+        let spec = root_spec(&["file.read"], "box4", "docker").unwrap();
+        assert!(spec.nodes_for("file.read").contains("box4"));
+        assert!(spec.may_reach_project_paths("file.read", "box4", "anything"));
+        assert!(!spec.may_reach_project_paths("file.read", "box1", "anything"));
+        assert!(!spec.may_reach_project_paths("file.edit", "box4", "anything"));
         assert_eq!(
             spec.root_rule_nodes("file.read")
                 .into_iter()
                 .collect::<Vec<_>>(),
-            ["charlie"]
+            ["box4"]
         );
         assert!(spec.root_rule_nodes("file.edit").is_empty());
         assert!(
@@ -4136,7 +4122,7 @@ mod root_tests {
         );
         let project_rule: GrantSpec =
             serde_json::from_value(json!({"allow": [{"ops": ["file.read"],
-            "target": {"type": "project", "node": "charlie", "project": "web"}}]}))
+            "target": {"type": "project", "node": "box4", "project": "web"}}]}))
             .unwrap();
         assert!(project_rule.root_rule_nodes("file.read").is_empty());
     }
@@ -4147,7 +4133,7 @@ mod root_tests {
     /// dataset, host-journal or global op.
     #[test]
     fn a_root_rule_parses_and_is_checked() {
-        let spec = root_spec(&["docker.exec", "compose.down"], "charlie", "docker").unwrap();
+        let spec = root_spec(&["docker.exec", "compose.down"], "box4", "docker").unwrap();
         let text = serde_json::to_string(&spec).unwrap();
         assert!(text.contains(r#""type":"root""#), "{text}");
         assert_eq!(serde_json::from_str::<GrantSpec>(&text).unwrap(), spec);
@@ -4158,26 +4144,26 @@ mod root_tests {
                 .to_string()
         };
         let e = err(json!({"allow": [{"ops": ["logs.read"],
-            "target": {"type": "root", "node": "charlie", "root": "docker", "project": "x"}}]}));
+            "target": {"type": "root", "node": "box4", "root": "docker", "project": "x"}}]}));
         assert!(e.contains("unknown field"), "{e}");
         let e = err(json!({"allow": [{"ops": ["logs.read"],
-            "target": {"type": "root", "node": "charlie"}}]}));
+            "target": {"type": "root", "node": "box4"}}]}));
         assert!(e.contains("missing field `root`"), "{e}");
         for w in ["dock*", "d?", "[d]"] {
-            let e = root_spec(&["logs.read"], "charlie", w)
+            let e = root_spec(&["logs.read"], "box4", w)
                 .unwrap_err()
                 .to_string();
             assert!(e.contains("wildcard"), "{w}: {e}");
         }
         let long = "r".repeat(33);
         for bad in ["", "Docker", "1docker", "doc ker", "a/b", long.as_str()] {
-            let e = root_spec(&["logs.read"], "charlie", bad)
+            let e = root_spec(&["logs.read"], "box4", bad)
                 .unwrap_err()
                 .to_string();
             assert!(e.contains("root"), "{bad}: {e}");
         }
         for op in ["dataset.list", "changelog.list", "logs.host_read"] {
-            let e = root_spec(&[op], "charlie", "docker").unwrap_err().to_string();
+            let e = root_spec(&[op], "box4", "docker").unwrap_err().to_string();
             assert!(e.contains("never covers"), "{op}: {e}");
             assert!(e.contains("a root target"), "{op}: {e}");
         }
@@ -4185,11 +4171,11 @@ mod root_tests {
 
     #[test]
     fn describe_a_root_rule() {
-        let spec = root_spec(&["compose.restart"], "charlie", "docker").unwrap();
+        let spec = root_spec(&["compose.restart"], "box4", "docker").unwrap();
         assert_eq!(
             describe(&spec),
             "Rule 1: may `compose.restart` (tool `homelab_compose`) on every compose project in \
-             policy root `docker` on node `charlie` (projects created later included), their \
+             policy root `docker` on node `box4` (projects created later included), their \
              containers and the paths inside their directories."
         );
     }
@@ -4200,12 +4186,12 @@ mod root_tests {
     #[test]
     fn a_new_spec_with_kind_is_told_of_the_rename() {
         let e = serde_json::from_value::<GrantSpec>(json!({"allow": [{"ops": ["logs.read"],
-            "target": {"kind": "node", "node": "charlie"}}]}))
+            "target": {"kind": "node", "node": "box4"}}]}))
         .unwrap_err()
         .to_string();
         assert!(e.contains("`kind` was renamed `type`"), "{e}");
         let e = serde_json::from_value::<GrantSpec>(json!({"allow": [{"ops": ["logs.read"],
-            "target": {"node": "charlie"}}]}))
+            "target": {"node": "box4"}}]}))
         .unwrap_err()
         .to_string();
         assert!(e.contains("missing field `type`"), "{e}");
@@ -4225,7 +4211,7 @@ mod root_tests {
         let clock = Arc::clone(&now);
         let grants =
             GrantStore::with_clock(Arc::clone(&store), Arc::new(move || *clock.lock().unwrap()));
-        let current = root_spec(&["logs.read"], "charlie", "docker").unwrap();
+        let current = root_spec(&["logs.read"], "box4", "docker").unwrap();
         let minted = grants
             .create(NewGrant {
                 label: GrantLabel::parse("legacy").unwrap(),
@@ -4237,7 +4223,7 @@ mod root_tests {
             .unwrap();
         let id = minted.grant.id.clone();
 
-        let legacy = r#"{"allow":[{"ops":["compose.restart"],"target":{"kind":"project","node":"charlie","project":"jellyfin"}},{"ops":["changelog.list"],"target":{"kind":"global"}}]}"#;
+        let legacy = r#"{"allow":[{"ops":["compose.restart"],"target":{"kind":"project","node":"box4","project":"jellyfin"}},{"ops":["changelog.list"],"target":{"kind":"global"}}]}"#;
         let e = serde_json::from_str::<GrantSpec>(legacy)
             .unwrap_err()
             .to_string();
@@ -4260,7 +4246,7 @@ mod root_tests {
             assert!(spec.allows(
                 "compose.restart",
                 &OpTarget::Project {
-                    node: "charlie".into(),
+                    node: "box4".into(),
                     project: "jellyfin".into(),
                     root: None,
                 }
@@ -4326,9 +4312,9 @@ mod patch_tests {
             .patched(patch(json!({
                 "add_rules": [
                     {"ops": ["compose.up", "compose.restart"],
-                     "target": {"type": "project", "node": "charlie", "project": "jellyfin"}},
+                     "target": {"type": "project", "node": "box4", "project": "jellyfin"}},
                     {"ops": ["logs.read", "logs.read"],
-                     "target": {"type": "container", "node": "charlie", "container": "sonarr"}}
+                     "target": {"type": "container", "node": "box4", "container": "sonarr"}}
                 ],
                 "remove_rules": [{"type": "global"}],
                 "set_approval": {"homelab_compose": "required"}
@@ -4337,14 +4323,14 @@ mod patch_tests {
         let want: GrantSpec = serde_json::from_value(json!({
             "allow": [
                 {"ops": ["compose.restart", "file.read", "compose.up"],
-                 "target": {"type": "project", "node": "charlie", "project": "jellyfin"}},
+                 "target": {"type": "project", "node": "box4", "project": "jellyfin"}},
                 {"ops": ["file.edit"],
-                 "target": {"type": "path", "node": "charlie", "path": "/tank/docker/jellyfin"}},
+                 "target": {"type": "path", "node": "box4", "path": "/tank/docker/jellyfin"}},
                 {"ops": ["logs.read"],
-                 "target": {"type": "container", "node": "charlie", "container": "jellyfin"}},
-                {"ops": ["dataset.list"], "target": {"type": "node", "node": "charlie"}},
+                 "target": {"type": "container", "node": "box4", "container": "jellyfin"}},
+                {"ops": ["dataset.list"], "target": {"type": "node", "node": "box4"}},
                 {"ops": ["logs.read"],
-                 "target": {"type": "container", "node": "charlie", "container": "sonarr"}}
+                 "target": {"type": "container", "node": "box4", "container": "sonarr"}}
             ],
             "approval": {"homelab_compose": "required"}
         }))
@@ -4357,9 +4343,9 @@ mod patch_tests {
             json!({
                 "added": [
                     {"ops": ["compose.up"],
-                     "target": {"type": "project", "node": "charlie", "project": "jellyfin"}},
+                     "target": {"type": "project", "node": "box4", "project": "jellyfin"}},
                     {"ops": ["logs.read"],
-                     "target": {"type": "container", "node": "charlie", "container": "sonarr"}}
+                     "target": {"type": "container", "node": "box4", "container": "sonarr"}}
                 ],
                 "removed": [{"ops": ["changelog.list"], "target": {"type": "global"}}],
                 "approval_changes": [
@@ -4384,7 +4370,7 @@ mod patch_tests {
         let same = base
             .patched(patch(json!({"add_rules": [
                 {"ops": ["file.read"],
-                 "target": {"type": "project", "node": "charlie", "project": "jellyfin"}}]})))
+                 "target": {"type": "project", "node": "box4", "project": "jellyfin"}}]})))
             .unwrap();
         assert_eq!(same, base);
         assert_eq!(same.hash(), base.hash());
@@ -4410,16 +4396,16 @@ mod patch_tests {
         for (rule, code) in [
             (
                 json!({"ops": ["no_such.op"],
-                       "target": {"type": "container", "node": "charlie", "container": "sonarr"}}),
+                       "target": {"type": "container", "node": "box4", "container": "sonarr"}}),
                 "unknown_op",
             ),
             (
                 json!({"ops": ["file.read"],
-                       "target": {"type": "dataset", "node": "charlie", "prefix": "tank/x"}}),
+                       "target": {"type": "dataset", "node": "box4", "prefix": "tank/x"}}),
                 "op_target_mismatch",
             ),
             (
-                json!({"ops": ["docker.exec"], "target": {"type": "node", "node": "alpha"}}),
+                json!({"ops": ["docker.exec"], "target": {"type": "node", "node": "box1"}}),
                 "node_rule_refused",
             ),
         ] {
@@ -4435,7 +4421,7 @@ mod patch_tests {
         }
         // A wildcard: refused while the patch is read, in the spec's words.
         let bad = json!({"ops": ["compose.restart"],
-                         "target": {"type": "project", "node": "charlie", "project": "jelly*"}});
+                         "target": {"type": "project", "node": "box4", "project": "jelly*"}});
         let in_patch = GrantPatch::parse(json!({"add_rules": [bad.clone()]}))
             .unwrap_err()
             .to_string();
@@ -4454,7 +4440,7 @@ mod patch_tests {
     #[test]
     fn a_patch_that_cannot_apply_is_refused() {
         let base = widened_spec();
-        let jellyfin = json!({"type": "project", "node": "charlie", "project": "jellyfin"});
+        let jellyfin = json!({"type": "project", "node": "box4", "project": "jellyfin"});
         let cases = [
             (json!({}), InvalidGrant::PatchEmpty),
             (
@@ -4496,7 +4482,7 @@ mod patch_tests {
         // A target matches only when every field does.
         let err = sample_spec()
             .patched(patch(json!({"remove_rules": [
-                {"type": "path", "node": "charlie", "path": "/tank/docker/jellyfin",
+                {"type": "path", "node": "box4", "path": "/tank/docker/jellyfin",
                  "project": "jellyfin"}]})))
             .unwrap_err();
         assert_eq!(err, InvalidGrant::PatchRuleNotFound { index: 0 });
@@ -4507,16 +4493,16 @@ mod patch_tests {
     /// leaving it is refused as a whole spec with it would be.
     #[test]
     fn a_leniently_stored_spec_can_be_patched_clean() {
-        let legacy = r#"{"allow":[{"ops":["docker.exec"],"target":{"type":"node","node":"charlie"}},{"ops":["logs.read"],"target":{"type":"container","node":"charlie","container":"app"}}],"approval":{"homelab_docker_exec":"not_required"}}"#;
+        let legacy = r#"{"allow":[{"ops":["docker.exec"],"target":{"type":"node","node":"box4"}},{"ops":["logs.read"],"target":{"type":"container","node":"box4","container":"app"}}],"approval":{"homelab_docker_exec":"not_required"}}"#;
         let stored = GrantSpec::from_stored(legacy).expect("loads leniently");
         let fixed = stored
             .patched(patch(json!({
-                "remove_rules": [{"type": "node", "node": "charlie"}],
+                "remove_rules": [{"type": "node", "node": "box4"}],
                 "add_rules": [{"ops": ["docker.exec"],
-                               "target": {"type": "container", "node": "charlie", "container": "app"}}]
+                               "target": {"type": "container", "node": "box4", "container": "app"}}]
             })))
             .unwrap();
-        assert!(fixed.allows("docker.exec", &container("charlie", "app", "app")));
+        assert!(fixed.allows("docker.exec", &container("box4", "app", "app")));
         assert_eq!(
             fixed.approval("homelab_docker_exec"),
             Some(Approval::NotRequired)

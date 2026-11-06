@@ -602,8 +602,8 @@ mod tests {
 
     #[test]
     fn render_lists_holds_and_blockers() {
-        let text = render_preflight(&preflight(), "charlie");
-        assert!(text.starts_with("Destroy preflight for tank/app on charlie\n"));
+        let text = render_preflight(&preflight(), "box4");
+        assert!(text.starts_with("Destroy preflight for tank/app on box4\n"));
         assert!(text.contains("tank/app@s1"));
         assert!(!text.contains("NFS"), "{text}");
         assert!(text.contains("Blockers: none"));
@@ -634,7 +634,7 @@ mod tests {
             dirs: overlay.dirs.clone(),
             containers: overlay.containers.clone(),
         }];
-        let text = render_preflight(&pre, "charlie");
+        let text = render_preflight(&pre, "box4");
         assert!(
             text.contains(
                 "Overlay mounts on the dataset (1):\n  /srv/merged (host namespace): \
@@ -646,7 +646,7 @@ mod tests {
             text.contains("  - overlay mounted at /srv/merged (host namespace) keeps"),
             "{text}"
         );
-        let v = preflight_json(&pre, "charlie", &pre.unresolved(&DestroyOptions::default()));
+        let v = preflight_json(&pre, "box4", &pre.unresolved(&DestroyOptions::default()));
         assert_eq!(v["unresolved"][0]["kind"], "overlay_mount");
         assert_eq!(v["unresolved"][0]["dirs"][0]["option"], "upperdir");
         assert_eq!(v["holders"]["overlays"][0]["containers"][0]["name"], "web");
@@ -658,7 +658,7 @@ mod tests {
         pre.dry_run.ok = true;
         pre.dry_run.would_destroy = vec!["tank/app".into()];
         pre.dry_run.would_reclaim = None;
-        let text = render_preflight(&pre, "charlie");
+        let text = render_preflight(&pre, "box4");
         assert!(
             text.contains("Dry run: would destroy 1 object(s)\n"),
             "{text}"
@@ -666,7 +666,7 @@ mod tests {
         assert!(!text.contains("reclaim"), "{text}");
 
         pre.dry_run.would_reclaim = Some("1.2G".into());
-        let text = render_preflight(&pre, "charlie");
+        let text = render_preflight(&pre, "box4");
         assert!(
             text.contains("Dry run: would destroy 1 object(s), reclaim 1.2G\n"),
             "{text}"
@@ -724,8 +724,8 @@ mod tests {
                 release_holds: true,
             },
         );
-        let v = preflight_json(&pre, "charlie", &pre.unresolved(&opts));
-        assert_eq!(v["node"], "charlie");
+        let v = preflight_json(&pre, "box4", &pre.unresolved(&opts));
+        assert_eq!(v["node"], "box4");
         assert_eq!(v["blockers"].as_array().unwrap().len(), 2);
         let unresolved = v["unresolved"].as_array().unwrap();
         assert_eq!(unresolved.len(), 1);

@@ -1090,7 +1090,7 @@ mod tests {
 
     fn inventory() -> Inventory {
         Inventory::from_str(
-            "nodes:\n  charlie:\n    ssh_host: charlie-host\n    ssh_user: admin\n    \
+            "nodes:\n  box4:\n    ssh_host: box4-host\n    ssh_user: admin\n    \
              docker_root: /srv/docker\n    enabled: true\n  \
              firewall:\n    ssh_host: fw-host\n    ssh_user: admin\n    docker_root: null\n    helper: false\n    \
              enabled: true\n",
@@ -1103,7 +1103,7 @@ mod tests {
     async fn a_docker_less_node_is_not_audited() {
         let outcomes = audit(&helper(Vec::new())).await;
         let nodes: Vec<&str> = outcomes.iter().map(|o| o.node.as_str()).collect();
-        assert_eq!(nodes, ["charlie"]);
+        assert_eq!(nodes, ["box4"]);
     }
 
     fn hp(
@@ -1210,7 +1210,7 @@ mod tests {
                     hp(
                         Some("plex"),
                         VolumeBind,
-                        "/fast/media",
+                        "/pool1/media",
                         true,
                         "not_allowed",
                     ),
@@ -1225,7 +1225,7 @@ mod tests {
                     hp(
                         Some("sonarr"),
                         VolumeBind,
-                        "/fast/downloads",
+                        "/pool1/downloads",
                         false,
                         "not_allowed",
                     ),
@@ -1237,7 +1237,7 @@ mod tests {
                     hp(
                         Some("agent"),
                         VolumeBind,
-                        "/fast/media",
+                        "/pool1/media",
                         true,
                         "not_allowed",
                     ),
@@ -1252,17 +1252,17 @@ mod tests {
         // Shared paths are named profiles granted to both services.
         assert_eq!(
             a.draft.grants["media/plex"],
-            vec!["shared-dev-dev-snd", "shared-ro-fast-media"]
+            vec!["shared-dev-dev-snd", "shared-ro-pool1-media"]
         );
         assert_eq!(
             a.draft.grants["tools/agent"],
-            vec!["shared-dev-dev-snd", "shared-ro-fast-media"]
+            vec!["shared-dev-dev-snd", "shared-ro-pool1-media"]
         );
         // The unshared path is granted to its own service only.
         assert_eq!(a.draft.grants["media/sonarr"], vec!["media-sonarr"]);
         assert_eq!(
             a.draft.profiles["media-sonarr"].sources[0].path,
-            "/fast/downloads"
+            "/pool1/downloads"
         );
         assert!(!a.draft.profiles["media-sonarr"].read_only);
 
@@ -1270,7 +1270,7 @@ mod tests {
         let bind = &policy.file().bind;
         assert!(bind.allow.is_empty(), "the draft widens nothing globally");
         assert_eq!(prof(bind, "shared-dev-dev-snd").devices, ["/dev/snd"]);
-        assert!(prof(bind, "shared-ro-fast-media").read_only);
+        assert!(prof(bind, "shared-ro-pool1-media").read_only);
         assert_eq!(bind.grants.len(), 3);
     }
 
@@ -1316,7 +1316,7 @@ mod tests {
                     false,
                     "read_only_required:ro-prof",
                 ),
-                hp(Some("web"), VolumeBind, "/fast/ok", false, "not_allowed"),
+                hp(Some("web"), VolumeBind, "/pool1/ok", false, "not_allowed"),
             ],
         )]);
         let outcomes = audit(&h).await;
@@ -1337,7 +1337,7 @@ mod tests {
         // Only the grantable path is drafted, and the draft parses.
         let policy = parse(a);
         assert_eq!(policy.file().bind.profiles.len(), 1);
-        assert_eq!(prof(&policy.file().bind, "app-web").sources, ["/fast/ok"]);
+        assert_eq!(prof(&policy.file().bind, "app-web").sources, ["/pool1/ok"]);
         assert!(render_summary(&outcomes[0]).contains("6 cannot be granted"));
     }
 
@@ -1361,7 +1361,7 @@ mod tests {
                 hp(
                     Some("agent"),
                     VolumeBind,
-                    "/fast/safe",
+                    "/pool1/safe",
                     true,
                     "not_allowed",
                 ),
@@ -1383,7 +1383,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("{p} missing:\n{yaml}"));
             assert!(line.contains("RISKY:"), "{line}");
         }
-        let safe = yaml.lines().find(|l| l.contains("/fast/safe")).unwrap();
+        let safe = yaml.lines().find(|l| l.contains("/pool1/safe")).unwrap();
         assert!(!safe.contains("RISKY"));
         // Comments do not disturb the parse.
         let policy = parse(a);
@@ -1402,8 +1402,8 @@ mod tests {
         let h = helper(vec![(
             "app",
             vec![
-                hp(Some("web"), VolumeBind, "/fast/a", true, "not_allowed"),
-                hp(Some("web"), VolumeBind, "/fast/b", false, "not_allowed"),
+                hp(Some("web"), VolumeBind, "/pool1/a", true, "not_allowed"),
+                hp(Some("web"), VolumeBind, "/pool1/b", false, "not_allowed"),
                 hp(None, SecretFile, "/mnt/x/secret.txt", false, "not_allowed"),
             ],
         )]);
@@ -1434,7 +1434,7 @@ mod tests {
         assert_eq!(exit_code(&outcomes), 0);
         let a = outcomes[0].result.as_ref().unwrap();
         assert!(a.draft.profiles.is_empty());
-        assert_eq!(report_json(&outcomes)["nodes"][0]["node"], "charlie");
+        assert_eq!(report_json(&outcomes)["nodes"][0]["node"], "box4");
         parse(a);
     }
 
@@ -1445,7 +1445,7 @@ mod tests {
             vec![hp(
                 Some("web"),
                 VolumeBind,
-                "/fast/a",
+                "/pool1/a",
                 false,
                 "not_allowed",
             )]
@@ -1481,7 +1481,7 @@ mod tests {
         );
         assert!(j["nodes"][0]["projects"][0]["error_envelope"]["message"].is_string());
         // io is transient.
-        let io = vec![hp(Some("web"), VolumeBind, "/fast/a", false, "io")];
+        let io = vec![hp(Some("web"), VolumeBind, "/pool1/a", false, "io")];
         let outcomes = audit(&helper(vec![("a", io)])).await;
         assert_eq!(exit_code(&outcomes), 1);
         let a = outcomes[0].result.as_ref().unwrap();
@@ -1549,7 +1549,7 @@ mod tests {
         let h = helper(vec![(
             "app",
             vec![
-                hp(Some("web"), VolumeBind, "/fast/**", false, "not_allowed"),
+                hp(Some("web"), VolumeBind, "/pool1/**", false, "not_allowed"),
                 hp(Some("web"), VolumeBind, "/a/b/**", false, "not_allowed"),
                 hp(Some("web"), VolumeBind, "/x", false, "read_only_required:p"),
             ],
@@ -1584,7 +1584,7 @@ mod tests {
         ] {
             assert!(risk(p).is_some(), "{p}");
         }
-        for p in ["/fast/media", "/dev/dri", "/dev/snd"] {
+        for p in ["/pool1/media", "/dev/dri", "/dev/snd"] {
             assert!(risk(p).is_none(), "{p}");
         }
         let a = NodeAudit {
@@ -1613,7 +1613,7 @@ mod tests {
                     hp(
                         Some("plex"),
                         VolumeBind,
-                        "/fast/media",
+                        "/pool1/media",
                         true,
                         "not_allowed",
                     ),
@@ -1627,7 +1627,7 @@ mod tests {
                     hp(
                         Some("sonarr"),
                         VolumeBind,
-                        "/fast/docker/data/media/x",
+                        "/pool1/docker/data/media/x",
                         false,
                         "project_local",
                     ),
@@ -1773,8 +1773,8 @@ mod tests {
     #[tokio::test]
     async fn docker_state_is_drafted_per_service_and_flagged() {
         use HostPathKind::*;
-        let image = "/fast/docker/system/image/zfs/layerdb";
-        let containers = "/fast/docker/system/containers";
+        let image = "/pool1/docker/system/image/zfs/layerdb";
+        let containers = "/pool1/docker/system/containers";
         let floor = "floor:docker_system";
         let h = helper(vec![(
             "monitoring",
@@ -1786,7 +1786,7 @@ mod tests {
                 hp(
                     Some("alloy"),
                     VolumeBind,
-                    "/fast/docker/system/volumes",
+                    "/pool1/docker/system/volumes",
                     true,
                     floor,
                 ),
@@ -1817,7 +1817,7 @@ mod tests {
         assert!(yaml.contains("docker_state: true"), "{yaml}");
         for line in yaml
             .lines()
-            .filter(|l| !l.starts_with('#') && l.contains("/fast/docker/system/image"))
+            .filter(|l| !l.starts_with('#') && l.contains("/pool1/docker/system/image"))
         {
             assert!(line.contains("# BESPOKE"), "{line}");
         }

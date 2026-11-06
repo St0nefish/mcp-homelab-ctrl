@@ -63,13 +63,13 @@ pub struct GrantCreateParams {
     /// leading or trailing whitespace.
     pub label: String,
     /// The grant spec: `{"allow": [{"ops": ["compose.restart"], "target":
-    /// {"type": "project", "node": "charlie", "project": "jellyfin"}}],
+    /// {"type": "project", "node": "box4", "project": "jellyfin"}}],
     /// "approval": {"homelab_compose": "not_required"}}`. Target types:
-    /// project, root (`{"type": "root", "node": "charlie", "root": "docker"}`:
+    /// project, root (`{"type": "root", "node": "box4", "root": "docker"}`:
     /// every project in that `projects: true` policy root, as for a project
     /// target, projects created later included), container, path, dataset
-    /// (`{"type": "dataset", "node": "charlie", "prefix":
-    /// "scratch/test/devbox-a"}`: that dataset and its descendants), node,
+    /// (`{"type": "dataset", "node": "box4", "prefix":
+    /// "pool3/test/devbox-a"}`: that dataset and its descendants), node,
     /// global. `docker.exec` takes a container, project or root target
     /// only, never a node; `compose.oneshot` a project or root target only.
     /// Every name is exact and must exist now.

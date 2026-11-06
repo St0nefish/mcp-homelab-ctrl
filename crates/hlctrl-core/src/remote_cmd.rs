@@ -700,7 +700,7 @@ mod tests {
         assert!(validate_identifier("service", "web").is_ok());
         assert!(validate_identifier("service", "my-app_1").is_ok());
         assert!(validate_identifier("service", "a.b").is_ok());
-        assert!(validate_identifier("node", "charlie").is_ok());
+        assert!(validate_identifier("node", "box4").is_ok());
         assert!(validate_identifier("node", "node-01").is_ok());
         assert!(validate_identifier("project", "homelab.ctrl").is_ok());
         // Exactly 64 characters — must be accepted.

@@ -246,7 +246,7 @@ impl FleetCaps {
 pub fn features_mismatch(declared: Filesystem, features: &Features) -> Option<String> {
     match declared {
         Filesystem::Zfs if !features.zfs => Some(
-            "the inventory declares `filesystem: zfs`, but the helper reports no zfs/zpool \
+            "the inventory declares `filesystem: zfs`, but the helper reports no zfs/pool4 \
              binary: every ZFS operation on this node will be `unavailable`"
                 .to_string(),
         ),

@@ -7226,11 +7226,11 @@ mod tests {
         let get = vars(&[
             (
                 "HL_CONFIG_URL",
-                "https://git.example.com/stonefish/homelab-ctrl-config.git",
+                "https://git.example.com/example-org/homelab-ctrl-config.git",
             ),
             (
                 "HL_STATE_URL",
-                "ssh://git@git.example.com:222/stonefish/homelab-state.git",
+                "ssh://git@git.example.com:222/example-org/homelab-state.git",
             ),
             ("HL_STATE_WEBHOOK_BRANCH", "main"),
         ]);
@@ -7238,11 +7238,11 @@ mod tests {
             webhook_repos(&cfg, get, Some("c".into()), Some("s".into())).expect("configured");
         assert_eq!(repos.len(), 2);
         assert_eq!(repos[0].kind, webhook::RepoKind::Config);
-        assert_eq!(repos[0].full_name, "stonefish/homelab-ctrl-config");
+        assert_eq!(repos[0].full_name, "example-org/homelab-ctrl-config");
         assert_eq!(repos[0].branch, "master");
         assert_eq!(repos[0].secret, b"c");
         assert_eq!(repos[1].kind, webhook::RepoKind::State);
-        assert_eq!(repos[1].full_name, "stonefish/homelab-state");
+        assert_eq!(repos[1].full_name, "example-org/homelab-state");
         assert_eq!(repos[1].branch, "main");
 
         // An explicit name wins over the URL.
@@ -8329,7 +8329,7 @@ mod tests {
         async fn mint(&self, label: &str, ttl: chrono::Duration) -> grants::MintedGrant {
             let spec: grants::GrantSpec = serde_json::from_value(json!({
                 "allow": [{"ops": ["logs.read"],
-                           "target": {"type": "container", "node": "charlie", "container": "app"}}]
+                           "target": {"type": "container", "node": "box4", "container": "app"}}]
             }))
             .expect("spec");
             self.mint_spec(label, spec, ttl).await
@@ -8863,7 +8863,7 @@ mod tests {
             id: grants::GrantId::parse("grt_00000000000000ae").unwrap(),
             label: grants::GrantLabel::parse("test").unwrap(),
             spec: serde_json::from_value(json!({"allow": [{"ops": ["logs.read"],
-                "target": {"type": "node", "node": "charlie"}}]}))
+                "target": {"type": "node", "node": "box4"}}]}))
             .expect("spec"),
             spec_hash: String::new(),
             created_at: now,
@@ -8896,17 +8896,17 @@ mod tests {
         let no_reason = json!({"logged": false, "reason": "no reason"});
         let write = hlctrl_core::changelog::EntryMode::Write;
         let op = server
-            .log_change("zfs", "snapshot.create", "charlie", "pool/app", &None)
+            .log_change("zfs", "snapshot.create", "box4", "pool/app", &None)
             .await;
         assert_eq!(op, no_reason);
-        let op = server.log_compose_as("charlie", "up", None, write).await;
+        let op = server.log_compose_as("box4", "up", None, write).await;
         assert_eq!(op, no_reason);
         let (change, compose) = principal::scope(grant, async {
             (
                 server
-                    .log_change("zfs", "snapshot.create", "charlie", "pool/app", &None)
+                    .log_change("zfs", "snapshot.create", "box4", "pool/app", &None)
                     .await,
-                server.log_compose_as("charlie", "up", None, write).await,
+                server.log_compose_as("box4", "up", None, write).await,
             )
         })
         .await;
@@ -9173,7 +9173,7 @@ mod tests {
             "ok": false,
             "operation": "up",
             "service": "my-service",
-            "node": "charlie",
+            "node": "box4",
             "exit_code": 1,
             "error": "compose operation failed; check server logs for details",
             "duration_ms": 123_u64,
@@ -9208,8 +9208,8 @@ mod tests {
             Completion, ComposeResult, ContainerAction, ContainerOutcome, ContainerState,
         };
         let mut result: ComposeResult = serde_json::from_value(json!({
-            "key": "alpha/monitoring",
-            "node": "alpha",
+            "key": "box1/monitoring",
+            "node": "box1",
             "project": "monitoring",
             "success": true,
             "exit_code": 0,
@@ -9234,7 +9234,7 @@ mod tests {
             state_error: None,
         }];
 
-        let v = build_compose_success("restart", "monitoring", "alpha", &result, json!({}));
+        let v = build_compose_success("restart", "monitoring", "box1", &result, json!({}));
         assert!(v.get("containers_affected").is_none());
         assert_eq!(
             v["containers"],
@@ -9254,7 +9254,7 @@ mod tests {
         );
 
         result.containers.clear();
-        let v = build_compose_success("rm", "monitoring", "alpha", &result, json!({}));
+        let v = build_compose_success("rm", "monitoring", "box1", &result, json!({}));
         assert_eq!(v["containers"], json!([]));
     }
 
@@ -9265,8 +9265,8 @@ mod tests {
     fn compose_success_says_how_many_output_lines_were_dropped() {
         use hlctrl_compose::event::ComposeResult;
         let mut result: ComposeResult = serde_json::from_value(json!({
-            "key": "alpha/monitoring",
-            "node": "alpha",
+            "key": "box1/monitoring",
+            "node": "box1",
             "project": "monitoring",
             "success": true,
             "exit_code": 0,
@@ -9275,10 +9275,10 @@ mod tests {
             "duration_ms": 1,
         }))
         .expect("a ComposeResult");
-        let v = build_compose_success("up", "monitoring", "alpha", &result, json!({}));
+        let v = build_compose_success("up", "monitoring", "box1", &result, json!({}));
         assert!(v.get("dropped_lines").is_none());
         result.dropped_lines = 1234;
-        let v = build_compose_success("up", "monitoring", "alpha", &result, json!({}));
+        let v = build_compose_success("up", "monitoring", "box1", &result, json!({}));
         assert_eq!(v["dropped_lines"], 1234);
         assert_eq!(v["stdout"], "tail");
     }
@@ -9289,8 +9289,8 @@ mod tests {
     fn compose_pull_result_carries_image_status_and_other_verbs_do_not() {
         use hlctrl_compose::event::{ComposeResult, ContainerImageStatus, ImageStatus};
         let mut result: ComposeResult = serde_json::from_value(json!({
-            "key": "alpha/monitoring",
-            "node": "alpha",
+            "key": "box1/monitoring",
+            "node": "box1",
             "project": "monitoring",
             "success": true,
             "exit_code": 0,
@@ -9300,7 +9300,7 @@ mod tests {
         }))
         .expect("a ComposeResult");
 
-        let v = build_compose_success("up", "monitoring", "alpha", &result, json!({}));
+        let v = build_compose_success("up", "monitoring", "box1", &result, json!({}));
         assert!(v.get("image_status").is_none());
 
         result.image_status = Some(ImageStatus {
@@ -9320,7 +9320,7 @@ mod tests {
             ],
             error: None,
         });
-        let v = build_compose_success("pull", "monitoring", "alpha", &result, json!({}));
+        let v = build_compose_success("pull", "monitoring", "box1", &result, json!({}));
         assert_eq!(
             v["image_status"],
             json!({"containers": [
@@ -10207,12 +10207,12 @@ mod tests {
         assert_eq!(
             SelfIdentity::from_getter(env(&[
                 ("HLCTRL_MCP_SELF_PROJECT", " mcp-hl-ctrl "),
-                ("HLCTRL_MCP_SELF_NODE", "alpha"),
+                ("HLCTRL_MCP_SELF_NODE", "box1"),
             ]))
             .unwrap(),
             Some(SelfIdentity {
                 project: "mcp-hl-ctrl".into(),
-                node: "alpha".into()
+                node: "box1".into()
             })
         );
         assert!(SelfIdentity::from_getter(env(&[("HLCTRL_MCP_SELF_PROJECT", "p")])).is_err());
@@ -10729,7 +10729,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         write_inventory(
             dir.path(),
-            &format!("nodes:\n{}", zfs_node_yaml("charlie", "charlie-host")),
+            &format!("nodes:\n{}", zfs_node_yaml("box4", "box4-host")),
         );
 
         let helper = listing_helper(&[], &["tank"], &["tank/docker"]);
@@ -10737,7 +10737,7 @@ mod tests {
 
         let Json(out) = server
             .homelab_dataset_list(Parameters(DatasetListParams {
-                node: Some("charlie".to_string()),
+                node: Some("box4".to_string()),
                 pool: None,
                 depth: None,
             }))
@@ -10748,7 +10748,7 @@ mod tests {
             "must succeed with no header/session input at all: {:?}",
             out.0
         );
-        assert_eq!(out.0["node"], "charlie");
+        assert_eq!(out.0["node"], "box4");
         assert_eq!(out.0["status"], "zfs");
     }
 
@@ -10865,7 +10865,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         write_inventory(
             dir.path(),
-            &format!("nodes:\n{}", zfs_node_yaml("charlie", "charlie-host")),
+            &format!("nodes:\n{}", zfs_node_yaml("box4", "box4-host")),
         );
 
         let helper = listing_helper(
@@ -10877,7 +10877,7 @@ mod tests {
 
         let Json(out) = server
             .homelab_dataset_list(Parameters(DatasetListParams {
-                node: Some("charlie".to_string()),
+                node: Some("box4".to_string()),
                 pool: None,
                 depth: None,
             }))
@@ -10946,7 +10946,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         write_inventory(
             dir.path(),
-            &format!("nodes:\n{}", zfs_node_yaml("charlie", "charlie-host")),
+            &format!("nodes:\n{}", zfs_node_yaml("box4", "box4-host")),
         );
         let mock = Arc::new(MockSshRunner::new(vec![]));
         let runner: Arc<dyn SshRunner> = mock.clone();
@@ -10974,7 +10974,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         write_inventory(
             dir.path(),
-            &format!("nodes:\n{}", zfs_node_yaml("charlie", "charlie-host")),
+            &format!("nodes:\n{}", zfs_node_yaml("box4", "box4-host")),
         );
 
         let helper = listing_helper(&[], &["tank", "other"], &["tank/docker"]);
@@ -10989,7 +10989,7 @@ mod tests {
             .await;
 
         assert!(out.0.get("error").is_none(), "must succeed: {:?}", out.0);
-        assert_eq!(out.0["node"], "charlie");
+        assert_eq!(out.0["node"], "box4");
         let pools = out.0["pools"].as_array().expect("pools array");
         assert_eq!(pools.len(), 1, "must be narrowed to just the matched pool");
         assert_eq!(pools[0]["name"], "tank");
@@ -11001,7 +11001,7 @@ mod tests {
     // homelab_dataset_destroy_preflight / homelab_dataset_destroy
     // -----------------------------------------------------------------------
 
-    /// A server over one ZFS node, `charlie`, whose commands `responses`
+    /// A server over one ZFS node, `box4`, whose commands `responses`
     /// answer: for refusals made before the node is ever contacted.
     fn destroy_server(
         responses: Vec<Result<SshOutput, hlctrl_core::SshError>>,
@@ -11012,7 +11012,7 @@ mod tests {
         (dir, mock, server)
     }
 
-    /// A server over one ZFS node, `charlie`, reached through `runner`.
+    /// A server over one ZFS node, `box4`, reached through `runner`.
     fn destroy_server_on(
         runner: Arc<dyn SshRunner>,
         policy_yaml: Option<&str>,
@@ -11020,7 +11020,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         write_inventory(
             dir.path(),
-            &format!("nodes:\n{}", zfs_node_yaml("charlie", "charlie-host")),
+            &format!("nodes:\n{}", zfs_node_yaml("box4", "box4-host")),
         );
         let server = test_server(dir.path(), runner);
         if let Some(t) = policy_yaml {
@@ -11034,7 +11034,7 @@ mod tests {
     fn destroy_params(dataset: &str) -> DatasetDestroyParams {
         DatasetDestroyParams {
             dataset: dataset.to_string(),
-            node: Some("charlie".to_string()),
+            node: Some("box4".to_string()),
             release_holds: vec![],
             reason: None,
         }
@@ -11047,7 +11047,7 @@ mod tests {
             let Json(out) = server
                 .homelab_dataset_destroy_preflight(Parameters(DatasetDestroyPreflightParams {
                     dataset: bad.to_string(),
-                    node: Some("charlie".to_string()),
+                    node: Some("box4".to_string()),
                 }))
                 .await;
             assert_eq!(
@@ -11101,7 +11101,7 @@ mod tests {
         assert!(mock.recorded_calls().is_empty());
     }
 
-    /// `pool/app` on `charlie`, mounted at `/pool/app`, as the node helper
+    /// `pool/app` on `box4`, mounted at `/pool/app`, as the node helper
     /// serves it: no snapshots, holds, NFS clients or holding processes, and
     /// a policy allowing the datasets `allow`. An unmount removes the mount;
     /// a destroy removes the dataset, after which `zfs.list` answers
@@ -11267,7 +11267,7 @@ mod tests {
             out.0,
             h.methods()
         );
-        assert_eq!(out.0["node"], "charlie");
+        assert_eq!(out.0["node"], "box4");
         assert_eq!(out.0["dataset"], "pool/app");
         assert_eq!(out.0["datasets"][0]["name"], "pool/app", "{:?}", out.0);
         assert_eq!(out.0["blockers"][0]["kind"], "guard_denied", "{:?}", out.0);
@@ -11324,7 +11324,7 @@ mod tests {
         p.node = None;
         let Json(out) = server.homelab_dataset_destroy(Parameters(p)).await;
         assert!(out.0.get("error").is_none(), "{:?}", out.0);
-        assert_eq!(out.0["node"], "charlie");
+        assert_eq!(out.0["node"], "box4");
         assert_eq!(out.0["dataset"], "pool/app");
         let steps: Vec<&str> = out.0["steps"]
             .as_array()
@@ -11444,7 +11444,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         write_inventory(
             dir.path(),
-            &format!("nodes:\n{}", zfs_node_yaml("charlie", "charlie-host")),
+            &format!("nodes:\n{}", zfs_node_yaml("box4", "box4-host")),
         );
         let runner: Arc<dyn SshRunner> = Arc::new(MockSshRunner::new(vec![]));
         let server = test_server(dir.path(), runner);
@@ -11456,7 +11456,7 @@ mod tests {
             }))
             .await;
 
-        assert_eq!(out.0["nodes"][0]["name"], "charlie");
+        assert_eq!(out.0["nodes"][0]["name"], "box4");
         assert!(out.0["nodes"][0].get("fs_rules").is_none(), "{}", out.0);
     }
 
@@ -11474,10 +11474,10 @@ mod tests {
     #[test]
     fn err_json_shows_the_cause_of_a_connection_failure() {
         let connection = || hlctrl_core::error::SshError::Connection {
-            node: "charlie".into(),
+            node: "box4".into(),
             message: "failed to connect to the remote host".into(),
             source: Some(Box::<dyn std::error::Error + Send + Sync>::from(
-                "Could not resolve hostname charlie",
+                "Could not resolve hostname box4",
             )),
         };
         // Via `?`/`.into()` the failure is `unreachable`; the compose path wraps
@@ -11504,13 +11504,13 @@ mod tests {
     fn err_json_keeps_unreachable_for_a_contextual_fs_error() {
         let fs_err = hlctrl_core::fs::error::FsError::zfs_op(
             "Failed to create dataset tank/app",
-            hlctrl_core::error::SshError::connection("charlie", "connection refused"),
+            hlctrl_core::error::SshError::connection("box4", "connection refused"),
         );
         let hl: HlError = fs_err.into();
         let body = err_json(&hl);
 
         assert_eq!(body["error"], "unreachable", "{body}");
-        assert_eq!(body["node"], "charlie", "{body}");
+        assert_eq!(body["node"], "box4", "{body}");
         let message = body["message"].as_str().expect("message must be a string");
         assert!(
             message.contains("Failed to create dataset tank/app"),
@@ -11527,7 +11527,7 @@ mod tests {
         let fs_err = hlctrl_core::fs::error::FsError::btrfs_op(
             "Failed to create subvolume /data/app",
             hlctrl_core::error::SshError::RemoteExit {
-                node: "charlie".into(),
+                node: "box4".into(),
                 code: 1,
                 stderr: "no space left on device".into(),
             },
@@ -11550,11 +11550,11 @@ mod tests {
     #[test]
     fn err_json_unreadable_carries_node_user_path_and_cause() {
         let hl = HlError::Unreadable {
-            node: "charlie".into(),
+            node: "box4".into(),
             user: "deployer".into(),
             path: "/srv/app/.env".into(),
             source: Box::new(hlctrl_core::error::SshError::RemoteExit {
-                node: "charlie".into(),
+                node: "box4".into(),
                 code: 1,
                 stderr: "open /srv/app/.env: permission denied".into(),
             }),
@@ -11562,7 +11562,7 @@ mod tests {
         let body = err_json(&hl);
 
         assert_eq!(body["error"], "unreadable", "{body}");
-        assert_eq!(body["node"], "charlie", "{body}");
+        assert_eq!(body["node"], "box4", "{body}");
         assert_eq!(body["user"], "deployer", "{body}");
         assert_eq!(body["path"], "/srv/app/.env", "{body}");
         let message = body["message"].as_str().expect("message must be a string");
@@ -11584,14 +11584,14 @@ mod tests {
                 FsFailure::new(
                     "destroy snapshot pool/a@deploy-x",
                     hlctrl_core::error::SshError::RemoteExit {
-                        node: "charlie".into(),
+                        node: "box4".into(),
                         code: 1,
                         stderr: "dataset is busy".into(),
                     },
                 ),
                 FsFailure::new(
                     "destroy snapshot pool/b@deploy-y",
-                    hlctrl_core::error::SshError::connection("charlie", "connection refused"),
+                    hlctrl_core::error::SshError::connection("box4", "connection refused"),
                 ),
             ],
         };
@@ -11673,7 +11673,7 @@ mod tests {
             write_inventory(
                 data.path(),
                 &format!(
-                    "nodes:\n  charlie:\n    ssh_host: charlie-host\n    ssh_user: admin\n    \
+                    "nodes:\n  box4:\n    ssh_host: box4-host\n    ssh_user: admin\n    \
                      docker_root: {}\n    enabled: true\n",
                     root.display()
                 ),
@@ -11738,7 +11738,7 @@ mod tests {
         FileReadParams {
             service: Some("myapp".to_string()),
             root: None,
-            node: Some("charlie".to_string()),
+            node: Some("box4".to_string()),
             path: Some(path.to_string()),
             target: None,
             depth: None,
@@ -11930,7 +11930,7 @@ mod tests {
                 changelog: true,
                 service: Some("myapp".to_string()),
                 root: None,
-                node: Some("charlie".to_string()),
+                node: Some("box4".to_string()),
                 path: "config.txt".to_string(),
                 kind: EntryKind::File,
                 content: Some("new content".to_string()),
@@ -11964,7 +11964,7 @@ mod tests {
                 changelog: true,
                 service: Some("myapp".to_string()),
                 root: None,
-                node: Some("charlie".to_string()),
+                node: Some("box4".to_string()),
                 path: "new.txt".to_string(),
                 kind: EntryKind::File,
                 content: Some("brand new".to_string()),
@@ -11994,7 +11994,7 @@ mod tests {
                 changelog: true,
                 service: Some("myapp".to_string()),
                 root: None,
-                node: Some("charlie".to_string()),
+                node: Some("box4".to_string()),
                 path: "new.txt".to_string(),
                 kind: EntryKind::File,
                 content: Some("brand new\n".to_string()),
@@ -12046,7 +12046,7 @@ mod tests {
                 changelog: true,
                 service: None,
                 root: Some("apps".into()),
-                node: Some("charlie".into()),
+                node: Some("box4".into()),
                 path: path.into(),
                 kind: EntryKind::File,
                 content: Some("out\n".into()),
@@ -12160,8 +12160,8 @@ mod tests {
                     .homelab_file_read(Parameters(read("myapp/compose.yaml")))
             };
             for target in [
-                json!({"type": "project", "node": "charlie", "project": "myapp"}),
-                json!({"type": "root", "node": "charlie", "root": "other"}),
+                json!({"type": "project", "node": "box4", "project": "myapp"}),
+                json!({"type": "root", "node": "box4", "root": "other"}),
             ] {
                 let Json(out) = principal::scope(grant(target.clone()), call()).await;
                 assert_eq!(
@@ -12172,7 +12172,7 @@ mod tests {
             }
             assert!(!n.ran("path.resolve"));
             let Json(out) = principal::scope(
-                grant(json!({"type": "root", "node": "charlie", "root": "apps"})),
+                grant(json!({"type": "root", "node": "box4", "root": "apps"})),
                 call(),
             )
             .await;
@@ -12240,7 +12240,7 @@ mod tests {
                 changelog: true,
                 service: Some("myapp".to_string()),
                 root: None,
-                node: Some("charlie".to_string()),
+                node: Some("box4".to_string()),
                 path: Some("compose.yaml".to_string()),
                 target: None,
                 edits: Some(vec![EditParam {
@@ -12583,7 +12583,7 @@ mod tests {
             .homelab_secret_set(Parameters(SecretSetParams {
                 changelog: true,
                 service: "myapp".to_string(),
-                node: Some("charlie".to_string()),
+                node: Some("box4".to_string()),
                 name: "db-password".to_string(),
                 key: None,
                 op_ref: "op://vault/item/field".to_string(),
@@ -12619,7 +12619,7 @@ mod tests {
             .homelab_secret_set(Parameters(SecretSetParams {
                 changelog: true,
                 service: "myapp".to_string(),
-                node: Some("charlie".to_string()),
+                node: Some("box4".to_string()),
                 name: "db-password".to_string(),
                 key: None,
                 op_ref: "not-a-ref".to_string(),
@@ -12824,7 +12824,7 @@ nodes:
                 changelog: true,
                 service: Some("myapp".into()),
                 root: None,
-                node: Some("charlie".into()),
+                node: Some("box4".into()),
                 path: path.into(),
                 kind: EntryKind::File,
                 read_sha256: sha.map(str::to_string),
@@ -12844,7 +12844,7 @@ nodes:
                 changelog: true,
                 service: Some("myapp".into()),
                 root: None,
-                node: Some("charlie".into()),
+                node: Some("box4".into()),
                 from: from.into(),
                 to: to.into(),
                 reason: None,
@@ -12864,14 +12864,14 @@ nodes:
             let mut n = n.resolving_to("v");
             n.server.self_identity = Some(SelfIdentity {
                 project: "myapp".into(),
-                node: "charlie".into(),
+                node: "box4".into(),
             });
             let write =
                 |service: Option<&str>, root: Option<&str>, path: &str, kind| FileWriteParams {
                     changelog: true,
                     service: service.map(str::to_string),
                     root: root.map(str::to_string),
-                    node: Some("charlie".into()),
+                    node: Some("box4".into()),
                     path: path.into(),
                     kind,
                     content: matches!(kind, EntryKind::File).then(|| "x\n".to_string()),
@@ -12911,7 +12911,7 @@ nodes:
                         changelog: true,
                         service: Some("myapp".into()),
                         root: None,
-                        node: Some("charlie".into()),
+                        node: Some("box4".into()),
                         path: Some("conf/a.yml".into()),
                         target: None,
                         edits: None,
@@ -12928,7 +12928,7 @@ nodes:
                         changelog: true,
                         service: None,
                         root: Some("apps".into()),
-                        node: Some("charlie".into()),
+                        node: Some("box4".into()),
                         path: "myapp/conf/a.yml".into(),
                         owner: None,
                         group: None,
@@ -12949,7 +12949,7 @@ nodes:
                     .homelab_secret_set(Parameters(SecretSetParams {
                         changelog: true,
                         service: "myapp".into(),
-                        node: Some("charlie".into()),
+                        node: Some("box4".into()),
                         name: "tok2".into(),
                         key: None,
                         op_ref: "op://vault/item/field".into(),
@@ -13007,7 +13007,7 @@ nodes:
                 .homelab_file_remove(Parameters(rm("conf/a.yml", None)))
                 .await;
             assert!(out.0.get("error").is_none(), "{:?}", out.0);
-            assert_eq!(out.0["node"], "charlie");
+            assert_eq!(out.0["node"], "box4");
             assert_eq!(out.0["before"]["kind"], "file");
             assert_eq!(out.0["before"]["size"], 5);
             assert_eq!(out.0["snapshot"], Value::Null);
@@ -13099,7 +13099,7 @@ nodes:
                 changelog: true,
                 service: Some("myapp".into()),
                 root: None,
-                node: Some("charlie".into()),
+                node: Some("box4".into()),
                 path: path.into(),
                 kind: EntryKind::Dir,
                 content: None,
@@ -13483,7 +13483,7 @@ nodes:
         fn create_params(dataset: &str, props: &[(&str, &str)]) -> DatasetCreateParams {
             DatasetCreateParams {
                 dataset: dataset.into(),
-                node: Some("charlie".into()),
+                node: Some("box4".into()),
                 mountpoint: None,
                 owner: None,
                 group: None,
@@ -13517,7 +13517,7 @@ nodes:
                 )))
                 .await;
             assert!(out.0.get("error").is_none(), "{:?}", out.0);
-            assert_eq!(out.0["node"], "charlie");
+            assert_eq!(out.0["node"], "box4");
             assert_eq!(out.0["dataset"], "pool/new");
             assert_eq!(out.0["mountpoint"], "/pool/new");
             assert_eq!(h.calls_of(Method::ZfsCreate).len(), 1);
@@ -13569,7 +13569,7 @@ nodes:
             assert!(out.0.get("error").is_none(), "{:?}", out.0);
             assert_eq!(out.0["before"]["value"], "on");
             assert_eq!(out.0["after"]["value"], "off");
-            assert_eq!(out.0["node"], "charlie");
+            assert_eq!(out.0["node"], "box4");
             // `inherit: true`: the property returns to its inherited value.
             let Json(out) = server
                 .homelab_dataset_set(Parameters(set_params("pool/app", "atime", None)))
@@ -13783,7 +13783,7 @@ nodes:
                 .await;
             assert!(out.0.get("error").is_none(), "{:?}", out.0);
             assert_eq!(out.0["sha256"], sanoid_sha('a'));
-            assert_eq!(out.0["node"], "charlie");
+            assert_eq!(out.0["node"], "box4");
             assert_eq!(out.0["effective"]["source"]["inherited"], true);
             assert_eq!(out.0["effective"]["autosnap"], true);
             // A dataset the node does not list never reaches the helper.
@@ -14086,7 +14086,7 @@ nodes:
                 .homelab_snapshot_list(snapshot_list_params("pool/app", false))
                 .await;
             assert!(out.0.get("error").is_none(), "{:?}", out.0);
-            assert_eq!(out.0["node"], "charlie");
+            assert_eq!(out.0["node"], "box4");
             let snaps = out.0["snapshots"].as_array().unwrap();
             assert_eq!(snaps.len(), 2, "{:?}", out.0);
             assert_eq!(snaps[0]["name"], "pool/app@baseline");
@@ -14182,7 +14182,7 @@ nodes:
                 .homelab_dataset_diff(diff_params("golden", "pool/app@now"))
                 .await;
             assert!(out.0.get("error").is_none(), "{:?}", out.0);
-            assert_eq!(out.0["node"], "charlie");
+            assert_eq!(out.0["node"], "box4");
             assert_eq!(out.0["from"], "pool/app@golden");
             assert_eq!(out.0["to"], "pool/app@now");
             assert_eq!(out.0["hidden"], 1);
@@ -14227,7 +14227,7 @@ nodes:
             assert!(out.0.get("error").is_none(), "{:?}", out.0);
             assert_eq!(out.0["rolled_back_to"], "pool/app@pre-b");
             assert_eq!(out.0["destroyed"], json!([]));
-            assert_eq!(out.0["node"], "charlie");
+            assert_eq!(out.0["node"], "box4");
         }
 
         #[tokio::test]
@@ -14557,7 +14557,7 @@ nodes:
             p.reason = Some("about to upgrade".into());
             let Json(out) = server.homelab_snapshot_create(Parameters(p)).await;
             assert!(out.0.get("error").is_none(), "{:?}", out.0);
-            assert_eq!(out.0["node"], "charlie");
+            assert_eq!(out.0["node"], "box4");
             assert_eq!(
                 out.0["snapshot"],
                 "pool/app@pre-before-upgrade-20260101T000000"
@@ -14722,15 +14722,15 @@ nodes:
                 })
             };
             let Json(out) = server
-                .homelab_docker_usage(usage("charlie", DockerView::Images))
+                .homelab_docker_usage(usage("box4", DockerView::Images))
                 .await;
-            assert_eq!(out.0["node"], "charlie");
+            assert_eq!(out.0["node"], "box4");
             assert_eq!(out.0["images"][0]["tag"], "1.27", "{:?}", out.0);
             let Json(out) = server
-                .homelab_docker_usage(usage("charlie", DockerView::Df))
+                .homelab_docker_usage(usage("box4", DockerView::Df))
                 .await;
             assert_eq!(out.0["images"]["reclaimable"], "500MB", "{:?}", out.0);
-            assert_eq!(out.0["node"], "charlie");
+            assert_eq!(out.0["node"], "box4");
             // Each view is its own op.
             assert_eq!(h.calls_of(Method::DockerImageLs).len(), 1);
             assert_eq!(h.calls_of(Method::DockerDf).len(), 1);
@@ -14755,7 +14755,7 @@ nodes:
             });
             let (_dir, server) = zfs_server(&h);
             let params = |hours: Option<u32>| DockerImagePruneParams {
-                node: "charlie".into(),
+                node: "box4".into(),
                 unused_older_than_hours: hours,
                 reason: None,
             };
@@ -14816,7 +14816,7 @@ nodes:
             });
             let (_dir, server) = zfs_server(&h);
             let params = |version: Option<&str>| HelperUpdateParams {
-                node: "charlie".into(),
+                node: "box4".into(),
                 version: version.map(str::to_string),
                 reason: None,
             };
@@ -14825,7 +14825,7 @@ nodes:
                 .await;
             assert_eq!(out.0["status"], "updated", "{:?}", out.0);
             assert_eq!(out.0["action"], "installed");
-            assert_eq!(out.0["node"], "charlie");
+            assert_eq!(out.0["node"], "box4");
             assert_eq!(out.0["from"], "0.1.0");
             assert_eq!(
                 h.calls_of(Method::HelperUpdate)[0].params,
@@ -14881,13 +14881,13 @@ nodes:
             });
             let (_dir, server) = zfs_server(&h);
             let params = HelperUpdateParams {
-                node: "charlie".into(),
+                node: "box4".into(),
                 version: Some("0.2.0".into()),
                 reason: Some("r".into()),
             };
             let Json(out) = server
                 .homelab_helper_update(Parameters(HelperUpdateParams {
-                    node: "charlie".into(),
+                    node: "box4".into(),
                     version: Some("0.2.0".into()),
                     reason: None,
                 }))
@@ -14936,7 +14936,7 @@ nodes:
             let (_dir, server) = zfs_server(&h);
             let Json(out) = server
                 .homelab_helper_update(Parameters(HelperUpdateParams {
-                    node: "charlie".into(),
+                    node: "box4".into(),
                     version: Some("0.2.0".into()),
                     reason: Some("roll out".into()),
                 }))
@@ -14955,14 +14955,14 @@ nodes:
             let dir = tempfile::tempdir().expect("tempdir");
             write_inventory(
                 dir.path(),
-                "nodes:\n  pfsense:\n    ssh_host: gate01\n    ssh_user: admin\n    \
+                "nodes:\n  firewall:\n    ssh_host: box3\n    ssh_user: admin\n    \
                  context: null\n    docker_root: null\n    helper: false\n    enabled: true\n",
             );
             let h = FakeHelper::new();
             let server = test_server(dir.path(), Arc::new(h.clone()));
             let Json(out) = server
                 .homelab_helper_update(Parameters(HelperUpdateParams {
-                    node: "pfsense".into(),
+                    node: "firewall".into(),
                     version: None,
                     reason: Some("r".into()),
                 }))
@@ -14971,7 +14971,7 @@ nodes:
             assert_eq!(out.0["data"]["reason"], "no_helper", "{:?}", out.0);
             let Json(out) = server
                 .homelab_helper_status(Parameters(HelperStatusParams {
-                    node: "pfsense".into(),
+                    node: "firewall".into(),
                 }))
                 .await;
             assert_eq!(out.0["error"], "not_found", "{:?}", out.0);
@@ -14998,7 +14998,7 @@ nodes:
             });
             let (_dir, server) = zfs_server(&h);
             let params = HelperUpdateParams {
-                node: "charlie".into(),
+                node: "box4".into(),
                 version: Some("0.2.0".into()),
                 reason: Some("roll out".into()),
             };
@@ -15019,7 +15019,7 @@ nodes:
             });
             let Json(out) = server
                 .homelab_helper_update(Parameters(HelperUpdateParams {
-                    node: "charlie".into(),
+                    node: "box4".into(),
                     version: Some("0.2.0".into()),
                     reason: Some("roll out".into()),
                 }))
@@ -15046,13 +15046,13 @@ nodes:
             let (_dir, server) = zfs_server(&h);
             let Json(out) = server
                 .homelab_helper_status(Parameters(HelperStatusParams {
-                    node: "charlie".into(),
+                    node: "box4".into(),
                 }))
                 .await;
             assert_eq!(out.0["helper_version"], "0.0.1", "{:?}", out.0);
             assert_eq!(out.0["plan"], "behind");
             assert_eq!(out.0["state"], "idle");
-            assert_eq!(out.0["node"], "charlie");
+            assert_eq!(out.0["node"], "box4");
             let Json(out) = server
                 .homelab_helper_status(Parameters(HelperStatusParams {
                     node: "nope".into(),
@@ -15068,7 +15068,7 @@ nodes:
             let (_dir, server) = zfs_server(&h);
             let Json(out) = server
                 .homelab_helper_status(Parameters(HelperStatusParams {
-                    node: "charlie".into(),
+                    node: "box4".into(),
                 }))
                 .await;
             assert_eq!(out.0["helper_version"], "0.0.1", "{:?}", out.0);
@@ -15099,14 +15099,14 @@ nodes:
             });
             let (_dir, server) = zfs_server(&h);
             let params = |projects: &[&str], datasets: &[&str]| LockStatusParams {
-                node: "charlie".into(),
+                node: "box4".into(),
                 projects: projects.iter().map(ToString::to_string).collect(),
                 datasets: datasets.iter().map(ToString::to_string).collect(),
             };
             let Json(out) = server
                 .homelab_lock_status(Parameters(params(&["myapp"], &[])))
                 .await;
-            assert_eq!(out.0["node"], "charlie");
+            assert_eq!(out.0["node"], "box4");
             assert_eq!(out.0["locks"][0]["key"]["name"], "myapp", "{:?}", out.0);
             assert_eq!(out.0["locks"][0]["holder"]["op"], "compose.up");
             assert!(out.0["locks"][0]["age"].is_string());
@@ -15204,7 +15204,7 @@ nodes:
         use super::*;
 
         /// `myapp` (with `secrets/myapp.env` and `secrets/api_key`) and
-        /// `seerr`, both running on `charlie`.
+        /// `seerr`, both running on `box4`.
         fn node() -> Option<FileNode> {
             let n = FileNode::writable(
                 |app| {
@@ -15307,7 +15307,7 @@ nodes:
                 .iter()
                 .map(|p| {
                     json!({"ops": ["secret.copy"],
-                           "target": {"type": "project", "node": "charlie", "project": p}})
+                           "target": {"type": "project", "node": "box4", "project": p}})
                 })
                 .collect();
             json!({ "allow": allow })
@@ -15446,7 +15446,7 @@ nodes:
                 let Some(mut n) = node() else { return };
                 n.server.self_identity = Some(SelfIdentity {
                     project: own.into(),
-                    node: "charlie".into(),
+                    node: "box4".into(),
                 });
                 let Json(copy) = n
                     .server
@@ -15493,10 +15493,10 @@ nodes:
         #[test]
         fn a_node_rule_cannot_carry_secret_copy() {
             let spec = json!({"allow": [{"ops": ["secret.copy"],
-                                         "target": {"type": "node", "node": "charlie"}}]});
+                                         "target": {"type": "node", "node": "box4"}}]});
             assert!(serde_json::from_value::<grants::GrantSpec>(spec).is_err());
             let spec = json!({"allow": [{"ops": ["secret.generate"],
-                                         "target": {"type": "node", "node": "charlie"}}]});
+                                         "target": {"type": "node", "node": "box4"}}]});
             assert!(serde_json::from_value::<grants::GrantSpec>(spec).is_ok());
         }
     }
@@ -15533,7 +15533,7 @@ nodes:
             SecretSetParams {
                 changelog: true,
                 service: "myapp".to_string(),
-                node: Some("charlie".to_string()),
+                node: Some("box4".to_string()),
                 name: name.to_string(),
                 key: key.map(str::to_string),
                 op_ref: "op://vault/item/field".to_string(),
@@ -15704,7 +15704,7 @@ nodes:
                 .server
                 .homelab_secret_list(Parameters(SecretListParams {
                     service: "myapp".to_string(),
-                    node: Some("charlie".to_string()),
+                    node: Some("box4".to_string()),
                 }))
                 .await;
             assert!(out.0.get("error").is_none(), "{:?}", out.0);
@@ -15785,7 +15785,7 @@ nodes:
                 changelog: true,
                 service: Some("myapp".into()),
                 root: None,
-                node: Some("charlie".into()),
+                node: Some("box4".into()),
                 path: Some("config/configuration.yml".into()),
                 target: None,
                 edits: Some(
@@ -16161,7 +16161,7 @@ nodes:
                     changelog: true,
                     service: Some("myapp".into()),
                     root: None,
-                    node: Some("charlie".into()),
+                    node: Some("box4".into()),
                     path: "config/configuration.yml".into(),
                     kind: EntryKind::File,
                     content: Some("theme: dark\n".into()),
@@ -16192,15 +16192,15 @@ nodes:
         use hlctrl_core::test_nodes::Nodes;
         use hlctrl_priv::proto::docker_ops::{ContainerRow, DockerPs, PsFilter};
 
-        /// `charlie` and `alpha` run docker (`alpha` with no `docker_root`,
-        /// which does not exclude it); `pfsense` is an enabled firewall marked
+        /// `box4` and `box1` run docker (`box1` with no `docker_root`,
+        /// which does not exclude it); `firewall` is an enabled firewall marked
         /// `helper: false`, the shape of the real entry.
         const INVENTORY: &str = "nodes:\n  \
-            charlie:\n    ssh_host: charlie-host\n    ssh_user: admin\n    \
+            box4:\n    ssh_host: box4-host\n    ssh_user: admin\n    \
             docker_root: /srv/docker\n    enabled: true\n  \
-            alpha:\n    ssh_host: alpha-host\n    ssh_user: admin\n    \
+            box1:\n    ssh_host: box1-host\n    ssh_user: admin\n    \
             enabled: true\n  \
-            pfsense:\n    ssh_host: gate01\n    ssh_user: admin\n    \
+            firewall:\n    ssh_host: box3\n    ssh_user: admin\n    \
             context: null\n    docker_root: null\n    helper: false\n    enabled: true\n";
 
         fn authelia_helper() -> FakeHelper {
@@ -16225,21 +16225,21 @@ nodes:
             h
         }
 
-        /// The firewall refuses the login, as gate01 does: contacting it at
+        /// The firewall refuses the login, as box3 does: contacting it at
         /// all would turn the answer into `unreachable`.
-        fn server(dir: &std::path::Path, alpha_up: bool) -> HomelabServer {
+        fn server(dir: &std::path::Path, box1_up: bool) -> HomelabServer {
             write_inventory(dir, INVENTORY);
-            let nodes = Nodes::new().up("charlie-host", authelia_helper()).down(
-                "gate01",
-                "hlctrl@gate01: Permission denied (publickey)",
+            let nodes = Nodes::new().up("box4-host", authelia_helper()).down(
+                "box3",
+                "hlctrl@box3: Permission denied (publickey)",
                 "no hlctrl account",
             );
-            let nodes = if alpha_up {
+            let nodes = if box1_up {
                 let empty = FakeHelper::new();
                 empty.on::<DockerPs, _>(|_| Ok(vec![]));
-                nodes.up("alpha-host", empty)
+                nodes.up("box1-host", empty)
             } else {
-                nodes.down("alpha-host", "connection refused", "host is down")
+                nodes.down("box1-host", "connection refused", "host is down")
             };
             test_server(dir, Arc::new(nodes))
         }
@@ -16255,7 +16255,7 @@ nodes:
                 .await;
             assert!(out.0.get("error").is_none(), "{}", out.0);
             assert_eq!(out.0["matches"].as_array().unwrap().len(), 1, "{}", out.0);
-            assert_eq!(out.0["matches"][0]["node"], "charlie");
+            assert_eq!(out.0["matches"][0]["node"], "box4");
         }
 
         /// A docker node that is down is listed in `skipped`; the other
@@ -16270,8 +16270,8 @@ nodes:
                 }))
                 .await;
             assert!(out.0.get("error").is_none(), "{}", out.0);
-            assert_eq!(out.0["matches"][0]["node"], "charlie", "{}", out.0);
-            assert_eq!(out.0["skipped"][0]["node"], "alpha", "{}", out.0);
+            assert_eq!(out.0["matches"][0]["node"], "box4", "{}", out.0);
+            assert_eq!(out.0["skipped"][0]["node"], "box1", "{}", out.0);
             assert!(out.0["skipped"][0]["error"].is_string(), "{}", out.0);
         }
 
@@ -16282,11 +16282,11 @@ nodes:
             let Json(out) = server(dir.path(), false)
                 .homelab_which(Parameters(WhichParams {
                     service: "authelia".into(),
-                    node: Some("alpha".into()),
+                    node: Some("box1".into()),
                 }))
                 .await;
             assert_eq!(out.0["error"], "unreachable", "{}", out.0);
-            assert_eq!(out.0["node"], "alpha-host", "{}", out.0);
+            assert_eq!(out.0["node"], "box1-host", "{}", out.0);
         }
 
         /// `homelab_status` lists the docker nodes: a down one as
@@ -16314,7 +16314,7 @@ nodes:
                 .collect();
             assert_eq!(
                 nodes,
-                [("charlie".to_string(), true), ("alpha".to_string(), false)]
+                [("box4".to_string(), true), ("box1".to_string(), false)]
             );
         }
     }
@@ -17041,7 +17041,7 @@ nodes:
             };
             let conf = n.app("conf").display().to_string();
             let spec = json!({"allow": [{"ops": ["file.read"],
-                "target": {"type": "path", "node": "charlie", "path": conf}}]});
+                "target": {"type": "path", "node": "box4", "path": conf}}]});
 
             let Json(out) = principal::scope(
                 grant(spec.clone()),
@@ -17081,13 +17081,13 @@ nodes:
             };
             let conf = n.app("conf").display().to_string();
             let spec = json!({"allow": [{"ops": ["file.rename"],
-                "target": {"type": "path", "node": "charlie", "path": conf}}]});
+                "target": {"type": "path", "node": "box4", "path": conf}}]});
             let mv = |from: &str, to: &str| {
                 Parameters(FileRenameParams {
                     changelog: true,
                     service: Some("myapp".into()),
                     root: None,
-                    node: Some("charlie".into()),
+                    node: Some("box4".into()),
                     from: from.into(),
                     to: to.into(),
                     reason: None,
@@ -17131,14 +17131,14 @@ nodes:
             let conf = n.app("conf").display().to_string();
             let spec = |ops: &[&str]| {
                 json!({"allow": [{"ops": ops,
-                    "target": {"type": "path", "node": "charlie", "path": conf}}]})
+                    "target": {"type": "path", "node": "box4", "path": conf}}]})
             };
             let mkdir = |path: &str, mode: Option<&str>| {
                 Parameters(FileWriteParams {
                     changelog: true,
                     service: Some("myapp".into()),
                     root: None,
-                    node: Some("charlie".into()),
+                    node: Some("box4".into()),
                     path: path.into(),
                     kind: EntryKind::Dir,
                     content: None,
@@ -17185,7 +17185,7 @@ nodes:
              depends_on:\n      - redis\n  redis:\n    image: redis\n  whoami:\n    \
              image: whoami\n";
 
-        /// Project `authelia` on node `alpha`, as it was found live: its
+        /// Project `authelia` on node `box1`, as it was found live: its
         /// containers `authelia` (service `authelia`), `authelia-session-redis`
         /// (service `redis`) and `authelia-whoami` (service `whoami`), with
         /// `compose_dir/authelia/compose.yaml`; and project `auth` (services
@@ -17212,7 +17212,7 @@ nodes:
             ]
         }
 
-        /// A server whose one node `alpha` lists [`authelia_rows`] through
+        /// A server whose one node `box1` lists [`authelia_rows`] through
         /// `h` (its `docker_root` is `docker_root`), answers `docker.logs`
         /// with the name of the container asked for, and whose
         /// `compose.run` exits 0.
@@ -17225,7 +17225,7 @@ nodes:
             write_inventory(
                 dir.path(),
                 &format!(
-                    "nodes:\n  alpha:\n    ssh_host: alpha-host\n    ssh_user: admin\n    \
+                    "nodes:\n  box1:\n    ssh_host: box1-host\n    ssh_user: admin\n    \
                      docker_root: {docker_root}\n    enabled: true\n"
                 ),
             );
@@ -17291,13 +17291,13 @@ nodes:
 
         fn container_rule(ops: &[&str], containers: &[&str]) -> Value {
             json!({"allow": containers.iter().map(|c| json!({"ops": ops,
-                "target": {"type": "container", "node": "alpha", "container": c}}))
+                "target": {"type": "container", "node": "box1", "container": c}}))
                 .collect::<Vec<_>>()})
         }
 
         fn project_rule(ops: &[&str], project: &str) -> Value {
             json!({"allow": [{"ops": ops,
-                "target": {"type": "project", "node": "alpha", "project": project}}]})
+                "target": {"type": "project", "node": "box1", "project": project}}]})
         }
 
         fn logs(service: &str) -> Parameters<LogsParams> {
@@ -17314,7 +17314,7 @@ nodes:
         }
 
         /// A fake Loki holding, a minute ago, one line of container
-        /// `authelia-whoami` and one of `docker.service` on `alpha`; and
+        /// `authelia-whoami` and one of `docker.service` on `box1`; and
         /// [`authelia`]'s server reading it.
         async fn authelia_with_loki() -> (
             tempfile::TempDir,
@@ -17332,7 +17332,7 @@ nodes:
             fake.push(
                 &[
                     ("job", "docker"),
-                    ("node", "alpha"),
+                    ("node", "box1"),
                     ("container", "authelia-whoami"),
                 ],
                 &[(ts, "loki line")],
@@ -17449,7 +17449,7 @@ nodes:
             let me = grant(json!({"allow": [{
                 "ops": ["compose.restart", "logs.read", "container.inspect", "service.which",
                         "service.status"],
-                "target": {"type": "root", "node": "alpha", "root": "docker"}}]}));
+                "target": {"type": "root", "node": "box1", "root": "docker"}}]}));
 
             let (Json(out), notes) = audit::collect(principal::scope(
                 me.clone(),
@@ -17466,7 +17466,7 @@ nodes:
             assert_eq!(
                 row.target,
                 Some(
-                    json!({"type": "project", "node": "alpha", "project": "authelia",
+                    json!({"type": "project", "node": "box1", "project": "authelia",
                             "root": "docker"})
                 )
             );
@@ -17558,7 +17558,7 @@ nodes:
             };
             let rule = |root: &str| {
                 grant(json!({"allow": [{"ops": ["file.read"],
-                    "target": {"type": "root", "node": "alpha", "root": root}}]}))
+                    "target": {"type": "root", "node": "box1", "root": root}}]}))
             };
             let me = rule("apps");
             let (Json(out), notes) = audit::collect(principal::scope(
@@ -17593,7 +17593,7 @@ nodes:
             });
             let me = grant(json!({"allow": [{
                 "ops": ["compose.restart", "service.which"],
-                "target": {"type": "root", "node": "alpha", "root": "docker"}}]}));
+                "target": {"type": "root", "node": "box1", "root": "docker"}}]}));
 
             let (Json(out), notes) = audit::collect(principal::scope(
                 me.clone(),
@@ -17607,10 +17607,10 @@ nodes:
             assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
             let row = audit::AuditRecord::for_call(&me, "homelab_compose", &notes);
             assert_eq!(row.decision, audit::AuditDecision::Deny);
-            assert_eq!(row.target, Some(json!({"type": "node", "node": "alpha"})));
+            assert_eq!(row.target, Some(json!({"type": "node", "node": "box1"})));
             let reason = row.reason.as_deref().unwrap_or_default();
             let code = hlctrl_core::error::envelope(&HlError::Helper {
-                node: "alpha".into(),
+                node: "box1".into(),
                 error: Box::new(hlctrl_priv::proto::HelperError::new(
                     hlctrl_priv::proto::ErrorKind::Internal,
                     "discover broke",
@@ -17797,7 +17797,7 @@ nodes:
                 let Json(out) = server.homelab_logs(logs_args(args)).await;
                 assert_eq!(out.0["source"], "loki", "{extra}: {}", out.0);
                 assert_eq!(out.0["service"], "whoami", "{}", out.0);
-                assert_eq!(out.0["node"], "alpha");
+                assert_eq!(out.0["node"], "box1");
                 assert_eq!(out.0["lines"], json!(["loki line"]), "{extra}: {}", out.0);
                 assert_eq!(out.0["timestamps"].as_array().map(Vec::len), Some(1));
             }
@@ -17805,12 +17805,12 @@ nodes:
             assert_eq!(queries.len(), 3);
             assert_eq!(
                 queries[0],
-                r#"{job="docker",node="alpha",container="authelia-whoami"} |= "loki""#
+                r#"{job="docker",node="box1",container="authelia-whoami"} |= "loki""#
             );
             for q in &queries[1..] {
                 assert_eq!(
                     q,
-                    r#"{job="docker",node="alpha",container="authelia-whoami"}"#
+                    r#"{job="docker",node="box1",container="authelia-whoami"}"#
                 );
             }
             // Only the first call read docker.logs.
@@ -17823,29 +17823,29 @@ nodes:
         async fn an_operator_reads_host_logs_by_node_and_unit() {
             let (_d, server, h, fake) = authelia_with_loki().await;
             let Json(out) = server
-                .homelab_logs(logs_args(json!({"node": "alpha", "unit": "docker"})))
+                .homelab_logs(logs_args(json!({"node": "box1", "unit": "docker"})))
                 .await;
             assert!(out.0.get("error").is_none(), "{}", out.0);
             assert_eq!(out.0["source"], "loki");
-            assert_eq!(out.0["node"], "alpha");
+            assert_eq!(out.0["node"], "box1");
             assert_eq!(out.0["unit"], "docker.service");
             assert!(out.0.get("service").is_none(), "{}", out.0);
             let Json(out) = server
-                .homelab_logs(logs_args(json!({"node": "alpha"})))
+                .homelab_logs(logs_args(json!({"node": "box1"})))
                 .await;
             assert!(out.0.get("error").is_none(), "{}", out.0);
             assert!(out.0.get("unit").is_none(), "{}", out.0);
             assert_eq!(
                 loki_queries(&fake),
                 [
-                    r#"{job="journald",node="alpha",unit="docker.service"}"#,
-                    r#"{job="journald",node="alpha"}"#,
+                    r#"{job="journald",node="box1",unit="docker.service"}"#,
+                    r#"{job="journald",node="box1"}"#,
                 ]
             );
             assert!(h.methods().is_empty(), "{:?}", h.methods());
             // A node the inventory lacks is the operator's `unknown_node`.
             let Json(out) = server
-                .homelab_logs(logs_args(json!({"node": "delta", "unit": "sshd"})))
+                .homelab_logs(logs_args(json!({"node": "box2", "unit": "sshd"})))
                 .await;
             assert_eq!(out.0["error"], "unknown_node", "{}", out.0);
             assert_eq!(fake.requests().len(), 2);
@@ -17869,7 +17869,7 @@ nodes:
             assert_eq!(out.0["source"], "loki", "{}", out.0);
             assert_eq!(
                 loki_queries(&fake),
-                [r#"{job="docker",node="alpha",container="authelia-whoami"} |= "x""#]
+                [r#"{job="docker",node="box1",container="authelia-whoami"} |= "x""#]
             );
             let Json(other) = principal::scope(
                 me.clone(),
@@ -17882,7 +17882,7 @@ nodes:
             assert_eq!(other.0["op"], "logs.read");
             let Json(host) = principal::scope(
                 me,
-                server.homelab_logs(logs_args(json!({"node": "alpha", "unit": "sshd"}))),
+                server.homelab_logs(logs_args(json!({"node": "box1", "unit": "sshd"}))),
             )
             .await;
             assert_eq!(host.0["error"], "forbidden_by_grant", "{}", host.0);
@@ -17898,18 +17898,18 @@ nodes:
         async fn a_node_rule_with_host_read_reads_host_logs_on_its_node_only() {
             let (_d, server, h, fake) = authelia_with_loki().await;
             let me = grant(json!({"allow": [{"ops": ["logs.host_read"],
-                "target": {"type": "node", "node": "alpha"}}]}));
+                "target": {"type": "node", "node": "box1"}}]}));
             let Json(out) = principal::scope(
                 me.clone(),
-                server.homelab_logs(logs_args(json!({"node": "alpha", "unit": "sshd"}))),
+                server.homelab_logs(logs_args(json!({"node": "box1", "unit": "sshd"}))),
             )
             .await;
             assert!(out.0.get("error").is_none(), "{}", out.0);
             assert_eq!(out.0["unit"], "sshd.service");
             let mut refusals = Vec::new();
             for args in [
-                json!({"node": "delta", "unit": "sshd"}),
-                json!({"node": "delta", "unit": "no-such-unit"}),
+                json!({"node": "box2", "unit": "sshd"}),
+                json!({"node": "box2", "unit": "no-such-unit"}),
                 json!({"node": "nonexistent"}),
             ] {
                 let Json(out) =
@@ -17940,11 +17940,11 @@ nodes:
                 json!({"service": "whoami", "grep": "x"}),
                 json!({"service": "whoami", "since": "2d"}),
                 json!({"service": "whoami", "source": "loki"}),
-                json!({"node": "alpha", "unit": "sshd"}),
+                json!({"node": "box1", "unit": "sshd"}),
                 json!({"service": "whoami", "until": "10m"}),
                 json!({"service": "whoami", "level": "error"}),
                 json!({"service": "whoami", "stream": "stderr"}),
-                json!({"node": "alpha"}),
+                json!({"node": "box1"}),
             ] {
                 let Json(out) = server.homelab_logs(logs_args(args.clone())).await;
                 assert_eq!(out.0["error"], "loki_unavailable", "{args}: {}", out.0);
@@ -18051,7 +18051,7 @@ nodes:
             let Json(out) = server.homelab_logs(grep()).await;
             assert_eq!(out.0["error"], "unreachable", "{}", out.0);
             let Json(out) = server
-                .homelab_logs(logs_args(json!({"node": "alpha"})))
+                .homelab_logs(logs_args(json!({"node": "box1"})))
                 .await;
             assert_eq!(out.0["error"], "unreachable", "{}", out.0);
             assert!(logs_asked(&h).is_empty(), "{:?}", h.methods());
@@ -18063,15 +18063,15 @@ nodes:
         async fn invalid_log_requests_ask_nothing() {
             let (_d, server, h, fake) = authelia_with_loki().await;
             for args in [
-                json!({"service": "whoami", "node": "alpha", "unit": "sshd"}),
+                json!({"service": "whoami", "node": "box1", "unit": "sshd"}),
                 json!({"unit": "sshd"}),
                 json!({}),
                 json!({"service": "whoami", "source": "docker", "grep": "x"}),
                 json!({"service": "whoami", "source": "docker", "since": "7d"}),
-                json!({"node": "alpha", "level": "error"}),
-                json!({"node": "alpha", "stream": "stderr"}),
-                json!({"node": "alpha", "source": "docker"}),
-                json!({"node": "alpha", "unit": "ssh*"}),
+                json!({"node": "box1", "level": "error"}),
+                json!({"node": "box1", "stream": "stderr"}),
+                json!({"node": "box1", "source": "docker"}),
+                json!({"node": "box1", "unit": "ssh*"}),
                 json!({"service": "whoami", "since": "yesterday"}),
             ] {
                 let Json(out) = server.homelab_logs(logs_args(args.clone())).await;
@@ -18154,7 +18154,7 @@ nodes:
             let Json(out) = server.homelab_inspect(inspect("authelia")).await;
             assert!(out.0.get("error").is_none(), "{}", out.0);
             assert_eq!(out.0["service"], "authelia");
-            assert_eq!(out.0["node"], "alpha");
+            assert_eq!(out.0["node"], "box1");
             assert_eq!(out.0["name"], "authelia");
             assert_eq!(out.0["state"]["restart_count"], 2);
             assert_eq!(
@@ -18278,7 +18278,7 @@ nodes:
             .await;
             let out = out.0;
             assert!(out.get("error").is_none(), "{out}");
-            assert_eq!(out["node"], "alpha");
+            assert_eq!(out["node"], "box1");
             assert_eq!(out["container"], "authelia");
             assert_eq!(out["service"], "authelia");
             assert_eq!(out["exit_code"], 3);
@@ -18518,7 +18518,7 @@ nodes:
             let (_d, mut server, h) = exec_server(b"", b"", exited(0));
             server.self_identity = Some(SelfIdentity {
                 project: "authelia".into(),
-                node: "alpha".into(),
+                node: "box1".into(),
             });
             let Json(out) = server.homelab_docker_exec(exec("authelia", &["id"])).await;
             assert_eq!(out.0["error"], "self_target", "{}", out.0);
@@ -18560,7 +18560,7 @@ nodes:
             assert!(recorded.ends_with('…'), "{recorded}");
             assert!(recorded.len() <= EXEC_ARGV_RECORD_MAX + '…'.len_utf8());
             assert_eq!(t["container"], "authelia", "{t}");
-            assert_eq!(t["node"], "alpha", "{t}");
+            assert_eq!(t["node"], "box1", "{t}");
             assert_eq!(t["exit_code"], 0, "{t}");
         }
 
@@ -18583,7 +18583,7 @@ nodes:
             assert!(out.0.get("exit_code").is_none(), "{}", out.0);
             assert_eq!(execs(&h).len(), 1);
             let e = hlctrl_core::priv_client::map_helper_error(
-                "alpha",
+                "box1",
                 hlctrl_priv::proto::HelperError::new(
                     hlctrl_priv::proto::ErrorKind::Internal,
                     "the client died",
@@ -18602,14 +18602,14 @@ nodes:
                 assert!(!exec_may_have_run(&refused), "{refused:?}");
             }
             let unreachable = |outcome_unknown| HlError::Unreachable {
-                node: "alpha".into(),
+                node: "box1".into(),
                 message: "x".into(),
                 outcome_unknown,
             };
             assert!(!exec_may_have_run(&unreachable(false)));
             assert!(exec_may_have_run(&unreachable(true)));
             assert!(!exec_may_have_run(&HlError::HelperSchemaMismatch {
-                node: "alpha".into(),
+                node: "box1".into(),
                 op: hlctrl_priv::proto::Method::DockerExec,
                 helper_version: "1".into(),
                 client_version: "2".into(),
@@ -18784,7 +18784,7 @@ nodes:
             assert_eq!(
                 row.target,
                 Some(
-                    json!({"type": "project", "node": "alpha", "project": "authelia",
+                    json!({"type": "project", "node": "box1", "project": "authelia",
                             "services": ["authelia"], "dependencies": [],
                             "containers": ["authelia"]})
                 )
@@ -19163,7 +19163,7 @@ nodes:
             .await;
             let out = out.0;
             assert!(out.get("error").is_none(), "{out}");
-            assert_eq!(out["node"], "alpha");
+            assert_eq!(out["node"], "box1");
             assert_eq!(out["project"], "authelia");
             assert_eq!(out["service"], "migrate");
             assert!(out.get("container").is_none(), "{out}");
@@ -19300,7 +19300,7 @@ nodes:
             assert_eq!(out.0["error"], "helper", "{}", out.0);
             assert_eq!(out.0["kind"], "bind_denied", "{}", out.0);
             let e = hlctrl_core::priv_client::map_helper_error(
-                "alpha",
+                "box1",
                 hlctrl_priv::proto::HelperError::new(
                     hlctrl_priv::proto::ErrorKind::BindDenied,
                     "x",
@@ -19317,7 +19317,7 @@ nodes:
             on_oneshot(&h, b"", b"", oneshot_result(0, false, false));
             server.self_identity = Some(SelfIdentity {
                 project: "authelia".into(),
-                node: "alpha".into(),
+                node: "box1".into(),
             });
             let Json(out) = server
                 .homelab_compose_run(oneshot("authelia-whoami", "whoami", &["id"]))
@@ -19353,7 +19353,7 @@ nodes:
             assert_eq!(out["op"], "compose.oneshot");
 
             let root = grant(json!({"allow": [{"ops": ["compose.oneshot"],
-                "target": {"type": "root", "node": "alpha", "root": "docker"}}]}));
+                "target": {"type": "root", "node": "box1", "root": "docker"}}]}));
             let out = call("authelia", root.clone()).await;
             assert_eq!(out["project"], "authelia", "{out}");
             let out = call("later", root.clone()).await;
@@ -19363,7 +19363,7 @@ nodes:
 
             for other in [
                 grant(json!({"allow": [{"ops": ["docker.exec"],
-                    "target": {"type": "container", "node": "alpha", "container": "authelia"}}]})),
+                    "target": {"type": "container", "node": "box1", "container": "authelia"}}]})),
                 grant(project_rule(&["docker.exec", "compose.up"], "authelia")),
             ] {
                 let out = call("authelia", other).await;
@@ -20536,7 +20536,7 @@ nodes:
                     .extend(extra.as_object().unwrap().clone());
                 v
             };
-            let ds = json!({"dataset": "scratch/test/x", "node": "nodeA", "reason": "r"});
+            let ds = json!({"dataset": "pool3/test/x", "node": "nodeA", "reason": "r"});
             let ds_with = |extra: Value| {
                 let mut v = ds.clone();
                 v.as_object_mut()
@@ -20569,7 +20569,7 @@ nodes:
                                                 "node": "nodeA", "reason": "r"}),
                 "homelab_dataset_list" => json!({"node": "nodeA"}),
                 "homelab_dataset_destroy_preflight" => {
-                    json!({"dataset": "scratch/test/x", "node": "nodeA"})
+                    json!({"dataset": "pool3/test/x", "node": "nodeA"})
                 }
                 "homelab_snapshot_list" => ds_with(json!({"recursive": true})),
                 "homelab_dataset_diff" => ds_with(json!({"from": "a", "to": "b"})),
@@ -20583,7 +20583,7 @@ nodes:
                 }
                 "homelab_sanoid_remove" => ds_with(json!({"expected_sha256": "0".repeat(64)})),
                 "homelab_dataset_rollback" | "homelab_snapshot_destroy" => {
-                    json!({"snapshot": "scratch/test/x@s", "node": "nodeA", "reason": "r"})
+                    json!({"snapshot": "pool3/test/x@s", "node": "nodeA", "reason": "r"})
                 }
                 "homelab_lock_status" => json!({"node": "nodeA"}),
                 "homelab_docker_usage" => json!({"node": "nodeA", "view": "df"}),
@@ -20672,7 +20672,7 @@ nodes:
                     json!({"type": "container", "node": "nodeZ", "container": "jellyfin"})
                 }
                 K::Path | K::Mountpoint => json!({"type": "path", "node": "nodeZ", "path": "/srv"}),
-                K::Dataset => json!({"type": "dataset", "node": "nodeZ", "prefix": "scratch/test"}),
+                K::Dataset => json!({"type": "dataset", "node": "nodeZ", "prefix": "pool3/test"}),
                 K::Node => json!({"type": "node", "node": "nodeZ"}),
                 K::Global => return None,
             })
@@ -20755,7 +20755,7 @@ nodes:
             let (_d, server, h) = devbox_node();
             let create = |mountpoint: Option<&str>, props: &[(&str, &str)]| {
                 Parameters(DatasetCreateParams {
-                    dataset: "scratch/test/devbox-a/new".into(),
+                    dataset: "pool3/test/devbox-a/new".into(),
                     node: None,
                     mountpoint: mountpoint.map(str::to_string),
                     owner: None,
@@ -20770,9 +20770,9 @@ nodes:
             };
             let with_path = json!({"allow": [
                 {"ops": ["dataset.create"],
-                 "target": {"type": "dataset", "node": "charlie", "prefix": "scratch/test/devbox-a"}},
+                 "target": {"type": "dataset", "node": "box4", "prefix": "pool3/test/devbox-a"}},
                 {"ops": ["dataset.create"],
-                 "target": {"type": "path", "node": "charlie", "path": "/srv/devbox"}}]});
+                 "target": {"type": "path", "node": "box4", "path": "/srv/devbox"}}]});
             let refused = [
                 // No path rule at all.
                 (
@@ -20838,7 +20838,7 @@ nodes:
             let (_d, server, h) = devbox_node();
             let set = |prop: &str, value: &str| {
                 Parameters(DatasetSetParams {
-                    dataset: "scratch/test/devbox-a".into(),
+                    dataset: "pool3/test/devbox-a".into(),
                     node: None,
                     prop: prop.into(),
                     value: Some(value.into()),
@@ -20916,7 +20916,7 @@ nodes:
             let g = || grant(devbox_a(&["sanoid.set"]));
             let Json(out) = principal::scope(
                 g(),
-                server.homelab_sanoid_set(call("scratch/test/devbox-a", &|_| {})),
+                server.homelab_sanoid_set(call("pool3/test/devbox-a", &|_| {})),
             )
             .await;
             assert!(out.0.get("error").is_none(), "{}", out.0);
@@ -20927,14 +20927,14 @@ nodes:
             ] {
                 let Json(out) = principal::scope(
                     g(),
-                    server.homelab_sanoid_set(call("scratch/test/devbox-a", f)),
+                    server.homelab_sanoid_set(call("pool3/test/devbox-a", f)),
                 )
                 .await;
                 assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
             }
             let Json(out) = principal::scope(
                 g(),
-                server.homelab_sanoid_set(call("scratch/test/devbox-a2", &|_| {})),
+                server.homelab_sanoid_set(call("pool3/test/devbox-a2", &|_| {})),
             )
             .await;
             assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
@@ -20974,14 +20974,14 @@ nodes:
                     )
                     .unwrap(),
                     sections: vec![
-                        section("scratch/test/devbox-a", "recursive", "zfs"),
-                        section("scratch/test/devbox-a/data", "hourly", "5"),
+                        section("pool3/test/devbox-a", "recursive", "zfs"),
+                        section("pool3/test/devbox-a/data", "hourly", "5"),
                         section(
-                            "scratch/test/devbox-a/data/cache",
+                            "pool3/test/devbox-a/data/cache",
                             "process_children_only",
                             "yes",
                         ),
-                        section("scratch/test/devbox-a/gone", "hourly", "5"),
+                        section("pool3/test/devbox-a/gone", "hourly", "5"),
                     ],
                     templates: vec![],
                     effective: None,
@@ -21002,7 +21002,7 @@ nodes:
                 Parameters(p)
             };
             // Refused, and nothing reached the helper's mutation ops.
-            for dataset in ["scratch/test/devbox-a", "scratch/test/devbox-a/data/cache"] {
+            for dataset in ["pool3/test/devbox-a", "pool3/test/devbox-a/data/cache"] {
                 let Json(out) =
                     principal::scope(g(), server.homelab_sanoid_set(set(dataset))).await;
                 assert_eq!(out.0["error"], "forbidden_by_grant", "{dataset}: {}", out.0);
@@ -21016,11 +21016,11 @@ nodes:
             // section whose dataset is gone can be removed.
             let Json(out) = principal::scope(
                 g(),
-                server.homelab_sanoid_set(set("scratch/test/devbox-a/data")),
+                server.homelab_sanoid_set(set("pool3/test/devbox-a/data")),
             )
             .await;
             assert!(out.0.get("error").is_none(), "{}", out.0);
-            for dataset in ["scratch/test/devbox-a/data", "scratch/test/devbox-a/gone"] {
+            for dataset in ["pool3/test/devbox-a/data", "pool3/test/devbox-a/gone"] {
                 let Json(out) =
                     principal::scope(g(), server.homelab_sanoid_remove(remove(dataset))).await;
                 assert!(out.0.get("error").is_none(), "{dataset}: {}", out.0);
@@ -21037,7 +21037,7 @@ nodes:
             let (_d, server, h) = devbox_node();
             let call = |value: Option<&str>| {
                 Parameters(DatasetSetParams {
-                    dataset: "scratch/test/devbox-a".into(),
+                    dataset: "pool3/test/devbox-a".into(),
                     node: None,
                     prop: "atime".into(),
                     value: value.map(str::to_string),
@@ -21067,7 +21067,7 @@ nodes:
             let (_d, server, _h) = devbox_node();
             let Json(out) = server
                 .homelab_dataset_list(Parameters(DatasetListParams {
-                    node: Some("charlie".into()),
+                    node: Some("box4".into()),
                     pool: None,
                     depth: Some(5),
                 }))
@@ -21091,7 +21091,7 @@ nodes:
             let Json(out) = principal::scope(
                 grant(devbox_a(&["dataset.list"])),
                 server.homelab_dataset_list(Parameters(DatasetListParams {
-                    node: Some("charlie".into()),
+                    node: Some("box4".into()),
                     pool: None,
                     depth: Some(5),
                 })),
@@ -21839,15 +21839,15 @@ nodes:
 
         /// The datasets `devbox_node`'s helper lists.
         const DEVBOX_DATASETS: &[&str] = &[
-            "scratch",
-            "scratch/test",
-            "scratch/test/devbox-a",
-            "scratch/test/devbox-a/data",
-            "scratch/test/devbox-a/data/cache",
-            "scratch/test/devbox-a2",
+            "pool3",
+            "pool3/test",
+            "pool3/test/devbox-a",
+            "pool3/test/devbox-a/data",
+            "pool3/test/devbox-a/data/cache",
+            "pool3/test/devbox-a2",
         ];
 
-        /// A ZFS node `charlie` with pool `scratch`, listing `DEVBOX_DATASETS`
+        /// A ZFS node `box4` with pool `pool3`, listing `DEVBOX_DATASETS`
         /// (the rows at or beneath the listed root, to the requested
         /// depth), whose `zfs.set`,
         /// `zfs.create` and `zfs.destroy_snapshot` succeed.
@@ -21858,11 +21858,11 @@ nodes:
                 ZfsPools, ZfsSet,
             };
             let h = FakeHelper::new();
-            h.with_policy(node_policy("/scratch/docker", &["scratch/*"], &[]));
+            h.with_policy(node_policy("/pool3/docker", &["pool3/*"], &[]));
             h.on::<ZfsPools, _>(|_| {
                 Ok(PoolsResult {
                     pools: vec![Pool {
-                        name: "scratch".into(),
+                        name: "pool3".into(),
                         size: 100,
                         alloc: 50,
                         free: 50,
@@ -21924,10 +21924,10 @@ nodes:
             (dir, server, h)
         }
 
-        /// `ops` on the datasets at and beneath `scratch/test/devbox-a` of charlie.
+        /// `ops` on the datasets at and beneath `pool3/test/devbox-a` of box4.
         fn devbox_a(ops: &[&str]) -> Value {
             json!({"allow": [{"ops": ops,
-                "target": {"type": "dataset", "node": "charlie", "prefix": "scratch/test/devbox-a"}}]})
+                "target": {"type": "dataset", "node": "box4", "prefix": "pool3/test/devbox-a"}}]})
         }
 
         fn set_atime(dataset: &str) -> Parameters<DatasetSetParams> {
@@ -21954,7 +21954,7 @@ nodes:
         #[tokio::test]
         async fn a_dataset_rule_covers_its_dataset_and_descendants_only() {
             let (_d, server, h) = devbox_node();
-            for ok in ["scratch/test/devbox-a", "scratch/test/devbox-a/data"] {
+            for ok in ["pool3/test/devbox-a", "pool3/test/devbox-a/data"] {
                 let Json(out) = principal::scope(
                     grant(devbox_a(&["dataset.set"])),
                     server.homelab_dataset_set(set_atime(ok)),
@@ -21963,7 +21963,7 @@ nodes:
                 assert!(out.0.get("error").is_none(), "{ok}: {}", out.0);
             }
             assert_eq!(h.calls_of(Method::ZfsSet).len(), 2);
-            for outside in ["scratch/test/devbox-a2", "scratch/test", "scratch"] {
+            for outside in ["pool3/test/devbox-a2", "pool3/test", "pool3"] {
                 let Json(out) = principal::scope(
                     grant(devbox_a(&["dataset.set"])),
                     server.homelab_dataset_set(set_atime(outside)),
@@ -21976,28 +21976,28 @@ nodes:
             let listed = h.calls_of(Method::ZfsList).len();
             let Json(refused) = principal::scope(
                 grant(devbox_a(&["dataset.set"])),
-                server.homelab_dataset_set(set_atime("scratch/test/devbox-a2")),
+                server.homelab_dataset_set(set_atime("pool3/test/devbox-a2")),
             )
             .await;
             assert_eq!(h.calls_of(Method::ZfsList).len(), listed, "asked the node");
             let Json(out) = principal::scope(
                 grant(devbox_a(&["dataset.set"])),
-                server.homelab_dataset_set(set_atime("scratch/test/devbox-a/nope")),
+                server.homelab_dataset_set(set_atime("pool3/test/devbox-a/nope")),
             )
             .await;
             assert_eq!(out.0, refused.0);
             let Json(out) = server
-                .homelab_dataset_set(set_atime("scratch/test/devbox-a/nope"))
+                .homelab_dataset_set(set_atime("pool3/test/devbox-a/nope"))
                 .await;
             assert_eq!(out.0["error"], "not_found", "{}", out.0);
             assert_eq!(h.calls_of(Method::ZfsSet).len(), 2, "{:?}", h.methods());
 
             // A node rule covers every dataset on the node.
             let node_wide = json!({"allow": [{"ops": ["dataset.set"],
-                "target": {"type": "node", "node": "charlie"}}]});
+                "target": {"type": "node", "node": "box4"}}]});
             let Json(out) = principal::scope(
                 grant(node_wide),
-                server.homelab_dataset_set(set_atime("scratch/test/devbox-a2")),
+                server.homelab_dataset_set(set_atime("pool3/test/devbox-a2")),
             )
             .await;
             assert!(out.0.get("error").is_none(), "{}", out.0);
@@ -22017,9 +22017,9 @@ nodes:
                 })
             };
             for (dataset, error) in [
-                ("scratch/test/devbox-a2", "forbidden_by_grant"),
-                ("scratch/test", "forbidden_by_grant"),
-                ("scratch/test/devbox-a/gone", "forbidden_by_grant"),
+                ("pool3/test/devbox-a2", "forbidden_by_grant"),
+                ("pool3/test", "forbidden_by_grant"),
+                ("pool3/test/devbox-a/gone", "forbidden_by_grant"),
             ] {
                 let Json(out) = principal::scope(
                     grant(devbox_a(&["dataset.destroy", "dataset.destroy_preflight"])),
@@ -22036,7 +22036,7 @@ nodes:
                 grant(devbox_a(&["dataset.destroy_preflight"])),
                 server.homelab_dataset_destroy_preflight(Parameters(
                     DatasetDestroyPreflightParams {
-                        dataset: "scratch/test/devbox-a2".into(),
+                        dataset: "pool3/test/devbox-a2".into(),
                         node: None,
                     },
                 )),
@@ -22064,7 +22064,7 @@ nodes:
             };
             let Json(out) = principal::scope(
                 grant(devbox_a(&["dataset.create"])),
-                server.homelab_dataset_create(create("scratch/test/devbox-a/new")),
+                server.homelab_dataset_create(create("pool3/test/devbox-a/new")),
             )
             .await;
             assert!(out.0.get("error").is_none(), "{}", out.0);
@@ -22072,7 +22072,7 @@ nodes:
 
             let Json(out) = principal::scope(
                 grant(devbox_a(&["dataset.create"])),
-                server.homelab_dataset_create(create("scratch/test/devbox-b")),
+                server.homelab_dataset_create(create("pool3/test/devbox-b")),
             )
             .await;
             assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
@@ -22081,15 +22081,15 @@ nodes:
             // as anything outside its rules); a pool root cannot be created.
             let Json(out) = principal::scope(
                 grant(devbox_a(&["dataset.create"])),
-                server.homelab_dataset_create(create("scratch/test/devbox-a/missing/x")),
+                server.homelab_dataset_create(create("pool3/test/devbox-a/missing/x")),
             )
             .await;
             assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
             let Json(out) = server
-                .homelab_dataset_create(create("scratch/test/devbox-a/missing/x"))
+                .homelab_dataset_create(create("pool3/test/devbox-a/missing/x"))
                 .await;
             assert_eq!(out.0["error"], "not_found", "{}", out.0);
-            let Json(out) = server.homelab_dataset_create(create("scratch")).await;
+            let Json(out) = server.homelab_dataset_create(create("pool3")).await;
             assert_eq!(out.0["error"], "invalid_input", "{}", out.0);
             assert_eq!(h.calls_of(Method::ZfsCreate).len(), 1);
         }
@@ -22108,13 +22108,13 @@ nodes:
             };
             let Json(out) = principal::scope(
                 grant(devbox_a(&["snapshot.destroy"])),
-                server.homelab_snapshot_destroy(destroy("scratch/test/devbox-a/data@pre-x")),
+                server.homelab_snapshot_destroy(destroy("pool3/test/devbox-a/data@pre-x")),
             )
             .await;
             assert_eq!(out.0["destroyed"], true, "{}", out.0);
             let Json(out) = principal::scope(
                 grant(devbox_a(&["snapshot.destroy"])),
-                server.homelab_snapshot_destroy(destroy("scratch/test/devbox-a2@pre-x")),
+                server.homelab_snapshot_destroy(destroy("pool3/test/devbox-a2@pre-x")),
             )
             .await;
             assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
@@ -22153,14 +22153,14 @@ nodes:
                     slug: None,
                     hold: Some("keep".into()),
                     ttl: None,
-                    snapshot: Some("scratch/test/devbox-a/data@daily".into()),
+                    snapshot: Some("pool3/test/devbox-a/data@daily".into()),
                     node: None,
                     reason: None,
                 })
             };
             let release = || {
                 Parameters(SnapshotDestroyParams {
-                    snapshot: "scratch/test/devbox-a/data@daily".into(),
+                    snapshot: "pool3/test/devbox-a/data@daily".into(),
                     release_hold: Some("keep".into()),
                     node: None,
                     reason: None,
@@ -22224,17 +22224,17 @@ nodes:
             };
             let Json(out) = principal::scope(
                 grant(devbox_a(&["snapshot.create"])),
-                server.homelab_snapshot_create(create("scratch/test/devbox-a/data")),
+                server.homelab_snapshot_create(create("pool3/test/devbox-a/data")),
             )
             .await;
             assert!(out.0.get("error").is_none(), "{}", out.0);
             assert_eq!(
                 out.0["snapshot"],
-                "scratch/test/devbox-a/data@pre-x-20260101T000000"
+                "pool3/test/devbox-a/data@pre-x-20260101T000000"
             );
             let Json(out) = principal::scope(
                 grant(devbox_a(&["snapshot.create"])),
-                server.homelab_snapshot_create(create("scratch/test/devbox-a2")),
+                server.homelab_snapshot_create(create("pool3/test/devbox-a2")),
             )
             .await;
             assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
@@ -22278,26 +22278,26 @@ nodes:
             };
             let Json(out) = principal::scope(
                 grant(devbox_a(&["snapshot.list"])),
-                server.homelab_snapshot_list(snapshot_list_params("scratch/test/devbox-a", true)),
+                server.homelab_snapshot_list(snapshot_list_params("pool3/test/devbox-a", true)),
             )
             .await;
             assert_eq!(
                 names(&out.0),
                 [
-                    "scratch/test/devbox-a@s",
-                    "scratch/test/devbox-a/data@s",
-                    "scratch/test/devbox-a/data/cache@s"
+                    "pool3/test/devbox-a@s",
+                    "pool3/test/devbox-a/data@s",
+                    "pool3/test/devbox-a/data/cache@s"
                 ],
                 "{}",
                 out.0
             );
             let Json(out) = principal::scope(
                 grant(devbox_a(&["snapshot.list"])),
-                server.homelab_snapshot_list(snapshot_list_params("scratch/test/devbox-a", false)),
+                server.homelab_snapshot_list(snapshot_list_params("pool3/test/devbox-a", false)),
             )
             .await;
-            assert_eq!(names(&out.0), ["scratch/test/devbox-a@s"], "{}", out.0);
-            for outside in ["scratch/test/devbox-a2", "scratch/test"] {
+            assert_eq!(names(&out.0), ["pool3/test/devbox-a@s"], "{}", out.0);
+            for outside in ["pool3/test/devbox-a2", "pool3/test"] {
                 let asked = h.calls_of(Method::ZfsSnapshots).len();
                 let Json(out) = principal::scope(
                     grant(devbox_a(&["snapshot.list"])),
@@ -22310,7 +22310,7 @@ nodes:
             }
             // An operator's recursive listing reaches every dataset beneath.
             let Json(out) = server
-                .homelab_snapshot_list(snapshot_list_params("scratch/test", true))
+                .homelab_snapshot_list(snapshot_list_params("pool3/test", true))
                 .await;
             assert_eq!(names(&out.0).len(), 5, "{}", out.0);
         }
@@ -22354,12 +22354,12 @@ nodes:
             };
             let Json(out) = principal::scope(
                 grant(devbox_a(&["dataset.diff"])),
-                server.homelab_dataset_diff(params("scratch/test/devbox-a/data")),
+                server.homelab_dataset_diff(params("pool3/test/devbox-a/data")),
             )
             .await;
             assert!(out.0.get("error").is_none(), "{}", out.0);
             assert_eq!(out.0["entries"], json!([]), "{}", out.0);
-            for outside in ["scratch/test/devbox-a2", "scratch/test"] {
+            for outside in ["pool3/test/devbox-a2", "pool3/test"] {
                 let Json(out) = principal::scope(
                     grant(devbox_a(&["dataset.diff"])),
                     server.homelab_dataset_diff(params(outside)),
@@ -22371,7 +22371,7 @@ nodes:
             // `snapshot.list` does not carry `dataset.diff`.
             let Json(out) = principal::scope(
                 grant(devbox_a(&["snapshot.list"])),
-                server.homelab_dataset_diff(params("scratch/test/devbox-a")),
+                server.homelab_dataset_diff(params("pool3/test/devbox-a")),
             )
             .await;
             assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
@@ -22386,7 +22386,7 @@ nodes:
             let (_d, server, h) = devbox_node();
             let list = || {
                 Parameters(DatasetListParams {
-                    node: Some("charlie".into()),
+                    node: Some("box4".into()),
                     pool: None,
                     depth: Some(5),
                 })
@@ -22408,20 +22408,20 @@ nodes:
             assert_eq!(
                 names(&out.0),
                 [
-                    "scratch/test/devbox-a",
-                    "scratch/test/devbox-a/data",
-                    "scratch/test/devbox-a/data/cache"
+                    "pool3/test/devbox-a",
+                    "pool3/test/devbox-a/data",
+                    "pool3/test/devbox-a/data/cache"
                 ],
                 "{}",
                 out.0
             );
 
             let node_wide = json!({"allow": [{"ops": ["dataset.list"],
-                "target": {"type": "node", "node": "charlie"}}]});
+                "target": {"type": "node", "node": "box4"}}]});
             let Json(out) =
                 principal::scope(grant(node_wide), server.homelab_dataset_list(list())).await;
             assert!(
-                names(&out.0).contains(&"scratch/test/devbox-a2".to_string()),
+                names(&out.0).contains(&"pool3/test/devbox-a2".to_string()),
                 "{}",
                 out.0
             );
@@ -22429,7 +22429,7 @@ nodes:
             // A rule on another node only: refused, nothing asked.
             let asked = h.calls().len();
             let elsewhere = json!({"allow": [{"ops": ["dataset.list"],
-                "target": {"type": "dataset", "node": "nodeB", "prefix": "scratch/test"}}]});
+                "target": {"type": "dataset", "node": "nodeB", "prefix": "pool3/test"}}]});
             let Json(out) =
                 principal::scope(grant(elsewhere), server.homelab_dataset_list(list())).await;
             assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
@@ -22446,7 +22446,7 @@ nodes:
             let (_d, server, h) = devbox_node();
             let list = |depth: Option<u32>| {
                 Parameters(DatasetListParams {
-                    node: Some("charlie".into()),
+                    node: Some("box4".into()),
                     pool: None,
                     depth,
                 })
@@ -22470,7 +22470,7 @@ nodes:
             let Json(out) = call(None).await;
             assert_eq!(
                 names(&out.0),
-                ["scratch/test/devbox-a", "scratch/test/devbox-a/data"],
+                ["pool3/test/devbox-a", "pool3/test/devbox-a/data"],
                 "{}",
                 out.0
             );
@@ -22488,15 +22488,15 @@ nodes:
             assert!(out.0.get("hidden_pools").is_none(), "{}", out.0);
 
             let Json(out) = call(Some(0)).await;
-            assert_eq!(names(&out.0), ["scratch/test/devbox-a"], "{}", out.0);
+            assert_eq!(names(&out.0), ["pool3/test/devbox-a"], "{}", out.0);
 
             let Json(out) = call(Some(2)).await;
             assert_eq!(
                 names(&out.0),
                 [
-                    "scratch/test/devbox-a",
-                    "scratch/test/devbox-a/data",
-                    "scratch/test/devbox-a/data/cache"
+                    "pool3/test/devbox-a",
+                    "pool3/test/devbox-a/data",
+                    "pool3/test/devbox-a/data/cache"
                 ],
                 "{}",
                 out.0
@@ -22520,7 +22520,7 @@ nodes:
 
             // An operator's depth still counts from the pool.
             let Json(out) = server.homelab_dataset_list(list(None)).await;
-            assert_eq!(names(&out.0), ["scratch/test"], "{}", out.0);
+            assert_eq!(names(&out.0), ["pool3/test"], "{}", out.0);
         }
 
         /// A dataset rule's prefix must name a dataset the node lists, exactly.
@@ -22534,23 +22534,23 @@ nodes:
                     "target": {"type": "dataset", "node": node, "prefix": prefix}}]})
             };
             for (spec, error) in [
-                (rule("charlie", "scratch/test/devbox"), "not_found"),
-                (rule("charlie", "scratch/test/nope"), "not_found"),
-                (rule("nodeZ", "scratch/test/devbox-a"), "unknown_node"),
-                (rule("charlie", "scratch/test/*"), "invalid_input"),
-                (rule("charlie", "scratch/test/devbox-a/"), "invalid_input"),
+                (rule("box4", "pool3/test/devbox"), "not_found"),
+                (rule("box4", "pool3/test/nope"), "not_found"),
+                (rule("nodeZ", "pool3/test/devbox-a"), "unknown_node"),
+                (rule("box4", "pool3/test/*"), "invalid_input"),
+                (rule("box4", "pool3/test/devbox-a/"), "invalid_input"),
             ] {
                 let out = as_admin(server.grant_create(create(spec.clone(), 60))).await;
                 assert_eq!(out["error"], error, "{spec}: {out}");
             }
             assert!(f.grants.list(true).await.unwrap().grants.is_empty());
             let out =
-                as_admin(server.grant_create(create(rule("charlie", "scratch/test/devbox-a"), 60)))
+                as_admin(server.grant_create(create(rule("box4", "pool3/test/devbox-a"), 60)))
                     .await;
             assert_eq!(out["grant"]["status"], "active", "{out}");
             assert_eq!(
                 out["grant"]["spec"]["allow"][0]["target"],
-                json!({"type": "dataset", "node": "charlie", "prefix": "scratch/test/devbox-a"})
+                json!({"type": "dataset", "node": "box4", "prefix": "pool3/test/devbox-a"})
             );
         }
 
@@ -23689,7 +23689,7 @@ nodes:
                 &format!(
                     "nodes:\n{}{}",
                     btrfs_node_yaml("desk", "desk-host", "/mnt/data"),
-                    zfs_node_yaml("charlie", "charlie-host")
+                    zfs_node_yaml("box4", "box4-host")
                 ),
             );
             let server = test_server(dir.path(), Arc::new(h.clone()));
@@ -23823,7 +23823,7 @@ nodes:
             let (_dir, server) = server(&h);
             let Json(out) = server
                 .homelab_dataset_create(Parameters(DatasetCreateParams {
-                    node: Some("charlie".into()),
+                    node: Some("box4".into()),
                     ..create("/mnt/data/web")
                 }))
                 .await;

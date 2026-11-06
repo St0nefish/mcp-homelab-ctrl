@@ -22,7 +22,7 @@ use crate::types::ServiceMatch;
 pub const APPS: &str = "apps";
 
 /// The policy root a [`canned_helper`] serves.
-pub const CANNED_ROOT: &str = "/fast/docker/data";
+pub const CANNED_ROOT: &str = "/pool1/docker/data";
 
 /// A helper runtime over `<tmp>/apps`, a `projects = true` root holding the
 /// project `myapp` (`compose.yaml`, `conf/`), with every path under it
@@ -61,7 +61,7 @@ pub fn roots_fixture(layout: impl FnOnce(&std::path::Path)) -> Option<RuntimeFix
     )
 }
 
-/// Resolve `rel` under root `root` of `charlie`, as `homelab_file_*` with
+/// Resolve `rel` under root `root` of `box4`, as `homelab_file_*` with
 /// `root` does.
 pub async fn resolve_root(
     h: &FakeHelper,
@@ -74,7 +74,7 @@ pub async fn resolve_root(
         h,
         &inv,
         &cfg(),
-        "charlie",
+        "box4",
         &RootName::parse(root).expect("a root name"),
         &FileSelector::Relative(rel.into()),
         op,
@@ -82,14 +82,14 @@ pub async fn resolve_root(
     .await
 }
 
-/// One enabled node, `charlie`, with `docker_root` and an optional
+/// One enabled node, `box4`, with `docker_root` and an optional
 /// `filesystem`.
 pub fn inventory(docker_root: &str, filesystem: Option<&str>) -> Inventory {
     let fs = filesystem
         .map(|f| format!("        filesystem: {f}\n"))
         .unwrap_or_default();
     Inventory::from_str(&format!(
-        "nodes:\n    charlie:\n        ssh_host: charlie\n        ssh_user: admin\n        \
+        "nodes:\n    box4:\n        ssh_host: box4\n        ssh_user: admin\n        \
          docker_root: {docker_root}\n        enabled: true\n{fs}"
     ))
     .unwrap()
@@ -100,7 +100,7 @@ pub fn matched() -> ServiceMatch {
     ServiceMatch {
         project: "myapp".into(),
         service: "myapp".into(),
-        node: "charlie".into(),
+        node: "box4".into(),
         container: "myapp".into(),
         state: "running".into(),
         status: "Up".into(),

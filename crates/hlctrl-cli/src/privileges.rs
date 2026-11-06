@@ -724,17 +724,17 @@ mod tests {
             asked.borrow_mut().push(t.to_string());
             Ok(())
         };
-        confirm_update(Some("charlie"), &target, false, &ok).unwrap();
+        confirm_update(Some("box4"), &target, false, &ok).unwrap();
         confirm_update(None, &target, false, &ok).unwrap();
         confirm_update(None, &target, true, &ok).unwrap();
-        assert_eq!(*asked.borrow(), ["charlie", "all-nodes"]);
+        assert_eq!(*asked.borrow(), ["box4", "all-nodes"]);
         let no = |_: &str| Err(anyhow::anyhow!("declined"));
         assert!(confirm_update(None, &target, false, &no).is_err());
     }
 
     fn inventory() -> Inventory {
         Inventory::from_str(
-            "nodes:\n  charlie:\n    ssh_host: charlie-host\n    ssh_user: admin\n    \
+            "nodes:\n  box4:\n    ssh_host: box4-host\n    ssh_user: admin\n    \
              docker_root: /srv/docker\n    enabled: true\n  \
              off:\n    ssh_host: off-host\n    ssh_user: admin\n    docker_root: /srv/docker\n    \
              enabled: false\n",
@@ -742,13 +742,13 @@ mod tests {
         .expect("inventory parses")
     }
 
-    /// `charlie` plus an enabled firewall with `docker_root: null`, the shape
-    /// of the real `pfsense` entry.
+    /// `box4` plus an enabled firewall with `docker_root: null`, the shape
+    /// of the real `firewall` entry.
     fn inventory_with_firewall() -> Inventory {
         Inventory::from_str(
-            "nodes:\n  charlie:\n    ssh_host: charlie-host\n    ssh_user: admin\n    \
+            "nodes:\n  box4:\n    ssh_host: box4-host\n    ssh_user: admin\n    \
              docker_root: /srv/docker\n    enabled: true\n  \
-             pfsense:\n    ssh_host: gate01\n    ssh_user: admin\n    context: null\n    docker_root: null\n    helper: false\n    \
+             firewall:\n    ssh_host: box3\n    ssh_user: admin\n    context: null\n    docker_root: null\n    helper: false\n    \
              enabled: true\n",
         )
         .expect("inventory parses")
@@ -794,16 +794,16 @@ mod tests {
                 .unwrap()
                 .clone()
         };
-        assert_eq!(by("charlie")["status"], "updated");
-        assert_eq!(by("charlie")["to"], "0.2.0");
-        assert_eq!(by("pfsense")["status"], "skipped");
+        assert_eq!(by("box4")["status"], "updated");
+        assert_eq!(by("box4")["to"], "0.2.0");
+        assert_eq!(by("firewall")["status"], "skipped");
         let table = render_update_table(&reports);
         assert!(
-            table.contains("charlie (charlie-host): installed: helper 0.1.0 -> 0.2.0"),
+            table.contains("box4 (box4-host): installed: helper 0.1.0 -> 0.2.0"),
             "{table}"
         );
         assert!(
-            table.contains("pfsense (gate01): skipped: helper: false"),
+            table.contains("firewall (box3): skipped: helper: false"),
             "{table}"
         );
     }
@@ -818,7 +818,7 @@ mod tests {
             &fake,
             &inventory(),
             "admin",
-            Some("charlie"),
+            Some("box4"),
             &target,
             &UpdateOpts::default(),
         )
@@ -854,7 +854,7 @@ mod tests {
             &fake,
             &inventory(),
             "admin",
-            Some("charlie"),
+            Some("box4"),
             &target,
             &UpdateOpts::default(),
         )
@@ -886,7 +886,7 @@ mod tests {
             &fake,
             &inventory_with_firewall(),
             "admin",
-            Some("pfsense"),
+            Some("firewall"),
             &target,
             &UpdateOpts::default(),
         )
@@ -900,7 +900,7 @@ mod tests {
             &fake,
             &inventory_with_firewall(),
             "admin",
-            Some("pfsense"),
+            Some("firewall"),
             &target,
         )
         .await
@@ -932,7 +932,7 @@ mod tests {
         });
         let target = parse_target(Some("0.2.0")).unwrap();
         let (inv, opts) = (inventory(), UpdateOpts::default());
-        let run = || update_nodes(&fake, &inv, "admin", Some("charlie"), &target, &opts);
+        let run = || update_nodes(&fake, &inv, "admin", Some("box4"), &target, &opts);
         let dir = tempfile::tempdir().unwrap();
         let cfg = Config::with_state_root(dir.path());
         let mut reports = run().await.expect("runs");
@@ -976,7 +976,7 @@ mod tests {
 
     #[tokio::test]
     async fn status_reports_version_plan_and_state_and_skips_a_helper_less_node() {
-        let fake = OnlyCharlie(status_fake("0.0.1"));
+        let fake = OnlyBox4(status_fake("0.0.1"));
         let client = parse_target(None).unwrap();
         let reports = status_nodes(&fake, &inventory_with_firewall(), "admin", None, &client)
             .await
@@ -994,16 +994,16 @@ mod tests {
                 .unwrap()
                 .clone()
         };
-        let charlie = by("charlie");
-        assert_eq!(charlie["helper_version"], "0.0.1");
-        assert_eq!(charlie["client_version"], BUILD_VERSION);
-        assert_eq!(charlie["plan"], "behind");
-        assert_eq!(charlie["platform"], "debian");
-        assert_eq!(charlie["state"], "idle");
-        assert!(charlie["detail"].is_null());
-        assert_eq!(charlie["host"], "charlie-host");
-        assert_eq!(by("pfsense")["status"], "skipped");
-        assert_eq!(by("pfsense")["reason"], "helper: false");
+        let box4 = by("box4");
+        assert_eq!(box4["helper_version"], "0.0.1");
+        assert_eq!(box4["client_version"], BUILD_VERSION);
+        assert_eq!(box4["plan"], "behind");
+        assert_eq!(box4["platform"], "debian");
+        assert_eq!(box4["state"], "idle");
+        assert!(box4["detail"].is_null());
+        assert_eq!(box4["host"], "box4-host");
+        assert_eq!(by("firewall")["status"], "skipped");
+        assert_eq!(by("firewall")["reason"], "helper: false");
         let table = render_status_table(&reports);
         let first = table.lines().next().unwrap();
         assert!(first.starts_with("NODE"), "{table}");
@@ -1011,10 +1011,10 @@ mod tests {
             first.contains("PLAN") && first.contains("DETAIL"),
             "{table}"
         );
-        let charlie_row = table.lines().find(|l| l.starts_with("charlie")).unwrap();
-        assert!(charlie_row.contains("behind"), "{table}");
-        assert!(charlie_row.contains("debian"), "{table}");
-        let skipped = table.lines().find(|l| l.starts_with("pfsense")).unwrap();
+        let box4_row = table.lines().find(|l| l.starts_with("box4")).unwrap();
+        assert!(box4_row.contains("behind"), "{table}");
+        assert!(box4_row.contains("debian"), "{table}");
+        let skipped = table.lines().find(|l| l.starts_with("firewall")).unwrap();
         assert!(
             skipped.contains("skipped") && skipped.contains("helper: false"),
             "{table}"
@@ -1025,13 +1025,13 @@ mod tests {
     async fn status_of_a_helper_without_update_status_shows_no_state() {
         let fake = FakeHelper::new();
         fake.with_helper_version("0.0.1");
-        let fake = OnlyCharlie(fake);
+        let fake = OnlyBox4(fake);
         let client = parse_target(None).unwrap();
         let reports = status_nodes(
             &fake,
             &inventory_with_firewall(),
             "admin",
-            Some("charlie"),
+            Some("box4"),
             &client,
         )
         .await
@@ -1041,7 +1041,7 @@ mod tests {
         assert_eq!(value["nodes"][0]["plan"], "behind");
         assert!(value["nodes"][0]["state"].is_null());
         let table = render_status_table(&reports);
-        let row = table.lines().find(|l| l.starts_with("charlie")).unwrap();
+        let row = table.lines().find(|l| l.starts_with("box4")).unwrap();
         assert!(
             row.contains("behind") && row.trim_end().ends_with(" -"),
             "{table}"
@@ -1068,13 +1068,13 @@ mod tests {
     #[tokio::test]
     async fn status_of_a_node_that_is_down_keeps_its_unreachable_envelope() {
         let client = parse_target(None).unwrap();
-        let reports = status_nodes(&DownNodes, &inventory(), "admin", Some("charlie"), &client)
+        let reports = status_nodes(&DownNodes, &inventory(), "admin", Some("box4"), &client)
             .await
             .expect("runs");
         assert!(reports[0].failed());
         let value = status_json("admin", &reports);
         assert_eq!(value["nodes"][0]["error"], "unreachable");
-        assert_eq!(value["nodes"][0]["node"], "charlie");
+        assert_eq!(value["nodes"][0]["node"], "box4");
         let table = render_status_table(&reports);
         assert!(table.contains("unreachable: "), "{table}");
     }
@@ -1099,7 +1099,7 @@ mod tests {
 
         let value = privileges_json("admin", &reports);
         assert_eq!(value["nodes"][0]["status"], "ok");
-        assert_eq!(value["nodes"][0]["node"], "charlie");
+        assert_eq!(value["nodes"][0]["node"], "box4");
         assert!(value["nodes"][0]["ops"].as_u64().unwrap() > 0);
         assert!(
             value["nodes"][0]["policy_digest"]
@@ -1109,7 +1109,7 @@ mod tests {
         );
 
         let table = render_table(&reports);
-        assert!(table.starts_with("charlie (charlie-host): helper "), "{table}");
+        assert!(table.starts_with("box4 (box4-host): helper "), "{table}");
         assert!(table.contains(" ops, policy sha256:"), "{table}");
     }
 
@@ -1160,7 +1160,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_node_that_is_down_is_reported_unreachable_and_fails_the_check() {
-        let reports = check_nodes(&DownNodes, &inventory(), "admin", Some("charlie"))
+        let reports = check_nodes(&DownNodes, &inventory(), "admin", Some("box4"))
             .await
             .expect("check runs");
         assert!(!reports[0].answered());
@@ -1171,17 +1171,17 @@ mod tests {
 
         let table = render_table(&reports);
         assert!(
-            table.starts_with("charlie (charlie-host): unreachable: "),
+            table.starts_with("box4 (box4-host): unreachable: "),
             "{table}"
         );
     }
 
-    /// Answers on `charlie-host` alone; contacting any other host panics, so a
+    /// Answers on `box4-host` alone; contacting any other host panics, so a
     /// helper-less node that was asked fails the test.
-    struct OnlyCharlie(FakeHelper);
+    struct OnlyBox4(FakeHelper);
 
     #[async_trait::async_trait]
-    impl SshRunner for OnlyCharlie {
+    impl SshRunner for OnlyBox4 {
         async fn run_remote(
             &self,
             host: &str,
@@ -1192,7 +1192,7 @@ mod tests {
         }
 
         fn priv_client(&self, host: &str, user: &str) -> PrivClient {
-            assert_eq!(host, "charlie-host", "contacted a helper-less node");
+            assert_eq!(host, "box4-host", "contacted a helper-less node");
             self.0.priv_client(host, user)
         }
     }
@@ -1201,7 +1201,7 @@ mod tests {
     /// `skipped: helper: false`, and does not fail the check.
     #[tokio::test]
     async fn a_helper_less_node_is_skipped_and_does_not_fail_the_check() {
-        let runner = OnlyCharlie(FakeHelper::new());
+        let runner = OnlyBox4(FakeHelper::new());
         let reports = check_nodes(&runner, &inventory_with_firewall(), "admin", None)
             .await
             .expect("check runs");
@@ -1216,13 +1216,13 @@ mod tests {
         assert!(check_passed(&reports), "a skipped node must not fail it");
 
         let value = privileges_json("admin", &reports);
-        assert_eq!(value["nodes"][1]["node"], "pfsense");
+        assert_eq!(value["nodes"][1]["node"], "firewall");
         assert_eq!(value["nodes"][1]["status"], "skipped");
         assert_eq!(value["nodes"][1]["reason"], "helper: false");
 
         let table = render_table(&reports);
         assert!(
-            table.contains("pfsense (gate01): skipped: helper: false\n"),
+            table.contains("firewall (box3): skipped: helper: false\n"),
             "{table}"
         );
 
@@ -1231,7 +1231,7 @@ mod tests {
             &runner,
             &inventory_with_firewall(),
             "admin",
-            Some("pfsense"),
+            Some("firewall"),
         )
         .await
         .expect("check runs");
@@ -1287,8 +1287,8 @@ mod tests {
         };
         edit(&mut hello);
         vec![NodeReport {
-            node: "charlie".into(),
-            host: "charlie-host".into(),
+            node: "box4".into(),
+            host: "box4-host".into(),
             filesystem: Filesystem::Directory,
             result: NodeCheck::Answered(Arc::new(HelloInfo::new(hello))),
         }]
@@ -1324,7 +1324,7 @@ mod tests {
         let table = render_table(&reports);
         assert!(
             table.starts_with(&format!(
-                "charlie (charlie-host): helper 0.0.1 (client {BUILD_VERSION}), "
+                "box4 (box4-host): helper 0.0.1 (client {BUILD_VERSION}), "
             )),
             "{table}"
         );
@@ -1340,7 +1340,7 @@ mod tests {
     fn the_same_build_shows_one_version() {
         let table = render_table(&answered(BUILD_VERSION, PROTOCOL, PROTOCOL, Method::ALL));
         assert!(
-            table.starts_with(&format!("charlie (charlie-host): helper {BUILD_VERSION}, ")),
+            table.starts_with(&format!("box4 (box4-host): helper {BUILD_VERSION}, ")),
             "{table}"
         );
     }

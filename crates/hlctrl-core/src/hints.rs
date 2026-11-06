@@ -498,7 +498,7 @@ mod tests {
     #[test]
     fn a_helper_without_compose_build_is_told_to_update() {
         let e = HlError::UnsupportedOperation {
-            node: "charlie".into(),
+            node: "box4".into(),
             op: "compose.build".into(),
         };
         let hints = hints_for(&e);
@@ -520,7 +520,7 @@ mod tests {
             "zfs.pools",
         ] {
             let other = HlError::UnsupportedOperation {
-                node: "charlie".into(),
+                node: "box4".into(),
                 op: op.into(),
             };
             let hints = hints_for(&other);
@@ -539,7 +539,7 @@ mod tests {
     #[test]
     fn a_helper_without_self_update_is_not_told_to_update_itself() {
         let e = HlError::UnsupportedOperation {
-            node: "charlie".into(),
+            node: "box4".into(),
             op: "helper.update".into(),
         };
         let hints = hints_for(&e);
