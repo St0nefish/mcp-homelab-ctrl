@@ -22,6 +22,8 @@ use hlctrl_priv::policy::{FORBIDDEN_ROOTS, PolicyError};
 use hlctrl_priv::server::{PolicyLoadError, PolicySource, peer_cred};
 use proptest::prelude::*;
 
+#[path = "support/require.rs"]
+mod require;
 #[path = "support/tmpfs.rs"]
 mod tmpfs;
 
@@ -55,7 +57,7 @@ impl Fx {
     fn new() -> Option<Fx> {
         let uid = own_uid();
         if uid == 0 {
-            eprintln!("skipping: the test must not run as root");
+            require::skip("the test must not run as root: peer_uid cannot be 0");
             return None;
         }
         let root = tempfile::tempdir().unwrap();
@@ -131,7 +133,7 @@ fn on_tmpfs(fx: &Fx) -> bool {
     match fx.cfg.lock_dirs.as_ref().unwrap().check() {
         Ok(()) => true,
         Err(e) => {
-            eprintln!("skipping: {e}; set TMPDIR to a tmpfs");
+            require::skip(format!("{e}; set TMPDIR to a tmpfs"));
             false
         }
     }

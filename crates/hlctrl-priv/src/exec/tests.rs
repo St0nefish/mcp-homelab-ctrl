@@ -446,7 +446,7 @@ fn lock_fds_are_not_inherited() {
     }
     let dirs = LockDirs::new(locks.clone(), holders);
     if let Err(e) = dirs.check() {
-        eprintln!("skipping: {e}; set TMPDIR to a tmpfs");
+        crate::test_require::skip(format!("{e}; set TMPDIR to a tmpfs"));
         return;
     }
     let locker = Locker::new(dirs);

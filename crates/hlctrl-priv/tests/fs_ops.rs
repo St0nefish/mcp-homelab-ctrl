@@ -34,12 +34,18 @@ use hlctrl_priv::proto::wire::Request;
 use hlctrl_priv::server::{Dispatcher, NoLog, Server, StaticHost, peer_cred};
 use serde_json::{Value, json};
 
+#[path = "support/require.rs"]
+mod require;
 #[path = "support/tmpfs.rs"]
 mod tmpfs;
 
 // ---------------------------------------------------------------------------
 // Fixture
 // ---------------------------------------------------------------------------
+
+/// The `peer_uid` the fixture policy names when the test is root: a policy may
+/// not name uid 0, and a root peer is served whatever it names.
+const ROOT_RUN_PEER_UID: u32 = 65534;
 
 fn own_uid() -> u32 {
     let (a, _b) = UnixStream::pair().unwrap();
@@ -70,11 +76,30 @@ impl Fx {
     /// `web/` with a compose file, `other/` (a root with no allow rule), and
     /// `data/blocked/` under a block rule.
     fn new() -> Option<Fx> {
-        let uid = own_uid();
-        if uid == 0 {
-            eprintln!("skipping: peer_uid must not be 0");
+        if own_uid() == 0 {
+            require::skip("peer_uid must not be 0: run the test as an unprivileged uid");
             return None;
         }
+        Self::build()
+    }
+
+    /// As [`Fx::new`], for the tests that only mean something as root. The
+    /// policy cannot name uid 0, so it names `nobody`; the helper serves a root
+    /// peer whatever the policy's `peer_uid` is. `None` when the test is not
+    /// root.
+    fn new_as_root() -> Option<Fx> {
+        if own_uid() != 0 {
+            require::skip_needs_root("the test runs as root");
+            return None;
+        }
+        Self::build()
+    }
+
+    fn build() -> Option<Fx> {
+        let uid = match own_uid() {
+            0 => ROOT_RUN_PEER_UID,
+            uid => uid,
+        };
         let root = tempfile::tempdir().unwrap();
         let t = root.path();
         mkdir(&t.join("data"), 0o755);
@@ -106,9 +131,9 @@ fs:
         let roots = match Roots::open(&policy) {
             Ok(r) => r,
             Err((name, e)) => {
-                eprintln!(
-                    "skipping: root {name} did not open ({e}); is TMPDIR reached through a symlink?"
-                );
+                require::skip(format!(
+                    "root {name} did not open ({e}); is TMPDIR reached through a symlink?"
+                ));
                 return None;
             }
         };
@@ -122,7 +147,9 @@ fs:
         let locks_ok = match dirs.check() {
             Ok(()) => true,
             Err(e) => {
-                eprintln!("project-root tests will skip: {e}");
+                require::skip(format!(
+                    "project-root tests need the lock directory on tmpfs: {e}"
+                ));
                 false
             }
         };
@@ -1200,12 +1227,12 @@ fn secret_set_creates_the_directory_and_file_with_tight_modes() {
 }
 
 /// Root only: the helper runs as uid 0, where an in-place edit of a 0400
-/// secret is permitted by CAP_DAC_OVERRIDE. The fixture needs a non-zero
-/// peer_uid, so run it with `TEST_PEER_UID=<uid of a real user>`.
+/// secret is permitted by CAP_DAC_OVERRIDE. Run as root with `--ignored`
+/// (`.gitea/scripts/cargo-test.sh` does).
 #[test]
 #[ignore = "needs root: edits a 0400 file in place"]
 fn secret_set_edits_a_0400_secret_in_place_as_root() {
-    let Some(fx) = Fx::new() else { return };
+    let Some(fx) = Fx::new_as_root() else { return };
     if !fx.locks_ok {
         return;
     }

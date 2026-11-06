@@ -82,13 +82,15 @@ impl Fx {
     fn build(with_policy: bool, platform: Platform) -> Option<Fx> {
         let uid = own_uid();
         if uid == 0 {
-            eprintln!("skipping: the fixture policy's peer_uid must not be 0");
+            crate::test_require::skip(
+                "the fixture policy's peer_uid must not be 0: run the test as an unprivileged uid",
+            );
             return None;
         }
         let shm = match tempfile::tempdir_in("/dev/shm") {
             Ok(d) => d,
             Err(e) => {
-                eprintln!("skipping: no /dev/shm for the lock directory ({e})");
+                crate::test_require::skip(format!("no /dev/shm for the lock directory ({e})"));
                 return None;
             }
         };
@@ -127,10 +129,16 @@ impl Fx {
             "version: 1\npeer_uid: {uid}\nfs:\n  allow_datasets: [\"tank/**\"]\n  block_datasets: [\"tank/secret\"]\n{sanoid}"
         );
         let policy = parse_policy(&yaml).expect("fixture policy is valid");
-        let roots = Roots::open(&policy).ok()?;
+        let roots = match Roots::open(&policy) {
+            Ok(r) => r,
+            Err((name, e)) => {
+                crate::test_require::skip(format!("root {name} did not open ({e})"));
+                return None;
+            }
+        };
         let dirs = LockDirs::new(shm.path().join("locks"), shm.path().join("holders"));
         if dirs.check().is_err() {
-            eprintln!("skipping: lock dirs");
+            crate::test_require::skip("the lock directories fail the tmpfs check");
             return None;
         }
         let locker = Locker::new(dirs);

@@ -14,6 +14,9 @@ use std::process::{Command, Stdio};
 
 use hlctrl_priv::proto::{HELPER_SOCKET_PATH, RELAY_EXIT_UNAVAILABLE};
 
+#[path = "support/require.rs"]
+mod require;
+
 fn relay(args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_hlctrl-priv"))
         .args(args)
@@ -25,7 +28,7 @@ fn relay(args: &[&str]) -> std::process::Output {
 #[test]
 fn relay_without_a_helper_exits_unavailable_and_writes_nothing() {
     if std::path::Path::new(HELPER_SOCKET_PATH).exists() {
-        eprintln!("skipped: {HELPER_SOCKET_PATH} exists on this host");
+        require::skip(format!("{HELPER_SOCKET_PATH} exists on this host"));
         return;
     }
     let out = relay(&["relay"]);

@@ -45,7 +45,9 @@ fn fx() -> Option<Fx> {
     let dirs = LockDirs::new(locks, holders);
     if let Err(e) = dirs.check() {
         assert_eq!(e.data_str("reason"), Some("locks_not_tmpfs"), "{e}");
-        eprintln!("skipping: the temp directory is not on tmpfs ({e}); set TMPDIR to a tmpfs");
+        crate::test_require::skip(format!(
+            "the temp directory is not on tmpfs ({e}); set TMPDIR to a tmpfs"
+        ));
         return None;
     }
     Some(Fx { _root: root, dirs })

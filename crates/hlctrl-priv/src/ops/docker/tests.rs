@@ -158,7 +158,9 @@ impl Fx {
     fn with_policy(exec_into_privileged: bool, extra: &str) -> Option<Fx> {
         let uid = own_uid();
         if uid == 0 {
-            eprintln!("skipping: peer_uid must not be 0");
+            crate::test_require::skip(
+                "peer_uid must not be 0: run the test as an unprivileged uid",
+            );
             return None;
         }
         let t = tempfile::tempdir().unwrap();
@@ -267,7 +269,7 @@ fs:
         let roots = match Roots::open(&policy) {
             Ok(r) => r,
             Err((name, e)) => {
-                eprintln!("skipping: root {name} did not open ({e})");
+                crate::test_require::skip(format!("root {name} did not open ({e})"));
                 return None;
             }
         };
@@ -282,7 +284,13 @@ fs:
             lock_root.path().join("locks"),
             lock_root.path().join("holders"),
         );
-        let locks_ok = dirs.check().is_ok();
+        let locks_ok = match dirs.check() {
+            Ok(()) => true,
+            Err(e) => {
+                crate::test_require::skip(format!("the lock directory is not on tmpfs: {e}"));
+                false
+            }
+        };
         let locker = Locker::new(dirs);
         let programs = Arc::new(Programs::for_tests(
             Platform::Debian,
@@ -1953,7 +1961,7 @@ fn compose_prefix(files: &[&str]) -> Vec<String> {
 fn run_up_checks_binds_then_runs_on_the_real_files() {
     let Some(fx) = Fx::new(true) else { return };
     if !fx.locks_ok {
-        eprintln!("skipping: lock dir not on tmpfs");
+        crate::test_require::skip("lock dir not on tmpfs");
         return;
     }
     let (out, err, r) = fx.call_in("compose.run", json!({"project": "web", "verb": "up"}), None);

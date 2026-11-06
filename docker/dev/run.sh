@@ -107,5 +107,5 @@ fi
 exec docker "${args[@]}" "${tag}" bash -euo pipefail -c '
   cargo fmt --all -- --check
   cargo clippy --workspace --all-targets -- -D warnings
-  cargo test --workspace
+  .gitea/scripts/cargo-test.sh
 '
