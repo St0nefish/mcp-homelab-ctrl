@@ -128,7 +128,7 @@ ARG RUST_VERSION
 # rewrites the version to 0.0.0 in those three places, so the layer's input is the same
 # bytes until a dependency really changes. (.gitea/scripts/code-paths.sh blanks the same
 # three places to decide whether a change is code; keep them in step.)
-FROM alpine:3.21 AS manifests
+FROM alpine:3.21@sha256:87a4361f6c819618a6bafa2ed5228714cb0bb22195d2b49c95eb26799990128a AS manifests
 WORKDIR /m
 COPY Cargo.toml Cargo.lock ./
 COPY .cargo/config.toml .cargo/config.toml
@@ -250,9 +250,11 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cp target/release/hlctrl-mcp /usr/local/bin/hlctrl-mcp
 
 # --- Runtime: minimal Alpine image ---
-# Floating tag: alpine:3.21 picks up patch updates on each build (intentional —
-# we prioritize upstream CVE fixes over digest-pin reproducibility).
-FROM alpine:3.21
+# Pinned by digest (the multi-arch index of alpine:3.21, as Docker Hub served it on
+# 2026-11-06), here and in the manifests stage: a moved tag cannot change what the
+# image is built from. Alpine patch updates arrive by updating both digests, and the
+# `apk add` below still installs the 3.21 repositories' current packages.
+FROM alpine:3.21@sha256:87a4361f6c819618a6bafa2ed5228714cb0bb22195d2b49c95eb26799990128a
 
 # Alpine ships /var/run as a symlink -> /run. When this image is used as a
 # Gitea Actions job container, `act` copies its helper to /var/run/act and the
@@ -290,12 +292,16 @@ RUN apk add --no-cache \
     curl
 
 # 1Password CLI, from 1Password's own Alpine repository. The signing key is
-# fetched into /etc/apk/keys so the package is verified like any other; the
+# fetched, checked against the sha256 pinned here (the key downloads.1password.com
+# served on 2026-11-06), and only then installed into /etc/apk/keys, so the
+# package is verified like any other and a substituted key fails the build. The
 # repository line is appended rather than replacing /etc/apk/repositories so
 # the Alpine mirrors above still serve everything else.
-RUN echo "https://downloads.1password.com/linux/alpinelinux/stable/" >> /etc/apk/repositories && \
-    wget -q https://downloads.1password.com/linux/keys/alpinelinux/support@1password.com-61ddfc31.rsa.pub \
-         -P /etc/apk/keys && \
+RUN key=support@1password.com-61ddfc31.rsa.pub && \
+    wget -q -O "/tmp/${key}" "https://downloads.1password.com/linux/keys/alpinelinux/${key}" && \
+    echo "0e88171d9f8b7630763f70cbf69f2a01b4ba8ea1d8e79487f59c162db255eb84  /tmp/${key}" | sha256sum -c - && \
+    mv "/tmp/${key}" "/etc/apk/keys/${key}" && \
+    echo "https://downloads.1password.com/linux/alpinelinux/stable/" >> /etc/apk/repositories && \
     apk update && \
     apk add --no-cache 1password-cli && \
     op --version

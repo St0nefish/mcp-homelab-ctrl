@@ -10,8 +10,9 @@
 #     its dependency closure, so a new dependency on another workspace crate cannot be missed)
 #   - Cargo.toml and Cargo.lock (the workspace version is compiled in), rust-toolchain.toml,
 #     .cargo/ and the Dockerfile with its ignore file
-#   - the ISO week: the runtime stage floats on alpine:3.21 and its package set, which a reused
-#     image would otherwise freeze, so a key lives at most a week
+#   - the ISO week: the runtime stage's base is pinned by digest, but its `apk add` installs
+#     the alpine 3.21 repositories' current packages, which a reused image would otherwise
+#     freeze, so a key lives at most a week
 #
 # Fails closed: a missing input or an unreadable tree prints nothing and exits non-zero, and
 # the caller builds from source.
