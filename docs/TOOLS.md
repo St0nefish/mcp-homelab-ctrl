@@ -4826,6 +4826,12 @@ repeated delivery id (deliveries are deduplicated for 5 minutes); `200`
 (accepted) for a push to a configured repository's branch, which is then
 handled in the background: a config-repo push is applied (§Health,
 `last_apply`), a state-repo push only pulls the state clone (`last_state_pull`).
+The delivery id is not covered by the signature (the HMAC is over the body),
+so the de-duplication collapses Gitea's redeliveries and is not replay
+protection: a signed body sent again under a new id is accepted again. Either
+way the server pulls the configured branch from the clone's own `origin`,
+whatever commit the payload names, so a resend only repeats a pull and apply
+of the current head.
 
 ### State directory
 

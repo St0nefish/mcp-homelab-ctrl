@@ -365,7 +365,10 @@ changelog). Both are kept current by one Gitea push-webhook route, `POST
 `X-Gitea-Signature` HMAC under the secret of the repository the payload's
 `repository.full_name` names (a body signed with the state repo's secret that
 names the config repo is refused, `401`; a repository that is not configured,
-`403`), and the delivery UUID, answers 200, and then handles the push in a
+`403`), and de-duplicates on the delivery UUID (unsigned, so it collapses
+Gitea's redeliveries rather than preventing replays; the pull takes the branch
+head from `origin`, never a commit the payload names), answers 200, and then
+handles the push in a
 spawned task. A **config-repo** push is applied: under the lock that guards
 reads it records HEAD, runs `git pull --ff-only` on the config clone and diffs
 the changed paths. A **state-repo** push only pulls the state clone under the
