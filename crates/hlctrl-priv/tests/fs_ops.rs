@@ -763,6 +763,44 @@ fn the_root_itself_is_readable_and_never_mutable() {
     }
 }
 
+/// In a root with no project lock, the compare and the write of a CAS write
+/// are held under the file's own lock: a writer that arrives while another
+/// holds it waits, then compares against what the first left and reads
+/// `stale_read`, instead of overwriting it.
+#[test]
+fn concurrent_cas_writers_with_one_expected_hash_cannot_both_win() {
+    let Some(fx) = Fx::new() else { return };
+    std::fs::write(fx.path("data/f"), b"one").unwrap();
+    // The first writer is mid-write: it holds the file's lock.
+    let held = std::fs::File::open(fx.path("data/f")).unwrap();
+    rustix::fs::flock(&held, rustix::fs::FlockOperation::LockExclusive).unwrap();
+    let second = {
+        let fx = &fx;
+        thread::scope(|s| {
+            let writer =
+                s.spawn(move || fx.write("data", "f", b"second", json!({"sha256": sha(b"one")})));
+            thread::sleep(std::time::Duration::from_millis(300));
+            assert_eq!(
+                std::fs::read(fx.path("data/f")).unwrap(),
+                b"one",
+                "the second writer wrote while the first held the lock"
+            );
+            // The first writer finishes its write and releases the lock.
+            std::fs::write(fx.path("data/f"), b"first").unwrap();
+            drop(held);
+            writer.join().unwrap()
+        })
+    };
+    assert_eq!(kind(&second), "stale_read", "{second}");
+    assert_eq!(data(&second, "actual"), sha(b"first"));
+    assert_eq!(std::fs::read(fx.path("data/f")).unwrap(), b"first");
+
+    // And an unrelated lock holder does not wedge the writer forever: with
+    // the hash right and no holder, the write goes through.
+    let r = fx.write("data", "f", b"third", json!({"sha256": sha(b"first")}));
+    assert_eq!(result(&r)["sha256"], sha(b"third"));
+}
+
 /// A write over the size cap is `limit_exceeded`, as a read over it is:
 /// whether the new content is too large, or the file it edits is.
 #[test]

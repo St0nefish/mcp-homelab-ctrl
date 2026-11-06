@@ -15,6 +15,12 @@ use crate::proto::types::Kind;
 /// The most a file the helper reads whole may hold: 1 MiB (`MAX_FILE_BYTES`).
 pub const MAX_FILE_BYTES: u64 = 1024 * 1024;
 
+/// How long [`Verified::lock_exclusive`] sleeps between attempts.
+const FILE_LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// The longest a compare-and-write waits for another writer of the same file.
+pub const FILE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Read `fd` from offset 0, refusing content over `max` bytes. The file is
 /// read up to `max + 1` bytes so growth past the bound is detected, never
 /// truncated.
@@ -124,6 +130,38 @@ impl Verified {
             return Err(FsOpError::Changed);
         }
         Ok(fd)
+    }
+
+    /// Take an exclusive `flock` on the file, waiting at most `wait` for
+    /// another holder, and keep it until the returned fd is dropped. Hold it
+    /// across a compare-and-write (or compare-and-remove) so a second writer
+    /// with the same expected hash waits, then finds the changed content and
+    /// reads `stale_read`. The lock is advisory and per open file description,
+    /// so it orders helper processes (every connection is its own process)
+    /// and threads alike.
+    ///
+    /// # Errors
+    ///
+    /// [`FsOpError::FileLocked`] when another holder outlasted `wait`;
+    /// [`FsOpError::Changed`] and [`FsOpError::Syscall`] from the reopen and
+    /// the lock call.
+    pub fn lock_exclusive(&self, wait: std::time::Duration) -> Result<OwnedFd, FsOpError> {
+        let fd = self.reopen(OFlags::RDONLY)?;
+        let deadline = std::time::Instant::now() + wait;
+        loop {
+            match rustix::fs::flock(&fd, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+                Ok(()) => return Ok(fd),
+                Err(Errno::INTR) => {}
+                Err(Errno::WOULDBLOCK) => {
+                    let left = deadline.saturating_duration_since(std::time::Instant::now());
+                    if left.is_zero() {
+                        return Err(FsOpError::FileLocked);
+                    }
+                    std::thread::sleep(left.min(FILE_LOCK_POLL));
+                }
+                Err(e) => return Err(FsOpError::syscall("flock", e)),
+            }
+        }
     }
 
     /// The whole content, bounded by [`MAX_FILE_BYTES`], and its sha256.

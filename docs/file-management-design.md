@@ -506,15 +506,21 @@ the same code):
 5. Open a session holding the project's lock (exclusive; an advisory `flock` held
    by the helper). A lock not acquired within 5 seconds is `locked`. A path in
    no project holds its top-level directory's lock under a projects root; in a
-   root that holds no projects there is no lock to hold, and each of the steps
-   below is one helper call on its own connection.
+   root that holds no projects there is no project lock to hold, and each of the steps
+   below is one helper call on its own connection; step 8 then relies on the file's own lock.
 6. Take a pre-write snapshot of the dataset or subvolume that owns the path (`pre-`
    naming, §9.3 of the safety architecture). A failed snapshot fails the call;
    a path no snapshot-capable volume owns proceeds without one.
 7. For a compose file, validate the candidate again under the lock.
 8. Write with `file.write` under compare-and-swap: the file must still hold
    exactly the content step 3 read (its SHA-256), or still not exist for a new
-   file. Otherwise `stale_read`, and nothing is written. The helper rewrites an
+   file. Otherwise `stale_read`, and nothing is written. The helper holds an
+   exclusive `flock` on the file itself across the comparison and the write
+   (up to 10 seconds of waiting, then `conflict`, reason `file_locked`), so under
+   any root two writers with the same expected hash cannot both win: the second
+   waits, then compares against what the first left and reads `stale_read`.
+   `file.remove` with an expected hash takes the same lock across its comparison
+   and the unlink. The helper rewrites an
    existing file in place, keeping its inode, owner, group, mode, ACLs, and
    single-file bind mounts. A new file appears complete with its final owner,
    group and mode, or not at all.

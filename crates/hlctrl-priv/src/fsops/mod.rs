@@ -55,6 +55,9 @@ pub enum FsOpError {
     NotEmpty,
     #[error("the directory is busy")]
     Busy,
+    /// Another writer held the file's compare-and-write lock for the whole wait.
+    #[error("the file is locked by another writer")]
+    FileLocked,
     /// A non-directory with `st_nlink > 1` (§6.3).
     #[error("the file has {nlink} links; mutations need exactly one")]
     Hardlinked { nlink: u64 },

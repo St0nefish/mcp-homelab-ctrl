@@ -1229,6 +1229,12 @@ Under the project lock (§9), for `file.write` on an existing file:
      so the helper refuses with `denied`, rule `setid_target`.
 2. Re-open it `O_RDONLY|O_NOCTTY|O_CLOEXEC` through `/proc/self/fd/N` for the read, and
    again `O_RDWR` for the write; each re-open is `fstat`ed and must be the verified inode.
+   Before the first read the helper takes an exclusive `flock` on the file through the read
+   re-open (`Verified::lock_exclusive`: non-blocking attempts for up to 10 s, then `conflict`,
+   reason `file_locked`) and holds it until the write is done. The project lock does not order
+   writers in a root without projects; this does, under any root, so two writers with one
+   expected hash cannot both pass step 4. `file.remove` with `expect.sha256` takes the same
+   lock across its comparison and the unlink.
 3. Read it, up to `MAX_FILE_BYTES + 1` (1 MiB, `fsops::edit::MAX_FILE_BYTES`).
    A larger file is `limit_exceeded`. Hash it with sha256.
 4. Compare with `expect`:
@@ -2423,7 +2429,7 @@ host PID or network namespace, makes the running container privileged for §10.6
 - **Error data for the path ops.** `denied` carries `rule` (a policy rule name
   `allow_paths` | `block_paths`, a floor id from §8, `symlink`, `setuid`, `dir_only_bit` or
   `setid_target`) and `target` (the real path); `conflict` carries `reason` (`kind`,
-  `exists`, `not_empty`, `busy`, `hardlinked`, `mountpoint`, `project_dir`, `cross_device`,
+  `exists`, `not_empty`, `busy`, `file_locked`, `hardlinked`, `mountpoint`, `project_dir`, `cross_device`,
   `changed`); `not_found` carries `target`; `io` carries `errno` and `syscall`;
   `stale_read` carries `expected` and `actual`. A newtype that fails to decode
   (`RelPath`, `Account`, `ModeBits`, `SecretName`, …) is `schema` with
