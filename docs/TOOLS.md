@@ -4858,8 +4858,9 @@ positive integer, unset or blank for the default, anything else aborting
 startup:
 
 - **`HOMELAB_MCP_AUDIT_RETENTION_DAYS`** — days a row is kept (default 90).
-- **`HOMELAB_MCP_AUDIT_MAX_ROWS`** — rows kept at most, the oldest deleted
-  first (default 1000000).
+- **`HOMELAB_MCP_AUDIT_MAX_ROWS`** — rows kept at most per principal (each
+  grant, and each operator credential), that principal's oldest deleted first
+  (default 1000000).
 - **`HOMELAB_MCP_AUDIT_MAX_DENIALS_PER_MINUTE`** — refused tool calls of one
   grant stored one by one per minute (default 60); the rest are counted
   into one `audit/suppressed` row.
@@ -5292,9 +5293,13 @@ variable a positive integer, unset or blank for the default, anything else
 aborts startup):
 
 - **Retention.** Rows older than `HOMELAB_MCP_AUDIT_RETENTION_DAYS` (default
-  90) days, then the oldest rows beyond the newest
+  90) days, then, for each principal, its rows beyond its newest
   `HOMELAB_MCP_AUDIT_MAX_ROWS` (default 1000000), are deleted every hour and
-  by any write whose row ids cross a multiple of 1000. A failed prune is
+  by any write whose row ids cross a multiple of 1000. A principal is a grant
+  (by its id; its forge-log and `audit/suppressed` rows included), or an
+  operator credential (`oauth:<sub>`, `static-token`, `unauthenticated`), or
+  the server itself (`system`): the calls of one grant, however many, can only
+  push out that grant's own older rows, never another principal's. A failed prune is
   logged at `error` (`audit log prune failed`) and retried by the next.
 - **Refusals.** At most `HOMELAB_MCP_AUDIT_MAX_DENIALS_PER_MINUTE` (default
   60) refused tool calls of one grant are stored one by one per minute; the
