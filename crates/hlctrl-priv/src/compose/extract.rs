@@ -153,6 +153,136 @@ pub struct ServiceFacts {
     /// The named volumes the service mounts whose driver or `driver_opts`
     /// are not judged ([`VolumeOpts::Unjudged`]), by docker name.
     pub unjudged_volumes: Vec<String>,
+    /// Each `annotations` key, as rendered (`annotations` alone for a value
+    /// not read as a map or a `key=value` list): OCI annotations, which a
+    /// runtime other than runc can act on (CDI device injection, crun's
+    /// `run.oci.*`).
+    pub annotations: Vec<String>,
+    /// What `logging` sets beyond a local log ([`logging_items`]):
+    /// `logging.driver:<d>` for a driver not in [`LOCAL_LOG_DRIVERS`],
+    /// `logging.options.<key>` for an option not in its driver's harmless
+    /// list, `logging` for a value not read.
+    pub logging: Vec<String>,
+    /// What exempts the container from the OOM killer: `oom_score_adj:<n>`
+    /// for a negative (or unreadable) value, `oom_kill_disable` when set.
+    pub oom: Vec<String>,
+}
+
+/// The logging drivers that keep the log on the node: docker's own files,
+/// the journal, or nothing. Not `syslog`, `gelf`, `fluentd`, `awslogs`,
+/// `splunk`, `etwlogs`, `gcplogs` or a plugin: each makes dockerd, as root,
+/// connect to an address or socket the policy never sees.
+pub const LOCAL_LOG_DRIVERS: &[&str] = &["json-file", "local", "journald", "none"];
+
+/// The logging options every driver accepts and that only shape delivery.
+const LOG_OPTS_COMMON: &[&str] = &["mode", "max-buffer-size"];
+
+/// The harmless options of a [`LOCAL_LOG_DRIVERS`] driver; `None` (the
+/// daemon's default driver) is judged as `json-file`, docker's default.
+fn log_opts(driver: Option<&str>) -> &'static [&'static str] {
+    match driver {
+        None | Some("json-file") => &[
+            "max-size",
+            "max-file",
+            "compress",
+            "labels",
+            "labels-regex",
+            "env",
+            "env-regex",
+            "tag",
+        ],
+        Some("local") => &["max-size", "max-file", "compress"],
+        Some("journald") => &["tag", "labels", "labels-regex", "env", "env-regex"],
+        _ => &[],
+    }
+}
+
+/// What a service's `logging` sets beyond a local log
+/// ([`ServiceFacts::logging`]).
+fn logging_items(v: Option<&Json>) -> Vec<String> {
+    let m = match v {
+        None | Some(Json::Null) => return Vec::new(),
+        Some(Json::Object(m)) => m,
+        Some(other) if !non_empty_value(other) => return Vec::new(),
+        Some(_) => return vec!["logging".into()],
+    };
+    let mut out = Vec::new();
+    let driver = match m.get("driver") {
+        None | Some(Json::Null) => None,
+        Some(Json::String(d)) if d.is_empty() => None,
+        Some(Json::String(d)) => Some(d.as_str()),
+        Some(other) => {
+            out.push(format!("logging.driver:{other}"));
+            return out;
+        }
+    };
+    if let Some(d) = driver
+        && !LOCAL_LOG_DRIVERS.contains(&d)
+    {
+        out.push(format!("logging.driver:{d}"));
+        return out;
+    }
+    match m.get("options") {
+        None | Some(Json::Null) => {}
+        Some(Json::Object(opts)) => {
+            let known = log_opts(driver);
+            for k in opts.keys() {
+                if !(known.contains(&k.as_str()) || LOG_OPTS_COMMON.contains(&k.as_str())) {
+                    out.push(format!("logging.options.{k}"));
+                }
+            }
+        }
+        Some(other) if non_empty_value(other) => out.push("logging.options".into()),
+        Some(_) => {}
+    }
+    out
+}
+
+/// What a service sets that exempts it from the OOM killer
+/// ([`ServiceFacts::oom`]).
+fn oom_items(def: &Json) -> Vec<String> {
+    let mut out = Vec::new();
+    match def.get("oom_score_adj") {
+        None | Some(Json::Null) => {}
+        Some(Json::Number(n)) if n.as_i64().is_some_and(|v| v >= 0) => {}
+        Some(other) => out.push(format!("oom_score_adj:{other}")),
+    }
+    // Any value but absent, null or `false` is judged as `true`.
+    if def
+        .get("oom_kill_disable")
+        .is_some_and(|v| !matches!(v, Json::Null | Json::Bool(false)))
+    {
+        out.push("oom_kill_disable".into());
+    }
+    out
+}
+
+/// The keys of a service's `annotations` ([`ServiceFacts::annotations`]).
+fn annotation_keys(v: Option<&Json>) -> Vec<String> {
+    match v {
+        None | Some(Json::Null) => Vec::new(),
+        Some(Json::Object(m)) => m.keys().cloned().collect(),
+        Some(Json::Array(a)) => a
+            .iter()
+            .map(|e| match e.as_str() {
+                Some(s) => s.split_once('=').map_or(s, |(k, _)| k).to_string(),
+                None => "annotations".to_string(),
+            })
+            .collect(),
+        Some(other) if non_empty_value(other) => vec!["annotations".into()],
+        Some(_) => Vec::new(),
+    }
+}
+
+/// A value other than null, `false`, `""`, `[]` or `{}`.
+fn non_empty_value(v: &Json) -> bool {
+    match v {
+        Json::Null | Json::Bool(false) => false,
+        Json::String(s) => !s.is_empty(),
+        Json::Array(a) => !a.is_empty(),
+        Json::Object(m) => !m.is_empty(),
+        _ => true,
+    }
 }
 
 /// One device request of a service, as the content check (§10.10) judges
@@ -424,6 +554,9 @@ fn service_facts(
         device_cgroup_rules: string_list(def, "device_cgroup_rules"),
         group_add: string_list(def, "group_add"),
         volumes_from: non_empty(def, "volumes_from"),
+        annotations: annotation_keys(def.get("annotations")),
+        logging: logging_items(def.get("logging")),
+        oom: oom_items(def),
         ..ServiceFacts::default()
     };
     f.host_modes = HOST_MODE_KEYS

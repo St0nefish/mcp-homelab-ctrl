@@ -209,6 +209,21 @@ fn bind_hint(rule: &str) -> Option<Hint> {
             "Remove this `group_add` entry; only a node-policy grant naming it for this service \
              admits it.",
         ),
+        B::Fixed(F::CapAnnotations) => h(
+            "capabilities",
+            "Remove `annotations`; only a node-policy grant for this service admits them, so \
+             ask the human admin.",
+        ),
+        B::Fixed(F::CapLogging) => h(
+            "capabilities",
+            "Use logging driver json-file, local, journald or none with size, file, tag and \
+             label options only; anything else needs a grant.",
+        ),
+        B::Fixed(F::CapOom) => h(
+            "capabilities",
+            "Remove the negative `oom_score_adj` or `oom_kill_disable`; only a node-policy \
+             grant for this service admits them.",
+        ),
         B::Fixed(F::CapImageMismatch) => h(
             "capabilities",
             "Set `image` to exactly the one this service's node-policy grant pins, with no \

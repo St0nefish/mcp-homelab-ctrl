@@ -122,6 +122,9 @@ for what it sets that widens the container itself. By default each of these is r
 | a device named by `device_ids` (no `count`), or a CDI name in `devices:` (`nvidia.com/gpu=0`) | `capability:devices` |
 | a `runtime` other than `runc` (`nvidia`, ...) | `capability:gpu` |
 | any `group_add` entry | `capability:group_add` |
+| any `annotations` entry | `capability:annotations` |
+| a `logging` driver other than `json-file`, `local`, `journald` or `none`, or a logging option other than `max-size`, `max-file`, `compress` (json-file, local), `tag`, `labels`, `labels-regex`, `env`, `env-regex` (json-file, journald), `mode`, `max-buffer-size` | `capability:logging` |
+| a negative `oom_score_adj`, or `oom_kill_disable: true` | `capability:oom` |
 
 The violation's `kind` is `capability` and its `path` names what was set
 (`cap_add:NET_ADMIN`, `network_mode:host`, `network_mode:container:vpn`, `gpus`,

@@ -338,6 +338,19 @@ pub struct CapGrant {
     /// project label) or labelled with another project.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub volumes: Vec<String>,
+    /// `annotations`: OCI annotations, which a runtime other than runc can
+    /// act on (CDI device injection included).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub annotations: bool,
+    /// A `logging` driver that sends the log off the node (`syslog`, `gelf`,
+    /// `fluentd`, a plugin, ...), or a logging option outside the local
+    /// drivers' harmless ones (an address, a socket path).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub logging: bool,
+    /// A negative `oom_score_adj` or `oom_kill_disable: true`: the container
+    /// is spared by the OOM killer, so the host kills other processes first.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub oom: bool,
 }
 
 /// A `bind.grants` key: a project, or a service of one.

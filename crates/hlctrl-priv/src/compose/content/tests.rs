@@ -908,3 +908,78 @@ compose:
         ]
     );
 }
+
+/// `annotations`, a logging driver or option that leaves the node, and an
+/// OOM exemption are each refused unless the service's grant sets the
+/// matching flag; a local log with harmless options and a non-negative
+/// `oom_score_adj` are no capability.
+#[test]
+fn annotations_logging_and_oom_need_a_grant() {
+    let yaml = r#"
+version: 1
+peer_uid: 991
+roots:
+  docker:
+    path: /fast/docker
+    projects: true
+compose:
+  grants:
+    web/granted:
+      annotations: true
+      logging: true
+      oom: true
+"#;
+    let compose = parse_policy(yaml).unwrap().compose().clone();
+    let svc = json!({
+        "image": "x",
+        "annotations": {"cdi.k8s.io/x": "nvidia.com/gpu=0"},
+        "logging": {"driver": "syslog", "options": {"syslog-address": "unix:///run/x"}},
+        "oom_score_adj": -1000,
+        "oom_kill_disable": true
+    });
+    let local = json!({
+        "image": "x",
+        "logging": {"driver": "json-file", "options": {"max-size": "10m", "mode": "non-blocking",
+                                                       "fluentd-address": "x:1"}},
+        "oom_score_adj": 500
+    });
+    let journal = json!({"image": "x", "annotations": ["a.b=c"],
+                         "logging": {"options": {"tag": "x", "gelf-address": "udp://x"}}});
+    let cfg =
+        json!({"services": {"plain": svc, "granted": svc, "local": local, "journal": journal}});
+    let r = rendered(cfg.to_string().as_bytes(), "web").unwrap();
+    let got: Vec<(String, String, String)> =
+        check(&ProjectName::parse("web").unwrap(), &compose, &r.facts)
+            .into_iter()
+            .map(|r| (r.service.unwrap(), r.path, r.rule))
+            .collect();
+    let refused = |s: &str| {
+        vec![
+            v(s, "annotations:cdi.k8s.io/x", "capability:annotations"),
+            v(s, "logging.driver:syslog", "capability:logging"),
+            v(s, "oom_score_adj:-1000", "capability:oom"),
+            v(s, "oom_kill_disable", "capability:oom"),
+        ]
+    };
+    let mut want = Vec::new();
+    want.extend(
+        refused("granted")
+            .into_iter()
+            .map(|(s, p, _)| (s, p, GRANTED.to_string())),
+    );
+    want.extend([
+        v("journal", "annotations:a.b", "capability:annotations"),
+        v(
+            "journal",
+            "logging.options.gelf-address",
+            "capability:logging",
+        ),
+        v(
+            "local",
+            "logging.options.fluentd-address",
+            "capability:logging",
+        ),
+    ]);
+    want.extend(refused("plain"));
+    assert_eq!(got, want);
+}

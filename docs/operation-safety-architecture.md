@@ -1069,7 +1069,7 @@ the genuinely unusual:
   `wollomatic/socket-proxy` image from Docker Hub or `ghcr.io` that the node
   pulled from that repository, not built locally, not privileged, with no
   added capabilities, devices, host namespaces, unconfined security options,
-  `volumes_from` or lifecycle hooks, whose only host mount is the docker
+  `annotations`, `volumes_from` or lifecycle hooks, whose only host mount is the docker
   socket — may mount the raw socket. A tag is a name any local build or tag
   on the node can take, so the image qualifies only when (1) no service of the
   project builds an image of that repository (its `image` or a `build.tags`
@@ -1226,6 +1226,9 @@ and `compose.config` give one verdict). Each capability is a report of kind
 | a `gpus` or `deploy.resources.reservations.devices` entry asking for any device (`count`, no `device_ids`, another driver, `options`), a `runtime` other than `runc` | `capability:gpu` | `gpu` |
 | a device a request names (`device_ids` with driver `cdi`, `nvidia` or none, no `count`), or a CDI name in `devices` | `capability:devices` | `gpu`, or that CDI name in `devices` |
 | a `group_add` entry | `capability:group_add` | that entry in `group_add` |
+| an `annotations` entry (path `annotations:<key>`): OCI annotations, which a runtime other than runc acts on (CDI device injection, crun's `run.oci.*`) | `capability:annotations` | `annotations` |
+| a `logging` driver other than `json-file`, `local`, `journald` or `none` (path `logging.driver:<d>`: dockerd, as root, would connect to an address or socket), or an option outside its driver's harmless ones (path `logging.options.<key>`: `max-size`, `max-file`, `compress` for `json-file` and `local`; `tag`, `labels`, `labels-regex`, `env`, `env-regex` for `json-file` and `journald`; `mode`, `max-buffer-size` for any; no driver is judged as `json-file`) | `capability:logging` | `logging` |
+| a negative `oom_score_adj`, or `oom_kill_disable: true`: the OOM killer spares the container and kills host processes first | `capability:oom` | `oom` |
 
 A `network_mode: service:<name>` whose chain ends at a service with a network
 of its own is no capability and is not reported.

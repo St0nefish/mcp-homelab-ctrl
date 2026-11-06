@@ -684,9 +684,10 @@ async fn helper_judges_bind_classes_and_socket_proxies() {
 /// Compose capabilities (§10.10) on the real compose renderer, against the
 /// suite policy's `compose.grants`: a granted service is admitted exactly
 /// what its grant lists, another capability of a granted service, a grant
-/// whose pinned image differs, a service with no grant and one attached to
-/// the external `host` network (host networking, as `network_mode: host`) are
-/// refused. `compose.run up` refuses `capdeny` with exactly those refusals and
+/// whose pinned image differs, a service with no grant, one attached to the
+/// external `host` network (host networking, as `network_mode: host`) and one
+/// logging to syslog with a negative `oom_score_adj` are refused.
+/// `compose.run up` refuses `capdeny` with exactly those refusals and
 /// creates no container; `capok`, granted all it sets under an image pin
 /// the node pulled from its registry, comes up and goes down.
 #[tokio::test]
@@ -718,6 +719,8 @@ async fn helper_judges_compose_capabilities() {
             "granted cap_add:NET_ADMIN ok",
             "granted group_add:video ok",
             "hostnet network_mode:host capability:host_network",
+            "logsys logging.driver:syslog capability:logging",
+            "logsys oom_score_adj:-500 capability:oom",
             "pinned network_mode:host capability:image_mismatch",
             "ungranted network_mode:host capability:host_network",
             "ungranted privileged capability:privileged",
@@ -755,6 +758,8 @@ async fn helper_judges_compose_capabilities() {
         refused,
         [
             "hostnet capability capability:host_network",
+            "logsys capability capability:logging",
+            "logsys capability capability:oom",
             "pinned capability capability:image_mismatch",
             "ungranted capability capability:host_network",
             "ungranted capability capability:privileged",

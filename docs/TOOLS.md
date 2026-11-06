@@ -493,7 +493,7 @@ and disagree resolve to `required`.
     `read_only_required:<class>`, `invalid_path`, `volume_driver`,
     `other_project_volume`, `unowned_volume`, `unjudged_key`, and the compose
     capability refusals
-    `capability:<privileged|cap_add|host_network|host_namespace|unconfined|device_cgroup_rules|gpu|devices|group_add|image_mismatch|image_not_pulled|image_unverified>`,
+    `capability:<privileged|cap_add|host_network|host_namespace|unconfined|device_cgroup_rules|gpu|devices|group_add|annotations|logging|oom|image_mismatch|image_not_pulled|image_unverified>`,
     whose violations have `kind` `capability`, as do `unjudged_key` and
     `socket_proxy_not_pulled` and `socket_proxy_unverified`) and the `denied` rules `secret_dir`, `secret_name`,
     `snapshot_dir`, `symlink`, `validated_name`, `redacted`,

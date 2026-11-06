@@ -9,7 +9,7 @@
 //! here, and nothing about it widens what the container can reach:
 //! not `privileged`, no `cap_add`, no `devices`, no host namespace, no
 //! unconfined `security_opt`, no `group_add`, no device request, no
-//! `volumes_from`, no lifecycle hook. Its tier says whether the proxy
+//! `annotations`, no `volumes_from`, no lifecycle hook. Its tier says whether the proxy
 //! forwards writes; a tier that cannot be read from the rendered service is
 //! [`Tier::Write`].
 
@@ -104,6 +104,7 @@ pub fn candidate(f: &ServiceFacts) -> Option<ProxyImage> {
         || f.unconfined
         || !f.group_add.is_empty()
         || !f.device_requests.is_empty()
+        || !f.annotations.is_empty()
         || f.volumes_from;
     (!widened).then_some(kind)
 }
@@ -251,6 +252,7 @@ mod tests {
                 )]
             },
             |f: &mut ServiceFacts| f.volumes_from = true,
+            |f: &mut ServiceFacts| f.annotations = vec!["cdi.k8s.io/x".into()],
             |f: &mut ServiceFacts| f.image = None,
             |f: &mut ServiceFacts| f.image = Some("alpine".into()),
         ] {

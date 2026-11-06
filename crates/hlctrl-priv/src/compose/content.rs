@@ -22,6 +22,9 @@
 //! | a `devices` entry that is a CDI name | `devices:<name>` | `gpu`, or that name in `devices` | `capability:devices` |
 //! | a `runtime` other than `runc` | `runtime:<value>` | `gpu` | `capability:gpu` |
 //! | a `group_add` entry | `group_add:<entry>` | that entry in `group_add` | `capability:group_add` |
+//! | an `annotations` key | `annotations:<key>` | `annotations` | `capability:annotations` |
+//! | a `logging` driver other than [`super::extract::LOCAL_LOG_DRIVERS`], or an option outside its driver's harmless ones | `logging.driver:<d>`, `logging.options.<key>` | `logging` | `capability:logging` |
+//! | a negative `oom_score_adj`, `oom_kill_disable: true` | `oom_score_adj:<n>`, `oom_kill_disable` | `oom` | `capability:oom` |
 //!
 //! A capability is allowed (`compose_grant`) only by the grant keyed on
 //! exactly this `project/service`; there is no project-wide or global grant.
@@ -229,6 +232,20 @@ fn items(f: &ServiceFacts, g: &CapGrant, net_end: impl Fn(&str) -> NetworkEnd) -
             g.group_add.contains(grp),
             Fixed::CapGroupAdd,
         );
+    }
+    for a in &f.annotations {
+        let path = if a == "annotations" {
+            a.clone()
+        } else {
+            format!("annotations:{a}")
+        };
+        push(path, g.annotations, Fixed::CapAnnotations);
+    }
+    for l in &f.logging {
+        push(l.clone(), g.logging, Fixed::CapLogging);
+    }
+    for o in &f.oom {
+        push(o.clone(), g.oom, Fixed::CapOom);
     }
     out
 }

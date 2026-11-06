@@ -380,6 +380,12 @@ services:
     command: ["sleep", "600"]
     network_mode: host
     privileged: true
+  logsys:
+    image: alpine:3.21
+    command: ["sleep", "600"]
+    logging:
+      driver: syslog
+    oom_score_adj: -500
 '
 project capok 'services:
   app:

@@ -1493,6 +1493,13 @@ crate::floor::id_enum! {
         CapDevices => "capability:devices",
         /// A `group_add` entry not granted.
         CapGroupAdd => "capability:group_add",
+        /// An `annotations` entry, not granted.
+        CapAnnotations => "capability:annotations",
+        /// A `logging` driver that sends the log off the node, or an option
+        /// outside the local drivers' harmless ones, not granted.
+        CapLogging => "capability:logging",
+        /// A negative `oom_score_adj` or `oom_kill_disable`, not granted.
+        CapOom => "capability:oom",
         /// The grant pins an `image` the service does not run as written,
         /// or the service builds its image.
         CapImageMismatch => "capability:image_mismatch",
@@ -1973,6 +1980,9 @@ mod tests {
             ("capability:gpu", BindRule::Fixed(F::CapGpu)),
             ("capability:devices", BindRule::Fixed(F::CapDevices)),
             ("capability:group_add", BindRule::Fixed(F::CapGroupAdd)),
+            ("capability:annotations", BindRule::Fixed(F::CapAnnotations)),
+            ("capability:logging", BindRule::Fixed(F::CapLogging)),
+            ("capability:oom", BindRule::Fixed(F::CapOom)),
             (
                 "capability:image_mismatch",
                 BindRule::Fixed(F::CapImageMismatch),
