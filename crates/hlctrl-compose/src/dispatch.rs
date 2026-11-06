@@ -265,7 +265,10 @@ async fn stream_op<O: Op>(
     };
     let drain_fut = async {
         let mut tx_alive = true;
-        while let Some(StreamLine { line, is_stderr }) = line_rx.recv().await {
+        while let Some(StreamLine {
+            line, is_stderr, ..
+        }) = line_rx.recv().await
+        {
             if let Some(ev) = parse_line(key, &line, is_stderr) {
                 if let (
                     Some(fold),

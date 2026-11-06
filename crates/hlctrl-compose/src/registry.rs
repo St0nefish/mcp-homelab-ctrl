@@ -27,6 +27,10 @@
 //! controller instead, so it is refused ([`RegistryError::NodeLocal`]) without
 //! a request.
 //!
+//! A response body is read through [`read_json_capped`]: a manifest or index
+//! over [`MANIFEST_MAX_BYTES`], or a token response over [`TOKEN_MAX_BYTES`],
+//! is refused ([`RegistryError::TooLarge`]) without being buffered whole.
+//!
 //! Each request has [`CONNECT_TIMEOUT`] to connect and [`REQUEST_TIMEOUT`] in
 //! all; one lookup, every request of it included, has [`LOOKUP_DEADLINE`].
 
@@ -65,6 +69,11 @@ const INDEX_TYPES: [&str; 2] = [
     "application/vnd.oci.image.index.v1+json",
     "application/vnd.docker.distribution.manifest.list.v2+json",
 ];
+
+/// The largest manifest or index body a lookup reads.
+pub const MANIFEST_MAX_BYTES: usize = 4 * 1024 * 1024;
+/// The largest token response a lookup reads.
+pub const TOKEN_MAX_BYTES: usize = 64 * 1024;
 
 /// How long one registry request may take to connect.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -150,6 +159,8 @@ pub enum RegistryError {
         #[source]
         source: reqwest::Error,
     },
+    #[error("{url}: the response is larger than the {limit}-byte limit")]
+    TooLarge { url: String, limit: usize },
     #[error("{url}: HTTP {status}")]
     Status { url: String, status: u16 },
     #[error("{url}: unsupported authentication challenge '{challenge}'")]
@@ -221,6 +232,7 @@ impl RegistryError {
             Self::Challenge { .. }
             | Self::InsecureRealm { .. }
             | Self::NoToken { .. }
+            | Self::TooLarge { .. }
             | Self::Manifest { .. } => K::Protocol,
             Self::NoCredentials { .. } => K::Auth,
             Self::NoPlatform { .. } => K::NoPlatform,
@@ -618,10 +630,7 @@ impl RegistryClient {
             .get(CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .map(|v| v.split(';').next().unwrap_or(v).to_string());
-        let body: serde_json::Value = resp.json().await.map_err(|e| RegistryError::Body {
-            url: url.to_string(),
-            source: e,
-        })?;
+        let body = read_json_capped(resp, url, MANIFEST_MAX_BYTES).await?;
         Ok(Manifest { media_type, body })
     }
 
@@ -705,10 +714,7 @@ impl RegistryClient {
                 status: resp.status().as_u16(),
             });
         }
-        let body: serde_json::Value = resp.json().await.map_err(|e| RegistryError::Body {
-            url: realm.clone(),
-            source: e,
-        })?;
+        let body = read_json_capped(resp, realm, TOKEN_MAX_BYTES).await?;
         body.get("token")
             .or_else(|| body.get("access_token"))
             .and_then(|t| t.as_str())
@@ -716,6 +722,43 @@ impl RegistryClient {
             .map(|t| Auth::Bearer(t.to_string()))
             .ok_or_else(|| RegistryError::NoToken { url: realm.clone() })
     }
+}
+
+/// Read a response body as JSON, holding at most `limit` bytes of it.
+///
+/// A declared `Content-Length` over the limit is refused before the body is
+/// read; otherwise the body is read chunk by chunk and refused as soon as the
+/// running total passes the limit, so an endless or oversized body is never
+/// buffered whole.
+async fn read_json_capped(
+    mut resp: reqwest::Response,
+    url: &str,
+    limit: usize,
+) -> Result<serde_json::Value, RegistryError> {
+    let too_large = || RegistryError::TooLarge {
+        url: url.to_string(),
+        limit,
+    };
+    if resp
+        .content_length()
+        .is_some_and(|n| usize::try_from(n).map_or(true, |n| n > limit))
+    {
+        return Err(too_large());
+    }
+    let mut body: Vec<u8> = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|source| RegistryError::Body {
+        url: url.to_string(),
+        source,
+    })? {
+        if body.len() + chunk.len() > limit {
+            return Err(too_large());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&body).map_err(|e| RegistryError::Manifest {
+        url: url.to_string(),
+        message: format!("the response is not JSON: {e}"),
+    })
 }
 
 /// The `key="value"` parameters of a challenge. A quoted value may hold a
@@ -1042,6 +1085,13 @@ mod tests {
         r
     }
 
+    fn json_text(media: &str, body: String) -> Response {
+        let mut r = body.into_response();
+        r.headers_mut()
+            .insert("content-type", HeaderValue::from_str(media).unwrap());
+        r
+    }
+
     fn unauthorized(challenge: String) -> Response {
         let mut r = AxStatus::UNAUTHORIZED.into_response();
         r.headers_mut().insert(
@@ -1130,6 +1180,26 @@ mod tests {
             }
             // A 401 with no challenge at all.
             "/v2/refused/manifests/latest" => AxStatus::UNAUTHORIZED.into_response(),
+            // A manifest over the size limit, declared by Content-Length.
+            "/v2/huge/manifests/latest" => json_text(MANIFEST, "x".repeat(MANIFEST_MAX_BYTES + 1)),
+            // The same, streamed with no Content-Length.
+            "/v2/endless/manifests/latest" => {
+                let chunk = axum::body::Bytes::from(vec![b' '; 64 * 1024]);
+                let chunks = MANIFEST_MAX_BYTES / chunk.len() + 2;
+                let stream = futures::stream::iter(
+                    (0..chunks).map(move |_| Ok::<_, std::io::Error>(chunk.clone())),
+                );
+                let mut r = Response::new(axum::body::Body::from_stream(stream));
+                r.headers_mut()
+                    .insert("content-type", HeaderValue::from_static(MANIFEST));
+                r
+            }
+            // A token realm answering with an oversize body.
+            "/v2/bigtoken/manifests/latest" => unauthorized(format!(
+                r#"Bearer realm="{}/bigtoken",service="stub""#,
+                s.base
+            )),
+            "/bigtoken" => json_text("application/json", "t".repeat(TOKEN_MAX_BYTES + 1)),
             // A registry that never answers in time.
             "/v2/slow/manifests/latest" => {
                 tokio::time::sleep(Duration::from_secs(10)).await;
@@ -1376,5 +1446,35 @@ mod tests {
             .unwrap_err();
         assert!(matches!(e, RegistryError::Deadline { .. }), "{e:?}");
         assert_eq!(e.kind(), RegistryErrorKind::Timeout);
+    }
+
+    #[tokio::test]
+    async fn an_oversize_manifest_is_refused_whether_declared_or_streamed() {
+        let s = stub().await;
+        let c = client(&s, Credentials::default());
+        for repo in ["huge", "endless"] {
+            let e = c
+                .config_digest(&format!("{STUB}/{repo}"), &amd64())
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(e, RegistryError::TooLarge { limit, .. } if limit == MANIFEST_MAX_BYTES),
+                "{repo}: {e:?}"
+            );
+            assert_eq!(e.kind(), RegistryErrorKind::Protocol);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_oversize_token_response_is_refused() {
+        let s = stub().await;
+        let e = client(&s, Credentials::default())
+            .config_digest(&format!("{STUB}/bigtoken"), &amd64())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(e, RegistryError::TooLarge { limit, .. } if limit == TOKEN_MAX_BYTES),
+            "{e:?}"
+        );
     }
 }

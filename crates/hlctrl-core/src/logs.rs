@@ -72,6 +72,10 @@ use crate::types::{LogsResult, LogsSource, ServiceMatch};
 /// or compose service name is exactly one of these.
 pub const LOKI_UNCOLLECTED_CONTAINERS: [&str; 2] = ["alloy", "loki"];
 
+/// The most line text [`logs_of`] returns, in bytes. Lines past it are
+/// dropped and `LogsResult::truncated` is set.
+pub const DOCKER_LOGS_MAX_BYTES: usize = 8 * 1024 * 1024;
+
 fn invalid(message: impl Into<String>) -> HlError {
     HlError::InvalidInput {
         message: message.into(),
@@ -651,12 +655,13 @@ pub async fn logs_of(
         follow: false,
     };
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let mut sink = LineSink::new(tx);
+    let mut sink = LineSink::new(tx).with_total_budget(DOCKER_LOGS_MAX_BYTES);
     let read = runner
         .priv_client(&entry.ssh_host, &cfg.deploy_user)
         .call_streaming::<DockerLogs>(&params, None, &mut sink)
         .await?;
     sink.finish();
+    let truncated = sink.truncated();
     drop(sink);
     let mut lines = Vec::new();
     while let Ok(l) = rx.try_recv() {
@@ -670,8 +675,9 @@ pub async fn logs_of(
         source: LogsSource::Docker,
         lines,
         timestamps: Vec::new(),
-        // The helper cut the read short: its time limit or its output cap.
-        truncated: read.truncated || read.timed_out,
+        // Cut short by the helper (its time limit or its output cap) or by
+        // this sink (its line cap or its total budget).
+        truncated: truncated || read.truncated || read.timed_out,
     })
 }
 
@@ -876,6 +882,40 @@ nodes:
         assert_eq!(call.params["tail"], 100);
         assert_eq!(call.params["follow"], false);
         assert!(call.params.get("since").is_none());
+    }
+
+    /// More line text than `DOCKER_LOGS_MAX_BYTES` is not all collected, and
+    /// the result says so.
+    #[tokio::test]
+    async fn docker_logs_are_bounded_and_flagged_truncated() {
+        let line: &'static [u8] = Box::leak(vec![b'y'; 1023].into_boxed_slice());
+        let block: &'static [u8] = Box::leak(
+            line.iter()
+                .copied()
+                .chain(std::iter::once(b'\n'))
+                .cycle()
+                .take(1024 * 64)
+                .collect::<Vec<u8>>()
+                .into_boxed_slice(),
+        );
+        let chunks = vec![(STREAM_OUT, block); (DOCKER_LOGS_MAX_BYTES / block.len()) + 8];
+        let h = helper("svc", vec![row("svc", "svc", "svc")], chunks);
+        let runner = Nodes::new().up("nodea.host", h);
+        let result = docker_logs(
+            &runner,
+            &inv(INV_ONE_NODE),
+            &test_cfg(),
+            "svc",
+            None,
+            100,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(result.truncated);
+        let held: usize = result.lines.iter().map(String::len).sum();
+        assert!(held <= DOCKER_LOGS_MAX_BYTES, "{held}");
+        assert!(!result.lines.is_empty());
     }
 
     #[tokio::test]

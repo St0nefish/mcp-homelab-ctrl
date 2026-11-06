@@ -107,6 +107,13 @@ nodes:
     # helper: false             # node without the helper (e.g. a firewall)
 ```
 
+`ssh_host` and `ssh_user` are checked when the inventory loads, and an entry that fails is a
+configuration error naming the field (the file does not load; nothing is stripped). Each must be
+non-empty, must not start with `-`, and must not contain whitespace, control characters, `@`,
+`/` (so no `://`). A host is a name, an IP address (`:` and `%` allowed, so IPv6 works) or an
+`~/.ssh/config` alias; the user and port are never part of it, since ssh would let them
+override the configured ones. A login additionally may not contain `:`.
+
 `nodes/<node>/policy.yaml`: the node's helper policy, keyed by the same node name. Minimal
 working policy (it must be valid against the schema in
 `crates/hlctrl-priv/src/policy/schema.rs`; unknown keys are rejected; no YAML anchors):
@@ -306,7 +313,7 @@ variable stops the server.
 | Config repo read token | `HL_CONFIG_TOKEN(_FILE)` | Read-only. |
 | State repo write token | `HL_STATE_TOKEN(_FILE)` | Read-write on the state repo only. Different from the config token. |
 | SSH private key | `SSH_IDENTITY_FILE` | The key whose public half is on every node. |
-| `known_hosts` | `SSH_KNOWN_HOSTS_FILE` | Persist it: without it, every image update re-trusts every node on first contact. `SSH_STRICT_HOST_CHECKING` defaults to accept-new. |
+| `known_hosts` | `SSH_KNOWN_HOSTS_FILE` | Persist it: without it the pins live in the image's `/root/.ssh` volume and are lost with it (an anonymous volume does not survive `docker rm -v`, `compose down -v` or a prune), after which every node is trusted again on first contact. `SSH_STRICT_HOST_CHECKING` defaults to accept-new. With accept-new and no `SSH_KNOWN_HOSTS_FILE`, the server logs a warning at startup saying so. |
 
 ### 3.3 Run it (AGENT)
 

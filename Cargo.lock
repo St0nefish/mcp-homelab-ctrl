@@ -1140,6 +1140,7 @@ dependencies = [
  "crossterm",
  "futures",
  "hlctrl-compose",
+ "hlctrl-core",
  "ratatui",
  "tokio",
 ]

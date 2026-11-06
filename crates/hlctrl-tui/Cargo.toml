@@ -8,6 +8,7 @@ publish     = ["gitea"]
 
 [dependencies]
 hlctrl-compose = { workspace = true }
+hlctrl-core    = { workspace = true }
 ratatui       = { workspace = true }
 crossterm     = { workspace = true }
 tokio         = { workspace = true }

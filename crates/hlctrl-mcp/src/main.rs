@@ -6358,6 +6358,9 @@ async fn main() -> anyhow::Result<()> {
 
     // Load config.
     let cfg = Config::from_env().context("failed to load configuration from environment")?;
+    if let Some(warning) = cfg.host_key_trust_warning() {
+        tracing::warn!("{warning}");
+    }
     // Draw the redacted-file token key now: a server that cannot must not
     // start, rather than fail its first redacted read.
     hlctrl_core::files::redact::token::init_token_key()

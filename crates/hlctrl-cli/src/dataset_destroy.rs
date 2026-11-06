@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 use hlctrl_core::HlError;
 use hlctrl_core::changelog::ChangeRecord;
 use hlctrl_core::config::Config;
+use hlctrl_core::display_escape::{escape_line, escape_text};
 use hlctrl_core::files::apply::{HolderTool, write_holder};
 use hlctrl_core::fs::btrfs_mutate::SubvolumePreflight;
 use hlctrl_core::fs::btrfs_target::{self, SubvolumePath};
@@ -78,7 +79,14 @@ pub fn confirmation_matches(typed: &str, dataset: &DatasetName) -> bool {
 }
 
 /// A human-readable preflight of `pre.dataset` on the inventory node `node`.
+///
+/// The names, paths and process names in it come from the node, so the text
+/// is escaped for the terminal (`display_escape`).
 pub fn render_preflight(pre: &DestroyPreflight, node: &str) -> String {
+    escape_text(&render_preflight_raw(pre, node)).into_owned()
+}
+
+fn render_preflight_raw(pre: &DestroyPreflight, node: &str) -> String {
     let mut s = String::new();
     let _ = writeln!(s, "Destroy preflight for {} on {node}", pre.dataset);
     let _ = writeln!(s, "\nDatasets ({}):", pre.datasets.len());
@@ -216,15 +224,15 @@ struct StderrObserver;
 
 impl FsObserver for StderrObserver {
     fn info(&self, message: &str) {
-        eprintln!("{message}");
+        eprintln!("{}", escape_line(message));
     }
 
     fn step(&self, message: &str) {
-        eprintln!("==> {message}");
+        eprintln!("==> {}", escape_line(message));
     }
 
     fn warn(&self, message: &str) {
-        eprintln!("warning: {message}");
+        eprintln!("warning: {}", escape_line(message));
     }
 }
 
@@ -329,9 +337,13 @@ pub async fn run(
                 println!("{}", serde_json::to_string_pretty(&v)?);
             } else {
                 for step in &out.steps {
-                    println!("{step}");
+                    println!("{}", escape_line(&step.to_string()));
                 }
-                println!("Destroyed {} on {node}.", out.dataset);
+                println!(
+                    "Destroyed {} on {}.",
+                    escape_line(&out.dataset.to_string()),
+                    escape_line(&node)
+                );
                 if let Some(error) = changelog.get("error") {
                     eprintln!("warning: changelog entry not written: {error}");
                 }
@@ -397,8 +409,13 @@ fn btrfs_blocker_line(b: &BtrfsBlocker) -> String {
     }
 }
 
-/// A human-readable btrfs destroy preflight on the inventory node `node`.
+/// A human-readable btrfs destroy preflight on the inventory node `node`,
+/// escaped for the terminal like [`render_preflight`].
 pub fn render_btrfs_preflight(pre: &SubvolumePreflight, node: &str) -> String {
+    escape_text(&render_btrfs_preflight_raw(pre, node)).into_owned()
+}
+
+fn render_btrfs_preflight_raw(pre: &SubvolumePreflight, node: &str) -> String {
     let mut s = String::new();
     let _ = writeln!(
         s,
@@ -501,7 +518,11 @@ async fn run_btrfs(
         v["changelog"] = changelog;
         println!("{}", serde_json::to_string_pretty(&v)?);
     } else {
-        println!("Destroyed btrfs subvolume {} on {node}.", out.dataset);
+        println!(
+            "Destroyed btrfs subvolume {} on {}.",
+            escape_line(&out.dataset.to_string()),
+            escape_line(&node)
+        );
         if let Some(error) = changelog.get("error") {
             eprintln!("warning: changelog entry not written: {error}");
         }

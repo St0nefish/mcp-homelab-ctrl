@@ -39,6 +39,7 @@ use hlctrl_core::changelog::{
 use hlctrl_core::compose_read::{ComposeTarget as CoreComposeTarget, compose_read};
 use hlctrl_core::config::Config;
 use hlctrl_core::discovery;
+use hlctrl_core::display_escape::{escape_line, escape_text};
 use hlctrl_core::files::list::list_dir;
 use hlctrl_core::files::read::read_served;
 use hlctrl_core::files::target::{FileSelector, dir_selector, resolve_addressed};
@@ -421,6 +422,10 @@ enum Cmd {
         /// Act on every enabled node (the default when `--node` is absent).
         #[arg(long)]
         all_nodes: bool,
+        /// With `--update`: skip the typed confirmation (the node name, or
+        /// `all-nodes`). Without it a non-terminal stdin is refused.
+        #[arg(long, requires = "update")]
+        yes: bool,
     },
 
     /// Manage the local `homelab-state` clone that backs the changelog.
@@ -541,6 +546,13 @@ enum Cmd {
         /// required where the policy requires one.
         #[arg(long)]
         no_changelog: bool,
+
+        /// `down`, `rm` and `rmi` only: skip the typed confirmation (the
+        /// project, or the node name or `all-nodes` for a bulk run). Without
+        /// it a non-terminal stdin is refused. Refused for any other
+        /// operation.
+        #[arg(long)]
+        yes: bool,
     },
 }
 
@@ -693,7 +705,8 @@ fn render_failure(f: &Failure) -> String {
     if !f.body_printed {
         text.push_str(&node_cmds::render_hints(&node_cmds::error_json(&f.error)));
     }
-    text
+    // Helper messages and node names reach this text: shown escaped.
+    escape_text(&text).into_owned()
 }
 
 async fn run_cli(cli: Cli) -> Result<(), Failure> {
@@ -772,7 +785,11 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
             let result = discovery::which(&runner, &inv, &cfg, &service, node.as_deref()).await?;
             if !matches!(out, OutputFormat::Json) {
                 for s in &result.skipped {
-                    eprintln!("warning: node {} skipped: {}", s.node, s.error);
+                    eprintln!(
+                        "warning: node {} skipped: {}",
+                        escape_line(&s.node),
+                        escape_line(&s.error.to_string())
+                    );
                 }
             }
             emit(out, &result);
@@ -998,9 +1015,16 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
             version,
             node,
             reason,
+            yes,
             ..
         } => {
             let target = hlctrl_core::helper_update::parse_target(version.as_deref())?;
+            privileges::confirm_update(
+                node.as_deref(),
+                &target,
+                yes,
+                &node_cmds::confirm_on_terminal,
+            )?;
             let mut reports = privileges::update_nodes(
                 &runner,
                 &inv,
@@ -1196,7 +1220,15 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
             pull,
             reason,
             no_changelog,
+            yes,
         } => {
+            if yes && !compose_ops::needs_confirmation(op) {
+                return Err(anyhow!(
+                    "--yes applies only to `compose down`, `rm` and `rmi`, not `{}`",
+                    op_name(op)
+                )
+                .into());
+            }
             let signal = hlctrl_compose::model::signal_for(op_name(op), signal)?;
             let build = hlctrl_compose::model::build_opts_for(op_name(op), no_cache, pull)?;
             let selection = TargetSelection::validate(service, node, all_nodes, include, exclude)
@@ -1224,6 +1256,7 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
                 registry,
                 reason.as_deref(),
                 EntryMode::from_flag(!no_changelog),
+                yes,
             )
             .await?;
         }
@@ -1380,6 +1413,7 @@ async fn run_compose_cmd(
     check_registry: bool,
     reason: Option<&str>,
     mode: EntryMode,
+    yes: bool,
 ) -> Result<()> {
     // ------------------------------------------------------------------
     // Step 1: Build targets
@@ -1387,6 +1421,16 @@ async fn run_compose_cmd(
     let targets = build_targets(runner.as_ref(), inv, cfg, &selection)
         .await
         .context("failed to build compose targets")?;
+
+    // `down`, `rm` and `rmi` are confirmed (typed, or `--yes`) before anything
+    // runs, the way the node commands confirm their destructive ops.
+    compose_ops::confirm_compose(
+        op,
+        &selection,
+        &targets,
+        yes,
+        &node_cmds::confirm_on_terminal,
+    )?;
 
     // ------------------------------------------------------------------
     // Step 2: check op — no scheduler, no TUI
@@ -1419,7 +1463,10 @@ async fn run_compose_cmd(
     let graph = match ProjectGraph::build(&yaml_map) {
         Ok(g) => g,
         Err(e) => {
-            eprintln!("warning: dep-graph build error (running without ordering): {e}");
+            eprintln!(
+                "warning: dep-graph build error (running without ordering): {}",
+                escape_line(&e.to_string())
+            );
             // Fall back to an empty graph so the run still proceeds.
             ProjectGraph::build(&std::collections::BTreeMap::new()).unwrap()
         }
@@ -1558,7 +1605,7 @@ async fn run_compose_cmd(
 
         if !failed.is_empty() {
             for r in &failed {
-                eprintln!("  FAILED: {}", r.key);
+                eprintln!("  FAILED: {}", escape_line(&r.key));
             }
             process::exit(1);
         }
@@ -1736,11 +1783,13 @@ fn render_logs(
     }
     let mut out = String::new();
     for (i, line) in result.lines.iter().enumerate() {
+        // Log lines come from containers: escaped for the terminal, per line,
+        // so the line ending added here stays a line ending.
         if timestamps && let Some(ts) = result.timestamps.get(i) {
-            out.push_str(ts);
+            out.push_str(&escape_line(ts));
             out.push(' ');
         }
-        out.push_str(line);
+        out.push_str(&escape_line(line));
         out.push('\n');
     }
     Ok(out)
@@ -1776,6 +1825,13 @@ fn print_table_value(v: &serde_json::Value) {
     print!("{}", format_table_value(v));
 }
 
+/// [`format_table_value_raw`] for a terminal: the values in the table come
+/// from nodes, so every control character in them is escaped
+/// (`display_escape`; line breaks the table itself wrote are kept).
+fn format_table_value(v: &serde_json::Value) -> String {
+    escape_text(&format_table_value_raw(v)).into_owned()
+}
+
 /// Append a `(N <noun>s hidden by filesystem rules)` line when `value`'s
 /// `key` is a non-zero count.
 ///
@@ -1803,10 +1859,10 @@ fn write_hidden_note(
 
 /// Format a JSON value as a human-readable table string.
 ///
-/// This is the testable core of the table rendering logic. `print_table_value`
+/// This is the testable core of the table rendering logic. `format_table_value`
 /// delegates here; tests call this directly to inspect the output without
 /// capturing stdout.
-fn format_table_value(v: &serde_json::Value) -> String {
+fn format_table_value_raw(v: &serde_json::Value) -> String {
     use std::fmt::Write as FmtWrite;
     let mut out = String::new();
 
@@ -4063,6 +4119,44 @@ mod tests {
     #[test]
     fn logs_service_with_unit_parses_core_refuses() {
         assert!(Cli::try_parse_from(["hlctrl", "logs", "web", "--unit", "x"]).is_ok());
+    }
+
+    /// Container output is shown, never obeyed: an escape sequence in a log
+    /// line (or a Loki timestamp) is rendered visibly in the text output and
+    /// left as it is in the JSON result.
+    #[test]
+    fn render_logs_escapes_control_sequences_for_the_terminal_only() {
+        let mut r = logs_result(LogsSource::Loki, true, false);
+        r.lines = vec!["x\u{1b}]52;c;aGk=\u{7}y".into(), "ok\tfine".into()];
+        r.timestamps = vec!["t\u{1b}[2J".into(), "t2".into()];
+        let text = render_logs(&r, true, false).unwrap();
+        assert!(
+            !text
+                .chars()
+                .any(|c| c.is_control() && c != '\n' && c != '\t'),
+            "{text:?}"
+        );
+        assert_eq!(text, "t\\u{1b}[2J x\\u{1b}]52;c;aGk=\\u{7}y\nt2 ok\tfine\n");
+        let json = render_logs(&r, false, true).unwrap();
+        assert!(
+            !json.contains('\u{1b}') && json.contains("\\u001b"),
+            "{json}"
+        );
+        let back: LogsResult = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.lines[0], "x\u{1b}]52;c;aGk=\u{7}y");
+    }
+
+    #[test]
+    fn table_and_failure_text_is_escaped() {
+        let v =
+            serde_json::json!({"volumes": [{"node": "a\u{1b}[31m", "status": "zfs", "pools": []}]});
+        let t = format_table_value(&v);
+        assert!(!t.chars().any(|c| c.is_control() && c != '\n'), "{t:?}");
+        assert!(t.contains("a\\u{1b}[31m"), "{t:?}");
+        let f = Failure::from(anyhow::anyhow!("helper said \u{1b}]0;pwned\u{7}"));
+        let r = render_failure(&f);
+        assert!(!r.chars().any(|c| c.is_control() && c != '\n'), "{r:?}");
+        assert!(r.contains("\\u{1b}]0;pwned"), "{r:?}");
     }
 
     #[test]

@@ -131,9 +131,11 @@ pub struct Config {
     /// Path to the `known_hosts` file (`SSH_KNOWN_HOSTS_FILE`).  `None` uses
     /// OpenSSH's default (`~/.ssh/known_hosts`).
     ///
-    /// The release images keep `$HOME/.ssh` in the container's writable layer,
-    /// so an unset knob means the trust store is lost on every image update and
-    /// every node silently re-TOFUs.  See DESIGN §6.6.
+    /// The release images declare `/root/.ssh` a volume, so an unset knob
+    /// keeps the pins there: they survive an image update only while that
+    /// volume does (a bind mount or named volume), and are lost with an
+    /// anonymous one, after which every node is trusted again on first
+    /// contact.  See [`Config::host_key_trust_warning`] and DESIGN §6.6.
     pub known_hosts_file: Option<PathBuf>,
     /// Global SSH port override (`SSH_PORT`).  `None` uses the ssh default (22).
     /// Applies to ALL nodes — there is no per-node port today.
@@ -333,6 +335,27 @@ impl Config {
     }
 
     // ── SSH helpers ───────────────────────────────────────────────────────────
+
+    /// A warning for the startup log when node host keys are trusted on first
+    /// contact (`StrictHostKeyChecking=accept-new`) and no
+    /// `SSH_KNOWN_HOSTS_FILE` says where the pins are kept; `None` otherwise.
+    ///
+    /// With no file configured the pins go to the OpenSSH default, which in
+    /// the release image is `/root/.ssh`, a declared volume: they are lost
+    /// with that volume, and every node is then trusted again on first
+    /// contact.
+    pub fn host_key_trust_warning(&self) -> Option<&'static str> {
+        if self.strict_host_checking || self.known_hosts_file.is_some() {
+            return None;
+        }
+        Some(
+            "SSH host keys are trusted on first contact (SSH_STRICT_HOST_CHECKING is off) and \
+             SSH_KNOWN_HOSTS_FILE is unset: the pins live in the image's /root/.ssh volume and \
+             are lost with it (an anonymous volume does not survive `docker rm -v` or a \
+             prune), after which every node is trusted again on first contact. Mount a \
+             persistent path there, or set SSH_KNOWN_HOSTS_FILE to one (docs/setup.md).",
+        )
+    }
 
     /// Build an [`SshOpts`] from this config's SSH fields.
     ///
@@ -915,6 +938,24 @@ mod tests {
         let cfg = Config::from_getter(map_getter(map)).expect("should succeed");
         assert!(cfg.known_hosts_file.is_none());
         assert!(cfg.ssh_opts().known_hosts_file.is_none());
+    }
+
+    #[test]
+    fn host_key_trust_warning_only_for_accept_new_without_a_pin_file() {
+        let base = HashMap::from([("HL_STATE_REPO", "/data/homelab-state")]);
+        let cfg = Config::from_getter(map_getter(base.clone())).expect("should succeed");
+        let warning = cfg.host_key_trust_warning().expect("warns by default");
+        assert!(warning.contains("/root/.ssh") && warning.contains("SSH_KNOWN_HOSTS_FILE"));
+
+        let mut with_file = base.clone();
+        with_file.insert("SSH_KNOWN_HOSTS_FILE", "/var/lib/hlctrl/known_hosts");
+        let cfg = Config::from_getter(map_getter(with_file)).expect("should succeed");
+        assert!(cfg.host_key_trust_warning().is_none());
+
+        let mut strict = base;
+        strict.insert("SSH_STRICT_HOST_CHECKING", "true");
+        let cfg = Config::from_getter(map_getter(strict)).expect("should succeed");
+        assert!(cfg.host_key_trust_warning().is_none());
     }
 
     #[test]

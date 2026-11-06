@@ -738,8 +738,11 @@ Loki (container history across recreation, and the nodes' host journals).
   container logs; `unit` for host logs of one unit (neither for a whole
   journal). `lines` are oldest first, each whole and without its line ending.
   A `docker` result is the container's stdout and stderr in the order the
-  helper read them. The node's helper stops a read at 120 seconds or 16 MiB of output;
-  such a read returns what was streamed with `truncated` `true`. A `loki` result adds `timestamps` (RFC 3339 UTC with
+  helper read them. The node's helper stops a read at 120 seconds or 16 MiB of
+  output, and the controller holds at most 8 MiB of line text and no line longer
+  than 1 MiB (a longer line is cut at 1 MiB, untrimmed, and the rest of it
+  dropped); a read cut at any of these limits returns what was kept with
+  `truncated` `true`. A `loki` result adds `timestamps` (RFC 3339 UTC with
   nanoseconds, one per line at the same index) and `truncated` (`true` when
   the window holds more lines than the limit, the ones outside the kept end
   dropped; a window holding exactly the limit is not truncated; omitted when
@@ -1553,7 +1556,8 @@ just to *look* at whether an update is pending.
     has no credentials for), `unreachable` (connect, TLS or reset), `timeout`
     (a request, or the whole lookup, ran out of time), `not_found` (`404`),
     `rate_limited` (`429`), `registry_error` (any other HTTP status),
-    `protocol` (an answer this client does not understand, or a plain-HTTP
+    `protocol` (an answer this client does not understand, a manifest or
+    index body over 4 MiB or a token response over 64 KiB, or a plain-HTTP
     token realm for a registry not listed in `HL_REGISTRY_INSECURE`),
     `no_platform` (the index has no manifest for the local image's
     platform), `invalid_reference`, or `node_local_registry` (see below).
@@ -2852,7 +2856,8 @@ helper locates the project's compose files and runs `docker compose`).
   [--node <name>] [--services <a,b>] [--signal <SIG>] [--no-cache] [--pull]
   [--reason <text>] [--no-changelog]`. It takes the same `operation`,
   `services`, `signal`, `no_cache` and `pull` rules and refusals as the tool;
-  `--node` with no service, `--all-nodes`, `--include` / `--exclude`,
+  `--node` with no service, `--all-nodes`, `--include` / `--exclude` (an invalid
+  glob in either is refused before any node is asked, never skipped),
   `--concurrency`, `--node-concurrency`, `--no-tui` and `--json` (NDJSON
   `RunEvent`s) exist only on the CLI, which also runs `check`. `--services`
   needs a `<service>` target. The CLI prints the run's real output rather than
@@ -2958,8 +2963,17 @@ compose files and runs `docker compose`.
   `container` target (refused when the grant is created; §Routes and
   principals, *Grant enforcement*).
 - **CLI.** `hlctrl compose <down|rm|rmi> <service> [--node <name>]
-  [--services <a,b>] [--reason <text>] [--no-changelog]` (`--services` for
-  `rm` only), over the same functions and rules as the tool.
+  [--services <a,b>] [--reason <text>] [--no-changelog] [--yes]` (`--services`
+  for `rm` only), over the same functions and rules as the tool. The CLI also
+  runs these over several projects, with `--node <name>` and no service,
+  `--all-nodes`, and `--include` / `--exclude` globs (an invalid glob is
+  refused before any node is asked); the tool takes one project. The approval
+  flag's CLI counterpart is a typed confirmation, asked after the targets are
+  resolved and before anything runs: the operator retypes the project
+  (`node/project`) for one service, the node name for `--node`, or the literal
+  `all-nodes` for `--all-nodes`, after the targets are listed on stderr. `--yes`
+  skips the question and is accepted for these three operations only; without it
+  a stdin that is not a terminal is refused.
 - **Returns, gate errors, target-resolution errors, helper-call failures and
   compose-command failure:** identical in shape to `homelab_compose` above,
   with `"operation"` the one requested.
@@ -3978,7 +3992,10 @@ tool: a helper newer than the version is left alone, and rolling back is done on
   `unit_state`, `not_upgraded`, or a failed `curl`). A failed call changes nothing on the
   node.
 - **CLI:** `hlctrl privileges --update [--version X.Y.Z] [--reason R] [--node X |
-  --all-nodes]`, on the same `node_ops::helper_update`. It updates every enabled helper node
+  --all-nodes] [--yes]`, on the same `node_ops::helper_update`. Before any node is asked it
+  requires a typed confirmation, the counterpart of the tool's approval flag: the operator
+  retypes the node name for `--node`, or `all-nodes` for a scan of every node. `--yes` skips
+  it; without it a stdin that is not a terminal is refused. It updates every enabled helper node
   by default (a node marked `helper: false` is listed `skipped` in that scan, and refused as
   here when named with `--node`); `--reason` writes the same changelog entry for each node
   changed. Its `-o json` body carries this tool's fields per node (`node`, `host`, `status`,
