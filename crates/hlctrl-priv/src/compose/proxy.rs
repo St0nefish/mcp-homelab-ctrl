@@ -3,13 +3,17 @@
 //! socket is the service's only host mount) and the verdict.
 //!
 //! A service is a candidate when its image is one of [`PROXY_IMAGES`] pulled
-//! from Docker Hub or `ghcr.io`, it is not built here, and nothing about it
-//! widens what the container can reach: not `privileged`, no `cap_add`, no
-//! `devices`, no host namespace, no unconfined `security_opt`, no
-//! `group_add`, no device request, no `volumes_from`. Its tier says whether the proxy forwards writes; a tier
-//! that cannot be read from the rendered service is [`Tier::Write`].
+//! from Docker Hub or `ghcr.io` and pinned by digest
+//! ([`super::extract::digest_pinned`]: a tag is a name any local build or
+//! tag on the node can take, a digest names the registry's content), it is
+//! not built here, and nothing about it widens what the container can reach:
+//! not `privileged`, no `cap_add`, no `devices`, no host namespace, no
+//! unconfined `security_opt`, no `group_add`, no device request, no
+//! `volumes_from`, no lifecycle hook. Its tier says whether the proxy
+//! forwards writes; a tier that cannot be read from the rendered service is
+//! [`Tier::Write`].
 
-use super::extract::ServiceFacts;
+use super::extract::{ServiceFacts, digest_pinned};
 
 /// The proxy images recognized, by repository (lowercase, no registry, tag
 /// or digest).
@@ -87,8 +91,11 @@ pub fn image_kind(image: &str) -> Option<ProxyImage> {
 /// Whether the service, apart from its host paths, qualifies as a vetted
 /// proxy; its image kind when it does.
 pub fn candidate(f: &ServiceFacts) -> Option<ProxyImage> {
-    let kind = image_kind(f.image.as_deref()?)?;
-    let widened = f.build
+    let image = f.image.as_deref()?;
+    let kind = image_kind(image)?;
+    let widened = !digest_pinned(image)
+        || f.build
+        || f.hooks
         || f.privileged
         || !f.cap_add.is_empty()
         || f.devices
@@ -215,13 +222,21 @@ mod tests {
         }
     }
 
+    const DIGEST: &str = "sha256:9e4b9e7517a6b660f2cc903a19b257b1852d5b3344794e3ea334ff00ae677ac2";
+
     #[test]
     fn each_disqualifier_removes_the_candidate() {
-        let ok = facts("tecnativa/docker-socket-proxy");
+        let ok = facts(&format!("tecnativa/docker-socket-proxy:0.3@{DIGEST}"));
         assert_eq!(candidate(&ok), Some(ProxyImage::Tecnativa));
         let mut bad = Vec::new();
         for set in [
             |f: &mut ServiceFacts| f.build = true,
+            |f: &mut ServiceFacts| f.hooks = true,
+            // Named by tag alone, or by a digest that is not one.
+            |f: &mut ServiceFacts| f.image = Some("tecnativa/docker-socket-proxy:0.3".into()),
+            |f: &mut ServiceFacts| {
+                f.image = Some("tecnativa/docker-socket-proxy@sha256:abcd".into())
+            },
             |f: &mut ServiceFacts| f.privileged = true,
             |f: &mut ServiceFacts| f.cap_add = vec!["NET_ADMIN".into()],
             |f: &mut ServiceFacts| f.devices = true,

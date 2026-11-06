@@ -455,6 +455,10 @@ fn refuse_privileged_service(
 ///   (`HostPathKind::Device`) or a `device_cgroup_rules` entry is set. A
 ///   `devices:` entry naming a CDI device is a device request
 ///   (`compose.grants.devices`), not a mapping, and does not count.
+/// - A `post_start`/`pre_stop` hook with `privileged: true` counts as
+///   `privileged`; an attachment to the `host` network as host networking;
+///   a named volume whose driver or `driver_opts` are not judged is an
+///   unjudged mount (`volume:<name>`).
 fn service_privilege(
     service: &crate::proto::types::ServiceName,
     facts: &compose::extract::ServiceFacts,
@@ -489,8 +493,16 @@ fn service_privilege(
             .iter()
             .any(|(k, v)| *k == key && v == "host")
     };
+    // A volume whose driver or options are not judged mounts whatever they
+    // name: its reach cannot be judged.
+    let mut mounts = mounts;
+    mounts
+        .unjudged
+        .extend(facts.unjudged_volumes.iter().map(|v| format!("volume:{v}")));
     let privilege = PrivilegeFacts {
-        privileged: facts.privileged,
+        // A privileged lifecycle hook runs in the container with every
+        // capability, as a privileged service does.
+        privileged: facts.privileged || !facts.privileged_hooks.is_empty(),
         host_pid: host_mode("pid"),
         host_network: host_mode("network_mode"),
         privileged_cap: facts.cap_add.iter().any(|c| is_privileged_cap(c)),
@@ -760,6 +772,30 @@ mod tests {
             let paths = [HostPath::new(None, kind, "/var/run/docker.sock", true)];
             assert!(!judged(&ServiceFacts::default(), &paths), "{kind:?}");
         }
+    }
+
+    /// A privileged lifecycle hook makes the service privileged; a volume
+    /// with an unjudged driver or options is an unjudged mount.
+    #[test]
+    fn a_privileged_hook_and_an_unjudged_volume_count() {
+        let hook = ServiceFacts {
+            hooks: true,
+            privileged_hooks: vec!["post_start[0]".into()],
+            ..ServiceFacts::default()
+        };
+        assert!(judged(&hook, &[]), "a privileged hook is privileged");
+        let calm = ServiceFacts {
+            hooks: true,
+            ..ServiceFacts::default()
+        };
+        assert!(!judged(&calm, &[]), "an unprivileged hook is not");
+        let vol = ServiceFacts {
+            unjudged_volumes: vec!["web_disk".into()],
+            ..ServiceFacts::default()
+        };
+        let app = ServiceName::parse("app").unwrap();
+        let (_, m) = service_privilege(&app, &vol, &[], &|_| SocketReach::No);
+        assert_eq!(m.unjudged, ["volume:web_disk"]);
     }
 
     /// A service whose only device is a CDI device (a device request, which

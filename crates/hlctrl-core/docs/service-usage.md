@@ -79,7 +79,11 @@ Refused:
 | An `env_file`, `secrets:` or `configs:` file in another project's `secrets/` (or any `secrets/` directory other than this project's own top-level one) | `floor:foreign_secret` | Projects are isolated from each other, their secrets included. Copy the value into this project's `secrets/` (`homelab_secret_copy`). |
 | `build: .` (or `additional_contexts`) pointing at the project directory when the project has `secrets/` | `floor:secret_dir` | The build context would include the secrets. Use a subdirectory as the context. |
 | `/etc`, `/home/...`, `/mnt/...` or any other arbitrary host path | `not_allowed` | Not under the project, a `bind.allow` subtree, a class or a granted profile. |
-| `/var/run/docker.sock` (or `/run/docker.sock`) from any service that is not a vetted socket proxy | `not_allowed` | Only a vetted socket proxy (`tecnativa/docker-socket-proxy` or `wollomatic/socket-proxy`, not built here and with no widened privileges, with the socket as its only host mount) may mount the socket. |
+| `/var/run/docker.sock` (or `/run/docker.sock`) from any service that is not a vetted socket proxy | `not_allowed` | Only a vetted socket proxy (`tecnativa/docker-socket-proxy` or `wollomatic/socket-proxy` pinned by digest, not built here, with no widened privileges or lifecycle hooks, with the socket as its only host mount) may mount the socket. |
+| A socket proxy image named by tag alone (`tecnativa/docker-socket-proxy:0.3`) | `socket_proxy_unpinned`, beside the socket's `not_allowed` | A tag is a name any local build can take. Pin the digest: `tecnativa/docker-socket-proxy:0.3@sha256:<64 hex>`. |
+| A named volume with a `driver:` other than `local`, or `driver_opts` that are not a plain bind (`type: none`, `o: bind`, `device:`) or a `tmpfs` | `volume_driver` | Such a volume mounts a device, a network share or a plugin's storage as root on the host. Use a plain named volume or a bind mount. No policy admits it. |
+| A named volume (`external: true`, or `name:`) that is another project's | `other_project_volume` | Projects are isolated from each other. Use this project's own volume; only the service's `compose.grants` entry listing the volume in `volumes` admits it. |
+| An `external: true` volume, or an existing volume not created by compose (no project label) | `unowned_volume` | Let compose create the volume (drop `external` and `name`), or ask the human admin to list it in this service's grant `volumes`. |
 | The docker socket mounted by a vetted socket proxy that forwards writes (or whose tier cannot be read from its config, which counts as write) when node policy does not name its `project/service`, or its project, in `bind.write_proxies` | `socket_proxy_write_not_allowed` | Run the proxy read-only (tecnativa: leave `POST` unset or false and keep the default `command`; wollomatic: enable no write method; no custom `entrypoint`), or ask the human admin for a `write_proxies` entry. A read-tier proxy needs no grant. |
 | Any path with a `.zfs` or `.snapshots` component (a snapshot directory) | `floor:snapshot_dir` | Mount the live path, not the snapshot. No policy admits it. |
 | Docker's own state: any path with a `docker/system` component (dockerd's storage under a pool, e.g. `<pool>/docker/system/...`) | `floor:docker_system` | Leave it alone. Only a `docker_state` profile in node policy, granted to one `project/service`, admits a read-only mount of `docker/system/image` or `docker/system/containers`; ask the human admin. |
@@ -105,11 +109,13 @@ for what it sets that widens the container itself. By default each of these is r
 | You wrote | Rule |
 |---|---|
 | `privileged: true` | `capability:privileged` |
+| a `post_start` or `pre_stop` hook with `privileged: true` | `capability:privileged` |
 | any `cap_add` entry | `capability:cap_add` |
-| `network_mode`: `host`, `container:<name>`, or `service:<name>` whose network is (directly or through a chain) `host` or `container:` | `capability:host_network` |
+| `network_mode`: `host`, `container:<name>`, or `service:<name>` whose network is (directly or through a chain) `host` or `container:`; `networks:` naming a network whose name is `host` (`external: true, name: host`) | `capability:host_network` |
 | `network_mode`: `service:<name>` naming a service this project does not have, or a chain that loops | `capability:host_network`, whatever the grant |
 | `pid`, `ipc`, `uts`, `cgroup` or `userns_mode`: `host`, `container:<name>` or `service:<name>` | `capability:host_namespace` |
-| a `security_opt` with `unconfined`, or `label=disable` | `capability:unconfined` |
+| any `security_opt` entry but `no-new-privileges[:true]`, `seccomp=builtin` and `apparmor=docker-default`: any `label=...`, a seccomp profile file, a named AppArmor profile, anything `unconfined` | `capability:unconfined` |
+| a compose key the check does not judge (`provider`, `use_api_socket`, `cgroup_parent`, top-level `models`, `build.privileged`, `build.entitlements`, `build.network: host`, a network `driver` other than `bridge`, a mount `type: image`, bind `propagation: shared`, ...) | `unjudged_key`, whatever the grant |
 | any `device_cgroup_rules` entry | `capability:device_cgroup_rules` |
 | a `gpus:` or `deploy.resources.reservations.devices` entry for any device: `gpus: all`, a `count`, no `device_ids`, a driver other than `nvidia`/`cdi`, or `options` | `capability:gpu` |
 | a device named by `device_ids` (no `count`), or a CDI name in `devices:` (`nvidia.com/gpu=0`) | `capability:devices` |
@@ -133,7 +139,11 @@ grant as sharing the host's.
   does not cover `api` in the same project.
 - A grant may pin `image`. Then the service's `image` must be exactly that string and the
   service may not have `build:`, or every granted capability is refused as
-  `capability:image_mismatch`. Do not change the image of a granted service; ask the human.
+  `capability:image_mismatch`. The pin must name a digest (`repo:tag@sha256:...`), or every
+  granted capability is `capability:image_unpinned`. Do not change the image of a granted
+  service; ask the human.
+- An `unjudged_key` path names the key (`provider`, `build.entitlements`,
+  `networks.lan.driver:macvlan`, `volumes[0].type:image`). Remove it; no grant admits it.
 - No tool argument or MCP grant can add or widen these grants. If a service needs one, say
   so to the human admin: remove the setting, or ask for the grant.
 - A grant either admits any device request (`gpu`) or lists exact devices by CDI name

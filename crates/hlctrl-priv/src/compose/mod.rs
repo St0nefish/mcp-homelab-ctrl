@@ -11,6 +11,8 @@
 //!   docker-socket proxy.
 //! - [`content`] — the compose content check (§10.10): container
 //!   capabilities a service sets, against the node's `compose.grants`.
+//! - [`keys`] — the rendered keys the checks judge or know to be harmless;
+//!   any other is refused (`unjudged_key`).
 //!
 //! Every compose invocation, whatever the verb, is preceded by
 //! [`precheck`]: compose runs as root and opens `.env`, every `-f` file,
@@ -24,6 +26,7 @@ pub mod content;
 pub mod extract;
 pub mod hlctrl;
 pub mod hostfs;
+pub mod keys;
 pub mod project;
 pub mod proxy;
 pub mod redact;
@@ -726,11 +729,111 @@ fn parse_service_graph(rendered: &[u8]) -> Result<BTreeMap<String, ServiceNode>,
     Ok(out)
 }
 
-/// The rendered config's services and every host path's verdict, including
-/// named volumes that already exist with bind options (`volume_existing`),
-/// followed by every service capability's verdict ([`content::check`]).
-/// `read_files` are the files the pre-check found compose reading
-/// ([`Precheck::read_files`]); no writable mount may cover one.
+/// What the named volumes a project mounts already are on the node:
+/// each existing one's driver and options judged ([`extract::volume_opts`];
+/// a bind becomes a `volume_existing` host path, anything unjudged a
+/// `volume_driver` refusal), and each one that is not the project's own
+/// ([`content::ForeignVolume`]): it exists labelled with another compose
+/// project, or exists with no compose project label, or is external and
+/// does not exist.
+#[derive(Debug, Default)]
+pub struct ExistingVolumes {
+    pub host_paths: Vec<HostPath>,
+    pub refused: Vec<HostPathReport>,
+    pub foreign: Vec<content::ForeignVolume>,
+}
+
+/// Judge `uses` against the volumes docker reports (`existing`, inspected).
+pub fn existing_volumes(
+    project: &str,
+    uses: &[extract::NamedVolumeUse],
+    existing: &[docker::parse::VolumeInfo],
+) -> ExistingVolumes {
+    use crate::proto::docker_ops::FixedBindRule as Fixed;
+    let mut out = ExistingVolumes::default();
+    for u in uses {
+        let Some(info) = existing.iter().find(|i| i.name == u.name) else {
+            // Compose creates a missing non-external volume, labelled with
+            // this project; a missing external one is not this project's.
+            if u.external {
+                out.foreign.push(content::ForeignVolume {
+                    service: u.service.clone(),
+                    name: u.name.clone(),
+                    read_only: u.read_only,
+                    refusal: Fixed::UnownedVolume,
+                });
+            }
+            continue;
+        };
+        match extract::volume_opts(Some(&info.driver), Ok(info.options.as_ref())) {
+            extract::VolumeOpts::Plain | extract::VolumeOpts::Tmpfs => {}
+            extract::VolumeOpts::Bind { device, read_only } => out.host_paths.push(HostPath::new(
+                Some(&u.service),
+                HostPathKind::VolumeExisting,
+                &device,
+                u.read_only || read_only,
+            )),
+            extract::VolumeOpts::Unjudged(what) => out.refused.push(HostPathReport {
+                service: Some(u.service.clone()),
+                kind: HostPathKind::VolumeExisting,
+                path: format!("{}:{what}", u.name),
+                read_only: u.read_only,
+                allowed: false,
+                rule: Fixed::VolumeDriver.id().to_string(),
+            }),
+        }
+        let refusal = match info.compose_project() {
+            Some(p) if p == project => continue,
+            Some(_) => Fixed::OtherProjectVolume,
+            None => Fixed::UnownedVolume,
+        };
+        out.foreign.push(content::ForeignVolume {
+            service: u.service.clone(),
+            name: u.name.clone(),
+            read_only: u.read_only,
+            refusal,
+        });
+    }
+    out
+}
+
+/// The `socket_proxy_unpinned` refusals: a service whose image is a
+/// recognized socket proxy named by tag alone ([`proxy::image_kind`],
+/// [`extract::digest_pinned`]) and that has a mount refused. It is no vetted
+/// proxy (§10.3); this says why beside the mount's own refusal.
+fn unpinned_proxies(
+    facts: &BTreeMap<String, extract::ServiceFacts>,
+    reports: &[HostPathReport],
+) -> Vec<HostPathReport> {
+    use crate::proto::docker_ops::FixedBindRule as Fixed;
+    facts
+        .iter()
+        .filter_map(|(svc, f)| {
+            let image = f.image.as_deref()?;
+            let refused_mount = reports.iter().any(|r| {
+                r.service.as_deref() == Some(svc.as_str()) && !r.allowed && r.kind.is_mount()
+            });
+            (proxy::image_kind(image).is_some() && !extract::digest_pinned(image) && refused_mount)
+                .then(|| HostPathReport {
+                    service: Some(svc.clone()),
+                    kind: HostPathKind::Capability,
+                    path: format!("image:{image}"),
+                    read_only: false,
+                    allowed: false,
+                    rule: Fixed::SocketProxyUnpinned.id().to_string(),
+                })
+        })
+        .collect()
+}
+
+/// The rendered config's services and every verdict on it: each host path's
+/// (the bind check), including named volumes that already exist with bind
+/// options (`volume_existing`); every service capability's
+/// ([`content::check`]); the volumes that are not the project's own
+/// ([`content::volumes`]); and what is refused whatever the policy
+/// ([`extract::Refused`]: unjudged keys and volume drivers). `read_files` are
+/// the files the pre-check found compose reading ([`Precheck::read_files`]);
+/// no writable mount may cover one.
 ///
 /// # Errors
 ///
@@ -745,36 +848,44 @@ pub fn full_check(
     let r = extract::rendered(rendered, o.project.name.as_str())
         .map_err(|e| HelperError::internal(e.to_string()).with("reason", "unparsable_output"))?;
     let mut paths = r.host_paths;
+    let mut existing = ExistingVolumes::default();
     if !r.named_volumes.is_empty() {
-        let existing = docker::volume_names(&rt.programs)?;
-        let used: Vec<&docker::args::VolumeName> = existing
+        let names = docker::volume_names(&rt.programs)?;
+        let used: Vec<&docker::args::VolumeName> = names
             .iter()
             .filter(|v| r.named_volumes.iter().any(|u| u.name == v.as_str()))
             .collect();
-        for info in docker::volume_inspect(&rt.programs, &used)? {
-            let Some((device, ro)) = info.options.as_ref().and_then(extract::bound_device) else {
-                continue;
-            };
-            for u in r.named_volumes.iter().filter(|u| u.name == info.name) {
-                paths.push(HostPath::new(
-                    Some(&u.service),
-                    HostPathKind::VolumeExisting,
-                    &device,
-                    u.read_only || ro,
-                ));
-            }
-        }
+        let infos = docker::volume_inspect(&rt.programs, &used)?;
+        existing = existing_volumes(o.project.name.as_str(), &r.named_volumes, &infos);
+        paths.append(&mut existing.host_paths);
     }
     let scope = bind::Scope {
         compose_read: read_files,
         ..o.scope()
     };
     let mut reports = bind::check_with(&scope, rt.policy.bind(), &paths, &r.facts, &RealHostFs);
+    let unpinned = unpinned_proxies(&r.facts, &reports);
+    reports.extend(unpinned);
     reports.extend(content::check(
         &o.project.name,
         rt.policy.compose(),
         &r.facts,
     ));
+    reports.extend(content::volumes(
+        &o.project.name,
+        rt.policy.compose(),
+        &r.facts,
+        &existing.foreign,
+    ));
+    reports.extend(existing.refused);
+    reports.extend(r.refused.into_iter().map(|x| HostPathReport {
+        service: x.service,
+        kind: x.kind,
+        path: x.path,
+        read_only: false,
+        allowed: false,
+        rule: x.rule.id().to_string(),
+    }));
     Ok((r.services, dedup(reports)))
 }
 

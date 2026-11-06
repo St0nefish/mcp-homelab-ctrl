@@ -28,8 +28,9 @@ bind:
     - host-metrics
     - host-logs
   # A vetted docker-socket proxy (tecnativa/docker-socket-proxy,
-  # wollomatic/socket-proxy, mounting the socket and nothing else) may mount the
-  # socket when it forwards reads only. One that forwards writes needs its
+  # wollomatic/socket-proxy, pinned by digest, mounting the socket and nothing
+  # else) may mount the socket when it forwards reads only. One that forwards
+  # writes needs its
   # "project/service" (or "project") here.
   write_proxies:
     - traefik/socket-proxy
@@ -94,10 +95,14 @@ bind:
 #   group_add   group names or ids, matched exactly; a numeric gid is
 #               matched as its decimal text, quoted or not
 #   image       optional pin: the service's image must equal it and it may not
-#               build, else each granted capability is refused. The compose file
-#               is writable through the file tools, so pin a digest: it stops a
-#               granted service's image being swapped for one that abuses the
-#               grant.
+#               build, else each granted capability is refused. The pin must
+#               name a digest (repo:tag@sha256:<64 hex>), else each granted
+#               capability is refused as capability:image_unpinned: a tag is a
+#               name any local build or tag can take, so only a digest keeps
+#               the granted image fixed.
+#   volumes     named volumes, by docker name, the service may mount although
+#               they are not its project's own: external, created by hand (no
+#               compose project label) or labelled with another project
 compose:
   grants:
     media-curator/whisper:

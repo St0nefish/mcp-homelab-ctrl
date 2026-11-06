@@ -2375,9 +2375,15 @@ fn oneshot_with_a_bad_bind_or_capability_runs_nothing() {
 /// command runs in it.
 #[test]
 fn oneshot_of_a_privileged_service_follows_exec_into_privileged() {
-    let cases: [(&str, &str, Value); 2] = [
+    let cases: [(&str, &str, Value); 3] = [
         ("privileged: true", "privileged", json!(true)),
         ("host_network: true", "network_mode", json!("host")),
+        // A privileged lifecycle hook is a privileged process in it.
+        (
+            "privileged: true",
+            "post_start",
+            json!([{"command": ["true"], "privileged": true}]),
+        ),
     ];
     for ((grant, key, value), allowed) in cases
         .iter()
@@ -3253,6 +3259,142 @@ fn an_existing_bind_volume_is_judged() {
     assert_eq!(
         r["error"]["data"]["violations"][0]["kind"],
         "volume_existing"
+    );
+}
+
+/// Existing volumes are judged by driver, options and owner: this
+/// project's plain volume passes; a filesystem-mounting one and a plugin
+/// one are `volume_driver`; another project's is `other_project_volume`;
+/// an unlabelled one, and an external one that does not exist, are
+/// `unowned_volume`, unless the service's grant names them.
+#[test]
+fn existing_volumes_are_judged_by_driver_and_owner() {
+    let grant = "compose:\n  grants:\n    web/web:\n      volumes: [granted]\n";
+    let Some(fx) = Fx::with_policy(true, grant) else {
+        return;
+    };
+    if !fx.locks_ok {
+        return;
+    }
+    std::fs::write(
+        fx.path("fx/volume_ls.out"),
+        ["web_own", "web_disk", "plug", "theirs", "loose", "granted"]
+            .map(|n| format!("\"{n}\"\n"))
+            .concat(),
+    )
+    .unwrap();
+    let own = r#"{"com.docker.compose.project":"web"}"#;
+    std::fs::write(
+        fx.path("fx/volume_inspect.out"),
+        [
+            format!(r#"{{"name":"web_own","driver":"local","options":null,"labels":{own}}}"#),
+            format!(
+                r#"{{"name":"web_disk","driver":"local","options":{{"type":"ext4","device":"/dev/sdb1"}},"labels":{own}}}"#
+            ),
+            format!(r#"{{"name":"plug","driver":"rexray/ebs","options":null,"labels":{own}}}"#),
+            r#"{"name":"theirs","driver":"local","options":null,"labels":{"com.docker.compose.project":"db"}}"#.into(),
+            r#"{"name":"loose","driver":"local","options":null,"labels":null}"#.into(),
+            r#"{"name":"granted","driver":"local","options":null,"labels":null}"#.into(),
+        ]
+        .map(|l| l + "\n")
+        .concat(),
+    )
+    .unwrap();
+    let mount = |src: &str| json!({"type": "volume", "source": src, "target": format!("/{src}")});
+    fx.set_config(
+        json!({
+            "name": "web",
+            "services": {"web": {"image": "nginx", "volumes": [
+                mount("own"), mount("disk"), mount("plug"), mount("theirs"),
+                mount("loose"), mount("granted"), mount("missing")
+            ]}},
+            "volumes": {
+                "own": {}, "disk": {},
+                "plug": {"name": "plug"},
+                "theirs": {"name": "theirs", "external": true},
+                "loose": {"name": "loose"},
+                "granted": {"name": "granted", "external": true},
+                "missing": {"name": "nowhere", "external": true}
+            }
+        })
+        .to_string(),
+    );
+    let r = fx.call("compose.config", json!({"project": "web"}));
+    let mut got: Vec<String> = ok(&r)["host_paths"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| p["kind"] == "volume_existing")
+        .map(|p| {
+            format!(
+                "{} {} {}",
+                p["kind"].as_str().unwrap(),
+                p["path"].as_str().unwrap(),
+                p["rule"].as_str().unwrap()
+            )
+        })
+        .collect();
+    got.sort();
+    assert_eq!(
+        got,
+        [
+            "volume_existing granted compose_grant",
+            "volume_existing loose unowned_volume",
+            "volume_existing nowhere unowned_volume",
+            "volume_existing plug:driver=rexray/ebs volume_driver",
+            "volume_existing theirs other_project_volume",
+            "volume_existing web_disk:driver_opts volume_driver",
+        ],
+        "{r}"
+    );
+    let r = fx.call("compose.run", json!({"project": "web", "verb": "up"}));
+    assert_eq!(err_kind(&r), "bind_denied", "{r}");
+}
+
+/// A socket proxy named by tag alone is no vetted proxy: its socket mount
+/// is refused, and `socket_proxy_unpinned` says why. Pinned by digest, the
+/// same service is a read-tier proxy.
+#[test]
+fn a_socket_proxy_must_be_pinned_by_digest() {
+    let Some(fx) = Fx::new(true) else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    let sock = json!({"type": "bind", "source": "/var/run/docker.sock",
+                      "target": "/var/run/docker.sock", "read_only": true});
+    let verdicts = |image: &str| -> Vec<String> {
+        fx.set_config(
+            json!({"name": "web", "services": {"proxy": {"image": image, "volumes": [sock]}}})
+                .to_string(),
+        );
+        let r = fx.call("compose.config", json!({"project": "web"}));
+        ok(&r)["host_paths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|p| p["service"] == "proxy")
+            .map(|p| {
+                format!(
+                    "{} {}",
+                    p["path"].as_str().unwrap(),
+                    p["rule"].as_str().unwrap()
+                )
+            })
+            .collect()
+    };
+    let tag = "tecnativa/docker-socket-proxy:0.3";
+    assert_eq!(
+        verdicts(tag),
+        [
+            "/var/run/docker.sock not_allowed".to_string(),
+            format!("image:{tag} socket_proxy_unpinned"),
+        ]
+    );
+    let pinned =
+        format!("{tag}@sha256:9e4b9e7517a6b660f2cc903a19b257b1852d5b3344794e3ea334ff00ae677ac2");
+    assert_eq!(
+        verdicts(&pinned),
+        ["/var/run/docker.sock socket_proxy:read"]
     );
 }
 

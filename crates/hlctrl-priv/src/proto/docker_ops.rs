@@ -1496,6 +1496,24 @@ crate::floor::id_enum! {
         /// The grant pins an `image` the service does not run as written,
         /// or the service builds its image.
         CapImageMismatch => "capability:image_mismatch",
+        /// The grant pins `image` by tag only: a tag is a name any local
+        /// build or tag can take, so only a digest pin (`@sha256:`) admits.
+        CapImageUnpinned => "capability:image_unpinned",
+        /// A recognized socket-proxy image named by tag only, not by digest:
+        /// it is no vetted proxy.
+        SocketProxyUnpinned => "socket_proxy_unpinned",
+        /// A rendered compose key (or a value of one) the check neither
+        /// judges nor knows to be harmless; never admitted.
+        UnjudgedKey => "unjudged_key",
+        /// A named volume with a driver other than `local`, or `driver_opts`
+        /// that are neither a bind the bind check judges nor a plain
+        /// `tmpfs`; never admitted.
+        VolumeDriver => "volume_driver",
+        /// An existing volume labelled with another compose project.
+        OtherProjectVolume => "other_project_volume",
+        /// An external volume, or an existing volume with no compose project
+        /// label: not this project's own.
+        UnownedVolume => "unowned_volume",
     }
 }
 
@@ -1951,6 +1969,21 @@ mod tests {
                 "capability:image_mismatch",
                 BindRule::Fixed(F::CapImageMismatch),
             ),
+            (
+                "capability:image_unpinned",
+                BindRule::Fixed(F::CapImageUnpinned),
+            ),
+            (
+                "socket_proxy_unpinned",
+                BindRule::Fixed(F::SocketProxyUnpinned),
+            ),
+            ("unjudged_key", BindRule::Fixed(F::UnjudgedKey)),
+            ("volume_driver", BindRule::Fixed(F::VolumeDriver)),
+            (
+                "other_project_volume",
+                BindRule::Fixed(F::OtherProjectVolume),
+            ),
+            ("unowned_volume", BindRule::Fixed(F::UnownedVolume)),
             (
                 "read_only_required:gpu",
                 BindRule::ReadOnlyRequired("gpu".into()),

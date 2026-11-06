@@ -1516,7 +1516,7 @@ fn floors_and_symlinks_win_over_classes() {
 
 fn tecnativa(env: &[(&str, &str)]) -> ServiceFacts {
     ServiceFacts {
-        image: Some("tecnativa/docker-socket-proxy:0.3".into()),
+        image: Some("tecnativa/docker-socket-proxy:0.3@sha256:9e4b9e7517a6b660f2cc903a19b257b1852d5b3344794e3ea334ff00ae677ac2".into()),
         environment: env
             .iter()
             .map(|(k, v)| ((*k).to_string(), Some((*v).to_string())))
@@ -1590,10 +1590,12 @@ fn a_vetted_proxy_mounts_the_socket_by_tier() {
         "ok:profile:docker-socket"
     );
     // Wollomatic, from its flags.
-    let wollo = |args: &[&str]| ServiceFacts {
-        image: Some("ghcr.io/wollomatic/socket-proxy:1".into()),
+    let wollo = |args: &[&str]| {
+        ServiceFacts {
+        image: Some("ghcr.io/wollomatic/socket-proxy:1@sha256:9e4b9e7517a6b660f2cc903a19b257b1852d5b3344794e3ea334ff00ae677ac2".into()),
         command: Some(args.iter().map(|s| s.to_string()).collect()),
         ..ServiceFacts::default()
+    }
     };
     assert_eq!(
         proxy_verdict(&b, "proxy", wollo(&["-allowGET=.*"]), sock, &[]),

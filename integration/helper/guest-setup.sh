@@ -301,26 +301,31 @@ project bindclass 'services:
     volumes:
       - /proc:/host/proc
   readproxy:
-    image: tecnativa/docker-socket-proxy:0.3
+    image: tecnativa/docker-socket-proxy:0.3@sha256:9e4b9e7517a6b660f2cc903a19b257b1852d5b3344794e3ea334ff00ae677ac2
     environment:
       CONTAINERS: "1"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
   writeproxy:
-    image: tecnativa/docker-socket-proxy:0.3
+    image: tecnativa/docker-socket-proxy:0.3@sha256:9e4b9e7517a6b660f2cc903a19b257b1852d5b3344794e3ea334ff00ae677ac2
     environment:
       POST: "1"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
   optedin:
-    image: ghcr.io/tecnativa/docker-socket-proxy:0.3
+    image: ghcr.io/tecnativa/docker-socket-proxy:0.3@sha256:9e4b9e7517a6b660f2cc903a19b257b1852d5b3344794e3ea334ff00ae677ac2
     environment:
       POST: "1"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
   privproxy:
-    image: tecnativa/docker-socket-proxy:0.3
+    image: tecnativa/docker-socket-proxy:0.3@sha256:9e4b9e7517a6b660f2cc903a19b257b1852d5b3344794e3ea334ff00ae677ac2
     privileged: true
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+  # A read-tier proxy named by tag alone: no vetted proxy.
+  tagproxy:
+    image: tecnativa/docker-socket-proxy:0.3
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
   plain:
@@ -332,8 +337,17 @@ project bindclass 'services:
 
 # Compose capabilities (§10.10), against the policy's compose.grants. capdeny
 # is only rendered and refused; capok, whose only service is granted exactly
-# what it sets, is brought up and down (alpine:3.21, as `web` uses).
-project capdeny 'services:
+# what it sets, is brought up and down (alpine:3.21 pinned by digest, as the
+# grant's image pin must be).
+project capdeny 'networks:
+  hostnet:
+    external: true
+    name: host
+services:
+  hostnet:
+    image: alpine:3.21
+    command: ["sleep", "600"]
+    networks: [hostnet]
   granted:
     image: alpine:3.21
     command: ["sleep", "600"]
@@ -355,7 +369,7 @@ project capdeny 'services:
 '
 project capok 'services:
   app:
-    image: alpine:3.21
+    image: alpine:3.21@sha256:87a4361f6c819618a6bafa2ed5228714cb0bb22195d2b49c95eb26799990128a
     command: ["sleep", "600"]
     cap_add: [NET_ADMIN]
 '
