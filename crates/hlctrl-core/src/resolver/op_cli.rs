@@ -6,8 +6,9 @@
 //! resolves references without a workstation in the loop. See
 //! `docs/decisions/service-account-secrets-and-client-approval.md` §2.
 //!
-//! **This is the only local subprocess in the project.** Three properties are
-//! load-bearing and each has a test below:
+//! The `op` child runs with a cleared environment: `PATH`, `HOME` and the
+//! token, nothing else. Three further properties are load-bearing and each has
+//! a test below:
 //!
 //! 1. **argv, never a shell string.** [`tokio::process::Command`] execs
 //!    directly — there is no `sh -c`, so shell metacharacters in a reference
@@ -55,6 +56,8 @@ pub struct OpResolver {
     token: Zeroizing<String>,
     program: OsString,
     timeout: Duration,
+    /// `HOME` for the child, when not the server's own.
+    home: Option<OsString>,
 }
 
 impl std::fmt::Debug for OpResolver {
@@ -64,8 +67,18 @@ impl std::fmt::Debug for OpResolver {
             .field("token", &"***")
             .field("program", &self.program)
             .field("timeout", &self.timeout)
+            .field("home", &self.home)
             .finish()
     }
+}
+
+/// `PATH` for the child: the server's own, else the usual system directories.
+/// The child's environment is cleared, so without this `op` would not find
+/// the helpers it execs.
+fn child_path() -> OsString {
+    std::env::var_os("PATH")
+        .filter(|p| !p.is_empty())
+        .unwrap_or_else(|| OsString::from("/usr/local/bin:/usr/bin:/bin"))
 }
 
 /// The variable holding the service-account token (or, as `<VAR>_FILE`, the
@@ -123,7 +136,24 @@ impl OpResolver {
             token: Zeroizing::new(token),
             program: OsString::from("op"),
             timeout: DEFAULT_TIMEOUT,
+            home: None,
         }
+    }
+
+    /// Run the child with this `HOME` instead of the server's own. It must be
+    /// writable: `op` creates `$HOME/.config/op` and fails without it.
+    pub fn with_home(mut self, home: impl Into<OsString>) -> Self {
+        self.home = Some(home.into());
+        self
+    }
+
+    /// `HOME` for the child: the override, else the server's own, else the
+    /// system temp directory (a writable place for `op`'s config).
+    fn child_home(&self) -> OsString {
+        self.home
+            .clone()
+            .or_else(|| std::env::var_os("HOME").filter(|h| !h.is_empty()))
+            .unwrap_or_else(|| std::env::temp_dir().into_os_string())
     }
 
     /// Override the wall-clock bound on one read.
@@ -155,12 +185,15 @@ impl OpResolver {
             // that independent of `to_uri`'s behaviour.
             .arg("--")
             .arg(&reference)
+            // The child sees PATH, HOME and the token, nothing else. Nothing
+            // the server holds (its other secrets, OAuth settings) reaches
+            // `op`, and `OP_CONNECT_HOST` / `OP_CONNECT_TOKEN`, which make the
+            // CLI prefer a Connect server over the service-account token, can
+            // never be inherited.
+            .env_clear()
+            .env("PATH", child_path())
+            .env("HOME", self.child_home())
             .env("OP_SERVICE_ACCOUNT_TOKEN", self.token.as_str())
-            // When these are set the CLI prefers a Connect server over the
-            // service-account token, silently authenticating as something
-            // other than what this server was configured with.
-            .env_remove("OP_CONNECT_HOST")
-            .env_remove("OP_CONNECT_TOKEN")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -405,6 +438,42 @@ mod tests {
             std::env::remove_var("OP_CONNECT_TOKEN");
         }
         assert_eq!(value.expose(), "tok123|unset|unset");
+    }
+
+    #[tokio::test]
+    async fn the_child_sees_only_path_home_and_the_token() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // `env` is found through the PATH the child was given.
+        let stub_path = script_stub(dir.path(), "env");
+        // A server secret in *this* process; the child must not inherit it.
+        unsafe { std::env::set_var("HL_TEST_OP_CLI_PLANTED", "leak-me") };
+        let r = OpResolver::new("tok123".to_string())
+            .with_program(&stub_path)
+            .with_home("/the/child/home");
+        let value = r.fetch(&op_ref("op://v/i/f")).await.expect("stub succeeds");
+        unsafe { std::env::remove_var("HL_TEST_OP_CLI_PLANTED") };
+
+        let names: Vec<&str> = value
+            .expose()
+            .lines()
+            .filter_map(|l| l.split_once('=').map(|(k, _)| k))
+            .collect();
+        assert!(
+            !value.expose().contains("leak-me"),
+            "the child inherited the server's environment: {names:?}"
+        );
+        for expected in ["PATH", "HOME", "OP_SERVICE_ACCOUNT_TOKEN"] {
+            assert!(names.contains(&expected), "{expected} missing: {names:?}");
+        }
+        assert!(value.expose().contains("HOME=/the/child/home\n"));
+    }
+
+    #[test]
+    fn the_child_home_falls_back_to_the_server_home_then_the_temp_dir() {
+        let r = OpResolver::new("t".to_string());
+        assert!(!r.child_home().is_empty());
+        let r = r.with_home("/h");
+        assert_eq!(r.child_home(), OsString::from("/h"));
     }
 
     #[tokio::test]
