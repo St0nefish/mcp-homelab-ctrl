@@ -277,9 +277,11 @@ and disagree resolve to `required`.
     (`homelab_compose` / `homelab_compose_remove`),
     or to a container of it
     (`homelab_docker_exec`), or matches it (`homelab_compose_run`,
-    `homelab_secret_generate`, either service of `homelab_secret_copy`). Refused
-    before any `compose.run`, `docker.exec`, `compose.oneshot`,
-    `secret.generate` or `secret.copy` is sent; for compose, `message` names the supported path (a published
+    `homelab_secret_generate`, `homelab_secret_set`, either service of
+    `homelab_secret_copy`), or a file tool's resolved path lies in it (every
+    mutating file op; a read only inside its `secrets/`; *Self identity*).
+    Refused before any `compose.run`, `docker.exec`, `compose.oneshot`,
+    `secret.generate`, `secret.set`, `secret.copy` or file change is sent; for compose, `message` names the supported path (a published
     release, or the `hlctrl` CLI from a workstation).
   - `forbidden_by_grant` (+`op`) — the caller is a grant (on `/mcp/grant`)
     and may not perform `op` on what the call named. The envelope is exactly
@@ -4618,9 +4620,16 @@ Environment variables read once at startup (`crates/hlctrl-mcp/src/main.rs`,
 `main()`) that tell the server which compose project hosts it, so
 `homelab_compose` / `homelab_compose_remove` can
 refuse to act on it, `homelab_docker_exec` can refuse to run a command in
-any of its containers, `homelab_compose_run` in any of its services, and
-`homelab_secret_generate` and `homelab_secret_copy` (either side) to write or
-read its secrets (`self_target`):
+any of its containers, `homelab_compose_run` in any of its services,
+`homelab_secret_generate`, `homelab_secret_set` and `homelab_secret_copy`
+(either side) to write or read its secrets, and the file tools to change a
+file in it (`self_target`). A file tool checks the path it resolved, whether
+addressed by `service` or by `root` + `node`: every mutating op
+(`homelab_file_edit`, `homelab_file_write` of a file or a directory,
+`homelab_file_attrs`, `homelab_file_remove` of either kind,
+`homelab_file_rename` on either side) is refused anywhere in the project, and
+`homelab_file_read` (a read or a listing) only inside its `secrets/`.
+`homelab_secret_list` (names only) is not guarded:
 
 - **`HLCTRL_MCP_SELF_PROJECT`** — the compose project name (the
   `com.docker.compose.project` label) this server runs in, e.g. `mcp-hl-ctrl`.
@@ -4629,8 +4638,9 @@ read its secrets (`self_target`):
 Set both or neither; setting one alone aborts startup. Surrounding whitespace
 is trimmed and a blank value counts as unset. With neither set the guard is off
 for every guarded tool (`homelab_compose`, `homelab_compose_remove`,
-`homelab_docker_exec`, `homelab_compose_run`, `homelab_secret_generate` and
-`homelab_secret_copy` alike reach the server's own project) and startup logs a warning naming both; startup is
+`homelab_docker_exec`, `homelab_compose_run`, `homelab_secret_generate`,
+`homelab_secret_set`, `homelab_secret_copy` and the file tools alike reach the
+server's own project) and startup logs a warning naming both; startup is
 not refused. The match is on both project and node: the same
 project name on another node is not refused.
 

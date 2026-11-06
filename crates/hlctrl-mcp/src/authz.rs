@@ -892,6 +892,47 @@ impl HomelabServer {
         }
     }
 
+    /// Refuse a file tool's resolved `target` (`self_target`) when it lies in
+    /// this server's own compose project on its node, whoever calls and
+    /// however it was addressed (the root-addressed form names no service,
+    /// so the check is on the project the path resolved into). Every
+    /// mutating op (`file.edit`, `file.write`, `file.attrs`, `file.remove`,
+    /// `file.rename`, `dir.create`, `dir.remove`) is refused there: the
+    /// project's compose file, `.env` and `secrets/` decide what this server
+    /// runs with. A read (`file.read`, `file.list`) is refused only inside
+    /// the project's `secrets/`, which hold this server's credentials (the
+    /// path guard refuses reading any project's `secrets/` too).
+    pub(crate) fn refuse_self_file(&self, op: &str, target: &ResolvedFile) -> Result<(), HlError> {
+        let Some(id) = &self.self_identity else {
+            return Ok(());
+        };
+        let ours = target.node == id.node
+            && target
+                .project
+                .as_ref()
+                .is_some_and(|p| p.as_str() == id.project);
+        if !ours {
+            return Ok(());
+        }
+        let refuse = if matches!(op, "file.read" | "file.list") {
+            let secrets = format!("{}/secrets", target.service_dir.trim_end_matches('/'));
+            target.path == secrets || target.path.starts_with(&format!("{secrets}/"))
+        } else {
+            true
+        };
+        if !refuse {
+            return Ok(());
+        }
+        Err(HlError::SelfTarget {
+            message: format!(
+                "{} is in this server's own compose project '{}' on {}: its files decide \
+                 what this server runs with and its secrets are this server's own \
+                 credentials. Change them on the node directly",
+                target.path, id.project, id.node
+            ),
+        })
+    }
+
     /// Resolve `service` to one compose project location and authorize `op`
     /// on it: every match must be in a project a rule listing `op` covers.
     pub(crate) async fn project_target(
@@ -909,7 +950,8 @@ impl HomelabServer {
     /// either side of `secret.copy`): a match that is this server's own
     /// project refuses the call (`self_target`), whoever calls, before
     /// resolving. Its `secrets/` hold this server's credentials, which no
-    /// tool may read out or overwrite.
+    /// tool may read out or overwrite (`homelab_secret_set` resolves through
+    /// this too; the file tools are guarded by [`Self::refuse_self_file`]).
     pub(crate) async fn secret_project_target(
         &self,
         principal: &Principal,
@@ -1347,7 +1389,9 @@ impl HomelabServer {
             )
             .await;
             let resolved = self.conceal(principal, op, &named, resolved)?;
-            targets.push(self.authorize(principal, op, resolved)?);
+            let auth = self.authorize(principal, op, resolved)?;
+            self.refuse_self_file(op, &auth.subject)?;
+            targets.push(auth);
         }
         if let Some(first) = targets.first() {
             self.enforce_policy(op, first.project.as_ref().map(|p| p.as_str()), reason)?;
@@ -1396,7 +1440,9 @@ impl HomelabServer {
             )
             .await;
             let resolved = self.conceal(principal, op, &named, resolved)?;
-            targets.push(self.authorize(principal, op, resolved)?);
+            let auth = self.authorize(principal, op, resolved)?;
+            self.refuse_self_file(op, &auth.subject)?;
+            targets.push(auth);
         }
         if let Some(first) = targets.first() {
             self.enforce_policy(op, first.project.as_ref().map(|p| p.as_str()), reason)?;

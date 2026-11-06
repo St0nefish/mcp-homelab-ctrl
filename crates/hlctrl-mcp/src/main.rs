@@ -237,7 +237,9 @@ struct HomelabServer {
     /// container would kill the process carrying out the operation. So is
     /// `homelab_docker_exec` into one of its containers, and
     /// `homelab_compose_run` in a service of it: the command would run with
-    /// this server's credentials and secrets.
+    /// this server's credentials and secrets. So are the secret writes, and
+    /// every file tool's change to a path in it (a read only inside its
+    /// `secrets/`; `authz`'s `refuse_self_file`).
     ///
     /// `None` when unconfigured, which disables the guard.
     self_identity: Option<SelfIdentity>,
@@ -3116,7 +3118,7 @@ impl HomelabServer {
         // `secret.set` is not grantable, so a grant never gets here through
         // `call_tool`; the check stands regardless.
         let (inv, project) = match self
-            .project_target(&principal, OP, &p.service, p.node.as_deref())
+            .secret_project_target(&principal, OP, &p.service, p.node.as_deref())
             .await
             .and_then(|(inv, project)| {
                 self.enforce_policy(OP, Some(&project.0.project), p.reason.as_deref())?;
@@ -12355,6 +12357,152 @@ nodes:
                 to: to.into(),
                 reason: None,
             }
+        }
+
+        /// Every mutating file tool, and `homelab_secret_set`, refuses this
+        /// server's own project (`self_target`), addressed by service or by
+        /// root, before the helper changes anything; a read outside its
+        /// `secrets/` still works, and the same project on another node is
+        /// not this server.
+        #[tokio::test]
+        async fn file_tools_refuse_this_servers_own_project() {
+            let Some(n) = FileNode::writable(layout, "") else {
+                return;
+            };
+            let mut n = n.resolving_to("v");
+            n.server.self_identity = Some(SelfIdentity {
+                project: "myapp".into(),
+                node: "charlie".into(),
+            });
+            let write =
+                |service: Option<&str>, root: Option<&str>, path: &str, kind| FileWriteParams {
+                    changelog: true,
+                    service: service.map(str::to_string),
+                    root: root.map(str::to_string),
+                    node: Some("charlie".into()),
+                    path: path.into(),
+                    kind,
+                    content: matches!(kind, EntryKind::File).then(|| "x\n".to_string()),
+                    read_sha256: None,
+                    owner: None,
+                    group: None,
+                    mode: None,
+                    reason: None,
+                };
+            let outs = vec![
+                n.server
+                    .homelab_file_write(Parameters(write(
+                        Some("myapp"),
+                        None,
+                        "new.txt",
+                        EntryKind::File,
+                    )))
+                    .await,
+                n.server
+                    .homelab_file_write(Parameters(write(
+                        None,
+                        Some("apps"),
+                        "myapp/new.txt",
+                        EntryKind::File,
+                    )))
+                    .await,
+                n.server
+                    .homelab_file_write(Parameters(write(
+                        Some("myapp"),
+                        None,
+                        "newdir",
+                        EntryKind::Dir,
+                    )))
+                    .await,
+                n.server
+                    .homelab_file_edit(Parameters(FileEditParams {
+                        changelog: true,
+                        service: Some("myapp".into()),
+                        root: None,
+                        node: Some("charlie".into()),
+                        path: Some("conf/a.yml".into()),
+                        target: None,
+                        edits: None,
+                        content: Some("a: 2\n".into()),
+                        read_sha256: hlctrl_core::files::model::content_hash("a: 1\n"),
+                        owner: None,
+                        group: None,
+                        mode: None,
+                        reason: None,
+                    }))
+                    .await,
+                n.server
+                    .homelab_file_attrs(Parameters(FileAttrsParams {
+                        changelog: true,
+                        service: None,
+                        root: Some("apps".into()),
+                        node: Some("charlie".into()),
+                        path: "myapp/conf/a.yml".into(),
+                        owner: None,
+                        group: None,
+                        mode: Some("0600".into()),
+                        reason: None,
+                    }))
+                    .await,
+                n.server
+                    .homelab_file_remove(Parameters(rm("conf/a.yml", None)))
+                    .await,
+                n.server
+                    .homelab_file_remove(Parameters(rmdir("empty")))
+                    .await,
+                n.server
+                    .homelab_file_rename(Parameters(mv("conf/a.yml", "conf/b.yml")))
+                    .await,
+                n.server
+                    .homelab_secret_set(Parameters(SecretSetParams {
+                        changelog: true,
+                        service: "myapp".into(),
+                        node: Some("charlie".into()),
+                        name: "tok2".into(),
+                        key: None,
+                        op_ref: "op://vault/item/field".into(),
+                        transform: None,
+                        owner: None,
+                        group: None,
+                        reason: None,
+                    }))
+                    .await,
+            ];
+            for Json(out) in outs {
+                assert_eq!(out.0["error"], "self_target", "{}", out.0);
+            }
+            for op in [
+                "file.write",
+                "dir.create",
+                "file.attrs",
+                "file.remove",
+                "dir.remove",
+                "file.rename",
+                "secret.set",
+            ] {
+                assert!(!n.ran(op), "{op}: {:?}", n.helper.logged());
+            }
+            assert_eq!(
+                std::fs::read_to_string(n.app("conf/a.yml")).unwrap(),
+                "a: 1\n"
+            );
+            assert!(!n.app("new.txt").exists() && !n.app("newdir").exists());
+
+            let Json(out) = n
+                .server
+                .homelab_file_read(Parameters(file_read_params("conf/a.yml")))
+                .await;
+            assert_eq!(out.0["content"], "a: 1\n", "{}", out.0);
+
+            n.server.self_identity = Some(SelfIdentity {
+                project: "myapp".into(),
+                node: "elsewhere".into(),
+            });
+            let Json(out) = n
+                .server
+                .homelab_file_remove(Parameters(rm("conf/a.yml", None)))
+                .await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
         }
 
         #[tokio::test]
