@@ -359,6 +359,14 @@ Notes:
   server's own compose project from being stopped through its own tools.
 - Terminate TLS in front (any reverse proxy). OAuth requires an `https` issuer, resource and
   JWKS URI except on loopback.
+- A tool response is a `text/event-stream` held open for as long as the call runs (minutes
+  for a compose pull), with an SSE comment every 10 s and an MCP `ping` every 15 s (fixed in
+  the server, as is the 300 s a session may sit idle). The proxy must not buffer or compress
+  that stream, and its response and idle timeouts must be longer than the slowest call. A
+  proxy that cuts the stream would leave the operation running and the client without its
+  response (Claude Code reports `transport dropped mid-call`). The server logs each call's
+  end (`tool call completed`, `elapsed_ms`) at `info` in `docker logs`; compare it with the
+  proxy's access log for the same request.
 
 Gate:
 

@@ -97,6 +97,21 @@ and disagree resolve to `required`.
 
 - **Naming:** every tool name is prefixed `homelab_` so it is unambiguous in an
   agent's tool set alongside other MCPs.
+- **Sessions and long calls:** `/mcp` and `/mcp/grant` are streamable HTTP with
+  sessions held in the server's memory. A session that sees no traffic for 300 s
+  ends, and so does every session when the server restarts; an ended session is
+  unknown to the server, so the client has to initialize a new one. While a tool
+  call runs, the server pings the client (MCP `ping`) every 15 s, so a call that
+  runs longer than 300 s keeps its session even when the tool reports no progress
+  of its own; a held response stream also carries an SSE comment every 10 s. A
+  client that loses its connection mid-call has not cancelled the operation: it
+  goes on and may succeed, so check `homelab_status` before retrying. The server
+  logs how every call ended at `info` under `hlctrl_mcp`: `tool call completed`
+  (fields `tool`, `session`, `elapsed_ms`, `outcome`), the same line saying the
+  call was cancelled, by the client or because the session ended (its response
+  is not delivered on the request's own stream), or `tool call abandoned` when the handler was dropped before it
+  finished. A client that merely disconnected cannot be told from one that is
+  still reading, so that case is logged as `completed`.
 - **Auth tiers** (see the auth model in DESIGN.md):
   - **base** — every call requires the base server auth header (on
     `/mcp/grant`, a grant token instead; §Routes and principals). All read
