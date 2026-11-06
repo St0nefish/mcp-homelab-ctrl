@@ -1416,6 +1416,10 @@ crate::floor::id_enum! {
         SecretDir => "floor:secret_dir",
         /// Another project's directory, compose file or `.env`.
         OtherProject => "floor:other_project",
+        /// A file delivered (`env_file`, `secret_file`, `config_file`) from a
+        /// `secrets/` directory that is not the project's own top-level
+        /// `secrets/`: another project's, or one deeper in this tree.
+        ForeignSecret => "floor:foreign_secret",
         /// Too large to prove free of `secrets/` directories.
         ScanLimit => "floor:scan_limit",
         /// A symlink on the path.
@@ -1855,6 +1859,7 @@ mod tests {
             ("floor:project_file", BindRule::Fixed(F::ProjectFile)),
             ("floor:secret_dir", BindRule::Fixed(F::SecretDir)),
             ("floor:other_project", BindRule::Fixed(F::OtherProject)),
+            ("floor:foreign_secret", BindRule::Fixed(F::ForeignSecret)),
             ("floor:scan_limit", BindRule::Fixed(F::ScanLimit)),
             (
                 "floor:snapshot_dir",

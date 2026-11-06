@@ -245,6 +245,13 @@ project secbind 'services:
 install -d -o root -g root -m 0700 /testpool/hl/apps/secbind/secrets
 printf 'v\n' >/testpool/hl/apps/secbind/secrets/token
 chmod 0400 /testpool/hl/apps/secbind/secrets/token
+# Delivery of another project's secret (floor:foreign_secret).
+project secforeign 'services:
+  app:
+    image: alpine:3.21
+    command: ["sleep", "600"]
+    env_file: ../secbind/secrets/token
+'
 
 # Node-level bind rules (§10.3): the host-metrics class and vetted socket
 # proxies. Only rendered (compose.config) and refused (compose.run), never

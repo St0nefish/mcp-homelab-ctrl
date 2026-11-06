@@ -33,15 +33,18 @@
 //! 4. **Secrets and other projects (`floor:secret_dir`,
 //!    `floor:other_project`, `floor:scan_limit`).** The secrets floor stops
 //!    secret values from being returned to the caller through any helper op;
-//!    delivering a secret into a container is a different act, permitted from
-//!    any project, while binding a `secrets/` directory is not. File names
-//!    are not judged here: an `acme.json` or `*.key` in a bound directory is
-//!    the application's data.
+//!    delivering a secret into a container is a different act, permitted
+//!    from the project's own `secrets/` only, while binding a `secrets/`
+//!    directory is not permitted at all. File names are not judged here: an
+//!    `acme.json` or `*.key` in a bound directory is the application's data.
 //!    - `env_file`, `secret_file` and `config_file` deliver a file into a
-//!      container, and may name a regular file inside **any**
-//!      `<projects root>/<project>/secrets/`, reached with no symlink at all
+//!      container, and may name a regular file inside the project's **own**
+//!      `<project dir>/secrets/`, reached with no symlink at all
 //!      (`secrets_delivery`); an optional `env_file` (`required: false`) may
-//!      also be missing there.
+//!      also be missing there. Any other `secrets/` directory (another
+//!      project's, a nested project's, or one deeper in this project's tree)
+//!      is `floor:foreign_secret`: the scrub of exec and inspect output
+//!      covers the container's own project's `secrets/` only.
 //!    - `include_env_file` and `dotenv` are what compose interpolates from:
 //!      a value they supply can land in any rendered field, a host path
 //!      included, and host paths leave the helper. Inside a `secrets/`
@@ -193,6 +196,14 @@ fn placement(p: &NormPath, scope: &Scope<'_>) -> Placement {
         out = out.max(here);
     }
     out
+}
+
+/// Whether `p` is the project's own `secrets/` directory (the top-level
+/// entry of its directory, named as [`SECRETS_DIR`] in any case, as the
+/// secret scan finds it) or inside it.
+fn in_own_secrets(p: &NormPath, scope: &Scope<'_>) -> bool {
+    strictly_beneath(p, scope.dir)
+        && p.components()[scope.dir.depth()].eq_ignore_ascii_case(SECRETS_DIR)
 }
 
 /// Join `path` to `base` and normalize `.` and `..` lexically, as compose's
@@ -469,6 +480,12 @@ fn judge(
     let interpolation = matches!(kind, K::IncludeEnvFile | K::Dotenv);
     match placement(&lex, scope).max(placement(real, scope)) {
         Placement::Secrets if delivery => {
+            // Only the project's own `secrets/` is delivered: it is what the
+            // exec and inspect scrub covers, and another project's secrets
+            // are that project's.
+            if !both.iter().all(|p| in_own_secrets(p, scope)) {
+                return Err(Fixed::ForeignSecret.into());
+            }
             if canon.via_symlink {
                 return Err(Fixed::Symlink.into());
             }

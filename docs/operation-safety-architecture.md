@@ -84,7 +84,8 @@ for that grant.
   pinning `image` in the grant (with a digest) limits the image swap, and
   nothing limits the command beyond the grant itself. Images, environment and
   commands are not otherwise judged.
-- A secret deliberately given to a container (`env_file`, compose `secrets:`):
+- A secret deliberately given to a container (`env_file`, compose `secrets:`,
+  always from that project's own `secrets/`, §8.5 rule 3):
   it can be revealed through `homelab_docker_exec` (whose output scrub covers the
   project's `secrets/` files and controller-named env values, best-effort),
   `homelab_compose_run` (the same `secrets/` files, and the service's values of
@@ -956,9 +957,12 @@ these rules, in order, the first that decides winning:
    one docker-state exception below).
 2. **The project directory.** A mount equal to the project directory or an
    ancestor of it, or equal to a `-f` file or `.env`, is refused.
-3. **Secrets and other projects.** A path inside any project's `secrets/` is
-   allowed only as `env_file`, `secret_file` or `config_file` (secret delivery)
-   and only for a regular file reached with no symlink. A file compose
+3. **Secrets and other projects.** A path inside a `secrets/` directory is
+   allowed only as `env_file`, `secret_file` or `config_file` (secret delivery),
+   only from the project's own top-level `secrets/` (the one the exec and
+   one-shot scrub covers), and only for a regular file reached with no symlink.
+   Delivery from any other `secrets/` directory, another project's or a nested
+   project's included, is refused (`floor:foreign_secret`). A file compose
    interpolates from (`include[].env_file`, `.env`) is refused there
    (`secrets_interpolation`): its values could be rendered into a host path,
    which the helper returns. Any other kind is refused. Another project's directory, its compose files and its `.env` are

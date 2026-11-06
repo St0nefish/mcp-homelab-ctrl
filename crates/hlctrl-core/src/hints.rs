@@ -88,6 +88,11 @@ fn bind_hint(rule: &str) -> Option<Hint> {
             "bind-mounts",
             "Mount only paths inside this project; copy what it needs from the other project.",
         ),
+        B::Fixed(F::ForeignSecret) => h(
+            "secrets",
+            "Deliver only files from this project's own `secrets/` directory; copy the secret \
+             there instead of naming another project's.",
+        ),
         B::Fixed(F::ScanLimit) => h(
             "bind-mounts",
             "Mount a narrower path; this one is too large to prove free of `secrets/` \

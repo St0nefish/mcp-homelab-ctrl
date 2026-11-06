@@ -472,9 +472,9 @@ async fn helper_refuses_exec_into_a_privileged_container() {
     assert_ne!(ran.status, 0, "the command never ran");
 }
 
-/// `compose.run up` of a project binding `/etc`, and of one binding its own
-/// `secrets/`, is `bind_denied` naming the path, and no container is created
-/// (§10.3).
+/// `compose.run up` of a project binding `/etc`, of one binding its own
+/// `secrets/`, and of one delivering another project's secret, is
+/// `bind_denied` naming the path, and no container is created (§10.3).
 #[tokio::test]
 #[ignore]
 #[serial]
@@ -483,6 +483,7 @@ async fn helper_refuses_compose_binds() {
     for (project, path) in [
         ("etcbind", "/etc"),
         ("secbind", "/testpool/hl/apps/secbind/secrets"),
+        ("secforeign", "/testpool/hl/apps/secbind/secrets/token"),
     ] {
         let mut sink = StreamBuffers::default();
         let e = client

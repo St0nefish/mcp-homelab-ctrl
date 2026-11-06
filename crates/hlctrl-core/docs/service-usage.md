@@ -76,6 +76,7 @@ Refused:
 | `- ./secrets:/run/secrets`, any bind of a `secrets/` directory or a file inside it | `floor:secret_dir` | Secrets are delivered by `secrets:`, `configs:` or `env_file:`, never by bind mount. |
 | A host pool or parent directory that contains any project's `secrets/` | `floor:secret_dir` or `floor:scan_limit` | The mount would expose them. Mount a narrower path. Only a `contains_secrets` profile in node policy, granted to one `project/service`, admits such a mount: read-only, or read-write when that profile is not `read_only`. |
 | Another project's directory | `floor:other_project` | Projects are isolated from each other. |
+| An `env_file`, `secrets:` or `configs:` file in another project's `secrets/` (or any `secrets/` directory other than this project's own top-level one) | `floor:foreign_secret` | Projects are isolated from each other, their secrets included. Copy the value into this project's `secrets/` (`homelab_secret_copy`). |
 | `build: .` (or `additional_contexts`) pointing at the project directory when the project has `secrets/` | `floor:secret_dir` | The build context would include the secrets. Use a subdirectory as the context. |
 | `/etc`, `/home/...`, `/mnt/...` or any other arbitrary host path | `not_allowed` | Not under the project, a `bind.allow` subtree, a class or a granted profile. |
 | `/var/run/docker.sock` (or `/run/docker.sock`) from any service that is not a vetted socket proxy | `not_allowed` | Only a vetted socket proxy (`tecnativa/docker-socket-proxy` or `wollomatic/socket-proxy`, not built here and with no widened privileges, with the socket as its only host mount) may mount the socket. |
@@ -178,8 +179,9 @@ grant as sharing the host's.
   2. A `configs:` entry with `file: ./secrets/<name>` for a file the app reads whole.
   3. `env_file: ./secrets/secrets.env` when the image has no file support. This still
      exposes the value as a container environment variable.
-- Only `env_file`, `secrets:` `file:` and `configs:` `file:` may reference `secrets/`, and
-  only as a regular file with no symlink. A directory or special file there is refused as
+- Only `env_file`, `secrets:` `file:` and `configs:` `file:` may reference `secrets/`,
+  only the project's own top-level `secrets/` (another project's is `floor:foreign_secret`),
+  and only as a regular file with no symlink. A directory or special file there is refused as
   `not_regular_file` (a symlink as `symlink`); an optional `env_file` that does not exist is
   skipped.
 - The host's `/run/secrets` (where Docker mounts a container's secrets) is refused to every
