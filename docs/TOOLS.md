@@ -177,14 +177,22 @@ and disagree resolve to `required`.
   declare `changelog`), so a stray `changelog` on any other tool is not this
   refusal. The CLI twin of each takes
   `--no-changelog`.
-- **A grant's changes are always recorded.** Every tool that records a change
-  under its `reason` (the file and secret tools, compose, the dataset,
-  snapshot, sanoid, btrfs, docker image, helper update, `homelab_docker_exec`
-  and `homelab_compose_run` tools) writes no entry when an operator gives no
-  `reason` (`{"logged": false, "reason": "no reason"}`). For a grant principal
-  it writes one regardless, with the summary `(no reason given) by grant
-  <grant id>` when the call gave none; the response's `changelog` is then that
-  entry's result, never `"no reason"`.
+- **A grant's changes are always recorded, and always carry a `reason`.** Every
+  tool that records a change under its `reason` (the file and secret tools,
+  compose, the dataset, snapshot, sanoid, btrfs, docker image, helper update,
+  `homelab_docker_exec` and `homelab_compose_run` tools) writes no entry when
+  an operator gives no `reason` (`{"logged": false, "reason": "no reason"}`). A
+  grant principal's call to one of them without a non-empty `reason` (absent,
+  null, blank or not a string) is refused `reason_required`, as the policy's
+  `require_reason` is, before anything resolves or runs (and audited as a
+  denial); so
+  every change a grant makes is written to the changelog under the reason it
+  gave. Which tools these are is read from each tool's input schema (the tools
+  that declare `reason`), and a test holds every grantable tool to either
+  declaring it or being a read or its own record (`homelab_changelog_add`,
+  `homelab_infra_issue_file`, `homelab_report_status`), so a new tool cannot
+  escape the rule. The `changelog: false` refusal above is unchanged. An
+  operator's calls are unchanged, and so is the CLI, which is operator-only.
 - **Return format:** structured JSON (MCP structured output). Shapes below are
   illustrative.
 - **Target resolution:** `service` is resolved across nodes via the same logic
@@ -4667,7 +4675,15 @@ addressed by `service` or by `root` + `node`: every mutating op
 `homelab_file_attrs`, `homelab_file_remove` of either kind,
 `homelab_file_rename` on either side) is refused anywhere in the project, and
 `homelab_file_read` (a read or a listing) only inside its `secrets/`.
-`homelab_secret_list` (names only) is not guarded. The variables:
+A mutating op on a `root` + `node` path on the server's own node, for which
+the node could not say which project encloses the path (`compose.discover`
+answered `unavailable`), is refused too, because the path cannot be ruled out
+as the server's own: the error is the helper's `unavailable` (`error: "helper"`,
+`kind: "unavailable"`), its message names the path and the cause, and the call
+can be retried once the node can discover its projects. A mutating op on such
+a path in a directory that several projects claim equally, one of them the
+server's own, is refused with `self_target` as well, since which project
+encloses the path is not known. A read is not refused for either. `homelab_secret_list` (names only) is not guarded. The variables:
 
 - **`HLCTRL_MCP_SELF_PROJECT`** — the compose project name (the
   `com.docker.compose.project` label) this server runs in, e.g. `mcp-hl-ctrl`.

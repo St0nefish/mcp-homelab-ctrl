@@ -445,8 +445,7 @@ impl HomelabServer {
     }
 
     /// [`log_change`](Self::log_change) under `mode`: a tool's
-    /// `changelog: false` suppresses the entry. The reason recorded is
-    /// [`recorded_reason`]'s: a grant's change is recorded even without one.
+    /// `changelog: false` suppresses the entry.
     async fn log_change_as(
         &self,
         area: &str,
@@ -456,7 +455,6 @@ impl HomelabServer {
         reason: &Option<String>,
         mode: hlctrl_core::changelog::EntryMode,
     ) -> Value {
-        let reason = recorded_reason(reason.as_deref());
         hlctrl_core::changelog::log_change(
             &self.cfg,
             &self.state_git(),
@@ -467,29 +465,6 @@ impl HomelabServer {
                 node,
                 subject,
             },
-            reason.as_deref(),
-            mode,
-        )
-        .await
-    }
-
-    /// Record compose operation `op` on `node` in the changelog
-    /// ([`hlctrl_core::changelog::log_compose`]) under `mode`, with
-    /// [`recorded_reason`]'s reason. Never fails the operation it records.
-    async fn log_compose_as(
-        &self,
-        node: &str,
-        op: &str,
-        reason: Option<&str>,
-        mode: hlctrl_core::changelog::EntryMode,
-    ) -> Value {
-        let reason = recorded_reason(reason);
-        hlctrl_core::changelog::log_compose(
-            &self.cfg,
-            &self.state_git(),
-            &self.state_guard,
-            node,
-            op,
             reason.as_deref(),
             mode,
         )
@@ -4339,7 +4314,7 @@ impl HomelabServer {
                 &self.state_guard,
                 node_ops::ExecSite::Container(&container.0),
                 &p.argv,
-                recorded_reason(p.reason.as_deref()).as_deref(),
+                p.reason.as_deref(),
                 self.docker_exec_on(&inv, &container, req),
             )
             .await
@@ -4406,7 +4381,7 @@ impl HomelabServer {
                     service: compose_service.as_str(),
                 },
                 &p.argv,
-                recorded_reason(p.reason.as_deref()).as_deref(),
+                p.reason.as_deref(),
                 self.compose_oneshot_on(&inv, &project, compose_service.clone(), req),
             )
             .await
@@ -4795,14 +4770,16 @@ impl HomelabServer {
         // it still serialises this call's `git fetch` against the webhook's
         // `git pull`, which contend on the repository's ref locks.
         let op_str = op_str(&p.operation);
-        let changelog_result: Value = self
-            .log_compose_as(
-                &target_node,
-                op_str,
-                p.reason.as_deref(),
-                hlctrl_core::changelog::EntryMode::from_flag(p.changelog),
-            )
-            .await;
+        let changelog_result: Value = hlctrl_core::changelog::log_compose(
+            &self.cfg,
+            &self.state_git(),
+            &self.state_guard,
+            &target_node,
+            op_str,
+            p.reason.as_deref(),
+            hlctrl_core::changelog::EntryMode::from_flag(p.changelog),
+        )
+        .await;
 
         let mut body =
             build_compose_success(op_str, &p.service, &target_node, &result, changelog_result);
@@ -5036,21 +5013,52 @@ impl HomelabServer {
 // The MCP handler: the one place a call reaches a tool
 // ---------------------------------------------------------------------------
 
-/// Whether `tool` takes a `changelog` argument: its input schema, derived
+/// Whether `tool` takes an argument called `name`: its input schema, derived
 /// from its parameter struct, declares the property. The schema is the one
 /// source, so a tool gaining or losing the field needs no list kept beside it.
 /// Fails closed: the schema is searched at any depth (flattened, `allOf` and
 /// `$ref`-ed parameter structs nest the property), and a tool that did not
 /// resolve is treated as declaring it.
-fn declares_changelog(tool: Option<&rmcp::model::Tool>) -> bool {
-    fn mentions(v: &Value) -> bool {
+fn declares(tool: Option<&rmcp::model::Tool>, name: &str) -> bool {
+    fn mentions(v: &Value, name: &str) -> bool {
         match v {
-            Value::Object(m) => m.contains_key("changelog") || m.values().any(mentions),
-            Value::Array(a) => a.iter().any(mentions),
+            Value::Object(m) => m.contains_key(name) || m.values().any(|v| mentions(v, name)),
+            Value::Array(a) => a.iter().any(|v| mentions(v, name)),
             _ => false,
         }
     }
-    tool.is_none_or(|t| t.input_schema.values().any(mentions))
+    tool.is_none_or(|t| t.input_schema.values().any(|v| mentions(v, name)))
+}
+
+/// Whether `tool` takes a `changelog` argument ([`declares`]).
+fn declares_changelog(tool: Option<&rmcp::model::Tool>) -> bool {
+    declares(tool, "changelog")
+}
+
+/// Whether `tool` takes a `reason` argument ([`declares`]): it records the
+/// change it makes under that reason, so it is a tool that changes something.
+/// A read takes none.
+fn declares_reason(tool: Option<&rmcp::model::Tool>) -> bool {
+    declares(tool, "reason")
+}
+
+/// The refusal of a grant principal's call to `tool`, a tool that declares a
+/// `reason` ([`declares_reason`]), when the call gives none that is a
+/// non-empty string: a grant's change is always written to the changelog, and
+/// it is written under the reason the grant gave, so a grant's change without
+/// one is not made. An operator's call is not refused, and a tool without a
+/// `reason` argument (a read) is not either.
+fn grant_reason_missing(
+    principal: &Principal,
+    tool: Option<&rmcp::model::Tool>,
+    arguments: Option<&serde_json::Map<String, Value>>,
+) -> Option<HlError> {
+    let given = arguments
+        .and_then(|a| a.get("reason"))
+        .and_then(Value::as_str)
+        .is_some_and(|r| !r.trim().is_empty());
+    (matches!(principal, Principal::Grant(_)) && !given && declares_reason(tool))
+        .then_some(HlError::ReasonRequired)
 }
 
 /// The refusal of a grant principal's call carrying `changelog: false` to
@@ -5370,20 +5378,21 @@ impl rmcp::ServerHandler for HomelabServer {
             return Err(rmcp::ErrorData::invalid_params("tool not found", None));
         }
         // A grant cannot hide its own changes: `changelog: false` is an
-        // operator's alone, refused for a grant before anything runs.
+        // operator's alone, and a grant's change names its `reason`, which the
+        // changelog entry records. Both are refused for a grant before
+        // anything runs, here, where every tool call passes.
         let router = Self::tool_router();
-        if let Some(refusal) = grant_changelog_opt_out(
-            &principal,
-            router.get(&request.name),
-            request.arguments.as_ref(),
-        ) {
+        let tool_def = router.get(&request.name);
+        let refused = grant_changelog_opt_out(&principal, tool_def, request.arguments.as_ref())
+            .map(|e| (e, "changelog opt-out is reserved to operators"))
+            .or_else(|| {
+                grant_reason_missing(&principal, tool_def, request.arguments.as_ref())
+                    .map(|e| (e, "a grant's change requires a reason"))
+            });
+        if let Some((refusal, why)) = refused {
             if let Some(audit) = &audit {
                 audit
-                    .record(audit::AuditRecord::refused(
-                        &principal,
-                        &request.name,
-                        "changelog opt-out is reserved to operators",
-                    ))
+                    .record(audit::AuditRecord::refused(&principal, &request.name, why))
                     .await;
             }
             return rmcp::handler::server::tool::IntoCallToolResult::into_call_tool_result(Json(
@@ -5509,23 +5518,6 @@ impl HomelabServer {
         {
             self.sessions.record(&g.id, session, &context.peer);
         }
-    }
-}
-
-/// The reason a change made by the call being served is recorded under: the
-/// caller's own when it gave one; for a grant that gave none, a placeholder
-/// naming the grant, so that a grant's changes are always written to the
-/// changelog (a grant cannot suppress its entries either,
-/// `grant_changelog_opt_out`); for an operator that gave none, nothing,
-/// and no entry is written.
-fn recorded_reason(reason: Option<&str>) -> Option<String> {
-    match (
-        reason.filter(|r| !r.trim().is_empty()),
-        principal::current(),
-    ) {
-        (Some(r), _) => Some(r.to_string()),
-        (None, Some(Principal::Grant(g))) => Some(format!("(no reason given) by grant {}", g.id)),
-        (None, _) => None,
     }
 }
 
@@ -8850,68 +8842,6 @@ mod tests {
             "a".repeat(100)
         );
         assert_eq!(raw_status(&server.base, &chunked(&big)).await, 413);
-    }
-
-    /// A grant's change with no reason is recorded under a placeholder that
-    /// names the grant, so a grant's changes always reach the changelog; an
-    /// operator's change with no reason is not recorded, and a given reason
-    /// is recorded as it is, whoever gave it.
-    #[tokio::test]
-    async fn a_grant_change_without_a_reason_is_still_recorded() {
-        let now = chrono::Utc::now();
-        let grant = Principal::Grant(Arc::new(grants::Grant {
-            id: grants::GrantId::parse("grt_00000000000000ae").unwrap(),
-            label: grants::GrantLabel::parse("test").unwrap(),
-            spec: serde_json::from_value(json!({"allow": [{"ops": ["logs.read"],
-                "target": {"type": "node", "node": "charlie"}}]}))
-            .expect("spec"),
-            spec_hash: String::new(),
-            created_at: now,
-            created_by: "operator".into(),
-            expires_at: Some(now + chrono::Duration::hours(1)),
-            revoked: None,
-        }));
-        assert_eq!(recorded_reason(None), None);
-        assert_eq!(recorded_reason(Some("  ")), None);
-        assert_eq!(recorded_reason(Some("why")).as_deref(), Some("why"));
-        let placeholder = "(no reason given) by grant grt_00000000000000ae";
-        let (none, blank, given) = principal::scope(grant.clone(), async {
-            (
-                recorded_reason(None),
-                recorded_reason(Some(" ")),
-                recorded_reason(Some("why")),
-            )
-        })
-        .await;
-        assert_eq!(none.as_deref(), Some(placeholder));
-        assert_eq!(blank.as_deref(), Some(placeholder));
-        assert_eq!(given.as_deref(), Some("why"));
-
-        // Both changelog paths attempt the entry for the grant (the test
-        // state root is not a git checkout, so it cannot land) and skip it
-        // for the operator.
-        let dir = tempfile::tempdir().expect("tempdir");
-        let runner: Arc<dyn SshRunner> = Arc::new(MockSshRunner::new(vec![]));
-        let server = test_server(dir.path(), runner);
-        let no_reason = json!({"logged": false, "reason": "no reason"});
-        let write = hlctrl_core::changelog::EntryMode::Write;
-        let op = server
-            .log_change("zfs", "snapshot.create", "charlie", "pool/app", &None)
-            .await;
-        assert_eq!(op, no_reason);
-        let op = server.log_compose_as("charlie", "up", None, write).await;
-        assert_eq!(op, no_reason);
-        let (change, compose) = principal::scope(grant, async {
-            (
-                server
-                    .log_change("zfs", "snapshot.create", "charlie", "pool/app", &None)
-                    .await,
-                server.log_compose_as("charlie", "up", None, write).await,
-            )
-        })
-        .await;
-        assert_ne!(change, no_reason, "{change}");
-        assert_ne!(compose, no_reason, "{compose}");
     }
 
     // -----------------------------------------------------------------------
@@ -17577,6 +17507,159 @@ nodes:
             assert!(h.calls_of(Method::ComposeDiscover).is_empty());
         }
 
+        /// A mutation of a root-addressed path on this server's own node is
+        /// refused when the node cannot say which project encloses it
+        /// (`compose.discover` answers `unavailable`): the project cannot be
+        /// ruled out as this server's own, so the refusal is the helper's
+        /// `unavailable` and names why. A read, and the same call on another
+        /// node, are not refused.
+        #[tokio::test]
+        async fn an_unknown_enclosing_project_on_this_servers_node_refuses_a_mutation() {
+            let Some((fx, _d, mut server, h)) = authelia_with_compose_file() else {
+                return;
+            };
+            h.on::<hlctrl_priv::proto::docker_ops::ComposeDiscover, _>(|_| {
+                Err(hlctrl_priv::proto::HelperError::new(
+                    hlctrl_priv::proto::ErrorKind::Unavailable,
+                    "docker not found",
+                ))
+            });
+            server.self_identity = Some(SelfIdentity {
+                project: "authelia".into(),
+                node: "alpha".into(),
+            });
+            let write = || {
+                Parameters(FileWriteParams {
+                    changelog: true,
+                    service: None,
+                    root: Some("apps".into()),
+                    node: Some("alpha".into()),
+                    path: "authelia/.env".into(),
+                    kind: EntryKind::File,
+                    content: Some("X=1\n".into()),
+                    read_sha256: None,
+                    owner: None,
+                    group: None,
+                    mode: None,
+                    reason: None,
+                })
+            };
+            let env = fx.path().join("apps/authelia/.env");
+            let Json(out) = server.homelab_file_write(write()).await;
+            assert_eq!(out.0["error"], "helper", "{}", out.0);
+            assert_eq!(out.0["kind"], "unavailable", "{}", out.0);
+            let message = out.0["message"].as_str().unwrap_or_default();
+            assert!(
+                message.contains("own compose project 'authelia'")
+                    && message.contains("docker not found")
+                    && message.contains("Retry"),
+                "{message}"
+            );
+            assert!(!env.exists(), "nothing was written");
+
+            // A read is not a mutation.
+            let mut read = file_read_params("compose.yaml");
+            read.service = None;
+            read.root = Some("apps".into());
+            read.path = Some("authelia/compose.yaml".into());
+            read.node = Some("alpha".into());
+            let Json(out) = server.homelab_file_read(Parameters(read)).await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
+
+            // Another node's project of the same name is not this server.
+            server.self_identity = Some(SelfIdentity {
+                project: "authelia".into(),
+                node: "elsewhere".into(),
+            });
+            let Json(out) = server.homelab_file_write(write()).await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
+            assert!(env.exists());
+        }
+
+        /// A mutation of a root-addressed path in a directory that several
+        /// projects claim equally is refused (`self_target`) on this server's
+        /// own node when one claimant is this server's own project, since
+        /// which one encloses the path is not known; claimants that are not
+        /// this server's, and another node, are not refused.
+        #[tokio::test]
+        async fn an_ambiguous_enclosing_project_with_this_server_among_its_claimants_is_refused() {
+            use hlctrl_priv::proto::docker_ops::{
+                ComposeDiscover, DiscoverResult, DiscoveredProject, ProjectSource,
+            };
+            use hlctrl_priv::proto::types::{PathRef, ProjectName, RelPath, RootName};
+            let Some((fx, _d, mut server, h)) = authelia_with_compose_file() else {
+                return;
+            };
+            let claimed_by = |names: &'static [&'static str]| {
+                h.on::<ComposeDiscover, _>(move |_| {
+                    Ok(DiscoverResult {
+                        projects: names
+                            .iter()
+                            .map(|p| DiscoveredProject {
+                                project: ProjectName::parse(p).unwrap(),
+                                root: RootName::parse("apps").unwrap(),
+                                dir: PathRef {
+                                    root: RootName::parse("apps").unwrap(),
+                                    rel: RelPath::parse("authelia").unwrap(),
+                                },
+                                files: vec![RelPath::parse("compose.yaml").unwrap()],
+                                from: ProjectSource::Probe,
+                            })
+                            .collect(),
+                        skipped: vec![],
+                    })
+                });
+            };
+            server.self_identity = Some(SelfIdentity {
+                project: "authelia".into(),
+                node: "alpha".into(),
+            });
+            let write = || {
+                Parameters(FileWriteParams {
+                    changelog: true,
+                    service: None,
+                    root: Some("apps".into()),
+                    node: Some("alpha".into()),
+                    path: "authelia/.env".into(),
+                    kind: EntryKind::File,
+                    content: Some("X=1\n".into()),
+                    read_sha256: None,
+                    owner: None,
+                    group: None,
+                    mode: None,
+                    reason: None,
+                })
+            };
+            let env = fx.path().join("apps/authelia/.env");
+            claimed_by(&["authelia", "shadow"]);
+            let Json(out) = server.homelab_file_write(write()).await;
+            assert_eq!(out.0["error"], "self_target", "{}", out.0);
+            assert!(
+                out.0["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("authelia, shadow")),
+                "{}",
+                out.0
+            );
+            assert!(!env.exists(), "nothing was written");
+
+            // Claimants that are not this server's own.
+            claimed_by(&["other", "shadow"]);
+            let Json(out) = server.homelab_file_write(write()).await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
+            assert!(env.exists());
+            std::fs::remove_file(&env).unwrap();
+
+            // The same ambiguity on another node is not this server.
+            claimed_by(&["authelia", "shadow"]);
+            server.self_identity = Some(SelfIdentity {
+                project: "authelia".into(),
+                node: "elsewhere".into(),
+            });
+            let Json(out) = server.homelab_file_write(write()).await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
+        }
+
         /// When the node's helper fails to enumerate its project roots, an
         /// action call under a root rule is refused with the failure's code
         /// in the audit row (never a bare "out of scope"), while a listing
@@ -19529,7 +19612,7 @@ nodes:
                 &token,
                 call(
                     "homelab_compose",
-                    json!({"service": "jellyfin2", "operation": "restart"}),
+                    json!({"service": "jellyfin2", "operation": "restart", "reason": "r"}),
                 ),
             )
             .await;
@@ -19545,7 +19628,7 @@ nodes:
                 &token,
                 call(
                     "homelab_compose",
-                    json!({"service": "jellyfin", "operation": "restart"}),
+                    json!({"service": "jellyfin", "operation": "restart", "reason": "r"}),
                 ),
             )
             .await;
@@ -19751,6 +19834,168 @@ nodes:
                 !declaring.iter().any(|d| d == "homelab_status"),
                 "{declaring:?}"
             );
+        }
+
+        /// A grant's change is made only under a non-empty `reason`, which the
+        /// changelog entry records: for every grantable tool of `TOOL_OPS`,
+        /// a call to one that changes something (it declares `reason`) with
+        /// none given, or a blank, null or non-string one, is refused
+        /// `reason_required`; with one given, and for an
+        /// operator, it is not. Every grantable tool is either one that
+        /// declares `reason` or a read (or a tool that is its own record), so
+        /// a new tool cannot be added outside the rule without this test
+        /// naming it.
+        #[test]
+        fn a_grants_change_without_a_reason_is_refused_for_every_changing_tool() {
+            /// Grantable tools that take no `reason`: reads, and the tools
+            /// that are themselves the record (`homelab_changelog_add`,
+            /// `homelab_infra_issue_file`) or act on the grant itself
+            /// (`homelab_report_status`).
+            const WITHOUT_REASON: &[&str] = &[
+                "homelab_which",
+                "homelab_status",
+                "homelab_nodes",
+                "homelab_check",
+                "homelab_logs",
+                "homelab_inspect",
+                "homelab_file_read",
+                "homelab_secret_list",
+                "homelab_dataset_list",
+                "homelab_dataset_destroy_preflight",
+                "homelab_dataset_diff",
+                "homelab_snapshot_list",
+                "homelab_sanoid_get",
+                "homelab_docker_usage",
+                "homelab_helper_status",
+                "homelab_lock_status",
+                "homelab_changelog_list",
+                "homelab_changelog_add",
+                "homelab_usage",
+                "homelab_infra_issue_file",
+                "homelab_infra_issue_search",
+                "homelab_report_status",
+            ];
+            let router = HomelabServer::tool_router();
+            let g = grant(json!({"allow": [{"ops": ["compose.restart"],
+                "target": {"type": "project", "node": "nodeA", "project": "jellyfin"}}]}));
+            let operator = Principal::Operator {
+                credential: principal::OperatorCredential::Unauthenticated,
+                sub: None,
+                client_id: None,
+                scopes: Vec::new(),
+            };
+            let args = |v: Value| v.as_object().cloned();
+            let mut changing: Vec<&str> = Vec::new();
+            for e in ops::TOOL_OPS.iter().filter(|e| e.grantable) {
+                let tool = router.get(e.tool);
+                assert!(tool.is_some(), "{} is not a registered tool", e.tool);
+                if WITHOUT_REASON.contains(&e.tool) {
+                    assert!(
+                        !declares_reason(tool),
+                        "{} takes a reason: take it off WITHOUT_REASON",
+                        e.tool
+                    );
+                    assert!(grant_reason_missing(&g, tool, None).is_none(), "{}", e.tool);
+                    continue;
+                }
+                assert!(
+                    declares_reason(tool),
+                    "{} is grantable and takes no `reason`: a grant's change would not name \
+                     one. Give it one, or list it in WITHOUT_REASON if it changes nothing",
+                    e.tool
+                );
+                changing.push(e.tool);
+                let missing = [
+                    None,
+                    args(json!({})),
+                    args(json!({"reason": null})),
+                    args(json!({"reason": ""})),
+                    args(json!({"reason": " \n\t"})),
+                    args(json!({"reason": 5})),
+                    args(json!({"reason": ["why"]})),
+                ];
+                for a in &missing {
+                    assert!(
+                        matches!(
+                            grant_reason_missing(&g, tool, a.as_ref()),
+                            Some(HlError::ReasonRequired)
+                        ),
+                        "{} {a:?}",
+                        e.tool
+                    );
+                    assert!(
+                        grant_reason_missing(&operator, tool, a.as_ref()).is_none(),
+                        "{}: an operator's call is not refused",
+                        e.tool
+                    );
+                }
+                let given = args(json!({"reason": "because"}));
+                assert!(
+                    grant_reason_missing(&g, tool, given.as_ref()).is_none(),
+                    "{}",
+                    e.tool
+                );
+            }
+            for t in [
+                "homelab_compose",
+                "homelab_compose_remove",
+                "homelab_compose_run",
+                "homelab_docker_exec",
+                "homelab_file_write",
+                "homelab_file_edit",
+                "homelab_secret_generate",
+                "homelab_dataset_destroy",
+                "homelab_snapshot_destroy",
+                "homelab_helper_update",
+            ] {
+                assert!(changing.contains(&t), "{t}: {changing:?}");
+            }
+            // A tool that did not resolve fails closed.
+            assert!(grant_reason_missing(&g, None, None).is_some());
+        }
+
+        /// The refusal happens at the MCP boundary, before anything resolves
+        /// or reaches the node, and is audited as a denial; the same call
+        /// with a reason passes the check.
+        #[tokio::test]
+        async fn a_grant_call_without_a_reason_never_reaches_the_node() {
+            let (_d, server, h) = server_with(vec![compose_row("jellyfin", "jellyfin")]);
+            let f = GrantFixture::new().await;
+            let spec: grants::GrantSpec = serde_json::from_value(json!({
+                "allow": [{"ops": ["compose.restart"],
+                    "target": {"type": "project", "node": "nodeA", "project": "jellyfin"}}]
+            }))
+            .unwrap();
+            let minted = f
+                .mint_spec("devbox", spec, chrono::Duration::hours(1))
+                .await;
+            let (_probe, srv) = mcp_app(server, &f, test_auth(Some(TOKEN), None)).await;
+            for args in [
+                json!({"service": "jellyfin", "operation": "restart"}),
+                json!({"service": "jellyfin", "operation": "restart", "reason": "  "}),
+            ] {
+                let answer = rpc(
+                    &srv.base,
+                    principal::GRANT_PATH,
+                    minted.token.expose(),
+                    call("homelab_compose", args),
+                )
+                .await;
+                let body = tool_body(&answer);
+                assert_eq!(body["error"], "reason_required", "{answer}");
+                assert!(h.calls().is_empty(), "{:?}", h.methods());
+            }
+            let answer = rpc(
+                &srv.base,
+                principal::GRANT_PATH,
+                minted.token.expose(),
+                call(
+                    "homelab_compose",
+                    json!({"service": "jellyfin", "operation": "restart", "reason": "r"}),
+                ),
+            )
+            .await;
+            assert_ne!(tool_body(&answer)["error"], "reason_required", "{answer}");
         }
 
         /// A grant's `approval` map sets or clears the flag in the list
