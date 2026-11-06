@@ -947,6 +947,49 @@ fn the_repository_yaml_policies_parse() {
     }
 }
 
+/// A compose grant's `group_add` takes a numeric gid quoted or as a YAML
+/// integer, and its `devices` exact CDI names.
+#[test]
+fn compose_grant_devices_and_numeric_groups_in_yaml() {
+    let yaml = |grant: &str| {
+        format!("version: 1\npeer_uid: 1000\ncompose:\n  grants:\n    box/app:\n      {grant}\n")
+    };
+    for grant in ["group_add: [video, \"44\"]", "group_add: [video, 44]"] {
+        let p = parse_policy(&yaml(grant)).unwrap_or_else(|e| panic!("{grant}: {e}"));
+        let g = p
+            .compose()
+            .grant(
+                &hlctrl_priv::proto::types::ProjectName::parse("box").unwrap(),
+                &hlctrl_priv::proto::types::ServiceName::parse("app").unwrap(),
+            )
+            .unwrap();
+        assert_eq!(g.group_add, ["video", "44"], "{grant}");
+    }
+    let p = parse_policy(&yaml(
+        "devices: [nvidia.com/gpu=0, \"vendor.example/class=a:1\"]",
+    ))
+    .unwrap();
+    let g = p
+        .compose()
+        .grant(
+            &hlctrl_priv::proto::types::ProjectName::parse("box").unwrap(),
+            &hlctrl_priv::proto::types::ServiceName::parse("app").unwrap(),
+        )
+        .unwrap();
+    assert_eq!(g.devices, ["nvidia.com/gpu=0", "vendor.example/class=a:1"]);
+    // A negative id fails the group grammar; a nested list is no entry.
+    assert!(matches!(
+        parse_policy(&yaml("group_add: [-1]")),
+        Err(LoadError::Policy {
+            source: PolicyError::ComposeGrant { .. }
+        })
+    ));
+    assert!(matches!(
+        parse_policy(&yaml("group_add: [[x]]")),
+        Err(LoadError::Parse { .. })
+    ));
+}
+
 #[test]
 fn yaml_that_is_not_one_policy_mapping_is_refused() {
     for bad in [

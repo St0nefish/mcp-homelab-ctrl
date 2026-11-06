@@ -1450,9 +1450,14 @@ crate::floor::id_enum! {
         CapUnconfined => "capability:unconfined",
         /// A `device_cgroup_rules` entry, not granted.
         CapDeviceCgroupRules => "capability:device_cgroup_rules",
-        /// A device request (`gpus`, `deploy.resources.reservations.devices`),
-        /// not granted.
+        /// A device request for any device (`gpus`,
+        /// `deploy.resources.reservations.devices` with no `device_ids`, a
+        /// `count`, an unknown driver or `options`), or a `runtime` other
+        /// than `runc`, not granted.
         CapGpu => "capability:gpu",
+        /// A named device (a CDI name in `devices`, or a `device_ids` entry
+        /// of a device request) that the grant's `devices` does not list.
+        CapDevices => "capability:devices",
         /// A `group_add` entry not granted.
         CapGroupAdd => "capability:group_add",
         /// The grant pins an `image` the service does not run as written,
@@ -1892,6 +1897,7 @@ mod tests {
                 BindRule::Fixed(F::CapDeviceCgroupRules),
             ),
             ("capability:gpu", BindRule::Fixed(F::CapGpu)),
+            ("capability:devices", BindRule::Fixed(F::CapDevices)),
             ("capability:group_add", BindRule::Fixed(F::CapGroupAdd)),
             (
                 "capability:image_mismatch",

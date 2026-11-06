@@ -315,12 +315,22 @@ pub struct CapGrant {
     /// `device_cgroup_rules`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub device_cgroup_rules: bool,
-    /// A device request: `gpus`, or `deploy.resources.reservations.devices`
-    /// (GPUs and other CDI devices).
+    /// Any device request: `gpus`, `deploy.resources.reservations.devices`
+    /// (GPUs and other CDI devices) and CDI names in `devices`, whatever
+    /// they name or count, and a `runtime` other than `runc`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub gpu: bool,
+    /// The named devices the service may request, each an exact CDI device
+    /// name (`vendor.com/class=name`, e.g. `nvidia.com/gpu=0`): a CDI name
+    /// in `devices`, or a `device_ids` entry of a `gpus` or
+    /// `deploy.resources.reservations.devices` request with no `count`
+    /// (driver `cdi`: the id itself; driver `nvidia` or none:
+    /// `nvidia.com/gpu=<id>`). Host device nodes (`/dev/...`) are
+    /// `bind.profiles.<name>.devices`, not this.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub devices: Vec<String>,
     /// `group_add` entries, each a group name or numeric id, matched
-    /// exactly.
+    /// exactly. A YAML integer (`44`) reads as its decimal text.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub group_add: Vec<String>,
 }

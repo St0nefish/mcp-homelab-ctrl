@@ -107,7 +107,8 @@ for what it sets that widens the container itself. By default each of these is r
 | `pid`, `ipc`, `uts`, `cgroup` or `userns_mode`: `host`, `container:<name>` or `service:<name>` | `capability:host_namespace` |
 | a `security_opt` with `unconfined`, or `label=disable` | `capability:unconfined` |
 | any `device_cgroup_rules` entry | `capability:device_cgroup_rules` |
-| `gpus:`, or `deploy.resources.reservations.devices` (GPU or CDI) | `capability:gpu` |
+| a `gpus:` or `deploy.resources.reservations.devices` entry for any device: `gpus: all`, a `count`, no `device_ids`, a driver other than `nvidia`/`cdi`, or `options` | `capability:gpu` |
+| a device named by `device_ids` (no `count`), or a CDI name in `devices:` (`nvidia.com/gpu=0`) | `capability:devices` |
 | a `runtime` other than `runc` (`nvidia`, ...) | `capability:gpu` |
 | any `group_add` entry | `capability:group_add` |
 
@@ -131,8 +132,17 @@ grant as sharing the host's.
   `capability:image_mismatch`. Do not change the image of a granted service; ask the human.
 - No tool argument or MCP grant can add or widen these grants. If a service needs one, say
   so to the human admin: remove the setting, or ask for the grant.
-- Plain `devices:` entries are host paths, judged under **bind-mounts** (the `gpu` class and
-  profiles), not here.
+- A grant either admits any device request (`gpu`) or lists exact devices by CDI name
+  (`devices`). A listed device is requested as `device_ids` with no `count`: with the
+  `nvidia` driver (or none) id `0` is the name `nvidia.com/gpu=0`; with `driver: cdi` the id
+  is the CDI name itself; or as the CDI name in `devices:`. Such a device's `path` is
+  `<field>:<name>` (`deploy.resources.reservations.devices:nvidia.com/gpu=0`,
+  `devices:nvidia.com/gpu=0`). Ask for exactly the devices the grant lists: `count: all`
+  needs the broad grant.
+- A numeric `group_add` entry is matched as its decimal text (`44` and `"44"` are the same).
+- `devices:` entries with an absolute source (`/dev/dri/renderD128`) are host paths, judged
+  under **bind-mounts** (the `gpu` class and profiles), not here; any other source is a CDI
+  name, judged here.
 
 ## secrets
 

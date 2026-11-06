@@ -5098,6 +5098,12 @@
                     "device_cgroup_rules": {
                       "type": "boolean"
                     },
+                    "devices": {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
                     "gpu": {
                       "type": "boolean"
                     },

@@ -19,7 +19,7 @@ pub mod schema;
 #[cfg(feature = "server")]
 pub mod load;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::guard::{Namespace, Pattern, PatternError, Rule, RuleSet, Segment};
 use crate::path::NormPath;
@@ -501,9 +501,64 @@ fn validate_compose(compose: &ComposeSection) -> Result<Compose, PolicyError> {
                 ));
             }
         }
+        let mut seen = BTreeSet::new();
+        for device in &g.devices {
+            let field = format!(".devices entry {device:?}");
+            if device.starts_with('/') {
+                return Err(refuse(
+                    field,
+                    "is a host path: a host device node is a bind.profiles.<name>.devices entry \
+                     granted in bind.grants",
+                ));
+            }
+            if !is_cdi_name(device) {
+                return Err(refuse(
+                    field,
+                    "must be an exact CDI device name vendor.com/class=name (e.g. nvidia.com/gpu=0), \
+                     at most 255 bytes, no wildcard",
+                ));
+            }
+            if !seen.insert(device) {
+                return Err(refuse(field, "is listed twice"));
+            }
+        }
         grants.insert((project.clone(), service.clone()), g.clone());
     }
     Ok(Compose { grants })
+}
+
+/// The longest CDI device name a grant may list.
+const CDI_NAME_MAX: usize = 255;
+
+/// Whether `s` is a fully qualified CDI device name, `vendor/class=name`:
+/// the vendor of `[A-Za-z0-9_.-]` and the class of `[A-Za-z0-9_-]`, each
+/// starting with a letter; the name of `[A-Za-z0-9_.:-]`, starting with a
+/// letter or digit; each ending with a letter or digit. No wildcard is
+/// representable.
+fn is_cdi_name(s: &str) -> bool {
+    fn part(p: &str, extra: &[u8], first_letter: bool) -> bool {
+        let b = p.as_bytes();
+        let (Some(&first), Some(&last)) = (b.first(), b.last()) else {
+            return false;
+        };
+        (if first_letter {
+            first.is_ascii_alphabetic()
+        } else {
+            first.is_ascii_alphanumeric()
+        }) && last.is_ascii_alphanumeric()
+            && b.iter()
+                .all(|c| c.is_ascii_alphanumeric() || extra.contains(c))
+    }
+    let Some((vendor, rest)) = s.split_once('/') else {
+        return false;
+    };
+    let Some((class, name)) = rest.split_once('=') else {
+        return false;
+    };
+    s.len() <= CDI_NAME_MAX
+        && part(vendor, b"_.-", true)
+        && part(class, b"_-", true)
+        && part(name, b"_.:-", false)
 }
 
 /// A validated policy.
@@ -1516,6 +1571,22 @@ pub(crate) mod tests {
             c.grant(&proj("net"), &svc("vpn")).unwrap().cap_add,
             ["NET_ADMIN"]
         );
+        assert!(w.devices.is_empty());
+        let p = with_compose(serde_json::json!({"grants": {"box/app": {"devices": [
+            "nvidia.com/gpu=0",
+            "nvidia.com/gpu=GPU-8f6c1a2b-0d1e",
+            "amd.com/gpu=all",
+            "vendor.example/class_a=dev:1.2"
+        ]}}}))
+        .unwrap();
+        assert_eq!(
+            p.compose()
+                .grant(&proj("box"), &svc("app"))
+                .unwrap()
+                .devices
+                .len(),
+            4
+        );
         assert!(c.grant(&proj("media-curator"), &svc("api")).is_none());
         assert!(c.grant(&proj("other"), &svc("whisper")).is_none());
         // Absent, the section is empty and not serialized.
@@ -1549,6 +1620,46 @@ pub(crate) mod tests {
             (
                 serde_json::json!({"a/b": {"group_add": ["a b"]}}),
                 ".group_add entry \"a b\"",
+            ),
+            (
+                serde_json::json!({"a/b": {"devices": ["/dev/dri/renderD128"]}}),
+                ".devices entry \"/dev/dri/renderD128\"",
+            ),
+            (
+                serde_json::json!({"a/b": {"devices": ["nvidia.com/gpu=*"]}}),
+                ".devices entry \"nvidia.com/gpu=*\"",
+            ),
+            (
+                serde_json::json!({"a/b": {"devices": ["nvidia.com/*=0"]}}),
+                ".devices entry \"nvidia.com/*=0\"",
+            ),
+            (
+                serde_json::json!({"a/b": {"devices": ["nvidia.com/gpu"]}}),
+                ".devices entry \"nvidia.com/gpu\"",
+            ),
+            (
+                serde_json::json!({"a/b": {"devices": ["gpu=0"]}}),
+                ".devices entry \"gpu=0\"",
+            ),
+            (
+                serde_json::json!({"a/b": {"devices": ["cdi:nvidia.com/gpu=0"]}}),
+                ".devices entry \"cdi:nvidia.com/gpu=0\"",
+            ),
+            (
+                serde_json::json!({"a/b": {"devices": ["nvidia.com/gpu="]}}),
+                ".devices entry \"nvidia.com/gpu=\"",
+            ),
+            (
+                serde_json::json!({"a/b": {"devices": ["nvidia.com/gpu=0,1"]}}),
+                ".devices entry \"nvidia.com/gpu=0,1\"",
+            ),
+            (
+                serde_json::json!({"a/b": {"devices": ["nvidia.com/gpu=0", "nvidia.com/gpu=0"]}}),
+                ".devices entry \"nvidia.com/gpu=0\"",
+            ),
+            (
+                serde_json::json!({"a/b": {"devices": [""]}}),
+                ".devices entry \"\"",
             ),
         ];
         for (grants, want) in refused {

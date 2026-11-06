@@ -764,8 +764,11 @@ compose:                                   # §10.10; absent, no service may set
   grants:                                  # key: "project/service" only
     media-curator/whisper:
       image: ghcr.io/example/whisper:1.4@sha256:<hex>  # optional pin; exact match, no build
-      gpu: true                            # gpus, deploy.resources.reservations.devices, runtime other than runc
+      gpu: true                            # any device request (gpus, reservations, CDI devices), runtime other than runc
       group_add: [video]                   # [group name or id], matched exactly
+    box/infer:
+      devices: [nvidia.com/gpu=0]          # [exact CDI name]: named device requests only
+      group_add: ["44"]                    # a numeric gid, quoted or a YAML integer
     net/vpn:
       cap_add: [NET_ADMIN]                 # [capability name, upper case, no CAP_, not ALL]
       host_network: true                   # network_mode: host, container:<name>
@@ -810,7 +813,8 @@ pattern in the policy is absolute, so none begins with either. The `fs` mapping 
 | `write_proxies` entry | A grant key. Names the `project/service` (or every service of a `project`) whose vetted socket proxy may forward writes (§10.3) |
 | `compose.grants` key | A `project/service` grant key; a bare `project` fails the load (`PolicyError::ComposeGrant`). The grant key grammar admits no wildcard and there is no global entry. Unknown members of a grant are refused |
 | `compose.grants` `cap_add` entry | One of the Linux capability names (`policy::caps::CAPABILITIES`), upper case, without `CAP_`; `ALL` is refused (grant `privileged` instead). The load fails otherwise (`PolicyError::ComposeGrant`) |
-| `compose.grants` `group_add` entry | 1 to 32 of `[A-Za-z0-9_.-]`, not starting with `-` |
+| `compose.grants` `group_add` entry | 1 to 32 of `[A-Za-z0-9_.-]`, not starting with `-`; a YAML integer reads as its decimal text |
+| `compose.grants` `devices` entry | A fully qualified CDI device name `vendor/class=name`, at most 255 bytes: the vendor of `[A-Za-z0-9_.-]` and the class of `[A-Za-z0-9_-]`, each starting with a letter; the name of `[A-Za-z0-9_.:-]`, starting with a letter or digit; each ending with a letter or digit. No wildcard; no entry twice; a `/dev` path is refused (a host device node is a bind profile's `devices`). The load fails otherwise (`PolicyError::ComposeGrant`) |
 | `compose.grants` `image` | 1 to 512 bytes, no whitespace, control character or `$`, not starting with `-`. Pin a digest (`name:tag@sha256:<hex>`): a tag alone can be repushed |
 | `update` | Optional; absent, `helper.update` is `unavailable` (feature `update`, reason `not_configured`). Unknown members are refused. It is not part of `meta.policy_get`. The section is required on NixOS as well: it is the node's opt-in to remote updates, though NixOS uses neither member |
 | `update.registry_url` | `https://` followed by a host of `[A-Za-z0-9.-]` (no leading or trailing `-` or `.`, no `..`), an optional numeric port of at most five digits and an optional path of non-empty components, none `.`, `..` or containing `:`; only `[A-Za-z0-9._~/:-]` anywhere, so no userinfo, query, fragment or escape; at most 512 bytes; no trailing `/` (`check_registry_url`, `crates/hlctrl-priv/src/policy/mod.rs`). The load fails otherwise (`PolicyError::Update`, field `registry_url`) |
@@ -1810,7 +1814,7 @@ discovery relies on the `config_files` label naming the real files
 | `dockerfile` | `services.*.build.dockerfile` (relative to the context, or absolute) |
 | `additional_context` | `services.*.build.additional_contexts.*` values that are local paths |
 | `build_ssh` | `services.*.build.ssh[]` entries of the form `id=<path>` |
-| `device` | `services.*.devices[]` source (long or short form) |
+| `device` | `services.*.devices[]` source (long or short form) that is an absolute path |
 | `compose_file` | Each `-f` file (pre-check) |
 | `dotenv` | The project's `.env`, and `<include project_directory>/.env` (pre-check) |
 
@@ -1820,7 +1824,10 @@ read-only). A relative path is joined to the project directory (to the context f
 `dockerfile`, to the naming file's directory in the pre-check); `~` is `/root`.
 
 `deploy.resources.reservations.devices` and `gpus` (CDI and runtime GPUs) carry no host
-path; they are judged as capabilities (§10.10), not here.
+path, and neither does a `devices[]` entry whose source is not absolute: that is a CDI
+device name (`nvidia.com/gpu=0`), never joined to the project directory. All three are
+judged as capabilities (§10.10), not here; a `device` path that is not absolute is
+refused `invalid_path`.
 
 **Service scope.** A top-level secret, config or include entry is checked with `service =
 null` against the project-level rules. It is also checked once per service that references
@@ -2309,9 +2316,23 @@ false, allowed, rule}`; a service that sets none gets no report:
 | `pid`, `ipc`, `uts`, `cgroup` or `userns_mode`: `host`, `container:<name>` or `service:<name>` | `<key>:<value>` | `host_pid`, `host_ipc`, `host_uts`, `host_cgroup`, `host_userns` | `capability:host_namespace` |
 | a `security_opt` entry holding `unconfined`, or `label=disable` / `label:disable` | `security_opt:<entry>` | `unconfined` | `capability:unconfined` |
 | a `device_cgroup_rules` entry | `device_cgroup_rules:<entry>` | `device_cgroup_rules` | `capability:device_cgroup_rules` |
-| `gpus`, `deploy.resources.reservations.devices` | the field name | `gpu` | `capability:gpu` |
+| a `gpus` or `deploy.resources.reservations.devices` entry that names its devices (below) | `<field>:<name>`, one per device | `gpu`, or that name in `devices` | `capability:devices` |
+| any other `gpus` or `deploy.resources.reservations.devices` entry (any device) | the field name | `gpu` | `capability:gpu` |
+| a `devices` entry whose source is not absolute (a CDI name) | `devices:<name>` | `gpu`, or that name in `devices` | `capability:devices` |
 | a `runtime` other than `runc` (`nvidia`, ...) | `runtime:<value>` | `gpu` | `capability:gpu` |
 | a `group_add` entry | `group_add:<entry>` | that entry in `group_add` | `capability:group_add` |
+
+**Device requests.** Each entry of `gpus` and of `deploy.resources.reservations.devices`
+(`{driver, count, device_ids, capabilities, options}`) is judged on its own. It names its
+devices when it has `device_ids`, no `count` (or `count: 0`), no `options`, and a driver
+of `cdi`, `nvidia` or none (docker picks the `nvidia` driver for the `gpu` capability);
+its names are then each id as written for `cdi`, and `nvidia.com/gpu=<id>` otherwise, the
+CDI name the NVIDIA toolkit gives that GPU. Any other entry asks for any device: `count:
+all` or `-1`, a positive `count`, no `device_ids`, another driver, `options`, or a shape
+the check does not read (`gpus: all` is one such entry). A named device is admitted by
+the grant's `gpu` or by the exact name in its `devices`; any-device entries and a
+`runtime` only by `gpu`. `capabilities` is not judged: it selects driver features, not
+devices.
 
 Sharing another container's namespace (`container:<name>`, any container on the node) is
 judged exactly as sharing the host's, with the same grant field and rule: the content check
@@ -2328,9 +2349,11 @@ names: sharing another container's process, IPC or user namespace reaches that c
 processes and, through `/proc`, its filesystem, so the sharing service needs its own matching
 grant. An empty or `runc` `runtime` is the default and is not reported.
 A list entry that is not a string is reported as its JSON text, and a field that is not a
-list counts as one entry, so an unexpected shape is still refused. `devices` is not here:
-each device is a host path the bind check judges (§10.3, the `gpu` class and profile
-`devices`).
+list counts as one entry, so an unexpected shape is still refused. A `devices` entry with an
+absolute source is not here: it is a host path the bind check judges (§10.3, the `gpu`
+class and profile `devices`). A per-service allowlist of exact device nodes is a profile
+listing them in `devices`, granted to that `project/service` in `bind.grants`, with `gpu`
+left out of `bind.classes` (the class admits its nodes to every project).
 
 **Grants.** Only `compose.grants` in node policy (§5.2) admits a capability, and only for
 the exact `project/service` its key names. There is no project-wide grant (the load refuses
@@ -2338,7 +2361,9 @@ a bare-project key), no global grant, no wildcard and no flag that admits everyt
 allowed capability's rule is `compose_grant`. A grant admits exactly what it lists: a
 `cap_add` entry matches a granted name as docker reads it (any case, with or without
 `CAP_`), so granting `NET_ADMIN` admits `cap_net_admin` but not `SYS_ADMIN`, and `ALL`
-matches no grant; a `group_add` entry must equal a granted one. The grant lives in the node
+matches no grant; a `group_add` entry must equal a granted one (compose renders a numeric
+`group_add` as its decimal text, and the policy may write it quoted or as a YAML integer);
+a named device must equal a `devices` entry. The grant lives in the node
 policy the controller cannot write: no MCP grant token or tool argument carries or widens it.
 
 **Pinned image.** A grant with `image` admits nothing unless the service's rendered `image`

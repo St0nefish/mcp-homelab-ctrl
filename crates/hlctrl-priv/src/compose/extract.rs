@@ -113,12 +113,162 @@ pub struct ServiceFacts {
     pub unconfined_opts: Vec<String>,
     /// `group_add`, each entry as rendered.
     pub group_add: Vec<String>,
-    /// The device requests that are set: `gpus`,
-    /// `deploy.resources.reservations.devices`, and `runtime:<value>` for a
+    /// The device requests that are set, in this order: each `gpus` entry,
+    /// each `deploy.resources.reservations.devices` entry, each `devices`
+    /// entry that names a CDI device rather than a host path, and a
     /// `runtime` other than `runc`.
-    pub device_requests: Vec<String>,
+    pub device_requests: Vec<DeviceRequest>,
     /// `volumes_from` is non-empty.
     pub volumes_from: bool,
+}
+
+/// One device request of a service, as the content check (§10.10) judges
+/// it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeviceRequest {
+    /// An entry of `gpus` (`field` `gpus`) or of
+    /// `deploy.resources.reservations.devices` (`field` that path).
+    Reserved {
+        field: &'static str,
+        entry: Reservation,
+    },
+    /// A `devices` entry whose source is not an absolute path: a CDI device
+    /// name (`vendor.com/class=name`), as written. It is no host path.
+    Cdi(String),
+    /// `runtime`, a value other than `runc`; a value that is not a string as
+    /// its JSON text.
+    Runtime(String),
+}
+
+/// How many devices a [`Reservation`] asks for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeviceCount {
+    /// `all`, or `-1`.
+    All,
+    /// A number of devices (`0` included).
+    N(u64),
+    /// A value this module does not read, as its JSON text.
+    Other(String),
+}
+
+/// One device request entry: `{driver, count, device_ids, capabilities,
+/// options}`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Reservation {
+    pub driver: Option<String>,
+    /// `None` when absent: compose then reserves every device the
+    /// capabilities match, unless `device_ids` names them.
+    pub count: Option<DeviceCount>,
+    pub device_ids: Vec<String>,
+    pub capabilities: Vec<String>,
+    /// `options` is non-empty: driver options this module does not judge.
+    pub options: bool,
+    /// The entry, or one of its fields, has a shape this module does not
+    /// read.
+    pub unreadable: bool,
+}
+
+impl Reservation {
+    /// Read one entry. Anything not in the expected shape sets
+    /// `unreadable`, never drops the entry.
+    fn parse(v: &Json) -> Self {
+        let Some(m) = v.as_object() else {
+            return Self {
+                unreadable: true,
+                ..Self::default()
+            };
+        };
+        let mut r = Self::default();
+        let strings = |key: &str, r: &mut Self| -> Vec<String> {
+            match m.get(key) {
+                None | Some(Json::Null) => Vec::new(),
+                Some(Json::Array(a)) => a
+                    .iter()
+                    .filter_map(|e| {
+                        let s = e.as_str();
+                        if s.is_none() {
+                            r.unreadable = true;
+                        }
+                        s.map(str::to_string)
+                    })
+                    .collect(),
+                Some(_) => {
+                    r.unreadable = true;
+                    Vec::new()
+                }
+            }
+        };
+        r.device_ids = strings("device_ids", &mut r);
+        r.capabilities = strings("capabilities", &mut r);
+        r.driver = match m.get("driver") {
+            None | Some(Json::Null) => None,
+            Some(Json::String(s)) if s.is_empty() => None,
+            Some(Json::String(s)) => Some(s.clone()),
+            Some(other) => {
+                r.unreadable = true;
+                Some(other.to_string())
+            }
+        };
+        r.count = match m.get("count") {
+            None | Some(Json::Null) => None,
+            Some(Json::Number(n)) => Some(match (n.as_i64(), n.as_u64()) {
+                (_, Some(u)) => DeviceCount::N(u),
+                (Some(-1), _) => DeviceCount::All,
+                _ => DeviceCount::Other(n.to_string()),
+            }),
+            Some(Json::String(s)) if s.eq_ignore_ascii_case("all") || s == "-1" => {
+                Some(DeviceCount::All)
+            }
+            Some(Json::String(s)) => Some(
+                s.parse::<u64>()
+                    .map_or_else(|_| DeviceCount::Other(s.clone()), DeviceCount::N),
+            ),
+            Some(other) => Some(DeviceCount::Other(other.to_string())),
+        };
+        r.options = non_empty(v, "options");
+        r
+    }
+}
+
+/// The entries of a device-request list (`gpus`, or
+/// `deploy.resources.reservations.devices`). `gpus: all` is one entry for
+/// every device; any other value that is not a list is one unreadable entry.
+fn reservations(v: Option<&Json>) -> Vec<Reservation> {
+    match v {
+        None | Some(Json::Null) | Some(Json::Bool(false)) => Vec::new(),
+        Some(Json::Array(a)) => a.iter().map(Reservation::parse).collect(),
+        Some(Json::String(s)) if s.is_empty() => Vec::new(),
+        Some(Json::String(s)) if s.eq_ignore_ascii_case("all") => vec![Reservation {
+            count: Some(DeviceCount::All),
+            ..Reservation::default()
+        }],
+        Some(_) => vec![Reservation {
+            unreadable: true,
+            ..Reservation::default()
+        }],
+    }
+}
+
+/// The `field` of a `deploy.resources.reservations.devices` request.
+pub const RESERVATIONS_FIELD: &str = "deploy.resources.reservations.devices";
+
+/// A `devices` entry's source, from the short (`src[:dst[:perm]]`) or long
+/// (`{source, ...}`) form: `Ok` a host path, `Err` a CDI device name (an
+/// entry whose source is not absolute; the whole short entry, since a CDI
+/// name is not split on `:`). `None` when there is no source.
+fn device_source(d: &Json) -> Option<Result<String, String>> {
+    let src = match d {
+        Json::String(short) if short.starts_with('/') => short.split(':').next()?.to_string(),
+        Json::String(short) => return (!short.is_empty()).then(|| Err(short.clone())),
+        o => o.get("source").and_then(as_str)?.to_string(),
+    };
+    if src.is_empty() {
+        None
+    } else if src.starts_with('/') {
+        Some(Ok(src))
+    } else {
+        Some(Err(src))
+    }
 }
 
 /// The service keys whose value can share a namespace the service does not
@@ -199,24 +349,36 @@ fn service_facts(def: &Json) -> ServiceFacts {
         .map(|o| o.as_str().map_or_else(|| o.to_string(), str::to_string))
         .collect();
     f.unconfined = !f.unconfined_opts.is_empty();
-    if non_empty(def, "gpus") {
-        f.device_requests.push("gpus".into());
-    }
     let reserved = def
         .get("deploy")
         .and_then(|d| d.get("resources"))
-        .and_then(|r| r.get("reservations"));
-    if reserved.is_some_and(|r| non_empty(r, "devices")) {
-        f.device_requests
-            .push("deploy.resources.reservations.devices".into());
+        .and_then(|r| r.get("reservations"))
+        .and_then(|r| r.get("devices"));
+    for (field, list) in [("gpus", def.get("gpus")), (RESERVATIONS_FIELD, reserved)] {
+        for entry in reservations(list) {
+            f.device_requests
+                .push(DeviceRequest::Reserved { field, entry });
+        }
+    }
+    for d in def
+        .get("devices")
+        .and_then(Json::as_array)
+        .into_iter()
+        .flatten()
+    {
+        if let Some(Err(name)) = device_source(d) {
+            f.device_requests.push(DeviceRequest::Cdi(name));
+        }
     }
     // A runtime other than the default (`nvidia`, ...) is judged as a device
     // request; a value that is not a string is judged by its JSON text.
     match def.get("runtime") {
         None | Some(Json::Null) => {}
         Some(Json::String(r)) if r.is_empty() || r == "runc" => {}
-        Some(Json::String(r)) => f.device_requests.push(format!("runtime:{r}")),
-        Some(other) => f.device_requests.push(format!("runtime:{other}")),
+        Some(Json::String(r)) => f.device_requests.push(DeviceRequest::Runtime(r.clone())),
+        Some(other) => f
+            .device_requests
+            .push(DeviceRequest::Runtime(other.to_string())),
     }
     match def.get("environment") {
         None | Some(Json::Null) => {}
@@ -515,18 +677,16 @@ pub fn rendered(bytes: &[u8], project: &str) -> Result<Rendered, ExtractError> {
             }
         }
 
-        // devices: "src[:dst[:perm]]" or {source, target, permissions}.
+        // devices: "src[:dst[:perm]]" or {source, target, permissions}. A
+        // source that is not absolute is a CDI name, a device request of the
+        // service's facts, and no host path.
         for d in def
             .get("devices")
             .and_then(Json::as_array)
             .into_iter()
             .flatten()
         {
-            let src = match d {
-                Json::String(short) => short.split(':').next().map(str::to_string),
-                o => o.get("source").and_then(as_str).map(str::to_string),
-            };
-            if let Some(src) = src.filter(|s| !s.is_empty()) {
+            if let Some(Ok(src)) = device_source(d) {
                 out.host_paths
                     .push(HostPath::new(s, HostPathKind::Device, &src, false));
             }
@@ -970,9 +1130,23 @@ mod tests {
         assert_eq!(
             wide.device_requests,
             [
-                "gpus",
-                "deploy.resources.reservations.devices",
-                "runtime:nvidia"
+                DeviceRequest::Reserved {
+                    field: "gpus",
+                    entry: Reservation {
+                        driver: Some("nvidia".into()),
+                        count: Some(DeviceCount::All),
+                        ..Reservation::default()
+                    }
+                },
+                DeviceRequest::Reserved {
+                    field: RESERVATIONS_FIELD,
+                    entry: Reservation {
+                        driver: Some("nvidia".into()),
+                        capabilities: vec!["gpu".into()],
+                        ..Reservation::default()
+                    }
+                },
+                DeviceRequest::Runtime("nvidia".into()),
             ]
         );
         let q = &r.facts["quiet"];
@@ -985,6 +1159,132 @@ mod tests {
         let o = &r.facts["odd"];
         assert_eq!(o.cap_add, ["NET_ADMIN"]);
         assert_eq!(o.group_add, [r#"{"x":1}"#]);
+    }
+
+    /// Every device request shape: each entry of `gpus` and of the
+    /// reservations, read field by field, and CDI names in `devices`.
+    #[test]
+    fn device_request_shapes() {
+        let cfg = json!({"services": {"app": {
+            "image": "x",
+            "gpus": "all",
+            "deploy": {"resources": {"reservations": {"devices": [
+                {"driver": "nvidia", "count": 1, "capabilities": ["gpu", "utility"]},
+                {"driver": "nvidia", "count": "all"},
+                {"count": "2"},
+                {"count": -1},
+                {"count": -2},
+                {"count": "lots"},
+                {"device_ids": ["0", "GPU-abc"], "capabilities": ["gpu"]},
+                {"driver": "cdi", "device_ids": ["vendor.com/class=0"]},
+                {"device_ids": ["0"], "options": {"x": "y"}},
+                {"device_ids": [0]},
+                {"driver": 7},
+                {"capabilities": "gpu"},
+                "gpu"
+            ]}}},
+            "devices": [
+                "/dev/dri:/dev/dri",
+                "nvidia.com/gpu=0",
+                "vendor.com/class=a:1",
+                {"source": "amd.com/gpu=all", "target": "amd.com/gpu=all"},
+                {"source": "/dev/kfd"}
+            ]
+        }}});
+        let r = rendered(cfg.to_string().as_bytes(), "web").unwrap();
+        let reserved = |entry: Reservation| DeviceRequest::Reserved {
+            field: RESERVATIONS_FIELD,
+            entry,
+        };
+        let unreadable = Reservation {
+            unreadable: true,
+            ..Reservation::default()
+        };
+        assert_eq!(
+            r.facts["app"].device_requests,
+            [
+                DeviceRequest::Reserved {
+                    field: "gpus",
+                    entry: Reservation {
+                        count: Some(DeviceCount::All),
+                        ..Reservation::default()
+                    }
+                },
+                reserved(Reservation {
+                    driver: Some("nvidia".into()),
+                    count: Some(DeviceCount::N(1)),
+                    capabilities: vec!["gpu".into(), "utility".into()],
+                    ..Reservation::default()
+                }),
+                reserved(Reservation {
+                    driver: Some("nvidia".into()),
+                    count: Some(DeviceCount::All),
+                    ..Reservation::default()
+                }),
+                reserved(Reservation {
+                    count: Some(DeviceCount::N(2)),
+                    ..Reservation::default()
+                }),
+                reserved(Reservation {
+                    count: Some(DeviceCount::All),
+                    ..Reservation::default()
+                }),
+                reserved(Reservation {
+                    count: Some(DeviceCount::Other("-2".into())),
+                    ..Reservation::default()
+                }),
+                reserved(Reservation {
+                    count: Some(DeviceCount::Other("lots".into())),
+                    ..Reservation::default()
+                }),
+                reserved(Reservation {
+                    device_ids: vec!["0".into(), "GPU-abc".into()],
+                    capabilities: vec!["gpu".into()],
+                    ..Reservation::default()
+                }),
+                reserved(Reservation {
+                    driver: Some("cdi".into()),
+                    device_ids: vec!["vendor.com/class=0".into()],
+                    ..Reservation::default()
+                }),
+                reserved(Reservation {
+                    device_ids: vec!["0".into()],
+                    options: true,
+                    ..Reservation::default()
+                }),
+                reserved(unreadable.clone()),
+                reserved(Reservation {
+                    driver: Some("7".into()),
+                    unreadable: true,
+                    ..Reservation::default()
+                }),
+                reserved(unreadable.clone()),
+                reserved(unreadable),
+                DeviceRequest::Cdi("nvidia.com/gpu=0".into()),
+                DeviceRequest::Cdi("vendor.com/class=a:1".into()),
+                DeviceRequest::Cdi("amd.com/gpu=all".into()),
+            ]
+        );
+        // Only the absolute sources are host paths.
+        let devices: Vec<&str> = r
+            .host_paths
+            .iter()
+            .filter(|h| h.kind == HostPathKind::Device)
+            .map(|h| h.path.as_str())
+            .collect();
+        assert_eq!(devices, ["/dev/dri", "/dev/kfd"]);
+        // Empty lists request nothing; any other non-list is one entry.
+        for (gpus, n) in [
+            (json!([]), 0),
+            (json!(null), 0),
+            (json!(""), 0),
+            (json!({"count": 1}), 1),
+            (json!(true), 1),
+        ] {
+            let cfg = json!({"services": {"app": {"image": "x", "gpus": gpus}}});
+            let r = rendered(cfg.to_string().as_bytes(), "web").unwrap();
+            assert_eq!(r.facts["app"].device_requests.len(), n, "{gpus}");
+        }
     }
 
     #[test]

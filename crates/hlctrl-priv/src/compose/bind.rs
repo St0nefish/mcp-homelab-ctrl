@@ -403,7 +403,12 @@ fn judge(
         return Err(Fixed::ContainerRef.into());
     }
 
-    // 1. Resolution.
+    // 1. Resolution. A device is a host path only when absolute: anything
+    // else is a CDI name, which the content check judges (§10.10), and never
+    // resolves beneath the project directory.
+    if kind == K::Device && !hp.path.starts_with('/') {
+        return Err(Fixed::InvalidPath.into());
+    }
     if hp.raw && hp.path.contains('$') {
         return Err(Fixed::Interpolated.into());
     }

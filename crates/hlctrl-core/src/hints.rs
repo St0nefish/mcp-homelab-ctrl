@@ -179,6 +179,11 @@ fn bind_hint(rule: &str) -> Option<Hint> {
             "Remove the GPU or device request; only a node-policy grant for this service \
              admits one, so ask the human admin.",
         ),
+        B::Fixed(F::CapDevices) => h(
+            "capabilities",
+            "Remove this device, or name only devices the node-policy grant for this service \
+             lists in its `devices`; ask the human admin to add one.",
+        ),
         B::Fixed(F::CapGroupAdd) => h(
             "capabilities",
             "Remove this `group_add` entry; only a node-policy grant naming it for this service \
