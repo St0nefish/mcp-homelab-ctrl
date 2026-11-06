@@ -715,7 +715,7 @@ mod tests {
     ) -> ComposeResult {
         ComposeResult {
             key: key.to_string(),
-            node: "charlie".to_string(),
+            node: "box4".to_string(),
             project: key.split('/').next_back().unwrap_or(key).to_string(),
             success,
             exit_code,

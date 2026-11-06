@@ -189,13 +189,13 @@ pub fn stream_line(l: &str) -> String {
 mod tests {
     use super::*;
 
-    const DOTENV: &str = r#"failed to read /fast/docker/web/secrets/db.env: line 3: unexpected character ":" in variable name "PASSWORD: hunter2""#;
+    const DOTENV: &str = r#"failed to read /pool1/docker/web/secrets/db.env: line 3: unexpected character ":" in variable name "PASSWORD: hunter2""#;
 
     #[test]
     fn a_secret_file_parse_error_keeps_only_path_and_line() {
         assert_eq!(
             line(DOTENV),
-            "<secret file parse error in /fast/docker/web/secrets/db.env: line 3>"
+            "<secret file parse error in /pool1/docker/web/secrets/db.env: line 3>"
         );
         assert_eq!(
             line("yaml: line 2: mapping values are not allowed in /p/web/Secrets/x.yml"),
@@ -220,7 +220,7 @@ mod tests {
 
     #[test]
     fn only_echoed_assignments_are_masked() {
-        let other = r#"failed to read /fast/docker/web/app.env: line 2: unexpected character "x" in variable name "TOKEN: abc def""#;
+        let other = r#"failed to read /pool1/docker/web/app.env: line 2: unexpected character "x" in variable name "TOKEN: abc def""#;
         let got = captured(&format!("{DOTENV}\n{other}\nA=1 is fine here\n"), false);
         assert!(!got.contains("hunter2"), "{got}");
         assert!(!got.contains("abc def"), "{got}");

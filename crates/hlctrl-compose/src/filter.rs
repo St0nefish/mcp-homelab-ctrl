@@ -3,7 +3,7 @@
 //! Ported from the legacy docker-compose-controller `filter.rs`.
 //! Adapted to operate on `ComposeTarget` instead of the dcc `Project` config
 //! type.  Glob patterns match against the `key` field (`"<node>/<project>"`),
-//! enabling both node-scoped patterns (e.g. `charlie/*`) and project-scoped
+//! enabling both node-scoped patterns (e.g. `box4/*`) and project-scoped
 //! patterns (e.g. `*/myapp`).
 
 use glob::{MatchOptions, Pattern, PatternError};
@@ -63,9 +63,9 @@ pub fn validate_patterns(include: &[String], exclude: &[String]) -> Result<(), F
 /// not a valid glob; no target is returned in that case.
 ///
 /// Patterns match against the full `"<node>/<project>"` key.  Examples:
-/// - `charlie/*` — all projects on the `charlie` node.
+/// - `box4/*` — all projects on the `box4` node.
 /// - `*/myapp` — the `myapp` project on every node.
-/// - `charlie/infra` — exact match.
+/// - `box4/infra` — exact match.
 pub fn filter_targets(
     targets: Vec<ComposeTarget>,
     include: &[String],
@@ -75,9 +75,9 @@ pub fn filter_targets(
     let exclude_patterns = compile("exclude", exclude)?;
 
     // Require a literal `/` separator so that bare `*` does not cross the
-    // node/project boundary.  With this option `charlie/*` matches `charlie/myapp`
+    // node/project boundary.  With this option `box4/*` matches `box4/myapp`
     // (the `*` spans only `myapp`, which contains no `/`) but `*` alone does
-    // NOT match `charlie/myapp`.
+    // NOT match `box4/myapp`.
     let opts = MatchOptions {
         require_literal_separator: true,
         ..Default::default()
@@ -121,9 +121,9 @@ mod tests {
     #[test]
     fn test_no_filters_returns_all() {
         let targets = vec![
-            make_target("charlie", "alpha"),
-            make_target("charlie", "beta"),
-            make_target("charlie", "gamma"),
+            make_target("box4", "alpha"),
+            make_target("box4", "beta"),
+            make_target("box4", "gamma"),
         ];
         let result = filter_targets(targets, &[], &[]).unwrap();
         assert_eq!(result.len(), 3);
@@ -141,49 +141,49 @@ mod tests {
 
     #[test]
     fn test_include_exact_match() {
-        let targets = vec![make_target("charlie", "alpha"), make_target("charlie", "beta")];
-        let include = vec!["charlie/alpha".to_string()];
+        let targets = vec![make_target("box4", "alpha"), make_target("box4", "beta")];
+        let include = vec!["box4/alpha".to_string()];
         let result = filter_targets(targets, &include, &[]).unwrap();
         assert_eq!(result.len(), 1);
-        assert_eq!(result[0].key, "charlie/alpha");
+        assert_eq!(result[0].key, "box4/alpha");
     }
 
     #[test]
     fn test_include_wildcard_project() {
         let targets = vec![
-            make_target("charlie", "web-app"),
-            make_target("charlie", "web-api"),
-            make_target("charlie", "db-main"),
+            make_target("box4", "web-app"),
+            make_target("box4", "web-api"),
+            make_target("box4", "db-main"),
         ];
-        let include = vec!["charlie/web-*".to_string()];
+        let include = vec!["box4/web-*".to_string()];
         let result = filter_targets(targets, &include, &[]).unwrap();
         assert_eq!(result.len(), 2);
         let ks = keys(&result);
-        assert!(ks.contains(&"charlie/web-app".to_string()));
-        assert!(ks.contains(&"charlie/web-api".to_string()));
+        assert!(ks.contains(&"box4/web-app".to_string()));
+        assert!(ks.contains(&"box4/web-api".to_string()));
     }
 
     #[test]
     fn test_include_node_scoped_pattern() {
-        // charlie/* — all projects on charlie, nothing from other nodes.
+        // box4/* — all projects on box4, nothing from other nodes.
         let targets = vec![
-            make_target("charlie", "alpha"),
-            make_target("charlie", "beta"),
+            make_target("box4", "alpha"),
+            make_target("box4", "beta"),
             make_target("node3", "alpha"),
         ];
-        let include = vec!["charlie/*".to_string()];
+        let include = vec!["box4/*".to_string()];
         let result = filter_targets(targets, &include, &[]).unwrap();
         assert_eq!(result.len(), 2);
-        assert!(result.iter().all(|t| t.node == "charlie"));
+        assert!(result.iter().all(|t| t.node == "box4"));
     }
 
     #[test]
     fn test_include_cross_node_pattern() {
         // */myapp — the myapp project on every node.
         let targets = vec![
-            make_target("charlie", "myapp"),
+            make_target("box4", "myapp"),
             make_target("node3", "myapp"),
-            make_target("charlie", "other"),
+            make_target("box4", "other"),
         ];
         let include = vec!["*/myapp".to_string()];
         let result = filter_targets(targets, &include, &[]).unwrap();
@@ -194,22 +194,22 @@ mod tests {
     #[test]
     fn test_include_multiple_patterns() {
         let targets = vec![
-            make_target("charlie", "web-app"),
-            make_target("charlie", "web-api"),
-            make_target("charlie", "db-main"),
-            make_target("charlie", "db-cache"),
-            make_target("charlie", "redis"),
+            make_target("box4", "web-app"),
+            make_target("box4", "web-api"),
+            make_target("box4", "db-main"),
+            make_target("box4", "db-cache"),
+            make_target("box4", "redis"),
         ];
-        let include = vec!["charlie/web-*".to_string(), "charlie/db-*".to_string()];
+        let include = vec!["box4/web-*".to_string(), "box4/db-*".to_string()];
         let result = filter_targets(targets, &include, &[]).unwrap();
         assert_eq!(result.len(), 4);
         let ks = keys(&result);
-        assert!(!ks.contains(&"charlie/redis".to_string()));
+        assert!(!ks.contains(&"box4/redis".to_string()));
     }
 
     #[test]
     fn test_include_no_match_returns_empty() {
-        let targets = vec![make_target("charlie", "alpha"), make_target("charlie", "beta")];
+        let targets = vec![make_target("box4", "alpha"), make_target("box4", "beta")];
         let include = vec!["node3/*".to_string()];
         let result = filter_targets(targets, &include, &[]).unwrap();
         assert!(result.is_empty());
@@ -221,22 +221,22 @@ mod tests {
 
     #[test]
     fn test_exclude_exact_match() {
-        let targets = vec![make_target("charlie", "alpha"), make_target("charlie", "beta")];
-        let exclude = vec!["charlie/alpha".to_string()];
+        let targets = vec![make_target("box4", "alpha"), make_target("box4", "beta")];
+        let exclude = vec!["box4/alpha".to_string()];
         let result = filter_targets(targets, &[], &exclude).unwrap();
         assert_eq!(result.len(), 1);
-        assert_eq!(result[0].key, "charlie/beta");
+        assert_eq!(result[0].key, "box4/beta");
     }
 
     #[test]
     fn test_exclude_wildcard() {
         let targets = vec![
-            make_target("charlie", "web-app"),
-            make_target("charlie", "web-api"),
-            make_target("charlie", "db-main"),
-            make_target("charlie", "db-cache"),
+            make_target("box4", "web-app"),
+            make_target("box4", "web-api"),
+            make_target("box4", "db-main"),
+            make_target("box4", "db-cache"),
         ];
-        let exclude = vec!["charlie/db-*".to_string()];
+        let exclude = vec!["box4/db-*".to_string()];
         let result = filter_targets(targets, &[], &exclude).unwrap();
         assert_eq!(result.len(), 2);
         assert!(result.iter().all(|t| t.project.starts_with("web-")));
@@ -246,29 +246,29 @@ mod tests {
     fn test_exclude_node_scoped() {
         // Exclude everything on node3.
         let targets = vec![
-            make_target("charlie", "alpha"),
+            make_target("box4", "alpha"),
             make_target("node3", "alpha"),
             make_target("node3", "beta"),
         ];
         let exclude = vec!["node3/*".to_string()];
         let result = filter_targets(targets, &[], &exclude).unwrap();
         assert_eq!(result.len(), 1);
-        assert_eq!(result[0].node, "charlie");
+        assert_eq!(result[0].node, "box4");
     }
 
     #[test]
     fn test_exclude_multiple_patterns() {
         let targets = vec![
-            make_target("charlie", "web-app"),
-            make_target("charlie", "web-api"),
-            make_target("charlie", "db-main"),
-            make_target("charlie", "db-cache"),
-            make_target("charlie", "redis"),
+            make_target("box4", "web-app"),
+            make_target("box4", "web-api"),
+            make_target("box4", "db-main"),
+            make_target("box4", "db-cache"),
+            make_target("box4", "redis"),
         ];
-        let exclude = vec!["charlie/web-*".to_string(), "charlie/db-*".to_string()];
+        let exclude = vec!["box4/web-*".to_string(), "box4/db-*".to_string()];
         let result = filter_targets(targets, &[], &exclude).unwrap();
         assert_eq!(result.len(), 1);
-        assert_eq!(result[0].key, "charlie/redis");
+        assert_eq!(result[0].key, "box4/redis");
     }
 
     // -----------------------------------------------------------------------
@@ -278,18 +278,18 @@ mod tests {
     #[test]
     fn test_include_and_exclude_combined() {
         let targets = vec![
-            make_target("charlie", "web-app"),
-            make_target("charlie", "web-api"),
-            make_target("charlie", "web-admin"),
-            make_target("charlie", "db-main"),
+            make_target("box4", "web-app"),
+            make_target("box4", "web-api"),
+            make_target("box4", "web-admin"),
+            make_target("box4", "db-main"),
         ];
-        let include = vec!["charlie/web-*".to_string()];
-        let exclude = vec!["charlie/web-admin".to_string()];
+        let include = vec!["box4/web-*".to_string()];
+        let exclude = vec!["box4/web-admin".to_string()];
         let result = filter_targets(targets, &include, &exclude).unwrap();
         assert_eq!(result.len(), 2);
         let ks = keys(&result);
-        assert!(ks.contains(&"charlie/web-app".to_string()));
-        assert!(ks.contains(&"charlie/web-api".to_string()));
+        assert!(ks.contains(&"box4/web-app".to_string()));
+        assert!(ks.contains(&"box4/web-api".to_string()));
     }
 
     // -----------------------------------------------------------------------
@@ -297,7 +297,7 @@ mod tests {
     // -----------------------------------------------------------------------
 
     fn refusal(include: &[&str], exclude: &[&str]) -> (&'static str, String) {
-        let targets = vec![make_target("charlie", "alpha"), make_target("charlie", "beta")];
+        let targets = vec![make_target("box4", "alpha"), make_target("box4", "beta")];
         let include: Vec<String> = include.iter().map(|s| s.to_string()).collect();
         let exclude: Vec<String> = exclude.iter().map(|s| s.to_string()).collect();
         let Err(FilterError::InvalidPattern { kind, pattern, .. }) =
@@ -325,11 +325,11 @@ mod tests {
     #[test]
     fn test_one_invalid_pattern_among_valid_ones_is_refused() {
         assert_eq!(
-            refusal(&["charlie/web-*", "[bad"], &["charlie/db-*"]),
+            refusal(&["box4/web-*", "[bad"], &["box4/db-*"]),
             ("include", "[bad".into())
         );
         assert_eq!(
-            refusal(&["charlie/*"], &["charlie/db-*", "[bad"]),
+            refusal(&["box4/*"], &["box4/db-*", "[bad"]),
             ("exclude", "[bad".into())
         );
     }
@@ -351,53 +351,53 @@ mod tests {
     fn test_bare_star_does_not_match_across_slash() {
         // With require_literal_separator, bare `*` must NOT match a key that
         // contains a `/`.  Previously (default options) `*` would match everything.
-        let targets = vec![make_target("charlie", "myapp")];
+        let targets = vec![make_target("box4", "myapp")];
         let include = vec!["*".to_string()];
         let result = filter_targets(targets, &include, &[]).unwrap();
         assert!(
             result.is_empty(),
-            "bare '*' must not match 'charlie/myapp' (crosses the slash boundary)"
+            "bare '*' must not match 'box4/myapp' (crosses the slash boundary)"
         );
     }
 
     #[test]
     fn test_node_star_matches_all_projects_on_that_node() {
-        // `charlie/*` should match `charlie/myapp` — the `*` only spans `myapp`,
+        // `box4/*` should match `box4/myapp` — the `*` only spans `myapp`,
         // which contains no `/`.
-        let targets = vec![make_target("charlie", "myapp")];
-        let include = vec!["charlie/*".to_string()];
+        let targets = vec![make_target("box4", "myapp")];
+        let include = vec!["box4/*".to_string()];
         let result = filter_targets(targets, &include, &[]).unwrap();
         assert_eq!(
             result.len(),
             1,
-            "'charlie/*' must match 'charlie/myapp'; got: {result:?}"
+            "'box4/*' must match 'box4/myapp'; got: {result:?}"
         );
-        assert_eq!(result[0].key, "charlie/myapp");
+        assert_eq!(result[0].key, "box4/myapp");
     }
 
     #[test]
     fn test_star_project_matches_across_nodes() {
-        // `*/myapp` should match `charlie/myapp` — the `*` only spans `charlie`.
-        let targets = vec![make_target("charlie", "myapp")];
+        // `*/myapp` should match `box4/myapp` — the `*` only spans `box4`.
+        let targets = vec![make_target("box4", "myapp")];
         let include = vec!["*/myapp".to_string()];
         let result = filter_targets(targets, &include, &[]).unwrap();
         assert_eq!(
             result.len(),
             1,
-            "'*/myapp' must match 'charlie/myapp'; got: {result:?}"
+            "'*/myapp' must match 'box4/myapp'; got: {result:?}"
         );
-        assert_eq!(result[0].key, "charlie/myapp");
+        assert_eq!(result[0].key, "box4/myapp");
     }
 
     #[test]
     fn test_node_star_does_not_match_different_node() {
-        // `charlie/*` must NOT match `node3/myapp`.
+        // `box4/*` must NOT match `node3/myapp`.
         let targets = vec![make_target("node3", "myapp")];
-        let include = vec!["charlie/*".to_string()];
+        let include = vec!["box4/*".to_string()];
         let result = filter_targets(targets, &include, &[]).unwrap();
         assert!(
             result.is_empty(),
-            "'charlie/*' must not match 'node3/myapp'; got: {result:?}"
+            "'box4/*' must not match 'node3/myapp'; got: {result:?}"
         );
     }
 }

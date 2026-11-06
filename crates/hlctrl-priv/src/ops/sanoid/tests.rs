@@ -31,7 +31,7 @@ use crate::proto::wire::Request;
 use crate::server::{Dispatcher, NoLog, Server, StaticHost, peer_cred};
 
 const CONF: &str = "\
-# charlie
+# box4
 [tank/media]
 use_template = production
 recursive = yes

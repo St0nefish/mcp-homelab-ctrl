@@ -511,9 +511,9 @@ mod tests {
     /// Build a test target with predictable fields.
     fn make_target() -> ComposeTarget {
         ComposeTarget::new(
-            "charlie",
+            "box4",
             "myapp",
-            "charlie.lan",
+            "box4.lan",
             "deploy",
             "/opt/myapp/docker-compose.yml",
         )
@@ -656,7 +656,7 @@ mod tests {
             .unwrap();
         let calls = h.calls_of(Method::ComposeRun);
         assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].host, "charlie.lan");
+        assert_eq!(calls[0].host, "box4.lan");
         assert_eq!(
             calls[0].params,
             serde_json::json!({"project": "myapp", "verb": "rebuild"})
@@ -985,8 +985,8 @@ mod tests {
         let result = r.unwrap();
         assert!(result.success, "expected success=true");
         assert_eq!(result.exit_code, 0);
-        assert_eq!(result.key, "charlie/myapp");
-        assert_eq!(result.node, "charlie");
+        assert_eq!(result.key, "box4/myapp");
+        assert_eq!(result.node, "box4");
         assert_eq!(result.project, "myapp");
     }
 
@@ -1011,7 +1011,7 @@ mod tests {
     // 6. Unreachable node → a failed result carrying the typed `unreachable` error
     #[tokio::test]
     async fn test_unreachable_node_is_a_failed_result_with_the_typed_error() {
-        let nodes = Nodes::new().down("charlie.lan", "Connection refused", "refused");
+        let nodes = Nodes::new().down("box4.lan", "Connection refused", "refused");
         let (tx, _rx) = mpsc::channel(64);
         let r = run_compose_streaming(&nodes, &make_target(), ComposeCmd::Up, tx)
             .await

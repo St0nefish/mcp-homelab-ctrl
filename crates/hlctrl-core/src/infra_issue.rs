@@ -3,7 +3,7 @@
 //! `infra-issue-search`), over a small Gitea REST API client.
 //!
 //! Issues live in one configured repository
-//! ([`REPO_VAR`], e.g. `stonefish/homelab-admin`) on one configured Gitea
+//! ([`REPO_VAR`], e.g. `example-org/homelab-admin`) on one configured Gitea
 //! instance ([`URL_VAR`], authenticated by [`TOKEN_VAR`] or its `_FILE`
 //! form). Without all three the tools are not listed to anyone (MCP) or
 //! answer `infra_issues_unavailable` (CLI). [`InfraIssues::from_env`] reads
@@ -1727,13 +1727,13 @@ mod tests {
 
     #[test]
     fn values_are_validated() {
-        assert!(RepoSlug::parse("stonefish/homelab-admin").is_ok());
+        assert!(RepoSlug::parse("example-org/homelab-admin").is_ok());
         for bad in [
             "noslash", "a/b/c", "/b", "a/", ".a/b", "a/-b", "a b/c", "a/b?x",
         ] {
             assert!(RepoSlug::parse(bad).is_err(), "{bad}");
         }
-        assert!(IssueTitle::parse("Disk full on charlie").is_ok());
+        assert!(IssueTitle::parse("Disk full on box4").is_ok());
         for bad in ["", " lead", "trail ", "a\nb", &"x".repeat(201)] {
             assert!(IssueTitle::parse(bad).is_err(), "{bad:?}");
         }
@@ -1749,8 +1749,8 @@ mod tests {
         assert!(SearchQuery::parse("  ").is_err());
         assert!(SearchQuery::parse("a\u{0}").is_err());
         assert_eq!(
-            normalize_title("  Disk   FULL on\tcharlie "),
-            "disk full on charlie"
+            normalize_title("  Disk   FULL on\tbox4 "),
+            "disk full on box4"
         );
     }
 
@@ -1792,7 +1792,7 @@ mod tests {
     #[test]
     fn backlinks_resolve_only_within_the_instance() {
         let i = enabled("https://git.example.org")
-            .with_backlink_repos(Some("stonefish/homelab-ctrl, stonefish/other\n".into()))
+            .with_backlink_repos(Some("example-org/homelab-ctrl, example-org/other\n".into()))
             .unwrap();
         let url = |u: &str| BacklinkParams {
             url: Some(u.into()),
@@ -1802,24 +1802,24 @@ mod tests {
         };
         let b = i
             .parse_backlink(&url(
-                "https://git.example.org/stonefish/homelab-ctrl/pulls/42",
+                "https://git.example.org/example-org/homelab-ctrl/pulls/42",
             ))
             .unwrap();
         assert_eq!(b.kind, BacklinkKind::Pull);
         assert_eq!(b.number, 42);
         assert_eq!(
             i.backlink_url(&b),
-            "https://git.example.org/stonefish/homelab-ctrl/pulls/42"
+            "https://git.example.org/example-org/homelab-ctrl/pulls/42"
         );
         for bad in [
-            "https://evil.example.org/stonefish/homelab-ctrl/pulls/42",
-            "https://git.example.org.evil/stonefish/homelab-ctrl/pulls/42",
-            "https://git.example.org/stonefish/homelab-ctrl/pulls/42?x",
-            "https://git.example.org/stonefish/homelab-ctrl/pulls/42/files",
-            "https://git.example.org/stonefish/homelab-ctrl/commits/42",
-            "https://git.example.org/stonefish/homelab-ctrl/issues/042",
-            "https://git.example.org/stonefish/homelab-ctrl/issues/0",
-            "https://git.example.org/stonefish/../issues/1",
+            "https://evil.example.org/example-org/homelab-ctrl/pulls/42",
+            "https://git.example.org.evil/example-org/homelab-ctrl/pulls/42",
+            "https://git.example.org/example-org/homelab-ctrl/pulls/42?x",
+            "https://git.example.org/example-org/homelab-ctrl/pulls/42/files",
+            "https://git.example.org/example-org/homelab-ctrl/commits/42",
+            "https://git.example.org/example-org/homelab-ctrl/issues/042",
+            "https://git.example.org/example-org/homelab-ctrl/issues/0",
+            "https://git.example.org/example-org/../issues/1",
             "https://git.example.org//homelab-ctrl/issues/1",
         ] {
             assert!(i.parse_backlink(&url(bad)).is_err(), "{bad}");
@@ -1853,7 +1853,7 @@ mod tests {
     fn backlinks_name_only_configured_repositories() {
         let none = enabled("https://git.example.org");
         let some = enabled("https://git.example.org")
-            .with_backlink_repos(Some("stonefish/homelab-ctrl".into()))
+            .with_backlink_repos(Some("example-org/homelab-ctrl".into()))
             .unwrap();
         let by_repo = |repo: &str| BacklinkParams {
             url: None,
@@ -1872,8 +1872,8 @@ mod tests {
         assert!(none.parse_backlink(&by_url(REPO)).is_ok());
         // A configured one only where configured.
         for p in [
-            by_repo("stonefish/homelab-ctrl"),
-            by_url("stonefish/homelab-ctrl"),
+            by_repo("example-org/homelab-ctrl"),
+            by_url("example-org/homelab-ctrl"),
         ] {
             assert!(some.parse_backlink(&p).is_ok());
             let e = none.parse_backlink(&p).unwrap_err();
@@ -1882,12 +1882,12 @@ mod tests {
         // Any other: the same refusal, whether or not it exists.
         let why = |p: BacklinkParams| some.parse_backlink(&p).unwrap_err().why;
         assert_eq!(
-            why(by_repo("stonefish/secret")),
+            why(by_repo("example-org/secret")),
             why(by_repo("nobody/nothing"))
         );
         assert_eq!(
-            why(by_url("stonefish/secret")),
-            why(by_repo("stonefish/secret"))
+            why(by_url("example-org/secret")),
+            why(by_repo("example-org/secret"))
         );
         // An entry that is not a repository is a configuration error.
         assert!(matches!(
@@ -1907,15 +1907,15 @@ mod tests {
     #[tokio::test]
     async fn filing_creates_missing_labels_and_reuses_existing_ones() {
         let g = FakeGitea::start().await;
-        g.state.lock().unwrap().label_id("node:charlie");
+        g.state.lock().unwrap().label_id("node:box4");
         let infra = g.infra();
         let mut issue = new_issue("Disk full");
-        issue.node = Some("charlie".into());
+        issue.node = Some("box4".into());
         issue.service = Some(ServiceName::parse("jellyfin").unwrap());
         let (summary, created_labels) = created(infra.file(issue).await.expect("file"));
         assert_eq!(summary.number, 1);
         assert_eq!(summary.state, "open");
-        assert_eq!(summary.labels, ["node:charlie", "service:jellyfin"]);
+        assert_eq!(summary.labels, ["node:box4", "service:jellyfin"]);
         assert_eq!(summary.url, format!("{}/{REPO}/issues/1", g.base));
         assert_eq!(created_labels, ["service:jellyfin"]);
         let s = g.state.lock().unwrap();
@@ -1936,15 +1936,15 @@ mod tests {
         g.state
             .lock()
             .unwrap()
-            .seed(REPO, "Disk   FULL", &["node:charlie"], false);
+            .seed(REPO, "Disk   FULL", &["node:box4"], false);
         let infra = g.infra();
 
         let mut issue = new_issue("disk full");
-        issue.node = Some("charlie".into());
+        issue.node = Some("box4".into());
         match infra.file(issue).await.expect("file") {
             FileOutcome::Duplicate(d) => {
                 assert_eq!(d.number, 1);
-                assert_eq!(d.labels, ["node:charlie"]);
+                assert_eq!(d.labels, ["node:box4"]);
             }
             FileOutcome::Created { issue, .. } => panic!("created {issue:?}"),
         }
@@ -1952,13 +1952,13 @@ mod tests {
 
         // Other labels: not a duplicate.
         let mut issue = new_issue("disk full");
-        issue.node = Some("alpha".into());
+        issue.node = Some("box1".into());
         let (summary, _) = created(infra.file(issue).await.expect("file"));
         assert_eq!(summary.number, 2);
 
         // allow_duplicate files anyway.
         let mut issue = new_issue("disk full");
-        issue.node = Some("charlie".into());
+        issue.node = Some("box4".into());
         issue.allow_duplicate = true;
         let (summary, created_labels) = created(infra.file(issue).await.expect("file"));
         assert_eq!(summary.number, 3);
@@ -1972,17 +1972,17 @@ mod tests {
             .state
             .lock()
             .unwrap()
-            .seed("stonefish/homelab-ctrl", "fix", &[], true);
+            .seed("example-org/homelab-ctrl", "fix", &[], true);
         let infra = g
             .infra()
-            .with_backlink_repos(Some("stonefish/homelab-ctrl".into()))
+            .with_backlink_repos(Some("example-org/homelab-ctrl".into()))
             .unwrap();
         let link = |kind, number| {
             infra
                 .parse_backlink(&BacklinkParams {
                     url: None,
                     kind: Some(kind),
-                    repo: Some("stonefish/homelab-ctrl".into()),
+                    repo: Some("example-org/homelab-ctrl".into()),
                     number: Some(number),
                 })
                 .unwrap()
@@ -1997,7 +1997,7 @@ mod tests {
             let body = &s.issues.last().unwrap().body;
             assert!(
                 body.contains(&format!(
-                    "Originating pull request: {}/stonefish/homelab-ctrl/pulls/{pr}",
+                    "Originating pull request: {}/example-org/homelab-ctrl/pulls/{pr}",
                     g.base
                 )),
                 "{body}"
@@ -2035,8 +2035,8 @@ mod tests {
         let g = FakeGitea::start().await;
         {
             let mut s = g.state.lock().unwrap();
-            s.seed(REPO, "Disk full on charlie", &["node:charlie"], false);
-            s.seed(REPO, "Disk full on alpha", &[], false);
+            s.seed(REPO, "Disk full on box4", &["node:box4"], false);
+            s.seed(REPO, "Disk full on box1", &[], false);
             s.seed(REPO, "Disk full PR", &[], true);
             s.issues[1].state = "closed".into();
         }
@@ -2048,7 +2048,7 @@ mod tests {
             [1],
             "{open:?}"
         );
-        assert_eq!(open[0].labels, ["node:charlie"]);
+        assert_eq!(open[0].labels, ["node:box4"]);
         let all = infra.search(&q, StateFilter::All, 20).await.unwrap();
         assert_eq!(all.len(), 2);
         let closed = infra.search(&q, StateFilter::Closed, 20).await.unwrap();
@@ -2115,11 +2115,11 @@ mod tests {
     #[test]
     fn nodes_resolve_to_the_inventorys_own_name() {
         let inv = Inventory::from_str(
-            "nodes:\n  charlie:\n    ssh_host: charlie-host\n    ssh_user: admin\n    enabled: true\n",
+            "nodes:\n  box4:\n    ssh_host: box4-host\n    ssh_user: admin\n    enabled: true\n",
         )
         .unwrap();
-        assert_eq!(resolve_node(&inv, "charlie").unwrap(), "charlie");
-        for bad in ["Charlie", "charlie ", "at*", ""] {
+        assert_eq!(resolve_node(&inv, "box4").unwrap(), "box4");
+        for bad in ["Box4", "box4 ", "at*", ""] {
             assert!(
                 matches!(resolve_node(&inv, bad), Err(HlError::UnknownNode { .. })),
                 "{bad:?}"
@@ -2131,10 +2131,10 @@ mod tests {
     fn a_filing_is_validated_in_order_before_anything_is_sent() {
         let infra = enabled("https://git.example.org");
         let mut p = file_params("ok");
-        p.node = Some("charlie".into());
+        p.node = Some("box4".into());
         let draft = infra.check_file(&p).unwrap();
-        assert_eq!(draft.node(), Some("charlie"));
-        let issue = draft.into_issue(Some("charlie".into()), "cli:x".into(), "hlctrl");
+        assert_eq!(draft.node(), Some("box4"));
+        let issue = draft.into_issue(Some("box4".into()), "cli:x".into(), "hlctrl");
         assert_eq!((issue.filed_by.as_str(), issue.via), ("cli:x", "hlctrl"));
 
         let kind = |p: InfraIssueFileParams| match infra.check_file(&p) {

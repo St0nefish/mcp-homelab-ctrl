@@ -411,7 +411,7 @@ mod tests {
 
     fn entry() -> NodeEntry {
         testing::inventory("/unused", None)
-            .get("charlie")
+            .get("box4")
             .unwrap()
             .clone()
     }
@@ -452,7 +452,7 @@ mod tests {
         assert!(c.diff.as_deref().unwrap().contains("+b: 3"));
         let body = c.to_edit_value(json!({"logged": false}));
         assert_eq!(body["replacements"], 1);
-        assert_eq!(body["node"], "charlie");
+        assert_eq!(body["node"], "box4");
         assert_eq!(body["snapshot"], Value::Null);
         assert_eq!(body["attr_warnings"], json!([]));
         assert_eq!(

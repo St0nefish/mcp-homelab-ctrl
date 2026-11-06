@@ -1929,7 +1929,7 @@ nodes:
     // -----------------------------------------------------------------------
 
     /// [`INV_YAML`] plus an enabled firewall marked `helper: false`, the shape
-    /// of the real `pfsense` entry.
+    /// of the real `firewall` entry.
     fn inv_with_firewall() -> Inventory {
         let yaml = format!(
             "{INV_YAML}    firewall:\n        ssh_host: fw.host\n        ssh_user: carol\n        \

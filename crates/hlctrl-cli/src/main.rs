@@ -2277,12 +2277,12 @@ mod tests {
             other => panic!("wrong command: {other:?}"),
         }
         let cli = Cli::try_parse_from([
-            "hlctrl", "storage", "--node", "charlie", "--pool", "tank", "--depth", "3",
+            "hlctrl", "storage", "--node", "box4", "--pool", "tank", "--depth", "3",
         ])
         .expect("parses");
         match cli.command {
             Cmd::Storage { node, pool, depth } => {
-                assert_eq!(node.as_deref(), Some("charlie"));
+                assert_eq!(node.as_deref(), Some("box4"));
                 assert_eq!(pool.as_deref(), Some("tank"));
                 assert_eq!(depth, 3);
             }
@@ -2306,7 +2306,7 @@ mod tests {
             "dataset-destroy",
             "tank/app",
             "--node",
-            "charlie",
+            "box4",
             "--dry-run",
             "--release-holds",
             "--yes",
@@ -2322,7 +2322,7 @@ mod tests {
                 ..
             } => {
                 assert_eq!(dataset, "tank/app");
-                assert_eq!(node.as_deref(), Some("charlie"));
+                assert_eq!(node.as_deref(), Some("box4"));
                 assert!(dry_run && yes && release_holds);
             }
             other => panic!("wrong command: {other:?}"),
@@ -2401,7 +2401,7 @@ mod tests {
         let results = vec![
             Ok(ProjectCheck::default()),
             Err(HlError::Unreachable {
-                node: "charlie".into(),
+                node: "box4".into(),
                 message: "connection refused".into(),
                 outcome_unknown: false,
             }),
@@ -2431,8 +2431,8 @@ mod tests {
         let results = vec![Ok(ProjectCheck {
             checks: vec![],
             errors: vec![ContainerCheckError {
-                key: "charlie/sonarr".into(),
-                node: "charlie".into(),
+                key: "box4/sonarr".into(),
+                node: "box4".into(),
                 project: "sonarr".into(),
                 service: "sonarr".into(),
                 container: "sonarr".into(),
@@ -2446,7 +2446,7 @@ mod tests {
         assert!(any_errors);
         let msg = out["checks"][0]["error"].as_str().unwrap();
         assert!(
-            msg.contains("charlie/sonarr")
+            msg.contains("box4/sonarr")
                 && msg.contains("docker.image_inspect")
                 && msg.contains("boom"),
             "{msg}"
@@ -2488,7 +2488,7 @@ mod tests {
 
         let fs_err = FsError::zfs_op(
             "Failed to create dataset tank/app",
-            hlctrl_core::error::SshError::connection("charlie", "connection refused"),
+            hlctrl_core::error::SshError::connection("box4", "connection refused"),
         );
         // The same two hops a CLI command takes: FsError -> HlError -> anyhow.
         let hl: hlctrl_core::error::HlError = fs_err.into();
@@ -2521,7 +2521,7 @@ mod tests {
                 FsFailure::new(
                     "destroy snapshot pool/a@deploy-x",
                     hlctrl_core::error::SshError::RemoteExit {
-                        node: "charlie".into(),
+                        node: "box4".into(),
                         code: 1,
                         stderr: "dataset is busy".into(),
                     },
@@ -2529,7 +2529,7 @@ mod tests {
                 FsFailure::new(
                     "destroy snapshot pool/b@deploy-y",
                     hlctrl_core::error::SshError::Signaled {
-                        node: "charlie".into(),
+                        node: "box4".into(),
                     },
                 ),
             ],
@@ -2557,8 +2557,8 @@ mod tests {
         use hlctrl_compose::checker::{ContainerCheck, RegistryCheck};
         use hlctrl_compose::registry::RegistryErrorKind;
         let mk = |name: &str, update: Option<bool>, registry: RegistryCheck| ContainerCheck {
-            key: "charlie/app".into(),
-            node: "charlie".into(),
+            key: "box4/app".into(),
+            node: "box4".into(),
             project: "app".into(),
             service: name.into(),
             container_name: name.into(),
@@ -2614,7 +2614,7 @@ mod tests {
         let v = serde_json::json!({
             "nodes": [
                 {
-                    "name": "charlie",
+                    "name": "box4",
                     "ssh_host": "10.0.0.1",
                     "enabled": true,
                     "roles": ["docker", "storage"]
@@ -2629,8 +2629,8 @@ mod tests {
         });
         let rendered = format_table_value(&v);
         assert!(
-            rendered.contains("charlie"),
-            "expected node name 'charlie' in output: {rendered:?}"
+            rendered.contains("box4"),
+            "expected node name 'box4' in output: {rendered:?}"
         );
         assert!(
             rendered.contains("10.0.0.1"),
@@ -2652,7 +2652,7 @@ mod tests {
         let v = serde_json::json!({
             "nodes": [
                 {
-                    "node": "charlie",
+                    "node": "box4",
                     "reachable": true,
                     "containers": [
                         {"name": "web", "state": "running", "status": "Up 2h"}
@@ -2690,7 +2690,7 @@ mod tests {
         let v = serde_json::json!({
             "nodes": [
                 {
-                    "node": "charlie",
+                    "node": "box4",
                     "reachable": true,
                     "containers": []
                 }
@@ -2728,7 +2728,7 @@ mod tests {
             "matches": [
                 {
                     "service": "grafana",
-                    "node": "charlie",
+                    "node": "box4",
                     "container": "monitoring_grafana_1",
                     "state": "running",
                     "status": "Up 3d"
@@ -2741,8 +2741,8 @@ mod tests {
             "expected 'query: grafana' line: {rendered:?}"
         );
         assert!(
-            rendered.contains("charlie/grafana"),
-            "expected 'charlie/grafana' in match line: {rendered:?}"
+            rendered.contains("box4/grafana"),
+            "expected 'box4/grafana' in match line: {rendered:?}"
         );
         assert!(
             rendered.contains("monitoring_grafana_1"),
@@ -2843,12 +2843,12 @@ mod tests {
         let v = serde_json::json!({
             "content": "version: '3'\nservices:\n  web:\n    image: nginx\n",
             "service": "web",
-            "node": "charlie",
+            "node": "box4",
             "target": "whole"
         });
         let rendered = format_table_value(&v);
         assert!(
-            rendered.contains("# web @ charlie [whole]"),
+            rendered.contains("# web @ box4 [whole]"),
             "expected header line: {rendered:?}"
         );
         assert!(
@@ -2871,12 +2871,12 @@ mod tests {
         let v = serde_json::json!({
             "volumes": [
                 {
-                    "node": "charlie",
+                    "node": "box4",
                     "backend": "zfs",
                     "status": "zfs",
                     "pools": [
                         {
-                            "name": "fast",
+                            "name": "pool1",
                             "size": 3_690_987_541_708u64,
                             "alloc": 369_098_754_170u64,
                             "free": 3_321_888_787_538u64,
@@ -2884,10 +2884,10 @@ mod tests {
                             "health": "ONLINE",
                             "datasets": [
                                 {
-                                    "name": "fast/docker",
+                                    "name": "pool1/docker",
                                     "used": 123,
                                     "avail": 456,
-                                    "mountpoint": "/fast/docker"
+                                    "mountpoint": "/pool1/docker"
                                 }
                             ]
                         }
@@ -2924,15 +2924,15 @@ mod tests {
 
         // Must render its own, storage-specific content instead.
         assert!(
-            rendered.contains("charlie"),
+            rendered.contains("box4"),
             "expected node name in output: {rendered:?}"
         );
         assert!(
-            rendered.contains("fast"),
+            rendered.contains("pool1"),
             "expected pool name in output: {rendered:?}"
         );
         assert!(
-            rendered.contains("fast/docker"),
+            rendered.contains("pool1/docker"),
             "expected dataset name in output: {rendered:?}"
         );
         assert!(
@@ -3111,7 +3111,7 @@ mod tests {
     #[test]
     fn dataset_diff_renders_compact_rows() {
         let v = serde_json::json!({
-            "node": "charlie",
+            "node": "box4",
             "dataset": "tank/app",
             "from": "tank/app@golden",
             "to": "tank/app@now",
@@ -3125,7 +3125,7 @@ mod tests {
         });
         let rendered = format_table_value(&v);
         assert!(
-            rendered.starts_with("tank/app@golden -> tank/app@now @ charlie\n"),
+            rendered.starts_with("tank/app@golden -> tank/app@now @ box4\n"),
             "{rendered:?}"
         );
         assert!(
@@ -3142,7 +3142,7 @@ mod tests {
         );
         assert!(rendered.contains("truncated at 2 entries"), "{rendered:?}");
         let empty = serde_json::json!({
-            "node": "charlie", "dataset": "tank/app", "from": "tank/app@a", "to": "tank/app@b",
+            "node": "box4", "dataset": "tank/app", "from": "tank/app@a", "to": "tank/app@b",
             "entries": [], "truncated": false, "hidden": 0
         });
         let rendered = format_table_value(&empty);
@@ -3157,17 +3157,17 @@ mod tests {
         let v = serde_json::json!({
             "volumes": [
                 {
-                    "node": "charlie",
+                    "node": "box4",
                     "backend": "zfs",
                     "status": "zfs",
                     "hidden_pools": 1,
                     "pools": [
                         {
-                            "name": "fast", "size": 1000, "alloc": 100,
+                            "name": "pool1", "size": 1000, "alloc": 100,
                             "free": 900, "capacity": 10, "health": "ONLINE",
                             "datasets": [
-                                {"name": "fast/docker", "used": 1, "avail": 2,
-                                 "mountpoint": "/fast/docker"}
+                                {"name": "pool1/docker", "used": 1, "avail": 2,
+                                 "mountpoint": "/pool1/docker"}
                             ],
                             "hidden_datasets": 2
                         }
@@ -3198,13 +3198,13 @@ mod tests {
         let v = serde_json::json!({
             "volumes": [
                 {
-                    "node": "charlie",
+                    "node": "box4",
                     "backend": "zfs",
                     "status": "zfs",
                     "hidden_pools": 0,
                     "pools": [
                         {
-                            "name": "fast", "size": 1000, "alloc": 100,
+                            "name": "pool1", "size": 1000, "alloc": 100,
                             "free": 900, "capacity": 10, "health": "ONLINE",
                             "datasets": [],
                             "hidden_datasets": 0
@@ -3421,7 +3421,7 @@ mod tests {
             "file-list",
             "web",
             "--node",
-            "charlie",
+            "box4",
             "--path",
             "config",
             "--depth",
@@ -3437,7 +3437,7 @@ mod tests {
             } => {
                 assert_eq!(addr.service.as_deref(), Some("web"));
                 assert_eq!(addr.root, None);
-                assert_eq!(node.as_deref(), Some("charlie"));
+                assert_eq!(node.as_deref(), Some("box4"));
                 assert_eq!(path.as_deref(), Some("config"));
                 assert_eq!(depth, Some(3));
             }
@@ -3488,7 +3488,7 @@ mod tests {
             "--root",
             "work",
             "--node",
-            "charlie",
+            "box4",
             "--path",
             "runs/a.txt",
         ])
@@ -3499,12 +3499,12 @@ mod tests {
             } => {
                 assert_eq!(addr.service, None);
                 assert_eq!(addr.root.as_deref(), Some("work"));
-                assert_eq!(node.as_deref(), Some("charlie"));
+                assert_eq!(node.as_deref(), Some("box4"));
                 assert_eq!(path.as_deref(), Some("runs/a.txt"));
             }
             other => panic!("expected Cmd::FileRead, got {other:?}"),
         }
-        let cli = Cli::try_parse_from(["hlctrl", "file-list", "--root", "work", "--node", "charlie"])
+        let cli = Cli::try_parse_from(["hlctrl", "file-list", "--root", "work", "--node", "box4"])
             .expect("file-list --root parses");
         assert!(matches!(cli.command, Cmd::FileList { ref addr, .. } if addr.root.is_some()));
         for args in [
@@ -3516,11 +3516,11 @@ mod tests {
                 "--root",
                 "work",
                 "--node",
-                "charlie",
+                "box4",
                 "--path",
                 "a",
             ],
-            &["hlctrl", "file-list", "--node", "charlie"],
+            &["hlctrl", "file-list", "--node", "box4"],
         ] {
             assert!(Cli::try_parse_from(args).is_err(), "{args:?}");
         }
@@ -3535,11 +3535,11 @@ mod tests {
     #[test]
     fn file_list_result_renders_via_its_own_branch_not_changelog() {
         let v = serde_json::json!({
-            "node": "charlie",
-            "path": "/fast/docker/data/web",
+            "node": "box4",
+            "path": "/pool1/docker/data/web",
             "entries": [
                 {
-                    "path": "/fast/docker/data/web/compose.yaml",
+                    "path": "/pool1/docker/data/web/compose.yaml",
                     "kind": "file",
                     "size": 42,
                     "mtime": 1_700_000_000,
@@ -3570,8 +3570,8 @@ mod tests {
     #[test]
     fn file_read_result_renders_via_its_own_branch_not_compose_read() {
         let v = serde_json::json!({
-            "node": "charlie",
-            "path": "/fast/docker/data/web/compose.yaml",
+            "node": "box4",
+            "path": "/pool1/docker/data/web/compose.yaml",
             "content": "services:\n  web:\n    image: nginx\n",
             "sha256": "abc123",
             "size": 33,
@@ -3601,7 +3601,7 @@ mod tests {
     #[test]
     fn privileges_requires_check_and_node_excludes_all_nodes() {
         assert!(Cli::try_parse_from(["hlctrl", "privileges"]).is_err());
-        assert!(Cli::try_parse_from(["hlctrl", "privileges", "--node", "charlie"]).is_err());
+        assert!(Cli::try_parse_from(["hlctrl", "privileges", "--node", "box4"]).is_err());
         assert!(
             Cli::try_parse_from(["hlctrl", "privileges", "--check", "--format", "nix"]).is_err()
         );
@@ -3611,14 +3611,14 @@ mod tests {
                 "privileges",
                 "--check",
                 "--node",
-                "charlie",
+                "box4",
                 "--all-nodes"
             ])
             .is_err()
         );
         assert!(Cli::try_parse_from(["hlctrl", "privileges", "--check"]).is_ok());
         assert!(Cli::try_parse_from(["hlctrl", "privileges", "--check", "--all-nodes"]).is_ok());
-        let cli = Cli::try_parse_from(["hlctrl", "privileges", "--check", "--node", "charlie"])
+        let cli = Cli::try_parse_from(["hlctrl", "privileges", "--check", "--node", "box4"])
             .expect("parses");
         match cli.command {
             Cmd::Privileges {
@@ -3628,7 +3628,7 @@ mod tests {
                 ..
             } => {
                 assert!(check);
-                assert_eq!(node.as_deref(), Some("charlie"));
+                assert_eq!(node.as_deref(), Some("box4"));
                 assert!(!all_nodes);
             }
             other => panic!("expected Privileges, got {other:?}"),
@@ -3696,8 +3696,8 @@ mod tests {
         let git = GitRepo::new(&cfg.state_root);
         let guard = tokio::sync::RwLock::new(());
         let results = [
-            compose_result("charlie", "a", true),
-            compose_result("charlie", "b", false),
+            compose_result("box4", "a", true),
+            compose_result("box4", "b", false),
             compose_result("node4", "c", true),
         ];
 
@@ -3712,7 +3712,7 @@ mod tests {
         )
         .await;
         let keys: Vec<&str> = attempts.iter().map(|(k, _)| k.as_str()).collect();
-        assert_eq!(keys, ["charlie/a", "node4/c"]);
+        assert_eq!(keys, ["box4/a", "node4/c"]);
         for (_, outcome) in &attempts {
             // The test state clone does not exist: reported, not raised.
             assert_eq!(outcome["logged"], false);
@@ -4409,7 +4409,7 @@ mod tests {
 
         use super::*;
 
-        const INV: &str = "nodes:\n  charlie:\n    ssh_host: charlie-host\n    ssh_user: admin\n    \
+        const INV: &str = "nodes:\n  box4:\n    ssh_host: box4-host\n    ssh_user: admin\n    \
              docker_root: /tank/docker\n    filesystem: zfs\n    enabled: true\n  \
              desk:\n    ssh_host: desk-host\n    ssh_user: admin\n    \
              docker_root: /mnt/data\n    filesystem: btrfs\n    enabled: true\n";
@@ -4524,21 +4524,21 @@ mod tests {
             let h = zfs_helper();
             let report = run(&h, None, Some("fast")).await.expect("resolves");
             assert_eq!(report.volumes.len(), 1);
-            assert_eq!(report.volumes[0].node, "charlie");
+            assert_eq!(report.volumes[0].node, "box4");
             let NodeVolumesResult::Zfs { pools, .. } = &report.volumes[0].result else {
                 panic!("expected Zfs result, got {:?}", report.volumes[0].result);
             };
             assert_eq!(pools.len(), 1);
             assert_eq!(pools[0].name, "fast");
             // The btrfs node is not a place a pool can be: never asked.
-            assert!(h.logged().iter().all(|c| c.host == "charlie-host"));
+            assert!(h.logged().iter().all(|c| c.host == "box4-host"));
         }
 
         /// `--node` with a pool the node lacks fails the command, `not_found`.
         #[tokio::test]
         async fn a_pool_the_named_node_lacks_is_not_found() {
             let h = zfs_helper();
-            let err = run(&h, Some("charlie"), Some("nope")).await.unwrap_err();
+            let err = run(&h, Some("box4"), Some("nope")).await.unwrap_err();
             assert!(matches!(hl(&err), HlError::NotFound { .. }), "{err:?}");
         }
 
@@ -4554,7 +4554,7 @@ mod tests {
         /// without `--node`.
         #[tokio::test]
         async fn a_wildcard_pool_is_refused_before_any_node_is_asked() {
-            for node in [None, Some("charlie")] {
+            for node in [None, Some("box4")] {
                 for pool in ["ta*", "t?nk", "[t]ank"] {
                     let h = zfs_helper();
                     let err = run(&h, node, Some(pool)).await.unwrap_err();

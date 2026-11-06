@@ -1554,7 +1554,7 @@ mod tests {
 
     fn container() -> Selector {
         Selector::Container {
-            node: "charlie".into(),
+            node: "box4".into(),
             container: "jellyfin".into(),
         }
     }
@@ -1607,7 +1607,7 @@ mod tests {
             (
                 container(),
                 args(10),
-                r#"{job="docker",node="charlie",container="jellyfin"}"#,
+                r#"{job="docker",node="box4",container="jellyfin"}"#,
             ),
             (
                 container(),
@@ -1617,7 +1617,7 @@ mod tests {
                     stream: Some(Stream::Stderr),
                     ..args(10)
                 },
-                r#"{job="docker",node="charlie",container="jellyfin",stream="stderr",level="error"} |= "error: disk""#,
+                r#"{job="docker",node="box4",container="jellyfin",stream="stderr",level="error"} |= "error: disk""#,
             ),
             (
                 container(),
@@ -1625,26 +1625,26 @@ mod tests {
                     level: Some(Level::Warn),
                     ..args(10)
                 },
-                r#"{job="docker",node="charlie",container="jellyfin",level=~"warn|warning"}"#,
+                r#"{job="docker",node="box4",container="jellyfin",level=~"warn|warning"}"#,
             ),
             (
                 Selector::Host {
-                    node: "charlie".into(),
+                    node: "box4".into(),
                     unit: None,
                 },
                 args(10),
-                r#"{job="journald",node="charlie"}"#,
+                r#"{job="journald",node="box4"}"#,
             ),
             (
                 Selector::Host {
-                    node: "charlie".into(),
+                    node: "box4".into(),
                     unit: Some(Unit::parse("sshd").unwrap()),
                 },
                 LokiArgs {
                     grep: Some("Accepted"),
                     ..args(10)
                 },
-                r#"{job="journald",node="charlie",unit="sshd.service"} |= "Accepted""#,
+                r#"{job="journald",node="box4",unit="sshd.service"} |= "Accepted""#,
             ),
         ];
         for (sel, a, want) in cases {
@@ -1655,7 +1655,7 @@ mod tests {
     #[test]
     fn level_and_stream_are_refused_on_a_host_selector() {
         let host = Selector::Host {
-            node: "charlie".into(),
+            node: "box4".into(),
             unit: None,
         };
         for a in [
@@ -1697,7 +1697,7 @@ mod tests {
             .unwrap();
             assert_eq!(
                 grep.logql(),
-                format!(r#"{{job="docker",node="charlie",container="jellyfin"}} |= {literal}"#),
+                format!(r#"{{job="docker",node="box4",container="jellyfin"}} |= {literal}"#),
                 "{value:?}"
             );
             assert_eq!(
@@ -1735,7 +1735,7 @@ mod tests {
         }
         for value in ["a\nb", "a\0b", "", &"n".repeat(MAX_LABEL_VALUE_BYTES + 1)] {
             let sel = Selector::Container {
-                node: "charlie".into(),
+                node: "box4".into(),
                 container: value.into(),
             };
             assert!(is_invalid(q(&sel, &args(1))), "container {value:?}");

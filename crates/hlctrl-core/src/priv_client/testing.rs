@@ -766,18 +766,18 @@ mod tests {
     async fn canned_handlers_answer_and_are_recorded() {
         let h = FakeHelper::new();
         h.with_policy(policy(
-            &[("docker", "/fast/docker", true)],
+            &[("docker", "/pool1/docker", true)],
             FsSection {
-                allow_paths: vec!["/fast/docker/**".into()],
+                allow_paths: vec!["/pool1/docker/**".into()],
                 ..Default::default()
             },
         ));
         h.on::<PathStat, _>(|_p: PathStatParams| {
             Err(HelperError::new(ErrorKind::NotFound, "gone"))
         });
-        let c = h.priv_client("charlie", "hlctrl");
+        let c = h.priv_client("box4", "hlctrl");
         let pol = c.policy().await.unwrap();
-        let path = NormPath::parse("/fast/docker/web/a").unwrap();
+        let path = NormPath::parse("/pool1/docker/web/a").unwrap();
         assert!(
             pol.guard()
                 .evaluate(Target::Path(&path), Operation::Mutate)
@@ -791,10 +791,10 @@ mod tests {
         assert!(matches!(err, crate::HlError::NotFound { .. }), "{err:?}");
         let calls = h.calls_of(Method::PathStat);
         assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].host, "charlie");
+        assert_eq!(calls[0].host, "box4");
         assert_eq!(calls[0].params["path"]["rel"], "web/a");
         // The policy is cached per host, like a pooled session's.
-        h.priv_client("charlie", "hlctrl").policy().await.unwrap();
+        h.priv_client("box4", "hlctrl").policy().await.unwrap();
         assert_eq!(h.calls_of(Method::MetaPolicyGet).len(), 1);
     }
 
@@ -804,10 +804,10 @@ mod tests {
     #[tokio::test]
     async fn a_changed_policy_is_refetched_on_the_next_call() {
         let h = FakeHelper::new();
-        let mut first = policy(&[("docker", "/fast/docker", true)], FsSection::default());
+        let mut first = policy(&[("docker", "/pool1/docker", true)], FsSection::default());
         first.digest = "sha256:one".into();
         h.with_policy(first);
-        let c = h.priv_client("charlie", "hlctrl");
+        let c = h.priv_client("box4", "hlctrl");
         assert_eq!(c.policy().await.unwrap().digest(), "sha256:one");
         assert_eq!(c.policy().await.unwrap().digest(), "sha256:one");
         assert_eq!(
@@ -819,10 +819,10 @@ mod tests {
         assert_eq!(hellos, 2, "checked on every call");
 
         let mut second = policy(
-            &[("docker", "/fast/docker", true)],
+            &[("docker", "/pool1/docker", true)],
             FsSection {
                 redact: vec![hlctrl_priv::policy::schema::RedactRule {
-                    path: "/fast/docker/*/secrets.yaml".into(),
+                    path: "/pool1/docker/*/secrets.yaml".into(),
                     mask_keys: vec!["password".into()],
                     ..Default::default()
                 }],
@@ -831,7 +831,7 @@ mod tests {
         );
         second.digest = "sha256:two".into();
         h.with_policy(second);
-        let p = h.priv_client("charlie", "hlctrl").policy().await.unwrap();
+        let p = h.priv_client("box4", "hlctrl").policy().await.unwrap();
         assert_eq!(p.digest(), "sha256:two");
         assert_eq!(p.policy().redact().len(), 1);
         assert_eq!(h.calls_of(Method::MetaPolicyGet).len(), 2);
@@ -863,7 +863,7 @@ mod tests {
     async fn a_stale_refusal_recovers_once_the_helper_is_fixed() {
         let h = image_ls_helper(digests_with_other_params(Method::DockerImageLs));
         let c = h
-            .client("charlie")
+            .client("box4")
             .with_hello_refresh_interval(std::time::Duration::ZERO);
         let err = c.call::<DockerImageLs>(&NoParams {}).await.unwrap_err();
         assert!(
@@ -881,7 +881,7 @@ mod tests {
 
         // Matching digests: no hello at all.
         c.call::<DockerImageLs>(&NoParams {}).await.unwrap();
-        h.client("charlie")
+        h.client("box4")
             .call::<DockerImageLs>(&NoParams {})
             .await
             .unwrap();
@@ -915,7 +915,7 @@ mod tests {
         let h = image_ls_helper(digests_with_other_params(Method::DockerImageLs));
         h.on::<DockerDf, _>(|_| Ok(DfResult::default()));
         let c = h
-            .client("charlie")
+            .client("box4")
             .with_hello_refresh_interval(std::time::Duration::ZERO);
         let mut s = open_session(&c).await;
         let before = h.logged().len();
@@ -958,7 +958,7 @@ mod tests {
     async fn a_session_open_revalidates_a_stale_hello_first() {
         let h = image_ls_helper(digests_with_other_params(Method::DockerImageLs));
         let c = h
-            .client("charlie")
+            .client("box4")
             .with_hello_refresh_interval(std::time::Duration::ZERO);
         c.call::<DockerImageLs>(&NoParams {}).await.unwrap_err();
         assert_eq!(hellos(&h), 2);
@@ -983,7 +983,7 @@ mod tests {
     async fn a_hello_without_digests_is_revalidated() {
         let h = image_ls_helper(BTreeMap::new());
         let c = h
-            .client("charlie")
+            .client("box4")
             .with_hello_refresh_interval(std::time::Duration::ZERO);
         c.call::<DockerImageLs>(&NoParams {}).await.unwrap();
         assert_eq!(hellos(&h), 2, "the first hello and one re-fetch");
@@ -1002,7 +1002,7 @@ mod tests {
     #[tokio::test]
     async fn refusals_within_the_interval_fetch_nothing() {
         let h = image_ls_helper(digests_with_other_params(Method::DockerImageLs));
-        let c = h.client("charlie");
+        let c = h.client("box4");
         for _ in 0..3 {
             let err = c.call::<DockerImageLs>(&NoParams {}).await.unwrap_err();
             assert!(
@@ -1019,10 +1019,10 @@ mod tests {
     async fn policy_replaces_the_cached_hello() {
         let h = image_ls_helper(digests_with_other_params(Method::DockerImageLs));
         h.with_policy(policy(
-            &[("docker", "/fast/docker", true)],
+            &[("docker", "/pool1/docker", true)],
             FsSection::default(),
         ));
-        let c = h.client("charlie");
+        let c = h.client("box4");
         c.call::<DockerImageLs>(&NoParams {}).await.unwrap_err();
         h.with_op_digests(hlctrl_priv::proto::digest::op_digests().clone());
         c.policy().await.unwrap();
@@ -1039,7 +1039,7 @@ mod tests {
         use hlctrl_priv::proto::ops::{PolicySync, PolicySyncResult};
         let h = FakeHelper::new();
         h.with_policy(policy(
-            &[("docker", "/fast/docker", true)],
+            &[("docker", "/pool1/docker", true)],
             FsSection::default(),
         ));
         h.on::<PolicySync, _>(|NoParams {}| {
@@ -1047,7 +1047,7 @@ mod tests {
                 digest: "sha256:synced".into(),
             })
         });
-        let c = h.client("charlie");
+        let c = h.client("box4");
         c.policy().await.unwrap();
         assert_eq!(h.calls_of(Method::MetaPolicyGet).len(), 1);
         assert_eq!(c.sync_policy().await.unwrap(), "sha256:synced");
@@ -1067,18 +1067,18 @@ mod tests {
     async fn a_helper_with_a_broken_policy_is_recovered_by_policy_sync() {
         use hlctrl_priv::proto::ops::{PolicySync, PolicySyncResult};
         let h = FakeHelper::new();
-        let mut good = policy(&[("docker", "/fast/docker", true)], FsSection::default());
+        let mut good = policy(&[("docker", "/pool1/docker", true)], FsSection::default());
         good.digest = "sha256:good".into();
         h.with_policy(good);
         let fixer = h.clone();
         h.on::<PolicySync, _>(move |NoParams {}| {
-            fixer.with_broken_policy("charlie", false);
+            fixer.with_broken_policy("box4", false);
             Ok(PolicySyncResult {
                 digest: "sha256:good".into(),
             })
         });
-        h.with_broken_policy("charlie", true);
-        let c = h.client("charlie");
+        h.with_broken_policy("box4", true);
+        let c = h.client("box4");
 
         assert_eq!(c.policy_digest().await.unwrap(), "", "recovery hello");
         let hello = c.hello().await.unwrap();
@@ -1110,7 +1110,7 @@ mod tests {
     async fn a_shell_command_is_a_test_failure() {
         let h = FakeHelper::new();
         let _ = h
-            .run_remote("charlie", "u", &RemoteCmd::new("true").unwrap())
+            .run_remote("box4", "u", &RemoteCmd::new("true").unwrap())
             .await;
     }
 }

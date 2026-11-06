@@ -140,7 +140,7 @@ mod tests {
     /// Render-shaped input: frontmatter, blank line, H1, then an arbitrary body.
     fn entry(body: &str) -> String {
         format!(
-            "---\ndate: \"2026-09-09\"\nsummary: \"test entry\"\nnodes: [\"charlie\"]\n---\n\n# test entry\n\n{body}"
+            "---\ndate: \"2026-09-09\"\nsummary: \"test entry\"\nnodes: [\"box4\"]\n---\n\n# test entry\n\n{body}"
         )
     }
 
@@ -244,7 +244,7 @@ mod tests {
         let parsed = crate::changelog::frontmatter::parse(&got.content).expect("parse fixed");
         assert_eq!(parsed.date, "2026-09-09");
         assert_eq!(parsed.summary, "test entry");
-        assert_eq!(parsed.nodes, vec!["charlie".to_string()]);
+        assert_eq!(parsed.nodes, vec!["box4".to_string()]);
     }
 
     /// Frontmatter-only entry — `render` emits no H1 and no body.  MD047
@@ -294,7 +294,7 @@ mod tests {
                 let entry = ChangelogEntry {
                     date: "2026-01-01".to_string(),
                     summary: "prop entry".to_string(),
-                    nodes: vec!["charlie".to_string()],
+                    nodes: vec!["box4".to_string()],
                     tags: vec!["t".to_string()],
                     issues: vec![7],
                     body: Some(body),

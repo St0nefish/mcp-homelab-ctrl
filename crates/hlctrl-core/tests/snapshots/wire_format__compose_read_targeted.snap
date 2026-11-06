@@ -3,9 +3,9 @@ source: crates/hl-core/tests/wire_format.rs
 expression: resp
 ---
 {
-  "service": "daedalus",
-  "node": "charlie",
-  "path": "/docker/daedalus/docker-compose.yml",
-  "target": "service:daedalus",
-  "content": "  image: ghcr.io/example/daedalus:latest\n  restart: unless-stopped\n"
+  "service": "webapp",
+  "node": "box4",
+  "path": "/docker/webapp/docker-compose.yml",
+  "target": "service:webapp",
+  "content": "  image: ghcr.io/example/webapp:latest\n  restart: unless-stopped\n"
 }

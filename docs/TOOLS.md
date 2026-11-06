@@ -256,7 +256,7 @@ and disagree resolve to `required`.
   - `unreachable` (+`node`) — the node was never reached (transport/timeout).
     For a connection failure `message` carries the underlying ssh cause after
     the transport text (e.g. `failed to connect to the remote host: Could not
-    resolve hostname charlie: Name or service not known`), so resolution,
+    resolve hostname box4: Name or service not known`), so resolution,
     refusal, key rejection and connect timeout are distinguishable. The cause
     is ssh's own stderr, so it can name the resolved address, port and key
     path. `outcome_unknown: true` (present only then) means the connection
@@ -473,7 +473,7 @@ and disagree resolve to `required`.
     beside its own fields (which are unchanged), `hints` and `hints_note`:
 
     ```json
-    { "error": "helper", "node": "charlie", "kind": "bind_denied", "code": -32006,
+    { "error": "helper", "node": "box4", "kind": "bind_denied", "code": -32006,
       "data": { "violations": [ … ] }, "message": "the bind policy refuses: …",
       "hints": [
         { "rule": "floor:secret_dir", "usage_section": "secrets",
@@ -600,27 +600,27 @@ Locate a service across nodes.
     "query": "traefik",
     "matches": [
       {
-        "project": "traefik", "service": "traefik", "node": "alpha",
+        "project": "traefik", "service": "traefik", "node": "box1",
         "container": "traefik", "state": "running",
         "status": "Up 3 days (healthy)",
         "image": "traefik:v3.1",
-        "compose_path": "/fast/docker/data/traefik/compose.yaml",
+        "compose_path": "/pool1/docker/data/traefik/compose.yaml",
         "ports": ["80/tcp", "443/tcp"]
       },
       {
-        "project": "traefik", "service": "whoami", "node": "alpha",
+        "project": "traefik", "service": "whoami", "node": "box1",
         "container": "traefik-whoami-1", "state": "running",
         "status": "Up 3 days",
         "image": "traefik/whoami:latest",
-        "compose_path": "/fast/docker/data/traefik/compose.yaml",
+        "compose_path": "/pool1/docker/data/traefik/compose.yaml",
         "ports": []
       },
       {
-        "project": "traefik", "service": "socket-proxy", "node": "alpha",
+        "project": "traefik", "service": "socket-proxy", "node": "box1",
         "container": "traefik-socket-proxy-1", "state": "running",
         "status": "Up 3 days",
         "image": "tecnativa/docker-socket-proxy:latest",
-        "compose_path": "/fast/docker/data/traefik/compose.yaml",
+        "compose_path": "/pool1/docker/data/traefik/compose.yaml",
         "ports": []
       }
     ]
@@ -650,7 +650,7 @@ Locate a service across nodes.
   naming it in `node` returns no matches. A node whose helper reports docker absent contributes no
   matches; one with no helper fails the call `helper_unavailable`.
 - A node that cannot be reached does not fail a search over several nodes: it
-  is listed in `skipped` (`[{"node": "node6", "error": "..."}]`, omitted when
+  is listed in `skipped` (`[{"node": "box5", "error": "..."}]`, omitted when
   empty) and the matches of the other nodes are returned. Only an
   `unreachable` failure is skipped; any other failure fails the call. The call
   fails `unreachable` when `node` names the unreachable node, when every node
@@ -678,13 +678,13 @@ whose helper reports docker absent lists no containers.
   ```json
   {
     "nodes": [
-      { "node": "charlie", "reachable": true,
+      { "node": "box4", "reachable": true,
         "containers": [
           { "name": "jellyfin", "image": "...", "state": "running",
             "status": "Up 3 days", "ports": ["8096/tcp"] }
         ] },
-      { "node": "delta", "reachable": false,
-        "error": "connection failed (node delta.lan): failed to connect to the remote host: connect to host delta.lan port 22: Connection timed out" }
+      { "node": "box2", "reachable": false,
+        "error": "connection failed (node box2.lan): failed to connect to the remote host: connect to host box2.lan port 22: Connection timed out" }
     ]
   }
   ```
@@ -702,9 +702,9 @@ Static inventory from `nodes.yaml`. No node access required (pure data).
   ```json
   {
     "nodes": [
-      { "name": "charlie", "context": "charlie", "ssh_host": "charlie",
-        "ssh_user": "stonefish", "ssh_aliases": [],
-        "docker_root": "/fast/docker/data",
+      { "name": "box4", "context": "box4", "ssh_host": "box4",
+        "ssh_user": "admin", "ssh_aliases": [],
+        "docker_root": "/pool1/docker/data",
         "filesystem": "zfs",
         "capabilities": ["pre_write_snapshot", "storage_report", "datasets",
                          "properties", "snapshots", "rollback", "diff",
@@ -1696,7 +1696,7 @@ same `fs::report::build_storage_report` builder `hlctrl storage` uses, and — i
 
   ```json
   {
-    "node": "charlie", "backend": "zfs", "status": "zfs",
+    "node": "box4", "backend": "zfs", "status": "zfs",
     "pools": [
       { "name": "tank", "size": 4000787030016, "alloc": 1000196757504,
         "free": 3000590272512, "capacity": 25, "health": "ONLINE",
@@ -1836,25 +1836,25 @@ or state rows reach the caller.
 
   ```json
   {
-    "node": "charlie", "dataset": "bulk/backup/syncoid/app",
+    "node": "box4", "dataset": "pool4/backup/syncoid/app",
     "datasets": [
-      { "name": "bulk/backup/syncoid/app", "kind": "filesystem",
-        "mountpoint": "/bulk/backup/syncoid/app", "mounted": true,
+      { "name": "pool4/backup/syncoid/app", "kind": "filesystem",
+        "mountpoint": "/pool4/backup/syncoid/app", "mounted": true,
         "sharenfs": "on", "origin": null }
     ],
     "snapshots": [
-      { "name": "bulk/backup/syncoid/app@s1", "userrefs": 1, "clones": [] }
+      { "name": "pool4/backup/syncoid/app@s1", "userrefs": 1, "clones": [] }
     ],
     "holds": [
-      { "snapshot": "bulk/backup/syncoid/app@s1", "tag": "keep",
+      { "snapshot": "pool4/backup/syncoid/app@s1", "tag": "keep",
         "timestamp": "Tue Jun  2 10:00 2026" }
     ],
     "dry_run": { "ok": true,
-                 "would_destroy": ["bulk/backup/syncoid/app@s1", "bulk/backup/syncoid/app"],
+                 "would_destroy": ["pool4/backup/syncoid/app@s1", "pool4/backup/syncoid/app"],
                  "would_reclaim": "4M", "error": null },
     "mounts": [
-      { "source": "bulk/backup/syncoid/app",
-        "mount_point": "/bulk/backup/syncoid/app", "dev": "0:217",
+      { "source": "pool4/backup/syncoid/app",
+        "mount_point": "/pool4/backup/syncoid/app", "dev": "0:217",
         "covered": false }
     ],
     "holders": {
@@ -1872,7 +1872,7 @@ or state rows reach the caller.
       "truncated": false
     },
     "blockers": [
-      { "kind": "hold", "snapshot": "bulk/backup/syncoid/app@s1", "tag": "keep" },
+      { "kind": "hold", "snapshot": "pool4/backup/syncoid/app@s1", "tag": "keep" },
       { "kind": "container_holder", "container": "backup", "container_id": "…",
         "pid": 4242, "comm": "backup", "mnt_ns": 4026532600,
         "namespace_mount": true, "independent_mount": true,
@@ -2024,7 +2024,7 @@ or state rows reach the caller.
   (+`kind`, `node`) or `fs` for a node-helper op that fails or an answer that
   does not parse; a helper error keeps its kind. A fault is classified exactly
   as `homelab_dataset_destroy` classifies it.
-- **Verified on charlie** (Ubuntu 24.04, kernel 7.0.0-34-generic, NFSv4.2
+- **Verified on box4** (Ubuntu 24.04, kernel 7.0.0-34-generic, NFSv4.2
   client; `filesystem-privileges.md`): that nfsd's `unlock_filesystem`
   releases a read delegation only once the dataset is unshared.
 - **Exercised in the VM suite:** `zfs.create`, `zfs.snapshot`, `zfs.rollback`,
@@ -2118,7 +2118,7 @@ Read the changelog: list entries, or with `id` show one.
     "count": 2,
     "entries": [
       { "file": "changes/2026-05-30-foo.md", "date": "2026-05-30",
-        "summary": "...", "nodes": ["alpha"], "tags": ["docker"],
+        "summary": "...", "nodes": ["box1"], "tags": ["docker"],
         "issues": [124] }
     ]
   }
@@ -2190,7 +2190,7 @@ is supplied (see their sections above).
 ## Infrastructure-issue tools — tier: base (search) / write (file)
 
 File and find infrastructure issues in one configured Gitea repository
-(`HOMELAB_MCP_INFRA_ISSUE_REPO`, e.g. `stonefish/homelab-admin`;
+(`HOMELAB_MCP_INFRA_ISSUE_REPO`, e.g. `example-org/homelab-admin`;
 `crates/hlctrl-mcp/src/infra_issue.rs`). Listed only when the instance URL,
 token and repository are all configured (§Configuration, *Infrastructure
 issues*), to an operator and to a grant carrying the tool's operation key
@@ -2200,9 +2200,9 @@ and audited like every other call: the authorization comes first, before
 any argument is validated. An issue, as both tools return it:
 
 ```json
-{ "number": 12, "title": "Disk full on charlie",
-  "url": "https://gitea.example.org/stonefish/homelab-admin/issues/12",
-  "state": "open", "labels": ["node:charlie", "service:jellyfin"] }
+{ "number": 12, "title": "Disk full on box4",
+  "url": "https://gitea.example.org/example-org/homelab-admin/issues/12",
+  "state": "open", "labels": ["node:box4", "service:jellyfin"] }
 ```
 
 ### `homelab_infra_issue_file`
@@ -2791,14 +2791,14 @@ would start unjudged; `up` recreates it.
 - **Returns** (on success — `result.success` true):
 
   ```json
-  { "ok": true, "operation": "up", "service": "daedalus", "node": "alpha",
+  { "ok": true, "operation": "up", "service": "webapp", "node": "box1",
     "exit_code": 0, "stdout": "...",
     "containers": [
-      { "name": "daedalus-web-1", "service": "web", "action": "recreated",
+      { "name": "webapp-web-1", "service": "web", "action": "recreated",
         "completion": "done", "reported": ["Recreate", "Recreated", "Starting", "Started"],
         "state": { "status": "running", "health": "starting", "exit_code": 0,
                    "restart_count": 0, "started_at": "2026-06-02T14:02:11Z" } },
-      { "name": "daedalus-db-1", "service": "db", "action": "unchanged",
+      { "name": "webapp-db-1", "service": "db", "action": "unchanged",
         "completion": "done", "reported": ["Running"],
         "state": { "status": "running", "exit_code": 0, "restart_count": 0,
                    "started_at": "2026-05-30T08:11:40Z" } }
@@ -3065,7 +3065,7 @@ emitted.
 - **Guard:** the node policy's `fs` mapping must let the caller name the
   dataset and allow `Destroy` on it and on every descendant. Mutations are
   default-deny, so a node needs an `allow_datasets` entry covering the target; an entry admits the
-  dataset it names and everything under it (e.g. `bulk/backup/syncoid` for a
+  dataset it names and everything under it (e.g. `pool4/backup/syncoid` for a
   replica hierarchy). A dataset the guard will not let be named, or will not let
   be destroyed, fails the call `denied`: after the pool has been resolved (a
   read-only `zfs.pools`), before the preflight reads anything, and before
@@ -3189,16 +3189,16 @@ emitted.
   where an NFS client held a delegation on the dataset, returns:
 
   ```json
-  { "node": "charlie", "dataset": "bulk/backup/syncoid/app",
+  { "node": "box4", "dataset": "pool4/backup/syncoid/app",
     "steps": [
-      { "step": "unshared_nfs", "dataset": "bulk/backup/syncoid/app", "sharenfs": "on" },
-      { "step": "unlocked_nfs", "source": "bulk/backup/syncoid/app", "mount_point": "/bulk/backup/syncoid/app" },
-      { "step": "unmounted", "dataset": "bulk/backup/syncoid/app" },
-      { "step": "released_hold", "snapshot": "bulk/backup/syncoid/app@s1", "tag": "keep" },
-      { "step": "destroyed", "dataset": "bulk/backup/syncoid/app" },
-      { "step": "verified_gone", "dataset": "bulk/backup/syncoid/app" }
+      { "step": "unshared_nfs", "dataset": "pool4/backup/syncoid/app", "sharenfs": "on" },
+      { "step": "unlocked_nfs", "source": "pool4/backup/syncoid/app", "mount_point": "/pool4/backup/syncoid/app" },
+      { "step": "unmounted", "dataset": "pool4/backup/syncoid/app" },
+      { "step": "released_hold", "snapshot": "pool4/backup/syncoid/app@s1", "tag": "keep" },
+      { "step": "destroyed", "dataset": "pool4/backup/syncoid/app" },
+      { "step": "verified_gone", "dataset": "pool4/backup/syncoid/app" }
     ],
-    "destroyed": ["bulk/backup/syncoid/app@s1", "bulk/backup/syncoid/app"],
+    "destroyed": ["pool4/backup/syncoid/app@s1", "pool4/backup/syncoid/app"],
     "changelog": { "logged": true, "file": "changes/2026-06-02-....md" } }
   ```
 
@@ -3467,7 +3467,7 @@ node.
   and a `/0` network export to every host and are `invalid_input`, as is
   anything else — a wildcard client, a space, a `;`; the value is never
   rewritten. `no_root_squash` with an explicit client list (as in
-  `rw=198.18.2.5:198.18.2.10,no_root_squash`) is accepted. The node's helper applies the same grammar. Setting
+  `rw=192.0.2.5:192.0.2.10,no_root_squash`) is accepted. The node's helper applies the same grammar. Setting
   `sharenfs` shares (or unshares) the dataset at once.
 - A `dredge:*` property is `denied` (`rule: reserved_property`), as for
   `homelab_dataset_create`.
@@ -3501,7 +3501,7 @@ after a reboot left it unshared; set the property with `homelab_dataset_set`.
 ### `homelab_sanoid_get`
 
 Read the node's sanoid configuration (the `sanoid.config` file of the node
-policy, `/etc/sanoid/sanoid.conf` on charlie) and what applies to one dataset.
+policy, `/etc/sanoid/sanoid.conf` on box4) and what applies to one dataset.
 Read-only: `sanoid.get` on the node's helper (§11.12 of
 `docs/decisions/node-privileged-helper.md`).
 
@@ -3699,7 +3699,7 @@ Tier: base.
 
   ```json
   {
-    "node": "charlie",
+    "node": "box4",
     "snapshots": [
       { "name": "tank/app@baseline", "creation": 1767225600,
         "age_seconds": 86400, "createtxg": 1234, "userrefs": 1,
@@ -3759,7 +3759,7 @@ against a newer one taken now.
 
   ```json
   {
-    "node": "charlie",
+    "node": "box4",
     "dataset": "tank/app",
     "from": "tank/app@golden",
     "to": "tank/app@now",
@@ -5164,7 +5164,7 @@ authorization (`crates/hlctrl-mcp/src/authz.rs`):
   | `homelab_compose_run` | any service of the project | never (refused when the grant is created) |
   | file tools | paths inside the project's directory | never |
   | `path` | paths at or beneath it on that node (and in its `project`, when set: never a path in no project), compared whole component by whole component: `/srv/jellyfin` covers `/srv/jellyfin/config.xml`, never `/srv/jellyfin2` |  |
-  | `dataset` | the dataset `prefix` names on that node and its descendants, compared whole component by whole component: `scratch/test/devbox-a` covers `scratch/test/devbox-a` and `scratch/test/devbox-a/data`, never `scratch/test/devbox-a2` or `scratch/test` |  |
+  | `dataset` | the dataset `prefix` names on that node and its descendants, compared whole component by whole component: `pool3/test/devbox-a` covers `pool3/test/devbox-a` and `pool3/test/devbox-a/data`, never `pool3/test/devbox-a2` or `pool3/test` |  |
   | `global` | the global target (the changelog, infrastructure issues) only |  |
 
   The dataset tools (`homelab_dataset_*`, `homelab_snapshot_list`,
@@ -5274,7 +5274,7 @@ A liveness poll leaves none. A row:
   "grant_id": "grt_…" | null,
   "tool": "homelab_compose" | "sandbox-agent/log" | "config/apply" | "config/reconcile" | "state/pull" | "helper/update",
   "op": "compose.restart" | null,
-  "target": { "type": "project", "node": "charlie", "project": "jellyfin" } | null,
+  "target": { "type": "project", "node": "box4", "project": "jellyfin" } | null,
   "decision": "allow" | "deny",
   "reason": "forbidden_by_grant: out of scope" | "allow (3 filtered)" | null }
 ```

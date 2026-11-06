@@ -93,7 +93,7 @@ mod tests {
     use super::*;
     use crate::files::model::content_hash;
 
-    const P: &str = "/fast/docker/data/app/config.yml";
+    const P: &str = "/pool1/docker/data/app/config.yml";
 
     #[test]
     fn token_is_stable_in_process_and_not_the_plain_hash() {
@@ -107,7 +107,7 @@ mod tests {
     #[test]
     fn identical_content_at_two_paths_has_different_tokens() {
         let content = "password: x\n";
-        let other = "/fast/docker/data/other/config.yml";
+        let other = "/pool1/docker/data/other/config.yml";
         let a = freshness_token(P, content).unwrap();
         let b = freshness_token(other, content).unwrap();
         assert_ne!(a, b);

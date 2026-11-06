@@ -226,38 +226,38 @@ mod tests {
             "n",
             result(
                 &[
-                    ("docker", "/fast/docker", true),
-                    ("data", "/scratch/data", false),
+                    ("docker", "/pool1/docker", true),
+                    ("data", "/pool3/data", false),
                 ],
                 FsSection::default(),
             ),
         )
         .unwrap();
-        let r = p.path_ref_str("/fast/docker/web/compose.yml").unwrap();
+        let r = p.path_ref_str("/pool1/docker/web/compose.yml").unwrap();
         assert_eq!(r.root.as_str(), "docker");
         assert_eq!(r.rel.as_str(), "web/compose.yml");
         assert_eq!(
             p.abs_path(&r).as_deref(),
-            Some("/fast/docker/web/compose.yml")
+            Some("/pool1/docker/web/compose.yml")
         );
         // A sibling sharing a string prefix is not beneath the root.
         assert!(matches!(
-            p.path_ref_str("/fast/docker-old/x"),
+            p.path_ref_str("/pool1/docker-old/x"),
             Err(HlError::Denied { .. })
         ));
         // The root itself has no rel for a mutation; a read names it `.`.
         assert!(matches!(
-            p.path_ref_str("/fast/docker"),
+            p.path_ref_str("/pool1/docker"),
             Err(HlError::Denied { .. })
         ));
-        let root = NormPath::parse("/fast/docker").unwrap();
+        let root = NormPath::parse("/pool1/docker").unwrap();
         let r = p.path_ref_for_read(&root).unwrap();
         assert_eq!((r.root.as_str(), r.rel.as_str()), ("docker", "."));
         assert!(r.rel.is_root());
-        let below = NormPath::parse("/fast/docker/web").unwrap();
+        let below = NormPath::parse("/pool1/docker/web").unwrap();
         assert_eq!(p.path_ref_for_read(&below).unwrap().rel.as_str(), "web");
         assert!(matches!(
-            p.path_ref_for_read(&NormPath::parse("/fast").unwrap()),
+            p.path_ref_for_read(&NormPath::parse("/pool1").unwrap()),
             Err(HlError::Denied { .. })
         ));
     }
@@ -327,7 +327,7 @@ mod tests {
     #[test]
     fn a_malformed_entry_fails_the_guard_build() {
         let err = build_guard(&FsSection {
-            allow_datasets: vec!["/fast/absolute-is-a-path-not-a-dataset".to_string()],
+            allow_datasets: vec!["/pool1/absolute-is-a-path-not-a-dataset".to_string()],
             ..Default::default()
         })
         .expect_err("must not compile");
@@ -363,14 +363,14 @@ mod tests {
         use crate::fs::guard::{Operation, Target};
         use crate::fs::path::DatasetName;
         let guard = build_guard(&FsSection {
-            allow_datasets: vec!["fast/docker/data".into()],
-            block_datasets: vec!["fast/docker/data/hl-ctrl".into()],
+            allow_datasets: vec!["pool1/docker/data".into()],
+            block_datasets: vec!["pool1/docker/data/hl-ctrl".into()],
             ..Default::default()
         })
         .unwrap();
-        let allowed = DatasetName::parse("fast/docker/data/media/movies").unwrap();
-        let blocked = DatasetName::parse("fast/docker/data/hl-ctrl/db").unwrap();
-        let elsewhere = DatasetName::parse("fast/other").unwrap();
+        let allowed = DatasetName::parse("pool1/docker/data/media/movies").unwrap();
+        let blocked = DatasetName::parse("pool1/docker/data/hl-ctrl/db").unwrap();
+        let elsewhere = DatasetName::parse("pool1/other").unwrap();
         assert!(
             guard
                 .evaluate(Target::Dataset(&allowed), Operation::Destroy)
@@ -394,17 +394,17 @@ mod tests {
         let p = NodePolicy::from_result(
             "n",
             result(
-                &[("docker", "/fast/docker", true)],
+                &[("docker", "/pool1/docker", true)],
                 FsSection {
-                    allow_paths: vec!["/fast/docker/**".into()],
-                    block_paths: vec!["/fast/docker/hl-ctrl/**".into()],
+                    allow_paths: vec!["/pool1/docker/**".into()],
+                    block_paths: vec!["/pool1/docker/hl-ctrl/**".into()],
                     ..FsSection::default()
                 },
             ),
         )
         .unwrap();
-        let ok = NormPath::parse("/fast/docker/web/a").unwrap();
-        let blocked = NormPath::parse("/fast/docker/hl-ctrl/a").unwrap();
+        let ok = NormPath::parse("/pool1/docker/web/a").unwrap();
+        let blocked = NormPath::parse("/pool1/docker/hl-ctrl/a").unwrap();
         assert_eq!(
             p.guard().evaluate(Target::Path(&ok), Operation::Mutate),
             Decision::Allow

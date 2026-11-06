@@ -23,8 +23,8 @@ they use) reaches nodes as `deployer`, through `sh -c` (`SshRunner::run_remote` 
 - **Wildcard sudo grants.** Sudoers entries for `chown`, `chmod`, `tee` and `install` take
   any path, and sudoers cannot constrain flags.
 - **`docker` group membership**, which is root by another name.
-- **Grants drift from the code.** They are hand-written per node: charlie and alpha lack
-  `tee` and `install`, and delta still grants the old `sh -c cat` form.
+- **Grants drift from the code.** They are hand-written per node: box4 and box1 lack
+  `tee` and `install`, and box2 still grants the old `sh -c cat` form.
 
 File ownership is mishandled:
 
@@ -717,16 +717,16 @@ exec_into_privileged: true       # bool; default true (§10.6)
 
 roots:
   docker:                        # key: RootName
-    path: /fast/docker          # absolute directory (§5.4 rules)
+    path: /pool1/docker          # absolute directory (§5.4 rules)
     projects: true               # bool, default false: compose projects live at <path>/<project>/
 
 fs:
-  allow_paths: [/fast/docker]                      # [PathPattern, allow grammar]
-  block_paths: [/fast/docker/hl-ctrl]              # [PathPattern, block grammar]
-  allow_datasets: [fast/docker/data]               # [DatasetPattern, allow grammar]
-  block_datasets: [fast/docker/data/hl-ctrl]       # [DatasetPattern, block grammar]
+  allow_paths: [/pool1/docker]                      # [PathPattern, allow grammar]
+  block_paths: [/pool1/docker/hl-ctrl]              # [PathPattern, block grammar]
+  allow_datasets: [pool1/docker/data]               # [DatasetPattern, allow grammar]
+  block_datasets: [pool1/docker/data/hl-ctrl]       # [DatasetPattern, block grammar]
   redact:                        # same fields and semantics as today's RedactRule
-    - path: "/fast/docker/*/config.xml"
+    - path: "/pool1/docker/*/config.xml"
       mask_keys: []
       mask_paths: []
       unmask_keys: []
@@ -734,7 +734,7 @@ fs:
       inline_secrets: allow      # allow | deny
 
 bind:
-  allow: [/fast, /scratch, /bulk]          # [AbsPath]; subtree; any project
+  allow: [/pool1, /pool3, /pool4]          # [AbsPath]; subtree; any project
   global_profiles: [hw-transcode]          # [ProfileName]; applied to every project
   classes: [gpu, host-metrics, host-logs]  # [BindClass]; compiled-in, every project
   write_proxies: [traefik/socket-proxy]    # [grant key]; write-tier socket proxies (§10.3)
@@ -747,11 +747,11 @@ bind:
     docker-socket:
       sources: [/var/run/docker.sock]
     backup:
-      sources: [/fast, /bulk, /scratch]
+      sources: [/pool1, /pool4, /pool3]
       read_only: true
       contains_secrets: true               # bool, default false; project/service grants only
     alloy-docker-state:
-      sources: [/fast/docker/system/containers]
+      sources: [/pool1/docker/system/containers]
       read_only: true
       docker_state: true                   # bool, default false; requires read_only
   grants:                                  # key: "project" or "project/service"
@@ -776,7 +776,7 @@ compose:                                   # §10.10; absent, no service may set
     # unconfined, device_cgroup_rules (bool, default false)
 
 update:                          # optional; absent, helper.update is unavailable (§11.2)
-  registry_url: https://git.example.org/api/packages/stonefish/generic   # https only
+  registry_url: https://git.example.org/api/packages/example-org/generic   # https only
   public_key: "<44 characters of standard base64>"   # raw 32-byte Ed25519 public key
   channel: release               # release (the default and the only value)
 
@@ -2016,7 +2016,7 @@ verdict is `profile:<name>`. A device, a build context or any other kind gets no
 nor does a read-write mount under a `read_only` profile: that mount is judged by the rules
 as if the profile were not there, so a floor refuses it first and otherwise it is
 `read_only_required:<name>`. With `kopia/kopia: [backup]` (`read_only`), `kopia` may bind
-`/fast:ro`; the same bind read-write, or `/fast:ro` from any other service, is refused.
+`/pool1:ro`; the same bind read-write, or `/pool1:ro` from any other service, is refused.
 With `ctl/manager: [boxes]` (not `read_only`, sources `<data>/boxes/**`), `manager` may bind
 `<data>/boxes` read-write although each box below it is a discovered project with a nominal
 `secrets/`; any other service, or the same profile granted to the bare project, may not. A
@@ -3222,7 +3222,7 @@ The module also creates:
 |---|---|---|
 | `hlctrl_priv_version` | (required) | `X.Y.Z` |
 | `hlctrl_priv_sha256` | (required) | Checksum of the binary |
-| `hlctrl_priv_url` | `https://git.example.org/api/packages/stonefish/generic/hlctrl-priv/{{ hlctrl_priv_version }}/hlctrl-priv-x86_64-unknown-linux-musl` | |
+| `hlctrl_priv_url` | `https://git.example.org/api/packages/example-org/generic/hlctrl-priv/{{ hlctrl_priv_version }}/hlctrl-priv-x86_64-unknown-linux-musl` | |
 | `hlctrl_priv_registry_token` | unset | Optional token for the role's own download (sent as `Authorization: token <value>`); the helper's `helper.update` reads its own token from `/root/.config/hlctrl/registry-token`, which the role does not place |
 | `hlctrl_priv_uid` | (required) | |
 | `hlctrl_priv_authorized_keys` | `[]` | Each installed as `restrict,from="<hlctrl_priv_allowed_sources>" <key>` |
@@ -3312,7 +3312,7 @@ the release's `.sha256` file and not the signature.
   without the secret it warns and succeeds, `roll` does not wait for it, and a failure
   blocks nothing. It is how a NixOS node picks the release up through its normal
   `nixos-upgrade` flow.
-- **Generic package layout:** `https://git.example.org/api/packages/stonefish/generic/hlctrl-priv/<X.Y.Z>/<file>`.
+- **Generic package layout:** `https://git.example.org/api/packages/example-org/generic/hlctrl-priv/<X.Y.Z>/<file>`.
   A version that is already published is an acceptable skip, as for the crates: the
   published binary is downloaded and the `.sha256` is taken from it, never from the rebuild
   (`.gitea/scripts/publish-priv-binary.sh`).
@@ -3599,7 +3599,7 @@ every op against a fake `docker`, so these cover what only the real CLI can show
 7. **sshd Match block in a drop-in.** **Unverified:** that a `Match` block in
    `/etc/ssh/sshd_config.d/*.conf` scopes correctly on the Ubuntu nodes' OpenSSH. The
    `sshd -T -C` assertion in §13.2 is the gate.
-8. **Generic package download auth (resolved).** The `stonefish` owner's generic packages are
+8. **Generic package download auth (resolved).** The owner's generic packages are
    served anonymously: the binary and its `.sha256` download with HTTP 200 and no token.
    `helper.update` therefore needs no token file; it sends `Authorization: Bearer <token>`
    only when `/root/.config/hlctrl/registry-token` exists (§11.2), for a registry that

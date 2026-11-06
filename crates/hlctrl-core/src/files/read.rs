@@ -199,7 +199,7 @@ mod tests {
     /// real size — both would test a guessed secret.
     #[tokio::test]
     async fn serve_masks_a_redacted_file_and_hides_its_hash_and_size() {
-        let path = "/fast/docker/data/web/config.yml";
+        let path = "/pool1/docker/data/web/config.yml";
         let content = "password: CANARY-guess-me\nlevel: info\n";
         let r = redacted(path).await;
         let served = serve(raw(path, content), &r).unwrap();
@@ -222,7 +222,7 @@ mod tests {
 
         // The token is bound to the file: the same bytes at another path
         // have another token, and one file's token does not pass for the other.
-        let other = redacted("/fast/docker/data/web/other.yml").await;
+        let other = redacted("/pool1/docker/data/web/other.yml").await;
         let (other_sha, _) = served_digest(&other, content).unwrap();
         assert_ne!(other_sha, served.sha256);
         assert!(ensure_fresh_served(&other, &served.sha256, content).is_err());
@@ -244,7 +244,7 @@ mod tests {
             return;
         };
         let result = read_at(&fx, "conf/a.yml").await.expect("read");
-        assert_eq!(result.node, "charlie");
+        assert_eq!(result.node, "box4");
         assert!(
             result.path.ends_with("/apps/myapp/conf/a.yml"),
             "{}",

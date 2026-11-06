@@ -138,7 +138,7 @@ Two properties are verified by test rather than asserted:
   `apk add 1password-cli`. Verified against `alpine:3.21`: the repository
   resolves, `1password-cli 2.39.0-r1` installs cleanly, and the result is a
   working `op`. **The repository is x86_64 only**, which constrains the image to
-  that arch; alpha is x86_64 (Ubuntu 24.04), so this binds nothing today but
+  that arch; box1 is x86_64 (Ubuntu 24.04), so this binds nothing today but
   would block an arm64 node from running the image.
 - **The `op` binary is 41 MB**, against a current runtime image of roughly 48 MB
   total. This close to doubles the image. Accepted: it is the only supported
@@ -147,7 +147,7 @@ Two properties are verified by test rather than asserted:
 - Adding a third-party apk repository to the runtime image is a supply-chain
   addition. The key is fetched from `downloads.1password.com` and pinned into
   `/etc/apk/keys` at build time.
-- **Deleted infrastructure:** the `resolver` unix account on alpha, its `sshd`
+- **Deleted infrastructure:** the `resolver` unix account on box1, its `sshd`
   `Match User resolver` block (`UnusedConnectionTimeout`, `ChannelTimeout`,
   `AllowStreamLocalForwarding remote`, `StreamLocalBindMask`), and the
   `/run/hlctrl/resolvers` socket directory and its bind mount. None of it was
@@ -355,7 +355,7 @@ updates per §9, not as a follow-up.
    generated `tools/list` rather than trusted to the attribute.
 5. **Operational, not code** — outstanding:
    - Create the service account and grant `read_items` on `homelab` (§1 D1).
-   - Deliver its token to alpha as a Docker secret and set
+   - Deliver its token to box1 as a Docker secret and set
      `HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN_FILE` in the compose file. Until
      this is done `homelab_secret_set` reports `secret_backend_unavailable`
      and every other tool is unaffected.

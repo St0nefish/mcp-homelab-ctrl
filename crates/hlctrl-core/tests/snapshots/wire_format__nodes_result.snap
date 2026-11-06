@@ -5,14 +5,14 @@ expression: resp
 {
   "nodes": [
     {
-      "name": "charlie",
-      "context": "charlie",
-      "ssh_host": "charlie.lan",
+      "name": "box4",
+      "context": "box4",
+      "ssh_host": "box4.lan",
       "ssh_user": "deploy",
       "ssh_aliases": [
         "10.0.0.10"
       ],
-      "docker_root": "/fast/docker",
+      "docker_root": "/pool1/docker",
       "filesystem": "zfs",
       "capabilities": [
         "pre_write_snapshot",

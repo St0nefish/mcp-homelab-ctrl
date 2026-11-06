@@ -160,7 +160,7 @@ impl Fx {
         std::fs::write(t.join("proc/self/ns/mnt"), b"").unwrap();
         let dev = DevId::from_dev_t(std::fs::metadata(t).unwrap().dev());
 
-        // The fake zfs/zpool.
+        // The fake zfs/pool4.
         let log = t.join("argv.log");
         let mut script = format!(
             "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\037' \"$a\" >> {log}; done\nprintf '\\n' >> {log}\ncase \"$*\" in\n",

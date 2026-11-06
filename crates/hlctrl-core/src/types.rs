@@ -244,7 +244,7 @@ mod tests {
         let result = StatusResult {
             nodes: vec![
                 NodeStatus {
-                    node: "charlie".into(),
+                    node: "box4".into(),
                     reachable: true,
                     containers: Some(vec![ContainerInfo {
                         name: "jellyfin".into(),
@@ -256,7 +256,7 @@ mod tests {
                     error: None,
                 },
                 NodeStatus {
-                    node: "delta".into(),
+                    node: "box2".into(),
                     reachable: false,
                     containers: None,
                     error: Some("ssh: timeout".into()),
@@ -317,12 +317,12 @@ mod tests {
             matches: vec![ServiceMatch {
                 project: "jellyfin".into(),
                 service: "jellyfin".into(),
-                node: "charlie".into(),
+                node: "box4".into(),
                 container: "jellyfin".into(),
                 state: "running".into(),
                 status: "Up 3 days (healthy)".into(),
                 image: "jellyfin/jellyfin:10.9.6".into(),
-                compose_path: "/fast/docker/data/jellyfin/compose.yaml".into(),
+                compose_path: "/pool1/docker/data/jellyfin/compose.yaml".into(),
                 ports: vec!["8096/tcp".into()],
                 root: None,
             }],

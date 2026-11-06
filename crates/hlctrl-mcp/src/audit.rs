@@ -1252,7 +1252,7 @@ mod tests {
             id: GrantId::parse("grt_00000000000000aa").unwrap(),
             label: GrantLabel::parse("sandbox one").unwrap(),
             spec: serde_json::from_value(json!({"allow": [{"ops": ["logs.read"],
-                "target": {"type": "node", "node": "charlie"}}]}))
+                "target": {"type": "node", "node": "box4"}}]}))
             .unwrap(),
             spec_hash: String::new(),
             created_at: now,
@@ -1378,7 +1378,7 @@ mod tests {
         let ok = AuditRecord::system(
             CONFIG_APPLY_TOOL,
             "policy_sync",
-            json!({"type": "node", "node": "charlie", "delivery": "d-1"}),
+            json!({"type": "node", "node": "box4", "delivery": "d-1"}),
             true,
             None,
         );
@@ -1458,7 +1458,7 @@ mod tests {
         assert_eq!(r.principal, "oauth:op");
         assert_eq!(r.grant_id, None);
 
-        let t = json!({"type": "project", "node": "charlie", "project": "jellyfin"});
+        let t = json!({"type": "project", "node": "box4", "project": "jellyfin"});
         let allowed = Noted {
             op: "compose.restart".into(),
             target: t.clone(),

@@ -343,20 +343,20 @@ mod tests {
     /// operator-facing message changed — but the cause is still typed.
     #[test]
     fn zfs_op_display_matches_the_flattened_form_it_replaced() {
-        let cause = SshError::connection("charlie", "connection refused");
+        let cause = SshError::connection("box4", "connection refused");
         let flattened = FsError::Zfs(format!("Failed to create dataset tank/app: {cause}"));
         let structured = FsError::zfs_op("Failed to create dataset tank/app", cause);
         assert_eq!(structured.to_string(), flattened.to_string());
         assert_eq!(
             structured.to_string(),
-            "ZFS: Failed to create dataset tank/app: connection failed (node charlie): connection refused"
+            "ZFS: Failed to create dataset tank/app: connection failed (node box4): connection refused"
         );
     }
 
     #[test]
     fn btrfs_op_display_matches_the_flattened_form_it_replaced() {
         let cause = SshError::RemoteExit {
-            node: "charlie".into(),
+            node: "box4".into(),
             code: 1,
             stderr: "no space left".into(),
         };
@@ -372,7 +372,7 @@ mod tests {
         let e = FsError::zfs_op(
             "Failed to create dataset tank/app",
             SshError::Timeout {
-                node: "charlie".into(),
+                node: "box4".into(),
             },
         );
         let source = std::error::Error::source(&e).expect("the cause must survive as a source");
@@ -389,7 +389,7 @@ mod tests {
         let e = FsError::btrfs_op(
             "chown failed for /data/app",
             SshError::Signaled {
-                node: "charlie".into(),
+                node: "box4".into(),
             },
         );
         assert!(
@@ -410,7 +410,7 @@ mod tests {
                 FsFailure::new(
                     "destroy snapshot pool/a@deploy-x",
                     SshError::RemoteExit {
-                        node: "charlie".into(),
+                        node: "box4".into(),
                         code: 1,
                         stderr: "dataset is busy".into(),
                     },
@@ -438,7 +438,7 @@ mod tests {
             failures: vec![FsFailure::new(
                 "destroy snapshot pool/a@deploy-x",
                 SshError::Connection {
-                    node: "charlie".into(),
+                    node: "box4".into(),
                     message: "failed to connect to the remote host".into(),
                     source: Some(Box::<dyn std::error::Error + Send + Sync>::from(
                         "Connection refused",
@@ -449,7 +449,7 @@ mod tests {
         assert_eq!(
             e.to_string(),
             "ZFS: snapshot cleanup: 1 destroy(s) failed (deleted 0 successfully):\n  \
-             destroy snapshot pool/a@deploy-x: connection failed (node charlie): \
+             destroy snapshot pool/a@deploy-x: connection failed (node box4): \
              failed to connect to the remote host: Connection refused"
         );
     }
@@ -463,7 +463,7 @@ mod tests {
             failures: vec![
                 FsFailure::new(
                     "/data/app/.snapshots/deploy-x",
-                    SshError::connection("charlie", "refused"),
+                    SshError::connection("box4", "refused"),
                 ),
                 FsFailure::new(
                     "/data/app/.snapshots/deploy-y",
@@ -502,7 +502,7 @@ mod tests {
         let from_ssh = FsFailure::new(
             "destroy snapshot pool/a@x",
             SshError::RemoteExit {
-                node: "charlie".into(),
+                node: "box4".into(),
                 code: 1,
                 stderr: "dataset is busy".into(),
             },
@@ -521,7 +521,7 @@ mod tests {
             FsError::zfs_op(
                 "x",
                 SshError::Timeout {
-                    node: "charlie".into()
+                    node: "box4".into()
                 }
             )
             .failures()

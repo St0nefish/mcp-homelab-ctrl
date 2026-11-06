@@ -1078,12 +1078,12 @@ mod tests {
     #[tokio::test]
     async fn mixed_zfs_and_btrfs_inventory_renders_both() {
         let inv = inv_with(vec![
-            ("charlie", zfs_node("charlie-host")),
+            ("box4", zfs_node("box4-host")),
             ("desk", btrfs_node("desk-host", Some("/mnt/data"))),
         ]);
         let cfg = test_cfg();
 
-        // charlie (zfs): 1 pool, then zfs.list for that pool.
+        // box4 (zfs): 1 pool, then zfs.list for that pool.
         let h = helper(&[], &["tank"], &[("tank/docker", "/tank/docker")]);
 
         // desk (btrfs): btrfs.filesystems, then btrfs.usage and
@@ -1096,12 +1096,12 @@ mod tests {
             .expect("mixed fleet must succeed");
         assert_eq!(report.volumes.len(), 2);
 
-        let charlie = report
+        let box4 = report
             .volumes
             .iter()
-            .find(|v| v.node == "charlie")
-            .expect("charlie present");
-        match &charlie.result {
+            .find(|v| v.node == "box4")
+            .expect("box4 present");
+        match &box4.result {
             NodeVolumesResult::Zfs {
                 pools,
                 hidden_pools,

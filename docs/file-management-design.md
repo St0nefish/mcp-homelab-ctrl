@@ -202,7 +202,7 @@ when either test hits, subject to the exemptions below.
   path, and at least 3.5 bits of Shannon entropy per character). The entropy
   test alone is waived for structural shapes: a DNS hostname or wildcard
   (`^(\*\.)?([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$`,
-  so `fa-mcp.charlie.example.test` and `*.example.test`) and an anchored regex
+  so `fa-mcp.box4.example.test` and `*.example.test`) and an anchored regex
   (starts with `^`, ends with `$`). Every other shape test and every key test
   still applies: a hostname under `password:` is masked.
 - **Key-hit exemption.** A key-test or `mask_paths` hit does *not* mask a plain

@@ -510,7 +510,7 @@ volumes:
 
     #[test]
     fn test_node_of_with_slash() {
-        assert_eq!(node_of("charlie/myapp"), "charlie");
+        assert_eq!(node_of("box4/myapp"), "box4");
     }
 
     #[test]
@@ -524,10 +524,10 @@ volumes:
 
     #[test]
     fn test_build_graph_owner_and_consumers() {
-        // "charlie/infra" owns "shared-net"; "charlie/app-a" and "charlie/app-b" consume it.
+        // "box4/infra" owns "shared-net"; "box4/app-a" and "box4/app-b" consume it.
         let ps = projects(&[
             (
-                "charlie/infra",
+                "box4/infra",
                 r#"
 networks:
   backend:
@@ -535,7 +535,7 @@ networks:
 "#,
             ),
             (
-                "charlie/app-a",
+                "box4/app-a",
                 r#"
 networks:
   backend:
@@ -544,7 +544,7 @@ networks:
 "#,
             ),
             (
-                "charlie/app-b",
+                "box4/app-b",
                 r#"
 networks:
   backend:
@@ -556,14 +556,14 @@ networks:
 
         let graph = ProjectGraph::build(&ps).unwrap();
         assert_eq!(
-            graph.deps["charlie/app-a"],
-            BTreeSet::from(["charlie/infra".to_string()])
+            graph.deps["box4/app-a"],
+            BTreeSet::from(["box4/infra".to_string()])
         );
         assert_eq!(
-            graph.deps["charlie/app-b"],
-            BTreeSet::from(["charlie/infra".to_string()])
+            graph.deps["box4/app-b"],
+            BTreeSet::from(["box4/infra".to_string()])
         );
-        assert!(graph.deps["charlie/infra"].is_empty());
+        assert!(graph.deps["box4/infra"].is_empty());
     }
 
     #[test]
@@ -571,7 +571,7 @@ networks:
         // Both projects consume the resource externally — no owner, no edge.
         let ps = projects(&[
             (
-                "charlie/app-a",
+                "box4/app-a",
                 r#"
 networks:
   shared:
@@ -579,7 +579,7 @@ networks:
 "#,
             ),
             (
-                "charlie/app-b",
+                "box4/app-b",
                 r#"
 networks:
   shared:
@@ -589,15 +589,15 @@ networks:
         ]);
 
         let graph = ProjectGraph::build(&ps).unwrap();
-        assert!(graph.deps["charlie/app-a"].is_empty());
-        assert!(graph.deps["charlie/app-b"].is_empty());
+        assert!(graph.deps["box4/app-a"].is_empty());
+        assert!(graph.deps["box4/app-b"].is_empty());
     }
 
     #[test]
     fn test_build_graph_volume_ownership() {
         let ps = projects(&[
             (
-                "charlie/db",
+                "box4/db",
                 r#"
 volumes:
   pgdata:
@@ -605,7 +605,7 @@ volumes:
 "#,
             ),
             (
-                "charlie/backup",
+                "box4/backup",
                 r#"
 volumes:
   pgdata:
@@ -617,21 +617,21 @@ volumes:
 
         let graph = ProjectGraph::build(&ps).unwrap();
         assert_eq!(
-            graph.deps["charlie/backup"],
-            BTreeSet::from(["charlie/db".to_string()])
+            graph.deps["box4/backup"],
+            BTreeSet::from(["box4/db".to_string()])
         );
-        assert!(graph.deps["charlie/db"].is_empty());
+        assert!(graph.deps["box4/db"].is_empty());
     }
 
     #[test]
     fn test_build_graph_no_deps_no_edges() {
         let ps = projects(&[
-            ("charlie/alpha", "networks: {}\nvolumes: {}"),
-            ("charlie/beta", "networks: {}\nvolumes: {}"),
+            ("box4/alpha", "networks: {}\nvolumes: {}"),
+            ("box4/beta", "networks: {}\nvolumes: {}"),
         ]);
         let graph = ProjectGraph::build(&ps).unwrap();
-        assert!(graph.deps["charlie/alpha"].is_empty());
-        assert!(graph.deps["charlie/beta"].is_empty());
+        assert!(graph.deps["box4/alpha"].is_empty());
+        assert!(graph.deps["box4/beta"].is_empty());
     }
 
     #[test]
@@ -639,7 +639,7 @@ volumes:
         // Two owners → ambiguous → no edge added (warning printed).
         let ps = projects(&[
             (
-                "charlie/infra-a",
+                "box4/infra-a",
                 r#"
 networks:
   net:
@@ -647,7 +647,7 @@ networks:
 "#,
             ),
             (
-                "charlie/infra-b",
+                "box4/infra-b",
                 r#"
 networks:
   net:
@@ -655,7 +655,7 @@ networks:
 "#,
             ),
             (
-                "charlie/app",
+                "box4/app",
                 r#"
 networks:
   net:
@@ -667,7 +667,7 @@ networks:
 
         let graph = ProjectGraph::build(&ps).unwrap();
         // No edge from app to either infra because ownership is ambiguous.
-        assert!(graph.deps["charlie/app"].is_empty());
+        assert!(graph.deps["box4/app"].is_empty());
     }
 
     #[test]
@@ -676,7 +676,7 @@ networks:
         // both resolve to "real-network-name" → edge should be created.
         let ps = projects(&[
             (
-                "charlie/owner",
+                "box4/owner",
                 r#"
 networks:
   local-name:
@@ -684,7 +684,7 @@ networks:
 "#,
             ),
             (
-                "charlie/consumer",
+                "box4/consumer",
                 r#"
 networks:
   other-name:
@@ -696,23 +696,23 @@ networks:
 
         let graph = ProjectGraph::build(&ps).unwrap();
         assert_eq!(
-            graph.deps["charlie/consumer"],
-            BTreeSet::from(["charlie/owner".to_string()])
+            graph.deps["box4/consumer"],
+            BTreeSet::from(["box4/owner".to_string()])
         );
     }
 
     #[test]
     fn test_build_graph_parse_error_skips_project() {
         let ps = projects(&[
-            ("charlie/good", "networks: {}\n"),
-            ("charlie/bad", "{{{{not valid yaml"),
+            ("box4/good", "networks: {}\n"),
+            ("box4/bad", "{{{{not valid yaml"),
         ]);
         // Should not panic; "bad" is skipped with a warning.
         let graph = ProjectGraph::build(&ps).unwrap();
-        assert!(graph.deps.contains_key("charlie/good"));
+        assert!(graph.deps.contains_key("box4/good"));
         // "bad" key still present with empty deps (inserted by the pre-parse initialisation).
-        assert!(graph.deps.contains_key("charlie/bad"));
-        assert!(graph.deps["charlie/bad"].is_empty());
+        assert!(graph.deps.contains_key("box4/bad"));
+        assert!(graph.deps["box4/bad"].is_empty());
     }
 
     // -----------------------------------------------------------------------
@@ -721,12 +721,12 @@ networks:
 
     #[test]
     fn test_cross_node_same_network_name_no_edge() {
-        // "charlie/infra" owns "shared-net" on charlie.
+        // "box4/infra" owns "shared-net" on box4.
         // "node3/app" consumes a resource also named "shared-net" — but on a
         // different node.  These are distinct on-node resources; no edge.
         let ps = projects(&[
             (
-                "charlie/infra",
+                "box4/infra",
                 r#"
 networks:
   net:
@@ -751,14 +751,14 @@ networks:
              got: {:?}",
             graph.deps["node3/app"]
         );
-        assert!(graph.deps["charlie/infra"].is_empty());
+        assert!(graph.deps["box4/infra"].is_empty());
     }
 
     #[test]
     fn test_cross_node_same_volume_name_no_edge() {
         let ps = projects(&[
             (
-                "charlie/db",
+                "box4/db",
                 r#"
 volumes:
   data:
@@ -787,12 +787,12 @@ volumes:
 
     #[test]
     fn test_same_node_edge_but_not_cross_node_with_same_name() {
-        // "charlie/infra" owns "shared-net".
-        // "charlie/app" consumes "shared-net" on the SAME node → edge expected.
+        // "box4/infra" owns "shared-net".
+        // "box4/app" consumes "shared-net" on the SAME node → edge expected.
         // "node3/app" consumes "shared-net" on a DIFFERENT node → no edge.
         let ps = projects(&[
             (
-                "charlie/infra",
+                "box4/infra",
                 r#"
 networks:
   net:
@@ -800,7 +800,7 @@ networks:
 "#,
             ),
             (
-                "charlie/app",
+                "box4/app",
                 r#"
 networks:
   net:
@@ -820,15 +820,15 @@ networks:
         ]);
 
         let graph = ProjectGraph::build(&ps).unwrap();
-        // Same-node: charlie/app must depend on charlie/infra.
+        // Same-node: box4/app must depend on box4/infra.
         assert_eq!(
-            graph.deps["charlie/app"],
-            BTreeSet::from(["charlie/infra".to_string()])
+            graph.deps["box4/app"],
+            BTreeSet::from(["box4/infra".to_string()])
         );
-        // Cross-node: node3/app must NOT depend on charlie/infra.
+        // Cross-node: node3/app must NOT depend on box4/infra.
         assert!(
             graph.deps["node3/app"].is_empty(),
-            "node3/app must not depend on charlie/infra; got: {:?}",
+            "node3/app must not depend on box4/infra; got: {:?}",
             graph.deps["node3/app"]
         );
     }
@@ -841,19 +841,13 @@ networks:
     fn test_topo_sort_linear() {
         let graph = ProjectGraph {
             deps: BTreeMap::from([
-                (
-                    "charlie/a".to_string(),
-                    BTreeSet::from(["charlie/b".to_string()]),
-                ),
-                (
-                    "charlie/b".to_string(),
-                    BTreeSet::from(["charlie/c".to_string()]),
-                ),
-                ("charlie/c".to_string(), BTreeSet::new()),
+                ("box4/a".to_string(), BTreeSet::from(["box4/b".to_string()])),
+                ("box4/b".to_string(), BTreeSet::from(["box4/c".to_string()])),
+                ("box4/c".to_string(), BTreeSet::new()),
             ]),
         };
         let sorted = graph.topo_sort().unwrap();
-        assert_eq!(sorted, vec!["charlie/c", "charlie/b", "charlie/a"]);
+        assert_eq!(sorted, vec!["box4/c", "box4/b", "box4/a"]);
     }
 
     #[test]
@@ -862,45 +856,39 @@ networks:
         let graph = ProjectGraph {
             deps: BTreeMap::from([
                 (
-                    "charlie/a".to_string(),
-                    BTreeSet::from(["charlie/b".to_string(), "charlie/c".to_string()]),
+                    "box4/a".to_string(),
+                    BTreeSet::from(["box4/b".to_string(), "box4/c".to_string()]),
                 ),
-                (
-                    "charlie/b".to_string(),
-                    BTreeSet::from(["charlie/d".to_string()]),
-                ),
-                (
-                    "charlie/c".to_string(),
-                    BTreeSet::from(["charlie/d".to_string()]),
-                ),
-                ("charlie/d".to_string(), BTreeSet::new()),
+                ("box4/b".to_string(), BTreeSet::from(["box4/d".to_string()])),
+                ("box4/c".to_string(), BTreeSet::from(["box4/d".to_string()])),
+                ("box4/d".to_string(), BTreeSet::new()),
             ]),
         };
         let sorted = graph.topo_sort().unwrap();
         // d must come first, then b and c (alphabetical), then a.
-        assert_eq!(sorted, vec!["charlie/d", "charlie/b", "charlie/c", "charlie/a"]);
+        assert_eq!(sorted, vec!["box4/d", "box4/b", "box4/c", "box4/a"]);
     }
 
     #[test]
     fn test_topo_sort_no_deps() {
         let graph = ProjectGraph {
             deps: BTreeMap::from([
-                ("charlie/a".to_string(), BTreeSet::new()),
-                ("charlie/b".to_string(), BTreeSet::new()),
-                ("charlie/c".to_string(), BTreeSet::new()),
+                ("box4/a".to_string(), BTreeSet::new()),
+                ("box4/b".to_string(), BTreeSet::new()),
+                ("box4/c".to_string(), BTreeSet::new()),
             ]),
         };
         let sorted = graph.topo_sort().unwrap();
-        assert_eq!(sorted, vec!["charlie/a", "charlie/b", "charlie/c"]);
+        assert_eq!(sorted, vec!["box4/a", "box4/b", "box4/c"]);
     }
 
     #[test]
     fn test_topo_sort_single_node() {
         let graph = ProjectGraph {
-            deps: BTreeMap::from([("charlie/only".to_string(), BTreeSet::new())]),
+            deps: BTreeMap::from([("box4/only".to_string(), BTreeSet::new())]),
         };
         let sorted = graph.topo_sort().unwrap();
-        assert_eq!(sorted, vec!["charlie/only"]);
+        assert_eq!(sorted, vec!["box4/only"]);
     }
 
     #[test]
@@ -916,14 +904,8 @@ networks:
     fn test_topo_sort_cycle_detected() {
         let graph = ProjectGraph {
             deps: BTreeMap::from([
-                (
-                    "charlie/a".to_string(),
-                    BTreeSet::from(["charlie/b".to_string()]),
-                ),
-                (
-                    "charlie/b".to_string(),
-                    BTreeSet::from(["charlie/a".to_string()]),
-                ),
+                ("box4/a".to_string(), BTreeSet::from(["box4/b".to_string()])),
+                ("box4/b".to_string(), BTreeSet::from(["box4/a".to_string()])),
             ]),
         };
         let result = graph.topo_sort();
@@ -939,14 +921,8 @@ networks:
     fn test_topo_sort_cycle_error_is_compose_variant() {
         let graph = ProjectGraph {
             deps: BTreeMap::from([
-                (
-                    "charlie/x".to_string(),
-                    BTreeSet::from(["charlie/y".to_string()]),
-                ),
-                (
-                    "charlie/y".to_string(),
-                    BTreeSet::from(["charlie/x".to_string()]),
-                ),
+                ("box4/x".to_string(), BTreeSet::from(["box4/y".to_string()])),
+                ("box4/y".to_string(), BTreeSet::from(["box4/x".to_string()])),
             ]),
         };
         match graph.topo_sort().unwrap_err() {
@@ -960,21 +936,21 @@ networks:
         let graph = ProjectGraph {
             deps: BTreeMap::from([
                 (
-                    "charlie/web".to_string(),
-                    BTreeSet::from(["charlie/api".to_string()]),
+                    "box4/web".to_string(),
+                    BTreeSet::from(["box4/api".to_string()]),
                 ),
                 (
-                    "charlie/api".to_string(),
-                    BTreeSet::from(["charlie/db".to_string()]),
+                    "box4/api".to_string(),
+                    BTreeSet::from(["box4/db".to_string()]),
                 ),
-                ("charlie/db".to_string(), BTreeSet::new()),
+                ("box4/db".to_string(), BTreeSet::new()),
             ]),
         };
         let sorted = graph.topo_sort().unwrap();
         // db before api before web.
-        let db_pos = sorted.iter().position(|s| s == "charlie/db").unwrap();
-        let api_pos = sorted.iter().position(|s| s == "charlie/api").unwrap();
-        let web_pos = sorted.iter().position(|s| s == "charlie/web").unwrap();
+        let db_pos = sorted.iter().position(|s| s == "box4/db").unwrap();
+        let api_pos = sorted.iter().position(|s| s == "box4/api").unwrap();
+        let web_pos = sorted.iter().position(|s| s == "box4/web").unwrap();
         assert!(db_pos < api_pos);
         assert!(api_pos < web_pos);
     }
@@ -988,17 +964,17 @@ networks:
         let graph = ProjectGraph {
             deps: BTreeMap::from([
                 (
-                    "charlie/app".to_string(),
-                    BTreeSet::from(["charlie/infra".to_string()]),
+                    "box4/app".to_string(),
+                    BTreeSet::from(["box4/infra".to_string()]),
                 ),
-                ("charlie/infra".to_string(), BTreeSet::new()),
+                ("box4/infra".to_string(), BTreeSet::new()),
             ]),
         };
         let rev = graph.reversed();
-        assert!(rev.deps["charlie/app"].is_empty());
+        assert!(rev.deps["box4/app"].is_empty());
         assert_eq!(
-            rev.deps["charlie/infra"],
-            BTreeSet::from(["charlie/app".to_string()])
+            rev.deps["box4/infra"],
+            BTreeSet::from(["box4/app".to_string()])
         );
     }
 
@@ -1006,23 +982,17 @@ networks:
     fn test_graph_reversed_complex() {
         let graph = ProjectGraph {
             deps: BTreeMap::from([
-                (
-                    "charlie/a".to_string(),
-                    BTreeSet::from(["charlie/c".to_string()]),
-                ),
-                (
-                    "charlie/b".to_string(),
-                    BTreeSet::from(["charlie/c".to_string()]),
-                ),
-                ("charlie/c".to_string(), BTreeSet::new()),
+                ("box4/a".to_string(), BTreeSet::from(["box4/c".to_string()])),
+                ("box4/b".to_string(), BTreeSet::from(["box4/c".to_string()])),
+                ("box4/c".to_string(), BTreeSet::new()),
             ]),
         };
         let rev = graph.reversed();
-        assert!(rev.deps["charlie/a"].is_empty());
-        assert!(rev.deps["charlie/b"].is_empty());
+        assert!(rev.deps["box4/a"].is_empty());
+        assert!(rev.deps["box4/b"].is_empty());
         assert_eq!(
-            rev.deps["charlie/c"],
-            BTreeSet::from(["charlie/a".to_string(), "charlie/b".to_string()])
+            rev.deps["box4/c"],
+            BTreeSet::from(["box4/a".to_string(), "box4/b".to_string()])
         );
     }
 
@@ -1031,27 +1001,24 @@ networks:
         let graph = ProjectGraph {
             deps: BTreeMap::from([
                 (
-                    "charlie/app".to_string(),
-                    BTreeSet::from(["charlie/db".to_string()]),
+                    "box4/app".to_string(),
+                    BTreeSet::from(["box4/db".to_string()]),
                 ),
-                ("charlie/db".to_string(), BTreeSet::new()),
+                ("box4/db".to_string(), BTreeSet::new()),
             ]),
         };
         let rev = graph.reversed();
         // Both nodes must be present in the reversed graph.
-        assert!(rev.deps.contains_key("charlie/app"));
-        assert!(rev.deps.contains_key("charlie/db"));
+        assert!(rev.deps.contains_key("box4/app"));
+        assert!(rev.deps.contains_key("box4/db"));
     }
 
     #[test]
     fn test_graph_reversed_double_reverse_is_identity() {
         let graph = ProjectGraph {
             deps: BTreeMap::from([
-                (
-                    "charlie/a".to_string(),
-                    BTreeSet::from(["charlie/b".to_string()]),
-                ),
-                ("charlie/b".to_string(), BTreeSet::new()),
+                ("box4/a".to_string(), BTreeSet::from(["box4/b".to_string()])),
+                ("box4/b".to_string(), BTreeSet::new()),
             ]),
         };
         assert_eq!(graph.reversed().reversed(), graph);
@@ -1065,7 +1032,7 @@ networks:
     fn test_build_and_topo_sort_owner_before_consumer() {
         let ps = projects(&[
             (
-                "charlie/infra",
+                "box4/infra",
                 r#"
 networks:
   net:
@@ -1073,7 +1040,7 @@ networks:
 "#,
             ),
             (
-                "charlie/app",
+                "box4/app",
                 r#"
 networks:
   net:
@@ -1085,8 +1052,8 @@ networks:
 
         let graph = ProjectGraph::build(&ps).unwrap();
         let sorted = graph.topo_sort().unwrap();
-        let infra_pos = sorted.iter().position(|s| s == "charlie/infra").unwrap();
-        let app_pos = sorted.iter().position(|s| s == "charlie/app").unwrap();
+        let infra_pos = sorted.iter().position(|s| s == "box4/infra").unwrap();
+        let app_pos = sorted.iter().position(|s| s == "box4/app").unwrap();
         assert!(
             infra_pos < app_pos,
             "infra must come before app in topo order; got: {sorted:?}"
@@ -1097,7 +1064,7 @@ networks:
     fn test_build_and_topo_sort_reversed_consumer_before_owner() {
         let ps = projects(&[
             (
-                "charlie/infra",
+                "box4/infra",
                 r#"
 networks:
   net:
@@ -1105,7 +1072,7 @@ networks:
 "#,
             ),
             (
-                "charlie/app",
+                "box4/app",
                 r#"
 networks:
   net:
@@ -1118,8 +1085,8 @@ networks:
         let graph = ProjectGraph::build(&ps).unwrap();
         let rev = graph.reversed();
         let sorted = rev.topo_sort().unwrap();
-        let infra_pos = sorted.iter().position(|s| s == "charlie/infra").unwrap();
-        let app_pos = sorted.iter().position(|s| s == "charlie/app").unwrap();
+        let infra_pos = sorted.iter().position(|s| s == "box4/infra").unwrap();
+        let app_pos = sorted.iter().position(|s| s == "box4/app").unwrap();
         assert!(
             app_pos < infra_pos,
             "reversed: app must come before infra; got: {sorted:?}"
@@ -1132,7 +1099,7 @@ networks:
         // so no ordering edges.
         let ps = projects(&[
             (
-                "charlie/alpha",
+                "box4/alpha",
                 r#"
 networks:
   mesh:
@@ -1140,7 +1107,7 @@ networks:
 "#,
             ),
             (
-                "charlie/beta",
+                "box4/beta",
                 r#"
 networks:
   mesh:
@@ -1148,7 +1115,7 @@ networks:
 "#,
             ),
             (
-                "charlie/gamma",
+                "box4/gamma",
                 r#"
 networks:
   mesh:
@@ -1158,7 +1125,7 @@ networks:
         ]);
 
         let graph = ProjectGraph::build(&ps).unwrap();
-        for key in ["charlie/alpha", "charlie/beta", "charlie/gamma"] {
+        for key in ["box4/alpha", "box4/beta", "box4/gamma"] {
             assert!(graph.deps[key].is_empty(), "{key} should have no deps");
         }
     }
@@ -1167,7 +1134,7 @@ networks:
     fn test_build_mixed_networks_and_volumes() {
         let ps = projects(&[
             (
-                "charlie/infra",
+                "box4/infra",
                 r#"
 networks:
   net:
@@ -1178,7 +1145,7 @@ volumes:
 "#,
             ),
             (
-                "charlie/app",
+                "box4/app",
                 r#"
 networks:
   net:
@@ -1195,8 +1162,8 @@ volumes:
         let graph = ProjectGraph::build(&ps).unwrap();
         // app depends on infra (via both network AND volume — but still one edge).
         assert_eq!(
-            graph.deps["charlie/app"],
-            BTreeSet::from(["charlie/infra".to_string()])
+            graph.deps["box4/app"],
+            BTreeSet::from(["box4/infra".to_string()])
         );
     }
 
@@ -1209,13 +1176,13 @@ volumes:
     // between their respective owners/consumers.
     #[test]
     fn test_network_and_volume_same_name_no_false_edge() {
-        // charlie/net-owner  owns   network "x"
-        // charlie/vol-owner  owns   volume  "x"
-        // charlie/net-consumer consumes network "x"  → should depend on net-owner only
-        // charlie/vol-consumer consumes volume  "x"  → should depend on vol-owner only
+        // box4/net-owner  owns   network "x"
+        // box4/vol-owner  owns   volume  "x"
+        // box4/net-consumer consumes network "x"  → should depend on net-owner only
+        // box4/vol-consumer consumes volume  "x"  → should depend on vol-owner only
         let ps = projects(&[
             (
-                "charlie/net-owner",
+                "box4/net-owner",
                 r#"
 networks:
   x:
@@ -1223,7 +1190,7 @@ networks:
 "#,
             ),
             (
-                "charlie/vol-owner",
+                "box4/vol-owner",
                 r#"
 volumes:
   x:
@@ -1231,7 +1198,7 @@ volumes:
 "#,
             ),
             (
-                "charlie/net-consumer",
+                "box4/net-consumer",
                 r#"
 networks:
   x:
@@ -1240,7 +1207,7 @@ networks:
 "#,
             ),
             (
-                "charlie/vol-consumer",
+                "box4/vol-consumer",
                 r#"
 volumes:
   x:
@@ -1254,22 +1221,22 @@ volumes:
 
         // net-consumer depends only on net-owner, not vol-owner.
         assert_eq!(
-            graph.deps["charlie/net-consumer"],
-            BTreeSet::from(["charlie/net-owner".to_string()]),
+            graph.deps["box4/net-consumer"],
+            BTreeSet::from(["box4/net-owner".to_string()]),
             "net-consumer must only depend on net-owner, not vol-owner"
         );
         // vol-consumer depends only on vol-owner, not net-owner.
         assert_eq!(
-            graph.deps["charlie/vol-consumer"],
-            BTreeSet::from(["charlie/vol-owner".to_string()]),
+            graph.deps["box4/vol-consumer"],
+            BTreeSet::from(["box4/vol-owner".to_string()]),
             "vol-consumer must only depend on vol-owner, not net-owner"
         );
         // Owners have no deps.
-        assert!(graph.deps["charlie/net-owner"].is_empty());
-        assert!(graph.deps["charlie/vol-owner"].is_empty());
+        assert!(graph.deps["box4/net-owner"].is_empty());
+        assert!(graph.deps["box4/vol-owner"].is_empty());
         // No edge between net-owner and vol-owner.
-        assert!(!graph.deps["charlie/vol-owner"].contains("charlie/net-owner"));
-        assert!(!graph.deps["charlie/net-owner"].contains("charlie/vol-owner"));
+        assert!(!graph.deps["box4/vol-owner"].contains("box4/net-owner"));
+        assert!(!graph.deps["box4/net-owner"].contains("box4/vol-owner"));
     }
 
     // Specifically: project A owns network "x", project B owns volume "x" → NO
@@ -1278,7 +1245,7 @@ volumes:
     fn test_network_owner_and_volume_owner_same_name_no_edge() {
         let ps = projects(&[
             (
-                "charlie/a",
+                "box4/a",
                 r#"
 networks:
   shared:
@@ -1286,7 +1253,7 @@ networks:
 "#,
             ),
             (
-                "charlie/b",
+                "box4/b",
                 r#"
 volumes:
   shared:
@@ -1298,14 +1265,14 @@ volumes:
         let graph = ProjectGraph::build(&ps).unwrap();
         // Neither project should depend on the other.
         assert!(
-            graph.deps["charlie/a"].is_empty(),
+            graph.deps["box4/a"].is_empty(),
             "network owner must not depend on volume owner; got: {:?}",
-            graph.deps["charlie/a"]
+            graph.deps["box4/a"]
         );
         assert!(
-            graph.deps["charlie/b"].is_empty(),
+            graph.deps["box4/b"].is_empty(),
             "volume owner must not depend on network owner; got: {:?}",
-            graph.deps["charlie/b"]
+            graph.deps["box4/b"]
         );
     }
 
@@ -1314,20 +1281,20 @@ volumes:
     // as an owner under its key-derived effective name.
     #[test]
     fn test_owner_without_explicit_name_still_registers() {
-        // charlie/infra declares network "backend" WITHOUT a `name:` field.
+        // box4/infra declares network "backend" WITHOUT a `name:` field.
         // Its effective name is the key "backend".
-        // charlie/app consumes it via `external: true` and no `name:` either
+        // box4/app consumes it via `external: true` and no `name:` either
         // (so effective name is also "backend").
         let ps = projects(&[
             (
-                "charlie/infra",
+                "box4/infra",
                 r#"
 networks:
   backend: {}
 "#,
             ),
             (
-                "charlie/app",
+                "box4/app",
                 r#"
 networks:
   backend:
@@ -1340,27 +1307,27 @@ networks:
         // infra owns the network (no name: field, but key "backend" is the
         // effective name for both sides), so app should depend on infra.
         assert_eq!(
-            graph.deps["charlie/app"],
-            BTreeSet::from(["charlie/infra".to_string()]),
+            graph.deps["box4/app"],
+            BTreeSet::from(["box4/infra".to_string()]),
             "consumer must depend on owner even when owner has no explicit name: field; \
              got: {:?}",
-            graph.deps["charlie/app"]
+            graph.deps["box4/app"]
         );
-        assert!(graph.deps["charlie/infra"].is_empty());
+        assert!(graph.deps["box4/infra"].is_empty());
     }
 
     #[test]
     fn test_volume_owner_without_explicit_name_still_registers() {
         let ps = projects(&[
             (
-                "charlie/db",
+                "box4/db",
                 r#"
 volumes:
   pgdata: {}
 "#,
             ),
             (
-                "charlie/backup",
+                "box4/backup",
                 r#"
 volumes:
   pgdata:
@@ -1371,13 +1338,13 @@ volumes:
 
         let graph = ProjectGraph::build(&ps).unwrap();
         assert_eq!(
-            graph.deps["charlie/backup"],
-            BTreeSet::from(["charlie/db".to_string()]),
+            graph.deps["box4/backup"],
+            BTreeSet::from(["box4/db".to_string()]),
             "volume consumer must depend on owner without explicit name:; \
              got: {:?}",
-            graph.deps["charlie/backup"]
+            graph.deps["box4/backup"]
         );
-        assert!(graph.deps["charlie/db"].is_empty());
+        assert!(graph.deps["box4/db"].is_empty());
     }
 
     // Fix 3: MULTI-OWNER WARNING SUPPRESSES VALID EDGES
@@ -1386,15 +1353,15 @@ volumes:
     // the ambiguity on node A must not suppress the valid edge on node B.
     #[test]
     fn test_multi_owner_different_nodes_preserves_valid_edges() {
-        // charlie/infra-a  owns network "shared-net" on node charlie.
+        // box4/infra-a  owns network "shared-net" on node box4.
         // node3/infra-b owns network "shared-net" on node node3.
         // From a global view there are two "owners", but within each node
         // there is exactly one owner, so:
-        //   charlie/app    (consumer, node charlie)  → must depend on charlie/infra-a
+        //   box4/app    (consumer, node box4)  → must depend on box4/infra-a
         //   node3/app   (consumer, node node3) → must depend on node3/infra-b
         let ps = projects(&[
             (
-                "charlie/infra-a",
+                "box4/infra-a",
                 r#"
 networks:
   net:
@@ -1410,7 +1377,7 @@ networks:
 "#,
             ),
             (
-                "charlie/app",
+                "box4/app",
                 r#"
 networks:
   net:
@@ -1432,10 +1399,10 @@ networks:
         let graph = ProjectGraph::build(&ps).unwrap();
         // Each consumer depends on its own node's owner.
         assert_eq!(
-            graph.deps["charlie/app"],
-            BTreeSet::from(["charlie/infra-a".to_string()]),
-            "charlie/app must depend on charlie/infra-a; got: {:?}",
-            graph.deps["charlie/app"]
+            graph.deps["box4/app"],
+            BTreeSet::from(["box4/infra-a".to_string()]),
+            "box4/app must depend on box4/infra-a; got: {:?}",
+            graph.deps["box4/app"]
         );
         assert_eq!(
             graph.deps["node3/app"],
@@ -1449,11 +1416,11 @@ networks:
     // must still get no edge (ambiguous), but this must not affect other nodes.
     #[test]
     fn test_multi_owner_same_node_no_edge_other_node_unaffected() {
-        // charlie has two owners → consumer on charlie gets no edge (ambiguous).
+        // box4 has two owners → consumer on box4 gets no edge (ambiguous).
         // node3 has one owner → consumer on node3 gets a valid edge.
         let ps = projects(&[
             (
-                "charlie/infra-a",
+                "box4/infra-a",
                 r#"
 networks:
   net:
@@ -1461,7 +1428,7 @@ networks:
 "#,
             ),
             (
-                "charlie/infra-b",
+                "box4/infra-b",
                 r#"
 networks:
   net:
@@ -1477,7 +1444,7 @@ networks:
 "#,
             ),
             (
-                "charlie/app",
+                "box4/app",
                 r#"
 networks:
   net:
@@ -1497,12 +1464,12 @@ networks:
         ]);
 
         let graph = ProjectGraph::build(&ps).unwrap();
-        // charlie/app: two owners on same node → ambiguous → no edge.
+        // box4/app: two owners on same node → ambiguous → no edge.
         assert!(
-            graph.deps["charlie/app"].is_empty(),
-            "charlie/app must have no edge when two owners exist on the same node; \
+            graph.deps["box4/app"].is_empty(),
+            "box4/app must have no edge when two owners exist on the same node; \
              got: {:?}",
-            graph.deps["charlie/app"]
+            graph.deps["box4/app"]
         );
         // node3/app: exactly one owner on node3 → valid edge.
         assert_eq!(

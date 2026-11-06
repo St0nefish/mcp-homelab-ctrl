@@ -1146,7 +1146,7 @@ operator stays in the loop through §6.2. See
   `secret.set` and the grant, sandbox and audit categories are not. Every
   grantable op can be scoped to the narrowest thing it acts on: the dataset
   and snapshot ops by a `dataset` rule (a dataset and its descendants, e.g.
-  `scratch/test/devbox-a`), the file ops by a `path` rule, the compose ops by a
+  `pool3/test/devbox-a`), the file ops by a `path` rule, the compose ops by a
   `project` rule (or a `root` rule, for every project of one policy root), the compose lifecycle ops, `logs.read` and
   `container.inspect` down to single
   containers by `container` rules; a `node` rule is the explicit way to

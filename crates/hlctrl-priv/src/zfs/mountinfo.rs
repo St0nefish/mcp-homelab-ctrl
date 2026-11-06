@@ -341,10 +341,10 @@ mod tests {
 22 1 0:21 / / rw,relatime shared:1 - zfs rpool/ROOT/ubuntu rw,xattr,noacl,casesensitive
 23 22 0:22 / /proc rw,nosuid,nodev,noexec,relatime shared:12 - proc proc rw
 24 22 0:5 / /dev rw,nosuid,relatime shared:2 - devtmpfs udev rw,size=8138028k,nr_inodes=2034507,mode=755,inode64
-120 22 0:52 / /fast rw,noatime shared:60 - zfs fast rw,xattr,posixacl,casesensitive
-121 120 0:53 / /fast/docker rw,noatime shared:61 - zfs fast/docker rw,xattr,posixacl,casesensitive
-122 121 0:54 / /fast/docker/my\\040app rw,noatime shared:62 - zfs fast/docker/my\\040app rw,xattr,posixacl,casesensitive
-130 122 0:60 / /fast/docker/my\\040app/.zfs/snapshot/pre-x-20260101T000000 ro,relatime shared:70 - zfs fast/docker/my\\040app@pre-x-20260101T000000 ro,xattr
+120 22 0:52 / /pool1 rw,noatime shared:60 - zfs pool1 rw,xattr,posixacl,casesensitive
+121 120 0:53 / /pool1/docker rw,noatime shared:61 - zfs pool1/docker rw,xattr,posixacl,casesensitive
+122 121 0:54 / /pool1/docker/my\\040app rw,noatime shared:62 - zfs pool1/docker/my\\040app rw,xattr,posixacl,casesensitive
+130 122 0:60 / /pool1/docker/my\\040app/.zfs/snapshot/pre-x-20260101T000000 ro,relatime shared:70 - zfs pool1/docker/my\\040app@pre-x-20260101T000000 ro,xattr
 140 22 0:70 / /mnt/btr rw,relatime shared:80 - btrfs /dev/sdb1 rw,space_cache=v2,subvolid=5,subvol=/
 ";
 
@@ -362,13 +362,13 @@ mod tests {
                 minor: 54
             }
         );
-        assert_eq!(app.mount_point.text, "/fast/docker/my app");
-        assert_eq!(app.source.text, "fast/docker/my app");
-        assert!(app.is_zfs_of("fast/docker/my app"));
-        assert!(t[6].is_zfs_within("fast/docker/my app"));
-        assert!(!t[6].is_zfs_of("fast/docker/my app"));
-        assert!(t[4].is_zfs_within("fast/docker"));
-        assert!(!t[4].is_zfs_within("fast/dock"));
+        assert_eq!(app.mount_point.text, "/pool1/docker/my app");
+        assert_eq!(app.source.text, "pool1/docker/my app");
+        assert!(app.is_zfs_of("pool1/docker/my app"));
+        assert!(t[6].is_zfs_within("pool1/docker/my app"));
+        assert!(!t[6].is_zfs_of("pool1/docker/my app"));
+        assert!(t[4].is_zfs_within("pool1/docker"));
+        assert!(!t[4].is_zfs_within("pool1/dock"));
         assert_eq!(app.optional, ["shared:62"]);
         assert_eq!(t[7].fs_type, "btrfs");
         assert_eq!(t[7].dev.to_string(), "0:70");

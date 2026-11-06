@@ -19,7 +19,7 @@ use crate::policy::schema::UpdateSection;
 const OLD: &str = "1.0.0";
 const NEW: &str = "2.0.0";
 const POLICY: &str = "/etc/hlctrl/policy.yaml";
-const REGISTRY: &str = "https://git.example.test/api/packages/stonefish/generic";
+const REGISTRY: &str = "https://git.example.test/api/packages/example-org/generic";
 const INSTALLED_BYTES: &[u8] = b"#!/bin/sh\necho 'hlctrl-priv 1.0.0'\n";
 
 fn own_uid() -> u32 {
