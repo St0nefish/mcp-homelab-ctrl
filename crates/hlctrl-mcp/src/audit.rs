@@ -388,7 +388,7 @@ impl From<rusqlite::Error> for AuditError {
 
 /// Days an audit row is kept.
 pub const RETENTION_DAYS_VAR: &str = "HOMELAB_MCP_AUDIT_RETENTION_DAYS";
-/// Most audit rows kept; the oldest beyond it are removed.
+/// Most audit rows kept per principal; its oldest beyond it are removed.
 pub const MAX_ROWS_VAR: &str = "HOMELAB_MCP_AUDIT_MAX_ROWS";
 /// Most forge-log lines one grant may send per minute.
 pub const FORGE_LINES_PER_MINUTE_VAR: &str = "HOMELAB_MCP_FORGE_LOG_MAX_LINES_PER_MINUTE";
@@ -548,7 +548,8 @@ impl std::fmt::Debug for Shared {
 /// limits and the rate windows.
 ///
 /// The log is bounded three ways: rows older than
-/// [`AuditLimits::retention_days`] and rows beyond the newest
+/// [`AuditLimits::retention_days`] and, per principal (a grant, or an
+/// operator credential), its rows beyond its newest
 /// [`AuditLimits::max_rows`] are pruned ([`Self::prune`]) by a background
 /// task every [`PRUNE_INTERVAL`] ([`Self::spawn_maintenance`]) and by any
 /// write whose row ids cross a multiple of [`PRUNE_EVERY_ROWS`]; at most
@@ -646,17 +647,33 @@ fn insert(tx: &rusqlite::Connection, r: &AuditRecord) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// Delete the rows written before `cutoff` (Unix seconds), then every row
-/// older than the newest `keep`. Returns how many went.
+/// Whose a row is, for the row cap: a grant's rows are its grant id's, any
+/// other row its principal kind's and name's. The `audit_owner` index
+/// (`store.rs`, migration 3) is on exactly this expression.
+const OWNER: &str = "coalesce(grant_id, principal_kind || ':' || principal)";
+
+/// Delete the rows written before `cutoff` (Unix seconds), then, for each
+/// principal ([`OWNER`]), every row of it older than its newest `keep`: one
+/// principal's rows never push out another's. Returns how many went.
 fn prune_rows(c: &rusqlite::Connection, cutoff: i64, keep: i64) -> rusqlite::Result<u64> {
     let by_age = c.execute("DELETE FROM audit WHERE at < ?1", [cutoff])?;
-    // The id of the newest row past `keep`; NULL (nothing deleted) when there
-    // are no more than `keep` rows.
-    let by_count = c.execute(
-        "DELETE FROM audit WHERE id <= \
-         (SELECT id FROM audit ORDER BY id DESC LIMIT 1 OFFSET ?1)",
-        [keep],
-    )?;
+    let over: Vec<String> = c
+        .prepare(&format!(
+            "SELECT {OWNER} FROM audit GROUP BY {OWNER} HAVING count(*) > ?1"
+        ))?
+        .query_map([keep], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut by_count = 0;
+    for owner in over {
+        // The id of the principal's newest row past `keep`.
+        by_count += c.execute(
+            &format!(
+                "DELETE FROM audit WHERE {OWNER} = ?1 AND id <= \
+                 (SELECT id FROM audit WHERE {OWNER} = ?1 ORDER BY id DESC LIMIT 1 OFFSET ?2)"
+            ),
+            rusqlite::params![owner, keep],
+        )?;
+    }
     Ok((by_age + by_count) as u64)
 }
 
@@ -783,9 +800,9 @@ impl AuditLog {
         out
     }
 
-    /// Remove rows older than [`AuditLimits::retention_days`], then the
-    /// oldest rows beyond [`AuditLimits::max_rows`]. Returns how many were
-    /// removed.
+    /// Remove rows older than [`AuditLimits::retention_days`], then each
+    /// principal's oldest rows beyond [`AuditLimits::max_rows`]. Returns how
+    /// many were removed.
     pub async fn prune(&self) -> Result<u64, StoreError> {
         let limits = self.shared.limits;
         let cutoff = self.now().timestamp() - i64::from(limits.retention_days) * 86_400;
@@ -1690,6 +1707,59 @@ mod tests {
         f.advance(chrono::Duration::days(3));
         assert_eq!(f.log.prune().await.unwrap(), 3);
         assert!(f.rows().await.is_empty());
+    }
+
+    /// The row cap is per principal: a grant writing past it removes only
+    /// its own oldest rows, never an operator's or another grant's.
+    #[tokio::test]
+    async fn a_grant_past_the_row_cap_prunes_only_its_own_rows() {
+        let f = Clocked::new(AuditLimits {
+            max_rows: 3,
+            ..AuditLimits::default()
+        })
+        .await;
+        let now = *f.now.lock().unwrap();
+        let earlier = now - chrono::Duration::hours(1);
+        let op_row = |at| AuditRecord {
+            at,
+            ..AuditRecord::for_call(&operator(), "homelab_logs", &[])
+        };
+        let grant_row = |at| AuditRecord {
+            at,
+            ..AuditRecord::for_call(&grant(), "homelab_usage", &[])
+        };
+        f.log
+            .write(vec![op_row(earlier), op_row(earlier)])
+            .await
+            .unwrap();
+        f.log
+            .write((0..10).map(|_| grant_row(now)).collect())
+            .await
+            .unwrap();
+        assert_eq!(f.log.prune().await.unwrap(), 7);
+        let kept = f.rows().await;
+        let of = |kind| {
+            kept.iter()
+                .filter(|e| e.record.principal_kind == kind)
+                .count()
+        };
+        assert_eq!(of(PrincipalKind::Operator), 2, "{kept:?}");
+        assert_eq!(of(PrincipalKind::Grant), 3, "{kept:?}");
+        // The grant's newest rows are the ones kept.
+        let ids: Vec<i64> = kept
+            .iter()
+            .filter(|e| e.record.principal_kind == PrincipalKind::Grant)
+            .map(|e| e.id)
+            .collect();
+        assert!(ids.iter().all(|&id| id > 9), "{ids:?}");
+        // An operator past the cap is pruned to it in the same way.
+        f.log
+            .write((0..4).map(|_| op_row(now)).collect())
+            .await
+            .unwrap();
+        assert_eq!(f.log.prune().await.unwrap(), 3);
+        let kept = f.rows().await;
+        assert_eq!(kept.len(), 6, "{kept:?}");
     }
 
     /// A write whose ids cross a multiple of the prune stride prunes too.

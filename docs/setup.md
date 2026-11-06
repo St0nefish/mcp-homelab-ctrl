@@ -364,6 +364,14 @@ Notes:
 - `MCP_BIND` defaults to `0.0.0.0:8080` when auth is configured and `127.0.0.1:8080`
   otherwise; a non-loopback bind without auth refuses to start. The image's `HEALTHCHECK`
   hard-codes `127.0.0.1:8080`: override it if you change the port.
+- `HOMELAB_MCP_ALLOWED_HOSTS` (optional) lists the `Host` values the MCP routes accept, as
+  `host` or `host:port` entries separated by commas or spaces (e.g. `mcp.example.org`); an
+  entry that is not a host stops startup. Unset with auth configured, any `Host` is accepted
+  (the credential is the gate); unset without auth, only loopback names are, and a browser
+  `Origin` must be loopback in that mode either way. Set it to the name the proxy forwards
+  (the proxy must pass the client's `Host` through, or set it to that name).
+- An MCP request body is limited to 16 MiB (413 beyond it); a proxy in front may set its own
+  limit, which must not be lower.
 - `HOMELAB_MCP_STATE_DIR` enables grants, the audit log and the `/mcp/grant` route; leave it
   unset if you do not need them.
 - Set `HLCTRL_MCP_SELF_PROJECT` and `HLCTRL_MCP_SELF_NODE` together (or neither) to protect the

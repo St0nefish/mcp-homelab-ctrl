@@ -365,7 +365,10 @@ changelog). Both are kept current by one Gitea push-webhook route, `POST
 `X-Gitea-Signature` HMAC under the secret of the repository the payload's
 `repository.full_name` names (a body signed with the state repo's secret that
 names the config repo is refused, `401`; a repository that is not configured,
-`403`), and the delivery UUID, answers 200, and then handles the push in a
+`403`), and de-duplicates on the delivery UUID (unsigned, so it collapses
+Gitea's redeliveries rather than preventing replays; the pull takes the branch
+head from `origin`, never a commit the payload names), answers 200, and then
+handles the push in a
 spawned task. A **config-repo** push is applied: under the lock that guards
 reads it records HEAD, runs `git pull --ff-only` on the config clone and diffs
 the changed paths. A **state-repo** push only pulls the state clone under the
@@ -630,11 +633,13 @@ prompt (§6.2):
   `homelab_file_rename` / `homelab_file_remove` —
   guarded edit, whole-file write or create (or, `kind: dir`, a directory), owner/group/mode change, rename,
   directory creation and removal under a node's policy roots. Writes are in place and keep the
-  file's owner, group and mode unless explicitly changed.
+  file's owner, group and mode unless explicitly changed. A path that resolves
+  into the server's own project is refused (`self_target`), however it was
+  addressed.
 - `homelab_secret_set` — write a docker secret by `op://` reference, resolved
   by the server's own 1Password service account. With `key`, sets a single
   variable of an env file; a `.env` name requires `key`, so an env file is
-  never replaced whole.
+  never replaced whole. The server's own project is refused (`self_target`).
 - `homelab_secret_generate` / `homelab_secret_copy` — a random secret the
   node's helper draws, or one service's secret copied to another's on the
   same node by the helper; the value never leaves the node. Both are

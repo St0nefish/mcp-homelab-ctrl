@@ -452,9 +452,19 @@ command there runs beside the server's credentials and secrets (§6, *Reach of
 `compose.oneshot` is refused the same way when any project the name
 `homelab_compose_run` was given matches is the server's own on its node, and
 so are `secret.generate` and both sides of `secret.copy`
-(`homelab_secret_generate`, `homelab_secret_copy`): the server's own
-`secrets/` hold its credentials, which no tool may copy out or overwrite.
-`homelab_secret_list` and `homelab_secret_set` are not guarded this way.
+(`homelab_secret_generate`, `homelab_secret_copy`, `homelab_secret_set`): the
+server's own `secrets/` hold its credentials, which no tool may copy out or
+overwrite. `homelab_secret_list` (names only) is not guarded this way.
+
+The file tools are refused the same way on the path they resolved, whoever
+calls and however the path was addressed (by service, or by `root` + `node`,
+which names no service): when the resolved path lies in the server's own
+project on its node, every mutating file op (`file.edit`, `file.write`,
+`file.attrs`, `file.remove`, `file.rename` on either side, `dir.create`,
+`dir.remove`) fails with `self_target` before the helper changes anything,
+since the project's compose file, `.env` and `secrets/` decide what the server
+runs with. A read (`file.read`, `file.list`) is refused there only inside
+`secrets/` (which the path guard refuses for every project as well).
 
 ---
 
@@ -1473,5 +1483,5 @@ unless marked unverified.
 | Audit log | Done. One row per `tools/call` for every principal, written by `call_tool` from the decisions `authorize` noted, with the real reason of a refusal (`crates/hlctrl-mcp/src/audit.rs`); one per sidecar forge-request line (`POST /mcp/grant/sandbox-agent/log`). Read with `homelab_audit_list`. A failed write is logged with a running count and does not fail the call. Bounded by `AuditLimits`: retention age and row cap pruned hourly and on writes crossing a 1000-row stride; a grant's refused calls past a per-minute cap coalesced into one `audit/suppressed` row; a grant's forge-log lines past a per-minute allowance refused with 429. The state store recovers a lock poisoned by a panic (rolling back an open transaction, reconnecting if the connection is unusable). Covered by unit tests with an injected clock. Requires `HOMELAB_MCP_STATE_DIR`; without it nothing is audited. |
 | Infra-issue tools | Done. `homelab_infra_issue_file` and `_search` (`crates/hlctrl-mcp/src/infra_issue.rs`) over a Gitea REST client that follows no redirect; listed only with `HOMELAB_MCP_GITEA_URL`, `HOMELAB_MCP_GITEA_TOKEN` and `HOMELAB_MCP_INFRA_ISSUE_REPO` set. Grantable (`issue.infra_file`, `issue.infra_search`, global target), authorized before any request. Back-links are parsed against the configured instance, refused before any request unless they name the infra-issue repository or one of `HOMELAB_MCP_INFRA_ISSUE_BACKLINK_REPOS`, and fetched before use; a grant labels only nodes its rules name; labels are matched exactly and created when missing. Covered by unit tests against an in-process fake Gitea; **unverified against a live Gitea** (API behaviour of keyword search, label conflicts and token scopes). |
 | Policy keyed on the resolved project | Done. `require_reason` per-project overrides are looked up under the project discovery or the helper resolved, never the caller's `service` string, in every tool including `run_compose`. |
-| Self-target refusal | Done. `run_compose` returns `HlError::SelfTarget` for the configured self project on the self node, before any helper call; `homelab_docker_exec` (`HomelabServer::docker_exec_on`) does the same for a resolved container of that project. `homelab_compose_run` (`HomelabServer::oneshot_target`) does for any matched project that is it. Inert until `HLCTRL_MCP_SELF_PROJECT` and `HLCTRL_MCP_SELF_NODE` are set (startup then warns that compose and exec are unguarded, and does not refuse); the `hlctrl` CLI is not guarded. |
+| Self-target refusal | Done. `run_compose` returns `HlError::SelfTarget` for the configured self project on the self node, before any helper call; `homelab_docker_exec` (`HomelabServer::docker_exec_on`) does the same for a resolved container of that project. `homelab_compose_run` (`HomelabServer::oneshot_target`) does for any matched project that is it, and the secret writes (`HomelabServer::secret_project_target`: `homelab_secret_generate`, `homelab_secret_copy`, `homelab_secret_set`) likewise. Every file tool checks the path it resolved (`HomelabServer::refuse_self_file`, from `file_targets` and its root-addressed form): mutating ops anywhere in the project, reads inside its `secrets/`. Inert until `HLCTRL_MCP_SELF_PROJECT` and `HLCTRL_MCP_SELF_NODE` are set (startup then warns that compose and exec are unguarded, and does not refuse); the `hlctrl` CLI is not guarded. |
 | Program paths on live nodes | **Unverified** on live nodes: the compiled-in candidate paths and the docker compose plugin location for root. The VM suite verifies them on an Ubuntu guest only. |

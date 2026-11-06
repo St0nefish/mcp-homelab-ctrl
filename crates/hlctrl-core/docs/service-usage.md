@@ -302,7 +302,9 @@ grant as sharing the host's.
   so other compose operations and file writes on the project wait for it or are
   refused as `locked`. A node needs a helper that serves
   `compose.oneshot` (`homelab_helper_update`).
-- The MCP server's own project cannot be operated on (`self_target`).
+- The MCP server's own project cannot be operated on (`self_target`): no compose
+  operation, exec, one-shot, secret write or file change reaches it, and its `secrets/`
+  cannot be read. Change it on its node directly.
 - For why something is down, look before changing anything.
 
 ## discovery

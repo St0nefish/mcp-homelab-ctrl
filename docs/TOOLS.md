@@ -177,6 +177,14 @@ and disagree resolve to `required`.
   declare `changelog`), so a stray `changelog` on any other tool is not this
   refusal. The CLI twin of each takes
   `--no-changelog`.
+- **A grant's changes are always recorded.** Every tool that records a change
+  under its `reason` (the file and secret tools, compose, the dataset,
+  snapshot, sanoid, btrfs, docker image, helper update, `homelab_docker_exec`
+  and `homelab_compose_run` tools) writes no entry when an operator gives no
+  `reason` (`{"logged": false, "reason": "no reason"}`). For a grant principal
+  it writes one regardless, with the summary `(no reason given) by grant
+  <grant id>` when the call gave none; the response's `changelog` is then that
+  entry's result, never `"no reason"`.
 - **Return format:** structured JSON (MCP structured output). Shapes below are
   illustrative.
 - **Target resolution:** `service` is resolved across nodes via the same logic
@@ -277,9 +285,11 @@ and disagree resolve to `required`.
     (`homelab_compose` / `homelab_compose_remove`),
     or to a container of it
     (`homelab_docker_exec`), or matches it (`homelab_compose_run`,
-    `homelab_secret_generate`, either service of `homelab_secret_copy`). Refused
-    before any `compose.run`, `docker.exec`, `compose.oneshot`,
-    `secret.generate` or `secret.copy` is sent; for compose, `message` names the supported path (a published
+    `homelab_secret_generate`, `homelab_secret_set`, either service of
+    `homelab_secret_copy`), or a file tool's resolved path lies in it (every
+    mutating file op; a read only inside its `secrets/`; *Self identity*).
+    Refused before any `compose.run`, `docker.exec`, `compose.oneshot`,
+    `secret.generate`, `secret.set`, `secret.copy` or file change is sent; for compose, `message` names the supported path (a published
     release, or the `hlctrl` CLI from a workstation).
   - `forbidden_by_grant` (+`op`) — the caller is a grant (on `/mcp/grant`)
     and may not perform `op` on what the call named. The envelope is exactly
@@ -507,7 +517,18 @@ and disagree resolve to `required`.
   An error envelope carries `untrusted` for every tool, with `/message`,
   `/data` and `/holders/*/holder/reason`: its `message` quotes what the node,
   a command, a forge or a file said. Paths by tool:
-  `homelab_which` `/skipped/*/error`; `homelab_status` `/nodes/*/error`;
+  `homelab_which` `/matches/*/project`, `/matches/*/service`,
+  `/matches/*/container`, `/matches/*/image`, `/matches/*/compose_path`,
+  `/skipped/*/error`; `homelab_status` `/nodes/*/containers/*/name`,
+  `/nodes/*/containers/*/image`, `/nodes/*/error`;
+  `homelab_docker_usage` `/images/*/repository`, `/images/*/tag`;
+  `homelab_dataset_list` `/pools/*/name`, `/pools/*/datasets/*/name`,
+  `/pools/*/datasets/*/mountpoint`, `/filesystems/*/label`, `/mount/mount`,
+  `/mount/subvolumes/*/path`; `homelab_dataset_destroy_preflight`
+  `/holders/holders/*/comm`, `/holders/holders/*/container/name`,
+  `/holders/overlays/*/containers/*/name`, `/holds/*/tag`,
+  `/blockers/*/comm`, `/blockers/*/container`,
+  `/blockers/*/containers/*/name`, `/blockers/*/tag`, `/blockers/*/project`;
   `homelab_check` `/errors/*`, `/checks/*/registry/message`;
   `homelab_logs` `/lines`; `homelab_file_read` `/content`,
   `/entries/*/path`, `/entries/*/link_target`; `homelab_file_edit` and
@@ -4637,9 +4658,16 @@ Environment variables read once at startup (`crates/hlctrl-mcp/src/main.rs`,
 `main()`) that tell the server which compose project hosts it, so
 `homelab_compose` / `homelab_compose_remove` can
 refuse to act on it, `homelab_docker_exec` can refuse to run a command in
-any of its containers, `homelab_compose_run` in any of its services, and
-`homelab_secret_generate` and `homelab_secret_copy` (either side) to write or
-read its secrets (`self_target`):
+any of its containers, `homelab_compose_run` in any of its services,
+`homelab_secret_generate`, `homelab_secret_set` and `homelab_secret_copy`
+(either side) to write or read its secrets, and the file tools to change a
+file in it (`self_target`). A file tool checks the path it resolved, whether
+addressed by `service` or by `root` + `node`: every mutating op
+(`homelab_file_edit`, `homelab_file_write` of a file or a directory,
+`homelab_file_attrs`, `homelab_file_remove` of either kind,
+`homelab_file_rename` on either side) is refused anywhere in the project, and
+`homelab_file_read` (a read or a listing) only inside its `secrets/`.
+`homelab_secret_list` (names only) is not guarded:
 
 - **`HLCTRL_MCP_SELF_PROJECT`** — the compose project name (the
   `com.docker.compose.project` label) this server runs in, e.g. `mcp-hl-ctrl`.
@@ -4648,8 +4676,9 @@ read its secrets (`self_target`):
 Set both or neither; setting one alone aborts startup. Surrounding whitespace
 is trimmed and a blank value counts as unset. With neither set the guard is off
 for every guarded tool (`homelab_compose`, `homelab_compose_remove`,
-`homelab_docker_exec`, `homelab_compose_run`, `homelab_secret_generate` and
-`homelab_secret_copy` alike reach the server's own project) and startup logs a warning naming both; startup is
+`homelab_docker_exec`, `homelab_compose_run`, `homelab_secret_generate`,
+`homelab_secret_set`, `homelab_secret_copy` and the file tools alike reach the
+server's own project) and startup logs a warning naming both; startup is
 not refused. The match is on both project and node: the same
 project name on another node is not refused.
 
@@ -4835,6 +4864,12 @@ repeated delivery id (deliveries are deduplicated for 5 minutes); `200`
 (accepted) for a push to a configured repository's branch, which is then
 handled in the background: a config-repo push is applied (§Health,
 `last_apply`), a state-repo push only pulls the state clone (`last_state_pull`).
+The delivery id is not covered by the signature (the HMAC is over the body),
+so the de-duplication collapses Gitea's redeliveries and is not replay
+protection: a signed body sent again under a new id is accepted again. Either
+way the server pulls the configured branch from the clone's own `origin`,
+whatever commit the payload names, so a resend only repeats a pull and apply
+of the current head.
 
 ### State directory
 
@@ -4867,8 +4902,9 @@ positive integer, unset or blank for the default, anything else aborting
 startup:
 
 - **`HOMELAB_MCP_AUDIT_RETENTION_DAYS`** — days a row is kept (default 90).
-- **`HOMELAB_MCP_AUDIT_MAX_ROWS`** — rows kept at most, the oldest deleted
-  first (default 1000000).
+- **`HOMELAB_MCP_AUDIT_MAX_ROWS`** — rows kept at most per principal (each
+  grant, and each operator credential), that principal's oldest deleted first
+  (default 1000000).
 - **`HOMELAB_MCP_AUDIT_MAX_DENIALS_PER_MINUTE`** — refused tool calls of one
   grant stored one by one per minute (default 60); the rest are counted
   into one `audit/suppressed` row.
@@ -4902,9 +4938,26 @@ a session opened on one cannot be continued on the other
   that is neither expired nor revoked at that moment; anything else is 401 with
   `WWW-Authenticate: Bearer error="invalid_token"`, and the reason is logged,
   never returned. A state-database failure during the lookup is 500.
+
+Both MCP endpoints share two transport bounds (`http_config` and
+`limit_body` in `crates/hlctrl-mcp/src/main.rs`):
+
+- **`Host` and `Origin`.** With no auth configured, an MCP request's `Host`
+  must be a loopback name (`localhost`, `127.0.0.1`, `::1`, any port), or one
+  of the hosts `HOMELAB_MCP_ALLOWED_HOSTS` lists, and a browser `Origin`, when
+  the request carries one, must be `http(s)://` `localhost`, `127.0.0.1` or
+  `[::1]` on any port; anything else is 403 before the MCP service runs. With
+  auth configured any `Host` is accepted unless `HOMELAB_MCP_ALLOWED_HOSTS`
+  lists hosts, and then only those (403 otherwise); `Origin` is not checked.
+- **Request body.** A body larger than 16 MiB (`MCP_MAX_BODY`: room for a
+  1 MiB file write after JSON escaping) is answered 413, whether
+  `Content-Length` declares it or it is streamed; the bound applies after
+  authentication, so a request without a credential is answered 401 first.
+
 The two sidecar endpoints are where an agent-sandbox sidecar looks for them:
 `sandbox-agent/liveness` and `sandbox-agent/log` joined onto its controller
 URL, which is this server's `/mcp/grant`.
+
 - **`GET /mcp/grant/sandbox-agent/liveness`** — whether the presented grant
   is live; the sidecar polls it and stops injecting forge credentials once
   the answer is `live: false`. The token rule is `/mcp/grant`'s (at least one
@@ -4954,7 +5007,7 @@ Each admitted request carries its **principal**:
 | --- | --- | --- | --- |
 | operator, OAuth | `/mcp` | the token's `sub`, if it has one | the token's scopes (`SCOPE_CLAIMS`) |
 | operator, static token | `/mcp` | none | none |
-| operator, unauthenticated (no auth configured, loopback only) | `/mcp` | none | none |
+| operator, unauthenticated (no auth configured, loopback only: bound to loopback, and a loopback `Host` and browser `Origin` only) | `/mcp` | none | none |
 | grant | `/mcp/grant` (and the forge log beneath it) | — | — (the grant's id, label, spec and expiry, if any, instead) |
 
 A static-token or unauthenticated operator holds no scope, so it satisfies no
@@ -5285,9 +5338,13 @@ variable a positive integer, unset or blank for the default, anything else
 aborts startup):
 
 - **Retention.** Rows older than `HOMELAB_MCP_AUDIT_RETENTION_DAYS` (default
-  90) days, then the oldest rows beyond the newest
+  90) days, then, for each principal, its rows beyond its newest
   `HOMELAB_MCP_AUDIT_MAX_ROWS` (default 1000000), are deleted every hour and
-  by any write whose row ids cross a multiple of 1000. A failed prune is
+  by any write whose row ids cross a multiple of 1000. A principal is a grant
+  (by its id; its forge-log and `audit/suppressed` rows included), or an
+  operator credential (`oauth:<sub>`, `static-token`, `unauthenticated`), or
+  the server itself (`system`): the calls of one grant, however many, can only
+  push out that grant's own older rows, never another principal's. A failed prune is
   logged at `error` (`audit log prune failed`) and retried by the next.
 - **Refusals.** At most `HOMELAB_MCP_AUDIT_MAX_DENIALS_PER_MINUTE` (default
   60) refused tool calls of one grant are stored one by one per minute; the

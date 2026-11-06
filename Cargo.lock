@@ -1084,6 +1084,7 @@ dependencies = [
  "hlctrl-priv",
  "hlctrl-test-harness",
  "hmac",
+ "http-body-util",
  "oauth-resource-server",
  "reqwest",
  "rmcp",

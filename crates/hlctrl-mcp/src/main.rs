@@ -16,7 +16,9 @@
 //!   and requires a credential on every MCP request.
 //! * When **neither is**: the server binds loopback (`127.0.0.1`) only and logs
 //!   a clear error.  It does **not** hard-fail — local dev use is permitted
-//!   without a credential — but a non-loopback `MCP_BIND` is refused.
+//!   without a credential — but a non-loopback `MCP_BIND` is refused, and the
+//!   MCP routes accept only a loopback `Host` and browser `Origin`
+//!   ([`HostPolicy`]).
 //!
 //! Those credentials are the operator's, on `/mcp`. A grant token (`hlg_…`)
 //! is refused there and admitted only on `/mcp/grant`, which is mounted when
@@ -237,7 +239,9 @@ struct HomelabServer {
     /// container would kill the process carrying out the operation. So is
     /// `homelab_docker_exec` into one of its containers, and
     /// `homelab_compose_run` in a service of it: the command would run with
-    /// this server's credentials and secrets.
+    /// this server's credentials and secrets. So are the secret writes, and
+    /// every file tool's change to a path in it (a read only inside its
+    /// `secrets/`; `authz`'s `refuse_self_file`).
     ///
     /// `None` when unconfigured, which disables the guard.
     self_identity: Option<SelfIdentity>,
@@ -441,7 +445,8 @@ impl HomelabServer {
     }
 
     /// [`log_change`](Self::log_change) under `mode`: a tool's
-    /// `changelog: false` suppresses the entry.
+    /// `changelog: false` suppresses the entry. The reason recorded is
+    /// [`recorded_reason`]'s: a grant's change is recorded even without one.
     async fn log_change_as(
         &self,
         area: &str,
@@ -451,6 +456,7 @@ impl HomelabServer {
         reason: &Option<String>,
         mode: hlctrl_core::changelog::EntryMode,
     ) -> Value {
+        let reason = recorded_reason(reason.as_deref());
         hlctrl_core::changelog::log_change(
             &self.cfg,
             &self.state_git(),
@@ -461,6 +467,29 @@ impl HomelabServer {
                 node,
                 subject,
             },
+            reason.as_deref(),
+            mode,
+        )
+        .await
+    }
+
+    /// Record compose operation `op` on `node` in the changelog
+    /// ([`hlctrl_core::changelog::log_compose`]) under `mode`, with
+    /// [`recorded_reason`]'s reason. Never fails the operation it records.
+    async fn log_compose_as(
+        &self,
+        node: &str,
+        op: &str,
+        reason: Option<&str>,
+        mode: hlctrl_core::changelog::EntryMode,
+    ) -> Value {
+        let reason = recorded_reason(reason);
+        hlctrl_core::changelog::log_compose(
+            &self.cfg,
+            &self.state_git(),
+            &self.state_guard,
+            node,
+            op,
             reason.as_deref(),
             mode,
         )
@@ -3116,7 +3145,7 @@ impl HomelabServer {
         // `secret.set` is not grantable, so a grant never gets here through
         // `call_tool`; the check stands regardless.
         let (inv, project) = match self
-            .project_target(&principal, OP, &p.service, p.node.as_deref())
+            .secret_project_target(&principal, OP, &p.service, p.node.as_deref())
             .await
             .and_then(|(inv, project)| {
                 self.enforce_policy(OP, Some(&project.0.project), p.reason.as_deref())?;
@@ -4310,7 +4339,7 @@ impl HomelabServer {
                 &self.state_guard,
                 node_ops::ExecSite::Container(&container.0),
                 &p.argv,
-                p.reason.as_deref(),
+                recorded_reason(p.reason.as_deref()).as_deref(),
                 self.docker_exec_on(&inv, &container, req),
             )
             .await
@@ -4377,7 +4406,7 @@ impl HomelabServer {
                     service: compose_service.as_str(),
                 },
                 &p.argv,
-                p.reason.as_deref(),
+                recorded_reason(p.reason.as_deref()).as_deref(),
                 self.compose_oneshot_on(&inv, &project, compose_service.clone(), req),
             )
             .await
@@ -4766,16 +4795,14 @@ impl HomelabServer {
         // it still serialises this call's `git fetch` against the webhook's
         // `git pull`, which contend on the repository's ref locks.
         let op_str = op_str(&p.operation);
-        let changelog_result: Value = hlctrl_core::changelog::log_compose(
-            &self.cfg,
-            &self.state_git(),
-            &self.state_guard,
-            &target_node,
-            op_str,
-            p.reason.as_deref(),
-            hlctrl_core::changelog::EntryMode::from_flag(p.changelog),
-        )
-        .await;
+        let changelog_result: Value = self
+            .log_compose_as(
+                &target_node,
+                op_str,
+                p.reason.as_deref(),
+                hlctrl_core::changelog::EntryMode::from_flag(p.changelog),
+            )
+            .await;
 
         let mut body =
             build_compose_success(op_str, &p.service, &target_node, &result, changelog_result);
@@ -5485,13 +5512,181 @@ impl HomelabServer {
     }
 }
 
-/// The streamable-HTTP settings for every MCP route: any `Host` (the bearer
-/// token is the gate) and an explicit SSE keepalive, so a held response stream
-/// is never silent for longer than [`SSE_KEEP_ALIVE`].
-fn http_config() -> StreamableHttpServerConfig {
-    StreamableHttpServerConfig::default()
-        .disable_allowed_hosts()
-        .with_sse_keep_alive(Some(SSE_KEEP_ALIVE))
+/// The reason a change made by the call being served is recorded under: the
+/// caller's own when it gave one; for a grant that gave none, a placeholder
+/// naming the grant, so that a grant's changes are always written to the
+/// changelog (a grant cannot suppress its entries either,
+/// `grant_changelog_opt_out`); for an operator that gave none, nothing,
+/// and no entry is written.
+fn recorded_reason(reason: Option<&str>) -> Option<String> {
+    match (
+        reason.filter(|r| !r.trim().is_empty()),
+        principal::current(),
+    ) {
+        (Some(r), _) => Some(r.to_string()),
+        (None, Some(Principal::Grant(g))) => Some(format!("(no reason given) by grant {}", g.id)),
+        (None, _) => None,
+    }
+}
+
+/// The variable listing the `Host` values the MCP routes accept.
+const ALLOWED_HOSTS_VAR: &str = "HOMELAB_MCP_ALLOWED_HOSTS";
+
+/// The loopback names the unauthenticated mode accepts as `Host` (rmcp's
+/// default list).
+const LOOPBACK_HOSTS: [&str; 3] = ["localhost", "127.0.0.1", "::1"];
+
+/// The browser origins the unauthenticated mode accepts, on any port. A
+/// request without an `Origin` header (every non-browser client) is not
+/// affected.
+const LOOPBACK_ORIGINS: [&str; 6] = [
+    "http://localhost",
+    "http://127.0.0.1",
+    "http://[::1]",
+    "https://localhost",
+    "https://127.0.0.1",
+    "https://[::1]",
+];
+
+/// Which `Host` (and, unauthenticated, which browser `Origin`) the MCP routes
+/// accept: rmcp's DNS-rebinding check, kept on wherever no credential gates
+/// the route.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum HostPolicy {
+    /// No auth is configured: a loopback `Host` only ([`LOOPBACK_HOSTS`]),
+    /// or the listed hosts when [`ALLOWED_HOSTS_VAR`] is set, and a browser
+    /// `Origin`, when sent, must be loopback ([`LOOPBACK_ORIGINS`]). A page
+    /// on another site cannot reach the unauthenticated server through a
+    /// name that resolves to loopback.
+    Unauthenticated(Vec<String>),
+    /// Auth is configured and [`ALLOWED_HOSTS_VAR`] is unset: any `Host`;
+    /// the credential is the gate.
+    Any,
+    /// Auth is configured: only the hosts [`ALLOWED_HOSTS_VAR`] lists.
+    Listed(Vec<String>),
+}
+
+impl HostPolicy {
+    /// The policy for a server with (`auth_configured`) or without auth,
+    /// given [`ALLOWED_HOSTS_VAR`]'s value: a list of `host` or `host:port`
+    /// entries separated by commas or whitespace. A configured value, so
+    /// surrounding whitespace is noise and a blank value is unset; an entry
+    /// that is not a valid authority stops startup rather than being
+    /// dropped (rmcp would skip it silently and refuse that host).
+    fn from_env(auth_configured: bool, raw: Option<&str>) -> anyhow::Result<Self> {
+        let listed: Vec<String> = raw
+            .unwrap_or_default()
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .filter(|h| !h.is_empty())
+            .map(str::to_string)
+            .collect();
+        for h in &listed {
+            let ok = h.parse::<axum::http::uri::Authority>().is_ok_and(|a| {
+                let port = h.get(a.host().len()..).unwrap_or(":");
+                a.as_str() == h
+                    && !h.contains('@')
+                    && (port.is_empty()
+                        || port
+                            .strip_prefix(':')
+                            .is_some_and(|p| p.parse::<u16>().is_ok()))
+            });
+            if !ok {
+                anyhow::bail!("{ALLOWED_HOSTS_VAR}: {h:?} is not a host or host:port");
+            }
+        }
+        Ok(match (auth_configured, listed.is_empty()) {
+            (false, true) => Self::Unauthenticated(LOOPBACK_HOSTS.map(str::to_string).to_vec()),
+            (false, false) => Self::Unauthenticated(listed),
+            (true, true) => Self::Any,
+            (true, false) => Self::Listed(listed),
+        })
+    }
+}
+
+/// The streamable-HTTP settings for every MCP route: the `Host` and `Origin`
+/// checks `hosts` calls for, and an explicit SSE keepalive, so a held
+/// response stream is never silent for longer than [`SSE_KEEP_ALIVE`].
+fn http_config(hosts: &HostPolicy) -> StreamableHttpServerConfig {
+    let config = StreamableHttpServerConfig::default().with_sse_keep_alive(Some(SSE_KEEP_ALIVE));
+    match hosts {
+        HostPolicy::Unauthenticated(listed) => config
+            .with_allowed_hosts(listed.clone())
+            .with_allowed_origins(LOOPBACK_ORIGINS),
+        HostPolicy::Any => config.disable_allowed_hosts(),
+        HostPolicy::Listed(listed) => config.with_allowed_hosts(listed.clone()),
+    }
+}
+
+/// The largest request body an MCP route reads: 16 MiB. A tool call's
+/// arguments are JSON, and the largest legitimate one is a file write or
+/// edit carrying up to [`hlctrl_core::files::model::MAX_FILE_BYTES`] (1 MiB)
+/// of content, which JSON escaping can grow up to six-fold; the limit leaves
+/// room for that. rmcp reads a POST body whole, so without this bound one
+/// request could make the server buffer any amount.
+const MCP_MAX_BODY: usize = 16 * 1024 * 1024;
+const _: () = assert!(MCP_MAX_BODY as u64 >= 8 * hlctrl_core::files::model::MAX_FILE_BYTES);
+
+/// Read a request's body, at most `max` bytes, before the MCP service sees
+/// it: a larger body (declared by `Content-Length` or streamed) is answered
+/// 413 without being read further. Runs behind the auth layers, so only an
+/// admitted caller's body is read.
+async fn limit_body(
+    axum::extract::State(max): axum::extract::State<usize>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let too_large = || {
+        (
+            axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+            format!("request body is larger than {max} bytes"),
+        )
+            .into_response()
+    };
+    let declared = req
+        .headers()
+        .get(axum::http::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok());
+    if declared.is_some_and(|n| n > max as u64) {
+        return too_large();
+    }
+    let (parts, body) = req.into_parts();
+    match axum::body::to_bytes(body, max).await {
+        Ok(bytes) => {
+            next.run(axum::extract::Request::from_parts(
+                parts,
+                axum::body::Body::from(bytes),
+            ))
+            .await
+        }
+        Err(e) => {
+            let limit = std::error::Error::source(&e)
+                .is_some_and(|s| s.is::<http_body_util::LengthLimitError>());
+            if limit {
+                too_large()
+            } else {
+                (
+                    axum::http::StatusCode::BAD_REQUEST,
+                    format!("cannot read the request body: {e}"),
+                )
+                    .into_response()
+            }
+        }
+    }
+}
+
+/// `route` (an MCP route) with its request body bounded at `max`
+/// ([`limit_body`]; [`MCP_MAX_BODY`] in service).
+fn limit_mcp_route(route: axum::routing::MethodRouter, max: usize) -> axum::routing::MethodRouter {
+    route.layer(axum::middleware::from_fn_with_state(max, limit_body))
+}
+
+/// `router` (the operator's MCP service as its fallback) with every request
+/// body bounded at `max` ([`limit_body`]; [`MCP_MAX_BODY`] in service).
+/// Added before the auth layers, so it runs after them.
+fn limit_mcp_router(router: Router, max: usize) -> Router {
+    router.layer(axum::middleware::from_fn_with_state(max, limit_body))
 }
 
 /// How often an idle SSE response stream gets a keepalive comment.
@@ -5954,7 +6149,8 @@ fn apply_auth_layer(inner: Router, auth: AuthLayer) -> Router {
         .layer(axum::middleware::from_fn(principal::reject_grant_tokens))
 }
 
-/// Mount `service` (every method) at [`principal::GRANT_PATH`], and the
+/// Mount `service` (every method, its body bounded at [`MCP_MAX_BODY`]) at
+/// [`principal::GRANT_PATH`], and the
 /// sidecar's forge-request log at [`audit::FORGE_LOG_PATH`] (POST, body at
 /// most [`audit::FORGE_LOG_MAX_BODY`]), both admitting only active grant
 /// tokens ([`principal::grant_principal`]); and the sidecar's liveness poll
@@ -5975,7 +6171,10 @@ fn grant_router(
         )
         .with_state(grants.clone());
     Router::new()
-        .route(principal::GRANT_PATH, service)
+        .route(
+            principal::GRANT_PATH,
+            limit_mcp_route(service, MCP_MAX_BODY),
+        )
         .route(
             audit::FORGE_LOG_PATH,
             axum::routing::post(audit::ingest_forge_log)
@@ -5991,7 +6190,8 @@ fn grant_router(
         .merge(liveness)
 }
 
-/// Assemble the served app: `protected` behind `auth`, and `unauthenticated`
+/// Assemble the served app: `protected` (its bodies bounded at
+/// [`MCP_MAX_BODY`]) behind `auth`, and `unauthenticated`
 /// (the `/healthz` probe, the HMAC-authenticated `/webhook/gitea`, the
 /// grant-token `/mcp/grant`, each authenticating itself or nothing) plus the
 /// RFC 9728 protected-resource metadata merged OUTSIDE it — a client
@@ -6001,7 +6201,10 @@ fn assemble_router(protected: Router, unauthenticated: Router, auth: AuthLayer) 
     let oauth = auth.oauth().cloned();
     metadata_router(oauth)
         .merge(unauthenticated)
-        .merge(apply_auth_layer(protected, auth))
+        .merge(apply_auth_layer(
+            limit_mcp_router(protected, MCP_MAX_BODY),
+            auth,
+        ))
 }
 
 /// The `/webhook/gitea` route, authenticated by its own HMAC-SHA256 signature
@@ -6754,10 +6957,15 @@ async fn main() -> anyhow::Result<()> {
     // Count registered tools for logging.
     let tool_count = HomelabServer::tool_router().list_all().len();
 
-    // Build the StreamableHttpService.
-    // We use disable_allowed_hosts because we run behind a proxy/network and
-    // want to accept connections from any Host header value; the bearer token
-    // provides the actual auth gate.
+    // Build the StreamableHttpService. With auth configured it accepts any
+    // `Host` unless HOMELAB_MCP_ALLOWED_HOSTS lists them (the credential is
+    // the gate); without auth it keeps rmcp's DNS-rebinding check: loopback
+    // hosts and loopback browser origins only ([`HostPolicy`]).
+    let hosts = HostPolicy::from_env(
+        auth_configured,
+        std::env::var(ALLOWED_HOSTS_VAR).ok().as_deref(),
+    )?;
+    info!(hosts = ?hosts, "MCP route Host policy");
     //
     // The grant route gets a service of its own with its own session manager,
     // so a session opened with one kind of credential can never be continued
@@ -6767,13 +6975,16 @@ async fn main() -> anyhow::Result<()> {
         let service = StreamableHttpService::new(
             move || Ok(server.clone()),
             Arc::new(keepalive::session_manager(keepalive::SESSION_IDLE)),
-            http_config(),
+            http_config(&hosts),
         );
         grant_router(axum::routing::any_service(service), grants, audit)
     });
     let session_manager = Arc::new(keepalive::session_manager(keepalive::SESSION_IDLE));
-    let http_service =
-        StreamableHttpService::new(move || Ok(server.clone()), session_manager, http_config());
+    let http_service = StreamableHttpService::new(
+        move || Ok(server.clone()),
+        session_manager,
+        http_config(&hosts),
+    );
 
     // The MCP service sits behind the auth layer (static token and/or OAuth,
     // from `Authorization: Bearer` or `X-Homelab-Token`; a pass-through only
@@ -8421,6 +8632,286 @@ mod tests {
             list_tools(principal::GRANT_PATH, minted.token.expose().to_string()).await,
             format!("grant_{}_ctx", minted.grant.id)
         );
+    }
+
+    /// One raw HTTP/1.1 request to `base` (`http://host:port`), written by
+    /// hand so `Host`, `Content-Length` and chunking are exactly as given;
+    /// the answer's status code.
+    async fn raw_status(base: &str, request: &[u8]) -> u16 {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let addr = base.strip_prefix("http://").expect("http base");
+        let mut conn = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        // The server may answer and close before the whole request is
+        // written; the status line is what is asserted.
+        let _ = conn.write_all(request).await;
+        let mut buf = [0u8; 64];
+        let mut got = Vec::new();
+        while got.len() < 12 {
+            let n = conn.read(&mut buf).await.expect("read status");
+            assert!(n > 0, "connection closed before a status line: {got:?}");
+            got.extend_from_slice(&buf[..n]);
+        }
+        let line = String::from_utf8_lossy(&got);
+        line[9..12]
+            .parse()
+            .unwrap_or_else(|_| panic!("status line {line:?}"))
+    }
+
+    /// A `tools/list` POST to `path` with this `Host`, optional `Origin` and
+    /// optional bearer token, written raw.
+    fn tools_list_request(
+        path: &str,
+        host: &str,
+        origin: Option<&str>,
+        token: Option<&str>,
+    ) -> Vec<u8> {
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+        let mut req = format!(
+            "POST {path} HTTP/1.1\r\nHost: {host}\r\nAccept: application/json, \
+             text/event-stream\r\nContent-Type: application/json\r\nConnection: close\r\n\
+             Content-Length: {}\r\n",
+            body.len()
+        );
+        if let Some(o) = origin {
+            req.push_str(&format!("Origin: {o}\r\n"));
+        }
+        if let Some(t) = token {
+            req.push_str(&format!("Authorization: Bearer {t}\r\n"));
+        }
+        req.push_str("\r\n");
+        req.push_str(body);
+        req.into_bytes()
+    }
+
+    /// `HOMELAB_MCP_ALLOWED_HOSTS` and the auth mode decide the host policy;
+    /// an entry that is not a host refuses startup.
+    #[test]
+    fn host_policy_follows_auth_and_the_allowed_hosts_variable() {
+        let loopback: Vec<String> = LOOPBACK_HOSTS.map(str::to_string).to_vec();
+        assert_eq!(
+            HostPolicy::from_env(false, None).unwrap(),
+            HostPolicy::Unauthenticated(loopback.clone())
+        );
+        assert_eq!(
+            HostPolicy::from_env(false, Some("  ")).unwrap(),
+            HostPolicy::Unauthenticated(loopback)
+        );
+        assert_eq!(HostPolicy::from_env(true, None).unwrap(), HostPolicy::Any);
+        assert_eq!(
+            HostPolicy::from_env(true, Some(" mcp.example.org, mcp:8080 ")).unwrap(),
+            HostPolicy::Listed(vec!["mcp.example.org".into(), "mcp:8080".into()])
+        );
+        assert_eq!(
+            HostPolicy::from_env(false, Some("devbox")).unwrap(),
+            HostPolicy::Unauthenticated(vec!["devbox".into()])
+        );
+        for bad in ["http://x", "a/b", "u@host", "host:port"] {
+            let e = HostPolicy::from_env(true, Some(bad)).expect_err(bad);
+            assert!(e.to_string().contains(ALLOWED_HOSTS_VAR), "{e}");
+        }
+    }
+
+    /// Without auth the MCP route answers only a loopback `Host` and, from a
+    /// browser, a loopback `Origin` (rmcp's DNS-rebinding check, 403
+    /// otherwise); with auth any `Host` is accepted unless hosts are listed.
+    #[tokio::test]
+    async fn the_host_policy_gates_the_mcp_route() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(dir.path().join(".git")).expect("mkdir .git");
+        let app = |hosts: HostPolicy, auth: AuthLayer| {
+            let mcp = StreamableHttpService::new(
+                || Ok(WhoAmI),
+                Arc::new(LocalSessionManager::default()),
+                http_config(&hosts)
+                    .with_stateful_mode(false)
+                    .with_json_response(true),
+            );
+            assemble_router(
+                Router::new().fallback_service(mcp),
+                unauthenticated_routes(dir.path()),
+                auth,
+            )
+        };
+        let open = serve(app(
+            HostPolicy::from_env(false, None).unwrap(),
+            test_auth(None, None),
+        ))
+        .await;
+        let local = open.base.trim_start_matches("http://").to_string();
+        for (host, origin, want) in [
+            (local.as_str(), None, 200),
+            ("localhost:8080", None, 200),
+            ("[::1]:8080", Some("http://localhost:3000"), 200),
+            ("evil.example", None, 403),
+            ("evil.example:8080", None, 403),
+            (local.as_str(), Some("http://evil.example"), 403),
+        ] {
+            let got = raw_status(&open.base, &tools_list_request("/mcp", host, origin, None)).await;
+            assert_eq!(got, want, "no auth, Host {host}, Origin {origin:?}");
+        }
+
+        let any = serve(app(HostPolicy::Any, test_auth(Some(TOKEN), None))).await;
+        let req = tools_list_request("/mcp", "evil.example", None, Some(TOKEN));
+        assert_eq!(raw_status(&any.base, &req).await, 200);
+        let req = tools_list_request("/mcp", "evil.example", None, None);
+        assert_eq!(raw_status(&any.base, &req).await, 401);
+
+        let listed = serve(app(
+            HostPolicy::from_env(true, Some("mcp.example.org")).unwrap(),
+            test_auth(Some(TOKEN), None),
+        ))
+        .await;
+        let req = tools_list_request("/mcp", "mcp.example.org", None, Some(TOKEN));
+        assert_eq!(raw_status(&listed.base, &req).await, 200);
+        let req = tools_list_request("/mcp", "evil.example", None, Some(TOKEN));
+        assert_eq!(raw_status(&listed.base, &req).await, 403);
+    }
+
+    /// Both MCP routes refuse a body declared larger than [`MCP_MAX_BODY`]
+    /// with 413 before reading it, and only after authentication: a caller
+    /// without a credential is answered 401 first.
+    #[tokio::test]
+    async fn an_oversize_mcp_body_is_refused_on_both_routes() {
+        let f = GrantFixture::new().await;
+        let minted = f.mint("body", chrono::Duration::hours(1)).await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(dir.path().join(".git")).expect("mkdir .git");
+        let mcp = || {
+            StreamableHttpService::new(
+                || Ok(WhoAmI),
+                Arc::new(LocalSessionManager::default()),
+                http_config(&HostPolicy::Any)
+                    .with_stateful_mode(false)
+                    .with_json_response(true),
+            )
+        };
+        let app = assemble_router(
+            Router::new().fallback_service(mcp()),
+            unauthenticated_routes(dir.path())
+                .merge(f.grant_router(axum::routing::any_service(mcp()))),
+            test_auth(Some(TOKEN), None),
+        );
+        let server = serve(app).await;
+        let oversize = |path: &str, token: Option<&str>| {
+            let mut req = format!(
+                "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
+                 Accept: application/json, text/event-stream\r\nConnection: close\r\n\
+                 Content-Length: {}\r\n",
+                MCP_MAX_BODY + 1
+            );
+            if let Some(t) = token {
+                req.push_str(&format!("Authorization: Bearer {t}\r\n"));
+            }
+            req.push_str("\r\n{");
+            req.into_bytes()
+        };
+        let grant = minted.token.expose().to_string();
+        for (path, token) in [("/mcp", TOKEN), (principal::GRANT_PATH, grant.as_str())] {
+            assert_eq!(
+                raw_status(&server.base, &oversize(path, Some(token))).await,
+                413,
+                "{path}"
+            );
+            assert_eq!(
+                raw_status(&server.base, &oversize(path, None)).await,
+                401,
+                "{path} unauthenticated"
+            );
+            let ok = tools_list_request(path, "localhost", None, Some(token));
+            assert_eq!(raw_status(&server.base, &ok).await, 200, "{path}");
+        }
+    }
+
+    /// A chunked body (no `Content-Length`) that grows past the limit is
+    /// refused with 413 too, and one within it reaches the service.
+    #[tokio::test]
+    async fn a_streamed_mcp_body_past_the_limit_is_refused() {
+        let mcp = StreamableHttpService::new(
+            || Ok(WhoAmI),
+            Arc::new(LocalSessionManager::default()),
+            http_config(&HostPolicy::Any)
+                .with_stateful_mode(false)
+                .with_json_response(true),
+        );
+        let server = serve(limit_mcp_router(Router::new().fallback_service(mcp), 64)).await;
+        let chunked = |body: &str| {
+            format!(
+                "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
+                 Accept: application/json, text/event-stream\r\nConnection: close\r\n\
+                 Transfer-Encoding: chunked\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n",
+                body.len()
+            )
+            .into_bytes()
+        };
+        let small = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+        assert_eq!(raw_status(&server.base, &chunked(small)).await, 200);
+        let big = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/list","x":"{}"}}"#,
+            "a".repeat(100)
+        );
+        assert_eq!(raw_status(&server.base, &chunked(&big)).await, 413);
+    }
+
+    /// A grant's change with no reason is recorded under a placeholder that
+    /// names the grant, so a grant's changes always reach the changelog; an
+    /// operator's change with no reason is not recorded, and a given reason
+    /// is recorded as it is, whoever gave it.
+    #[tokio::test]
+    async fn a_grant_change_without_a_reason_is_still_recorded() {
+        let now = chrono::Utc::now();
+        let grant = Principal::Grant(Arc::new(grants::Grant {
+            id: grants::GrantId::parse("grt_00000000000000ae").unwrap(),
+            label: grants::GrantLabel::parse("test").unwrap(),
+            spec: serde_json::from_value(json!({"allow": [{"ops": ["logs.read"],
+                "target": {"type": "node", "node": "charlie"}}]}))
+            .expect("spec"),
+            spec_hash: String::new(),
+            created_at: now,
+            created_by: "operator".into(),
+            expires_at: Some(now + chrono::Duration::hours(1)),
+            revoked: None,
+        }));
+        assert_eq!(recorded_reason(None), None);
+        assert_eq!(recorded_reason(Some("  ")), None);
+        assert_eq!(recorded_reason(Some("why")).as_deref(), Some("why"));
+        let placeholder = "(no reason given) by grant grt_00000000000000ae";
+        let (none, blank, given) = principal::scope(grant.clone(), async {
+            (
+                recorded_reason(None),
+                recorded_reason(Some(" ")),
+                recorded_reason(Some("why")),
+            )
+        })
+        .await;
+        assert_eq!(none.as_deref(), Some(placeholder));
+        assert_eq!(blank.as_deref(), Some(placeholder));
+        assert_eq!(given.as_deref(), Some("why"));
+
+        // Both changelog paths attempt the entry for the grant (the test
+        // state root is not a git checkout, so it cannot land) and skip it
+        // for the operator.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runner: Arc<dyn SshRunner> = Arc::new(MockSshRunner::new(vec![]));
+        let server = test_server(dir.path(), runner);
+        let no_reason = json!({"logged": false, "reason": "no reason"});
+        let write = hlctrl_core::changelog::EntryMode::Write;
+        let op = server
+            .log_change("zfs", "snapshot.create", "charlie", "pool/app", &None)
+            .await;
+        assert_eq!(op, no_reason);
+        let op = server.log_compose_as("charlie", "up", None, write).await;
+        assert_eq!(op, no_reason);
+        let (change, compose) = principal::scope(grant, async {
+            (
+                server
+                    .log_change("zfs", "snapshot.create", "charlie", "pool/app", &None)
+                    .await,
+                server.log_compose_as("charlie", "up", None, write).await,
+            )
+        })
+        .await;
+        assert_ne!(change, no_reason, "{change}");
+        assert_ne!(compose, no_reason, "{compose}");
     }
 
     // -----------------------------------------------------------------------
@@ -12358,6 +12849,152 @@ nodes:
                 to: to.into(),
                 reason: None,
             }
+        }
+
+        /// Every mutating file tool, and `homelab_secret_set`, refuses this
+        /// server's own project (`self_target`), addressed by service or by
+        /// root, before the helper changes anything; a read outside its
+        /// `secrets/` still works, and the same project on another node is
+        /// not this server.
+        #[tokio::test]
+        async fn file_tools_refuse_this_servers_own_project() {
+            let Some(n) = FileNode::writable(layout, "") else {
+                return;
+            };
+            let mut n = n.resolving_to("v");
+            n.server.self_identity = Some(SelfIdentity {
+                project: "myapp".into(),
+                node: "charlie".into(),
+            });
+            let write =
+                |service: Option<&str>, root: Option<&str>, path: &str, kind| FileWriteParams {
+                    changelog: true,
+                    service: service.map(str::to_string),
+                    root: root.map(str::to_string),
+                    node: Some("charlie".into()),
+                    path: path.into(),
+                    kind,
+                    content: matches!(kind, EntryKind::File).then(|| "x\n".to_string()),
+                    read_sha256: None,
+                    owner: None,
+                    group: None,
+                    mode: None,
+                    reason: None,
+                };
+            let outs = vec![
+                n.server
+                    .homelab_file_write(Parameters(write(
+                        Some("myapp"),
+                        None,
+                        "new.txt",
+                        EntryKind::File,
+                    )))
+                    .await,
+                n.server
+                    .homelab_file_write(Parameters(write(
+                        None,
+                        Some("apps"),
+                        "myapp/new.txt",
+                        EntryKind::File,
+                    )))
+                    .await,
+                n.server
+                    .homelab_file_write(Parameters(write(
+                        Some("myapp"),
+                        None,
+                        "newdir",
+                        EntryKind::Dir,
+                    )))
+                    .await,
+                n.server
+                    .homelab_file_edit(Parameters(FileEditParams {
+                        changelog: true,
+                        service: Some("myapp".into()),
+                        root: None,
+                        node: Some("charlie".into()),
+                        path: Some("conf/a.yml".into()),
+                        target: None,
+                        edits: None,
+                        content: Some("a: 2\n".into()),
+                        read_sha256: hlctrl_core::files::model::content_hash("a: 1\n"),
+                        owner: None,
+                        group: None,
+                        mode: None,
+                        reason: None,
+                    }))
+                    .await,
+                n.server
+                    .homelab_file_attrs(Parameters(FileAttrsParams {
+                        changelog: true,
+                        service: None,
+                        root: Some("apps".into()),
+                        node: Some("charlie".into()),
+                        path: "myapp/conf/a.yml".into(),
+                        owner: None,
+                        group: None,
+                        mode: Some("0600".into()),
+                        reason: None,
+                    }))
+                    .await,
+                n.server
+                    .homelab_file_remove(Parameters(rm("conf/a.yml", None)))
+                    .await,
+                n.server
+                    .homelab_file_remove(Parameters(rmdir("empty")))
+                    .await,
+                n.server
+                    .homelab_file_rename(Parameters(mv("conf/a.yml", "conf/b.yml")))
+                    .await,
+                n.server
+                    .homelab_secret_set(Parameters(SecretSetParams {
+                        changelog: true,
+                        service: "myapp".into(),
+                        node: Some("charlie".into()),
+                        name: "tok2".into(),
+                        key: None,
+                        op_ref: "op://vault/item/field".into(),
+                        transform: None,
+                        owner: None,
+                        group: None,
+                        reason: None,
+                    }))
+                    .await,
+            ];
+            for Json(out) in outs {
+                assert_eq!(out.0["error"], "self_target", "{}", out.0);
+            }
+            for op in [
+                "file.write",
+                "dir.create",
+                "file.attrs",
+                "file.remove",
+                "dir.remove",
+                "file.rename",
+                "secret.set",
+            ] {
+                assert!(!n.ran(op), "{op}: {:?}", n.helper.logged());
+            }
+            assert_eq!(
+                std::fs::read_to_string(n.app("conf/a.yml")).unwrap(),
+                "a: 1\n"
+            );
+            assert!(!n.app("new.txt").exists() && !n.app("newdir").exists());
+
+            let Json(out) = n
+                .server
+                .homelab_file_read(Parameters(file_read_params("conf/a.yml")))
+                .await;
+            assert_eq!(out.0["content"], "a: 1\n", "{}", out.0);
+
+            n.server.self_identity = Some(SelfIdentity {
+                project: "myapp".into(),
+                node: "elsewhere".into(),
+            });
+            let Json(out) = n
+                .server
+                .homelab_file_remove(Parameters(rm("conf/a.yml", None)))
+                .await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
         }
 
         #[tokio::test]
@@ -22549,7 +23186,7 @@ nodes:
                 StreamableHttpService::new(
                     move || Ok(server.clone()),
                     Arc::new(LocalSessionManager::default()),
-                    http_config(),
+                    http_config(&HostPolicy::Any),
                 )
             };
             let probe_dir = tempfile::tempdir().expect("tempdir");
