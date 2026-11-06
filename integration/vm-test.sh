@@ -40,6 +40,15 @@ source "${SCRIPT_DIR}/vm.conf"
 # shellcheck source=integration/lib/bridge-net.sh
 source "${SCRIPT_DIR}/lib/bridge-net.sh"
 
+# SSH options for every connection to VM_HOST. The host's key is always checked
+# (StrictHostKeyChecking=yes): against VM_HOST_KNOWN_HOSTS_FILE alone when set (CI: the
+# pinned keys, .gitea/scripts/vm-host-ssh.sh), else against the user's own known_hosts.
+# VM_HOST_SSH_KEY (optional) pins a specific identity; empty => default resolution.
+# The guest is different: it is a fresh VM with a new host key on every boot, reached
+# with a throwaway key, so its connections (wait_for_vm_ssh, the suites) do not check
+# its host key.
+VM_HOST_SSH_OPTS="-o BatchMode=yes -o StrictHostKeyChecking=yes${VM_HOST_KNOWN_HOSTS_FILE:+ -o UserKnownHostsFile=${VM_HOST_KNOWN_HOSTS_FILE} -o GlobalKnownHostsFile=/dev/null}${VM_HOST_SSH_KEY:+ -o IdentitiesOnly=yes -i ${VM_HOST_SSH_KEY}}"
+
 # Debug logging (set VM_DEBUG=1 or VM_DEBUG=2 for verbose)
 VM_DEBUG="${VM_DEBUG:-0}"
 
@@ -183,11 +192,8 @@ validate_config() {
   local ssh_ok=false attempt err=""
   local max_attempts=12 interval=8
   for attempt in $(seq 1 "${max_attempts}"); do
-    if err=$(ssh -o BatchMode=yes \
+    if err=$(ssh ${VM_HOST_SSH_OPTS} \
       -o ConnectTimeout=10 \
-      -o StrictHostKeyChecking=no \
-      -o UserKnownHostsFile=/dev/null \
-      ${VM_HOST_SSH_KEY:+-o IdentitiesOnly=yes -i ${VM_HOST_SSH_KEY}} \
       "${VM_HOST_USER}@${VM_HOST_ADDR}" \
       "echo 'SSH connection OK'" 2>&1); then
       ssh_ok=true
@@ -205,9 +211,7 @@ validate_config() {
     echo "  Last error: ${err:-<no stderr>}"
     net_diagnostics "${VM_HOST_ADDR}" 22
     echo "  === verbose SSH (-vvv, last 30 lines) ==="
-    ssh -vvv -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=no \
-      -o UserKnownHostsFile=/dev/null \
-      ${VM_HOST_SSH_KEY:+-o IdentitiesOnly=yes -i ${VM_HOST_SSH_KEY}} \
+    ssh -vvv ${VM_HOST_SSH_OPTS} -o ConnectTimeout=10 \
       "${VM_HOST_USER}@${VM_HOST_ADDR}" "echo ok" 2>&1 | sed 's/^/    /' | tail -30 || true
     echo ""
     echo "Possible causes: user missing / key not authorized / sshd down / firewall / transient network blip"
@@ -219,10 +223,9 @@ validate_config() {
 # Functions
 # ============================================================================
 
-# SSH options for VM_HOST connections
-# LogLevel=ERROR suppresses "Warning: Permanently added" messages.
-# VM_HOST_SSH_KEY (optional) pins a specific identity; empty => default resolution.
-SSH_OPTS="-o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR${VM_HOST_SSH_KEY:+ -o IdentitiesOnly=yes -i ${VM_HOST_SSH_KEY}}"
+# SSH options for run_on_host (VM_HOST_SSH_OPTS above); LogLevel=ERROR keeps ssh's
+# notices out of the captured output.
+SSH_OPTS="${VM_HOST_SSH_OPTS} -o LogLevel=ERROR"
 
 # Namespaced resource names (allows parallel CI + local runs)
 TAP_DEVICE="tap-vm-${VM_NAMESPACE}"
