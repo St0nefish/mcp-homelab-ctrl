@@ -314,6 +314,10 @@ grant as sharing the host's.
   another config than the current file renders (compose's config hash differs) is refused
   as `stale_container`, and nothing starts: run `up`, which recreates it. A `start` naming
   services also judges every service they depend on, since compose starts those too.
+  A socket proxy's or grant-pinned image is pulled only for a service the operation
+  starts (for `restart` with `services`, the named ones only); after its upstream tag
+  moves, `start` or `restart` of that service (or of the whole project) is
+  `stale_container` until `up`.
 - To update images: `homelab_check`, `pull`, then `up`.
 - Compose operations take the project lock but no snapshot.
 - Pass `services` to target part of a project; each name must exist in the rendered

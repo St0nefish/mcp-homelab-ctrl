@@ -235,31 +235,21 @@ fn run(rt: &Runtime, ctx: &mut CallContext<'_>, p: &RunParams) -> Result<ExitRes
     let keys = KeySet::project(&o.project.dir_name, LockMode::Ex);
     let _scope = rt.locker.scope(ctx, &keys)?;
 
-    let judge = if p.verb.starts_containers() {
-        Judge::Pin
-    } else {
-        Judge::None
+    let judge = match p.verb {
+        // `restart <service>` runs with `--no-deps` (below): it starts the
+        // named services only.
+        ComposeVerb::Restart => Judge::Pin(Starts::Named),
+        // `up`, `rebuild` and `start <service>` also start what the named
+        // services depend on.
+        v if v.starts_containers() => Judge::Pin(Starts::Closure),
+        _ => Judge::None,
     };
     let prepared = prepare(rt, &o, p.services.as_deref(), judge)?;
     let profiles = prepared.profiles;
     let files = Files::with_pins(prepared.pins.as_ref());
     if matches!(p.verb, ComposeVerb::Start | ComposeVerb::Restart) {
-        // `restart <service>` runs with `--no-deps` (below); `start
-        // <service>` also starts what the named services depend on, so their
-        // dependency closure in the judged render is compared.
-        let judged = match (&p.services, p.verb) {
-            (None, _) => None,
-            (Some(s), ComposeVerb::Restart) => {
-                Some(s.iter().map(|n| n.as_str().to_string()).collect())
-            }
-            (Some(s), _) => {
-                let rendered = prepared.rendered.as_deref().ok_or_else(|| {
-                    HelperError::internal("a starting run judged no rendered config")
-                })?;
-                Some(compose::dependency_closure(rendered, s)?)
-            }
-        };
-        refuse_stale(rt, &o, &files, &profiles, judged.as_ref())?;
+        // The containers of the services the verb starts are compared.
+        refuse_stale(rt, &o, &files, &profiles, prepared.started.as_ref())?;
     }
 
     let program = docker::docker(&rt.programs)?;
@@ -418,7 +408,12 @@ fn oneshot(
 
     // `run --pull never` runs the image the check judged: the helper's own
     // pull, pinned by digest in the override, has already fetched it.
-    let prepared = prepare(rt, &o, Some(std::slice::from_ref(&p.service)), Judge::Pin)?;
+    let prepared = prepare(
+        rt,
+        &o,
+        Some(std::slice::from_ref(&p.service)),
+        Judge::Pin(Starts::Closure),
+    )?;
     let profiles = prepared.profiles;
     let rendered = prepared
         .rendered
@@ -639,7 +634,7 @@ fn remove_oneshot(rt: &Runtime, name: &OneshotName) -> bool {
 /// resolved against the project (the profiles they enable), and, unless
 /// `judge` is [`Judge::None`], the bind and content check — for a run that
 /// creates or starts containers ([`Judge::Pin`]) over the config rendered
-/// with the image pins the helper pulled.
+/// with the image pins the helper pulled for the services the verb starts.
 fn prepare(
     rt: &Runtime,
     o: &compose::Opened<'_>,
@@ -700,6 +695,7 @@ fn prepare(
             profiles,
             rendered: None,
             pins: None,
+            started: None,
         });
     }
     // The bind check judges the config as this run renders it: with the
@@ -714,19 +710,33 @@ fn prepare(
         .map_err(|e| HelperError::internal(e.to_string()).with("reason", "unparsable_output"))?
         .facts;
     let candidates = compose::pin_candidates(rt, &o.project.name, &facts);
+    let started = match (judge, services) {
+        (Judge::Pin(Starts::Named), Some(s)) => {
+            Some(s.iter().map(|n| n.as_str().to_string()).collect())
+        }
+        (Judge::Pin(Starts::Closure), Some(s)) => Some(compose::dependency_closure(&rendered, s)?),
+        _ => None,
+    };
     // A run that starts containers pulls each image that qualifies a service
-    // and pins the run to the digest the registry served (`compose::image`):
-    // the config judged is the one rendered with the pin override, and the
-    // verb runs with the same files.
-    let (rendered, pins, dir) = if judge == Judge::Pin && !candidates.is_empty() {
-        let pins = compose::pull_pins(rt, &candidates)?;
+    // it starts and pins the run to the digest the registry served
+    // (`compose::image`): the config judged is the one rendered with the pin
+    // override, and the verb runs with the same files. A candidate of a
+    // service the run does not start is judged with its predicted pin, as a
+    // report judges it: it is pulled when a run starts it.
+    let (pulled, predicted) = match judge {
+        Judge::Pin(_) => pinned_now(candidates, started.as_ref()),
+        _ => (BTreeMap::new(), candidates),
+    };
+    let (rendered, mut pins, dir) = if pulled.is_empty() {
+        (rendered, compose::image::Pins::new(), None)
+    } else {
+        let pins = compose::pull_pins(rt, &pulled)?;
         let dir = compose::pin_dir(rt, &pins)?;
         let rendered = compose::render(rt, o, &Files::with_pins(dir.as_ref()), &profiles)?
             .map_err(|e| refused(&e))?;
         (rendered, pins, dir)
-    } else {
-        (rendered, compose::predicted_pins(&candidates), None)
     };
+    pins.extend(compose::predicted_pins(&predicted));
     let (_, reports) = compose::full_check(rt, o, &rendered, &read_files, &pins)?;
     let v = bind::violations(&reports);
     if !v.is_empty() {
@@ -736,7 +746,23 @@ fn prepare(
         profiles,
         rendered: Some(rendered),
         pins: dir,
+        started,
     })
+}
+
+/// `candidates` split into those of the services a run starts (`started`;
+/// `None`: every service), which it pulls and pins, and the rest, judged
+/// with their predicted pins.
+fn pinned_now(
+    candidates: BTreeMap<String, crate::proto::docker_ops::ImageRef>,
+    started: Option<&BTreeSet<String>>,
+) -> (
+    BTreeMap<String, crate::proto::docker_ops::ImageRef>,
+    BTreeMap<String, crate::proto::docker_ops::ImageRef>,
+) {
+    candidates
+        .into_iter()
+        .partition(|(svc, _)| started.is_none_or(|s| s.contains(svc)))
 }
 
 /// What [`prepare`] judges, and how it treats the images the helper pins
@@ -750,8 +776,21 @@ enum Judge {
     /// name, nothing pulled.
     Predict,
     /// A verb that creates or starts containers: the full check over the
-    /// config rendered with the pins the helper pulled.
-    Pin,
+    /// config rendered with the pins the helper pulled for the services it
+    /// starts.
+    Pin(Starts),
+}
+
+/// Which services a [`Judge::Pin`] run starts, when it names services (a
+/// run naming none starts every service).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Starts {
+    /// The named services only (`restart`, which runs with `--no-deps`).
+    Named,
+    /// The named services and every service they depend on
+    /// ([`compose::dependency_closure`]): `up`, `rebuild`, `start`, and
+    /// `compose.oneshot`.
+    Closure,
 }
 
 /// What [`prepare`] hands the verb.
@@ -763,6 +802,9 @@ struct Prepared {
     /// The pin override the verb must run with ([`Files::with_pins`]); held
     /// until the verb ends.
     pins: Option<CandidateDir>,
+    /// The services a [`Judge::Pin`] run starts; `None`: every service (or
+    /// no run that starts any).
+    started: Option<BTreeSet<String>>,
 }
 
 /// The profiles a run naming `wanted` enables, each service resolved against

@@ -1110,14 +1110,21 @@ the genuinely unusual:
   (1) no service of the project may build an image of that repository (its
   `image` or a `build.tags` entry); (2) a verb that creates or starts
   containers (`up`, `rebuild`, `start`, `restart`, and `compose.oneshot`)
-  first runs `docker pull -- <tag>` itself and takes the manifest digest
+  first runs `docker pull -- <tag>` itself, for each such service it starts
+  (with `services`: the named ones for `restart`, which runs `--no-deps`, and
+  for the others the named ones and every service they depend on,
+  `compose::dependency_closure`; without: every one), and takes the manifest digest
   from that pull's own `Digest: sha256:<hex>` line, which is what the
   registry resolved the tag to in that pull on either image store (the local
   image's `RepoDigests` are not read: forgeable on the containerd store, and
   free to change between the pull and any later inspect); (3) it writes an
   override compose file, root-owned in a fresh mode-0700 directory beside the
   lock directory, setting `image: <repository>@sha256:<digest>` for exactly
-  those services, and passes it as the last `-f`. The check judges the config
+  those services, and passes it as the last `-f` (compose records it in the
+  `config_files` label; the helper's `docker ps` parser drops that trailing
+  entry, `compose::ends_in_pin_override`). A proxy of a service the run does
+  not start is judged as `compose.config` judges it, pinned from its name,
+  and is pulled by the run that starts it. The check judges the config
   rendered with that override and the verb runs with the same files, so what
   was judged and what runs name the same content: no build or `docker tag`
   between the check and the verb, in this project or another, can change
@@ -1268,7 +1275,10 @@ policy: a container created under an older policy from the same file has the
 same hash and is not caught, so a policy that narrows what is admitted takes
 effect on running containers only at their next `up`. Compose's hash
 function can change between compose releases; after such an upgrade every
-`start` and `restart` is `stale_container` until the next `up`.
+`start` and `restart` is `stale_container` until the next `up`. The same
+holds for a pinned service after its upstream tag moves: the run's pin names
+the new digest, so `start` or `restart` of that service (a whole-project one
+included) is `stale_container` until `up` recreates it.
 
 ### 8.6 Compose capabilities
 

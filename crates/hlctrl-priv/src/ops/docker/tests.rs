@@ -3846,6 +3846,73 @@ fn start_and_oneshot_run_with_the_pin_override() {
     );
 }
 
+/// A run pulls only the candidates of the services it starts: `restart` the
+/// named ones, `up`, `start` and a one-shot also what those depend on, and a
+/// run naming none every one. A candidate of a service it does not start is
+/// judged with its predicted pin, so its mount is not refused.
+#[test]
+fn a_run_pulls_only_the_images_of_the_services_it_starts() {
+    let Some(fx) = Fx::new(true) else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    let tag = "tecnativa/docker-socket-proxy:0.3";
+    let sock = json!({"type": "bind", "source": "/var/run/docker.sock",
+                      "target": "/var/run/docker.sock", "read_only": true});
+    fx.set_config(
+        json!({"name": "web", "services": {
+            "web": {"image": "nginx"},
+            "app": {"image": "nginx", "depends_on": {"proxy": {"condition": "service_started"}}},
+            "proxy": {"image": tag, "volumes": [sock]}
+        }})
+        .to_string(),
+    );
+    std::fs::write(fx.path("fx/services.out"), "web\napp\nproxy\n").unwrap();
+    // Every pull fails: a run that pulls is refused, one that does not runs.
+    std::fs::write(fx.path("fx/pull.fail"), "").unwrap();
+    let pulled = |fx: &Fx| fx.runs().iter().any(|r| r.argv[0] == "pull");
+    for (verb, services) in [("restart", json!(["web"])), ("up", json!(["web"]))] {
+        fx.clear_log();
+        let r = fx.call(
+            "compose.run",
+            json!({"project": "web", "verb": verb, "services": services}),
+        );
+        assert_eq!(ok(&r)["exit_code"], 0, "{verb}: {r}");
+        assert!(!pulled(&fx), "{verb}");
+        assert!(pins_seen(&fx).is_empty(), "{verb}: no override");
+    }
+    fx.clear_log();
+    let r = fx.call(
+        "compose.oneshot",
+        json!({"project": "web", "service": "web", "argv": ["true"]}),
+    );
+    assert_eq!(ok(&r)["exit_code"], 4, "{r}");
+    assert!(!pulled(&fx));
+    for p in [
+        json!({"verb": "restart", "services": ["proxy"]}),
+        json!({"verb": "start", "services": ["app"]}),
+        json!({"verb": "up", "services": ["app"]}),
+        json!({"verb": "restart"}),
+        json!({"verb": "start"}),
+    ] {
+        fx.clear_log();
+        let mut params = p.clone();
+        params["project"] = json!("web");
+        let r = fx.call("compose.run", params);
+        assert_eq!(
+            r["error"]["data"]["reason"], "image_pull_failed",
+            "{p}: {r}"
+        );
+        assert!(pulled(&fx), "{p}");
+    }
+    fx.clear_log();
+    let r = fx.call(
+        "compose.oneshot",
+        json!({"project": "web", "service": "app", "argv": ["true"]}),
+    );
+    assert_eq!(r["error"]["data"]["reason"], "image_pull_failed", "{r}");
+}
+
 /// A grant's pinned image is judged as the helper pins it: admitted when
 /// the render shows the pin of the granted name (the report predicts it),
 /// `capability:image_unverified` when it does not.
