@@ -11,7 +11,8 @@
 //! path that names an object or an array itself (`/labels`) covers everything
 //! inside it, keys included.
 //! The paths of a tool are static (the shape of its result), not the subset
-//! present in one response. An error envelope is marked too, with [`ENVELOPE`]
+//! present in one response: a tool with two shapes (ZFS and btrfs, images and
+//! disk usage) lists the paths of both. An error envelope is marked too, with [`ENVELOPE`]
 //! for every tool: its `message` embeds what the node, a command or a file
 //! said.
 
@@ -31,15 +32,60 @@ const ENVELOPE: &[&str] = &["/message", "/data", "/holders/*/holder/reason"];
 /// tool fails `table_covers_exactly_the_registered_tools` until it has an
 /// entry here.
 pub const UNTRUSTED: &[(&str, &[&str])] = &[
-    ("homelab_which", &["/skipped/*/error"]),
-    ("homelab_status", &["/nodes/*/error"]),
+    (
+        "homelab_which",
+        &[
+            "/matches/*/project",
+            "/matches/*/service",
+            "/matches/*/container",
+            "/matches/*/image",
+            "/matches/*/compose_path",
+            "/skipped/*/error",
+        ],
+    ),
+    (
+        "homelab_status",
+        &[
+            "/nodes/*/containers/*/name",
+            "/nodes/*/containers/*/image",
+            "/nodes/*/error",
+        ],
+    ),
     ("homelab_nodes", &[]),
     (
         "homelab_check",
         &["/errors/*", "/checks/*/registry/message"],
     ),
-    ("homelab_dataset_list", &[]),
-    ("homelab_dataset_destroy_preflight", &[]),
+    // A ZFS node's pools, datasets and mountpoints; a btrfs node's
+    // filesystem labels, mount and subvolume paths.
+    (
+        "homelab_dataset_list",
+        &[
+            "/pools/*/name",
+            "/pools/*/datasets/*/name",
+            "/pools/*/datasets/*/mountpoint",
+            "/filesystems/*/label",
+            "/mount/mount",
+            "/mount/subvolumes/*/path",
+        ],
+    ),
+    // The processes and containers holding the dataset (ZFS: `holders`, and
+    // the holder and overlay blockers; btrfs: the namespace, open-reference
+    // and project-directory blockers), and the hold tags.
+    (
+        "homelab_dataset_destroy_preflight",
+        &[
+            "/holders/holders/*/comm",
+            "/holders/holders/*/container/name",
+            "/holders/overlays/*/containers/*/name",
+            "/holds/*/tag",
+            "/blockers/*/comm",
+            "/blockers/*/container",
+            "/blockers/*/containers/*/name",
+            "/blockers/*/tag",
+            "/blockers/*/project",
+        ],
+    ),
     (
         "homelab_snapshot_list",
         &["/snapshots/*/name", "/snapshots/*/holds/*/tag"],
@@ -97,7 +143,10 @@ pub const UNTRUSTED: &[(&str, &[&str])] = &[
     ("homelab_dataset_rollback", &[]),
     ("homelab_snapshot_create", &[]),
     ("homelab_snapshot_destroy", &[]),
-    ("homelab_docker_usage", &[]),
+    (
+        "homelab_docker_usage",
+        &["/images/*/repository", "/images/*/tag"],
+    ),
     ("homelab_docker_image_prune", &[]),
     ("homelab_helper_update", &[]),
     ("homelab_helper_status", &[]),
@@ -273,26 +322,7 @@ mod tests {
     }
 
     #[test]
-    fn status_which_and_check_error_paths_match_the_results() {
-        use hlctrl_core::types::{NodeStatus, SkippedNode, StatusResult, WhichResult};
-        let status = StatusResult {
-            nodes: vec![NodeStatus {
-                node: s("n1"),
-                reachable: false,
-                containers: None,
-                error: Some(s("ssh: refused")),
-            }],
-        };
-        assert_paths_resolve("homelab_status", &serde_json::to_value(status).unwrap());
-        let which = WhichResult {
-            query: s("web"),
-            matches: vec![],
-            skipped: vec![SkippedNode {
-                node: s("n1"),
-                error: s("timeout"),
-            }],
-        };
-        assert_paths_resolve("homelab_which", &serde_json::to_value(which).unwrap());
+    fn check_paths_match_the_result() {
         use hlctrl_compose::checker::{ContainerCheck, RegistryCheck};
         use hlctrl_compose::registry::RegistryErrorKind;
         let check = ContainerCheck {
@@ -406,12 +436,243 @@ mod tests {
 
     /// Every path of `tool` reaches a node of `v`, a real serialized result.
     fn assert_paths_resolve(tool: &str, v: &Value) {
+        assert_paths_resolve_in(tool, std::slice::from_ref(v));
+    }
+
+    /// Every path of `tool` reaches a node of at least one of `shapes`, the
+    /// real serialized results of a tool with more than one shape.
+    fn assert_paths_resolve_in(tool: &str, shapes: &[Value]) {
         for p in paths(tool) {
             assert!(
-                !resolve(p, v).is_empty(),
-                "{tool}: {p} reaches nothing in {v}"
+                shapes.iter().any(|v| !resolve(p, v).is_empty()),
+                "{tool}: {p} reaches nothing in {shapes:?}"
             );
         }
+    }
+
+    /// The names a node reports in `homelab_which`, `homelab_status`,
+    /// `homelab_docker_usage`, `homelab_dataset_list` and
+    /// `homelab_dataset_destroy_preflight` are marked.
+    #[test]
+    fn node_reported_names_are_marked() {
+        use hlctrl_core::fs::destroy::{Blocker, SnapshotHold};
+        use hlctrl_core::fs::holders::{
+            ContainerRef, HolderClass, HolderScan, MountHolder, OverlayMount,
+        };
+        use hlctrl_core::fs::model::Backend;
+        use hlctrl_core::fs::report::{
+            BtrfsFilesystemReport, BtrfsMountReport, BtrfsSubvolumeReport, NodeVolumes,
+            NodeVolumesResult, Sharenfs, ZfsDatasetReport, ZfsPoolReport,
+        };
+        use hlctrl_core::types::{ContainerInfo, NodeStatus, ServiceMatch, StatusResult};
+        use hlctrl_priv::proto::btrfs_ops::BtrfsBlocker;
+        use hlctrl_priv::proto::docker_ops::{DfResult, DfRow, ImageRow};
+
+        let which = hlctrl_core::types::WhichResult {
+            query: s("web"),
+            matches: vec![ServiceMatch {
+                project: s("web"),
+                service: s("app"),
+                node: s("n1"),
+                container: s("web-app-1"),
+                state: s("running"),
+                status: s("Up"),
+                image: s("img:1"),
+                compose_path: s("/srv/web/compose.yaml"),
+                ports: vec![],
+                root: None,
+            }],
+            skipped: vec![hlctrl_core::types::SkippedNode {
+                node: s("n2"),
+                error: s("timeout"),
+            }],
+        };
+        assert_paths_resolve("homelab_which", &serde_json::to_value(which).unwrap());
+        let status = StatusResult {
+            nodes: vec![
+                NodeStatus {
+                    node: s("n1"),
+                    reachable: true,
+                    containers: Some(vec![ContainerInfo {
+                        name: s("web-app-1"),
+                        image: s("img:1"),
+                        state: s("running"),
+                        status: s("Up"),
+                        ports: vec![],
+                    }]),
+                    error: None,
+                },
+                NodeStatus {
+                    node: s("n2"),
+                    reachable: false,
+                    containers: None,
+                    error: Some(s("refused")),
+                },
+            ],
+        };
+        assert_paths_resolve("homelab_status", &serde_json::to_value(status).unwrap());
+
+        // `homelab_docker_usage`: the images view, and the df view, which
+        // carries counts and sizes only.
+        let row = ImageRow {
+            id: s("sha256:1"),
+            repository: s("img"),
+            tag: s("1"),
+            digest: s("sha256:2"),
+            created_at: s("now"),
+            size: s("1MB"),
+        };
+        let df_row = || DfRow {
+            total: s("1"),
+            active: s("1"),
+            size: s("1MB"),
+            reclaimable: s("0B"),
+        };
+        let df = serde_json::to_value(DfResult {
+            images: df_row(),
+            containers: df_row(),
+            volumes: df_row(),
+            build_cache: df_row(),
+        })
+        .unwrap();
+        assert_paths_resolve_in(
+            "homelab_docker_usage",
+            &[json!({"node": "n1", "images": [row]}), df],
+        );
+
+        let zfs = NodeVolumes {
+            node: s("n1"),
+            backend: Backend::Zfs,
+            result: NodeVolumesResult::Zfs {
+                pools: vec![ZfsPoolReport {
+                    name: s("tank"),
+                    size: 1,
+                    alloc: 1,
+                    free: 1,
+                    capacity: None,
+                    health: s("ONLINE"),
+                    datasets: vec![ZfsDatasetReport {
+                        name: s("tank/web"),
+                        used: 1,
+                        avail: None,
+                        mountpoint: s("/tank/web"),
+                        sharenfs: Sharenfs::Absent,
+                    }],
+                    hidden_datasets: 0,
+                }],
+                hidden_pools: 0,
+            },
+        };
+        let btrfs = NodeVolumes {
+            node: s("n2"),
+            backend: Backend::Btrfs,
+            result: NodeVolumesResult::Btrfs {
+                filesystems: vec![BtrfsFilesystemReport {
+                    label: Some(s("data")),
+                    uuid: s("u"),
+                    total_devices: None,
+                    fs_bytes_used: None,
+                    device_size_total: None,
+                }],
+                mount: Some(BtrfsMountReport {
+                    mount: s("/srv"),
+                    device_size: None,
+                    used: None,
+                    free_estimated: None,
+                    subvolumes: vec![BtrfsSubvolumeReport {
+                        id: 256,
+                        path: s("web"),
+                        used: None,
+                        avail: None,
+                    }],
+                    hidden_subvolumes: 0,
+                }),
+            },
+        };
+        assert_paths_resolve_in(
+            "homelab_dataset_list",
+            &[
+                serde_json::to_value(zfs).unwrap(),
+                serde_json::to_value(btrfs).unwrap(),
+            ],
+        );
+
+        // The parts of a ZFS preflight report that carry node-reported
+        // names (the rest are dataset fields this server parsed), and a
+        // btrfs one's blockers.
+        let container = ContainerRef {
+            name: s("web-app-1"),
+            id: s("abc"),
+        };
+        let scan = HolderScan {
+            holders: vec![MountHolder {
+                class: HolderClass::Container,
+                pid: 1,
+                comm: s("sh"),
+                mnt_ns: 1,
+                container: Some(container.clone()),
+                namespace_mount: true,
+                independent_mount: true,
+                open_reference: false,
+                mounts: vec![],
+                host_peers: None,
+            }],
+            overlays: vec![OverlayMount {
+                mount_point: s("/x"),
+                mnt_ns: 1,
+                host_namespace: true,
+                dirs: vec![],
+                containers: vec![container.clone()],
+            }],
+            containers_known: true,
+            truncated: false,
+        };
+        let zfs_blockers = vec![
+            Blocker::ContainerHolder {
+                container: s("web-app-1"),
+                container_id: s("abc"),
+                pid: 1,
+                comm: s("sh"),
+                mnt_ns: 1,
+                namespace_mount: true,
+                independent_mount: true,
+                open_reference: false,
+                mounts: vec![],
+                host_peers: None,
+            },
+            Blocker::Hold {
+                snapshot: s("tank/web@s"),
+                tag: s("keep"),
+            },
+            Blocker::OverlayMount {
+                mount_point: s("/x"),
+                mnt_ns: 1,
+                host_namespace: true,
+                dirs: vec![],
+                containers: vec![container],
+            },
+        ];
+        let holds = vec![SnapshotHold {
+            snapshot: s("tank/web@s"),
+            tag: s("keep"),
+            timestamp: s("now"),
+        }];
+        let btrfs_blockers = vec![
+            BtrfsBlocker::NamespaceMount {
+                pid: 1,
+                comm: s("sh"),
+                mnt_ns: 1,
+                container: Some(s("web-app-1")),
+            },
+            BtrfsBlocker::ProjectDirectory { project: s("web") },
+        ];
+        assert_paths_resolve_in(
+            "homelab_dataset_destroy_preflight",
+            &[
+                json!({"holders": scan, "holds": holds, "blockers": zfs_blockers}),
+                json!({"backend": "btrfs", "blockers": btrfs_blockers}),
+            ],
+        );
     }
 
     #[test]

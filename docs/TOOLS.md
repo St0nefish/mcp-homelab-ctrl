@@ -517,7 +517,18 @@ and disagree resolve to `required`.
   An error envelope carries `untrusted` for every tool, with `/message`,
   `/data` and `/holders/*/holder/reason`: its `message` quotes what the node,
   a command, a forge or a file said. Paths by tool:
-  `homelab_which` `/skipped/*/error`; `homelab_status` `/nodes/*/error`;
+  `homelab_which` `/matches/*/project`, `/matches/*/service`,
+  `/matches/*/container`, `/matches/*/image`, `/matches/*/compose_path`,
+  `/skipped/*/error`; `homelab_status` `/nodes/*/containers/*/name`,
+  `/nodes/*/containers/*/image`, `/nodes/*/error`;
+  `homelab_docker_usage` `/images/*/repository`, `/images/*/tag`;
+  `homelab_dataset_list` `/pools/*/name`, `/pools/*/datasets/*/name`,
+  `/pools/*/datasets/*/mountpoint`, `/filesystems/*/label`, `/mount/mount`,
+  `/mount/subvolumes/*/path`; `homelab_dataset_destroy_preflight`
+  `/holders/holders/*/comm`, `/holders/holders/*/container/name`,
+  `/holders/overlays/*/containers/*/name`, `/holds/*/tag`,
+  `/blockers/*/comm`, `/blockers/*/container`,
+  `/blockers/*/containers/*/name`, `/blockers/*/tag`, `/blockers/*/project`;
   `homelab_check` `/errors/*`, `/checks/*/registry/message`;
   `homelab_logs` `/lines`; `homelab_file_read` `/content`,
   `/entries/*/path`, `/entries/*/link_target`; `homelab_file_edit` and
