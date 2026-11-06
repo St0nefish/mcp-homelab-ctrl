@@ -1517,7 +1517,7 @@ fn floors_and_symlinks_win_over_classes() {
 fn tecnativa(env: &[(&str, &str)]) -> ServiceFacts {
     ServiceFacts {
         image: Some("tecnativa/docker-socket-proxy:0.3".into()),
-        image_origin: crate::compose::image::Origin::Registry,
+        image_pinned: Some("tecnativa/docker-socket-proxy:0.3".into()),
         environment: env
             .iter()
             .map(|(k, v)| ((*k).to_string(), Some((*v).to_string())))
@@ -1593,7 +1593,7 @@ fn a_vetted_proxy_mounts_the_socket_by_tier() {
     // Wollomatic, from its flags.
     let wollo = |args: &[&str]| ServiceFacts {
         image: Some("ghcr.io/wollomatic/socket-proxy:1".into()),
-        image_origin: crate::compose::image::Origin::Registry,
+        image_pinned: Some("ghcr.io/wollomatic/socket-proxy:1".into()),
         command: Some(args.iter().map(|s| s.to_string()).collect()),
         ..ServiceFacts::default()
     };
@@ -1633,7 +1633,7 @@ fn each_disqualifier_leaves_the_socket_to_the_profiles() {
             vec![(K::SecretFile, "/pool1/docker/web/secrets/db")],
         ),
     ];
-    let disqualifiers: [(&str, Disqualify); 14] = [
+    let disqualifiers: [(&str, Disqualify); 13] = [
         ("privileged", |f| f.privileged = true),
         ("cap_add", |f| f.cap_add = vec!["NET_ADMIN".into()]),
         ("group_add", |f| f.group_add = vec!["video".into()]),
@@ -1650,11 +1650,8 @@ fn each_disqualifier_leaves_the_socket_to_the_profiles() {
         ("its repository built in the project", |f| {
             f.image_built = true
         }),
-        ("a local image of that name", |f| {
-            f.image_origin = crate::compose::image::Origin::Local;
-        }),
-        ("not pulled", |f| {
-            f.image_origin = crate::compose::image::Origin::Absent;
+        ("not pinned by the helper", |f| {
+            f.image_pinned = None;
         }),
         ("wrong image", |f| f.image = Some("alpine:3.21".into())),
         ("lookalike registry", |f| {

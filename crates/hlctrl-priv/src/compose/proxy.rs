@@ -3,10 +3,11 @@
 //! socket is the service's only host mount) and the verdict.
 //!
 //! A service is a candidate when its image is one of [`PROXY_IMAGES`] from
-//! Docker Hub or `ghcr.io`, the local image of that name was pulled from that
-//! repository and the project builds no image of it ([`super::image`]: a tag
-//! is a name any local build or tag on the node can take), it is not built
-//! here, and nothing about it widens what the container can reach:
+//! Docker Hub or `ghcr.io`, the helper pinned it for this run to the digest
+//! that repository's registry served for its tag and the project builds no
+//! image of it ([`super::image`]: a tag is a name any local build or tag on
+//! the node can take), it is not built here, and nothing about it widens what
+//! the container can reach:
 //! not `privileged`, no `cap_add`, no `devices`, no host namespace, no
 //! unconfined `security_opt`, no `group_add`, no device request, no
 //! `annotations`, no `volumes_from`, no lifecycle hook. Its tier says whether the proxy
@@ -14,7 +15,7 @@
 //! [`Tier::Write`].
 
 use super::extract::ServiceFacts;
-use super::image::provenance;
+use super::image::qualifies;
 
 /// The proxy images recognized, by repository (lowercase, no registry, tag
 /// or digest).
@@ -94,7 +95,7 @@ pub fn image_kind(image: &str) -> Option<ProxyImage> {
 pub fn candidate(f: &ServiceFacts) -> Option<ProxyImage> {
     let image = f.image.as_deref()?;
     let kind = image_kind(image)?;
-    let widened = provenance(f.image_origin, f.image_built).is_err()
+    let widened = !qualifies(f)
         || f.build
         || f.hooks
         || f.privileged
@@ -226,19 +227,16 @@ mod tests {
 
     #[test]
     fn each_disqualifier_removes_the_candidate() {
-        use crate::compose::image::Origin;
         let mut ok = facts("tecnativa/docker-socket-proxy:0.3");
-        ok.image_origin = Origin::Registry;
+        ok.image_pinned = ok.image.clone();
         assert_eq!(candidate(&ok), Some(ProxyImage::Tecnativa));
         let mut bad = Vec::new();
         for set in [
             |f: &mut ServiceFacts| f.build = true,
             |f: &mut ServiceFacts| f.hooks = true,
-            // Not pulled from its registry, absent, not inspected, or an
-            // image of its repository is built in the project.
-            |f: &mut ServiceFacts| f.image_origin = Origin::Local,
-            |f: &mut ServiceFacts| f.image_origin = Origin::Absent,
-            |f: &mut ServiceFacts| f.image_origin = Origin::Unchecked,
+            // Not pinned by the helper, or an image of its repository is
+            // built in the project.
+            |f: &mut ServiceFacts| f.image_pinned = None,
             |f: &mut ServiceFacts| f.image_built = true,
             |f: &mut ServiceFacts| f.privileged = true,
             |f: &mut ServiceFacts| f.cap_add = vec!["NET_ADMIN".into()],

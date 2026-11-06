@@ -81,8 +81,8 @@ for that grant.
   unless node policy grants them to that one `project/service`. The compose
   file is writable through the file tools, so a caller who may write it can
   change a granted service's command or image and use the granted capability:
-  pinning `image` in the grant limits the image swap (the image must be one
-  pulled from that repository, §8.6), and
+  pinning `image` in the grant limits the image swap (each run is pinned to
+  the digest the registry serves for that tag, §8.6), and
   nothing limits the command beyond the grant itself. Images, environment and
   commands are not otherwise judged.
 - A secret deliberately given to a container (`env_file`, compose `secrets:`,
@@ -421,7 +421,9 @@ privileged one is refused. Then it runs `docker compose run --rm --no-deps -T
 entrypoint, label, build, detach, TTY or privilege flag is representable, so
 the container is the service exactly as its definition renders it; the name is
 the helper's own (`<project>-<service>-oneshot-<16 hex>`), never a caller's.
-The image is never pulled and dependencies are not started. Bounds, the
+Compose pulls no image and starts no dependency; an image the helper pins
+(§8.5 "vetted socket proxy", §8.6 image pins) is pulled by the helper before
+the check, and the run uses the same override file as `up`. Bounds, the
 output scrub, the audit row (with the compose service) and the changelog entry
 (`<project>/<service>: <program>`) are `docker.exec`'s; the scrub covers the
 project's `secrets/` files and the service's rendered values of every variable a
@@ -1090,25 +1092,38 @@ the genuinely unusual:
   component by component in code; no class names a raw block device or the
   docker socket, and an unknown class name fails the load.
 - A **vetted socket proxy** — a `tecnativa/docker-socket-proxy` or
-  `wollomatic/socket-proxy` image from Docker Hub or `ghcr.io` that the node
-  pulled from that repository, not built locally, not privileged, with no
+  `wollomatic/socket-proxy` image from Docker Hub or `ghcr.io` that the
+  helper pinned to the digest that repository's registry served, not built
+  locally, not privileged, with no
   added capabilities, devices, host namespaces, unconfined security options,
   `annotations`, `volumes_from` or lifecycle hooks, whose only host mount is the docker
   socket — may mount the raw socket. A tag is a name any local build or tag
-  on the node can take, so the image qualifies only when (1) no service of the
-  project builds an image of that repository (its `image` or a `build.tags`
-  entry), and (2) `docker image inspect` of the name lists a `RepoDigests`
-  entry of that same repository: a locally built image has none, one tagged
-  from a local build or from another repository's image has none of this one
-  (`hlctrl_priv::compose::image`). An image the node does not have would be
-  pulled by `up` after the check, so it does not qualify either: the caller
-  runs compose `pull` first. A proxy image that does not qualify is no vetted
-  proxy: its socket mount is refused, and a report beside it says why
-  (`socket_proxy_not_pulled` when the node has no image of that name,
-  `socket_proxy_unverified` otherwise). The image is judged as the node has it
-  under the project lock; a build of another project that retags the same
-  name between the check and the verb is not seen (it is seen by the next
-  check). One that forwards
+  on the node can take, and nothing the node records about a local image
+  proves where it came from (on the containerd image store, `RepoDigests` is
+  derived from the local image record). So the compose file names the proxy
+  by tag, and the helper pins it per run (`hlctrl_priv::compose::image`):
+  (1) no service of the project may build an image of that repository (its
+  `image` or a `build.tags` entry); (2) a verb that creates or starts
+  containers (`up`, `rebuild`, `start`, `restart`, and `compose.oneshot`)
+  first runs `docker pull -- <tag>` itself and takes the manifest digest
+  from that pull's own `Digest: sha256:<hex>` line, which is what the
+  registry resolved the tag to in that pull on either image store (the local
+  image's `RepoDigests` are not read: forgeable on the containerd store, and
+  free to change between the pull and any later inspect); (3) it writes an
+  override compose file, root-owned in a fresh mode-0700 directory beside the
+  lock directory, setting `image: <repository>@sha256:<digest>` for exactly
+  those services, and passes it as the last `-f`. The check judges the config
+  rendered with that override and the verb runs with the same files, so what
+  was judged and what runs name the same content: no build or `docker tag`
+  between the check and the verb, in this project or another, can change
+  what a digest names. A pull that fails (`command_failed`, reason
+  `image_pull_failed`) or prints no single digest (`internal`, reason
+  `image_pull_digest`) refuses the operation before compose runs. A render
+  that does not show the pin, or a proxy whose repository the project
+  builds, is no vetted proxy: its socket mount is refused, and a
+  `socket_proxy_unverified` report beside it says why. `compose.config` and
+  `compose.build`, which start no container, pull nothing and judge each such
+  service as the run will pin it. One that forwards
   only reads needs no policy line; one that forwards writes (or whose tier
   cannot be read from its rendered environment and command) needs its
   `project/service` in `bind.write_proxies`. Every other service mounting
@@ -1279,18 +1294,18 @@ By default every one is refused. Node policy's `compose.grants` admits a
 listed allowance for exactly one `project/service` (a bare-project key fails
 the load; there is no global grant, wildcard or allow-everything flag); an
 admitted capability's rule is `compose_grant`, and anything the grant does not
-list is still refused. A grant may pin `image`: the service's rendered image
-must then equal it and the service may not `build`, or each capability the
-grant would admit is `capability:image_mismatch`; and the image must
-qualify as a vetted proxy's does (§8.5: no service of the project builds an
-image of its repository, and the node's image of that name was pulled from
-that repository), or each is `capability:image_not_pulled` (the node has no
-image of that name: run compose `pull` first) or
-`capability:image_unverified` (anything else). A tag is a name: another
-service's `build`, a build of another project or a `docker tag` on the node
-can give it to any image, and compose runs a local image of that name without
-pulling; the provenance check keeps the granted image one the registry served
-under that repository. A grant's `volumes` lists, by docker name, the named volumes the
+list is still refused. A grant may pin `image` (a tag, as the compose file
+writes it): the service's image must then equal it and the service may not
+`build`, or each capability the grant would admit is
+`capability:image_mismatch`; and the image is pinned per run as a vetted
+proxy's is (§8.5: no service of the project builds an image of its
+repository; the helper pulls the tag, and the run judges and runs the
+override that sets `<repository>@sha256:<digest>`, the digest that pull
+returned), or each is `capability:image_unverified`. A pull that fails
+refuses the operation. A tag is a name: another service's `build`, a build of
+another project or a `docker tag` on the node can give it to any image, and
+compose runs a local image of that name without pulling; the per-run digest
+pin keeps what runs the content the registry served for that tag. A grant's `volumes` lists, by docker name, the named volumes the
 service may mount that are not its project's own (§8.5 "Named volumes"),
 admitted under the same `image` pin; its `networks` lists, the same way,
 the existing networks the service may attach to although they are not its
@@ -1626,7 +1641,7 @@ unless marked unverified.
 | By-reference secret write | Done. `homelab_secret_set` resolves `op://` with the `op` CLI under its own service-account token; plaintext only in a zeroizing buffer and the helper's stdin stream. |
 | Helper-side secret values | Done. `homelab_secret_generate` and `homelab_secret_copy` (`hlctrl secret-generate`, `secret-copy`) over `secret.generate` and `secret.copy`: the value is drawn or copied inside the helper and never reaches the controller; grantable (a copy on project or root rules covering both projects, never a node rule); pre-write snapshot of the destination. Unit-tested against the real helper ops over a tempdir; VM suite cases `helper_secret_generate_and_copy` and `helper_secret_copy_and_generate_stay_in_secrets`. |
 | Bind policy | Done. `compose::bind::check` with pre-check, profiles, grants, the `contains_secrets` and `docker_state` exceptions, node-level bind classes (`gpu`, `host-metrics`, `host-logs`) and vetted docker-socket proxies (`write_proxies` opt-in for the write tier); `hlctrl policy audit` drafts a `bind` from the verdicts, node-level settings first, and reports the exception counts. |
-| Compose capabilities | Done. `compose::content::check` refuses `privileged`, `cap_add`, host namespaces, unconfined `security_opt`, `device_cgroup_rules`, `group_add`, device requests (each `gpus` or reservation entry, CDI names in `devices`), `annotations`, an off-node `logging` driver or option and an OOM exemption unless a `compose.grants` entry for that `project/service` lists them (`gpu` for any device, `devices` for exact CDI names), with an optional pinned image that must be one the node pulled from its registry (`compose::image`); `content::volumes` and `content::networks` judge the existing volumes and networks that are not the project's own (`volumes`, `networks` grant lists); `start`/`restart` refuse a `stale_container`; `hlctrl policy audit` lists capability refusals as ungrantable and drafts no `compose` section. Covered by unit tests and the VM suite (`helper_judges_compose_capabilities`). |
+| Compose capabilities | Done. `compose::content::check` refuses `privileged`, `cap_add`, host namespaces, unconfined `security_opt`, `device_cgroup_rules`, `group_add`, device requests (each `gpus` or reservation entry, CDI names in `devices`), `annotations`, an off-node `logging` driver or option and an OOM exemption unless a `compose.grants` entry for that `project/service` lists them (`gpu` for any device, `devices` for exact CDI names), with an optional pinned image that each run pulls and pins to its registry digest through a helper-owned override file (`compose::image`, `compose::pull_pins`); `content::volumes` and `content::networks` judge the existing volumes and networks that are not the project's own (`volumes`, `networks` grant lists); `start`/`restart` refuse a `stale_container`; `hlctrl policy audit` lists capability refusals as ungrantable and drafts no `compose` section. Covered by unit tests and the VM suite (`helper_judges_compose_capabilities`). |
 | Compose build and limits | Done. `compose.build` (`docker compose build [--no-cache] [--pull] [--with-dependencies -- <service>…]`, Compose 2.24.0 or newer when services are named) is its own op with the pre-check, bind check and EX project lock of `compose.run`; `homelab_compose`/`hlctrl compose rebuild` with `no_cache`/`pull` call it before the `rebuild` in one lock session that holds the project lock across both steps (30 s wait, `locked` when busy) and report which `stage` failed. A helper without the op is answered with a hint to update it. Every streamed compose child is killed after 2 hours (`build`, `up`, `pull`, `rebuild`) or 1 hour (every other verb), or 64 MiB of output (`limit_exceeded`), and the controller keeps the last 2000 lines of each stream. |
 | Compose one-shot | Done in code; **VM suite cases written but not yet run against the guest** (`helper_compose_oneshot_runs_reports_and_leaves_no_container`, `helper_compose_oneshot_runs_nothing_the_checks_refuse`). `compose.oneshot` (`ops::compose::oneshot`) under the EX project lock, after the pre-check, render and bind and capability checks of `up` and, with `exec_into_privileged: false`, the privileged judgement of the rendered service; `docker compose run --rm --no-deps -T --pull never --name <helper's own>`, bounded and scrubbed as `docker.exec`, a killed run's container removed by name (`container_left` when that fails). `homelab_compose_run` and `hlctrl compose-run` over `node_ops::compose_oneshot` and `run_recorded_exec`; grantable on project and root rules only. A node needs a helper that serves `compose.oneshot` (`hlctrl privileges --update`). |
 | Locks | Done. Helper `flock` keys, global order, `lock.session`, implied keys, destroy set, `lock.status`; the controller holds no lock of its own. |

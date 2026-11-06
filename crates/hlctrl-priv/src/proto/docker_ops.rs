@@ -1503,19 +1503,13 @@ crate::floor::id_enum! {
         /// The grant pins an `image` the service does not run as written,
         /// or the service builds its image.
         CapImageMismatch => "capability:image_mismatch",
-        /// The grant pins an `image` the node has no image of: compose would
-        /// pull it after the check. Pull it first.
-        CapImageNotPulled => "capability:image_not_pulled",
-        /// The grant pins an `image` that is built in the project, or whose
-        /// local image was not pulled from its repository (built or tagged
-        /// on the node).
+        /// The grant pins an `image` that is built in the project, or that
+        /// the helper did not pin the run to its registry digest (the render
+        /// does not show the pin, or the name is no image reference).
         CapImageUnverified => "capability:image_unverified",
-        /// A recognized socket-proxy image the node has no image of: it is
-        /// no vetted proxy until pulled.
-        SocketProxyNotPulled => "socket_proxy_not_pulled",
-        /// A recognized socket-proxy image built in the project, or whose
-        /// local image was not pulled from its repository: it is no vetted
-        /// proxy.
+        /// A recognized socket-proxy image built in the project, or that the
+        /// helper did not pin the run to its registry digest: it is no
+        /// vetted proxy.
         SocketProxyUnverified => "socket_proxy_unverified",
         /// A rendered compose key (or a value of one) the check neither
         /// judges nor knows to be harmless; never admitted.
@@ -2000,16 +1994,8 @@ mod tests {
                 BindRule::Fixed(F::CapImageMismatch),
             ),
             (
-                "capability:image_not_pulled",
-                BindRule::Fixed(F::CapImageNotPulled),
-            ),
-            (
                 "capability:image_unverified",
                 BindRule::Fixed(F::CapImageUnverified),
-            ),
-            (
-                "socket_proxy_not_pulled",
-                BindRule::Fixed(F::SocketProxyNotPulled),
             ),
             (
                 "socket_proxy_unverified",

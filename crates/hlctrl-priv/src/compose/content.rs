@@ -45,11 +45,10 @@
 //! has no `build` section: each capability it would admit is then
 //! `capability:image_mismatch`; and nothing unless the image qualifies
 //! ([`super::image`]: no service of the project builds an image of its
-//! repository, and the local image of that name was pulled from it), since a
-//! tag is a name any local build or tag can take: each is then
-//! `capability:image_not_pulled` when the node has no image of that name,
-//! else `capability:image_unverified`. A service that sets none of these gets
-//! no report.
+//! repository, and the helper pinned the run to the digest the registry
+//! served for the pinned name), since a tag is a name any local build or tag
+//! can take: each is then `capability:image_unverified`. A service that sets
+//! none of these gets no report.
 //!
 //! [`volumes`] judges, under the same grant, the named volumes a service
 //! mounts that are not its project's own; [`networks`] the existing networks
@@ -64,7 +63,7 @@ use crate::proto::docker_ops::{FixedBindRule as Fixed, HostPathKind, HostPathRep
 use crate::proto::types::{ProjectName, ServiceName};
 
 use super::extract::{DeviceCount, DeviceRequest, Reservation, ServiceFacts};
-use super::image::{Doubt, provenance};
+use super::image::qualifies;
 
 /// The allow rule of a granted capability.
 pub const GRANTED: &str = "compose_grant";
@@ -285,21 +284,24 @@ fn grant_of<'c>(project: &ProjectName, compose: &'c Compose, svc: &str) -> Optio
 }
 
 /// Whether a grant's `image` pin lets it admit anything for this service:
-/// no pin; or the rendered `image` equals the pin, the service builds
-/// nothing, and the image qualifies ([`provenance`]), since a tag is a name
+/// no pin; or the image the project names equals the pin (the name the
+/// helper pinned from, when it pinned the service), the service builds
+/// nothing, and the image qualifies ([`qualifies`]), since a tag is a name
 /// any local build or tag can take. `Err` is the refusal of every item the
 /// grant would admit.
 fn image_gate(grant: Option<&CapGrant>, f: &ServiceFacts) -> Result<(), Fixed> {
     let Some(pin) = grant.and_then(|g| g.image.as_deref()) else {
         return Ok(());
     };
-    if f.build || f.image.as_deref() != Some(pin) {
+    let named = f.image_pinned.as_deref().or(f.image.as_deref());
+    if f.build || named != Some(pin) {
         return Err(Fixed::CapImageMismatch);
     }
-    provenance(f.image_origin, f.image_built).map_err(|d| match d {
-        Doubt::NotPulled => Fixed::CapImageNotPulled,
-        Doubt::Unverified => Fixed::CapImageUnverified,
-    })
+    if qualifies(f) {
+        Ok(())
+    } else {
+        Err(Fixed::CapImageUnverified)
+    }
 }
 
 fn verdict(covered: bool, gate: Result<(), Fixed>, refusal: Fixed) -> (bool, String) {

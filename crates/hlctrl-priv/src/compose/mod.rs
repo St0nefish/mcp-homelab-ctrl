@@ -438,6 +438,35 @@ pub enum Files<'a> {
     Real,
     /// Copies, as `/proc/self/fd/N/<name>`.
     Copy(&'a CandidateDir),
+    /// The project's own files, then the helper's image-pin override
+    /// ([`image::override_file`]) as `/proc/self/fd/N/<name>`.
+    Pinned(&'a CandidateDir),
+}
+
+impl<'a> Files<'a> {
+    /// The project's own files, plus the run's pin override when it has one.
+    pub fn with_pins(pins: Option<&'a CandidateDir>) -> Self {
+        pins.map_or(Files::Real, Files::Pinned)
+    }
+}
+
+/// The file name of a run's image-pin override in its [`CandidateDir`].
+pub const PIN_FILE: &str = "hlctrl-image-pins.yml";
+
+/// The helper-private directory candidate copies and pin overrides are
+/// created in: the lock directory's parent (`/run/hlctrl-priv/` in
+/// production).
+///
+/// # Errors
+///
+/// `internal` when the lock directory has no parent.
+pub fn runtime_dir(rt: &Runtime) -> Result<std::path::PathBuf, HelperError> {
+    rt.locker
+        .dirs()
+        .locks
+        .parent()
+        .map(Path::to_path_buf)
+        .ok_or_else(|| HelperError::internal("the lock directory has no parent"))
 }
 
 /// `$DOCKER compose [--progress json] -p <p> --project-directory . -f <f>…`,
@@ -483,19 +512,17 @@ fn compose_cmd_with<'a>(
         .opt("-p", &o.project.name)
         .map_err(argv_err)?
         .lits(&["--project-directory", "."]);
-    match files {
-        Files::Real => {
-            for f in &o.project.files {
-                c = c.opt("-f", &ComposeFileArg(f.clone())).map_err(argv_err)?;
-            }
+    if matches!(files, Files::Real | Files::Pinned(_)) {
+        for f in &o.project.files {
+            c = c.opt("-f", &ComposeFileArg(f.clone())).map_err(argv_err)?;
         }
-        Files::Copy(cd) => {
-            for f in &cd.files {
-                c = c
-                    .lit("-f")
-                    .fd_child(cd.dir.as_fd(), &ComposeFileArg(f.clone()))
-                    .map_err(argv_err)?;
-            }
+    }
+    if let Files::Copy(cd) | Files::Pinned(cd) = files {
+        for f in &cd.files {
+            c = c
+                .lit("-f")
+                .fd_child(cd.dir.as_fd(), &ComposeFileArg(f.clone()))
+                .map_err(argv_err)?;
         }
     }
     Ok(c.cwd(o.dir.as_fd()))
@@ -629,10 +656,11 @@ pub fn services(
 pub fn config_hashes(
     rt: &Runtime,
     o: &Opened<'_>,
+    files: &Files<'_>,
     profiles: &[ProfileName],
 ) -> Result<Result<BTreeMap<String, String>, String>, HelperError> {
     let program = docker::docker(&rt.programs)?;
-    let c = with_profiles(compose_cmd(program, o, &Files::Real, false)?, profiles)?
+    let c = with_profiles(compose_cmd(program, o, files, false)?, profiles)?
         .lits(&["config", "--hash", "*"]);
     let out = docker::capture(&c)?;
     if !out.status().success() {
@@ -925,11 +953,10 @@ pub fn existing_networks(
     out
 }
 
-/// The `socket_proxy_not_pulled` and `socket_proxy_unverified` refusals: a
-/// service whose image is a recognized socket proxy ([`proxy::image_kind`])
-/// that does not qualify ([`image::provenance`]) and that has a mount
-/// refused. It is no vetted proxy (§10.3); this says why beside the mount's
-/// own refusal.
+/// The `socket_proxy_unverified` refusal: a service whose image is a
+/// recognized socket proxy ([`proxy::image_kind`]) that does not qualify
+/// ([`image::qualifies`]) and that has a mount refused. It is no vetted
+/// proxy (§10.3); this says why beside the mount's own refusal.
 fn unverified_proxies(
     facts: &BTreeMap<String, extract::ServiceFacts>,
     reports: &[HostPathReport],
@@ -940,68 +967,170 @@ fn unverified_proxies(
         .filter_map(|(svc, f)| {
             let image = f.image.as_deref()?;
             proxy::image_kind(image)?;
-            let doubt = image::provenance(f.image_origin, f.image_built).err()?;
+            if image::qualifies(f) {
+                return None;
+            }
             let refused_mount = reports.iter().any(|r| {
                 r.service.as_deref() == Some(svc.as_str()) && !r.allowed && r.kind.is_mount()
             });
-            let rule = match doubt {
-                image::Doubt::NotPulled => Fixed::SocketProxyNotPulled,
-                image::Doubt::Unverified => Fixed::SocketProxyUnverified,
-            };
             refused_mount.then(|| HostPathReport {
                 service: Some(svc.clone()),
                 kind: HostPathKind::Capability,
                 path: format!("image:{image}"),
                 read_only: false,
                 allowed: false,
-                rule: rule.id().to_string(),
+                rule: Fixed::SocketProxyUnverified.id().to_string(),
             })
         })
         .collect()
 }
 
-/// Inspect, once per image, the image of every service whose provenance a
-/// verdict reads ([`image`]): a recognized socket proxy's, and one a grant
-/// pins and the service runs. An image of a repository the project builds is
-/// not inspected (it never qualifies), nor is a name that is not an
-/// [`ImageRef`](crate::proto::docker_ops::ImageRef); both stay
-/// [`image::Origin::Unchecked`].
-///
-/// # Errors
-///
-/// docker's.
-fn inspect_origins(
+/// The services of a render whose image the helper pins for a run
+/// ([`image`]), each with the image the project names: a recognized socket
+/// proxy's, and one a grant pins and the service runs as written. A service
+/// that runs an image of a repository the project builds is not pinned (it
+/// never qualifies), nor is one whose image is no
+/// [`ImageRef`](crate::proto::docker_ops::ImageRef).
+pub fn pin_candidates(
     rt: &Runtime,
     project: &crate::proto::types::ProjectName,
-    facts: &mut BTreeMap<String, extract::ServiceFacts>,
-) -> Result<(), HelperError> {
+    facts: &BTreeMap<String, extract::ServiceFacts>,
+) -> BTreeMap<String, crate::proto::docker_ops::ImageRef> {
     let compose = rt.policy.compose();
-    let mut seen: BTreeMap<String, image::Origin> = BTreeMap::new();
-    for (svc, f) in facts.iter_mut() {
-        let Some(name) = f.image.clone() else {
+    let mut out = BTreeMap::new();
+    for (svc, f) in facts {
+        let Some(name) = f.image.as_deref() else {
             continue;
         };
         let pinned = crate::proto::types::ServiceName::parse(svc)
             .ok()
             .and_then(|s| compose.grant(project, &s))
             .and_then(|g| g.image.as_deref())
-            == Some(name.as_str());
-        if f.image_built || !(pinned || proxy::image_kind(&name).is_some()) {
+            == Some(name);
+        if f.image_built || !(pinned || proxy::image_kind(name).is_some()) {
             continue;
         }
-        if let Some(o) = seen.get(&name) {
-            f.image_origin = *o;
-            continue;
+        if let Ok(r) = crate::proto::docker_ops::ImageRef::parse(name) {
+            out.insert(svc.clone(), r);
         }
-        let Ok(r) = crate::proto::docker_ops::ImageRef::parse(&name) else {
-            continue;
-        };
-        let inspect = docker::image_inspect(&rt.programs, &r)?;
-        let o = image::origin(&name, inspect.as_ref().map(|i| i.repo_digests.as_slice()));
-        seen.insert(name, o);
-        f.image_origin = o;
     }
-    Ok(())
+    out
+}
+
+/// The pins a check that runs nothing judges by ([`image::Pin::predicted`]).
+pub fn predicted_pins(
+    candidates: &BTreeMap<String, crate::proto::docker_ops::ImageRef>,
+) -> image::Pins {
+    candidates
+        .iter()
+        .map(|(svc, r)| (svc.clone(), image::Pin::predicted(r.as_str())))
+        .collect()
+}
+
+/// The longest one `docker pull` of a pinned image may run.
+pub const PULL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+/// `docker pull -- <name>`, once per image of `candidates`: each service
+/// pinned to `<repository>@<digest>`, the digest the registry served in that
+/// pull ([`image::pull_digest`]).
+///
+/// # Errors
+///
+/// Fails closed: `command_failed` (reason `image_pull_failed`, with the
+/// image and docker's redacted stderr) for a pull that fails; `internal`
+/// (reason `image_pull_digest`) for one that prints no digest, more than one,
+/// or another than the name pins; `unavailable`, `limit_exceeded`.
+pub fn pull_pins(
+    rt: &Runtime,
+    candidates: &BTreeMap<String, crate::proto::docker_ops::ImageRef>,
+) -> Result<image::Pins, HelperError> {
+    let program = docker::docker(&rt.programs)?;
+    let mut digests: BTreeMap<&str, String> = BTreeMap::new();
+    let mut pins = image::Pins::new();
+    for (svc, r) in candidates {
+        let name = r.as_str();
+        if !digests.contains_key(name) {
+            digests.insert(name, pull_digest(program, r)?);
+        }
+        let pinned = image::pinned_reference(name, &digests[name]);
+        crate::proto::docker_ops::ImageRef::parse(&pinned).map_err(|e| {
+            HelperError::internal(format!("the pinned reference {pinned:?} is invalid: {e}"))
+        })?;
+        pins.insert(
+            svc.clone(),
+            image::Pin {
+                from: name.to_string(),
+                image: pinned,
+            },
+        );
+    }
+    Ok(pins)
+}
+
+/// One `docker pull -- <r>`: the registry digest it printed.
+fn pull_digest(
+    program: &ResolvedProgram,
+    r: &crate::proto::docker_ops::ImageRef,
+) -> Result<String, HelperError> {
+    let name = r.as_str();
+    let c = docker::cmd(program)
+        .lit("pull")
+        .end_of_options()
+        .arg(r)
+        .map_err(argv_err)?;
+    let limits = crate::exec::CaptureLimits {
+        timeout: PULL_TIMEOUT,
+        ..crate::exec::CaptureLimits::default()
+    };
+    let out = c.capture(&limits).map_err(HelperError::from)?;
+    let stderr = redacted_stderr(&out);
+    let out = out.success().map_err(|e| {
+        HelperError::from(e)
+            .with("reason", "image_pull_failed")
+            .with("image", name)
+            .with("stderr", stderr)
+    })?;
+    let refused = |m: String| {
+        HelperError::internal(m)
+            .with("reason", "image_pull_digest")
+            .with("image", name)
+    };
+    let text = String::from_utf8_lossy(out.stdout_bytes());
+    let digest = image::pull_digest(&text).map_err(|e| {
+        refused(format!(
+            "docker pull of {name} printed {}",
+            match e {
+                image::DigestError::Missing => "no registry digest",
+                image::DigestError::Ambiguous => "more than one registry digest",
+            }
+        ))
+    })?;
+    if let Some(named) = image::named_digest(name)
+        && named != digest
+    {
+        return Err(refused(format!(
+            "docker pull of {name} resolved to {digest}"
+        )));
+    }
+    Ok(digest)
+}
+
+/// A run's image pins applied: `None` when it has none; otherwise the
+/// override file ([`image::override_file`]) in a fresh helper-private
+/// [`CandidateDir`] (mode 0700, the file 0600, root's), removed on drop.
+///
+/// # Errors
+///
+/// As [`CandidateDir::create`].
+pub fn pin_dir(rt: &Runtime, pins: &image::Pins) -> Result<Option<CandidateDir>, HelperError> {
+    if pins.is_empty() {
+        return Ok(None);
+    }
+    CandidateDir::create(
+        &runtime_dir(rt)?,
+        vec![(PIN_FILE.to_string(), image::override_file(pins))],
+    )
+    .map(Some)
 }
 
 /// The rendered config's services and every verdict on it: each host path's
@@ -1009,8 +1138,8 @@ fn inspect_origins(
 /// options (`volume_existing`); every service capability's
 /// ([`content::check`]); the volumes that are not the project's own
 /// ([`content::volumes`]) and the existing networks that are not its own
-/// plain bridges ([`content::networks`]); the provenance of every image a socket proxy or a
-/// grant's pin needs ([`image`], inspected here); and what is refused
+/// plain bridges ([`content::networks`]); whether each image a socket proxy or a
+/// grant's pin needs is pinned (`pins`, [`image::apply`]); and what is refused
 /// whatever the policy
 /// ([`extract::Refused`]: unjudged keys and volume drivers). `read_files` are
 /// the files the pre-check found compose reading ([`Precheck::read_files`]);
@@ -1025,10 +1154,11 @@ pub fn full_check(
     o: &Opened<'_>,
     rendered: &[u8],
     read_files: &[NormPath],
+    pins: &image::Pins,
 ) -> Result<(Vec<String>, Vec<HostPathReport>), HelperError> {
     let mut r = extract::rendered(rendered, o.project.name.as_str())
         .map_err(|e| HelperError::internal(e.to_string()).with("reason", "unparsable_output"))?;
-    inspect_origins(rt, &o.project.name, &mut r.facts)?;
+    image::apply(&mut r.facts, pins);
     let mut paths = r.host_paths;
     let mut existing = ExistingVolumes::default();
     if !r.named_volumes.is_empty() {

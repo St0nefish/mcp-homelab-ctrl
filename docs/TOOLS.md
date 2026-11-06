@@ -497,15 +497,15 @@ and disagree resolve to `required`.
     `symlink`, `not_regular_file`, `interpolated`, `secrets_interpolation`,
     `outside_project`, `remote_include`, `writable_contains_mount`,
     `writable_contains_compose_file`, `container_ref`, `not_allowed`,
-    `socket_proxy_write_not_allowed`, `socket_proxy_not_pulled`, `socket_proxy_unverified`,
+    `socket_proxy_write_not_allowed`, `socket_proxy_unverified`,
     `read_only_required:<class>`, `invalid_path`, `volume_driver`,
     `other_project_volume`, `unowned_volume`, `network_driver`,
     `other_project_network`, `unowned_network`, `stale_container`,
     `unjudged_key`, and the compose
     capability refusals
-    `capability:<privileged|cap_add|host_network|host_namespace|unconfined|device_cgroup_rules|gpu|devices|group_add|annotations|logging|oom|image_mismatch|image_not_pulled|image_unverified>`,
+    `capability:<privileged|cap_add|host_network|host_namespace|unconfined|device_cgroup_rules|gpu|devices|group_add|annotations|logging|oom|image_mismatch|image_unverified>`,
     whose violations have `kind` `capability`, as do `unjudged_key`, the three
-    network rules, `stale_container`, `socket_proxy_not_pulled` and
+    network rules, `stale_container` and
     `socket_proxy_unverified`)
     and the `denied` rules `secret_dir`, `secret_name`,
     `snapshot_dir`, `symlink`, `validated_name`, `redacted`,
@@ -2686,6 +2686,16 @@ at each start; so `start` and `restart` also need a project that renders.
 `container:<name>`), an existing container whose compose config hash differs
 from the judged render's: it was created from another config, which they
 would start unjudged; `up` recreates it.
+For a service whose image qualifies it for something (a vetted socket proxy,
+or the image a node-policy grant pins), those verbs first run `docker pull`
+of the tag the compose file names and pin the run to the digest that pull
+printed: the helper renders, judges and runs the project with an extra
+helper-owned `-f` override setting `image: <repository>@sha256:<digest>` for
+those services, so the container runs what the registry served for the tag.
+A pull that fails is `helper` kind `command_failed` with `reason:
+image_pull_failed` (+`image`, `stderr`); one that prints no single digest is
+`helper` kind `internal` with `reason: image_pull_digest` (+`image`). Either
+refuses the operation before compose runs.
 
 - **Args:**
   - `operation` (enum, required) — `up | start | stop | restart | pull |
@@ -4331,7 +4341,8 @@ node whose helper predates it is `unsupported_operation` until it is updated
   have is `not_found`.
 - **What runs.** Under the project's EX lock (held for the whole run), the
   helper runs the pre-check of what compose reads, renders the project as this
-  run renders it, and judges it with the bind check and the compose capability
+  run renders it (with the image pins `up` makes, pulled first: see
+  `homelab_compose`), and judges it with the bind check and the compose capability
   check exactly as for `up`: any violation is `helper` kind `bind_denied` with
   the `violations`, and nothing runs. With the node policy's
   `exec_into_privileged: false`, the rendered service is judged as

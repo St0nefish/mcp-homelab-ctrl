@@ -581,10 +581,12 @@ async fn helper_compose_oneshot_runs_nothing_the_checks_refuse() {
 /// Node-level bind rules (§10.3) on the real compose renderer: the
 /// `host-metrics` class admits read-only `/proc` and `/sys` and refuses a
 /// read-write `/proc`; a vetted read-tier socket proxy mounts the socket with
-/// no policy line, a write-tier one only when opted in, and a privileged one,
-/// one whose image is a local tag (`socket_proxy_unverified`), one whose image
-/// the node does not have (`socket_proxy_not_pulled`) or a plain service not
-/// at all. `compose.run up` refuses the project with exactly the refusals, and
+/// no policy line, a write-tier one only when opted in, and a privileged one
+/// or a plain service not at all. `compose.run up` refuses the project with
+/// exactly the refusals, and creates no container. A read-tier proxy alone
+/// (`proxypin`) comes up running the digest the helper pulled for its tag,
+/// not the tag; one whose tag exists only as a local tag (`proxylocal`, the
+/// registry has no such tag) is refused by the helper's failed pull and
 /// creates no container.
 #[tokio::test]
 #[ignore]
@@ -592,10 +594,8 @@ async fn helper_compose_oneshot_runs_nothing_the_checks_refuse() {
 async fn helper_judges_bind_classes_and_socket_proxies() {
     let client = helper::client();
     guest_root_ok(
-        "docker pull -q tecnativa/docker-socket-proxy:latest >/dev/null \
-         && { docker image inspect alpine:3.21 >/dev/null || docker pull -q alpine:3.21; } \
-         && docker tag alpine:3.21 tecnativa/docker-socket-proxy:hlctrl-local \
-         && { docker image rm tecnativa/docker-socket-proxy:hlctrl-absent 2>/dev/null || true; }",
+        "{ docker image inspect alpine:3.21 >/dev/null || docker pull -q alpine:3.21; } \
+         && docker tag alpine:3.21 tecnativa/docker-socket-proxy:hlctrl-local",
     );
     let report = call::<ComposeConfig>(&client, json!({"project": "bindclass"}))
         .await
@@ -622,18 +622,6 @@ async fn helper_judges_bind_classes_and_socket_proxies() {
         ("writeproxy", sock, "socket_proxy_write_not_allowed"),
         ("optedin", sock, "ok:socket_proxy:write"),
         ("privproxy", sock, "not_allowed"),
-        ("localproxy", sock, "not_allowed"),
-        (
-            "localproxy",
-            "image:tecnativa/docker-socket-proxy:hlctrl-local",
-            "socket_proxy_unverified",
-        ),
-        ("absentproxy", sock, "not_allowed"),
-        (
-            "absentproxy",
-            "image:tecnativa/docker-socket-proxy:hlctrl-absent",
-            "socket_proxy_not_pulled",
-        ),
         ("plain", sock, "not_allowed"),
     ] {
         assert_eq!(verdict(service, path), want, "{service} {path}");
@@ -666,10 +654,6 @@ async fn helper_judges_bind_classes_and_socket_proxies() {
     assert_eq!(
         refused,
         [
-            "absentproxy not_allowed",
-            "absentproxy socket_proxy_not_pulled",
-            "localproxy not_allowed",
-            "localproxy socket_proxy_unverified",
             "plain not_allowed",
             "privproxy capability:privileged",
             "privproxy not_allowed",
@@ -678,6 +662,59 @@ async fn helper_judges_bind_classes_and_socket_proxies() {
         ]
     );
     let ps = guest_root_ok("docker ps -a -q --filter label=com.docker.compose.project=bindclass");
+    assert_eq!(ps.trim(), "", "no container created");
+
+    // The helper pulls the tag and runs the digest the registry served.
+    for verb in ["up", "down"] {
+        let mut sink = StreamBuffers::default();
+        let r = client
+            .call_streaming::<ComposeRun>(
+                &params(json!({"project": "proxypin", "verb": verb})),
+                None,
+                &mut sink,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("compose.run {verb}: {e:?}"));
+        assert_eq!(
+            r.exit_code,
+            0,
+            "{verb} stderr: {}",
+            String::from_utf8_lossy(&sink.err)
+        );
+        if verb == "up" {
+            let image = guest_root_ok(
+                "docker ps -q --filter label=com.docker.compose.project=proxypin \
+                 | xargs docker inspect --format '{{.Config.Image}}'",
+            );
+            assert!(
+                image.starts_with("tecnativa/docker-socket-proxy@sha256:"),
+                "{image:?}"
+            );
+        }
+    }
+
+    // A local tag of the proxy's name is never what runs: the registry has
+    // no such tag, the helper's pull fails, and nothing is created.
+    let report = call::<ComposeConfig>(&client, json!({"project": "proxylocal"}))
+        .await
+        .expect("compose.config");
+    assert!(report.ok, "{:?}", report.error);
+    let mut sink = StreamBuffers::default();
+    let e = client
+        .call_streaming::<ComposeRun>(
+            &params(json!({"project": "proxylocal", "verb": "up"})),
+            None,
+            &mut sink,
+        )
+        .await
+        .expect_err("a tag the registry does not serve");
+    let d = expect_kind(&e, "command_failed");
+    assert_eq!(
+        d.get("reason").and_then(Value::as_str),
+        Some("image_pull_failed"),
+        "{e:?}"
+    );
+    let ps = guest_root_ok("docker ps -a -q --filter label=com.docker.compose.project=proxylocal");
     assert_eq!(ps.trim(), "", "no container created");
 }
 
@@ -690,7 +727,7 @@ async fn helper_judges_bind_classes_and_socket_proxies() {
 /// hand-made network (`unowned_network`) are refused.
 /// `compose.run up` refuses `capdeny` with exactly those refusals and
 /// creates no container; `capok`, granted all it sets under an image pin
-/// the node pulled from its registry, comes up, is refused a `restart` as
+/// each run pulls and pins to its registry digest, comes up, is refused a `restart` as
 /// `stale_container` while its file renders another config, restarts once
 /// the file is back, and goes down.
 #[tokio::test]
@@ -777,8 +814,7 @@ async fn helper_judges_compose_capabilities() {
     let ps = guest_root_ok("docker ps -a -q --filter label=com.docker.compose.project=capdeny");
     assert_eq!(ps.trim(), "", "no container created");
 
-    // The pin admits only an image pulled from its registry.
-    guest_root_ok("docker pull -q alpine:3.21 >/dev/null");
+    // Each run pulls the pinned image itself and runs its registry digest.
     let file = "/testpool/hl/apps/capok/compose.yaml";
     for verb in ["up", "change", "restart", "down"] {
         if verb == "change" {

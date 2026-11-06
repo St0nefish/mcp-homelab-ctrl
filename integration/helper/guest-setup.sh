@@ -332,19 +332,27 @@ project bindclass 'services:
     privileged: true
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
-  # A read-tier proxy whose image is a local tag: no vetted proxy.
-  localproxy:
-    image: tecnativa/docker-socket-proxy:hlctrl-local
-    volumes:
-      - /var/run/docker.sock:/var/run/docker.sock:ro
-  # A read-tier proxy whose image the node does not have: no vetted proxy.
-  absentproxy:
-    image: tecnativa/docker-socket-proxy:hlctrl-absent
-    volumes:
-      - /var/run/docker.sock:/var/run/docker.sock:ro
   plain:
     image: alpine:3.21
     command: ["sleep", "600"]
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+'
+# A read-tier proxy the helper pins: up pulls the tag and runs the digest.
+project proxypin 'services:
+  readproxy:
+    image: tecnativa/docker-socket-proxy:latest
+    environment:
+      CONTAINERS: "1"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+'
+# A read-tier proxy whose tag exists only as a local tag (the suite tags
+# alpine with it): the registry has no such tag, so the helper pull fails and
+# up is refused.
+project proxylocal 'services:
+  localproxy:
+    image: tecnativa/docker-socket-proxy:hlctrl-local
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
 '
@@ -352,8 +360,8 @@ project bindclass 'services:
 # Compose capabilities (§10.10), against the policy's compose.grants. capdeny
 # is only rendered and refused (the suite creates the hand-made bridge
 # network hlctrl-loose that loosenet attaches to); capok, whose only service is granted exactly
-# what it sets, is brought up and down (alpine:3.21, which the suite pulls
-# first: a grant's pinned image must be one pulled from its registry).
+# what it sets, is brought up and down (alpine:3.21, the image its grant pins:
+# each run pulls it and pins the run to the digest the registry serves).
 project capdeny 'networks:
   hostnet:
     external: true

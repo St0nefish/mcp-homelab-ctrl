@@ -4,18 +4,17 @@ use serde_json::json;
 
 use super::*;
 use crate::compose::extract::Rendered;
-use crate::compose::image::Origin;
 use crate::policy::load::parse_policy;
 
-/// The rendered config, every image in it as if pulled from its registry
-/// (what `full_check` finds for an image the node pulled).
+/// The rendered config, every image in it as if the helper pinned it (what
+/// `full_check` finds for a service whose image a run pinned).
 fn rendered(
     bytes: &[u8],
     project: &str,
 ) -> Result<Rendered, crate::compose::extract::ExtractError> {
     let mut r = crate::compose::extract::rendered(bytes, project)?;
     for f in r.facts.values_mut() {
-        f.image_origin = Origin::Registry;
+        f.image_pinned = f.image.clone();
     }
     Ok(r)
 }
@@ -752,13 +751,13 @@ fn listed_devices_are_scoped_to_the_service_and_its_image() {
     );
 }
 
-/// A grant's pin admits nothing unless the image qualifies: pulled from its
-/// registry, and of a repository the project does not build. The node not
-/// having it is `capability:image_not_pulled`; a local build or tag of that
-/// name, or a build of its repository anywhere in the project, is
-/// `capability:image_unverified`.
+/// A grant's pin admits nothing unless the image qualifies: the helper
+/// pinned the run to its registry digest, and the project builds no image of
+/// its repository. An unpinned service, or a build of its repository
+/// anywhere in the project, is `capability:image_unverified`; a service the
+/// helper pinned is matched by the name it pinned from.
 #[test]
-fn a_pin_admits_only_an_image_pulled_from_its_registry() {
+fn a_pin_admits_only_an_image_the_helper_pinned() {
     let yaml = r#"
 version: 1
 peer_uid: 991
@@ -773,10 +772,10 @@ compose:
       host_network: true
 "#;
     let compose = parse_policy(yaml).unwrap().compose().clone();
-    let got = |cfg: serde_json::Value, origin: Origin| -> Vec<(String, bool, String)> {
+    let got = |cfg: serde_json::Value, pinned: Option<&str>| -> Vec<(String, bool, String)> {
         let mut r = crate::compose::extract::rendered(cfg.to_string().as_bytes(), "net").unwrap();
         for f in r.facts.values_mut() {
-            f.image_origin = origin;
+            f.image_pinned = pinned.map(str::to_string);
         }
         check(&ProjectName::parse("net").unwrap(), &compose, &r.facts)
             .into_iter()
@@ -789,25 +788,29 @@ compose:
     let one = |allowed: bool, rule: &str| {
         vec![("network_mode:host".to_string(), allowed, rule.to_string())]
     };
-    assert_eq!(got(alone.clone(), Origin::Registry), one(true, GRANTED));
+    let pin = Some("ghcr.io/example/relay:1");
+    assert_eq!(got(alone.clone(), pin), one(true, GRANTED));
     assert_eq!(
-        got(alone.clone(), Origin::Absent),
-        one(false, "capability:image_not_pulled")
+        got(alone.clone(), None),
+        one(false, "capability:image_unverified")
     );
-    for origin in [Origin::Local, Origin::Unchecked] {
-        assert_eq!(
-            got(alone.clone(), origin),
-            one(false, "capability:image_unverified"),
-            "{origin:?}"
-        );
-    }
+    // The render shows the digest the helper pinned; the grant is matched
+    // by the name it was pinned from.
+    let digest = format!("ghcr.io/example/relay@sha256:{}", "a".repeat(64));
+    let pinned = json!({"services": {"vpn": {"image": digest, "network_mode": "host"}}});
+    assert_eq!(got(pinned.clone(), pin), one(true, GRANTED));
+    assert_eq!(
+        got(pinned.clone(), None),
+        one(false, "capability:image_mismatch")
+    );
+    assert_eq!(
+        got(pinned, Some("ghcr.io/example/relay:2")),
+        one(false, "capability:image_mismatch")
+    );
     // Another service builds an image of the pinned repository.
     let built = json!({"services": {"vpn": vpn, "b": {"image": "x:1",
         "build": {"context": ".", "tags": ["ghcr.io/example/relay:dev"]}}}});
-    assert_eq!(
-        got(built, Origin::Registry),
-        one(false, "capability:image_unverified")
-    );
+    assert_eq!(got(built, pin), one(false, "capability:image_unverified"));
 }
 
 /// A privileged lifecycle hook needs the service's `privileged` grant.
