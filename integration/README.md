@@ -353,7 +353,7 @@ Secrets and variables the job reads:
 | Name | Kind | Purpose |
 |------|------|---------|
 | `VM_HOST_SSH_KEY` | secret | Private key for `VM_HOST_USER@VM_HOST_ADDR`; the step fails if unset |
-| `VM_HOST_KNOWN_HOSTS` | variable | known_hosts lines for `VM_HOST_ADDR` (e.g. `ssh-keyscan <host>`, checked against the host's own keys); the host key every connection to the host is checked against. Unset, the step warns and trusts the keys the host presents at the start of the job |
+| `VM_HOST_KNOWN_HOSTS` | variable | known_hosts lines for `VM_HOST_ADDR` (e.g. `ssh-keyscan <host>`, checked against the host's own keys); the host key every connection to the host is checked against. Required: unset, the VM suite and the base-image rebuild fail before touching the host |
 | `PACKAGE_REGISTRY_TOKEN` | secret | Registry login to pull the `ci-test` image |
 | `REGISTRY`, `REGISTRY_OWNER`, `VM_HOST_ADDR`, `VM_HOST_USER`, `VM_BRIDGE`, `VM_GUEST_SUFFIX`, `VM_IMAGE_DIR`, `VM_RUN_DIR`, `VM_EXTRA_SSH_KEY`, `VM_DEBUG` | variables | See above |
 

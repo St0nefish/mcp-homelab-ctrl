@@ -116,5 +116,23 @@ if HOME="$home" VM_HOST_SSH_KEY_CONTENT=k VM_HOST_ADDR=other.example VM_HOST_KNO
 else
   ok "vm-host-ssh: a pin without a key for VM_HOST_ADDR is refused"
 fi
+for state in unset empty; do
+  sshdir3="${work}/ssh3-${state}"
+  mkdir "$sshdir3"
+  if [[ $state == unset ]]; then
+    pin3=()
+  else
+    pin3=(VM_HOST_KNOWN_HOSTS=)
+  fi
+  if env -u VM_HOST_KNOWN_HOSTS HOME="$home" VM_HOST_SSH_KEY_CONTENT=k VM_HOST_ADDR=vmhost.example "${pin3[@]}" \
+    "${scripts}/vm-host-ssh.sh" "$sshdir3" >"${work}/vmhost-${state}.out" 2>&1; then
+    fail "vm-host-ssh: ${state} VM_HOST_KNOWN_HOSTS was accepted"
+  elif [[ ! -e "${sshdir3}/id" && ! -e "${sshdir3}/known_hosts" ]] &&
+    grep -q VM_HOST_KNOWN_HOSTS "${work}/vmhost-${state}.out"; then
+    ok "vm-host-ssh: ${state} VM_HOST_KNOWN_HOSTS fails before anything is written (no scan, no trust on first use)"
+  else
+    fail "vm-host-ssh: ${state} VM_HOST_KNOWN_HOSTS failed oddly: $(cat "${work}/vmhost-${state}.out")"
+  fi
+done
 
 exit "$failed"

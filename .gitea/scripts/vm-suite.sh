@@ -22,8 +22,8 @@
 #
 # Inputs (env): HLCTRL_PRIV_BIN, VM_HOST_SSH_KEY_CONTENT (the secret VM_HOST_SSH_KEY: the
 #   private key itself; vm.conf's VM_HOST_SSH_KEY is an identity FILE path, so the content
-#   must not travel under that name), VM_HOST_KNOWN_HOSTS (the VM host's known_hosts lines,
-#   see vm-host-ssh.sh), VM_HOST_ADDR, VM_HOST_USER,
+#   must not travel under that name), VM_HOST_KNOWN_HOSTS (required: the VM host's known_hosts
+#   lines, see vm-host-ssh.sh), VM_HOST_ADDR, VM_HOST_USER,
 #   VM_IMAGE_DIR, VM_RUN_DIR, VM_BRIDGE, VM_NAMESPACE, VM_GUEST_ADDR, VM_GUEST_PORT, and
 #   CI_TEST_IMAGE_REPO, and optionally VM_EXTRA_SSH_KEY, VM_DEBUG, CI_TEST_BASE. Run from the
 #   repository root after a registry login and with the toolchain (musl target) installed.
@@ -32,6 +32,7 @@ shopt -s inherit_errexit
 
 : "${HLCTRL_PRIV_BIN:?}" "${VM_HOST_SSH_KEY_CONTENT:?the VM_HOST_SSH_KEY secret is not set}"
 : "${VM_HOST_ADDR:?set the VM_HOST_ADDR repository variable to the KVM host the suite boots its VM on}"
+: "${VM_HOST_KNOWN_HOSTS:?set the VM_HOST_KNOWN_HOSTS repository variable to the known_hosts lines of the KVM host (ssh-keyscan <host>, checked against the host)}"
 : "${VM_NAMESPACE:?}" "${VM_GUEST_ADDR:?}"
 : "${CI_TEST_IMAGE_REPO:?CI_TEST_IMAGE_REPO (the ci-test image repository, from the REGISTRY variable) is not set}"
 workspace=${GITHUB_WORKSPACE:-$(pwd)}

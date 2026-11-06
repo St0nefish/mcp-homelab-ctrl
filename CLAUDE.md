@@ -609,7 +609,7 @@ protection `master` with `enable_push=false`, the two required checks,
 | `NIX_CONFIG_REPO` | variable (optional) | `owner/name` of a GitHub repo whose `flake.nix` pins `homelab-ctrl.url = "git+<this repo's URL>?ref=refs/tags/vX.Y.Z"`; unset, the `nixbump` job is skipped |
 | `NIX_CONFIG_PAT` | secret (optional) | GitHub PAT that can push branches and open PRs on `NIX_CONFIG_REPO`; unset, the job warns and skips |
 | `VM_HOST_SSH_KEY` | secret | Private key of `VM_HOST_USER@VM_HOST_ADDR`, for the VM suite and the base-image build; written to a job temp dir and removed when the job's use ends (`vm-host-ssh.sh`), never to `~/.ssh` |
-| `VM_HOST_KNOWN_HOSTS` | variable (recommended) | known_hosts lines for `VM_HOST_ADDR`: every connection to the VM host checks its key against them (`StrictHostKeyChecking=yes`). Unset, a job warns and trusts the keys the host presents at its start |
+| `VM_HOST_KNOWN_HOSTS` | variable (required for the VM suite) | known_hosts lines for `VM_HOST_ADDR`: every connection to the VM host checks its key against them (`StrictHostKeyChecking=yes`). Unset, the VM jobs fail (and the VM base-image rebuild in `master.yml`) |
 | `VM_HOST_ADDR` | variable (required for the VM suite) | KVM host the suite boots its VM on |
 | `VM_HOST_USER` | variable (optional) | SSH login on the VM host; unset, `integration/vm.conf`'s `deployer` |
 | `VM_BRIDGE` | variable | Host bridge the guest's second NIC joins; unset, user-mode networking only |
