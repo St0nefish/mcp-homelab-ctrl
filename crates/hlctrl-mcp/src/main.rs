@@ -111,7 +111,10 @@ use hlctrl_core::{
         apply::{FileEdit, HolderTool, write_holder},
         attrs::AttrRequest,
         edit::Edit,
-        secrets::{EnvKey, SecretWrite, check_secret_name, validate_secret_set_target},
+        secrets::{
+            CopyRequest, EnvKey, GenerateRequest, SecretAlphabet, SecretTarget, SecretWrite,
+            check_copy_shape, check_secret_name, secret_bytes, validate_secret_set_target,
+        },
         target::{FileSelector, dir_selector},
     },
     fs::{
@@ -1121,6 +1124,107 @@ struct SecretSetParams {
     /// grant's call with `false` is refused.
     #[serde(default = "default_true")]
     changelog: bool,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SecretGenerateParams {
+    /// Service name.
+    service: String,
+    /// Needed only when the service exists on more than one node (optional).
+    #[serde(default)]
+    node: Option<String>,
+    /// Secret name — one file name inside the service's secret directory.
+    name: String,
+    /// Set one key of an env file instead of a whole secret file
+    /// (`[A-Za-z_][A-Za-z0-9_]*`). `name` must then end `.env`, and a `name`
+    /// ending `.env` requires it.
+    #[serde(default)]
+    key: Option<String>,
+    /// Random bytes to draw, 16 to 64 (default 32).
+    #[serde(default)]
+    bytes: Option<u32>,
+    /// How the bytes are written: `hex` (default, two characters per byte)
+    /// or `base64url` (unpadded, `A-Z a-z 0-9 - _`).
+    #[serde(default)]
+    alphabet: Option<SecretAlphabetParam>,
+    /// Overwrite an existing value (default `false`: an existing secret or
+    /// key is refused, `conflict` reason `exists`).
+    #[serde(default)]
+    replace: bool,
+    /// Why — recorded in the changelog. The value never is.
+    #[serde(default)]
+    reason: Option<String>,
+    /// `false` writes no changelog entry for this call (the response's
+    /// `changelog` is `{"logged": false, "reason": "suppressed"}`); default
+    /// `true`. `reason` is still required where the policy requires one, and
+    /// still names the lock holder and the audit record. Operators only: a
+    /// grant's call with `false` is refused.
+    #[serde(default = "default_true")]
+    changelog: bool,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SecretCopyParams {
+    /// The service whose secret is copied.
+    from_service: String,
+    /// The source secret's name in `from_service`'s secret directory.
+    from_name: String,
+    /// The env-file key to copy, when `from_name` ends `.env` (required
+    /// then, refused otherwise).
+    #[serde(default)]
+    from_key: Option<String>,
+    /// The service the secret is copied to, on the same node.
+    to_service: String,
+    /// The destination secret's name in `to_service`'s secret directory.
+    to_name: String,
+    /// The env-file key to set, when `to_name` ends `.env` (required then,
+    /// refused otherwise). Present exactly when `from_key` is.
+    #[serde(default)]
+    to_key: Option<String>,
+    /// The node both services run on, needed only when either exists on
+    /// more than one node (optional).
+    #[serde(default)]
+    node: Option<String>,
+    /// Overwrite an existing value (default `false`: an existing secret or
+    /// key is refused, `conflict` reason `exists`).
+    #[serde(default)]
+    replace: bool,
+    /// Why — recorded in the changelog. The value never is.
+    #[serde(default)]
+    reason: Option<String>,
+    /// `false` writes no changelog entry for this call (the response's
+    /// `changelog` is `{"logged": false, "reason": "suppressed"}`); default
+    /// `true`. `reason` is still required where the policy requires one, and
+    /// still names the lock holder and the audit record. Operators only: a
+    /// grant's call with `false` is refused.
+    #[serde(default = "default_true")]
+    changelog: bool,
+}
+
+/// How a generated secret's bytes are written.
+#[derive(Debug, Clone, Copy, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "lowercase")]
+enum SecretAlphabetParam {
+    /// Lowercase hex.
+    Hex,
+    /// Unpadded URL-safe base64.
+    Base64url,
+}
+
+/// The core alphabet a parameter selects; absent means `hex`.
+fn secret_alphabet(p: Option<SecretAlphabetParam>) -> SecretAlphabet {
+    match p {
+        None | Some(SecretAlphabetParam::Hex) => SecretAlphabet::Hex,
+        Some(SecretAlphabetParam::Base64url) => SecretAlphabet::Base64url,
+    }
+}
+
+/// An optional env key from a request, parsed at the boundary.
+fn env_key_param(key: Option<&str>) -> Result<Option<EnvKey>, HlError> {
+    key.map(|k| EnvKey::parse(k).map_err(HlError::from))
+        .transpose()
 }
 
 /// What is stored in place of a fetched secret value.
@@ -2961,6 +3065,129 @@ impl HomelabServer {
             )
             .await;
         Json(ToolOutput::ok(written.to_value(changelog)))
+    }
+
+    #[tool(
+        name = "homelab_secret_generate",
+        description = "Generate a random docker secret on the node: the node's helper draws \
+                       `bytes` random bytes (16-64, default 32) and writes them as `hex` \
+                       (default) or `base64url` to the secret `name` of the service, or with \
+                       `key` to that one key of the env file `name` (ending .env, which then \
+                       requires `key`). The value is never returned, logged or recorded, and \
+                       never leaves the node. A new whole secret is 0400, a new env file 0600. \
+                       An existing secret or key is refused (`conflict`, reason `exists`) \
+                       unless `replace` is true. Takes the project lock and a `pre-` snapshot \
+                       first."
+    )]
+    async fn homelab_secret_generate(
+        &self,
+        Parameters(p): Parameters<SecretGenerateParams>,
+    ) -> Json<ToolOutput> {
+        const OP: &str = "secret.generate";
+        let result = async {
+            let principal = Self::caller()?;
+            let key = env_key_param(p.key.as_deref())?;
+            let target = SecretTarget {
+                name: &p.name,
+                key: key.as_ref(),
+            };
+            target.check()?;
+            let bytes = secret_bytes(p.bytes)?;
+            let (inv, project) = self
+                .project_target(&principal, OP, &p.service, p.node.as_deref())
+                .await?;
+            self.enforce_policy(OP, Some(&project.0.project), p.reason.as_deref())?;
+            let req = GenerateRequest {
+                target,
+                bytes,
+                alphabet: secret_alphabet(p.alphabet),
+                replace: p.replace,
+                holder: write_holder(HolderTool::Mcp, OP, p.reason.as_deref()),
+            };
+            let written = self.secret_generate_of(&inv, project, req).await?;
+            let changelog = self
+                .log_file_change(
+                    OP,
+                    &written.result.node,
+                    &written.changelog_subject(),
+                    &p.reason,
+                    p.changelog,
+                )
+                .await;
+            Ok(written.to_value(changelog))
+        }
+        .await;
+        reply(result)
+    }
+
+    #[tool(
+        name = "homelab_secret_copy",
+        description = "Copy a docker secret's value from one service to another on the same \
+                       node, inside the node's helper: the value is never returned, logged or \
+                       recorded, and never leaves the node (e.g. give a second service the API \
+                       key of the first). Whole secret file to whole secret file (`from_name` \
+                       to `to_name`, bytes verbatim), or env-file key to env-file key \
+                       (`from_key` and `to_key`, names ending .env); mixing the two is \
+                       refused. The source must be in the source service's secret directory; \
+                       an env value is copied only when it is single-quoted, double-quoted \
+                       without \\ $ or \" inside, or bare without whitespace, #, quotes, \\ or \
+                       $. An existing destination secret or key is refused (`conflict`, reason \
+                       `exists`) unless `replace` is true. Takes both projects' locks and a \
+                       `pre-` snapshot of the destination first. A grant must cover both \
+                       services."
+    )]
+    async fn homelab_secret_copy(
+        &self,
+        Parameters(p): Parameters<SecretCopyParams>,
+    ) -> Json<ToolOutput> {
+        const OP: &str = "secret.copy";
+        let result = async {
+            let principal = Self::caller()?;
+            let from_key = env_key_param(p.from_key.as_deref())?;
+            let to_key = env_key_param(p.to_key.as_deref())?;
+            let from = SecretTarget {
+                name: &p.from_name,
+                key: from_key.as_ref(),
+            };
+            let to = SecretTarget {
+                name: &p.to_name,
+                key: to_key.as_ref(),
+            };
+            from.check()?;
+            to.check()?;
+            check_copy_shape(&from, &to)?;
+            // Each side is resolved and authorized on its own: a grant must
+            // cover both projects, and either one outside it is the uniform
+            // refusal.
+            let (inv, source) = self
+                .project_target(&principal, OP, &p.from_service, p.node.as_deref())
+                .await?;
+            let (_, dest) = self
+                .project_target(&principal, OP, &p.to_service, p.node.as_deref())
+                .await?;
+            for side in [&source, &dest] {
+                self.enforce_policy(OP, Some(&side.0.project), p.reason.as_deref())?;
+            }
+            let req = CopyRequest {
+                from,
+                to,
+                replace: p.replace,
+                holder: write_holder(HolderTool::Mcp, OP, p.reason.as_deref()),
+            };
+            let written = self.secret_copy_of(&inv, source, dest, req).await?;
+            let changelog = self
+                .log_file_change(
+                    OP,
+                    &written.result.node,
+                    &written.changelog_subject(),
+                    &p.reason,
+                    p.changelog,
+                )
+                .await;
+            Ok(written.to_value(changelog))
+        }
+        .await;
+        reply(result)
     }
 
     /// Load the inventory under the data guard, which is released on return so
@@ -13936,6 +14163,255 @@ nodes:
         }
     }
 
+    mod secret_generate_copy {
+        use super::*;
+
+        /// `myapp` (with `secrets/myapp.env` and `secrets/api_key`) and
+        /// `seerr`, both running on `charlie`.
+        fn node() -> Option<FileNode> {
+            let n = FileNode::writable(
+                |app| {
+                    let secrets = app.join("secrets");
+                    std::fs::create_dir_all(&secrets).unwrap();
+                    std::fs::write(secrets.join("myapp.env"), "API_KEY='CANARY-key'\n").unwrap();
+                    std::fs::write(secrets.join("api_key"), "CANARY-whole").unwrap();
+                    let seerr = app.parent().unwrap().join("seerr");
+                    std::fs::create_dir_all(&seerr).unwrap();
+                    std::fs::write(seerr.join("compose.yaml"), "services: {}\n").unwrap();
+                },
+                "",
+            )?;
+            use hlctrl_core::priv_client::proto::docker_ops::{ContainerRow, DockerPs, PsFilter};
+            let apps = n.fx.path().join("apps");
+            let row = |p: &str| ContainerRow {
+                id: format!("{:0>64}", p.len()),
+                name: p.to_string(),
+                state: "running".to_string(),
+                status: "Up 2 hours".to_string(),
+                image: "img:latest".to_string(),
+                project: Some(p.to_string()),
+                service: Some(p.to_string()),
+                working_dir: Some(apps.join(p).display().to_string()),
+                config_files: Some(vec![
+                    apps.join(p).join("compose.yaml").display().to_string(),
+                ]),
+                ports: vec![],
+            };
+            let rows = [row("myapp"), row("seerr")];
+            n.helper.on::<DockerPs, _>(move |p| {
+                Ok(rows
+                    .iter()
+                    .filter(|r| match &p.filter {
+                        PsFilter::All => true,
+                        PsFilter::Project(x) => r.project.as_deref() == Some(x.as_str()),
+                        PsFilter::Service(x) => r.service.as_deref() == Some(x.as_str()),
+                        PsFilter::Name(x) => r.name == x.as_str(),
+                    })
+                    .cloned()
+                    .collect())
+            });
+            Some(n)
+        }
+
+        fn seerr(n: &FileNode, rel: &str) -> std::path::PathBuf {
+            n.fx.path().join("apps/seerr").join(rel)
+        }
+
+        fn copy_params(from: (&str, Option<&str>), to: (&str, Option<&str>)) -> SecretCopyParams {
+            SecretCopyParams {
+                from_service: "myapp".into(),
+                from_name: from.0.into(),
+                from_key: from.1.map(str::to_string),
+                to_service: "seerr".into(),
+                to_name: to.0.into(),
+                to_key: to.1.map(str::to_string),
+                node: None,
+                replace: false,
+                reason: Some("share the key".into()),
+                changelog: true,
+            }
+        }
+
+        fn generate_params(name: &str, key: Option<&str>) -> SecretGenerateParams {
+            SecretGenerateParams {
+                service: "myapp".into(),
+                node: None,
+                name: name.into(),
+                key: key.map(str::to_string),
+                bytes: None,
+                alphabet: None,
+                replace: false,
+                reason: Some("new token".into()),
+                changelog: true,
+            }
+        }
+
+        fn assert_no_value(out: &ToolOutput, value: &str) {
+            let s = serde_json::to_string(&out.0).unwrap();
+            assert!(!s.contains(value), "tool output leaks a value: {s}");
+        }
+
+        fn grant(spec: Value) -> Principal {
+            let now = chrono::Utc::now();
+            Principal::Grant(Arc::new(grants::Grant {
+                id: grants::GrantId::parse("grt_00000000000000ac").unwrap(),
+                label: grants::GrantLabel::parse("test").unwrap(),
+                spec: serde_json::from_value(spec).expect("spec"),
+                spec_hash: String::new(),
+                created_at: now,
+                created_by: "operator".into(),
+                expires_at: Some(now + chrono::Duration::hours(1)),
+                revoked: None,
+            }))
+        }
+
+        fn copy_rule(projects: &[&str]) -> Value {
+            let allow: Vec<Value> = projects
+                .iter()
+                .map(|p| {
+                    json!({"ops": ["secret.copy"],
+                           "target": {"type": "project", "node": "charlie", "project": p}})
+                })
+                .collect();
+            json!({ "allow": allow })
+        }
+
+        #[tokio::test]
+        async fn generate_writes_a_value_the_response_never_carries() {
+            let Some(n) = node() else { return };
+            let Json(out) = n
+                .server
+                .homelab_secret_generate(Parameters(generate_params("token", None)))
+                .await;
+            assert_eq!(out.0["created"], true, "{:?}", out.0);
+            assert_eq!(out.0["replaced"], false);
+            let value = std::fs::read_to_string(n.app("secrets/token")).unwrap();
+            assert_eq!(value.len(), 64);
+            assert_no_value(&out, &value);
+            assert!(n.ran("secret.generate"));
+
+            let Json(out) = n
+                .server
+                .homelab_secret_generate(Parameters(generate_params("token", None)))
+                .await;
+            assert_eq!(out.0["kind"], "conflict", "{:?}", out.0);
+            assert_eq!(out.0["data"]["reason"], "exists");
+            assert_no_value(&out, &value);
+
+            let mut bad = generate_params("x", None);
+            bad.bytes = Some(65);
+            let Json(out) = n.server.homelab_secret_generate(Parameters(bad)).await;
+            assert_eq!(out.0["error"], "invalid_input", "{:?}", out.0);
+            let Json(out) = n
+                .server
+                .homelab_secret_generate(Parameters(generate_params("x.env", None)))
+                .await;
+            assert_eq!(out.0["error"], "invalid_input", "{:?}", out.0);
+        }
+
+        #[test]
+        fn unknown_arguments_are_refused() {
+            for (args, generate) in [
+                (json!({"service": "a", "name": "b", "value": "v"}), true),
+                (
+                    json!({"from_service": "a", "from_name": "b", "to_service": "c",
+                           "to_name": "d", "digest": true}),
+                    false,
+                ),
+            ] {
+                let r = if generate {
+                    serde_json::from_value::<SecretGenerateParams>(args).map(|_| ())
+                } else {
+                    serde_json::from_value::<SecretCopyParams>(args).map(|_| ())
+                };
+                assert!(r.is_err());
+            }
+        }
+
+        #[tokio::test]
+        async fn copy_moves_an_env_key_between_services_without_the_value() {
+            let Some(n) = node() else { return };
+            let Json(out) = n
+                .server
+                .homelab_secret_copy(Parameters(copy_params(
+                    ("myapp.env", Some("API_KEY")),
+                    ("seerr.env", Some("SONARR_API_KEY")),
+                )))
+                .await;
+            assert_eq!(out.0["created"], true, "{:?}", out.0);
+            assert_eq!(out.0["service"], "seerr");
+            assert_eq!(out.0["from"]["service"], "myapp");
+            assert_eq!(out.0["from"]["key"], "API_KEY");
+            assert_no_value(&out, "CANARY");
+            assert_eq!(
+                std::fs::read_to_string(seerr(&n, "secrets/seerr.env")).unwrap(),
+                "SONARR_API_KEY='CANARY-key'\n"
+            );
+            let mut locked: Vec<String> = n.helper.sessions()[0]
+                .params
+                .keys
+                .iter()
+                .map(|k| k.name.clone())
+                .collect();
+            locked.sort();
+            assert_eq!(locked, ["myapp", "seerr"]);
+
+            // Shapes must match: refused before the node is asked.
+            let asked = n.helper.logged().len();
+            let Json(out) = n
+                .server
+                .homelab_secret_copy(Parameters(copy_params(
+                    ("api_key", None),
+                    ("seerr.env", Some("K")),
+                )))
+                .await;
+            assert_eq!(out.0["error"], "invalid_input", "{:?}", out.0);
+            assert_eq!(n.helper.logged().len(), asked);
+        }
+
+        /// A grant must cover both projects: either one alone is the
+        /// uniform refusal, and nothing is written.
+        #[tokio::test]
+        async fn a_grant_must_cover_both_the_source_and_the_destination() {
+            let Some(n) = node() else { return };
+            let call = || {
+                n.server.homelab_secret_copy(Parameters(copy_params(
+                    ("api_key", None),
+                    ("api_key", None),
+                )))
+            };
+            for covered in [&["myapp"][..], &["seerr"]] {
+                let Json(out) = principal::scope(grant(copy_rule(covered)), call()).await;
+                assert_eq!(
+                    out.0["error"], "forbidden_by_grant",
+                    "{covered:?}: {:?}",
+                    out.0
+                );
+                assert_eq!(out.0["op"], "secret.copy");
+                assert!(!seerr(&n, "secrets/api_key").exists());
+            }
+            assert!(n.helper.sessions().is_empty());
+            let Json(out) = principal::scope(grant(copy_rule(&["myapp", "seerr"])), call()).await;
+            assert_eq!(out.0["created"], true, "{:?}", out.0);
+            assert_no_value(&out, "CANARY");
+            assert_eq!(
+                std::fs::read(seerr(&n, "secrets/api_key")).unwrap(),
+                b"CANARY-whole"
+            );
+        }
+
+        /// The grant may carry `secret.copy` on projects, never on a node.
+        #[test]
+        fn a_node_rule_cannot_carry_secret_copy() {
+            let spec = json!({"allow": [{"ops": ["secret.copy"],
+                                         "target": {"type": "node", "node": "charlie"}}]});
+            assert!(serde_json::from_value::<grants::GrantSpec>(spec).is_err());
+            let spec = json!({"allow": [{"ops": ["secret.generate"],
+                                         "target": {"type": "node", "node": "charlie"}}]});
+            assert!(serde_json::from_value::<grants::GrantSpec>(spec).is_ok());
+        }
+    }
+
     mod env_secret_files {
         use super::*;
 
@@ -18687,6 +19163,10 @@ nodes:
                 "homelab_file_attrs" => with(json!({"path": "a.yml", "mode": "0644"})),
                 "homelab_file_remove" => with(json!({"path": "a", "read_sha256": "0".repeat(64)})),
                 "homelab_file_rename" => with(json!({"from": "a.yml", "to": "b.yml"})),
+                "homelab_secret_generate" => with(json!({"name": "pw"})),
+                "homelab_secret_copy" => json!({"from_service": "jellyfin", "from_name": "pw",
+                                                "to_service": "jellyfin", "to_name": "pw2",
+                                                "node": "nodeA", "reason": "r"}),
                 "homelab_dataset_list" => json!({"node": "nodeA"}),
                 "homelab_dataset_destroy_preflight" => {
                     json!({"dataset": "scratch/test/x", "node": "nodeA"})
@@ -18743,6 +19223,8 @@ nodes:
                 "homelab_file_rename" => server.homelab_file_rename(p(args)).await,
                 "homelab_secret_list" => server.homelab_secret_list(p(args)).await,
                 "homelab_secret_set" => server.homelab_secret_set(p(args)).await,
+                "homelab_secret_generate" => server.homelab_secret_generate(p(args)).await,
+                "homelab_secret_copy" => server.homelab_secret_copy(p(args)).await,
                 "homelab_dataset_list" => server.homelab_dataset_list(p(args)).await,
                 "homelab_dataset_destroy_preflight" => {
                     server.homelab_dataset_destroy_preflight(p(args)).await

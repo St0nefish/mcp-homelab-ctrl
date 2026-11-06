@@ -503,6 +503,106 @@ impl Op for SecretEnvSet {
     }
 }
 
+/// One secret a `secret.generate` or `secret.copy` names: a whole secret file
+/// `<project dir>/secrets/<name>` (no `key`), or one key of the env file
+/// `name` (`key`; `name` must then end `.env`, and a name ending `.env`
+/// needs a key).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct SecretSlot {
+    pub project: ProjectName,
+    pub name: SecretName,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<EnvKey>,
+}
+
+/// What `secret.generate` and `secret.copy` did to their destination. Stats
+/// only: no value, no length beyond the file's size, and never a digest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct SecretPutResult {
+    /// The destination file did not exist.
+    pub created: bool,
+    /// The destination secret (the whole file, or the key) already had a
+    /// value, which `replace` allowed to be overwritten.
+    pub replaced: bool,
+    pub before: Option<Stat>,
+    pub after: Option<Stat>,
+}
+
+bounded_u32!(
+    /// `secret.generate` random bytes: `16..=64`, default 32.
+    SecretBytes,
+    "bytes",
+    16,
+    64,
+    32
+);
+
+/// How `secret.generate` writes its random bytes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum SecretAlphabet {
+    /// Lowercase hex: two characters per byte.
+    #[default]
+    Hex,
+    /// URL-safe base64 without padding (`A-Z a-z 0-9 - _`).
+    Base64url,
+}
+
+/// `secret.generate`: write a value of random bytes the helper draws itself.
+/// The value never leaves the helper.
+pub struct SecretGenerate;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct SecretGenerateParams {
+    pub project: ProjectName,
+    pub name: SecretName,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<EnvKey>,
+    #[serde(default)]
+    pub bytes: SecretBytes,
+    #[serde(default)]
+    pub alphabet: SecretAlphabet,
+    /// Overwrite an existing value; otherwise one is `conflict`, reason
+    /// `exists`.
+    #[serde(default)]
+    pub replace: bool,
+}
+
+impl Op for SecretGenerate {
+    const METHOD: Method = Method::SecretGenerate;
+    type Params = SecretGenerateParams;
+    type Result = SecretPutResult;
+}
+
+/// `secret.copy`: copy one secret's value to another secret on the same
+/// node, read and written inside the helper. The value never leaves it.
+pub struct SecretCopy;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct SecretCopyParams {
+    pub from: SecretSlot,
+    /// Of the same shape as `from`: both whole files, or both env keys.
+    pub to: SecretSlot,
+    /// Overwrite an existing value; otherwise one is `conflict`, reason
+    /// `exists`.
+    #[serde(default)]
+    pub replace: bool,
+}
+
+impl Op for SecretCopy {
+    const METHOD: Method = Method::SecretCopy;
+    type Params = SecretCopyParams;
+    type Result = SecretPutResult;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

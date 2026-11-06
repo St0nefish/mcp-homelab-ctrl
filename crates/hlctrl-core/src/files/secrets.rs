@@ -20,8 +20,9 @@ use futures::future::join_all;
 use hlctrl_priv::floor::FloorRule;
 use hlctrl_priv::proto::fs_ops::{
     DirList, DirListParams, FileAttrs, FileAttrsParams, ListDepth, ListOnly, PathResolve,
-    PathResolveParams, SecretEnvKeys, SecretEnvKeysParams, SecretEnvSet, SecretEnvSetParams,
-    SecretSet, SecretSetParams,
+    PathResolveParams, SecretCopy, SecretCopyParams, SecretEnvKeys, SecretEnvKeysParams,
+    SecretEnvSet, SecretEnvSetParams, SecretGenerate, SecretGenerateParams, SecretPutResult,
+    SecretSet, SecretSetParams, SecretSlot,
 };
 use hlctrl_priv::proto::ops::Holder;
 use hlctrl_priv::proto::stream::{Sha256Hex, StreamIn};
@@ -32,7 +33,7 @@ use crate::discovery::{resolve_target, which};
 use crate::error::{HlError, Result};
 use crate::files::apply::{WRITE_LOCK_WAIT_MS, differing};
 use crate::files::attrs::{AttrRequest, AttrWarning, Group, Owner, ProtoAttrs};
-use crate::files::model::{self, SecretEntry, SecretListResult, SecretSetResult};
+use crate::files::model::{self, SecretEntry, SecretListResult, SecretSetResult, SecretSource};
 use crate::files::snapshot::capture;
 use crate::files::target::{
     ResolvedFile, check_path_in_secret_area, dir_selector, resolve_dir, resolve_matched,
@@ -507,16 +508,23 @@ pub struct SecretWritten {
 
 impl SecretWritten {
     /// The changelog subject of the write: the secret's path, with `(key K)`
-    /// for one env-file key. Never the reference it came from nor the value.
+    /// for one env-file key, and for a copy `from` the source's path (and
+    /// key). Never the reference it came from nor the value.
     pub fn changelog_subject(&self) -> String {
-        match &self.result.key {
-            Some(key) => format!("{} (key {key})", self.result.path),
-            None => self.result.path.clone(),
+        let at = |path: &str, key: Option<&str>| match key {
+            Some(key) => format!("{path} (key {key})"),
+            None => path.to_string(),
+        };
+        let dest = at(&self.result.path, self.result.key.as_deref());
+        match &self.result.from {
+            Some(src) => format!("{dest} from {}", at(&src.path, src.key.as_deref())),
+            None => dest,
         }
     }
 
-    /// The response of `secret.set`, for the MCP tool and the CLI alike: the
-    /// result, `attr_warnings`, `snapshot` and the `changelog` outcome.
+    /// The response of `secret.set`, `secret.generate` and `secret.copy`,
+    /// for the MCP tool and the CLI alike: the result, `attr_warnings`,
+    /// `snapshot` and the `changelog` outcome.
     pub fn to_value(&self, changelog: serde_json::Value) -> serde_json::Value {
         let mut value =
             serde_json::to_value(&self.result).unwrap_or_else(|_| serde_json::json!({}));
@@ -759,6 +767,9 @@ pub async fn secret_set_matched(
             path,
             size: after.as_ref().map_or(0, |st| st.size),
             mtime: after.as_ref().map(|st| model::mtime_secs(st.mtime_ns)),
+            created: None,
+            replaced: None,
+            from: None,
         },
         snapshot,
         warnings,
@@ -867,6 +878,402 @@ const SECRET_MODE: crate::files::attrs::Mode = crate::files::attrs::Mode::from_b
 
 /// What a withheld secret digest reads as.
 const WITHHELD_DIGEST: &str = "withheld";
+
+// ---------------------------------------------------------------------------
+// Generate and copy: values that never leave the node
+// ---------------------------------------------------------------------------
+//
+// `secret.generate` draws a random value inside the node's helper and
+// `secret.copy` reads one project's secret and writes it to another's inside
+// the helper (§11.5 of `docs/decisions/node-privileged-helper.md`). Neither
+// value reaches the controller: the helper's results are stats, and no
+// digest of either value is asked for or reported.
+
+pub use hlctrl_priv::proto::fs_ops::{SecretAlphabet, SecretBytes};
+
+/// One secret a generate or copy names: a whole secret file `name`, or with
+/// `key` one key of the env file `name` (which must then end `.env`; a name
+/// ending `.env` needs a key).
+#[derive(Debug, Clone, Copy)]
+pub struct SecretTarget<'a> {
+    pub name: &'a str,
+    pub key: Option<&'a EnvKey>,
+}
+
+impl SecretTarget<'_> {
+    /// The name in the helper's form, after the checks [`secret_set`] makes
+    /// before any node is asked ([`validate_secret_set_target`]).
+    ///
+    /// # Errors
+    ///
+    /// [`HlError::InvalidInput`] for a bad name or name/key pairing.
+    pub fn check(&self) -> Result<SecretName> {
+        validate_secret_set_target(self.name, self.key)?;
+        secret_name(self.name)
+    }
+
+    fn slot(&self, project: &ProjectName, name: SecretName) -> SecretSlot {
+        SecretSlot {
+            project: project.clone(),
+            name,
+            key: self.key.cloned(),
+        }
+    }
+}
+
+/// What [`secret_generate_matched`] writes.
+#[derive(Debug)]
+pub struct GenerateRequest<'a> {
+    pub target: SecretTarget<'a>,
+    /// Random bytes drawn by the helper.
+    pub bytes: SecretBytes,
+    /// How the bytes are written.
+    pub alphabet: SecretAlphabet,
+    /// Overwrite an existing value; otherwise one is `conflict`, reason
+    /// `exists`.
+    pub replace: bool,
+    /// Who holds the project lock while the secret is written.
+    pub holder: Holder,
+}
+
+/// What [`secret_copy_matched`] copies.
+#[derive(Debug)]
+pub struct CopyRequest<'a> {
+    pub from: SecretTarget<'a>,
+    /// Of the same shape as `from`: both whole files, or both env keys.
+    pub to: SecretTarget<'a>,
+    /// Overwrite an existing value; otherwise one is `conflict`, reason
+    /// `exists`.
+    pub replace: bool,
+    /// Who holds the two project locks while the value is copied.
+    pub holder: Holder,
+}
+
+/// The random byte count a request names, or the default (32) when it names
+/// none.
+///
+/// # Errors
+///
+/// [`HlError::InvalidInput`] outside `16..=64`.
+pub fn secret_bytes(n: Option<u32>) -> Result<SecretBytes> {
+    n.map_or(Ok(SecretBytes::default()), |n| {
+        SecretBytes::parse(n).map_err(|e| HlError::InvalidInput {
+            message: e.to_string(),
+        })
+    })
+}
+
+/// A secret path resolved under a matched service: the project's directory,
+/// the secret's path, checked as the secret area for `op`.
+async fn resolve_secret(
+    runner: &dyn SshRunner,
+    inv: &Inventory,
+    cfg: &Config,
+    matched: ServiceMatch,
+    name: &str,
+    op: Operation,
+) -> Result<(ResolvedFile, String)> {
+    let resolved = resolve_matched(
+        runner,
+        inv,
+        cfg,
+        matched,
+        &dir_selector(None),
+        Operation::Enumerate,
+        false,
+    )
+    .await?;
+    let path = format!("{}/{name}", secrets_dir(&resolved.service_dir));
+    check_path_in_secret_area(resolved.guard(), &resolved.project_root, &path, op)?;
+    Ok((resolved, path))
+}
+
+/// Refuse a copy whose two sides do not have the same shape, before any
+/// node is asked.
+///
+/// # Errors
+///
+/// [`HlError::InvalidInput`] for a whole file paired with an env key.
+pub fn check_copy_shape(from: &SecretTarget<'_>, to: &SecretTarget<'_>) -> Result<()> {
+    if from.key.is_some() != to.key.is_some() {
+        return Err(HlError::InvalidInput {
+            message: "a copy needs two of the same shape: a whole secret file to a whole \
+                      secret file, or an env-file key to an env-file key"
+                .to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// Generate a random secret on the node: the helper draws `bytes` random
+/// bytes, writes them in `alphabet` to the secret (a whole file, `0400`, or
+/// one key of an env file, created `0600`), and returns stats only. The value
+/// is never returned, logged, or placed in an error, and never reaches this
+/// process.
+///
+/// As [`secret_set_matched`]: one session holding the project lock takes the
+/// pre-write snapshot, then writes; an existing whole secret left at another
+/// mode is set back to `0400` with `file.attrs`. The caller writes the
+/// changelog after.
+///
+/// # Errors
+///
+/// [`HlError::InvalidInput`] for a bad name/key pairing; [`HlError::Locked`];
+/// a failed snapshot; the helper's refusals (`conflict`, reason `exists`,
+/// when the secret has a value and `replace` is false).
+pub async fn secret_generate_matched(
+    runner: &dyn SshRunner,
+    inv: &Inventory,
+    cfg: &Config,
+    matched: ServiceMatch,
+    req: GenerateRequest<'_>,
+) -> Result<SecretWritten> {
+    let GenerateRequest {
+        target,
+        bytes,
+        alphabet,
+        replace,
+        holder,
+    } = req;
+    let name_wire = target.check()?;
+    let (resolved, path) =
+        resolve_secret(runner, inv, cfg, matched, target.name, Operation::Mutate).await?;
+    let entry = node_entry(inv, &resolved.node)?;
+    let client = runner.priv_client(&resolved.host, &resolved.user);
+    let path_ref = resolved.policy.path_ref_str(&path)?;
+    let exists = secret_exists(&client, &path_ref).await?;
+    let mut session = client
+        .session(vec![resolved.project_lock()?], WRITE_LOCK_WAIT_MS, holder)
+        .await?;
+    let snapshot = pre_write_snapshot(&mut session, &entry, &resolved, &path_ref, exists).await?;
+    let SecretSlot { project, name, key } = target.slot(&resolved.project, name_wire);
+    let put = session
+        .call::<SecretGenerate>(&SecretGenerateParams {
+            project,
+            name,
+            key,
+            bytes,
+            alphabet,
+            replace,
+        })
+        .await
+        .map_err(withhold_digests)?;
+    let warnings = restore_secret_mode(&mut session, target, &path_ref, &put).await;
+    drop(session);
+    Ok(written(
+        &resolved, &entry, target, path, put, snapshot, warnings, None,
+    ))
+}
+
+/// Copy a secret's value from one service's `secrets/` to another's on the
+/// same node, entirely inside the node's helper (`secret.copy`): the value
+/// is read and written there and never reaches this process. Whole file to
+/// whole file (the bytes, verbatim), or env key to env key (the value as the
+/// source file assigns it, written `KEY='value'`).
+///
+/// One session holds both project locks (the helper orders them), takes the
+/// pre-write snapshot of the destination, then copies; an existing whole
+/// destination left at another mode is set back to `0400`. The caller writes
+/// the changelog after.
+///
+/// # Errors
+///
+/// [`HlError::InvalidInput`] for a bad name/key pairing, two sides of
+/// different shapes, the same secret on both sides, or two services on
+/// different nodes; [`HlError::Locked`]; a failed snapshot; the helper's
+/// refusals (`not_found` for a missing source or key, `conflict` reason
+/// `exists` for a destination with a value and `replace` false,
+/// `invalid_input` for a source value an env file cannot hold verbatim).
+pub async fn secret_copy_matched(
+    runner: &dyn SshRunner,
+    inv: &Inventory,
+    cfg: &Config,
+    from_matched: ServiceMatch,
+    to_matched: ServiceMatch,
+    req: CopyRequest<'_>,
+) -> Result<SecretWritten> {
+    let CopyRequest {
+        from,
+        to,
+        replace,
+        holder,
+    } = req;
+    let from_wire = from.check()?;
+    let to_wire = to.check()?;
+    check_copy_shape(&from, &to)?;
+    if from_matched.node != to_matched.node {
+        return Err(HlError::InvalidInput {
+            message: format!(
+                "a secret is copied within one node: {} is on {}, {} on {}",
+                from_matched.project, from_matched.node, to_matched.project, to_matched.node
+            ),
+        });
+    }
+    let (src, src_path) =
+        resolve_secret(runner, inv, cfg, from_matched, from.name, Operation::Read).await?;
+    let (dst, dst_path) =
+        resolve_secret(runner, inv, cfg, to_matched, to.name, Operation::Mutate).await?;
+    if src.project == dst.project && from.name == to.name && from.key == to.key {
+        return Err(HlError::InvalidInput {
+            message: format!("{dst_path} is both the source and the destination"),
+        });
+    }
+    let entry = node_entry(inv, &dst.node)?;
+    let client = runner.priv_client(&dst.host, &dst.user);
+    let path_ref = dst.policy.path_ref_str(&dst_path)?;
+    let exists = secret_exists(&client, &path_ref).await?;
+    let mut locks = vec![src.project_lock()?, dst.project_lock()?];
+    locks.dedup_by(|a, b| a.name == b.name);
+    let mut session = client.session(locks, WRITE_LOCK_WAIT_MS, holder).await?;
+    let snapshot = pre_write_snapshot(&mut session, &entry, &dst, &path_ref, exists).await?;
+    let put = session
+        .call::<SecretCopy>(&SecretCopyParams {
+            from: from.slot(&src.project, from_wire),
+            to: to.slot(&dst.project, to_wire),
+            replace,
+        })
+        .await
+        .map_err(withhold_digests)?;
+    let warnings = restore_secret_mode(&mut session, to, &path_ref, &put).await;
+    drop(session);
+    let source = SecretSource {
+        service: src.service.clone(),
+        name: from.name.to_string(),
+        key: from.key.map(|k| k.as_str().to_string()),
+        path: src_path,
+    };
+    Ok(written(
+        &dst,
+        &entry,
+        to,
+        dst_path,
+        put,
+        snapshot,
+        warnings,
+        Some(source),
+    ))
+}
+
+fn node_entry(inv: &Inventory, node: &str) -> Result<crate::inventory::NodeEntry> {
+    inv.get(node).cloned().ok_or_else(|| HlError::UnknownNode {
+        node: node.to_string(),
+    })
+}
+
+/// Whether the secret file exists; a missing `secrets/` is a missing secret.
+async fn secret_exists(
+    client: &crate::priv_client::PrivClient,
+    path_ref: &hlctrl_priv::proto::types::PathRef,
+) -> Result<bool> {
+    match client
+        .call::<PathResolve>(&PathResolveParams {
+            path: path_ref.clone(),
+        })
+        .await
+    {
+        Ok(r) => Ok(r.exists),
+        Err(HlError::NotFound { .. }) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// The pre-write snapshot of the destination, anchored on the secret when it
+/// exists and on the project directory otherwise.
+async fn pre_write_snapshot(
+    session: &mut PrivSession,
+    entry: &crate::inventory::NodeEntry,
+    resolved: &ResolvedFile,
+    path_ref: &hlctrl_priv::proto::types::PathRef,
+    exists: bool,
+) -> Result<Option<Vec<String>>> {
+    let anchor = if exists { path_ref } else { &resolved.dir_ref };
+    capture(
+        session,
+        entry,
+        &resolved.policy,
+        &resolved.service,
+        anchor,
+        &resolved.dir_ref,
+    )
+    .await
+}
+
+/// A whole secret replaced in place keeps its mode; set it back to `0400`
+/// when it is not, as [`secret_set_matched`] does. A failure is a warning:
+/// the value is written.
+async fn restore_secret_mode(
+    session: &mut PrivSession,
+    target: SecretTarget<'_>,
+    path_ref: &hlctrl_priv::proto::types::PathRef,
+    put: &SecretPutResult,
+) -> Vec<AttrWarning> {
+    if target.key.is_some() || put.created {
+        return Vec::new();
+    }
+    let request = AttrRequest {
+        owner: None,
+        group: None,
+        mode: Some(SECRET_MODE),
+    };
+    let Ok(attrs) = request.to_proto() else {
+        return Vec::new();
+    };
+    let fix = differing(&attrs, &request, put.after.as_ref());
+    if fix.is_empty() {
+        return Vec::new();
+    }
+    let names = crate::files::apply::fix_names(&fix);
+    match session
+        .call::<FileAttrs>(&FileAttrsParams {
+            path: path_ref.clone(),
+            owner: None,
+            group: None,
+            mode: fix.mode,
+        })
+        .await
+    {
+        Ok(_) => Vec::new(),
+        Err(error) => vec![AttrWarning {
+            attrs: names,
+            error,
+        }],
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "assembles one report from the parts each caller already holds"
+)]
+fn written(
+    resolved: &ResolvedFile,
+    entry: &crate::inventory::NodeEntry,
+    target: SecretTarget<'_>,
+    path: String,
+    put: SecretPutResult,
+    snapshot: Option<Vec<String>>,
+    warnings: Vec<AttrWarning>,
+    from: Option<SecretSource>,
+) -> SecretWritten {
+    SecretWritten {
+        result: SecretSetResult {
+            node: resolved.node.clone(),
+            service: resolved.service.clone(),
+            name: target.name.to_string(),
+            key: target.key.map(|k| k.as_str().to_string()),
+            path,
+            size: put.after.as_ref().map_or(0, |st| st.size),
+            mtime: put.after.as_ref().map(|st| model::mtime_secs(st.mtime_ns)),
+            created: Some(put.created),
+            replaced: Some(put.replaced),
+            from,
+        },
+        snapshot,
+        warnings,
+        change_warnings: crate::files::snapshot::no_snapshot_warning(entry)
+            .into_iter()
+            .collect(),
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Env files
@@ -1764,5 +2171,275 @@ mod helper_tests {
         .await
         .unwrap();
         assert!(list_secrets(&h, r).await.unwrap().secrets.is_empty());
+    }
+}
+
+/// `secret_generate_matched` and `secret_copy_matched` against the helper's
+/// real secret ops, over a tempdir.
+#[cfg(test)]
+mod generate_copy_tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+    use crate::files::testing::{self, APPS, fixture};
+    use crate::priv_client::testing::{FakeHelper, RuntimeFixture};
+    use hlctrl_priv::proto::method::Method;
+    use hlctrl_priv::proto::ops::HolderTool;
+
+    fn secrets(t: &std::path::Path, project: &str) -> std::path::PathBuf {
+        t.join(APPS).join(project).join("secrets")
+    }
+
+    /// `myapp` (the fixture's) and `seerr`, both under `apps`.
+    fn two_projects(layout: impl FnOnce(&std::path::Path)) -> Option<RuntimeFixture> {
+        fixture(|t| {
+            let seerr = t.join(APPS).join("seerr");
+            std::fs::create_dir_all(&seerr).unwrap();
+            std::fs::write(seerr.join("compose.yaml"), "services: {}\n").unwrap();
+            layout(t);
+        })
+    }
+
+    fn matched(project: &str, node: &str) -> ServiceMatch {
+        ServiceMatch {
+            project: project.into(),
+            service: project.into(),
+            container: project.into(),
+            node: node.into(),
+            ..testing::matched()
+        }
+    }
+
+    fn holder(op: &str) -> Holder {
+        crate::files::apply::write_holder(HolderTool::Mcp, op, None)
+    }
+
+    async fn generate(
+        h: &FakeHelper,
+        fx: &RuntimeFixture,
+        name: &str,
+        key: Option<&EnvKey>,
+        replace: bool,
+    ) -> Result<SecretWritten> {
+        let inv = testing::inventory(&format!("{}/{APPS}", fx.path().display()), None);
+        secret_generate_matched(
+            h,
+            &inv,
+            &testing::cfg(),
+            testing::matched(),
+            GenerateRequest {
+                target: SecretTarget { name, key },
+                bytes: SecretBytes::default(),
+                alphabet: SecretAlphabet::Hex,
+                replace,
+                holder: holder("secret.generate"),
+            },
+        )
+        .await
+    }
+
+    async fn copy(
+        h: &FakeHelper,
+        fx: &RuntimeFixture,
+        from: SecretTarget<'_>,
+        to: SecretTarget<'_>,
+        to_node: &str,
+    ) -> Result<SecretWritten> {
+        let inv = testing::inventory(&format!("{}/{APPS}", fx.path().display()), None);
+        secret_copy_matched(
+            h,
+            &inv,
+            &testing::cfg(),
+            matched("myapp", "charlie"),
+            matched("seerr", to_node),
+            CopyRequest {
+                from,
+                to,
+                replace: false,
+                holder: holder("secret.copy"),
+            },
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_generated_secret_is_written_on_the_node_and_reported_without_it() {
+        let Some(fx) = fixture(|_| {}) else { return };
+        let h = fx.helper();
+        let w = generate(&h, &fx, "api-token", None, false).await.unwrap();
+        let file = secrets(fx.path(), "myapp").join("api-token");
+        let value = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(value.len(), 64);
+        assert_eq!(
+            std::fs::metadata(&file).unwrap().permissions().mode() & 0o7777,
+            0o400
+        );
+        assert_eq!(w.result.created, Some(true));
+        assert_eq!(w.result.replaced, Some(false));
+        assert_eq!(w.result.size, 64);
+        assert_eq!(h.sessions().len(), 1);
+        assert_eq!(h.sessions()[0].params.holder.op, "secret.generate");
+        let shown = format!("{w:?} {}", w.to_value(serde_json::json!(null)));
+        assert!(!shown.contains(&value), "{shown}");
+        assert_eq!(
+            h.logged()
+                .iter()
+                .filter(|c| c.op == Method::SecretGenerate.as_str())
+                .count(),
+            1
+        );
+
+        // An existing value is a conflict unless replaced.
+        let err = generate(&h, &fx, "api-token", None, false)
+            .await
+            .unwrap_err();
+        assert!(!format!("{err:?}").contains(&value));
+        let HlError::Helper { error, .. } = &err else {
+            panic!("{err:?}");
+        };
+        assert_eq!(error.data.get("reason"), Some(&serde_json::json!("exists")));
+    }
+
+    /// A replaced whole secret at another mode is set back to `0400`.
+    #[tokio::test]
+    async fn a_replaced_secret_is_set_back_to_0400() {
+        let Some(fx) = fixture(|t| {
+            std::fs::create_dir_all(secrets(t, "myapp")).unwrap();
+            let f = secrets(t, "myapp").join("tok");
+            std::fs::write(&f, "old").unwrap();
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o640)).unwrap();
+        }) else {
+            return;
+        };
+        let h = fx.helper();
+        let w = generate(&h, &fx, "tok", None, true).await.unwrap();
+        let file = secrets(fx.path(), "myapp").join("tok");
+        assert_ne!(std::fs::read_to_string(&file).unwrap(), "old");
+        assert_eq!(
+            std::fs::metadata(&file).unwrap().permissions().mode() & 0o7777,
+            0o400
+        );
+        assert_eq!(w.result.replaced, Some(true));
+        assert!(w.warnings.is_empty(), "{:?}", w.warnings);
+    }
+
+    #[tokio::test]
+    async fn a_generated_env_key_is_spliced_into_the_env_file() {
+        let Some(fx) = fixture(|t| {
+            std::fs::create_dir_all(secrets(t, "myapp")).unwrap();
+            std::fs::write(secrets(t, "myapp").join("app.env"), "A='1'\n").unwrap();
+        }) else {
+            return;
+        };
+        let h = fx.helper();
+        let key = EnvKey::parse("SECRET_KEY").unwrap();
+        let w = generate(&h, &fx, "app.env", Some(&key), false)
+            .await
+            .unwrap();
+        let text = std::fs::read_to_string(secrets(fx.path(), "myapp").join("app.env")).unwrap();
+        assert!(text.starts_with("A='1'\nSECRET_KEY='"), "{text}");
+        assert_eq!(
+            w.changelog_subject(),
+            format!("{} (key SECRET_KEY)", w.result.path)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_bad_pairing_is_refused_before_any_node_is_asked() {
+        let Some(fx) = fixture(|_| {}) else { return };
+        let h = fx.helper();
+        let key = EnvKey::parse("K").unwrap();
+        for (name, key) in [("app.env", None), ("plain", Some(&key))] {
+            let err = generate(&h, &fx, name, key, false).await.unwrap_err();
+            assert!(matches!(err, HlError::InvalidInput { .. }), "{err:?}");
+        }
+        assert!(h.calls().is_empty());
+        assert!(h.logged().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_copy_moves_the_value_inside_the_helper_under_both_locks() {
+        let Some(fx) = two_projects(|t| {
+            std::fs::create_dir_all(secrets(t, "myapp")).unwrap();
+            std::fs::write(
+                secrets(t, "myapp").join("myapp.env"),
+                "API_KEY='CANARY-sonarr'\n",
+            )
+            .unwrap();
+        }) else {
+            return;
+        };
+        let h = fx.helper();
+        let from_key = EnvKey::parse("API_KEY").unwrap();
+        let to_key = EnvKey::parse("SONARR_API_KEY").unwrap();
+        let w = copy(
+            &h,
+            &fx,
+            SecretTarget {
+                name: "myapp.env",
+                key: Some(&from_key),
+            },
+            SecretTarget {
+                name: "seerr.env",
+                key: Some(&to_key),
+            },
+            "charlie",
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(secrets(fx.path(), "seerr").join("seerr.env")).unwrap(),
+            "SONARR_API_KEY='CANARY-sonarr'\n"
+        );
+        let mut locked: Vec<String> = h.sessions()[0]
+            .params
+            .keys
+            .iter()
+            .map(|k| k.name.clone())
+            .collect();
+        locked.sort();
+        assert_eq!(locked, ["myapp", "seerr"]);
+        assert_eq!(w.result.service, "seerr");
+        let subject = w.changelog_subject();
+        assert!(
+            subject.contains("/seerr/secrets/seerr.env (key SONARR_API_KEY) from ")
+                && subject.ends_with("/myapp/secrets/myapp.env (key API_KEY)"),
+            "{subject}"
+        );
+        let shown = format!(
+            "{w:?} {} {:?}",
+            w.to_value(serde_json::json!(null)),
+            h.calls()
+        );
+        assert!(!shown.contains("CANARY"), "{shown}");
+    }
+
+    #[tokio::test]
+    async fn a_copy_across_nodes_or_shapes_is_refused_before_any_node_is_asked() {
+        let Some(fx) = two_projects(|_| {}) else {
+            return;
+        };
+        let h = fx.helper();
+        let key = EnvKey::parse("K").unwrap();
+        let whole = SecretTarget {
+            name: "pw",
+            key: None,
+        };
+        let env = SecretTarget {
+            name: "a.env",
+            key: Some(&key),
+        };
+        let err = copy(&h, &fx, whole, whole, "vega").await.unwrap_err();
+        let HlError::InvalidInput { message } = &err else {
+            panic!("{err:?}");
+        };
+        assert!(message.contains("within one node"), "{message}");
+        for (from, to) in [(whole, env), (env, whole)] {
+            let err = copy(&h, &fx, from, to, "charlie").await.unwrap_err();
+            assert!(matches!(err, HlError::InvalidInput { .. }), "{err:?}");
+        }
+        assert!(h.calls().is_empty());
+        assert!(h.logged().is_empty());
+        assert!(h.sessions().is_empty());
     }
 }

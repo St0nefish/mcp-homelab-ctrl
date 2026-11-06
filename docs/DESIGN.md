@@ -634,6 +634,11 @@ prompt (§6.2):
   by the server's own 1Password service account. With `key`, sets a single
   variable of an env file; a `.env` name requires `key`, so an env file is
   never replaced whole.
+- `homelab_secret_generate` / `homelab_secret_copy` — a random secret the
+  node's helper draws, or one service's secret copied to another's on the
+  same node by the helper; the value never leaves the node. Both are
+  grantable; a copy needs both projects in scope and is never on a `node`
+  rule.
 - `homelab_dataset_create` / `_set` / `_share` — dataset changes from a
   closed property set (`_set` also returns a property to its inherited value);
   `sharenfs` is in the set, with a closed option grammar, for the operator
@@ -703,6 +708,10 @@ checklist, not a server guarantee.
   whatever the project's files now say. Grantable.
 - [ ] `homelab_secret_set`: writes a docker secret from 1Password. *Enforced*:
   ungrantable.
+- [ ] `homelab_secret_generate`, `homelab_secret_copy`: write a secret the
+  helper draws, or copy one between two projects on a node (a grant needs
+  both projects; never a `node` rule). The value never reaches the agent, but
+  a copy hands one service's credential to another. Grantable.
 - [ ] `homelab_dataset_create`, `_set` (also `inherit: true`), `_share`, `_rollback`,
   `_destroy`: dataset mutations, two of them irreversible. Grantable.
 - [ ] `homelab_grant_create`, `_list`, `_show`, `_revoke`, `_extend`,

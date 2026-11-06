@@ -408,6 +408,12 @@ to stderr and exits 69. The helper's peer check (`SO_PEERCRED`) then admits only
   depth (16) or file (4096) caps, is skipped with a warning and not scrubbed; a skipped
   `*.env` entry, or a cap hit, only makes `docker.container_detail` withhold every env value.
   It reads no other file for this.
+- `secret.copy` reads, as root, one secret in a project's `secrets/` directory (a whole
+  file, or one env file whose one key it reads) and writes its value to a secret of
+  another project (or the same one) on the node; `secret.generate` draws its value from
+  `getrandom`. Both run with the root the other secret ops already have (reading and
+  writing beneath a policy root through the resolved fds, the floor's write-only rule
+  applied), and need no other privilege. The value read never leaves the helper.
 
 A host administrator still uses sudo and root for their own work. The `deployer` account
 and its grants, where a node still has them, are not part of the ctrl surface and this

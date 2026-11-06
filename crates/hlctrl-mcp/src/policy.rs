@@ -170,6 +170,7 @@
 //! | `file.write`     | `false`           |
 //! | `file.attrs`     | `false`           |
 //! | `secret.set`     | `false`           |
+//! | `secret.generate`, `secret.copy` | `true` |
 //! | `dataset.destroy` | `false`          |
 //! | `file.remove`, `dir.create`, `dir.remove`, `file.rename` | `false` |
 //! | `dataset.create`, `.set`, `.inherit`, `.share`, `.rollback` | `false` |
@@ -703,6 +704,8 @@ const BUILTIN_OPS: &[(&str, bool)] = &[
     ("file.write", false),
     ("file.attrs", false),
     ("secret.set", false),
+    ("secret.generate", true),
+    ("secret.copy", true),
     ("dataset.destroy", false),
     ("file.remove", false),
     ("dir.create", false),
@@ -932,6 +935,8 @@ mod tests {
         assert!(!cfg.for_op("file.write", None).require_reason);
         assert!(!cfg.for_op("secret.set", None).require_reason);
         assert!(!cfg.for_op("dataset.destroy", None).require_reason);
+        assert!(cfg.for_op("secret.generate", None).require_reason);
+        assert!(cfg.for_op("secret.copy", None).require_reason);
     }
 
     /// A global per-op override in the config file applies — including to a

@@ -143,6 +143,24 @@ grant as sharing the host's.
   `homelab_secret_set` (an `op://vault/item/field` reference; the value never passes
   through you) and list names with `homelab_secret_list`. There is no way to read a
   value back, so verify a secret by checking that the service authenticates.
+- Two tools write a secret without any value passing through you or the server:
+  - `homelab_secret_generate` makes a random one on the node (`bytes` 16 to 64,
+    default 32; `alphabet` `hex` or `base64url`) for a password, key or token a
+    service invents for itself: a database password both the database and the app
+    read, a session or signing key.
+  - `homelab_secret_copy` copies a value from one service's `secrets/` to another's
+    on the same node: to give a client the API key a server already holds (copy
+    sonarr's key to a seerr instance), or to share one generated password between
+    two services. The source must already be a secret in the source service's
+    `secrets/`; a value that lives only in a service's own config cannot be copied.
+  - Both write a whole secret file (`name`) or one key of an env file (`name`
+    ending `.env` plus `key`; for a copy `from_key` and `to_key`, both or neither).
+    Env-file keys are the usual place for an API key an image reads from its
+    environment. A copied env value must be single-quoted, double-quoted without
+    `\`, `$` or `"`, or bare without whitespace, `#`, quotes, `\` or `$`; values
+    the tools write are always single-quoted.
+  - An existing secret or key is refused (`conflict`, reason `exists`) unless
+    `replace` is true. Then deliver the secret as below and recreate the service.
 - Deliver a secret to a container with, in order of preference:
   1. A top-level `secrets:` entry with `file: ./secrets/<name>`, mounted at
      `/run/secrets/<name>`, and the image's `*_FILE` variable pointing at it

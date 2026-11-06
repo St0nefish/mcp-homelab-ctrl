@@ -394,8 +394,10 @@ pub fn check_path(guard: &PathGuard, root_path: &str, path: &str, op: Operation)
 ///
 /// The only legitimate callers are the secret tools themselves
 /// ([`crate::files::secrets`]): `secret_list`, which enumerates names inside
-/// the secret directory and asks the helper for env files' key names, and
-/// `secret_set`, which writes a value the operator's resolver produced.
+/// the secret directory and asks the helper for env files' key names,
+/// `secret_set`, which writes a value the operator's resolver produced, and
+/// `secret_generate` and `secret_copy`, whose values the helper draws or
+/// reads and writes itself, so no value reaches the controller.
 /// Everything else goes through [`check_path`], where a secret path is
 /// refused for every operation.
 ///

@@ -66,7 +66,10 @@ use hlctrl_core::files::change::{AttrsChange, FileChange, change_attrs, edit_fil
 use hlctrl_core::files::list::list_dir;
 use hlctrl_core::files::read::read_file;
 use hlctrl_core::files::remove as file_remove;
-use hlctrl_core::files::secrets::{SecretWrite, list_secrets, secret_set_matched};
+use hlctrl_core::files::secrets::{
+    CopyRequest, GenerateRequest, SecretWrite, list_secrets, secret_copy_matched,
+    secret_generate_matched, secret_set_matched,
+};
 use hlctrl_core::files::target::{
     FileSelector, ResolvedFile, resolve_dir_matched, resolve_file_matched,
 };
@@ -1979,6 +1982,38 @@ impl HomelabServer {
     ) -> Result<hlctrl_core::files::secrets::SecretWritten, HlError> {
         auth.require("secret.set")?;
         secret_set_matched(self.runner.as_ref(), inv, &self.cfg, auth.subject.0, req).await
+    }
+
+    pub(crate) async fn secret_generate_of(
+        &self,
+        inv: &Inventory,
+        auth: Authorized<Project>,
+        req: GenerateRequest<'_>,
+    ) -> Result<hlctrl_core::files::secrets::SecretWritten, HlError> {
+        auth.require("secret.generate")?;
+        secret_generate_matched(self.runner.as_ref(), inv, &self.cfg, auth.subject.0, req).await
+    }
+
+    /// `secret.copy` from `from`'s project to `to`'s: both witnesses must
+    /// authorize it, each for its own project.
+    pub(crate) async fn secret_copy_of(
+        &self,
+        inv: &Inventory,
+        from: Authorized<Project>,
+        to: Authorized<Project>,
+        req: CopyRequest<'_>,
+    ) -> Result<hlctrl_core::files::secrets::SecretWritten, HlError> {
+        from.require("secret.copy")?;
+        to.require("secret.copy")?;
+        secret_copy_matched(
+            self.runner.as_ref(),
+            inv,
+            &self.cfg,
+            from.subject.0,
+            to.subject.0,
+            req,
+        )
+        .await
     }
 
     // ---- datasets ----------------------------------------------------------

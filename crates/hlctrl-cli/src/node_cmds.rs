@@ -62,8 +62,9 @@ use hlctrl_core::files::change::{self, FileTarget};
 use hlctrl_core::files::edit::Edit;
 use hlctrl_core::files::remove as file_remove;
 use hlctrl_core::files::secrets::{
-    EnvKey, SecretWrite, check_secret_name, secret_list, secret_set_matched,
-    validate_secret_set_target,
+    CopyRequest, EnvKey, GenerateRequest, SecretAlphabet, SecretTarget, SecretWrite,
+    check_copy_shape, check_secret_name, secret_bytes, secret_copy_matched,
+    secret_generate_matched, secret_list, secret_set_matched, validate_secret_set_target,
 };
 use hlctrl_core::files::target::{FileSelector, ResolvedFile, resolve_file};
 use hlctrl_core::fs::btrfs_target::{self, BtrfsSnapshotPath, SubvolumePath};
@@ -155,6 +156,106 @@ impl From<SecretTransformArg> for SecretTransform {
             SecretTransformArg::Argon2id => SecretTransform::Argon2id,
         }
     }
+}
+
+/// `--alphabet` values for `secret-generate`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum SecretAlphabetArg {
+    /// Lowercase hex, two characters per byte.
+    Hex,
+    /// Unpadded URL-safe base64 (`A-Z a-z 0-9 - _`).
+    Base64url,
+}
+
+impl From<SecretAlphabetArg> for SecretAlphabet {
+    fn from(a: SecretAlphabetArg) -> Self {
+        match a {
+            SecretAlphabetArg::Hex => SecretAlphabet::Hex,
+            SecretAlphabetArg::Base64url => SecretAlphabet::Base64url,
+        }
+    }
+}
+
+/// `secret-generate`'s arguments: a struct of their own, so the command
+/// enum's derived parser stays small.
+#[derive(Debug, clap::Args)]
+pub struct SecretGenerateArgs {
+    /// Service name.
+    service: String,
+    /// Limit to a single node.
+    #[arg(long)]
+    node: Option<String>,
+    /// The secret file's name inside the service's `secrets/`.
+    #[arg(long)]
+    name: String,
+    /// Set only this key of the env file `--name`, as `KEY='value'`.
+    #[arg(long)]
+    key: Option<String>,
+    /// Random bytes to draw, 16 to 64 [default: 32].
+    #[arg(long)]
+    bytes: Option<u32>,
+    /// How the bytes are written [default: hex].
+    #[arg(long, value_enum)]
+    alphabet: Option<SecretAlphabetArg>,
+    /// Overwrite an existing value.
+    #[arg(long)]
+    replace: bool,
+    /// Why; recorded in the changelog (the value never is).
+    #[arg(long)]
+    reason: Option<String>,
+    /// Write no changelog entry for this change; `--reason` still names
+    /// the lock holder, and is still required where the policy requires
+    /// one.
+    #[arg(long)]
+    no_changelog: bool,
+    /// Skip the typed-name confirmation.
+    #[arg(long, short = 'y')]
+    yes: bool,
+}
+
+/// `secret-copy`'s arguments, as [`SecretGenerateArgs`].
+#[derive(Debug, clap::Args)]
+pub struct SecretCopyArgs {
+    /// The service whose secret is copied.
+    from_service: String,
+    /// The service the secret is copied to.
+    to_service: String,
+    /// The node both services run on [default: the one each runs on].
+    #[arg(long)]
+    node: Option<String>,
+    /// The source secret's name inside `FROM_SERVICE`'s `secrets/`.
+    #[arg(long)]
+    from_name: String,
+    /// The env-file key to copy (when `--from-name` ends `.env`).
+    #[arg(long)]
+    from_key: Option<String>,
+    /// The destination secret's name inside `TO_SERVICE`'s `secrets/`.
+    #[arg(long)]
+    to_name: String,
+    /// The env-file key to set (when `--to-name` ends `.env`).
+    #[arg(long)]
+    to_key: Option<String>,
+    /// Overwrite an existing value.
+    #[arg(long)]
+    replace: bool,
+    /// Why; recorded in the changelog (the value never is).
+    #[arg(long)]
+    reason: Option<String>,
+    /// Write no changelog entry for this change; `--reason` still names
+    /// the lock holder, and is still required where the policy requires
+    /// one.
+    #[arg(long)]
+    no_changelog: bool,
+    /// Skip the typed-name confirmation.
+    #[arg(long, short = 'y')]
+    yes: bool,
+}
+
+/// An optional `--key` / `--from-key` / `--to-key`, parsed as the MCP tools
+/// parse theirs.
+fn env_key_arg(key: Option<&str>) -> std::result::Result<Option<EnvKey>, HlError> {
+    key.map(|k| EnvKey::parse(k).map_err(HlError::from))
+        .transpose()
 }
 
 /// One search/replace pair of an `--edits-file`: the MCP tool's `edits`
@@ -576,6 +677,28 @@ pub enum NodeCmd {
         #[arg(long, short = 'y')]
         yes: bool,
     },
+
+    /// Generate a random docker secret on the node (`homelab_secret_generate`).
+    ///
+    /// The node's helper draws `--bytes` random bytes and writes them as
+    /// `--alphabet` to the secret `--name`, or with `--key` to that one key of
+    /// the env file `--name` (ending `.env`). The value is never printed,
+    /// logged or recorded, and never leaves the node. An existing secret or
+    /// key is refused unless `--replace`. The secret NAME must be retyped to
+    /// confirm, unless `--yes`.
+    #[command(name = "secret-generate")]
+    SecretGenerate(SecretGenerateArgs),
+
+    /// Copy a docker secret's value from one service to another on the same
+    /// node (`homelab_secret_copy`), inside the node's helper.
+    ///
+    /// Whole secret file to whole secret file, or with `--from-key` and
+    /// `--to-key` env-file key to env-file key. The value is never printed,
+    /// logged or recorded, and never leaves the node. An existing destination
+    /// secret or key is refused unless `--replace`. The destination NAME must
+    /// be retyped to confirm, unless `--yes`.
+    #[command(name = "secret-copy")]
+    SecretCopy(SecretCopyArgs),
 
     /// List a ZFS dataset's snapshots in creation order, with age, createtxg,
     /// userrefs and user holds (read-only).
@@ -1544,6 +1667,137 @@ pub async fn execute(
                     ChangeRecord {
                         area: "files",
                         op: "secret.set",
+                        node: &written.result.node,
+                        subject: &written.changelog_subject(),
+                    },
+                    reason.as_deref(),
+                    EntryMode::from_flag(!no_changelog),
+                )
+                .await;
+            Ok(written.to_value(changelog))
+        }
+
+        NodeCmd::SecretGenerate(SecretGenerateArgs {
+            service,
+            node,
+            name,
+            key,
+            bytes,
+            alphabet,
+            replace,
+            reason,
+            no_changelog,
+            yes,
+        }) => {
+            let key = env_key_arg(key.as_deref())?;
+            let target = SecretTarget {
+                name: &name,
+                key: key.as_ref(),
+            };
+            target.check()?;
+            let bytes = secret_bytes(bytes)?;
+            let matched = resolve_target(
+                which(
+                    env.runner.as_ref(),
+                    env.inv,
+                    env.cfg,
+                    &service,
+                    node.as_deref(),
+                )
+                .await?
+                .matches,
+                node.as_deref(),
+            )?;
+            confirmed(yes, &name, confirm)?;
+            let req = GenerateRequest {
+                target,
+                bytes,
+                alphabet: alphabet.map_or(SecretAlphabet::Hex, SecretAlphabet::from),
+                replace,
+                holder: write_holder(HolderTool::Cli, "secret.generate", reason.as_deref()),
+            };
+            let written =
+                secret_generate_matched(env.runner.as_ref(), env.inv, env.cfg, matched, req)
+                    .await?;
+            let changelog = env
+                .log_as(
+                    ChangeRecord {
+                        area: "files",
+                        op: "secret.generate",
+                        node: &written.result.node,
+                        subject: &written.changelog_subject(),
+                    },
+                    reason.as_deref(),
+                    EntryMode::from_flag(!no_changelog),
+                )
+                .await;
+            Ok(written.to_value(changelog))
+        }
+
+        NodeCmd::SecretCopy(SecretCopyArgs {
+            from_service,
+            to_service,
+            node,
+            from_name,
+            from_key,
+            to_name,
+            to_key,
+            replace,
+            reason,
+            no_changelog,
+            yes,
+        }) => {
+            let from_key = env_key_arg(from_key.as_deref())?;
+            let to_key = env_key_arg(to_key.as_deref())?;
+            let from = SecretTarget {
+                name: &from_name,
+                key: from_key.as_ref(),
+            };
+            let to = SecretTarget {
+                name: &to_name,
+                key: to_key.as_ref(),
+            };
+            from.check()?;
+            to.check()?;
+            check_copy_shape(&from, &to)?;
+            let mut matched = Vec::with_capacity(2);
+            for service in [&from_service, &to_service] {
+                matched.push(resolve_target(
+                    which(
+                        env.runner.as_ref(),
+                        env.inv,
+                        env.cfg,
+                        service,
+                        node.as_deref(),
+                    )
+                    .await?
+                    .matches,
+                    node.as_deref(),
+                )?);
+            }
+            let to_matched = matched.pop().expect("two services");
+            let from_matched = matched.pop().expect("two services");
+            confirmed(yes, &to_name, confirm)?;
+            let req = CopyRequest {
+                from,
+                to,
+                replace,
+                holder: write_holder(HolderTool::Cli, "secret.copy", reason.as_deref()),
+            };
+            let written = secret_copy_matched(
+                env.runner.as_ref(),
+                env.inv,
+                env.cfg,
+                from_matched,
+                to_matched,
+                req,
+            )
+            .await?;
+            let changelog = env
+                .log_as(
+                    ChangeRecord {
+                        area: "files",
+                        op: "secret.copy",
                         node: &written.result.node,
                         subject: &written.changelog_subject(),
                     },
@@ -2840,6 +3094,45 @@ mod tests {
                 "why",
             ],
             &["secret-list", "myapp", "--node", "charlie"],
+            &[
+                "secret-generate",
+                "myapp",
+                "--node",
+                "charlie",
+                "--name",
+                "app.env",
+                "--key",
+                "K",
+                "--bytes",
+                "32",
+                "--alphabet",
+                "hex",
+                "--replace",
+                "--reason",
+                "why",
+                "--no-changelog",
+                "-y",
+            ],
+            &[
+                "secret-copy",
+                "sonarr",
+                "seerr",
+                "--node",
+                "charlie",
+                "--from-name",
+                "sonarr.env",
+                "--from-key",
+                "API_KEY",
+                "--to-name",
+                "seerr.env",
+                "--to-key",
+                "SONARR_API_KEY",
+                "--replace",
+                "--reason",
+                "why",
+                "--no-changelog",
+                "-y",
+            ],
             &[
                 "secret-set",
                 "myapp",
@@ -5729,6 +6022,229 @@ mod tests {
         }
         assert!(h.calls().is_empty(), "{:?}", h.methods());
         assert!(h.sessions().is_empty());
+    }
+
+    /// [`file_helper`] with a second project, `seerr`, beside `myapp`.
+    fn two_project_helper() -> (FakeHelper, Inventory) {
+        use hlctrl_core::priv_client::proto::docker_ops::{
+            ComposeLocate, LocateResult, ProjectSource, PsFilter,
+        };
+        use hlctrl_core::priv_client::proto::types::{PathRef, RelPath, RootName};
+        let (h, inv) = file_helper();
+        let row = |p: &str| ContainerRow {
+            id: format!("{:0>64}", p.len()),
+            name: p.into(),
+            state: "running".into(),
+            status: "Up".into(),
+            image: "img".into(),
+            project: Some(p.into()),
+            service: Some(p.into()),
+            working_dir: Some(format!("/srv/apps/{p}")),
+            config_files: Some(vec![format!("/srv/apps/{p}/compose.yaml")]),
+            ports: vec![],
+        };
+        let rows = [row("myapp"), row("seerr")];
+        h.on::<DockerPs, _>(move |p| {
+            Ok(rows
+                .iter()
+                .filter(|r| match &p.filter {
+                    PsFilter::All => true,
+                    PsFilter::Project(x) => r.project.as_deref() == Some(x.as_str()),
+                    PsFilter::Service(x) => r.service.as_deref() == Some(x.as_str()),
+                    PsFilter::Name(x) => r.name == x.as_str(),
+                })
+                .cloned()
+                .collect())
+        });
+        h.on::<ComposeLocate, _>(|p| {
+            Ok(LocateResult {
+                dir: PathRef {
+                    root: RootName::parse("apps").unwrap(),
+                    rel: RelPath::parse(p.project.as_str()).unwrap(),
+                },
+                files: vec![RelPath::parse("compose.yaml").unwrap()],
+                from: ProjectSource::Probe,
+            })
+        });
+        (h, inv)
+    }
+
+    fn put_result() -> hlctrl_core::priv_client::proto::fs_ops::SecretPutResult {
+        hlctrl_core::priv_client::proto::fs_ops::SecretPutResult {
+            created: true,
+            replaced: false,
+            before: None,
+            after: Some(stat()),
+        }
+    }
+
+    #[tokio::test]
+    async fn secret_generate_asks_the_helper_for_a_value_and_confirms_the_name() {
+        use hlctrl_core::priv_client::proto::fs_ops::{SecretAlphabet, SecretGenerate};
+        let (h, inv) = file_helper();
+        h.on::<SecretGenerate, _>(|p| {
+            assert_eq!(p.project.as_str(), "myapp");
+            assert_eq!(p.name.as_str(), "app.env");
+            assert_eq!(p.key.as_ref().map(|k| k.as_str()), Some("SECRET_KEY"));
+            assert_eq!(p.bytes.get(), 48);
+            assert_eq!(p.alphabet, SecretAlphabet::Base64url);
+            assert!(p.replace);
+            Ok(put_result())
+        });
+        let asked = AtomicUsize::new(0);
+        let confirm = |target: &str| {
+            assert_eq!(target, "app.env");
+            asked.fetch_add(1, SeqCst);
+            Ok(())
+        };
+        let out = run_secret_cmd(
+            &h,
+            &inv,
+            None,
+            &[
+                "secret-generate",
+                "myapp",
+                "--name",
+                "app.env",
+                "--key",
+                "SECRET_KEY",
+                "--bytes",
+                "48",
+                "--alphabet",
+                "base64url",
+                "--replace",
+                "--no-changelog",
+            ],
+            &confirm,
+        )
+        .await
+        .unwrap();
+        assert_eq!(asked.load(SeqCst), 1);
+        assert_eq!(out["key"], "SECRET_KEY");
+        assert_eq!(out["created"], true);
+        assert_eq!(out["path"], "/srv/apps/myapp/secrets/app.env");
+        assert_eq!(h.sessions()[0].params.holder.op, "secret.generate");
+
+        // Bounds and pairing are refused before any node is asked.
+        let before = h.calls().len();
+        for args in [
+            &[
+                "secret-generate",
+                "myapp",
+                "--name",
+                "x",
+                "--bytes",
+                "8",
+                "-y",
+            ][..],
+            &["secret-generate", "myapp", "--name", "x.env", "-y"],
+            &[
+                "secret-generate",
+                "myapp",
+                "--name",
+                "x",
+                "--key",
+                "K",
+                "-y",
+            ],
+        ] {
+            let err = run_secret_cmd(&h, &inv, None, args, &never_asked)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err.downcast_ref::<HlError>(),
+                    Some(HlError::InvalidInput { .. })
+                ),
+                "{args:?}: {err:?}"
+            );
+        }
+        assert_eq!(h.calls().len(), before);
+    }
+
+    #[tokio::test]
+    async fn secret_copy_names_both_sides_and_locks_both_projects() {
+        use hlctrl_core::priv_client::proto::fs_ops::SecretCopy;
+        let (h, inv) = two_project_helper();
+        h.on::<SecretCopy, _>(|p| {
+            assert_eq!(p.from.project.as_str(), "myapp");
+            assert_eq!(p.from.name.as_str(), "myapp.env");
+            assert_eq!(p.from.key.as_ref().map(|k| k.as_str()), Some("API_KEY"));
+            assert_eq!(p.to.project.as_str(), "seerr");
+            assert_eq!(
+                p.to.key.as_ref().map(|k| k.as_str()),
+                Some("SONARR_API_KEY")
+            );
+            assert!(!p.replace);
+            Ok(put_result())
+        });
+        let out = run_secret_cmd(
+            &h,
+            &inv,
+            None,
+            &[
+                "secret-copy",
+                "myapp",
+                "seerr",
+                "--from-name",
+                "myapp.env",
+                "--from-key",
+                "API_KEY",
+                "--to-name",
+                "seerr.env",
+                "--to-key",
+                "SONARR_API_KEY",
+                "--no-changelog",
+            ],
+            &|target: &str| {
+                assert_eq!(target, "seerr.env");
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["service"], "seerr");
+        assert_eq!(out["from"]["service"], "myapp");
+        assert_eq!(out["from"]["path"], "/srv/apps/myapp/secrets/myapp.env");
+        let mut locked: Vec<String> = h.sessions()[0]
+            .params
+            .keys
+            .iter()
+            .map(|k| k.name.clone())
+            .collect();
+        locked.sort();
+        assert_eq!(locked, ["myapp", "seerr"]);
+
+        // Mixed shapes are refused before any node is asked.
+        let before = h.calls().len();
+        let err = run_secret_cmd(
+            &h,
+            &inv,
+            None,
+            &[
+                "secret-copy",
+                "myapp",
+                "seerr",
+                "--from-name",
+                "pw",
+                "--to-name",
+                "seerr.env",
+                "--to-key",
+                "K",
+                "-y",
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(
+                err.downcast_ref::<HlError>(),
+                Some(HlError::InvalidInput { .. })
+            ),
+            "{err:?}"
+        );
+        assert_eq!(h.calls().len(), before);
     }
 
     #[tokio::test]

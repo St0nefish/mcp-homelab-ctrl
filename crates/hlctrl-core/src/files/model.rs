@@ -151,6 +151,28 @@ pub struct SecretSetResult {
     pub size: u64,
     /// `None` when the `stat` after the write failed.
     pub mtime: Option<i64>,
+    /// `secret.generate` and `secret.copy`: the destination file did not
+    /// exist. Absent for `secret.set`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created: Option<bool>,
+    /// `secret.generate` and `secret.copy`: the destination (the whole file,
+    /// or the key) already had a value, which `replace` overwrote. Absent for
+    /// `secret.set`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaced: Option<bool>,
+    /// `secret.copy`: the secret the value was copied from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<SecretSource>,
+}
+
+/// Where `secret.copy` read its value: names only, never the value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecretSource {
+    pub service: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    pub path: String,
 }
 
 /// Why a lint finding fired. The value is never reported — only that a value

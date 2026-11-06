@@ -44,7 +44,7 @@ which capability is `docs/decisions/filesystem-capabilities.md`.
 | Tier | Tools |
 | --- | --- |
 | base | `homelab_which`, `homelab_status`, `homelab_nodes`, `homelab_logs`, `homelab_inspect`, `homelab_check`, `homelab_dataset_list`, `homelab_dataset_destroy_preflight`, `homelab_snapshot_list`, `homelab_dataset_diff`, `homelab_sanoid_get`, `homelab_file_read`, `homelab_secret_list`, `homelab_docker_usage`, `homelab_helper_status`, `homelab_lock_status`, `homelab_changelog_list`, `homelab_infra_issue_search`, `homelab_usage` |
-| write | `homelab_compose`, `homelab_compose_remove`\*, `homelab_file_edit`, `homelab_file_write`, `homelab_file_attrs`, `homelab_file_remove`\*, `homelab_file_rename`, `homelab_secret_set`\*, `homelab_dataset_create`, `homelab_dataset_set`\*, `homelab_dataset_share`, `homelab_sanoid_set`\*, `homelab_sanoid_remove`\*, `homelab_dataset_rollback`\*, `homelab_snapshot_create`, `homelab_snapshot_destroy`\*, `homelab_dataset_destroy`\*, `homelab_docker_image_prune`\*, `homelab_helper_update`\*, `homelab_docker_exec`, `homelab_changelog_add`, `homelab_infra_issue_file`, `homelab_report_status` |
+| write | `homelab_compose`, `homelab_compose_remove`\*, `homelab_file_edit`, `homelab_file_write`, `homelab_file_attrs`, `homelab_file_remove`\*, `homelab_file_rename`, `homelab_secret_set`\*, `homelab_secret_generate`, `homelab_secret_copy`, `homelab_dataset_create`, `homelab_dataset_set`\*, `homelab_dataset_share`, `homelab_sanoid_set`\*, `homelab_sanoid_remove`\*, `homelab_dataset_rollback`\*, `homelab_snapshot_create`, `homelab_snapshot_destroy`\*, `homelab_dataset_destroy`\*, `homelab_docker_image_prune`\*, `homelab_helper_update`\*, `homelab_docker_exec`, `homelab_changelog_add`, `homelab_infra_issue_file`, `homelab_report_status` |
 | admin | `homelab_grant_create`\*, `homelab_grant_list`, `homelab_grant_show`, `homelab_grant_revoke`\*, `homelab_grant_extend`\*, `homelab_grant_update`\*, `homelab_grant_schema`, `homelab_grant_validate`, `homelab_audit_list` |
 
 Several tools perform more than one operation, each under its own op key
@@ -145,8 +145,8 @@ and disagree resolve to `required`.
   service that exists on more than one node; it is needed only then.
 - **`changelog` (opt-out of the automatic entry).** The file tools that change
   something (`homelab_file_edit`, `homelab_file_write`, `homelab_file_attrs`,
-  `homelab_file_remove`, `homelab_file_rename`, `homelab_secret_set`) and the
-  compose tools (`homelab_compose`, `homelab_compose_remove`) take an optional
+  `homelab_file_remove`, `homelab_file_rename`, `homelab_secret_set`,
+  `homelab_secret_generate`, `homelab_secret_copy`) and the compose tools (`homelab_compose`, `homelab_compose_remove`) take an optional
   boolean `changelog`, default `true`. `false` writes no changelog entry for the
   call, whatever its `reason`, and the response's `changelog` is
   `{"logged": false, "reason": "suppressed"}`: for a change too small to record
@@ -1341,6 +1341,93 @@ Conventions section and DESIGN.md.
   secret NAME is retyped unless `--yes`. The reference is resolved from
   `HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN[_FILE]`; without a token the command
   fails `secret_backend_unavailable` before any node is contacted.
+
+### `homelab_secret_generate`
+
+Generate a random docker secret **on the node**: the node's helper draws the
+bytes from the kernel (`getrandom`) and writes them (`secret.generate`), so
+the value never enters agent context, the server, a response, a log, an audit
+row or the changelog.
+
+- **Args:** `service`, `node?`, `name` (one file name, as for
+  `homelab_secret_set`), `key?` (one key of the env file `name`, as for
+  `homelab_secret_set`: a `name` ending `.env` requires it, any other name
+  refuses it), `bytes?` (16 to 64, default 32), `alphabet?` (`hex`, the
+  default: two lowercase hex characters per byte; `base64url`: unpadded
+  URL-safe base64, `A-Z a-z 0-9 - _`), `replace?` (default `false`),
+  `reason?`, `changelog?` (as for `homelab_file_edit`). An unknown argument is
+  refused.
+- **Grantable** (`secret.generate`), on a `project`, `root` or `node` rule.
+  Policy `require_reason` defaults to true.
+- A new whole secret is created `0400` in the project's `secrets/` (created
+  `0700` when missing), owned as that directory is; a new env file is created
+  `0600`, holding `KEY='value'`. Both alphabets are values an env file holds
+  verbatim. An existing secret, or an existing assignment of `key`, is
+  refused (`helper` error, kind `conflict`, `data.reason` `exists`) unless
+  `replace` is true; a replaced whole secret is set back to `0400` when it is
+  not (a failure is an `attr_warnings` entry), and a replaced key is spliced
+  as `homelab_secret_set` splices one. The write runs under the project lock,
+  after a pre-write snapshot.
+- **Returns:** as `homelab_secret_set`, plus `created` (the file did not
+  exist) and `replaced` (an existing value was overwritten). No value, no
+  hash. The changelog subject is the secret's path, with `(key K)` for a key.
+- **Errors:** `invalid_input` (a bad `name`, `key` or pairing, `bytes`
+  outside 16..64, all before any node is contacted), `reason_required`,
+  `forbidden_by_grant`, `ambiguous`, `not_found`, `locked`, `helper`
+  (`conflict` `exists`); an env file `homelab_secret_set` would refuse to
+  splice is `invalid_input`.
+- **CLI.** `hlctrl secret-generate <service> [--node N] --name NAME [--key K]
+  [--bytes N] [--alphabet hex|base64url] [--replace] [--reason R]
+  [--no-changelog] [--yes]`: the same function (`secret_generate_matched`)
+  and rules; the secret NAME is retyped unless `--yes`.
+
+### `homelab_secret_copy`
+
+Copy a docker secret's value from one service's `secrets/` to another's **on
+the same node**, inside the node's helper (`secret.copy`): the helper reads
+the source and writes the destination, so the value never enters agent
+context, the server, a response, a log, an audit row or the changelog. For
+example, giving a test instance of one service the API key another service
+already holds.
+
+- **Args:** `from_service`, `from_name`, `from_key?`, `to_service`,
+  `to_name`, `to_key?`, `node?` (the node both run on, needed only when
+  either exists on more than one), `replace?` (default `false`), `reason?`,
+  `changelog?`. An unknown argument is refused.
+- Two shapes, never mixed: a whole secret file to a whole secret file (the
+  bytes verbatim, trailing newline included), or an env-file key to an
+  env-file key (`from_key` and `to_key`, each name ending `.env`). A mixed
+  pair, a bad name, key or pairing, and the same secret on both sides are
+  `invalid_input` before any node is contacted; two services on different
+  nodes are `invalid_input` too. The source must be a secret in the source
+  service's `secrets/`: nothing else can be named.
+- An env value is copied only when its meaning is unambiguous: `'v'` (no `'`
+  inside), `"v"` (no `\`, `$` or `"` inside) or a bare `v` (no whitespace,
+  `#`, quote, `\` or `$`), starting right after the `=`; any other form, an
+  empty value, a value spanning lines and a source file that repeats a key
+  are `invalid_input` naming the key and line, never the value. The value must also be one a single-quoted env value holds (no
+  `'`, `\`, NUL, CR or LF). A missing source file or key is `not_found`.
+- **Grantable** (`secret.copy`), on a `project` or `root` rule covering the
+  source's project **and** one covering the destination's: each service is
+  resolved and authorized on its own, and either one out of scope is the
+  uniform `forbidden_by_grant`. A `node` rule may not list it. Policy
+  `require_reason` defaults to true, and a per-project override of either
+  side applies.
+- One lock session holds both projects' locks; the pre-write snapshot is of
+  the destination. The destination is written as `homelab_secret_generate`
+  writes (modes, `replace`, `conflict` `exists`).
+- **Returns:** as `homelab_secret_generate` for the destination (`service`,
+  `name`, `key?`, `path`, ...), plus `from`: `{ "service", "name", "key"?,
+  "path" }`. Stats only: never the value, never a digest (a digest of a
+  secret is a guessing oracle). The changelog subject is `<dest path> (key K)
+  from <source path> (key K)`.
+- **Errors:** `invalid_input` (including a source value that is not copied),
+  `reason_required`, `forbidden_by_grant`, `ambiguous`, `not_found` (a
+  missing source file or key), `locked`, `helper` (`conflict` `exists`).
+- **CLI.** `hlctrl secret-copy <from-service> <to-service> [--node N]
+  --from-name NAME [--from-key K] --to-name NAME [--to-key K] [--replace]
+  [--reason R] [--no-changelog] [--yes]`: the same function
+  (`secret_copy_matched`) and rules; `--to-name` is retyped unless `--yes`.
 
 ## Read tools (continued) — tier: base
 
@@ -4087,7 +4174,7 @@ lock.
   `unreachable`, `helper`.
 - **CLI.** `hlctrl lock-status NODE [--project P]... [--dataset D]...`.
 
-**CLI.** `hlctrl file-edit`, `file-write`, `file-attrs`, `file-remove`, `dir-create`, `dir-remove`, `file-rename`, `secret-list`, `secret-set`, `dataset-create`,
+**CLI.** `hlctrl file-edit`, `file-write`, `file-attrs`, `file-remove`, `dir-create`, `dir-remove`, `file-rename`, `secret-list`, `secret-set`, `secret-generate`, `secret-copy`, `dataset-create`,
 `dataset-set`, `dataset-inherit`, `dataset-share`, `sanoid get`, `sanoid set`, `sanoid remove`, `dataset-rollback`,
 `snapshot-list`, `dataset-diff`, `snapshot-create`, `snapshot-destroy`, `docker-image-ls`,
 `docker-df`, `docker-image-prune`, `docker-exec`,
@@ -4095,13 +4182,14 @@ lock.
 <command> --help`). The irreversible ones (`file-remove`, `dir-remove`,
 `dataset-rollback`, `snapshot-destroy`, `docker-image-prune`), the property
 changes (`dataset-set`, `dataset-inherit`, `sanoid set`, `sanoid remove`), `docker-exec` (retype the resolved container)
-and `secret-set` (retype the secret's `--name`) need the target retyped, or `--yes`;
+`secret-set` and `secret-generate` (retype the secret's `--name`) and `secret-copy`
+(retype `--to-name`) need the target retyped, or `--yes`;
 with no terminal and no `--yes` they refuse. With `-o json` a failure is printed
 on stdout as the tool error envelope (`error`, and for a helper error `kind`,
 `code` and `data`), and the command exits non-zero. Every command that
 changes something takes `--reason` (`file-edit`, `file-write`, `file-attrs`,
 `file-remove`, `dir-create`, `dir-remove`, `file-rename`, `secret-set`,
-`dataset-create`, `dataset-set`, `dataset-inherit`, `dataset-share`, `sanoid set`, `sanoid remove`,
+`secret-generate`, `secret-copy`, `dataset-create`, `dataset-set`, `dataset-inherit`, `dataset-share`, `sanoid set`, `sanoid remove`,
 `dataset-rollback`, `dataset-destroy`, `snapshot-create`, `snapshot-destroy`,
 `docker-image-prune` and `hlctrl compose`) and, when it is given, writes the
 changelog entry the tool of the same name writes (same area, op, node and
@@ -4111,7 +4199,8 @@ subject), only after the change succeeded; the result carries it as
 already existed writes none (`changelog` is `null`), and a changelog failure
 never fails the change. The file commands that change something (`file-edit`,
 `file-write`, `file-attrs`, `file-remove`, `dir-create`, `dir-remove`,
-`file-rename`, `secret-set`) and `hlctrl compose` also take `--no-changelog`,
+`file-rename`, `secret-set`, `secret-generate`, `secret-copy`) and `hlctrl compose`
+also take `--no-changelog`,
 the tools' `changelog: false`: no entry, `changelog` is `{"logged": false,
 "reason": "suppressed"}`, and `--reason` is still required where the policy
 requires it. The file commands and `dataset-destroy` also hold their
@@ -4164,6 +4253,7 @@ operation-key table of §Routes and principals. Defaults:
 | `file.write` | no |
 | `file.attrs` | no |
 | `secret.set` | no |
+| `secret.generate`, `secret.copy` | yes |
 | `dataset.destroy` | no |
 | `file.remove`, `dir.create`, `dir.remove`, `file.rename` | no |
 | `dataset.create`, `dataset.set`, `dataset.inherit`, `dataset.share`, `dataset.rollback` | no |
@@ -4686,7 +4776,7 @@ authorization (`crates/hlctrl-mcp/src/authz.rs`):
   target, or `ambiguous` with the operator's `candidates`, all of them in
   scope. In scope means, per match: `homelab_logs` with a `service` and
   `homelab_inspect` — its container is covered (a read of that container from
-  Loki needs the same `logs.read`); `homelab_secret_list` — its project is covered; the file tools —
+  Loki needs the same `logs.read`); `homelab_secret_list` and `homelab_secret_generate` — its project is covered; `homelab_secret_copy` — the project of each of its two services is covered, each resolved and authorized on its own, and a `node` rule never covers it; the file tools —
   a rule listing the operation could cover a path in its project (a `node`
   rule, its `project` rule, a `root` rule on its node, or a `path` rule on its
   node not tied to another project; the resolved path then decides); `homelab_compose` — below. `homelab_docker_exec` is the one
@@ -4743,7 +4833,7 @@ authorization (`crates/hlctrl-mcp/src/authz.rs`):
 
   | rule target | covers |
   | --- | --- |
-  | `node` | every target on that node, every dataset on it included; a `node` rule may not list `docker.exec` (refused when a spec is created or replaced; one a stored grant carries authorizes nothing) |
+  | `node` | every target on that node, every dataset on it included; a `node` rule may not list `docker.exec` or `secret.copy` (refused when a spec is created or replaced; one a stored grant carries authorizes nothing) |
   | `project` | that project, every one of its containers and compose services, and paths inside its directory |
   | `root` | what a `project` rule covers, for every project on that node whose policy root is the named one, as the node's helper reports it (`compose.discover`; for a project with no container, `compose.locate`; for a path, the root the helper resolved the project's directory in), projects created after the grant included. A project the helper reports in more than one root is in none. Never a dataset or a mountpoint |
   | `container` | that container only: never its project, another container of the project, or a path |
@@ -4759,6 +4849,8 @@ authorization (`crates/hlctrl-mcp/src/authz.rs`):
   | `homelab_compose` | the whole project, or any of its `services` | only calls naming, in `services`, services whose containers (and for `up`/`start`/`rebuild` their dependencies' containers) such rules cover |
   | `homelab_compose_remove` | the whole project | never (refused when the grant is created) |
   | `homelab_check`, `homelab_secret_list` | the project | never |
+  | `homelab_secret_generate` | the project | never |
+  | `homelab_secret_copy` | the project, on each side: a call needs the source's and the destination's project covered | never |
   | file tools | paths inside the project's directory | never |
   | `path` | paths at or beneath it on that node (and in its `project`, when set), compared whole component by whole component: `/srv/jellyfin` covers `/srv/jellyfin/config.xml`, never `/srv/jellyfin2` |  |
   | `dataset` | the dataset `prefix` names on that node and its descendants, compared whole component by whole component: `scratch/test/devbox-a` covers `scratch/test/devbox-a` and `scratch/test/devbox-a/data`, never `scratch/test/devbox-a2` or `scratch/test` |  |
@@ -4999,6 +5091,8 @@ registered tool has no entry or an entry names no tool.
 | `homelab_file_edit`, `_attrs`, `_rename` | `file.edit`, `file.attrs`, `file.rename` | path | yes |
 | `homelab_secret_list` | `secret.list` | project | yes |
 | `homelab_secret_set` | `secret.set` | project | **no** |
+| `homelab_secret_generate` | `secret.generate` | project | yes |
+| `homelab_secret_copy` | `secret.copy` | project (both the source's and the destination's) | yes (never on a `node` rule) |
 | `homelab_dataset_list` | `dataset.list` | dataset | yes |
 | `homelab_dataset_destroy_preflight` | `dataset.destroy_preflight` | dataset | yes |
 | `homelab_dataset_set` | `dataset.set`, `dataset.inherit` | dataset | yes |

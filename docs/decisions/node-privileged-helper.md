@@ -1275,7 +1275,7 @@ resolution, on the real path from §6.1.
 
 | Rule id | Match | Effect |
 |---|---|---|
-| `secret_dir` | `<root>/<dir>/…/secrets/**` under a root with `projects: true`: a `secrets` directory at any depth below a top-level directory (`floor::SECRETS_DIR`), because a project can lie at any depth (§10.1). A `secrets` name outside a projects root, or as a top-level directory itself, is ordinary | **Write-only.** `file.read` refuses. `dir.list` shows the name, kind, size and mtime only. Writes are allowed through `secret.set`, `secret.env_set`, `file.remove`, `file.attrs` and `dir.create`. `file.write` refuses, because secret content always goes through `secret.*` |
+| `secret_dir` | `<root>/<dir>/…/secrets/**` under a root with `projects: true`: a `secrets` directory at any depth below a top-level directory (`floor::SECRETS_DIR`), because a project can lie at any depth (§10.1). A `secrets` name outside a projects root, or as a top-level directory itself, is ordinary | **Write-only.** `file.read` refuses. `dir.list` shows the name, kind, size and mtime only. Writes are allowed through `secret.set`, `secret.env_set`, `secret.generate`, `secret.copy`, `file.remove`, `file.attrs` and `dir.create`; `secret.copy` also reads a source here, whose value never leaves the helper. `file.write` refuses, because secret content always goes through `secret.*` |
 | `secret_name` | File name `.htpasswd` or `acme.json`; extension `key`, `pem`, `p12` or `pfx`; name prefix `id_rsa`, `id_ecdsa` or `id_ed25519`, all case-insensitive (`floor::SECRET_FILE_NAMES`, `SECRET_EXTENSIONS`, `SECRET_NAME_PREFIXES`) | `file.read` refuses, and `dir.list` shows the name, kind, size and mtime only. `file.write` creates or replaces the file with `expect.absent` only (a sha256 to compare against would be a content oracle, so `expect.sha256` is `denied`), and its `stale_read.actual` is `present`, never a hash |
 | `snapshot_dir` | Any component `.zfs` or `.snapshots`, case-insensitive (`floor::SNAPSHOT_DIRS`) | Every path op refuses |
 | `docker_system` | Path `/**/docker/system/**`; dataset `**/docker/system/**` (`guard::ALWAYS_BLOCKED`, evaluated with the policy rules, so the `denied` names rule `docker_system`) | Every op refuses. The bind check alone has one exception: a read-only mount of docker's image or container state for the one `project/service` granted a `docker_state` profile (§10.3) |
@@ -1372,6 +1372,25 @@ the compose enumeration of §10.1 (`ops::project::ProjectResolver`, implemented 
   - A create that loses the race on the file name is `conflict`, reason `exists`: unlike
     `secret.set`, this op never computes or discloses a hash.
   - Result: `{created, replaced, before, after}`.
+- **`secret.generate`** writes a value the helper draws: `bytes` (`SecretBytes`, 16..=64,
+  default 32) random bytes from `getrandom`, as lowercase hex or unpadded base64url
+  (`SecretAlphabet`), to the whole secret `name` or, with `key`, to that one key of the env
+  file `name` (a key needs a name ending `.env`, and such a name needs a key; otherwise
+  `schema`). Under the project lock. A new whole secret is created 0400, a new env file
+  0600 (ids from `secrets/`, §7.3); an existing whole secret, or an existing assignment of
+  the key, is `conflict`, reason `exists`, unless `replace`, in which case it is written in
+  place (§7.6) or spliced as by `secret.env_set`. No hash is computed for the caller.
+  Result: `{created, replaced, before, after}`.
+- **`secret.copy`** copies a value between two secrets of the node: `from` and `to` are
+  each `{project, name, key?}` (the same pairing rule), of the same shape (both whole
+  files, or both env keys; otherwise `schema`), and not the same secret. Both projects
+  are locked EX as one key set. The source is read as `secret.env_keys` reads (the read
+  floor does not apply, since the value never leaves the helper): a whole file's bytes
+  verbatim, or one key's value through `env::env_value`, which reads only a `'v'`, a `"v"`
+  without `\`, `$` or `"`, or a bare `v` without whitespace, `#`, quotes, `\` or `$`, and
+  refuses any other form (`invalid_input`, naming the key and line). A missing source
+  file or key is `not_found`. The destination is written as by `secret.generate`. Result:
+  `{created, replaced, before, after}`: stats only, never a value or a digest.
 
 **Env parsing.** The helper uses the parser that exists today
 (`parse_env_assignments`, `env_keys`, `locate_env_key`, `check_env_value`,
@@ -2443,14 +2462,14 @@ startup reconcile) or 10 minutes (`homelab_helper_update`) as `timeout`.
 
 | op | params | result | locks | stream | ctrl caller | argv | safety |
 |---|---|---|---|---|---|---|---|
-| `lock.session` | `keys: [LockKey]` (1..=4096, no `{kind, name}` twice; a project `name` is a `LockName`, §9.2); `wait_ms: 0..=30000`; `holder: {tool: mcp\|cli, op: String(≤64, [a-z0-9_.]), reason?: String(≤200)}` | `{held: [LockKey], since}` | As declared | - | `PrivClient::session` (`crates/hlctrl-core/src/priv_client.rs`); call sites `write_file` (`crates/hlctrl-core/src/files/apply.rs`), `remove_file`, `remove_dir` and `rename_file` (`crates/hlctrl-core/src/files/remove.rs`), `secret_set_matched` (`crates/hlctrl-core/src/files/secrets.rs`) and `ZfsManager::destroy_dataset` (`crates/hlctrl-core/src/fs/destroy.rs`) | native `flock` (§9) | Global order and `LOCK_NB` polling (§9.2). Released when the connection ends |
+| `lock.session` | `keys: [LockKey]` (1..=4096, no `{kind, name}` twice; a project `name` is a `LockName`, §9.2); `wait_ms: 0..=30000`; `holder: {tool: mcp\|cli, op: String(≤64, [a-z0-9_.]), reason?: String(≤200)}` | `{held: [LockKey], since}` | As declared | - | `PrivClient::session` (`crates/hlctrl-core/src/priv_client.rs`); call sites `write_file` (`crates/hlctrl-core/src/files/apply.rs`), `remove_file`, `remove_dir` and `rename_file` (`crates/hlctrl-core/src/files/remove.rs`), `secret_set_matched`, `secret_generate_matched` and `secret_copy_matched` (`crates/hlctrl-core/src/files/secrets.rs`) and `ZfsManager::destroy_dataset` (`crates/hlctrl-core/src/fs/destroy.rs`) | native `flock` (§9) | Global order and `LOCK_NB` polling (§9.2). Released when the connection ends |
 | `lock.status` | `keys?: [{kind, name}]` (1..=4096; a project `name` is a `LockName`, §9.2) | `[{key: {kind, name}, mode, pid, peer_uid?, holder?, since?}]`, the project `name` being the `LockName` as held | - | - | `lock_status` (`crates/hlctrl-core/src/node_ops.rs`), via `homelab_lock_status` (`crates/hlctrl-mcp/src/main.rs`) | native `/proc/locks` (§9.5) | Read-only; never takes a lock |
 
 ### 11.4 `path.*`, `dir.*`, `file.*`
 
 | op | params | result | locks | stream | ctrl caller | argv | safety |
 |---|---|---|---|---|---|---|---|
-| `path.resolve` | `path: PathRef` | `{exists, kind?, abs_path}`. The parent must exist (`not_found` otherwise) | - | - | `resolve_matched` (`crates/hlctrl-core/src/files/target.rs`), used by `resolve_file` and `resolve_dir` (same file) and by `secret_set_matched` (`crates/hlctrl-core/src/files/secrets.rs`) | native | A symlink is refused, not followed (§6.2) |
+| `path.resolve` | `path: PathRef` | `{exists, kind?, abs_path}`. The parent must exist (`not_found` otherwise) | - | - | `resolve_matched` (`crates/hlctrl-core/src/files/target.rs`), used by `resolve_file` and `resolve_dir` (same file) and by `secret_set_matched`, `secret_generate_matched` and `secret_copy_matched` (`crates/hlctrl-core/src/files/secrets.rs`) | native | A symlink is refused, not followed (§6.2) |
 | `path.stat` | `path: PathRef` | `Stat` (§7.8) | - | - | none (served by `stat` in `crates/hlctrl-priv/src/ops/path.rs`) | native `fstat` | Allowed on floored paths (metadata only) |
 | `dir.list` | `path: PathRef`; `depth: 1..=8` (default 1); `only: any\|files` (default `any`) | `{entries: [{rel, kind, size, mtime_ns, uid?, gid?, owner?, group?, mode?, nlink?, symlink_target?}], hidden: u32, truncated: bool}`. Entries are in byte order within each directory, a directory's children right after it. `uid`, `gid`, `owner`, `group`, `mode`, `nlink` and `symlink_target` are omitted on a read-floored entry. A name that is not UTF-8, or that the path grammar refuses (a control character; a joined path over 4096 bytes or 64 components), is hidden and counted, and nothing under it is visited | - | - | `list_dir` (`crates/hlctrl-core/src/files/list.rs`), via `homelab_file_read` (`crates/hlctrl-mcp/src/main.rs`) and `Cmd::FileList` (`crates/hlctrl-cli/src/main.rs`); `list_secrets` (`crates/hlctrl-core/src/files/secrets.rs`), via `homelab_secret_list` (`crates/hlctrl-mcp/src/main.rs`) | native `getdents64` on fds | Never descends a symlink or crosses into `.zfs` or `.snapshots`. Blocked entries are counted, not shown. Floored entries show metadata only. At most 10 000 entries, and at most 40 000 entries visited in all (shown, hidden, filtered out or descended into), after which `truncated` is set. Each directory is read up to the remaining budget only, so memory is bounded by the cap, not by the directory. The passwd and group files are read once per call |
 | `dir.create` | `path: PathRef`; `owner?`, `group?`: `Account`; `mode?: u32`; `parents: bool` (default false) | `{created: [rel], before, after}` | EX P if in a project | - | none (served by `create` in `crates/hlctrl-priv/src/ops/path.rs`) | native (§7.5) | Ownership per §7.2/§7.3; an existing directory is untouched (`created: []`, `before == after`). With `parents`, every prefix is checked against policy and floor before it is created; a file or symlink in the way is `conflict`/`denied` |
@@ -2470,6 +2489,8 @@ The target is always `<project dir>/secrets/<name>` (§8.1).
 | `secret.set` | `project: ProjectName`; `name: SecretName`; `expect: {absent} \| {sha256}`; `owner?`, `group?`; `mode?` (create only); `content: {stream, length ≤ 1 MiB, sha256}` | `{created, size, mtime_ns, before, after}` | EX P | in (0) | `secret_set` and `secret_set_matched` (`crates/hlctrl-core/src/files/secrets.rs`), via `homelab_secret_set` (`crates/hlctrl-mcp/src/main.rs`) | native (§7.4/§7.6) | Write-only: the value and its hash are never returned (except `stale_read.actual`) and never logged. Defaults per §8.1 |
 | `secret.env_keys` | `project`; `name: SecretName` (must end `.env`; otherwise `schema`) | `{keys: [String]}` | - | - | `list_secrets` and `refuse_repeated_keys` (`crates/hlctrl-core/src/files/secrets.rs`) | native | Key names only; the read floor does not apply, since no value leaves. An unclosed quote is `invalid_input` |
 | `secret.env_set` | `project`; `name` (`.env`); `key: EnvKey`; `value: {stream, length ≤ 64 KiB, sha256}`; `owner?`, `group?` (create only) | `{created, replaced, before, after}` | EX P | in (0) | The key path of `secret_set_matched` (`crates/hlctrl-core/src/files/secrets.rs`) | native (§8.1) | Splices on the node; the value never leaves the helper |
+| `secret.generate` | `project`; `name: SecretName`; `key?: EnvKey`; `bytes?: 16..=64` (32); `alphabet?: hex \| base64url` (hex); `replace?` (false) | `{created, replaced, before, after}` | EX P | - | `secret_generate_matched` (`crates/hlctrl-core/src/files/secrets.rs`), via `homelab_secret_generate` and `hlctrl secret-generate` | native (§8.1) | The value is drawn from `getrandom` in the helper and never leaves it |
+| `secret.copy` | `from`, `to`: `{project, name, key?}` of the same shape; `replace?` (false) | `{created, replaced, before, after}` | EX P (both) | - | `secret_copy_matched` (`crates/hlctrl-core/src/files/secrets.rs`), via `homelab_secret_copy` and `hlctrl secret-copy` | native (§8.1) | Read and written in the helper; no value or digest leaves |
 
 ### 11.6 `zfs.*`
 

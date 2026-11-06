@@ -14,7 +14,7 @@ use hlctrl_core::priv_client::proto::HELPER_SOCKET_PATH;
 use hlctrl_core::priv_client::proto::docker_ops::{ComposeConfig, ComposeRun, HostPathKind};
 use hlctrl_core::priv_client::proto::frame::limits;
 use hlctrl_core::priv_client::proto::fs_ops::{
-    FileAttrs, FileRemove, FileRename, PathStat, SecretSet,
+    FileAttrs, FileRemove, FileRename, PathStat, SecretCopy, SecretGenerate, SecretSet,
 };
 use hlctrl_core::priv_client::proto::method::Method;
 use hlctrl_core::priv_client::proto::version::skew;
@@ -30,6 +30,64 @@ use crate::helper_util::{
     GuestContainer, call, call_with_input, content_decl, exec, params, read_file, request_line,
     sha256_hex, stream_data_line, stream_end_line, unique, write_file,
 };
+
+/// `secret.copy` and `secret.generate` cannot be turned into a read or a
+/// write outside `secrets/`: a traversing name is `schema`, mixed shapes are
+/// `schema`, an existing destination is kept without `replace`, and no
+/// error carries the source's value.
+#[tokio::test]
+#[ignore]
+#[serial]
+async fn helper_secret_copy_and_generate_stay_in_secrets() {
+    let client = helper::client();
+    let compose = guest_sha256("/testpool/hl/apps/web/compose.yaml");
+    for (method_params, what) in [
+        (
+            json!({"from": {"project": "db", "name": "../compose.yaml"},
+                   "to": {"project": "web", "name": "leak"}}),
+            "a traversing source",
+        ),
+        (
+            json!({"from": {"project": "db", "name": "x"},
+                   "to": {"project": "web", "name": "../compose.yaml"}}),
+            "a traversing destination",
+        ),
+        (
+            json!({"from": {"project": "db", "name": "x"},
+                   "to": {"project": "web", "name": "a.env", "key": "K"}}),
+            "a whole file into a key",
+        ),
+    ] {
+        let e = call::<SecretCopy>(&client, method_params)
+            .await
+            .expect_err(what);
+        expect_kind(&e, "schema");
+        assert!(!format!("{e:?}").contains("existing-secret-value"), "{e:?}");
+    }
+    let e = call::<SecretGenerate>(
+        &client,
+        json!({"project": "web", "name": "../compose.yaml"}),
+    )
+    .await
+    .expect_err("a traversing generate");
+    expect_kind(&e, "schema");
+    assert_eq!(guest_sha256("/testpool/hl/apps/web/compose.yaml"), compose);
+    assert!(!guest_exists("/testpool/hl/apps/web/secrets/leak"));
+
+    // An existing destination is kept unless `replace` is passed.
+    let before = guest_sha256("/testpool/hl/apps/db/secrets/x.key");
+    let e = call::<SecretCopy>(
+        &client,
+        json!({"from": {"project": "db", "name": "x"},
+               "to": {"project": "db", "name": "x.key"}}),
+    )
+    .await
+    .expect_err("an existing destination");
+    let d = expect_kind(&e, "conflict");
+    assert_eq!(d.get("reason").and_then(Value::as_str), Some("exists"));
+    assert!(!format!("{e:?}").contains("existing-secret-value"), "{e:?}");
+    assert_eq!(guest_sha256("/testpool/hl/apps/db/secrets/x.key"), before);
+}
 
 /// The guest state the escapes aim at, captured before and compared after.
 fn outside_state() -> String {

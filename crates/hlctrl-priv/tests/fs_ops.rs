@@ -1253,6 +1253,263 @@ fn secret_env_keys_and_env_set_round_trip_without_values() {
     );
 }
 
+/// A second project beside `web`.
+fn second_project(fx: &Fx, name: &str) {
+    mkdir(&fx.path(&format!("apps/{name}")), 0o755);
+    std::fs::write(
+        fx.path(&format!("apps/{name}/compose.yml")),
+        b"services: {}\n",
+    )
+    .unwrap();
+}
+
+/// No line of `out` carries `canary`.
+fn assert_no_value(out: &[Value], canary: &str) {
+    for line in out {
+        assert!(!line.to_string().contains(canary), "value leaked: {line}");
+    }
+}
+
+#[test]
+fn secret_generate_writes_a_fresh_value_that_never_leaves() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    let out = exchange(
+        fx.server(),
+        &req(
+            1,
+            "secret.generate",
+            json!({"project": "web", "name": "api_token", "bytes": 24, "alphabet": "base64url"}),
+        ),
+    );
+    let r = response(&out);
+    let r = result(&r);
+    assert_eq!(r["created"], true);
+    assert_eq!(r["replaced"], false);
+    assert_eq!(r["after"]["mode"], 0o400);
+    let value = std::fs::read_to_string(fx.path("apps/web/secrets/api_token")).unwrap();
+    assert_eq!(value.len(), 32, "24 bytes are 32 base64url characters");
+    assert!(
+        value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    );
+    assert_no_value(&out, &value);
+
+    // An existing value is kept unless replace is passed.
+    let r = fx.call(
+        "secret.generate",
+        json!({"project": "web", "name": "api_token"}),
+    );
+    assert_eq!(kind(&r), "conflict", "{r}");
+    assert_eq!(data(&r, "reason"), "exists");
+    assert_no_value(std::slice::from_ref(&r), &value);
+    std::fs::set_permissions(
+        fx.path("apps/web/secrets/api_token"),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    let r = fx.call(
+        "secret.generate",
+        json!({"project": "web", "name": "api_token", "replace": true}),
+    );
+    assert_eq!(result(&r)["replaced"], true, "{r}");
+    let hex = std::fs::read_to_string(fx.path("apps/web/secrets/api_token")).unwrap();
+    assert_eq!(hex.len(), 64, "the default is 32 bytes of hex");
+    assert_ne!(hex, value);
+
+    // One key of an env file.
+    std::fs::write(fx.path("apps/web/secrets/app.env"), b"A='1'\n").unwrap();
+    let r = fx.call(
+        "secret.generate",
+        json!({"project": "web", "name": "app.env", "key": "B", "bytes": 16}),
+    );
+    let r = result(&r);
+    assert_eq!(
+        (r["created"].clone(), r["replaced"].clone()),
+        (json!(false), json!(false))
+    );
+    let text = std::fs::read_to_string(fx.path("apps/web/secrets/app.env")).unwrap();
+    assert!(text.starts_with("A='1'\nB='"), "{text}");
+    let r = fx.call(
+        "secret.generate",
+        json!({"project": "web", "name": "app.env", "key": "B"}),
+    );
+    assert_eq!(data(&r, "reason"), "exists", "{r}");
+
+    // Bounds, alphabet and the name/key pairing are refused at the boundary.
+    for params in [
+        json!({"project": "web", "name": "x", "bytes": 15}),
+        json!({"project": "web", "name": "x", "bytes": 65}),
+        json!({"project": "web", "name": "x", "alphabet": "base32"}),
+        json!({"project": "web", "name": "x", "key": "K"}),
+        json!({"project": "web", "name": "x.env"}),
+        json!({"project": "web", "name": "x", "value": "v"}),
+    ] {
+        let r = fx.call("secret.generate", params.clone());
+        assert_eq!(kind(&r), "schema", "{params}: {r}");
+    }
+    assert!(!fx.path("apps/web/secrets/x").exists());
+}
+
+#[test]
+fn secret_copy_moves_a_value_between_projects_inside_the_helper() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    second_project(&fx, "seerr");
+    mkdir(&fx.path("apps/web/secrets"), 0o700);
+    std::fs::write(fx.path("apps/web/secrets/api_key"), b"CANARY-whole\n").unwrap();
+    std::fs::write(
+        fx.path("apps/web/secrets/app.env"),
+        b"OTHER=1\nAPI_KEY='CANARY-key'\n",
+    )
+    .unwrap();
+    let copy = |params: Value| {
+        let out = exchange(fx.server(), &req(1, "secret.copy", params));
+        assert_no_value(&out, "CANARY");
+        response(&out)
+    };
+    let slot = |project: &str, name: &str, key: Option<&str>| {
+        let mut v = json!({"project": project, "name": name});
+        if let Some(k) = key {
+            v["key"] = json!(k);
+        }
+        v
+    };
+
+    // Whole file to whole file: the bytes, trailing newline included.
+    let r =
+        copy(json!({"from": slot("web", "api_key", None), "to": slot("seerr", "api_key", None)}));
+    let res = result(&r);
+    assert_eq!(res["created"], true);
+    assert_eq!(res["after"]["mode"], 0o400);
+    assert_eq!(
+        std::fs::read(fx.path("apps/seerr/secrets/api_key")).unwrap(),
+        b"CANARY-whole\n"
+    );
+    assert!(fx.rt.locker.held().is_empty(), "both locks released");
+
+    // Env key to env key, into a new env file and then an existing key.
+    let r = copy(json!({"from": slot("web", "app.env", Some("API_KEY")),
+                        "to": slot("seerr", "seerr.env", Some("SONARR_API_KEY"))}));
+    assert_eq!(result(&r)["created"], true, "{r}");
+    assert_eq!(
+        std::fs::read_to_string(fx.path("apps/seerr/secrets/seerr.env")).unwrap(),
+        "SONARR_API_KEY='CANARY-key'\n"
+    );
+    let again = json!({"from": slot("web", "app.env", Some("OTHER")),
+                       "to": slot("seerr", "seerr.env", Some("SONARR_API_KEY"))});
+    let r = copy(again.clone());
+    assert_eq!(kind(&r), "conflict", "{r}");
+    assert_eq!(data(&r, "reason"), "exists");
+    let mut replace = again;
+    replace["replace"] = json!(true);
+    let r = copy(replace);
+    assert_eq!(result(&r)["replaced"], true, "{r}");
+    assert_eq!(
+        std::fs::read_to_string(fx.path("apps/seerr/secrets/seerr.env")).unwrap(),
+        "SONARR_API_KEY='1'\n"
+    );
+
+    // An existing whole destination is kept unless replace is passed.
+    let r =
+        copy(json!({"from": slot("web", "api_key", None), "to": slot("seerr", "api_key", None)}));
+    assert_eq!(data(&r, "reason"), "exists", "{r}");
+
+    // Shapes must match; the source must exist; a slot cannot copy onto
+    // itself; an env name needs a key.
+    for (params, want) in [
+        (
+            json!({"from": slot("web", "api_key", None), "to": slot("seerr", "x.env", Some("K"))}),
+            "schema",
+        ),
+        (
+            json!({"from": slot("web", "app.env", Some("API_KEY")), "to": slot("seerr", "plain", None)}),
+            "schema",
+        ),
+        (
+            json!({"from": slot("web", "api_key", None), "to": slot("web", "api_key", None)}),
+            "schema",
+        ),
+        (
+            json!({"from": slot("web", "app.env", None), "to": slot("seerr", "y.env", None)}),
+            "schema",
+        ),
+        (
+            json!({"from": slot("web", "missing", None), "to": slot("seerr", "m", None)}),
+            "not_found",
+        ),
+        (
+            json!({"from": slot("web", "app.env", Some("NOPE")), "to": slot("seerr", "m.env", Some("K"))}),
+            "not_found",
+        ),
+        (
+            json!({"from": slot("nope", "a", None), "to": slot("seerr", "m", None)}),
+            "not_found",
+        ),
+    ] {
+        let r = copy(params.clone());
+        assert_eq!(kind(&r), want, "{params}: {r}");
+    }
+    assert!(!fx.path("apps/seerr/secrets/m").exists());
+    assert!(!fx.path("apps/seerr/secrets/m.env").exists());
+
+    // A source value an env file cannot hold verbatim is refused without
+    // echoing it.
+    std::fs::write(
+        fx.path("apps/web/secrets/app.env"),
+        b"API_KEY=CANARY # comment\n",
+    )
+    .unwrap();
+    let r = copy(json!({"from": slot("web", "app.env", Some("API_KEY")),
+                        "to": slot("seerr", "z.env", Some("K"))}));
+    assert_eq!(kind(&r), "invalid_input", "{r}");
+}
+
+/// A session holding both projects covers a copy between them; one that
+/// holds only the later project in lock order cannot take the earlier one.
+#[test]
+fn secret_copy_inside_a_session_needs_both_project_locks() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    second_project(&fx, "alpha");
+    mkdir(&fx.path("apps/web/secrets"), 0o700);
+    std::fs::write(fx.path("apps/web/secrets/pw"), b"v").unwrap();
+    let run = |keys: Value| {
+        let mut input = req(
+            1,
+            "lock.session",
+            json!({"keys": keys, "wait_ms": 0, "holder": {"tool": "cli", "op": "secret.copy"}}),
+        );
+        input.extend(req(
+            2,
+            "secret.copy",
+            json!({"from": {"project": "web", "name": "pw"},
+                   "to": {"project": "alpha", "name": "pw"}}),
+        ));
+        let out = exchange(fx.server(), &input);
+        out.into_iter()
+            .find(|l| l["id"] == 2)
+            .expect("the copy's response")
+    };
+    let r = run(json!([{"kind": "project", "name": "web", "mode": "ex"}]));
+    assert_eq!(kind(&r), "lock_violation", "{r}");
+    assert!(!fx.path("apps/alpha/secrets/pw").exists());
+    let r = run(json!([{"kind": "project", "name": "alpha", "mode": "ex"},
+                       {"kind": "project", "name": "web", "mode": "ex"}]));
+    assert_eq!(result(&r)["created"], true, "{r}");
+    assert_eq!(
+        std::fs::read(fx.path("apps/alpha/secrets/pw")).unwrap(),
+        b"v"
+    );
+}
+
 #[test]
 fn project_mutations_take_the_project_lock() {
     let Some(fx) = Fx::new() else { return };

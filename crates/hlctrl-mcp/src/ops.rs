@@ -53,7 +53,12 @@
 //! is granted only on a container, a project or a root rule, never on
 //! every container of a node.
 //!
-//! An ungrantable op is reserved to operator principals: secret writes, and
+//! A tool whose [`ToolOps::node_rule`] is false is also
+//! `homelab_secret_copy`, which moves a secret from one project into another:
+//! a grant lists it on a project or root rule covering each side.
+//!
+//! An ungrantable op is reserved to operator principals: `secret.set` (a value
+//! from the server's 1Password account), and
 //! (as `grants.rs` also refuses whole categories) the administration of
 //! grants and the audit log. An administration tool is further reserved to an
 //! operator holding the `hlctrl:grants` OAuth scope ([`ToolOps::scope`]).
@@ -357,9 +362,25 @@ pub const TOOL_OPS: &[ToolOps] = &[
         true,
     ),
     entry("homelab_file_rename", &["file.rename"], Path, true),
-    // Secrets: listing names is grantable, writing a value is not.
+    // Secrets: listing names is grantable, and so are generating a value
+    // and copying one between projects, which the node helper does without
+    // the value leaving it; writing a value from 1Password is not. A copy
+    // reads one project's secret into another, so a grant names both
+    // projects (each authorized on its own) and never a whole node.
     entry("homelab_secret_list", &["secret.list"], Project, true),
     entry("homelab_secret_set", &["secret.set"], Project, false),
+    entry(
+        "homelab_secret_generate",
+        &["secret.generate"],
+        Project,
+        true,
+    ),
+    no_node_rule(entry(
+        "homelab_secret_copy",
+        &["secret.copy"],
+        Project,
+        true,
+    )),
     // Datasets and snapshots: each needs its storage capability, so none is
     // served on a fleet without a node that has it.
     needs(
@@ -932,15 +953,16 @@ mod tests {
         assert!(e.grantable && !e.is_admin() && !e.node_rule);
     }
 
-    /// `homelab_docker_exec` is the one tool a node rule may not carry.
+    /// `homelab_docker_exec` and `homelab_secret_copy` are the tools a node
+    /// rule may not carry.
     #[test]
-    fn only_docker_exec_refuses_a_node_rule() {
+    fn only_exec_and_secret_copy_refuse_a_node_rule() {
         let refused: Vec<&str> = TOOL_OPS
             .iter()
             .filter(|e| !e.node_rule)
             .map(|e| e.tool)
             .collect();
-        assert_eq!(refused, ["homelab_docker_exec"]);
+        assert_eq!(refused, ["homelab_secret_copy", "homelab_docker_exec"]);
     }
 
     /// Every dataset, snapshot and sanoid op resolves to a dataset, so a `dataset`

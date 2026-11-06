@@ -22,7 +22,7 @@ use hlctrl_core::priv_client::StreamBuffers;
 use hlctrl_core::priv_client::proto::btrfs_ops::BtrfsSnapshot;
 use hlctrl_core::priv_client::proto::docker_ops::{ComposePs, ComposeRun, DockerContainerDetail};
 use hlctrl_core::priv_client::proto::fs_ops::{
-    DirCreate, DirList, FileRemove, SecretEnvKeys, SecretSet,
+    DirCreate, DirList, FileRemove, SecretCopy, SecretEnvKeys, SecretGenerate, SecretSet,
 };
 use hlctrl_core::priv_client::proto::ops::{Holder, HolderTool, LockKey, LockKind, LockMode};
 use hlctrl_core::priv_client::proto::zfs_ops::{
@@ -283,6 +283,67 @@ async fn helper_secret_set_and_env_keys() {
     .await
     .expect("file.remove of the secret");
     assert!(!guest_exists(&path));
+}
+
+/// `secret.generate` writes a random value the result never carries, and
+/// `secret.copy` copies it, and one env key, from project `db` to project
+/// `web` inside the helper: the guest holds the same bytes on both sides,
+/// and nothing the client received holds them.
+#[tokio::test]
+#[ignore]
+#[serial]
+async fn helper_secret_generate_and_copy() {
+    let client = helper::client();
+    let name = unique("gen");
+    let r = call::<SecretGenerate>(
+        &client,
+        json!({"project": "db", "name": name, "bytes": 24, "alphabet": "base64url"}),
+    )
+    .await
+    .expect("secret.generate");
+    assert!(r.created && !r.replaced, "{r:?}");
+    let src = format!("/testpool/hl/apps/db/secrets/{name}");
+    let (_, _, mode, _) = guest_stat(&src);
+    assert_eq!(mode, "400");
+    let value = guest_root_ok(&format!("cat '{src}'"));
+    assert_eq!(value.len(), 32, "{value:?}");
+    assert!(!format!("{r:?}").contains(&value));
+
+    let copied = call::<SecretCopy>(
+        &client,
+        json!({"from": {"project": "db", "name": name}, "to": {"project": "web", "name": name}}),
+    )
+    .await
+    .expect("secret.copy");
+    assert!(copied.created, "{copied:?}");
+    let dst = format!("/testpool/hl/apps/web/secrets/{name}");
+    assert_eq!(guest_sha256(&dst), guest_sha256(&src));
+    let (_, _, mode, _) = guest_stat(&dst);
+    assert_eq!(mode, "400");
+    assert!(!format!("{copied:?}").contains(&value));
+
+    // One env key, generated then copied under another key.
+    let env = format!("{}.env", unique("gen"));
+    call::<SecretGenerate>(
+        &client,
+        json!({"project": "db", "name": env, "key": "API_KEY"}),
+    )
+    .await
+    .expect("secret.generate of a key");
+    call::<SecretCopy>(
+        &client,
+        json!({"from": {"project": "db", "name": env, "key": "API_KEY"},
+               "to": {"project": "web", "name": env, "key": "DB_API_KEY"}}),
+    )
+    .await
+    .expect("secret.copy of a key");
+    let src_text = guest_root_ok(&format!("cat /testpool/hl/apps/db/secrets/{env}"));
+    let dst_text = guest_root_ok(&format!("cat /testpool/hl/apps/web/secrets/{env}"));
+    assert_eq!(dst_text.replace("DB_API_KEY=", "API_KEY="), src_text);
+
+    guest_root_ok(&format!(
+        "rm -f '{src}' '{dst}' /testpool/hl/apps/db/secrets/{env} /testpool/hl/apps/web/secrets/{env}"
+    ));
 }
 
 fn compose_containers(project: &str) -> String {
