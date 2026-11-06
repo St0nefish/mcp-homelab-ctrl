@@ -177,6 +177,14 @@ and disagree resolve to `required`.
   declare `changelog`), so a stray `changelog` on any other tool is not this
   refusal. The CLI twin of each takes
   `--no-changelog`.
+- **A grant's changes are always recorded.** Every tool that records a change
+  under its `reason` (the file and secret tools, compose, the dataset,
+  snapshot, sanoid, btrfs, docker image, helper update, `homelab_docker_exec`
+  and `homelab_compose_run` tools) writes no entry when an operator gives no
+  `reason` (`{"logged": false, "reason": "no reason"}`). For a grant principal
+  it writes one regardless, with the summary `(no reason given) by grant
+  <grant id>` when the call gave none; the response's `changelog` is then that
+  entry's result, never `"no reason"`.
 - **Return format:** structured JSON (MCP structured output). Shapes below are
   illustrative.
 - **Target resolution:** `service` is resolved across nodes via the same logic
@@ -4919,6 +4927,7 @@ Both MCP endpoints share two transport bounds (`http_config` and
 The two sidecar endpoints are where an agent-sandbox sidecar looks for them:
 `sandbox-agent/liveness` and `sandbox-agent/log` joined onto its controller
 URL, which is this server's `/mcp/grant`.
+
 - **`GET /mcp/grant/sandbox-agent/liveness`** — whether the presented grant
   is live; the sidecar polls it and stops injecting forge credentials once
   the answer is `live: false`. The token rule is `/mcp/grant`'s (at least one

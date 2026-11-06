@@ -445,7 +445,8 @@ impl HomelabServer {
     }
 
     /// [`log_change`](Self::log_change) under `mode`: a tool's
-    /// `changelog: false` suppresses the entry.
+    /// `changelog: false` suppresses the entry. The reason recorded is
+    /// [`recorded_reason`]'s: a grant's change is recorded even without one.
     async fn log_change_as(
         &self,
         area: &str,
@@ -455,6 +456,7 @@ impl HomelabServer {
         reason: &Option<String>,
         mode: hlctrl_core::changelog::EntryMode,
     ) -> Value {
+        let reason = recorded_reason(reason.as_deref());
         hlctrl_core::changelog::log_change(
             &self.cfg,
             &self.state_git(),
@@ -465,6 +467,29 @@ impl HomelabServer {
                 node,
                 subject,
             },
+            reason.as_deref(),
+            mode,
+        )
+        .await
+    }
+
+    /// Record compose operation `op` on `node` in the changelog
+    /// ([`hlctrl_core::changelog::log_compose`]) under `mode`, with
+    /// [`recorded_reason`]'s reason. Never fails the operation it records.
+    async fn log_compose_as(
+        &self,
+        node: &str,
+        op: &str,
+        reason: Option<&str>,
+        mode: hlctrl_core::changelog::EntryMode,
+    ) -> Value {
+        let reason = recorded_reason(reason);
+        hlctrl_core::changelog::log_compose(
+            &self.cfg,
+            &self.state_git(),
+            &self.state_guard,
+            node,
+            op,
             reason.as_deref(),
             mode,
         )
@@ -4314,7 +4339,7 @@ impl HomelabServer {
                 &self.state_guard,
                 node_ops::ExecSite::Container(&container.0),
                 &p.argv,
-                p.reason.as_deref(),
+                recorded_reason(p.reason.as_deref()).as_deref(),
                 self.docker_exec_on(&inv, &container, req),
             )
             .await
@@ -4381,7 +4406,7 @@ impl HomelabServer {
                     service: compose_service.as_str(),
                 },
                 &p.argv,
-                p.reason.as_deref(),
+                recorded_reason(p.reason.as_deref()).as_deref(),
                 self.compose_oneshot_on(&inv, &project, compose_service.clone(), req),
             )
             .await
@@ -4770,16 +4795,14 @@ impl HomelabServer {
         // it still serialises this call's `git fetch` against the webhook's
         // `git pull`, which contend on the repository's ref locks.
         let op_str = op_str(&p.operation);
-        let changelog_result: Value = hlctrl_core::changelog::log_compose(
-            &self.cfg,
-            &self.state_git(),
-            &self.state_guard,
-            &target_node,
-            op_str,
-            p.reason.as_deref(),
-            hlctrl_core::changelog::EntryMode::from_flag(p.changelog),
-        )
-        .await;
+        let changelog_result: Value = self
+            .log_compose_as(
+                &target_node,
+                op_str,
+                p.reason.as_deref(),
+                hlctrl_core::changelog::EntryMode::from_flag(p.changelog),
+            )
+            .await;
 
         let mut body =
             build_compose_success(op_str, &p.service, &target_node, &result, changelog_result);
@@ -5486,6 +5509,23 @@ impl HomelabServer {
         {
             self.sessions.record(&g.id, session, &context.peer);
         }
+    }
+}
+
+/// The reason a change made by the call being served is recorded under: the
+/// caller's own when it gave one; for a grant that gave none, a placeholder
+/// naming the grant, so that a grant's changes are always written to the
+/// changelog (a grant cannot suppress its entries either,
+/// `grant_changelog_opt_out`); for an operator that gave none, nothing,
+/// and no entry is written.
+fn recorded_reason(reason: Option<&str>) -> Option<String> {
+    match (
+        reason.filter(|r| !r.trim().is_empty()),
+        principal::current(),
+    ) {
+        (Some(r), _) => Some(r.to_string()),
+        (None, Some(Principal::Grant(g))) => Some(format!("(no reason given) by grant {}", g.id)),
+        (None, _) => None,
     }
 }
 
@@ -8807,6 +8847,68 @@ mod tests {
             "a".repeat(100)
         );
         assert_eq!(raw_status(&server.base, &chunked(&big)).await, 413);
+    }
+
+    /// A grant's change with no reason is recorded under a placeholder that
+    /// names the grant, so a grant's changes always reach the changelog; an
+    /// operator's change with no reason is not recorded, and a given reason
+    /// is recorded as it is, whoever gave it.
+    #[tokio::test]
+    async fn a_grant_change_without_a_reason_is_still_recorded() {
+        let now = chrono::Utc::now();
+        let grant = Principal::Grant(Arc::new(grants::Grant {
+            id: grants::GrantId::parse("grt_00000000000000ae").unwrap(),
+            label: grants::GrantLabel::parse("test").unwrap(),
+            spec: serde_json::from_value(json!({"allow": [{"ops": ["logs.read"],
+                "target": {"type": "node", "node": "charlie"}}]}))
+            .expect("spec"),
+            spec_hash: String::new(),
+            created_at: now,
+            created_by: "operator".into(),
+            expires_at: Some(now + chrono::Duration::hours(1)),
+            revoked: None,
+        }));
+        assert_eq!(recorded_reason(None), None);
+        assert_eq!(recorded_reason(Some("  ")), None);
+        assert_eq!(recorded_reason(Some("why")).as_deref(), Some("why"));
+        let placeholder = "(no reason given) by grant grt_00000000000000ae";
+        let (none, blank, given) = principal::scope(grant.clone(), async {
+            (
+                recorded_reason(None),
+                recorded_reason(Some(" ")),
+                recorded_reason(Some("why")),
+            )
+        })
+        .await;
+        assert_eq!(none.as_deref(), Some(placeholder));
+        assert_eq!(blank.as_deref(), Some(placeholder));
+        assert_eq!(given.as_deref(), Some("why"));
+
+        // Both changelog paths attempt the entry for the grant (the test
+        // state root is not a git checkout, so it cannot land) and skip it
+        // for the operator.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runner: Arc<dyn SshRunner> = Arc::new(MockSshRunner::new(vec![]));
+        let server = test_server(dir.path(), runner);
+        let no_reason = json!({"logged": false, "reason": "no reason"});
+        let write = hlctrl_core::changelog::EntryMode::Write;
+        let op = server
+            .log_change("zfs", "snapshot.create", "charlie", "pool/app", &None)
+            .await;
+        assert_eq!(op, no_reason);
+        let op = server.log_compose_as("charlie", "up", None, write).await;
+        assert_eq!(op, no_reason);
+        let (change, compose) = principal::scope(grant, async {
+            (
+                server
+                    .log_change("zfs", "snapshot.create", "charlie", "pool/app", &None)
+                    .await,
+                server.log_compose_as("charlie", "up", None, write).await,
+            )
+        })
+        .await;
+        assert_ne!(change, no_reason, "{change}");
+        assert_ne!(compose, no_reason, "{compose}");
     }
 
     // -----------------------------------------------------------------------
