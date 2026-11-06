@@ -23,7 +23,9 @@ use std::collections::{BTreeSet, HashMap};
 use crate::exec::{
     CaptureLimits, Captured, Cmd, EnvExtra, ExecError, Program, Programs, ResolvedProgram,
 };
-use crate::proto::docker_ops::{ContainerDetail, ContainerInspect, ContainerRef};
+use crate::proto::docker_ops::{
+    ContainerDetail, ContainerInspect, ContainerRef, ImageInspect, ImageRef,
+};
 use crate::proto::error::{ErrorKind, HelperError};
 
 use args::{ContainerId, LabelFilter, VolumeName};
@@ -328,6 +330,31 @@ pub fn volume_inspect(
         .map_err(argv_err)?;
     let out = capture_ok(&c)?;
     parse::volume_inspect(out.stdout_bytes()).map_err(|e| bad_output(&e))
+}
+
+/// `docker image inspect` of one image: `None` when the node has no image
+/// of that name.
+///
+/// # Errors
+///
+/// `unavailable`, `command_failed`, `internal`.
+pub fn image_inspect(
+    programs: &Programs,
+    image: &ImageRef,
+) -> Result<Option<ImageInspect>, HelperError> {
+    let c = cmd(docker(programs)?)
+        .lits(&["image", "inspect", "--format", parse::IMAGE_FORMAT])
+        .end_of_options()
+        .arg(image)
+        .map_err(argv_err)?;
+    let out = capture(&c)?;
+    if !out.status().success() && says_not_found(&out) {
+        return Ok(None);
+    }
+    let out = out.success()?;
+    parse::image_inspect(out.stdout_bytes())
+        .map(Some)
+        .map_err(|e| bad_output(&e))
 }
 
 /// A value the argv builder refused, as the wire error (`schema`).

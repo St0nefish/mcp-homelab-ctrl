@@ -3351,18 +3351,33 @@ fn existing_volumes_are_judged_by_driver_and_owner() {
     assert_eq!(err_kind(&r), "bind_denied", "{r}");
 }
 
-/// A socket proxy named by tag alone is no vetted proxy: its socket mount
-/// is refused, and `socket_proxy_unpinned` says why. Pinned by digest, the
-/// same service is a read-tier proxy.
+/// What the fake `docker image inspect` prints: an image with these
+/// `RepoDigests` (JSON).
+fn set_image(fx: &Fx, repo_digests: &str) {
+    std::fs::write(
+        fx.path("fx/image.out"),
+        format!(
+            r#"{{"id":"sha256:ab","repo_digests":{repo_digests},"os":"linux","arch":"amd64","variant":null}}"#
+        ) + "\n",
+    )
+    .unwrap();
+}
+
+/// A socket proxy is vetted only as the image the node has: one pulled
+/// from its own repository is a read-tier proxy; a local image of that name
+/// (no `RepoDigests` entry of the repository) is `socket_proxy_unverified`,
+/// and one the node does not have `socket_proxy_not_pulled`, each beside the
+/// socket's `not_allowed`. The image is inspected by name, after `--`.
 #[test]
-fn a_socket_proxy_must_be_pinned_by_digest() {
+fn a_socket_proxy_is_vetted_only_as_pulled_from_its_registry() {
     let Some(fx) = Fx::new(true) else { return };
     if !fx.locks_ok {
         return;
     }
     let sock = json!({"type": "bind", "source": "/var/run/docker.sock",
                       "target": "/var/run/docker.sock", "read_only": true});
-    let verdicts = |image: &str| -> Vec<String> {
+    let verdicts = |image: &str, repo_digests: &str| -> Vec<String> {
+        set_image(&fx, repo_digests);
         fx.set_config(
             json!({"name": "web", "services": {"proxy": {"image": image, "volumes": [sock]}}})
                 .to_string(),
@@ -3384,17 +3399,72 @@ fn a_socket_proxy_must_be_pinned_by_digest() {
     };
     let tag = "tecnativa/docker-socket-proxy:0.3";
     assert_eq!(
-        verdicts(tag),
+        verdicts(tag, r#"["tecnativa/docker-socket-proxy@sha256:cd"]"#),
+        ["/var/run/docker.sock socket_proxy:read"]
+    );
+    let inspect = fx
+        .runs()
+        .into_iter()
+        .find(|r| r.argv[..2] == ["image", "inspect"])
+        .unwrap();
+    assert!(inspect.argv.ends_with(&strs(&["--", tag])), "{inspect:?}");
+    for local in ["null", r#"["alpine@sha256:cd"]"#] {
+        assert_eq!(
+            verdicts(tag, local),
+            [
+                "/var/run/docker.sock not_allowed".to_string(),
+                format!("image:{tag} socket_proxy_unverified"),
+            ],
+            "{local}"
+        );
+    }
+    let absent = "tecnativa/docker-socket-proxy:missing";
+    assert_eq!(
+        verdicts(absent, "null"),
         [
             "/var/run/docker.sock not_allowed".to_string(),
-            format!("image:{tag} socket_proxy_unpinned"),
+            format!("image:{absent} socket_proxy_not_pulled"),
         ]
     );
-    let pinned =
-        format!("{tag}@sha256:9e4b9e7517a6b660f2cc903a19b257b1852d5b3344794e3ea334ff00ae677ac2");
+}
+
+/// A grant's pinned image is judged the same way: admitted only as pulled
+/// from its own repository, `capability:image_unverified` otherwise.
+#[test]
+fn a_grant_pin_is_judged_as_the_node_has_the_image() {
+    let grant = "compose:\n  grants:\n    web/web:\n      image: ghcr.io/example/relay:1\n      host_network: true\n";
+    let Some(fx) = Fx::with_policy(true, grant) else {
+        return;
+    };
+    if !fx.locks_ok {
+        return;
+    }
+    let pin = "ghcr.io/example/relay:1";
+    fx.set_config(
+        json!({"name": "web", "services": {"web": {"image": pin, "network_mode": "host"}}})
+            .to_string(),
+    );
+    let rule = |repo_digests: &str| -> String {
+        set_image(&fx, repo_digests);
+        let r = fx.call("compose.config", json!({"project": "web"}));
+        ok(&r)["host_paths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["path"] == "network_mode:host")
+            .unwrap_or_else(|| panic!("{r}"))["rule"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
     assert_eq!(
-        verdicts(&pinned),
-        ["/var/run/docker.sock socket_proxy:read"]
+        rule(r#"["ghcr.io/example/relay@sha256:cd"]"#),
+        "compose_grant"
+    );
+    assert_eq!(rule("[]"), "capability:image_unverified");
+    assert_eq!(
+        rule(r#"["docker.io/example/relay@sha256:cd"]"#),
+        "capability:image_unverified"
     );
 }
 

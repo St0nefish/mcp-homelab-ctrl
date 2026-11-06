@@ -26,6 +26,7 @@ pub mod content;
 pub mod extract;
 pub mod hlctrl;
 pub mod hostfs;
+pub mod image;
 pub mod keys;
 pub mod project;
 pub mod proxy;
@@ -797,11 +798,12 @@ pub fn existing_volumes(
     out
 }
 
-/// The `socket_proxy_unpinned` refusals: a service whose image is a
-/// recognized socket proxy named by tag alone ([`proxy::image_kind`],
-/// [`extract::digest_pinned`]) and that has a mount refused. It is no vetted
-/// proxy (§10.3); this says why beside the mount's own refusal.
-fn unpinned_proxies(
+/// The `socket_proxy_not_pulled` and `socket_proxy_unverified` refusals: a
+/// service whose image is a recognized socket proxy ([`proxy::image_kind`])
+/// that does not qualify ([`image::provenance`]) and that has a mount
+/// refused. It is no vetted proxy (§10.3); this says why beside the mount's
+/// own refusal.
+fn unverified_proxies(
     facts: &BTreeMap<String, extract::ServiceFacts>,
     reports: &[HostPathReport],
 ) -> Vec<HostPathReport> {
@@ -810,27 +812,78 @@ fn unpinned_proxies(
         .iter()
         .filter_map(|(svc, f)| {
             let image = f.image.as_deref()?;
+            proxy::image_kind(image)?;
+            let doubt = image::provenance(f.image_origin, f.image_built).err()?;
             let refused_mount = reports.iter().any(|r| {
                 r.service.as_deref() == Some(svc.as_str()) && !r.allowed && r.kind.is_mount()
             });
-            (proxy::image_kind(image).is_some() && !extract::digest_pinned(image) && refused_mount)
-                .then(|| HostPathReport {
-                    service: Some(svc.clone()),
-                    kind: HostPathKind::Capability,
-                    path: format!("image:{image}"),
-                    read_only: false,
-                    allowed: false,
-                    rule: Fixed::SocketProxyUnpinned.id().to_string(),
-                })
+            let rule = match doubt {
+                image::Doubt::NotPulled => Fixed::SocketProxyNotPulled,
+                image::Doubt::Unverified => Fixed::SocketProxyUnverified,
+            };
+            refused_mount.then(|| HostPathReport {
+                service: Some(svc.clone()),
+                kind: HostPathKind::Capability,
+                path: format!("image:{image}"),
+                read_only: false,
+                allowed: false,
+                rule: rule.id().to_string(),
+            })
         })
         .collect()
+}
+
+/// Inspect, once per image, the image of every service whose provenance a
+/// verdict reads ([`image`]): a recognized socket proxy's, and one a grant
+/// pins and the service runs. An image of a repository the project builds is
+/// not inspected (it never qualifies), nor is a name that is not an
+/// [`ImageRef`](crate::proto::docker_ops::ImageRef); both stay
+/// [`image::Origin::Unchecked`].
+///
+/// # Errors
+///
+/// docker's.
+fn inspect_origins(
+    rt: &Runtime,
+    project: &crate::proto::types::ProjectName,
+    facts: &mut BTreeMap<String, extract::ServiceFacts>,
+) -> Result<(), HelperError> {
+    let compose = rt.policy.compose();
+    let mut seen: BTreeMap<String, image::Origin> = BTreeMap::new();
+    for (svc, f) in facts.iter_mut() {
+        let Some(name) = f.image.clone() else {
+            continue;
+        };
+        let pinned = crate::proto::types::ServiceName::parse(svc)
+            .ok()
+            .and_then(|s| compose.grant(project, &s))
+            .and_then(|g| g.image.as_deref())
+            == Some(name.as_str());
+        if f.image_built || !(pinned || proxy::image_kind(&name).is_some()) {
+            continue;
+        }
+        if let Some(o) = seen.get(&name) {
+            f.image_origin = *o;
+            continue;
+        }
+        let Ok(r) = crate::proto::docker_ops::ImageRef::parse(&name) else {
+            continue;
+        };
+        let inspect = docker::image_inspect(&rt.programs, &r)?;
+        let o = image::origin(&name, inspect.as_ref().map(|i| i.repo_digests.as_slice()));
+        seen.insert(name, o);
+        f.image_origin = o;
+    }
+    Ok(())
 }
 
 /// The rendered config's services and every verdict on it: each host path's
 /// (the bind check), including named volumes that already exist with bind
 /// options (`volume_existing`); every service capability's
 /// ([`content::check`]); the volumes that are not the project's own
-/// ([`content::volumes`]); and what is refused whatever the policy
+/// ([`content::volumes`]); the provenance of every image a socket proxy or a
+/// grant's pin needs ([`image`], inspected here); and what is refused
+/// whatever the policy
 /// ([`extract::Refused`]: unjudged keys and volume drivers). `read_files` are
 /// the files the pre-check found compose reading ([`Precheck::read_files`]);
 /// no writable mount may cover one.
@@ -845,8 +898,9 @@ pub fn full_check(
     rendered: &[u8],
     read_files: &[NormPath],
 ) -> Result<(Vec<String>, Vec<HostPathReport>), HelperError> {
-    let r = extract::rendered(rendered, o.project.name.as_str())
+    let mut r = extract::rendered(rendered, o.project.name.as_str())
         .map_err(|e| HelperError::internal(e.to_string()).with("reason", "unparsable_output"))?;
+    inspect_origins(rt, &o.project.name, &mut r.facts)?;
     let mut paths = r.host_paths;
     let mut existing = ExistingVolumes::default();
     if !r.named_volumes.is_empty() {
@@ -864,8 +918,8 @@ pub fn full_check(
         ..o.scope()
     };
     let mut reports = bind::check_with(&scope, rt.policy.bind(), &paths, &r.facts, &RealHostFs);
-    let unpinned = unpinned_proxies(&r.facts, &reports);
-    reports.extend(unpinned);
+    let unverified = unverified_proxies(&r.facts, &reports);
+    reports.extend(unverified);
     reports.extend(content::check(
         &o.project.name,
         rt.policy.compose(),

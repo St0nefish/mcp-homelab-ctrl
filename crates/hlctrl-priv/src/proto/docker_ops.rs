@@ -1496,12 +1496,20 @@ crate::floor::id_enum! {
         /// The grant pins an `image` the service does not run as written,
         /// or the service builds its image.
         CapImageMismatch => "capability:image_mismatch",
-        /// The grant pins `image` by tag only: a tag is a name any local
-        /// build or tag can take, so only a digest pin (`@sha256:`) admits.
-        CapImageUnpinned => "capability:image_unpinned",
-        /// A recognized socket-proxy image named by tag only, not by digest:
-        /// it is no vetted proxy.
-        SocketProxyUnpinned => "socket_proxy_unpinned",
+        /// The grant pins an `image` the node has no image of: compose would
+        /// pull it after the check. Pull it first.
+        CapImageNotPulled => "capability:image_not_pulled",
+        /// The grant pins an `image` that is built in the project, or whose
+        /// local image was not pulled from its repository (built or tagged
+        /// on the node).
+        CapImageUnverified => "capability:image_unverified",
+        /// A recognized socket-proxy image the node has no image of: it is
+        /// no vetted proxy until pulled.
+        SocketProxyNotPulled => "socket_proxy_not_pulled",
+        /// A recognized socket-proxy image built in the project, or whose
+        /// local image was not pulled from its repository: it is no vetted
+        /// proxy.
+        SocketProxyUnverified => "socket_proxy_unverified",
         /// A rendered compose key (or a value of one) the check neither
         /// judges nor knows to be harmless; never admitted.
         UnjudgedKey => "unjudged_key",
@@ -1970,12 +1978,20 @@ mod tests {
                 BindRule::Fixed(F::CapImageMismatch),
             ),
             (
-                "capability:image_unpinned",
-                BindRule::Fixed(F::CapImageUnpinned),
+                "capability:image_not_pulled",
+                BindRule::Fixed(F::CapImageNotPulled),
             ),
             (
-                "socket_proxy_unpinned",
-                BindRule::Fixed(F::SocketProxyUnpinned),
+                "capability:image_unverified",
+                BindRule::Fixed(F::CapImageUnverified),
+            ),
+            (
+                "socket_proxy_not_pulled",
+                BindRule::Fixed(F::SocketProxyNotPulled),
+            ),
+            (
+                "socket_proxy_unverified",
+                BindRule::Fixed(F::SocketProxyUnverified),
             ),
             ("unjudged_key", BindRule::Fixed(F::UnjudgedKey)),
             ("volume_driver", BindRule::Fixed(F::VolumeDriver)),

@@ -101,6 +101,13 @@ pub struct ServiceFacts {
     pub image: Option<String>,
     /// A `build` section is present: the image is built here.
     pub build: bool,
+    /// Some service of the project (this one included) builds or tags an
+    /// image of this service's `image` repository
+    /// ([`built_repositories`]).
+    pub image_built: bool,
+    /// Where the local image `image` names came from, when
+    /// [`super::full_check`] inspected it ([`super::image::Origin`]).
+    pub image_origin: super::image::Origin,
     /// `environment` (with every `env_file` merged in by compose). A value
     /// of `None` is a variable compose left unset.
     pub environment: BTreeMap<String, Option<String>>,
@@ -661,21 +668,36 @@ fn string_map(v: Option<&Json>) -> Result<Option<BTreeMap<String, String>>, ()> 
     }
 }
 
-/// Whether `image` is pinned by digest (`<name>[:tag]@sha256:<64 hex>`):
-/// a reference that names content, which no local build or tag can take
-/// (§10.3, §10.10). A tag alone names whatever image last took it.
-pub fn digest_pinned(image: &str) -> bool {
-    let Some((name, digest)) = image.rsplit_once('@') else {
-        return false;
-    };
-    let Some(hex) = digest.strip_prefix("sha256:") else {
-        return false;
-    };
-    !name.is_empty()
-        && hex.len() == 64
-        && hex
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+/// The repositories ([`super::image::repository`]) the project's builds
+/// give an image of: each building service's `image`, else compose's
+/// default name `<project>-<service>`, and each `build.tags` entry. A
+/// service running an image of one of them runs what the project built,
+/// whatever its tag ([`ServiceFacts::image_built`]).
+pub fn built_repositories(
+    services: &serde_json::Map<String, Json>,
+    project: &str,
+) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for (svc, def) in services {
+        let Some(build) = def.get("build").filter(|b| !b.is_null()) else {
+            continue;
+        };
+        let name = def
+            .get("image")
+            .and_then(as_str)
+            .map_or_else(|| format!("{project}-{svc}"), str::to_string);
+        out.extend(super::image::repository(&name));
+        out.extend(
+            build
+                .get("tags")
+                .and_then(Json::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(as_str)
+                .filter_map(super::image::repository),
+        );
+    }
+    out
 }
 
 /// A short-syntax volume `src:dst[:opts]`: the source and read-only flag
@@ -825,10 +847,16 @@ pub fn rendered(bytes: &[u8], project: &str) -> Result<Rendered, ExtractError> {
         }
     }
 
+    let built = built_repositories(services, project);
     for (svc, def) in services {
         out.services.push(svc.clone());
-        out.facts
-            .insert(svc.clone(), service_facts(def, top_networks, project));
+        let mut facts = service_facts(def, top_networks, project);
+        facts.image_built = facts
+            .image
+            .as_deref()
+            .and_then(super::image::repository)
+            .is_some_and(|r| built.contains(&r));
+        out.facts.insert(svc.clone(), facts);
         let s = Some(svc.as_str());
 
         // env_file: strings, or {path, required}.
@@ -1620,20 +1648,35 @@ mod tests {
         );
     }
 
+    /// A repository any service of the project builds or tags (its `image`,
+    /// a `build.tags` entry, or compose's default `<project>-<service>`)
+    /// marks every service running an image of it, whatever its tag.
     #[test]
-    fn only_a_sha256_digest_pins_an_image() {
-        let d = "sha256:9e4b9e7517a6b660f2cc903a19b257b1852d5b3344794e3ea334ff00ae677ac2";
-        for (image, want) in [
-            (format!("tecnativa/docker-socket-proxy:0.3@{d}"), true),
-            (format!("ghcr.io/x/y@{d}"), true),
-            ("tecnativa/docker-socket-proxy:0.3".into(), false),
-            ("x@sha256:abcd".into(), false),
-            (format!("x@{}", d.to_uppercase()), false),
-            (format!("@{d}"), false),
-            (format!("x@sha512:{}", &d[7..]), false),
-        ] {
-            assert_eq!(digest_pinned(&image), want, "{image}");
-        }
+    fn an_image_built_anywhere_in_the_project_is_marked() {
+        let cfg = json!({"services": {
+            "proxy": {"image": "tecnativa/docker-socket-proxy:0.3"},
+            "builder": {"image": "app:1", "build": {"context": ".",
+                        "tags": ["docker.io/tecnativa/docker-socket-proxy:edge"]}},
+            "plain": {"image": "alpine:3.21"},
+            "named": {"image": "web-anon"},
+            "anon": {"build": "."}
+        }});
+        let r = rendered(cfg.to_string().as_bytes(), "web").unwrap();
+        let built: Vec<(&str, bool)> = r
+            .facts
+            .iter()
+            .map(|(s, f)| (s.as_str(), f.image_built))
+            .collect();
+        assert_eq!(
+            built,
+            [
+                ("anon", false),
+                ("builder", true),
+                ("named", true),
+                ("plain", false),
+                ("proxy", true),
+            ]
+        );
     }
 
     /// Volumes whose driver or options are not judged are refused, per

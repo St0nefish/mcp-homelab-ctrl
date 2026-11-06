@@ -40,10 +40,13 @@
 //! sharing service's own matching grant. A grant that pins `image`
 //! admits nothing unless the rendered `image` equals the pin and the service
 //! has no `build` section: each capability it would admit is then
-//! `capability:image_mismatch`; and nothing unless the pin names a digest
-//! (`@sha256:`), since a tag is a name any local build or tag can take: each
-//! is then `capability:image_unpinned`. A service that sets none of these
-//! gets no report.
+//! `capability:image_mismatch`; and nothing unless the image qualifies
+//! ([`super::image`]: no service of the project builds an image of its
+//! repository, and the local image of that name was pulled from it), since a
+//! tag is a name any local build or tag can take: each is then
+//! `capability:image_not_pulled` when the node has no image of that name,
+//! else `capability:image_unverified`. A service that sets none of these gets
+//! no report.
 //!
 //! [`volumes`] judges, under the same grant, the named volumes a service
 //! mounts that are not its project's own.
@@ -56,7 +59,8 @@ use crate::policy::schema::CapGrant;
 use crate::proto::docker_ops::{FixedBindRule as Fixed, HostPathKind, HostPathReport};
 use crate::proto::types::{ProjectName, ServiceName};
 
-use super::extract::{DeviceCount, DeviceRequest, Reservation, ServiceFacts, digest_pinned};
+use super::extract::{DeviceCount, DeviceRequest, Reservation, ServiceFacts};
+use super::image::{Doubt, provenance};
 
 /// The allow rule of a granted capability.
 pub const GRANTED: &str = "compose_grant";
@@ -264,9 +268,9 @@ fn grant_of<'c>(project: &ProjectName, compose: &'c Compose, svc: &str) -> Optio
 
 /// Whether a grant's `image` pin lets it admit anything for this service:
 /// no pin; or the rendered `image` equals the pin, the service builds
-/// nothing, and the pin names a digest ([`digest_pinned`]), since a tag is
-/// a name any local build or tag can take. `Err` is the refusal of every
-/// item the grant would admit.
+/// nothing, and the image qualifies ([`provenance`]), since a tag is a name
+/// any local build or tag can take. `Err` is the refusal of every item the
+/// grant would admit.
 fn image_gate(grant: Option<&CapGrant>, f: &ServiceFacts) -> Result<(), Fixed> {
     let Some(pin) = grant.and_then(|g| g.image.as_deref()) else {
         return Ok(());
@@ -274,10 +278,10 @@ fn image_gate(grant: Option<&CapGrant>, f: &ServiceFacts) -> Result<(), Fixed> {
     if f.build || f.image.as_deref() != Some(pin) {
         return Err(Fixed::CapImageMismatch);
     }
-    if !digest_pinned(pin) {
-        return Err(Fixed::CapImageUnpinned);
-    }
-    Ok(())
+    provenance(f.image_origin, f.image_built).map_err(|d| match d {
+        Doubt::NotPulled => Fixed::CapImageNotPulled,
+        Doubt::Unverified => Fixed::CapImageUnverified,
+    })
 }
 
 fn verdict(covered: bool, gate: Result<(), Fixed>, refusal: Fixed) -> (bool, String) {

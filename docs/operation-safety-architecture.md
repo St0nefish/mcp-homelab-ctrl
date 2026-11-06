@@ -81,7 +81,8 @@ for that grant.
   unless node policy grants them to that one `project/service`. The compose
   file is writable through the file tools, so a caller who may write it can
   change a granted service's command or image and use the granted capability:
-  pinning `image` in the grant (with a digest) limits the image swap, and
+  pinning `image` in the grant limits the image swap (the image must be one
+  pulled from that repository, §8.6), and
   nothing limits the command beyond the grant itself. Images, environment and
   commands are not otherwise judged.
 - A secret deliberately given to a container (`env_file`, compose `secrets:`,
@@ -1055,14 +1056,25 @@ the genuinely unusual:
   component by component in code; no class names a raw block device or the
   docker socket, and an unknown class name fails the load.
 - A **vetted socket proxy** — a `tecnativa/docker-socket-proxy` or
-  `wollomatic/socket-proxy` image from Docker Hub or `ghcr.io` pinned by
-  digest (`<repo>:<tag>@sha256:<64 hex>`), not built locally, not privileged,
-  with no added capabilities, devices, host namespaces, unconfined security
-  options, `volumes_from` or lifecycle hooks, whose only host mount is the
-  docker socket — may mount the raw socket. A tag alone is a name any local
-  build or tag on the node can take, so a proxy image named by tag is no
-  vetted proxy: its socket mount is refused, and a `socket_proxy_unpinned`
-  report beside it says why. One that forwards
+  `wollomatic/socket-proxy` image from Docker Hub or `ghcr.io` that the node
+  pulled from that repository, not built locally, not privileged, with no
+  added capabilities, devices, host namespaces, unconfined security options,
+  `volumes_from` or lifecycle hooks, whose only host mount is the docker
+  socket — may mount the raw socket. A tag is a name any local build or tag
+  on the node can take, so the image qualifies only when (1) no service of the
+  project builds an image of that repository (its `image` or a `build.tags`
+  entry), and (2) `docker image inspect` of the name lists a `RepoDigests`
+  entry of that same repository: a locally built image has none, one tagged
+  from a local build or from another repository's image has none of this one
+  (`hlctrl_priv::compose::image`). An image the node does not have would be
+  pulled by `up` after the check, so it does not qualify either: the caller
+  runs compose `pull` first. A proxy image that does not qualify is no vetted
+  proxy: its socket mount is refused, and a report beside it says why
+  (`socket_proxy_not_pulled` when the node has no image of that name,
+  `socket_proxy_unverified` otherwise). The image is judged as the node has it
+  under the project lock; a build of another project that retags the same
+  name between the check and the verb is not seen (it is seen by the next
+  check). One that forwards
   only reads needs no policy line; one that forwards writes (or whose tier
   cannot be read from its rendered environment and command) needs its
   `project/service` in `bind.write_proxies`. Every other service mounting
@@ -1214,12 +1226,16 @@ the load; there is no global grant, wildcard or allow-everything flag); an
 admitted capability's rule is `compose_grant`, and anything the grant does not
 list is still refused. A grant may pin `image`: the service's rendered image
 must then equal it and the service may not `build`, or each capability the
-grant would admit is `capability:image_mismatch`; and the pin must name a
-digest (`<repo>:<tag>@sha256:<64 hex>`), or each is `capability:image_unpinned`.
-A tag is a name: another service's `build`, a build of another project or a
-`docker tag` on the node can give it to any image, and compose runs a local
-image of that name without pulling, so only a digest keeps the granted image
-fixed. A grant's `volumes` lists, by docker name, the named volumes the
+grant would admit is `capability:image_mismatch`; and the image must
+qualify as a vetted proxy's does (§8.5: no service of the project builds an
+image of its repository, and the node's image of that name was pulled from
+that repository), or each is `capability:image_not_pulled` (the node has no
+image of that name: run compose `pull` first) or
+`capability:image_unverified` (anything else). A tag is a name: another
+service's `build`, a build of another project or a `docker tag` on the node
+can give it to any image, and compose runs a local image of that name without
+pulling; the provenance check keeps the granted image one the registry served
+under that repository. A grant's `volumes` lists, by docker name, the named volumes the
 service may mount that are not its project's own (§8.5 "Named volumes"),
 admitted under the same `image` pin. The grants live only in node
 policy, which the controller cannot write; no MCP grant token or tool argument

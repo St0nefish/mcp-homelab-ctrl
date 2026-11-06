@@ -28,9 +28,9 @@ bind:
     - host-metrics
     - host-logs
   # A vetted docker-socket proxy (tecnativa/docker-socket-proxy,
-  # wollomatic/socket-proxy, pinned by digest, mounting the socket and nothing
-  # else) may mount the socket when it forwards reads only. One that forwards
-  # writes needs its
+  # wollomatic/socket-proxy, pulled from its registry and not built or tagged
+  # on the node, mounting the socket and nothing else) may mount the socket
+  # when it forwards reads only. One that forwards writes needs its
   # "project/service" (or "project") here.
   write_proxies:
     - traefik/socket-proxy
@@ -95,25 +95,26 @@ bind:
 #   group_add   group names or ids, matched exactly; a numeric gid is
 #               matched as its decimal text, quoted or not
 #   image       optional pin: the service's image must equal it and it may not
-#               build, else each granted capability is refused. The pin must
-#               name a digest (repo:tag@sha256:<64 hex>), else each granted
-#               capability is refused as capability:image_unpinned: a tag is a
-#               name any local build or tag can take, so only a digest keeps
-#               the granted image fixed.
+#               build, else each granted capability is refused. A tag is a
+#               name any local build or tag can take, so the node's image of
+#               that name must also have been pulled from that repository and
+#               no service of the project may build an image of it, else each
+#               granted capability is refused (capability:image_unverified, or
+#               capability:image_not_pulled until compose pull has run).
 #   volumes     named volumes, by docker name, the service may mount although
 #               they are not its project's own: external, created by hand (no
 #               compose project label) or labelled with another project
 compose:
   grants:
     media-curator/whisper:
-      image: ghcr.io/example/whisper-asr:1.4@sha256:REPLACE-WITH-THE-DIGEST
+      image: ghcr.io/example/whisper-asr:1.4
       gpu: true
       group_add:
         - video
     # One named GPU and the host's render group (gid 44 here), no other device;
     # its /dev/dri/renderD128 node is the render-node bind profile above.
     box/infer:
-      image: ghcr.io/example/infer:2.0@sha256:REPLACE-WITH-THE-DIGEST
+      image: ghcr.io/example/infer:2.0
       devices:
         - nvidia.com/gpu=0
       group_add:

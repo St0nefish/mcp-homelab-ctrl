@@ -79,8 +79,9 @@ Refused:
 | An `env_file`, `secrets:` or `configs:` file in another project's `secrets/` (or any `secrets/` directory other than this project's own top-level one) | `floor:foreign_secret` | Projects are isolated from each other, their secrets included. Copy the value into this project's `secrets/` (`homelab_secret_copy`). |
 | `build: .` (or `additional_contexts`) pointing at the project directory when the project has `secrets/` | `floor:secret_dir` | The build context would include the secrets. Use a subdirectory as the context. |
 | `/etc`, `/home/...`, `/mnt/...` or any other arbitrary host path | `not_allowed` | Not under the project, a `bind.allow` subtree, a class or a granted profile. |
-| `/var/run/docker.sock` (or `/run/docker.sock`) from any service that is not a vetted socket proxy | `not_allowed` | Only a vetted socket proxy (`tecnativa/docker-socket-proxy` or `wollomatic/socket-proxy` pinned by digest, not built here, with no widened privileges or lifecycle hooks, with the socket as its only host mount) may mount the socket. |
-| A socket proxy image named by tag alone (`tecnativa/docker-socket-proxy:0.3`) | `socket_proxy_unpinned`, beside the socket's `not_allowed` | A tag is a name any local build can take. Pin the digest: `tecnativa/docker-socket-proxy:0.3@sha256:<64 hex>`. |
+| `/var/run/docker.sock` (or `/run/docker.sock`) from any service that is not a vetted socket proxy | `not_allowed` | Only a vetted socket proxy (`tecnativa/docker-socket-proxy` or `wollomatic/socket-proxy` pulled from its registry, not built here, with no widened privileges or lifecycle hooks, with the socket as its only host mount) may mount the socket. |
+| A socket proxy image the node has not pulled (`tecnativa/docker-socket-proxy:0.3` absent) | `socket_proxy_not_pulled`, beside the socket's `not_allowed` | Run compose `pull`, then `up`: the proxy is judged as the image the node has, never as `up` would pull it. |
+| A socket proxy image built or tagged here (no service may build an image of its repository; the node's image must have been pulled from it) | `socket_proxy_unverified`, beside the socket's `not_allowed` | A tag is a name any local build can take. Drop the build of that name and run compose `pull`. |
 | A named volume with a `driver:` other than `local`, or `driver_opts` that are not a plain bind (`type: none`, `o: bind`, `device:`) or a `tmpfs` | `volume_driver` | Such a volume mounts a device, a network share or a plugin's storage as root on the host. Use a plain named volume or a bind mount. No policy admits it. |
 | A named volume (`external: true`, or `name:`) that is another project's | `other_project_volume` | Projects are isolated from each other. Use this project's own volume; only the service's `compose.grants` entry listing the volume in `volumes` admits it. |
 | An `external: true` volume, or an existing volume not created by compose (no project label) | `unowned_volume` | Let compose create the volume (drop `external` and `name`), or ask the human admin to list it in this service's grant `volumes`. |
@@ -139,9 +140,11 @@ grant as sharing the host's.
   does not cover `api` in the same project.
 - A grant may pin `image`. Then the service's `image` must be exactly that string and the
   service may not have `build:`, or every granted capability is refused as
-  `capability:image_mismatch`. The pin must name a digest (`repo:tag@sha256:...`), or every
-  granted capability is `capability:image_unpinned`. Do not change the image of a granted
-  service; ask the human.
+  `capability:image_mismatch`. The node's image of that name must have been pulled from its
+  registry, and no service of the project may build an image of that repository, or every
+  granted capability is `capability:image_unverified`; when the node has no image of that
+  name it is `capability:image_not_pulled`: run compose `pull`, then `up`. Do not change the
+  image of a granted service; ask the human.
 - An `unjudged_key` path names the key (`provider`, `build.entitlements`,
   `networks.lan.driver:macvlan`, `volumes[0].type:image`). Remove it; no grant admits it.
 - No tool argument or MCP grant can add or widen these grants. If a service needs one, say

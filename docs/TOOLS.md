@@ -489,13 +489,13 @@ and disagree resolve to `required`.
     `symlink`, `not_regular_file`, `interpolated`, `secrets_interpolation`,
     `outside_project`, `remote_include`, `writable_contains_mount`,
     `writable_contains_compose_file`, `container_ref`, `not_allowed`,
-    `socket_proxy_write_not_allowed`, `socket_proxy_unpinned`,
+    `socket_proxy_write_not_allowed`, `socket_proxy_not_pulled`, `socket_proxy_unverified`,
     `read_only_required:<class>`, `invalid_path`, `volume_driver`,
     `other_project_volume`, `unowned_volume`, `unjudged_key`, and the compose
     capability refusals
-    `capability:<privileged|cap_add|host_network|host_namespace|unconfined|device_cgroup_rules|gpu|devices|group_add|image_mismatch|image_unpinned>`,
+    `capability:<privileged|cap_add|host_network|host_namespace|unconfined|device_cgroup_rules|gpu|devices|group_add|image_mismatch|image_not_pulled|image_unverified>`,
     whose violations have `kind` `capability`, as do `unjudged_key` and
-    `socket_proxy_unpinned`) and the `denied` rules `secret_dir`, `secret_name`,
+    `socket_proxy_not_pulled` and `socket_proxy_unverified`) and the `denied` rules `secret_dir`, `secret_name`,
     `snapshot_dir`, `symlink`, `validated_name`, `redacted`,
     `docker_system`, `run_secrets`, `block_paths` and `allow_paths`; and, for
     `unsupported_operation`, the op itself as the rule (every op: the

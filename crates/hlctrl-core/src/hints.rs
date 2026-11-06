@@ -214,15 +214,25 @@ fn bind_hint(rule: &str) -> Option<Hint> {
             "Set `image` to exactly the one this service's node-policy grant pins, with no \
              `build`.",
         ),
-        B::Fixed(F::CapImageUnpinned) => h(
+        B::Fixed(F::CapImageNotPulled) => h(
             "capabilities",
-            "Ask the human admin to pin this grant's `image` by digest (`repo:tag@sha256:...`), \
-             and set the service's `image` to exactly that.",
+            "Run compose `pull` first, then retry: a granted image is judged as the node has \
+             it, never as `up` would pull it.",
         ),
-        B::Fixed(F::SocketProxyUnpinned) => h(
+        B::Fixed(F::CapImageUnverified) => h(
+            "capabilities",
+            "Run compose `pull` and do not build or tag that image name here: a grant admits \
+             only an image pulled from its registry.",
+        ),
+        B::Fixed(F::SocketProxyNotPulled) => h(
             "bind-mounts",
-            "Pin the socket proxy's `image` by digest (`repo:tag@sha256:...`); a proxy named by \
-             tag alone is not vetted.",
+            "Run compose `pull` first, then retry: a socket proxy is vetted only as the image \
+             the node has.",
+        ),
+        B::Fixed(F::SocketProxyUnverified) => h(
+            "bind-mounts",
+            "Run compose `pull` and do not build or tag the proxy's image name here: only an \
+             image pulled from its registry is vetted.",
         ),
         B::Fixed(F::UnjudgedKey) => h(
             "capabilities",
