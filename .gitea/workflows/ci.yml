@@ -9,8 +9,9 @@ name: CI
 #            unit tests, a compile of every test target and
 #            `cargo publish --workspace --dry-run` when a code path changed
 #            (.gitea/scripts/code-paths.sh)
-#   prepare  arms the PR (pr-armed.sh: author in ARM_AUTHORS, or label ARM_LABEL added by
-#            someone in LABEL_ARMERS) and merges the head onto current master
+#   prepare  arms the PR's head (pr-armed.sh: author in ARM_AUTHORS and every push to the
+#            PR by ARM_AUTHORS, or label ARM_LABEL added by someone in LABEL_ARMERS after
+#            the last push) and merges the head onto current master
 #            (merge-tree.sh). Test, vm and image need it, so nothing that touches a secret,
 #            the VM host or the registry runs for an unarmed PR
 #   test     the workspace tests on the merged tree          (when a code path changed)
@@ -34,9 +35,10 @@ name: CI
 # and builds the merge commit itself.
 #
 # Gitea reads this file from the PR head, so the PR defines its own gate: a contributor's
-# PR runs only ci-fast until the owner applies the label, which approves the diff
-# including any workflow edit. Nothing a contributor wrote reaches the VM host or the
-# registry before that.
+# PR runs only ci-fast until the owner applies the label, which approves the head the PR
+# has at that moment, diff and any workflow edit included. A push after the label (by
+# anyone) disarms the PR again until the label is removed and re-added. Nothing a
+# contributor wrote reaches the VM host or the registry before that.
 
 on:
   pull_request:
@@ -63,7 +65,7 @@ env:
   #   REGISTRY_OWNER  registry namespace and login; default: the repository owner
   #   ARM_AUTHORS     space-separated logins whose PRs are armed when opened (the owner
   #                   and the CI bot, which authors the roll PR)
-  #   LABEL_ARMERS    space-separated logins whose ARM_LABEL arms someone else's PR
+  #   LABEL_ARMERS    space-separated logins whose ARM_LABEL arms a PR at its head then
   #   VM_HOST_ADDR, VM_HOST_USER, VM_BRIDGE, VM_GUEST_SUFFIX, VM_IMAGE_DIR, VM_RUN_DIR
   #                   the VM suite's host (see the vm job)
   REGISTRY: ${{ vars.REGISTRY }}
@@ -121,7 +123,18 @@ jobs:
             $SUDO apt-get install -y -qq shellcheck
           fi
           shellcheck --version
-          shellcheck -x .gitea/scripts/*.sh .gitea/scripts/lib/*.sh
+          shellcheck -x .gitea/scripts/*.sh .gitea/scripts/lib/*.sh .gitea/scripts/tests/*.sh
+
+      # The pipeline scripts' own tests (canned inputs, no network): pr-armed.sh's rule.
+      - name: Script tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          for t in .gitea/scripts/tests/*-test.sh; do
+            echo "::group::${t}"
+            "${t}"
+            echo "::endgroup::"
+          done
 
       # Pinned and checksum-verified; after the shellcheck install, since actionlint runs
       # shellcheck over every `run:` script.
