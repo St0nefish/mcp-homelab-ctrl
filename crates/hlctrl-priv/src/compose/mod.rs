@@ -618,6 +618,80 @@ pub fn services(
     Ok(Ok(text.lines().map(str::to_string).collect()))
 }
 
+/// `compose … [--profile <p>…] config --hash *`: each rendered service's
+/// config hash, as compose computes it for the
+/// `com.docker.compose.config-hash` label of the containers it creates, or
+/// compose's stderr when it refused the project.
+///
+/// # Errors
+///
+/// As [`render`]; `internal` for output that does not parse.
+pub fn config_hashes(
+    rt: &Runtime,
+    o: &Opened<'_>,
+    profiles: &[ProfileName],
+) -> Result<Result<BTreeMap<String, String>, String>, HelperError> {
+    let program = docker::docker(&rt.programs)?;
+    let c = with_profiles(compose_cmd(program, o, &Files::Real, false)?, profiles)?
+        .lits(&["config", "--hash", "*"]);
+    let out = docker::capture(&c)?;
+    if !out.status().success() {
+        return Ok(Err(redacted_stderr(&out)));
+    }
+    let text = std::str::from_utf8(out.stdout_bytes())
+        .map_err(|e| HelperError::internal(e.to_string()).with("reason", "unparsable_output"))?;
+    parse_config_hashes(text).map(Ok)
+}
+
+/// `<service> <hash>` per line.
+fn parse_config_hashes(text: &str) -> Result<BTreeMap<String, String>, HelperError> {
+    text.lines()
+        .filter(|l| !l.is_empty())
+        .map(|l| {
+            l.split_once(' ')
+                .filter(|(s, h)| !s.is_empty() && !h.is_empty() && !h.contains(' '))
+                .map(|(s, h)| (s.to_string(), h.to_string()))
+                .ok_or_else(|| {
+                    HelperError::internal(format!("compose printed a config hash line {l:?}"))
+                        .with("reason", "unparsable_output")
+                })
+        })
+        .collect()
+}
+
+/// The containers `start` or `restart` would start that compose created
+/// from another config than the one judged (§10.3 "Bind sources at every
+/// start"): a container of a rendered service (one of `services` when the
+/// run names some; not a `compose run` one-off) whose
+/// `com.docker.compose.config-hash` label differs from the service's hash
+/// in `hashes`. A container of a service the render does not hold (a
+/// profile not enabled, an orphan) is one compose does not start, and is
+/// not listed. Reports are `stale_container`, kind `capability`, path
+/// `container:<name>`.
+pub fn stale_containers(
+    hashes: &BTreeMap<String, String>,
+    containers: &[docker::parse::ContainerHash],
+    services: Option<&[crate::proto::types::ServiceName]>,
+) -> Vec<HostPathReport> {
+    use crate::proto::docker_ops::FixedBindRule as Fixed;
+    containers
+        .iter()
+        .filter(|c| !c.oneoff.eq_ignore_ascii_case("true"))
+        .filter(|c| services.is_none_or(|s| s.iter().any(|n| n.as_str() == c.service)))
+        .filter_map(|c| {
+            let want = hashes.get(&c.service)?;
+            (want != &c.config_hash).then(|| HostPathReport {
+                service: Some(c.service.clone()),
+                kind: HostPathKind::Capability,
+                path: format!("container:{}", c.names),
+                read_only: false,
+                allowed: false,
+                rule: Fixed::StaleContainer.id().to_string(),
+            })
+        })
+        .collect()
+}
+
 /// One service of a [`ServiceGraph`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ServiceNode {
@@ -1121,6 +1195,44 @@ mod tests {
         assert_eq!(tool.optional, ["opt"]);
         assert_eq!(tool.profiles, [ProfileName::parse("tools").unwrap()]);
         assert!(g["opt"].optional.is_empty() && g["opt"].depends_on.is_empty());
+    }
+
+    fn hashed(service: &str, oneoff: &str, hash: &str) -> docker::parse::ContainerHash {
+        docker::parse::ContainerHash {
+            names: format!("web-{service}-1"),
+            service: service.into(),
+            oneoff: oneoff.into(),
+            config_hash: hash.into(),
+        }
+    }
+
+    /// A container whose recorded hash differs from its service's rendered
+    /// one is stale; a one-off, a container of a service not rendered, and
+    /// one of a service the run does not name are not judged.
+    #[test]
+    fn a_container_created_from_another_config_is_stale() {
+        let hashes = parse_config_hashes("app aaa\ndb bbb\n").unwrap();
+        let containers = [
+            hashed("app", "False", "aaa"),
+            hashed("db", "False", "old"),
+            hashed("app", "True", "old"),
+            hashed("gone", "False", "x"),
+        ];
+        let got: Vec<(String, String)> = stale_containers(&hashes, &containers, None)
+            .into_iter()
+            .map(|r| (r.path, r.rule))
+            .collect();
+        assert_eq!(
+            got,
+            [(
+                "container:web-db-1".to_string(),
+                "stale_container".to_string()
+            )]
+        );
+        let app = [crate::proto::types::ServiceName::parse("app").unwrap()];
+        assert!(stale_containers(&hashes, &containers, Some(&app)).is_empty());
+        assert!(parse_config_hashes("app\n").is_err());
+        assert!(parse_config_hashes("app a b\n").is_err());
     }
 
     /// An unknown YAML tag in an included file stops the check.

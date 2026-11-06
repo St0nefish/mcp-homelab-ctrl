@@ -30,6 +30,16 @@ pub const PS_FORMAT: &str = concat!(
     r#""created":{{json .CreatedAt}}}"#
 );
 
+/// `docker ps --format` for the config-hash comparison of `start` and
+/// `restart`: each container's names and its compose service, one-off and
+/// config-hash labels.
+pub const CONFIG_HASH_FORMAT: &str = concat!(
+    r#"{"names":{{json .Names}},"#,
+    r#""service":{{json (.Label "com.docker.compose.service")}},"#,
+    r#""oneoff":{{json (.Label "com.docker.compose.oneoff")}},"#,
+    r#""config_hash":{{json (.Label "com.docker.compose.config-hash")}}}"#
+);
+
 /// `docker inspect --type container --format`: the fixed subset
 /// `docker.container_inspect` needs. Env and the rest of the config never
 /// leave dockerd.
@@ -1003,6 +1013,27 @@ impl VolumeInfo {
 /// [`ParseError`].
 pub fn volume_inspect(bytes: &[u8]) -> Result<Vec<VolumeInfo>, ParseError> {
     json_lines("docker volume inspect", bytes)
+}
+
+/// One container of a compose project, as [`CONFIG_HASH_FORMAT`] renders
+/// it: the config hash compose recorded when it created the container.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ContainerHash {
+    /// `.Names`, comma-separated as docker prints them.
+    pub names: String,
+    pub service: String,
+    /// `True` for a `compose run` one-off container.
+    pub oneoff: String,
+    pub config_hash: String,
+}
+
+/// Parse `docker ps --format CONFIG_HASH_FORMAT` output.
+///
+/// # Errors
+///
+/// [`ParseError`].
+pub fn container_hashes(bytes: &[u8]) -> Result<Vec<ContainerHash>, ParseError> {
+    json_lines("docker ps", bytes)
 }
 
 /// Parse `docker network ls --format NETWORK_LS_FORMAT`.

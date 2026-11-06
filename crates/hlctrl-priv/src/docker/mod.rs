@@ -108,6 +108,25 @@ pub fn ps(
     parse::ps(out.stdout_bytes()).map_err(|e| bad_output(&e))
 }
 
+/// `docker ps -a --filter <filter> --no-trunc --format CONFIG_HASH_FORMAT`:
+/// every container of a compose project with its recorded config hash.
+///
+/// # Errors
+///
+/// `unavailable`, `command_failed`, or `internal` for unparsable output.
+pub fn container_hashes(
+    programs: &Programs,
+    filter: &LabelFilter,
+) -> Result<Vec<parse::ContainerHash>, HelperError> {
+    let c = cmd(docker(programs)?)
+        .lits(&["ps", "-a"])
+        .opt("--filter", filter)
+        .map_err(argv_err)?
+        .lits(&["--no-trunc", "--format", parse::CONFIG_HASH_FORMAT]);
+    let out = capture_ok(&c)?;
+    parse::container_hashes(out.stdout_bytes()).map_err(|e| bad_output(&e))
+}
+
 /// Resolve a caller's container reference against `docker ps -a` (§10.1):
 /// an exact name first, then a unique id prefix.
 ///

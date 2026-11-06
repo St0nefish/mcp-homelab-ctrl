@@ -269,6 +269,11 @@ fn bind_hint(rule: &str) -> Option<Hint> {
             "Let compose create the volume (drop `external` and `name`), or ask the human admin \
              to grant it in this service's `volumes`.",
         ),
+        B::Fixed(F::StaleContainer) => h(
+            "compose-operations",
+            "Run compose `up` for this service: its container was created from another config, \
+             which `start` and `restart` would run unjudged.",
+        ),
         B::Fixed(F::NetworkDriver) => h(
             "capabilities",
             "Attach to a plain bridge network of this project; another driver or a named host \

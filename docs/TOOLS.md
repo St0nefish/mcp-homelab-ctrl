@@ -492,11 +492,13 @@ and disagree resolve to `required`.
     `socket_proxy_write_not_allowed`, `socket_proxy_not_pulled`, `socket_proxy_unverified`,
     `read_only_required:<class>`, `invalid_path`, `volume_driver`,
     `other_project_volume`, `unowned_volume`, `network_driver`,
-    `other_project_network`, `unowned_network`, `unjudged_key`, and the compose
+    `other_project_network`, `unowned_network`, `stale_container`,
+    `unjudged_key`, and the compose
     capability refusals
     `capability:<privileged|cap_add|host_network|host_namespace|unconfined|device_cgroup_rules|gpu|devices|group_add|annotations|logging|oom|image_mismatch|image_not_pulled|image_unverified>`,
     whose violations have `kind` `capability`, as do `unjudged_key`, the three
-    network rules, `socket_proxy_not_pulled` and `socket_proxy_unverified`)
+    network rules, `stale_container`, `socket_proxy_not_pulled` and
+    `socket_proxy_unverified`)
     and the `denied` rules `secret_dir`, `secret_name`,
     `snapshot_dir`, `symlink`, `validated_name`, `redacted`,
     `docker_system`, `run_secrets`, `block_paths` and `allow_paths`; and, for
@@ -2672,6 +2674,10 @@ Every verb that creates or starts containers (`up`, `rebuild`, `start`,
 `restart`) first renders the project and applies the node's bind policy and
 compose content check (`bind_denied`), since docker resolves bind sources again
 at each start; so `start` and `restart` also need a project that renders.
+`start` and `restart` also refuse, as `stale_container` (path
+`container:<name>`), an existing container whose compose config hash differs
+from the judged render's: it was created from another config, which they
+would start unjudged; `up` recreates it.
 
 - **Args:**
   - `operation` (enum, required) — `up | start | stop | restart | pull |

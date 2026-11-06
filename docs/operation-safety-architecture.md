@@ -1221,6 +1221,24 @@ can replace a source between the check and a later start. A source replaced by
 someone outside every container (a root shell, another project sharing a
 `bind.allow` tree) is outside the check.
 
+**What `start` and `restart` judge.** Both start containers that already
+exist, as they were created, while the check judges the current file. So
+before either runs, the helper compares each existing container of the
+project (one-offs aside) with the render it judged: compose's
+`com.docker.compose.config-hash` label, which it records on every container it
+creates, against `docker compose config --hash '*'` of the same render
+(`compose::stale_containers`). A container whose hash differs, created from an
+older file or under an older helper or policy, is refused as
+`stale_container` (kind `capability`, path `container:<name>`), and nothing
+starts: `up` recreates it from the judged config. Only containers of services
+in the render are compared (compose starts no other); with `services`, only
+theirs. The hash covers the service definition compose renders, not the
+policy: a container created under an older policy from the same file has the
+same hash and is not caught, so a policy that narrows what is admitted takes
+effect on running containers only at their next `up`. Compose's hash
+function can change between compose releases; after such an upgrade every
+`start` and `restart` is `stale_container` until the next `up`.
+
 ### 8.6 Compose capabilities
 
 The same rendered config the bind check reads is judged for what each service

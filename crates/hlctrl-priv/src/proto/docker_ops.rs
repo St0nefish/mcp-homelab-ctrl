@@ -1529,6 +1529,10 @@ crate::floor::id_enum! {
         /// An external volume, or an existing volume with no compose project
         /// label: not this project's own.
         UnownedVolume => "unowned_volume",
+        /// `start` or `restart` of a container compose created from a config
+        /// other than the one the check judged (its config-hash label differs
+        /// from the rendered service's): run `up` to recreate it.
+        StaleContainer => "stale_container",
         /// An existing network a service attaches to whose driver is not
         /// `bridge`, or whose options are not the harmless bridge ones.
         NetworkDriver => "network_driver",
@@ -2018,6 +2022,7 @@ mod tests {
                 BindRule::Fixed(F::OtherProjectVolume),
             ),
             ("unowned_volume", BindRule::Fixed(F::UnownedVolume)),
+            ("stale_container", BindRule::Fixed(F::StaleContainer)),
             ("network_driver", BindRule::Fixed(F::NetworkDriver)),
             (
                 "other_project_network",

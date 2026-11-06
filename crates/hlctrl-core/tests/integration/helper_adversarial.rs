@@ -690,7 +690,9 @@ async fn helper_judges_bind_classes_and_socket_proxies() {
 /// hand-made network (`unowned_network`) are refused.
 /// `compose.run up` refuses `capdeny` with exactly those refusals and
 /// creates no container; `capok`, granted all it sets under an image pin
-/// the node pulled from its registry, comes up and goes down.
+/// the node pulled from its registry, comes up, is refused a `restart` as
+/// `stale_container` while its file renders another config, restarts once
+/// the file is back, and goes down.
 #[tokio::test]
 #[ignore]
 #[serial]
@@ -777,7 +779,34 @@ async fn helper_judges_compose_capabilities() {
 
     // The pin admits only an image pulled from its registry.
     guest_root_ok("docker pull -q alpine:3.21 >/dev/null");
-    for verb in ["up", "down"] {
+    let file = "/testpool/hl/apps/capok/compose.yaml";
+    for verb in ["up", "change", "restart", "down"] {
+        if verb == "change" {
+            // The file changes under the running container: `restart` would
+            // restart it as created, so it is `stale_container`, and runs
+            // nothing, until the file renders the container's config again.
+            guest_root_ok(&format!(
+                "cp -p {file} /root/capok-compose.yaml && printf '    environment:\\n      CHANGED: \"1\"\\n' >> {file}"
+            ));
+            let mut sink = StreamBuffers::default();
+            let e = client
+                .call_streaming::<ComposeRun>(
+                    &params(json!({"project": "capok", "verb": "restart"})),
+                    None,
+                    &mut sink,
+                )
+                .await
+                .expect_err("a container created from another config");
+            let d = expect_kind(&e, "bind_denied");
+            assert!(
+                d.get("violations")
+                    .and_then(Value::as_array)
+                    .is_some_and(|v| v.iter().any(|v| v["rule"] == "stale_container")),
+                "{e:?}"
+            );
+            guest_root_ok(&format!("mv -f /root/capok-compose.yaml {file}"));
+            continue;
+        }
         let mut sink = StreamBuffers::default();
         let r = client
             .call_streaming::<ComposeRun>(

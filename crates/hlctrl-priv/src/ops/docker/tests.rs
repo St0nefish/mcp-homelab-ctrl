@@ -67,7 +67,7 @@ const SCRIPT: &str = r#"#!/bin/sh
 T='@T@'
 { printf 'DIR=%s\n' "$(pwd -P)"; for a in "$@"; do printf 'A %s\n' "$a"; done; printf 'END\n'; } >> "$T/argv.log"
 case "$1" in
-ps) cat "$T/fx/ps.out" ;;
+ps) case "$*" in *config-hash*) cat "$T/fx/hash_ps.out" ;; *) cat "$T/fx/ps.out" ;; esac ;;
 inspect)
   case "$*" in
   *'{"pid":'*) cat "$T/fx/pids.out" ;;
@@ -108,6 +108,7 @@ compose)
     if [ -e "$T/fx/config.fail" ]; then echo 'invalid compose file' >&2; exit 15; fi
     case "$*" in *' --profile '*) if [ -e "$T/fx/config_profiles.json" ]; then cat "$T/fx/config_profiles.json"; exit 0; fi ;; esac
     cat "$T/fx/config.json" ;;
+  *" config --hash "*) cat "$T/fx/hashes.out" ;;
   *" config --profiles"*) if [ -e "$T/fx/profiles.out" ]; then cat "$T/fx/profiles.out"; fi ;;
   *" config --services"*) cat "$T/fx/services.out" ;;
   *" ps -a --format json"*) if secret; then exit 1; fi; cat "$T/fx/compose_ps.out" ;;
@@ -245,6 +246,8 @@ impl Fx {
         fx("volume_ls.out", String::new());
         fx("volume_inspect.out", String::new());
         fx("network_ls.out", String::new());
+        fx("hash_ps.out", String::new());
+        fx("hashes.out", String::new());
         fx("network_inspect.out", String::new());
         fx(
             "compose_ps.out",
@@ -3453,6 +3456,56 @@ fn existing_networks_are_judged_by_driver_and_owner() {
     assert!(!inspect.argv.contains(&"unused".to_string()), "{inspect:?}");
     let r = fx.call("compose.run", json!({"project": "web", "verb": "up"}));
     assert_eq!(err_kind(&r), "bind_denied", "{r}");
+}
+
+/// `start` and `restart` refuse a container compose created from another
+/// config than the one the check judged (`stale_container`), and run nothing;
+/// `up` is not affected, and a container whose hash matches starts. The
+/// containers are listed by the project's label, after the check.
+#[test]
+fn start_refuses_a_container_created_from_another_config() {
+    let Some(fx) = Fx::new(true) else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    fx.set_config(json!({"name": "web", "services": {"web": {"image": "nginx"}}}).to_string());
+    std::fs::write(fx.path("fx/hashes.out"), "web 1111\n").unwrap();
+    let row = |hash: &str| {
+        format!(
+            r#"{{"names":"web-web-1","service":"web","oneoff":"False","config_hash":"{hash}"}}"#
+        ) + "\n"
+    };
+    std::fs::write(fx.path("fx/hash_ps.out"), row("2222")).unwrap();
+    for verb in ["start", "restart"] {
+        let r = fx.call("compose.run", json!({"project": "web", "verb": verb}));
+        assert_eq!(err_kind(&r), "bind_denied", "{verb}: {r}");
+        let v = &r["error"]["data"]["violations"][0];
+        assert_eq!(
+            (v["path"].as_str(), v["rule"].as_str()),
+            (Some("container:web-web-1"), Some("stale_container")),
+            "{verb}"
+        );
+        assert!(
+            !fx.runs().iter().any(|c| c.argv.contains(&verb.to_string())),
+            "{verb} ran"
+        );
+    }
+    let hash_ps = fx
+        .runs()
+        .into_iter()
+        .find(|r| r.argv[0] == "ps" && r.argv.iter().any(|a| a.contains("config-hash")))
+        .unwrap();
+    assert!(
+        hash_ps
+            .argv
+            .contains(&"label=com.docker.compose.project=web".to_string()),
+        "{hash_ps:?}"
+    );
+    let r = fx.call("compose.run", json!({"project": "web", "verb": "up"}));
+    assert_eq!(ok(&r)["exit_code"], 0, "{r}");
+    std::fs::write(fx.path("fx/hash_ps.out"), row("1111")).unwrap();
+    let r = fx.call("compose.run", json!({"project": "web", "verb": "start"}));
+    assert_eq!(ok(&r)["exit_code"], 0, "{r}");
 }
 
 /// What the fake `docker image inspect` prints: an image with these

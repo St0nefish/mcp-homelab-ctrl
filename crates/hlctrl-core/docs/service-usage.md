@@ -306,6 +306,9 @@ grant as sharing the host's.
   killed container stays for `start` or `up`. Each container's state afterwards is in
   the result.
   `homelab_compose_remove` (`down`, `rm`, `rmi`) is destructive and needs approval.
+- `start` and `restart` start existing containers as they were created. One created from
+  another config than the current file renders (compose's config hash differs) is refused
+  as `stale_container`, and nothing starts: run `up`, which recreates it.
 - To update images: `homelab_check`, `pull`, then `up`.
 - Compose operations take the project lock but no snapshot.
 - Pass `services` to target part of a project; each name must exist in the rendered
