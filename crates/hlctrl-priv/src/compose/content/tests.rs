@@ -920,7 +920,7 @@ version: 1
 peer_uid: 991
 roots:
   docker:
-    path: /fast/docker
+    path: /pool1/docker
     projects: true
 compose:
   grants:

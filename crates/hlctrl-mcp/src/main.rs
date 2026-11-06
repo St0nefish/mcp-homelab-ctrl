@@ -17526,14 +17526,14 @@ nodes:
             });
             server.self_identity = Some(SelfIdentity {
                 project: "authelia".into(),
-                node: "alpha".into(),
+                node: "box1".into(),
             });
             let write = || {
                 Parameters(FileWriteParams {
                     changelog: true,
                     service: None,
                     root: Some("apps".into()),
-                    node: Some("alpha".into()),
+                    node: Some("box1".into()),
                     path: "authelia/.env".into(),
                     kind: EntryKind::File,
                     content: Some("X=1\n".into()),
@@ -17562,7 +17562,7 @@ nodes:
             read.service = None;
             read.root = Some("apps".into());
             read.path = Some("authelia/compose.yaml".into());
-            read.node = Some("alpha".into());
+            read.node = Some("box1".into());
             let Json(out) = server.homelab_file_read(Parameters(read)).await;
             assert!(out.0.get("error").is_none(), "{}", out.0);
 
@@ -17612,14 +17612,14 @@ nodes:
             };
             server.self_identity = Some(SelfIdentity {
                 project: "authelia".into(),
-                node: "alpha".into(),
+                node: "box1".into(),
             });
             let write = || {
                 Parameters(FileWriteParams {
                     changelog: true,
                     service: None,
                     root: Some("apps".into()),
-                    node: Some("alpha".into()),
+                    node: Some("box1".into()),
                     path: "authelia/.env".into(),
                     kind: EntryKind::File,
                     content: Some("X=1\n".into()),
