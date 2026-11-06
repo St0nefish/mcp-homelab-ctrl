@@ -280,7 +280,7 @@ RUN rm -f /var/run && mkdir -p /var/run && chmod 755 /var/run
 #   1password-cli   — resolves op:// references for homelab_secret_set and the *_OP_REF
 #                     secrets fetched at startup, authenticated by
 #                     HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN. It runs with a cleared
-#                     environment (PATH, HOME, the token); see
+#                     environment (PATH, HOME, the token, proxy / CA settings); see
 #                     docs/decisions/service-account-secrets-and-client-approval.md §2.
 #                     It arrives from 1Password's own Alpine repository, which is
 #                     x86_64-only — this image cannot be built for arm64 as written.

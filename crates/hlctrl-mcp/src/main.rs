@@ -6820,8 +6820,8 @@ async fn main() -> anyhow::Result<()> {
             None => warn!(
                 repo = kind.as_str(),
                 "HL_{}_WEBHOOK_SECRET is not set — /webhook/gitea refuses this repository's \
-                 pushes; set it (or HL_{}_WEBHOOK_SECRET_FILE) to act on them",
-                kind.as_str().to_ascii_uppercase(),
+                 pushes; set it (or HL_{0}_WEBHOOK_SECRET_FILE, or \
+                 HL_{0}_WEBHOOK_SECRET_OP_REF) to act on them",
                 kind.as_str().to_ascii_uppercase(),
             ),
         }

@@ -4660,7 +4660,10 @@ Environment variables read once at startup
   ignored and the default applies; it does not stop startup.
 
 The `op` subprocess runs with a cleared environment: `PATH`, `HOME` (writable;
-`op` creates `$HOME/.config/op`) and the token, nothing else.
+`op` creates `$HOME/.config/op`), the token, and — when the server has them —
+the network settings `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY` (each also in
+lower case), `SSL_CERT_FILE` and `SSL_CERT_DIR`. Nothing else the server holds
+reaches it.
 
 ### Startup secrets from 1Password
 

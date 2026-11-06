@@ -230,7 +230,11 @@ async fn fetch_one(
                 tokio::time::sleep(wait).await;
                 wait = wait.saturating_mul(2);
             }
-            Err(e) => bail!("{name}: fetching from 1Password failed: {e}"),
+            // The typed error stays the source; only the variable is added.
+            Err(e) => {
+                return Err(anyhow::Error::new(e)
+                    .context(format!("{name}: fetching from 1Password failed")));
+            }
         }
     }
     unreachable!("the last attempt returns or bails")
@@ -566,6 +570,14 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("HL_STATE_TOKEN_OP_REF"), "{err}");
+        // The typed error is still there for a caller that wants it.
+        assert!(
+            matches!(
+                err.downcast_ref::<HlError>(),
+                Some(HlError::SecretBackendUnavailable { .. })
+            ),
+            "{err:?}"
+        );
         assert_eq!(std::fs::read_to_string(&count).unwrap().lines().count(), 1);
     }
 

@@ -6,8 +6,8 @@
 //! resolves references without a workstation in the loop. See
 //! `docs/decisions/service-account-secrets-and-client-approval.md` §2.
 //!
-//! The `op` child runs with a cleared environment: `PATH`, `HOME` and the
-//! token, nothing else. Three further properties are load-bearing and each has
+//! The `op` child runs with a cleared environment: `PATH`, `HOME`, the token
+//! and the proxy / CA variables in `NETWORK_ENV`, nothing else. Three further properties are load-bearing and each has
 //! a test below:
 //!
 //! 1. **argv, never a shell string.** [`tokio::process::Command`] execs
@@ -70,6 +70,28 @@ impl std::fmt::Debug for OpResolver {
             .field("home", &self.home)
             .finish()
     }
+}
+
+/// Variables that say how to reach the network, not what to authenticate
+/// with. `op` is a Go binary that honours them, so a deployment behind a proxy
+/// or with a private CA needs them to reach 1Password at all.
+const NETWORK_ENV: [&str; 8] = [
+    "HTTPS_PROXY",
+    "https_proxy",
+    "HTTP_PROXY",
+    "http_proxy",
+    "NO_PROXY",
+    "no_proxy",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+];
+
+/// The [`NETWORK_ENV`] variables the server itself has, to pass on.
+fn forwarded_network_env() -> Vec<(&'static str, OsString)> {
+    NETWORK_ENV
+        .into_iter()
+        .filter_map(|name| std::env::var_os(name).map(|v| (name, v)))
+        .collect()
 }
 
 /// `PATH` for the child: the server's own, else the usual system directories.
@@ -142,7 +164,8 @@ impl OpResolver {
 
     /// Run the child with this `HOME` instead of the server's own. It must be
     /// writable: `op` creates `$HOME/.config/op` and fails without it.
-    pub fn with_home(mut self, home: impl Into<OsString>) -> Self {
+    #[cfg(test)]
+    fn with_home(mut self, home: impl Into<OsString>) -> Self {
         self.home = Some(home.into());
         self
     }
@@ -191,6 +214,7 @@ impl OpResolver {
             // CLI prefer a Connect server over the service-account token, can
             // never be inherited.
             .env_clear()
+            .envs(forwarded_network_env())
             .env("PATH", child_path())
             .env("HOME", self.child_home())
             .env("OP_SERVICE_ACCOUNT_TOKEN", self.token.as_str())
@@ -446,12 +470,19 @@ mod tests {
         // `env` is found through the PATH the child was given.
         let stub_path = script_stub(dir.path(), "env");
         // A server secret in *this* process; the child must not inherit it.
-        unsafe { std::env::set_var("HL_TEST_OP_CLI_PLANTED", "leak-me") };
+        unsafe {
+            std::env::set_var("HL_TEST_OP_CLI_PLANTED", "leak-me");
+            // A network setting, not a secret: forwarded.
+            std::env::set_var("SSL_CERT_DIR", "/etc/test-ca");
+        }
         let r = OpResolver::new("tok123".to_string())
             .with_program(&stub_path)
             .with_home("/the/child/home");
         let value = r.fetch(&op_ref("op://v/i/f")).await.expect("stub succeeds");
-        unsafe { std::env::remove_var("HL_TEST_OP_CLI_PLANTED") };
+        unsafe {
+            std::env::remove_var("HL_TEST_OP_CLI_PLANTED");
+            std::env::remove_var("SSL_CERT_DIR");
+        }
 
         let names: Vec<&str> = value
             .expose()
@@ -466,6 +497,10 @@ mod tests {
             assert!(names.contains(&expected), "{expected} missing: {names:?}");
         }
         assert!(value.expose().contains("HOME=/the/child/home\n"));
+        assert!(
+            value.expose().contains("SSL_CERT_DIR=/etc/test-ca\n"),
+            "a network setting was not forwarded: {names:?}"
+        );
     }
 
     #[test]
