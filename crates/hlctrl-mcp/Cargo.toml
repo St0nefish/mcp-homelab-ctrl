@@ -43,6 +43,9 @@ reqwest      = { workspace = true }
 # Grant tokens and ids.
 getrandom    = { workspace = true, features = ["std"] }
 thiserror    = { workspace = true }
+# `LengthLimitError`: tells an over-long MCP request body (413) from a body
+# that failed to arrive (`limit_body`). Already in the tree through axum.
+http-body-util = "0.1"
 
 [[test]]
 name = "integration"

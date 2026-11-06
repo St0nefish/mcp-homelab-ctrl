@@ -359,6 +359,8 @@ Notes:
   (the credential is the gate); unset without auth, only loopback names are, and a browser
   `Origin` must be loopback in that mode either way. Set it to the name the proxy forwards
   (the proxy must pass the client's `Host` through, or set it to that name).
+- An MCP request body is limited to 16 MiB (413 beyond it); a proxy in front may set its own
+  limit, which must not be lower.
 - `HOMELAB_MCP_STATE_DIR` enables grants, the audit log and the `/mcp/grant` route; leave it
   unset if you do not need them.
 - Set `HLCTRL_MCP_SELF_PROJECT` and `HLCTRL_MCP_SELF_NODE` together (or neither) to protect the

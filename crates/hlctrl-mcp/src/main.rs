@@ -5577,6 +5577,78 @@ fn http_config(hosts: &HostPolicy) -> StreamableHttpServerConfig {
     }
 }
 
+/// The largest request body an MCP route reads: 16 MiB. A tool call's
+/// arguments are JSON, and the largest legitimate one is a file write or
+/// edit carrying up to [`hlctrl_core::files::model::MAX_FILE_BYTES`] (1 MiB)
+/// of content, which JSON escaping can grow up to six-fold; the limit leaves
+/// room for that. rmcp reads a POST body whole, so without this bound one
+/// request could make the server buffer any amount.
+const MCP_MAX_BODY: usize = 16 * 1024 * 1024;
+const _: () = assert!(MCP_MAX_BODY as u64 >= 8 * hlctrl_core::files::model::MAX_FILE_BYTES);
+
+/// Read a request's body, at most `max` bytes, before the MCP service sees
+/// it: a larger body (declared by `Content-Length` or streamed) is answered
+/// 413 without being read further. Runs behind the auth layers, so only an
+/// admitted caller's body is read.
+async fn limit_body(
+    axum::extract::State(max): axum::extract::State<usize>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let too_large = || {
+        (
+            axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+            format!("request body is larger than {max} bytes"),
+        )
+            .into_response()
+    };
+    let declared = req
+        .headers()
+        .get(axum::http::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok());
+    if declared.is_some_and(|n| n > max as u64) {
+        return too_large();
+    }
+    let (parts, body) = req.into_parts();
+    match axum::body::to_bytes(body, max).await {
+        Ok(bytes) => {
+            next.run(axum::extract::Request::from_parts(
+                parts,
+                axum::body::Body::from(bytes),
+            ))
+            .await
+        }
+        Err(e) => {
+            let limit = std::error::Error::source(&e)
+                .is_some_and(|s| s.is::<http_body_util::LengthLimitError>());
+            if limit {
+                too_large()
+            } else {
+                (
+                    axum::http::StatusCode::BAD_REQUEST,
+                    format!("cannot read the request body: {e}"),
+                )
+                    .into_response()
+            }
+        }
+    }
+}
+
+/// `route` (an MCP route) with its request body bounded at `max`
+/// ([`limit_body`]; [`MCP_MAX_BODY`] in service).
+fn limit_mcp_route(route: axum::routing::MethodRouter, max: usize) -> axum::routing::MethodRouter {
+    route.layer(axum::middleware::from_fn_with_state(max, limit_body))
+}
+
+/// `router` (the operator's MCP service as its fallback) with every request
+/// body bounded at `max` ([`limit_body`]; [`MCP_MAX_BODY`] in service).
+/// Added before the auth layers, so it runs after them.
+fn limit_mcp_router(router: Router, max: usize) -> Router {
+    router.layer(axum::middleware::from_fn_with_state(max, limit_body))
+}
+
 /// How often an idle SSE response stream gets a keepalive comment.
 const SSE_KEEP_ALIVE: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -6037,7 +6109,8 @@ fn apply_auth_layer(inner: Router, auth: AuthLayer) -> Router {
         .layer(axum::middleware::from_fn(principal::reject_grant_tokens))
 }
 
-/// Mount `service` (every method) at [`principal::GRANT_PATH`], and the
+/// Mount `service` (every method, its body bounded at [`MCP_MAX_BODY`]) at
+/// [`principal::GRANT_PATH`], and the
 /// sidecar's forge-request log at [`audit::FORGE_LOG_PATH`] (POST, body at
 /// most [`audit::FORGE_LOG_MAX_BODY`]), both admitting only active grant
 /// tokens ([`principal::grant_principal`]); and the sidecar's liveness poll
@@ -6058,7 +6131,10 @@ fn grant_router(
         )
         .with_state(grants.clone());
     Router::new()
-        .route(principal::GRANT_PATH, service)
+        .route(
+            principal::GRANT_PATH,
+            limit_mcp_route(service, MCP_MAX_BODY),
+        )
         .route(
             audit::FORGE_LOG_PATH,
             axum::routing::post(audit::ingest_forge_log)
@@ -6074,7 +6150,8 @@ fn grant_router(
         .merge(liveness)
 }
 
-/// Assemble the served app: `protected` behind `auth`, and `unauthenticated`
+/// Assemble the served app: `protected` (its bodies bounded at
+/// [`MCP_MAX_BODY`]) behind `auth`, and `unauthenticated`
 /// (the `/healthz` probe, the HMAC-authenticated `/webhook/gitea`, the
 /// grant-token `/mcp/grant`, each authenticating itself or nothing) plus the
 /// RFC 9728 protected-resource metadata merged OUTSIDE it — a client
@@ -6084,7 +6161,10 @@ fn assemble_router(protected: Router, unauthenticated: Router, auth: AuthLayer) 
     let oauth = auth.oauth().cloned();
     metadata_router(oauth)
         .merge(unauthenticated)
-        .merge(apply_auth_layer(protected, auth))
+        .merge(apply_auth_layer(
+            limit_mcp_router(protected, MCP_MAX_BODY),
+            auth,
+        ))
 }
 
 /// The `/webhook/gitea` route, authenticated by its own HMAC-SHA256 signature
@@ -8642,6 +8722,91 @@ mod tests {
         assert_eq!(raw_status(&listed.base, &req).await, 200);
         let req = tools_list_request("/mcp", "evil.example", None, Some(TOKEN));
         assert_eq!(raw_status(&listed.base, &req).await, 403);
+    }
+
+    /// Both MCP routes refuse a body declared larger than [`MCP_MAX_BODY`]
+    /// with 413 before reading it, and only after authentication: a caller
+    /// without a credential is answered 401 first.
+    #[tokio::test]
+    async fn an_oversize_mcp_body_is_refused_on_both_routes() {
+        let f = GrantFixture::new().await;
+        let minted = f.mint("body", chrono::Duration::hours(1)).await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(dir.path().join(".git")).expect("mkdir .git");
+        let mcp = || {
+            StreamableHttpService::new(
+                || Ok(WhoAmI),
+                Arc::new(LocalSessionManager::default()),
+                http_config(&HostPolicy::Any)
+                    .with_stateful_mode(false)
+                    .with_json_response(true),
+            )
+        };
+        let app = assemble_router(
+            Router::new().fallback_service(mcp()),
+            unauthenticated_routes(dir.path())
+                .merge(f.grant_router(axum::routing::any_service(mcp()))),
+            test_auth(Some(TOKEN), None),
+        );
+        let server = serve(app).await;
+        let oversize = |path: &str, token: Option<&str>| {
+            let mut req = format!(
+                "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
+                 Accept: application/json, text/event-stream\r\nConnection: close\r\n\
+                 Content-Length: {}\r\n",
+                MCP_MAX_BODY + 1
+            );
+            if let Some(t) = token {
+                req.push_str(&format!("Authorization: Bearer {t}\r\n"));
+            }
+            req.push_str("\r\n{");
+            req.into_bytes()
+        };
+        let grant = minted.token.expose().to_string();
+        for (path, token) in [("/mcp", TOKEN), (principal::GRANT_PATH, grant.as_str())] {
+            assert_eq!(
+                raw_status(&server.base, &oversize(path, Some(token))).await,
+                413,
+                "{path}"
+            );
+            assert_eq!(
+                raw_status(&server.base, &oversize(path, None)).await,
+                401,
+                "{path} unauthenticated"
+            );
+            let ok = tools_list_request(path, "localhost", None, Some(token));
+            assert_eq!(raw_status(&server.base, &ok).await, 200, "{path}");
+        }
+    }
+
+    /// A chunked body (no `Content-Length`) that grows past the limit is
+    /// refused with 413 too, and one within it reaches the service.
+    #[tokio::test]
+    async fn a_streamed_mcp_body_past_the_limit_is_refused() {
+        let mcp = StreamableHttpService::new(
+            || Ok(WhoAmI),
+            Arc::new(LocalSessionManager::default()),
+            http_config(&HostPolicy::Any)
+                .with_stateful_mode(false)
+                .with_json_response(true),
+        );
+        let server = serve(limit_mcp_router(Router::new().fallback_service(mcp), 64)).await;
+        let chunked = |body: &str| {
+            format!(
+                "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
+                 Accept: application/json, text/event-stream\r\nConnection: close\r\n\
+                 Transfer-Encoding: chunked\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n",
+                body.len()
+            )
+            .into_bytes()
+        };
+        let small = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+        assert_eq!(raw_status(&server.base, &chunked(small)).await, 200);
+        let big = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/list","x":"{}"}}"#,
+            "a".repeat(100)
+        );
+        assert_eq!(raw_status(&server.base, &chunked(&big)).await, 413);
     }
 
     // -----------------------------------------------------------------------

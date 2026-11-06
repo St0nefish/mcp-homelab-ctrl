@@ -4894,8 +4894,8 @@ a session opened on one cannot be continued on the other
   `WWW-Authenticate: Bearer error="invalid_token"`, and the reason is logged,
   never returned. A state-database failure during the lookup is 500.
 
-Both MCP endpoints share one transport bound (`http_config` in
-`crates/hlctrl-mcp/src/main.rs`):
+Both MCP endpoints share two transport bounds (`http_config` and
+`limit_body` in `crates/hlctrl-mcp/src/main.rs`):
 
 - **`Host` and `Origin`.** With no auth configured, an MCP request's `Host`
   must be a loopback name (`localhost`, `127.0.0.1`, `::1`, any port), or one
@@ -4904,6 +4904,10 @@ Both MCP endpoints share one transport bound (`http_config` in
   `[::1]` on any port; anything else is 403 before the MCP service runs. With
   auth configured any `Host` is accepted unless `HOMELAB_MCP_ALLOWED_HOSTS`
   lists hosts, and then only those (403 otherwise); `Origin` is not checked.
+- **Request body.** A body larger than 16 MiB (`MCP_MAX_BODY`: room for a
+  1 MiB file write after JSON escaping) is answered 413, whether
+  `Content-Length` declares it or it is streamed; the bound applies after
+  authentication, so a request without a credential is answered 401 first.
 
 The two sidecar endpoints are where an agent-sandbox sidecar looks for them:
 `sandbox-agent/liveness` and `sandbox-agent/log` joined onto its controller
