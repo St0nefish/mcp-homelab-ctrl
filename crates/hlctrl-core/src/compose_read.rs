@@ -267,7 +267,7 @@ pub async fn service_graph_matched(
     if resolved.compose_files.len() != 1 {
         return Err(HlError::Compose(format!(
             "project {} has {} compose files; its services' dependencies are not read",
-            resolved.project,
+            resolved.project()?,
             resolved.compose_files.len()
         )));
     }

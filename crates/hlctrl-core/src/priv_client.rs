@@ -1430,6 +1430,97 @@ impl PrivSession {
     }
 }
 
+/// Something a sequence of helper calls can be sent through: a
+/// [`PrivSession`] (every call on its one connection, under its locks) or a
+/// [`WriteConn`].
+pub trait HelperCall: Send {
+    /// One call; as [`PrivClient::call`].
+    fn call<O: Op>(
+        &mut self,
+        params: &O::Params,
+    ) -> impl std::future::Future<Output = Result<O::Result, HlError>> + Send;
+
+    /// One streaming call; as [`PrivClient::call_streaming`].
+    fn call_streaming<O: Op>(
+        &mut self,
+        params: &O::Params,
+        input: Option<StreamInput<'_>>,
+        sink: &mut dyn StreamSink,
+    ) -> impl std::future::Future<Output = Result<O::Result, HlError>> + Send;
+}
+
+impl HelperCall for PrivSession {
+    fn call<O: Op>(
+        &mut self,
+        params: &O::Params,
+    ) -> impl std::future::Future<Output = Result<O::Result, HlError>> + Send {
+        PrivSession::call::<O>(self, params)
+    }
+
+    fn call_streaming<O: Op>(
+        &mut self,
+        params: &O::Params,
+        input: Option<StreamInput<'_>>,
+        sink: &mut dyn StreamSink,
+    ) -> impl std::future::Future<Output = Result<O::Result, HlError>> + Send {
+        PrivSession::call_streaming::<O>(self, params, input, sink)
+    }
+}
+
+/// Where a file mutation's calls go. A path the helper locks (one under a
+/// projects root's project directory, §9.3) is changed inside a
+/// [`PrivSession`] holding that lock; a path no lock covers (anywhere in a
+/// root that holds no projects) has no key a session could hold, so each
+/// call is its own connection, as the helper serves a call outside a
+/// session.
+pub enum WriteConn {
+    Session(Box<PrivSession>),
+    Calls(PrivClient),
+}
+
+impl WriteConn {
+    /// A session holding `keys`, or per-call connections when there are
+    /// none.
+    ///
+    /// # Errors
+    ///
+    /// As [`PrivClient::session`].
+    pub async fn open(
+        client: PrivClient,
+        keys: Vec<LockKey>,
+        wait_ms: u32,
+        holder: Holder,
+    ) -> Result<Self, HlError> {
+        if keys.is_empty() {
+            return Ok(Self::Calls(client));
+        }
+        Ok(Self::Session(Box::new(
+            client.session(keys, wait_ms, holder).await?,
+        )))
+    }
+}
+
+impl HelperCall for WriteConn {
+    async fn call<O: Op>(&mut self, params: &O::Params) -> Result<O::Result, HlError> {
+        match self {
+            Self::Session(s) => s.call::<O>(params).await,
+            Self::Calls(c) => c.call::<O>(params).await,
+        }
+    }
+
+    async fn call_streaming<O: Op>(
+        &mut self,
+        params: &O::Params,
+        input: Option<StreamInput<'_>>,
+        sink: &mut dyn StreamSink,
+    ) -> Result<O::Result, HlError> {
+        match self {
+            Self::Session(s) => s.call_streaming::<O>(params, input, sink).await,
+            Self::Calls(c) => c.call_streaming::<O>(params, input, sink).await,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

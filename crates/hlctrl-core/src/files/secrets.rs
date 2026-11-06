@@ -445,7 +445,7 @@ pub async fn list_secrets(
     // Each env file costs a round trip; they are independent, so they run
     // together rather than one after another.
     let client = &client;
-    let project = &resolved.project;
+    let project = resolved.project()?;
     let key_lists = join_all(listed.iter().map(|e| async move {
         if !is_env_secret_name(&e.rel) {
             return (None, None);
@@ -706,7 +706,7 @@ pub async fn secret_set_matched(
         None => {
             set_whole(
                 &mut session,
-                &resolved.project,
+                resolved.project()?,
                 &name_wire,
                 exists,
                 &create,
@@ -719,7 +719,7 @@ pub async fn secret_set_matched(
             session
                 .call_streaming::<SecretEnvSet>(
                     &SecretEnvSetParams {
-                        project: resolved.project.clone(),
+                        project: resolved.project()?.clone(),
                         name: name_wire.clone(),
                         key: key.clone(),
                         value: StreamIn::for_bytes(value.expose().as_bytes()),
@@ -840,7 +840,7 @@ async fn refuse_repeated_keys(
 ) -> Result<()> {
     let keys = client
         .call::<SecretEnvKeys>(&SecretEnvKeysParams {
-            project: resolved.project.clone(),
+            project: resolved.project()?.clone(),
             name: name.clone(),
         })
         .await?
@@ -1046,7 +1046,7 @@ pub async fn secret_generate_matched(
         .session(vec![resolved.project_lock()?], WRITE_LOCK_WAIT_MS, holder)
         .await?;
     let snapshot = pre_write_snapshot(&mut session, &entry, &resolved, &path_ref, exists).await?;
-    let SecretSlot { project, name, key } = target.slot(&resolved.project, name_wire);
+    let SecretSlot { project, name, key } = target.slot(resolved.project()?, name_wire);
     let put = session
         .call::<SecretGenerate>(&SecretGenerateParams {
             project,
@@ -1128,8 +1128,8 @@ pub async fn secret_copy_matched(
     let snapshot = pre_write_snapshot(&mut session, &entry, &dst, &path_ref, exists).await?;
     let put = session
         .call::<SecretCopy>(&SecretCopyParams {
-            from: from.slot(&src.project, from_wire),
-            to: to.slot(&dst.project, to_wire),
+            from: from.slot(src.project()?, from_wire),
+            to: to.slot(dst.project()?, to_wire),
             replace,
         })
         .await

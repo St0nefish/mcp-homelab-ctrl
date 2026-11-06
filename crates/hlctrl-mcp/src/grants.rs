@@ -708,9 +708,10 @@ pub enum Target {
         node: NodeName,
         project: ProjectName,
     },
-    /// Every compose project on a node whose policy root, as the node's
-    /// helper reports it, is `root`: projects created after the grant
-    /// included.
+    /// Everything in policy root `root` of a node, as the node's helper
+    /// reports roots: every compose project there (projects created after
+    /// the grant included), their containers, and every path there, inside
+    /// a project or not.
     Root { node: NodeName, root: GrantRoot },
     /// A container on a node.
     Container {
@@ -1152,6 +1153,24 @@ impl GrantSpec {
         })
     }
 
+    /// Whether some rule listing `op` could cover a path addressed through
+    /// policy root `root` of `node`: a node rule, a root rule for that root,
+    /// or a path rule on the node not tied to a project. A project rule (or
+    /// a project-tied path rule) does not admit the root form: its paths
+    /// are reached through its service.
+    pub fn may_reach_root_paths(&self, op: &str, node: &str, root: &str) -> bool {
+        self.rules_for(op).any(|r| match &r.target {
+            Target::Node { node: n } => n.as_str() == node,
+            Target::Root { node: n, root: r } => n.as_str() == node && r.as_str() == root,
+            Target::Path {
+                node: n,
+                project: None,
+                ..
+            } => n.as_str() == node,
+            _ => false,
+        })
+    }
+
     /// The nodes on which some rule listing `op` covers `dataset` by name:
     /// a node rule, or a dataset rule whose prefix covers it. Only `node`,
     /// when given.
@@ -1299,7 +1318,7 @@ impl Target {
                 }
                 | OpTarget::Path {
                     node: n,
-                    project: p,
+                    project: Some(p),
                     ..
                 },
             ) => node.as_str() == n && project.as_str() == p,
@@ -1343,7 +1362,9 @@ impl Target {
                 },
             ) => {
                 node.as_str() == n
-                    && project.as_ref().is_none_or(|want| want.as_str() == p)
+                    && project
+                        .as_ref()
+                        .is_none_or(|want| p.as_deref() == Some(want.as_str()))
                     && path.covers(resolved)
             }
             (
@@ -3217,7 +3238,7 @@ mod tests {
     fn path(node: &str, project: &str, p: &str) -> OpTarget {
         OpTarget::Path {
             node: node.into(),
-            project: project.into(),
+            project: Some(project.into()),
             path: p.into(),
             root: None,
         }
@@ -3956,7 +3977,7 @@ mod root_tests {
     fn path(node: &str, root: Option<&str>) -> OpTarget {
         OpTarget::Path {
             node: node.into(),
-            project: "web".into(),
+            project: Some("web".into()),
             path: "/srv/docker/web/compose.yaml".into(),
             root: root.map(str::to_string),
         }
@@ -4005,6 +4026,71 @@ mod root_tests {
             assert!(!spec.rules()[0].target.covers(t), "{t}");
         }
         assert_eq!(spec.rules()[0].target.node(), Some("charlie"));
+    }
+
+    /// A path in no project (reached through a policy root): a root rule
+    /// for its root and a path rule not tied to a project cover it; a
+    /// project rule, a project-tied path rule and another root's rule do
+    /// not.
+    #[test]
+    fn a_path_in_no_project_is_covered_by_root_and_unscoped_path_rules_only() {
+        let target = OpTarget::Path {
+            node: "charlie".into(),
+            project: None,
+            path: "/srv/work/runs/out.txt".into(),
+            root: Some("work".into()),
+        };
+        let spec = |t: serde_json::Value| -> GrantSpec {
+            serde_json::from_value(json!({"allow": [{"ops": ["file.write"], "target": t}]}))
+                .unwrap()
+        };
+        let covering = [
+            json!({"type": "root", "node": "charlie", "root": "work"}),
+            json!({"type": "path", "node": "charlie", "path": "/srv/work"}),
+            json!({"type": "node", "node": "charlie"}),
+        ];
+        for t in covering {
+            assert!(spec(t.clone()).allows("file.write", &target), "{t}");
+        }
+        let not_covering = [
+            json!({"type": "root", "node": "charlie", "root": "docker"}),
+            json!({"type": "root", "node": "alpha", "root": "work"}),
+            json!({"type": "project", "node": "charlie", "project": "work"}),
+            json!({"type": "path", "node": "charlie", "project": "web", "path": "/srv/work"}),
+            json!({"type": "path", "node": "charlie", "path": "/srv/work-old"}),
+        ];
+        for t in not_covering {
+            assert!(!spec(t.clone()).allows("file.write", &target), "{t}");
+        }
+    }
+
+    /// The root-form pre-check: a node rule, that root's rule or an
+    /// unscoped path rule on the node may reach paths in the root; a rule
+    /// for another root, node or op, a project rule or a project-tied path
+    /// rule may not.
+    #[test]
+    fn may_reach_root_paths_admits_only_rules_that_could_cover_the_root() {
+        let spec = |t: serde_json::Value| -> GrantSpec {
+            serde_json::from_value(json!({"allow": [{"ops": ["file.read"], "target": t}]})).unwrap()
+        };
+        let root = spec(json!({"type": "root", "node": "charlie", "root": "work"}));
+        assert!(root.may_reach_root_paths("file.read", "charlie", "work"));
+        assert!(!root.may_reach_root_paths("file.read", "charlie", "docker"));
+        assert!(!root.may_reach_root_paths("file.read", "alpha", "work"));
+        assert!(!root.may_reach_root_paths("file.edit", "charlie", "work"));
+        let path = spec(json!({"type": "path", "node": "charlie", "path": "/srv/work"}));
+        assert!(path.may_reach_root_paths("file.read", "charlie", "work"));
+        let node = spec(json!({"type": "node", "node": "charlie"}));
+        assert!(node.may_reach_root_paths("file.read", "charlie", "anything"));
+        for t in [
+            json!({"type": "project", "node": "charlie", "project": "web"}),
+            json!({"type": "path", "node": "charlie", "project": "web", "path": "/srv/work"}),
+        ] {
+            assert!(
+                !spec(t.clone()).may_reach_root_paths("file.read", "charlie", "work"),
+                "{t}"
+            );
+        }
     }
 
     /// The name-level queries: a root rule names its node, may reach any

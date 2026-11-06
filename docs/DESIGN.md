@@ -593,8 +593,9 @@ Gated only by base server auth (§6.1). No approval prompt.
   needs `sanoid.config` in the node policy).
 - `homelab_dataset_diff` — what changed in a dataset between two of its
   snapshots (`zfs diff`); never against the live filesystem.
-- `homelab_file_read` — read one file under a service's directory, or list a
-  directory; content is masked by the node's redaction rules.
+- `homelab_file_read` — read one file under a service's directory or (by
+  `root` + `node`) anywhere in a policy root, or list a directory; content is
+  masked by the node's redaction rules.
 - `homelab_secret_list` — names, sizes and timestamps of a service's docker
   secrets; never content. For an env file it also lists the key names, never
   values.
@@ -936,7 +937,10 @@ server's hand-written `tools/list` and `tools/call` (`ServerHandler` for
   rule covers the same for every project whose policy root, as the node's
   helper reports it (`compose.discover`, `compose.locate`, or the root a
   path resolved in), is the named one, projects created after the grant
-  included, and no dataset; a
+  included, every path resolved in that root whether or not a project holds
+  it, and no dataset; a path in no project (a file tool addressed by `root`
+  - `node`) is covered by a `root`, `path` (without `project`) or `node` rule
+  only, never a `project` rule; a
   `container` rule covers that container only. `homelab_compose`'s
   lifecycle ops may be granted on either: a `project` rule allows the whole
   project, `container` rules only a call naming `services` whose containers

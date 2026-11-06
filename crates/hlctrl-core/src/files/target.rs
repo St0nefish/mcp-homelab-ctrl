@@ -26,19 +26,24 @@
 
 use std::sync::Arc;
 
-use hlctrl_priv::proto::docker_ops::{ComposeLocate, ProjectParams};
+use hlctrl_priv::proto::ErrorKind;
+use hlctrl_priv::proto::docker_ops::{
+    ComposeDiscover, ComposeLocate, DiscoverParams, DiscoveredProject, ProjectParams,
+};
 use hlctrl_priv::proto::fs_ops::{PathResolve, PathResolveParams};
-use hlctrl_priv::proto::ops::{LockKey, LockKind, LockMode};
-use hlctrl_priv::proto::types::{Kind, LockName, PathRef, ProjectName, RelPath};
+use hlctrl_priv::proto::ops::{Holder, LockKey, LockKind, LockMode};
+use hlctrl_priv::proto::types::{Kind, LockName, PathRef, ProjectName, RelPath, RootName};
 
 use crate::config::Config;
 use crate::discovery::{resolve_target, which};
 use crate::error::{HlError, Result};
 use crate::files::redact::RedactSpec;
+use crate::files::validate::{ContentKind, kind_for};
 use crate::fs::guard::{Decision, Operation, PathGuard, Target};
 use crate::fs::path::NormPath;
 use crate::inventory::Inventory;
 use crate::node_policy::NodePolicy;
+use crate::priv_client::WriteConn;
 use crate::ssh::SshRunner;
 use crate::types::ServiceMatch;
 
@@ -53,21 +58,92 @@ pub enum FileSelector {
     Env,
 }
 
+/// How a file request names where its path is relative to: a service
+/// (found by discovery; its compose project's directory), or a policy root
+/// of one named node. A path is relative either way; an absolute path is
+/// never accepted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileAddress {
+    /// A path relative to the service's project directory.
+    Service {
+        service: String,
+        node: Option<String>,
+    },
+    /// A path relative to policy root `root` of node `node`. The root name
+    /// is a lookup key into the node's policy, never trusted beyond that.
+    Root { node: String, root: String },
+}
+
+impl FileAddress {
+    /// The address a request's `service`, `root` and `node` name: exactly
+    /// one of `service` and `root`, and `root` only with `node`.
+    ///
+    /// # Errors
+    ///
+    /// [`HlError::InvalidInput`] for both, neither, or `root` without
+    /// `node`.
+    pub fn parse(service: Option<&str>, root: Option<&str>, node: Option<&str>) -> Result<Self> {
+        match (service, root) {
+            (Some(service), None) => Ok(Self::Service {
+                service: service.to_string(),
+                node: node.map(str::to_string),
+            }),
+            (None, Some(root)) => match node {
+                Some(node) => Ok(Self::Root {
+                    node: node.to_string(),
+                    root: root.to_string(),
+                }),
+                None => Err(HlError::InvalidInput {
+                    message: format!("`root` {root} needs `node`: a root name is per node"),
+                }),
+            },
+            (Some(_), Some(_)) => Err(HlError::InvalidInput {
+                message: "give either `service` or `root`, not both".to_string(),
+            }),
+            (None, None) => Err(HlError::InvalidInput {
+                message: "give `service` (a path relative to its directory) or `root` and `node` \
+                          (a path relative to that policy root)"
+                    .to_string(),
+            }),
+        }
+    }
+
+    /// The node the address names, when it names one.
+    pub fn node(&self) -> Option<&str> {
+        match self {
+            Self::Service { node, .. } => node.as_deref(),
+            Self::Root { node, .. } => Some(node),
+        }
+    }
+}
+
 /// A request resolved to one file on one node, cleared by the guard.
 #[derive(Debug, Clone)]
 pub struct ResolvedFile {
+    /// The service the caller named; for a root-addressed path, the
+    /// enclosing project's name or, outside any project, the root's name.
+    /// The pre-write snapshot's slug.
     pub service: String,
-    /// The compose project the service belongs to, as the helper resolves it.
-    pub project: ProjectName,
+    /// The compose project the path lies in, as the helper resolves it:
+    /// the service's, or for a root-addressed path the project
+    /// `compose.discover` reports enclosing it. `None` when the path lies in
+    /// no project.
+    pub project: Option<ProjectName>,
     pub node: String,
     /// SSH host for `node`, from inventory.
     pub host: String,
     /// SSH login, from config (`deploy_user`).
     pub user: String,
-    /// The project's directory on the node.
+    /// The project's directory on the node. Outside any project: the
+    /// top-level directory under a projects root the path lies in, or the
+    /// root itself.
     pub service_dir: String,
     /// [`service_dir`](Self::service_dir) as the helper names it.
     pub dir_ref: PathRef,
+    /// Whether [`dir_ref`](Self::dir_ref)'s root is a `projects` root: the
+    /// helper locks a mutation's top-level directory there, and nowhere
+    /// else.
+    pub projects_root: bool,
     /// The project's compose files, relative to its directory, in `-f` order.
     pub compose_files: Vec<RelPath>,
     /// The file itself. For a file that does not exist yet, its parent
@@ -106,6 +182,55 @@ impl ResolvedFile {
             name: name.as_str().to_ascii_lowercase(),
             mode: LockMode::Ex,
         })
+    }
+
+    /// The compose project the path lies in.
+    ///
+    /// # Errors
+    ///
+    /// [`HlError::InvalidInput`] for a path in no project.
+    pub fn project(&self) -> Result<&ProjectName> {
+        self.project.as_ref().ok_or_else(|| HlError::InvalidInput {
+            message: format!("{} lies in no compose project", self.path),
+        })
+    }
+
+    /// The locks a mutation of this path holds: the project lock in a
+    /// project, as the helper takes it under a projects root; the
+    /// top-level directory's under a projects root outside any project; none
+    /// in a root that holds no projects, where the helper takes none.
+    ///
+    /// # Errors
+    ///
+    /// As [`project_lock`](Self::project_lock).
+    pub fn write_locks(&self) -> Result<Vec<LockKey>> {
+        if self.project.is_some() || (self.projects_root && !self.dir_ref.rel.is_root()) {
+            return Ok(vec![self.project_lock()?]);
+        }
+        Ok(Vec::new())
+    }
+
+    /// The connection a mutation of this path runs on: a session holding
+    /// [`write_locks`](Self::write_locks), or one connection per call when
+    /// there are none.
+    ///
+    /// # Errors
+    ///
+    /// As [`WriteConn::open`]; [`HlError::Locked`] when a lock is not
+    /// acquired within `wait_ms`.
+    pub async fn write_conn(
+        &self,
+        runner: &dyn SshRunner,
+        wait_ms: u32,
+        holder: Holder,
+    ) -> Result<WriteConn> {
+        WriteConn::open(
+            runner.priv_client(&self.host, &self.user),
+            self.write_locks()?,
+            wait_ms,
+            holder,
+        )
+        .await
     }
 
     /// The file's path relative to the project directory, when it lies
@@ -245,10 +370,10 @@ pub(crate) async fn resolve_matched(
         })?;
     // Containment is the root the helper says the project lives in, not a node-wide
     // setting: a node has several projects roots and a project may be in any of them.
-    let project_root = policy
+    let (project_root, projects_root) = policy
         .policy()
         .root(&located.dir.root)
-        .map(|r| r.path.to_string())
+        .map(|r| (r.path.to_string(), r.projects))
         .ok_or_else(|| {
             HlError::Config(format!(
                 "node {} policy lost root {}",
@@ -303,12 +428,13 @@ pub(crate) async fn resolve_matched(
 
     Ok(ResolvedFile {
         service: matched.service,
-        project,
+        project: Some(project),
         node: matched.node,
         host,
         user,
         service_dir,
         dir_ref: located.dir,
+        projects_root,
         compose_files: located.files,
         path,
         path_ref,
@@ -331,6 +457,234 @@ fn check(
     } else {
         check_path(policy.guard(), root_path, path, op)
     }
+}
+
+/// Resolve `selector` at `address` and check it against `op`: a service's
+/// path through discovery ([`resolve_file`]), a root's through
+/// [`resolve_root_file`].
+pub async fn resolve_addressed(
+    runner: &dyn SshRunner,
+    inv: &Inventory,
+    cfg: &Config,
+    address: &FileAddress,
+    selector: &FileSelector,
+    op: Operation,
+) -> Result<ResolvedFile> {
+    match address {
+        FileAddress::Service { service, node } => {
+            resolve_file(runner, inv, cfg, service, node.as_deref(), selector, op).await
+        }
+        FileAddress::Root { node, root } => {
+            resolve_root_file(runner, inv, cfg, node, root, selector, op).await
+        }
+    }
+}
+
+/// The denial rule of a compose file written outside any compose project.
+pub const UNVALIDATED_COMPOSE_RULE: &str = "unvalidated_compose";
+
+/// Resolve `selector`, a path relative to policy root `root` of `node`, and
+/// check it against `op`: the same containment, guard, secret floor and
+/// symlink refusal as a service's path, with the root itself as the base.
+///
+/// `root` is a lookup key: it must name a root the node's helper reports in
+/// its policy, and the policy's own name and path are used from there on.
+/// Only a relative path is taken (`..` and an absolute path are refused);
+/// the `compose` and `env` keywords name a service's files and are refused.
+/// The root itself may be read or listed, never mutated (`root_itself`).
+///
+/// In a projects root the project enclosing the path, as `compose.discover`
+/// reports it, is the path's project: its lock, its compose files (so a
+/// write of one of them is validated as through its service) and its grant
+/// rules apply. Outside any project the path has none; the top-level
+/// directory under a projects root is still locked as the helper locks it,
+/// and a compose file is refused for a mutation
+/// ([`UNVALIDATED_COMPOSE_RULE`]): nothing could validate it.
+pub async fn resolve_root_file(
+    runner: &dyn SshRunner,
+    inv: &Inventory,
+    cfg: &Config,
+    node: &str,
+    root: &str,
+    selector: &FileSelector,
+    op: Operation,
+) -> Result<ResolvedFile> {
+    let rel = match selector {
+        FileSelector::Relative(rel) => rel,
+        FileSelector::Compose | FileSelector::Env => {
+            return Err(HlError::InvalidInput {
+                message: "the `compose` and `env` targets name a service's files; with `root`, \
+                          give a `path`"
+                    .to_string(),
+            });
+        }
+    };
+    let wanted = RootName::parse(root).map_err(invalid)?;
+    let entry = inv.get(node).ok_or_else(|| HlError::UnknownNode {
+        node: node.to_string(),
+    })?;
+    let host = entry.ssh_host.clone();
+    let user = cfg.deploy_user.clone();
+    let client = runner.priv_client(&host, &user);
+    let policy = client.policy().await?;
+
+    // The policy's own root, found by the caller's name.
+    let (root_name, root_path, projects_root) = policy
+        .roots()
+        .iter()
+        .find(|(name, _)| **name == wanted)
+        .map(|(name, r)| (name.clone(), r.path.to_string(), r.projects))
+        .ok_or_else(|| HlError::NotFound {
+            data: Default::default(),
+            message: format!("node {node}'s policy has no root {wanted}"),
+        })?;
+
+    let requested = join_relative(&root_path, rel)?;
+    let itself = requested == root_path;
+    if itself && op == Operation::Mutate {
+        return Err(HlError::denied_by(
+            "root_itself",
+            format!("{root_path} is policy root {root_name} itself, which is never changed"),
+        ));
+    }
+    check(&policy, &root_path, &requested, op, false)?;
+    let path_ref = if itself {
+        PathRef {
+            root: root_name.clone(),
+            rel: RelPath::root(),
+        }
+    } else {
+        policy.path_ref_str(&requested)?
+    };
+    if path_ref.root != root_name {
+        return Err(HlError::Denied {
+            data: Default::default(),
+            message: format!("{requested} is not in root {root_name}"),
+        });
+    }
+    let resolved = client
+        .call::<PathResolve>(&PathResolveParams {
+            path: path_ref.clone(),
+        })
+        .await?;
+    if resolved.kind == Some(Kind::Symlink) {
+        return Err(HlError::denied_by(
+            "symlink",
+            format!(
+                "{} is a symbolic link; file tools never follow one, so name its target",
+                resolved.abs_path
+            ),
+        ));
+    }
+    let path = resolved.abs_path;
+    check(&policy, &root_path, &path, op, false)?;
+
+    let enclosing = if projects_root && !path_ref.rel.is_root() {
+        enclosing_project(&client, &root_name, &path_ref.rel).await?
+    } else {
+        None
+    };
+    let (project, service, dir_ref, compose_files) = match enclosing {
+        Some(p) => (
+            Some(p.project.clone()),
+            p.project.to_string(),
+            p.dir,
+            p.files,
+        ),
+        None => {
+            let dir = if projects_root && !path_ref.rel.is_root() {
+                RelPath::parse(path_ref.rel.first()).map_err(invalid)?
+            } else {
+                RelPath::root()
+            };
+            let dir_ref = PathRef {
+                root: root_name.clone(),
+                rel: dir,
+            };
+            (None, root_name.to_string(), dir_ref, Vec::new())
+        }
+    };
+    if project.is_none() && op == Operation::Mutate && is_compose_name(&path_ref.rel) {
+        return Err(HlError::denied_by(
+            UNVALIDATED_COMPOSE_RULE,
+            format!(
+                "{path} is named as a compose file but lies in no compose project, so it \
+                 could not be validated; write a project's compose file through its service"
+            ),
+        ));
+    }
+    let service_dir = if dir_ref.rel.is_root() {
+        root_path.clone()
+    } else {
+        format!("{root_path}/{}", dir_ref.rel)
+    };
+    let redaction = NormPath::parse(&path)
+        .ok()
+        .and_then(|norm| policy.guard().redaction_for(&norm).cloned());
+
+    Ok(ResolvedFile {
+        service,
+        project,
+        node: node.to_string(),
+        host,
+        user,
+        service_dir,
+        dir_ref,
+        projects_root,
+        compose_files,
+        path,
+        path_ref,
+        exists: resolved.exists,
+        policy,
+        project_root: root_path,
+        redaction,
+    })
+}
+
+/// Whether `rel`'s last component is one of the names a compose project's
+/// file is recognised by.
+fn is_compose_name(rel: &RelPath) -> bool {
+    matches!(kind_for(rel.as_str()), ContentKind::Compose)
+}
+
+/// The compose project in root `root` whose directory holds `rel` (or is
+/// it), as `compose.discover` reports the root's projects: the deepest such
+/// directory. `None` when there is none, when two projects claim that one
+/// directory (which project it is is not known, so it is in none), or when
+/// the node has no docker to ask (`unavailable`).
+async fn enclosing_project(
+    client: &crate::priv_client::PrivClient,
+    root: &RootName,
+    rel: &RelPath,
+) -> Result<Option<DiscoveredProject>> {
+    let found = match client
+        .call::<ComposeDiscover>(&DiscoverParams {
+            root: Some(root.clone()),
+        })
+        .await
+    {
+        Ok(found) => found,
+        Err(HlError::Helper { error, .. }) if error.kind == ErrorKind::Unavailable => {
+            return Ok(None);
+        }
+        Err(e) => return Err(e),
+    };
+    let target: Vec<&str> = rel.components().collect();
+    let holds = |p: &DiscoveredProject| {
+        let dir: Vec<&str> = p.dir.rel.components().collect();
+        p.dir.root == *root && !p.dir.rel.is_root() && target.starts_with(&dir)
+    };
+    let depth = |p: &DiscoveredProject| p.dir.rel.components().count();
+    let Some(deepest) = found.projects.iter().filter(|p| holds(p)).map(depth).max() else {
+        return Ok(None);
+    };
+    let mut at: Vec<DiscoveredProject> = found
+        .projects
+        .into_iter()
+        .filter(|p| holds(p) && depth(p) == deepest)
+        .collect();
+    let one = at.iter().all(|p| p.project == at[0].project);
+    Ok(if one { at.pop() } else { None })
 }
 
 /// Resolve a directory for listing. `rel` is relative to the service
@@ -455,7 +809,7 @@ fn is_under(path: &NormPath, root: &NormPath) -> bool {
     p.len() >= r.len() && p[..r.len()] == *r
 }
 
-/// Join a caller-supplied relative path onto the service directory.
+/// Join a caller-supplied relative path onto the service directory or root.
 ///
 /// `..` is rejected rather than resolved — the same rule [`NormPath`] applies,
 /// enforced here so the error names the caller's own input rather than a
@@ -464,7 +818,10 @@ fn join_relative(dir: &str, rel: &str) -> Result<String> {
     let rel = rel.trim_start_matches("./");
     if rel.starts_with('/') {
         return Err(HlError::InvalidInput {
-            message: format!("path must be relative to the service directory: {rel}"),
+            message: format!(
+                "path must be relative (to the service directory, or to the root); \
+                 absolute paths are not accepted: {rel}"
+            ),
         });
     }
     if rel.split('/').any(|c| c == "..") {
@@ -481,8 +838,9 @@ fn join_relative(dir: &str, rel: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::files::testing::{self, APPS, fixture};
+    use crate::files::testing::{self, APPS, WORK, fixture};
     use crate::fs::guard::{Namespace, PathGuardBuilder};
+    use crate::priv_client::testing::FakeHelper;
     use hlctrl_priv::proto::Method;
 
     fn guard_allowing(path: &str) -> PathGuard {
@@ -507,7 +865,7 @@ mod tests {
         assert_eq!(r.service_dir, dir);
         assert_eq!(r.path, format!("{dir}/compose.yaml"));
         assert!(r.exists);
-        assert_eq!(r.project.as_str(), "myapp");
+        assert_eq!(r.project.as_ref().unwrap().as_str(), "myapp");
         assert_eq!(
             r.compose_file().map(|f| f.to_string()),
             Some("compose.yaml".into())
@@ -583,6 +941,306 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, HlError::Denied { .. }), "{err:?}");
         assert!(h.calls_of(Method::PathResolve).is_empty());
+    }
+
+    // ---- root-addressed paths ----------------------------------------------
+
+    #[test]
+    fn a_file_address_is_exactly_one_of_service_and_root() {
+        assert_eq!(
+            FileAddress::parse(Some("web"), None, None).unwrap(),
+            FileAddress::Service {
+                service: "web".into(),
+                node: None
+            }
+        );
+        assert_eq!(
+            FileAddress::parse(None, Some("work"), Some("charlie")).unwrap(),
+            FileAddress::Root {
+                node: "charlie".into(),
+                root: "work".into()
+            }
+        );
+        for (service, root, node) in [
+            (Some("web"), Some("work"), Some("charlie")),
+            (None, None, Some("charlie")),
+            (None, Some("work"), None),
+        ] {
+            let err = FileAddress::parse(service, root, node).unwrap_err();
+            assert!(matches!(err, HlError::InvalidInput { .. }), "{err:?}");
+        }
+    }
+
+    /// A nested path in a root that holds no projects: no project, no lock,
+    /// the root itself as its directory.
+    #[tokio::test]
+    async fn a_nested_path_in_a_plain_root_resolves_with_no_project_and_no_lock() {
+        let Some(fx) = testing::roots_fixture(|t| {
+            std::fs::create_dir_all(t.join(WORK).join("runs/out")).unwrap();
+            std::fs::write(t.join(WORK).join("runs/out/a.txt"), "x\n").unwrap();
+        }) else {
+            return;
+        };
+        let h = fx.helper();
+        let r = testing::resolve_root(&h, "work", "runs/out/a.txt", Operation::Mutate)
+            .await
+            .expect("resolves");
+        let root = format!("{}/{WORK}", fx.path().display());
+        assert_eq!(r.path, format!("{root}/runs/out/a.txt"));
+        assert_eq!(r.path_ref.rel.as_str(), "runs/out/a.txt");
+        assert!(r.exists);
+        assert_eq!(r.project, None);
+        assert!(!r.projects_root);
+        assert!(r.dir_ref.rel.is_root());
+        assert_eq!(r.service_dir, root);
+        assert_eq!(r.project_root, root);
+        assert_eq!(r.service, "work");
+        assert!(r.write_locks().unwrap().is_empty());
+        assert!(r.compose_file().is_none());
+        // Discovery is never asked about a root that holds no projects.
+        assert!(h.calls_of(Method::ComposeDiscover).is_empty());
+    }
+
+    /// The root itself is read and listed, never mutated.
+    #[tokio::test]
+    async fn the_root_itself_is_read_only() {
+        let Some(fx) = testing::roots_fixture(|_| {}) else {
+            return;
+        };
+        let h = fx.helper();
+        let r = testing::resolve_root(&h, "work", ".", Operation::Enumerate)
+            .await
+            .expect("the root lists");
+        assert!(r.path_ref.rel.is_root());
+        assert_eq!(r.path, format!("{}/{WORK}", fx.path().display()));
+        let err = testing::resolve_root(&h, "work", "", Operation::Mutate)
+            .await
+            .unwrap_err();
+        assert_eq!(rule_of(&err), Some("root_itself"), "{err:?}");
+    }
+
+    /// A write under a plain root runs without a session: there is no lock
+    /// to hold, and the helper serves each call on its own connection.
+    #[tokio::test]
+    async fn a_write_under_a_plain_root_runs_outside_any_session() {
+        let Some(fx) = testing::roots_fixture(|t| {
+            std::fs::create_dir_all(t.join(WORK).join("cfg")).unwrap();
+        }) else {
+            return;
+        };
+        let h = fx.helper();
+        let r = testing::resolve_root(&h, "work", "cfg/new.txt", Operation::Mutate)
+            .await
+            .expect("resolves");
+        assert!(!r.exists);
+        let entry = testing::inventory("/unused", None)
+            .get("charlie")
+            .unwrap()
+            .clone();
+        let holder = crate::files::apply::write_holder(
+            crate::files::apply::HolderTool::Mcp,
+            "file.write",
+            None,
+        );
+        crate::files::apply::write_file(
+            &h,
+            &entry,
+            &r,
+            crate::files::apply::Precondition::Absent,
+            "hello\n",
+            &crate::files::attrs::AttrRequest::default(),
+            holder,
+        )
+        .await
+        .expect("written");
+        assert_eq!(
+            std::fs::read_to_string(fx.path().join(WORK).join("cfg/new.txt")).unwrap(),
+            "hello\n"
+        );
+        assert!(h.calls_of(Method::LockSession).is_empty());
+        assert!(h.calls_of(Method::FileWrite).iter().all(|c| !c.in_session));
+    }
+
+    #[tokio::test]
+    async fn a_root_path_refuses_traversal_absolute_paths_and_symlinks() {
+        let Some(fx) = testing::roots_fixture(|t| {
+            std::os::unix::fs::symlink("/etc/passwd", t.join(WORK).join("link")).unwrap();
+        }) else {
+            return;
+        };
+        let h = fx.helper();
+        for rel in ["../apps/myapp/compose.yaml", "a/../../x", "/etc/passwd"] {
+            let err = testing::resolve_root(&h, "work", rel, Operation::Read)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, HlError::InvalidInput { .. }),
+                "{rel}: {err:?}"
+            );
+        }
+        let err = testing::resolve_root(&h, "work", "link", Operation::Read)
+            .await
+            .unwrap_err();
+        assert_eq!(rule_of(&err), Some("symlink"), "{err:?}");
+    }
+
+    /// The root name is a lookup key into the node's policy: an unknown one
+    /// is not found, a malformed one invalid, and the service keywords are
+    /// refused with a root.
+    #[tokio::test]
+    async fn the_root_name_is_looked_up_in_the_policy() {
+        let h = testing::canned_helper();
+        let inv = testing::inventory(testing::CANNED_ROOT, None);
+        let at = |root: &'static str, selector: FileSelector| {
+            let (h, inv) = (&h, &inv);
+            async move {
+                resolve_root_file(
+                    h,
+                    inv,
+                    &testing::cfg(),
+                    "charlie",
+                    root,
+                    &selector,
+                    Operation::Read,
+                )
+                .await
+            }
+        };
+        let err = at("nope", FileSelector::Relative("x".into()))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, HlError::NotFound { .. }), "{err:?}");
+        let err = at("Apps*", FileSelector::Relative("x".into()))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, HlError::InvalidInput { .. }), "{err:?}");
+        for keyword in [FileSelector::Compose, FileSelector::Env] {
+            let err = at("apps", keyword).await.unwrap_err();
+            assert!(matches!(err, HlError::InvalidInput { .. }), "{err:?}");
+        }
+        assert!(h.calls_of(Method::PathResolve).is_empty());
+    }
+
+    /// A secret path is refused through a root as through a service.
+    #[tokio::test]
+    async fn a_secret_path_is_refused_through_a_root() {
+        let h = testing::canned_helper();
+        for rel in ["myapp/secrets/token", "other/tls/server.key"] {
+            let err = testing::resolve_root(&h, "apps", rel, Operation::Read)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, HlError::Denied { .. }), "{rel}: {err:?}");
+        }
+        assert!(h.calls_of(Method::PathResolve).is_empty());
+    }
+
+    /// A canned helper whose `compose.discover` reports `projects`, each a
+    /// project name and its directory under `apps`.
+    fn discovering(projects: &[(&str, &str, &[&str])]) -> FakeHelper {
+        use hlctrl_priv::proto::docker_ops::{DiscoverResult, ProjectSource};
+        let h = testing::canned_helper();
+        let projects: Vec<DiscoveredProject> = projects
+            .iter()
+            .map(|(name, dir, files)| DiscoveredProject {
+                project: ProjectName::parse(name).unwrap(),
+                root: RootName::parse("apps").unwrap(),
+                dir: PathRef {
+                    root: RootName::parse("apps").unwrap(),
+                    rel: RelPath::parse(dir).unwrap(),
+                },
+                files: files.iter().map(|f| RelPath::parse(f).unwrap()).collect(),
+                from: ProjectSource::Probe,
+            })
+            .collect();
+        h.on::<ComposeDiscover, _>(move |_| {
+            Ok::<_, hlctrl_priv::proto::HelperError>(DiscoverResult {
+                projects: projects.clone(),
+                skipped: vec![],
+            })
+        });
+        h
+    }
+
+    /// In a projects root the enclosing project, deepest first, is the
+    /// path's: its lock, its compose files and its name.
+    #[tokio::test]
+    async fn a_path_in_a_projects_root_takes_its_enclosing_project() {
+        let h = discovering(&[
+            ("grp", "grp", &["compose.yaml"]),
+            ("inner", "grp/inner", &["compose.yaml"]),
+        ]);
+        let r = testing::resolve_root(&h, "apps", "grp/inner/compose.yaml", Operation::Mutate)
+            .await
+            .expect("resolves");
+        assert_eq!(r.project.as_ref().unwrap().as_str(), "inner");
+        assert_eq!(r.service, "inner");
+        assert_eq!(r.dir_ref.rel.as_str(), "grp/inner");
+        assert_eq!(r.service_dir, format!("{}/grp/inner", testing::CANNED_ROOT));
+        // One of its compose files: a write is validated as through the
+        // service.
+        assert_eq!(
+            r.compose_file().map(|f| f.to_string()),
+            Some("compose.yaml".into())
+        );
+        // The helper's key: the top-level directory, which nested projects
+        // share.
+        assert_eq!(r.write_locks().unwrap()[0].name, "grp");
+        let discover = h.calls_of(Method::ComposeDiscover);
+        assert_eq!(discover.len(), 1);
+        assert_eq!(discover[0].params["root"], "apps");
+    }
+
+    /// Outside any project in a projects root: no project, but the
+    /// top-level directory is locked as the helper locks it, and a compose
+    /// file is refused for a write since nothing could validate it.
+    #[tokio::test]
+    async fn a_path_in_no_project_locks_its_top_directory_and_refuses_a_compose_write() {
+        let h = discovering(&[("myapp", "myapp", &["compose.yaml"])]);
+        let r = testing::resolve_root(&h, "apps", "corpus/case-1/input.json", Operation::Mutate)
+            .await
+            .expect("resolves");
+        assert_eq!(r.project, None);
+        assert!(r.projects_root);
+        assert_eq!(r.dir_ref.rel.as_str(), "corpus");
+        assert_eq!(r.service, "apps");
+        let locks = r.write_locks().unwrap();
+        assert_eq!(locks.len(), 1);
+        assert_eq!(locks[0].name, "corpus");
+        // A sibling whose name only starts with a project's is not in it.
+        let r = testing::resolve_root(&h, "apps", "myapp-old/x", Operation::Read)
+            .await
+            .expect("resolves");
+        assert_eq!(r.project, None);
+
+        for name in ["compose.yaml", "sub/docker-compose.yml"] {
+            let err =
+                testing::resolve_root(&h, "apps", &format!("corpus/{name}"), Operation::Mutate)
+                    .await
+                    .unwrap_err();
+            assert_eq!(rule_of(&err), Some(UNVALIDATED_COMPOSE_RULE), "{err:?}");
+            // Reading one is fine.
+            testing::resolve_root(&h, "apps", &format!("corpus/{name}"), Operation::Read)
+                .await
+                .expect("a read is not refused");
+        }
+    }
+
+    /// Two projects claiming one directory: which one the path is in is not
+    /// known, so it is in none.
+    #[tokio::test]
+    async fn an_ambiguous_enclosing_project_is_no_project() {
+        let h = discovering(&[("a", "shared", &[]), ("b", "shared", &[])]);
+        let r = testing::resolve_root(&h, "apps", "shared/x.txt", Operation::Read)
+            .await
+            .expect("resolves");
+        assert_eq!(r.project, None);
+    }
+
+    fn rule_of(e: &HlError) -> Option<&str> {
+        match e {
+            HlError::Denied { data, .. } => data.get("rule").and_then(|r| r.as_str()),
+            _ => None,
+        }
     }
 
     // ---- path checks -------------------------------------------------------

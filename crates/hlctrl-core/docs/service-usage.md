@@ -216,11 +216,24 @@ grant as sharing the host's.
 
 - The loop is `homelab_file_read`, then `homelab_file_edit` with that read's `sha256`
   as `read_sha256`, then `homelab_compose` `up`.
+- A file tool names its path relative to a `service`'s directory, or relative to a
+  policy root of a node: `root` and `node` in place of `service` (`hlctrl ... --root
+  <ROOT> --node <NODE>`). The root form reaches any path the root holds, nested
+  directories with no compose project included (a test corpus, a run's output, a
+  shared config directory); the `compose` and `env` targets need a service. Paths are
+  relative either way: an absolute path or `..` is `invalid_input`. The root itself can
+  be read and listed but not changed (`denied`, rule `root_itself`).
+- A root-addressed path inside a compose project is that project's: its lock, its
+  compose files' validation, its grant rules. A compose file written in no project is
+  refused (`denied`, rule `unvalidated_compose`): nothing could validate it. Under a
+  projects root a path in no project still takes its top-level directory's lock; in a
+  root that holds no projects a write takes no lock.
 - `homelab_file_write` needs `read_sha256` when the file exists and rejects it when
   the file is new. A mismatch is `stale_read`: read again and redo the edit.
 - In `homelab_file_edit` each `old` string must match exactly once, or set
   `replace_all`.
-- Every write takes the project lock (waits up to 5 s, else `locked`) and, when one
+- Every write takes the project lock (waits up to 5 s, else `locked`; none in a root
+  that holds no projects) and, when one
   can be taken, a `pre-` snapshot of the dataset that owns the path (the response's
   `snapshot` is null when none was). A snapshot that is attempted and fails stops the
   write. The lock is per top-level project directory.

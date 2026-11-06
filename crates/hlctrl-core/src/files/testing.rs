@@ -12,7 +12,7 @@ use hlctrl_priv::proto::types::{Kind, PathRef, RelPath, RootName};
 
 use crate::config::Config;
 use crate::error::Result;
-use crate::files::target::{FileSelector, ResolvedFile, resolve_matched};
+use crate::files::target::{FileSelector, ResolvedFile, resolve_matched, resolve_root_file};
 use crate::fs::guard::Operation;
 use crate::inventory::Inventory;
 use crate::priv_client::testing::{FakeHelper, RuntimeFixture, policy};
@@ -38,6 +38,48 @@ pub fn fixture(layout: impl FnOnce(&std::path::Path)) -> Option<RuntimeFixture> 
         "roots:\n  apps:\n    path: \"{root}/apps\"\n    projects: true\n\
          fs:\n  allow_paths:\n    - \"{root}/apps/**\"\n",
     )
+}
+
+/// The plain (`projects = false`) root's directory inside a
+/// [`roots_fixture`]'s tempdir.
+pub const WORK: &str = "work";
+
+/// A [`fixture`] with a second root, `work` at `<tmp>/work`, that holds no
+/// projects, with every path under it allowed too.
+pub fn roots_fixture(layout: impl FnOnce(&std::path::Path)) -> Option<RuntimeFixture> {
+    RuntimeFixture::new(
+        |t| {
+            let app = t.join(APPS).join("myapp");
+            std::fs::create_dir_all(app.join("conf")).unwrap();
+            std::fs::write(app.join("compose.yaml"), "services: {}\n").unwrap();
+            std::fs::create_dir_all(t.join(WORK)).unwrap();
+            layout(t);
+        },
+        "roots:\n  apps:\n    path: \"{root}/apps\"\n    projects: true\n  \
+         work:\n    path: \"{root}/work\"\n    projects: false\n\
+         fs:\n  allow_paths:\n    - \"{root}/apps/**\"\n    - \"{root}/work/**\"\n",
+    )
+}
+
+/// Resolve `rel` under root `root` of `charlie`, as `homelab_file_*` with
+/// `root` does.
+pub async fn resolve_root(
+    h: &FakeHelper,
+    root: &str,
+    rel: &str,
+    op: Operation,
+) -> Result<ResolvedFile> {
+    let inv = inventory("/unused", None);
+    resolve_root_file(
+        h,
+        &inv,
+        &cfg(),
+        "charlie",
+        root,
+        &FileSelector::Relative(rel.into()),
+        op,
+    )
+    .await
 }
 
 /// One enabled node, `charlie`, with `docker_root` and an optional

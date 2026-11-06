@@ -223,6 +223,15 @@ fn denied_hint(rule: &str) -> Option<Hint> {
             "Write the content to that name with `homelab_file_write` instead of renaming onto \
              it.",
         ),
+        "unvalidated_compose" => h(
+            "editing-files",
+            "Write a compose file inside a compose project's directory; a path in no project \
+             has nothing to validate it against.",
+        ),
+        "root_itself" => h(
+            "editing-files",
+            "Name a path inside the root; a policy root itself is only read or listed.",
+        ),
         "redacted" => h(
             "secrets",
             "Edit a redacted file only with `homelab_file_edit` replacements that keep it valid \
@@ -325,6 +334,8 @@ mod tests {
         "snapshot_dir",
         "symlink",
         "validated_name",
+        "unvalidated_compose",
+        "root_itself",
         "redacted",
         "docker_system",
         "run_secrets",

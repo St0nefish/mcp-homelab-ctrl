@@ -66,7 +66,7 @@ use hlctrl_core::files::secrets::{
     check_copy_shape, check_secret_name, secret_bytes, secret_copy_matched,
     secret_generate_matched, secret_list, secret_set_matched, validate_secret_set_target,
 };
-use hlctrl_core::files::target::{FileSelector, ResolvedFile, resolve_file};
+use hlctrl_core::files::target::{FileAddress, FileSelector, ResolvedFile, resolve_addressed};
 use hlctrl_core::fs::btrfs_target::{self, BtrfsSnapshotPath, SubvolumePath};
 use hlctrl_core::fs::capability::Capability;
 use hlctrl_core::fs::dataset_diff::DiffRequest;
@@ -392,6 +392,19 @@ pub enum SanoidCmd {
     },
 }
 
+/// What a file command's path is relative to: a service's directory, or
+/// (`--root`, which needs `--node`) a policy root of that node.
+#[derive(Debug, Clone, clap::Args)]
+pub struct FileAddrArgs {
+    /// Service name (or `--root`).
+    #[arg(required_unless_present = "root")]
+    pub service: Option<String>,
+    /// A policy root of `--node` instead of a service: paths are relative to
+    /// that root, wherever in it they lie.
+    #[arg(long, conflicts_with = "service", requires = "node")]
+    pub root: Option<String>,
+}
+
 /// The node-helper commands.
 #[derive(Debug, Subcommand)]
 pub enum NodeCmd {
@@ -412,8 +425,8 @@ pub enum NodeCmd {
     /// `--reason` is recorded in the changelog.
     #[command(name = "file-edit")]
     FileEdit {
-        /// Service name.
-        service: String,
+        #[command(flatten)]
+        addr: FileAddrArgs,
         /// Limit to a single node.
         #[arg(long)]
         node: Option<String>,
@@ -464,8 +477,8 @@ pub enum NodeCmd {
     /// `--reason` is recorded in the changelog.
     #[command(name = "file-write")]
     FileWrite {
-        /// Service name.
-        service: String,
+        #[command(flatten)]
+        addr: FileAddrArgs,
         /// Limit to a single node.
         #[arg(long)]
         node: Option<String>,
@@ -506,8 +519,8 @@ pub enum NodeCmd {
     /// directory. At least one of them is required.
     #[command(name = "file-attrs")]
     FileAttrs {
-        /// Service name.
-        service: String,
+        #[command(flatten)]
+        addr: FileAddrArgs,
         /// Limit to a single node.
         #[arg(long)]
         node: Option<String>,
@@ -541,8 +554,8 @@ pub enum NodeCmd {
     /// recorded in the changelog.
     #[command(name = "file-remove")]
     FileRemove {
-        /// Service name.
-        service: String,
+        #[command(flatten)]
+        addr: FileAddrArgs,
         /// Limit to a single node.
         #[arg(long)]
         node: Option<String>,
@@ -573,8 +586,8 @@ pub enum NodeCmd {
     /// not recorded. `--reason` is recorded in the changelog.
     #[command(name = "dir-create")]
     DirCreate {
-        /// Service name.
-        service: String,
+        #[command(flatten)]
+        addr: FileAddrArgs,
         /// Limit to a single node.
         #[arg(long)]
         node: Option<String>,
@@ -608,8 +621,8 @@ pub enum NodeCmd {
     /// recorded in the changelog.
     #[command(name = "dir-remove")]
     DirRemove {
-        /// Service name.
-        service: String,
+        #[command(flatten)]
+        addr: FileAddrArgs,
         /// Limit to a single node.
         #[arg(long)]
         node: Option<String>,
@@ -633,8 +646,8 @@ pub enum NodeCmd {
     /// existing file. `--reason` is recorded in the changelog.
     #[command(name = "file-rename")]
     FileRename {
-        /// Service name.
-        service: String,
+        #[command(flatten)]
+        addr: FileAddrArgs,
         /// Limit to a single node.
         #[arg(long)]
         node: Option<String>,
@@ -1392,7 +1405,7 @@ pub async fn execute(
 ) -> Result<Value> {
     match cmd {
         NodeCmd::FileEdit {
-            service,
+            addr,
             node,
             path,
             target,
@@ -1419,7 +1432,7 @@ pub async fn execute(
             let edits = edits_file.as_deref().map(read_edits).transpose()?;
             let edit = change::file_edit(edits, content)?;
             let attrs = AttrRequest::parse(owner.as_deref(), group.as_deref(), mode.as_deref())?;
-            let resolved = file_selected(env, &service, node.as_deref(), &selector).await?;
+            let resolved = file_selected(env, &file_address(&addr, &node)?, &selector).await?;
             let entry = node_entry(env, &resolved)?;
             let holder = write_holder(HolderTool::Cli, "file.edit", reason.as_deref());
             let changed = change::edit_file(
@@ -1444,7 +1457,7 @@ pub async fn execute(
         }
 
         NodeCmd::FileWrite {
-            service,
+            addr,
             node,
             path,
             content,
@@ -1459,7 +1472,7 @@ pub async fn execute(
             let content = text_arg("content", content, content_file)?
                 .ok_or_else(|| anyhow!("supply --content or --content-file"))?;
             let attrs = AttrRequest::parse(owner.as_deref(), group.as_deref(), mode.as_deref())?;
-            let resolved = file_target(env, &service, node.as_deref(), &path).await?;
+            let resolved = file_target(env, &file_address(&addr, &node)?, &path).await?;
             let entry = node_entry(env, &resolved)?;
             let holder = write_holder(HolderTool::Cli, "file.write", reason.as_deref());
             let changed = change::write_whole(
@@ -1484,7 +1497,7 @@ pub async fn execute(
         }
 
         NodeCmd::FileAttrs {
-            service,
+            addr,
             node,
             path,
             owner,
@@ -1495,7 +1508,7 @@ pub async fn execute(
         } => {
             let attrs = AttrRequest::parse(owner.as_deref(), group.as_deref(), mode.as_deref())?;
             change::require_attrs(&attrs)?;
-            let resolved = file_target(env, &service, node.as_deref(), &path).await?;
+            let resolved = file_target(env, &file_address(&addr, &node)?, &path).await?;
             let changed = change::change_attrs(env.runner.as_ref(), &resolved, &attrs).await?;
             let changelog = log_file_change(
                 env,
@@ -1509,7 +1522,7 @@ pub async fn execute(
         }
 
         NodeCmd::FileRemove {
-            service,
+            addr,
             node,
             path,
             read_sha256,
@@ -1518,7 +1531,7 @@ pub async fn execute(
             yes,
         } => {
             let expect = file_remove::remove_expectation(read_sha256.as_deref())?;
-            let resolved = file_target(env, &service, node.as_deref(), &path).await?;
+            let resolved = file_target(env, &file_address(&addr, &node)?, &path).await?;
             confirmed(yes, &path, confirm)?;
             let entry = env
                 .inv
@@ -1542,7 +1555,7 @@ pub async fn execute(
         }
 
         NodeCmd::DirCreate {
-            service,
+            addr,
             node,
             path,
             owner,
@@ -1552,7 +1565,7 @@ pub async fn execute(
             no_changelog,
         } => {
             let attrs = AttrRequest::parse(owner.as_deref(), group.as_deref(), mode.as_deref())?;
-            let resolved = file_target(env, &service, node.as_deref(), &path).await?;
+            let resolved = file_target(env, &file_address(&addr, &node)?, &path).await?;
             let entry = env
                 .inv
                 .get(&resolved.node)
@@ -1584,14 +1597,14 @@ pub async fn execute(
         }
 
         NodeCmd::DirRemove {
-            service,
+            addr,
             node,
             path,
             reason,
             no_changelog,
             yes,
         } => {
-            let resolved = file_target(env, &service, node.as_deref(), &path).await?;
+            let resolved = file_target(env, &file_address(&addr, &node)?, &path).await?;
             confirmed(yes, &path, confirm)?;
             let entry = env
                 .inv
@@ -1614,16 +1627,24 @@ pub async fn execute(
         }
 
         NodeCmd::FileRename {
-            service,
+            addr,
             node,
             from,
             to,
             reason,
             no_changelog,
         } => {
-            let from = file_target(env, &service, node.as_deref(), &from).await?;
+            let address = file_address(&addr, &node)?;
+            let from = file_target(env, &address, &from).await?;
             // The destination resolves on the node the source did.
-            let to = file_target(env, &service, Some(&from.node), &to).await?;
+            let address = match address {
+                FileAddress::Service { service, .. } => FileAddress::Service {
+                    service,
+                    node: Some(from.node.clone()),
+                },
+                root @ FileAddress::Root { .. } => root,
+            };
+            let to = file_target(env, &address, &to).await?;
             let entry = env
                 .inv
                 .get(&from.node)
@@ -2691,28 +2712,31 @@ pub async fn execute(
     }
 }
 
-async fn file_target(
-    env: &Env<'_>,
-    service: &str,
-    node: Option<&str>,
-    rel: &str,
-) -> Result<ResolvedFile> {
-    file_selected(env, service, node, &FileSelector::Relative(rel.to_string())).await
+/// The address a file command's `service`, `--root` and `--node` name: the
+/// MCP file tools' rule ([`FileAddress::parse`]).
+pub(crate) fn file_address(addr: &FileAddrArgs, node: &Option<String>) -> Result<FileAddress> {
+    Ok(FileAddress::parse(
+        addr.service.as_deref(),
+        addr.root.as_deref(),
+        node.as_deref(),
+    )?)
+}
+
+async fn file_target(env: &Env<'_>, address: &FileAddress, rel: &str) -> Result<ResolvedFile> {
+    file_selected(env, address, &FileSelector::Relative(rel.to_string())).await
 }
 
 /// [`file_target`] for any [`FileSelector`] (a path, or `compose` / `env`).
 async fn file_selected(
     env: &Env<'_>,
-    service: &str,
-    node: Option<&str>,
+    address: &FileAddress,
     selector: &FileSelector,
 ) -> Result<ResolvedFile> {
-    Ok(resolve_file(
+    Ok(resolve_addressed(
         env.runner.as_ref(),
         env.inv,
         env.cfg,
-        service,
-        node,
+        address,
         selector,
         Operation::Mutate,
     )
@@ -4672,6 +4696,71 @@ mod tests {
         .unwrap_err();
         assert!(matches!(hl(&e), HlError::StaleRead { .. }), "{e:?}");
         assert!(writes.lock().unwrap().is_empty());
+    }
+
+    /// `--root` with `--node` addresses a path by policy root, as the MCP
+    /// tools' `root` does: a nested directory in no project, locked by its
+    /// top-level directory; the same address rules refuse the same input.
+    #[tokio::test]
+    async fn file_write_by_root_writes_a_path_in_no_project() {
+        use hlctrl_core::priv_client::proto::docker_ops::{ComposeDiscover, DiscoverResult};
+        let (h, inv, writes) = content_helper("", false);
+        h.on::<ComposeDiscover, _>(|_| {
+            Ok(DiscoverResult {
+                projects: vec![],
+                skipped: vec![],
+            })
+        });
+        let out = run_file_cmd(
+            &h,
+            &inv,
+            &[
+                "file-write",
+                "--root",
+                "apps",
+                "--node",
+                "charlie",
+                "--path",
+                "corpus/case-1/out.txt",
+                "--content",
+                "out\n",
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["created"], true);
+        assert_eq!(out["path"], "/srv/apps/corpus/case-1/out.txt");
+        assert_eq!(writes.lock().unwrap()[0].1, "out\n");
+        let keys: Vec<String> = h.sessions()[0]
+            .params
+            .keys
+            .iter()
+            .map(|k| k.name.clone())
+            .collect();
+        assert_eq!(keys, ["corpus"]);
+
+        // A compose file in no project could not be validated: refused.
+        let e = run_file_cmd(
+            &h,
+            &inv,
+            &[
+                "file-write",
+                "--root",
+                "apps",
+                "--node",
+                "charlie",
+                "--path",
+                "corpus/compose.yaml",
+                "--content",
+                "services: {}\n",
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(hl(&e), HlError::Denied { .. }), "{e:?}");
+        assert_eq!(writes.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]

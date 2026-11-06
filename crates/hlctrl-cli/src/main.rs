@@ -41,7 +41,7 @@ use hlctrl_core::config::Config;
 use hlctrl_core::discovery;
 use hlctrl_core::files::list::list_dir;
 use hlctrl_core::files::read::read_served;
-use hlctrl_core::files::target::{FileSelector, resolve_dir, resolve_file};
+use hlctrl_core::files::target::{FileSelector, dir_selector, resolve_addressed};
 use hlctrl_core::fs::guard::Operation;
 use hlctrl_core::fs::report::{build_storage_report, narrow_to_pool};
 use hlctrl_core::fs::resolve::resolve_node_for_pool;
@@ -261,17 +261,18 @@ enum Cmd {
         lines: Option<String>,
     },
 
-    /// List files in a service's directory in its policy root.
+    /// List files in a service's directory in its policy root, or (with
+    /// `--root` and `--node`) anywhere in a policy root.
     /// Entries the path guard denies are hidden and only counted.
     #[command(name = "file-list")]
     FileList {
-        /// Service name.
-        service: String,
+        #[command(flatten)]
+        addr: node_cmds::FileAddrArgs,
         /// Limit to a single node.
         #[arg(long)]
         node: Option<String>,
-        /// Directory to list, relative to the service directory (defaults to
-        /// the service directory itself).
+        /// Directory to list, relative to the service directory or root
+        /// (defaults to that directory itself).
         #[arg(long)]
         path: Option<String>,
         /// Enumeration depth (default 1, clamped server-side to a maximum).
@@ -280,16 +281,17 @@ enum Cmd {
     },
 
     /// Read a file under a service's directory: a path, or the keyword
-    /// target `compose` (whatever the compose file is called) or `env`.
+    /// target `compose` (whatever the compose file is called) or `env`. With
+    /// `--root` and `--node`, a path anywhere in that policy root.
     #[command(name = "file-read")]
     #[command(group = ArgGroup::new("file_target").required(true).multiple(false))]
     FileRead {
-        /// Service name.
-        service: String,
+        #[command(flatten)]
+        addr: node_cmds::FileAddrArgs,
         /// Limit to a single node.
         #[arg(long)]
         node: Option<String>,
-        /// Path to the file, relative to the service directory.
+        /// Path to the file, relative to the service directory or root.
         #[arg(long, group = "file_target")]
         path: Option<String>,
         /// Well-known file to read instead of an explicit --path.
@@ -860,18 +862,19 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
         }
 
         Cmd::FileList {
-            service,
+            addr,
             node,
             path,
             depth,
         } => {
-            let resolved = resolve_dir(
+            let address = node_cmds::file_address(&addr, &node)?;
+            let resolved = resolve_addressed(
                 &runner,
                 &inv,
                 &cfg,
-                &service,
-                node.as_deref(),
-                path.as_deref(),
+                &address,
+                &dir_selector(path.as_deref()),
+                Operation::Enumerate,
             )
             .await?;
             let result = list_dir(&runner, &resolved, depth).await?;
@@ -879,11 +882,12 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
         }
 
         Cmd::FileRead {
-            service,
+            addr,
             node,
             path,
             target,
         } => {
+            let address = node_cmds::file_address(&addr, &node)?;
             // clap's `file_target` ArgGroup (required, mutually exclusive)
             // guarantees exactly one of `path`/`target` is `Some` here.
             let selector = match (path, target) {
@@ -894,16 +898,9 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
                     "clap's file_target group enforces exactly one of --path/--target: path={p:?} target={t:?}"
                 ),
             };
-            let resolved = resolve_file(
-                &runner,
-                &inv,
-                &cfg,
-                &service,
-                node.as_deref(),
-                &selector,
-                Operation::Read,
-            )
-            .await?;
+            let resolved =
+                resolve_addressed(&runner, &inv, &cfg, &address, &selector, Operation::Read)
+                    .await?;
             // The same serving path as the MCP server: a redacted file is
             // masked, with an opaque token and masked size, or refused.
             let result = read_served(&runner, &resolved).await?;
@@ -3343,12 +3340,13 @@ mod tests {
             .expect("--path alone must parse");
         match cli.command {
             Cmd::FileRead {
-                service,
+                addr,
                 node,
                 path,
                 target,
             } => {
-                assert_eq!(service, "web");
+                assert_eq!(addr.service.as_deref(), Some("web"));
+                assert_eq!(addr.root, None);
                 assert_eq!(node, None);
                 assert_eq!(path.as_deref(), Some("config/app.yaml"));
                 assert_eq!(target, None);
@@ -3414,12 +3412,13 @@ mod tests {
         .expect("file-list with path/depth must parse");
         match cli.command {
             Cmd::FileList {
-                service,
+                addr,
                 node,
                 path,
                 depth,
             } => {
-                assert_eq!(service, "web");
+                assert_eq!(addr.service.as_deref(), Some("web"));
+                assert_eq!(addr.root, None);
                 assert_eq!(node.as_deref(), Some("charlie"));
                 assert_eq!(path.as_deref(), Some("config"));
                 assert_eq!(depth, Some(3));
@@ -3436,12 +3435,13 @@ mod tests {
             .expect("file-list with only --service must parse");
         match cli.command {
             Cmd::FileList {
-                service,
+                addr,
                 node,
                 path,
                 depth,
             } => {
-                assert_eq!(service, "web");
+                assert_eq!(addr.service.as_deref(), Some("web"));
+                assert_eq!(addr.root, None);
                 assert_eq!(node, None);
                 assert_eq!(path, None);
                 assert_eq!(depth, None);
@@ -3458,6 +3458,54 @@ mod tests {
             result.is_err(),
             "expected clap to require --service: {result:?}"
         );
+    }
+
+    /// `--root` with `--node` replaces the service; it needs `--node` and
+    /// excludes a service.
+    #[test]
+    fn file_read_and_list_take_a_root_instead_of_a_service() {
+        let cli = Cli::try_parse_from([
+            "hlctrl",
+            "file-read",
+            "--root",
+            "work",
+            "--node",
+            "charlie",
+            "--path",
+            "runs/a.txt",
+        ])
+        .expect("--root with --node parses");
+        match cli.command {
+            Cmd::FileRead {
+                addr, node, path, ..
+            } => {
+                assert_eq!(addr.service, None);
+                assert_eq!(addr.root.as_deref(), Some("work"));
+                assert_eq!(node.as_deref(), Some("charlie"));
+                assert_eq!(path.as_deref(), Some("runs/a.txt"));
+            }
+            other => panic!("expected Cmd::FileRead, got {other:?}"),
+        }
+        let cli = Cli::try_parse_from(["hlctrl", "file-list", "--root", "work", "--node", "charlie"])
+            .expect("file-list --root parses");
+        assert!(matches!(cli.command, Cmd::FileList { ref addr, .. } if addr.root.is_some()));
+        for args in [
+            &["hlctrl", "file-read", "--root", "work", "--path", "a"][..],
+            &[
+                "hlctrl",
+                "file-read",
+                "web",
+                "--root",
+                "work",
+                "--node",
+                "charlie",
+                "--path",
+                "a",
+            ],
+            &["hlctrl", "file-list", "--node", "charlie"],
+        ] {
+            assert!(Cli::try_parse_from(args).is_err(), "{args:?}");
+        }
     }
 
     // ── table rendering: ListResult / ReadResult must not collide ──────────

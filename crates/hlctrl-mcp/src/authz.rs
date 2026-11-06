@@ -71,7 +71,8 @@ use hlctrl_core::files::secrets::{
     secret_generate_matched, secret_set_matched,
 };
 use hlctrl_core::files::target::{
-    FileSelector, ResolvedFile, resolve_dir_matched, resolve_file_matched,
+    FileAddress, FileSelector, ResolvedFile, resolve_dir_matched, resolve_file_matched,
+    resolve_root_file,
 };
 use hlctrl_core::fs::btrfs::BtrfsManager;
 use hlctrl_core::fs::btrfs_target::{self, BtrfsSnapshotPath, SubvolumePath};
@@ -339,9 +340,9 @@ impl Subject for ResolvedFile {
     fn targets(&self) -> Vec<OpTarget> {
         vec![OpTarget::Path {
             node: self.node.clone(),
-            project: self.project.as_str().to_string(),
+            project: self.project.as_ref().map(|p| p.as_str().to_string()),
             path: self.path.clone(),
-            root: Some(self.dir_ref.root.to_string()),
+            root: Some(self.path_ref.root.to_string()),
         }]
     }
 }
@@ -1180,19 +1181,19 @@ impl HomelabServer {
         }
     }
 
-    /// Resolve `selector` under `service` for the path guard's `guard_op`,
+    /// Resolve `selector` at `address` for the path guard's `guard_op`,
     /// then authorize `op` on the resolved path and apply the
-    /// `require_reason` policy of the resolved project. Every match of a
-    /// grant's call must first be in a project whose paths one of its rules
-    /// could cover, so no other project's directory is resolved. Nothing on
-    /// the node has changed when this returns.
-    #[allow(clippy::too_many_arguments)]
+    /// `require_reason` policy of the resolved project (the default one for
+    /// a path in no project). Every match of a grant's call must first be in
+    /// a project whose paths one of its rules could cover, and a
+    /// root-addressed call must name a root one of its rules could cover
+    /// paths in, so nothing outside the grant is resolved. Nothing on the
+    /// node has changed when this returns.
     pub(crate) async fn file_target(
         &self,
         principal: &Principal,
         op: &'static str,
-        service: &str,
-        node: Option<&str>,
+        address: &FileAddress,
         selector: &FileSelector,
         guard_op: Operation,
         reason: Option<&str>,
@@ -1201,8 +1202,7 @@ impl HomelabServer {
             .file_targets(
                 principal,
                 op,
-                service,
-                node,
+                address,
                 std::slice::from_ref(selector),
                 guard_op,
                 reason,
@@ -1212,19 +1212,18 @@ impl HomelabServer {
         Ok((inv, auth))
     }
 
-    /// [`Self::file_target`] for several paths of one service: the service
-    /// is discovered and resolved to a project once, and every selector is
-    /// resolved under that one match and authorized for `op` on its own (an
-    /// audit note each); the `require_reason` policy of the project is then
-    /// applied once. Any refusal refuses the whole call. The targets come
-    /// back in the order of `selectors`.
-    #[allow(clippy::too_many_arguments)]
+    /// [`Self::file_target`] for several paths at one address: a service is
+    /// discovered and resolved to a project once, and every selector is
+    /// resolved under that one match (or under the one root) and authorized
+    /// for `op` on its own (an audit note each); the `require_reason` policy
+    /// of the first target's project is then applied once. Any refusal
+    /// refuses the whole call. The targets come back in the order of
+    /// `selectors`.
     pub(crate) async fn file_targets(
         &self,
         principal: &Principal,
         op: &'static str,
-        service: &str,
-        node: Option<&str>,
+        address: &FileAddress,
         selectors: &[FileSelector],
         guard_op: Operation,
         reason: Option<&str>,
@@ -1232,6 +1231,14 @@ impl HomelabServer {
         let selector = match selectors {
             [one] => format!("{one:?}"),
             many => format!("{many:?}"),
+        };
+        let (service, node) = match address {
+            FileAddress::Service { service, node } => (service.as_str(), node.as_deref()),
+            FileAddress::Root { node, root } => {
+                return self
+                    .root_file_targets(principal, op, node, root, selectors, guard_op, reason)
+                    .await;
+            }
         };
         let named = json!({"type": "service", "service": service, "node": node,
                            "selector": selector});
@@ -1270,7 +1277,55 @@ impl HomelabServer {
             targets.push(self.authorize(principal, op, resolved)?);
         }
         if let Some(first) = targets.first() {
-            self.enforce_policy(op, Some(first.project.as_str()), reason)?;
+            self.enforce_policy(op, first.project.as_ref().map(|p| p.as_str()), reason)?;
+        }
+        Ok((inv, targets))
+    }
+
+    /// [`Self::file_targets`] for a path relative to policy root `root` of
+    /// `node`. A grant's call is refused before anything is resolved unless
+    /// one of its rules listing `op` could cover a path there
+    /// ([`crate::grants::GrantSpec::may_reach_root_paths`]); each resolved
+    /// path is then authorized like any other.
+    #[allow(clippy::too_many_arguments)]
+    async fn root_file_targets(
+        &self,
+        principal: &Principal,
+        op: &'static str,
+        node: &str,
+        root: &str,
+        selectors: &[FileSelector],
+        guard_op: Operation,
+        reason: Option<&str>,
+    ) -> Result<(Inventory, Vec<Authorized<ResolvedFile>>), HlError> {
+        let selector = match selectors {
+            [one] => format!("{one:?}"),
+            many => format!("{many:?}"),
+        };
+        let named = json!({"type": "root", "root": root, "node": node, "selector": selector});
+        if let Principal::Grant(g) = principal
+            && !g.spec.may_reach_root_paths(op, node, root)
+        {
+            return Err(self.refuse(op, named, "no rule could cover a path in that root"));
+        }
+        let inv = self.load_inventory().await?;
+        let mut targets = Vec::with_capacity(selectors.len());
+        for selector in selectors {
+            let resolved = resolve_root_file(
+                self.runner.as_ref(),
+                &inv,
+                &self.cfg,
+                node,
+                root,
+                selector,
+                guard_op,
+            )
+            .await;
+            let resolved = self.conceal(principal, op, &named, resolved)?;
+            targets.push(self.authorize(principal, op, resolved)?);
+        }
+        if let Some(first) = targets.first() {
+            self.enforce_policy(op, first.project.as_ref().map(|p| p.as_str()), reason)?;
         }
         Ok((inv, targets))
     }

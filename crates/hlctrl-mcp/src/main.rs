@@ -115,7 +115,7 @@ use hlctrl_core::{
             CopyRequest, EnvKey, GenerateRequest, SecretAlphabet, SecretTarget, SecretWrite,
             check_copy_shape, check_secret_name, secret_bytes, validate_secret_set_target,
         },
-        target::{FileSelector, dir_selector},
+        target::{FileAddress, FileSelector, dir_selector},
     },
     fs::{
         destroy::{DestroyError, DestroyOptions, HoldRef},
@@ -944,9 +944,14 @@ enum EntryKind {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct FileEditParams {
-    /// Service name.
-    service: String,
-    /// Needed only when the service exists on more than one node (optional).
+    /// Service name. Exactly one of `service` and `root`.
+    #[serde(default)]
+    service: Option<String>,
+    /// A policy root of `node` instead of a service (`node` is then
+    /// required): `path` is relative to that root, wherever in it it lies.
+    #[serde(default)]
+    root: Option<String>,
+    /// Needed only when the service exists on more than one node; required with `root`.
     #[serde(default)]
     node: Option<String>,
     /// File relative to the service directory. Mutually exclusive with `target`.
@@ -1003,9 +1008,14 @@ struct EditParam {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct FileWriteParams {
-    /// Service name.
-    service: String,
-    /// Needed only when the service exists on more than one node (optional).
+    /// Service name. Exactly one of `service` and `root`.
+    #[serde(default)]
+    service: Option<String>,
+    /// A policy root of `node` instead of a service (`node` is then
+    /// required): `path` is relative to that root, wherever in it it lies.
+    #[serde(default)]
+    root: Option<String>,
+    /// Needed only when the service exists on more than one node; required with `root`.
     #[serde(default)]
     node: Option<String>,
     /// File (or, with kind `dir`, directory) relative to the service
@@ -1050,9 +1060,14 @@ struct FileWriteParams {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct FileAttrsParams {
-    /// Service name.
-    service: String,
-    /// Needed only when the service exists on more than one node (optional).
+    /// Service name. Exactly one of `service` and `root`.
+    #[serde(default)]
+    service: Option<String>,
+    /// A policy root of `node` instead of a service (`node` is then
+    /// required): `path` is relative to that root, wherever in it it lies.
+    #[serde(default)]
+    root: Option<String>,
+    /// Needed only when the service exists on more than one node; required with `root`.
     #[serde(default)]
     node: Option<String>,
     /// File relative to the service directory.
@@ -1248,9 +1263,15 @@ fn secret_transform(p: Option<SecretTransformParam>) -> SecretTransform {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct FileReadParams {
-    /// Service name.
-    service: String,
-    /// Needed only when the service exists on more than one node (optional).
+    /// Service name. Exactly one of `service` and `root`.
+    #[serde(default)]
+    service: Option<String>,
+    /// A policy root of `node` instead of a service (`node` is then
+    /// required): `path` is relative to that root, wherever in it it lies;
+    /// no path lists the root itself.
+    #[serde(default)]
+    root: Option<String>,
+    /// Needed only when the service exists on more than one node; required with `root`.
     #[serde(default)]
     node: Option<String>,
     /// File relative to the service directory, or a directory to list: a
@@ -1341,9 +1362,14 @@ struct ChangelogAddParams_ {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct FileRemoveParams {
-    /// Service name.
-    service: String,
-    /// Needed only when the service exists on more than one node (optional).
+    /// Service name. Exactly one of `service` and `root`.
+    #[serde(default)]
+    service: Option<String>,
+    /// A policy root of `node` instead of a service (`node` is then
+    /// required): `path` is relative to that root, wherever in it it lies.
+    #[serde(default)]
+    root: Option<String>,
+    /// Needed only when the service exists on more than one node; required with `root`.
     #[serde(default)]
     node: Option<String>,
     /// Regular file (or, with kind `dir`, empty directory) relative to the
@@ -1372,9 +1398,16 @@ struct FileRemoveParams {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct FileRenameParams {
-    /// Service name.
-    service: String,
-    /// Needed only when the service exists on more than one node (optional).
+    /// Service name. Exactly one of `service` and `root`.
+    #[serde(default)]
+    service: Option<String>,
+    /// A policy root of `node` instead of a service (`node` is then
+    /// required): `from` and `to` are relative to that root, and must lie in
+    /// one directory a single lock covers (one project, or one top-level
+    /// directory, or a root holding no projects).
+    #[serde(default)]
+    root: Option<String>,
+    /// Needed only when the service exists on more than one node; required with `root`.
     #[serde(default)]
     node: Option<String>,
     /// Existing regular file, relative to the service directory.
@@ -2649,7 +2682,10 @@ impl HomelabServer {
                        path guard denies hidden and only counted. Files a node's policy redacts \
                        (fs.redact) are served with secret values replaced by <redacted>; for \
                        those, sha256 is an opaque token (valid until the server restarts) and \
-                       size is the masked size."
+                       size is the masked size. Every file tool also takes `root` and `node` \
+                       instead of `service`: `path` is then relative to that policy root of the \
+                       node, nested directories with no compose project included (absolute \
+                       paths are never accepted; 'compose'/'env' need a service)."
     )]
     async fn homelab_file_read(
         &self,
@@ -2657,6 +2693,10 @@ impl HomelabServer {
     ) -> Json<ToolOutput> {
         let principal = match Self::caller() {
             Ok(p) => p,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+        let address = match file_address(&p.service, &p.root, &p.node) {
+            Ok(a) => a,
             Err(e) => return Json(ToolOutput::err(&e)),
         };
         let extracts = [&p.service_block, &p.network, &p.volume, &p.block, &p.lines]
@@ -2672,8 +2712,7 @@ impl HomelabServer {
                 .file_target(
                     &principal,
                     "file.list",
-                    &p.service,
-                    p.node.as_deref(),
+                    &address,
                     &dir_selector(dir),
                     Operation::Enumerate,
                     None,
@@ -2699,8 +2738,7 @@ impl HomelabServer {
             .file_target(
                 &principal,
                 "file.read",
-                &p.service,
-                p.node.as_deref(),
+                &address,
                 &selector,
                 Operation::Read,
                 None,
@@ -2757,7 +2795,7 @@ impl HomelabServer {
 
     #[tool(
         name = "homelab_file_edit",
-        description = "Edit an existing file under a service's directory, keeping its owner, \
+        description = "Edit an existing file under a service's directory (or, by `root` + `node`, a policy root), keeping its owner, \
                        group and mode unless owner/group/mode are given. Either 'edits' — exact \
                        search/replace pairs, each 'old' occurring exactly once (or every \
                        occurrence with replace_all); no fuzzy matching — or 'content', the whole \
@@ -2775,6 +2813,10 @@ impl HomelabServer {
     ) -> Json<ToolOutput> {
         let principal = match Self::caller() {
             Ok(p) => p,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+        let address = match file_address(&p.service, &p.root, &p.node) {
+            Ok(a) => a,
             Err(e) => return Json(ToolOutput::err(&e)),
         };
         let selector = match file_selector(p.path, p.target) {
@@ -2795,8 +2837,7 @@ impl HomelabServer {
             .file_target(
                 &principal,
                 "file.edit",
-                &p.service,
-                p.node.as_deref(),
+                &address,
                 &selector,
                 Operation::Mutate,
                 p.reason.as_deref(),
@@ -2833,7 +2874,7 @@ impl HomelabServer {
 
     #[tool(
         name = "homelab_file_write",
-        description = "Create a file or a directory under a service's directory, or replace a \
+        description = "Create a file or a directory under a service's directory (or, by `root` + `node`, a policy root), or replace a \
                        file in full. Use it for a new file, a whole rewrite, or (kind `dir`) a \
                        new directory; for a change to part of a file use homelab_file_edit. \
                        kind `file` (default, op file.write): `content` is required; requires the \
@@ -2888,12 +2929,15 @@ impl HomelabServer {
                 Err(e) => return Json(ToolOutput::err(&e)),
             };
 
+        let address = match file_address(&p.service, &p.root, &p.node) {
+            Ok(a) => a,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
         let (inv, resolved) = match self
             .file_target(
                 &principal,
                 "file.write",
-                &p.service,
-                p.node.as_deref(),
+                &address,
                 &FileSelector::Relative(p.path.clone()),
                 Operation::Mutate,
                 p.reason.as_deref(),
@@ -2937,7 +2981,7 @@ impl HomelabServer {
 
     #[tool(
         name = "homelab_file_attrs",
-        description = "Change owner, group or mode of a file under a service's directory."
+        description = "Change owner, group or mode of a file under a service's directory (or, by `root` + `node`, a policy root)."
     )]
     async fn homelab_file_attrs(
         &self,
@@ -2956,12 +3000,15 @@ impl HomelabServer {
             return Json(ToolOutput::err(&e));
         }
 
+        let address = match file_address(&p.service, &p.root, &p.node) {
+            Ok(a) => a,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
         let (_, resolved) = match self
             .file_target(
                 &principal,
                 "file.attrs",
-                &p.service,
-                p.node.as_deref(),
+                &address,
                 &FileSelector::Relative(p.path.clone()),
                 Operation::Mutate,
                 p.reason.as_deref(),
@@ -3239,24 +3286,23 @@ impl HomelabServer {
         Inventory::load(&self.cfg.inventory_path())
     }
 
-    /// Resolve `rel` under `service`'s directory for the mutation `op`: the
-    /// inventory and the target, cleared by the path guard as
-    /// [`Operation::Mutate`], authorized for `op`, and past the
+    /// Resolve `rel` at the address `service`, `root` and `node` name for
+    /// the mutation `op`: the inventory and the target, cleared by the path
+    /// guard as [`Operation::Mutate`], authorized for `op`, and past the
     /// `require_reason` policy of the resolved project
     /// ([`Self::file_target`]).
     async fn mutation_target(
         &self,
         op: &'static str,
-        service: &str,
-        node: Option<&str>,
+        (service, root, node): (&Option<String>, &Option<String>, &Option<String>),
         rel: &str,
         reason: Option<&str>,
     ) -> Result<(Inventory, authz::Authorized<ResolvedFile>), HlError> {
+        let address = file_address(service, root, node)?;
         self.file_target(
             &Self::caller()?,
             op,
-            service,
-            node,
+            &address,
             &FileSelector::Relative(rel.to_string()),
             Operation::Mutate,
             reason,
@@ -3266,7 +3312,7 @@ impl HomelabServer {
 
     #[tool(
         name = "homelab_file_remove",
-        description = "Remove a regular file or an EMPTY directory under a service's directory. \
+        description = "Remove a regular file or an EMPTY directory under a service's directory (or, by `root` + `node`, a policy root). \
                        IRREVERSIBLE except through the pre-removal snapshot the response names \
                        (rolling back is manual). Takes the project lock and a `pre-` snapshot \
                        first, as a write does. Refuses a secret path. kind `file` (default, op \
@@ -3305,8 +3351,7 @@ impl HomelabServer {
         let (inv, resolved) = match self
             .mutation_target(
                 "file.remove",
-                &p.service,
-                p.node.as_deref(),
+                (&p.service, &p.root, &p.node),
                 &p.path,
                 p.reason.as_deref(),
             )
@@ -3348,12 +3393,15 @@ impl HomelabServer {
                 Ok(a) => a,
                 Err(e) => return Json(ToolOutput::err(&e)),
             };
+        let address = match file_address(&p.service, &p.root, &p.node) {
+            Ok(a) => a,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
         let (inv, resolved) = match self
             .file_target(
                 &principal,
                 "dir.create",
-                &p.service,
-                p.node.as_deref(),
+                &address,
                 &FileSelector::Relative(p.path.clone()),
                 Operation::Mutate,
                 p.reason.as_deref(),
@@ -3398,8 +3446,7 @@ impl HomelabServer {
         let (inv, resolved) = match self
             .mutation_target(
                 "dir.remove",
-                &p.service,
-                p.node.as_deref(),
+                (&p.service, &p.root, &p.node),
                 &p.path,
                 p.reason.as_deref(),
             )
@@ -3432,7 +3479,7 @@ impl HomelabServer {
 
     #[tool(
         name = "homelab_file_rename",
-        description = "Rename a regular file within a service's directory. Never replaces: a \
+        description = "Rename a regular file within a service's directory (or, by `root` + `node`, one directory of a policy root). Never replaces: a \
                        destination that exists is refused (`conflict`, reason `exists`). Takes \
                        the project lock and a `pre-` snapshot first, as a write does. Refuses \
                        a file with more than one hard link, a move to another filesystem, a \
@@ -3447,15 +3494,15 @@ impl HomelabServer {
         Parameters(p): Parameters<FileRenameParams>,
     ) -> Json<ToolOutput> {
         const OP: &str = "file.rename";
-        // The service is resolved once and both sides resolve under that one
-        // match, so they cannot name different nodes or projects; a grant
+        // The service (or root) is resolved once and both sides resolve
+        // under it, so they cannot name different nodes or projects; a grant
         // must cover both.
         let targets = async {
+            let address = file_address(&p.service, &p.root, &p.node)?;
             self.file_targets(
                 &Self::caller()?,
                 OP,
-                &p.service,
-                p.node.as_deref(),
+                &address,
                 &[
                     FileSelector::Relative(p.from.clone()),
                     FileSelector::Relative(p.to.clone()),
@@ -5638,6 +5685,16 @@ fn parse_line_range(s: &str) -> hlctrl_core::Result<(u32, u32)> {
         });
     }
     Ok((a, b))
+}
+
+/// The address a file tool's `service`, `root` and `node` name: the shared
+/// rule ([`FileAddress::parse`]) the `hlctrl` file commands apply too.
+fn file_address(
+    service: &Option<String>,
+    root: &Option<String>,
+    node: &Option<String>,
+) -> hlctrl_core::Result<FileAddress> {
+    FileAddress::parse(service.as_deref(), root.as_deref(), node.as_deref())
 }
 
 /// Turn a caller's `path` / `target` pair into a selector.
@@ -11166,7 +11223,8 @@ mod tests {
 
     fn file_read_params(path: &str) -> FileReadParams {
         FileReadParams {
-            service: "myapp".to_string(),
+            service: Some("myapp".to_string()),
+            root: None,
             node: Some("charlie".to_string()),
             path: Some(path.to_string()),
             target: None,
@@ -11357,7 +11415,8 @@ mod tests {
             .server
             .homelab_file_write(Parameters(FileWriteParams {
                 changelog: true,
-                service: "myapp".to_string(),
+                service: Some("myapp".to_string()),
+                root: None,
                 node: Some("charlie".to_string()),
                 path: "config.txt".to_string(),
                 kind: EntryKind::File,
@@ -11390,7 +11449,8 @@ mod tests {
             .server
             .homelab_file_write(Parameters(FileWriteParams {
                 changelog: true,
-                service: "myapp".to_string(),
+                service: Some("myapp".to_string()),
+                root: None,
                 node: Some("charlie".to_string()),
                 path: "new.txt".to_string(),
                 kind: EntryKind::File,
@@ -11419,7 +11479,8 @@ mod tests {
             .server
             .homelab_file_write(Parameters(FileWriteParams {
                 changelog: true,
-                service: "myapp".to_string(),
+                service: Some("myapp".to_string()),
+                root: None,
                 node: Some("charlie".to_string()),
                 path: "new.txt".to_string(),
                 kind: EntryKind::File,
@@ -11442,6 +11503,170 @@ mod tests {
         assert_eq!(n.helper.sessions().len(), 1);
     }
 
+    /// The file tools addressed by a policy root and a relative path
+    /// (`root` + `node` in place of `service`).
+    mod root_addressed {
+        use super::*;
+
+        /// A [`FileNode`] with `<tmp>/apps/corpus/case-1/input.txt`: a
+        /// nested directory no compose project holds.
+        fn node() -> Option<FileNode> {
+            FileNode::writable(
+                |app| {
+                    let apps = app.parent().unwrap();
+                    std::fs::create_dir_all(apps.join("corpus/case-1")).unwrap();
+                    std::fs::write(apps.join("corpus/case-1/input.txt"), "in\n").unwrap();
+                },
+                "",
+            )
+        }
+
+        fn read(path: &str) -> FileReadParams {
+            let mut p = file_read_params(path);
+            p.service = None;
+            p.root = Some("apps".into());
+            p
+        }
+
+        fn write(path: &str) -> FileWriteParams {
+            FileWriteParams {
+                changelog: true,
+                service: None,
+                root: Some("apps".into()),
+                node: Some("charlie".into()),
+                path: path.into(),
+                kind: EntryKind::File,
+                content: Some("out\n".into()),
+                read_sha256: None,
+                owner: None,
+                group: None,
+                mode: None,
+                reason: None,
+            }
+        }
+
+        fn grant(target: Value) -> Principal {
+            let now = chrono::Utc::now();
+            Principal::Grant(Arc::new(grants::Grant {
+                id: grants::GrantId::parse("grt_00000000000000ad").unwrap(),
+                label: grants::GrantLabel::parse("test").unwrap(),
+                spec: serde_json::from_value(
+                    json!({"allow": [{"ops": ["file.read"], "target": target}]}),
+                )
+                .expect("spec"),
+                spec_hash: String::new(),
+                created_at: now,
+                created_by: "operator".into(),
+                expires_at: Some(now + chrono::Duration::hours(1)),
+                revoked: None,
+            }))
+        }
+
+        #[tokio::test]
+        async fn a_nested_path_with_no_project_is_read_and_listed() {
+            let Some(n) = node() else { return };
+            let Json(out) = n
+                .server
+                .homelab_file_read(Parameters(read("corpus/case-1/input.txt")))
+                .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_eq!(out.0["content"], "in\n");
+            let apps = n.fx.path().join("apps");
+            assert_eq!(
+                out.0["path"],
+                apps.join("corpus/case-1/input.txt").display().to_string()
+            );
+            let Json(out) = n
+                .server
+                .homelab_file_read(Parameters(read("corpus/")))
+                .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert!(out.0.to_string().contains("case-1"), "{:?}", out.0);
+        }
+
+        /// A write takes the lock the helper takes for the path: its
+        /// top-level directory under the projects root.
+        #[tokio::test]
+        async fn a_write_takes_the_top_level_directory_lock() {
+            let Some(n) = node() else { return };
+            let Json(out) = n
+                .server
+                .homelab_file_write(Parameters(write("corpus/case-1/out.txt")))
+                .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_eq!(out.0["created"], true);
+            assert_eq!(
+                std::fs::read_to_string(n.fx.path().join("apps/corpus/case-1/out.txt")).unwrap(),
+                "out\n"
+            );
+            let sessions = n.helper.sessions();
+            assert_eq!(sessions.len(), 1);
+            let keys: Vec<&str> = sessions[0]
+                .params
+                .keys
+                .iter()
+                .map(|k| k.name.as_str())
+                .collect();
+            assert_eq!(keys, ["corpus"]);
+        }
+
+        /// Exactly one of `service` and `root`, `root` only with `node`,
+        /// and no `compose`/`env` keyword with a root: refused before the
+        /// node is asked.
+        #[tokio::test]
+        async fn the_address_is_checked_before_anything_is_resolved() {
+            let Some(n) = node() else { return };
+            let mut both = read("x");
+            both.service = Some("myapp".into());
+            let mut neither = read("x");
+            neither.root = None;
+            let mut no_node = read("x");
+            no_node.node = None;
+            let mut keyword = read("x");
+            keyword.path = None;
+            keyword.target = Some(FileTargetParam::Compose);
+            for p in [both, neither, no_node, keyword] {
+                let Json(out) = n.server.homelab_file_read(Parameters(p)).await;
+                assert_eq!(out.0["error"], "invalid_input", "{:?}", out.0);
+            }
+            let mut absolute = write("/etc/passwd");
+            absolute.content = Some("x".into());
+            let Json(out) = n.server.homelab_file_write(Parameters(absolute)).await;
+            assert_eq!(out.0["error"], "invalid_input", "{:?}", out.0);
+            assert!(!n.ran("path.resolve"));
+            assert!(n.helper.sessions().is_empty());
+        }
+
+        /// A grant reaches a root-addressed path through a rule for that
+        /// root, never through a project rule or another root's rule.
+        #[tokio::test]
+        async fn a_grant_needs_a_rule_that_covers_the_root() {
+            let Some(n) = node() else { return };
+            let call = || {
+                n.server
+                    .homelab_file_read(Parameters(read("myapp/compose.yaml")))
+            };
+            for target in [
+                json!({"type": "project", "node": "charlie", "project": "myapp"}),
+                json!({"type": "root", "node": "charlie", "root": "other"}),
+            ] {
+                let Json(out) = principal::scope(grant(target.clone()), call()).await;
+                assert_eq!(
+                    out.0["error"], "forbidden_by_grant",
+                    "{target}: {:?}",
+                    out.0
+                );
+            }
+            assert!(!n.ran("path.resolve"));
+            let Json(out) = principal::scope(
+                grant(json!({"type": "root", "node": "charlie", "root": "apps"})),
+                call(),
+            )
+            .await;
+            assert_eq!(out.0["content"], "services: {}\n", "{:?}", out.0);
+        }
+    }
+
     /// Issue #213, the bootstrap with no special tool or argument: a project
     /// directory with no compose file and no container (made by
     /// `homelab_dataset_create`, here by the layout) resolves like any
@@ -11461,7 +11686,8 @@ mod tests {
         let write = |service: &str| {
             Parameters(FileWriteParams {
                 changelog: true,
-                service: service.to_string(),
+                service: Some(service.to_string()),
+                root: None,
                 node: None,
                 path: "compose.yaml".to_string(),
                 kind: EntryKind::File,
@@ -11499,7 +11725,8 @@ mod tests {
             .server
             .homelab_file_edit(Parameters(FileEditParams {
                 changelog: true,
-                service: "myapp".to_string(),
+                service: Some("myapp".to_string()),
+                root: None,
                 node: Some("charlie".to_string()),
                 path: Some("compose.yaml".to_string()),
                 target: None,
@@ -11542,7 +11769,8 @@ mod tests {
         let Json(out) = server
             .homelab_file_attrs(Parameters(FileAttrsParams {
                 changelog: true,
-                service: "myapp".to_string(),
+                service: Some("myapp".to_string()),
+                root: None,
                 node: None,
                 path: "compose.yaml".to_string(),
                 owner: None,
@@ -11585,7 +11813,8 @@ mod tests {
             let Json(out) = server
                 .homelab_file_attrs(Parameters(FileAttrsParams {
                     changelog: true,
-                    service: "myapp".to_string(),
+                    service: Some("myapp".to_string()),
+                    root: None,
                     node: None,
                     path: "compose.yaml".to_string(),
                     owner: s(owner),
@@ -11602,7 +11831,8 @@ mod tests {
             let Json(out) = server
                 .homelab_file_write(Parameters(FileWriteParams {
                     changelog: true,
-                    service: "myapp".to_string(),
+                    service: Some("myapp".to_string()),
+                    root: None,
                     node: None,
                     path: "x.yaml".to_string(),
                     kind: EntryKind::File,
@@ -11622,7 +11852,8 @@ mod tests {
             let Json(out) = server
                 .homelab_file_edit(Parameters(FileEditParams {
                     changelog: true,
-                    service: "myapp".to_string(),
+                    service: Some("myapp".to_string()),
+                    root: None,
                     node: None,
                     path: Some("x.yaml".to_string()),
                     target: None,
@@ -11680,7 +11911,8 @@ mod tests {
             let Json(out) = server
                 .homelab_file_edit(Parameters(FileEditParams {
                     changelog: true,
-                    service: "myapp".to_string(),
+                    service: Some("myapp".to_string()),
+                    root: None,
                     node: None,
                     path: Some("x.yaml".to_string()),
                     target: None,
@@ -12077,7 +12309,8 @@ nodes:
         fn rm(path: &str, sha: Option<&str>) -> FileRemoveParams {
             FileRemoveParams {
                 changelog: true,
-                service: "myapp".into(),
+                service: Some("myapp".into()),
+                root: None,
                 node: Some("charlie".into()),
                 path: path.into(),
                 kind: EntryKind::File,
@@ -12096,7 +12329,8 @@ nodes:
         fn mv(from: &str, to: &str) -> FileRenameParams {
             FileRenameParams {
                 changelog: true,
-                service: "myapp".into(),
+                service: Some("myapp".into()),
+                root: None,
                 node: Some("charlie".into()),
                 from: from.into(),
                 to: to.into(),
@@ -12204,7 +12438,8 @@ nodes:
         fn mkdir(path: &str, mode: Option<&str>) -> FileWriteParams {
             FileWriteParams {
                 changelog: true,
-                service: "myapp".into(),
+                service: Some("myapp".into()),
+                root: None,
                 node: Some("charlie".into()),
                 path: path.into(),
                 kind: EntryKind::Dir,
@@ -14805,7 +15040,8 @@ nodes:
         fn edit_params(n: &FileNode, edits: &[(&str, &str)]) -> FileEditParams {
             FileEditParams {
                 changelog: true,
-                service: "myapp".into(),
+                service: Some("myapp".into()),
+                root: None,
                 node: Some("charlie".into()),
                 path: Some("config/configuration.yml".into()),
                 target: None,
@@ -15180,7 +15416,8 @@ nodes:
                 .server
                 .homelab_file_write(Parameters(FileWriteParams {
                     changelog: true,
-                    service: "myapp".into(),
+                    service: Some("myapp".into()),
+                    root: None,
                     node: Some("charlie".into()),
                     path: "config/configuration.yml".into(),
                     kind: EntryKind::File,
@@ -16039,7 +16276,7 @@ nodes:
             // refuses every read; before, the override was looked up under
             // whatever the caller typed.
             let mut p = file_read_params("a.yml");
-            p.service = "myap".into();
+            p.service = Some("myap".into());
             let Json(out) = n.server.homelab_file_read(Parameters(p)).await;
             assert_eq!(out.0["error"], "reason_required", "{}", out.0);
         }
@@ -16105,7 +16342,8 @@ nodes:
             let mv = |from: &str, to: &str| {
                 Parameters(FileRenameParams {
                     changelog: true,
-                    service: "myapp".into(),
+                    service: Some("myapp".into()),
+                    root: None,
                     node: Some("charlie".into()),
                     from: from.into(),
                     to: to.into(),
@@ -16155,7 +16393,8 @@ nodes:
             let mkdir = |path: &str, mode: Option<&str>| {
                 Parameters(FileWriteParams {
                     changelog: true,
-                    service: "myapp".into(),
+                    service: Some("myapp".into()),
+                    root: None,
                     node: Some("charlie".into()),
                     path: path.into(),
                     kind: EntryKind::Dir,
@@ -16570,7 +16809,7 @@ nodes:
             };
             let read = || {
                 let mut p = file_read_params("compose.yaml");
-                p.service = "authelia".into();
+                p.service = Some("authelia".into());
                 p.node = None;
                 Parameters(p)
             };

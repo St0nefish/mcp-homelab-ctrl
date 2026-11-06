@@ -303,7 +303,7 @@ means the tool opens a `lock.session` and holds it across the operations listed.
 | `homelab_logs` | container logs from `docker.ps` (resolution) and `docker.logs`; or, for history and filtered reads, `docker.ps` and then a controller-side read of Loki. Host journals (no service) are read from Loki alone. Loki is queried by the controller over HTTP, read-only, from typed selectors; it involves no helper op | read |
 | `homelab_inspect` | `docker.ps` (resolution), `docker.container_detail`, `meta.policy_get` (the env's redaction rule, only when a value is shown whole) | read |
 | `homelab_dataset_list` | `zfs.pools`, `zfs.list`, `btrfs.*` reads, `meta.policy_get` | read |
-| `homelab_file_read` | `path.resolve`, `file.read`; a directory listing `dir.list` | read |
+| `homelab_file_read` | `path.resolve`, `file.read`; a directory listing `dir.list`; addressed by `root` in a projects root, `compose.discover` for the enclosing project | read |
 | `homelab_file_edit`, `homelab_file_write` | read: `path.resolve`, `file.read`; for a compose file `compose.locate`, `compose.config{candidate}`. Write, in a session on the project: `zfs.resolve_path`, `zfs.snapshot` (or `btrfs.subvolume_show`, `btrfs.snapshot`), `compose.config{candidate}` again, `file.write`, `file.attrs` for differing attributes | reversible |
 | `homelab_file_attrs` | session: snapshot as above, `file.attrs` | reversible |
 | `homelab_file_write` with `kind: dir` | session: snapshot, `dir.create` (one level; `parents` is never sent) | reversible |
@@ -487,7 +487,11 @@ refusal.
 
 Every file-tree mutation tool takes a snapshot of the volume that owns the
 target path before it changes anything, inside the same lock session as the
-change (`hlctrl_core::files::snapshot::capture_pre_write`):
+change (`hlctrl_core::files::snapshot::capture_pre_write`). A path addressed
+by policy root that lies in no project is locked by its top-level directory
+under a projects root; in a root that holds no projects nothing is locked, so
+the snapshot and the change are separate helper calls
+(`hlctrl_core::priv_client::WriteConn`):
 
 - **Covered:** `homelab_file_edit`, `_file_write`, `_file_attrs`,
   `_file_remove`, `_dir_remove`, `_file_rename`, `_secret_set`,
@@ -496,10 +500,11 @@ change (`hlctrl_core::files::snapshot::capture_pre_write`):
   (matched by device, so a nested dataset is found), then `zfs.snapshot` takes
   `<dataset>@pre-<slug>-<YYYYmmddTHHMMSS>`. The helper composes the name; the
   snapshot is never recursive.
-- **btrfs:** `btrfs.subvolume_show` on the project directory, then
-  `btrfs.snapshot`, a read-only snapshot at `<subvolume>/.snapshots/pre-<slug>-<ts>`.
-  A project directory that is not a subvolume cannot be snapshotted, and the
-  write is refused.
+- **btrfs:** `btrfs.subvolume_show` on the project directory (for a path in no
+  project: its top-level directory under a projects root, or the root itself),
+  then `btrfs.snapshot`, a read-only snapshot at `<subvolume>/.snapshots/pre-<slug>-<ts>`.
+  A directory that is not a subvolume cannot be snapshotted, and the write is
+  refused.
 - **Not covered:** dataset operations (`homelab_dataset_create`, `_set`,
   `_share`), `homelab_compose` and `homelab_compose_remove`. They act
   on datasets or running state, not on files. Only the file tools and the
@@ -1437,6 +1442,7 @@ unless marked unverified.
 | Helper self-update (`helper.update`, `helper.update_status`) | Done in code; **no VM or live-node test**. Debian: signed release downloaded with `curl` from the policy's `update.registry_url`, Ed25519 verified against the policy's `update.public_key` before anything runs, staged file's `--version` and `check-policy` run, `.prev` kept, atomic rename (`crates/hlctrl-priv/src/ops/update.rs`). NixOS: starts `nixos-upgrade.service`. Opt-in per node by the `update` policy section. Controller: `hlctrl privileges --update`, `hlctrl privileges --status`, `homelab_helper_update`, `homelab_helper_status`, and the server's startup auto-reconcile of helpers older than the server (`Propagator::update_helpers`). Release signing (`HLCTRL_SIGNING_KEY`) is in `release.yml`. **Unverified:** the anonymous download and the `Bearer` token header against the live Gitea registry; the NixOS path on a node. |
 | Path guard | Done. Shared grammar and evaluation in `hlctrl_priv::guard`; helper policy is closed for paths, broad-read for datasets; compiled-in `ALWAYS_BLOCKED`. |
 | Path resolution | Done. `openat2` beneath root fds, no symlinks, no hardlink mutation, a clippy ban on path-taking `std::fs` calls. |
+| File tools by policy root | Done. Every file tool and `hlctrl` file command takes `service` or `root` + `node` (`hlctrl_core::files::target::FileAddress`); a root-addressed path is relative (absolute and `..` refused), its root a lookup key into the helper-reported policy, resolved by `files::target::resolve_root_file` with the same guard, secret floor and symlink refusal; the enclosing project from `compose.discover` gives its lock, compose validation and grant target, a path in no project is `OpTarget::Path` without `project` (covered by `root`, unscoped `path` and `node` rules only), a compose file name in no project is refused (`unvalidated_compose`), the root itself is read-only. No helper or protocol change. Unit-tested against the real helper ops over a tempdir and a canned helper; no VM test exercises it. |
 | Secrets floor | Done. `crates/hlctrl-priv/src/floor.rs`; write-only `secrets/`; `secret.set`/`env_keys`/`env_set`/`generate`/`copy`; `homelab_secret_list` returns names, sizes, times and env key names, never content or a hash. |
 | By-reference secret write | Done. `homelab_secret_set` resolves `op://` with the `op` CLI under its own service-account token; plaintext only in a zeroizing buffer and the helper's stdin stream. |
 | Helper-side secret values | Done. `homelab_secret_generate` and `homelab_secret_copy` (`hlctrl secret-generate`, `secret-copy`) over `secret.generate` and `secret.copy`: the value is drawn or copied inside the helper and never reaches the controller; grantable (a copy on project or root rules covering both projects, never a node rule); pre-write snapshot of the destination. Unit-tested against the real helper ops over a tempdir; VM suite cases `helper_secret_generate_and_copy` and `helper_secret_copy_and_generate_stay_in_secrets`. |
