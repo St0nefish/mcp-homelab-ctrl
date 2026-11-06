@@ -4,16 +4,17 @@
 integration, the secret backend, the approval policy, and the §5 step 6
 pre-operation snapshot are built and tested. `homelab_secret_set` resolves
 `op://` references itself, through a 1Password service-account token held by
-the server — no workstation or client-side component is involved. Everything
-below is decided unless marked **Open**.
+the server. Everything below is decided except §8.
 **Builds on:** `operation-safety-architecture.md` (path guard, operation
 catalogue, approval, reversibility) and `decisions/node-privileged-helper.md`
 (the node-side helper every file operation goes through).
 **Related:** [`mcp-oauth-design.md`](mcp-oauth-design.md),
 [`decisions/homelab-ctrl-consolidation-plan.md`](decisions/homelab-ctrl-consolidation-plan.md).
 
-MCP tools — the primary surface; CLI parity is optional — to list, read, and edit
-files under each project's root on a node (a `projects = true` root of its policy): compose files, `.env`, and config that
+MCP tools and `hlctrl` commands (`file-list`, `file-read`, `file-edit`,
+`file-write`, `file-attrs`, `file-remove`, `file-rename`, `dir-create`,
+`dir-remove`, `secret-list`, `secret-set`) over the same core functions, to
+list, read, and edit files under each project's root on a node (a `projects = true` root of its policy): compose files, `.env`, and config that
 services expect to be managed by file edits (Traefik file provider, homepage).
 Docker secrets are writable by reference and never readable. Config files that
 mix settings with inline secrets are served **masked** instead of denied (§3.5).
@@ -77,8 +78,8 @@ except the secret tools' own entry points (`homelab_secret_list`,
 
 - the per-service secrets path
 - `/run/secrets/**`
-- a filename floor for well-known secret material, initially `acme.json`,
-  `*.key`, `*.pem`, `id_rsa*`, `id_ed25519*`, `.htpasswd`
+- a filename floor for well-known secret material: `.htpasswd`, `acme.json`,
+  `*.key`, `*.pem`, `*.p12`, `*.pfx`, `id_rsa*`, `id_ecdsa*`, `id_ed25519*`
 - any path with a `.zfs` or `.snapshots` component (ZFS snapshot directory,
   btrfs/snapper snapshots), matched case-insensitively. A file reached through
   a snapshot is a past copy of a live file under a different path, so every
@@ -86,13 +87,11 @@ except the secret tools' own entry points (`homelab_secret_list`,
   it. This one also applies in the secret tools' own entry points, and a
   listing hides such entries.
 
-Deriving additional deny paths from each compose file's top-level
-`secrets: { <name>: { file: … } }` entries is a later addition.
-
 ### 3.3 Drift lint
 
-A lint flags `.env` and config keys matching `PASSWORD|TOKEN|SECRET|KEY|_PW`, or
-values with high entropy. It reports key names and file paths only, never values.
+A lint flags `.env` and config keys containing `PASSWORD`, `PASSWD`, `SECRET`,
+`TOKEN`, `APIKEY`, `API_KEY`, `CREDENTIAL`, `PRIVATE_KEY`, `_PW` or
+`PASSPHRASE`, or values with high entropy. It reports key names and file paths only, never values.
 
 ### 3.4 Rollout
 
@@ -168,7 +167,7 @@ when either test hits, subject to the exemptions below.
   `api_keys: [x]` are not. The key is
   split into words at `_`, `-`, `.`, spaces and camelCase boundaries (`apiKey`,
   `APIKey`), and a plural is reduced to its singular (`tokens`, `ssh_keys`). The
-  last word masks if it is exactly `key`, `pw` or `private`, or ends in
+  last word masks if it is exactly `key`, `pw`, `pass`, `pwd` or `private`, or ends in
   `secret`, `password`, `passwd`, `passphrase`, `token`, `credential(s)` or
   `apikey` (so `clientsecret` and `accesstoken` match; `monkey` and `rsvp` do
   not). `mask_keys` (on any key of the path) and `mask_paths` add to this;
@@ -226,8 +225,8 @@ returns. A server restart draws a new key, so tokens from before it fail as
 function (`files::read::serve`) that the MCP server and the `hlctrl` CLI both
 use: `hlctrl file-read` of a redacted file prints the masked text, and
 `hlctrl compose-read` masks a redacted compose file (and applies the §3.2
-floor) before extracting. The CLI has no raw-read flag, and no file
-edit/write commands.
+floor) before extracting. The CLI has no raw-read flag: `hlctrl file-read`,
+`file-edit` and `file-write` apply the same masking and refusals as the tools.
 
 **Masked edit.** `homelab_file_edit` matches each `old` against the masked view
 a read returned — never the real text, so an agent cannot confirm a guessed
@@ -326,7 +325,9 @@ and referenced from the file with a `{{ … }}` reference through
 
 ## 4. Tools
 
-Names use the current `homelab_` prefix and follow the project rename.
+`homelab_file_remove`, `homelab_file_rename` and `homelab_file_write` with
+`kind: dir` follow the same resolution, guard, lock and pre-write snapshot steps
+(§5); their arguments are in TOOLS.md.
 
 ### `homelab_file_read` of a directory
 
@@ -339,12 +340,12 @@ List a service directory or a subdirectory of it (op `file.list`).
 
 ### `homelab_file_read`
 
-Read one file. Replaces `homelab_compose_read`.
+Read one file.
 
 - **Args:** `service` (required), `node` (optional), and exactly one of `path`
   (relative to the service directory) or `target` (keyword). With
-  `target: "compose"`, an optional `select` carries over `homelab_compose_read`'s
-  extraction modes (`service_block`, `network`, `volume`, `block`, `lines`).
+  `target: "compose"`, an optional `select` extracts a part of the compose file
+  (`service_block`, `network`, `volume`, `block`, `lines`).
 - **Keywords:**
   - `compose` — the service's compose file, resolved from its containers'
     `com.docker.compose.project.config_files` label, so the file name
@@ -526,8 +527,7 @@ What the helper will touch is bounded by the node policy
 
 hlctrl-mcp resolves `op://` references itself. It holds a 1Password
 **service-account** token, scoped to `read_items` on the `homelab` vault, and
-runs the `op` CLI as a subprocess to read each reference. No workstation, no
-tunnel, no operator session is involved.
+runs the `op` CLI as a subprocess to read each reference.
 
 ### 6.1 Mechanism
 
@@ -545,9 +545,9 @@ tunnel, no operator session is involved.
   default; with `--no-newline` the child's stdout is the value verbatim.
   Stripping a line ending on top of that would delete a byte the secret owns —
   every PEM key and certificate ends with a newline — so the flag and a strip
-  are never combined. This is the project's first local subprocess, and the
+  are never combined. A secret's trailing byte is data, not framing: the
   whitespace rule (`CLAUDE.md`) covers local subprocess output exactly as it
-  covers SSH output: a secret's trailing byte is data, not framing.
+  covers SSH output.
 - **Timeout:** 15 seconds by default (`HOMELAB_MCP_OP_TIMEOUT_SECS`). A service
   account never prompts a human, so there is nothing to wait on.
 
@@ -587,8 +587,9 @@ Approval is enforced by the MCP client, not the server, through the per-tool
 `_meta["anthropic/requiresUserInteraction"]` flag, set on exactly
 `homelab_compose_remove`, `homelab_secret_set`, `homelab_dataset_destroy`,
 `homelab_dataset_rollback`, `homelab_snapshot_destroy`, `homelab_docker_image_prune`,
-`homelab_file_remove` and `homelab_dataset_set` (and the four grant
-administration tools; TOOLS.md §Conventions).
+`homelab_helper_update`, `homelab_file_remove`, `homelab_dataset_set`,
+`homelab_sanoid_set` and `homelab_sanoid_remove` (and the four grant
+administration tools; `DESIGN.md` §6.2).
 
 - **Claude Code v2.1.199+** prompts for a flagged tool on every call, in every
   permission mode including `bypassPermissions`, offers no "don't ask again",
@@ -609,10 +610,4 @@ administration tools; TOOLS.md §Conventions).
 
 ## 8. Open decisions
 
-- **`file_read` keywords** beyond `compose` and `env`.
-- **Size cap** value, and the default **mode** for new files.
-- **Secret storage layout** — the exact per-service path — and the **owner and
-  mode of secret files**, which must be readable by the container's user through
-  the bind mount.
-- **Default `require_reason` table** for every tool.
-- **Snapshot granularity** — one per edit, or one per approval window.
+- **`file_read` keywords** other than `compose` and `env` are not defined.

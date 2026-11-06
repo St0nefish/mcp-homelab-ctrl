@@ -783,4 +783,4 @@ Review focus: test harness completeness, fixture parity, removed-behavior flags.
 
 **Top 3 risks**: (1) Async migration correctness in the 14-step `deploy_inner` pipeline (rollback paths are load-bearing; cancel safety under tokio); (2) Lock reconciliation breaking P2 VM tests (path formula change + sudo requirements are VM-environment-sensitive); (3) Parallel deploy correctness under concurrency=2+ (ZFS snapshot conflicts, semaphore ordering, Gitea status race conditions).
 
-**Doc path**: `docs/p3-deploy-migration-design.md`
+**Doc path**: `docs/decisions/p3-deploy-migration-design.md`

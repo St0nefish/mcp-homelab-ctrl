@@ -2,27 +2,55 @@
 
 A Rust control plane for the homelab. Crate layout:
 
+- **`hlctrl-priv`** (library + binary `hlctrl-priv`) — the node-side privileged helper:
+  runs as root on each node and serves a closed set of typed JSON-RPC ops. Every node
+  operation goes through it.
+- **`hlctrl-validate`** (library) — syntax checks (YAML, JSON, `.env`, `.toml`) for files
+  written through the file tools.
 - **`hlctrl-core`** (library) — all shared logic: inventory, SSH dispatch, service
   discovery, compose-file reads, changelog, and the client for the node-side
-  `hlctrl-priv` helper through which every node operation goes.
+  `hlctrl-priv` helper.
 - **`hlctrl-compose`** (library) — parallel compose engine built on `hlctrl-core`:
-  SSH-first dispatch (`docker compose --progress json -f <remote> <op>` over
-  `SshRunner`), `RunEvent` streaming, two-level concurrency (global + per-node
-  semaphores, acquired global-then-node), dependency-ordered scheduling, and an
-  image-staleness checker. Modules: `event`, `model`, `dispatch`, `deps`,
-  `discovery`, `filter`, `scheduler`, `checker`.
+  dispatch through the node helper (`compose.run`, `compose.build` over
+  `SshRunner::priv_client`), `RunEvent` streaming, two-level concurrency (global +
+  per-node semaphores, acquired global-then-node), dependency-ordered scheduling, and an
+  image-staleness checker. Modules: `event`, `model`, `dispatch`, `outcome`, `deps`,
+  `discovery`, `filter`, `scheduler`, `checker`, `registry`.
 - **`hlctrl-tui`** (library) — ratatui TUI driven by the `RunEvent` stream from
   `hlctrl-compose`.
 - **`hlctrl`** / **`hlctrl-cli`** (binary) — thin CLI: arg parsing → `hlctrl-core` /
   `hlctrl-compose` / `hlctrl-tui` calls. Compose surface:
-  `hlctrl compose <up|down|pull|start|restart|stop|rebuild|rm|rmi|check>`
+  `hlctrl compose <up|down|pull|start|restart|stop|kill|rebuild|rm|rmi|check>`
   with single-service / `--node` / `--all-nodes` target selection and
   TUI (default on a terminal) / `--json` (NDJSON) / `--no-tui` (headless) rendering.
 - **`hlctrl-mcp`** (binary) — MCP server that lets agents in any project, on any
-  machine, drive homelab ops: inventory, discovery, deploys, and the changelog.
+  machine, drive homelab ops: inventory, discovery, compose operations, file and
+  storage tools, and the changelog.
+- **`hlctrl-test-harness`** (library) — shared harness for the VM integration tests.
 
 `hlctrl` and `hlctrl-mcp` are thin wrappers over the shared libraries; neither
 shells out to the other.
+
+## Getting started
+
+To stand up your own controller and node, follow [`docs/setup.md`](docs/setup.md): a
+runbook written for a coding agent to execute, with a human doing the steps that need one.
+The sibling project `agent-sandbox` (sandboxed agent containers) is an optional consumer of
+this server's grant routes; `docs/setup.md` Stage 5 covers it.
+
+## Documentation
+
+- [`docs/setup.md`](docs/setup.md) — runbook: deploying a controller and its nodes.
+- [`docs/DESIGN.md`](docs/DESIGN.md) — architecture, auth model, build phasing.
+- [`docs/TOOLS.md`](docs/TOOLS.md) — the MCP tool contract and server configuration.
+- [`docs/mcp-oauth-design.md`](docs/mcp-oauth-design.md) — OAuth resource-server authentication.
+- [`docs/operation-safety-architecture.md`](docs/operation-safety-architecture.md) — the safety contract: layering, operation catalogue, reversibility, approval, path guard.
+- [`docs/filesystem-privileges.md`](docs/filesystem-privileges.md) — what a node must grant the helper.
+- [`docs/file-management-design.md`](docs/file-management-design.md) — the file and secret tools.
+- [`packaging/README.md`](packaging/README.md) — installing the node helper (NixOS, Ansible, units).
+- [`integration/README.md`](integration/README.md) — the VM integration-test harness.
+- [`crates/hlctrl-core/docs/service-usage.md`](crates/hlctrl-core/docs/service-usage.md) — the rules agents read through `homelab_usage` / `hlctrl usage`.
+- [`docs/decisions/`](docs/decisions/) — point-in-time records (migration plans, review write-ups), not specifications.
 
 ## Configuration
 

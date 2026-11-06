@@ -6,8 +6,8 @@ mechanism and is on when the `HOMELAB_MCP_OAUTH_*` variables are set; the
 static bearer token of `DESIGN.md` §6.1 is accepted alongside it as a
 transitional mechanism. The deployment's authorization server is Authelia, with
 the pre-registered public client `mcp-hl-ctrl` (§3). Configuration reference:
-`TOOLS.md`, Configuration section. Everything below is decided unless marked
-**Open**.
+`TOOLS.md`, Configuration section. Everything below is decided except §4
+(checks to run on the deployed versions) and §5 (open decisions).
 **Related:** [`file-management-design.md`](file-management-design.md).
 
 ---
@@ -33,7 +33,8 @@ Break-glass and the accepted residual risk are in `DESIGN.md` §6.1.
   unknown `kid` is throttled; `iss` compared byte-for-byte (copy it from the
   provider's discovery document; Authelia's has no trailing slash); `aud` must
   contain `HOMELAB_MCP_OAUTH_AUDIENCE`; `exp` required; small clock-skew leeway
-  (crate default 60 s). A required scope is always enforced.
+  (crate default 60 s). A required scope is always enforced. (The JWKS refresh
+  interval and the clock-skew leeway are the crate's; unverified here.)
 - **Audience.** `AUDIENCE` is whatever the provider actually puts in `aud`,
   which differs by provider:
   - *Resource-URL audience (deployed).* Authelia never puts the `client_id` in
@@ -139,7 +140,8 @@ pre-registered client avoids this.
 ## 5. Open decisions
 
 - **Static bearer token:** transitional; it is removed once every client
-  authenticates by OAuth.
+  authenticates by OAuth (`HOMELAB_MCP_OAUTH_ACCEPT_STATIC_BEARER=false` turns
+  it off today).
 - **Traefik forward-auth** (#52): whether any forward-auth layer remains in front
   of the server once it validates tokens itself.
 
@@ -148,7 +150,8 @@ pre-registered client avoids this.
 Per-tool restriction is by principal, with one OAuth scope. An operator token
 (any valid OAuth access token, or the static token) is full access to every
 tool on `/mcp` except the administration tools (`homelab_grant_create`,
-`_list`, `_show`, `_revoke`, `_extend`, `_update`, `homelab_audit_list`) and
+`_list`, `_show`, `_revoke`, `_extend`, `_update`, `_schema`, `_validate`,
+`homelab_audit_list`) and
 `homelab_report_status`, which only a grant can call: every client
 is issued a write-capable token, so tool scopes on the other tools would gate
 nothing. A grant token on `/mcp/grant` is restricted to the tools whose

@@ -13,13 +13,13 @@
 # Deep-Review Remediation Campaign — State & Resume Guide
 
 > Working doc for the multi-wave campaign that fixes everything in
-> `docs/deep-code-review.md`. Written so the campaign can resume cleanly after a
-> context compaction. **Read this + `docs/deep-code-review.md` (findings) +
-> `docs/ssh-migration-blueprint.md` (SSH design) to reload context.**
+> `docs/decisions/deep-code-review.md`. Written so the campaign can resume cleanly after a
+> context compaction. **Read this + `docs/decisions/deep-code-review.md` (findings) +
+> `docs/decisions/ssh-migration-blueprint.md` (SSH design) to reload context.**
 
 ## Wave 8 — post-re-review residual fixes (COMPLETE)
 
-The deep review was re-run (`docs/deep-code-review-v2.md`): the 7-wave campaign
+The deep review was re-run (`docs/decisions/deep-code-review-v2.md`): the 7-wave campaign
 closed 36/42 tracked items but left **1 security regression + 5 partial fixes + 4
 new defects**. Wave 8 fixed the 9 verified findings (adversarially verified + full
 workspace gate green: fmt + clippy `-D warnings` + 1502 tests, 0 failed):
@@ -277,5 +277,5 @@ FAILED" will NOT catch a test that fails to COMPILE.
 - Parallel agents MUST own disjoint files (same-crate concurrent edits race the build).
 - Always re-run the gate myself; verify agents have caught real misses (Wave 0a found 2
   extra unsafe sites; the lock-release race only showed on the real VM).
-- `docs/deep-code-review.md` line numbers may have drifted as fixes landed — agents
+- `docs/decisions/deep-code-review.md` line numbers may have drifted as fixes landed — agents
   should re-locate by symbol/pattern, not trust line numbers.

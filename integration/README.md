@@ -49,6 +49,11 @@ integration/
   vm.conf.local.example   Template for your local overrides (copy to vm.conf.local)
   vm.conf.local           Your local overrides (gitignored)
   VERSION                 major.minor version for base image naming
+  docker-compose.vm-test.yml  The ci-test container and workspace volume used by --compose-up / --compose-test
+  ci-test-image/
+    Dockerfile            The ci-test image the suites run in
+  lib/
+    bridge-net.sh         NIC2 MAC derivation and cloud-init network-config
   qemu/
     launch-vm.sh          Low-level QEMU launcher (local/interactive helper)
     wait-for-ssh.sh       Polls SSH until cloud-init-complete marker appears
@@ -90,7 +95,7 @@ integration/
 
 ## Host prerequisites
 
-The KVM host (`VM_HOST_ADDR`, default `charlie` / `charlie-deployer`) needs:
+The KVM host (`VM_HOST_ADDR`, user `VM_HOST_USER`) needs:
 
 ### Required packages
 
@@ -311,12 +316,12 @@ never runs QEMU itself.
 | Workflow | What it does with the VM suite |
 |----------|--------------------------------|
 | `ci.yml` `ci-fast` (every PR push) | Compile-checks the integration targets only (`cargo test --workspace --all-targets --no-run`). Never boots a VM. |
-| `ci.yml` `ci-slow` (an armed PR whose diff touches a code path) | Boots the VM, provisions the helper and runs the four suites on the PR **merged onto master**. A PR merges only when it passes; the helper it installed is kept for the release (`stash-tested-priv.sh`) and the tree's image is tagged `:tree-<tree>` only after it. |
+| `ci.yml` `vm` (gated by `ci-slow`; an armed PR whose diff touches a code path) | Boots the VM, provisions the helper and runs the four suites on the PR **merged onto master**. A PR merges only when it passes; the helper it installed is kept for the release (`stash-tested-priv.sh`) and the tree's image is tagged `:tree-<tree>` only after it. |
 | `master.yml` | `test` (the fallback, for a merge commit whose tree `ci-slow` did not test) runs the same suite on that commit. `build-ci-test-image` / `build-vm-base-image` rebuild the `ci-test` image when `integration/ci-test-image/` changed and the VM base image when `integration/packer/` changed. |
 | `release.yml` | Runs no suite: it promotes the tested tree's image and publishes the helper binary that suite tested. |
 
 ```text
-ubuntu-latest runner  --SSH-->  VM_HOST_ADDR (KVM host, user: VM_HOST_USER)
+heavy runner          --SSH-->  VM_HOST_ADDR (KVM host, user: VM_HOST_USER)
                                    runs: vm-test.sh --boot
                                          (QEMU: NIC1 user-mode + NIC2 tap on VM_BRIDGE)
 guest gets a DHCP lease on the LAN; the LAN's DNS registers
@@ -327,7 +332,7 @@ runner runs: vm-test.sh --wait-ssh, --provision-helper, --compose-up, --compose-
 
 ### The VM suite step (`.gitea/scripts/vm-suite.sh`)
 
-Step environment (identical in `ci.yml` `ci-slow` and `master.yml` `test`):
+Step environment (identical in `ci.yml` `vm` and `master.yml` `test`):
 
 | Variable | Value |
 |----------|-------|
@@ -353,8 +358,8 @@ Secrets and variables the job reads:
 Steps, in order:
 
 1. Before the step, the job built the static `hlctrl-priv`
-   (`x86_64-unknown-linux-musl`, `.gitea/scripts/build-priv-binary.sh`). The
-   script builds the app binaries and the four stripped integration test
+   (`x86_64-unknown-linux-musl`, `.gitea/scripts/build-priv-binary.sh`).
+   `vm-suite.sh` builds the app binaries and the four stripped integration test
    binaries (`integration-core`, `-mcp`, `-compose`, `-cli`).
 2. The `ci-test` image: built from the tree into the local daemon when
    `integration/ci-test-image/` changed against the PR's base (or the commit's
@@ -432,5 +437,4 @@ MAC share a lease and only one hostname resolves (the other waits in `--wait-ssh
 until it gives up). `vm-test.sh` and `qemu/launch-vm.sh` both derive it from
 `VM_NAMESPACE` (`52:54:00:` plus three bytes of its md5) and tell the guest through
 the cloud-init `network-config` (a `ci-lan` definition matching that MAC); both
-live in `lib/bridge-net.sh`. The base image's netplan still matches the old
-constant, which is harmless.
+live in `lib/bridge-net.sh`.

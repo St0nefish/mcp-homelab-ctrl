@@ -4,13 +4,9 @@ Installs the `hlctrl-priv` node helper: the pinned static binary, the `hlctrl` u
 systemd units from `packaging/systemd/`, the sshd Match block from
 `packaging/sshd/50-hlctrl.conf`, the sysctl, the policy and root's registry auth.
 
-The role reads the units and the sshd block from `../../systemd/` and `../../sshd/`, so it
-must be used from this repository's layout (e.g. `roles_path` pointing at
-`packaging/ansible`).
-
-Requirement: run the role from this repository (a checkout or a submodule). It reads the
-units and the sshd block through `{{ role_path }}/../../`, so copying the role directory
-alone breaks it.
+The role reads the units and the sshd block through `{{ role_path }}/../../`, so it must be
+used from this repository's layout (a checkout or a submodule, e.g. `roles_path` pointing at
+`packaging/ansible`); copying the role directory alone breaks it.
 
 ## Variables
 
@@ -37,9 +33,9 @@ drop-in the role checks, with `sshd -T -C user=hlctrl,...`, that every keyword o
 is in effect (`ForceCommand <path> relay`, every forwarding off, no TTY, no user rc), and that
 the block does not apply to another user.
 
-The retired variables `hlctrl_priv_state_repo_url`, `hlctrl_priv_state_git_credentials` and
-`hlctrl_priv_state_dir` are refused; `docs/decisions/config-repo-split.md` is the migration
-runbook.
+The variables `hlctrl_priv_state_repo_url`, `hlctrl_priv_state_git_credentials` and
+`hlctrl_priv_state_dir` are refused; use the `hlctrl_priv_config_*` variables
+(`docs/decisions/config-repo-split.md`).
 
 ## Self-update policy block
 
@@ -86,17 +82,12 @@ stays as it was. A node's helper must be updated
 push does not reach it.
 
 The helper requires the file and every directory above it, up to `/`, to be root-owned and
-not group- or other-writable, so the clone must stay root's; never edit it by hand. An
-Setting the variable back to empty removes the drop-in, so the helper reads
-`/etc/hlctrl/policy.yaml` again; the clone stays until removed by hand.
+not group- or other-writable, so the clone must stay root's; never edit it by hand. Setting the variable back to empty removes the drop-in, so the helper
+reads `/etc/hlctrl/policy.yaml` again; the clone stays until removed by hand.
 
 The templated policy is installed as `/etc/hlctrl/policy.yaml`. The helper reads policy only
-from a path ending `.yaml` or `.yml`.
-
-Rollout order: a node whose installed systemd drop-in still sets `HLCTRL_POLICY_PATH=.../policy.toml`
-refuses to start under the current helper binary. Apply this role (which rewrites the drop-in to
-`policy.yaml`) before, or together with, the binary update. `update-binary.yml` stops before replacing
-the binary when the installed drop-in does not name a `.yaml`/`.yml` policy.
+from a path ending `.yaml` or `.yml`; `update-binary.yml` stops before replacing the binary
+when the installed drop-in does not name one.
 
 ## Handlers
 
