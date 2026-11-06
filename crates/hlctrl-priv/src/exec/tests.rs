@@ -391,7 +391,7 @@ fn lock_fds_are_not_inherited() {
     use crate::proto::ops::LockMode;
     use crate::proto::types::LockName;
 
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::test_tmpfs::tmpfs_tempdir();
     let locks = root.path().join("locks");
     let holders = root.path().join("holders");
     for d in [&locks, &holders] {

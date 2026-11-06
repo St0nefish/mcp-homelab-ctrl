@@ -34,6 +34,9 @@ use hlctrl_priv::proto::wire::Request;
 use hlctrl_priv::server::{Dispatcher, NoLog, Server, StaticHost, peer_cred};
 use serde_json::{Value, json};
 
+#[path = "support/tmpfs.rs"]
+mod tmpfs;
+
 // ---------------------------------------------------------------------------
 // Fixture
 // ---------------------------------------------------------------------------
@@ -53,6 +56,9 @@ fn mode_of(path: &Path) -> u32 {
 
 struct Fx {
     root: tempfile::TempDir,
+    /// The lock directories, which must be on tmpfs; the project roots cannot be
+    /// (`/dev/shm`, the fallback tmpfs, lies under the forbidden `/dev`).
+    _locks: tempfile::TempDir,
     rt: Arc<Runtime>,
     locker: Locker,
     /// The lock directory is on tmpfs, so project-root mutations can lock.
@@ -78,8 +84,6 @@ impl Fx {
         mkdir(&t.join("apps/web"), 0o755);
         std::fs::write(t.join("apps/web/compose.yml"), b"services: {}\n").unwrap();
         mkdir(&t.join("other"), 0o755);
-        mkdir(&t.join("locks"), 0o700);
-        mkdir(&t.join("holders"), 0o700);
         let td = t.display();
         let yaml = format!(
             r#"
@@ -108,7 +112,13 @@ fs:
                 return None;
             }
         };
-        let dirs = LockDirs::new(t.join("locks"), t.join("holders"));
+        let lock_root = tmpfs::tmpfs_tempdir();
+        mkdir(&lock_root.path().join("locks"), 0o700);
+        mkdir(&lock_root.path().join("holders"), 0o700);
+        let dirs = LockDirs::new(
+            lock_root.path().join("locks"),
+            lock_root.path().join("holders"),
+        );
         let locks_ok = match dirs.check() {
             Ok(()) => true,
             Err(e) => {
@@ -131,6 +141,7 @@ fs:
         });
         Some(Fx {
             root,
+            _locks: lock_root,
             rt,
             locker,
             locks_ok,

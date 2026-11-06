@@ -51,3 +51,9 @@ pub mod relay;
 pub mod server;
 #[cfg(feature = "server")]
 pub mod zfs;
+
+/// The tmpfs temp directory the lock-holding unit-test fixtures use; shared by
+/// path with the integration tests (`tests/support/tmpfs.rs`).
+#[cfg(all(test, feature = "server"))]
+#[path = "../tests/support/tmpfs.rs"]
+mod test_tmpfs;

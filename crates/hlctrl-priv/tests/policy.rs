@@ -22,6 +22,9 @@ use hlctrl_priv::policy::{FORBIDDEN_ROOTS, PolicyError};
 use hlctrl_priv::server::{PolicyLoadError, PolicySource, peer_cred};
 use proptest::prelude::*;
 
+#[path = "support/tmpfs.rs"]
+mod tmpfs;
+
 fn own_uid() -> u32 {
     let (a, _b) = UnixStream::pair().unwrap();
     peer_cred(&a).unwrap().uid
@@ -37,6 +40,10 @@ fn chmod(path: &Path, mode: u32) {
 
 struct Fx {
     root: tempfile::TempDir,
+    /// The lock directories (`locks/`, `holders/`), which must be on tmpfs. The
+    /// policy roots cannot be: `/dev/shm`, the fallback tmpfs, lies under the
+    /// forbidden `/dev`.
+    lock_root: tempfile::TempDir,
     cfg: LoadConfig,
 }
 
@@ -56,9 +63,9 @@ impl Fx {
         mkdir(&t.join("etc"), 0o755);
         mkdir(&t.join("etc/hlctrl"), 0o755);
         mkdir(&t.join("srv"), 0o755);
-        mkdir(&t.join("run"), 0o755);
-        mkdir(&t.join("run/locks"), 0o700);
-        mkdir(&t.join("run/holders"), 0o700);
+        let lock_root = tmpfs::tmpfs_tempdir();
+        mkdir(&lock_root.path().join("locks"), 0o700);
+        mkdir(&lock_root.path().join("holders"), 0o700);
         std::fs::write(t.join("protected_hardlinks"), b"1\n").unwrap();
         std::fs::write(
             t.join("passwd"),
@@ -75,13 +82,17 @@ impl Fx {
                     t.join("etc").to_str().unwrap().into(),
                 ],
                 protected_hardlinks: Some(t.join("protected_hardlinks").to_str().unwrap().into()),
-                lock_dirs: Some(LockDirs::new(t.join("run/locks"), t.join("run/holders"))),
+                lock_dirs: Some(LockDirs::new(
+                    lock_root.path().join("locks"),
+                    lock_root.path().join("holders"),
+                )),
                 accounts: AccountDb::new(
                     t.join("passwd").to_str().unwrap().to_string(),
                     t.join("group").to_str().unwrap().to_string(),
                 ),
             },
             root,
+            lock_root,
         };
         fx.write_policy(&fx.good_policy());
         Some(fx)
@@ -89,6 +100,11 @@ impl Fx {
 
     fn path(&self, rel: &str) -> PathBuf {
         self.root.path().join(rel)
+    }
+
+    /// A path under the lock directories' tmpfs parent.
+    fn lock_path(&self, rel: &str) -> PathBuf {
+        self.lock_root.path().join(rel)
     }
 
     fn good_policy(&self) -> String {
@@ -303,6 +319,9 @@ fn a_group_writable_ancestor_of_an_overridden_policy_path_is_refused() {
 #[test]
 fn a_root_containing_the_policy_file_is_refused() {
     let Some(fx) = Fx::new() else { return };
+    if !on_tmpfs(&fx) {
+        return;
+    }
     let cfg = fx.inside_tempdir(fx.moved());
     let var = fx.path("var");
     let text = format!(
@@ -462,7 +481,7 @@ fn protected_hardlinks_must_read_one() {
 #[test]
 fn runtime_directories_must_be_0700_owned_and_on_tmpfs() {
     let Some(fx) = Fx::new() else { return };
-    chmod(&fx.path("run/holders"), 0o750);
+    chmod(&fx.lock_path("holders"), 0o750);
     let e = fx.load().unwrap_err();
     assert!(
         matches!(
@@ -474,8 +493,8 @@ fn runtime_directories_must_be_0700_owned_and_on_tmpfs() {
         ),
         "{e}"
     );
-    chmod(&fx.path("run/holders"), 0o700);
-    std::fs::remove_dir(fx.path("run/locks")).unwrap();
+    chmod(&fx.lock_path("holders"), 0o700);
+    std::fs::remove_dir(fx.lock_path("locks")).unwrap();
     let e = fx.load().unwrap_err();
     assert!(
         matches!(
@@ -487,8 +506,8 @@ fn runtime_directories_must_be_0700_owned_and_on_tmpfs() {
         ),
         "{e}"
     );
-    mkdir(&fx.path("run/real-locks"), 0o700);
-    std::os::unix::fs::symlink(fx.path("run/real-locks"), fx.path("run/locks")).unwrap();
+    mkdir(&fx.lock_path("real-locks"), 0o700);
+    std::os::unix::fs::symlink(fx.lock_path("real-locks"), fx.lock_path("locks")).unwrap();
     let e = fx.load().unwrap_err();
     assert!(
         matches!(

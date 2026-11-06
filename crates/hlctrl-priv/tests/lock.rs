@@ -32,6 +32,9 @@ use hlctrl_priv::server::{Dispatcher, NoLog, Server, StaticHost, StaticPolicy, p
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
+#[path = "support/tmpfs.rs"]
+mod tmpfs;
+
 // ---------------------------------------------------------------------------
 // Fixtures
 // ---------------------------------------------------------------------------
@@ -58,7 +61,7 @@ impl Fx {
     /// A private lock directory, or `None` (with a message) when the temp
     /// directory is not on tmpfs, which the lock layer requires (§9.1).
     fn new() -> Option<Self> {
-        let root = tempfile::tempdir().unwrap();
+        let root = tmpfs::tmpfs_tempdir();
         let (locks, holders) = dirs_in(root.path());
         let dirs = LockDirs::new(locks.path(), holders.keep());
         if let Err(e) = dirs.check() {
