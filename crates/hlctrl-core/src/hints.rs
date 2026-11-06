@@ -132,8 +132,18 @@ fn bind_hint(rule: &str) -> Option<Hint> {
         ),
         B::Fixed(F::WritableContainsMount) => h(
             "bind-mounts",
-            "Do not mount a directory writable when another mount's source lies inside it; \
-             mount sibling directories (`./data`, `./config`), or make the outer one `:ro`.",
+            "Mount sibling directories, not one writable directory holding another mount's \
+             source, or make the outer mount `:ro`.",
+        ),
+        B::Fixed(F::WritableContainsComposeFile) => h(
+            "bind-mounts",
+            "Keep `include:`, `extends:`, `env_file:` and `label_file:` files out of every \
+             writable mount, or make that mount `:ro`.",
+        ),
+        B::Fixed(F::RemoteInclude) => h(
+            "bind-mounts",
+            "Copy the remote compose file into the project and `include:` or `extends:` the \
+             local copy.",
         ),
         B::Fixed(F::ContainerRef) => h(
             "bind-mounts",

@@ -477,7 +477,8 @@ and disagree resolve to `required`.
     compose result's `error`, a dataset destroy's cause. Covered: every
     `bind_denied` rule (`floor:<project_dir|project_file|secret_dir|other_project|foreign_secret|scan_limit|snapshot_dir|docker_system|run_secrets>`,
     `symlink`, `not_regular_file`, `interpolated`, `secrets_interpolation`,
-    `outside_project`, `writable_contains_mount`, `container_ref`, `not_allowed`,
+    `outside_project`, `remote_include`, `writable_contains_mount`,
+    `writable_contains_compose_file`, `container_ref`, `not_allowed`,
     `socket_proxy_write_not_allowed`, `read_only_required:<class>`,
     `invalid_path`, and the compose capability refusals
     `capability:<privileged|cap_add|host_network|host_namespace|unconfined|device_cgroup_rules|gpu|devices|group_add|image_mismatch>`,

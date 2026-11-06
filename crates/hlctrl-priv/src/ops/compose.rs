@@ -160,7 +160,7 @@ fn config(
             host_paths: pre.reports,
         }),
         Ok(rendered) => {
-            let (services, mut reports) = compose::full_check(rt, &o, &rendered)?;
+            let (services, mut reports) = compose::full_check(rt, &o, &rendered, &pre.read_files)?;
             let mut all = pre.reports;
             all.append(&mut reports);
             let mut seen = BTreeSet::new();
@@ -560,7 +560,7 @@ fn prepare(
     services: Option<&[crate::proto::types::ServiceName]>,
     creates: bool,
 ) -> Result<(Vec<ProfileName>, Option<Vec<u8>>), HelperError> {
-    compose::precheck(rt, o, None)?.into_result()?;
+    let read_files = compose::precheck(rt, o, None)?.into_result()?;
 
     // Each named service is a lookup key into the project's services with
     // every profile enabled, so a service gated by a profile is addressable;
@@ -617,7 +617,7 @@ fn prepare(
             Some(g) if g.profiles == profiles => g.rendered,
             _ => compose::render(rt, o, &Files::Real, &profiles)?.map_err(|e| refused(&e))?,
         };
-        let (_, reports) = compose::full_check(rt, o, &rendered)?;
+        let (_, reports) = compose::full_check(rt, o, &rendered, &read_files)?;
         let v = bind::violations(&reports);
         if !v.is_empty() {
             return Err(bind::denied(v));

@@ -473,10 +473,11 @@ async fn helper_refuses_exec_into_a_privileged_container() {
 }
 
 /// `compose.run up` of a project binding `/etc`, of one binding its own
-/// `secrets/`, of one delivering another project's secret, and of one with a
-/// writable bind above another bind's source, is `bind_denied` naming the
-/// path, and no container is created (§10.3). `start` and `restart` are
-/// judged as `up` is.
+/// `secrets/`, of one delivering another project's secret, of one with a
+/// writable bind above another bind's source, of one with a writable bind
+/// over its `env_file`, and of one extending a remote file, is `bind_denied`
+/// naming the path, and no container is created (§10.3). `start` and
+/// `restart` are judged as `up` is.
 #[tokio::test]
 #[ignore]
 #[serial]
@@ -493,6 +494,8 @@ async fn helper_refuses_compose_binds() {
         ("bindnest", "up", "/testpool/hl/apps/bindnest/data"),
         ("bindnest", "start", "/testpool/hl/apps/bindnest/data"),
         ("bindnest", "restart", "/testpool/hl/apps/bindnest/data"),
+        ("bindread", "up", "/testpool/hl/apps/bindread/conf"),
+        ("remoteinc", "up", "https://github.com/example/stack.git"),
     ] {
         let mut sink = StreamBuffers::default();
         let e = client

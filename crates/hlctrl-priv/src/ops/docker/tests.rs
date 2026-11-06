@@ -2485,6 +2485,46 @@ fn an_env_file_outside_the_project_is_refused_before_compose_reads_it() {
     assert!(!fx.runs().iter().any(|r| r.argv[0] == "compose"));
 }
 
+/// A file the pre-check found compose reading (here an `include`, which the
+/// rendered config no longer names) may not lie in a writable mount: the
+/// full check of `compose.run` and `compose.config` is given the
+/// pre-check's files.
+#[test]
+fn a_writable_bind_over_an_included_file_is_refused() {
+    let Some(fx) = Fx::new(true) else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    std::fs::write(
+        fx.path("apps/web/compose.yml"),
+        "include:\n  - data/inc.yml\nservices:\n  web:\n    image: nginx\n",
+    )
+    .unwrap();
+    std::fs::write(fx.path("apps/web/data/inc.yml"), "services: {}\n").unwrap();
+    let r = fx.root.display().to_string();
+    fx.set_config(config_json(&r, "./data"));
+    fx.clear_log();
+    let res = fx.call("compose.run", json!({"project": "web", "verb": "up"}));
+    assert_eq!(err_kind(&res), "bind_denied", "{res}");
+    let v = &res["error"]["data"]["violations"][0];
+    assert_eq!(v["rule"], "writable_contains_compose_file", "{res}");
+    assert_eq!(v["kind"], "volume_bind");
+    assert!(
+        !fx.runs().iter().any(|r| r.argv.contains(&"up".to_string())),
+        "the verb never ran"
+    );
+    let res = fx.call("compose.config", json!({"project": "web"}));
+    let bind = ok(&res)["host_paths"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["kind"] == "volume_bind")
+        .cloned()
+        .unwrap();
+    assert_eq!(bind["allowed"], false);
+    assert_eq!(bind["rule"], "writable_contains_compose_file");
+}
+
 #[test]
 fn run_per_service_verbs() {
     let Some(fx) = Fx::new(true) else { return };

@@ -971,7 +971,9 @@ these rules, in order, the first that decides winning:
    contains a `secrets/` directory, or if the scan cannot finish.
 4. **Build context** equal to a project directory that has a `secrets/` entry.
 5. **Compose-read files** outside the project directory, or reached through a
-   symlink, or not regular files.
+   symlink, or not regular files. An `include` or `extends` naming a remote
+   resource (an OCI artifact, a git URL) is refused (`remote_include`): compose
+   would fetch it, and nothing it names could be pre-checked.
 6. **Allow,** in order: strictly beneath the project directory; at or beneath a
    `bind.allow` entry (not for devices); the docker socket mounted by a vetted
    socket proxy (`socket_proxy:<read|write>`); a path of a bind class the node
@@ -979,10 +981,13 @@ these rules, in order, the first that decides winning:
 7. Otherwise `socket_proxy_write_not_allowed`, `read_only_required:<name>` or
    `not_allowed`.
 8. **Across paths.** A path rules 0 to 6 admit is still refused when it is a
-   writable mount whose source strictly contains another mount source of the
-   project (a bind, a bound volume, or a `secrets:`/`configs:` file, which
-   compose bind-mounts), in any service: `writable_contains_mount`. Two mounts
-   of the same source are not refused.
+   writable mount whose source is or contains a file compose reads (a `-f`
+   file, `.env`, and every `include`, `extends`, `env_file`, `label_file` and
+   include `env_file` the pre-check found or the render names), in any service:
+   `writable_contains_compose_file`; or whose source strictly contains another
+   mount source of the project (a bind, a bound volume, or a
+   `secrets:`/`configs:` file, which compose bind-mounts), in any service:
+   `writable_contains_mount`. Two mounts of the same source are not refused.
 
 **Node-level rules: classes and socket proxies.** Most services that reach
 outside their project directory do so by convention: a GPU, host metrics, the
@@ -1098,9 +1103,15 @@ directory; a mount whose reach cannot be judged is refused as
 
 This judgement is the node helper's: a node keeps the rule of the `hlctrl-priv` it runs until that helper is updated (`packaging/ansible/update-binary.sh`), and `hlctrl privileges --check` does not report a helper whose rule differs, since the rule changes no request schema.
 
-**The race.** `config` and the verb read the files separately. Writers through the
-helper are excluded by the project lock. A root shell on the node could change a
-file between the two reads; that race is accepted.
+**The race.** `config` and the verb read the files separately: compose reads
+every `-f` file, `.env`, `include`, `extends`, `env_file` and `label_file` again
+for the verb. Writers through the helper are excluded by the project lock. A
+container is excluded by rule 8: no writable mount may be or contain any of
+those files, and no remote `include` or `extends` (which compose would fetch
+again) is accepted (rule 5). A root shell on the node, or a writer outside every
+container of this project (another project sharing a `bind.allow` tree with an
+`env_file` in it), could still change a file between the two reads; that race is
+accepted.
 
 **Bind sources at every start.** Docker records a bind source as a path and
 resolves it again at each container start, following host symlinks then. The

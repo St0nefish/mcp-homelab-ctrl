@@ -1437,6 +1437,14 @@ crate::floor::id_enum! {
         /// the container could replace that source before docker mounts it
         /// again at the next start.
         WritableContainsMount => "writable_contains_mount",
+        /// A writable mount covering a file compose reads (a compose file,
+        /// `.env`, an `include`d or `extends` file, an `env_file` or
+        /// `label_file`): the container could change it between the check's
+        /// render and the verb.
+        WritableContainsComposeFile => "writable_contains_compose_file",
+        /// An `include` or `extends` naming a remote resource (an OCI
+        /// artifact, a git URL), which the pre-check cannot read.
+        RemoteInclude => "remote_include",
         /// `volumes_from` another container.
         ContainerRef => "container_ref",
         /// No rule admits the path.
@@ -1892,6 +1900,11 @@ mod tests {
                 "writable_contains_mount",
                 BindRule::Fixed(F::WritableContainsMount),
             ),
+            (
+                "writable_contains_compose_file",
+                BindRule::Fixed(F::WritableContainsComposeFile),
+            ),
+            ("remote_include", BindRule::Fixed(F::RemoteInclude)),
             ("container_ref", BindRule::Fixed(F::ContainerRef)),
             ("not_allowed", BindRule::Fixed(F::NotAllowed)),
             (

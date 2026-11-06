@@ -1006,6 +1006,7 @@ fn scope_check(c: &Case, fs: &FakeFs, bind: &Bind) -> HostPathReport {
         project_files: &files,
         projects_roots: &roots,
         secrets_dirs: &[],
+        compose_read: &[],
     };
     let hp = HostPath {
         service: c.service.map(str::to_string),
@@ -1050,6 +1051,7 @@ fn a_build_context_of_the_project_dir_without_secrets_is_local() {
         project_files: &[],
         projects_roots: &roots,
         secrets_dirs: &[],
+        compose_read: &[],
     };
     let hp = HostPath {
         service: Some("app".into()),
@@ -1098,6 +1100,7 @@ fn a_dockerfile_resolves_against_its_context() {
         project_files: &[],
         projects_roots: &roots,
         secrets_dirs: &[],
+        compose_read: &[],
     };
     let hp = HostPath {
         service: Some("app".into()),
@@ -1322,6 +1325,7 @@ fn web_scope_check(
         project_files: &files,
         projects_roots: &roots,
         secrets_dirs: &[],
+        compose_read: &[],
     };
     check_with(&scope, bind, paths, facts, fs)
         .into_iter()
@@ -1697,6 +1701,7 @@ fn a_nested_project_is_judged_by_its_top_level_directory() {
         project_files: &[],
         projects_roots: &roots,
         secrets_dirs: &[],
+        compose_read: &[],
     };
     let run = |kind, path: &str, ro: bool| {
         let hp = HostPath {
@@ -1769,6 +1774,7 @@ fn a_parent_project_cannot_mount_a_directory_holding_a_nested_projects_secrets()
         project_files: &[],
         projects_roots: &roots,
         secrets_dirs: &secrets,
+        compose_read: &[],
     };
     let run = |kind, path: &str| {
         let hp = HostPath {
@@ -1854,6 +1860,7 @@ fn a_read_write_contains_secrets_profile_admits_read_write_mounts() {
             project_files: &files,
             projects_roots: &roots,
             secrets_dirs: &secrets,
+            compose_read: &[],
         };
         let r = check(&scope, &b, &[hp], &fs).remove(0);
         if r.allowed {
@@ -2074,6 +2081,7 @@ fn a_read_write_contains_secrets_profile_admits_a_group_of_nested_projects() {
         project_files: &files,
         projects_roots: &roots,
         secrets_dirs: &secrets,
+        compose_read: &[],
     };
     let policy = |profile: &str, grant: &str| {
         let yaml = format!(
@@ -2286,5 +2294,154 @@ fn a_writable_mount_may_not_contain_another_mounts_source() {
             (Some("db"), K::VolumeBind, "./certs", false),
         ]),
         ["ok:project_local", "ok:project_local"]
+    );
+}
+
+/// A writable mount may cover no file compose reads: compose reads it for
+/// the render the check judges and again for the verb. A read-only mount
+/// may, and one beside the file is not refused.
+#[test]
+fn a_writable_mount_may_not_cover_a_file_compose_reads() {
+    let fs = fs();
+    let b = bind();
+    let project = ProjectName::parse("web").unwrap();
+    let dir = NormPath::parse("/fast/docker/web").unwrap();
+    let files = [NormPath::parse("/fast/docker/web/compose.yml").unwrap()];
+    let roots = [NormPath::parse("/fast/docker").unwrap()];
+    let read = [NormPath::parse("/fast/docker/web/inc/base.yml").unwrap()];
+    let scope = Scope {
+        project: &project,
+        dir: &dir,
+        project_files: &files,
+        projects_roots: &roots,
+        secrets_dirs: &[],
+        compose_read: &read,
+    };
+    let run = |paths: &[(Option<&str>, HostPathKind, &str, bool)]| {
+        let hps: Vec<HostPath> = paths
+            .iter()
+            .map(|(s, k, p, ro)| HostPath::new(*s, *k, p, *ro))
+            .collect();
+        check_with(&scope, &b, &hps, &BTreeMap::new(), &fs)
+            .into_iter()
+            .map(|r| {
+                if r.allowed {
+                    format!("ok:{}", r.rule)
+                } else {
+                    r.rule
+                }
+            })
+            .collect::<Vec<_>>()
+    };
+    // An included file the pre-check read.
+    assert_eq!(
+        run(&[(APP, K::VolumeBind, "./inc", false)]),
+        ["writable_contains_compose_file"]
+    );
+    assert_eq!(
+        run(&[(APP, K::VolumeBind, "./inc/base.yml", false)]),
+        ["writable_contains_compose_file"]
+    );
+    assert_eq!(
+        run(&[(APP, K::VolumeBind, "./inc", true)]),
+        ["ok:project_local"]
+    );
+    assert_eq!(
+        run(&[(APP, K::VolumeBind, "./inc/other", false)]),
+        ["ok:project_local"]
+    );
+    // An env_file or label_file of the rendered config, in any service.
+    assert_eq!(
+        run(&[
+            (APP, K::VolumeBind, "./data", false),
+            (Some("db"), K::EnvFile, "./data/app.env", true),
+        ]),
+        ["writable_contains_compose_file", "ok:project_local"]
+    );
+    assert_eq!(
+        run(&[
+            (APP, K::VolumeBind, "./data", false),
+            (APP, K::LabelFile, "./data/x.labels", true),
+        ]),
+        ["writable_contains_compose_file", "ok:project_local"]
+    );
+    assert_eq!(
+        run(&[
+            (APP, K::VolumeBind, "./data", true),
+            (APP, K::EnvFile, "./data/app.env", true),
+        ]),
+        ["ok:project_local", "ok:project_local"]
+    );
+}
+
+/// The pre-check's compose-read files are the real paths of its compose
+/// files, `.env`, includes, extends, env files and label files.
+#[test]
+fn compose_read_lists_every_file_compose_reads() {
+    let fs = fs();
+    let project = ProjectName::parse("web").unwrap();
+    let dir = NormPath::parse("/fast/docker/web").unwrap();
+    let roots = [NormPath::parse("/fast/docker").unwrap()];
+    let scope = Scope {
+        project: &project,
+        dir: &dir,
+        project_files: &[],
+        projects_roots: &roots,
+        secrets_dirs: &[],
+        compose_read: &[],
+    };
+    let paths = [
+        HostPath::new(None, K::Include, "./inc/a.yml", true),
+        HostPath::new(APP, K::Extends, "./ext/b.yml", true),
+        HostPath::new(APP, K::EnvFile, "./app.env", true),
+        HostPath::new(APP, K::VolumeBind, "./data", false),
+    ];
+    let got: Vec<String> = compose_read(&scope, &paths, &fs)
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(
+        got,
+        [
+            "/fast/docker/web/inc/a.yml",
+            "/fast/docker/web/ext/b.yml",
+            "/fast/docker/web/app.env",
+        ]
+    );
+}
+
+/// An `include` or `extends` naming a remote resource is refused, reported
+/// as written: compose would fetch it, and nothing it names is pre-checked.
+#[test]
+fn a_remote_include_or_extends_is_refused() {
+    let fs = fs();
+    let b = bind();
+    let project = ProjectName::parse("web").unwrap();
+    let dir = NormPath::parse("/fast/docker/web").unwrap();
+    let scope = Scope {
+        project: &project,
+        dir: &dir,
+        project_files: &[],
+        projects_roots: &[],
+        secrets_dirs: &[],
+        compose_read: &[],
+    };
+    for (kind, path) in [
+        (K::Include, "oci://registry.example/stack:1"),
+        (K::Include, "https://github.com/example/stack.git"),
+        (K::Include, "git@github.com:example/stack.git"),
+        (K::Extends, "https://github.com/example/stack.git"),
+    ] {
+        let mut hp = HostPath::new(None, kind, path, true);
+        hp.raw = true;
+        let r = check(&scope, &b, &[hp], &fs).remove(0);
+        assert!(!r.allowed, "{path}");
+        assert_eq!(r.rule, "remote_include", "{path}");
+        assert_eq!(r.path, path);
+    }
+    // A local include is judged as before.
+    assert_eq!(
+        one(&b, K::Include, "./inc/a.yml", true, &fs),
+        "ok:project_local"
     );
 }
