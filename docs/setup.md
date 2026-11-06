@@ -172,7 +172,11 @@ Gate: `--version` prints the workspace version.
 
 These are the steps `packaging/ansible/hlctrl-priv` performs, in the order
 `integration/helper/guest-setup.sh` performs them. **Untested** as a hand-run sequence on a
-fresh host; the same steps run in the project's VM suite.
+fresh host; the same steps run in the project's VM suite. The role installs a published
+release rather than a local build, and only once its `.sig` verifies under the release key
+(`hlctrl_priv_public_key`, the policy's `update.public_key`):
+`packaging/ansible/hlctrl-priv/files/verify-signature.sh <binary> <binary>.sig <key>` is
+the same check by hand.
 
 ```bash
 # 1. The account. The uid must equal peer_uid in the policy. Shell must be /bin/sh

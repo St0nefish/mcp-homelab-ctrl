@@ -143,8 +143,12 @@ generic package registry the release publishes to (`hlctrl_priv_registry_base`)
 e.g. https://git.example.org/api/packages/acme/generic/hlctrl-priv/<version>/hlctrl-priv-x86_64-unknown-linux-musl
 ```
 
-(with the sibling `.sha256` file holding its checksum), verifies the checksum given in
-`hlctrl_priv_sha256`, and installs the user, keys, units, sshd drop-in (checked with
+(with the sibling `.sha256` file holding its checksum and `.sig` its Ed25519 signature),
+verifies the checksum given in `hlctrl_priv_sha256` and, on the node, the signature against
+the release key (`hlctrl_priv_public_key`, or the templated policy's `update.public_key`;
+`hlctrl-priv/files/verify-signature.sh`) before the binary is moved into place — a missing
+key or a signature that does not verify fails the run and leaves the installed binary as it
+was — and installs the user, keys, units, sshd drop-in (checked with
 `sshd -t`, and keyword by keyword with `sshd -T`), sysctl, policy and root's registry auth.
 
 ### Deploying with `deploy.yml`
@@ -156,6 +160,9 @@ e.g. https://git.example.org/api/packages/acme/generic/hlctrl-priv/<version>/hlc
 - `hlctrl_priv_version`: the pinned release `deploy.yml` installs (override with
   `-e hlctrl_priv_version=X.Y.Z`). `update-binary.sh` overrides it. The checksum
   (`hlctrl_priv_sha256`) can be read from the release's published `.sha256` file at run time.
+- `hlctrl_priv_public_key`: the release key, the same value as the policy's
+  `update.public_key` (base64 of the raw 32-byte Ed25519 public key). Required unless the
+  templated policy carries `update.public_key`: the download's `.sig` must verify under it.
 - `hlctrl_priv_registry_base`: the generic package base, e.g.
   `https://git.example.org/api/packages/acme/generic`.
 - `hlctrl_priv_uid`: e.g. 950, the uid and gid of `hlctrl`, equal to `peer_uid` in each policy.
@@ -225,7 +232,10 @@ The version is the highest `X.Y.Z` published as generic package `hlctrl-priv`, o
 and `HLCTRL_REGISTRY_OWNER`, plus `HLCTRL_REGISTRY_TOKEN` or the 1Password reference
 `HLCTRL_REGISTRY_TOKEN_OP` when the packages are private. It is passed as `-e hlctrl_priv_version=`, so it overrides the pin in
 `group_vars/hlctrl_nodes.yml`, which only `deploy.yml` uses. On each node the play downloads
-the release next to the installed binary (checksum from the published `.sha256` file), runs
+the release next to the installed binary (checksum from the published `.sha256` file) and
+its `.sig`, verifies the Ed25519 signature against the release key — the installed policy's
+`update.public_key`, else `hlctrl_priv_public_key`; both set and different is refused, and
+with neither, or a signature that does not verify, the node is left as it was — then runs
 it with `--version` and `check-policy` against the node's installed policy
 (`/etc/hlctrl/policy.yaml`, or the `HLCTRL_POLICY_PATH` of the role's drop-in), copies the current binary to `hlctrl-priv.prev` in the same directory, and renames
 the new file over the old one. A node already at the version is skipped. The play prints
