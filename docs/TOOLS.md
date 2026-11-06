@@ -183,8 +183,9 @@ and disagree resolve to `required`.
   `homelab_docker_exec` and `homelab_compose_run` tools) writes no entry when
   an operator gives no `reason` (`{"logged": false, "reason": "no reason"}`). A
   grant principal's call to one of them without a non-empty `reason` (absent,
-  null, blank or not a string) is refused `invalid_input`, the message naming
-  `reason`, before anything resolves or runs (and audited as a denial); so
+  null, blank or not a string) is refused `reason_required`, as the policy's
+  `require_reason` is, before anything resolves or runs (and audited as a
+  denial); so
   every change a grant makes is written to the changelog under the reason it
   gave. Which tools these are is read from each tool's input schema (the tools
   that declare `reason`), and a test holds every grantable tool to either

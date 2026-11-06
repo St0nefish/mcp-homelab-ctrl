@@ -5057,13 +5057,8 @@ fn grant_reason_missing(
         .and_then(|a| a.get("reason"))
         .and_then(Value::as_str)
         .is_some_and(|r| !r.trim().is_empty());
-    (matches!(principal, Principal::Grant(_)) && !given && declares_reason(tool)).then(|| {
-        HlError::InvalidInput {
-            message: "`reason` is required for a grant's change: a non-empty `reason` saying \
-                  why, which is recorded in the changelog"
-                .to_string(),
-        }
-    })
+    (matches!(principal, Principal::Grant(_)) && !given && declares_reason(tool))
+        .then_some(HlError::ReasonRequired)
 }
 
 /// The refusal of a grant principal's call carrying `changelog: false` to
@@ -19761,7 +19756,7 @@ nodes:
         /// changelog entry records: for every grantable tool of `TOOL_OPS`,
         /// a call to one that changes something (it declares `reason`) with
         /// none given, or a blank, null or non-string one, is refused
-        /// `invalid_input` naming `reason`; with one given, and for an
+        /// `reason_required`; with one given, and for an
         /// operator, it is not. Every grantable tool is either one that
         /// declares `reason` or a read (or a tool that is its own record), so
         /// a new tool cannot be added outside the rule without this test
@@ -19836,12 +19831,14 @@ nodes:
                     args(json!({"reason": ["why"]})),
                 ];
                 for a in &missing {
-                    match grant_reason_missing(&g, tool, a.as_ref()) {
-                        Some(HlError::InvalidInput { message }) => {
-                            assert!(message.contains("`reason`"), "{}: {message}", e.tool)
-                        }
-                        other => panic!("{} {a:?}: {other:?}", e.tool),
-                    }
+                    assert!(
+                        matches!(
+                            grant_reason_missing(&g, tool, a.as_ref()),
+                            Some(HlError::ReasonRequired)
+                        ),
+                        "{} {a:?}",
+                        e.tool
+                    );
                     assert!(
                         grant_reason_missing(&operator, tool, a.as_ref()).is_none(),
                         "{}: an operator's call is not refused",
@@ -19901,13 +19898,7 @@ nodes:
                 )
                 .await;
                 let body = tool_body(&answer);
-                assert_eq!(body["error"], "invalid_input", "{answer}");
-                assert!(
-                    body["message"]
-                        .as_str()
-                        .is_some_and(|m| m.contains("`reason`")),
-                    "{answer}"
-                );
+                assert_eq!(body["error"], "reason_required", "{answer}");
                 assert!(h.calls().is_empty(), "{:?}", h.methods());
             }
             let answer = rpc(
@@ -19920,7 +19911,7 @@ nodes:
                 ),
             )
             .await;
-            assert_ne!(tool_body(&answer)["error"], "invalid_input", "{answer}");
+            assert_ne!(tool_body(&answer)["error"], "reason_required", "{answer}");
         }
 
         /// A grant's `approval` map sets or clears the flag in the list
