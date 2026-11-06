@@ -121,7 +121,7 @@ jobs:
           echo "draft=${DRAFT} prerelease=${PRERELEASE} GITHUB_SHA=${GITHUB_SHA}"
 
       - name: Checkout the tag
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: refs/tags/${{ github.event.release.tag_name }}
           fetch-depth: 0
@@ -163,7 +163,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ needs.check.outputs.commit }}
           fetch-depth: 0
@@ -189,12 +189,12 @@ jobs:
       DIGEST: ${{ needs.check.outputs.digest }}
       TOKEN: ${{ secrets.PACKAGE_REGISTRY_TOKEN }} # owner-scoped; the bot token gets 401 on packages
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ needs.check.outputs.commit }}
 
       - name: Set up builder
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
         with:
           name: ci-hlctrl-${{ github.job }}-buildx-${{ github.run_id }}
 
@@ -252,7 +252,7 @@ jobs:
       CRATES: "hlctrl-priv hlctrl-validate hlctrl-core hlctrl-compose hlctrl-tui hlctrl-mcp hlctrl-cli"
       TOKEN: ${{ secrets.PACKAGE_REGISTRY_TOKEN }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ needs.check.outputs.commit }}
 
@@ -300,7 +300,7 @@ jobs:
       REGISTRY_URL: ${{ github.server_url }}
       REGISTRY_TOKEN: ${{ secrets.PACKAGE_REGISTRY_TOKEN }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ needs.check.outputs.commit }}
 
@@ -328,7 +328,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ needs.check.outputs.commit }}
 
@@ -352,7 +352,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ needs.check.outputs.commit }}
 
@@ -419,7 +419,7 @@ jobs:
           if [ "${bad}" -ne 0 ]; then echo "::error::not every deliverable shipped; no roll PR."; exit 1; fi
 
       # ci-bot's token in the checkout, so the roll branch is pushed as ci-bot.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: master
           fetch-depth: 0
