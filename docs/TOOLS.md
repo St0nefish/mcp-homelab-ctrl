@@ -4893,6 +4893,18 @@ a session opened on one cannot be continued on the other
   that is neither expired nor revoked at that moment; anything else is 401 with
   `WWW-Authenticate: Bearer error="invalid_token"`, and the reason is logged,
   never returned. A state-database failure during the lookup is 500.
+
+Both MCP endpoints share one transport bound (`http_config` in
+`crates/hlctrl-mcp/src/main.rs`):
+
+- **`Host` and `Origin`.** With no auth configured, an MCP request's `Host`
+  must be a loopback name (`localhost`, `127.0.0.1`, `::1`, any port), or one
+  of the hosts `HOMELAB_MCP_ALLOWED_HOSTS` lists, and a browser `Origin`, when
+  the request carries one, must be `http(s)://` `localhost`, `127.0.0.1` or
+  `[::1]` on any port; anything else is 403 before the MCP service runs. With
+  auth configured any `Host` is accepted unless `HOMELAB_MCP_ALLOWED_HOSTS`
+  lists hosts, and then only those (403 otherwise); `Origin` is not checked.
+
 The two sidecar endpoints are where an agent-sandbox sidecar looks for them:
 `sandbox-agent/liveness` and `sandbox-agent/log` joined onto its controller
 URL, which is this server's `/mcp/grant`.
@@ -4945,7 +4957,7 @@ Each admitted request carries its **principal**:
 | --- | --- | --- | --- |
 | operator, OAuth | `/mcp` | the token's `sub`, if it has one | the token's scopes (`SCOPE_CLAIMS`) |
 | operator, static token | `/mcp` | none | none |
-| operator, unauthenticated (no auth configured, loopback only) | `/mcp` | none | none |
+| operator, unauthenticated (no auth configured, loopback only: bound to loopback, and a loopback `Host` and browser `Origin` only) | `/mcp` | none | none |
 | grant | `/mcp/grant` (and the forge log beneath it) | — | — (the grant's id, label, spec and expiry, if any, instead) |
 
 A static-token or unauthenticated operator holds no scope, so it satisfies no

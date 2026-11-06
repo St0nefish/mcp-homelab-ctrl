@@ -16,7 +16,9 @@
 //!   and requires a credential on every MCP request.
 //! * When **neither is**: the server binds loopback (`127.0.0.1`) only and logs
 //!   a clear error.  It does **not** hard-fail — local dev use is permitted
-//!   without a credential — but a non-loopback `MCP_BIND` is refused.
+//!   without a credential — but a non-loopback `MCP_BIND` is refused, and the
+//!   MCP routes accept only a loopback `Host` and browser `Origin`
+//!   ([`HostPolicy`]).
 //!
 //! Those credentials are the operator's, on `/mcp`. A grant token (`hlg_…`)
 //! is refused there and admitted only on `/mcp/grant`, which is mounted when
@@ -5487,13 +5489,92 @@ impl HomelabServer {
     }
 }
 
-/// The streamable-HTTP settings for every MCP route: any `Host` (the bearer
-/// token is the gate) and an explicit SSE keepalive, so a held response stream
-/// is never silent for longer than [`SSE_KEEP_ALIVE`].
-fn http_config() -> StreamableHttpServerConfig {
-    StreamableHttpServerConfig::default()
-        .disable_allowed_hosts()
-        .with_sse_keep_alive(Some(SSE_KEEP_ALIVE))
+/// The variable listing the `Host` values the MCP routes accept.
+const ALLOWED_HOSTS_VAR: &str = "HOMELAB_MCP_ALLOWED_HOSTS";
+
+/// The loopback names the unauthenticated mode accepts as `Host` (rmcp's
+/// default list).
+const LOOPBACK_HOSTS: [&str; 3] = ["localhost", "127.0.0.1", "::1"];
+
+/// The browser origins the unauthenticated mode accepts, on any port. A
+/// request without an `Origin` header (every non-browser client) is not
+/// affected.
+const LOOPBACK_ORIGINS: [&str; 6] = [
+    "http://localhost",
+    "http://127.0.0.1",
+    "http://[::1]",
+    "https://localhost",
+    "https://127.0.0.1",
+    "https://[::1]",
+];
+
+/// Which `Host` (and, unauthenticated, which browser `Origin`) the MCP routes
+/// accept: rmcp's DNS-rebinding check, kept on wherever no credential gates
+/// the route.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum HostPolicy {
+    /// No auth is configured: a loopback `Host` only ([`LOOPBACK_HOSTS`]),
+    /// or the listed hosts when [`ALLOWED_HOSTS_VAR`] is set, and a browser
+    /// `Origin`, when sent, must be loopback ([`LOOPBACK_ORIGINS`]). A page
+    /// on another site cannot reach the unauthenticated server through a
+    /// name that resolves to loopback.
+    Unauthenticated(Vec<String>),
+    /// Auth is configured and [`ALLOWED_HOSTS_VAR`] is unset: any `Host`;
+    /// the credential is the gate.
+    Any,
+    /// Auth is configured: only the hosts [`ALLOWED_HOSTS_VAR`] lists.
+    Listed(Vec<String>),
+}
+
+impl HostPolicy {
+    /// The policy for a server with (`auth_configured`) or without auth,
+    /// given [`ALLOWED_HOSTS_VAR`]'s value: a list of `host` or `host:port`
+    /// entries separated by commas or whitespace. A configured value, so
+    /// surrounding whitespace is noise and a blank value is unset; an entry
+    /// that is not a valid authority stops startup rather than being
+    /// dropped (rmcp would skip it silently and refuse that host).
+    fn from_env(auth_configured: bool, raw: Option<&str>) -> anyhow::Result<Self> {
+        let listed: Vec<String> = raw
+            .unwrap_or_default()
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .filter(|h| !h.is_empty())
+            .map(str::to_string)
+            .collect();
+        for h in &listed {
+            let ok = h.parse::<axum::http::uri::Authority>().is_ok_and(|a| {
+                let port = h.get(a.host().len()..).unwrap_or(":");
+                a.as_str() == h
+                    && !h.contains('@')
+                    && (port.is_empty()
+                        || port
+                            .strip_prefix(':')
+                            .is_some_and(|p| p.parse::<u16>().is_ok()))
+            });
+            if !ok {
+                anyhow::bail!("{ALLOWED_HOSTS_VAR}: {h:?} is not a host or host:port");
+            }
+        }
+        Ok(match (auth_configured, listed.is_empty()) {
+            (false, true) => Self::Unauthenticated(LOOPBACK_HOSTS.map(str::to_string).to_vec()),
+            (false, false) => Self::Unauthenticated(listed),
+            (true, true) => Self::Any,
+            (true, false) => Self::Listed(listed),
+        })
+    }
+}
+
+/// The streamable-HTTP settings for every MCP route: the `Host` and `Origin`
+/// checks `hosts` calls for, and an explicit SSE keepalive, so a held
+/// response stream is never silent for longer than [`SSE_KEEP_ALIVE`].
+fn http_config(hosts: &HostPolicy) -> StreamableHttpServerConfig {
+    let config = StreamableHttpServerConfig::default().with_sse_keep_alive(Some(SSE_KEEP_ALIVE));
+    match hosts {
+        HostPolicy::Unauthenticated(listed) => config
+            .with_allowed_hosts(listed.clone())
+            .with_allowed_origins(LOOPBACK_ORIGINS),
+        HostPolicy::Any => config.disable_allowed_hosts(),
+        HostPolicy::Listed(listed) => config.with_allowed_hosts(listed.clone()),
+    }
 }
 
 /// How often an idle SSE response stream gets a keepalive comment.
@@ -6753,10 +6834,15 @@ async fn main() -> anyhow::Result<()> {
     // Count registered tools for logging.
     let tool_count = HomelabServer::tool_router().list_all().len();
 
-    // Build the StreamableHttpService.
-    // We use disable_allowed_hosts because we run behind a proxy/network and
-    // want to accept connections from any Host header value; the bearer token
-    // provides the actual auth gate.
+    // Build the StreamableHttpService. With auth configured it accepts any
+    // `Host` unless HOMELAB_MCP_ALLOWED_HOSTS lists them (the credential is
+    // the gate); without auth it keeps rmcp's DNS-rebinding check: loopback
+    // hosts and loopback browser origins only ([`HostPolicy`]).
+    let hosts = HostPolicy::from_env(
+        auth_configured,
+        std::env::var(ALLOWED_HOSTS_VAR).ok().as_deref(),
+    )?;
+    info!(hosts = ?hosts, "MCP route Host policy");
     //
     // The grant route gets a service of its own with its own session manager,
     // so a session opened with one kind of credential can never be continued
@@ -6766,13 +6852,16 @@ async fn main() -> anyhow::Result<()> {
         let service = StreamableHttpService::new(
             move || Ok(server.clone()),
             Arc::new(keepalive::session_manager(keepalive::SESSION_IDLE)),
-            http_config(),
+            http_config(&hosts),
         );
         grant_router(axum::routing::any_service(service), grants, audit)
     });
     let session_manager = Arc::new(keepalive::session_manager(keepalive::SESSION_IDLE));
-    let http_service =
-        StreamableHttpService::new(move || Ok(server.clone()), session_manager, http_config());
+    let http_service = StreamableHttpService::new(
+        move || Ok(server.clone()),
+        session_manager,
+        http_config(&hosts),
+    );
 
     // The MCP service sits behind the auth layer (static token and/or OAuth,
     // from `Authorization: Bearer` or `X-Homelab-Token`; a pass-through only
@@ -8420,6 +8509,139 @@ mod tests {
             list_tools(principal::GRANT_PATH, minted.token.expose().to_string()).await,
             format!("grant_{}_ctx", minted.grant.id)
         );
+    }
+
+    /// One raw HTTP/1.1 request to `base` (`http://host:port`), written by
+    /// hand so `Host`, `Content-Length` and chunking are exactly as given;
+    /// the answer's status code.
+    async fn raw_status(base: &str, request: &[u8]) -> u16 {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let addr = base.strip_prefix("http://").expect("http base");
+        let mut conn = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        // The server may answer and close before the whole request is
+        // written; the status line is what is asserted.
+        let _ = conn.write_all(request).await;
+        let mut buf = [0u8; 64];
+        let mut got = Vec::new();
+        while got.len() < 12 {
+            let n = conn.read(&mut buf).await.expect("read status");
+            assert!(n > 0, "connection closed before a status line: {got:?}");
+            got.extend_from_slice(&buf[..n]);
+        }
+        let line = String::from_utf8_lossy(&got);
+        line[9..12]
+            .parse()
+            .unwrap_or_else(|_| panic!("status line {line:?}"))
+    }
+
+    /// A `tools/list` POST to `path` with this `Host`, optional `Origin` and
+    /// optional bearer token, written raw.
+    fn tools_list_request(
+        path: &str,
+        host: &str,
+        origin: Option<&str>,
+        token: Option<&str>,
+    ) -> Vec<u8> {
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+        let mut req = format!(
+            "POST {path} HTTP/1.1\r\nHost: {host}\r\nAccept: application/json, \
+             text/event-stream\r\nContent-Type: application/json\r\nConnection: close\r\n\
+             Content-Length: {}\r\n",
+            body.len()
+        );
+        if let Some(o) = origin {
+            req.push_str(&format!("Origin: {o}\r\n"));
+        }
+        if let Some(t) = token {
+            req.push_str(&format!("Authorization: Bearer {t}\r\n"));
+        }
+        req.push_str("\r\n");
+        req.push_str(body);
+        req.into_bytes()
+    }
+
+    /// `HOMELAB_MCP_ALLOWED_HOSTS` and the auth mode decide the host policy;
+    /// an entry that is not a host refuses startup.
+    #[test]
+    fn host_policy_follows_auth_and_the_allowed_hosts_variable() {
+        let loopback: Vec<String> = LOOPBACK_HOSTS.map(str::to_string).to_vec();
+        assert_eq!(
+            HostPolicy::from_env(false, None).unwrap(),
+            HostPolicy::Unauthenticated(loopback.clone())
+        );
+        assert_eq!(
+            HostPolicy::from_env(false, Some("  ")).unwrap(),
+            HostPolicy::Unauthenticated(loopback)
+        );
+        assert_eq!(HostPolicy::from_env(true, None).unwrap(), HostPolicy::Any);
+        assert_eq!(
+            HostPolicy::from_env(true, Some(" mcp.example.org, mcp:8080 ")).unwrap(),
+            HostPolicy::Listed(vec!["mcp.example.org".into(), "mcp:8080".into()])
+        );
+        assert_eq!(
+            HostPolicy::from_env(false, Some("devbox")).unwrap(),
+            HostPolicy::Unauthenticated(vec!["devbox".into()])
+        );
+        for bad in ["http://x", "a/b", "u@host", "host:port"] {
+            let e = HostPolicy::from_env(true, Some(bad)).expect_err(bad);
+            assert!(e.to_string().contains(ALLOWED_HOSTS_VAR), "{e}");
+        }
+    }
+
+    /// Without auth the MCP route answers only a loopback `Host` and, from a
+    /// browser, a loopback `Origin` (rmcp's DNS-rebinding check, 403
+    /// otherwise); with auth any `Host` is accepted unless hosts are listed.
+    #[tokio::test]
+    async fn the_host_policy_gates_the_mcp_route() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(dir.path().join(".git")).expect("mkdir .git");
+        let app = |hosts: HostPolicy, auth: AuthLayer| {
+            let mcp = StreamableHttpService::new(
+                || Ok(WhoAmI),
+                Arc::new(LocalSessionManager::default()),
+                http_config(&hosts)
+                    .with_stateful_mode(false)
+                    .with_json_response(true),
+            );
+            assemble_router(
+                Router::new().fallback_service(mcp),
+                unauthenticated_routes(dir.path()),
+                auth,
+            )
+        };
+        let open = serve(app(
+            HostPolicy::from_env(false, None).unwrap(),
+            test_auth(None, None),
+        ))
+        .await;
+        let local = open.base.trim_start_matches("http://").to_string();
+        for (host, origin, want) in [
+            (local.as_str(), None, 200),
+            ("localhost:8080", None, 200),
+            ("[::1]:8080", Some("http://localhost:3000"), 200),
+            ("evil.example", None, 403),
+            ("evil.example:8080", None, 403),
+            (local.as_str(), Some("http://evil.example"), 403),
+        ] {
+            let got = raw_status(&open.base, &tools_list_request("/mcp", host, origin, None)).await;
+            assert_eq!(got, want, "no auth, Host {host}, Origin {origin:?}");
+        }
+
+        let any = serve(app(HostPolicy::Any, test_auth(Some(TOKEN), None))).await;
+        let req = tools_list_request("/mcp", "evil.example", None, Some(TOKEN));
+        assert_eq!(raw_status(&any.base, &req).await, 200);
+        let req = tools_list_request("/mcp", "evil.example", None, None);
+        assert_eq!(raw_status(&any.base, &req).await, 401);
+
+        let listed = serve(app(
+            HostPolicy::from_env(true, Some("mcp.example.org")).unwrap(),
+            test_auth(Some(TOKEN), None),
+        ))
+        .await;
+        let req = tools_list_request("/mcp", "mcp.example.org", None, Some(TOKEN));
+        assert_eq!(raw_status(&listed.base, &req).await, 200);
+        let req = tools_list_request("/mcp", "evil.example", None, Some(TOKEN));
+        assert_eq!(raw_status(&listed.base, &req).await, 403);
     }
 
     // -----------------------------------------------------------------------
@@ -22694,7 +22916,7 @@ nodes:
                 StreamableHttpService::new(
                     move || Ok(server.clone()),
                     Arc::new(LocalSessionManager::default()),
-                    http_config(),
+                    http_config(&HostPolicy::Any),
                 )
             };
             let probe_dir = tempfile::tempdir().expect("tempdir");
