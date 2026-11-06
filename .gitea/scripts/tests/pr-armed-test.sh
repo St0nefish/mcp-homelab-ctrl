@@ -12,10 +12,14 @@ export ARM_AUTHORS="owner ci-bot" LABEL_ARMERS="owner" ARM_LABEL="automerge" PR_
 T0=1767225600 # 2026-01-01T00:00:00Z
 at() { date -u -d "@$((T0 + $1))" +%Y-%m-%dT%H:%M:%SZ; }
 
-# Timeline events: push <id> <login> <t>; label <id> <login> <t> [add|remove]; comment <id>.
+# Timeline events: push <id> <login> <t>; reopen <id> <login> <t>; label <id> <login> <t> [add|remove]; comment <id>.
 push() {
   jq -nc --argjson id "$1" --arg u "$2" --arg t "$(at "$3")" \
     '{id: $id, type: "pull_push", user: {login: $u}, created_at: $t, body: "{\"is_force_push\":false,\"commit_ids\":[\"abc\"]}"}'
+}
+reopen() {
+  jq -nc --argjson id "$1" --arg u "$2" --arg t "$(at "$3")" \
+    '{id: $id, type: "reopen", user: {login: $u}, created_at: $t, body: ""}'
 }
 label() {
   local body=1
@@ -74,5 +78,21 @@ check refused "head commit dated after the label, no push event recorded" \
   collab "$WITH_LABEL" "$(timeline "$(label 1 owner 10)")" "$((T0 + 60))"
 check refused "unreadable head date" \
   collab "$WITH_LABEL" "$(timeline "$(label 1 owner 10)")" "not-a-date"
+check refused "contributor's PR labelled by the owner, then reopened (a push while closed leaves no event)" \
+  collab "$WITH_LABEL" "$(timeline "$(label 1 owner 10)" "$(reopen 2 collab 20)")" "$((T0 + 5))"
+check refused "contributor's PR labelled by the owner, then reopened by the owner" \
+  collab "$WITH_LABEL" "$(timeline "$(label 1 owner 10)" "$(reopen 2 owner 20)")" "$((T0 + 5))"
+check armed "contributor's PR reopened, then labelled by the owner" \
+  collab "$WITH_LABEL" "$(timeline "$(reopen 1 collab 10)" "$(label 2 owner 20)")" "$((T0 + 5))"
+check armed "reopened after a label, label removed and added again" \
+  collab "$WITH_LABEL" "$(timeline "$(label 1 owner 10)" "$(reopen 2 collab 20)" "$(label 3 owner 30 remove)" "$(label 4 owner 40)")" "$((T0 + 5))"
+check refused "owner's PR reopened by a collaborator, no label" \
+  owner "$NO_LABEL" "$(timeline "$(reopen 1 collab 10)")" "$T0"
+check armed "owner's PR reopened by the owner" \
+  owner "$NO_LABEL" "$(timeline "$(reopen 1 owner 10)")" "$T0"
+check armed "owner's PR reopened by a collaborator, then the owner labelled" \
+  owner "$WITH_LABEL" "$(timeline "$(reopen 1 collab 10)" "$(label 2 owner 20)")" "$((T0 + 5))"
+check refused "owner's PR labelled, then reopened by a collaborator" \
+  owner "$WITH_LABEL" "$(timeline "$(label 1 owner 10)" "$(reopen 2 collab 20)")" "$((T0 + 5))"
 
 exit "$failed"

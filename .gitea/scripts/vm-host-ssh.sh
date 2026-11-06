@@ -10,18 +10,19 @@
 #                      BatchMode yes
 #
 # The host keys are the repository variable VM_HOST_KNOWN_HOSTS (known_hosts lines for
-# VM_HOST_ADDR, e.g. the output of `ssh-keyscan <host>` checked against the host). Unset,
-# they are scanned now, with a warning: that pins the keys for the rest of the job only
-# (trust on first use), so a host answering this scan is trusted.
+# VM_HOST_ADDR, e.g. the output of `ssh-keyscan <host>` checked against the host). It is
+# required: unset or empty, this script fails, because keys scanned at the start of a job
+# would trust whatever host answers the scan.
 #
 # Usage: vm-host-ssh.sh <dir>
-# Inputs (env): VM_HOST_SSH_KEY_CONTENT, VM_HOST_ADDR, VM_HOST_KNOWN_HOSTS (optional).
+# Inputs (env): VM_HOST_SSH_KEY_CONTENT, VM_HOST_ADDR, VM_HOST_KNOWN_HOSTS.
 set -euo pipefail
 shopt -s inherit_errexit
 
 dir=${1:?usage: vm-host-ssh.sh <dir>}
 : "${VM_HOST_SSH_KEY_CONTENT:?the VM_HOST_SSH_KEY secret is not set}"
 : "${VM_HOST_ADDR:?set the VM_HOST_ADDR repository variable to the KVM host}"
+: "${VM_HOST_KNOWN_HOSTS:?set the VM_HOST_KNOWN_HOSTS repository variable to the known_hosts lines of the KVM host (ssh-keyscan <host>, checked against the host)}"
 [[ -d "$dir" ]] || {
   echo "::error::${dir} is not a directory"
   exit 1
@@ -32,12 +33,7 @@ chmod 0700 "$dir"
 printf '%s\n' "$VM_HOST_SSH_KEY_CONTENT" >"${dir}/id"
 chmod 0600 "${dir}/id"
 
-if [[ -n "${VM_HOST_KNOWN_HOSTS:-}" ]]; then
-  printf '%s\n' "$VM_HOST_KNOWN_HOSTS" >"${dir}/known_hosts"
-else
-  echo "::warning::VM_HOST_KNOWN_HOSTS is not set: trusting the host keys ${VM_HOST_ADDR} presents now. Set the repository variable to its known_hosts lines to pin them."
-  ssh-keyscan "$VM_HOST_ADDR" >"${dir}/known_hosts"
-fi
+printf '%s\n' "$VM_HOST_KNOWN_HOSTS" >"${dir}/known_hosts"
 if ! ssh-keygen -F "$VM_HOST_ADDR" -f "${dir}/known_hosts" >/dev/null; then
   echo "::error::the known_hosts for the VM host has no key for ${VM_HOST_ADDR}"
   exit 1

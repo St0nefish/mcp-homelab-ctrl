@@ -491,12 +491,19 @@ labeled; concurrency `pr-<n>`), three jobs:
   **armed** (`pr-armed.sh`, rule in `lib/arming.sh` `arm_decide`): authored by a
   login in `ARM_AUTHORS` (the owner and the CI bot: opening is the intent to merge;
   the roll PR is the bot's) with every push to the PR (timeline `pull_push`, whose
-  user is the pusher) made by `ARM_AUTHORS`, or carrying the `automerge` label last
-  added by a login in `LABEL_ARMERS` (the owner's approval of the head the PR had
-  when the label was added, workflow edits included). A push after the label, by
-  anyone, disarms the PR until the label is removed and added again; so does a head
-  commit dated after the label. Commits a PR is opened with are not on the
-  timeline: on the author path, the author vouches for them by opening it. Then it
+  user is the pusher) and every reopen (timeline `reopen`) made by
+  `ARM_AUTHORS`, or carrying the `automerge` label last added by a login in
+  `LABEL_ARMERS` (the owner's approval of the head the PR had when the label was
+  added, workflow edits included). A push or a reopen after the label, by
+  anyone, disarms the PR until the label is removed and added again; that rests on the
+  order of the timeline events. The head commit's date is checked against the label
+  too, but the pusher writes it, so it only catches a timeline read that raced a push.
+  Commits a PR is opened with are not on the timeline: on the author path, the author
+  vouches for them by opening it. A push made while the PR is closed is not recorded
+  (per Gitea's source) and whether reopening records the head it reopens at is
+  unverified, so a reopen counts as a push: it disarms an earlier label, and on the
+  author path a reopen by a login outside `ARM_AUTHORS` sends the PR to the label
+  path. Then it
   merges the head onto current master (`merge-tree.sh`) and reports the tree. The
   other three need `prepare` (so no job that holds a repository secret, reaches the
   VM host or writes to the registry runs unarmed), each re-creates that tree
@@ -609,7 +616,7 @@ protection `master` with `enable_push=false`, the two required checks,
 | `NIX_CONFIG_REPO` | variable (optional) | `owner/name` of a GitHub repo whose `flake.nix` pins `homelab-ctrl.url = "git+<this repo's URL>?ref=refs/tags/vX.Y.Z"`; unset, the `nixbump` job is skipped |
 | `NIX_CONFIG_PAT` | secret (optional) | GitHub PAT that can push branches and open PRs on `NIX_CONFIG_REPO`; unset, the job warns and skips |
 | `VM_HOST_SSH_KEY` | secret | Private key of `VM_HOST_USER@VM_HOST_ADDR`, for the VM suite and the base-image build; written to a job temp dir and removed when the job's use ends (`vm-host-ssh.sh`), never to `~/.ssh` |
-| `VM_HOST_KNOWN_HOSTS` | variable (recommended) | known_hosts lines for `VM_HOST_ADDR`: every connection to the VM host checks its key against them (`StrictHostKeyChecking=yes`). Unset, a job warns and trusts the keys the host presents at its start |
+| `VM_HOST_KNOWN_HOSTS` | variable (required for the VM suite) | known_hosts lines for `VM_HOST_ADDR`: every connection to the VM host checks its key against them (`StrictHostKeyChecking=yes`). Unset, the VM jobs fail (and the VM base-image rebuild in `master.yml`) |
 | `VM_HOST_ADDR` | variable (required for the VM suite) | KVM host the suite boots its VM on |
 | `VM_HOST_USER` | variable (optional) | SSH login on the VM host; unset, `integration/vm.conf`'s `deployer` |
 | `VM_BRIDGE` | variable | Host bridge the guest's second NIC joins; unset, user-mode networking only |
