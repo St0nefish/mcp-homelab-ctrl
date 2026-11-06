@@ -3,6 +3,7 @@ pub mod types;
 
 // Wave 2 — core infrastructure
 pub mod config;
+pub mod display_escape;
 pub mod git;
 pub mod inventory;
 pub mod line;

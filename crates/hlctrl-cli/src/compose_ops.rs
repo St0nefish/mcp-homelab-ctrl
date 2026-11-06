@@ -20,10 +20,11 @@ use anyhow::{Context, Result, anyhow};
 use futures::future::join_all;
 use hlctrl_compose::discovery::{discover_on_node, fetch_compose_yaml};
 use hlctrl_compose::event::RunEvent;
-use hlctrl_compose::filter::filter_targets;
+use hlctrl_compose::filter::{filter_targets, validate_patterns};
 use hlctrl_compose::model::{BuildOpts, ComposeCmd, ComposeTarget, DEFAULT_KILL_SIGNAL};
 use hlctrl_core::config::Config;
 use hlctrl_core::discovery;
+use hlctrl_core::display_escape::{escape_line, escape_text};
 use hlctrl_core::inventory::Inventory;
 use hlctrl_core::priv_client::proto::docker_ops::Signal;
 use hlctrl_core::ssh::SshRunner;
@@ -213,6 +214,77 @@ impl TargetSelection {
 }
 
 // ---------------------------------------------------------------------------
+// confirmation of the destructive operations
+// ---------------------------------------------------------------------------
+
+/// The retype target for a bulk run over every enabled node.
+pub const ALL_NODES_TARGET: &str = "all-nodes";
+
+/// `down`, `rm` and `rmi` take a project down or delete its containers or
+/// images (the tool `homelab_compose_remove`, which carries an approval flag):
+/// the CLI asks for a typed confirmation before running them.
+pub fn needs_confirmation(op: ComposeOp) -> bool {
+    matches!(op, ComposeOp::Down | ComposeOp::Rm | ComposeOp::Rmi)
+}
+
+/// What the operator retypes to confirm `op` over `targets`; `None` for an
+/// operation that is not confirmed.
+///
+/// One `<SERVICE>` is confirmed by its project key (`node/project`). A bulk
+/// selection (`--node`, `--all-nodes`, with or without `--include` and
+/// `--exclude`) is confirmed by the node name, or `all-nodes`.
+pub fn compose_confirm_target(
+    op: ComposeOp,
+    selection: &TargetSelection,
+    targets: &[ComposeTarget],
+) -> Option<String> {
+    if !needs_confirmation(op) {
+        return None;
+    }
+    Some(match &selection.primary {
+        PrimarySelector::Node(node) => node.clone(),
+        PrimarySelector::AllNodes => ALL_NODES_TARGET.to_string(),
+        PrimarySelector::Service { .. } => targets
+            .iter()
+            .map(|t| t.key.as_str())
+            .collect::<Vec<_>>()
+            .join(","),
+    })
+}
+
+/// Confirm `op` over `targets` before anything runs: with `--yes` nothing is
+/// asked; otherwise the targets are listed on stderr and `confirm` is asked
+/// for [`compose_confirm_target`] (it refuses when stdin is not a terminal, or
+/// when what was typed does not match). Does nothing for an operation that is
+/// not confirmed.
+///
+/// # Errors
+///
+/// What `confirm` returns.
+pub fn confirm_compose(
+    op: ComposeOp,
+    selection: &TargetSelection,
+    targets: &[ComposeTarget],
+    yes: bool,
+    confirm: &dyn Fn(&str) -> Result<()>,
+) -> Result<()> {
+    let Some(target) = compose_confirm_target(op, selection, targets) else {
+        return Ok(());
+    };
+    if !yes {
+        eprintln!(
+            "compose {} will act on {} project(s):",
+            op_name(op),
+            targets.len()
+        );
+        for t in targets {
+            eprintln!("  {}", escape_line(&t.key));
+        }
+    }
+    crate::node_cmds::confirmed(yes, &target, confirm)
+}
+
+// ---------------------------------------------------------------------------
 // build_targets
 // ---------------------------------------------------------------------------
 
@@ -227,20 +299,22 @@ impl TargetSelection {
 ///   enabled node that has a `docker_root`, unions results.
 ///
 /// After building the raw list, `filter_targets` is applied with the selection's
-/// include/exclude globs.  Returns an error if the final set is empty.
+/// include/exclude globs.  An invalid include or exclude glob is refused before
+/// any node is asked.  Returns an error if the final set is empty.
 pub async fn build_targets(
     runner: &dyn SshRunner,
     inv: &Inventory,
     cfg: &Config,
     selection: &TargetSelection,
 ) -> Result<Vec<ComposeTarget>> {
+    validate_patterns(&selection.include, &selection.exclude)?;
     let raw = build_targets_raw(runner, inv, cfg, &selection.primary)
         .await?
         .into_iter()
         .map(|t| t.with_services(selection.services.clone()))
         .collect::<Vec<_>>();
 
-    let filtered = filter_targets(raw, &selection.include, &selection.exclude);
+    let filtered = filter_targets(raw, &selection.include, &selection.exclude)?;
 
     if filtered.is_empty() {
         return Err(anyhow!(
@@ -365,9 +439,13 @@ fn skipped_line(node: &str, s: &hlctrl_core::priv_client::proto::docker_ops::Ski
         .ok()
         .and_then(|v| v.as_str().map(str::to_string))
         .unwrap_or_else(|| format!("{:?}", s.reason));
+    // The directory name came from the node: shown escaped.
     format!(
-        "warning: node '{node}': {}/{} is not a compose project target ({reason})",
-        s.root, s.name
+        "warning: node '{}': {}/{} is not a compose project target ({})",
+        escape_line(node),
+        escape_line(s.root.as_str()),
+        escape_line(&s.name),
+        escape_line(&reason)
     )
 }
 
@@ -495,17 +573,22 @@ pub async fn fetch_yaml_for_targets(
 ///
 /// This function is pure (no I/O) so it can be tested directly.
 pub fn render_event(ev: &RunEvent) -> Option<String> {
+    // Every piece of node- or container-derived text is escaped for the
+    // terminal (`display_escape`); the event itself is left as it is.
+    let one = |s: &str| escape_line(s).into_owned();
     match ev {
-        RunEvent::Started { key, .. } => Some(format!("[{key}] started")),
-        RunEvent::Waiting { key } => Some(format!("[{key}] waiting for dependencies")),
-        RunEvent::Skipped { key, reason } => Some(format!("[{key}] skipped: {reason}")),
+        RunEvent::Started { key, .. } => Some(format!("[{}] started", one(key))),
+        RunEvent::Waiting { key } => Some(format!("[{}] waiting for dependencies", one(key))),
+        RunEvent::Skipped { key, reason } => {
+            Some(format!("[{}] skipped: {}", one(key), one(reason)))
+        }
         RunEvent::Output {
             key,
             line,
             is_stderr,
         } => {
             let prefix = if *is_stderr { "!" } else { " " };
-            Some(format!("[{key}]{prefix} {line}"))
+            Some(format!("[{}]{prefix} {}", one(key), one(line)))
         }
         RunEvent::Progress {
             key,
@@ -518,14 +601,18 @@ pub fn render_event(ev: &RunEvent) -> Option<String> {
             // Condense progress lines: id, compose's own word for the step
             // (Restarting, Recreated, ...), status and optional percent.
             let pct_str = percent.map(|p| format!(" {p}%")).unwrap_or_default();
-            Some(format!("[{key}] {id}: {text} ({status}){pct_str}"))
+            Some(format!(
+                "[{}] {}: {} ({}){pct_str}",
+                one(key),
+                one(id),
+                one(text),
+                one(status)
+            ))
         }
         RunEvent::Completed { result } => {
+            let key = one(&result.key);
             if result.success {
-                Some(format!(
-                    "[{}] completed OK ({} ms)",
-                    result.key, result.duration_ms
-                ))
+                Some(format!("[{key}] completed OK ({} ms)", result.duration_ms))
             } else {
                 // A rebuild with build options is two steps: say which one
                 // failed.
@@ -534,13 +621,14 @@ pub fn render_event(ev: &RunEvent) -> Option<String> {
                     .map(|s| format!(" in the {} step", s.as_str()))
                     .unwrap_or_default();
                 let mut line = format!(
-                    "[{}] FAILED{stage} (exit {}): {}",
-                    result.key, result.exit_code, result.stderr
+                    "[{key}] FAILED{stage} (exit {}): {}",
+                    result.exit_code,
+                    escape_text(&result.stderr)
                 );
                 // A policy refusal's hints, one per line under the failure.
                 if let Some(body) = &result.error {
                     for hint in crate::node_cmds::render_hints(body).lines() {
-                        line.push_str(&format!("\n[{}] {hint}", result.key));
+                        line.push_str(&format!("\n[{key}] {}", escape_line(hint)));
                     }
                 }
                 Some(line)
@@ -1053,6 +1141,27 @@ nodes:
         assert_eq!(targets[0].key, "charlie/web");
     }
 
+    /// An invalid glob, include or exclude, is refused before any node is
+    /// asked (the runner has no node up, so a discovery would fail otherwise).
+    #[tokio::test]
+    async fn build_targets_refuses_an_invalid_glob_before_discovery() {
+        for (include, exclude) in [
+            (vec![], vec!["[bad".to_string()]),
+            (vec!["[bad".to_string()], vec![]),
+        ] {
+            let sel = TargetSelection {
+                primary: PrimarySelector::Node("charlie".to_string()),
+                include,
+                exclude,
+                services: vec![],
+            };
+            let err = build_targets(&Nodes::new(), &test_inv(), &test_cfg(), &sel)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("[bad"), "{err}");
+        }
+    }
+
     #[tokio::test]
     async fn build_targets_node_path_with_exclude_filter() {
         let runner = Nodes::new().up("charlie.lan", charlie());
@@ -1223,6 +1332,195 @@ nodes:
     // -----------------------------------------------------------------------
     // render_event
     // -----------------------------------------------------------------------
+
+    // -----------------------------------------------------------------------
+    // confirmation of down / rm / rmi
+    // -----------------------------------------------------------------------
+
+    fn selection(primary: PrimarySelector) -> TargetSelection {
+        TargetSelection {
+            primary,
+            include: vec![],
+            exclude: vec![],
+            services: vec![],
+        }
+    }
+
+    fn one_target() -> Vec<ComposeTarget> {
+        vec![ComposeTarget::new(
+            "charlie",
+            "web",
+            "charlie.lan",
+            "u",
+            "/p/c.yml",
+        )]
+    }
+
+    #[test]
+    fn only_down_rm_and_rmi_are_confirmed() {
+        for op in [ComposeOp::Down, ComposeOp::Rm, ComposeOp::Rmi] {
+            assert!(needs_confirmation(op), "{op:?}");
+        }
+        for op in [
+            ComposeOp::Up,
+            ComposeOp::Pull,
+            ComposeOp::Start,
+            ComposeOp::Restart,
+            ComposeOp::Stop,
+            ComposeOp::Kill,
+            ComposeOp::Rebuild,
+            ComposeOp::Check,
+        ] {
+            assert!(!needs_confirmation(op), "{op:?}");
+        }
+    }
+
+    #[test]
+    fn the_retype_target_is_the_project_the_node_or_all_nodes() {
+        let one = one_target();
+        let svc = selection(PrimarySelector::Service {
+            service: "web".into(),
+            node: None,
+        });
+        assert_eq!(
+            compose_confirm_target(ComposeOp::Down, &svc, &one).as_deref(),
+            Some("charlie/web")
+        );
+        let node = selection(PrimarySelector::Node("charlie".into()));
+        assert_eq!(
+            compose_confirm_target(ComposeOp::Rm, &node, &one).as_deref(),
+            Some("charlie")
+        );
+        let mut all = selection(PrimarySelector::AllNodes);
+        all.include = vec!["*/web".into()];
+        all.exclude = vec!["charlie/db".into()];
+        assert_eq!(
+            compose_confirm_target(ComposeOp::Rmi, &all, &one).as_deref(),
+            Some("all-nodes")
+        );
+        assert_eq!(compose_confirm_target(ComposeOp::Up, &all, &one), None);
+    }
+
+    #[test]
+    fn a_destructive_compose_is_confirmed_unless_yes_and_a_refusal_stops_it() {
+        use std::cell::RefCell;
+        let one = one_target();
+        let sel = selection(PrimarySelector::Node("charlie".into()));
+        let asked = RefCell::new(Vec::new());
+        let ok = |t: &str| {
+            asked.borrow_mut().push(t.to_string());
+            Ok(())
+        };
+        confirm_compose(ComposeOp::Down, &sel, &one, false, &ok).unwrap();
+        assert_eq!(*asked.borrow(), ["charlie"]);
+        // --yes asks nothing.
+        confirm_compose(ComposeOp::Down, &sel, &one, true, &ok).unwrap();
+        // A non-destructive operation asks nothing.
+        confirm_compose(ComposeOp::Up, &sel, &one, false, &ok).unwrap();
+        assert_eq!(asked.borrow().len(), 1);
+        // A mismatch (or any refusal) is the error the caller stops on.
+        let no = |_: &str| Err(anyhow!("confirmation did not match"));
+        assert!(confirm_compose(ComposeOp::Rm, &sel, &one, false, &no).is_err());
+    }
+
+    /// Without `--yes`, a stdin that is not a terminal is refused.
+    #[test]
+    fn a_non_terminal_stdin_is_refused_without_yes() {
+        use std::io::IsTerminal;
+        if std::io::stdin().is_terminal() {
+            return;
+        }
+        let sel = selection(PrimarySelector::AllNodes);
+        let err = confirm_compose(
+            ComposeOp::Down,
+            &sel,
+            &one_target(),
+            false,
+            &crate::node_cmds::confirm_on_terminal,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("without --yes"), "{err}");
+    }
+
+    /// Terminal control sequences in node-derived text are shown, never sent:
+    /// no arm of `render_event` lets one through.
+    #[test]
+    fn render_event_escapes_terminal_control_sequences() {
+        use hlctrl_compose::event::ComposeResult;
+        let osc = "\u{1b}]52;c;aGk=\u{7}";
+        let shown = |ev: &RunEvent| render_event(ev).unwrap();
+        let clean = |s: &str| {
+            assert!(
+                !s.chars().any(|c| c.is_control() && c != '\n'),
+                "control character in {s:?}"
+            );
+            assert!(s.contains("\\u{1b}]52;c;aGk="), "{s:?}");
+        };
+        clean(&shown(&RunEvent::Output {
+            key: "a/b".into(),
+            line: format!("x{osc}"),
+            is_stderr: false,
+        }));
+        clean(&shown(&RunEvent::Progress {
+            key: "a/b".into(),
+            id: format!("i{osc}"),
+            parent_id: None,
+            status: "s".into(),
+            text: "t".into(),
+            current: None,
+            total: None,
+            percent: None,
+        }));
+        clean(&shown(&RunEvent::Progress {
+            key: "a/b".into(),
+            id: "i".into(),
+            parent_id: None,
+            status: "s".into(),
+            text: format!("t{osc}"),
+            current: None,
+            total: None,
+            percent: None,
+        }));
+        clean(&shown(&RunEvent::Skipped {
+            key: "a/b".into(),
+            reason: osc.into(),
+        }));
+        let failed = RunEvent::Completed {
+            result: ComposeResult {
+                key: "a/b".into(),
+                node: "a".into(),
+                project: "b".into(),
+                success: false,
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: format!("first\n{osc}\nlast"),
+                duration_ms: 1,
+                containers: Vec::new(),
+                image_status: None,
+                lock_busy: false,
+                lock_failed: false,
+                stage: None,
+                dropped_lines: 0,
+                error: None,
+            },
+        };
+        let s = shown(&failed);
+        clean(&s);
+        // Multi-line stderr keeps its own line breaks.
+        assert!(s.contains("first\n") && s.contains("\nlast"), "{s:?}");
+    }
+
+    #[test]
+    fn a_skipped_directory_name_with_a_control_character_is_escaped() {
+        let s = hlctrl_priv::proto::docker_ops::SkippedDir {
+            root: RootName::parse("docker").unwrap(),
+            name: "x\u{1b}[2Jy".into(),
+            reason: hlctrl_priv::proto::docker_ops::SkipReason::Hidden,
+        };
+        let line = skipped_line("charlie", &s);
+        assert!(!line.chars().any(char::is_control), "{line:?}");
+        assert!(line.contains("x\\u{1b}[2Jy"), "{line}");
+    }
 
     #[test]
     fn render_started_event() {

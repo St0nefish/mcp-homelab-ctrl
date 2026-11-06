@@ -55,6 +55,7 @@ use hlctrl_core::HlError;
 use hlctrl_core::changelog::{ChangeRecord, EntryMode};
 use hlctrl_core::config::Config;
 use hlctrl_core::discovery::{NameMatch, exec_container, resolve_target, which, which_with};
+use hlctrl_core::display_escape::escape_line;
 use hlctrl_core::error::envelope;
 use hlctrl_core::files::apply::{HolderTool, write_holder};
 use hlctrl_core::files::attrs::AttrRequest;
@@ -1387,7 +1388,8 @@ pub fn render_hints(body: &Value) -> String {
             field(h, "usage_section")
         ));
     }
-    out
+    // The hint text can echo what a node reported: shown escaped.
+    hlctrl_core::display_escape::escape_text(&out).into_owned()
 }
 
 /// Run `cmd` and return its result; nothing is printed. `confirm` is asked
@@ -2527,9 +2529,9 @@ pub async fn execute(
             if !yes {
                 eprintln!(
                     "docker-exec on node {} in container {}: {}",
-                    m.node,
-                    m.container,
-                    argv.first().map_or("", String::as_str),
+                    escape_line(&m.node),
+                    escape_line(&m.container),
+                    escape_line(argv.first().map_or("", String::as_str)),
                 );
             }
             confirmed(yes, &m.container, confirm)?;
@@ -2596,10 +2598,10 @@ pub async fn execute(
             if !yes {
                 eprintln!(
                     "compose-run on node {} in project {}, service {}: {}",
-                    m.node,
-                    m.project,
-                    compose_service.as_str(),
-                    argv.first().map_or("", String::as_str),
+                    escape_line(&m.node),
+                    escape_line(&m.project),
+                    escape_line(compose_service.as_str()),
+                    escape_line(argv.first().map_or("", String::as_str)),
                 );
             }
             confirmed(yes, compose_service.as_str(), confirm)?;
@@ -3033,7 +3035,11 @@ fn change_value(node: &str, subject: Value, change: &file_remove::Change) -> Val
 }
 
 /// Proceed when `--yes` was given; otherwise ask `confirm` for `target`.
-fn confirmed(yes: bool, target: &str, confirm: &dyn Fn(&str) -> Result<()>) -> Result<()> {
+pub(crate) fn confirmed(
+    yes: bool,
+    target: &str,
+    confirm: &dyn Fn(&str) -> Result<()>,
+) -> Result<()> {
     if yes { Ok(()) } else { confirm(target) }
 }
 
@@ -3043,16 +3049,22 @@ pub fn confirmation_matches(typed: &str, target: &str) -> bool {
 }
 
 /// Ask the operator to retype `target`; refuse when stdin is not a terminal.
-fn confirm_on_terminal(target: &str) -> Result<()> {
+pub(crate) fn confirm_on_terminal(target: &str) -> Result<()> {
     if !std::io::stdin().is_terminal() {
-        bail!("refusing to change {target} without --yes: stdin is not a terminal");
+        bail!(
+            "refusing to change {} without --yes: stdin is not a terminal",
+            escape_line(target)
+        );
     }
-    eprint!("Retype {target} to confirm: ");
+    eprint!("Retype {} to confirm: ", escape_line(target));
     std::io::stderr().flush()?;
     let mut typed = String::new();
     std::io::stdin().read_line(&mut typed)?;
     if !confirmation_matches(&typed, target) {
-        bail!("confirmation did not match {target}; nothing was changed");
+        bail!(
+            "confirmation did not match {}; nothing was changed",
+            escape_line(target)
+        );
     }
     Ok(())
 }
@@ -4001,6 +4013,20 @@ mod tests {
         );
         assert_eq!(render_hints(&error_json(&anyhow!("declined"))), "");
         assert_eq!(render_hints(&envelope(&HlError::denied("x"))), "");
+    }
+
+    #[test]
+    fn hints_are_escaped_for_the_terminal() {
+        let body = json!({
+            "hints_note": "note \u{1b}]52;c;aGk=\u{7}",
+            "hints": [{"rule": "r", "text": "t\u{9b}2J", "usage_section": "s"}],
+        });
+        let shown = render_hints(&body);
+        assert!(
+            !shown.chars().any(|c| c.is_control() && c != '\n'),
+            "{shown:?}"
+        );
+        assert!(shown.contains("\\u{1b}]52;c;aGk=") && shown.contains("t\\u{9b}2J"));
     }
 
     #[tokio::test]

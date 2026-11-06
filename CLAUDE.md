@@ -40,7 +40,7 @@ MCP server that lets agents drive homelab ops.
   --check [--node X | --all-nodes]` calls `meta.hello` on each node's helper and
   lists the ops whose request schema differs from this build's (per-op schema
   digests; `PrivClient` refuses those ops until the helper is updated).
-  `hlctrl privileges --update [--version X.Y.Z] [--node X | --all-nodes]` runs
+  `hlctrl privileges --update [--version X.Y.Z] [--node X | --all-nodes] [--yes]` (confirmed by typing the node or `all-nodes`, or `--yes`) runs
   the helper's `helper.update` op (it verifies a signed release and replaces its own
   binary; on NixOS it starts `nixos-upgrade.service`); a node opts in with an `update:`
   policy section. `hlctrl privileges --status [--node X | --all-nodes]` shows each helper's
@@ -188,6 +188,12 @@ on both edges; each renders it for its reader.
   reason. The CLI's `-o json` body carries the tool's fields, but the CLI may
   show more (compose's own output) or render less; it never withholds from the
   tool what it shows a human.
+- **The CLI escapes terminal control characters.** Text that came from a node
+  (container output, compose progress, names, helper messages) is printed through
+  `hlctrl_core::display_escape` (`escape_line` for one line, `escape_text` for several), so
+  an escape sequence is shown as `\u{1b}`, never obeyed. It runs last, after
+  `hlctrl_core::line`, and only on the terminal sinks: `-o json` and MCP results carry the
+  data as it is.
 - **What legitimately differs is the edge, not the capability:** the MCP
   tool's auth tier, grant op key and approval flag; the CLI's typed-path
   confirmation, `--yes` and table rendering. Surfaces that exist for only one

@@ -19,6 +19,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Deserialize;
 
+use hlctrl_core::display_escape::escape_line;
 use hlctrl_core::error::{HlError, Result};
 
 // ---------------------------------------------------------------------------
@@ -116,6 +117,17 @@ pub struct ProjectGraph {
     pub deps: BTreeMap<String, BTreeSet<String>>,
 }
 
+/// The warning for a project whose compose YAML does not parse. The key and
+/// the parser's message carry text from the node, so both are escaped for the
+/// terminal (`display_escape`).
+fn yaml_skip_warning(key: &str, error: &str) -> String {
+    format!(
+        "Warning: skipping {}: failed to parse compose YAML: {}",
+        escape_line(key),
+        escape_line(error)
+    )
+}
+
 impl ProjectGraph {
     /// Build a dependency graph from a map of `project_key → raw YAML text`.
     ///
@@ -155,7 +167,7 @@ impl ProjectGraph {
             let compose: ComposeFile = match serde_yaml_ng::from_str(yaml) {
                 Ok(c) => c,
                 Err(e) => {
-                    eprintln!("Warning: skipping {key}: failed to parse compose YAML: {e}");
+                    eprintln!("{}", yaml_skip_warning(key, &e.to_string()));
                     continue;
                 }
             };
@@ -262,14 +274,18 @@ impl ProjectGraph {
                             ResourceKind::Volume => "volume",
                         };
                         eprintln!(
-                            "Warning: multiple projects on node \"{consumer_node}\" own \
-                             {kind_str} \"{resource_name}\": {}; \
+                            "Warning: multiple projects on node \"{}\" own \
+                             {kind_str} \"{}\": {}; \
                              skipping dependency ordering for consumers on that node",
-                            multiple
-                                .iter()
-                                .map(|s| s.as_str())
-                                .collect::<Vec<_>>()
-                                .join(", ")
+                            escape_line(consumer_node),
+                            escape_line(resource_name),
+                            escape_line(
+                                &multiple
+                                    .iter()
+                                    .map(|s| s.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            )
                         );
                     }
                 }
@@ -1496,5 +1512,12 @@ networks:
              multiple owners; got: {:?}",
             graph.deps["node3/app"]
         );
+    }
+
+    #[test]
+    fn yaml_skip_warning_escapes_node_derived_text() {
+        let w = yaml_skip_warning("n/p\u{1b}[2J", "bad \u{1b}]52;c;aGk=\u{7} here");
+        assert!(!w.chars().any(char::is_control), "{w:?}");
+        assert!(w.contains("n/p\\u{1b}[2J"), "{w}");
     }
 }

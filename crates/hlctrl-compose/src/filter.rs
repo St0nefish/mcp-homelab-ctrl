@@ -6,9 +6,48 @@
 //! enabling both node-scoped patterns (e.g. `charlie/*`) and project-scoped
 //! patterns (e.g. `*/myapp`).
 
-use glob::{MatchOptions, Pattern};
+use glob::{MatchOptions, Pattern, PatternError};
 
 use crate::model::ComposeTarget;
+
+/// A pattern the filter refuses.
+#[derive(Debug, thiserror::Error)]
+pub enum FilterError {
+    /// An include or exclude glob that does not compile. Nothing is run: an
+    /// exclude that was dropped would widen a destructive selection, so every
+    /// pattern is checked before any target is filtered.
+    #[error("invalid {kind} glob {pattern:?}: {source}")]
+    InvalidPattern {
+        /// `"include"` or `"exclude"`.
+        kind: &'static str,
+        pattern: String,
+        #[source]
+        source: PatternError,
+    },
+}
+
+fn compile(kind: &'static str, patterns: &[String]) -> Result<Vec<Pattern>, FilterError> {
+    patterns
+        .iter()
+        .map(|p| {
+            Pattern::new(p).map_err(|source| FilterError::InvalidPattern {
+                kind,
+                pattern: p.clone(),
+                source,
+            })
+        })
+        .collect()
+}
+
+/// Refuse the selection if any include or exclude glob is invalid.
+///
+/// [`filter_targets`] applies the same check; a caller that discovers targets
+/// first calls this before reaching out to any node.
+pub fn validate_patterns(include: &[String], exclude: &[String]) -> Result<(), FilterError> {
+    compile("include", include)?;
+    compile("exclude", exclude)?;
+    Ok(())
+}
 
 /// Keep targets whose key matches an include glob (if any) and no exclude glob.
 ///
@@ -17,12 +56,11 @@ use crate::model::ComposeTarget;
 /// - If `include` is non-empty, only targets whose `key` matches at least one
 ///   include pattern are kept.
 /// - Targets whose `key` matches any exclude pattern are removed.
-/// - Invalid glob patterns are individually logged as `tracing::warn!` and
-///   skipped.
-/// - **All-invalid include**: when `include` is non-empty but every pattern
-///   fails to compile, a summary `tracing::warn!` is emitted and all targets
-///   are filtered out (returning empty).  This is intentionally visible in logs
-///   so a misconfigured filter does not silently appear as "no projects found".
+///
+/// # Errors
+///
+/// [`FilterError::InvalidPattern`] for any include or exclude pattern that is
+/// not a valid glob; no target is returned in that case.
 ///
 /// Patterns match against the full `"<node>/<project>"` key.  Examples:
 /// - `charlie/*` — all projects on the `charlie` node.
@@ -32,7 +70,10 @@ pub fn filter_targets(
     targets: Vec<ComposeTarget>,
     include: &[String],
     exclude: &[String],
-) -> Vec<ComposeTarget> {
+) -> Result<Vec<ComposeTarget>, FilterError> {
+    let include_patterns = compile("include", include)?;
+    let exclude_patterns = compile("exclude", exclude)?;
+
     // Require a literal `/` separator so that bare `*` does not cross the
     // node/project boundary.  With this option `charlie/*` matches `charlie/myapp`
     // (the `*` spans only `myapp`, which contains no `/`) but `*` alone does
@@ -42,71 +83,18 @@ pub fn filter_targets(
         ..Default::default()
     };
 
-    let base: Vec<ComposeTarget> = if include.is_empty() {
-        targets
-    } else {
-        // Compile include patterns, logging each invalid one.
-        let patterns: Vec<Pattern> = include
-            .iter()
-            .filter_map(|p| match Pattern::new(p) {
-                Ok(pat) => Some(pat),
-                Err(e) => {
-                    tracing::warn!(
-                        pattern = %p,
-                        error = %e,
-                        "include filter: ignoring invalid glob pattern"
-                    );
-                    None
-                }
-            })
-            .collect();
-
-        // If the include list was non-empty but every pattern was invalid,
-        // warn loudly — a silent "match nothing" would be indistinguishable
-        // from a correctly-configured filter that happens to match no targets.
-        if patterns.is_empty() {
-            let count = include.len();
-            tracing::warn!(
-                count,
-                "include filter: all {count} pattern(s) were invalid; \
-                 no targets will pass the include step \
-                 (check your filter configuration)",
-            );
-        }
-
-        targets
-            .into_iter()
-            .filter(|t| patterns.iter().any(|pat| pat.matches_with(&t.key, opts)))
-            .collect()
-    };
-
-    if exclude.is_empty() {
-        return base;
-    }
-
-    // Compile exclude patterns, logging each invalid one.
-    let excl_patterns: Vec<Pattern> = exclude
-        .iter()
-        .filter_map(|p| match Pattern::new(p) {
-            Ok(pat) => Some(pat),
-            Err(e) => {
-                tracing::warn!(
-                    pattern = %p,
-                    error = %e,
-                    "exclude filter: ignoring invalid glob pattern"
-                );
-                None
-            }
-        })
-        .collect();
-
-    base.into_iter()
+    Ok(targets
+        .into_iter()
         .filter(|t| {
-            !excl_patterns
-                .iter()
-                .any(|pat| pat.matches_with(&t.key, opts))
+            (include_patterns.is_empty()
+                || include_patterns
+                    .iter()
+                    .any(|pat| pat.matches_with(&t.key, opts)))
+                && !exclude_patterns
+                    .iter()
+                    .any(|pat| pat.matches_with(&t.key, opts))
         })
-        .collect()
+        .collect())
 }
 
 // ---------------------------------------------------------------------------
@@ -137,13 +125,13 @@ mod tests {
             make_target("charlie", "beta"),
             make_target("charlie", "gamma"),
         ];
-        let result = filter_targets(targets, &[], &[]);
+        let result = filter_targets(targets, &[], &[]).unwrap();
         assert_eq!(result.len(), 3);
     }
 
     #[test]
     fn test_empty_input_returns_empty() {
-        let result = filter_targets(vec![], &[], &[]);
+        let result = filter_targets(vec![], &[], &[]).unwrap();
         assert!(result.is_empty());
     }
 
@@ -155,7 +143,7 @@ mod tests {
     fn test_include_exact_match() {
         let targets = vec![make_target("charlie", "alpha"), make_target("charlie", "beta")];
         let include = vec!["charlie/alpha".to_string()];
-        let result = filter_targets(targets, &include, &[]);
+        let result = filter_targets(targets, &include, &[]).unwrap();
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].key, "charlie/alpha");
     }
@@ -168,7 +156,7 @@ mod tests {
             make_target("charlie", "db-main"),
         ];
         let include = vec!["charlie/web-*".to_string()];
-        let result = filter_targets(targets, &include, &[]);
+        let result = filter_targets(targets, &include, &[]).unwrap();
         assert_eq!(result.len(), 2);
         let ks = keys(&result);
         assert!(ks.contains(&"charlie/web-app".to_string()));
@@ -184,7 +172,7 @@ mod tests {
             make_target("node3", "alpha"),
         ];
         let include = vec!["charlie/*".to_string()];
-        let result = filter_targets(targets, &include, &[]);
+        let result = filter_targets(targets, &include, &[]).unwrap();
         assert_eq!(result.len(), 2);
         assert!(result.iter().all(|t| t.node == "charlie"));
     }
@@ -198,7 +186,7 @@ mod tests {
             make_target("charlie", "other"),
         ];
         let include = vec!["*/myapp".to_string()];
-        let result = filter_targets(targets, &include, &[]);
+        let result = filter_targets(targets, &include, &[]).unwrap();
         assert_eq!(result.len(), 2);
         assert!(result.iter().all(|t| t.project == "myapp"));
     }
@@ -213,7 +201,7 @@ mod tests {
             make_target("charlie", "redis"),
         ];
         let include = vec!["charlie/web-*".to_string(), "charlie/db-*".to_string()];
-        let result = filter_targets(targets, &include, &[]);
+        let result = filter_targets(targets, &include, &[]).unwrap();
         assert_eq!(result.len(), 4);
         let ks = keys(&result);
         assert!(!ks.contains(&"charlie/redis".to_string()));
@@ -223,7 +211,7 @@ mod tests {
     fn test_include_no_match_returns_empty() {
         let targets = vec![make_target("charlie", "alpha"), make_target("charlie", "beta")];
         let include = vec!["node3/*".to_string()];
-        let result = filter_targets(targets, &include, &[]);
+        let result = filter_targets(targets, &include, &[]).unwrap();
         assert!(result.is_empty());
     }
 
@@ -235,7 +223,7 @@ mod tests {
     fn test_exclude_exact_match() {
         let targets = vec![make_target("charlie", "alpha"), make_target("charlie", "beta")];
         let exclude = vec!["charlie/alpha".to_string()];
-        let result = filter_targets(targets, &[], &exclude);
+        let result = filter_targets(targets, &[], &exclude).unwrap();
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].key, "charlie/beta");
     }
@@ -249,7 +237,7 @@ mod tests {
             make_target("charlie", "db-cache"),
         ];
         let exclude = vec!["charlie/db-*".to_string()];
-        let result = filter_targets(targets, &[], &exclude);
+        let result = filter_targets(targets, &[], &exclude).unwrap();
         assert_eq!(result.len(), 2);
         assert!(result.iter().all(|t| t.project.starts_with("web-")));
     }
@@ -263,7 +251,7 @@ mod tests {
             make_target("node3", "beta"),
         ];
         let exclude = vec!["node3/*".to_string()];
-        let result = filter_targets(targets, &[], &exclude);
+        let result = filter_targets(targets, &[], &exclude).unwrap();
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].node, "charlie");
     }
@@ -278,7 +266,7 @@ mod tests {
             make_target("charlie", "redis"),
         ];
         let exclude = vec!["charlie/web-*".to_string(), "charlie/db-*".to_string()];
-        let result = filter_targets(targets, &[], &exclude);
+        let result = filter_targets(targets, &[], &exclude).unwrap();
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].key, "charlie/redis");
     }
@@ -297,7 +285,7 @@ mod tests {
         ];
         let include = vec!["charlie/web-*".to_string()];
         let exclude = vec!["charlie/web-admin".to_string()];
-        let result = filter_targets(targets, &include, &exclude);
+        let result = filter_targets(targets, &include, &exclude).unwrap();
         assert_eq!(result.len(), 2);
         let ks = keys(&result);
         assert!(ks.contains(&"charlie/web-app".to_string()));
@@ -305,91 +293,54 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Invalid patterns — logged and dropped (fix: bug #2)
+    // Invalid patterns are refused, never dropped
     // -----------------------------------------------------------------------
 
-    #[test]
-    fn test_invalid_include_pattern_all_invalid_returns_empty() {
+    fn refusal(include: &[&str], exclude: &[&str]) -> (&'static str, String) {
         let targets = vec![make_target("charlie", "alpha"), make_target("charlie", "beta")];
+        let include: Vec<String> = include.iter().map(|s| s.to_string()).collect();
+        let exclude: Vec<String> = exclude.iter().map(|s| s.to_string()).collect();
+        let Err(FilterError::InvalidPattern { kind, pattern, .. }) =
+            filter_targets(targets, &include, &exclude)
+        else {
+            panic!("an invalid glob must be refused");
+        };
+        assert!(validate_patterns(&include, &exclude).is_err());
+        (kind, pattern)
+    }
+
+    #[test]
+    fn test_invalid_include_pattern_is_refused() {
         // "[invalid" is not a valid glob pattern.
-        // All patterns are invalid → all-invalid path → empty result (with warning).
-        let include = vec!["[invalid".to_string()];
-        let result = filter_targets(targets, &include, &[]);
-        // The result is still empty: a misconfigured all-invalid filter should
-        // NOT silently pass all targets (that would be a security footgun).
-        assert!(
-            result.is_empty(),
-            "all-invalid include must produce empty result; got: {result:?}"
-        );
+        assert_eq!(refusal(&["[invalid"], &[]), ("include", "[invalid".into()));
+    }
+
+    /// A dropped exclude would leave the excluded project in a destructive
+    /// selection: it is refused instead.
+    #[test]
+    fn test_invalid_exclude_pattern_is_refused() {
+        assert_eq!(refusal(&[], &["[invalid"]), ("exclude", "[invalid".into()));
     }
 
     #[test]
-    fn test_invalid_exclude_pattern_silently_dropped() {
-        let targets = vec![make_target("charlie", "alpha")];
-        let exclude = vec!["[invalid".to_string()];
-        // Invalid exclude pattern is skipped (with a warning) → nothing excluded.
-        let result = filter_targets(targets, &[], &exclude);
-        assert_eq!(result.len(), 1);
-    }
-
-    #[test]
-    fn test_mixed_valid_and_invalid_include_patterns() {
-        // One invalid pattern, one valid — valid one should still filter correctly.
-        let targets = vec![
-            make_target("charlie", "web-app"),
-            make_target("charlie", "db-main"),
-        ];
-        let include = vec!["[invalid".to_string(), "charlie/web-*".to_string()];
-        let result = filter_targets(targets, &include, &[]);
+    fn test_one_invalid_pattern_among_valid_ones_is_refused() {
         assert_eq!(
-            result.len(),
-            1,
-            "valid pattern in a mixed list must still match; got: {result:?}"
+            refusal(&["charlie/web-*", "[bad"], &["charlie/db-*"]),
+            ("include", "[bad".into())
         );
-        assert_eq!(result[0].key, "charlie/web-app");
-    }
-
-    /// When all include patterns are invalid, the function must return empty
-    /// (not silently pass all targets), and the warning path must be exercised.
-    /// We can't assert on tracing output here without a test subscriber, but the
-    /// return-value contract is: all-invalid → empty, NOT all-pass.
-    #[test]
-    fn test_all_invalid_include_returns_empty_not_all_pass() {
-        let targets = vec![
-            make_target("charlie", "alpha"),
-            make_target("charlie", "beta"),
-            make_target("node3", "gamma"),
-        ];
-        let include = vec!["[bad1".to_string(), "[bad2".to_string()];
-        let result = filter_targets(targets, &include, &[]);
-        assert!(
-            result.is_empty(),
-            "all-invalid include must return empty, not pass all targets; got: {result:?}"
-        );
-    }
-
-    /// A single valid pattern among multiple invalid ones must still filter
-    /// correctly — the valid pattern governs the result.
-    #[test]
-    fn test_mix_of_valid_and_invalid_keeps_valid_pattern_semantics() {
-        let targets = vec![
-            make_target("charlie", "web-app"),
-            make_target("charlie", "db-main"),
-            make_target("node3", "redis"),
-        ];
-        // Two invalid + one valid
-        let include = vec![
-            "[bad1".to_string(),
-            "[bad2".to_string(),
-            "charlie/web-*".to_string(),
-        ];
-        let result = filter_targets(targets, &include, &[]);
         assert_eq!(
-            result.len(),
-            1,
-            "valid pattern in a mixed list must still match; got: {result:?}"
+            refusal(&["charlie/*"], &["charlie/db-*", "[bad"]),
+            ("exclude", "[bad".into())
         );
-        assert_eq!(result[0].key, "charlie/web-app");
+    }
+
+    #[test]
+    fn test_refusal_message_names_the_pattern() {
+        let Err(e) = filter_targets(vec![], &[], &["[bad".to_string()]) else {
+            panic!("refused");
+        };
+        let msg = e.to_string();
+        assert!(msg.contains("exclude") && msg.contains("[bad"), "{msg}");
     }
 
     // -----------------------------------------------------------------------
@@ -402,7 +353,7 @@ mod tests {
         // contains a `/`.  Previously (default options) `*` would match everything.
         let targets = vec![make_target("charlie", "myapp")];
         let include = vec!["*".to_string()];
-        let result = filter_targets(targets, &include, &[]);
+        let result = filter_targets(targets, &include, &[]).unwrap();
         assert!(
             result.is_empty(),
             "bare '*' must not match 'charlie/myapp' (crosses the slash boundary)"
@@ -415,7 +366,7 @@ mod tests {
         // which contains no `/`.
         let targets = vec![make_target("charlie", "myapp")];
         let include = vec!["charlie/*".to_string()];
-        let result = filter_targets(targets, &include, &[]);
+        let result = filter_targets(targets, &include, &[]).unwrap();
         assert_eq!(
             result.len(),
             1,
@@ -429,7 +380,7 @@ mod tests {
         // `*/myapp` should match `charlie/myapp` — the `*` only spans `charlie`.
         let targets = vec![make_target("charlie", "myapp")];
         let include = vec!["*/myapp".to_string()];
-        let result = filter_targets(targets, &include, &[]);
+        let result = filter_targets(targets, &include, &[]).unwrap();
         assert_eq!(
             result.len(),
             1,
@@ -443,7 +394,7 @@ mod tests {
         // `charlie/*` must NOT match `node3/myapp`.
         let targets = vec![make_target("node3", "myapp")];
         let include = vec!["charlie/*".to_string()];
-        let result = filter_targets(targets, &include, &[]);
+        let result = filter_targets(targets, &include, &[]).unwrap();
         assert!(
             result.is_empty(),
             "'charlie/*' must not match 'node3/myapp'; got: {result:?}"
