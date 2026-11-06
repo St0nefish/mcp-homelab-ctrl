@@ -901,11 +901,38 @@ impl HomelabServer {
     /// project's compose file, `.env` and `secrets/` decide what this server
     /// runs with. A read (`file.read`, `file.list`) is refused only inside
     /// the project's `secrets/`, which hold this server's credentials (the
-    /// path guard refuses reading any project's `secrets/` too).
+    /// path guard refuses reading any project's `secrets/` too). A mutation
+    /// of a root-addressed path on this server's own node, whose enclosing
+    /// project the node could not say (`ResolvedFile::project_unknown`), is
+    /// refused as well, with the helper's `unavailable` error: the project
+    /// cannot be ruled out as this server's own.
     pub(crate) fn refuse_self_file(&self, op: &str, target: &ResolvedFile) -> Result<(), HlError> {
         let Some(id) = &self.self_identity else {
             return Ok(());
         };
+        let reads = matches!(op, "file.read" | "file.list");
+        // On this server's own node, a mutation of a root-addressed path whose
+        // enclosing project the node could not say cannot be ruled out as
+        // inside this server's own project: refused with the helper's own
+        // answer, which is `unavailable` and so worth retrying once the node
+        // can discover its projects again.
+        if target.node == id.node
+            && !reads
+            && target.project.is_none()
+            && let Some(why) = &target.project_unknown
+        {
+            let mut error = why.clone();
+            error.message = format!(
+                "cannot tell whether {} lies in this server's own compose project '{}' on {}, \
+                 so it is not changed: the node could not discover its compose projects \
+                 ({}). Retry once it can, or change the file on the node directly",
+                target.path, id.project, id.node, why.message
+            );
+            return Err(HlError::Helper {
+                node: target.node.clone(),
+                error: Box::new(error),
+            });
+        }
         let ours = target.node == id.node
             && target
                 .project
@@ -914,7 +941,7 @@ impl HomelabServer {
         if !ours {
             return Ok(());
         }
-        let refuse = if matches!(op, "file.read" | "file.list") {
+        let refuse = if reads {
             let secrets = format!("{}/secrets", target.service_dir.trim_end_matches('/'));
             target.path == secrets || target.path.starts_with(&format!("{secrets}/"))
         } else {

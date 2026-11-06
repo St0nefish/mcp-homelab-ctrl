@@ -129,6 +129,13 @@ pub struct ResolvedFile {
     /// `compose.discover` reports enclosing it. `None` when the path lies in
     /// no project.
     pub project: Option<ProjectName>,
+    /// Set when [`project`](Self::project) is `None` only because the node
+    /// could not say which project encloses a root-addressed path: the
+    /// helper's `unavailable` answer to `compose.discover`, kept whole. The
+    /// path may then lie in a project; a caller that must rule one out
+    /// (the server's own) cannot, and refuses. Always `None` for a path in no
+    /// project that the node did answer for, and for a service-addressed one.
+    pub project_unknown: Option<hlctrl_priv::proto::HelperError>,
     pub node: String,
     /// SSH host for `node`, from inventory.
     pub host: String,
@@ -429,6 +436,7 @@ pub(crate) async fn resolve_matched(
     Ok(ResolvedFile {
         service: matched.service,
         project: Some(project),
+        project_unknown: None,
         node: matched.node,
         host,
         user,
@@ -584,7 +592,12 @@ pub async fn resolve_root_file(
     let enclosing = if projects_root && !path_ref.rel.is_root() {
         enclosing_project(&client, &root_name, &path_ref.rel).await?
     } else {
-        None
+        Enclosing::Absent
+    };
+    let (enclosing, project_unknown) = match enclosing {
+        Enclosing::Project(p) => (Some(p), None),
+        Enclosing::Absent => (None, None),
+        Enclosing::Unknown(why) => (None, Some(*why)),
     };
     let (project, service, dir_ref, compose_files) = match enclosing {
         Some(p) => (
@@ -627,6 +640,7 @@ pub async fn resolve_root_file(
     Ok(ResolvedFile {
         service,
         project,
+        project_unknown,
         node: node.to_string(),
         host,
         user,
@@ -651,14 +665,15 @@ fn is_compose_name(rel: &RelPath) -> bool {
 
 /// The compose project in root `root` whose directory holds `rel` (or is
 /// it), as `compose.discover` reports the root's projects: the deepest such
-/// directory. `None` when there is none, when two projects claim that one
-/// directory (which project it is is not known, so it is in none), or when
-/// the node has no docker to ask (`unavailable`).
+/// directory: [`Enclosing::Absent`] when there is none or when two projects
+/// claim that one directory (which project it is is not known, so it is in
+/// none); [`Enclosing::Unknown`] when the node cannot say (`unavailable`: no
+/// docker to ask), so that a path in a project is not mistaken for one in none.
 async fn enclosing_project(
     client: &crate::priv_client::PrivClient,
     root: &RootName,
     rel: &RelPath,
-) -> Result<Option<DiscoveredProject>> {
+) -> Result<Enclosing> {
     let found = match client
         .call::<ComposeDiscover>(&DiscoverParams {
             root: Some(root.clone()),
@@ -667,7 +682,7 @@ async fn enclosing_project(
     {
         Ok(found) => found,
         Err(HlError::Helper { error, .. }) if error.kind == ErrorKind::Unavailable => {
-            return Ok(None);
+            return Ok(Enclosing::Unknown(error));
         }
         Err(e) => return Err(e),
     };
@@ -678,7 +693,7 @@ async fn enclosing_project(
     };
     let depth = |p: &DiscoveredProject| p.dir.rel.components().count();
     let Some(deepest) = found.projects.iter().filter(|p| holds(p)).map(depth).max() else {
-        return Ok(None);
+        return Ok(Enclosing::Absent);
     };
     let mut at: Vec<DiscoveredProject> = found
         .projects
@@ -686,7 +701,20 @@ async fn enclosing_project(
         .filter(|p| holds(p) && depth(p) == deepest)
         .collect();
     let one = at.iter().all(|p| p.project == at[0].project);
-    Ok(if one { at.pop() } else { None })
+    Ok(match at.pop() {
+        Some(p) if one => Enclosing::Project(p),
+        _ => Enclosing::Absent,
+    })
+}
+
+/// What [`enclosing_project`] found.
+enum Enclosing {
+    /// The project whose directory holds the path.
+    Project(DiscoveredProject),
+    /// The node answered and no single project holds it.
+    Absent,
+    /// The node could not answer: the helper's error.
+    Unknown(Box<hlctrl_priv::proto::HelperError>),
 }
 
 /// Resolve a directory for listing. `rel` is relative to the service
@@ -1276,6 +1304,29 @@ mod tests {
             .await
             .expect("resolves");
         assert_eq!(r.project, None);
+        assert_eq!(r.project_unknown, None);
+    }
+
+    /// A node that cannot say which project encloses a path (`compose.discover`
+    /// answers `unavailable`) leaves the project unknown, and says so: the
+    /// path is not reported as lying in no project.
+    #[tokio::test]
+    async fn an_unavailable_discovery_leaves_the_enclosing_project_unknown() {
+        use hlctrl_priv::proto::HelperError;
+        let h = testing::canned_helper();
+        h.on::<ComposeDiscover, _>(|_| {
+            Err::<hlctrl_priv::proto::docker_ops::DiscoverResult, _>(HelperError::new(
+                ErrorKind::Unavailable,
+                "docker not found",
+            ))
+        });
+        let r = testing::resolve_root(&h, "apps", "myapp/.env", Operation::Mutate)
+            .await
+            .expect("resolves");
+        assert_eq!(r.project, None);
+        let why = r.project_unknown.expect("the lookup failure is kept");
+        assert_eq!(why.kind, ErrorKind::Unavailable);
+        assert_eq!(why.message, "docker not found");
     }
 
     fn rule_of(e: &HlError) -> Option<&str> {

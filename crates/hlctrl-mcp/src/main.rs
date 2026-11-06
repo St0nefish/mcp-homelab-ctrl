@@ -17577,6 +17577,75 @@ nodes:
             assert!(h.calls_of(Method::ComposeDiscover).is_empty());
         }
 
+        /// A mutation of a root-addressed path on this server's own node is
+        /// refused when the node cannot say which project encloses it
+        /// (`compose.discover` answers `unavailable`): the project cannot be
+        /// ruled out as this server's own, so the refusal is the helper's
+        /// `unavailable` and names why. A read, and the same call on another
+        /// node, are not refused.
+        #[tokio::test]
+        async fn an_unknown_enclosing_project_on_this_servers_node_refuses_a_mutation() {
+            let Some((fx, _d, mut server, h)) = authelia_with_compose_file() else {
+                return;
+            };
+            h.on::<hlctrl_priv::proto::docker_ops::ComposeDiscover, _>(|_| {
+                Err(hlctrl_priv::proto::HelperError::new(
+                    hlctrl_priv::proto::ErrorKind::Unavailable,
+                    "docker not found",
+                ))
+            });
+            server.self_identity = Some(SelfIdentity {
+                project: "authelia".into(),
+                node: "alpha".into(),
+            });
+            let write = || {
+                Parameters(FileWriteParams {
+                    changelog: true,
+                    service: None,
+                    root: Some("apps".into()),
+                    node: Some("alpha".into()),
+                    path: "authelia/.env".into(),
+                    kind: EntryKind::File,
+                    content: Some("X=1\n".into()),
+                    read_sha256: None,
+                    owner: None,
+                    group: None,
+                    mode: None,
+                    reason: None,
+                })
+            };
+            let env = fx.path().join("apps/authelia/.env");
+            let Json(out) = server.homelab_file_write(write()).await;
+            assert_eq!(out.0["error"], "helper", "{}", out.0);
+            assert_eq!(out.0["kind"], "unavailable", "{}", out.0);
+            let message = out.0["message"].as_str().unwrap_or_default();
+            assert!(
+                message.contains("own compose project 'authelia'")
+                    && message.contains("docker not found")
+                    && message.contains("Retry"),
+                "{message}"
+            );
+            assert!(!env.exists(), "nothing was written");
+
+            // A read is not a mutation.
+            let mut read = file_read_params("compose.yaml");
+            read.service = None;
+            read.root = Some("apps".into());
+            read.path = Some("authelia/compose.yaml".into());
+            read.node = Some("alpha".into());
+            let Json(out) = server.homelab_file_read(Parameters(read)).await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
+
+            // Another node's project of the same name is not this server.
+            server.self_identity = Some(SelfIdentity {
+                project: "authelia".into(),
+                node: "elsewhere".into(),
+            });
+            let Json(out) = server.homelab_file_write(write()).await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
+            assert!(env.exists());
+        }
+
         /// When the node's helper fails to enumerate its project roots, an
         /// action call under a root rule is refused with the failure's code
         /// in the audit row (never a bare "out of scope"), while a listing

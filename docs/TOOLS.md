@@ -4675,7 +4675,13 @@ addressed by `service` or by `root` + `node`: every mutating op
 `homelab_file_attrs`, `homelab_file_remove` of either kind,
 `homelab_file_rename` on either side) is refused anywhere in the project, and
 `homelab_file_read` (a read or a listing) only inside its `secrets/`.
-`homelab_secret_list` (names only) is not guarded. The variables:
+A mutating op on a `root` + `node` path on the server's own node, for which
+the node could not say which project encloses the path (`compose.discover`
+answered `unavailable`), is refused too, because the path cannot be ruled out
+as the server's own: the error is the helper's `unavailable` (`error: "helper"`,
+`kind: "unavailable"`), its message names the path and the cause, and the call
+can be retried once the node can discover its projects. A read is not refused
+for this. `homelab_secret_list` (names only) is not guarded. The variables:
 
 - **`HLCTRL_MCP_SELF_PROJECT`** — the compose project name (the
   `com.docker.compose.project` label) this server runs in, e.g. `mcp-hl-ctrl`.
