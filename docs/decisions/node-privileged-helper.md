@@ -2111,7 +2111,11 @@ $DOCKER exec [-i] [-u <user>] [-w <workdir>] -- <full id> <argv…>
   the exec before the child starts. In a subdirectory such an entry is skipped with a warning
   and not scrubbed, as is anything past the depth or file cap; a skipped nested `*.env` entry or a
   cap hit makes the names unknown, which fails closed in `docker.container_detail` (every env
-  value withheld). Matching is literal and on bytes, the longest value wins, and a
+  value withheld). The candidate values that count (those of at least `SCRUB_MIN_LEN` bytes)
+  may hold at most 4 MiB together (`SCRUB_VALUES_MAX`); a set past it refuses the exec with
+  `limit_exceeded` rather than scrubbing part of it, and does not affect `docker.container_detail`,
+  which needs only the names. Matching is literal and on bytes, the longest value wins (a byte
+  trie, so a match costs the length of the longest value it reaches whatever the number of values), and a
   value split across pipe reads is still caught: the scrubber holds back only a trailing run that
   is a prefix of a value, releases it when the run ends on its own, and drops it when the run is
   killed at the timeout or output cap. The output cap counts the scrubbed bytes. Values shorter
@@ -2451,7 +2455,10 @@ in the policy-dependent runtime, so a broken policy makes them unavailable like 
    is not followed (`--max-redirs 0`); curl runs with `--fail`, so an HTTP error status, a
    redirect or a transfer over the cap (64 MiB for the binary, 1 KiB for the signature,
    `--max-filesize`) makes curl exit non-zero, which is the failed-child exec error (§4.5)
-   carrying curl's status and stderr; a successful curl whose status is not 200 is
+   carrying curl's status and stderr. curl's own cap applies only when it knows the size
+   up front, so the child also runs with `RLIMIT_FSIZE` set to the same cap (`Cmd::file_size_limit`,
+   set between fork and exec, core dumps off): a write past it ends curl with `SIGXFSZ`, the same
+   failed-child error, whatever the curl version or the response framing; a successful curl whose status is not 200 is
    `command_failed`, reason `download`, with `target` and `http_status`. A staged file that
    is over the cap when read back is `limit_exceeded`. The connection times out after 30 s
    and the transfer after 600 s;

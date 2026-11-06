@@ -369,6 +369,29 @@ fn a_release_refusing_the_policy_is_not_installed() {
     fx.assert_untouched();
 }
 
+/// The size cap does not depend on the program honouring `--max-filesize`:
+/// the fake curl ignores it, and the kernel's file-size limit still ends the
+/// write, so the run fails as curl's own failure, not at the later size check.
+#[test]
+fn a_body_past_the_cap_is_stopped_while_it_is_written() {
+    let Some(fx) = fixture() else { return };
+    let key = signing_key(7);
+    let big = vec![0u8; usize::try_from(BINARY_MAX).unwrap() + 1];
+    fx.serve(&big, &[0u8; 64]);
+    let e = update(&fx.debian(&key, "200", 0), &v(NEW)).unwrap_err();
+    assert!(
+        matches!(
+            &e,
+            UpdateError::Exec(ExecError::Failed {
+                program: Program::Curl,
+                ..
+            })
+        ),
+        "{e}"
+    );
+    fx.assert_untouched();
+}
+
 #[test]
 fn a_download_that_is_not_http_200_is_refused() {
     let Some(fx) = fixture() else { return };

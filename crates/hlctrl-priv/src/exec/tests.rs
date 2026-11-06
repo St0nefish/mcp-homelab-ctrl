@@ -385,6 +385,53 @@ fn fd_child_names_an_entry_inside_a_resolved_directory() {
     }
 }
 
+/// The kernel, not the program, bounds what a child writes to a file.
+#[test]
+fn file_size_limit_stops_a_child_writing_past_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let fd = rustix::fs::open(
+        dir.path(),
+        rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .unwrap();
+    let p = sh_programs();
+    let script = r#"head -c 5000 /dev/zero > "$1""#;
+    // Without a limit the whole body lands.
+    sh(&p, script)
+        .fd_child(fd.as_fd(), &TestArg("free".into()))
+        .unwrap()
+        .capture(&quick())
+        .unwrap()
+        .success()
+        .unwrap();
+    assert_eq!(
+        std::fs::metadata(dir.path().join("free")).unwrap().len(),
+        5000
+    );
+    // With one the child is stopped at the cap and the run fails.
+    let out = sh(&p, script)
+        .fd_child(fd.as_fd(), &TestArg("capped".into()))
+        .unwrap()
+        .file_size_limit(1000)
+        .capture(&quick())
+        .unwrap();
+    assert!(!out.status().success(), "{:?}", out.status());
+    assert_eq!(
+        std::fs::metadata(dir.path().join("capped")).unwrap().len(),
+        1000
+    );
+    // A body within the cap is untouched.
+    sh(&p, r#"head -c 1000 /dev/zero > "$1""#)
+        .fd_child(fd.as_fd(), &TestArg("fits".into()))
+        .unwrap()
+        .file_size_limit(1000)
+        .capture(&quick())
+        .unwrap()
+        .success()
+        .unwrap();
+}
+
 #[test]
 fn lock_fds_are_not_inherited() {
     use crate::lock::{KeySet, LockDirs, LockTarget, Locker, Owner};
