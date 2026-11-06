@@ -3,10 +3,13 @@
 #
 # Minimal Ubuntu image with:
 # - openssh-client for SSH connections to the test VM
+# - git, for the config and state clones the hlctrl and hlctrl-mcp binaries make
 # - curl for HTTP healthcheck assertions (hlctrl-mcp suite)
 # - ca-certificates for TLS (curl)
-# - git, plus rsync, git-crypt, hostname and the docker CLI + compose plugin
-#   (client-side `docker compose config`; no daemon or socket)
+#
+# The suites run the hlctrl-mcp and hlctrl binaries DIRECTLY, so the image carries
+# every external tool those binaries spawn. Every operation on a node goes through
+# the helper over SSH, so the image has no docker CLI.
 #
 # Uses Ubuntu 24.04 (glibc 2.39) to match the CI build host
 # (catthehacker/ubuntu:act-latest) so the pre-built test binaries run without
@@ -21,29 +24,14 @@
 # Run with (vm-test.sh --compose-test runs all four):
 #   /workspace/integration-core --ignored --test-threads=1 --nocapture
 
-# Pull the docker CLI + compose plugin from the official multi-arch image so
-# TARGETARCH is respected automatically (no x86_64 hard-coding).
-FROM docker:27.5.1-cli AS docker-cli
-
 FROM ubuntu:24.04
 
-# The ci-test container runs the hlctrl-mcp / hlctrl binaries DIRECTLY, so it needs
-# every external tool they spawn.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     openssh-client \
-    rsync \
     git \
-    git-crypt \
-    hostname \
     curl \
     ca-certificates \
     && rm -rf /var/lib/apt/lists/*
-
-# docker CLI + the v2 `docker compose` subcommand (cli-plugin). Only the compose
-# plugin is needed for `docker compose config`; buildx is intentionally omitted
-# to keep the image lean. Validation is client-side — no daemon/socket required.
-COPY --from=docker-cli /usr/local/bin/docker /usr/local/bin/docker
-COPY --from=docker-cli /usr/local/libexec/docker/cli-plugins/docker-compose /usr/local/libexec/docker/cli-plugins/docker-compose
 
 WORKDIR /workspace
 
