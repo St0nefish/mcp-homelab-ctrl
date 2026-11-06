@@ -222,7 +222,7 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Unit tests
         if: steps.changes.outputs.code == 'true'
-        run: cargo test --locked --workspace
+        run: .gitea/scripts/cargo-test.sh
       # A workspace crate hlctrl-mcp depends on must be an input of the image reuse key.
       - name: Image reuse inputs cover hlctrl-mcp's crates
         if: steps.changes.outputs.code == 'true'
@@ -396,7 +396,7 @@ jobs:
             cargo-ci2-${{ steps.rust.outputs.version }}-
 
       - name: Workspace tests (merged tree)
-        run: cargo test --locked --workspace
+        run: .gitea/scripts/cargo-test.sh
 
   # The static node helper, then the VM suite with that helper installed in a fresh guest.
   vm:

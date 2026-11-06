@@ -103,8 +103,37 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace                        # unit tests
 cargo test --workspace --all-targets --no-run # compile-check integration suites, no VM
+.gitea/scripts/cargo-test.sh                  # unit tests the way CI runs them (see below)
 UPDATE_PROTO_SCHEMA=1 cargo test -p hlctrl-priv proto_schema_snapshot  # regenerate crates/hlctrl-priv/proto-schema.json after a helper protocol change (bump PROTOCOL first if it is breaking)
 ```
+
+The helper's test fixtures (the `hlctrl-priv` unit and integration tests for the file,
+secret, lock, docker, zfs, btrfs, sanoid and update ops) name the test's own uid as the
+policy's `peer_uid`, and a policy may not name uid 0, so they cannot run as root. A test
+that cannot run for want of a precondition (root, a tmpfs for the lock directories,
+`/dev/shm`, the `git` binary) returns early, which the Rust harness reports as `ok`. Every
+such return goes through `require::skip` (`crates/hlctrl-priv/tests/support/require.rs`;
+the unit tests reach it as `crate::test_require`), and `hlctrl-core`'s `RuntimeFixture`
+follows the same rule: with `HLCTRL_REQUIRE_FULL_TESTS` set (any value but empty or `0`)
+the skip is a panic naming the missing precondition; unset, it prints `skipping: ...` and
+the test returns. A new test that can skip uses `require::skip`, never a bare `eprintln!`
+and `return`. A test that only means something as root uses `require::skip_needs_root` or
+`#[ignore = "needs root"]`; `HLCTRL_REQUIRE_ROOT_TESTS` makes the former a panic.
+
+`.gitea/scripts/cargo-test.sh` is what CI runs in place of a bare `cargo test --workspace`
+(and the default of `docker/dev/run.sh`, whose container is root). It exports
+`HLCTRL_REQUIRE_FULL_TESTS=1`. As a normal user it is one `cargo test --locked --workspace`.
+As root it runs every crate but `hlctrl-priv` as before, builds `hlctrl-priv`'s tests as root
+and runs them as an unprivileged uid (`HLCTRL_TEST_UID`, default 65534) through cargo's
+target runner (`setpriv`), then runs the root-only tests (the
+`an_ancestor_owned_by_another_uid_is_refused` unit test and the `--ignored` tests of
+`tests/fs_ops.rs` and `tests/server.rs`) as root with `HLCTRL_REQUIRE_ROOT_TESTS=1`. The
+runner must provide `setpriv`; the checkout, the target directory and the temp directory
+searchable by that uid and the temp directory writable; a tmpfs temp directory or
+`/dev/shm` for the lock directories (the helper refuses any other filesystem); and a
+target directory on a disk filesystem (one lock test needs a non-tmpfs directory). The
+script checks the uid's access first and names what is missing. To see that nothing skips
+locally, run `HLCTRL_REQUIRE_FULL_TESTS=1 cargo test -p hlctrl-priv` as a normal user.
 
 `hlctrl-priv` only compiles on Linux, so on macOS the commands above fail for
 every crate that depends on it. `docker/dev/run.sh` runs them in a Linux
@@ -482,7 +511,8 @@ labeled; concurrency `pr-<n>`), three jobs:
   `Cargo.toml`/`Cargo.lock` beyond the workspace's own version,
   `rust-toolchain.toml`, `rustfmt.toml`; never `*.md`, except under `crates/*/docs/`,
   which the crates compile in): fmt, clippy, workspace
-  tests, a compile of every test target and `cargo publish --workspace --dry-run`
+  tests (`.gitea/scripts/cargo-test.sh`: a skipped test fails; see Commands), a compile
+  of every test target and `cargo publish --workspace --dry-run`
   (with no token: the registry's cargo index is public, and a dry run uploads
   nothing). `lint` and `rust` run code from an unarmed head, so neither is given a
   repository secret.
@@ -501,7 +531,7 @@ labeled; concurrency `pr-<n>`), three jobs:
   other three need `prepare` (so no job that holds a repository secret, reaches the
   VM host or writes to the registry runs unarmed), each re-creates that tree
   (`enter-merged-tree.sh`) and, when a code path changed, runs in parallel:
-  `test` (workspace tests), `vm` (the static `hlctrl-priv`
+  `test` (workspace tests via `cargo-test.sh`), `vm` (the static `hlctrl-priv`
   (`build-priv-binary.sh`, from a fresh `CARGO_HOME` and target dir, never the
   cargo cache that unarmed jobs can write), the **VM suite** with that helper installed in a
   fresh guest (`vm-suite.sh`), the helper kept as generic package
