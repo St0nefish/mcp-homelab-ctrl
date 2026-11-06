@@ -13,7 +13,7 @@ use crate::fsops::FsOpError;
 use crate::fsops::attrs::{Requested, default_mode_for, new_object_attrs, validate_mode};
 use crate::fsops::create::create_file;
 use crate::fsops::dir::unlink;
-use crate::fsops::edit::{MAX_FILE_BYTES, Verified, read_bounded};
+use crate::fsops::edit::{FILE_LOCK_WAIT, MAX_FILE_BYTES, Verified, read_bounded};
 use crate::fsops::resolve::{Located, PATH_NOFOLLOW, fstat, locate, open_path};
 use crate::fsops::stat::{kind_of, same_inode};
 use crate::guard::Operation;
@@ -220,6 +220,12 @@ pub(super) fn write_cas(
                 Verified::regular(fd, st, "the target").map_err(|e| helper_error(e, target))?;
             verified
                 .refuse_setid()
+                .map_err(|e| helper_error(e, target))?;
+            // One writer at a time between the compare and the write: a second
+            // writer with the same expected hash waits here, then reads the
+            // new content and gets `stale_read`.
+            let _file_lock = verified
+                .lock_exclusive(FILE_LOCK_WAIT)
                 .map_err(|e| helper_error(e, target))?;
             let (_, current) = verified
                 .read_all("the file")
@@ -450,6 +456,15 @@ fn remove(
     if !same_inode(&now, &verified.st) {
         return Err(helper_error(FsOpError::Changed, &target));
     }
+    let _file_lock = if matches!(p.expect, RemoveExpect::Sha256(_)) {
+        Some(
+            verified
+                .lock_exclusive(FILE_LOCK_WAIT)
+                .map_err(|e| helper_error(e, &target))?,
+        )
+    } else {
+        None
+    };
     if let RemoveExpect::Sha256(h) = &p.expect {
         let (_, current) = verified
             .read_all("the file")

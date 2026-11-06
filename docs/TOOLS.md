@@ -738,7 +738,8 @@ Loki (container history across recreation, and the nodes' host journals).
   container logs; `unit` for host logs of one unit (neither for a whole
   journal). `lines` are oldest first, each whole and without its line ending.
   A `docker` result is the container's stdout and stderr in the order the
-  helper read them. A `loki` result adds `timestamps` (RFC 3339 UTC with
+  helper read them. The node's helper stops a read at 120 seconds or 16 MiB of output;
+  such a read returns what was streamed with `truncated` `true`. A `loki` result adds `timestamps` (RFC 3339 UTC with
   nanoseconds, one per line at the same index) and `truncated` (`true` when
   the window holds more lines than the limit, the ones outside the kept end
   dropped; a window holding exactly the limit is not truncated; omitted when
@@ -4163,7 +4164,8 @@ that is. `hlctrl docker-exec` is the CLI counterpart (see *CLI* below).
   symlink, a special file, a file over 1 MiB, an unreadable file), refuses the
   call before the command starts (`helper`). In a subdirectory such an entry,
   and anything past the depth (16) or file (4096) caps, is skipped with a
-  warning in the helper's log and not scrubbed. It does **not** catch output the
+  warning in the helper's log and not scrubbed. Secrets whose scrub values total more than 4 MiB refuse the
+  call before the command starts (`limit_exceeded`) rather than run partly unscrubbed. It does **not** catch output the
   command transformed (base64, hex, reversed, a hash, a character at a time),
   a secret held only in a file outside the project's `secrets/` directory, or an
   environment variable the server did not name (a secret under an innocuous

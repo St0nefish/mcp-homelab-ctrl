@@ -433,7 +433,7 @@ Streams are NDJSON notifications. Stream ids are small integers, fixed per op in
 - The final response always comes last and ends the stream.
 - Output streams carry raw bytes. The client splits lines with `hlctrl_core::line`.
 - Each chunk's `data` decodes to at most 64 KiB.
-- `docker.logs` has no total cap. `compose.run` and `compose.build` end in `limit_exceeded` (`child_timeout_ms`, `child_stdout`, `child_stderr`) after 2 hours for `up`, `pull`, `rebuild` and `compose.build` (they may build or pull images), 1 hour for every other verb, or 64 MiB of output, stdout and stderr together; the child's group is killed. `docker.exec`'s cap
+- `docker.logs` is killed after 120 s (`limits::LOGS_TIMEOUT_SECS`, a `--follow` read included) or 16 MiB of output, streams 1 and 2 together (`limits::LOGS_OUTPUT_MAX`); what was streamed stands, and the result is `{"timed_out": true}` or `{"truncated": true}` (each omitted when false; the final result of a complete read stays `{}`). `compose.run` and `compose.build` end in `limit_exceeded` (`child_timeout_ms`, `child_stdout`, `child_stderr`) after 2 hours for `up`, `pull`, `rebuild` and `compose.build` (they may build or pull images), 1 hour for every other verb, or 64 MiB of output, stdout and stderr together; the child's group is killed. `docker.exec`'s cap
   is its `max_output_bytes` (§10.5). Backpressure is the socket: a slow reader blocks the helper, which blocks the child's pipe.
 - A child's output is forwarded as raw chunks as it is read from the pipe, stdout on
   stream 1 and stderr on stream 2; `docker.exec` output is scrubbed first (§10.5); the relative order of the two streams is the order the
@@ -1229,6 +1229,12 @@ Under the project lock (§9), for `file.write` on an existing file:
      so the helper refuses with `denied`, rule `setid_target`.
 2. Re-open it `O_RDONLY|O_NOCTTY|O_CLOEXEC` through `/proc/self/fd/N` for the read, and
    again `O_RDWR` for the write; each re-open is `fstat`ed and must be the verified inode.
+   Before the first read the helper takes an exclusive `flock` on the file through the read
+   re-open (`Verified::lock_exclusive`: non-blocking attempts for up to 10 s, then `conflict`,
+   reason `file_locked`) and holds it until the write is done. The project lock does not order
+   writers in a root without projects; this does, under any root, so two writers with one
+   expected hash cannot both pass step 4. `file.remove` with `expect.sha256` takes the same
+   lock across its comparison and the unlink.
 3. Read it, up to `MAX_FILE_BYTES + 1` (1 MiB, `fsops::edit::MAX_FILE_BYTES`).
    A larger file is `limit_exceeded`. Hash it with sha256.
 4. Compare with `expect`:
@@ -1433,6 +1439,17 @@ It obeys the `hlctrl_core::line` rule:
 - Lock files are opened `O_RDWR|O_CREAT|O_NOFOLLOW|O_CLOEXEC`, mode 0600, with `openat` on
   the directory's fd, and are never deleted. Anything but a regular file is `io`. `O_CLOEXEC`
   keeps a child from inheriting a lock (§3.5).
+- **The set of lock files is bounded only by the peer.** A lock name is checked for syntax
+  (`LockTarget::parse`), not resolved against the policy or an enumeration, and a lock file
+  is never deleted, so each distinct name a session has ever named leaves a tmpfs inode in
+  the lock directory until the node restarts. A session names at most 4096 keys
+  (`MAX_KEYS`); the number of sessions is bounded only by the connection and process limits.
+  The socket serves only root and the `hlctrl` uid (§3.4), so the names come from the
+  controller or from root, and the controller names only projects and datasets it
+  resolved or enumerated (`ResolvedFile::project_lock`, the dataset operations,
+  `hlctrl-compose`'s dispatch); no MCP tool passes a caller-chosen name to `lock.session`.
+  The helper does not defend against a trusted peer that names arbitrary keys: such a peer
+  can already run every op the policy allows, which is a larger power than filling `/run`.
 - **Holder records.** Each helper process that holds any lock writes
   `/run/hlctrl-priv/holders/<pid>-<starttime>.json`, holding `{pid, starttime, peer_uid,
   holder?: {tool, op, reason?}, since, keys: [{key: {kind, name}, mode}]}`:
@@ -2111,7 +2128,11 @@ $DOCKER exec [-i] [-u <user>] [-w <workdir>] -- <full id> <argv…>
   the exec before the child starts. In a subdirectory such an entry is skipped with a warning
   and not scrubbed, as is anything past the depth or file cap; a skipped nested `*.env` entry or a
   cap hit makes the names unknown, which fails closed in `docker.container_detail` (every env
-  value withheld). Matching is literal and on bytes, the longest value wins, and a
+  value withheld). The candidate values that count (those of at least `SCRUB_MIN_LEN` bytes)
+  may hold at most 4 MiB together (`SCRUB_VALUES_MAX`); a set past it refuses the exec with
+  `limit_exceeded` rather than scrubbing part of it, and does not affect `docker.container_detail`,
+  which needs only the names. Matching is literal and on bytes, the longest value wins (a byte
+  trie, so a match costs the length of the longest value it reaches whatever the number of values), and a
   value split across pipe reads is still caught: the scrubber holds back only a trailing run that
   is a prefix of a value, releases it when the run ends on its own, and drops it when the run is
   killed at the timeout or output cap. The output cap counts the scrubbed bytes. Values shorter
@@ -2408,7 +2429,7 @@ host PID or network namespace, makes the running container privileged for §10.6
 - **Error data for the path ops.** `denied` carries `rule` (a policy rule name
   `allow_paths` | `block_paths`, a floor id from §8, `symlink`, `setuid`, `dir_only_bit` or
   `setid_target`) and `target` (the real path); `conflict` carries `reason` (`kind`,
-  `exists`, `not_empty`, `busy`, `hardlinked`, `mountpoint`, `project_dir`, `cross_device`,
+  `exists`, `not_empty`, `busy`, `file_locked`, `hardlinked`, `mountpoint`, `project_dir`, `cross_device`,
   `changed`); `not_found` carries `target`; `io` carries `errno` and `syscall`;
   `stale_read` carries `expected` and `actual`. A newtype that fails to decode
   (`RelPath`, `Account`, `ModeBits`, `SecretName`, …) is `schema` with
@@ -2451,7 +2472,10 @@ in the policy-dependent runtime, so a broken policy makes them unavailable like 
    is not followed (`--max-redirs 0`); curl runs with `--fail`, so an HTTP error status, a
    redirect or a transfer over the cap (64 MiB for the binary, 1 KiB for the signature,
    `--max-filesize`) makes curl exit non-zero, which is the failed-child exec error (§4.5)
-   carrying curl's status and stderr; a successful curl whose status is not 200 is
+   carrying curl's status and stderr. curl's own cap applies only when it knows the size
+   up front, so the child also runs with `RLIMIT_FSIZE` set to the same cap (`Cmd::file_size_limit`,
+   set between fork and exec, core dumps off): a write past it ends curl with `SIGXFSZ`, the same
+   failed-child error, whatever the curl version or the response framing; a successful curl whose status is not 200 is
    `command_failed`, reason `download`, with `target` and `http_status`. A staged file that
    is over the cap when read back is `limit_exceeded`. The connection times out after 30 s
    and the transfer after 600 s;
@@ -2785,7 +2809,7 @@ namespace. The controller reports every overlay as a blocker.
 | `docker.container_inspect` | `container: ContainerRef` | `{id, name, image_id, image_ref, state, pid, privileged, unjudged_mounts: [path], labels: {com.docker.compose.*}}` | - | - | `check_project_with` (`crates/hlctrl-compose/src/checker.rs`) | `$DOCKER inspect --type container --format <INSPECT_FORMAT> -- <id>` | Read. Never returns env, mounts or full config; the template asks docker for the subset only, so env never leaves dockerd |
 | `docker.container_detail` | `container: ContainerRef` | `{id, name, image_ref, state: {status, exit_code, restart_count, started_at, finished_at, oom_killed}, health?: {status, failing_streak, log: [{start, end, exit_code, output, truncated?}]}, env: [{name, value, truncated?, withheld?}], env_withheld?, mounts: [{type, source, destination, rw}], networks: [{name, ip, aliases}], labels: {com.docker.compose.*}, restart_policy, truncated?}` | - | - | `inspect_of` (`crates/hlctrl-core/src/inspect.rs`), via `homelab_inspect` (`crates/hlctrl-mcp/src/main.rs`) and `NodeCmd::Inspect` (`crates/hlctrl-cli/src/node_cmds.rs`) | `$DOCKER inspect --type container --format <DETAIL_FORMAT> -- <id>` | Read. Withholds in the helper (empty `value`, `withheld: true`) every env value whose name a dotenv file anywhere under the `secrets` directory (any letter case, any depth) of the container's compose project assigns, and counts them in `env_withheld` (§8: a secret value never leaves the helper), found by resolving the `com.docker.compose.project` label as `secret.*` resolve a project and parsing each file as `secret.env_keys` does. Names are best-effort for a file whose name does not end `.env` (any letter case): one that is not UTF-8 or not dotenv contributes no names, and one that cannot be read, or is a symlink or special file, is skipped without affecting the names. The names are unknown, and the op therefore withholds every env value and still answers, when there is no project label, the project does not resolve, the project directory or a `secrets` directory cannot be listed (a `secrets` symlink, a directory entry name that is not UTF-8, more than 4096 entries in a scanned directory), a `*.env`-named entry is unreadable, a symlink or special file, over 1 MiB, not UTF-8 or not dotenv (at any depth), or the walk hits the 4096-entry (files and directories) or 16-level cap. As compose stderr redaction keeps the rest of a line (§11.10). Every other value is returned unmasked to the controller, which masks it before any caller sees it, since only it evaluates `fs.redact`. Each list keeps at most `DETAIL_LIST_MAX` (256) entries, each string at most `DETAIL_VALUE_MAX` (4096) bytes, the health log the newest `DETAIL_HEALTH_LOG_MAX` (5) probes; a cut is marked. The template names only objects docker always renders (`.State`, not `.State.Health`), so a container without a healthcheck does not fail it. `docker.container_inspect` returns no env |
 | `docker.image_inspect` | `image: ImageRef` (the reference grammar, no leading `-`) | `{id, repo_digests, os, arch, variant?}` | - | - | `check_project_with` (`crates/hlctrl-compose/src/checker.rs`) | `$DOCKER image inspect --format <IMAGE_FORMAT> -- <ref>` | Read. A missing image is `not_found` |
-| `docker.logs` | `container`; `tail: 1..=100000` (the controller enforces `Config::log_tail_max`, `crates/hlctrl-core/src/config.rs`); `since?: Since` (at most 64 bytes, never a leading `-`; a strict subset of what docker's `GetTimestamp` accepts, moby `api/types/time/timestamp.go`: an unsigned Go duration — one or more `<n><unit>`, `n` decimal with an optional fraction, unit `ns`, `us`, `µs`/`μs`, `ms`, `s`, `m`, `h`, at most `i64::MAX` ns; no day unit, so `7d` is `schema` — or a unix timestamp `\d{1,18}(\.\d{1,9})?`, or `YYYY-MM-DD` optionally followed by `THH`, `THH:MM`, `THH:MM:SS` or `THH:MM:SS.\d{1,9}`, then optionally `Z` or `±HH:MM`; without a zone it is local time. Fields are range-checked as Go's `time.Parse` does; `T` and `Z` are upper case only); `follow: bool` | streams 1/2; final `{}` | - | out (1, 2) | `logs` (`crates/hlctrl-core/src/logs.rs`), via `homelab_logs` (`crates/hlctrl-mcp/src/main.rs`) and `Cmd::Logs` (`crates/hlctrl-cli/src/main.rs`) | `$DOCKER logs --tail <n> [--since <s>] [--follow] -- <id>` | Read. `Since` closes today's unvalidated pass-through. The controller's Loki path (history, `until`, `grep`, `level`, `stream`, host journals) does not involve the helper. |
+| `docker.logs` | `container`; `tail: 1..=100000` (the controller enforces `Config::log_tail_max`, `crates/hlctrl-core/src/config.rs`); `since?: Since` (at most 64 bytes, never a leading `-`; a strict subset of what docker's `GetTimestamp` accepts, moby `api/types/time/timestamp.go`: an unsigned Go duration — one or more `<n><unit>`, `n` decimal with an optional fraction, unit `ns`, `us`, `µs`/`μs`, `ms`, `s`, `m`, `h`, at most `i64::MAX` ns; no day unit, so `7d` is `schema` — or a unix timestamp `\d{1,18}(\.\d{1,9})?`, or `YYYY-MM-DD` optionally followed by `THH`, `THH:MM`, `THH:MM:SS` or `THH:MM:SS.\d{1,9}`, then optionally `Z` or `±HH:MM`; without a zone it is local time. Fields are range-checked as Go's `time.Parse` does; `T` and `Z` are upper case only); `follow: bool` | streams 1/2; final `{timed_out?, truncated?}` (`{}` for a complete read) | - | out (1, 2) | `logs` (`crates/hlctrl-core/src/logs.rs`), via `homelab_logs` (`crates/hlctrl-mcp/src/main.rs`) and `Cmd::Logs` (`crates/hlctrl-cli/src/main.rs`) | `$DOCKER logs --tail <n> [--since <s>] [--follow] -- <id>` | Read. `Since` closes today's unvalidated pass-through. The controller's Loki path (history, `until`, `grep`, `level`, `stream`, host journals) does not involve the helper. |
 | `docker.exec` | `container`; `argv`; `user?`; `workdir?`; `stdin: bool`; `timeout_secs?` (1..=3600, default 60); `max_output_bytes?` (1..=16 MiB, default 1 MiB, stdout and stderr together); `scrub_env?` (at most 256 env names) | streams 1/2; final `{exit_code, timed_out?, truncated?, redactions?}` | - | in (0), out (1, 2) | `docker_exec` (`crates/hlctrl-core/src/node_ops.rs`, no stdin), via `homelab_docker_exec` (`crates/hlctrl-mcp/src/main.rs`) | §10.5 | §10.5, §10.6 |
 | `docker.image_prune` | `mode: dangling \| {unused_older_than_hours: 1..=8760}` | `{deleted: [String], untagged: [String], space_reclaimed}`, from docker's `deleted:`, `untagged:` and `Total reclaimed space:` lines | - | - | `docker_image_prune` (`crates/hlctrl-core/src/node_ops.rs`), via `homelab_docker_image_prune` (`crates/hlctrl-mcp/src/main.rs`) | `$DOCKER image prune -f [-a --filter until=<N>h]` | Images only; never `system prune` or `volume prune` |
 | `docker.image_ls` | none | `[{id, repository, tag, digest, created_at, size}]` | - | - | `docker_image_ls` (`crates/hlctrl-core/src/node_ops.rs`), via `homelab_docker_usage` `view: images` (`crates/hlctrl-mcp/src/main.rs`) | `$DOCKER image ls --no-trunc --digests --format '{{json .}}'` | Read |
@@ -3520,7 +3544,8 @@ every op against a fake `docker`, so these cover what only the real CLI can show
   container, a `pid: host` one and one binding `/var/run/docker.sock`, and allowed for a
   plain one.
 - `docker.logs --follow`: closing the client connection ends `docker logs` (no orphan in
-  the unit's cgroup).
+  the unit's cgroup). A read past 120 s or 16 MiB of output is killed and answers `timed_out` or
+  `truncated`.
 - `proc.mount_holders` names a container holding a dataset mount (`container: {id, name}`,
   `containers_known: true`), and reports `containers_known: false` with docker stopped.
 - `docker.image_prune`, `docker.image_ls`, `docker.df` and `docker.image_inspect` on a

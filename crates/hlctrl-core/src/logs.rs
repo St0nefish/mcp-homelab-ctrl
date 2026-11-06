@@ -652,7 +652,7 @@ pub async fn logs_of(
     };
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let mut sink = LineSink::new(tx);
-    runner
+    let read = runner
         .priv_client(&entry.ssh_host, &cfg.deploy_user)
         .call_streaming::<DockerLogs>(&params, None, &mut sink)
         .await?;
@@ -670,7 +670,8 @@ pub async fn logs_of(
         source: LogsSource::Docker,
         lines,
         timestamps: Vec::new(),
-        truncated: false,
+        // The helper cut the read short: its time limit or its output cap.
+        truncated: read.truncated || read.timed_out,
     })
 }
 
@@ -781,6 +782,54 @@ nodes:
             Ok(Default::default())
         });
         h
+    }
+
+    /// A read the helper cut short (its output cap or its time limit) is
+    /// reported `truncated`; a complete one is not.
+    #[tokio::test]
+    async fn a_read_the_helper_cut_short_is_truncated() {
+        use hlctrl_priv::proto::docker_ops::LogsResult;
+        for (cut, want) in [
+            (LogsResult::default(), false),
+            (
+                LogsResult {
+                    truncated: true,
+                    ..LogsResult::default()
+                },
+                true,
+            ),
+            (
+                LogsResult {
+                    timed_out: true,
+                    ..LogsResult::default()
+                },
+                true,
+            ),
+        ] {
+            let h = helper(
+                "jellyfin",
+                vec![row("jellyfin", "jellyfin", "jellyfin")],
+                vec![],
+            );
+            h.on_ctx::<DockerLogs, _>(move |ctx, _p| {
+                ctx.write_output(STREAM_OUT, b"line\n")?;
+                Ok(cut)
+            });
+            let runner = Nodes::new().up("nodea.host", h);
+            let result = docker_logs(
+                &runner,
+                &inv(INV_ONE_NODE),
+                &test_cfg(),
+                "jellyfin",
+                None,
+                100,
+                None,
+            )
+            .await
+            .expect("logs must succeed");
+            assert_eq!(result.lines, ["line"]);
+            assert_eq!(result.truncated, want, "{cut:?}");
+        }
     }
 
     #[tokio::test]

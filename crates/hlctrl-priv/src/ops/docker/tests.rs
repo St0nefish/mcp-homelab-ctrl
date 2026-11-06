@@ -17,21 +17,27 @@ use std::thread;
 use base64::Engine as _;
 use serde_json::{Value, json};
 
+use super::logs_result;
 use crate::compose::project::ComposeProjectResolver;
 use crate::docker::parse;
+use crate::exec::{ChildStatus, ExecError};
 use crate::exec::{Program, Programs};
 use crate::fsops::accounts::AccountDb;
 use crate::fsops::resolve::Roots;
 use crate::lock::{LockDirs, Locker};
 use crate::ops::{Runtime, RuntimePolicySource, register_all};
 use crate::policy::load::parse_policy;
+use crate::proto::docker_ops::LogsResult;
+use crate::proto::error::ErrorKind;
 use crate::proto::error::HelperError;
+use crate::proto::frame::limits;
 use crate::proto::ops::{Features, Platform};
 use crate::proto::stream::{STREAM_IN, StreamIn, data_notifications, end_notification};
 use crate::proto::types::{PathRef, ProjectName, RelPath, RootName};
 use crate::proto::wire::Request;
 use crate::server::{Dispatcher, NoLog, Server, StaticHost, peer_cred};
 use crate::zfs::holders::ContainerLookup as _;
+use std::time::Duration;
 
 /// The real resolver, unless `fx/resolve_mode` says otherwise: `missing`
 /// answers `not_found` (the project does not resolve); `vanished` resolves to
@@ -69,7 +75,9 @@ inspect)
   *bbbbbbbbbbbb*) cat "$T/fx/inspect_priv.out" ;;
   *) cat "$T/fx/inspect.out" ;;
   esac ;;
-logs) printf 'line1\n'; printf 'err1\n' >&2 ;;
+logs)
+  if [ -e "$T/fx/logs.flood" ]; then head -c 20000000 /dev/zero; exit 0; fi
+  printf 'line1\n'; printf 'err1\n' >&2 ;;
 exec)
   case "$*" in
   *' sleepy') exec sleep 30 ;;
@@ -767,6 +775,27 @@ fn secrets_file_cap_withholds_all_names_but_exec_continues() {
     assert_eq!(String::from_utf8(out).unwrap(), "t <redacted>\n");
 }
 
+/// Secrets too large to scrub in full refuse the exec (the output would go
+/// out unscrubbed otherwise); the detail, which needs only names, still works.
+#[test]
+fn secrets_past_the_scrub_byte_cap_refuse_exec_but_not_the_detail() {
+    let Some(fx) = Fx::new(true) else { return };
+    std::fs::create_dir_all(fx.path("apps/web/secrets/sub")).unwrap();
+    for i in 0..5u8 {
+        let body = vec![b'a' + i; 1 << 20];
+        std::fs::write(fx.path(&format!("apps/web/secrets/sub/blob{i}")), body).unwrap();
+    }
+    std::fs::write(fx.path("fx/leak.out"), "plain\n").unwrap();
+    let (_, _, r) = fx.call_in(
+        "docker.exec",
+        json!({"container": "web-1", "argv": ["leak"]}),
+        None,
+    );
+    assert_eq!(err_kind(&r), "limit_exceeded", "{r}");
+    let r = fx.call("docker.container_detail", json!({"container": "web-1"}));
+    assert_eq!(ok(&r)["env"][0], json!({"name": "PW", "value": "hunter2"}));
+}
+
 /// Only a project that does not resolve has no `secrets/` to scrub; a
 /// resolved project whose directory is gone before it is listed fails
 /// `docker.exec` rather than scrubbing nothing.
@@ -946,6 +975,60 @@ fn logs_stream_both_outputs() {
         json!({"container": "web-1", "tail": 1, "since": "1h; rm"}),
     );
     assert_eq!(err_kind(&r), "schema");
+}
+
+/// A log read is bounded: past the output cap the child is killed and the
+/// result says the output was cut, with exactly the cap streamed.
+#[test]
+fn logs_past_the_output_cap_end_truncated() {
+    let Some(fx) = Fx::new(true) else { return };
+    std::fs::write(fx.path("fx/logs.flood"), "").unwrap();
+    let (out, _err, r) = fx.call_in(
+        "docker.logs",
+        json!({"container": "web-1", "tail": 50}),
+        None,
+    );
+    assert_eq!(ok(&r), &json!({"truncated": true}));
+    assert_eq!(out.len(), limits::LOGS_OUTPUT_MAX);
+}
+
+/// A time-limit or cap kill is a result with its flag; a plain failure and any
+/// other error stay errors.
+#[test]
+fn a_logs_read_that_hit_a_bound_is_a_result() {
+    let p = crate::exec::testing::sh_programs();
+    let c = crate::exec::Cmd::new(p.get(Program::Docker).unwrap()).lit("logs");
+    let argv = c.summary();
+    let killed = Some(ChildStatus::Signaled(9));
+    let timeout = ExecError::Timeout {
+        program: c.program(),
+        argv: argv.clone(),
+        timeout: Duration::from_secs(limits::LOGS_TIMEOUT_SECS),
+        status: killed,
+    };
+    let r = logs_result(&c, Err(timeout)).unwrap();
+    assert_eq!(
+        r,
+        LogsResult {
+            timed_out: true,
+            truncated: false
+        }
+    );
+    assert_eq!(serde_json::to_value(r).unwrap(), json!({"timed_out": true}));
+    assert_eq!(
+        logs_result(&c, Ok(ChildStatus::Exited(0))).unwrap(),
+        LogsResult::default()
+    );
+    let e = logs_result(&c, Ok(ChildStatus::Exited(1))).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::CommandFailed);
+    let e = logs_result(
+        &c,
+        Err(ExecError::PeerGone {
+            program: c.program(),
+        }),
+    )
+    .unwrap_err();
+    assert_ne!(e.kind, ErrorKind::CommandFailed);
 }
 
 #[test]

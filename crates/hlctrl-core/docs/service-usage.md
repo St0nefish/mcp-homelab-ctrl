@@ -196,7 +196,7 @@ grant as sharing the host's.
   `homelab_docker_exec` and `homelab_compose_run` output, and one it cannot read makes
   both fail for every container and service of the project. Subdirectories are read too (to depth 16, 4096 files and directories in
   all), but an unreadable entry in one (a symlink, a special file, a file over 1 MiB) is
-  skipped for scrubbing instead. An unreadable, non-UTF-8 or unparseable `*.env` file
+  skipped for scrubbing instead. The values the node scrubs may total 4 MiB; a project whose `secrets/` holds more cannot run `homelab_docker_exec` or `homelab_compose_run` (`limit_exceeded`). An unreadable, non-UTF-8 or unparseable `*.env` file
   anywhere under `secrets/` (or a tree past those limits) makes `homelab_inspect` withhold
   every env value of the project's containers, not only the secret ones.
 - Never set both `X` and `X_FILE`; images differ on which one wins.

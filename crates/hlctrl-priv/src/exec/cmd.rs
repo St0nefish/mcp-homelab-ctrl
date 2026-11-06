@@ -177,6 +177,7 @@ pub struct Cmd<'a> {
     end_of_options: bool,
     pub(super) keep_fds: Vec<BorrowedFd<'a>>,
     pub(super) cwd: Option<BorrowedFd<'a>>,
+    pub(super) file_size_max: Option<u64>,
     extras: Vec<EnvExtra>,
 }
 
@@ -201,6 +202,7 @@ impl<'a> Cmd<'a> {
             end_of_options: false,
             keep_fds: Vec::new(),
             cwd: None,
+            file_size_max: None,
             extras: Vec::new(),
         }
     }
@@ -389,6 +391,18 @@ impl<'a> Cmd<'a> {
     #[must_use]
     pub fn cwd(mut self, dir: BorrowedFd<'a>) -> Self {
         self.cwd = Some(dir);
+        self
+    }
+
+    /// Bound every file the child writes to `max` bytes with `RLIMIT_FSIZE`,
+    /// set between fork and exec (core dumps are switched off with it, so a
+    /// killed child leaves none). The kernel enforces it on whatever the
+    /// program does, whatever its version: a write past `max` ends the child
+    /// with `SIGXFSZ`. Use it where a program writes to a file the helper
+    /// cannot count (a download into a staged file).
+    #[must_use]
+    pub fn file_size_limit(mut self, max: u64) -> Self {
+        self.file_size_max = Some(max);
         self
     }
 

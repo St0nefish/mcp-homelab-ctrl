@@ -141,6 +141,7 @@ pub fn helper_error(e: FsOpError, target: &str) -> HelperError {
         FsOpError::Exists { .. } => conflict("exists", msg),
         FsOpError::NotEmpty => conflict("not_empty", msg),
         FsOpError::Busy => conflict("busy", msg),
+        FsOpError::FileLocked => conflict("file_locked", msg),
         FsOpError::Hardlinked { .. } => conflict("hardlinked", msg),
         FsOpError::Mountpoint => conflict("mountpoint", msg),
         FsOpError::ProjectDir => conflict("project_dir", msg),

@@ -898,13 +898,29 @@ pub struct ImageInspect {
 // docker.logs / docker.exec
 // ---------------------------------------------------------------------------
 
-/// `docker.logs`: streams 1 and 2, then `{}`.
+/// `docker.logs`: streams 1 and 2, then `{}` (or the flags of a cut-short read).
 pub struct DockerLogs;
 
 impl Op for DockerLogs {
     const METHOD: Method = Method::DockerLogs;
     type Params = LogsParams;
-    type Result = Empty;
+    type Result = LogsResult;
+}
+
+/// `docker.logs`' result. The read is killed after [`limits::LOGS_TIMEOUT_SECS`]
+/// or [`limits::LOGS_OUTPUT_MAX`] bytes of output; either way what was streamed
+/// before is the answer, and the flag says why it stops short. Both are omitted
+/// when false, so a complete read is `{}`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct LogsResult {
+    /// The read reached its time limit.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub timed_out: bool,
+    /// The output passed its cap; only the first [`limits::LOGS_OUTPUT_MAX`]
+    /// bytes were streamed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

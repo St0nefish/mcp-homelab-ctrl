@@ -324,6 +324,9 @@ fn a_bad_signature_is_refused_before_anything_runs() {
     ];
     for (what, binary, sig) in cases {
         fx.serve(&binary, &sig);
+        // The fake curl appends its argv to this log, and its own writes are
+        // under the download's file-size limit: keep the log short.
+        std::fs::write(fx.path("curl.log"), "").unwrap();
         let e = update(&fx.debian(&key, "200", 0), &v(NEW)).unwrap_err();
         assert!(matches!(e, UpdateError::Signature { .. }), "{what}: {e}");
         let h = HelperError::from(e);
@@ -365,6 +368,29 @@ fn a_release_refusing_the_policy_is_not_installed() {
         h.data_str("stderr")
             .unwrap()
             .contains("policy refused: nope")
+    );
+    fx.assert_untouched();
+}
+
+/// The size cap does not depend on the program honouring `--max-filesize`:
+/// the fake curl ignores it, and the kernel's file-size limit still ends the
+/// write, so the run fails as curl's own failure, not at the later size check.
+#[test]
+fn a_body_past_the_cap_is_stopped_while_it_is_written() {
+    let Some(fx) = fixture() else { return };
+    let key = signing_key(7);
+    let big = vec![0u8; usize::try_from(BINARY_MAX).unwrap() + 1];
+    fx.serve(&big, &[0u8; 64]);
+    let e = update(&fx.debian(&key, "200", 0), &v(NEW)).unwrap_err();
+    assert!(
+        matches!(
+            &e,
+            UpdateError::Exec(ExecError::Failed {
+                program: Program::Curl,
+                ..
+            })
+        ),
+        "{e}"
     );
     fx.assert_untouched();
 }

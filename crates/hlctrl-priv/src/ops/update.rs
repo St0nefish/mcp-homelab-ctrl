@@ -1017,7 +1017,10 @@ fn download(
         .and_then(|c| c.opt("--max-time", &TRANSFER_TIMEOUT_SECS))
         .and_then(|c| c.opt("--max-filesize", &max))
         .and_then(|c| c.lit("--output").fd_child(dir, name))
-        .map_err(ExecError::from)?;
+        .map_err(ExecError::from)?
+        // The cap curl enforces itself only when it knows the size up front;
+        // the kernel's file-size limit holds for any body, on any curl.
+        .file_size_limit(max);
     if let Some(reader) = &config {
         cmd = cmd
             .lit("--config")
