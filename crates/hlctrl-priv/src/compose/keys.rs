@@ -241,6 +241,8 @@ pub const NET_DRIVER_OPTS: &[&str] = &[
     "com.docker.network.driver.mtu",
     "com.docker.network.bridge.enable_icc",
     "com.docker.network.bridge.enable_ip_masquerade",
+    "com.docker.network.enable_ipv4",
+    "com.docker.network.enable_ipv6",
 ];
 const IPAM: &[&str] = &["driver", "config", "options"];
 

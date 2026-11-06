@@ -798,6 +798,59 @@ pub fn existing_volumes(
     out
 }
 
+/// Judge the networks the project's services attach to against the networks
+/// docker reports (`existing`, inspected): a missing non-external one is
+/// created by compose, labelled with this project, and needs nothing; a
+/// missing external one is `unowned_network`; an existing one is
+/// `network_driver` unless its driver is `bridge` and its options are the
+/// harmless bridge ones ([`keys::NET_DRIVER_OPTS`]), else
+/// `other_project_network` when labelled with another compose project, else
+/// `unowned_network` when it has no compose project label.
+pub fn existing_networks(
+    project: &str,
+    uses: &[extract::NamedNetworkUse],
+    existing: &[docker::NetworkInfo],
+) -> Vec<content::ForeignNetwork> {
+    use crate::proto::docker_ops::FixedBindRule as Fixed;
+    let mut out = Vec::new();
+    for u in uses {
+        let foreign = |what: String, refusal| content::ForeignNetwork {
+            service: u.service.clone(),
+            name: u.name.clone(),
+            what,
+            refusal,
+        };
+        let Some(info) = existing.iter().find(|i| i.name == u.name) else {
+            if u.external {
+                out.push(foreign(String::new(), Fixed::UnownedNetwork));
+            }
+            continue;
+        };
+        if info.driver != "bridge" {
+            out.push(foreign(
+                format!("driver={}", info.driver),
+                Fixed::NetworkDriver,
+            ));
+            continue;
+        }
+        let odd_option = info
+            .options
+            .iter()
+            .flatten()
+            .any(|(k, _)| !keys::NET_DRIVER_OPTS.contains(&k.as_str()));
+        if odd_option {
+            out.push(foreign("driver_opts".into(), Fixed::NetworkDriver));
+            continue;
+        }
+        match info.compose_project() {
+            Some(p) if p == project => {}
+            Some(_) => out.push(foreign(String::new(), Fixed::OtherProjectNetwork)),
+            None => out.push(foreign(String::new(), Fixed::UnownedNetwork)),
+        }
+    }
+    out
+}
+
 /// The `socket_proxy_not_pulled` and `socket_proxy_unverified` refusals: a
 /// service whose image is a recognized socket proxy ([`proxy::image_kind`])
 /// that does not qualify ([`image::provenance`]) and that has a mount
@@ -881,7 +934,8 @@ fn inspect_origins(
 /// (the bind check), including named volumes that already exist with bind
 /// options (`volume_existing`); every service capability's
 /// ([`content::check`]); the volumes that are not the project's own
-/// ([`content::volumes`]); the provenance of every image a socket proxy or a
+/// ([`content::volumes`]) and the existing networks that are not its own
+/// plain bridges ([`content::networks`]); the provenance of every image a socket proxy or a
 /// grant's pin needs ([`image`], inspected here); and what is refused
 /// whatever the policy
 /// ([`extract::Refused`]: unjudged keys and volume drivers). `read_files` are
@@ -932,6 +986,21 @@ pub fn full_check(
         &existing.foreign,
     ));
     reports.extend(existing.refused);
+    if !r.named_networks.is_empty() {
+        let names = docker::network_names(&rt.programs)?;
+        let used: Vec<&docker::args::NetworkName> = names
+            .iter()
+            .filter(|n| r.named_networks.iter().any(|u| u.name == n.as_str()))
+            .collect();
+        let infos = docker::network_inspect(&rt.programs, &used)?;
+        let foreign = existing_networks(o.project.name.as_str(), &r.named_networks, &infos);
+        reports.extend(content::networks(
+            &o.project.name,
+            rt.policy.compose(),
+            &r.facts,
+            &foreign,
+        ));
+    }
     reports.extend(r.refused.into_iter().map(|x| HostPathReport {
         service: x.service,
         kind: x.kind,

@@ -269,6 +269,21 @@ fn bind_hint(rule: &str) -> Option<Hint> {
             "Let compose create the volume (drop `external` and `name`), or ask the human admin \
              to grant it in this service's `volumes`.",
         ),
+        B::Fixed(F::NetworkDriver) => h(
+            "capabilities",
+            "Attach to a plain bridge network of this project; another driver or a named host \
+             bridge needs this service's node-policy grant.",
+        ),
+        B::Fixed(F::OtherProjectNetwork) => h(
+            "capabilities",
+            "Use a network of this project; another project's network is admitted only by \
+             this service's node-policy grant, so ask the human admin.",
+        ),
+        B::Fixed(F::UnownedNetwork) => h(
+            "capabilities",
+            "Let compose create the network (drop `external` and `name`), or ask the human \
+             admin to grant it in this service's `networks`.",
+        ),
         // Not a policy refusal: the helper failed to inspect the path.
         B::Fixed(F::Io) => None,
         // Write-only floors: unreachable by construction, as `BindRule::parse`

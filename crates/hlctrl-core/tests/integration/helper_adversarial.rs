@@ -685,8 +685,9 @@ async fn helper_judges_bind_classes_and_socket_proxies() {
 /// suite policy's `compose.grants`: a granted service is admitted exactly
 /// what its grant lists, another capability of a granted service, a grant
 /// whose pinned image differs, a service with no grant, one attached to the
-/// external `host` network (host networking, as `network_mode: host`) and one
-/// logging to syslog with a negative `oom_score_adj` are refused.
+/// external `host` network (host networking, as `network_mode: host`), one
+/// logging to syslog with a negative `oom_score_adj`, and one attached to a
+/// hand-made network (`unowned_network`) are refused.
 /// `compose.run up` refuses `capdeny` with exactly those refusals and
 /// creates no container; `capok`, granted all it sets under an image pin
 /// the node pulled from its registry, comes up and goes down.
@@ -695,6 +696,9 @@ async fn helper_judges_bind_classes_and_socket_proxies() {
 #[serial]
 async fn helper_judges_compose_capabilities() {
     let client = helper::client();
+    guest_root_ok(
+        "docker network inspect hlctrl-loose >/dev/null 2>&1 || docker network create hlctrl-loose >/dev/null",
+    );
     let report = call::<ComposeConfig>(&client, json!({"project": "capdeny"}))
         .await
         .expect("compose.config");
@@ -721,6 +725,7 @@ async fn helper_judges_compose_capabilities() {
             "hostnet network_mode:host capability:host_network",
             "logsys logging.driver:syslog capability:logging",
             "logsys oom_score_adj:-500 capability:oom",
+            "loosenet network:hlctrl-loose unowned_network",
             "pinned network_mode:host capability:image_mismatch",
             "ungranted network_mode:host capability:host_network",
             "ungranted privileged capability:privileged",
@@ -760,6 +765,7 @@ async fn helper_judges_compose_capabilities() {
             "hostnet capability capability:host_network",
             "logsys capability capability:logging",
             "logsys capability capability:oom",
+            "loosenet capability unowned_network",
             "pinned capability capability:image_mismatch",
             "ungranted capability capability:host_network",
             "ungranted capability capability:privileged",

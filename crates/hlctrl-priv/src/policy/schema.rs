@@ -338,6 +338,12 @@ pub struct CapGrant {
     /// project label) or labelled with another project.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub volumes: Vec<String>,
+    /// Existing networks, by docker name, the service may attach to although
+    /// they are not its project's own (external, created by hand or
+    /// labelled with another project) or although their driver or options
+    /// are not a plain bridge's (`macvlan`, a named host bridge, ...).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub networks: Vec<String>,
     /// `annotations`: OCI annotations, which a runtime other than runc can
     /// act on (CDI device injection included).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

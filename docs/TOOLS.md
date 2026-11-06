@@ -491,11 +491,13 @@ and disagree resolve to `required`.
     `writable_contains_compose_file`, `container_ref`, `not_allowed`,
     `socket_proxy_write_not_allowed`, `socket_proxy_not_pulled`, `socket_proxy_unverified`,
     `read_only_required:<class>`, `invalid_path`, `volume_driver`,
-    `other_project_volume`, `unowned_volume`, `unjudged_key`, and the compose
+    `other_project_volume`, `unowned_volume`, `network_driver`,
+    `other_project_network`, `unowned_network`, `unjudged_key`, and the compose
     capability refusals
     `capability:<privileged|cap_add|host_network|host_namespace|unconfined|device_cgroup_rules|gpu|devices|group_add|annotations|logging|oom|image_mismatch|image_not_pulled|image_unverified>`,
-    whose violations have `kind` `capability`, as do `unjudged_key` and
-    `socket_proxy_not_pulled` and `socket_proxy_unverified`) and the `denied` rules `secret_dir`, `secret_name`,
+    whose violations have `kind` `capability`, as do `unjudged_key`, the three
+    network rules, `socket_proxy_not_pulled` and `socket_proxy_unverified`)
+    and the `denied` rules `secret_dir`, `secret_name`,
     `snapshot_dir`, `symlink`, `validated_name`, `redacted`,
     `docker_system`, `run_secrets`, `block_paths` and `allow_paths`; and, for
     `unsupported_operation`, the op itself as the rule (every op: the

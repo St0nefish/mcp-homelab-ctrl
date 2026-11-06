@@ -1529,6 +1529,14 @@ crate::floor::id_enum! {
         /// An external volume, or an existing volume with no compose project
         /// label: not this project's own.
         UnownedVolume => "unowned_volume",
+        /// An existing network a service attaches to whose driver is not
+        /// `bridge`, or whose options are not the harmless bridge ones.
+        NetworkDriver => "network_driver",
+        /// An existing network labelled with another compose project.
+        OtherProjectNetwork => "other_project_network",
+        /// An external network, or an existing network with no compose
+        /// project label: not this project's own.
+        UnownedNetwork => "unowned_network",
     }
 }
 
@@ -2010,6 +2018,12 @@ mod tests {
                 BindRule::Fixed(F::OtherProjectVolume),
             ),
             ("unowned_volume", BindRule::Fixed(F::UnownedVolume)),
+            ("network_driver", BindRule::Fixed(F::NetworkDriver)),
+            (
+                "other_project_network",
+                BindRule::Fixed(F::OtherProjectNetwork),
+            ),
+            ("unowned_network", BindRule::Fixed(F::UnownedNetwork)),
             (
                 "read_only_required:gpu",
                 BindRule::ReadOnlyRequired("gpu".into()),

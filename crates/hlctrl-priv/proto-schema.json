@@ -5151,6 +5151,12 @@
                     "logging": {
                       "type": "boolean"
                     },
+                    "networks": {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
                     "oom": {
                       "type": "boolean"
                     },

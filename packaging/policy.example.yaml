@@ -107,6 +107,10 @@ bind:
 #   volumes     named volumes, by docker name, the service may mount although
 #               they are not its project's own: external, created by hand (no
 #               compose project label) or labelled with another project
+#   networks    existing networks, by docker name, the service may attach to
+#               although they are not its project's own (external, created by
+#               hand, labelled with another project) or not a plain bridge
+#               (macvlan, ipvlan, a bridge on a named host bridge)
 compose:
   grants:
     media-curator/whisper:

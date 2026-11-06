@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 
 use serde::Deserialize;
 
-use super::args::{ContainerId, VolumeName};
+use super::args::{ContainerId, NetworkName, VolumeName};
 use crate::proto::docker_ops::{
     ComposePsRow, ContainerDetail, ContainerInspect, ContainerRow, DETAIL_HEALTH_LOG_MAX,
     DETAIL_LIST_MAX, DETAIL_VALUE_MAX, DetailHealth, DetailMount, DetailNetwork, DetailState,
@@ -77,6 +77,12 @@ pub const IMAGE_FORMAT: &str = concat!(
 
 /// `docker volume ls --format`: each name as a JSON string.
 pub const VOLUME_LS_FORMAT: &str = "{{json .Name}}";
+
+/// `docker network ls --format`: each name as a JSON string.
+pub const NETWORK_LS_FORMAT: &str = "{{json .Name}}";
+
+/// `docker network inspect --format`.
+pub const NETWORK_INSPECT_FORMAT: &str = r#"{"name":{{json .Name}},"driver":{{json .Driver}},"options":{{json .Options}},"labels":{{json .Labels}}}"#;
 
 /// `docker volume inspect --format`.
 pub const VOLUME_INSPECT_FORMAT: &str = r#"{"name":{{json .Name}},"driver":{{json .Driver}},"options":{{json .Options}},"labels":{{json .Labels}}}"#;
@@ -999,6 +1005,57 @@ pub fn volume_inspect(bytes: &[u8]) -> Result<Vec<VolumeInfo>, ParseError> {
     json_lines("docker volume inspect", bytes)
 }
 
+/// Parse `docker network ls --format NETWORK_LS_FORMAT`.
+///
+/// # Errors
+///
+/// [`ParseError`] for a row that is not a JSON string or not a valid name.
+pub fn network_names(bytes: &[u8]) -> Result<Vec<NetworkName>, ParseError> {
+    let names: Vec<String> = json_lines("docker network ls", bytes)?;
+    names
+        .into_iter()
+        .enumerate()
+        .map(|(i, n)| {
+            NetworkName::parse(&n).ok_or_else(|| ParseError {
+                what: "docker network ls",
+                line: i + 1,
+                detail: "not a network name".into(),
+            })
+        })
+        .collect()
+}
+
+/// An existing network's driver, options and labels (`docker network
+/// inspect`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct NetworkInfo {
+    pub name: String,
+    pub driver: String,
+    #[serde(default)]
+    pub options: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    pub labels: Option<BTreeMap<String, String>>,
+}
+
+impl NetworkInfo {
+    /// The compose project that created the network, by its label.
+    pub fn compose_project(&self) -> Option<&str> {
+        self.labels
+            .as_ref()?
+            .get(COMPOSE_PROJECT_LABEL)
+            .map(String::as_str)
+    }
+}
+
+/// Parse `docker network inspect --format NETWORK_INSPECT_FORMAT`.
+///
+/// # Errors
+///
+/// [`ParseError`].
+pub fn network_inspect(bytes: &[u8]) -> Result<Vec<NetworkInfo>, ParseError> {
+    json_lines("docker network inspect", bytes)
+}
+
 #[derive(Deserialize)]
 struct ComposePsLine {
     #[serde(rename = "Name")]
@@ -1528,6 +1585,29 @@ mod tests {
         .unwrap();
         assert_eq!(i[0].options.as_ref().unwrap()["device"], "/srv/data");
         assert_eq!(i[0].compose_project(), Some("web"));
+        let n = network_inspect(
+            concat!(
+                r#"{"name":"web_default","driver":"bridge","options":{},"labels":{"com.docker.compose.project":"web"}}"#,
+                "\n",
+                r#"{"name":"lan","driver":"macvlan","options":{"parent":"eth0"},"labels":null}"#,
+                "\n"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(n[0].compose_project(), Some("web"));
+        assert_eq!(
+            (n[1].driver.as_str(), n[1].compose_project()),
+            ("macvlan", None)
+        );
+        assert_eq!(
+            network_names(b"\"web_default\"\n\"bridge\"\n").unwrap(),
+            [
+                NetworkName::parse("web_default").unwrap(),
+                NetworkName::parse("bridge").unwrap()
+            ]
+        );
+        assert!(network_names(b"\"-x\"\n").is_err());
         assert_eq!(i[1].options, None);
         assert_eq!(i[1].compose_project(), None);
     }

@@ -65,6 +65,18 @@ pub struct NamedVolumeUse {
     pub external: bool,
 }
 
+/// A network a service attaches to, for the existing-network lookup
+/// ([`super::existing_networks`]). The docker names `host` (judged as host
+/// networking by the content check) and `none` are not listed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamedNetworkUse {
+    pub service: String,
+    /// The network's docker name ([`network_name`]).
+    pub name: String,
+    /// The top-level network is `external`: compose never creates it.
+    pub external: bool,
+}
+
 /// An entry of the rendered config refused outright, whatever the policy:
 /// an [`super::keys::Unjudged`] key (`unjudged_key`, kind
 /// [`HostPathKind::Capability`]) or a volume whose driver or options are not
@@ -84,6 +96,7 @@ pub struct Rendered {
     pub services: Vec<String>,
     pub host_paths: Vec<HostPath>,
     pub named_volumes: Vec<NamedVolumeUse>,
+    pub named_networks: Vec<NamedNetworkUse>,
     /// Per service, what the bind check needs to recognize a vetted
     /// docker-socket proxy (§10.3) and what the content check judges
     /// (§10.10).
@@ -493,6 +506,23 @@ pub const CONFINING_SECURITY_OPTS: &[&str] = &[
     "apparmor:docker-default",
 ];
 
+/// The top-level network keys a service attaches to (`networks`, a map or a
+/// list).
+fn attached_networks(def: &Json) -> Vec<&str> {
+    match def.get("networks") {
+        Some(Json::Object(m)) => m.keys().map(String::as_str).collect(),
+        Some(Json::Array(a)) => a.iter().filter_map(as_str).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Whether the top-level network `key` is `external`.
+fn network_external(top: Option<&serde_json::Map<String, Json>>, key: &str) -> bool {
+    top.and_then(|t| t.get(key))
+        .and_then(|d| d.get("external"))
+        .is_some_and(|e| e.as_bool().unwrap_or(true))
+}
+
 /// The docker name of the top-level network `key` a service attaches to,
 /// as compose resolves it: its `name`, else `key` itself when external,
 /// else `<project>_<key>`.
@@ -570,12 +600,7 @@ fn service_facts(
     // An attachment to the predefined `host` network (a top-level network
     // whose docker name is `host`) is host networking, as `network_mode:
     // host` is; it takes that key's place in the order.
-    let attached: Vec<&str> = match def.get("networks") {
-        Some(Json::Object(m)) => m.keys().map(String::as_str).collect(),
-        Some(Json::Array(a)) => a.iter().filter_map(as_str).collect(),
-        _ => Vec::new(),
-    };
-    let on_host = attached
+    let on_host = attached_networks(def)
         .iter()
         .any(|k| network_name(top_networks, k, project) == "host");
     if on_host && !f.host_modes.iter().any(|(k, _)| *k == "network_mode") {
@@ -1001,6 +1026,16 @@ pub fn rendered(bytes: &[u8], project: &str) -> Result<Rendered, ExtractError> {
             .and_then(super::image::repository)
             .is_some_and(|r| built.contains(&r));
         out.facts.insert(svc.clone(), facts);
+        for key in attached_networks(def) {
+            let name = network_name(top_networks, key, project);
+            if name != "host" && name != "none" {
+                out.named_networks.push(NamedNetworkUse {
+                    service: svc.clone(),
+                    name,
+                    external: network_external(top_networks, key),
+                });
+            }
+        }
         let s = Some(svc.as_str());
 
         // env_file: strings, or {path, required}.

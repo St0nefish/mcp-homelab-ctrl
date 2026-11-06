@@ -350,14 +350,22 @@ project bindclass 'services:
 '
 
 # Compose capabilities (§10.10), against the policy's compose.grants. capdeny
-# is only rendered and refused; capok, whose only service is granted exactly
+# is only rendered and refused (the suite creates the hand-made bridge
+# network hlctrl-loose that loosenet attaches to); capok, whose only service is granted exactly
 # what it sets, is brought up and down (alpine:3.21, which the suite pulls
 # first: a grant's pinned image must be one pulled from its registry).
 project capdeny 'networks:
   hostnet:
     external: true
     name: host
+  loose:
+    external: true
+    name: hlctrl-loose
 services:
+  loosenet:
+    image: alpine:3.21
+    command: ["sleep", "600"]
+    networks: [loose]
   hostnet:
     image: alpine:3.21
     command: ["sleep", "600"]

@@ -52,7 +52,8 @@
 //! no report.
 //!
 //! [`volumes`] judges, under the same grant, the named volumes a service
-//! mounts that are not its project's own.
+//! mounts that are not its project's own; [`networks`] the existing networks
+//! it attaches to that are not its project's own or not a plain bridge.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -345,6 +346,57 @@ pub fn volumes(
                 kind: HostPathKind::VolumeExisting,
                 path: v.name.clone(),
                 read_only: v.read_only,
+                allowed,
+                rule,
+            }
+        })
+        .collect()
+}
+
+/// An existing network a service attaches to that is not plainly its
+/// project's own bridge (§10.3 "Networks of other projects"): its driver or
+/// options are not a plain bridge's (`network_driver`), it is labelled with
+/// another compose project (`other_project_network`), or it is external or
+/// exists with no compose project label (`unowned_network`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForeignNetwork {
+    pub service: String,
+    /// The network's docker name.
+    pub name: String,
+    /// What a `network_driver` refusal is about (`driver=<d>`,
+    /// `driver_opts`); empty otherwise.
+    pub what: String,
+    pub refusal: Fixed,
+}
+
+/// Judge every [`ForeignNetwork`] against the service's grant: admitted
+/// (`compose_grant`) only when the grant's `networks` names it, under the
+/// grant's `image` pin like any capability. Kind `capability`, `path`
+/// `network:<name>` (with `:<what>` for a driver refusal).
+pub fn networks(
+    project: &ProjectName,
+    compose: &Compose,
+    facts: &BTreeMap<String, ServiceFacts>,
+    foreign: &[ForeignNetwork],
+) -> Vec<HostPathReport> {
+    let none = ServiceFacts::default();
+    foreign
+        .iter()
+        .map(|n| {
+            let grant = grant_of(project, compose, &n.service);
+            let f = facts.get(&n.service).unwrap_or(&none);
+            let covered = grant.is_some_and(|g| g.networks.contains(&n.name));
+            let (allowed, rule) = verdict(covered, image_gate(grant, f), n.refusal);
+            let path = if n.what.is_empty() {
+                format!("network:{}", n.name)
+            } else {
+                format!("network:{}:{}", n.name, n.what)
+            };
+            HostPathReport {
+                service: Some(n.service.clone()),
+                kind: HostPathKind::Capability,
+                path,
+                read_only: false,
                 allowed,
                 rule,
             }

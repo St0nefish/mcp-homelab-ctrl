@@ -96,6 +96,7 @@ image)
 system) cat "$T/fx/df.out" ;;
 rm) if [ -e "$T/fx/rm.fail" ]; then echo boom >&2; exit 1; fi ;;
 volume) case "$2" in ls) cat "$T/fx/volume_ls.out" ;; inspect) cat "$T/fx/volume_inspect.out" ;; esac ;;
+network) case "$2" in ls) cat "$T/fx/network_ls.out" ;; inspect) cat "$T/fx/network_inspect.out" ;; esac ;;
 compose)
   secret() {
     [ -e "$T/fx/secret.fail" ] || return 1
@@ -243,6 +244,8 @@ impl Fx {
         );
         fx("volume_ls.out", String::new());
         fx("volume_inspect.out", String::new());
+        fx("network_ls.out", String::new());
+        fx("network_inspect.out", String::new());
         fx(
             "compose_ps.out",
             r#"{"Name":"web-1","Service":"web","State":"running","Image":"nginx"}"#.to_string()
@@ -3347,6 +3350,107 @@ fn existing_volumes_are_judged_by_driver_and_owner() {
         ],
         "{r}"
     );
+    let r = fx.call("compose.run", json!({"project": "web", "verb": "up"}));
+    assert_eq!(err_kind(&r), "bind_denied", "{r}");
+}
+
+/// Existing networks are judged by driver, options and owner: this
+/// project's plain bridge passes; a macvlan one and a bridge on a named host
+/// bridge are `network_driver`; another project's is
+/// `other_project_network`; an unlabelled one, and an external one that does
+/// not exist, are `unowned_network`, unless the service's grant names them.
+/// Only the networks the services attach to are inspected.
+#[test]
+fn existing_networks_are_judged_by_driver_and_owner() {
+    let grant = "compose:\n  grants:\n    web/web:\n      networks: [granted]\n";
+    let Some(fx) = Fx::with_policy(true, grant) else {
+        return;
+    };
+    if !fx.locks_ok {
+        return;
+    }
+    std::fs::write(
+        fx.path("fx/network_ls.out"),
+        [
+            "web_default",
+            "lan",
+            "br",
+            "theirs",
+            "loose",
+            "granted",
+            "unused",
+        ]
+        .map(|n| format!("\"{n}\"\n"))
+        .concat(),
+    )
+    .unwrap();
+    let own = r#"{"com.docker.compose.project":"web"}"#;
+    std::fs::write(
+        fx.path("fx/network_inspect.out"),
+        [
+            format!(
+                r#"{{"name":"web_default","driver":"bridge","options":{{"com.docker.network.enable_ipv4":"true"}},"labels":{own}}}"#
+            ),
+            format!(r#"{{"name":"lan","driver":"macvlan","options":{{"parent":"eth0"}},"labels":{own}}}"#),
+            r#"{"name":"br","driver":"bridge","options":{"com.docker.network.bridge.name":"br0"},"labels":null}"#.into(),
+            r#"{"name":"theirs","driver":"bridge","options":{},"labels":{"com.docker.compose.project":"db"}}"#.into(),
+            r#"{"name":"loose","driver":"bridge","options":null,"labels":null}"#.into(),
+            r#"{"name":"granted","driver":"macvlan","options":{"parent":"eth0"},"labels":null}"#.into(),
+        ]
+        .map(|l| l + "\n")
+        .concat(),
+    )
+    .unwrap();
+    let ext = |n: &str| json!({"name": n, "external": true});
+    fx.set_config(
+        json!({
+            "name": "web",
+            "services": {"web": {"image": "nginx", "networks": {
+                "default": null, "lan": null, "br": null, "theirs": null,
+                "loose": null, "granted": null, "missing": null
+            }}},
+            "networks": {
+                "default": {"name": "web_default"},
+                "lan": {"name": "lan"},
+                "br": ext("br"), "theirs": ext("theirs"), "loose": ext("loose"),
+                "granted": ext("granted"), "missing": ext("nowhere")
+            }
+        })
+        .to_string(),
+    );
+    let r = fx.call("compose.config", json!({"project": "web"}));
+    let mut got: Vec<String> = ok(&r)["host_paths"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| p["path"].as_str().unwrap().starts_with("network:"))
+        .map(|p| {
+            format!(
+                "{} {}",
+                p["path"].as_str().unwrap(),
+                p["rule"].as_str().unwrap()
+            )
+        })
+        .collect();
+    got.sort();
+    assert_eq!(
+        got,
+        [
+            "network:br:driver_opts network_driver",
+            "network:granted:driver=macvlan compose_grant",
+            "network:lan:driver=macvlan network_driver",
+            "network:loose unowned_network",
+            "network:nowhere unowned_network",
+            "network:theirs other_project_network",
+        ],
+        "{r}"
+    );
+    let inspect = fx
+        .runs()
+        .into_iter()
+        .find(|r| r.argv[..2] == ["network", "inspect"])
+        .unwrap();
+    assert!(!inspect.argv.contains(&"unused".to_string()), "{inspect:?}");
     let r = fx.call("compose.run", json!({"project": "web", "verb": "up"}));
     assert_eq!(err_kind(&r), "bind_denied", "{r}");
 }

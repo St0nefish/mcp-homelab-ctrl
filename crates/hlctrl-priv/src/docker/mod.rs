@@ -28,8 +28,8 @@ use crate::proto::docker_ops::{
 };
 use crate::proto::error::{ErrorKind, HelperError};
 
-use args::{ContainerId, LabelFilter, VolumeName};
-pub use parse::{ContainerInfo, PsEntry, VolumeInfo};
+use args::{ContainerId, LabelFilter, NetworkName, VolumeName};
+pub use parse::{ContainerInfo, NetworkInfo, PsEntry, VolumeInfo};
 
 /// The resolved docker CLI, or `unavailable` (feature `docker`).
 ///
@@ -330,6 +330,43 @@ pub fn volume_inspect(
         .map_err(argv_err)?;
     let out = capture_ok(&c)?;
     parse::volume_inspect(out.stdout_bytes()).map_err(|e| bad_output(&e))
+}
+
+/// Every docker network's name (`docker network ls`).
+///
+/// # Errors
+///
+/// `unavailable`, `command_failed`, `internal`.
+pub fn network_names(programs: &Programs) -> Result<Vec<NetworkName>, HelperError> {
+    let c = cmd(docker(programs)?).lits(&["network", "ls", "--format", parse::NETWORK_LS_FORMAT]);
+    let out = capture_ok(&c)?;
+    parse::network_names(out.stdout_bytes()).map_err(|e| bad_output(&e))
+}
+
+/// `docker network inspect` of networks docker itself listed.
+///
+/// # Errors
+///
+/// `unavailable`, `command_failed`, `internal`.
+pub fn network_inspect(
+    programs: &Programs,
+    names: &[&NetworkName],
+) -> Result<Vec<NetworkInfo>, HelperError> {
+    if names.is_empty() {
+        return Ok(Vec::new());
+    }
+    let c = cmd(docker(programs)?)
+        .lits(&[
+            "network",
+            "inspect",
+            "--format",
+            parse::NETWORK_INSPECT_FORMAT,
+        ])
+        .end_of_options()
+        .args(names.iter().copied())
+        .map_err(argv_err)?;
+    let out = capture_ok(&c)?;
+    parse::network_inspect(out.stdout_bytes()).map_err(|e| bad_output(&e))
 }
 
 /// `docker image inspect` of one image: `None` when the node has no image

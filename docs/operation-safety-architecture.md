@@ -1022,6 +1022,22 @@ mounting service's `compose.grants` entry listing the volume's docker name in
 `volumes` (§8.6). A volume this project's compose created, or one it will
 create, needs nothing.
 
+**Networks.** Every network a service attaches to (its docker name, as
+compose resolves it; `host`, judged as host networking by §8.6, and `none`
+aside) that already exists is inspected (`docker network inspect`, in
+`compose::full_check`, `compose::existing_networks`). One whose driver is not
+`bridge`, or whose options are not the harmless bridge ones (MTU,
+inter-container communication, IP masquerade, IPv4/IPv6 enablement; not
+`com.docker.network.bridge.name`, which names a host bridge), is
+`network_driver`: an admin-made `macvlan` or a bridge on a LAN interface
+would put the container on that segment. One labelled with another compose
+project is `other_project_network`; one with no such label, or an `external`
+one that does not exist, is `unowned_network`. All three are a `capability`
+report with path `network:<name>` (and `:<what>` for a driver refusal),
+admitted only by the attaching service's `compose.grants` entry listing the
+network's docker name in `networks` (§8.6). A network this project's compose
+created, or one it will create, needs nothing.
+
 **Unjudged keys.** The rendered config is read against an explicit list of
 the keys the checks judge or know to set nothing beyond what they see
 (`compose::keys`): the top-level `name`, `services`, `volumes`, `networks`,
@@ -1041,8 +1057,9 @@ network attachment (no `driver_opts`), a long-form mount (types `bind`,
 `rslave` only; bind `recursive` other than `writable`), a top-level volume
 (`name`, `external`, `driver`, `driver_opts`, `labels`), a top-level network
 (driver `bridge` only, `ipam` driver `default` only, `driver_opts` of
-`com.docker.network.driver.mtu`, `com.docker.network.bridge.enable_icc` and
-`com.docker.network.bridge.enable_ip_masquerade` only: a bridge `name` reuses
+`com.docker.network.driver.mtu`, `com.docker.network.bridge.enable_icc`,
+`com.docker.network.bridge.enable_ip_masquerade`,
+`com.docker.network.enable_ipv4` and `com.docker.network.enable_ipv6` only: a bridge `name` reuses
 an existing host bridge, a LAN one included, and the gateway-mode and
 trusted-interface options change what the host routes), and a top-level secret or
 config (`file`, `environment`, `content`, `name`, `labels`). An `x-*`
@@ -1250,7 +1267,9 @@ can give it to any image, and compose runs a local image of that name without
 pulling; the provenance check keeps the granted image one the registry served
 under that repository. A grant's `volumes` lists, by docker name, the named volumes the
 service may mount that are not its project's own (§8.5 "Named volumes"),
-admitted under the same `image` pin. The grants live only in node
+admitted under the same `image` pin; its `networks` lists, the same way,
+the existing networks the service may attach to although they are not its
+project's own plain bridges (§8.5 "Networks"). The grants live only in node
 policy, which the controller cannot write; no MCP grant token or tool argument
 carries or widens them. Residual risk: the compose file is writable through the
 file tools, so a compromised controller can change what an already-granted
