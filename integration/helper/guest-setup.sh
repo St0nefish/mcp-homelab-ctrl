@@ -252,6 +252,20 @@ project secforeign 'services:
     command: ["sleep", "600"]
     env_file: ../secbind/secrets/token
 '
+# A writable bind above another bind's source (writable_contains_mount).
+project bindnest 'services:
+  app:
+    image: alpine:3.21
+    command: ["sleep", "600"]
+    volumes:
+      - ./data:/data
+  web:
+    image: alpine:3.21
+    command: ["sleep", "600"]
+    volumes:
+      - ./data/conf:/etc/app:ro
+'
+install -d -o root -g root -m 0755 /testpool/hl/apps/bindnest/data /testpool/hl/apps/bindnest/data/conf
 
 # Node-level bind rules (§10.3): the host-metrics class and vetted socket
 # proxies. Only rendered (compose.config) and refused (compose.run), never

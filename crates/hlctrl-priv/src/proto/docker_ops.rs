@@ -1432,6 +1432,11 @@ crate::floor::id_enum! {
         SecretsInterpolation => "secrets_interpolation",
         /// An `include` or `extends` file outside the project.
         OutsideProject => "outside_project",
+        /// A writable mount whose source contains another mount's source
+        /// (a bind, a bound volume, a secret or config file) of the project:
+        /// the container could replace that source before docker mounts it
+        /// again at the next start.
+        WritableContainsMount => "writable_contains_mount",
         /// `volumes_from` another container.
         ContainerRef => "container_ref",
         /// No rule admits the path.
@@ -1663,9 +1668,14 @@ impl ComposeVerb {
         }
     }
 
-    /// Whether the verb creates containers: the bind check runs (§10.2).
-    pub const fn creates_containers(self) -> bool {
-        matches!(self, ComposeVerb::Up | ComposeVerb::Rebuild)
+    /// Whether the verb creates or starts containers: the full bind check
+    /// runs (§10.2). Docker resolves every bind source again at each start,
+    /// so `start` and `restart` are judged as `up` is.
+    pub const fn starts_containers(self) -> bool {
+        matches!(
+            self,
+            ComposeVerb::Up | ComposeVerb::Rebuild | ComposeVerb::Start | ComposeVerb::Restart
+        )
     }
 
     /// Whether `services` may be given.
@@ -1878,6 +1888,10 @@ mod tests {
                 BindRule::Fixed(F::SecretsInterpolation),
             ),
             ("outside_project", BindRule::Fixed(F::OutsideProject)),
+            (
+                "writable_contains_mount",
+                BindRule::Fixed(F::WritableContainsMount),
+            ),
             ("container_ref", BindRule::Fixed(F::ContainerRef)),
             ("not_allowed", BindRule::Fixed(F::NotAllowed)),
             (
@@ -2157,8 +2171,26 @@ mod tests {
     fn verbs() {
         let v: ComposeVerb = serde_json::from_value(json!("rebuild")).unwrap();
         assert_eq!(v.words(), ["up", "-d", "--build"]);
-        assert!(v.creates_containers());
+        assert!(v.starts_containers());
         assert!(!ComposeVerb::Down.takes_services());
+        // Every verb after which a container may run again is bind-checked.
+        for v in [
+            ComposeVerb::Up,
+            ComposeVerb::Rebuild,
+            ComposeVerb::Start,
+            ComposeVerb::Restart,
+        ] {
+            assert!(v.starts_containers(), "{v:?}");
+        }
+        for v in [
+            ComposeVerb::Stop,
+            ComposeVerb::Down,
+            ComposeVerb::Rm,
+            ComposeVerb::Rmi,
+            ComposeVerb::Pull,
+        ] {
+            assert!(!v.starts_containers(), "{v:?}");
+        }
         assert!(serde_json::from_value::<ComposeVerb>(json!("exec")).is_err());
     }
 
@@ -2197,7 +2229,7 @@ mod tests {
         assert_eq!(v.words(), ["kill", "-s", "SIGTERM"]);
         assert_eq!(serde_json::to_value(v).unwrap(), json!({"kill": "TERM"}));
         assert!(v.takes_services() && v.requires_services());
-        assert!(!v.creates_containers());
+        assert!(!v.starts_containers());
         assert!(!ComposeVerb::Stop.requires_services());
         for bad in [json!("kill"), json!({"kill": null}), json!({"kill": "9"})] {
             assert!(

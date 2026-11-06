@@ -90,6 +90,16 @@
 //!    refusal is `socket_proxy_write_not_allowed` (a write-tier proxy's
 //!    socket, not opted in and not admitted by a profile), else the first
 //!    `read_only_required:<name>`, else `not_allowed`.
+//! 8. **Across paths.** A path rules 0–7 admit is still refused when it is
+//!    a writable mount (`volume_bind`, `volume_driver_opts`,
+//!    `volume_existing` without `:ro`) whose lexical or real path strictly
+//!    contains another mount source of the same check (a mount, or a
+//!    `secret_file` or `config_file`, which compose bind-mounts):
+//!    `writable_contains_mount`. Docker mounts every source by path again at
+//!    each container start, a restart by its own restart policy included,
+//!    which no check can gate; this rule makes the source unreplaceable from
+//!    inside a container instead. Two mounts of the same source are not
+//!    refused (neither can replace the other).
 //!
 //! **Vetted socket proxy.** A service of the rendered config whose image is
 //! a recognized proxy and which nothing widens ([`super::proxy::candidate`]),
@@ -102,10 +112,11 @@
 //!
 //! **Whole-pool exception.** A mount (not a device) covered by a
 //! `contains_secrets` profile granted to this `project/service` skips
-//! three checks: the ancestor half of rule 3 (it may contain the project
-//! directory, though not be it or one of its files), the scan of rule 4 and
+//! four checks: the ancestor half of rule 3 (it may contain the project
+//! directory, though not be it or one of its files), the scan of rule 4,
 //! the check against other projects' `secrets/` directories beneath a
-//! directory of this project (it may contain `secrets/` directories). A
+//! directory of this project (it may contain `secrets/` directories) and
+//! rule 8 (it may contain other mounts' sources). A
 //! `read_only` profile does this for a read-only mount only; a profile that
 //! is not `read_only` does it for a read-write mount too, which lets that
 //! service write anywhere beneath the source, other projects' directories
@@ -630,6 +641,61 @@ fn judge(
     Err(Fixed::NotAllowed.into())
 }
 
+/// The mount kinds a container can write through.
+fn writable_mount(hp: &HostPath) -> bool {
+    use HostPathKind as K;
+    !hp.read_only
+        && matches!(
+            hp.kind,
+            K::VolumeBind | K::VolumeDriverOpts | K::VolumeExisting
+        )
+}
+
+/// The kinds docker mounts by host path at every container start (compose
+/// `secrets:` and `configs:` files are bind mounts).
+fn mounted_by_path(kind: HostPathKind) -> bool {
+    use HostPathKind as K;
+    matches!(
+        kind,
+        K::VolumeBind | K::VolumeDriverOpts | K::VolumeExisting | K::SecretFile | K::ConfigFile
+    )
+}
+
+/// Rule 8, across paths: a writable mount (`hp`, resolved as `own`) whose
+/// source strictly contains another mount's source is
+/// `writable_contains_mount`. Docker resolves a source by path again at
+/// every start, its restart policy included, so a container that can write
+/// above another source could replace it with something else between the
+/// check and that start. A mount admitted by a `contains_secrets` profile is
+/// exempt, as it is from rule 3's ancestor half.
+fn writable_over(
+    scope: &Scope<'_>,
+    bind: &Bind,
+    (hp, own): (&HostPath, Option<&(NormPath, NormPath)>),
+    paths: &[HostPath],
+    resolved: &[Option<(NormPath, NormPath)>],
+    fs: &dyn HostFs,
+) -> Result<(), BindRule> {
+    let Some((lex, real)) = own else {
+        return Ok(());
+    };
+    if !writable_mount(hp)
+        || service_profile(scope, bind, hp, (lex, real), fs, |p| p.contains_secrets).is_some()
+    {
+        return Ok(());
+    }
+    let contains =
+        |(l, r): &(NormPath, NormPath)| strictly_beneath(r, real) || strictly_beneath(l, lex);
+    if paths
+        .iter()
+        .zip(resolved)
+        .any(|(other, res)| mounted_by_path(other.kind) && res.as_ref().is_some_and(contains))
+    {
+        return Err(Fixed::WritableContainsMount.into());
+    }
+    Ok(())
+}
+
 /// Judge every host path (§10.3) with no service facts, so no service is a
 /// vetted socket proxy. The pre-check's paths (compose files, `.env`,
 /// `env_file`, `include`, `extends`, `label_file`) are never mounts, so
@@ -654,9 +720,12 @@ pub fn check_with(
     fs: &dyn HostFs,
 ) -> Vec<HostPathReport> {
     let proxies = vetted_proxies(scope, paths, facts, fs);
+    let resolved: Vec<Option<(NormPath, NormPath)>> =
+        paths.iter().map(|hp| resolve(scope, hp, fs)).collect();
     paths
         .iter()
-        .map(|hp| {
+        .enumerate()
+        .map(|(i, hp)| {
             let shown = hp
                 .base
                 .as_deref()
@@ -667,7 +736,18 @@ pub fn check_with(
                 .filter(|_| hp.kind != HostPathKind::VolumesFrom)
                 .map_or_else(|| hp.path.clone(), |p| p.to_string());
             let tier = hp.service.as_deref().and_then(|s| proxies.get(s).copied());
-            let (allowed, rule) = match judge(scope, bind, hp, tier, fs) {
+            let verdict = judge(scope, bind, hp, tier, fs).and_then(|ok| {
+                writable_over(
+                    scope,
+                    bind,
+                    (hp, resolved[i].as_ref()),
+                    paths,
+                    &resolved,
+                    fs,
+                )
+                .map(|()| ok)
+            });
+            let (allowed, rule) = match verdict {
                 Ok(r) => (true, r),
                 Err(r) => (false, r.id()),
             };

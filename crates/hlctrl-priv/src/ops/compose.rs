@@ -3,7 +3,8 @@
 //! Every op resolves its project through the helper's enumeration
 //! (`compose::project`), and every compose invocation is preceded by the
 //! pre-check of what compose reads (`compose::precheck`). `compose.run`'s
-//! container-creating verbs (`up`, `rebuild`) and `compose.build` also render the config and run
+//! verbs that create or start containers (`up`, `rebuild`, `start`, `restart`) and
+//! `compose.build` also render the config and run
 //! the bind check (§10.2) under the same EX project lock as the verb, which
 //! then runs on the **real** files (never the rendered config on stdin, so
 //! the `config_files` label keeps naming them). So does `compose.oneshot`
@@ -221,7 +222,7 @@ fn run(rt: &Runtime, ctx: &mut CallContext<'_>, p: &RunParams) -> Result<ExitRes
     let keys = KeySet::project(&o.project.dir_name, LockMode::Ex);
     let _scope = rt.locker.scope(ctx, &keys)?;
 
-    let (profiles, _) = prepare(rt, &o, p.services.as_deref(), p.verb.creates_containers())?;
+    let (profiles, _) = prepare(rt, &o, p.services.as_deref(), p.verb.starts_containers())?;
 
     let program = docker::docker(&rt.programs)?;
     let c = compose::compose_cmd(program, &o, &Files::Real, true)?;
@@ -550,7 +551,7 @@ fn remove_oneshot(rt: &Runtime, name: &OneshotName) -> bool {
 
 /// What both `compose.run` and `compose.build` do under the project lock
 /// before their child runs: the pre-check, the services resolved against the
-/// project (the profiles they enable), and, when the run `creates` containers
+/// project (the profiles they enable), and, when the run `creates` or starts containers
 /// or builds images, the bind check. Returns the profiles to enable and,
 /// when it `creates`, the rendered config the bind check judged.
 fn prepare(
@@ -580,7 +581,7 @@ fn prepare(
                     Some(graph),
                 )
             }
-            // A verb that creates nothing does not need the full render: a
+            // A verb that creates and starts nothing does not need the full render: a
             // project whose render fails (a missing `env_file`) can still be
             // stopped by service name, as compose itself allows. Its services
             // are then those `config --services` lists, which resolves no

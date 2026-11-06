@@ -130,6 +130,11 @@ fn bind_hint(rule: &str) -> Option<Hint> {
             "bind-mounts",
             "Keep `include:` and `extends:` files inside the project directory.",
         ),
+        B::Fixed(F::WritableContainsMount) => h(
+            "bind-mounts",
+            "Do not mount a directory writable when another mount's source lies inside it; \
+             mount sibling directories (`./data`, `./config`), or make the outer one `:ro`.",
+        ),
         B::Fixed(F::ContainerRef) => h(
             "bind-mounts",
             "Replace `volumes_from: container:<x>` with the service's own mounts.",

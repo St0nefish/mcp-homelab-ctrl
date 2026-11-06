@@ -2211,3 +2211,80 @@ bind:
         "floor:secret_dir"
     );
 }
+
+/// A writable mount may not contain another mount's source: docker mounts
+/// that source by path again at every start, so a container writing above
+/// it could replace it first. Equal sources, read-only outer mounts and
+/// siblings are not refused.
+#[test]
+fn a_writable_mount_may_not_contain_another_mounts_source() {
+    let fs = fs();
+    let b = bind();
+    let run = |paths: &[(Option<&str>, HostPathKind, &str, bool)]| {
+        let hps: Vec<HostPath> = paths
+            .iter()
+            .map(|(s, k, p, ro)| HostPath::new(*s, *k, p, *ro))
+            .collect();
+        web_scope_check(&b, &hps, &BTreeMap::new(), &fs)
+    };
+    // Across services, and within one.
+    assert_eq!(
+        run(&[
+            (APP, K::VolumeBind, "./data", false),
+            (Some("db"), K::VolumeBind, "./data/sub", true),
+        ]),
+        ["writable_contains_mount", "ok:project_local"]
+    );
+    assert_eq!(
+        run(&[
+            (APP, K::VolumeBind, "./data", false),
+            (APP, K::VolumeBind, "./data/sub", false),
+        ]),
+        ["writable_contains_mount", "ok:project_local"]
+    );
+    // A secret or config file is a bind mount too; so is a bound volume.
+    assert_eq!(
+        run(&[
+            (APP, K::VolumeBind, "./data", false),
+            (None, K::ConfigFile, "./data/app.conf", true),
+        ]),
+        ["writable_contains_mount", "ok:project_local"]
+    );
+    assert_eq!(
+        run(&[
+            (APP, K::VolumeDriverOpts, "./data", false),
+            (APP, K::VolumeExisting, "./data/x", true),
+        ]),
+        ["writable_contains_mount", "ok:project_local"]
+    );
+    // Beneath a bind.allow tree as well.
+    assert_eq!(
+        run(&[
+            (APP, K::VolumeBind, "/fast/media", false),
+            (Some("db"), K::VolumeBind, "/fast/media/films", true),
+        ]),
+        ["writable_contains_mount", "ok:bind_allow"]
+    );
+    // Not refused: the same source twice, a read-only outer mount, siblings.
+    assert_eq!(
+        run(&[
+            (APP, K::VolumeBind, "./data", false),
+            (Some("db"), K::VolumeBind, "./data", false),
+        ]),
+        ["ok:project_local", "ok:project_local"]
+    );
+    assert_eq!(
+        run(&[
+            (APP, K::VolumeBind, "./data", true),
+            (Some("db"), K::VolumeBind, "./data/sub", false),
+        ]),
+        ["ok:project_local", "ok:project_local"]
+    );
+    assert_eq!(
+        run(&[
+            (APP, K::VolumeBind, "./data", false),
+            (Some("db"), K::VolumeBind, "./certs", false),
+        ]),
+        ["ok:project_local", "ok:project_local"]
+    );
+}

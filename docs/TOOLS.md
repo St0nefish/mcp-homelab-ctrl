@@ -475,9 +475,9 @@ and disagree resolve to `required`.
     inspect the path, not a policy refusal); with no entry at all, both
     fields are absent. The same fields travel wherever the envelope does: a
     compose result's `error`, a dataset destroy's cause. Covered: every
-    `bind_denied` rule (`floor:<project_dir|project_file|secret_dir|other_project|scan_limit|snapshot_dir|docker_system|run_secrets>`,
+    `bind_denied` rule (`floor:<project_dir|project_file|secret_dir|other_project|foreign_secret|scan_limit|snapshot_dir|docker_system|run_secrets>`,
     `symlink`, `not_regular_file`, `interpolated`, `secrets_interpolation`,
-    `outside_project`, `container_ref`, `not_allowed`,
+    `outside_project`, `writable_contains_mount`, `container_ref`, `not_allowed`,
     `socket_proxy_write_not_allowed`, `read_only_required:<class>`,
     `invalid_path`, and the compose capability refusals
     `capability:<privileged|cap_add|host_network|host_namespace|unconfined|device_cgroup_rules|gpu|devices|group_add|image_mismatch>`,
@@ -2636,6 +2636,10 @@ treatment.
 Run a compose lifecycle operation against a service's stack through the target
 node's helper (`compose.run` with the project and the operation's verb; the
 helper locates the project's compose files and runs `docker compose`).
+Every verb that creates or starts containers (`up`, `rebuild`, `start`,
+`restart`) first renders the project and applies the node's bind policy and
+compose content check (`bind_denied`), since docker resolves bind sources again
+at each start; so `start` and `restart` also need a project that renders.
 
 - **Args:**
   - `operation` (enum, required) — `up | start | stop | restart | pull |

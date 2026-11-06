@@ -55,7 +55,7 @@ policy are changed only by the human admin, in the config repo.
 
 Bind mounts, `volumes` with bind `driver_opts`, existing bind-backed volumes, build
 contexts, `device`, `env_file`, `secrets:` and `configs:` sources, `include`, `extends`
-and `label_file` are all checked as host paths. The check runs on `up` and `rebuild`
+and `label_file` are all checked as host paths. The check runs on `up`, `rebuild`, `start` and `restart`
 and a lighter pre-check runs on every compose verb. Relative paths resolve against the
 project directory.
 
@@ -91,12 +91,13 @@ Refused:
 | A compose file or `.env` that exists but is a directory or special file; an `env_file`, `secrets:` or `configs:` file in `secrets/` that is not a regular file | `not_regular_file` | Point it at a regular file. An optional `env_file` (`required: false`) that does not exist is skipped, not refused. |
 | A mount source, `env_file`, `include` or similar path that is empty, contains NUL, or is `~user` (a `~` not followed by `/` or the end) | `invalid_path` | Write an absolute or `./` path. A bare `~` or `~/x` resolves to `/root` and is then judged like any other path. |
 | A mount that is not read-only where policy requires `:ro` | `read_only_required:<class>` | Add `:ro`. |
+| A writable mount whose source contains another mount's source, `secrets:` or `configs:` file (`./data` writable beside `./data/conf:/etc/app:ro`, in any service) | `writable_contains_mount` | Docker mounts each source by path again at every start, so a container writing above another source could swap it. Mount sibling directories, or make the outer mount `:ro`. Two services mounting the same directory is fine. |
 
 File names inside a bound directory are not judged, only the mount source.
 
 ## capabilities
 
-On `up` and `rebuild` (and in `compose.config`'s report) every service is also checked
+On `up`, `rebuild`, `start` and `restart` (and in `compose.config`'s report) every service is also checked
 for what it sets that widens the container itself. By default each of these is refused:
 
 | You wrote | Rule |

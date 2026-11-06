@@ -940,7 +940,8 @@ All mutual exclusion is the helper's `flock`:
 Every compose invocation is preceded by a **pre-check** of what compose itself
 reads (each `-f` file, `.env`, and the files they `include`, `extend`,
 `env_file` and `label_file`), judged as host paths. `compose.run` and `compose.build` then run the
-full bind check for the container-creating verbs (`up`, `rebuild`) and for every build;
+full bind check for the verbs that create or start containers (`up`, `rebuild`, `start`,
+`restart`) and for every build;
 `compose.config` runs the same steps and only reports. Any refusal is
 `bind_denied` with the full violation list, and compose is not run. The verb then
 runs on the same real files, under the same project lock. `hlctrl policy audit`
@@ -977,6 +978,11 @@ these rules, in order, the first that decides winning:
    enables (`class:<name>`); or covered by an applicable profile.
 7. Otherwise `socket_proxy_write_not_allowed`, `read_only_required:<name>` or
    `not_allowed`.
+8. **Across paths.** A path rules 0 to 6 admit is still refused when it is a
+   writable mount whose source strictly contains another mount source of the
+   project (a bind, a bound volume, or a `secrets:`/`configs:` file, which
+   compose bind-mounts), in any service: `writable_contains_mount`. Two mounts
+   of the same source are not refused.
 
 **Node-level rules: classes and socket proxies.** Most services that reach
 outside their project directory do so by convention: a GPU, host metrics, the
@@ -1026,7 +1032,7 @@ image and container metadata there on the ZFS graph driver; both only read.
 
 **Whole-pool exception.** A profile with `contains_secrets = true` (which may
 not be global, and may be granted only to a `project/service` key) admits a
-mount that contains `secrets/` directories or the project directory: read-only
+mount that contains `secrets/` directories, the project directory or other mounts' sources (rule 8): read-only
 when the profile sets `read_only = true`, read-only or read-write when it does
 not. It cannot reach into a `secrets/` directory, another project's directory
 or files, or the project's own files, and the rest of the floor still applies.
@@ -1095,6 +1101,17 @@ This judgement is the node helper's: a node keeps the rule of the `hlctrl-priv` 
 **The race.** `config` and the verb read the files separately. Writers through the
 helper are excluded by the project lock. A root shell on the node could change a
 file between the two reads; that race is accepted.
+
+**Bind sources at every start.** Docker records a bind source as a path and
+resolves it again at each container start, following host symlinks then. The
+helper judges the sources before every verb that creates or starts containers
+(`up`, `rebuild`, `start`, `restart`) and before a one-shot, but docker itself
+also starts containers with no helper call: its restart policy after a crash,
+a daemon restart or a reboot. Those starts cannot be gated. What covers them is
+rule 8: no container may write above another mount's source, so no container
+can replace a source between the check and a later start. A source replaced by
+someone outside every container (a root shell, another project sharing a
+`bind.allow` tree) is outside the check.
 
 ### 8.6 Compose capabilities
 

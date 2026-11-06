@@ -16,7 +16,7 @@
 //! [`precheck`]: compose runs as root and opens `.env`, every `-f` file,
 //! every `env_file`, `include` and `extends` file itself, following symlinks,
 //! before it does anything else (§10.2 "What compose itself reads"). The
-//! container-creating verbs then also render the config and judge every
+//! verbs that create or start containers then also render the config and judge every
 //! host path and every service's capabilities in it ([`full_check`]).
 
 pub mod bind;
