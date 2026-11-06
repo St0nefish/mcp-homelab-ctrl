@@ -286,8 +286,8 @@ scope.
 {
   "ok": true,
   "operation": "up",
-  "service": "daedalus",
-  "node": "alpha",
+  "service": "webapp",
+  "node": "box1",
   "exit_code": 0,
   "stdout": "...",
   "containers_affected": 2,

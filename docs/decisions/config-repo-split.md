@@ -46,7 +46,7 @@ On a node the clone moves from `/var/lib/hlctrl-state` to
 
 ## 1. Create the repo
 
-In Gitea, create `stonefish/homelab-ctrl-config`, private, default branch
+In Gitea, create `example-org/homelab-ctrl-config`, private, default branch
 `master`. Do not add `ci-bot`, the server's state-token user, or any team
 with write access as a collaborator. Protect `master` if you want reviews; the
 server never pushes to it either way.
@@ -57,9 +57,9 @@ server never pushes to it either way.
 your working clone of `homelab-state`):
 
 ```bash
-git clone --no-local ssh://git@git.example.org:222/stonefish/homelab-state.git hcc
+git clone --no-local ssh://git@git.example.org:222/example-org/homelab-state.git hcc
 git -C hcc filter-repo --path inventory/ --path config/ --path-rename config/:
-git -C hcc remote add origin ssh://git@git.example.org:222/stonefish/homelab-ctrl-config.git
+git -C hcc remote add origin ssh://git@git.example.org:222/example-org/homelab-ctrl-config.git
 git -C hcc push origin master
 ```
 
@@ -101,18 +101,18 @@ that user can see.
 
    Leave `/root/.config/git/credentials-hlctrl-state` in place until step 9.
 4. **State token.** The server's `HL_STATE_TOKEN` must not be authorized on
-   `homelab-ctrl-config` at all. If it belongs to `stonefish` (the owner, who
+   `homelab-ctrl-config` at all. If it belongs to the owner (who
    can write every repo) or to any user with access to the config repo, replace
    it: a dedicated user with write access to `homelab-state` only, token scope
    `write:repository`. Check from anywhere:
 
    ```bash
    curl -s -o /dev/null -w '%{http_code}\n' -H "Authorization: token $STATE_TOKEN" \
-     https://git.example.org/api/v1/repos/stonefish/homelab-ctrl-config
+     https://git.example.org/api/v1/repos/example-org/homelab-ctrl-config
    # must print 404
    curl -s -o /dev/null -w '%{http_code}\n' -X PUT -H "Authorization: token $CONFIG_TOKEN" \
      -H 'Content-Type: application/json' -d '{"content":"eA=="}' \
-     https://git.example.org/api/v1/repos/stonefish/homelab-ctrl-config/contents/probe
+     https://git.example.org/api/v1/repos/example-org/homelab-ctrl-config/contents/probe
    # must print 403 or 404 (never 201)
    ```
 
@@ -138,7 +138,7 @@ In the config repo's `ansible/` (formerly `config/ansible/` of `homelab-state`),
 
 | Remove | Add |
 |---|---|
-| `hlctrl_priv_state_repo_url` | `hlctrl_priv_config_repo_url: https://github.com/St0nefish/mcp-homelab-ctrl-config.git` |
+| `hlctrl_priv_state_repo_url` | `hlctrl_priv_config_repo_url: https://git.example.org/example-org/homelab-ctrl-config.git` |
 | `hlctrl_priv_state_git_credentials` (if set) | nothing: `hlctrl_priv_config_git_credentials` must stay at its default |
 | `hlctrl_priv_state_dir` (if set) | `hlctrl_priv_config_dir` (only if not `/var/lib/hlctrl-config`) |
 
@@ -190,12 +190,12 @@ environment:
 | Variable | Value |
 |---|---|
 | `HL_CONFIG_REPO` | a new path on the persistent volume, different from `HL_STATE_REPO` (the server refuses one directory for both) |
-| `HL_CONFIG_URL` | `https://github.com/St0nefish/mcp-homelab-ctrl-config.git` |
+| `HL_CONFIG_URL` | `https://git.example.org/example-org/homelab-ctrl-config.git` |
 | `HL_CONFIG_TOKEN_FILE` | the server config token (step 3.2) |
 | `HL_CONFIG_WEBHOOK_SECRET_FILE` | the new webhook secret (step 4) |
-| `HL_CONFIG_WEBHOOK_REPO` | only when `HL_CONFIG_URL` does not end in `stonefish/homelab-ctrl-config(.git)` |
+| `HL_CONFIG_WEBHOOK_REPO` | only when `HL_CONFIG_URL` does not end in `example-org/homelab-ctrl-config(.git)` |
 | `HL_STATE_TOKEN_FILE` | the dedicated state token, if step 3.4 replaced it |
-| `HL_STATE_WEBHOOK_REPO` | only when `HL_STATE_URL` is unset or does not name `stonefish/homelab-state` |
+| `HL_STATE_WEBHOOK_REPO` | only when `HL_STATE_URL` is unset or does not name `example-org/homelab-state` |
 
 At startup the server clones the config repo, loads `server.yaml` (same bytes
 as before, so the same policy; the last-good copy under

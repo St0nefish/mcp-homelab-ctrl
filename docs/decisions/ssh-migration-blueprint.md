@@ -19,7 +19,7 @@ plus the deploy entry point that constructs the runner.
 > against docs.rs / context7 before writing code** (method names, `Child`/`OwningCommand`
 > shapes, `control_socket`, the mux connect path). Adapt where the live API differs.
 > Full runtime behavior (multiplexing, rsync-over-mux-socket, TOFU, streaming) can only
-> be validated by the CI integration job that boots the real charlie VM — locally, get
+> be validated by the CI integration job that boots the real box4 VM — locally, get
 > compile + unit tests (MockSshRunner) green.
 
 ---

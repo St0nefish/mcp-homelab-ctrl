@@ -75,7 +75,7 @@ filled the genuine gaps (+21 tests) and fixed two real bugs the re-review missed
   `require_session_id` helper + unit test (2.24 empty-session rejection).
 - **Concurrency**: concurrent `write_to_dir`, concurrent `deploy_with_digests`.
 - **Validation**: `parse_line_range` rejects zero-start/reversed (cli + mcp).
-- **VM scaffold** (`#[ignore]`, runs in release.yaml): `charlie_vm.rs` rollback
+- **VM scaffold** (`#[ignore]`, runs in release.yaml): `box4_vm.rs` rollback
   stop-before-zfs-rollback precondition.
 
 **Orchestrator hardening of agent output** (adversarial-verify caught these, I fixed
@@ -142,16 +142,16 @@ expand tests throughout.
 
 ## CI / VM validation mechanics
 
-- The charlie VM only runs in the **release pipeline** (`.gitea/workflows/release.yaml`).
+- The box4 VM only runs in the **release pipeline** (`.gitea/workflows/release.yaml`).
   The `release` job is now **gated `if: github.ref == 'refs/heads/master'`** so a
   branch dispatch validates without publishing.
 - **Dispatch a VM validation run** on the branch:
-  `GC=/home/user/.claude/plugins/cache/agent-toolkit/git-tools/2.2.0/scripts/git-cli`
-  `$GC api repos/stonefish/homelab-ctrl/actions/workflows/release.yaml/dispatches -X POST -f ref=fix/deep-review-remediation`
+  `GC=<path to the git CLI helper script>`
+  `$GC api repos/example-org/homelab-ctrl/actions/workflows/release.yaml/dispatches -X POST -f ref=fix/deep-review-remediation`
   Then `$GC run list --limit 2`, `$GC run watch --branch fix/deep-review-remediation --timeout 3600 --idle-timeout 900` (run in background),
   `$GC run show <id>`, `$GC run logs <id> --failed-only`.
 - `integration-tests` checks out the branch, `cargo build`s hlctrl-deploy/hlctrl-mcp +
-  the integration test binaries, boots the VM (DHCP hostname `hlctrl-testvm-ci-<runid>.local.example.org`),
+  the integration test binaries, boots the VM (DHCP hostname `hlctrl-testvm-ci-<runid>.lan.example.org`),
   and runs BOTH suites (deploy 62 + mcp 4) against it. The `ci-test:latest` image is
   just the toolchain harness (unchanged on this branch).
 - **ALWAYS use `git-cli`** (the wrapper) for Gitea ops — never raw `gh`/`tea`.
@@ -223,7 +223,7 @@ expand tests throughout.
   > parameterized, but end-to-end alternate-filename support (compose.yaml etc.)
   > needs a configurable compose_file threaded through discovery/ProjectConfig/
   > validation/deploy. Tracked, not yet done.
-- **VM-validated**: run **1429** fully green (build + integration-tests vs charlie VM,
+- **VM-validated**: run **1429** fully green (build + integration-tests vs box4 VM,
   release skipped) on commit `8fc3b03` — i.e. Wave 0a/0b + 2.10 are proven on real hardware.
   (Wave 1 + 2 not yet VM-run; planned final VM validation before PR.)
 

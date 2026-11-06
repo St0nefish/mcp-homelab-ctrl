@@ -815,14 +815,14 @@ Reachability is a property of configuration, not of shape. There is no depth
 rule: a pool root is not special, and `<pool>/<app>` needs no exception.
 
 - An **allow** entry admits the object it names *and every descendant of it, at
-  any depth*. Allowing `fast/docker/data` admits
-  `fast/docker/data/hl-ctrl/db/wal`.
+  any depth*. Allowing `pool1/docker/data` admits
+  `pool1/docker/data/hl-ctrl/db/wal`.
 - A **block** entry refuses the object it names and every descendant.
 - **Any block covering the target denies it**, whatever allow entries also
   cover it and whatever shape either entry was written in. A block is not
   outranked by a deeper allow, and a `**` segment does not weaken it:
-  `block_datasets: ["**/secrets"]` refuses `fast/apps/secrets` under
-  `allow_datasets: ["fast/apps"]`. The price is that an allowed exception
+  `block_datasets: ["**/secrets"]` refuses `pool1/apps/secrets` under
+  `allow_datasets: ["pool1/apps"]`. The price is that an allowed exception
   cannot be carved *inside* a blocked subtree; to reach one object under a
   block, narrow the block.
 - **Specificity settles nothing but which block is named in a denial.** Every
@@ -1097,7 +1097,7 @@ mount that contains `secrets/` directories, the project directory or other mount
 when the profile sets `read_only = true`, read-only or read-write when it does
 not. It cannot reach into a `secrets/` directory, another project's directory
 or files, or the project's own files, and the rest of the floor still applies.
-A backup service reading `/fast` read-only is the intended use of a read-only
+A backup service reading `/pool1` read-only is the intended use of a read-only
 one. A read-write one lets that service write anywhere under the covered path,
 other projects' directories and the `secrets/` directories inside it included,
 so it is for a service whose handling of secrets has been reviewed (a box
