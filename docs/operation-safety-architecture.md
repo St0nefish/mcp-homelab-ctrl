@@ -1058,7 +1058,12 @@ carry host reach: `build` (not `privileged`, `entitlements` or `isolation`; a
 `network` other than `default`, `none` or `bridge`; a `cache_from` or
 `cache_to` entry other than an image reference, `type=registry` or
 `type=inline`: a `type=local` cache reads or writes a host directory the bind
-check never sees), `deploy.resources`
+check never sees. An entry is read as buildx reads it — keys lowercased,
+nothing trimmed, a later `type` winning — and refused on any key given twice
+in any case, any non-ASCII key, and any key other than `type` and, for
+`type=registry`, `ref`, `mode`, `compression`, `compression-level`,
+`force-compression`, `oci-mediatypes`, `image-manifest` and `ignore-error`;
+`compose::keys::registry_cache`), `deploy.resources`
 (`limits`, and `reservations` of `cpus`, `memory`, `devices`), lifecycle hooks
 (`command`, `user`, `privileged`, `working_dir`, `environment`), a service's
 network attachment (no `driver_opts`), a long-form mount (types `bind`,

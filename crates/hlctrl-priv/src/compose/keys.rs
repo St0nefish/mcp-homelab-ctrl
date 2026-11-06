@@ -250,6 +250,20 @@ const IPAM: &[&str] = &["driver", "config", "options"];
 /// `driver_opts`, `template_driver` (swarm's).
 const SECRET: &[&str] = &["file", "environment", "content", "name", "labels"];
 
+/// The attributes a `type=registry` build cache entry may set besides
+/// `type`: where in the registry it lives and how it is encoded. A
+/// `type=inline` entry may set none.
+const REGISTRY_CACHE_ATTRS: &[&str] = &[
+    "ref",
+    "mode",
+    "compression",
+    "compression-level",
+    "force-compression",
+    "oci-mediatypes",
+    "image-manifest",
+    "ignore-error",
+];
+
 /// Whether a `build.cache_from` / `build.cache_to` entry keeps the cache in
 /// a registry: an image reference (no `=`, `,` or `"`), or `type=registry`
 /// or `type=inline` written as comma-separated `key=value` pairs with no
@@ -257,6 +271,13 @@ const SECRET: &[&str] = &["file", "environment", "content", "name", "labels"];
 /// writes (`dest`) a host directory the bind check never sees, and `gha`,
 /// `s3` and `azblob` reach services with credentials from the build's
 /// environment. An entry with no `type` is refused too.
+///
+/// The entry is read as buildx reads it (`util/buildflags` `ParseCacheEntry`):
+/// each field split at its first `=`, the key lowercased and nothing
+/// trimmed, a later `type` replacing an earlier one. On top of that it fails
+/// closed: a key that is not ASCII, a key given twice in any case, and any
+/// key other than `type` and [`REGISTRY_CACHE_ATTRS`] (none for `inline`)
+/// refuse the entry, so no spelling can make buildx see another type.
 fn registry_cache(entry: &Json) -> bool {
     let Some(e) = entry.as_str() else {
         return false;
@@ -267,19 +288,33 @@ fn registry_cache(entry: &Json) -> bool {
     if !e.contains('=') {
         return !e.contains(',');
     }
+    let mut seen = std::collections::BTreeSet::new();
     let mut kind = None;
+    let mut attrs = Vec::new();
     for pair in e.split(',') {
         let Some((k, v)) = pair.split_once('=') else {
             return false;
         };
-        if k.trim() == "type" {
-            if kind.is_some() {
-                return false;
-            }
-            kind = Some(v.trim());
+        if !k.is_ascii() {
+            return false;
+        }
+        let k = k.to_ascii_lowercase();
+        if !seen.insert(k.clone()) {
+            return false;
+        }
+        if k == "type" {
+            kind = Some(v);
+        } else {
+            attrs.push(k);
         }
     }
-    matches!(kind, Some("registry" | "inline"))
+    match kind {
+        Some("registry") => attrs
+            .iter()
+            .all(|a| REGISTRY_CACHE_ATTRS.contains(&a.as_str())),
+        Some("inline") => attrs.is_empty(),
+        _ => false,
+    }
 }
 
 /// Holds anything other than null, `false`, `""`, `[]` or `{}`.
@@ -584,6 +619,38 @@ mod tests {
             keys(doc(json!("type=local,src=/etc"), json!(null))),
             [svc("build.cache_from")]
         );
+    }
+
+    /// buildx lowercases cache keys and lets a later `type` win: a second
+    /// type key in any case, any other duplicate key, a key the check does
+    /// not know, a key with surrounding whitespace or a non-ASCII key is
+    /// refused, never read past.
+    #[test]
+    fn a_build_cache_is_read_as_buildx_reads_it_and_fails_closed() {
+        for ok in [
+            "TYPE=registry,REF=user/app:cache",
+            "Type=registry,ref=user/app:cache,Mode=max,compression=zstd",
+            "type=inline",
+        ] {
+            assert!(registry_cache(&json!(ok)), "{ok}");
+        }
+        for bad in [
+            "type=registry,TYPE=local,dest=/x",
+            "type=registry,Type=local,dest=/x",
+            "TYPE=local,dest=/x",
+            "type=registry,ref=a,REF=b",
+            "type=registry,ref=a,dest=/x",
+            "type=registry,ref=a,src=/etc",
+            "type=inline,ref=a",
+            " type=local,type=registry",
+            "type=registry, type=local,dest=/x",
+            "type=registry,ref=a,",
+            "type=Registry,ref=a",
+            "type= registry,ref=a",
+            "\u{212a}ey=x,type=registry",
+        ] {
+            assert!(!registry_cache(&json!(bad)), "{bad}");
+        }
     }
 
     /// A network's `driver_opts` are admitted only from a short list; one
