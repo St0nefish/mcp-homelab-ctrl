@@ -106,12 +106,22 @@ and disagree resolve to `required`.
   of its own; a held response stream also carries an SSE comment every 10 s. A
   client that loses its connection mid-call has not cancelled the operation: it
   goes on and may succeed, so check `homelab_status` before retrying. The server
-  logs how every call ended at `info` under `hlctrl_mcp`: `tool call completed`
+  logs, at `info` under `hlctrl_mcp`, how every call ended: `tool call completed`
   (fields `tool`, `session`, `elapsed_ms`, `outcome`), the same line saying the
   call was cancelled, by the client or because the session ended (its response
-  is not delivered on the request's own stream), or `tool call abandoned` when the handler was dropped before it
-  finished. A client that merely disconnected cannot be told from one that is
-  still reading, so that case is logged as `completed`.
+  is not delivered on the request's own stream), or `tool call abandoned` when the handler
+  was dropped before it finished. `completed` means the handler returned, not that the
+  client received the answer: a client that disconnects does not stop the handler, so
+  that case is also logged as `completed`. What became of the response stream is the
+  `mcp response ended` line, one per MCP HTTP request that passes authentication (a
+  connection closed before the response headers exist logs nothing), with the same
+  `session` (an `initialize` takes the new session's id from its answer) and the
+  fields `method`, `path`, `status`, `to_headers_ms`, `elapsed_ms`, `bytes` and `ending`:
+  `complete` (the stream ran to its end), `peer_dropped` (it was dropped first: whatever
+  holds the other end of the connection closed it) or `error`. A request that names a
+  session the server has ended gets `404` (the client then initializes a new one),
+  including in the few seconds while the session's last responses drain; the server logs
+  `request for an ended session` for it.
 - **Auth tiers** (see the auth model in DESIGN.md):
   - **base** — every call requires the base server auth header (on
     `/mcp/grant`, a grant token instead; §Routes and principals). All read

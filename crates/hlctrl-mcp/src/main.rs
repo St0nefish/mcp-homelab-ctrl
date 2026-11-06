@@ -76,12 +76,14 @@ mod health;
 mod infra_issue;
 mod keepalive;
 mod liveness;
+mod mcp_trace;
 mod ops;
 mod policy;
 mod principal;
 mod progress;
 mod prompts;
 mod propagate;
+mod session_gone;
 mod sessions;
 mod store;
 mod untrusted;
@@ -5498,9 +5500,16 @@ fn http_config() -> StreamableHttpServerConfig {
 const SSE_KEEP_ALIVE: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Logs how one tool call ended: once on [`finish`](Self::finish), or, when the
-/// handler future is dropped first (the client went away or cancelled and the
-/// transport abandoned the call), as an abandoned call. Diagnostics for
-/// "transport dropped mid-call" reports; it changes no behaviour.
+/// handler future is dropped before it finishes, as an abandoned call.
+/// Diagnostics for "transport dropped mid-call" reports; it changes no
+/// behaviour.
+///
+/// Neither line says the client received the answer. `completed` is written when
+/// the handler returns, before rmcp has sent the response anywhere. rmcp runs
+/// each handler in a detached task, so a client that disconnects or whose
+/// stream is cut does not drop the handler: that call still logs `completed`.
+/// What happened to the response stream is logged by [`mcp_trace::trace`]
+/// (`mcp response ended`), under the same `session`.
 struct CallCompletion<'a> {
     tool: &'a str,
     session: Option<String>,
@@ -5548,7 +5557,7 @@ impl Drop for CallCompletion<'_> {
                 tool = %self.tool,
                 session = self.session.as_deref().unwrap_or("-"),
                 elapsed_ms = self.begun.elapsed().as_millis() as u64,
-                "tool call abandoned before its response was sent (client or stream closed)"
+                "tool call abandoned: the handler was dropped before it finished"
             );
         }
     }
@@ -5954,6 +5963,28 @@ fn apply_auth_layer(inner: Router, auth: AuthLayer) -> Router {
         .layer(axum::middleware::from_fn(principal::reject_grant_tokens))
 }
 
+/// `route` (an MCP route) with a request for an ended session answered `404`
+/// ([`session_gone::dead_session_is_gone`]) and every response logged when it
+/// ends ([`mcp_trace::trace`]).
+fn observe_mcp_route(route: axum::routing::MethodRouter) -> axum::routing::MethodRouter {
+    route
+        .layer(axum::middleware::from_fn(
+            session_gone::dead_session_is_gone,
+        ))
+        .layer(axum::middleware::from_fn(mcp_trace::trace))
+}
+
+/// `router` (the operator's MCP service as its fallback) with the same layers
+/// as [`observe_mcp_route`]. Added before the auth layers, so it runs after
+/// them: a request they refuse is not traced.
+fn observe_mcp_router(router: Router) -> Router {
+    router
+        .layer(axum::middleware::from_fn(
+            session_gone::dead_session_is_gone,
+        ))
+        .layer(axum::middleware::from_fn(mcp_trace::trace))
+}
+
 /// Mount `service` (every method) at [`principal::GRANT_PATH`], and the
 /// sidecar's forge-request log at [`audit::FORGE_LOG_PATH`] (POST, body at
 /// most [`audit::FORGE_LOG_MAX_BODY`]), both admitting only active grant
@@ -5975,7 +6006,7 @@ fn grant_router(
         )
         .with_state(grants.clone());
     Router::new()
-        .route(principal::GRANT_PATH, service)
+        .route(principal::GRANT_PATH, observe_mcp_route(service))
         .route(
             audit::FORGE_LOG_PATH,
             axum::routing::post(audit::ingest_forge_log)
@@ -6799,7 +6830,7 @@ async fn main() -> anyhow::Result<()> {
         ),
     }
     let app = assemble_router(
-        Router::new().fallback_service(http_service),
+        observe_mcp_router(Router::new().fallback_service(http_service)),
         unauthenticated,
         auth,
     );

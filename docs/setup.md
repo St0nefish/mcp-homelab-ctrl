@@ -364,9 +364,13 @@ Notes:
   the server, as is the 300 s a session may sit idle). The proxy must not buffer or compress
   that stream, and its response and idle timeouts must be longer than the slowest call. A
   proxy that cuts the stream would leave the operation running and the client without its
-  response (Claude Code reports `transport dropped mid-call`). The server logs each call's
-  end (`tool call completed`, `elapsed_ms`) at `info` in `docker logs`; compare it with the
-  proxy's access log for the same request.
+  response (Claude Code reports `transport dropped mid-call`). To trace one report, take
+  the call's `session` from `docker logs` and compare three records: `tool call completed`
+  (the handler returned, `elapsed_ms`), `mcp response ended` for the same session (how the
+  call's response stream ended: `ending=peer_dropped` means whatever holds the other end of
+  the connection closed it first, the proxy or the client's own relay) and the proxy's
+  access log for the same request. A `completed` with no matching `mcp response ended` means
+  the response stream is still open, or the server stopped before it ended.
 
 Gate:
 
