@@ -310,7 +310,8 @@ What the container holds (the standing credentials of §6.5):
 - **server-side secrets:** the base-auth token, a **1Password service-account
   token** (`HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN`, `read_items` on the
   `homelab` vault — §6.5) used to resolve `op://` references for
-  `homelab_secret_set`, one **webhook HMAC secret** per repository
+  `homelab_secret_set` and, when configured, to fetch the SSH key, the two git
+  tokens and the webhook secrets once at startup (§3.2, §6.5), one **webhook HMAC secret** per repository
   (`HL_CONFIG_WEBHOOK_SECRET`, `HL_STATE_WEBHOOK_SECRET`) that authenticates
   incoming Gitea push notifications, and, when the infra-issue tools are enabled, a **Gitea API
   token** (`HOMELAB_MCP_GITEA_TOKEN`) that files issues and labels in one
@@ -453,7 +454,10 @@ homelab-ctrl authenticates to nodes as the dedicated **`hlctrl` user**. A single
 shared, necessarily *file-based* key authenticates to each node (the rest of the
 homelab uses the 1Password SSH agent, which a container cannot use), so it is a
 standing on-disk credential and should be scoped and rotated accordingly. It
-mounts as a container secret. On the node the key is installed as
+mounts as a container secret, or is fetched from 1Password at startup
+(`SSH_IDENTITY_OP_REF`) and written 0600 to a directory on tmpfs, so it never
+reaches a disk layer or a snapshot (TOOLS.md, Startup secrets from 1Password).
+On the node the key is installed as
 `restrict,from="<ranges>" <key>`, so it opens only the relay and only from the
 controller's source ranges. The host comes from inventory (`nodes.yaml`
 `ssh_host`). Provisioning the account, the sshd block, the policy and the helper
@@ -1123,6 +1127,17 @@ operator stays in the loop through §6.2. See
     preserves permissions. Whether individual reads are attributable to this
     service account in the activity log is **unverified** — establish this
     before relying on the log for incident response.
+  - A deployment that fetches its other secrets from 1Password at startup
+    (`*_OP_REF`, §3.2) **consolidates** the container's standing credentials
+    rather than removing them: the service-account token is still on the
+    container and now unlocks the SSH key, both git tokens and both webhook
+    secrets as well. What changes is where those secrets live (not in the
+    host's filesystem or its snapshots, and one place to rotate and revoke) and
+    what the server depends on: with any `*_OP_REF` set it does not start while
+    1Password is unreachable, since there is no cache and no fallback. A
+    service-account token can be revoked only in the 1Password web UI (the
+    `op service-account` CLI has no list or revoke command), and the activity
+    log that would attribute reads to it is a Business-tier feature.
   - Approval is not server-enforced (§6.2): a caller holding the bearer
     token can drive every write tool with no gate at all through a client, or
     a client version, that does not honour the approval flag.
