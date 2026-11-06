@@ -2,7 +2,7 @@
 //! rendered service sets, against the node's `compose.grants`.
 //!
 //! [`check`] runs beside the bind check in [`super::full_check`], so
-//! `compose.run` (`up`, `rebuild`) refuses on any violation (`bind_denied`)
+//! `compose.run` (`up`, `rebuild`, `start`, `restart`) refuses on any violation (`bind_denied`)
 //! and `compose.config` reports every verdict, both from the same reports.
 //! Each capability is one [`HostPathReport`] of kind
 //! [`HostPathKind::Capability`], its `path` naming the capability:

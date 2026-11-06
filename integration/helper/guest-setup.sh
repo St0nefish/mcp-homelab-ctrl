@@ -245,6 +245,45 @@ project secbind 'services:
 install -d -o root -g root -m 0700 /testpool/hl/apps/secbind/secrets
 printf 'v\n' >/testpool/hl/apps/secbind/secrets/token
 chmod 0400 /testpool/hl/apps/secbind/secrets/token
+# Delivery of another project's secret (floor:foreign_secret).
+project secforeign 'services:
+  app:
+    image: alpine:3.21
+    command: ["sleep", "600"]
+    env_file: ../secbind/secrets/token
+'
+# A writable bind above another bind's source (writable_contains_mount).
+project bindnest 'services:
+  app:
+    image: alpine:3.21
+    command: ["sleep", "600"]
+    volumes:
+      - ./data:/data
+  web:
+    image: alpine:3.21
+    command: ["sleep", "600"]
+    volumes:
+      - ./data/conf:/etc/app:ro
+'
+install -d -o root -g root -m 0755 /testpool/hl/apps/bindnest/data /testpool/hl/apps/bindnest/data/conf
+# A writable bind over a file compose reads (writable_contains_compose_file).
+project bindread 'services:
+  app:
+    image: alpine:3.21
+    command: ["sleep", "600"]
+    env_file: ./conf/app.env
+    volumes:
+      - ./conf:/conf
+'
+install -d -o root -g root -m 0755 /testpool/hl/apps/bindread/conf
+printf 'A=1\n' >/testpool/hl/apps/bindread/conf/app.env
+# A remote extends, refused before compose could fetch it (remote_include).
+project remoteinc 'services:
+  app:
+    extends:
+      file: https://github.com/example/stack.git
+      service: base
+'
 
 # Node-level bind rules (§10.3): the host-metrics class and vetted socket
 # proxies. Only rendered (compose.config) and refused (compose.run), never

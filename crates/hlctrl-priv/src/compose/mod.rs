@@ -16,7 +16,7 @@
 //! [`precheck`]: compose runs as root and opens `.env`, every `-f` file,
 //! every `env_file`, `include` and `extends` file itself, following symlinks,
 //! before it does anything else (§10.2 "What compose itself reads"). The
-//! container-creating verbs then also render the config and judge every
+//! verbs that create or start containers then also render the config and judge every
 //! host path and every service's capabilities in it ([`full_check`]).
 
 pub mod bind;
@@ -78,6 +78,7 @@ impl Opened<'_> {
             project_files: &self.project_files,
             projects_roots: &self.projects_roots,
             secrets_dirs: &self.secrets_dirs,
+            compose_read: &[],
         }
     }
 }
@@ -170,6 +171,11 @@ pub struct Precheck {
     pub reports: Vec<HostPathReport>,
     /// A compose file the helper could not parse as YAML.
     pub yaml_error: Option<String>,
+    /// The real path of every file the pre-check found compose reading
+    /// (`-f` files, `.env`, `include`, `extends`, `env_file`, `label_file`
+    /// and include `env_file`s): the full check refuses a writable mount
+    /// over any of them (§10.3 rule 8).
+    pub read_files: Vec<NormPath>,
 }
 
 impl Precheck {
@@ -179,12 +185,13 @@ impl Precheck {
 
     /// The refusal a compose invocation fails with: `bind_denied` for any
     /// path violation, else `validation_failed` for a compose file the
-    /// helper could not read or parse.
+    /// helper could not read or parse. Otherwise the files compose reads
+    /// ([`Self::read_files`]), for [`full_check`].
     ///
     /// # Errors
     ///
     /// As described.
-    pub fn into_result(self) -> Result<(), HelperError> {
+    pub fn into_result(self) -> Result<Vec<NormPath>, HelperError> {
         let v = bind::violations(&self.reports);
         if !v.is_empty() {
             return Err(bind::denied(v));
@@ -194,7 +201,7 @@ impl Precheck {
                 format!("a compose file cannot be checked: {e}"),
                 &e,
             )),
-            None => Ok(()),
+            None => Ok(self.read_files),
         }
     }
 }
@@ -234,15 +241,13 @@ pub fn precheck(
         read_project_file(o, &rel).map_err(|e| e.message)
     });
     paths.append(&mut refs);
-    let reports = dedup(bind::check(
-        &o.scope(),
-        rt.policy.bind(),
-        &paths,
-        &RealHostFs,
-    ));
+    let scope = o.scope();
+    let reports = dedup(bind::check(&scope, rt.policy.bind(), &paths, &RealHostFs));
+    let read_files = bind::compose_read(&scope, &paths, &RealHostFs);
     Ok(Precheck {
         reports,
         yaml_error,
+        read_files,
     })
 }
 
@@ -724,6 +729,8 @@ fn parse_service_graph(rendered: &[u8]) -> Result<BTreeMap<String, ServiceNode>,
 /// The rendered config's services and every host path's verdict, including
 /// named volumes that already exist with bind options (`volume_existing`),
 /// followed by every service capability's verdict ([`content::check`]).
+/// `read_files` are the files the pre-check found compose reading
+/// ([`Precheck::read_files`]); no writable mount may cover one.
 ///
 /// # Errors
 ///
@@ -733,6 +740,7 @@ pub fn full_check(
     rt: &Runtime,
     o: &Opened<'_>,
     rendered: &[u8],
+    read_files: &[NormPath],
 ) -> Result<(Vec<String>, Vec<HostPathReport>), HelperError> {
     let r = extract::rendered(rendered, o.project.name.as_str())
         .map_err(|e| HelperError::internal(e.to_string()).with("reason", "unparsable_output"))?;
@@ -757,7 +765,11 @@ pub fn full_check(
             }
         }
     }
-    let mut reports = bind::check_with(&o.scope(), rt.policy.bind(), &paths, &r.facts, &RealHostFs);
+    let scope = bind::Scope {
+        compose_read: read_files,
+        ..o.scope()
+    };
+    let mut reports = bind::check_with(&scope, rt.policy.bind(), &paths, &r.facts, &RealHostFs);
     reports.extend(content::check(
         &o.project.name,
         rt.policy.compose(),

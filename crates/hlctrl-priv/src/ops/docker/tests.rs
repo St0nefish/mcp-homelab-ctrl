@@ -2568,6 +2568,46 @@ fn an_env_file_outside_the_project_is_refused_before_compose_reads_it() {
     assert!(!fx.runs().iter().any(|r| r.argv[0] == "compose"));
 }
 
+/// A file the pre-check found compose reading (here an `include`, which the
+/// rendered config no longer names) may not lie in a writable mount: the
+/// full check of `compose.run` and `compose.config` is given the
+/// pre-check's files.
+#[test]
+fn a_writable_bind_over_an_included_file_is_refused() {
+    let Some(fx) = Fx::new(true) else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    std::fs::write(
+        fx.path("apps/web/compose.yml"),
+        "include:\n  - data/inc.yml\nservices:\n  web:\n    image: nginx\n",
+    )
+    .unwrap();
+    std::fs::write(fx.path("apps/web/data/inc.yml"), "services: {}\n").unwrap();
+    let r = fx.root.display().to_string();
+    fx.set_config(config_json(&r, "./data"));
+    fx.clear_log();
+    let res = fx.call("compose.run", json!({"project": "web", "verb": "up"}));
+    assert_eq!(err_kind(&res), "bind_denied", "{res}");
+    let v = &res["error"]["data"]["violations"][0];
+    assert_eq!(v["rule"], "writable_contains_compose_file", "{res}");
+    assert_eq!(v["kind"], "volume_bind");
+    assert!(
+        !fx.runs().iter().any(|r| r.argv.contains(&"up".to_string())),
+        "the verb never ran"
+    );
+    let res = fx.call("compose.config", json!({"project": "web"}));
+    let bind = ok(&res)["host_paths"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["kind"] == "volume_bind")
+        .cloned()
+        .unwrap();
+    assert_eq!(bind["allowed"], false);
+    assert_eq!(bind["rule"], "writable_contains_compose_file");
+}
+
 #[test]
 fn run_per_service_verbs() {
     let Some(fx) = Fx::new(true) else { return };
@@ -2882,10 +2922,10 @@ fn a_profiled_run_enables_the_profiles_its_dependencies_need() {
     assert_eq!(fx.last().argv, want);
 }
 
-/// A verb that creates nothing does not need the full render: when it fails
-/// (a missing `env_file`), a service `config --services` lists can still be
-/// named. A service it does not list, and any creating verb, fail with the
-/// render's refusal.
+/// A verb that neither creates nor starts containers does not need the full
+/// render: when it fails (a missing `env_file`), a service `config
+/// --services` lists can still be named. A service it does not list, and any
+/// verb that creates or starts containers, fail with the render's refusal.
 #[test]
 fn a_non_creating_run_survives_a_failing_render() {
     let Some(fx) = Fx::new(true) else { return };
@@ -2894,7 +2934,7 @@ fn a_non_creating_run_survives_a_failing_render() {
     }
     std::fs::write(fx.path("fx/config.fail"), "").unwrap();
     std::fs::write(fx.path("fx/services.out"), "web\ndb\n").unwrap();
-    for verb in ["stop", "start", "restart", "rm", "pull"] {
+    for verb in ["stop", "rm", "pull"] {
         let res = fx.call(
             "compose.run",
             json!({"project": "web", "verb": verb, "services": ["db"]}),
@@ -2918,11 +2958,39 @@ fn a_non_creating_run_survives_a_failing_render() {
                 && m.contains("services behind a profile cannot be addressed")),
         "{res}"
     );
-    let res = fx.call(
-        "compose.run",
-        json!({"project": "web", "verb": "up", "services": ["db"]}),
-    );
-    assert_eq!(err_kind(&res), "validation_failed", "{res}");
+    // A verb that starts containers is bind-checked, so it needs the render.
+    for verb in ["up", "start", "restart"] {
+        let res = fx.call(
+            "compose.run",
+            json!({"project": "web", "verb": verb, "services": ["db"]}),
+        );
+        assert_eq!(err_kind(&res), "validation_failed", "{verb}: {res}");
+    }
+}
+
+/// `start` and `restart` run the full bind check as `up` does: docker
+/// mounts every source again at each start.
+#[test]
+fn start_and_restart_are_refused_on_a_bad_bind() {
+    let Some(fx) = Fx::new(true) else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    let r = fx.root.display().to_string();
+    fx.set_config(config_json(&r, "/etc"));
+    for verb in ["start", "restart"] {
+        fx.clear_log();
+        let res = fx.call("compose.run", json!({"project": "web", "verb": verb}));
+        assert_eq!(err_kind(&res), "bind_denied", "{verb}: {res}");
+        assert_eq!(
+            res["error"]["data"]["violations"][0]["rule"], "not_allowed",
+            "{verb}"
+        );
+        assert!(
+            !fx.runs().iter().any(|r| r.argv.contains(&verb.to_string())),
+            "{verb} never ran"
+        );
+    }
 }
 
 #[test]

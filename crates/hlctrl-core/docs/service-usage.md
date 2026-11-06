@@ -55,7 +55,7 @@ policy are changed only by the human admin, in the config repo.
 
 Bind mounts, `volumes` with bind `driver_opts`, existing bind-backed volumes, build
 contexts, `device`, `env_file`, `secrets:` and `configs:` sources, `include`, `extends`
-and `label_file` are all checked as host paths. The check runs on `up` and `rebuild`
+and `label_file` are all checked as host paths. The check runs on `up`, `rebuild`, `start` and `restart`
 and a lighter pre-check runs on every compose verb. Relative paths resolve against the
 project directory.
 
@@ -76,6 +76,7 @@ Refused:
 | `- ./secrets:/run/secrets`, any bind of a `secrets/` directory or a file inside it | `floor:secret_dir` | Secrets are delivered by `secrets:`, `configs:` or `env_file:`, never by bind mount. |
 | A host pool or parent directory that contains any project's `secrets/` | `floor:secret_dir` or `floor:scan_limit` | The mount would expose them. Mount a narrower path. Only a `contains_secrets` profile in node policy, granted to one `project/service`, admits such a mount: read-only, or read-write when that profile is not `read_only`. |
 | Another project's directory | `floor:other_project` | Projects are isolated from each other. |
+| An `env_file`, `secrets:` or `configs:` file in another project's `secrets/` (or any `secrets/` directory other than this project's own top-level one) | `floor:foreign_secret` | Projects are isolated from each other, their secrets included. Copy the value into this project's `secrets/` (`homelab_secret_copy`). |
 | `build: .` (or `additional_contexts`) pointing at the project directory when the project has `secrets/` | `floor:secret_dir` | The build context would include the secrets. Use a subdirectory as the context. |
 | `/etc`, `/home/...`, `/mnt/...` or any other arbitrary host path | `not_allowed` | Not under the project, a `bind.allow` subtree, a class or a granted profile. |
 | `/var/run/docker.sock` (or `/run/docker.sock`) from any service that is not a vetted socket proxy | `not_allowed` | Only a vetted socket proxy (`tecnativa/docker-socket-proxy` or `wollomatic/socket-proxy`, not built here and with no widened privileges, with the socket as its only host mount) may mount the socket. |
@@ -85,17 +86,20 @@ Refused:
 | The host's `/run/secrets` (or anything beneath it) | `floor:run_secrets` | Deliver the service's secrets with `secrets:`. No policy admits it. |
 | `volumes_from: container:<x>` | `container_ref` | Another container's mounts are not part of the project. |
 | `include:` or `extends:` of a file outside the project | `outside_project` | |
+| `include:` or `extends:` of a remote resource (`oci://...`, a git URL) | `remote_include` | Compose would fetch it, and what it names cannot be checked. Copy the file into the project and include the copy. |
+| A writable mount that is, or contains, a file compose reads: an `include:`d or `extends:` file, an `env_file:` or `label_file:` (`./config` writable with `env_file: ./config/app.env`) | `writable_contains_compose_file` | Compose reads those files again for the operation after the check, so a container must not be able to change them. Keep them in a directory no service writes, or make the mount `:ro`. |
 | A symlink anywhere in a mount source, `env_file`, `include`, compose file or `.env` | `symlink` | |
 | `$` in an `env_file`, `include` or `extends` path | `interpolated` | Paths that feed the check cannot depend on variables. |
 | A compose file or `.env` that exists but is a directory or special file; an `env_file`, `secrets:` or `configs:` file in `secrets/` that is not a regular file | `not_regular_file` | Point it at a regular file. An optional `env_file` (`required: false`) that does not exist is skipped, not refused. |
 | A mount source, `env_file`, `include` or similar path that is empty, contains NUL, or is `~user` (a `~` not followed by `/` or the end) | `invalid_path` | Write an absolute or `./` path. A bare `~` or `~/x` resolves to `/root` and is then judged like any other path. |
 | A mount that is not read-only where policy requires `:ro` | `read_only_required:<class>` | Add `:ro`. |
+| A writable mount whose source contains another mount's source, `secrets:` or `configs:` file (`./data` writable beside `./data/conf:/etc/app:ro`, in any service) | `writable_contains_mount` | Docker mounts each source by path again at every start, so a container writing above another source could swap it. Mount sibling directories, or make the outer mount `:ro`. Two services mounting the same directory is fine. |
 
 File names inside a bound directory are not judged, only the mount source.
 
 ## capabilities
 
-On `up` and `rebuild` (and in `compose.config`'s report) every service is also checked
+On `up`, `rebuild`, `start` and `restart` (and in `compose.config`'s report) every service is also checked
 for what it sets that widens the container itself. By default each of these is refused:
 
 | You wrote | Rule |
@@ -178,8 +182,9 @@ grant as sharing the host's.
   2. A `configs:` entry with `file: ./secrets/<name>` for a file the app reads whole.
   3. `env_file: ./secrets/secrets.env` when the image has no file support. This still
      exposes the value as a container environment variable.
-- Only `env_file`, `secrets:` `file:` and `configs:` `file:` may reference `secrets/`, and
-  only as a regular file with no symlink. A directory or special file there is refused as
+- Only `env_file`, `secrets:` `file:` and `configs:` `file:` may reference `secrets/`,
+  only the project's own top-level `secrets/` (another project's is `floor:foreign_secret`),
+  and only as a regular file with no symlink. A directory or special file there is refused as
   `not_regular_file` (a symlink as `symlink`); an optional `env_file` that does not exist is
   skipped.
 - The host's `/run/secrets` (where Docker mounts a container's secrets) is refused to every

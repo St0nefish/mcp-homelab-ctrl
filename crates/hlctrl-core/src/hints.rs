@@ -88,6 +88,11 @@ fn bind_hint(rule: &str) -> Option<Hint> {
             "bind-mounts",
             "Mount only paths inside this project; copy what it needs from the other project.",
         ),
+        B::Fixed(F::ForeignSecret) => h(
+            "secrets",
+            "Deliver only files from this project's own `secrets/` directory; copy the secret \
+             there instead of naming another project's.",
+        ),
         B::Fixed(F::ScanLimit) => h(
             "bind-mounts",
             "Mount a narrower path; this one is too large to prove free of `secrets/` \
@@ -124,6 +129,21 @@ fn bind_hint(rule: &str) -> Option<Hint> {
         B::Fixed(F::OutsideProject) => h(
             "bind-mounts",
             "Keep `include:` and `extends:` files inside the project directory.",
+        ),
+        B::Fixed(F::WritableContainsMount) => h(
+            "bind-mounts",
+            "Mount sibling directories, not one writable directory holding another mount's \
+             source, or make the outer mount `:ro`.",
+        ),
+        B::Fixed(F::WritableContainsComposeFile) => h(
+            "bind-mounts",
+            "Keep `include:`, `extends:`, `env_file:` and `label_file:` files out of every \
+             writable mount, or make that mount `:ro`.",
+        ),
+        B::Fixed(F::RemoteInclude) => h(
+            "bind-mounts",
+            "Copy the remote compose file into the project and `include:` or `extends:` the \
+             local copy.",
         ),
         B::Fixed(F::ContainerRef) => h(
             "bind-mounts",

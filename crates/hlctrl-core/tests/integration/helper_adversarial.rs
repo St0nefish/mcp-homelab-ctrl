@@ -472,22 +472,35 @@ async fn helper_refuses_exec_into_a_privileged_container() {
     assert_ne!(ran.status, 0, "the command never ran");
 }
 
-/// `compose.run up` of a project binding `/etc`, and of one binding its own
-/// `secrets/`, is `bind_denied` naming the path, and no container is created
-/// (§10.3).
+/// `compose.run up` of a project binding `/etc`, of one binding its own
+/// `secrets/`, of one delivering another project's secret, of one with a
+/// writable bind above another bind's source, of one with a writable bind
+/// over its `env_file`, and of one extending a remote file, is `bind_denied`
+/// naming the path, and no container is created (§10.3). `start` and
+/// `restart` are judged as `up` is.
 #[tokio::test]
 #[ignore]
 #[serial]
 async fn helper_refuses_compose_binds() {
     let client = helper::client();
-    for (project, path) in [
-        ("etcbind", "/etc"),
-        ("secbind", "/testpool/hl/apps/secbind/secrets"),
+    for (project, verb, path) in [
+        ("etcbind", "up", "/etc"),
+        ("secbind", "up", "/testpool/hl/apps/secbind/secrets"),
+        (
+            "secforeign",
+            "up",
+            "/testpool/hl/apps/secbind/secrets/token",
+        ),
+        ("bindnest", "up", "/testpool/hl/apps/bindnest/data"),
+        ("bindnest", "start", "/testpool/hl/apps/bindnest/data"),
+        ("bindnest", "restart", "/testpool/hl/apps/bindnest/data"),
+        ("bindread", "up", "/testpool/hl/apps/bindread/conf"),
+        ("remoteinc", "up", "https://github.com/example/stack.git"),
     ] {
         let mut sink = StreamBuffers::default();
         let e = client
             .call_streaming::<ComposeRun>(
-                &params(json!({"project": project, "verb": "up"})),
+                &params(json!({"project": project, "verb": verb})),
                 None,
                 &mut sink,
             )
@@ -502,12 +515,12 @@ async fn helper_refuses_compose_binds() {
             violations
                 .iter()
                 .any(|v| v["path"] == path && v["service"] == "app"),
-            "{project}: {violations:?}"
+            "{project} {verb}: {violations:?}"
         );
         let ps = guest_root_ok(&format!(
             "docker ps -a -q --filter label=com.docker.compose.project={project}"
         ));
-        assert_eq!(ps.trim(), "", "{project}: no container created");
+        assert_eq!(ps.trim(), "", "{project} {verb}: no container created");
     }
 }
 
