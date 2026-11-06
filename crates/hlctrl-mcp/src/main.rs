@@ -52,6 +52,12 @@
 //! [`oauth_config_from_lookup`].  Each `_FILE` must name a regular file of at
 //! most 64 KiB.
 //! (`SSH_IDENTITY_FILE` needs no such variant — it is already a path.)
+//!
+//! A secret may instead be fetched from 1Password once, at startup, by giving
+//! `<VAR>_OP_REF=op://vault/item/field` for `HL_STATE_TOKEN`,
+//! `HL_CONFIG_TOKEN`, `HL_CONFIG_WEBHOOK_SECRET` or `HL_STATE_WEBHOOK_SECRET`,
+//! or `SSH_IDENTITY_OP_REF` for the SSH key (written to tmpfs). The service
+//! account token is the one credential still mounted. See [`startup_secrets`].
 
 use std::sync::Arc;
 
@@ -85,6 +91,7 @@ mod prompts;
 mod propagate;
 mod session_gone;
 mod sessions;
+mod startup_secrets;
 mod store;
 mod untrusted;
 mod webhook;
@@ -6074,6 +6081,20 @@ fn secret_from_env(var: &str) -> anyhow::Result<Option<String>> {
     Ok(oauth_resource_server::env::secret_from_env(var)?)
 }
 
+/// `var`'s value when it was fetched from 1Password at startup (given as
+/// `<VAR>_OP_REF`), else [`secret_from_env`]. `startup_secrets::Plan` has
+/// already refused a reference given alongside the plain or `_FILE` form, so
+/// at most one source exists.
+fn secret_or_fetched(
+    fetched: &startup_secrets::Fetched,
+    var: &str,
+) -> anyhow::Result<Option<String>> {
+    match fetched.get(var) {
+        Some(value) => Ok(Some(value)),
+        None => secret_from_env(var),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The two clones
 // ---------------------------------------------------------------------------
@@ -6388,7 +6409,36 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     // Load config.
-    let cfg = Config::from_env().context("failed to load configuration from environment")?;
+    let mut cfg = Config::from_env().context("failed to load configuration from environment")?;
+
+    // Secrets given as `<VAR>_OP_REF` are fetched from 1Password now, before
+    // anything reads them: the git tokens clone the repos, and the SSH key
+    // must be on disk (tmpfs) before the first node connection. A failure
+    // here stops the server; there is no fallback source.
+    let op_resolver = OpResolver::from_env()?;
+    let startup_plan = startup_secrets::Plan::from_lookup(|v| std::env::var(v).ok())?;
+    let fetched = if startup_plan.is_empty() {
+        startup_secrets::Fetched::default()
+    } else {
+        let resolver = op_resolver.as_ref().context(
+            "an *_OP_REF variable is set but HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN \
+             (or HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN_FILE) is not",
+        )?;
+        let secret_dir = std::env::var(startup_secrets::SECRET_DIR_VAR)
+            .ok()
+            .filter(|d| !d.trim().is_empty())
+            .unwrap_or_else(|| startup_secrets::DEFAULT_SECRET_DIR.to_string());
+        startup_plan
+            .fetch(
+                resolver,
+                std::path::Path::new(&secret_dir),
+                startup_secrets::Retry::default(),
+            )
+            .await?
+    };
+    if let Some(identity) = &fetched.identity_file {
+        cfg.identity_file = Some(identity.clone());
+    }
     // Draw the redacted-file token key now: a server that cannot must not
     // start, rather than fail its first redacted read.
     hlctrl_core::files::redact::token::init_token_key()
@@ -6479,8 +6529,8 @@ async fn main() -> anyhow::Result<()> {
     // credential of every git command the server runs on its clone: the
     // state token pushes the changelog; the config token is read-only.
     check_clone_paths(&cfg)?;
-    let state_token = secret_from_env(STATE_TOKEN_VAR)?;
-    let config_token = secret_from_env(CONFIG_TOKEN_VAR)?;
+    let state_token = secret_or_fetched(&fetched, STATE_TOKEN_VAR)?;
+    let config_token = secret_or_fetched(&fetched, CONFIG_TOKEN_VAR)?;
     check_tokens_distinct(state_token.as_deref(), config_token.as_deref())?;
     let state_auth = state_token.map(|t| GitAuth::token(&t));
     let config_auth = config_token.map(|t| GitAuth::token(&t));
@@ -6542,7 +6592,7 @@ async fn main() -> anyhow::Result<()> {
     // Secret backend: a 1Password service-account token, scoped to the vaults
     // this server may read. Accepts the `_FILE` form so a compose deployment
     // can deliver it as a Docker secret.
-    let resolver = match OpResolver::from_env()? {
+    let resolver = match op_resolver {
         Some(resolver) => Some(Arc::new(resolver)),
         None => {
             warn!(
@@ -6755,8 +6805,8 @@ async fn main() -> anyhow::Result<()> {
     let repos = webhook_repos(
         &server.cfg,
         |v| std::env::var(v).ok(),
-        secret_from_env("HL_CONFIG_WEBHOOK_SECRET")?,
-        secret_from_env("HL_STATE_WEBHOOK_SECRET")?,
+        secret_or_fetched(&fetched, "HL_CONFIG_WEBHOOK_SECRET")?,
+        secret_or_fetched(&fetched, "HL_STATE_WEBHOOK_SECRET")?,
     )
     .context("invalid webhook configuration")?;
     for kind in [webhook::RepoKind::Config, webhook::RepoKind::State] {
