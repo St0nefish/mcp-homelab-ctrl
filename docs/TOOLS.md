@@ -4648,7 +4648,7 @@ project name on another node is not refused.
 
 Environment variables read once at startup
 (`crates/hlctrl-mcp/src/main.rs`, `main()`) that configure how
-`homelab_secret_set` resolves `op://` references:
+`homelab_secret_set` resolves `op://` references, and the startup fetch below:
 
 - **`HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN`** (or `_FILE`) — the 1Password
   service-account token the server passes to the `op` CLI subprocess. Unset
@@ -4658,6 +4658,48 @@ Environment variables read once at startup
   `op read` subprocess; a slower response is `secret_backend_timeout`. A
   value that is not a positive whole number of seconds (including `0`) is
   ignored and the default applies; it does not stop startup.
+
+The `op` subprocess runs with a cleared environment: `PATH`, `HOME` (writable;
+`op` creates `$HOME/.config/op`), the token, and — when the server has them —
+the network settings `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY` (each also in
+lower case), `SSL_CERT_FILE` and `SSL_CERT_DIR`. Nothing else the server holds
+reaches it.
+
+### Startup secrets from 1Password
+
+A secret the server needs at startup can be fetched from 1Password once,
+before anything reads it, instead of being mounted as a file. Give
+`<VAR>_OP_REF=op://vault/item/field` in place of `<VAR>` or `<VAR>_FILE`; the
+service-account token above is then the only credential the deployment mounts.
+The server-side surface is startup configuration only: there is no MCP tool or
+`hlctrl` command for it (the CLI reads its own environment).
+
+| variable | replaces |
+| --- | --- |
+| `HL_STATE_TOKEN_OP_REF` | `HL_STATE_TOKEN` / `_FILE` |
+| `HL_CONFIG_TOKEN_OP_REF` | `HL_CONFIG_TOKEN` / `_FILE` |
+| `HL_CONFIG_WEBHOOK_SECRET_OP_REF` | `HL_CONFIG_WEBHOOK_SECRET` / `_FILE` |
+| `HL_STATE_WEBHOOK_SECRET_OP_REF` | `HL_STATE_WEBHOOK_SECRET` / `_FILE` |
+| `SSH_IDENTITY_OP_REF` | `SSH_IDENTITY_FILE` |
+
+- **One source per secret.** A reference together with the plain variable, its
+  `_FILE` form or (for the key) `SSH_IDENTITY_FILE` is a startup error. A blank
+  variable counts as unset. The fetched value is trimmed, as the `_FILE` form is.
+- **Startup errors.** A reference that is not `op://vault/item/field` (the
+  error names the variable, not the text); a reference with no service-account
+  token; a value that resolves empty; a fetch that fails. A fetch is tried up
+  to three times (waits of 1 s and 2 s) when it times out or `op` fails for a
+  reason the CLI does not classify; a missing or rejected token is not
+  retried. There is no cache and no fallback to another source, so a restart
+  while 1Password is unreachable does not come up.
+- **`SSH_IDENTITY_OP_REF`** writes the key to
+  `$HOMELAB_MCP_SECRET_DIR/hlctrl-mcp-secrets/ssh-identity` (directory 0700,
+  file 0600, a key from an earlier run is replaced) and uses that path as
+  `SSH_IDENTITY_FILE`. `HOMELAB_MCP_SECRET_DIR` defaults to `/dev/shm`; the
+  directory must be tmpfs or ramfs, otherwise startup stops. A trailing newline
+  is added when the stored field has none, since OpenSSH rejects a key without one.
+- No fetched value is placed in the server's environment, and no error carries
+  a value, a reference or `op`'s stderr.
 
 ### Infrastructure issues
 

@@ -34,11 +34,21 @@
 #                               config repo
 #   HL_SSH_USER                 SSH user for node operations (default: hlctrl)
 #   SSH_IDENTITY_FILE           Path to the SSH private key (e.g. /run/secrets/id_ed25519)
+#   SSH_IDENTITY_OP_REF         op://vault/item/field of the SSH private key, fetched at startup
+#                               and written to tmpfs (instead of SSH_IDENTITY_FILE; needs the
+#                               service-account token below)
+#   <VAR>_OP_REF                op://vault/item/field for HL_STATE_TOKEN, HL_CONFIG_TOKEN,
+#                               HL_CONFIG_WEBHOOK_SECRET or HL_STATE_WEBHOOK_SECRET, fetched
+#                               at startup (instead of <VAR> / <VAR>_FILE; setting two forms of
+#                               one secret stops the server; a failed fetch stops it too)
+#   HOMELAB_MCP_SECRET_DIR      tmpfs directory for the fetched SSH key (default: /dev/shm);
+#                               startup stops if it is not tmpfs or ramfs
 #   SSH_PORT                    SSH port for node connections (default: 22)
 #   HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN
 #                               1Password service-account token used to resolve op://
-#                               references for homelab_secret_set (unset → that tool
-#                               reports secret_backend_unavailable; every other tool works)
+#                               references for homelab_secret_set and the *_OP_REF secrets
+#                               above (unset → that tool reports secret_backend_unavailable;
+#                               every other tool works; a set *_OP_REF stops startup)
 #   HOMELAB_MCP_OP_TIMEOUT_SECS Bound on one `op read` (default: 15)
 #   HOMELAB_MCP_STATE_DIR       Writable directory for the server's SQLite state (grants, audit
 #                               log, sandboxes); created 0700 if absent. Unset → grants, audit
@@ -267,9 +277,10 @@ RUN rm -f /var/run && mkdir -p /var/run && chmod 755 /var/run
 #   git-crypt       — a repo may be git-crypt'd
 #   ca-certificates — TLS verification for Gitea API calls and webhook HTTPS
 #   curl            — healthcheck probes and debug
-#   1password-cli   — resolves op:// references for homelab_secret_set, authenticated
-#                     by HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN. This is the only local
-#                     subprocess the server runs; see
+#   1password-cli   — resolves op:// references for homelab_secret_set and the *_OP_REF
+#                     secrets fetched at startup, authenticated by
+#                     HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN. It runs with a cleared
+#                     environment (PATH, HOME, the token, proxy / CA settings); see
 #                     docs/decisions/service-account-secrets-and-client-approval.md §2.
 #                     It arrives from 1Password's own Alpine repository, which is
 #                     x86_64-only — this image cannot be built for arm64 as written.

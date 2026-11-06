@@ -28,6 +28,9 @@ sha2         = { workspace = true }
 hex          = { workspace = true }
 hlctrl-compose = { workspace = true }
 chrono        = { workspace = true }
+# `statfs` (is the SSH key's directory RAM-backed?) and the effective uid, for
+# the startup secret fetch.
+rustix       = { workspace = true }
 # OAuth 2.1 resource-server support: JWT validation against a fetched JWKS,
 # the axum auth middleware and the RFC 9728 metadata routes. `env` loads the
 # HOMELAB_MCP_OAUTH_* variables (with `_FILE` support). The default
