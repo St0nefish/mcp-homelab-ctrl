@@ -91,7 +91,7 @@ Refused:
 | The host's `/run/secrets` (or anything beneath it) | `floor:run_secrets` | Deliver the service's secrets with `secrets:`. No policy admits it. |
 | `volumes_from: container:<x>` | `container_ref` | Another container's mounts are not part of the project. |
 | `include:` or `extends:` of a file outside the project | `outside_project` | |
-| `include:` or `extends:` of a remote resource (`oci://...`, a git URL) | `remote_include` | Compose would fetch it, and what it names cannot be checked. Copy the file into the project and include the copy. |
+| `include:` or `extends:` that is not a plain local path (`oci://...`, any URL, `user@host:path`, a `:` or `@` in the first path component) | `remote_include` | Compose would fetch it, and what it names cannot be checked. Copy the file into the project and include the copy. |
 | A writable mount that is, or contains, a file compose reads: an `include:`d or `extends:` file, an `env_file:` or `label_file:` (`./config` writable with `env_file: ./config/app.env`) | `writable_contains_compose_file` | Compose reads those files again for the operation after the check, so a container must not be able to change them. Keep them in a directory no service writes, or make the mount `:ro`. |
 | A symlink anywhere in a mount source, `env_file`, `include`, compose file or `.env` | `symlink` | |
 | `$` in an `env_file`, `include` or `extends` path | `interpolated` | Paths that feed the check cannot depend on variables. |

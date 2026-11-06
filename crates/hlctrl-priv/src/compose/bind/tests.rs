@@ -2442,6 +2442,13 @@ fn a_remote_include_or_extends_is_refused() {
         (K::Include, "https://github.com/example/stack.git"),
         (K::Include, "git@github.com:example/stack.git"),
         (K::Extends, "https://github.com/example/stack.git"),
+        // Any user, scp-like; any scheme; a bare host:path.
+        (K::Include, "deploy@git.example.org:infra/base.git"),
+        (K::Extends, "deploy@git.example.org:base.yml"),
+        (K::Include, "git.example.org:infra/base.yml"),
+        (K::Include, "ssh://git.example.org/infra/base.git"),
+        (K::Include, "github.com/example/stack"),
+        (K::Include, "user@host/compose.yml"),
     ] {
         let mut hp = HostPath::new(None, kind, path, true);
         hp.raw = true;
@@ -2450,9 +2457,14 @@ fn a_remote_include_or_extends_is_refused() {
         assert_eq!(r.rule, "remote_include", "{path}");
         assert_eq!(r.path, path);
     }
-    // A local include is judged as before.
+    // A local include is judged as before, an `@` or `:` past its first
+    // component included.
     assert_eq!(
         one(&b, K::Include, "./inc/a.yml", true, &fs),
+        "ok:project_local"
+    );
+    assert_eq!(
+        one(&b, K::Include, "inc/a@b:c.yml", true, &fs),
         "ok:project_local"
     );
 }

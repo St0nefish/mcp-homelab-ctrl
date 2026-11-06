@@ -570,6 +570,17 @@ pub fn is_remote_context(s: &str) -> bool {
         || s.starts_with("target:")
 }
 
+/// Whether an `include` or `extends` value is a plain local path, which
+/// compose reads from the filesystem: no `://` (a URL of any scheme), not
+/// `github.com/...`, and no `:` or `@` in its first component (an scp-like
+/// git ref `user@host:path` or `host:path`, whatever the user). Anything
+/// else may be fetched by one of compose's remote loaders, so it is judged
+/// remote: fail closed.
+pub fn is_local_file_ref(s: &str) -> bool {
+    let first = s.split('/').next().unwrap_or_default();
+    !(s.contains("://") || s.starts_with("github.com/") || first.contains([':', '@']))
+}
+
 /// What a named volume's driver and options give a container (§10.3).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VolumeOpts {

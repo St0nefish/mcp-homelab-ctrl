@@ -496,6 +496,7 @@ async fn helper_refuses_compose_binds() {
         ("bindnest", "restart", "/testpool/hl/apps/bindnest/data"),
         ("bindread", "up", "/testpool/hl/apps/bindread/conf"),
         ("remoteinc", "up", "https://github.com/example/stack.git"),
+        ("remotescp", "up", "deploy@git.example.org:infra/stack.yml"),
     ] {
         let mut sink = StreamBuffers::default();
         let e = client

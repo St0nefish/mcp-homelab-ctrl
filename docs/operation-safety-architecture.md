@@ -982,9 +982,11 @@ these rules, in order, the first that decides winning:
    contains a `secrets/` directory, or if the scan cannot finish.
 4. **Build context** equal to a project directory that has a `secrets/` entry.
 5. **Compose-read files** outside the project directory, or reached through a
-   symlink, or not regular files. An `include` or `extends` naming a remote
-   resource (an OCI artifact, a git URL) is refused (`remote_include`): compose
-   would fetch it, and nothing it names could be pre-checked.
+   symlink, or not regular files. An `include` or `extends` that is not a plain
+   local path is refused (`remote_include`): a URL of any scheme (`oci://`,
+   `https://`, `ssh://`), `github.com/...`, or any value with a `:` or `@` in
+   its first component (an scp-like git ref `user@host:path`, whatever the
+   user). Compose would fetch it, and nothing it names could be pre-checked.
 6. **Allow,** in order: strictly beneath the project directory; at or beneath a
    `bind.allow` entry (not for devices); the docker socket mounted by a vetted
    socket proxy (`socket_proxy:<read|write>`); a path of a bind class the node

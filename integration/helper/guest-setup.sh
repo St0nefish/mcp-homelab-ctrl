@@ -284,6 +284,13 @@ project remoteinc 'services:
       file: https://github.com/example/stack.git
       service: base
 '
+# An scp-like git extends of any user, refused the same way.
+project remotescp 'services:
+  app:
+    extends:
+      file: deploy@git.example.org:infra/stack.yml
+      service: base
+'
 
 # Node-level bind rules (§10.3): the host-metrics class and vetted socket
 # proxies. Only rendered (compose.config) and refused (compose.run), never
