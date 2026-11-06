@@ -1028,7 +1028,10 @@ build, ports, environment, volumes, networks, healthcheck, logging, deploy
 resources, ulimits, and the rest of the compose service keys the content check
 judges or that only shape the container); and, below them, the sub-keys that
 carry host reach: `build` (not `privileged`, `entitlements` or `isolation`; a
-`network` other than `default`, `none` or `bridge`), `deploy.resources`
+`network` other than `default`, `none` or `bridge`; a `cache_from` or
+`cache_to` entry other than an image reference, `type=registry` or
+`type=inline`: a `type=local` cache reads or writes a host directory the bind
+check never sees), `deploy.resources`
 (`limits`, and `reservations` of `cpus`, `memory`, `devices`), lifecycle hooks
 (`command`, `user`, `privileged`, `working_dir`, `environment`), a service's
 network attachment (no `driver_opts`), a long-form mount (types `bind`,

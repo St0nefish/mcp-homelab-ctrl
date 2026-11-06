@@ -124,7 +124,8 @@ const SERVICE: &[&str] = &[
 ];
 
 /// `build` keys. Not here: `privileged` and `entitlements` (a build with
-/// host privileges), `isolation`. `network` is judged by value.
+/// host privileges), `isolation`. `network` is judged by value;
+/// `cache_from` and `cache_to` entry by entry ([`registry_cache`]).
 const BUILD: &[&str] = &[
     "context",
     "dockerfile",
@@ -235,6 +236,38 @@ const IPAM: &[&str] = &["driver", "config", "options"];
 /// `driver_opts`, `template_driver` (swarm's).
 const SECRET: &[&str] = &["file", "environment", "content", "name", "labels"];
 
+/// Whether a `build.cache_from` / `build.cache_to` entry keeps the cache in
+/// a registry: an image reference (no `=`, `,` or `"`), or `type=registry`
+/// or `type=inline` written as comma-separated `key=value` pairs with no
+/// quoting. Every other cache type is refused: `local` reads (`src`) or
+/// writes (`dest`) a host directory the bind check never sees, and `gha`,
+/// `s3` and `azblob` reach services with credentials from the build's
+/// environment. An entry with no `type` is refused too.
+fn registry_cache(entry: &Json) -> bool {
+    let Some(e) = entry.as_str() else {
+        return false;
+    };
+    if e.is_empty() || e.contains('"') {
+        return false;
+    }
+    if !e.contains('=') {
+        return !e.contains(',');
+    }
+    let mut kind = None;
+    for pair in e.split(',') {
+        let Some((k, v)) = pair.split_once('=') else {
+            return false;
+        };
+        if k.trim() == "type" {
+            if kind.is_some() {
+                return false;
+            }
+            kind = Some(v.trim());
+        }
+    }
+    matches!(kind, Some("registry" | "inline"))
+}
+
 /// Holds anything other than null, `false`, `""`, `[]` or `{}`.
 fn set(v: &Json) -> bool {
     match v {
@@ -298,6 +331,18 @@ impl Walk<'_> {
         if let Some(b) = def.get("build").filter(|b| b.is_object()) {
             self.keys("build.", b, BUILD);
             self.value("build.", b, "network", &["default", "none", "bridge"]);
+            for key in ["cache_from", "cache_to"] {
+                match b.get(key) {
+                    Some(Json::Array(a)) => {
+                        for e in a.iter().filter(|e| set(e) && !registry_cache(e)) {
+                            let shown = e.as_str().map_or_else(|| e.to_string(), str::to_string);
+                            self.push(format!("build.{key}:{shown}"));
+                        }
+                    }
+                    Some(other) if set(other) => self.push(format!("build.{key}")),
+                    _ => {}
+                }
+            }
         }
         if let Some(d) = def.get("deploy").filter(|d| d.is_object()) {
             self.keys("deploy.", d, DEPLOY);
@@ -470,6 +515,49 @@ mod tests {
             "configs": {"c": {"content": "x"}}
         });
         assert_eq!(keys(doc), Vec::<(Option<String>, String)>::new());
+    }
+
+    /// A build cache is admitted only in a registry: a `local` cache reads
+    /// or writes a host directory, and the other types reach services.
+    #[test]
+    fn a_build_cache_must_live_in_a_registry() {
+        let doc = |cache_from: Json, cache_to: Json| {
+            json!({"services": {"app": {"image": "x", "build": {"context": ".",
+                "cache_from": cache_from, "cache_to": cache_to}}}})
+        };
+        assert_eq!(
+            keys(doc(
+                json!(["user/app:cache", "type=registry,ref=user/app:cache"]),
+                json!(["type=inline", "type=registry,ref=user/app:cache,mode=max"])
+            )),
+            Vec::<(Option<String>, String)>::new()
+        );
+        let got = keys(doc(
+            json!(["type=local,src=/etc", "ref=user/app", "type=gha", "a,b"]),
+            json!([
+                "type=local,dest=/var/lib",
+                "type=registry,type=local,dest=/x",
+                "\"type=local\",dest=/x",
+                {"type": "local"}
+            ]),
+        ));
+        assert_eq!(
+            got,
+            [
+                svc("build.cache_from:type=local,src=/etc"),
+                svc("build.cache_from:ref=user/app"),
+                svc("build.cache_from:type=gha"),
+                svc("build.cache_from:a,b"),
+                svc("build.cache_to:type=local,dest=/var/lib"),
+                svc("build.cache_to:type=registry,type=local,dest=/x"),
+                svc("build.cache_to:\"type=local\",dest=/x"),
+                svc(r#"build.cache_to:{"type":"local"}"#),
+            ]
+        );
+        assert_eq!(
+            keys(doc(json!("type=local,src=/etc"), json!(null))),
+            [svc("build.cache_from")]
+        );
     }
 
     /// An `x-` extension sets nothing, wherever compose allows one.
