@@ -74,6 +74,7 @@ mod grant_report;
 mod grants;
 mod health;
 mod infra_issue;
+mod keepalive;
 mod liveness;
 mod ops;
 mod policy;
@@ -92,10 +93,7 @@ use rmcp::{
     schemars,
     schemars::{JsonSchema, Schema, SchemaGenerator},
     tool, tool_handler, tool_router,
-    transport::{
-        StreamableHttpServerConfig, StreamableHttpService,
-        streamable_http_server::session::local::LocalSessionManager,
-    },
+    transport::{StreamableHttpServerConfig, StreamableHttpService},
 };
 
 // The node-side, store and Gitea actions of the grantable tools are not
@@ -5370,6 +5368,11 @@ impl rmcp::ServerHandler for HomelabServer {
         let progress = progress::from_context(&context, &tool);
         let session = sessions::session_id(&context).map(str::to_owned);
         let mut completion = CallCompletion::start(&tool, session);
+        // The session ends after `keepalive::SESSION_IDLE` without traffic,
+        // and most tools send none while they run: ping for as long as this
+        // call lasts, or a slow one loses its response.
+        let _in_flight = keepalive::InFlight::start(context.peer.clone());
+        let cancel = context.ct.clone();
         let call = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
         let (result, notes) = audit::collect(principal::scope(
             principal.clone(),
@@ -5380,10 +5383,13 @@ impl rmcp::ServerHandler for HomelabServer {
             untrusted::mark_result(&tool, &mut r);
             r
         });
-        completion.finish(match &result {
-            Ok(r) => r.is_error != Some(true),
-            Err(_) => false,
-        });
+        completion.finish(
+            match &result {
+                Ok(r) => r.is_error != Some(true),
+                Err(_) => false,
+            },
+            cancel.is_cancelled(),
+        );
         if let Some(audit) = &audit {
             audit
                 .record(audit::AuditRecord::for_call(&principal, &tool, &notes))
@@ -5512,14 +5518,25 @@ impl<'a> CallCompletion<'a> {
         }
     }
 
-    fn finish(&mut self, ok: bool) {
+    /// `cancelled`: the request's cancellation token fired while it ran,
+    /// because the client cancelled it or because the session or service
+    /// ended. Its response then does not reach the request's own stream. A
+    /// client that merely disconnected cannot be told apart: rmcp reports no
+    /// signal for it.
+    fn finish(&mut self, ok: bool, cancelled: bool) {
         self.done = true;
+        let message = if cancelled {
+            "tool call completed after it was cancelled (by the client, or the session ended); \
+             the response is not delivered on the request's stream"
+        } else {
+            "tool call completed"
+        };
         info!(
             tool = %self.tool,
             session = self.session.as_deref().unwrap_or("-"),
             elapsed_ms = self.begun.elapsed().as_millis() as u64,
             outcome = if ok { "ok" } else { "error" },
-            "tool call completed"
+            "{message}"
         );
     }
 }
@@ -6746,12 +6763,12 @@ async fn main() -> anyhow::Result<()> {
         let server = server.clone();
         let service = StreamableHttpService::new(
             move || Ok(server.clone()),
-            Arc::new(LocalSessionManager::default()),
+            Arc::new(keepalive::session_manager(keepalive::SESSION_IDLE)),
             http_config(),
         );
         grant_router(axum::routing::any_service(service), grants, audit)
     });
-    let session_manager = Arc::new(LocalSessionManager::default());
+    let session_manager = Arc::new(keepalive::session_manager(keepalive::SESSION_IDLE));
     let http_service =
         StreamableHttpService::new(move || Ok(server.clone()), session_manager, http_config());
 
@@ -6810,6 +6827,8 @@ async fn main() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
+
+    use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 
     use super::*;
 
