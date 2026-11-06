@@ -33,7 +33,9 @@
 #                               server runs on that clone. Must not be authorized on the
 #                               config repo
 #   HL_SSH_USER                 SSH user for node operations (default: hlctrl)
-#   SSH_IDENTITY_FILE           Path to the SSH private key (e.g. /run/secrets/id_ed25519)
+#   SSH_IDENTITY_FILE           Path to the SSH private key (e.g. /run/secrets/id_ed25519);
+#                               owned by uid 10001, mode 0400 (ssh ignores a key of its
+#                               own uid that group or others can read)
 #   SSH_PORT                    SSH port for node connections (default: 22)
 #   HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN
 #                               1Password service-account token used to resolve op://
@@ -92,6 +94,9 @@
 # rather than setting env vars, so the _FILE form is what a compose deployment
 # should use. Values are trimmed (a secret file ends with a newline). Setting
 # both forms of one variable is an error and the container refuses to start.
+# The server runs as uid 10001 (USER below), and a compose `file:` secret is a bind
+# mount that keeps the host file's owner and mode, so each secret file must be
+# readable by that uid on the host (docs/setup.md, Stage 3.2).
 #
 # OAuth 2.1 resource-server support (oauth-resource-server crate): OAuth is on
 # when any of ISSUER, JWKS_URI, AUDIENCE, AUDIENCES or RESOURCE is set (or
@@ -300,10 +305,20 @@ RUN echo "https://downloads.1password.com/linux/alpinelinux/stable/" >> /etc/apk
     apk add --no-cache 1password-cli && \
     op --version
 
-# Create .ssh directory for root user (SSH key is mounted at runtime)
-RUN mkdir -p /root/.ssh && chmod 700 /root/.ssh
+# The server runs as the unprivileged user hlctrl-mcp, uid and gid 10001, fixed so a
+# deployment can chown its secrets and volumes to it (docs/setup.md, Stage 3.2). A
+# passwd entry is required, not only a uid: ssh refuses to run for a uid it cannot look
+# up, and git takes the commit author's name from the GECOS field. Its HOME,
+# /home/hlctrl-mcp, holds the default config and state clones
+# ($HOME/.local/share/hlctrl/), the 1Password CLI's config directory and ~/.ssh.
+RUN addgroup -S -g 10001 hlctrl-mcp && \
+    adduser -S -D -u 10001 -G hlctrl-mcp -h /home/hlctrl-mcp -s /sbin/nologin \
+        -g hlctrl-mcp hlctrl-mcp && \
+    mkdir -p /home/hlctrl-mcp/.ssh /var/lib/hlctrl-mcp && \
+    chown -R 10001:10001 /home/hlctrl-mcp /var/lib/hlctrl-mcp && \
+    chmod 700 /home/hlctrl-mcp /home/hlctrl-mcp/.ssh /var/lib/hlctrl-mcp
 
-# /root/.ssh holds known_hosts, the SSH trust store.  Without a volume it
+# /home/hlctrl-mcp/.ssh holds known_hosts, the SSH trust store.  Without a volume it
 # lives in the container's writable layer and is discarded on every image
 # update, at which point the default accept-new policy silently re-TOFUs
 # every node -- erasing exactly the MITM protection accept-new provides.
@@ -312,16 +327,18 @@ RUN mkdir -p /root/.ssh && chmod 700 /root/.ssh
 # own: an anonymous volume does not survive `docker rm -v`, `compose down -v`
 # or a prune.  A durable deployment MUST bind-mount a host path or a named
 # volume here, or point SSH_KNOWN_HOSTS_FILE at a persistent path elsewhere.
+# A new named volume starts with this directory's owner and mode; a bind mount or
+# an existing volume keeps its own, which must be uid 10001.
 # ControlMaster sockets live under /tmp, not here, so this path carries
 # known_hosts (and the mounted key) only.  See DESIGN.md §6.6.
-VOLUME ["/root/.ssh"]
+VOLUME ["/home/hlctrl-mcp/.ssh"]
 
-# Server state (SQLite: grants, audit log, sandboxes) for HOMELAB_MCP_STATE_DIR.
+# Server state (SQLite: grants, audit log, sandboxes) for HOMELAB_MCP_STATE_DIR,
+# created above owned by uid 10001, mode 0700.
 # The variable is not set here: the features stay off until a deployment sets
 # HOMELAB_MCP_STATE_DIR=/var/lib/hlctrl-mcp and bind-mounts a host path or a
-# named volume on it. As with /root/.ssh, an anonymous volume does not survive
+# named volume on it. As with ~/.ssh, an anonymous volume does not survive
 # `docker rm -v`, `compose down -v` or a prune, and losing it loses every grant.
-RUN mkdir -p /var/lib/hlctrl-mcp && chmod 700 /var/lib/hlctrl-mcp
 VOLUME ["/var/lib/hlctrl-mcp"]
 
 COPY --from=builder /usr/local/bin/hlctrl-mcp /usr/local/bin/hlctrl-mcp
@@ -338,6 +355,9 @@ ARG HLCTRL_MCP_GIT_SHA=unknown
 ENV HLCTRL_MCP_GIT_SHA=${HLCTRL_MCP_GIT_SHA}
 
 EXPOSE 8080
+
+# Numeric, so a runtime that checks `runAsNonRoot` can verify it without the passwd file.
+USER 10001:10001
 
 # Liveness probe against the unauthenticated /healthz route. Always 200 while the
 # process serves HTTP; degraded config (missing config or state clone, no secret backend) is

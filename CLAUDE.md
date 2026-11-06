@@ -76,7 +76,10 @@ MCP server that lets agents drive homelab ops.
   other crates' test suites.
 - `docker/mcp/` — Dockerfile for the
   `hlctrl-mcp` release image (built `FROM rust:<pinned>-alpine3.21`, explicit
-  `COPY` list rather than full build context).
+  `COPY` list rather than full build context). The server runs as the
+  unprivileged `hlctrl-mcp` user, uid/gid 10001, `HOME=/home/hlctrl-mcp`
+  (volumes `/home/hlctrl-mcp/.ssh` and `/var/lib/hlctrl-mcp`); the smoke test
+  (`.gitea/scripts/smoke-test-image.sh`) asserts it is not root.
 - `integration/` — canonical KVM/QEMU VM integration-test harness (2-disk
   Ubuntu guest with Docker, ZFS, btrfs), for the VM suites of the node helper and
   the other crates. `integration/scripts/provision-helper.sh` installs the static

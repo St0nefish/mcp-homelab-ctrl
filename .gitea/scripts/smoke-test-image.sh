@@ -20,6 +20,10 @@
 #     HLCTRL_MCP_GIT_SHA build arg made it into the image).
 #   - POST /mcp with no token, and with a wrong one, is 401.
 #   - POST /mcp `initialize` with the token is 200.
+#   - the container runs as uid and gid 10001 (the image's USER), not root, with HOME
+#     /home/hlctrl-mcp; HOME, ~/.ssh and the state directory (HOMELAB_MCP_STATE_DIR, set to
+#     the image's /var/lib/hlctrl-mcp so the database is created there) are writable by it,
+#     and ssh resolves its configuration as that user.
 #
 # Networking: the runner may itself be a container driving the host's Docker daemon, where
 # a published port lands on the host's loopback, not the runner's. So nothing is published:
@@ -35,6 +39,9 @@ image=${1:?$usage}
 expected_version=${2:?$usage}
 revision=${3:?$usage}
 expected_sha=${revision:0:7}
+# The image's unprivileged user (docker/mcp/Dockerfile, USER) and its HOME.
+expected_uid=10001
+expected_home=/home/hlctrl-mcp
 ci_job="$(printf '%s' "${GITHUB_JOB:-local}" | tr 'A-Z_' 'a-z-')"
 ci_run="${GITHUB_RUN_ID:-local}"
 name="ci-hlctrl-${ci_job}-smoke-${ci_run}"
@@ -68,6 +75,33 @@ request() {
   fi
 }
 
+# The server runs as the image's unprivileged user (docker/mcp/Dockerfile, USER), and what
+# it writes at run time is writable by that user. Called once /healthz answers, so the
+# state database has been opened (a state directory it cannot open stops the server).
+smoke_user() {
+  local user uid home
+  user=$(docker inspect -f '{{.Config.User}}' "$name")
+  [[ "$user" == "${expected_uid}:${expected_uid}" ]] ||
+    fail "image USER is '${user}', expected ${expected_uid}:${expected_uid}"
+  uid=$(docker exec "$name" id -u) || fail "id -u failed in the container"
+  [[ "$uid" == "$expected_uid" ]] || fail "the container runs as uid ${uid}, expected ${expected_uid}"
+  [[ "$(docker exec "$name" id -g)" == "$expected_uid" ]] ||
+    fail "the container's gid is not ${expected_uid}"
+  echo "ok: runs as uid ${uid}, not root"
+
+  home=$(docker exec "$name" sh -c 'printf %s "$HOME"')
+  [[ "$home" == "$expected_home" ]] || fail "HOME is '${home}', expected ${expected_home}"
+  docker exec "$name" sh -c 'test -w "$HOME" && test -w "$HOME/.ssh"' ||
+    fail "HOME or HOME/.ssh is not writable by the server's user"
+  docker exec "$name" test -s /var/lib/hlctrl-mcp/hlctrl-mcp.sqlite3 ||
+    fail "the state database was not created in /var/lib/hlctrl-mcp"
+  # ssh refuses to run for a uid with no passwd entry; -G resolves the configuration
+  # (user, home, known_hosts) without connecting.
+  docker exec "$name" ssh -G smoke.invalid >/dev/null ||
+    fail "ssh cannot resolve its configuration as the server's user"
+  echo "ok: HOME ${home}, ~/.ssh and the state directory writable, ssh resolves its user"
+}
+
 smoke_mcp() {
   local token base init
   token=$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')
@@ -78,6 +112,7 @@ smoke_mcp() {
     -e HOMELAB_MCP_TOKEN="$token" \
     -e HL_STATE_REPO=/nonexistent/homelab-state \
     -e HL_CONFIG_REPO=/nonexistent/homelab-ctrl-config \
+    -e HOMELAB_MCP_STATE_DIR=/var/lib/hlctrl-mcp \
     "$image" >/dev/null || fail "docker run failed"
 
   for _ in $(seq 1 60); do
@@ -94,6 +129,8 @@ smoke_mcp() {
   jq -e --arg sha "$expected_sha" '.sha == $sha' "$body" >/dev/null ||
     fail "/healthz sha is not ${expected_sha}: $(cat "$body")"
   echo "ok: /healthz 200 $(cat "$body")"
+
+  smoke_user
 
   init='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"smoke-test","version":"0"}}}'
   post_mcp() {

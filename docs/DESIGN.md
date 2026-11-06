@@ -1179,16 +1179,17 @@ node it meant to reach.
   node is then "unknown" again and re-pinned without complaint, which is
   indistinguishable from an attacker substituting a key.
 - **Where the store lives.** By default OpenSSH resolves
-  `$HOME/.ssh/known_hosts`; in the release image that is `/root/.ssh`,
+  `$HOME/.ssh/known_hosts`; in the release image, which runs as uid 10001 with
+  `HOME=/home/hlctrl-mcp`, that is `/home/hlctrl-mcp/.ssh`,
   which is **container-writable-layer state**. `SSH_KNOWN_HOSTS_FILE`
   overrides the path for the session pool.
 - **What happens on container replacement.** A restart preserves the writable
   layer, so pins survive. A `compose up` that recreates the container, or any
   image pull, does **not** — without a mount, every node silently re-TOFUs on
-  the next connect. The image therefore declares `VOLUME /root/.ssh`, but a
+  the next connect. The image therefore declares `VOLUME /home/hlctrl-mcp/.ssh`, but a
   `VOLUME` alone is a signpost, not a guarantee: an anonymous volume dies with
   `docker rm -v`, `compose down -v`, or a prune. **A durable deployment must
-  bind-mount a host path (or a named volume) at `/root/.ssh`, or point
+  bind-mount a host path (or a named volume) at `/home/hlctrl-mcp/.ssh`, or point
   `SSH_KNOWN_HOSTS_FILE` at a persistent path.**
 - ControlMaster sockets live in a per-process directory
   `homelab-ctrl-mux-<pid>` under `$XDG_RUNTIME_DIR` when that is set to an
