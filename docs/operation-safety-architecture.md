@@ -1038,7 +1038,11 @@ network attachment (no `driver_opts`), a long-form mount (types `bind`,
 `volume`, `tmpfs` only; bind `propagation` of `private`, `rprivate`, `slave`,
 `rslave` only; bind `recursive` other than `writable`), a top-level volume
 (`name`, `external`, `driver`, `driver_opts`, `labels`), a top-level network
-(driver `bridge` only, `ipam` driver `default` only), and a top-level secret or
+(driver `bridge` only, `ipam` driver `default` only, `driver_opts` of
+`com.docker.network.driver.mtu`, `com.docker.network.bridge.enable_icc` and
+`com.docker.network.bridge.enable_ip_masquerade` only: a bridge `name` reuses
+an existing host bridge, a LAN one included, and the gateway-mode and
+trusted-interface options change what the host routes), and a top-level secret or
 config (`file`, `environment`, `content`, `name`, `labels`). An `x-*`
 extension is admitted in every one of those maps, as compose allows: it sets
 nothing. Any other key set to a non-empty value, or a judged key holding a value outside those, is a

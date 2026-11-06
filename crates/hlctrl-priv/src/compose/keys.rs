@@ -230,6 +230,18 @@ const NETWORK: &[&str] = &[
 /// The network drivers admitted: a bridge on the host. Not `macvlan`,
 /// `ipvlan` (a host interface as parent), `host` or a plugin.
 const NET_DRIVERS: &[&str] = &["bridge"];
+/// The bridge `driver_opts` admitted: they tune the network docker creates
+/// and nothing else. Not `com.docker.network.bridge.name` (an existing host
+/// bridge, a LAN one included, is reused under that name),
+/// `...gateway_mode_ipv4`/`_ipv6`, `...trusted_host_interfaces`,
+/// `...host_binding_ipv4` or any other: each changes what the host exposes
+/// or routes. Compared exactly; no extension is admitted here, since the
+/// driver receives every key.
+pub const NET_DRIVER_OPTS: &[&str] = &[
+    "com.docker.network.driver.mtu",
+    "com.docker.network.bridge.enable_icc",
+    "com.docker.network.bridge.enable_ip_masquerade",
+];
 const IPAM: &[&str] = &["driver", "config", "options"];
 
 /// A top-level secret or config. Not here: `external`, `driver`,
@@ -417,6 +429,17 @@ pub fn unjudged(doc: &Json) -> Vec<Unjudged> {
         let p = format!("networks.{name}.");
         w.keys(&p, n, NETWORK);
         w.value(&p, n, "driver", NET_DRIVERS);
+        match n.get("driver_opts") {
+            Some(Json::Object(m)) => {
+                for (k, v) in m {
+                    if !NET_DRIVER_OPTS.contains(&k.as_str()) && set(v) {
+                        w.push(format!("{p}driver_opts.{k}"));
+                    }
+                }
+            }
+            Some(other) if set(other) => w.push(format!("{p}driver_opts")),
+            _ => {}
+        }
         if let Some(ipam) = n.get("ipam") {
             let pi = format!("{p}ipam.");
             w.keys(&pi, ipam, IPAM);
@@ -507,7 +530,8 @@ mod tests {
             "networks": {
                 "default": {"name": "web_default", "ipam": {}},
                 "front": {"name": "proxy", "external": true},
-                "back": {"driver": "bridge", "driver_opts": {"com.docker.network.bridge.name": "br-x"},
+                "back": {"driver": "bridge", "driver_opts": {"com.docker.network.driver.mtu": "1400",
+                                                             "com.docker.network.bridge.enable_icc": "false"},
                          "ipam": {"driver": "default", "config": [{"subnet": "10.1.0.0/24"}]},
                          "internal": true}
             },
@@ -557,6 +581,30 @@ mod tests {
         assert_eq!(
             keys(doc(json!("type=local,src=/etc"), json!(null))),
             [svc("build.cache_from")]
+        );
+    }
+
+    /// A network's `driver_opts` are admitted only from a short list; one
+    /// naming a host bridge, a gateway mode or an extension key is refused.
+    #[test]
+    fn network_driver_opts_come_from_a_short_list() {
+        let doc = json!({"services": {"app": {"image": "x"}}, "networks": {
+            "lan": {"driver_opts": {
+                "com.docker.network.driver.mtu": "1500",
+                "com.docker.network.bridge.name": "br0",
+                "com.docker.network.bridge.gateway_mode_ipv4": "routed",
+                "x-note": "y"
+            }},
+            "odd": {"driver_opts": "x"}
+        }});
+        assert_eq!(
+            keys(doc),
+            [
+                top("networks.lan.driver_opts.com.docker.network.bridge.gateway_mode_ipv4"),
+                top("networks.lan.driver_opts.com.docker.network.bridge.name"),
+                top("networks.lan.driver_opts.x-note"),
+                top("networks.odd.driver_opts"),
+            ]
         );
     }
 
@@ -623,6 +671,7 @@ mod tests {
             top("models"),
             top("volumes.v.something"),
             top("networks.lan.driver:macvlan"),
+            top("networks.lan.driver_opts.parent"),
             top("networks.plug.ipam.driver:custom"),
             top("secrets.s.external"),
             top("configs.c.template_driver"),
@@ -643,6 +692,6 @@ mod tests {
         ] {
             assert!(got.contains(&want), "missing {want:?} in {got:#?}");
         }
-        assert_eq!(got.len(), 20, "{got:#?}");
+        assert_eq!(got.len(), 21, "{got:#?}");
     }
 }
