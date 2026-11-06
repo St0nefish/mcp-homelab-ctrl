@@ -767,6 +767,27 @@ fn secrets_file_cap_withholds_all_names_but_exec_continues() {
     assert_eq!(String::from_utf8(out).unwrap(), "t <redacted>\n");
 }
 
+/// Secrets too large to scrub in full refuse the exec (the output would go
+/// out unscrubbed otherwise); the detail, which needs only names, still works.
+#[test]
+fn secrets_past_the_scrub_byte_cap_refuse_exec_but_not_the_detail() {
+    let Some(fx) = Fx::new(true) else { return };
+    std::fs::create_dir_all(fx.path("apps/web/secrets/sub")).unwrap();
+    for i in 0..5u8 {
+        let body = vec![b'a' + i; 1 << 20];
+        std::fs::write(fx.path(&format!("apps/web/secrets/sub/blob{i}")), body).unwrap();
+    }
+    std::fs::write(fx.path("fx/leak.out"), "plain\n").unwrap();
+    let (_, _, r) = fx.call_in(
+        "docker.exec",
+        json!({"container": "web-1", "argv": ["leak"]}),
+        None,
+    );
+    assert_eq!(err_kind(&r), "limit_exceeded", "{r}");
+    let r = fx.call("docker.container_detail", json!({"container": "web-1"}));
+    assert_eq!(ok(&r)["env"][0], json!({"name": "PW", "value": "hunter2"}));
+}
+
 /// Only a project that does not resolve has no `secrets/` to scrub; a
 /// resolved project whose directory is gone before it is listed fails
 /// `docker.exec` rather than scrubbing nothing.

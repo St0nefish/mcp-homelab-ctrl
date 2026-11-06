@@ -4163,7 +4163,8 @@ that is. `hlctrl docker-exec` is the CLI counterpart (see *CLI* below).
   symlink, a special file, a file over 1 MiB, an unreadable file), refuses the
   call before the command starts (`helper`). In a subdirectory such an entry,
   and anything past the depth (16) or file (4096) caps, is skipped with a
-  warning in the helper's log and not scrubbed. It does **not** catch output the
+  warning in the helper's log and not scrubbed. Secrets whose scrub values total more than 4 MiB refuse the
+  call before the command starts (`limit_exceeded`) rather than run partly unscrubbed. It does **not** catch output the
   command transformed (base64, hex, reversed, a hash, a character at a time),
   a secret held only in a file outside the project's `secrets/` directory, or an
   environment variable the server did not name (a secret under an innocuous

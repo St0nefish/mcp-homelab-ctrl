@@ -324,7 +324,7 @@ fn exec_secrets(
                 .map(|e| e.value.clone().into_bytes()),
         );
     }
-    Ok(crate::exec::scrub::SecretSet::new(values))
+    crate::exec::scrub::SecretSet::new(values)
 }
 
 /// A killed run is still a result: the caller sees how the child ended and

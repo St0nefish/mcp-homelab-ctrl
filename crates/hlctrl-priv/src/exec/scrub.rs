@@ -16,6 +16,8 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use crate::proto::error::HelperError;
+
 /// What replaces a scrubbed value. The same text as the controller's
 /// `hlctrl_core::files::redact::REDACTION_TOKEN`.
 pub const REDACTION_TOKEN: &str = "<redacted>";
@@ -24,46 +26,122 @@ pub const REDACTION_TOKEN: &str = "<redacted>";
 /// would shred ordinary output without protecting anything.
 pub const SCRUB_MIN_LEN: usize = 6;
 
-/// The values to scrub, longest first, and how many were replaced so far
-/// across every [`Scrubber`] made from it.
+/// The most bytes of candidate values one [`SecretSet`] takes (values shorter
+/// than [`SCRUB_MIN_LEN`] do not count). A set past it is refused rather than
+/// scrubbed partly: an exec whose secrets cannot all be matched does not run.
+pub const SCRUB_VALUES_MAX: usize = 4 * 1024 * 1024;
+
+/// A node of the value trie. Index 0 of the arena is the "none" link.
+#[derive(Debug, Clone, Copy)]
+struct Node {
+    byte: u8,
+    /// Some value ends here.
+    terminal: bool,
+    /// First child, 0 for none.
+    child: u32,
+    /// Next node with the same parent, 0 for none.
+    sibling: u32,
+}
+
+/// The values to scrub, as a byte trie (so a match costs the length of the
+/// longest value it can reach, however many values there are), and how many
+/// were replaced so far across every [`Scrubber`] made from it.
 #[derive(Debug)]
 pub struct SecretSet {
-    values: Vec<Vec<u8>>,
-    /// Which bytes some value starts with: a position holding any other byte
-    /// is output, and costs no comparison.
-    first: [bool; 256],
+    nodes: Vec<Node>,
+    /// The node of each possible first byte, 0 for none: a position holding
+    /// any other byte is output, and costs no comparison.
+    top: [u32; 256],
     redactions: AtomicU32,
 }
 
 impl SecretSet {
     /// A set of `values`: those shorter than [`SCRUB_MIN_LEN`] are dropped,
     /// duplicates merged.
-    pub fn new<I, V>(values: I) -> Arc<Self>
+    ///
+    /// # Errors
+    ///
+    /// `limit_exceeded` when the values that count together hold more than
+    /// [`SCRUB_VALUES_MAX`] bytes.
+    pub fn new<I, V>(values: I) -> Result<Arc<Self>, HelperError>
     where
         I: IntoIterator<Item = V>,
         V: AsRef<[u8]>,
     {
-        let mut values: Vec<Vec<u8>> = values
-            .into_iter()
-            .map(|v| v.as_ref().to_vec())
-            .filter(|v| v.len() >= SCRUB_MIN_LEN)
-            .collect();
-        values.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-        values.dedup();
-        let mut first = [false; 256];
-        for v in &values {
-            first[usize::from(v[0])] = true;
-        }
-        Arc::new(Self {
-            values,
-            first,
+        let mut set = Self {
+            nodes: vec![Node {
+                byte: 0,
+                terminal: false,
+                child: 0,
+                sibling: 0,
+            }],
+            top: [0; 256],
             redactions: AtomicU32::new(0),
-        })
+        };
+        let mut total = 0usize;
+        for value in values {
+            let value = value.as_ref();
+            if value.len() < SCRUB_MIN_LEN {
+                continue;
+            }
+            total = total.saturating_add(value.len());
+            if total > SCRUB_VALUES_MAX {
+                return Err(HelperError::limit_exceeded(
+                    "secret scrub value bytes",
+                    SCRUB_VALUES_MAX as u64,
+                    total as u64,
+                ));
+            }
+            set.insert(value);
+        }
+        Ok(Arc::new(set))
+    }
+
+    fn insert(&mut self, value: &[u8]) {
+        let mut at = self.top[usize::from(value[0])];
+        if at == 0 {
+            at = self.push(value[0]);
+            self.top[usize::from(value[0])] = at;
+        }
+        for &b in &value[1..] {
+            let mut next = self.nodes[at as usize].child;
+            while next != 0 && self.nodes[next as usize].byte != b {
+                next = self.nodes[next as usize].sibling;
+            }
+            if next == 0 {
+                next = self.push(b);
+                self.nodes[next as usize].sibling = self.nodes[at as usize].child;
+                self.nodes[at as usize].child = next;
+            }
+            at = next;
+        }
+        self.nodes[at as usize].terminal = true;
+    }
+
+    fn push(&mut self, byte: u8) -> u32 {
+        // At most SCRUB_VALUES_MAX + 1 nodes: far below u32::MAX.
+        let index = u32::try_from(self.nodes.len()).unwrap_or(u32::MAX);
+        self.nodes.push(Node {
+            byte,
+            terminal: false,
+            child: 0,
+            sibling: 0,
+        });
+        index
+    }
+
+    /// The child of `at` holding `byte`, 0 for none.
+    fn step(&self, at: u32, byte: u8) -> u32 {
+        let mut next = self.nodes[at as usize].child;
+        while next != 0 && self.nodes[next as usize].byte != byte {
+            next = self.nodes[next as usize].sibling;
+        }
+        next
     }
 
     /// Whether there is nothing to scrub.
     pub fn is_empty(&self) -> bool {
-        self.values.is_empty()
+        self.nodes.len() == 1
     }
 
     /// How many occurrences were replaced so far.
@@ -73,24 +151,36 @@ impl SecretSet {
 
     /// The longest value in `data` starting at `data[0]`, if any.
     fn matching(&self, data: &[u8]) -> Option<usize> {
-        if !self.first[usize::from(*data.first()?)] {
-            return None;
+        let mut at = self.top[usize::from(*data.first()?)];
+        let mut best = None;
+        let mut depth = 1;
+        while at != 0 {
+            if self.nodes[at as usize].terminal {
+                best = Some(depth);
+            }
+            let Some(&b) = data.get(depth) else { break };
+            at = self.step(at, b);
+            depth += 1;
         }
-        self.values
-            .iter()
-            .find(|v| data.starts_with(v))
-            .map(Vec::len)
+        best
     }
 
     /// Whether `data` (shorter than the value it would need) could still grow
     /// into a value.
     fn is_partial(&self, data: &[u8]) -> bool {
-        if !data.first().is_some_and(|&b| self.first[usize::from(b)]) {
+        let Some(&first) = data.first() else {
             return false;
+        };
+        let mut at = self.top[usize::from(first)];
+        for &b in &data[1..] {
+            if at == 0 {
+                return false;
+            }
+            at = self.step(at, b);
         }
-        self.values
-            .iter()
-            .any(|v| v.len() > data.len() && v.starts_with(data))
+        // Every leaf is a value's end, so a node with a child is a proper
+        // prefix of a longer value.
+        at != 0 && self.nodes[at as usize].child != 0
     }
 }
 
@@ -157,7 +247,7 @@ mod tests {
     use super::*;
 
     fn scrub_chunks(values: &[&str], chunks: &[&str]) -> (String, u32) {
-        let set = SecretSet::new(values);
+        let set = SecretSet::new(values).unwrap();
         let mut s = Scrubber::new(set.clone());
         let mut out = Vec::new();
         for c in chunks {
@@ -223,11 +313,51 @@ mod tests {
 
     #[test]
     fn bytes_around_a_match_need_not_be_utf8() {
-        let set = SecretSet::new(["hunter22"]);
+        let set = SecretSet::new(["hunter22"]).unwrap();
         let mut s = Scrubber::new(set);
         let mut out = s.push(b"\xff\xfehunter22\xc3");
         out.extend(s.finish());
         assert_eq!(out, b"\xff\xfe<redacted>\xc3");
+    }
+
+    /// Thousands of values sharing a long prefix: each is found, each near
+    /// miss is not, and the work does not grow with the number of values.
+    #[test]
+    fn a_large_set_matches_exactly_and_quickly() {
+        let values: Vec<String> = (0..20_000)
+            .map(|i| format!("-----shared-prefix-{i:08}-tail"))
+            .collect();
+        let set = SecretSet::new(&values).unwrap();
+        let mut s = Scrubber::new(set.clone());
+        let mut input = Vec::new();
+        for v in values.iter().step_by(1000) {
+            input.extend_from_slice(v.as_bytes());
+            input.push(b' ');
+        }
+        input
+            .extend_from_slice(b"-----shared-prefix-99999999-tail -----shared-prefix-00000001-tai");
+        let started = std::time::Instant::now();
+        let mut out = s.push(&input);
+        out.extend(s.finish());
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        let out = String::from_utf8(out).unwrap();
+        assert_eq!(set.redactions(), 20);
+        assert!(out.ends_with("-----shared-prefix-99999999-tail -----shared-prefix-00000001-tai"));
+        assert_eq!(out.matches(REDACTION_TOKEN).count(), 20);
+    }
+
+    /// A set whose values hold more than the cap is refused, not truncated.
+    #[test]
+    fn a_set_past_the_byte_cap_is_refused() {
+        let big = vec![b'x'; SCRUB_VALUES_MAX / 2 + 1];
+        let e = SecretSet::new([big.as_slice(), big.as_slice()]).unwrap_err();
+        assert_eq!(e.kind, crate::proto::error::ErrorKind::LimitExceeded);
+        // Values too short to count do not count towards it.
+        let ok = SecretSet::new(std::iter::repeat_n(b"short".as_slice(), 10_000_000)).unwrap();
+        assert!(ok.is_empty());
+        // At the cap exactly is fine.
+        let half = vec![b'y'; SCRUB_VALUES_MAX / 2];
+        assert!(SecretSet::new([half.as_slice(), half.as_slice()]).is_ok());
     }
 
     #[test]

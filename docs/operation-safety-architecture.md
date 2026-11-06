@@ -390,7 +390,7 @@ only; chosen with the
 directory that cannot be listed, or an entry directly in it that cannot be
 read (a symlink, a special file, a file over 1 MiB), refuses the exec before
 the child starts; the same kind of entry in a subdirectory, or past the depth
-(16) or file (4096) caps, is skipped with a warning and not scrubbed. Matching is literal on bytes, longest value
+(16) or file (4096) caps, is skipped with a warning and not scrubbed. Candidate values of 6 bytes or more may hold 4 MiB in all (`SCRUB_VALUES_MAX`); more refuses the exec (`limit_exceeded`) instead of scrubbing part of them. Matching is literal on bytes, longest value
 first, and values under 6 bytes (`SCRUB_MIN_LEN`) are never scrubbed. The
 scrub is best-effort: it does not catch output the command transformed
 (base64, hex, reversed, hashed), a secret held only in a file outside the

@@ -526,7 +526,7 @@ fn oneshot_secrets(
             .filter(|(k, _)| names.contains(k.as_str()))
             .filter_map(|(_, v)| v.clone().map(String::into_bytes)),
     );
-    Ok(crate::exec::scrub::SecretSet::new(values))
+    crate::exec::scrub::SecretSet::new(values)
 }
 
 /// `docker rm -f -- <name>`: whether the one-off container is gone (removed
