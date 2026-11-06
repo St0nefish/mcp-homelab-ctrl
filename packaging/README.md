@@ -12,7 +12,7 @@ command of its own. The design is in `docs/decisions/node-privileged-helper.md`.
 |---|---|
 | `systemd/hlctrl-priv.socket`, `systemd/hlctrl-priv@.service` | The units. The single source: the Nix module and the Ansible role both install exactly these. The service's `ExecStart` is `/usr/local/libexec/hlctrl-priv serve`; the Nix module substitutes the store path. No mount namespace options, so ZFS mounts propagate. |
 | `systemd/hlctrl-priv.tmpfiles.conf` | Creates `/run/hlctrl-priv` and `/run/hlctrl-priv/{locks,holders}` (tmpfs, root 0700). |
-| `sshd/50-hlctrl.conf` | The `Match User hlctrl` block: `ForceCommand /usr/local/libexec/hlctrl-priv relay`, TCP and stream-local forwarding, tunnels, X11 and agent forwarding off, `PermitOpen none`, `PermitListen none`, no TTY, no user rc. Nothing outside the block changes, so other users keep their forwarding. The Nix module and the Ansible role substitute the binary path. |
+| `sshd/50-hlctrl.conf` | The `Match User hlctrl` block: `ForceCommand /usr/local/libexec/hlctrl-priv relay`, TCP and stream-local forwarding, tunnels, X11 and agent forwarding off, `PermitOpen none`, `PermitListen none`, no TTY, no user rc, public-key authentication only (`AuthorizedKeysFile /etc/ssh/authorized_keys.d/%u`), keepalives. Nothing outside the block changes, so other users keep their forwarding. The Nix module and the Ansible role substitute the binary path. |
 | `ansible/hlctrl-priv/` | The Ubuntu role. Variables: `ansible/hlctrl-priv/README.md`. |
 | `ansible/deploy.yml`, `ansible/ansible.cfg` | The deployment of the role to the Ubuntu nodes of an inventory: a playbook that takes the registry credentials as plain (or vaulted) inventory values, or reads them from 1Password at run time. |
 | `ansible/update-binary.yml`, `ansible/update-binary.sh` | Binary-only update of the helper on those nodes (see Updating the helper binary). |
@@ -61,7 +61,8 @@ installs the units, adds the sshd Match block with `ForceCommand
 not 0), and links `/root/.docker/config.json` to `registryAuthFile`, which is never copied
 into the store.
 
-The policy comes from exactly one of two options; the module asserts that one is set:
+The policy comes from exactly one of `policyPath` and `policy`; the module asserts that exactly
+one is set. `configRepoUrl` and `configDir` extend `policyPath`:
 
 - `policyPath`: an absolute path the helper reads at run time, set as
   `Environment=HLCTRL_POLICY_PATH=<path>` in `hlctrl-priv@.service` (the setting the Ansible
@@ -71,7 +72,7 @@ The policy comes from exactly one of two options; the module asserts that one is
   to `uid`. The helper refuses the policy otherwise. The module adds `git` to
   `environment.systemPackages`: the helper's `policy.sync` runs
   `/run/current-system/sw/bin/git` in that clone.
-- `configRepoUrl` (with `policyPath`): an `https://`, `ssh://` or `file://` URL of the config
+- `configRepoUrl` (requires `policyPath`; optional `configDir`): an `https://`, `ssh://` or `file://` URL of the config
   repo, set as `Environment=HLCTRL_CONFIG_URL=<url>`. With it the helper creates the clone
   itself on the first `policy.sync` (shallow, sparse to `nodes/<host>/`, root-owned, 0755), so
   the node needs no clone step: the operator provides the URL and the git credentials file
@@ -246,8 +247,9 @@ and do the latter.
 NixOS nodes are not covered: they update with `nix flake update homelab-ctrl` in their
 configuration repo and a rebuild.
 
-**Ship order.** When deploying a new server release, roll the helpers with
-`update-binary.sh`, then check `hlctrl privileges --check --all-nodes`; it lists the ops whose
+**Ship order.** A new server release rolls the helpers itself at startup (or run
+`hlctrl privileges --update --all-nodes`); only a helper that predates `helper.update` needs
+`update-binary.sh`. Then check `hlctrl privileges --check --all-nodes`; it lists the ops whose
 schemas differ from the controller's, marking the ones the controller refuses (§4.6 of
 `docs/decisions/node-privileged-helper.md`), and the helper version beside the controller's.
 A running controller does not need a reconnect to pick up an updated helper: a call it

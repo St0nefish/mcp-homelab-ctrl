@@ -40,7 +40,7 @@ runs on that node.
 
 ```text
 controller (hlctrl-mcp / hlctrl)                         node
-┌──────────────────────────────┐   ssh -M -N (hlctrl)   ┌─────────────────────────────────┐
+┌──────────────────────────────┐ ssh -M -f -N (hlctrl) ┌─────────────────────────────────┐
 │ hlctrl_core::priv_client     │══════════════════════▶ │ sshd: Match User hlctrl         │
 │  one session channel per     │  session channel       │   ForceCommand hlctrl-priv relay│
 │  connection, stdin/stdout    │ ─────────────────────▶ │   └─ relay, uid hlctrl          │
@@ -61,7 +61,8 @@ controller (hlctrl-mcp / hlctrl)                         node
   `relay` (sshd's forced command), `check-policy`. The library
   (`default-features = false`) holds the wire protocol (JSON-RPC 2.0 over
   NDJSON, one typed params/result struct per op) and the primitives with one
-  definition in the workspace (`line`, the `fs::path` newtypes, the guard
+  definition in the workspace (`line`, the `path` newtypes (re-exported as
+  `hlctrl_core::fs::path`), the guard
   pattern grammar, the env-file parser), which `hlctrl-core` re-exports at their
   existing paths. The `server` feature (default) builds the helper. It depends
   on no other workspace crate. Build spec:
@@ -79,7 +80,7 @@ controller (hlctrl-mcp / hlctrl)                         node
   no gating for `pull`/`rm`/`rmi`). The per-project lock is the helper's:
   `compose.run` takes it, and a held lock completes the target as lock-busy.
   Image-staleness checker (`check` op) and the registry client it uses (§3.2).
-  Modules: `event`, `model`, `dispatch`, `deps`, `discovery`, `filter`,
+  Modules: `event`, `model`, `dispatch`, `outcome`, `deps`, `discovery`, `filter`,
   `scheduler`, `checker`, `registry`.
 - **`hlctrl-validate`** (library) — file-format syntax checks for the file tools (YAML, JSON,
   `.env`, and `.toml` files written through them); the only crate that depends on a TOML
@@ -131,7 +132,7 @@ On every managed node:
 - **Node policy** is `/etc/hlctrl/policy.yaml`, written by the NixOS module or
   the Ansible role, root-owned, and not writable through the helper. It declares
   the roots the helper may touch, the path and dataset allow/block lists, the
-  redaction rules, the compose bind policy (`[bind]`: allowed subtrees,
+  redaction rules, the compose bind policy (`bind`: allowed subtrees,
   node-level bind classes, write-tier socket-proxy opt-ins, profiles,
   per-service grants) and `exec_into_privileged`. Unknown keys fail
   the load. There is no `fs_rules` in `nodes.yaml`: an inventory that carries the
@@ -276,7 +277,7 @@ like everything else, **not** a bare-host process, with its own data directory
 (e.g. a ZFS dataset) for its state; the deployment `compose.yaml` lives with the
 node's other deployed services.
 
-- **Network:** internal-only HTTP/SSE, **never internet-exposed** — behind the
+- **Network:** internal-only HTTP (MCP streamable HTTP), **never internet-exposed** — behind the
   node's reverse proxy under an internal host name (e.g.
   `homelab-ctrl.node-1.example.org`; internal DNS only, tailnet/LAN reachable).
   The name is the *service*, not the protocol; a wildcard certificate for the
@@ -533,7 +534,9 @@ hlctrl compose <op> [<SERVICE> | --node <NODE> | --all-nodes]
               [--json | --no-tui] [--reason <TEXT>]
 ```
 
-- **Operations (`op`):** `up | down | pull | start | restart | stop | rebuild | rm | rmi | check`
+- **Operations (`op`):** `up | down | pull | start | restart | stop | kill | rebuild | rm | rmi | check`
+  - **`kill`:** sends `--signal` (a closed set, default `KILL`) to the
+    `--services` named; nothing is removed.
 - **Target selection (exactly one):** named `<SERVICE>` (resolved via `which`),
   `--node <NODE>` (all projects on that node), `--all-nodes` (all enabled nodes
   with a `docker_root`). `--include`/`--exclude` glob filters apply on top.
@@ -557,7 +560,7 @@ hlctrl compose <op> [<SERVICE> | --node <NODE> | --all-nodes]
 Other CLI commands over the helper: `hlctrl file-list`, `file-read`,
 `compose-read`, `storage`, `dataset-destroy`, `lock-status`, the node-helper file,
 dataset and docker-image commands, `hlctrl policy audit` (drafts a node's
-`[bind]` policy from what its projects mount) and `hlctrl privileges --check`
+`bind` policy from what its projects mount) and `hlctrl privileges --check`
 (§2.3).
 
 ### 5.2 MCP read surface
@@ -589,6 +592,8 @@ Gated only by base server auth (§6.1). No approval prompt.
   re-verifies.
 - `homelab_snapshot_list` — a dataset's snapshots (optionally its descendants')
   with age, transaction group and user holds.
+- `homelab_sanoid_get` — a node's sanoid configuration for one dataset (read;
+  needs `sanoid.config` in the node policy).
 - `homelab_dataset_diff` — what changed in a dataset between two of its
   snapshots (`zfs diff`); never against the live filesystem.
 - `homelab_file_read` — read one file under a service's directory, or list a
@@ -610,11 +615,11 @@ Gated only by base server auth (§6.1). No approval prompt.
 ### 5.3 MCP write surface
 
 Every mutating tool is server-gated by `require_reason` where configured
-(§6.1's policy engine) and, for nine of them, by a client-enforced approval
+(§6.1's policy engine) and, for eleven of them, by a client-enforced approval
 prompt (§6.2):
 
 - `homelab_compose` — a bounded `operation` enum (`up`, `start`, `stop`,
-  `restart`, `pull`, `rebuild`), optionally limited to named services. No
+  `restart`, `pull`, `rebuild`, `kill`), optionally limited to named services. No
   per-container verbs, no generic passthrough — the enum is the allowlist,
   args are bounded values. `up` requires a `reason`; a `reason` given for any
   operation auto-writes a changelog entry (§7).
@@ -636,6 +641,10 @@ prompt (§6.2):
   closed property set (`_set` also returns a property to its inherited value);
   `sharenfs` is in the set, with a closed option grammar, for the operator
   only.
+- `homelab_sanoid_set` / `homelab_sanoid_remove` — edit or remove one
+  dataset's section of the node's `sanoid.conf` over a closed key set, behind a
+  sha256 compare-and-swap and a sanoid check of the candidate; approval-flagged
+  (§6.2).
 - `homelab_snapshot_create` — a `pre-<slug>-<timestamp>` snapshot of one
   dataset (non-recursive; not a pool root).
 - `homelab_dataset_rollback` / `homelab_snapshot_destroy` — irreversible,
@@ -697,7 +706,7 @@ checklist, not a server guarantee.
   whatever the project's files now say. Grantable.
 - [ ] `homelab_secret_set`: writes a docker secret from 1Password. *Enforced*:
   ungrantable.
-- [ ] `homelab_dataset_create`, `_set`, `_inherit`, `_share`, `_rollback`,
+- [ ] `homelab_dataset_create`, `_set` (also `inherit: true`), `_share`, `_rollback`,
   `_destroy`: dataset mutations, two of them irreversible. Grantable.
 - [ ] `homelab_grant_create`, `_list`, `_show`, `_revoke`, `_extend`,
   `_update`, `_schema`, `_validate`, `homelab_audit_list`: minting and managing grants, reading the
@@ -766,7 +775,7 @@ credential). Everything else is gated: connect, all reads (§5.2), and every
 write (§5.3). The credential is an OAuth access token issued by the identity provider (Authelia) and
 sent as `Authorization: Bearer` (or, transitionally, the static token); the
 write surface additionally carries the client-enforced approval prompt of §6.2
-for nine of its tools, and four administration tools carry it too. Never
+for eleven of its tools, and four administration tools carry it too. Never
 per-call, never in the transcript.
 
 **OAuth 2.1 is the primary mechanism; the static token is transitional.**
@@ -1135,7 +1144,8 @@ node it meant to reach.
 - **Policy is accept-new (TOFU) by default.** `SSH_STRICT_HOST_CHECKING`
   defaults to `false`, which maps to `StrictHostKeyChecking=accept-new`: an
   unknown host is pinned on first contact, and a *changed* key is refused.
-  Set it to `true` to require the pin to exist up front. See the §9 log.
+  Set it to `true` to require the pin to exist up front. See the §9 table row
+  *Host-key policy*.
 - **The pin is only worth as much as the store that holds it.** accept-new
   buys nothing if the trust store is discarded between connections — every
   node is then "unknown" again and re-pinned without complaint, which is
@@ -1201,9 +1211,9 @@ node it meant to reach.
   content is re-parsed and compared field-by-field before landing: auto-fix may
   reformat a body, never alter frontmatter. That guard is currently unreachable
   (MD072, the only rule that would reorder keys, is off by rumdl default) and is
-  kept as insurance — enabling it would break byte-compatibility with
-  `hl-changelog.sh`'s fixed `date, summary, nodes, tags, issues` key order across
-  the entire corpus. The `rumdl` dependency is pinned to an exact version for the
+  kept as insurance — enabling it would reorder frontmatter keys away from the
+  fixed order `date, summary, nodes, tags, issues`, which the whole existing
+  corpus uses. The `rumdl` dependency is pinned to an exact version for the
   same reason: its fix behaviour defines the bytes we store.
 - `ChangelogAddResult.rules_applied` reports which markdown rules changed the
   submitted body (omitted when none did), so a caller can tell that the stored
@@ -1240,26 +1250,24 @@ node it meant to reach.
 
 ---
 
-## 8. Build phasing
+## 8. Components and verification
 
-1. **v1 (shipped)** — `hlctrl-core` + the read tools + `changelog_list`/`_show`
+1. `hlctrl-core` and the read tools, with `changelog_list`/`_show`
    (base-auth only).
-2. **v2 (shipped)** — `hlctrl-compose` parallel compose engine + `hlctrl-tui`
-   ratatui TUI + `hlctrl compose` CLI surface, plus the MCP write path
-   (`homelab_compose`, `homelab_compose_remove`,
-   `homelab_changelog_add`), gated
-   by `require_reason` and client-enforced approval (§6.2).
-3. **Node helper (implemented in this workspace).** `hlctrl-priv` with the typed
-   op set, the relay transport, node policy, flock locks, the secrets floor and
-   the compose bind policy; the controller's `priv_client`/`node_policy`; every
-   ctrl-surface node operation (files, secrets, datasets, docker, compose, locks)
-   goes through it; `packaging/` (systemd units, sshd block, Ansible role,
-   `flake.nix` module); a VM integration suite (`integration/`). The VM suites
-   are not run in PR CI. **Unverified:** that the helper is rolled out on the
-   live nodes, and the program paths and docker compose plugin location on them
-   (the VM suite verifies an Ubuntu guest only).
-4. **`hlctrl-deploy`** — archived, not built or released
-   (`archive/hlctrl-deploy/ARCHIVED.md`).
+2. `hlctrl-compose` (parallel compose engine), `hlctrl-tui` (ratatui TUI) and the
+   `hlctrl compose` CLI surface, plus the MCP write path (`homelab_compose`,
+   `homelab_compose_remove`, `homelab_changelog_add`), gated by `require_reason`
+   and client-enforced approval (§6.2).
+3. The node helper: `hlctrl-priv` with the typed op set, the relay transport,
+   node policy, flock locks, the secrets floor and the compose bind policy; the
+   controller's `priv_client`/`node_policy`; every ctrl-surface node operation
+   (files, secrets, datasets, docker, compose, locks) goes through it;
+   `packaging/` (systemd units, sshd block, Ansible role, `flake.nix` module); a
+   VM integration suite (`integration/`). The VM suites run in `ci-slow` on every
+   PR that touches a code path (`.gitea/scripts/vm-suite.sh`). **Unverified:**
+   that the helper is rolled out on the live nodes, and the program paths and
+   docker compose plugin location on them (the VM suite verifies an Ubuntu guest
+   only).
 
 The MCP server deploys as a **container on the control-plane node** (§3) — image
 built by CI to the Gitea registry, pulled by that node's `compose.yaml`.
@@ -1297,7 +1305,6 @@ Scoped to `homelab-ctrl`. (Dev-host/transport decisions live in the `devbox` doc
 
 - Tool inventory drafted in [`TOOLS.md`](TOOLS.md); remaining per-tool choices
   tracked in its "Open choices" section.
-- Transport specifics: SSE vs streamable HTTP; internal hostname; TLS wiring.
 
 ---
 
@@ -1401,5 +1408,3 @@ other repo settings are in TOOLS.md §Configuration):
 The server clones and reads only these two repos. Durable deployment conventions
 (TLS, ZFS, deploy patterns) belong in the operator's own documentation, not in
 this repo.
-
-<!-- verify-merge-a: inert doc comment for concurrent-PR verification test -->

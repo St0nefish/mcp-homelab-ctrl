@@ -20,18 +20,23 @@ MCP server that lets agents drive homelab ops.
   destroy), the service-usage rules served to agents (`usage`, from
   `docs/service-usage.md` in the crate, compiled in) and the refusal hints (`hints`).
 - `crates/hlctrl-compose` (lib) — parallel compose engine on top of
-  `hlctrl-core`: SSH-first dispatch (`docker compose --progress json -f
-  <remote> <op>`), `RunEvent` streaming, two-level concurrency (global +
+  `hlctrl-core`: dispatch through the node helper (ops `compose.run` and
+  `compose.build` over `SshRunner::priv_client`; the helper runs `docker compose
+  --progress json`), `RunEvent` streaming, two-level concurrency (global +
   per-node semaphores), dependency-ordered scheduling, image-staleness
   checking, per-container outcomes (what a run did to each container, and
   its state afterwards). Modules: `event`, `model`, `dispatch`, `outcome`,
-  `deps`, `discovery`, `filter`, `scheduler`, `checker`.
+  `deps`, `discovery`, `filter`, `scheduler`, `checker`, `registry`.
 - `crates/hlctrl-tui` (lib) — ratatui TUI driven by `hlctrl-compose`'s
   `RunEvent` stream.
 - `crates/hlctrl-cli` (bin `hlctrl`) — thin CLI over the libraries above.
   Compose surface: `hlctrl compose <up|down|pull|start|restart|stop|kill|rebuild|rm|rmi|check>`,
   with single-service / `--node` / `--all-nodes` targeting and
-  TUI (default) / `--json` (NDJSON) / `--no-tui` rendering. `hlctrl privileges
+  TUI (default) / `--json` (NDJSON) / `--no-tui` rendering. Other subcommands mirror
+  the MCP tools (`nodes`, `which`, `status`, `logs`, `compose-read`, `file-list`,
+  `file-read`, the file, secret, dataset, snapshot, docker, lock, sanoid and
+  infra-issue commands, `storage`, `usage`, `changelog`); each tool's *CLI* paragraph
+  in `docs/TOOLS.md` names its command. `hlctrl privileges
   --check [--node X | --all-nodes]` calls `meta.hello` on each node's helper and
   lists the ops whose request schema differs from this build's (per-op schema
   digests; `PrivClient` refuses those ops until the helper is updated).
@@ -55,7 +60,7 @@ MCP server that lets agents drive homelab ops.
   missing (`HL_CONFIG_URL` with the read-only `HL_CONFIG_TOKEN`, `HL_STATE_URL`
   with `HL_STATE_TOKEN`) and the webhook keeps them current.
 - `crates/hlctrl-mcp` (bin `hlctrl-mcp`) — MCP server exposing homelab ops
-  (inventory, discovery, deploys, changelog) to agents. See `docs/TOOLS.md`
+  (inventory, discovery, compose operations, file and storage tools, changelog) to agents. See `docs/TOOLS.md`
   for the tool inventory (naming, auth tiers, error model). Besides operator
   sessions (OAuth), it serves scoped grant tokens (`hlg_`, route `/mcp/grant`,
   state in `HOMELAB_MCP_STATE_DIR`): a whitelist of ops × targets, enforced at
@@ -85,8 +90,13 @@ MCP server that lets agents drive homelab ops.
   reference.
 - `docs/DESIGN.md` — architecture, auth model, build phasing (source of
   truth for how the pieces fit together). `docs/TOOLS.md` — MCP tool
-  inventory/spec. Other `docs/*.md` files are point-in-time design/review
-  docs (migration plans, code-review writeups).
+  inventory/spec. `docs/setup.md` — the runbook for standing up a controller and
+  its nodes (written for a coding agent to execute). The other `docs/*.md` files
+  are living specs too: `docs/operation-safety-architecture.md`,
+  `docs/filesystem-privileges.md`, `docs/file-management-design.md` (file and
+  secret tools) and `docs/mcp-oauth-design.md` (OAuth resource server).
+  `docs/decisions/` holds the point-in-time records (migration plans,
+  code-review write-ups); its paths and names are as of when each was written.
 
 ## Commands
 
@@ -121,8 +131,9 @@ docker/dev/nix-check.sh module-policy-modes  # one check; this one is eval-only
 ```
 
 VM-backed integration tests are `#[ignore]`d and require a live QEMU VM (see
-`integration/README.md`). CI runs them in `ci-slow` on every PR that touches a
-code path, on the PR merged onto master (`.gitea/scripts/vm-suite.sh`). Locally (needs
+`integration/README.md`). CI runs them in the `vm` job that `ci-slow` gates, on every
+armed PR that touches a code path, on the PR merged onto master
+(`.gitea/scripts/vm-suite.sh`). Locally (needs
 `integration/vm.conf.local` and the `x86_64-unknown-linux-musl` target):
 
 ```bash
@@ -150,7 +161,7 @@ code path, on the PR merged onto master (`.gitea/scripts/vm-suite.sh`). Locally 
   (e.g. `fix(ci): give each test VM a unique bridge MAC`,
   `feat(mcp): read secrets from *_FILE so docker secrets work`,
   `chore(docker): build release images on the same Rust CI validates`).
-  Scope is usually a crate area (`mcp`, `deploy`, `ssh`, `tui`, `ci`,
+  Scope is usually a crate area (`mcp`, `priv`, `ssh`, `tui`, `ci`,
   `docker`) or omitted for cross-cutting changes.
 - Workspace crates publish to a private Gitea cargo registry
   (`.cargo/config.toml`, registry `gitea`); every member crate sets
@@ -274,6 +285,10 @@ behaviour and leaves the docs describing the old behaviour is incomplete.
 
 - **`docs/DESIGN.md`** — architecture and auth model. Update when the shape of
   the system changes.
+- **`docs/setup.md`** — the runbook for standing up a controller and its nodes.
+  Update in the same commit as any change to the server's environment variables
+  or startup refusals, the node install steps or packaging, the inventory or
+  policy schema, or the image build.
 - **`docs/TOOLS.md`** — the MCP tool contract. Update in the same commit as any
   change to a tool's name, arguments, response shape, auth tier, or error codes.
   Spec it from the code, never from a neighbouring entry.
@@ -391,9 +406,8 @@ deny-list. A check someone can forget to call is not a guard.
 **The raw SSH transport.** `SshRunner::run_remote`, `run_remote_streaming` and
 `run_remote_with_stdin` still exist, taking a `&RemoteCmd`
 (`hlctrl_core::remote_cmd`). Production code does not call them; node work goes
-through the helper. Their only callers are the VM integration tests
-(`hlctrl-core/tests/integration/connect_errors.rs`,
-`hlctrl-compose/tests/integration/smoke.rs`) and a unit test of the
+through the helper. Their only caller is the VM integration test
+`hlctrl-core/tests/integration/connect_errors.rs` and a unit test of the
 `FakeHelper` fake; every other mention is an `SshRunner` impl or test double.
 `RemoteCmd` shell-quotes every runtime value passed to `.arg()` / `.args()`,
 takes structure only as a `Frag` (`frag!("...")`, a `&'static str`, which fails

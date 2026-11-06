@@ -26,9 +26,8 @@ The artifacts that provide these requirements are in `packaging/` (see its `READ
 - **The helper serves a closed set of typed operations.** None runs a caller-chosen program or
   takes a caller-chosen flag. What it may touch on this node is set by the node policy (§2.4),
   which only root can edit.
-- **Elevation is not granted per command.** There is no sudoers fragment, no per-command grant
-  list and no `hlctrl privileges` renderer. Granting `hlctrl` anything beyond the relay is not
-  part of the design.
+- **Elevation is the helper's alone.** `hlctrl` has no sudo grant and no group that confers
+  privilege; it has nothing beyond the relay.
 
 ## 2. What the helper needs on a node
 
@@ -49,13 +48,13 @@ On Ubuntu the helper can replace its own binary (`helper.update`, when the polic
   `<binary>.prev` there and renames `<binary>.new` over the binary, as root;
 - network egress to the registry host named by `update.registry_url` (`https`), which the
   unit's `RestrictAddressFamilies` already allows (`AF_INET`, `AF_INET6`);
-- optionally `/root/.config/hlctrl/registry-token` (not needed for the `stonefish` registry, whose generic packages download anonymously; only for a registry that requires auth), a root-owned regular file with no group or
+- optionally `/root/.config/hlctrl/registry-token` (optional: without it the download is anonymous, which suffices for a registry whose generic packages are public), a root-owned regular file with no group or
   other permission bit holding one registry token, read only when it exists; without it the
   download is anonymous. A file that exists and is not root-owned or is group- or
   other-accessible is refused (`denied`, rule `registry_token`) and the update does not
   proceed;
 - the public key in the policy's `update.public_key`: a release is run only after its
-  signature verifies under it.
+  signature verifies under it (`update.channel`: default and only value `release`).
 
 On NixOS the op runs `systemctl reset-failed nixos-upgrade.service` and then `systemctl start --no-block nixos-upgrade.service` and needs that unit
 to be loaded; the binary on NixOS is in the store and is never replaced by the helper.
@@ -113,8 +112,9 @@ short-lived candidate copies, which is why it stays root-only. No policy root ma
 Ansible role (`hlctrl_priv_policy`), never by the helper. It must be a regular file
 (not a symlink) owned by root, not group- or other-writable, at most 1 MiB, in directories
 (`/etc/hlctrl`, `/etc`) that are root-owned, not group/other-writable and not symlinks. Both
-packagings install it root-owned, mode 0444. Its schema (roots, `fs` allow and block
-lists, redact rules, `bind` profiles and grants, `peer_uid`, `exec_into_privileged`) and the
+packagings install it root-owned, mode 0444. Its schema (`version`, `peer_uid`,
+`exec_into_privileged`, `roots`, `fs` allow and block lists and redact rules, `bind`,
+`compose` grants, and the optional `update`, `snapshots`, `sanoid` and `btrfs` sections) and the
 rules each field must satisfy are in `node-privileged-helper.md`. Each helper process loads
 and validates the file when it starts; an edit applies to the next connection.
 
@@ -323,12 +323,13 @@ controller's own image-staleness checks query registries from the controller, wi
 - A system user and group `hlctrl` with a fixed uid, which is the policy's `peer_uid`. Shell
   `/bin/sh` (sshd runs `ForceCommand` through the login shell), password locked, home
   `/var/lib/hlctrl`, and no membership of `docker`, `sudo`, `wheel` or any other group.
-- `~/.ssh/authorized_keys` is root-owned, mode 0644, in a root-owned directory, so the
-  account cannot change its own keys. Each controller key is
+- The controller keys are in `/etc/ssh/authorized_keys.d/hlctrl`, root-owned, mode 0644 (the
+  Match block's `AuthorizedKeysFile` names that file alone), so the account, which owns its
+  home, cannot add a key without `from=`. Each controller key is
   `restrict,from="<ranges>" <key>`. `<ranges>` is required and has no default
   (`allowedSourceRanges` on NixOS, `hlctrl_priv_allowed_sources` in the role); the module
-  and the role refuse an empty list. On this homelab it is the LAN plus the Tailnet
-  (`100.64.0.0/10`). A key presented from any other address fails authentication.
+  and the role refuse an empty list. A key presented from any other address fails
+  authentication.
 - The controller connects as `HL_SSH_USER`, default `hlctrl`.
 
 ### 3.2 The sshd block
@@ -352,9 +353,13 @@ Match User hlctrl
     GatewayPorts no
     PermitListen none
     PermitOpen none
+    AuthorizedKeysFile /etc/ssh/authorized_keys.d/%u
+    ClientAliveInterval 15
+    ClientAliveCountMax 4
 ```
 
-`ForceCommand` runs the relay for every session channel, whatever the client asked for. The
+`AuthorizedKeysFile` points at the root-owned key file (§3.1); `ClientAlive*` ends a dead
+controller session within about a minute. `ForceCommand` runs the relay for every session channel, whatever the client asked for. The
 packagings substitute the installed binary path. Every forwarding is off for this user, so
 the key reaches no other unix socket (D-Bus, `systemd-userdb`) and opens no TCP connection
 from the node. The block changes nothing for other users. There is no `ChrootDirectory`.
@@ -372,14 +377,11 @@ the socket. It parses nothing and applies no policy. If it cannot connect it pri
 to stderr and exits 69. The helper's peer check (`SO_PEERCRED`) then admits only uid
 `peer_uid` and root.
 
-## 4. Why there are no sudo grants
+## 4. Privilege model
 
-- Sudoers scopes which programs are reachable but cannot constrain their flags or operands,
-  so a wildcard grant such as `chown *` or `tee *` is a grant over the whole node. The
-  helper's operations have fixed argv shapes with typed holes, validated before exec.
-- Group membership (`docker`) is root by another name. `hlctrl` has none.
-- Grants written by hand per node drift from the code. The helper's operation set ships in
-  one binary with one policy file per node.
+- The controller holds no privilege on a node. The helper's operations have fixed argv shapes
+  with typed holes, validated before exec; the `hlctrl` account is in no `docker`, `sudo` or
+  `wheel` group. The operation set ships in one binary with one policy file per node.
 - The controller never runs a command of its own choosing on the host, so no shell is
   opened for it: its only session channels are relay channels. The one caller-supplied
   command, `docker.exec` (`homelab_docker_exec`), is an argv run by the helper inside a
@@ -445,7 +447,7 @@ Table output, one line per node:
 `(client <version>)` appears only when the helper was built from another version; that
 difference is informational, not a warning.
 
-`--json` prints `{user, nodes: [...]}`: for an answering node `{node, host, status: "ok",
+`-o json` prints `{user, nodes: [...]}`: for an answering node `{node, host, status: "ok",
 helper_version, client_version, protocol: {min, max}, ops: <count>, policy_digest,
 op_digests: <bool>, schema_mismatch: [{op, params, result, refused}], refused_ops: [...],
 warnings: [...]}`, where `warnings` holds only the incompatibilities, `op_digests` is whether
