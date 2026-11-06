@@ -20,7 +20,7 @@ use hlctrl_priv::proto::docker_ops::{
 use hlctrl_priv::proto::types::{PathRef, ProjectName, RelPath, ServiceName};
 
 use crate::config::Config;
-use crate::error::{HlError, Result, error_chain};
+use crate::error::{HlError, Result, SshError, error_chain};
 use crate::inventory::Inventory;
 use crate::remote_cmd::validate_identifier;
 use crate::ssh::SshRunner;
@@ -214,7 +214,12 @@ pub async fn which_scoped(
 ) -> Result<WhichResult> {
     // CE-4: reject service names that start with '-' or contain characters
     // outside [A-Za-z0-9._-] before they reach any node.
-    validate_identifier("service", service).map_err(HlError::from)?;
+    // A bad name is the caller's input, not a transport failure: it is
+    // `invalid_input`, not `ssh`.
+    validate_identifier("service", service).map_err(|e| match e {
+        SshError::Quote(message) => HlError::InvalidInput { message },
+        other => HlError::from(other),
+    })?;
 
     // Determine target nodes: the enabled nodes with a helper. A node marked
     // `helper: false` (a firewall) has no containers and no helper, so it is
@@ -609,8 +614,10 @@ pub async fn status_with(
     };
 
     let mut targets: Vec<(&str, _)> = match node {
-        // CD-7: mirror which() — unknown/disabled node is an explicit error,
-        // not a silent empty result that the operator reads as "success".
+        // CD-7: an unknown or disabled node is an explicit error, not a
+        // silent empty result that the operator reads as "success". This
+        // differs from `which_scoped`, which treats a disabled node as
+        // contributing no matches: only status raises for a disabled node.
         Some(name) => match inv.get(name) {
             Some(entry) if entry.enabled && entry.has_helper() => vec![(name, entry)],
             Some(entry) if entry.enabled => vec![], // helper-less: nothing to ask
@@ -2568,7 +2575,28 @@ nodes:
     #[tokio::test]
     async fn which_rejects_leading_dash_service_name() {
         let result = which(&Nodes::new(), &test_inv(), &test_cfg(), "--no-deps", None).await;
-        assert!(result.is_err(), "{result:?}");
+        assert!(
+            matches!(result, Err(HlError::InvalidInput { .. })),
+            "{result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn which_rejects_empty_and_overlong_service_names_as_invalid_input() {
+        for bad in [String::new(), "a".repeat(65)] {
+            let result = which(&Nodes::new(), &test_inv(), &test_cfg(), &bad, None).await;
+            assert!(
+                matches!(result, Err(HlError::InvalidInput { .. })),
+                "{bad:?}: {result:?}"
+            );
+        }
+        // 64 characters is the longest accepted name.
+        let ok = "a".repeat(64);
+        let runner = Nodes::new()
+            .up("nodea.host", empty())
+            .up("nodeb.host", empty());
+        let result = which(&runner, &test_inv(), &test_cfg(), &ok, None).await;
+        assert!(result.is_ok(), "{result:?}");
     }
 
     #[tokio::test]
@@ -2581,7 +2609,10 @@ nodes:
             None,
         )
         .await;
-        assert!(result.is_err(), "{result:?}");
+        assert!(
+            matches!(result, Err(HlError::InvalidInput { .. })),
+            "{result:?}"
+        );
     }
 
     #[tokio::test]

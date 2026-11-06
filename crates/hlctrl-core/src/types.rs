@@ -232,25 +232,6 @@ pub struct ChangelogEntrySummary {
 }
 
 // ---------------------------------------------------------------------------
-// homelab_compose — v2
-// ---------------------------------------------------------------------------
-
-// v2: write tool result for compose operations.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ComposeResult {
-    pub operation: String,
-    pub service: String,
-    pub node: String,
-    pub pulled: bool,
-    pub built: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub image_before: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub image_after: Option<String>,
-    pub ok: bool,
-}
-
-// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 

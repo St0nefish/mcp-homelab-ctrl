@@ -107,10 +107,12 @@ impl OpResolver {
     }
 
     /// A resolver for `token` (`None`: no backend), bounded by `timeout_secs`
-    /// when that parses as whole seconds, else by [`DEFAULT_TIMEOUT`].
+    /// when that parses as a positive whole number of seconds, else by
+    /// [`DEFAULT_TIMEOUT`] (a timeout of 0 would fail every read).
     pub fn from_settings(token: Option<String>, timeout_secs: Option<&str>) -> Option<Self> {
         let timeout = timeout_secs
             .and_then(|v| v.parse::<u64>().ok())
+            .filter(|n| *n > 0)
             .map_or(DEFAULT_TIMEOUT, Duration::from_secs);
         token.map(|t| Self::new(t).with_timeout(timeout))
     }
@@ -506,7 +508,14 @@ mod tests {
 
     #[test]
     fn a_missing_or_unparsable_timeout_is_the_default() {
-        for raw in [None, Some(""), Some("soon"), Some("-1"), Some("1.5")] {
+        for raw in [
+            None,
+            Some(""),
+            Some("soon"),
+            Some("-1"),
+            Some("1.5"),
+            Some("0"),
+        ] {
             let r = OpResolver::from_settings(Some("t".into()), raw).unwrap();
             assert_eq!(r.timeout, DEFAULT_TIMEOUT, "{raw:?}");
         }

@@ -95,6 +95,7 @@ pub fn run_params(target: &ComposeTarget, cmd: ComposeCmd) -> Result<RunParams> 
             ),
         });
     } else {
+        crate::model::check_services(&target.services)?;
         Some(
             target
                 .services
@@ -575,6 +576,17 @@ mod tests {
                 "{cmd:?}: {r:?}"
             );
         }
+    }
+
+    #[test]
+    fn run_params_refuses_more_services_than_the_helper_takes() {
+        use hlctrl_priv::proto::docker_ops::RUN_SERVICES_MAX;
+        let names = |n: usize| (0..n).map(|i| format!("svc{i}")).collect::<Vec<_>>();
+        let t = make_target().with_services(names(RUN_SERVICES_MAX));
+        assert!(run_params(&t, ComposeCmd::Up).is_ok());
+        let t = make_target().with_services(names(RUN_SERVICES_MAX + 1));
+        let r = run_params(&t, ComposeCmd::Up);
+        assert!(matches!(r, Err(HlError::InvalidInput { .. })), "{r:?}");
     }
 
     #[test]
