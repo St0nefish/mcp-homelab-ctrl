@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use super::{Runtime, denied};
 use crate::docker::args::{LabelFilter, UntilHours};
-use crate::docker::{self, argv_err, bad_output, capture, capture_ok, parse, says_not_found};
+use crate::docker::{self, argv_err, bad_output, capture_ok, parse};
 use crate::exec::{ChildStatus, Cmd, ExecError, RunOptions, StderrExcerpt};
 use crate::proto::docker_ops::{
     ContainerDetail, ContainerInspect, ContainerParams, ContainerRow, DfResult,
@@ -126,21 +126,13 @@ fn name_may_be_cut(e: &EnvVar) -> bool {
 }
 
 fn image_inspect(rt: &Runtime, p: &ImageInspectParams) -> Result<ImageInspect, HelperError> {
-    let c = docker::cmd(docker::docker(&rt.programs)?)
-        .lits(&["image", "inspect", "--format", parse::IMAGE_FORMAT])
-        .end_of_options()
-        .arg(&p.image)
-        .map_err(argv_err)?;
-    let out = capture(&c)?;
-    if !out.status().success() && says_not_found(&out) {
-        return Err(HelperError::new(
+    docker::image_inspect(&rt.programs, &p.image)?.ok_or_else(|| {
+        HelperError::new(
             ErrorKind::NotFound,
             format!("image {:?} does not exist", p.image.as_str()),
         )
-        .with("target", p.image.as_str()));
-    }
-    let out = out.success()?;
-    parse::image_inspect(out.stdout_bytes()).map_err(|e| bad_output(&e))
+        .with("target", p.image.as_str())
+    })
 }
 
 /// A streamed child's non-zero exit, as `command_failed`. Its stderr was

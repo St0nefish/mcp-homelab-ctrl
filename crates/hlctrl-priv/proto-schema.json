@@ -5097,6 +5097,9 @@
                 "additionalProperties": {
                   "additionalProperties": false,
                   "properties": {
+                    "annotations": {
+                      "type": "boolean"
+                    },
                     "cap_add": {
                       "items": {
                         "type": "string"
@@ -5144,6 +5147,18 @@
                         "string",
                         "null"
                       ]
+                    },
+                    "logging": {
+                      "type": "boolean"
+                    },
+                    "networks": {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    "oom": {
+                      "type": "boolean"
                     },
                     "privileged": {
                       "type": "boolean"

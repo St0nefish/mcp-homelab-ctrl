@@ -22,6 +22,9 @@
 //! | a `devices` entry that is a CDI name | `devices:<name>` | `gpu`, or that name in `devices` | `capability:devices` |
 //! | a `runtime` other than `runc` | `runtime:<value>` | `gpu` | `capability:gpu` |
 //! | a `group_add` entry | `group_add:<entry>` | that entry in `group_add` | `capability:group_add` |
+//! | an `annotations` key | `annotations:<key>` | `annotations` | `capability:annotations` |
+//! | a `logging` driver other than [`super::extract::LOCAL_LOG_DRIVERS`], or an option outside its driver's harmless ones | `logging.driver:<d>`, `logging.options.<key>` | `logging` | `capability:logging` |
+//! | a negative `oom_score_adj`, `oom_kill_disable: true` | `oom_score_adj:<n>`, `oom_kill_disable` | `oom` | `capability:oom` |
 //!
 //! A capability is allowed (`compose_grant`) only by the grant keyed on
 //! exactly this `project/service`; there is no project-wide or global grant.
@@ -40,13 +43,17 @@
 //! sharing service's own matching grant. A grant that pins `image`
 //! admits nothing unless the rendered `image` equals the pin and the service
 //! has no `build` section: each capability it would admit is then
-//! `capability:image_mismatch`; and nothing unless the pin names a digest
-//! (`@sha256:`), since a tag is a name any local build or tag can take: each
-//! is then `capability:image_unpinned`. A service that sets none of these
-//! gets no report.
+//! `capability:image_mismatch`; and nothing unless the image qualifies
+//! ([`super::image`]: no service of the project builds an image of its
+//! repository, and the local image of that name was pulled from it), since a
+//! tag is a name any local build or tag can take: each is then
+//! `capability:image_not_pulled` when the node has no image of that name,
+//! else `capability:image_unverified`. A service that sets none of these gets
+//! no report.
 //!
 //! [`volumes`] judges, under the same grant, the named volumes a service
-//! mounts that are not its project's own.
+//! mounts that are not its project's own; [`networks`] the existing networks
+//! it attaches to that are not its project's own or not a plain bridge.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -56,7 +63,8 @@ use crate::policy::schema::CapGrant;
 use crate::proto::docker_ops::{FixedBindRule as Fixed, HostPathKind, HostPathReport};
 use crate::proto::types::{ProjectName, ServiceName};
 
-use super::extract::{DeviceCount, DeviceRequest, Reservation, ServiceFacts, digest_pinned};
+use super::extract::{DeviceCount, DeviceRequest, Reservation, ServiceFacts};
+use super::image::{Doubt, provenance};
 
 /// The allow rule of a granted capability.
 pub const GRANTED: &str = "compose_grant";
@@ -226,6 +234,20 @@ fn items(f: &ServiceFacts, g: &CapGrant, net_end: impl Fn(&str) -> NetworkEnd) -
             Fixed::CapGroupAdd,
         );
     }
+    for a in &f.annotations {
+        let path = if a == "annotations" {
+            a.clone()
+        } else {
+            format!("annotations:{a}")
+        };
+        push(path, g.annotations, Fixed::CapAnnotations);
+    }
+    for l in &f.logging {
+        push(l.clone(), g.logging, Fixed::CapLogging);
+    }
+    for o in &f.oom {
+        push(o.clone(), g.oom, Fixed::CapOom);
+    }
     out
 }
 
@@ -264,9 +286,9 @@ fn grant_of<'c>(project: &ProjectName, compose: &'c Compose, svc: &str) -> Optio
 
 /// Whether a grant's `image` pin lets it admit anything for this service:
 /// no pin; or the rendered `image` equals the pin, the service builds
-/// nothing, and the pin names a digest ([`digest_pinned`]), since a tag is
-/// a name any local build or tag can take. `Err` is the refusal of every
-/// item the grant would admit.
+/// nothing, and the image qualifies ([`provenance`]), since a tag is a name
+/// any local build or tag can take. `Err` is the refusal of every item the
+/// grant would admit.
 fn image_gate(grant: Option<&CapGrant>, f: &ServiceFacts) -> Result<(), Fixed> {
     let Some(pin) = grant.and_then(|g| g.image.as_deref()) else {
         return Ok(());
@@ -274,10 +296,10 @@ fn image_gate(grant: Option<&CapGrant>, f: &ServiceFacts) -> Result<(), Fixed> {
     if f.build || f.image.as_deref() != Some(pin) {
         return Err(Fixed::CapImageMismatch);
     }
-    if !digest_pinned(pin) {
-        return Err(Fixed::CapImageUnpinned);
-    }
-    Ok(())
+    provenance(f.image_origin, f.image_built).map_err(|d| match d {
+        Doubt::NotPulled => Fixed::CapImageNotPulled,
+        Doubt::Unverified => Fixed::CapImageUnverified,
+    })
 }
 
 fn verdict(covered: bool, gate: Result<(), Fixed>, refusal: Fixed) -> (bool, String) {
@@ -324,6 +346,57 @@ pub fn volumes(
                 kind: HostPathKind::VolumeExisting,
                 path: v.name.clone(),
                 read_only: v.read_only,
+                allowed,
+                rule,
+            }
+        })
+        .collect()
+}
+
+/// An existing network a service attaches to that is not plainly its
+/// project's own bridge (§10.3 "Networks of other projects"): its driver or
+/// options are not a plain bridge's (`network_driver`), it is labelled with
+/// another compose project (`other_project_network`), or it is external or
+/// exists with no compose project label (`unowned_network`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForeignNetwork {
+    pub service: String,
+    /// The network's docker name.
+    pub name: String,
+    /// What a `network_driver` refusal is about (`driver=<d>`,
+    /// `driver_opts`); empty otherwise.
+    pub what: String,
+    pub refusal: Fixed,
+}
+
+/// Judge every [`ForeignNetwork`] against the service's grant: admitted
+/// (`compose_grant`) only when the grant's `networks` names it, under the
+/// grant's `image` pin like any capability. Kind `capability`, `path`
+/// `network:<name>` (with `:<what>` for a driver refusal).
+pub fn networks(
+    project: &ProjectName,
+    compose: &Compose,
+    facts: &BTreeMap<String, ServiceFacts>,
+    foreign: &[ForeignNetwork],
+) -> Vec<HostPathReport> {
+    let none = ServiceFacts::default();
+    foreign
+        .iter()
+        .map(|n| {
+            let grant = grant_of(project, compose, &n.service);
+            let f = facts.get(&n.service).unwrap_or(&none);
+            let covered = grant.is_some_and(|g| g.networks.contains(&n.name));
+            let (allowed, rule) = verdict(covered, image_gate(grant, f), n.refusal);
+            let path = if n.what.is_empty() {
+                format!("network:{}", n.name)
+            } else {
+                format!("network:{}:{}", n.name, n.what)
+            };
+            HostPathReport {
+                service: Some(n.service.clone()),
+                kind: HostPathKind::Capability,
+                path,
+                read_only: false,
                 allowed,
                 rule,
             }

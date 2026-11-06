@@ -26,6 +26,7 @@ pub mod content;
 pub mod extract;
 pub mod hlctrl;
 pub mod hostfs;
+pub mod image;
 pub mod keys;
 pub mod project;
 pub mod proxy;
@@ -617,6 +618,80 @@ pub fn services(
     Ok(Ok(text.lines().map(str::to_string).collect()))
 }
 
+/// `compose … [--profile <p>…] config --hash *`: each rendered service's
+/// config hash, as compose computes it for the
+/// `com.docker.compose.config-hash` label of the containers it creates, or
+/// compose's stderr when it refused the project.
+///
+/// # Errors
+///
+/// As [`render`]; `internal` for output that does not parse.
+pub fn config_hashes(
+    rt: &Runtime,
+    o: &Opened<'_>,
+    profiles: &[ProfileName],
+) -> Result<Result<BTreeMap<String, String>, String>, HelperError> {
+    let program = docker::docker(&rt.programs)?;
+    let c = with_profiles(compose_cmd(program, o, &Files::Real, false)?, profiles)?
+        .lits(&["config", "--hash", "*"]);
+    let out = docker::capture(&c)?;
+    if !out.status().success() {
+        return Ok(Err(redacted_stderr(&out)));
+    }
+    let text = std::str::from_utf8(out.stdout_bytes())
+        .map_err(|e| HelperError::internal(e.to_string()).with("reason", "unparsable_output"))?;
+    parse_config_hashes(text).map(Ok)
+}
+
+/// `<service> <hash>` per line.
+fn parse_config_hashes(text: &str) -> Result<BTreeMap<String, String>, HelperError> {
+    text.lines()
+        .filter(|l| !l.is_empty())
+        .map(|l| {
+            l.split_once(' ')
+                .filter(|(s, h)| !s.is_empty() && !h.is_empty() && !h.contains(' '))
+                .map(|(s, h)| (s.to_string(), h.to_string()))
+                .ok_or_else(|| {
+                    HelperError::internal(format!("compose printed a config hash line {l:?}"))
+                        .with("reason", "unparsable_output")
+                })
+        })
+        .collect()
+}
+
+/// The containers `start` or `restart` would start that compose created
+/// from another config than the one judged (§10.3 "Bind sources at every
+/// start"): a container of a rendered service (one of `services` when the
+/// run names some; not a `compose run` one-off) whose
+/// `com.docker.compose.config-hash` label differs from the service's hash
+/// in `hashes`. A container of a service the render does not hold (a
+/// profile not enabled, an orphan) is one compose does not start, and is
+/// not listed. Reports are `stale_container`, kind `capability`, path
+/// `container:<name>`.
+pub fn stale_containers(
+    hashes: &BTreeMap<String, String>,
+    containers: &[docker::parse::ContainerHash],
+    services: Option<&[crate::proto::types::ServiceName]>,
+) -> Vec<HostPathReport> {
+    use crate::proto::docker_ops::FixedBindRule as Fixed;
+    containers
+        .iter()
+        .filter(|c| !c.oneoff.eq_ignore_ascii_case("true"))
+        .filter(|c| services.is_none_or(|s| s.iter().any(|n| n.as_str() == c.service)))
+        .filter_map(|c| {
+            let want = hashes.get(&c.service)?;
+            (want != &c.config_hash).then(|| HostPathReport {
+                service: Some(c.service.clone()),
+                kind: HostPathKind::Capability,
+                path: format!("container:{}", c.names),
+                read_only: false,
+                allowed: false,
+                rule: Fixed::StaleContainer.id().to_string(),
+            })
+        })
+        .collect()
+}
+
 /// One service of a [`ServiceGraph`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ServiceNode {
@@ -797,11 +872,65 @@ pub fn existing_volumes(
     out
 }
 
-/// The `socket_proxy_unpinned` refusals: a service whose image is a
-/// recognized socket proxy named by tag alone ([`proxy::image_kind`],
-/// [`extract::digest_pinned`]) and that has a mount refused. It is no vetted
-/// proxy (§10.3); this says why beside the mount's own refusal.
-fn unpinned_proxies(
+/// Judge the networks the project's services attach to against the networks
+/// docker reports (`existing`, inspected): a missing non-external one is
+/// created by compose, labelled with this project, and needs nothing; a
+/// missing external one is `unowned_network`; an existing one is
+/// `network_driver` unless its driver is `bridge` and its options are the
+/// harmless bridge ones ([`keys::NET_DRIVER_OPTS`]), else
+/// `other_project_network` when labelled with another compose project, else
+/// `unowned_network` when it has no compose project label.
+pub fn existing_networks(
+    project: &str,
+    uses: &[extract::NamedNetworkUse],
+    existing: &[docker::NetworkInfo],
+) -> Vec<content::ForeignNetwork> {
+    use crate::proto::docker_ops::FixedBindRule as Fixed;
+    let mut out = Vec::new();
+    for u in uses {
+        let foreign = |what: String, refusal| content::ForeignNetwork {
+            service: u.service.clone(),
+            name: u.name.clone(),
+            what,
+            refusal,
+        };
+        let Some(info) = existing.iter().find(|i| i.name == u.name) else {
+            if u.external {
+                out.push(foreign(String::new(), Fixed::UnownedNetwork));
+            }
+            continue;
+        };
+        if info.driver != "bridge" {
+            out.push(foreign(
+                format!("driver={}", info.driver),
+                Fixed::NetworkDriver,
+            ));
+            continue;
+        }
+        let odd_option = info
+            .options
+            .iter()
+            .flatten()
+            .any(|(k, _)| !keys::NET_DRIVER_OPTS.contains(&k.as_str()));
+        if odd_option {
+            out.push(foreign("driver_opts".into(), Fixed::NetworkDriver));
+            continue;
+        }
+        match info.compose_project() {
+            Some(p) if p == project => {}
+            Some(_) => out.push(foreign(String::new(), Fixed::OtherProjectNetwork)),
+            None => out.push(foreign(String::new(), Fixed::UnownedNetwork)),
+        }
+    }
+    out
+}
+
+/// The `socket_proxy_not_pulled` and `socket_proxy_unverified` refusals: a
+/// service whose image is a recognized socket proxy ([`proxy::image_kind`])
+/// that does not qualify ([`image::provenance`]) and that has a mount
+/// refused. It is no vetted proxy (§10.3); this says why beside the mount's
+/// own refusal.
+fn unverified_proxies(
     facts: &BTreeMap<String, extract::ServiceFacts>,
     reports: &[HostPathReport],
 ) -> Vec<HostPathReport> {
@@ -810,27 +939,79 @@ fn unpinned_proxies(
         .iter()
         .filter_map(|(svc, f)| {
             let image = f.image.as_deref()?;
+            proxy::image_kind(image)?;
+            let doubt = image::provenance(f.image_origin, f.image_built).err()?;
             let refused_mount = reports.iter().any(|r| {
                 r.service.as_deref() == Some(svc.as_str()) && !r.allowed && r.kind.is_mount()
             });
-            (proxy::image_kind(image).is_some() && !extract::digest_pinned(image) && refused_mount)
-                .then(|| HostPathReport {
-                    service: Some(svc.clone()),
-                    kind: HostPathKind::Capability,
-                    path: format!("image:{image}"),
-                    read_only: false,
-                    allowed: false,
-                    rule: Fixed::SocketProxyUnpinned.id().to_string(),
-                })
+            let rule = match doubt {
+                image::Doubt::NotPulled => Fixed::SocketProxyNotPulled,
+                image::Doubt::Unverified => Fixed::SocketProxyUnverified,
+            };
+            refused_mount.then(|| HostPathReport {
+                service: Some(svc.clone()),
+                kind: HostPathKind::Capability,
+                path: format!("image:{image}"),
+                read_only: false,
+                allowed: false,
+                rule: rule.id().to_string(),
+            })
         })
         .collect()
+}
+
+/// Inspect, once per image, the image of every service whose provenance a
+/// verdict reads ([`image`]): a recognized socket proxy's, and one a grant
+/// pins and the service runs. An image of a repository the project builds is
+/// not inspected (it never qualifies), nor is a name that is not an
+/// [`ImageRef`](crate::proto::docker_ops::ImageRef); both stay
+/// [`image::Origin::Unchecked`].
+///
+/// # Errors
+///
+/// docker's.
+fn inspect_origins(
+    rt: &Runtime,
+    project: &crate::proto::types::ProjectName,
+    facts: &mut BTreeMap<String, extract::ServiceFacts>,
+) -> Result<(), HelperError> {
+    let compose = rt.policy.compose();
+    let mut seen: BTreeMap<String, image::Origin> = BTreeMap::new();
+    for (svc, f) in facts.iter_mut() {
+        let Some(name) = f.image.clone() else {
+            continue;
+        };
+        let pinned = crate::proto::types::ServiceName::parse(svc)
+            .ok()
+            .and_then(|s| compose.grant(project, &s))
+            .and_then(|g| g.image.as_deref())
+            == Some(name.as_str());
+        if f.image_built || !(pinned || proxy::image_kind(&name).is_some()) {
+            continue;
+        }
+        if let Some(o) = seen.get(&name) {
+            f.image_origin = *o;
+            continue;
+        }
+        let Ok(r) = crate::proto::docker_ops::ImageRef::parse(&name) else {
+            continue;
+        };
+        let inspect = docker::image_inspect(&rt.programs, &r)?;
+        let o = image::origin(&name, inspect.as_ref().map(|i| i.repo_digests.as_slice()));
+        seen.insert(name, o);
+        f.image_origin = o;
+    }
+    Ok(())
 }
 
 /// The rendered config's services and every verdict on it: each host path's
 /// (the bind check), including named volumes that already exist with bind
 /// options (`volume_existing`); every service capability's
 /// ([`content::check`]); the volumes that are not the project's own
-/// ([`content::volumes`]); and what is refused whatever the policy
+/// ([`content::volumes`]) and the existing networks that are not its own
+/// plain bridges ([`content::networks`]); the provenance of every image a socket proxy or a
+/// grant's pin needs ([`image`], inspected here); and what is refused
+/// whatever the policy
 /// ([`extract::Refused`]: unjudged keys and volume drivers). `read_files` are
 /// the files the pre-check found compose reading ([`Precheck::read_files`]);
 /// no writable mount may cover one.
@@ -845,8 +1026,9 @@ pub fn full_check(
     rendered: &[u8],
     read_files: &[NormPath],
 ) -> Result<(Vec<String>, Vec<HostPathReport>), HelperError> {
-    let r = extract::rendered(rendered, o.project.name.as_str())
+    let mut r = extract::rendered(rendered, o.project.name.as_str())
         .map_err(|e| HelperError::internal(e.to_string()).with("reason", "unparsable_output"))?;
+    inspect_origins(rt, &o.project.name, &mut r.facts)?;
     let mut paths = r.host_paths;
     let mut existing = ExistingVolumes::default();
     if !r.named_volumes.is_empty() {
@@ -864,8 +1046,8 @@ pub fn full_check(
         ..o.scope()
     };
     let mut reports = bind::check_with(&scope, rt.policy.bind(), &paths, &r.facts, &RealHostFs);
-    let unpinned = unpinned_proxies(&r.facts, &reports);
-    reports.extend(unpinned);
+    let unverified = unverified_proxies(&r.facts, &reports);
+    reports.extend(unverified);
     reports.extend(content::check(
         &o.project.name,
         rt.policy.compose(),
@@ -878,6 +1060,21 @@ pub fn full_check(
         &existing.foreign,
     ));
     reports.extend(existing.refused);
+    if !r.named_networks.is_empty() {
+        let names = docker::network_names(&rt.programs)?;
+        let used: Vec<&docker::args::NetworkName> = names
+            .iter()
+            .filter(|n| r.named_networks.iter().any(|u| u.name == n.as_str()))
+            .collect();
+        let infos = docker::network_inspect(&rt.programs, &used)?;
+        let foreign = existing_networks(o.project.name.as_str(), &r.named_networks, &infos);
+        reports.extend(content::networks(
+            &o.project.name,
+            rt.policy.compose(),
+            &r.facts,
+            &foreign,
+        ));
+    }
     reports.extend(r.refused.into_iter().map(|x| HostPathReport {
         service: x.service,
         kind: x.kind,
@@ -998,6 +1195,44 @@ mod tests {
         assert_eq!(tool.optional, ["opt"]);
         assert_eq!(tool.profiles, [ProfileName::parse("tools").unwrap()]);
         assert!(g["opt"].optional.is_empty() && g["opt"].depends_on.is_empty());
+    }
+
+    fn hashed(service: &str, oneoff: &str, hash: &str) -> docker::parse::ContainerHash {
+        docker::parse::ContainerHash {
+            names: format!("web-{service}-1"),
+            service: service.into(),
+            oneoff: oneoff.into(),
+            config_hash: hash.into(),
+        }
+    }
+
+    /// A container whose recorded hash differs from its service's rendered
+    /// one is stale; a one-off, a container of a service not rendered, and
+    /// one of a service the run does not name are not judged.
+    #[test]
+    fn a_container_created_from_another_config_is_stale() {
+        let hashes = parse_config_hashes("app aaa\ndb bbb\n").unwrap();
+        let containers = [
+            hashed("app", "False", "aaa"),
+            hashed("db", "False", "old"),
+            hashed("app", "True", "old"),
+            hashed("gone", "False", "x"),
+        ];
+        let got: Vec<(String, String)> = stale_containers(&hashes, &containers, None)
+            .into_iter()
+            .map(|r| (r.path, r.rule))
+            .collect();
+        assert_eq!(
+            got,
+            [(
+                "container:web-db-1".to_string(),
+                "stale_container".to_string()
+            )]
+        );
+        let app = [crate::proto::types::ServiceName::parse("app").unwrap()];
+        assert!(stale_containers(&hashes, &containers, Some(&app)).is_empty());
+        assert!(parse_config_hashes("app\n").is_err());
+        assert!(parse_config_hashes("app a b\n").is_err());
     }
 
     /// An unknown YAML tag in an included file stops the check.

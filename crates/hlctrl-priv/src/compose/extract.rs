@@ -65,6 +65,18 @@ pub struct NamedVolumeUse {
     pub external: bool,
 }
 
+/// A network a service attaches to, for the existing-network lookup
+/// ([`super::existing_networks`]). The docker names `host` (judged as host
+/// networking by the content check) and `none` are not listed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamedNetworkUse {
+    pub service: String,
+    /// The network's docker name ([`network_name`]).
+    pub name: String,
+    /// The top-level network is `external`: compose never creates it.
+    pub external: bool,
+}
+
 /// An entry of the rendered config refused outright, whatever the policy:
 /// an [`super::keys::Unjudged`] key (`unjudged_key`, kind
 /// [`HostPathKind::Capability`]) or a volume whose driver or options are not
@@ -84,6 +96,7 @@ pub struct Rendered {
     pub services: Vec<String>,
     pub host_paths: Vec<HostPath>,
     pub named_volumes: Vec<NamedVolumeUse>,
+    pub named_networks: Vec<NamedNetworkUse>,
     /// Per service, what the bind check needs to recognize a vetted
     /// docker-socket proxy (§10.3) and what the content check judges
     /// (§10.10).
@@ -101,6 +114,13 @@ pub struct ServiceFacts {
     pub image: Option<String>,
     /// A `build` section is present: the image is built here.
     pub build: bool,
+    /// Some service of the project (this one included) builds or tags an
+    /// image of this service's `image` repository
+    /// ([`built_repositories`]).
+    pub image_built: bool,
+    /// Where the local image `image` names came from, when
+    /// [`super::full_check`] inspected it ([`super::image::Origin`]).
+    pub image_origin: super::image::Origin,
     /// `environment` (with every `env_file` merged in by compose). A value
     /// of `None` is a variable compose left unset.
     pub environment: BTreeMap<String, Option<String>>,
@@ -146,6 +166,136 @@ pub struct ServiceFacts {
     /// The named volumes the service mounts whose driver or `driver_opts`
     /// are not judged ([`VolumeOpts::Unjudged`]), by docker name.
     pub unjudged_volumes: Vec<String>,
+    /// Each `annotations` key, as rendered (`annotations` alone for a value
+    /// not read as a map or a `key=value` list): OCI annotations, which a
+    /// runtime other than runc can act on (CDI device injection, crun's
+    /// `run.oci.*`).
+    pub annotations: Vec<String>,
+    /// What `logging` sets beyond a local log ([`logging_items`]):
+    /// `logging.driver:<d>` for a driver not in [`LOCAL_LOG_DRIVERS`],
+    /// `logging.options.<key>` for an option not in its driver's harmless
+    /// list, `logging` for a value not read.
+    pub logging: Vec<String>,
+    /// What exempts the container from the OOM killer: `oom_score_adj:<n>`
+    /// for a negative (or unreadable) value, `oom_kill_disable` when set.
+    pub oom: Vec<String>,
+}
+
+/// The logging drivers that keep the log on the node: docker's own files,
+/// the journal, or nothing. Not `syslog`, `gelf`, `fluentd`, `awslogs`,
+/// `splunk`, `etwlogs`, `gcplogs` or a plugin: each makes dockerd, as root,
+/// connect to an address or socket the policy never sees.
+pub const LOCAL_LOG_DRIVERS: &[&str] = &["json-file", "local", "journald", "none"];
+
+/// The logging options every driver accepts and that only shape delivery.
+const LOG_OPTS_COMMON: &[&str] = &["mode", "max-buffer-size"];
+
+/// The harmless options of a [`LOCAL_LOG_DRIVERS`] driver; `None` (the
+/// daemon's default driver) is judged as `json-file`, docker's default.
+fn log_opts(driver: Option<&str>) -> &'static [&'static str] {
+    match driver {
+        None | Some("json-file") => &[
+            "max-size",
+            "max-file",
+            "compress",
+            "labels",
+            "labels-regex",
+            "env",
+            "env-regex",
+            "tag",
+        ],
+        Some("local") => &["max-size", "max-file", "compress"],
+        Some("journald") => &["tag", "labels", "labels-regex", "env", "env-regex"],
+        _ => &[],
+    }
+}
+
+/// What a service's `logging` sets beyond a local log
+/// ([`ServiceFacts::logging`]).
+fn logging_items(v: Option<&Json>) -> Vec<String> {
+    let m = match v {
+        None | Some(Json::Null) => return Vec::new(),
+        Some(Json::Object(m)) => m,
+        Some(other) if !non_empty_value(other) => return Vec::new(),
+        Some(_) => return vec!["logging".into()],
+    };
+    let mut out = Vec::new();
+    let driver = match m.get("driver") {
+        None | Some(Json::Null) => None,
+        Some(Json::String(d)) if d.is_empty() => None,
+        Some(Json::String(d)) => Some(d.as_str()),
+        Some(other) => {
+            out.push(format!("logging.driver:{other}"));
+            return out;
+        }
+    };
+    if let Some(d) = driver
+        && !LOCAL_LOG_DRIVERS.contains(&d)
+    {
+        out.push(format!("logging.driver:{d}"));
+        return out;
+    }
+    match m.get("options") {
+        None | Some(Json::Null) => {}
+        Some(Json::Object(opts)) => {
+            let known = log_opts(driver);
+            for k in opts.keys() {
+                if !(known.contains(&k.as_str()) || LOG_OPTS_COMMON.contains(&k.as_str())) {
+                    out.push(format!("logging.options.{k}"));
+                }
+            }
+        }
+        Some(other) if non_empty_value(other) => out.push("logging.options".into()),
+        Some(_) => {}
+    }
+    out
+}
+
+/// What a service sets that exempts it from the OOM killer
+/// ([`ServiceFacts::oom`]).
+fn oom_items(def: &Json) -> Vec<String> {
+    let mut out = Vec::new();
+    match def.get("oom_score_adj") {
+        None | Some(Json::Null) => {}
+        Some(Json::Number(n)) if n.as_i64().is_some_and(|v| v >= 0) => {}
+        Some(other) => out.push(format!("oom_score_adj:{other}")),
+    }
+    // Any value but absent, null or `false` is judged as `true`.
+    if def
+        .get("oom_kill_disable")
+        .is_some_and(|v| !matches!(v, Json::Null | Json::Bool(false)))
+    {
+        out.push("oom_kill_disable".into());
+    }
+    out
+}
+
+/// The keys of a service's `annotations` ([`ServiceFacts::annotations`]).
+fn annotation_keys(v: Option<&Json>) -> Vec<String> {
+    match v {
+        None | Some(Json::Null) => Vec::new(),
+        Some(Json::Object(m)) => m.keys().cloned().collect(),
+        Some(Json::Array(a)) => a
+            .iter()
+            .map(|e| match e.as_str() {
+                Some(s) => s.split_once('=').map_or(s, |(k, _)| k).to_string(),
+                None => "annotations".to_string(),
+            })
+            .collect(),
+        Some(other) if non_empty_value(other) => vec!["annotations".into()],
+        Some(_) => Vec::new(),
+    }
+}
+
+/// A value other than null, `false`, `""`, `[]` or `{}`.
+fn non_empty_value(v: &Json) -> bool {
+    match v {
+        Json::Null | Json::Bool(false) => false,
+        Json::String(s) => !s.is_empty(),
+        Json::Array(a) => !a.is_empty(),
+        Json::Object(m) => !m.is_empty(),
+        _ => true,
+    }
 }
 
 /// One device request of a service, as the content check (§10.10) judges
@@ -356,6 +506,23 @@ pub const CONFINING_SECURITY_OPTS: &[&str] = &[
     "apparmor:docker-default",
 ];
 
+/// The top-level network keys a service attaches to (`networks`, a map or a
+/// list).
+fn attached_networks(def: &Json) -> Vec<&str> {
+    match def.get("networks") {
+        Some(Json::Object(m)) => m.keys().map(String::as_str).collect(),
+        Some(Json::Array(a)) => a.iter().filter_map(as_str).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Whether the top-level network `key` is `external`.
+fn network_external(top: Option<&serde_json::Map<String, Json>>, key: &str) -> bool {
+    top.and_then(|t| t.get(key))
+        .and_then(|d| d.get("external"))
+        .is_some_and(|e| e.as_bool().unwrap_or(true))
+}
+
 /// The docker name of the top-level network `key` a service attaches to,
 /// as compose resolves it: its `name`, else `key` itself when external,
 /// else `<project>_<key>`.
@@ -417,6 +584,9 @@ fn service_facts(
         device_cgroup_rules: string_list(def, "device_cgroup_rules"),
         group_add: string_list(def, "group_add"),
         volumes_from: non_empty(def, "volumes_from"),
+        annotations: annotation_keys(def.get("annotations")),
+        logging: logging_items(def.get("logging")),
+        oom: oom_items(def),
         ..ServiceFacts::default()
     };
     f.host_modes = HOST_MODE_KEYS
@@ -430,12 +600,7 @@ fn service_facts(
     // An attachment to the predefined `host` network (a top-level network
     // whose docker name is `host`) is host networking, as `network_mode:
     // host` is; it takes that key's place in the order.
-    let attached: Vec<&str> = match def.get("networks") {
-        Some(Json::Object(m)) => m.keys().map(String::as_str).collect(),
-        Some(Json::Array(a)) => a.iter().filter_map(as_str).collect(),
-        _ => Vec::new(),
-    };
-    let on_host = attached
+    let on_host = attached_networks(def)
         .iter()
         .any(|k| network_name(top_networks, k, project) == "host");
     if on_host && !f.host_modes.iter().any(|(k, _)| *k == "network_mode") {
@@ -563,6 +728,17 @@ pub fn is_remote_context(s: &str) -> bool {
         || s.starts_with("target:")
 }
 
+/// Whether an `include` or `extends` value is a plain local path, which
+/// compose reads from the filesystem: no `://` (a URL of any scheme), not
+/// `github.com/...`, and no `:` or `@` in its first component (an scp-like
+/// git ref `user@host:path` or `host:path`, whatever the user). Anything
+/// else may be fetched by one of compose's remote loaders, so it is judged
+/// remote: fail closed.
+pub fn is_local_file_ref(s: &str) -> bool {
+    let first = s.split('/').next().unwrap_or_default();
+    !(s.contains("://") || s.starts_with("github.com/") || first.contains([':', '@']))
+}
+
 /// What a named volume's driver and options give a container (§10.3).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VolumeOpts {
@@ -661,21 +837,36 @@ fn string_map(v: Option<&Json>) -> Result<Option<BTreeMap<String, String>>, ()> 
     }
 }
 
-/// Whether `image` is pinned by digest (`<name>[:tag]@sha256:<64 hex>`):
-/// a reference that names content, which no local build or tag can take
-/// (§10.3, §10.10). A tag alone names whatever image last took it.
-pub fn digest_pinned(image: &str) -> bool {
-    let Some((name, digest)) = image.rsplit_once('@') else {
-        return false;
-    };
-    let Some(hex) = digest.strip_prefix("sha256:") else {
-        return false;
-    };
-    !name.is_empty()
-        && hex.len() == 64
-        && hex
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+/// The repositories ([`super::image::repository`]) the project's builds
+/// give an image of: each building service's `image`, else compose's
+/// default name `<project>-<service>`, and each `build.tags` entry. A
+/// service running an image of one of them runs what the project built,
+/// whatever its tag ([`ServiceFacts::image_built`]).
+pub fn built_repositories(
+    services: &serde_json::Map<String, Json>,
+    project: &str,
+) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for (svc, def) in services {
+        let Some(build) = def.get("build").filter(|b| !b.is_null()) else {
+            continue;
+        };
+        let name = def
+            .get("image")
+            .and_then(as_str)
+            .map_or_else(|| format!("{project}-{svc}"), str::to_string);
+        out.extend(super::image::repository(&name));
+        out.extend(
+            build
+                .get("tags")
+                .and_then(Json::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(as_str)
+                .filter_map(super::image::repository),
+        );
+    }
+    out
 }
 
 /// A short-syntax volume `src:dst[:opts]`: the source and read-only flag
@@ -825,10 +1016,26 @@ pub fn rendered(bytes: &[u8], project: &str) -> Result<Rendered, ExtractError> {
         }
     }
 
+    let built = built_repositories(services, project);
     for (svc, def) in services {
         out.services.push(svc.clone());
-        out.facts
-            .insert(svc.clone(), service_facts(def, top_networks, project));
+        let mut facts = service_facts(def, top_networks, project);
+        facts.image_built = facts
+            .image
+            .as_deref()
+            .and_then(super::image::repository)
+            .is_some_and(|r| built.contains(&r));
+        out.facts.insert(svc.clone(), facts);
+        for key in attached_networks(def) {
+            let name = network_name(top_networks, key, project);
+            if name != "host" && name != "none" {
+                out.named_networks.push(NamedNetworkUse {
+                    service: svc.clone(),
+                    name,
+                    external: network_external(top_networks, key),
+                });
+            }
+        }
         let s = Some(svc.as_str());
 
         // env_file: strings, or {path, required}.
@@ -1620,20 +1827,35 @@ mod tests {
         );
     }
 
+    /// A repository any service of the project builds or tags (its `image`,
+    /// a `build.tags` entry, or compose's default `<project>-<service>`)
+    /// marks every service running an image of it, whatever its tag.
     #[test]
-    fn only_a_sha256_digest_pins_an_image() {
-        let d = "sha256:9e4b9e7517a6b660f2cc903a19b257b1852d5b3344794e3ea334ff00ae677ac2";
-        for (image, want) in [
-            (format!("tecnativa/docker-socket-proxy:0.3@{d}"), true),
-            (format!("ghcr.io/x/y@{d}"), true),
-            ("tecnativa/docker-socket-proxy:0.3".into(), false),
-            ("x@sha256:abcd".into(), false),
-            (format!("x@{}", d.to_uppercase()), false),
-            (format!("@{d}"), false),
-            (format!("x@sha512:{}", &d[7..]), false),
-        ] {
-            assert_eq!(digest_pinned(&image), want, "{image}");
-        }
+    fn an_image_built_anywhere_in_the_project_is_marked() {
+        let cfg = json!({"services": {
+            "proxy": {"image": "tecnativa/docker-socket-proxy:0.3"},
+            "builder": {"image": "app:1", "build": {"context": ".",
+                        "tags": ["docker.io/tecnativa/docker-socket-proxy:edge"]}},
+            "plain": {"image": "alpine:3.21"},
+            "named": {"image": "web-anon"},
+            "anon": {"build": "."}
+        }});
+        let r = rendered(cfg.to_string().as_bytes(), "web").unwrap();
+        let built: Vec<(&str, bool)> = r
+            .facts
+            .iter()
+            .map(|(s, f)| (s.as_str(), f.image_built))
+            .collect();
+        assert_eq!(
+            built,
+            [
+                ("anon", false),
+                ("builder", true),
+                ("named", true),
+                ("plain", false),
+                ("proxy", true),
+            ]
+        );
     }
 
     /// Volumes whose driver or options are not judged are refused, per

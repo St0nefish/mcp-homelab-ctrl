@@ -284,10 +284,19 @@ project remoteinc 'services:
       file: https://github.com/example/stack.git
       service: base
 '
+# An scp-like git extends of any user, refused the same way.
+project remotescp 'services:
+  app:
+    extends:
+      file: deploy@git.example.org:infra/stack.yml
+      service: base
+'
 
 # Node-level bind rules (§10.3): the host-metrics class and vetted socket
 # proxies. Only rendered (compose.config) and refused (compose.run), never
-# started, so no image is pulled.
+# started. The suite pulls tecnativa/docker-socket-proxy:latest and tags a
+# local alpine as tecnativa/docker-socket-proxy:hlctrl-local before it
+# judges them; hlctrl-absent never exists.
 project bindclass 'services:
   metrics:
     image: alpine:3.21
@@ -301,31 +310,36 @@ project bindclass 'services:
     volumes:
       - /proc:/host/proc
   readproxy:
-    image: tecnativa/docker-socket-proxy:0.3@sha256:9e4b9e7517a6b660f2cc903a19b257b1852d5b3344794e3ea334ff00ae677ac2
+    image: tecnativa/docker-socket-proxy:latest
     environment:
       CONTAINERS: "1"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
   writeproxy:
-    image: tecnativa/docker-socket-proxy:0.3@sha256:9e4b9e7517a6b660f2cc903a19b257b1852d5b3344794e3ea334ff00ae677ac2
+    image: tecnativa/docker-socket-proxy:latest
     environment:
       POST: "1"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
   optedin:
-    image: ghcr.io/tecnativa/docker-socket-proxy:0.3@sha256:9e4b9e7517a6b660f2cc903a19b257b1852d5b3344794e3ea334ff00ae677ac2
+    image: docker.io/tecnativa/docker-socket-proxy:latest
     environment:
       POST: "1"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
   privproxy:
-    image: tecnativa/docker-socket-proxy:0.3@sha256:9e4b9e7517a6b660f2cc903a19b257b1852d5b3344794e3ea334ff00ae677ac2
+    image: tecnativa/docker-socket-proxy:latest
     privileged: true
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
-  # A read-tier proxy named by tag alone: no vetted proxy.
-  tagproxy:
-    image: tecnativa/docker-socket-proxy:0.3
+  # A read-tier proxy whose image is a local tag: no vetted proxy.
+  localproxy:
+    image: tecnativa/docker-socket-proxy:hlctrl-local
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+  # A read-tier proxy whose image the node does not have: no vetted proxy.
+  absentproxy:
+    image: tecnativa/docker-socket-proxy:hlctrl-absent
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
   plain:
@@ -336,14 +350,22 @@ project bindclass 'services:
 '
 
 # Compose capabilities (§10.10), against the policy's compose.grants. capdeny
-# is only rendered and refused; capok, whose only service is granted exactly
-# what it sets, is brought up and down (alpine:3.21 pinned by digest, as the
-# grant's image pin must be).
+# is only rendered and refused (the suite creates the hand-made bridge
+# network hlctrl-loose that loosenet attaches to); capok, whose only service is granted exactly
+# what it sets, is brought up and down (alpine:3.21, which the suite pulls
+# first: a grant's pinned image must be one pulled from its registry).
 project capdeny 'networks:
   hostnet:
     external: true
     name: host
+  loose:
+    external: true
+    name: hlctrl-loose
 services:
+  loosenet:
+    image: alpine:3.21
+    command: ["sleep", "600"]
+    networks: [loose]
   hostnet:
     image: alpine:3.21
     command: ["sleep", "600"]
@@ -366,10 +388,16 @@ services:
     command: ["sleep", "600"]
     network_mode: host
     privileged: true
+  logsys:
+    image: alpine:3.21
+    command: ["sleep", "600"]
+    logging:
+      driver: syslog
+    oom_score_adj: -500
 '
 project capok 'services:
   app:
-    image: alpine:3.21@sha256:87a4361f6c819618a6bafa2ed5228714cb0bb22195d2b49c95eb26799990128a
+    image: alpine:3.21
     command: ["sleep", "600"]
     cap_add: [NET_ADMIN]
 '

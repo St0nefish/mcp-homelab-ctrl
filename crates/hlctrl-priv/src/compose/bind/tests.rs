@@ -1516,7 +1516,8 @@ fn floors_and_symlinks_win_over_classes() {
 
 fn tecnativa(env: &[(&str, &str)]) -> ServiceFacts {
     ServiceFacts {
-        image: Some("tecnativa/docker-socket-proxy:0.3@sha256:9e4b9e7517a6b660f2cc903a19b257b1852d5b3344794e3ea334ff00ae677ac2".into()),
+        image: Some("tecnativa/docker-socket-proxy:0.3".into()),
+        image_origin: crate::compose::image::Origin::Registry,
         environment: env
             .iter()
             .map(|(k, v)| ((*k).to_string(), Some((*v).to_string())))
@@ -1590,12 +1591,11 @@ fn a_vetted_proxy_mounts_the_socket_by_tier() {
         "ok:profile:docker-socket"
     );
     // Wollomatic, from its flags.
-    let wollo = |args: &[&str]| {
-        ServiceFacts {
-        image: Some("ghcr.io/wollomatic/socket-proxy:1@sha256:9e4b9e7517a6b660f2cc903a19b257b1852d5b3344794e3ea334ff00ae677ac2".into()),
+    let wollo = |args: &[&str]| ServiceFacts {
+        image: Some("ghcr.io/wollomatic/socket-proxy:1".into()),
+        image_origin: crate::compose::image::Origin::Registry,
         command: Some(args.iter().map(|s| s.to_string()).collect()),
         ..ServiceFacts::default()
-    }
     };
     assert_eq!(
         proxy_verdict(&b, "proxy", wollo(&["-allowGET=.*"]), sock, &[]),
@@ -1633,7 +1633,7 @@ fn each_disqualifier_leaves_the_socket_to_the_profiles() {
             vec![(K::SecretFile, "/fast/docker/web/secrets/db")],
         ),
     ];
-    let disqualifiers: [(&str, Disqualify); 11] = [
+    let disqualifiers: [(&str, Disqualify); 14] = [
         ("privileged", |f| f.privileged = true),
         ("cap_add", |f| f.cap_add = vec!["NET_ADMIN".into()]),
         ("group_add", |f| f.group_add = vec!["video".into()]),
@@ -1647,6 +1647,15 @@ fn each_disqualifier_leaves_the_socket_to_the_profiles() {
         ("unconfined", |f| f.unconfined = true),
         ("volumes_from", |f| f.volumes_from = true),
         ("built here", |f| f.build = true),
+        ("its repository built in the project", |f| {
+            f.image_built = true
+        }),
+        ("a local image of that name", |f| {
+            f.image_origin = crate::compose::image::Origin::Local;
+        }),
+        ("not pulled", |f| {
+            f.image_origin = crate::compose::image::Origin::Absent;
+        }),
         ("wrong image", |f| f.image = Some("alpine:3.21".into())),
         ("lookalike registry", |f| {
             f.image = Some("evil.example/tecnativa/docker-socket-proxy".into());
@@ -2433,6 +2442,13 @@ fn a_remote_include_or_extends_is_refused() {
         (K::Include, "https://github.com/example/stack.git"),
         (K::Include, "git@github.com:example/stack.git"),
         (K::Extends, "https://github.com/example/stack.git"),
+        // Any user, scp-like; any scheme; a bare host:path.
+        (K::Include, "deploy@git.example.org:infra/base.git"),
+        (K::Extends, "deploy@git.example.org:base.yml"),
+        (K::Include, "git.example.org:infra/base.yml"),
+        (K::Include, "ssh://git.example.org/infra/base.git"),
+        (K::Include, "github.com/example/stack"),
+        (K::Include, "user@host/compose.yml"),
     ] {
         let mut hp = HostPath::new(None, kind, path, true);
         hp.raw = true;
@@ -2441,9 +2457,14 @@ fn a_remote_include_or_extends_is_refused() {
         assert_eq!(r.rule, "remote_include", "{path}");
         assert_eq!(r.path, path);
     }
-    // A local include is judged as before.
+    // A local include is judged as before, an `@` or `:` past its first
+    // component included.
     assert_eq!(
         one(&b, K::Include, "./inc/a.yml", true, &fs),
+        "ok:project_local"
+    );
+    assert_eq!(
+        one(&b, K::Include, "inc/a@b:c.yml", true, &fs),
         "ok:project_local"
     );
 }

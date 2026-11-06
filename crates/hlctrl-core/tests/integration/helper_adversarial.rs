@@ -496,6 +496,7 @@ async fn helper_refuses_compose_binds() {
         ("bindnest", "restart", "/testpool/hl/apps/bindnest/data"),
         ("bindread", "up", "/testpool/hl/apps/bindread/conf"),
         ("remoteinc", "up", "https://github.com/example/stack.git"),
+        ("remotescp", "up", "deploy@git.example.org:infra/stack.yml"),
     ] {
         let mut sink = StreamBuffers::default();
         let e = client
@@ -581,14 +582,21 @@ async fn helper_compose_oneshot_runs_nothing_the_checks_refuse() {
 /// `host-metrics` class admits read-only `/proc` and `/sys` and refuses a
 /// read-write `/proc`; a vetted read-tier socket proxy mounts the socket with
 /// no policy line, a write-tier one only when opted in, and a privileged one,
-/// one named by tag alone (`socket_proxy_unpinned`) or a plain service not at
-/// all. `compose.run up` refuses the project with
-/// exactly the refusals, and creates no container.
+/// one whose image is a local tag (`socket_proxy_unverified`), one whose image
+/// the node does not have (`socket_proxy_not_pulled`) or a plain service not
+/// at all. `compose.run up` refuses the project with exactly the refusals, and
+/// creates no container.
 #[tokio::test]
 #[ignore]
 #[serial]
 async fn helper_judges_bind_classes_and_socket_proxies() {
     let client = helper::client();
+    guest_root_ok(
+        "docker pull -q tecnativa/docker-socket-proxy:latest >/dev/null \
+         && { docker image inspect alpine:3.21 >/dev/null || docker pull -q alpine:3.21; } \
+         && docker tag alpine:3.21 tecnativa/docker-socket-proxy:hlctrl-local \
+         && { docker image rm tecnativa/docker-socket-proxy:hlctrl-absent 2>/dev/null || true; }",
+    );
     let report = call::<ComposeConfig>(&client, json!({"project": "bindclass"}))
         .await
         .expect("compose.config");
@@ -614,11 +622,17 @@ async fn helper_judges_bind_classes_and_socket_proxies() {
         ("writeproxy", sock, "socket_proxy_write_not_allowed"),
         ("optedin", sock, "ok:socket_proxy:write"),
         ("privproxy", sock, "not_allowed"),
-        ("tagproxy", sock, "not_allowed"),
+        ("localproxy", sock, "not_allowed"),
         (
-            "tagproxy",
-            "image:tecnativa/docker-socket-proxy:0.3",
-            "socket_proxy_unpinned",
+            "localproxy",
+            "image:tecnativa/docker-socket-proxy:hlctrl-local",
+            "socket_proxy_unverified",
+        ),
+        ("absentproxy", sock, "not_allowed"),
+        (
+            "absentproxy",
+            "image:tecnativa/docker-socket-proxy:hlctrl-absent",
+            "socket_proxy_not_pulled",
         ),
         ("plain", sock, "not_allowed"),
     ] {
@@ -652,12 +666,14 @@ async fn helper_judges_bind_classes_and_socket_proxies() {
     assert_eq!(
         refused,
         [
+            "absentproxy not_allowed",
+            "absentproxy socket_proxy_not_pulled",
+            "localproxy not_allowed",
+            "localproxy socket_proxy_unverified",
             "plain not_allowed",
             "privproxy capability:privileged",
             "privproxy not_allowed",
             "rwmetrics read_only_required:host-metrics",
-            "tagproxy not_allowed",
-            "tagproxy socket_proxy_unpinned",
             "writeproxy socket_proxy_write_not_allowed",
         ]
     );
@@ -668,16 +684,23 @@ async fn helper_judges_bind_classes_and_socket_proxies() {
 /// Compose capabilities (§10.10) on the real compose renderer, against the
 /// suite policy's `compose.grants`: a granted service is admitted exactly
 /// what its grant lists, another capability of a granted service, a grant
-/// whose pinned image differs, a service with no grant and one attached to
-/// the external `host` network (host networking, as `network_mode: host`) are
-/// refused. `compose.run up` refuses `capdeny` with exactly those refusals and
-/// creates no container; `capok`, granted all it sets under a digest pin,
-/// comes up and goes down.
+/// whose pinned image differs, a service with no grant, one attached to the
+/// external `host` network (host networking, as `network_mode: host`), one
+/// logging to syslog with a negative `oom_score_adj`, and one attached to a
+/// hand-made network (`unowned_network`) are refused.
+/// `compose.run up` refuses `capdeny` with exactly those refusals and
+/// creates no container; `capok`, granted all it sets under an image pin
+/// the node pulled from its registry, comes up, is refused a `restart` as
+/// `stale_container` while its file renders another config, restarts once
+/// the file is back, and goes down.
 #[tokio::test]
 #[ignore]
 #[serial]
 async fn helper_judges_compose_capabilities() {
     let client = helper::client();
+    guest_root_ok(
+        "docker network inspect hlctrl-loose >/dev/null 2>&1 || docker network create hlctrl-loose >/dev/null",
+    );
     let report = call::<ComposeConfig>(&client, json!({"project": "capdeny"}))
         .await
         .expect("compose.config");
@@ -702,6 +725,9 @@ async fn helper_judges_compose_capabilities() {
             "granted cap_add:NET_ADMIN ok",
             "granted group_add:video ok",
             "hostnet network_mode:host capability:host_network",
+            "logsys logging.driver:syslog capability:logging",
+            "logsys oom_score_adj:-500 capability:oom",
+            "loosenet network:hlctrl-loose unowned_network",
             "pinned network_mode:host capability:image_mismatch",
             "ungranted network_mode:host capability:host_network",
             "ungranted privileged capability:privileged",
@@ -739,6 +765,9 @@ async fn helper_judges_compose_capabilities() {
         refused,
         [
             "hostnet capability capability:host_network",
+            "logsys capability capability:logging",
+            "logsys capability capability:oom",
+            "loosenet capability unowned_network",
             "pinned capability capability:image_mismatch",
             "ungranted capability capability:host_network",
             "ungranted capability capability:privileged",
@@ -748,7 +777,36 @@ async fn helper_judges_compose_capabilities() {
     let ps = guest_root_ok("docker ps -a -q --filter label=com.docker.compose.project=capdeny");
     assert_eq!(ps.trim(), "", "no container created");
 
-    for verb in ["up", "down"] {
+    // The pin admits only an image pulled from its registry.
+    guest_root_ok("docker pull -q alpine:3.21 >/dev/null");
+    let file = "/testpool/hl/apps/capok/compose.yaml";
+    for verb in ["up", "change", "restart", "down"] {
+        if verb == "change" {
+            // The file changes under the running container: `restart` would
+            // restart it as created, so it is `stale_container`, and runs
+            // nothing, until the file renders the container's config again.
+            guest_root_ok(&format!(
+                "cp -p {file} /root/capok-compose.yaml && printf '    environment:\\n      CHANGED: \"1\"\\n' >> {file}"
+            ));
+            let mut sink = StreamBuffers::default();
+            let e = client
+                .call_streaming::<ComposeRun>(
+                    &params(json!({"project": "capok", "verb": "restart"})),
+                    None,
+                    &mut sink,
+                )
+                .await
+                .expect_err("a container created from another config");
+            let d = expect_kind(&e, "bind_denied");
+            assert!(
+                d.get("violations")
+                    .and_then(Value::as_array)
+                    .is_some_and(|v| v.iter().any(|v| v["rule"] == "stale_container")),
+                "{e:?}"
+            );
+            guest_root_ok(&format!("mv -f /root/capok-compose.yaml {file}"));
+            continue;
+        }
         let mut sink = StreamBuffers::default();
         let r = client
             .call_streaming::<ComposeRun>(

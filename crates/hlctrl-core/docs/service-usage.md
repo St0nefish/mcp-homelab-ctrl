@@ -79,18 +79,22 @@ Refused:
 | An `env_file`, `secrets:` or `configs:` file in another project's `secrets/` (or any `secrets/` directory other than this project's own top-level one) | `floor:foreign_secret` | Projects are isolated from each other, their secrets included. Copy the value into this project's `secrets/` (`homelab_secret_copy`). |
 | `build: .` (or `additional_contexts`) pointing at the project directory when the project has `secrets/` | `floor:secret_dir` | The build context would include the secrets. Use a subdirectory as the context. |
 | `/etc`, `/home/...`, `/mnt/...` or any other arbitrary host path | `not_allowed` | Not under the project, a `bind.allow` subtree, a class or a granted profile. |
-| `/var/run/docker.sock` (or `/run/docker.sock`) from any service that is not a vetted socket proxy | `not_allowed` | Only a vetted socket proxy (`tecnativa/docker-socket-proxy` or `wollomatic/socket-proxy` pinned by digest, not built here, with no widened privileges or lifecycle hooks, with the socket as its only host mount) may mount the socket. |
-| A socket proxy image named by tag alone (`tecnativa/docker-socket-proxy:0.3`) | `socket_proxy_unpinned`, beside the socket's `not_allowed` | A tag is a name any local build can take. Pin the digest: `tecnativa/docker-socket-proxy:0.3@sha256:<64 hex>`. |
+| `/var/run/docker.sock` (or `/run/docker.sock`) from any service that is not a vetted socket proxy | `not_allowed` | Only a vetted socket proxy (`tecnativa/docker-socket-proxy` or `wollomatic/socket-proxy` pulled from its registry, not built here, with no widened privileges or lifecycle hooks, with the socket as its only host mount) may mount the socket. |
+| A socket proxy image the node has not pulled (`tecnativa/docker-socket-proxy:0.3` absent) | `socket_proxy_not_pulled`, beside the socket's `not_allowed` | Run compose `pull`, then `up`: the proxy is judged as the image the node has, never as `up` would pull it. |
+| A socket proxy image built or tagged here (no service may build an image of its repository; the node's image must have been pulled from it) | `socket_proxy_unverified`, beside the socket's `not_allowed` | A tag is a name any local build can take. Drop the build of that name and run compose `pull`. |
 | A named volume with a `driver:` other than `local`, or `driver_opts` that are not a plain bind (`type: none`, `o: bind`, `device:`) or a `tmpfs` | `volume_driver` | Such a volume mounts a device, a network share or a plugin's storage as root on the host. Use a plain named volume or a bind mount. No policy admits it. |
 | A named volume (`external: true`, or `name:`) that is another project's | `other_project_volume` | Projects are isolated from each other. Use this project's own volume; only the service's `compose.grants` entry listing the volume in `volumes` admits it. |
 | An `external: true` volume, or an existing volume not created by compose (no project label) | `unowned_volume` | Let compose create the volume (drop `external` and `name`), or ask the human admin to list it in this service's grant `volumes`. |
+| A network (`external: true`, or `name:`) that exists with a driver other than `bridge` (`macvlan`, `ipvlan`, ...) or with options beyond MTU, ICC, masquerade and IPv4/IPv6 enablement (a named host bridge) | `network_driver` (path `network:<name>:<what>`) | Attach to a network this project's compose creates; only the service's `compose.grants` entry listing the network in `networks` admits it. |
+| A network that is another project's | `other_project_network` (path `network:<name>`) | Projects are isolated from each other. Use this project's own network, or ask the human admin to list it in this service's grant `networks`. |
+| An `external: true` network, or an existing network not created by compose (no project label) | `unowned_network` (path `network:<name>`) | Let compose create the network (drop `external` and `name`), or ask the human admin to list it in this service's grant `networks`. |
 | The docker socket mounted by a vetted socket proxy that forwards writes (or whose tier cannot be read from its config, which counts as write) when node policy does not name its `project/service`, or its project, in `bind.write_proxies` | `socket_proxy_write_not_allowed` | Run the proxy read-only (tecnativa: leave `POST` unset or false and keep the default `command`; wollomatic: enable no write method; no custom `entrypoint`), or ask the human admin for a `write_proxies` entry. A read-tier proxy needs no grant. |
 | Any path with a `.zfs` or `.snapshots` component (a snapshot directory) | `floor:snapshot_dir` | Mount the live path, not the snapshot. No policy admits it. |
 | Docker's own state: any path with a `docker/system` component (dockerd's storage under a pool, e.g. `<pool>/docker/system/...`) | `floor:docker_system` | Leave it alone. Only a `docker_state` profile in node policy, granted to one `project/service`, admits a read-only mount of `docker/system/image` or `docker/system/containers`; ask the human admin. |
 | The host's `/run/secrets` (or anything beneath it) | `floor:run_secrets` | Deliver the service's secrets with `secrets:`. No policy admits it. |
 | `volumes_from: container:<x>` | `container_ref` | Another container's mounts are not part of the project. |
 | `include:` or `extends:` of a file outside the project | `outside_project` | |
-| `include:` or `extends:` of a remote resource (`oci://...`, a git URL) | `remote_include` | Compose would fetch it, and what it names cannot be checked. Copy the file into the project and include the copy. |
+| `include:` or `extends:` that is not a plain local path (`oci://...`, any URL, `user@host:path`, a `:` or `@` in the first path component) | `remote_include` | Compose would fetch it, and what it names cannot be checked. Copy the file into the project and include the copy. |
 | A writable mount that is, or contains, a file compose reads: an `include:`d or `extends:` file, an `env_file:` or `label_file:` (`./config` writable with `env_file: ./config/app.env`) | `writable_contains_compose_file` | Compose reads those files again for the operation after the check, so a container must not be able to change them. Keep them in a directory no service writes, or make the mount `:ro`. |
 | A symlink anywhere in a mount source, `env_file`, `include`, compose file or `.env` | `symlink` | |
 | `$` in an `env_file`, `include` or `extends` path | `interpolated` | Paths that feed the check cannot depend on variables. |
@@ -115,12 +119,15 @@ for what it sets that widens the container itself. By default each of these is r
 | `network_mode`: `service:<name>` naming a service this project does not have, or a chain that loops | `capability:host_network`, whatever the grant |
 | `pid`, `ipc`, `uts`, `cgroup` or `userns_mode`: `host`, `container:<name>` or `service:<name>` | `capability:host_namespace` |
 | any `security_opt` entry but `no-new-privileges[:true]`, `seccomp=builtin` and `apparmor=docker-default`: any `label=...`, a seccomp profile file, a named AppArmor profile, anything `unconfined` | `capability:unconfined` |
-| a compose key the check does not judge (`provider`, `use_api_socket`, `cgroup_parent`, top-level `models`, `build.privileged`, `build.entitlements`, `build.network: host`, a network `driver` other than `bridge`, a mount `type: image`, bind `propagation: shared`, ...) | `unjudged_key`, whatever the grant |
+| a compose key the check does not judge (`provider`, `use_api_socket`, `cgroup_parent`, top-level `models`, `build.privileged`, `build.entitlements`, `build.network: host`, a `build.cache_from`/`cache_to` that is not a registry (`type=local`, `type=gha`, ...), a network `driver` other than `bridge`, a network `driver_opts` key other than `com.docker.network.driver.mtu`, `com.docker.network.bridge.enable_icc`, `com.docker.network.bridge.enable_ip_masquerade`, `com.docker.network.enable_ipv4` or `com.docker.network.enable_ipv6`, a mount `type: image`, bind `propagation: shared`, ...) | `unjudged_key`, whatever the grant |
 | any `device_cgroup_rules` entry | `capability:device_cgroup_rules` |
 | a `gpus:` or `deploy.resources.reservations.devices` entry for any device: `gpus: all`, a `count`, no `device_ids`, a driver other than `nvidia`/`cdi`, or `options` | `capability:gpu` |
 | a device named by `device_ids` (no `count`), or a CDI name in `devices:` (`nvidia.com/gpu=0`) | `capability:devices` |
 | a `runtime` other than `runc` (`nvidia`, ...) | `capability:gpu` |
 | any `group_add` entry | `capability:group_add` |
+| any `annotations` entry | `capability:annotations` |
+| a `logging` driver other than `json-file`, `local`, `journald` or `none`, or a logging option other than `max-size`, `max-file`, `compress` (json-file, local), `tag`, `labels`, `labels-regex`, `env`, `env-regex` (json-file, journald), `mode`, `max-buffer-size` | `capability:logging` |
+| a negative `oom_score_adj`, or `oom_kill_disable: true` | `capability:oom` |
 
 The violation's `kind` is `capability` and its `path` names what was set
 (`cap_add:NET_ADMIN`, `network_mode:host`, `network_mode:container:vpn`, `gpus`,
@@ -139,9 +146,11 @@ grant as sharing the host's.
   does not cover `api` in the same project.
 - A grant may pin `image`. Then the service's `image` must be exactly that string and the
   service may not have `build:`, or every granted capability is refused as
-  `capability:image_mismatch`. The pin must name a digest (`repo:tag@sha256:...`), or every
-  granted capability is `capability:image_unpinned`. Do not change the image of a granted
-  service; ask the human.
+  `capability:image_mismatch`. The node's image of that name must have been pulled from its
+  registry, and no service of the project may build an image of that repository, or every
+  granted capability is `capability:image_unverified`; when the node has no image of that
+  name it is `capability:image_not_pulled`: run compose `pull`, then `up`. Do not change the
+  image of a granted service; ask the human.
 - An `unjudged_key` path names the key (`provider`, `build.entitlements`,
   `networks.lan.driver:macvlan`, `volumes[0].type:image`). Remove it; no grant admits it.
 - No tool argument or MCP grant can add or widen these grants. If a service needs one, say
@@ -297,6 +306,9 @@ grant as sharing the host's.
   killed container stays for `start` or `up`. Each container's state afterwards is in
   the result.
   `homelab_compose_remove` (`down`, `rm`, `rmi`) is destructive and needs approval.
+- `start` and `restart` start existing containers as they were created. One created from
+  another config than the current file renders (compose's config hash differs) is refused
+  as `stale_container`, and nothing starts: run `up`, which recreates it.
 - To update images: `homelab_check`, `pull`, then `up`.
 - Compose operations take the project lock but no snapshot.
 - Pass `services` to target part of a project; each name must exist in the rendered

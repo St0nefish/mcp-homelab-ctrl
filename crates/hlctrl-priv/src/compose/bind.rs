@@ -63,10 +63,11 @@
 //!    context would upload it. `.dockerignore` is not consulted.
 //! 6. **Compose-read files.** `include` and `extends` must lie strictly inside
 //!    the project directory (`outside_project`): the helper reads them to
-//!    find what they in turn name. One that names a remote resource (an OCI
-//!    artifact or a git URL, [`super::extract::is_remote_context`]) is
-//!    refused before anything else (`remote_include`): compose would fetch
-//!    it, and the helper cannot. A raw-YAML value with `$` is
+//!    find what they in turn name. One that is not a plain local path (a
+//!    URL of any scheme, an scp-like `user@host:path`, any `:` or `@` in
+//!    its first component, [`super::extract::is_local_file_ref`]) is refused
+//!    before anything else (`remote_include`): compose would fetch it, and
+//!    the helper cannot. A raw-YAML value with `$` is
 //!    `interpolated`. The pre-check kinds (`compose_file`, `dotenv`) must be
 //!    regular files reached with no symlink (`symlink`, `not_regular_file`);
 //!    `env_file`, `include_env_file`, `label_file`, `include` and `extends`
@@ -261,11 +262,12 @@ pub fn lexical(path: &str, base: &NormPath) -> Option<NormPath> {
     NormPath::parse(&s).ok()
 }
 
-/// Whether `hp` is an `include` or `extends` naming a remote resource (an
-/// OCI artifact, a git URL) rather than a local file.
+/// Whether `hp` is an `include` or `extends` that is not a plain local path
+/// ([`super::extract::is_local_file_ref`]): compose's remote loaders (OCI,
+/// git over any scheme or scp-like `user@host:path`) would fetch it.
 fn is_remote_ref(hp: &HostPath) -> bool {
     matches!(hp.kind, HostPathKind::Include | HostPathKind::Extends)
-        && super::extract::is_remote_context(&hp.path)
+        && !super::extract::is_local_file_ref(&hp.path)
 }
 
 fn strictly_beneath(p: &NormPath, base: &NormPath) -> bool {

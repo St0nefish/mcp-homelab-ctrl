@@ -5,7 +5,9 @@
 //! pre-check of what compose reads (`compose::precheck`). `compose.run`'s
 //! verbs that create or start containers (`up`, `rebuild`, `start`, `restart`) and
 //! `compose.build` also render the config and run
-//! the bind check (§10.2) under the same EX project lock as the verb, which
+//! the bind check (§10.2) under the same EX project lock as the verb
+//! (`start` and `restart` also refuse a container created from another
+//! config, `stale_container`), which
 //! then runs on the **real** files (never the rendered config on stdin, so
 //! the `config_files` label keeps naming them). So does `compose.oneshot`
 //! (§10.5.1), a `docker compose run --rm` of one service with static flags.
@@ -223,6 +225,9 @@ fn run(rt: &Runtime, ctx: &mut CallContext<'_>, p: &RunParams) -> Result<ExitRes
     let _scope = rt.locker.scope(ctx, &keys)?;
 
     let (profiles, _) = prepare(rt, &o, p.services.as_deref(), p.verb.starts_containers())?;
+    if matches!(p.verb, ComposeVerb::Start | ComposeVerb::Restart) {
+        refuse_stale(rt, &o, &profiles, p.services.as_deref())?;
+    }
 
     let program = docker::docker(&rt.programs)?;
     let c = compose::compose_cmd(program, &o, &Files::Real, true)?;
@@ -239,6 +244,33 @@ fn run(rt: &Runtime, ctx: &mut CallContext<'_>, p: &RunParams) -> Result<ExitRes
     Ok(ExitResult {
         exit_code: status.exit_code(),
     })
+}
+
+/// `start` and `restart` start containers that already exist, as they were
+/// created: the check judged the current file, so a container compose
+/// created from another config (an older file, or one judged by an older
+/// helper or policy) is refused (`stale_container`, [`compose::stale_containers`])
+/// and the caller runs `up`, which recreates it from the judged config.
+fn refuse_stale(
+    rt: &Runtime,
+    o: &compose::Opened<'_>,
+    profiles: &[ProfileName],
+    services: Option<&[crate::proto::types::ServiceName]>,
+) -> Result<(), HelperError> {
+    let hashes = compose::config_hashes(rt, o, profiles)?.map_err(|stderr| {
+        validation_failed("docker compose config refused the project", &stderr)
+    })?;
+    let containers = docker::container_hashes(
+        &rt.programs,
+        &docker::args::LabelFilter::Project(o.project.name.clone()),
+    )?;
+    let stale = compose::stale_containers(&hashes, &containers, services);
+    let v = bind::violations(&stale);
+    if v.is_empty() {
+        Ok(())
+    } else {
+        Err(bind::denied(v))
+    }
 }
 
 /// `compose.build`: `docker compose build [--no-cache] [--pull]

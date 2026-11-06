@@ -3,8 +3,22 @@
 use serde_json::json;
 
 use super::*;
-use crate::compose::extract::rendered;
+use crate::compose::extract::Rendered;
+use crate::compose::image::Origin;
 use crate::policy::load::parse_policy;
+
+/// The rendered config, every image in it as if pulled from its registry
+/// (what `full_check` finds for an image the node pulled).
+fn rendered(
+    bytes: &[u8],
+    project: &str,
+) -> Result<Rendered, crate::compose::extract::ExtractError> {
+    let mut r = crate::compose::extract::rendered(bytes, project)?;
+    for f in r.facts.values_mut() {
+        f.image_origin = Origin::Registry;
+    }
+    Ok(r)
+}
 
 fn policy() -> Compose {
     let yaml = r#"
@@ -17,7 +31,7 @@ roots:
 compose:
   grants:
     media-curator/whisper:
-      image: ghcr.io/example/whisper:1.2@sha256:9e4b9e7517a6b660f2cc903a19b257b1852d5b3344794e3ea334ff00ae677ac2
+      image: ghcr.io/example/whisper:1.2@sha256:abcd
       gpu: true
       group_add: [video]
     net/vpn:
@@ -31,7 +45,7 @@ compose:
     net/side:
       host_network: true
     net/pinned:
-      image: ghcr.io/example/relay:1@sha256:9e4b9e7517a6b660f2cc903a19b257b1852d5b3344794e3ea334ff00ae677ac2
+      image: ghcr.io/example/relay:1
       host_network: true
     ns/side:
       host_network: true
@@ -42,7 +56,7 @@ compose:
       host_userns: true
       gpu: true
     box/infer:
-      image: ghcr.io/example/infer:2@sha256:9e4b9e7517a6b660f2cc903a19b257b1852d5b3344794e3ea334ff00ae677ac2
+      image: ghcr.io/example/infer:2
       devices: [nvidia.com/gpu=0, nvidia.com/gpu=GPU-abc, vendor.com/npu=1]
       group_add: ["44"]
 "#;
@@ -194,7 +208,7 @@ fn a_grant_admits_exactly_its_allowances() {
 #[test]
 fn a_grant_covers_only_its_own_project_and_service() {
     let gpu = json!({
-        "image": "ghcr.io/example/whisper:1.2@sha256:9e4b9e7517a6b660f2cc903a19b257b1852d5b3344794e3ea334ff00ae677ac2",
+        "image": "ghcr.io/example/whisper:1.2@sha256:abcd",
         "deploy": {"resources": {"reservations": {"devices": [{"capabilities": ["gpu"]}]}}},
         "group_add": ["video", "render"]
     });
@@ -239,14 +253,14 @@ fn a_pinned_image_must_match_and_not_be_built() {
             v("whisper", "group_add:render", "capability:group_add"),
         ]
     };
-    let pinned = "ghcr.io/example/whisper:1.2@sha256:9e4b9e7517a6b660f2cc903a19b257b1852d5b3344794e3ea334ff00ae677ac2";
+    let pinned = "ghcr.io/example/whisper:1.2@sha256:abcd";
     assert_eq!(
         verdicts("media-curator", svc(json!({"image": pinned}))),
         want(GRANTED)
     );
     for extra in [
         json!({"image": "ghcr.io/example/whisper:1.2"}),
-        json!({"image": "ghcr.io/evil/whisper:1.2@sha256:9e4b9e7517a6b660f2cc903a19b257b1852d5b3344794e3ea334ff00ae677ac2"}),
+        json!({"image": "ghcr.io/evil/whisper:1.2@sha256:abcd"}),
         json!({}),
         json!({"image": pinned, "build": {"context": "."}}),
     ] {
@@ -450,12 +464,7 @@ fn the_sharers_own_image_pin_is_enforced() {
         })
     };
     assert_eq!(
-        verdicts(
-            "net",
-            services(
-                "ghcr.io/example/relay:1@sha256:9e4b9e7517a6b660f2cc903a19b257b1852d5b3344794e3ea334ff00ae677ac2"
-            )
-        ),
+        verdicts("net", services("ghcr.io/example/relay:1")),
         [
             v("pinned", "network_mode:service:vpn", GRANTED),
             v("vpn", "network_mode:host", GRANTED),
@@ -547,7 +556,7 @@ fn a_runtime_other_than_runc_is_a_gpu_request() {
 
 /// `box/infer` lists exact devices; `ns/side` has the broad `gpu`.
 fn infer(extra: serde_json::Value) -> serde_json::Value {
-    let mut s = json!({"image": "ghcr.io/example/infer:2@sha256:9e4b9e7517a6b660f2cc903a19b257b1852d5b3344794e3ea334ff00ae677ac2"});
+    let mut s = json!({"image": "ghcr.io/example/infer:2"});
     s.as_object_mut()
         .unwrap()
         .extend(extra.as_object().unwrap().clone());
@@ -743,10 +752,13 @@ fn listed_devices_are_scoped_to_the_service_and_its_image() {
     );
 }
 
-/// A grant pinning `image` by tag admits nothing even when the service runs
-/// exactly that tag: a tag is a name any local build or tag can take.
+/// A grant's pin admits nothing unless the image qualifies: pulled from its
+/// registry, and of a repository the project does not build. The node not
+/// having it is `capability:image_not_pulled`; a local build or tag of that
+/// name, or a build of its repository anywhere in the project, is
+/// `capability:image_unverified`.
 #[test]
-fn a_tag_only_pin_admits_nothing() {
+fn a_pin_admits_only_an_image_pulled_from_its_registry() {
     let yaml = r#"
 version: 1
 peer_uid: 991
@@ -761,21 +773,40 @@ compose:
       host_network: true
 "#;
     let compose = parse_policy(yaml).unwrap().compose().clone();
-    let cfg =
-        json!({"services": {"vpn": {"image": "ghcr.io/example/relay:1", "network_mode": "host"}}});
-    let r = rendered(cfg.to_string().as_bytes(), "net").unwrap();
-    let got: Vec<(String, bool, String)> =
+    let got = |cfg: serde_json::Value, origin: Origin| -> Vec<(String, bool, String)> {
+        let mut r = crate::compose::extract::rendered(cfg.to_string().as_bytes(), "net").unwrap();
+        for f in r.facts.values_mut() {
+            f.image_origin = origin;
+        }
         check(&ProjectName::parse("net").unwrap(), &compose, &r.facts)
             .into_iter()
+            .filter(|r| r.service.as_deref() == Some("vpn"))
             .map(|r| (r.path, r.allowed, r.rule))
-            .collect();
+            .collect()
+    };
+    let vpn = json!({"image": "ghcr.io/example/relay:1", "network_mode": "host"});
+    let alone = json!({"services": {"vpn": vpn}});
+    let one = |allowed: bool, rule: &str| {
+        vec![("network_mode:host".to_string(), allowed, rule.to_string())]
+    };
+    assert_eq!(got(alone.clone(), Origin::Registry), one(true, GRANTED));
     assert_eq!(
-        got,
-        [(
-            "network_mode:host".to_string(),
-            false,
-            "capability:image_unpinned".to_string()
-        )]
+        got(alone.clone(), Origin::Absent),
+        one(false, "capability:image_not_pulled")
+    );
+    for origin in [Origin::Local, Origin::Unchecked] {
+        assert_eq!(
+            got(alone.clone(), origin),
+            one(false, "capability:image_unverified"),
+            "{origin:?}"
+        );
+    }
+    // Another service builds an image of the pinned repository.
+    let built = json!({"services": {"vpn": vpn, "b": {"image": "x:1",
+        "build": {"context": ".", "tags": ["ghcr.io/example/relay:dev"]}}}});
+    assert_eq!(
+        got(built, Origin::Registry),
+        one(false, "capability:image_unverified")
     );
 }
 
@@ -873,7 +904,82 @@ compose:
             v("app", "library", GRANTED),
             v("app", "db_data", "other_project_volume"),
             v("other", "library", "unowned_volume"),
-            v("pinned", "library", "capability:image_unpinned"),
+            v("pinned", "library", GRANTED),
         ]
     );
+}
+
+/// `annotations`, a logging driver or option that leaves the node, and an
+/// OOM exemption are each refused unless the service's grant sets the
+/// matching flag; a local log with harmless options and a non-negative
+/// `oom_score_adj` are no capability.
+#[test]
+fn annotations_logging_and_oom_need_a_grant() {
+    let yaml = r#"
+version: 1
+peer_uid: 991
+roots:
+  docker:
+    path: /fast/docker
+    projects: true
+compose:
+  grants:
+    web/granted:
+      annotations: true
+      logging: true
+      oom: true
+"#;
+    let compose = parse_policy(yaml).unwrap().compose().clone();
+    let svc = json!({
+        "image": "x",
+        "annotations": {"cdi.k8s.io/x": "nvidia.com/gpu=0"},
+        "logging": {"driver": "syslog", "options": {"syslog-address": "unix:///run/x"}},
+        "oom_score_adj": -1000,
+        "oom_kill_disable": true
+    });
+    let local = json!({
+        "image": "x",
+        "logging": {"driver": "json-file", "options": {"max-size": "10m", "mode": "non-blocking",
+                                                       "fluentd-address": "x:1"}},
+        "oom_score_adj": 500
+    });
+    let journal = json!({"image": "x", "annotations": ["a.b=c"],
+                         "logging": {"options": {"tag": "x", "gelf-address": "udp://x"}}});
+    let cfg =
+        json!({"services": {"plain": svc, "granted": svc, "local": local, "journal": journal}});
+    let r = rendered(cfg.to_string().as_bytes(), "web").unwrap();
+    let got: Vec<(String, String, String)> =
+        check(&ProjectName::parse("web").unwrap(), &compose, &r.facts)
+            .into_iter()
+            .map(|r| (r.service.unwrap(), r.path, r.rule))
+            .collect();
+    let refused = |s: &str| {
+        vec![
+            v(s, "annotations:cdi.k8s.io/x", "capability:annotations"),
+            v(s, "logging.driver:syslog", "capability:logging"),
+            v(s, "oom_score_adj:-1000", "capability:oom"),
+            v(s, "oom_kill_disable", "capability:oom"),
+        ]
+    };
+    let mut want = Vec::new();
+    want.extend(
+        refused("granted")
+            .into_iter()
+            .map(|(s, p, _)| (s, p, GRANTED.to_string())),
+    );
+    want.extend([
+        v("journal", "annotations:a.b", "capability:annotations"),
+        v(
+            "journal",
+            "logging.options.gelf-address",
+            "capability:logging",
+        ),
+        v(
+            "local",
+            "logging.options.fluentd-address",
+            "capability:logging",
+        ),
+    ]);
+    want.extend(refused("plain"));
+    assert_eq!(got, want);
 }

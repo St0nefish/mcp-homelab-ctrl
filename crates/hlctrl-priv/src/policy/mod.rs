@@ -536,6 +536,20 @@ fn validate_compose(compose: &ComposeSection) -> Result<Compose, PolicyError> {
                 return Err(refuse(field, "is listed twice"));
             }
         }
+        let mut seen = BTreeSet::new();
+        for network in &g.networks {
+            let field = format!(".networks entry {network:?}");
+            if crate::docker::args::NetworkName::parse(network).is_none() {
+                return Err(refuse(
+                    field,
+                    "must be a docker network name: 1 to 255 of [A-Za-z0-9_.-], starting with a \
+                     letter or digit, no wildcard",
+                ));
+            }
+            if !seen.insert(network) {
+                return Err(refuse(field, "is listed twice"));
+            }
+        }
         grants.insert((project.clone(), service.clone()), g.clone());
     }
     Ok(Compose { grants })
@@ -1644,6 +1658,14 @@ pub(crate) mod tests {
             (
                 serde_json::json!({"a/b": {"volumes": ["media", "media"]}}),
                 ".volumes entry \"media\"",
+            ),
+            (
+                serde_json::json!({"a/b": {"networks": ["lan*"]}}),
+                ".networks entry \"lan*\"",
+            ),
+            (
+                serde_json::json!({"a/b": {"networks": ["lan", "lan"]}}),
+                ".networks entry \"lan\"",
             ),
             (
                 serde_json::json!({"a/b": {"group_add": ["a b"]}}),

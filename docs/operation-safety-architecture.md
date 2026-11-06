@@ -81,7 +81,8 @@ for that grant.
   unless node policy grants them to that one `project/service`. The compose
   file is writable through the file tools, so a caller who may write it can
   change a granted service's command or image and use the granted capability:
-  pinning `image` in the grant (with a digest) limits the image swap, and
+  pinning `image` in the grant limits the image swap (the image must be one
+  pulled from that repository, §8.6), and
   nothing limits the command beyond the grant itself. Images, environment and
   commands are not otherwise judged.
 - A secret deliberately given to a container (`env_file`, compose `secrets:`,
@@ -988,9 +989,11 @@ these rules, in order, the first that decides winning:
    contains a `secrets/` directory, or if the scan cannot finish.
 4. **Build context** equal to a project directory that has a `secrets/` entry.
 5. **Compose-read files** outside the project directory, or reached through a
-   symlink, or not regular files. An `include` or `extends` naming a remote
-   resource (an OCI artifact, a git URL) is refused (`remote_include`): compose
-   would fetch it, and nothing it names could be pre-checked.
+   symlink, or not regular files. An `include` or `extends` that is not a plain
+   local path is refused (`remote_include`): a URL of any scheme (`oci://`,
+   `https://`, `ssh://`), `github.com/...`, or any value with a `:` or `@` in
+   its first component (an scp-like git ref `user@host:path`, whatever the
+   user). Compose would fetch it, and nothing it names could be pre-checked.
 6. **Allow,** in order: strictly beneath the project directory; at or beneath a
    `bind.allow` entry (not for devices); the docker socket mounted by a vetted
    socket proxy (`socket_proxy:<read|write>`); a path of a bind class the node
@@ -1026,6 +1029,22 @@ mounting service's `compose.grants` entry listing the volume's docker name in
 `volumes` (§8.6). A volume this project's compose created, or one it will
 create, needs nothing.
 
+**Networks.** Every network a service attaches to (its docker name, as
+compose resolves it; `host`, judged as host networking by §8.6, and `none`
+aside) that already exists is inspected (`docker network inspect`, in
+`compose::full_check`, `compose::existing_networks`). One whose driver is not
+`bridge`, or whose options are not the harmless bridge ones (MTU,
+inter-container communication, IP masquerade, IPv4/IPv6 enablement; not
+`com.docker.network.bridge.name`, which names a host bridge), is
+`network_driver`: an admin-made `macvlan` or a bridge on a LAN interface
+would put the container on that segment. One labelled with another compose
+project is `other_project_network`; one with no such label, or an `external`
+one that does not exist, is `unowned_network`. All three are a `capability`
+report with path `network:<name>` (and `:<what>` for a driver refusal),
+admitted only by the attaching service's `compose.grants` entry listing the
+network's docker name in `networks` (§8.6). A network this project's compose
+created, or one it will create, needs nothing.
+
 **Unjudged keys.** The rendered config is read against an explicit list of
 the keys the checks judge or know to set nothing beyond what they see
 (`compose::keys`): the top-level `name`, `services`, `volumes`, `networks`,
@@ -1034,16 +1053,25 @@ build, ports, environment, volumes, networks, healthcheck, logging, deploy
 resources, ulimits, and the rest of the compose service keys the content check
 judges or that only shape the container); and, below them, the sub-keys that
 carry host reach: `build` (not `privileged`, `entitlements` or `isolation`; a
-`network` other than `default`, `none` or `bridge`), `deploy.resources`
+`network` other than `default`, `none` or `bridge`; a `cache_from` or
+`cache_to` entry other than an image reference, `type=registry` or
+`type=inline`: a `type=local` cache reads or writes a host directory the bind
+check never sees), `deploy.resources`
 (`limits`, and `reservations` of `cpus`, `memory`, `devices`), lifecycle hooks
 (`command`, `user`, `privileged`, `working_dir`, `environment`), a service's
 network attachment (no `driver_opts`), a long-form mount (types `bind`,
 `volume`, `tmpfs` only; bind `propagation` of `private`, `rprivate`, `slave`,
 `rslave` only; bind `recursive` other than `writable`), a top-level volume
 (`name`, `external`, `driver`, `driver_opts`, `labels`), a top-level network
-(driver `bridge` only, `ipam` driver `default` only), and a top-level secret or
-config (`file`, `environment`, `content`, `name`, `labels`). Any other key set
-to a non-empty value, or a judged key holding a value outside those, is a
+(driver `bridge` only, `ipam` driver `default` only, `driver_opts` of
+`com.docker.network.driver.mtu`, `com.docker.network.bridge.enable_icc`,
+`com.docker.network.bridge.enable_ip_masquerade`,
+`com.docker.network.enable_ipv4` and `com.docker.network.enable_ipv6` only: a bridge `name` reuses
+an existing host bridge, a LAN one included, and the gateway-mode and
+trusted-interface options change what the host routes), and a top-level secret or
+config (`file`, `environment`, `content`, `name`, `labels`). An `x-*`
+extension is admitted in every one of those maps, as compose allows: it sets
+nothing. Any other key set to a non-empty value, or a judged key holding a value outside those, is a
 `capability` report refused as `unjudged_key`, whatever the policy: the check
 fails closed on what it does not read. `provider`, `use_api_socket`,
 `cgroup_parent` and `models` are among the keys refused so.
@@ -1062,14 +1090,25 @@ the genuinely unusual:
   component by component in code; no class names a raw block device or the
   docker socket, and an unknown class name fails the load.
 - A **vetted socket proxy** — a `tecnativa/docker-socket-proxy` or
-  `wollomatic/socket-proxy` image from Docker Hub or `ghcr.io` pinned by
-  digest (`<repo>:<tag>@sha256:<64 hex>`), not built locally, not privileged,
-  with no added capabilities, devices, host namespaces, unconfined security
-  options, `volumes_from` or lifecycle hooks, whose only host mount is the
-  docker socket — may mount the raw socket. A tag alone is a name any local
-  build or tag on the node can take, so a proxy image named by tag is no
-  vetted proxy: its socket mount is refused, and a `socket_proxy_unpinned`
-  report beside it says why. One that forwards
+  `wollomatic/socket-proxy` image from Docker Hub or `ghcr.io` that the node
+  pulled from that repository, not built locally, not privileged, with no
+  added capabilities, devices, host namespaces, unconfined security options,
+  `annotations`, `volumes_from` or lifecycle hooks, whose only host mount is the docker
+  socket — may mount the raw socket. A tag is a name any local build or tag
+  on the node can take, so the image qualifies only when (1) no service of the
+  project builds an image of that repository (its `image` or a `build.tags`
+  entry), and (2) `docker image inspect` of the name lists a `RepoDigests`
+  entry of that same repository: a locally built image has none, one tagged
+  from a local build or from another repository's image has none of this one
+  (`hlctrl_priv::compose::image`). An image the node does not have would be
+  pulled by `up` after the check, so it does not qualify either: the caller
+  runs compose `pull` first. A proxy image that does not qualify is no vetted
+  proxy: its socket mount is refused, and a report beside it says why
+  (`socket_proxy_not_pulled` when the node has no image of that name,
+  `socket_proxy_unverified` otherwise). The image is judged as the node has it
+  under the project lock; a build of another project that retags the same
+  name between the check and the verb is not seen (it is seen by the next
+  check). One that forwards
   only reads needs no policy line; one that forwards writes (or whose tier
   cannot be read from its rendered environment and command) needs its
   `project/service` in `bind.write_proxies`. Every other service mounting
@@ -1189,6 +1228,24 @@ can replace a source between the check and a later start. A source replaced by
 someone outside every container (a root shell, another project sharing a
 `bind.allow` tree) is outside the check.
 
+**What `start` and `restart` judge.** Both start containers that already
+exist, as they were created, while the check judges the current file. So
+before either runs, the helper compares each existing container of the
+project (one-offs aside) with the render it judged: compose's
+`com.docker.compose.config-hash` label, which it records on every container it
+creates, against `docker compose config --hash '*'` of the same render
+(`compose::stale_containers`). A container whose hash differs, created from an
+older file or under an older helper or policy, is refused as
+`stale_container` (kind `capability`, path `container:<name>`), and nothing
+starts: `up` recreates it from the judged config. Only containers of services
+in the render are compared (compose starts no other); with `services`, only
+theirs. The hash covers the service definition compose renders, not the
+policy: a container created under an older policy from the same file has the
+same hash and is not caught, so a policy that narrows what is admitted takes
+effect on running containers only at their next `up`. Compose's hash
+function can change between compose releases; after such an upgrade every
+`start` and `restart` is `stale_container` until the next `up`.
+
 ### 8.6 Compose capabilities
 
 The same rendered config the bind check reads is judged for what each service
@@ -1211,6 +1268,9 @@ and `compose.config` give one verdict). Each capability is a report of kind
 | a `gpus` or `deploy.resources.reservations.devices` entry asking for any device (`count`, no `device_ids`, another driver, `options`), a `runtime` other than `runc` | `capability:gpu` | `gpu` |
 | a device a request names (`device_ids` with driver `cdi`, `nvidia` or none, no `count`), or a CDI name in `devices` | `capability:devices` | `gpu`, or that CDI name in `devices` |
 | a `group_add` entry | `capability:group_add` | that entry in `group_add` |
+| an `annotations` entry (path `annotations:<key>`): OCI annotations, which a runtime other than runc acts on (CDI device injection, crun's `run.oci.*`) | `capability:annotations` | `annotations` |
+| a `logging` driver other than `json-file`, `local`, `journald` or `none` (path `logging.driver:<d>`: dockerd, as root, would connect to an address or socket), or an option outside its driver's harmless ones (path `logging.options.<key>`: `max-size`, `max-file`, `compress` for `json-file` and `local`; `tag`, `labels`, `labels-regex`, `env`, `env-regex` for `json-file` and `journald`; `mode`, `max-buffer-size` for any; no driver is judged as `json-file`) | `capability:logging` | `logging` |
+| a negative `oom_score_adj`, or `oom_kill_disable: true`: the OOM killer spares the container and kills host processes first | `capability:oom` | `oom` |
 
 A `network_mode: service:<name>` whose chain ends at a service with a network
 of its own is no capability and is not reported.
@@ -1221,14 +1281,20 @@ the load; there is no global grant, wildcard or allow-everything flag); an
 admitted capability's rule is `compose_grant`, and anything the grant does not
 list is still refused. A grant may pin `image`: the service's rendered image
 must then equal it and the service may not `build`, or each capability the
-grant would admit is `capability:image_mismatch`; and the pin must name a
-digest (`<repo>:<tag>@sha256:<64 hex>`), or each is `capability:image_unpinned`.
-A tag is a name: another service's `build`, a build of another project or a
-`docker tag` on the node can give it to any image, and compose runs a local
-image of that name without pulling, so only a digest keeps the granted image
-fixed. A grant's `volumes` lists, by docker name, the named volumes the
+grant would admit is `capability:image_mismatch`; and the image must
+qualify as a vetted proxy's does (§8.5: no service of the project builds an
+image of its repository, and the node's image of that name was pulled from
+that repository), or each is `capability:image_not_pulled` (the node has no
+image of that name: run compose `pull` first) or
+`capability:image_unverified` (anything else). A tag is a name: another
+service's `build`, a build of another project or a `docker tag` on the node
+can give it to any image, and compose runs a local image of that name without
+pulling; the provenance check keeps the granted image one the registry served
+under that repository. A grant's `volumes` lists, by docker name, the named volumes the
 service may mount that are not its project's own (§8.5 "Named volumes"),
-admitted under the same `image` pin. The grants live only in node
+admitted under the same `image` pin; its `networks` lists, the same way,
+the existing networks the service may attach to although they are not its
+project's own plain bridges (§8.5 "Networks"). The grants live only in node
 policy, which the controller cannot write; no MCP grant token or tool argument
 carries or widens them. Residual risk: the compose file is writable through the
 file tools, so a compromised controller can change what an already-granted
@@ -1560,7 +1626,7 @@ unless marked unverified.
 | By-reference secret write | Done. `homelab_secret_set` resolves `op://` with the `op` CLI under its own service-account token; plaintext only in a zeroizing buffer and the helper's stdin stream. |
 | Helper-side secret values | Done. `homelab_secret_generate` and `homelab_secret_copy` (`hlctrl secret-generate`, `secret-copy`) over `secret.generate` and `secret.copy`: the value is drawn or copied inside the helper and never reaches the controller; grantable (a copy on project or root rules covering both projects, never a node rule); pre-write snapshot of the destination. Unit-tested against the real helper ops over a tempdir; VM suite cases `helper_secret_generate_and_copy` and `helper_secret_copy_and_generate_stay_in_secrets`. |
 | Bind policy | Done. `compose::bind::check` with pre-check, profiles, grants, the `contains_secrets` and `docker_state` exceptions, node-level bind classes (`gpu`, `host-metrics`, `host-logs`) and vetted docker-socket proxies (`write_proxies` opt-in for the write tier); `hlctrl policy audit` drafts a `bind` from the verdicts, node-level settings first, and reports the exception counts. |
-| Compose capabilities | Done. `compose::content::check` refuses `privileged`, `cap_add`, host namespaces, unconfined `security_opt`, `device_cgroup_rules`, `group_add` and device requests (each `gpus` or reservation entry, CDI names in `devices`) unless a `compose.grants` entry for that `project/service` lists them (`gpu` for any device, `devices` for exact CDI names), with an optional pinned image; `hlctrl policy audit` lists capability refusals as ungrantable and drafts no `compose` section. Covered by unit tests and the VM suite (`helper_judges_compose_capabilities`). |
+| Compose capabilities | Done. `compose::content::check` refuses `privileged`, `cap_add`, host namespaces, unconfined `security_opt`, `device_cgroup_rules`, `group_add`, device requests (each `gpus` or reservation entry, CDI names in `devices`), `annotations`, an off-node `logging` driver or option and an OOM exemption unless a `compose.grants` entry for that `project/service` lists them (`gpu` for any device, `devices` for exact CDI names), with an optional pinned image that must be one the node pulled from its registry (`compose::image`); `content::volumes` and `content::networks` judge the existing volumes and networks that are not the project's own (`volumes`, `networks` grant lists); `start`/`restart` refuse a `stale_container`; `hlctrl policy audit` lists capability refusals as ungrantable and drafts no `compose` section. Covered by unit tests and the VM suite (`helper_judges_compose_capabilities`). |
 | Compose build and limits | Done. `compose.build` (`docker compose build [--no-cache] [--pull] [--with-dependencies -- <service>…]`, Compose 2.24.0 or newer when services are named) is its own op with the pre-check, bind check and EX project lock of `compose.run`; `homelab_compose`/`hlctrl compose rebuild` with `no_cache`/`pull` call it before the `rebuild` in one lock session that holds the project lock across both steps (30 s wait, `locked` when busy) and report which `stage` failed. A helper without the op is answered with a hint to update it. Every streamed compose child is killed after 2 hours (`build`, `up`, `pull`, `rebuild`) or 1 hour (every other verb), or 64 MiB of output (`limit_exceeded`), and the controller keeps the last 2000 lines of each stream. |
 | Compose one-shot | Done in code; **VM suite cases written but not yet run against the guest** (`helper_compose_oneshot_runs_reports_and_leaves_no_container`, `helper_compose_oneshot_runs_nothing_the_checks_refuse`). `compose.oneshot` (`ops::compose::oneshot`) under the EX project lock, after the pre-check, render and bind and capability checks of `up` and, with `exec_into_privileged: false`, the privileged judgement of the rendered service; `docker compose run --rm --no-deps -T --pull never --name <helper's own>`, bounded and scrubbed as `docker.exec`, a killed run's container removed by name (`container_left` when that fails). `homelab_compose_run` and `hlctrl compose-run` over `node_ops::compose_oneshot` and `run_recorded_exec`; grantable on project and root rules only. A node needs a helper that serves `compose.oneshot` (`hlctrl privileges --update`). |
 | Locks | Done. Helper `flock` keys, global order, `lock.session`, implied keys, destroy set, `lock.status`; the controller holds no lock of its own. |

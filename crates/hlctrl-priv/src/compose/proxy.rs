@@ -2,18 +2,19 @@
 //! recognition. Pure; [`super::bind`] adds the host-path half (the docker
 //! socket is the service's only host mount) and the verdict.
 //!
-//! A service is a candidate when its image is one of [`PROXY_IMAGES`] pulled
-//! from Docker Hub or `ghcr.io` and pinned by digest
-//! ([`super::extract::digest_pinned`]: a tag is a name any local build or
-//! tag on the node can take, a digest names the registry's content), it is
-//! not built here, and nothing about it widens what the container can reach:
+//! A service is a candidate when its image is one of [`PROXY_IMAGES`] from
+//! Docker Hub or `ghcr.io`, the local image of that name was pulled from that
+//! repository and the project builds no image of it ([`super::image`]: a tag
+//! is a name any local build or tag on the node can take), it is not built
+//! here, and nothing about it widens what the container can reach:
 //! not `privileged`, no `cap_add`, no `devices`, no host namespace, no
 //! unconfined `security_opt`, no `group_add`, no device request, no
-//! `volumes_from`, no lifecycle hook. Its tier says whether the proxy
+//! `annotations`, no `volumes_from`, no lifecycle hook. Its tier says whether the proxy
 //! forwards writes; a tier that cannot be read from the rendered service is
 //! [`Tier::Write`].
 
-use super::extract::{ServiceFacts, digest_pinned};
+use super::extract::ServiceFacts;
+use super::image::provenance;
 
 /// The proxy images recognized, by repository (lowercase, no registry, tag
 /// or digest).
@@ -93,7 +94,7 @@ pub fn image_kind(image: &str) -> Option<ProxyImage> {
 pub fn candidate(f: &ServiceFacts) -> Option<ProxyImage> {
     let image = f.image.as_deref()?;
     let kind = image_kind(image)?;
-    let widened = !digest_pinned(image)
+    let widened = provenance(f.image_origin, f.image_built).is_err()
         || f.build
         || f.hooks
         || f.privileged
@@ -103,6 +104,7 @@ pub fn candidate(f: &ServiceFacts) -> Option<ProxyImage> {
         || f.unconfined
         || !f.group_add.is_empty()
         || !f.device_requests.is_empty()
+        || !f.annotations.is_empty()
         || f.volumes_from;
     (!widened).then_some(kind)
 }
@@ -222,21 +224,22 @@ mod tests {
         }
     }
 
-    const DIGEST: &str = "sha256:9e4b9e7517a6b660f2cc903a19b257b1852d5b3344794e3ea334ff00ae677ac2";
-
     #[test]
     fn each_disqualifier_removes_the_candidate() {
-        let ok = facts(&format!("tecnativa/docker-socket-proxy:0.3@{DIGEST}"));
+        use crate::compose::image::Origin;
+        let mut ok = facts("tecnativa/docker-socket-proxy:0.3");
+        ok.image_origin = Origin::Registry;
         assert_eq!(candidate(&ok), Some(ProxyImage::Tecnativa));
         let mut bad = Vec::new();
         for set in [
             |f: &mut ServiceFacts| f.build = true,
             |f: &mut ServiceFacts| f.hooks = true,
-            // Named by tag alone, or by a digest that is not one.
-            |f: &mut ServiceFacts| f.image = Some("tecnativa/docker-socket-proxy:0.3".into()),
-            |f: &mut ServiceFacts| {
-                f.image = Some("tecnativa/docker-socket-proxy@sha256:abcd".into())
-            },
+            // Not pulled from its registry, absent, not inspected, or an
+            // image of its repository is built in the project.
+            |f: &mut ServiceFacts| f.image_origin = Origin::Local,
+            |f: &mut ServiceFacts| f.image_origin = Origin::Absent,
+            |f: &mut ServiceFacts| f.image_origin = Origin::Unchecked,
+            |f: &mut ServiceFacts| f.image_built = true,
             |f: &mut ServiceFacts| f.privileged = true,
             |f: &mut ServiceFacts| f.cap_add = vec!["NET_ADMIN".into()],
             |f: &mut ServiceFacts| f.devices = true,
@@ -249,6 +252,7 @@ mod tests {
                 )]
             },
             |f: &mut ServiceFacts| f.volumes_from = true,
+            |f: &mut ServiceFacts| f.annotations = vec!["cdi.k8s.io/x".into()],
             |f: &mut ServiceFacts| f.image = None,
             |f: &mut ServiceFacts| f.image = Some("alpine".into()),
         ] {

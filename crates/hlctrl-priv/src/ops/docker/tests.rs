@@ -67,7 +67,7 @@ const SCRIPT: &str = r#"#!/bin/sh
 T='@T@'
 { printf 'DIR=%s\n' "$(pwd -P)"; for a in "$@"; do printf 'A %s\n' "$a"; done; printf 'END\n'; } >> "$T/argv.log"
 case "$1" in
-ps) cat "$T/fx/ps.out" ;;
+ps) case "$*" in *config-hash*) cat "$T/fx/hash_ps.out" ;; *) cat "$T/fx/ps.out" ;; esac ;;
 inspect)
   case "$*" in
   *'{"pid":'*) cat "$T/fx/pids.out" ;;
@@ -96,6 +96,7 @@ image)
 system) cat "$T/fx/df.out" ;;
 rm) if [ -e "$T/fx/rm.fail" ]; then echo boom >&2; exit 1; fi ;;
 volume) case "$2" in ls) cat "$T/fx/volume_ls.out" ;; inspect) cat "$T/fx/volume_inspect.out" ;; esac ;;
+network) case "$2" in ls) cat "$T/fx/network_ls.out" ;; inspect) cat "$T/fx/network_inspect.out" ;; esac ;;
 compose)
   secret() {
     [ -e "$T/fx/secret.fail" ] || return 1
@@ -107,6 +108,7 @@ compose)
     if [ -e "$T/fx/config.fail" ]; then echo 'invalid compose file' >&2; exit 15; fi
     case "$*" in *' --profile '*) if [ -e "$T/fx/config_profiles.json" ]; then cat "$T/fx/config_profiles.json"; exit 0; fi ;; esac
     cat "$T/fx/config.json" ;;
+  *" config --hash "*) cat "$T/fx/hashes.out" ;;
   *" config --profiles"*) if [ -e "$T/fx/profiles.out" ]; then cat "$T/fx/profiles.out"; fi ;;
   *" config --services"*) cat "$T/fx/services.out" ;;
   *" ps -a --format json"*) if secret; then exit 1; fi; cat "$T/fx/compose_ps.out" ;;
@@ -245,6 +247,10 @@ impl Fx {
         );
         fx("volume_ls.out", String::new());
         fx("volume_inspect.out", String::new());
+        fx("network_ls.out", String::new());
+        fx("hash_ps.out", String::new());
+        fx("hashes.out", String::new());
+        fx("network_inspect.out", String::new());
         fx(
             "compose_ps.out",
             r#"{"Name":"web-1","Service":"web","State":"running","Image":"nginx"}"#.to_string()
@@ -3359,18 +3365,184 @@ fn existing_volumes_are_judged_by_driver_and_owner() {
     assert_eq!(err_kind(&r), "bind_denied", "{r}");
 }
 
-/// A socket proxy named by tag alone is no vetted proxy: its socket mount
-/// is refused, and `socket_proxy_unpinned` says why. Pinned by digest, the
-/// same service is a read-tier proxy.
+/// Existing networks are judged by driver, options and owner: this
+/// project's plain bridge passes; a macvlan one and a bridge on a named host
+/// bridge are `network_driver`; another project's is
+/// `other_project_network`; an unlabelled one, and an external one that does
+/// not exist, are `unowned_network`, unless the service's grant names them.
+/// Only the networks the services attach to are inspected.
 #[test]
-fn a_socket_proxy_must_be_pinned_by_digest() {
+fn existing_networks_are_judged_by_driver_and_owner() {
+    let grant = "compose:\n  grants:\n    web/web:\n      networks: [granted]\n";
+    let Some(fx) = Fx::with_policy(true, grant) else {
+        return;
+    };
+    if !fx.locks_ok {
+        return;
+    }
+    std::fs::write(
+        fx.path("fx/network_ls.out"),
+        [
+            "web_default",
+            "lan",
+            "br",
+            "theirs",
+            "loose",
+            "granted",
+            "unused",
+        ]
+        .map(|n| format!("\"{n}\"\n"))
+        .concat(),
+    )
+    .unwrap();
+    let own = r#"{"com.docker.compose.project":"web"}"#;
+    std::fs::write(
+        fx.path("fx/network_inspect.out"),
+        [
+            format!(
+                r#"{{"name":"web_default","driver":"bridge","options":{{"com.docker.network.enable_ipv4":"true"}},"labels":{own}}}"#
+            ),
+            format!(r#"{{"name":"lan","driver":"macvlan","options":{{"parent":"eth0"}},"labels":{own}}}"#),
+            r#"{"name":"br","driver":"bridge","options":{"com.docker.network.bridge.name":"br0"},"labels":null}"#.into(),
+            r#"{"name":"theirs","driver":"bridge","options":{},"labels":{"com.docker.compose.project":"db"}}"#.into(),
+            r#"{"name":"loose","driver":"bridge","options":null,"labels":null}"#.into(),
+            r#"{"name":"granted","driver":"macvlan","options":{"parent":"eth0"},"labels":null}"#.into(),
+        ]
+        .map(|l| l + "\n")
+        .concat(),
+    )
+    .unwrap();
+    let ext = |n: &str| json!({"name": n, "external": true});
+    fx.set_config(
+        json!({
+            "name": "web",
+            "services": {"web": {"image": "nginx", "networks": {
+                "default": null, "lan": null, "br": null, "theirs": null,
+                "loose": null, "granted": null, "missing": null
+            }}},
+            "networks": {
+                "default": {"name": "web_default"},
+                "lan": {"name": "lan"},
+                "br": ext("br"), "theirs": ext("theirs"), "loose": ext("loose"),
+                "granted": ext("granted"), "missing": ext("nowhere")
+            }
+        })
+        .to_string(),
+    );
+    let r = fx.call("compose.config", json!({"project": "web"}));
+    let mut got: Vec<String> = ok(&r)["host_paths"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| p["path"].as_str().unwrap().starts_with("network:"))
+        .map(|p| {
+            format!(
+                "{} {}",
+                p["path"].as_str().unwrap(),
+                p["rule"].as_str().unwrap()
+            )
+        })
+        .collect();
+    got.sort();
+    assert_eq!(
+        got,
+        [
+            "network:br:driver_opts network_driver",
+            "network:granted:driver=macvlan compose_grant",
+            "network:lan:driver=macvlan network_driver",
+            "network:loose unowned_network",
+            "network:nowhere unowned_network",
+            "network:theirs other_project_network",
+        ],
+        "{r}"
+    );
+    let inspect = fx
+        .runs()
+        .into_iter()
+        .find(|r| r.argv[..2] == ["network", "inspect"])
+        .unwrap();
+    assert!(!inspect.argv.contains(&"unused".to_string()), "{inspect:?}");
+    let r = fx.call("compose.run", json!({"project": "web", "verb": "up"}));
+    assert_eq!(err_kind(&r), "bind_denied", "{r}");
+}
+
+/// `start` and `restart` refuse a container compose created from another
+/// config than the one the check judged (`stale_container`), and run nothing;
+/// `up` is not affected, and a container whose hash matches starts. The
+/// containers are listed by the project's label, after the check.
+#[test]
+fn start_refuses_a_container_created_from_another_config() {
+    let Some(fx) = Fx::new(true) else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    fx.set_config(json!({"name": "web", "services": {"web": {"image": "nginx"}}}).to_string());
+    std::fs::write(fx.path("fx/hashes.out"), "web 1111\n").unwrap();
+    let row = |hash: &str| {
+        format!(
+            r#"{{"names":"web-web-1","service":"web","oneoff":"False","config_hash":"{hash}"}}"#
+        ) + "\n"
+    };
+    std::fs::write(fx.path("fx/hash_ps.out"), row("2222")).unwrap();
+    for verb in ["start", "restart"] {
+        let r = fx.call("compose.run", json!({"project": "web", "verb": verb}));
+        assert_eq!(err_kind(&r), "bind_denied", "{verb}: {r}");
+        let v = &r["error"]["data"]["violations"][0];
+        assert_eq!(
+            (v["path"].as_str(), v["rule"].as_str()),
+            (Some("container:web-web-1"), Some("stale_container")),
+            "{verb}"
+        );
+        assert!(
+            !fx.runs().iter().any(|c| c.argv.contains(&verb.to_string())),
+            "{verb} ran"
+        );
+    }
+    let hash_ps = fx
+        .runs()
+        .into_iter()
+        .find(|r| r.argv[0] == "ps" && r.argv.iter().any(|a| a.contains("config-hash")))
+        .unwrap();
+    assert!(
+        hash_ps
+            .argv
+            .contains(&"label=com.docker.compose.project=web".to_string()),
+        "{hash_ps:?}"
+    );
+    let r = fx.call("compose.run", json!({"project": "web", "verb": "up"}));
+    assert_eq!(ok(&r)["exit_code"], 0, "{r}");
+    std::fs::write(fx.path("fx/hash_ps.out"), row("1111")).unwrap();
+    let r = fx.call("compose.run", json!({"project": "web", "verb": "start"}));
+    assert_eq!(ok(&r)["exit_code"], 0, "{r}");
+}
+
+/// What the fake `docker image inspect` prints: an image with these
+/// `RepoDigests` (JSON).
+fn set_image(fx: &Fx, repo_digests: &str) {
+    std::fs::write(
+        fx.path("fx/image.out"),
+        format!(
+            r#"{{"id":"sha256:ab","repo_digests":{repo_digests},"os":"linux","arch":"amd64","variant":null}}"#
+        ) + "\n",
+    )
+    .unwrap();
+}
+
+/// A socket proxy is vetted only as the image the node has: one pulled
+/// from its own repository is a read-tier proxy; a local image of that name
+/// (no `RepoDigests` entry of the repository) is `socket_proxy_unverified`,
+/// and one the node does not have `socket_proxy_not_pulled`, each beside the
+/// socket's `not_allowed`. The image is inspected by name, after `--`.
+#[test]
+fn a_socket_proxy_is_vetted_only_as_pulled_from_its_registry() {
     let Some(fx) = Fx::new(true) else { return };
     if !fx.locks_ok {
         return;
     }
     let sock = json!({"type": "bind", "source": "/var/run/docker.sock",
                       "target": "/var/run/docker.sock", "read_only": true});
-    let verdicts = |image: &str| -> Vec<String> {
+    let verdicts = |image: &str, repo_digests: &str| -> Vec<String> {
+        set_image(&fx, repo_digests);
         fx.set_config(
             json!({"name": "web", "services": {"proxy": {"image": image, "volumes": [sock]}}})
                 .to_string(),
@@ -3392,17 +3564,72 @@ fn a_socket_proxy_must_be_pinned_by_digest() {
     };
     let tag = "tecnativa/docker-socket-proxy:0.3";
     assert_eq!(
-        verdicts(tag),
+        verdicts(tag, r#"["tecnativa/docker-socket-proxy@sha256:cd"]"#),
+        ["/var/run/docker.sock socket_proxy:read"]
+    );
+    let inspect = fx
+        .runs()
+        .into_iter()
+        .find(|r| r.argv[..2] == ["image", "inspect"])
+        .unwrap();
+    assert!(inspect.argv.ends_with(&strs(&["--", tag])), "{inspect:?}");
+    for local in ["null", r#"["alpine@sha256:cd"]"#] {
+        assert_eq!(
+            verdicts(tag, local),
+            [
+                "/var/run/docker.sock not_allowed".to_string(),
+                format!("image:{tag} socket_proxy_unverified"),
+            ],
+            "{local}"
+        );
+    }
+    let absent = "tecnativa/docker-socket-proxy:missing";
+    assert_eq!(
+        verdicts(absent, "null"),
         [
             "/var/run/docker.sock not_allowed".to_string(),
-            format!("image:{tag} socket_proxy_unpinned"),
+            format!("image:{absent} socket_proxy_not_pulled"),
         ]
     );
-    let pinned =
-        format!("{tag}@sha256:9e4b9e7517a6b660f2cc903a19b257b1852d5b3344794e3ea334ff00ae677ac2");
+}
+
+/// A grant's pinned image is judged the same way: admitted only as pulled
+/// from its own repository, `capability:image_unverified` otherwise.
+#[test]
+fn a_grant_pin_is_judged_as_the_node_has_the_image() {
+    let grant = "compose:\n  grants:\n    web/web:\n      image: ghcr.io/example/relay:1\n      host_network: true\n";
+    let Some(fx) = Fx::with_policy(true, grant) else {
+        return;
+    };
+    if !fx.locks_ok {
+        return;
+    }
+    let pin = "ghcr.io/example/relay:1";
+    fx.set_config(
+        json!({"name": "web", "services": {"web": {"image": pin, "network_mode": "host"}}})
+            .to_string(),
+    );
+    let rule = |repo_digests: &str| -> String {
+        set_image(&fx, repo_digests);
+        let r = fx.call("compose.config", json!({"project": "web"}));
+        ok(&r)["host_paths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["path"] == "network_mode:host")
+            .unwrap_or_else(|| panic!("{r}"))["rule"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
     assert_eq!(
-        verdicts(&pinned),
-        ["/var/run/docker.sock socket_proxy:read"]
+        rule(r#"["ghcr.io/example/relay@sha256:cd"]"#),
+        "compose_grant"
+    );
+    assert_eq!(rule("[]"), "capability:image_unverified");
+    assert_eq!(
+        rule(r#"["docker.io/example/relay@sha256:cd"]"#),
+        "capability:image_unverified"
     );
 }
 
