@@ -1,24 +1,12 @@
-# CI Test Runner Image — runs Rust integration tests for hlctrl-deploy and hlctrl-mcp
-# ARCHIVED NOTE: the hlctrl-deploy references below describe the archived crate
-# (archive/hlctrl-deploy, not built). The deploy suite is disabled until the helper
-# VM suite (S10 of #129) lands; the image itself is kept for that harness.
+# CI Test Runner Image — runs the Rust integration test binaries (the core, mcp,
+# compose and cli suites)
 #
 # Minimal Ubuntu image with:
 # - openssh-client for SSH connections to the test VM
 # - curl for HTTP healthcheck assertions (hlctrl-mcp suite)
 # - ca-certificates for TLS (curl)
-# - docker CLI + compose plugin for hlctrl-deploy's LOCAL pre-deploy validation
-#
-# Why docker is needed locally (it wasn't obvious): the hlctrl tests invoke the
-# hlctrl-deploy binary DIRECTLY as a subprocess (unlike the homelab-deployer
-# harness, which `docker exec`'d into a separate deployer container that already
-# had docker). hlctrl-deploy's deploy path runs `docker compose -f <file> config`
-# LOCALLY to validate the compose file before pushing
-# (crates/hlctrl-deploy/src/validation.rs). That validation is client-side only —
-# it parses/renders the compose file and needs NO docker daemon or socket. The
-# real `docker compose up` still runs on the VM guest over SSH (SSH-first), but
-# without `docker compose` on PATH here the validation aborts every deploy with
-# "docker command not found", failing the deploy integration suite.
+# - git, plus rsync, git-crypt, hostname and the docker CLI + compose plugin
+#   (client-side `docker compose config`; no daemon or socket)
 #
 # Uses Ubuntu 24.04 (glibc 2.39) to match the CI build host
 # (catthehacker/ubuntu:act-latest) so the pre-built test binaries run without
@@ -39,11 +27,8 @@ FROM docker:27.5.1-cli AS docker-cli
 
 FROM ubuntu:24.04
 
-# The ci-test container runs the hlctrl-deploy / hlctrl-mcp binaries DIRECTLY, so
-# it needs every external tool those binaries spawn. hlctrl-deploy execs:
-# docker (added below), git, git-crypt, rsync, ssh/ssh-keygen/ssh-keyscan
-# (openssh-client), and hostname. This mirrors the (removed) deploy runtime image's
-# package set (openssh-client + rsync + git-crypt + docker-cli + compose).
+# The ci-test container runs the hlctrl-mcp / hlctrl binaries DIRECTLY, so it needs
+# every external tool they spawn.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     openssh-client \
     rsync \

@@ -1,5 +1,0 @@
-services:
-  infra:
-    image: alpine:latest
-    container_name: test-app-priority-infra
-    command: ["sh", "-c", "echo 'Priority infrastructure service' && sleep 3600"]

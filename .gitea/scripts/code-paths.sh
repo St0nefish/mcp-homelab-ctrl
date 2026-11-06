@@ -8,8 +8,8 @@
 # Code paths: anything compiled into, tested against, or building the artifacts:
 #   crates/** docker/** integration/** packaging/** .cargo/** .gitea/workflows/**
 #   .gitea/scripts/** Cargo.toml Cargo.lock rust-toolchain.toml rustfmt.toml
-# minus documentation: a `*.md` file is never a code path (archive/ and docs/ are not code
-# paths at all; packaging/ is, since tests read its policy files and the VM suite installs
+# minus documentation: a `*.md` file is never a code path (docs/ is not a code
+# path at all; packaging/ is, since tests read its policy files and the VM suite installs
 # its units), except under `crates/*/docs/`: those are compiled in with include_str! and
 # pinned by tests (crates/hlctrl-core/docs/service-usage.md), so they are code.
 #

@@ -1346,11 +1346,6 @@ params or result schema digests differ from the controller's), is in
   (helper included, against real ZFS and btrfs in a fresh guest) on every PR
   that touches a code path, merged onto master, before it can merge
   (`.gitea/scripts/vm-suite.sh`).
-- **Interop with the archived deploy tool.** `archive/hlctrl-deploy` is not a
-  workspace member and is not built; it took a per-project lock and snapshots
-  with the `deploy-` prefix that the helper does not honour. Nothing excludes a
-  revived deploy tool from the helper's locks, and the helper's destructive
-  snapshot operations ignore `deploy-` snapshots.
 
 ---
 
@@ -1394,4 +1389,3 @@ unless marked unverified.
 | Policy keyed on the resolved project | Done. `require_reason` per-project overrides are looked up under the project discovery or the helper resolved, never the caller's `service` string, in every tool including `run_compose`. |
 | Self-target refusal | Done. `run_compose` returns `HlError::SelfTarget` for the configured self project on the self node, before any helper call; `homelab_docker_exec` (`HomelabServer::docker_exec_on`) does the same for a resolved container of that project. Inert until `HLCTRL_MCP_SELF_PROJECT` and `HLCTRL_MCP_SELF_NODE` are set (startup then warns that compose and exec are unguarded, and does not refuse); the `hlctrl` CLI is not guarded. |
 | Program paths on live nodes | **Unverified** on live nodes: the compiled-in candidate paths and the docker compose plugin location for root. The VM suite verifies them on an Ubuntu guest only. |
-| Archived deploy tool | `archive/hlctrl-deploy` is not a workspace member; nothing in this contract depends on it. |
