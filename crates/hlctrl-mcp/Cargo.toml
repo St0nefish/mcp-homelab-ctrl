@@ -43,12 +43,18 @@ reqwest      = { workspace = true }
 # Grant tokens and ids.
 getrandom    = { workspace = true, features = ["std"] }
 thiserror    = { workspace = true }
+# The response-body wrapper of `mcp_trace` (`http_body::Body`, `Frame`) and the
+# `Buf` of the bytes it counts. Both are already in the tree through axum.
+http-body = "1"
+bytes = "1"
 
 [[test]]
 name = "integration"
 path = "tests/integration/main.rs"
 
 [dev-dependencies]
+# `BodyExt`, `Empty` and `Full` for the `mcp_trace` tests.
+http-body-util = "0.1"
 hlctrl-test-harness = { workspace = true }
 # The in-process node helper (`hlctrl_core::priv_client::testing`).
 hlctrl-core = { workspace = true, features = ["test-support"] }
