@@ -324,6 +324,9 @@ fn a_bad_signature_is_refused_before_anything_runs() {
     ];
     for (what, binary, sig) in cases {
         fx.serve(&binary, &sig);
+        // The fake curl appends its argv to this log, and its own writes are
+        // under the download's file-size limit: keep the log short.
+        std::fs::write(fx.path("curl.log"), "").unwrap();
         let e = update(&fx.debian(&key, "200", 0), &v(NEW)).unwrap_err();
         assert!(matches!(e, UpdateError::Signature { .. }), "{what}: {e}");
         let h = HelperError::from(e);

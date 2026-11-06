@@ -3351,6 +3351,14 @@
         "type": "object"
       },
       "result": {
+        "properties": {
+          "timed_out": {
+            "type": "boolean"
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        },
         "type": "object"
       }
     },

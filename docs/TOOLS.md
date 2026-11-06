@@ -738,7 +738,8 @@ Loki (container history across recreation, and the nodes' host journals).
   container logs; `unit` for host logs of one unit (neither for a whole
   journal). `lines` are oldest first, each whole and without its line ending.
   A `docker` result is the container's stdout and stderr in the order the
-  helper read them. A `loki` result adds `timestamps` (RFC 3339 UTC with
+  helper read them. The node's helper stops a read at 120 seconds or 16 MiB of output;
+  such a read returns what was streamed with `truncated` `true`. A `loki` result adds `timestamps` (RFC 3339 UTC with
   nanoseconds, one per line at the same index) and `truncated` (`true` when
   the window holds more lines than the limit, the ones outside the kept end
   dropped; a window holding exactly the limit is not truncated; omitted when

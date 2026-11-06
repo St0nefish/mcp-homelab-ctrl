@@ -17,8 +17,8 @@ use crate::proto::docker_ops::{
     ContainerDetail, ContainerInspect, ContainerParams, ContainerRow, DfResult,
     DockerContainerDetail, DockerContainerInspect, DockerDf, DockerExec, DockerImageInspect,
     DockerImageLs, DockerImagePrune, DockerLogs, DockerPs, DockerPsParams, EXEC_ARGV_MAX,
-    EXEC_SCRUB_ENV_MAX, Empty, EnvVar, ExecParams, ExecResult, ImageInspect, ImageInspectParams,
-    ImagePruneParams, ImagePruneResult, ImageRow, LogsParams, PruneMode, PsFilter,
+    EXEC_SCRUB_ENV_MAX, EnvVar, ExecParams, ExecResult, ImageInspect, ImageInspectParams,
+    ImagePruneParams, ImagePruneResult, ImageRow, LogsParams, LogsResult, PruneMode, PsFilter,
 };
 use crate::proto::error::{ErrorKind, HelperError};
 use crate::proto::frame::limits;
@@ -173,14 +173,45 @@ pub fn logs_cmd<'a>(
     c.end_of_options().arg(id).map_err(argv_err)
 }
 
-fn logs(rt: &Runtime, ctx: &mut CallContext<'_>, p: &LogsParams) -> Result<Empty, HelperError> {
+/// The bounds of a `docker.logs` read: killed after [`limits::LOGS_TIMEOUT_SECS`]
+/// or [`limits::LOGS_OUTPUT_MAX`] bytes of output.
+fn logs_options() -> RunOptions {
+    RunOptions {
+        timeout: Some(std::time::Duration::from_secs(limits::LOGS_TIMEOUT_SECS)),
+        output_max: Some(limits::LOGS_OUTPUT_MAX),
+        ..RunOptions::default()
+    }
+}
+
+/// A read that hit a bound is still a result: what was streamed stands, and
+/// the flags say why it stops short. Any other failure stays the error it was.
+fn logs_result(
+    c: &Cmd<'_>,
+    run: Result<ChildStatus, ExecError>,
+) -> Result<LogsResult, HelperError> {
+    match run {
+        Ok(status) if status.success() => Ok(LogsResult::default()),
+        Ok(status) => Err(streamed_failure(c, status)),
+        Err(ExecError::Timeout { .. }) => Ok(LogsResult {
+            timed_out: true,
+            ..LogsResult::default()
+        }),
+        Err(ExecError::OutputLimit { .. }) => Ok(LogsResult {
+            truncated: true,
+            ..LogsResult::default()
+        }),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn logs(
+    rt: &Runtime,
+    ctx: &mut CallContext<'_>,
+    p: &LogsParams,
+) -> Result<LogsResult, HelperError> {
     let found = docker::resolve_container(&rt.programs, &p.container)?;
     let c = logs_cmd(docker::docker(&rt.programs)?, p, &found.id)?;
-    let status = c.stream(ctx, &RunOptions::default())?;
-    if !status.success() {
-        return Err(streamed_failure(&c, status));
-    }
-    Ok(Empty {})
+    logs_result(&c, c.stream(ctx, &logs_options()))
 }
 
 /// `docker exec [-i] [-u <user>] [-w <workdir>] -- <id> <argv…>` (§10.5).
