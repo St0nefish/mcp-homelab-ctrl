@@ -20,39 +20,44 @@ in_list() {
 # whose user is the pusher. Timeline events are numbered in the order Gitea wrote them
 # (`id`). That order is the guarantee: the label approves the head only when no push event
 # is newer than the label add. Gitea's source writes the event only for an open PR's
-# head-branch push (read from the source, not tested against the deployed version); a push
-# made while the PR is closed leaves no event, and whether reopening records one is
-# unverified, so a close, push, reopen sequence may not disarm the label.
+# head-branch push (read from the source, not tested against the deployed version), so a
+# push made while the PR is closed leaves no event. Whether reopening records the head it
+# reopens at is unverified, so a reopen (timeline type "reopen") is treated as a push: the
+# head may have changed unseen while the PR was closed.
 #
 #   - Author path: the author is in ARM_AUTHORS and every push event on the PR was made by
-#     a login in ARM_AUTHORS. A push by anyone else needs the label path.
+#     a login in ARM_AUTHORS, and so was every reopen event: a collaborator who closes the
+#     PR, pushes while it is closed and reopens it is a login outside ARM_AUTHORS. A reopen
+#     by ARM_AUTHORS vouches for the head the way opening the PR does. Anything else needs
+#     the label path.
 #   - Label path: ARM_LABEL is on the PR; its most recent add (type "label", body "1") was
-#     made by a login in LABEL_ARMERS; and that add is newer than every push event. The
-#     label approves the head as it was when it was added: a push after it (by anyone)
-#     disarms the PR until the label is removed and added again. The head commit's
-#     committer date must also not be later than the add; the pusher writes that date, so
-#     it adds nothing against a deliberate push and only catches a head committed after the
-#     label whose push event a timeline read raced.
+#     made by a login in LABEL_ARMERS; and that add is newer than every push event and every
+#     reopen event. The label approves the head as it was when it was added: a push or a
+#     reopen after it (by anyone) disarms the PR until the label is removed and added
+#     again. The head commit's committer date must also not be later than the add; the
+#     pusher writes that date, so it adds nothing against a deliberate push and only
+#     catches a head committed after the label whose push event a timeline read raced.
 arm_decide() {
   local author=$1 labels=$2 timeline=$3 head_epoch=$4
-  local pushes foreign label_add added_by added_id added_at added_epoch last_push_id last_pusher
+  local pushes reopens foreign reopened_by label_add added_by added_id added_at added_epoch last_push_id last_pusher last_reopen_id
 
   pushes=$(jq -c '[.[] | select(.type == "pull_push")] | sort_by(.id)' <<<"$timeline")
+  reopens=$(jq -c '[.[] | select(.type == "reopen")] | sort_by(.id)' <<<"$timeline")
 
   if in_list "$author" "$ARM_AUTHORS"; then
     foreign=$(jq -r --arg a "$ARM_AUTHORS" \
       '($a | split(" ") | map(select(. != ""))) as $ok
        | [.[] | .user.login // "" | select(. as $u | $ok | index($u) | not)] | unique | join(" ")' \
-      <<<"$pushes")
+      <<<"$(jq -c --argjson r "$reopens" '. + $r' <<<"$pushes")")
     if [[ -z "$foreign" ]]; then
-      echo "armed: authored by ${author}, and every push to it was by ARM_AUTHORS (${ARM_AUTHORS})"
+      echo "armed: authored by ${author}, and every push to it and every reopen of it was by ARM_AUTHORS (${ARM_AUTHORS})"
       return 0
     fi
-    echo "authored by ${author}, but pushed to by ${foreign} (not in ARM_AUTHORS): the '${ARM_LABEL}' label must approve the head"
+    echo "authored by ${author}, but pushed to or reopened by ${foreign} (not in ARM_AUTHORS): the '${ARM_LABEL}' label must approve the head"
   fi
 
   if ! jq -e --arg l "$ARM_LABEL" 'any(.[]; .name == $l)' <<<"$labels" >/dev/null; then
-    echo "::error::not armed: #${PR_NUMBER:-?} is not authored and pushed only by ${ARM_AUTHORS}, and has no '${ARM_LABEL}' label. To approve its head, an account in LABEL_ARMERS (${LABEL_ARMERS}) applies '${ARM_LABEL}'."
+    echo "::error::not armed: #${PR_NUMBER:-?} is not authored, pushed to and reopened only by ${ARM_AUTHORS}, and has no '${ARM_LABEL}' label. To approve its head, an account in LABEL_ARMERS (${LABEL_ARMERS}) applies '${ARM_LABEL}'."
     return 1
   fi
 
@@ -73,8 +78,14 @@ arm_decide() {
   added_at=$(jq -r '.created_at // empty' <<<"$label_add")
   last_push_id=$(jq -r 'last | .id // empty' <<<"$pushes")
   last_pusher=$(jq -r 'last | .user.login // "?"' <<<"$pushes")
+  last_reopen_id=$(jq -r 'last | .id // empty' <<<"$reopens")
+  reopened_by=$(jq -r 'last | .user.login // "?"' <<<"$reopens")
   if [[ -n "$last_push_id" ]] && ((last_push_id > added_id)); then
     echo "::error::not armed: ${last_pusher} pushed to #${PR_NUMBER:-?} after ${added_by} added '${ARM_LABEL}', so the label does not cover the current head. To approve it, remove '${ARM_LABEL}' and add it again."
+    return 1
+  fi
+  if [[ -n "$last_reopen_id" ]] && ((last_reopen_id > added_id)); then
+    echo "::error::not armed: #${PR_NUMBER:-?} was reopened by ${reopened_by} after ${added_by} added '${ARM_LABEL}', and a push made while it was closed leaves no event, so the label does not cover the current head. To approve it, remove '${ARM_LABEL}' and add it again."
     return 1
   fi
   if [[ -z "$added_at" ]] || ! added_epoch=$(date -d "$added_at" +%s 2>/dev/null); then
