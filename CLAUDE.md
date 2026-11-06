@@ -476,7 +476,10 @@ labeled; concurrency `pr-<n>`), three jobs:
   `Cargo.toml`/`Cargo.lock` beyond the workspace's own version,
   `rust-toolchain.toml`, `rustfmt.toml`; never `*.md`, except under `crates/*/docs/`,
   which the crates compile in): fmt, clippy, workspace
-  tests, a compile of every test target and `cargo publish --workspace --dry-run`.
+  tests, a compile of every test target and `cargo publish --workspace --dry-run`
+  (with no token: the registry's cargo index is public, and a dry run uploads
+  nothing). `lint` and `rust` run code from an unarmed head, so neither is given a
+  repository secret.
 - **`prepare`, `test`, `vm`, `image`, `ci-slow`** — start alongside `ci-fast`
   (the heavy stages do not wait for it). `prepare` requires the PR to be
   **armed** (`pr-armed.sh`, rule in `lib/arming.sh` `arm_decide`): authored by a
@@ -487,9 +490,10 @@ labeled; concurrency `pr-<n>`), three jobs:
   when the label was added, workflow edits included). A push after the label, by
   anyone, disarms the PR until the label is removed and added again; so does a head
   commit dated after the label. Commits a PR is opened with are not on the
-  timeline: on the author path, the author vouches for them by opening it. Then it merges the head onto current master (`merge-tree.sh`)
-  and reports the tree. The other three need `prepare` (so nothing touching a
-  secret, the VM host or the registry runs unarmed), each re-creates that tree
+  timeline: on the author path, the author vouches for them by opening it. Then it
+  merges the head onto current master (`merge-tree.sh`) and reports the tree. The
+  other three need `prepare` (so no job that holds a repository secret, reaches the
+  VM host or writes to the registry runs unarmed), each re-creates that tree
   (`enter-merged-tree.sh`) and, when a code path changed, runs in parallel:
   `test` (workspace tests), `vm` (the static `hlctrl-priv`
   (`build-priv-binary.sh`), the **VM suite** with that helper installed in a

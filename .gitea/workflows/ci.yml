@@ -7,13 +7,15 @@ name: CI
 #            lint (general runner): workflow/script lint, the workspace version rules and
 #            the flake's eval-only module check, always; rust (heavy runner): fmt, clippy,
 #            unit tests, a compile of every test target and
-#            `cargo publish --workspace --dry-run` when a code path changed
-#            (.gitea/scripts/code-paths.sh)
+#            `cargo publish --workspace --dry-run` (no token: the cargo index is public)
+#            when a code path changed (.gitea/scripts/code-paths.sh). Neither job is given
+#            a repository secret: both run code from an unarmed head
 #   prepare  arms the PR's head (pr-armed.sh: author in ARM_AUTHORS and every push to the
 #            PR by ARM_AUTHORS, or label ARM_LABEL added by someone in LABEL_ARMERS after
 #            the last push) and merges the head onto current master
-#            (merge-tree.sh). Test, vm and image need it, so nothing that touches a secret,
-#            the VM host or the registry runs for an unarmed PR
+#            (merge-tree.sh). Test, vm and image need it, so no job that holds a
+#            repository secret, reaches the VM host or writes to the registry runs for an
+#            unarmed PR (lint and rust read only the public cargo index)
 #   test     the workspace tests on the merged tree          (when a code path changed)
 #   vm       the static node helper (build-priv-binary.sh), the VM suite with that helper
 #            installed in a fresh VM (vm-suite.sh), the helper kept for the release
@@ -37,8 +39,9 @@ name: CI
 # Gitea reads this file from the PR head, so the PR defines its own gate: a contributor's
 # PR runs only ci-fast until the owner applies the label, which approves the head the PR
 # has at that moment, diff and any workflow edit included. A push after the label (by
-# anyone) disarms the PR again until the label is removed and re-added. Nothing a
-# contributor wrote reaches the VM host or the registry before that.
+# anyone) disarms the PR again until the label is removed and re-added. Before that,
+# nothing a contributor wrote runs with a repository secret, reaches the VM host or
+# writes to the registry.
 
 on:
   pull_request:
@@ -232,11 +235,15 @@ jobs:
       # ── module: crate ──
       # Packages and verifies every publishable crate against the others' local packages
       # (unpublished versions included), catching a file left out of a package, so the
-      # release can publish --no-verify.
+      # release can publish --no-verify. This job runs unarmed PR code (the verify builds
+      # every build script and proc macro), so it gets no credential: the registry's cargo
+      # index is public (its config.json says auth-required false) and a dry run uploads
+      # nothing. A non-empty CARGO_REGISTRIES_GITEA_TOKEN here would be a leak, so it is
+      # cleared explicitly.
       - name: Publish dry run
         if: steps.changes.outputs.code == 'true'
         env:
-          CARGO_REGISTRIES_GITEA_TOKEN: Bearer ${{ secrets.PACKAGE_REGISTRY_TOKEN }}
+          CARGO_REGISTRIES_GITEA_TOKEN: ""
         # The dry run unpacks the freshly packaged workspace crates into a temporary
         # registry under their (unreleased) version and builds them in target/debug. Cargo
         # treats a registry crate as immutable, so a cache restored from an earlier run of
@@ -289,8 +296,9 @@ jobs:
         with:
           fetch-depth: 0
 
-      # The only gate on the jobs below: they need this one, so nothing that touches a
-      # secret, the VM host or the registry runs for an unarmed PR.
+      # The only gate on the jobs below: they need this one, so no job that holds a
+      # repository secret, reaches the VM host or writes to the registry runs for an
+      # unarmed PR (ci-fast's lint and rust hold none).
       - name: Require the PR to be armed
         env:
           GITEA_TOKEN: ${{ github.token }}
