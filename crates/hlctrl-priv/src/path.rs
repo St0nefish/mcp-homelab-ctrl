@@ -22,9 +22,7 @@
 //! refers to `/c/e`. A guard that resolves lexically would therefore evaluate
 //! its rules against a path that is not the one the remote kernel will act on.
 //! Resolving correctly needs a remote `realpath` — I/O, which this module must
-//! not do. So `..` is rejected outright, following the
-//! `has_parent_dir_component` precedent in `hlctrl-deploy`'s `config.rs`
-//! (fixes #229/#150 there).
+//! not do. So `..` is rejected outright.
 //!
 //! Empty (`//`, trailing `/`) and `.` components *are* collapsed: unlike `..`
 //! they mean exactly the same path under any symlink arrangement, so
@@ -248,8 +246,7 @@ impl fmt::Display for NormPath {
 /// A ZFS dataset (or btrfs subvolume) name, held as its normalised components.
 ///
 /// `tank/services/media` is three components. Never absolute, never empty.
-/// Each component is checked against the ZFS name character set — the logic is
-/// copied from `is_valid_zfs_name` in `hlctrl-deploy`'s `config.rs`, minus `/`
+/// Each component is checked against the ZFS name character set, minus `/`
 /// (which is the separator here, not a member of a component) and plus a
 /// leading-`-` rejection, matching the CE-4 flag-injection guard in
 /// `hlctrl_core::remote_cmd::validate_identifier`.

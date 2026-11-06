@@ -72,9 +72,6 @@ MCP server that lets agents drive homelab ops.
   serves both repos, each with its own secret: a config-repo push is applied
   change-aware (`server.yaml` reload, `nodes/<host>/**` -> helper
   `policy.sync`); a state-repo push only pulls the state clone.
-- `archive/hlctrl-deploy` — archived: the former deploy/lifecycle tooling. Not a
-  workspace member; not built, tested or released. See
-  `archive/hlctrl-deploy/ARCHIVED.md`.
 - `crates/hlctrl-test-harness` — shared integration-test harness used by the
   other crates' test suites.
 - `docker/mcp/` — Dockerfile for the

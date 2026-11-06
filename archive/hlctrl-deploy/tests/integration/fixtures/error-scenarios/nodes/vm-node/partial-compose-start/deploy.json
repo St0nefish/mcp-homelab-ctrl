@@ -1,7 +1,0 @@
-{
-  "version": 1,
-  "enabled": true,
-  "pull": true,
-  "path": "/tmp/test-deploy/partial-compose-start",
-  "priority": 10
-}

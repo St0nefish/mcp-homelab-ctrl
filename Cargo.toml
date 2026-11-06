@@ -1,7 +1,5 @@
 [workspace]
 resolver = "2"
-# hlctrl-deploy is archived (see archive/hlctrl-deploy/ARCHIVED.md): not built, tested or released.
-exclude = ["archive/hlctrl-deploy"]
 members = [
     "crates/hlctrl-validate",
     "crates/hlctrl-priv",

@@ -1,7 +1,0 @@
-services:
-  app:
-    image: alpine:latest
-    container_name: test-app-with-env
-    command: ["sh", "-c", "env | sort && sleep 3600"]
-    env_file:
-      - .env

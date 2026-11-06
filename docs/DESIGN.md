@@ -2,8 +2,7 @@
 
 **Status:** Active implementation
 **Scope:** the `hlctrl` CLI, the MCP server, and the node helper `hlctrl-priv` —
-the homelab control plane. `hlctrl-deploy` is archived and out of scope (see
-`archive/hlctrl-deploy/ARCHIVED.md`).
+the homelab control plane.
 **Data:** the changelog lives in a `homelab-state` repo, the inventory and policy
 in a `homelab-ctrl-config` repo (§11).
 **Related (separate) project:** an agent dev host (for example an agent sandbox)
@@ -95,8 +94,6 @@ controller (hlctrl-mcp / hlctrl)                         node
 - **`hlctrl-mcp`** (binary, MCP server) — thin: MCP protocol/transport → the
   *same* `hlctrl-core` calls.
 - **`hlctrl-test-harness`** — shared integration-test harness.
-- **`archive/hlctrl-deploy`** — archived; not a workspace member, not built,
-  tested or released.
 
 `hlctrl-core` depends on `hlctrl-priv` (library only). `hlctrl-priv` depends on
 no other workspace crate. Every other binary depends on `hlctrl-core`;
