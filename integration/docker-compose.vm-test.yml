@@ -2,23 +2,21 @@
 #
 # Single ci-test container sharing a named volume populated with the workspace.
 #
-# Unlike the homelab-deployer compose model, there is NO long-running deployer
-# service here.  The hlctrl tests invoke hlctrl-mcp and hlctrl directly as
-# subprocesses inside the ci-test container — they do not docker-exec into a
-# separate deployer container.  A single ci-test service is all that is needed.
+# A single ci-test service runs the suites: the hlctrl tests invoke hlctrl-mcp and
+# hlctrl directly as subprocesses inside the ci-test container.
 #
 # The shared volume (ci-workspace-${VM_NAMESPACE}) contains:
 # - The repo checkout minus .git and target/ — populated by vm-test.sh compose_up
 # - Pre-built binaries at target/debug/hlctrl-mcp and target/debug/hlctrl
 #   (app binary used by the cli suite)
-# - Stripped integration test binaries at integration-deploy, integration-mcp,
-#   integration-compose, integration-core, and integration-cli
+# - Stripped integration test binaries at integration-core, integration-mcp,
+#   integration-compose and integration-cli
 # - SSH keys at .vm_ssh_keys/id_ed25519
 #
 # Lifecycle (managed by vm-test.sh):
 #   1. compose_down -v (remove any leftover containers and volumes)
 #   2. create fresh namespaced volume, tar-copy workspace into it
-#   3. compose run --rm ci-test <both suites>
+#   3. compose run --rm ci-test <the four suites>
 #   4. compose_down -v (cleanup)
 #
 # Environment variables required at runtime:

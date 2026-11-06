@@ -968,7 +968,7 @@ struct FileEditParams {
     /// New group, a name or numeric id (optional; by default the file keeps its group).
     #[serde(default)]
     group: Option<String>,
-    /// New mode, three or four octal digits, at most 0777 (optional; by
+    /// New mode, three or four octal digits, at most 2777 (2 = setgid, directories only) (optional; by
     /// default the file keeps its mode).
     #[serde(default)]
     mode: Option<String>,
@@ -1582,7 +1582,7 @@ struct DockerExecParams {
     /// the container may keep running.
     #[serde(default)]
     max_output_bytes: Option<u32>,
-    /// Why. Required, and auto-written as a changelog entry.
+    /// Why. Required unless server.yaml turns require_reason off for docker.exec; recorded in the changelog.
     #[serde(default)]
     reason: Option<String>,
 }
@@ -2301,7 +2301,7 @@ impl HomelabServer {
                        `completed_steps` when something was changed before the failure. A \
                        successful destroy with a `reason` is recorded in the changelog. On a \
                        btrfs node name the subvolume by its absolute path: that one subvolume \
-                       is deleted (`btrfs subvolume delete --subvolid`, never recursive: its \
+                       is deleted (`btrfs subvolume delete --commit-after`, never recursive: its \
                        snapshots are nested subvolumes and block it, so destroy them first \
                        with homelab_snapshot_destroy), and the helper refuses while any \
                        blocker of \
@@ -3070,17 +3070,23 @@ impl HomelabServer {
 
     /// `homelab_file_write` of a directory (`dir.create`).
     async fn create_dir_kind(&self, p: FileWriteParams) -> Json<ToolOutput> {
+        let principal = match Self::caller() {
+            Ok(p) => p,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
         let attrs =
             match AttrRequest::parse(p.owner.as_deref(), p.group.as_deref(), p.mode.as_deref()) {
                 Ok(a) => a,
                 Err(e) => return Json(ToolOutput::err(&e)),
             };
         let (inv, resolved) = match self
-            .mutation_target(
+            .file_target(
+                &principal,
                 "dir.create",
                 &p.service,
                 p.node.as_deref(),
-                &p.path,
+                &FileSelector::Relative(p.path.clone()),
+                Operation::Mutate,
                 p.reason.as_deref(),
             )
             .await
@@ -3088,6 +3094,10 @@ impl HomelabServer {
             Ok(t) => t,
             Err(e) => return Json(ToolOutput::err(&e)),
         };
+        // Setting an owner, group or mode is `file.attrs`, as for a file write.
+        if let Err(e) = self.authorize_attrs(&principal, &resolved, &attrs) {
+            return Json(ToolOutput::err(&e));
+        }
         let holder = write_holder(HolderTool::Mcp, "dir.create", p.reason.as_deref());
         let (change, created) = match self.create_dir_of(&inv, &resolved, &attrs, holder).await {
             Ok(c) => c,
@@ -3919,7 +3929,9 @@ impl HomelabServer {
                        client_version (this server's), plan (`behind`, `current`, `ahead` or \
                        `unparseable` for a development build), platform, and update `state` \
                        (`idle`, `running` or `failed`; null from a helper too old to serve \
-                       it) with the NixOS upgrade unit's `detail`. \
+                       it) with the NixOS upgrade unit's `detail`, `filesystem` (the \
+                       inventory's declared filesystem) and `filesystem_warning` (null, or why \
+                       it disagrees with the helper's binaries). \
                        Use it after homelab_helper_update times out. Read-only."
     )]
     async fn homelab_helper_status(
@@ -4214,16 +4226,8 @@ impl HomelabServer {
         //
         // Before discovery: a bad name costs no round trip. The helper then
         // resolves each against the project's compose config.
-        for s in &p.services {
-            if let Err(e) = resolve::reject_wildcard("services", s).and_then(|()| {
-                hlctrl_core::priv_client::proto::types::ServiceName::parse(s)
-                    .map(|_| ())
-                    .map_err(|e| HlError::InvalidInput {
-                        message: format!("service '{s}': {e}"),
-                    })
-            }) {
-                return Json(ToolOutput::err(&e));
-            }
+        if let Err(e) = hlctrl_compose::model::check_services(&p.services) {
+            return Json(ToolOutput::err(&e));
         }
 
         // ---- Step 2: resolve the project and authorize it ----
@@ -5396,13 +5400,20 @@ const OAUTH_ENV_PREFIX: &str = "HOMELAB_MCP_OAUTH_";
 /// The scope every OAuth access token must carry when the operator names none
 /// (`HOMELAB_MCP_OAUTH_REQUIRED_SCOPE` and `HOMELAB_MCP_OAUTH_REQUIRED_SCOPES`
 /// both unset). `mcp:read` is a scope the documented Claude Code client
-/// requests (`openid profile offline_access mcp:read mcp:write`). It gates the
+/// requests (`openid offline_access mcp:read mcp:write`). It gates the
 /// whole MCP endpoint: there is no per-tool scope enforcement.
 ///
 /// The crate refuses an OAuth config with no required scope (unless told
 /// otherwise), because a required scope is what tells an access token from an
 /// OIDC ID token minted for the same client.
 const DEFAULT_OAUTH_REQUIRED_SCOPE: &str = "mcp:read";
+
+/// The descriptions file named by `HOMELAB_MCP_DESCRIPTIONS_FILE` (`raw`):
+/// an empty or blank value is the same as unset, so a deployment can clear
+/// the variable without the server trying to load a file named "".
+fn descriptions_path(raw: Option<String>) -> Option<String> {
+    raw.filter(|v| !v.trim().is_empty())
+}
 
 /// The static-token header accepted alongside `Authorization: Bearer`.
 const HOMELAB_TOKEN_HEADER: &str = "x-homelab-token";
@@ -6071,7 +6082,7 @@ async fn main() -> anyhow::Result<()> {
     // Description overrides: deployment wording for the server instructions
     // and for tool and parameter descriptions. Every key is checked against
     // the registered tools, so a rename cannot leave an override dangling.
-    let descriptions_path = std::env::var("HOMELAB_MCP_DESCRIPTIONS_FILE").ok();
+    let descriptions_path = descriptions_path(std::env::var("HOMELAB_MCP_DESCRIPTIONS_FILE").ok());
     let descriptions =
         descriptions::Descriptions::load(descriptions_path.as_deref().map(std::path::Path::new))
             .and_then(|d| {
@@ -8073,6 +8084,16 @@ mod tests {
         .expect("resolves")
         .expect("OAuth is on");
         assert_eq!(resolved.audience, "homelab-mcp-client");
+    }
+
+    /// An empty or blank `HOMELAB_MCP_DESCRIPTIONS_FILE` is unset; any
+    /// other value is the path, as given.
+    #[test]
+    fn a_blank_descriptions_file_variable_is_unset() {
+        assert_eq!(descriptions_path(None), None);
+        assert_eq!(descriptions_path(Some(String::new())), None);
+        assert_eq!(descriptions_path(Some("   ".into())), None);
+        assert_eq!(descriptions_path(Some("/x".into())), Some("/x".into()));
     }
 
     #[test]
@@ -14851,6 +14872,18 @@ nodes:
             );
         }
 
+        /// More services than the helper accepts are refused as
+        /// `invalid_input` before discovery: no node is asked anything.
+        #[tokio::test]
+        async fn too_many_services_are_invalid_input_before_any_node_call() {
+            let (_d, server, h) = server_with(vec![compose_row("jellyfin", "jellyfin")]);
+            let mut p = restart("jellyfin");
+            p.0.services = (0..65).map(|i| format!("svc{i}")).collect();
+            let Json(out) = server.homelab_compose(p).await;
+            assert_eq!(out.0["error"], "invalid_input", "{}", out.0);
+            assert!(h.methods().is_empty(), "{:?}", h.methods());
+        }
+
         /// `changelog: false` writes no entry and says so, whatever the
         /// reason; a reason the policy requires (`up`) is still required
         /// (#181).
@@ -15515,6 +15548,64 @@ nodes:
             assert!(out.0.get("error").is_none(), "{}", out.0);
             assert_eq!(n.helper.calls_of(Method::DockerPs).len(), 2);
             assert!(n.app("conf/b.yml").exists());
+        }
+
+        /// A directory created with a mode sets attributes, so the grant
+        /// must cover `file.attrs` on it as well as `dir.create`, as for a
+        /// file write; without attributes `dir.create` alone suffices.
+        #[tokio::test]
+        async fn a_grant_dir_create_with_attrs_needs_file_attrs() {
+            let Some(n) =
+                FileNode::writable(|app| std::fs::create_dir(app.join("conf")).unwrap(), "")
+            else {
+                return;
+            };
+            let conf = n.app("conf").display().to_string();
+            let spec = |ops: &[&str]| {
+                json!({"allow": [{"ops": ops,
+                    "target": {"type": "path", "node": "charlie", "path": conf}}]})
+            };
+            let mkdir = |path: &str, mode: Option<&str>| {
+                Parameters(FileWriteParams {
+                    changelog: true,
+                    service: "myapp".into(),
+                    node: Some("charlie".into()),
+                    path: path.into(),
+                    kind: EntryKind::Dir,
+                    content: None,
+                    read_sha256: None,
+                    owner: None,
+                    group: None,
+                    mode: mode.map(str::to_string),
+                    reason: None,
+                })
+            };
+
+            let Json(out) = principal::scope(
+                grant(spec(&["dir.create"])),
+                n.server.homelab_file_write(mkdir("conf/a", Some("0750"))),
+            )
+            .await;
+            assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
+            assert_eq!(out.0["op"], "file.attrs", "{}", out.0);
+            assert!(n.helper.sessions().is_empty(), "nothing was locked");
+            assert!(!n.app("conf/a").exists());
+
+            let Json(out) = principal::scope(
+                grant(spec(&["dir.create", "file.attrs"])),
+                n.server.homelab_file_write(mkdir("conf/a", Some("0750"))),
+            )
+            .await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
+            assert!(n.app("conf/a").is_dir());
+
+            let Json(out) = principal::scope(
+                grant(spec(&["dir.create"])),
+                n.server.homelab_file_write(mkdir("conf/b", None)),
+            )
+            .await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
+            assert!(n.app("conf/b").is_dir());
         }
 
         // ---- project rules and container rules ----------------------------

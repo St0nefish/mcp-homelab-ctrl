@@ -50,7 +50,7 @@ use crate::error::{HlError, Result};
 use crate::fs::btrfs::BtrfsManager;
 use crate::fs::capability::Capability;
 use crate::fs::model::Backend;
-use crate::fs::resolve::backend_for_node;
+use crate::fs::resolve::{backend_for_node, reject_wildcard};
 use crate::fs::traits::{BtrfsExtras, ZfsExtras};
 use crate::fs::zfs::ZfsManager;
 use crate::fs::zfs_extras::Mountpoint;
@@ -490,6 +490,45 @@ pub async fn build_storage_report(
 
     let volumes = join_all(futs).await;
     Ok(StorageReport { volumes })
+}
+
+/// Narrow one node's report to the pool named `pool`: the `pool` rule of
+/// `homelab_dataset_list` and `hlctrl storage --pool`.
+///
+/// `pool` is a lookup key matched against the pool names the report
+/// listed, never a pattern. On a ZFS node every other pool is dropped;
+/// `hidden_pools` is left exactly as the report computed it, since narrowing
+/// to one pool must not rewrite the count of what the guard hid from the
+/// node's full listing. A per-node failure ([`NodeVolumesResult::Error`]) is
+/// left untouched: there is nothing to narrow, and the caller reports it.
+///
+/// # Errors
+/// - [`HlError::InvalidInput`] when `pool` contains a wildcard, or the node
+///   is btrfs-backed (btrfs has no pool).
+/// - [`HlError::NotFound`] when the node lists no pool named `pool`.
+pub fn narrow_to_pool(volume: &mut NodeVolumes, pool: &str) -> Result<()> {
+    reject_wildcard("pool", pool)?;
+    match &mut volume.result {
+        NodeVolumesResult::Zfs { pools, .. } => {
+            let Some(idx) = pools.iter().position(|pr| pr.name == pool) else {
+                return Err(HlError::NotFound {
+                    data: Default::default(),
+                    message: format!("node {:?} has no pool named {pool:?}", volume.node),
+                });
+            };
+            let matched = pools.swap_remove(idx);
+            *pools = vec![matched];
+            Ok(())
+        }
+        NodeVolumesResult::Btrfs { .. } => Err(HlError::InvalidInput {
+            message: format!(
+                "node {:?} is btrfs-backed; pool has no meaning there \
+                 (btrfs has no pool concept) — omit pool",
+                volume.node
+            ),
+        }),
+        NodeVolumesResult::Error { .. } => Ok(()),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1237,5 +1276,118 @@ mod tests {
             matches!(err, HlError::Unsupported { node: Some(_), .. }),
             "got {err:?}"
         );
+    }
+
+    // ── narrow_to_pool ──────────────────────────────────────────────────
+
+    fn pool_report(name: &str) -> ZfsPoolReport {
+        ZfsPoolReport {
+            name: name.into(),
+            size: 100,
+            alloc: 25,
+            free: 75,
+            capacity: Some(25),
+            health: "ONLINE".into(),
+            datasets: Vec::new(),
+            hidden_datasets: 0,
+        }
+    }
+
+    fn zfs_volume(pools: &[&str], hidden_pools: usize) -> NodeVolumes {
+        NodeVolumes {
+            node: "nodeA".into(),
+            backend: Backend::Zfs,
+            result: NodeVolumesResult::Zfs {
+                pools: pools.iter().map(|p| pool_report(p)).collect(),
+                hidden_pools,
+            },
+        }
+    }
+
+    #[test]
+    fn narrow_to_pool_keeps_only_the_named_pool_and_the_hidden_count() {
+        let mut v = zfs_volume(&["tank", "fast", "cold"], 2);
+        narrow_to_pool(&mut v, "fast").expect("fast is listed");
+        let NodeVolumesResult::Zfs {
+            pools,
+            hidden_pools,
+        } = &v.result
+        else {
+            panic!("still a zfs report: {v:?}");
+        };
+        let names: Vec<&str> = pools.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["fast"]);
+        assert_eq!(*hidden_pools, 2);
+    }
+
+    #[test]
+    fn narrow_to_pool_absent_pool_is_not_found() {
+        let mut v = zfs_volume(&["tank"], 0);
+        let err = narrow_to_pool(&mut v, "fast").expect_err("fast is not listed");
+        match err {
+            HlError::NotFound { message, .. } => {
+                assert_eq!(message, r#"node "nodeA" has no pool named "fast""#)
+            }
+            other => panic!("expected NotFound, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn narrow_to_pool_on_a_node_with_no_pools_is_not_found() {
+        let mut v = zfs_volume(&[], 0);
+        let err = narrow_to_pool(&mut v, "tank").expect_err("nothing listed");
+        assert!(matches!(err, HlError::NotFound { .. }), "got {err:?}");
+    }
+
+    #[test]
+    fn narrow_to_pool_rejects_a_wildcard() {
+        for pool in ["t*", "tan?", "[t]ank"] {
+            let mut v = zfs_volume(&["tank"], 0);
+            let err = narrow_to_pool(&mut v, pool).expect_err("wildcard");
+            assert!(
+                matches!(err, HlError::InvalidInput { .. }),
+                "{pool}: {err:?}"
+            );
+            let NodeVolumesResult::Zfs { pools, .. } = &v.result else {
+                panic!("unchanged");
+            };
+            assert_eq!(pools.len(), 1, "{pool}: the report is left as it was");
+        }
+    }
+
+    #[test]
+    fn narrow_to_pool_on_btrfs_is_invalid_input() {
+        let mut v = NodeVolumes {
+            node: "nodeB".into(),
+            backend: Backend::Btrfs,
+            result: NodeVolumesResult::Btrfs {
+                filesystems: Vec::new(),
+                mount: None,
+            },
+        };
+        let err = narrow_to_pool(&mut v, "tank").expect_err("btrfs has no pool");
+        match err {
+            HlError::InvalidInput { message } => assert!(
+                message.starts_with(r#"node "nodeB" is btrfs-backed"#),
+                "{message}"
+            ),
+            other => panic!("expected InvalidInput, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn narrow_to_pool_leaves_a_node_error_untouched() {
+        let mut v = NodeVolumes {
+            node: "nodeA".into(),
+            backend: Backend::Zfs,
+            result: NodeVolumesResult::Error {
+                message: "unreachable".into(),
+            },
+        };
+        narrow_to_pool(&mut v, "tank").expect("nothing to narrow");
+        assert!(matches!(
+            &v.result,
+            NodeVolumesResult::Error { message } if message == "unreachable"
+        ));
     }
 }

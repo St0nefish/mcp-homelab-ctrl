@@ -316,7 +316,7 @@ never runs QEMU itself.
 | Workflow | What it does with the VM suite |
 |----------|--------------------------------|
 | `ci.yml` `ci-fast` (every PR push) | Compile-checks the integration targets only (`cargo test --workspace --all-targets --no-run`). Never boots a VM. |
-| `ci.yml` `vm` (gated by `ci-slow`; an armed PR whose diff touches a code path) | Boots the VM, provisions the helper and runs the four suites on the PR **merged onto master**. A PR merges only when it passes; the helper it installed is kept for the release (`stash-tested-priv.sh`) and the tree's image is tagged `:tree-<tree>` only after it. |
+| `ci.yml` `vm` (one of the jobs `ci-slow` gates on; an armed PR whose diff touches a code path) | Boots the VM, provisions the helper and runs the four suites on the PR **merged onto master**. A PR merges only when it passes; the helper it installed is kept for the release (`stash-tested-priv.sh`) and the tree's image is tagged `:tree-<tree>` only after it. |
 | `master.yml` | `test` (the fallback, for a merge commit whose tree `ci-slow` did not test) runs the same suite on that commit. `build-ci-test-image` / `build-vm-base-image` rebuild the `ci-test` image when `integration/ci-test-image/` changed and the VM base image when `integration/packer/` changed. |
 | `release.yml` | Runs no suite: it promotes the tested tree's image and publishes the helper binary that suite tested. |
 

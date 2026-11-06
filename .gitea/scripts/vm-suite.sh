@@ -2,8 +2,8 @@
 # Runs the VM-backed integration suites against the checked-out tree: boots a fresh test
 # VM on the VM host (VM_HOST_ADDR) on the LAN bridge, installs the node helper in it, and runs
 # the core (with the helper suite), mcp, compose and cli suites inside the ci-test
-# container. The one definition of the VM suite: ci.yml `ci-slow` runs it on the PR
-# merged onto master, master.yml's fallback on a merge commit nobody tested.
+# container. The one definition of the VM suite: ci.yml's `vm` job (one of the jobs `ci-slow` gates on)
+# runs it on the PR merged onto master, master.yml's fallback on a merge commit nobody tested.
 #
 #   1. SSH to the VM host, clean a leftover run of this namespace, and start booting the
 #      VM in the background (the guest does not need the binaries until the suites run)

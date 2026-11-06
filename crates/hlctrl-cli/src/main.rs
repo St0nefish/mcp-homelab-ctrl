@@ -43,7 +43,8 @@ use hlctrl_core::files::list::list_dir;
 use hlctrl_core::files::read::read_served;
 use hlctrl_core::files::target::{FileSelector, resolve_dir, resolve_file};
 use hlctrl_core::fs::guard::Operation;
-use hlctrl_core::fs::report::build_storage_report;
+use hlctrl_core::fs::report::{build_storage_report, narrow_to_pool};
+use hlctrl_core::fs::resolve::resolve_node_for_pool;
 use hlctrl_core::git::GitRepo;
 use hlctrl_core::inventory::Inventory;
 use hlctrl_core::logs::{LogsRequest, SourceArg, logs};
@@ -301,6 +302,11 @@ enum Cmd {
         /// Limit to a single node.
         #[arg(long)]
         node: Option<String>,
+        /// Limit to one ZFS pool (exact name, no wildcards). Without
+        /// --node it is resolved to the node that hosts it; with --node it
+        /// must be one of that node's pools. Refused on a btrfs node.
+        #[arg(long)]
+        pool: Option<String>,
         /// Dataset enumeration depth (ZFS only — btrfs lists every
         /// subvolume below `docker_root`, at any depth).
         #[arg(long, default_value = "1")]
@@ -497,7 +503,7 @@ enum Cmd {
         #[arg(long)]
         registry: bool,
 
-        /// Limit `up`, `pull`, `start`, `restart`, `stop`, `rebuild` and `rm` to these
+        /// Limit `up`, `pull`, `start`, `restart`, `stop`, `kill`, `rebuild` and `rm` to these
         /// services of the project <SERVICE> resolves to (comma-separated or
         /// repeated; default every service; `kill` requires at least one).
         /// Each is resolved against the project's own compose config on the
@@ -904,21 +910,14 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
             emit(out, &result);
         }
 
-        Cmd::Storage { node, depth } => {
+        Cmd::Storage { node, pool, depth } => {
             // build_storage_report constructs ZfsManager/BtrfsManager per
             // node, which store `Arc<dyn SshRunner>` long-term — a fresh
             // Arc-wrapped runner, same as the Compose arm below.
-            let runner = Arc::new(OpenSshRunner::new(
+            let runner: Arc<dyn SshRunner> = Arc::new(OpenSshRunner::new(
                 SessionPool::new(cfg.ssh_opts()).context("cannot set up the SSH session pool")?,
             ));
-            let result = build_storage_report(
-                runner as Arc<dyn hlctrl_core::ssh::SshRunner>,
-                &inv,
-                &cfg,
-                node.as_deref(),
-                depth,
-            )
-            .await?;
+            let result = run_storage(runner, &inv, &cfg, node, pool.as_deref(), depth).await?;
             emit(out, &result);
         }
 
@@ -1332,6 +1331,39 @@ async fn log_compose_runs(
         attempts.push((result.key.clone(), outcome));
     }
     attempts
+}
+
+/// `hlctrl storage`: the storage report, narrowed to `pool` when one is named.
+///
+/// A wildcard `pool` is refused before any node is asked, as the tool does.
+/// With `pool` and no `node`, the node is the one that hosts the pool. A node
+/// that failed stays a per-node error in the report; a pool the node lacks, or
+/// a pool on a btrfs node, fails the command. Errors keep their `HlError`.
+async fn run_storage(
+    runner: Arc<dyn SshRunner>,
+    inv: &Inventory,
+    cfg: &Config,
+    node: Option<String>,
+    pool: Option<&str>,
+    depth: u32,
+) -> Result<hlctrl_core::fs::report::StorageReport> {
+    if let Some(pool) = pool {
+        hlctrl_core::fs::resolve::reject_wildcard("pool", pool)?;
+    }
+    let node = match (node, pool) {
+        (Some(n), _) => Some(n),
+        (None, Some(pool)) => {
+            Some(resolve_node_for_pool(inv, &runner, &cfg.deploy_user, pool).await?)
+        }
+        (None, None) => None,
+    };
+    let mut result = build_storage_report(runner, inv, cfg, node.as_deref(), depth).await?;
+    if let Some(pool) = pool {
+        for volume in &mut result.volumes {
+            narrow_to_pool(volume, pool)?;
+        }
+    }
+    Ok(result)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2217,6 +2249,40 @@ fn human_bytes(n: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn storage_parses_pool_with_and_without_node() {
+        let cli = Cli::try_parse_from(["hlctrl", "storage", "--pool", "tank"]).expect("parses");
+        match cli.command {
+            Cmd::Storage { node, pool, depth } => {
+                assert_eq!(node, None);
+                assert_eq!(pool.as_deref(), Some("tank"));
+                assert_eq!(depth, 1);
+            }
+            other => panic!("wrong command: {other:?}"),
+        }
+        let cli = Cli::try_parse_from([
+            "hlctrl", "storage", "--node", "charlie", "--pool", "tank", "--depth", "3",
+        ])
+        .expect("parses");
+        match cli.command {
+            Cmd::Storage { node, pool, depth } => {
+                assert_eq!(node.as_deref(), Some("charlie"));
+                assert_eq!(pool.as_deref(), Some("tank"));
+                assert_eq!(depth, 3);
+            }
+            other => panic!("wrong command: {other:?}"),
+        }
+        let cli = Cli::try_parse_from(["hlctrl", "storage"]).expect("parses");
+        assert!(matches!(
+            cli.command,
+            Cmd::Storage {
+                node: None,
+                pool: None,
+                ..
+            }
+        ));
+    }
 
     #[test]
     fn dataset_destroy_parses_its_flags() {
@@ -4221,5 +4287,180 @@ mod tests {
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].starts_with("Loki disabled"), "{warnings:?}");
         assert!(logs_loki(SourceArg::Loki, setup, |w| panic!("{w}")).is_err());
+    }
+
+    // ---- `hlctrl storage`, against a canned helper ----------------------------
+
+    mod storage {
+        use hlctrl_core::error::HlError;
+        use hlctrl_core::fs::report::{NodeVolumesResult, StorageReport};
+        use hlctrl_core::priv_client::proto::btrfs_ops::{
+            BtrfsDevice, BtrfsFilesystem, BtrfsFilesystems, BtrfsSubvolumes, BtrfsSubvolumesResult,
+            BtrfsUsage, BtrfsUsageResult,
+        };
+        use hlctrl_core::priv_client::proto::zfs_ops::{
+            DatasetRow, Pool, PoolsResult, ZfsGet, ZfsList, ZfsListResult, ZfsPools,
+        };
+        use hlctrl_core::priv_client::testing::{FakeHelper, policy};
+
+        use super::*;
+
+        const INV: &str = "nodes:\n  charlie:\n    ssh_host: charlie-host\n    ssh_user: admin\n    \
+             docker_root: /tank/docker\n    filesystem: zfs\n    enabled: true\n  \
+             desk:\n    ssh_host: desk-host\n    ssh_user: admin\n    \
+             docker_root: /mnt/data\n    filesystem: btrfs\n    enabled: true\n";
+
+        fn pool(name: &str) -> Pool {
+            Pool {
+                name: name.into(),
+                size: 100,
+                alloc: 50,
+                free: 50,
+                capacity: 50,
+                health: "ONLINE".into(),
+                fragmentation: None,
+            }
+        }
+
+        /// A ZFS node's helper serving the pools `tank` and `fast`, one
+        /// dataset each time it is listed.
+        fn zfs_helper() -> FakeHelper {
+            let h = FakeHelper::new();
+            h.with_policy(policy(
+                &[("docker", "/tank/docker", true)],
+                Default::default(),
+            ));
+            h.on::<ZfsPools, _>(|_| {
+                Ok(PoolsResult {
+                    pools: vec![pool("tank"), pool("fast")],
+                    hidden: 0,
+                })
+            });
+            h.on::<ZfsList, _>(|_| {
+                Ok(ZfsListResult {
+                    rows: vec![DatasetRow {
+                        name: "tank/docker".into(),
+                        used: Some(1073741824),
+                        avail: Some(500000000),
+                        refer: Some(900000000),
+                        usedsnap: Some(50000),
+                        mountpoint: Some("/tank/docker".into()),
+                        mounted: Some(true),
+                        ..DatasetRow::default()
+                    }],
+                    hidden: 0,
+                })
+            });
+            h.on::<ZfsGet, _>(|_| Ok(Default::default()));
+            h
+        }
+
+        /// A btrfs node's helper: one single-device filesystem, no subvolumes.
+        fn btrfs_helper() -> FakeHelper {
+            let h = FakeHelper::new();
+            h.with_policy(policy(&[("mnt", "/mnt", false)], Default::default()));
+            h.on::<BtrfsFilesystems, _>(|_| {
+                Ok(vec![BtrfsFilesystem {
+                    label: Some("mypool".into()),
+                    uuid: "1a2b3c4d-5678-90ab-cdef-1234567890ab".into(),
+                    total_devices: Some(1),
+                    bytes_used: Some(5368709120),
+                    devices: vec![BtrfsDevice {
+                        devid: 1,
+                        size: 10737418240,
+                        used: 6442450944,
+                        path: "/dev/sd1".into(),
+                        missing: false,
+                    }],
+                }])
+            });
+            h.on::<BtrfsUsage, _>(|_| {
+                Ok(BtrfsUsageResult {
+                    device_size: Some(10737418240),
+                    used: Some(5368709120),
+                    free_estimated: Some(4294967296),
+                })
+            });
+            h.on::<BtrfsSubvolumes, _>(|_| {
+                Ok(BtrfsSubvolumesResult {
+                    subvolumes: Vec::new(),
+                    hidden: 0,
+                    unreadable: 0,
+                })
+            });
+            h
+        }
+
+        async fn run(
+            h: &FakeHelper,
+            node: Option<&str>,
+            pool: Option<&str>,
+        ) -> anyhow::Result<StorageReport> {
+            let inv = Inventory::from_str(INV).unwrap();
+            let cfg = Config::with_state_root("/nonexistent");
+            run_storage(
+                Arc::new(h.clone()),
+                &inv,
+                &cfg,
+                node.map(str::to_string),
+                pool,
+                1,
+            )
+            .await
+        }
+
+        fn hl(e: &anyhow::Error) -> &HlError {
+            e.downcast_ref::<HlError>().expect("an HlError")
+        }
+
+        /// `--pool` alone: the node that hosts the pool is the one asked, and
+        /// its report holds that pool only.
+        #[tokio::test]
+        async fn a_pool_alone_resolves_to_its_node_and_narrows_the_report() {
+            let h = zfs_helper();
+            let report = run(&h, None, Some("fast")).await.expect("resolves");
+            assert_eq!(report.volumes.len(), 1);
+            assert_eq!(report.volumes[0].node, "charlie");
+            let NodeVolumesResult::Zfs { pools, .. } = &report.volumes[0].result else {
+                panic!("expected Zfs result, got {:?}", report.volumes[0].result);
+            };
+            assert_eq!(pools.len(), 1);
+            assert_eq!(pools[0].name, "fast");
+            // The btrfs node is not a place a pool can be: never asked.
+            assert!(h.logged().iter().all(|c| c.host == "charlie-host"));
+        }
+
+        /// `--node` with a pool the node lacks fails the command, `not_found`.
+        #[tokio::test]
+        async fn a_pool_the_named_node_lacks_is_not_found() {
+            let h = zfs_helper();
+            let err = run(&h, Some("charlie"), Some("nope")).await.unwrap_err();
+            assert!(matches!(hl(&err), HlError::NotFound { .. }), "{err:?}");
+        }
+
+        /// `--pool` on a btrfs node fails the command, `invalid_input`.
+        #[tokio::test]
+        async fn a_pool_on_a_btrfs_node_is_invalid_input() {
+            let h = btrfs_helper();
+            let err = run(&h, Some("desk"), Some("tank")).await.unwrap_err();
+            assert!(matches!(hl(&err), HlError::InvalidInput { .. }), "{err:?}");
+        }
+
+        /// A wildcard pool is refused before any node is asked, with or
+        /// without `--node`.
+        #[tokio::test]
+        async fn a_wildcard_pool_is_refused_before_any_node_is_asked() {
+            for node in [None, Some("charlie")] {
+                for pool in ["ta*", "t?nk", "[t]ank"] {
+                    let h = zfs_helper();
+                    let err = run(&h, node, Some(pool)).await.unwrap_err();
+                    assert!(
+                        matches!(hl(&err), HlError::InvalidInput { .. }),
+                        "{pool}: {err:?}"
+                    );
+                    assert!(h.logged().is_empty(), "{pool}: a node was asked");
+                }
+            }
+        }
     }
 }

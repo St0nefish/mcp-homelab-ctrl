@@ -1,8 +1,10 @@
 //! Compose command vocabulary and the target an operation runs against.
 
 use hlctrl_core::error::HlError;
-use hlctrl_priv::proto::docker_ops::{ComposeVerb, Signal};
+use hlctrl_core::fs::resolve::reject_wildcard;
+use hlctrl_priv::proto::docker_ops::{ComposeVerb, RUN_SERVICES_MAX, Signal};
 use hlctrl_priv::proto::ops::HolderTool;
+use hlctrl_priv::proto::types::ServiceName;
 
 /// A `docker compose` subcommand the engine knows how to run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,6 +93,34 @@ pub fn require_services(cmd: ComposeCmd, services: &[String]) -> Result<(), HlEr
         return Err(HlError::InvalidInput {
             message: "kill signals named services only: name at least one service".to_string(),
         });
+    }
+    Ok(())
+}
+
+/// The checks every caller applies to the service names of a compose
+/// operation, before any node is asked: no wildcards, each name a valid
+/// [`ServiceName`], and at most [`RUN_SERVICES_MAX`] of them. An empty slice
+/// is accepted (the whole project); whether a verb needs names is
+/// [`require_services`]'s question. The helper repeats these checks.
+///
+/// # Errors
+///
+/// [`HlError::InvalidInput`] for a wildcard, a name outside the
+/// [`ServiceName`] grammar, or more than [`RUN_SERVICES_MAX`] names.
+pub fn check_services(services: &[String]) -> Result<(), HlError> {
+    if services.len() > RUN_SERVICES_MAX {
+        return Err(HlError::InvalidInput {
+            message: format!(
+                "services must have at most {RUN_SERVICES_MAX} names, got {}",
+                services.len()
+            ),
+        });
+    }
+    for s in services {
+        reject_wildcard("service", s)?;
+        ServiceName::parse(s).map_err(|e| HlError::InvalidInput {
+            message: format!("service '{s}': {e}"),
+        })?;
     }
     Ok(())
 }
@@ -283,6 +313,20 @@ mod tests {
         assert!(require_services(ComposeCmd::Stop, &[]).is_ok());
         // A kill has no dependency order: only the named services.
         assert!(!kill.needs_forward_deps() && !kill.needs_reverse_deps());
+    }
+
+    #[test]
+    fn check_services_bounds_the_count_and_checks_each_name() {
+        let names = |n: usize| (0..n).map(|i| format!("svc{i}")).collect::<Vec<_>>();
+        assert!(check_services(&[]).is_ok());
+        assert!(check_services(&names(RUN_SERVICES_MAX)).is_ok());
+        assert_eq!(RUN_SERVICES_MAX, 64);
+        let e = check_services(&names(RUN_SERVICES_MAX + 1)).unwrap_err();
+        assert!(matches!(e, HlError::InvalidInput { .. }), "{e:?}");
+        for bad in ["w*", "w?", "w[1]", "", "-x", "a b", "web;rm"] {
+            let e = check_services(&["web".to_string(), bad.to_string()]).unwrap_err();
+            assert!(matches!(e, HlError::InvalidInput { .. }), "{bad:?}: {e:?}");
+        }
     }
 
     // --- needs_forward_deps ---

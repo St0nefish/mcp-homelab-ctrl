@@ -273,7 +273,9 @@ impl Config {
         let ssh_port = parse_u16_opt(get("SSH_PORT"), "SSH_PORT")?;
 
         // ── changelog_branch ──────────────────────────────────────────────────
-        let changelog_branch = get("HL_CHANGELOG_BRANCH").unwrap_or_else(|| "master".to_string());
+        let changelog_branch = get("HL_CHANGELOG_BRANCH")
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "master".to_string());
 
         // ── Loki ──────────────────────────────────────────────────────────────
         let loki_timeout_secs = parse_positive_u32_opt(
@@ -678,6 +680,16 @@ mod tests {
         ]);
         let cfg = Config::from_getter(map_getter(map)).expect("should succeed");
         assert_eq!(cfg.changelog_branch, "production");
+    }
+
+    #[test]
+    fn from_getter_hl_changelog_branch_empty_is_default() {
+        let map = HashMap::from([
+            ("HL_STATE_REPO", "/data/homelab-state"),
+            ("HL_CHANGELOG_BRANCH", ""),
+        ]);
+        let cfg = Config::from_getter(map_getter(map)).expect("should succeed");
+        assert_eq!(cfg.changelog_branch, "master");
     }
 
     // ── from_getter — no HL_STATE_REPO but HOME set ────────────────────────────

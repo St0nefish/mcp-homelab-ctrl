@@ -206,11 +206,7 @@ impl TargetSelection {
                 "--services cannot be combined with down, rmi or check: they act on the whole project"
             ));
         }
-        for s in &services {
-            hlctrl_core::fs::resolve::reject_wildcard("--services", s)?;
-            hlctrl_core::priv_client::proto::types::ServiceName::parse(s)
-                .map_err(|e| anyhow!("service '{s}': {e}"))?;
-        }
+        hlctrl_compose::model::check_services(&services)?;
         self.services = services;
         Ok(self)
     }
@@ -746,6 +742,30 @@ pub mod tests {
                 "{bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn services_are_capped_at_the_run_maximum() {
+        let svc = || {
+            TargetSelection::validate(Some("myapp".to_string()), None, false, vec![], vec![])
+                .unwrap()
+        };
+        let names = |n: usize| (0..n).map(|i| format!("svc{i}")).collect::<Vec<_>>();
+        let max = 64;
+
+        let sel = svc().with_services(ComposeOp::Up, names(max)).unwrap();
+        assert_eq!(sel.services.len(), max);
+
+        let err = svc()
+            .with_services(ComposeOp::Up, names(max + 1))
+            .expect_err("65 services is over the cap");
+        assert!(
+            matches!(
+                err.downcast_ref::<hlctrl_core::error::HlError>(),
+                Some(hlctrl_core::error::HlError::InvalidInput { .. })
+            ),
+            "{err:?}"
+        );
     }
 
     #[test]

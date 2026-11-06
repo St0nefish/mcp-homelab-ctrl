@@ -96,7 +96,7 @@
 //! `ops.rs` (`TOOL_OPS`); a key this module has no default for falls back to
 //! the global default. The keys with built-in defaults:
 //!
-//! - `compose.{up,start,stop,restart,pull,rebuild}` — `homelab_compose` with
+//! - `compose.{up,start,stop,restart,pull,rebuild,kill}` — `homelab_compose` with
 //!   that `operation`; `compose.{down,rm,rmi}` — `homelab_compose_remove`
 //!   with that `operation`.
 //! - `file.{edit,write,attrs,remove,rename}` and `dir.{create,remove}` — the
