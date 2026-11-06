@@ -215,6 +215,10 @@ impl<'de> Deserialize<'de> for NodeEntry {
             .transpose()
             .map_err(serde::de::Error::custom)?
             .unwrap_or_default();
+        check_ssh_field("ssh_host", &de.ssh_host, &['@', '/'], true)
+            .map_err(serde::de::Error::custom)?;
+        check_ssh_field("ssh_user", &de.ssh_user, &['@', '/', ':'], false)
+            .map_err(serde::de::Error::custom)?;
         Ok(NodeEntry {
             context: de.context,
             ssh_host: de.ssh_host,
@@ -227,6 +231,48 @@ impl<'de> Deserialize<'de> for NodeEntry {
             helper: de.helper,
         })
     }
+}
+
+/// Refuse an `ssh_host` or `ssh_user` that ssh could read as something other
+/// than a plain host name or login.
+///
+/// The host is the last argument of the ssh command line, with no `--` before
+/// it: a leading `-` would be read as an option, and `user@`, `:port` or an
+/// `ssh://` prefix inside it would override the configured user and port. Each
+/// is refused (`forbidden` lists the characters, besides whitespace, control
+/// characters and a leading `-`, that the field may not contain), never
+/// stripped. A host may carry `:` (an IPv6 address, bracketed or not) and `%`
+/// (a zone id); a login may not carry `:`.
+fn check_ssh_field(
+    field: &str,
+    value: &str,
+    forbidden: &[char],
+    is_host: bool,
+) -> std::result::Result<(), String> {
+    let bad = |why: &str| {
+        Err(format!(
+            "{field} {value:?} is not accepted: {why}. Use a plain {} \
+             (host name, IP address or ssh_config alias) with no `user@`, `ssh://` \
+             or option text.",
+            if is_host { "host" } else { "login" }
+        ))
+    };
+    if value.is_empty() {
+        return bad("it is empty");
+    }
+    if value.starts_with('-') {
+        return bad("it starts with `-`");
+    }
+    if value.contains("://") {
+        return bad("it contains `://`");
+    }
+    if let Some(c) = value
+        .chars()
+        .find(|c| c.is_whitespace() || c.is_control() || forbidden.contains(c))
+    {
+        return bad(&format!("it contains {c:?}"));
+    }
+    Ok(())
 }
 
 /// The boolean key `filesystem` replaced.
@@ -540,6 +586,58 @@ nodes:
         for fs in Filesystem::ALL {
             let inv = node_with(&format!("        filesystem: {fs}\n")).expect("parses");
             assert_eq!(inv.get("host-a").unwrap().filesystem, fs);
+        }
+    }
+
+    fn inv_with_target(host: &str, user: &str) -> std::result::Result<Inventory, HlError> {
+        // Serialized as a document, so control characters reach the check as
+        // themselves rather than as a YAML syntax error.
+        let doc = serde_json::json!({"nodes": {"n": {"ssh_host": host, "ssh_user": user}}});
+        Inventory::from_str(&serde_yaml_ng::to_string(&doc).unwrap())
+    }
+
+    #[test]
+    fn ssh_host_and_user_that_ssh_could_misread_are_refused() {
+        for host in [
+            "ssh://root@h:2222",
+            "root@h",
+            "-oProxyCommand=x",
+            "-h",
+            "h h",
+            "h\th",
+            "h\nh",
+            "h\u{1b}[0m",
+            "h\u{7f}",
+            "h\u{85}",
+            "h/x",
+            "",
+        ] {
+            let Err(err) = inv_with_target(host, "jane") else {
+                panic!("host {host:?} must not load");
+            };
+            assert!(matches!(err, HlError::Config(_)), "{host:?}: {err:?}");
+            assert!(err.to_string().contains("ssh_host"), "{host:?}: {err}");
+        }
+        for user in ["-l", "a@b", "a b", "a\tb", "a:b", "a\u{1b}", "a/b", ""] {
+            let Err(err) = inv_with_target("h.example.org", user) else {
+                panic!("user {user:?} must not load");
+            };
+            assert!(matches!(err, HlError::Config(_)), "{user:?}: {err:?}");
+            assert!(err.to_string().contains("ssh_user"), "{user:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn ordinary_ssh_targets_load() {
+        for host in [
+            "nas.lan.example.org",
+            "10.0.0.5",
+            "::1",
+            "[fe80::1]",
+            "fe80::1%eth0",
+            "my-alias_1",
+        ] {
+            inv_with_target(host, "deploy-user_1").unwrap_or_else(|e| panic!("{host}: {e}"));
         }
     }
 

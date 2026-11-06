@@ -107,6 +107,13 @@ nodes:
     # helper: false             # node without the helper (e.g. a firewall)
 ```
 
+`ssh_host` and `ssh_user` are checked when the inventory loads, and an entry that fails is a
+configuration error naming the field (the file does not load; nothing is stripped). Each must be
+non-empty, must not start with `-`, and must not contain whitespace, control characters, `@`,
+`/` (so no `://`). A host is a name, an IP address (`:` and `%` allowed, so IPv6 works) or an
+`~/.ssh/config` alias; the user and port are never part of it, since ssh would let them
+override the configured ones. A login additionally may not contain `:`.
+
 `nodes/<node>/policy.yaml`: the node's helper policy, keyed by the same node name. Minimal
 working policy (it must be valid against the schema in
 `crates/hlctrl-priv/src/policy/schema.rs`; unknown keys are rejected; no YAML anchors):
