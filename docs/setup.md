@@ -309,7 +309,7 @@ variable stops the server.
 | Config repo read token | `HL_CONFIG_TOKEN(_FILE)` | Read-only. |
 | State repo write token | `HL_STATE_TOKEN(_FILE)` | Read-write on the state repo only. Different from the config token. |
 | SSH private key | `SSH_IDENTITY_FILE` | The key whose public half is on every node. |
-| `known_hosts` | `SSH_KNOWN_HOSTS_FILE` | Persist it: without it, every image update re-trusts every node on first contact. `SSH_STRICT_HOST_CHECKING` defaults to accept-new. |
+| `known_hosts` | `SSH_KNOWN_HOSTS_FILE` | Persist it: without it the pins live in the image's `/root/.ssh` volume and are lost with it (an anonymous volume does not survive `docker rm -v`, `compose down -v` or a prune), after which every node is trusted again on first contact. `SSH_STRICT_HOST_CHECKING` defaults to accept-new. With accept-new and no `SSH_KNOWN_HOSTS_FILE`, the server logs a warning at startup saying so. |
 
 ### 3.3 Run it (AGENT)
 
