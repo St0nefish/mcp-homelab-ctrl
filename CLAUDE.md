@@ -40,7 +40,7 @@ MCP server that lets agents drive homelab ops.
   --check [--node X | --all-nodes]` calls `meta.hello` on each node's helper and
   lists the ops whose request schema differs from this build's (per-op schema
   digests; `PrivClient` refuses those ops until the helper is updated).
-  `hlctrl privileges --update [--version X.Y.Z] [--node X | --all-nodes] [--yes]` (confirmed by typing the node or `all-nodes`, or `--yes`) runs
+  `hlctrl privileges --update [--version X.Y.Z] [--node X | --all-nodes]` runs
   the helper's `helper.update` op (it verifies a signed release and replaces its own
   binary; on NixOS it starts `nixos-upgrade.service`); a node opts in with an `update:`
   policy section. `hlctrl privileges --status [--node X | --all-nodes]` shows each helper's

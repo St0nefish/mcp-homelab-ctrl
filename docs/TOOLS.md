@@ -2992,17 +2992,12 @@ compose files and runs `docker compose`.
   `container` target (refused when the grant is created; §Routes and
   principals, *Grant enforcement*).
 - **CLI.** `hlctrl compose <down|rm|rmi> <service> [--node <name>]
-  [--services <a,b>] [--reason <text>] [--no-changelog] [--yes]` (`--services`
+  [--services <a,b>] [--reason <text>] [--no-changelog]` (`--services`
   for `rm` only), over the same functions and rules as the tool. The CLI also
   runs these over several projects, with `--node <name>` and no service,
   `--all-nodes`, and `--include` / `--exclude` globs (an invalid glob is
-  refused before any node is asked); the tool takes one project. The approval
-  flag's CLI counterpart is a typed confirmation, asked after the targets are
-  resolved and before anything runs: the operator retypes the project
-  (`node/project`) for one service, the node name for `--node`, or the literal
-  `all-nodes` for `--all-nodes`, after the targets are listed on stderr. `--yes`
-  skips the question and is accepted for these three operations only; without it
-  a stdin that is not a terminal is refused.
+  refused before any node is asked); the tool takes one project. The CLI asks
+  for no confirmation: approval is the tool's approval flag, on the MCP edge.
 - **Returns, gate errors, target-resolution errors, helper-call failures and
   compose-command failure:** identical in shape to `homelab_compose` above,
   with `"operation"` the one requested.
@@ -4021,10 +4016,7 @@ tool: a helper newer than the version is left alone, and rolling back is done on
   `unit_state`, `not_upgraded`, or a failed `curl`). A failed call changes nothing on the
   node.
 - **CLI:** `hlctrl privileges --update [--version X.Y.Z] [--reason R] [--node X |
-  --all-nodes] [--yes]`, on the same `node_ops::helper_update`. Before any node is asked it
-  requires a typed confirmation, the counterpart of the tool's approval flag: the operator
-  retypes the node name for `--node`, or `all-nodes` for a scan of every node. `--yes` skips
-  it; without it a stdin that is not a terminal is refused. It updates every enabled helper node
+  --all-nodes]`, on the same `node_ops::helper_update`. It updates every enabled helper node
   by default (a node marked `helper: false` is listed `skipped` in that scan, and refused as
   here when named with `--node`); `--reason` writes the same changelog entry for each node
   changed. Its `-o json` body carries this tool's fields per node (`node`, `host`, `status`,

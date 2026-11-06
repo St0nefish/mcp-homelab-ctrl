@@ -3035,11 +3035,7 @@ fn change_value(node: &str, subject: Value, change: &file_remove::Change) -> Val
 }
 
 /// Proceed when `--yes` was given; otherwise ask `confirm` for `target`.
-pub(crate) fn confirmed(
-    yes: bool,
-    target: &str,
-    confirm: &dyn Fn(&str) -> Result<()>,
-) -> Result<()> {
+fn confirmed(yes: bool, target: &str, confirm: &dyn Fn(&str) -> Result<()>) -> Result<()> {
     if yes { Ok(()) } else { confirm(target) }
 }
 
@@ -3049,7 +3045,7 @@ pub fn confirmation_matches(typed: &str, target: &str) -> bool {
 }
 
 /// Ask the operator to retype `target`; refuse when stdin is not a terminal.
-pub(crate) fn confirm_on_terminal(target: &str) -> Result<()> {
+fn confirm_on_terminal(target: &str) -> Result<()> {
     if !std::io::stdin().is_terminal() {
         bail!(
             "refusing to change {} without --yes: stdin is not a terminal",

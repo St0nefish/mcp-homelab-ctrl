@@ -224,7 +224,6 @@ fn test_cli_compose_up_node_brings_up_projects() {
             "--include",
             &only_mine,
             "--no-tui",
-            "--yes",
         ])
         .output()
         .expect("failed to spawn hlctrl for down");
@@ -308,7 +307,6 @@ fn test_cli_compose_down_node_stops_projects() {
             "--include",
             &only_mine,
             "--no-tui",
-            "--yes",
         ])
         .output()
         .expect("failed to spawn hlctrl for down");
@@ -496,7 +494,6 @@ fn test_cli_json_output_shape() {
             "--include",
             &only_mine,
             "--no-tui",
-            "--yes",
         ])
         .output();
 

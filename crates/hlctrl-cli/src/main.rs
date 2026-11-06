@@ -422,10 +422,6 @@ enum Cmd {
         /// Act on every enabled node (the default when `--node` is absent).
         #[arg(long)]
         all_nodes: bool,
-        /// With `--update`: skip the typed confirmation (the node name, or
-        /// `all-nodes`). Without it a non-terminal stdin is refused.
-        #[arg(long, requires = "update")]
-        yes: bool,
     },
 
     /// Manage the local `homelab-state` clone that backs the changelog.
@@ -546,13 +542,6 @@ enum Cmd {
         /// required where the policy requires one.
         #[arg(long)]
         no_changelog: bool,
-
-        /// `down`, `rm` and `rmi` only: skip the typed confirmation (the
-        /// project, or the node name or `all-nodes` for a bulk run). Without
-        /// it a non-terminal stdin is refused. Refused for any other
-        /// operation.
-        #[arg(long)]
-        yes: bool,
     },
 }
 
@@ -1015,16 +1004,9 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
             version,
             node,
             reason,
-            yes,
             ..
         } => {
             let target = hlctrl_core::helper_update::parse_target(version.as_deref())?;
-            privileges::confirm_update(
-                node.as_deref(),
-                &target,
-                yes,
-                &node_cmds::confirm_on_terminal,
-            )?;
             let mut reports = privileges::update_nodes(
                 &runner,
                 &inv,
@@ -1220,15 +1202,7 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
             pull,
             reason,
             no_changelog,
-            yes,
         } => {
-            if yes && !compose_ops::needs_confirmation(op) {
-                return Err(anyhow!(
-                    "--yes applies only to `compose down`, `rm` and `rmi`, not `{}`",
-                    op_name(op)
-                )
-                .into());
-            }
             let signal = hlctrl_compose::model::signal_for(op_name(op), signal)?;
             let build = hlctrl_compose::model::build_opts_for(op_name(op), no_cache, pull)?;
             let selection = TargetSelection::validate(service, node, all_nodes, include, exclude)
@@ -1256,7 +1230,6 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
                 registry,
                 reason.as_deref(),
                 EntryMode::from_flag(!no_changelog),
-                yes,
             )
             .await?;
         }
@@ -1413,7 +1386,6 @@ async fn run_compose_cmd(
     check_registry: bool,
     reason: Option<&str>,
     mode: EntryMode,
-    yes: bool,
 ) -> Result<()> {
     // ------------------------------------------------------------------
     // Step 1: Build targets
@@ -1421,16 +1393,6 @@ async fn run_compose_cmd(
     let targets = build_targets(runner.as_ref(), inv, cfg, &selection)
         .await
         .context("failed to build compose targets")?;
-
-    // `down`, `rm` and `rmi` are confirmed (typed, or `--yes`) before anything
-    // runs, the way the node commands confirm their destructive ops.
-    compose_ops::confirm_compose(
-        op,
-        &selection,
-        &targets,
-        yes,
-        &node_cmds::confirm_on_terminal,
-    )?;
 
     // ------------------------------------------------------------------
     // Step 2: check op — no scheduler, no TUI
