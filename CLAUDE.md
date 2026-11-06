@@ -496,7 +496,8 @@ labeled; concurrency `pr-<n>`), three jobs:
   VM host or writes to the registry runs unarmed), each re-creates that tree
   (`enter-merged-tree.sh`) and, when a code path changed, runs in parallel:
   `test` (workspace tests), `vm` (the static `hlctrl-priv`
-  (`build-priv-binary.sh`), the **VM suite** with that helper installed in a
+  (`build-priv-binary.sh`, from a fresh `CARGO_HOME` and target dir, never the
+  cargo cache that unarmed jobs can write), the **VM suite** with that helper installed in a
   fresh guest (`vm-suite.sh`), the helper kept as generic package
   `hlctrl-priv-tree/<tree>`) and `image` (the `hlctrl-mcp` image built and
   smoke-tested as `:build-<tree>`, `build-tested-image.sh --stage`; relabelled

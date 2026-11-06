@@ -130,6 +130,9 @@ jobs:
           components: clippy, rustfmt
           targets: x86_64-unknown-linux-musl
 
+      # For the tests and the suite's binaries only: the helper the release ships is built
+      # from none of it (build-priv-binary.sh: fresh CARGO_HOME and target dir), because
+      # unarmed PR jobs can write these caches.
       - name: Cache cargo
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:

@@ -8,6 +8,15 @@
 # The smoke test runs `hlctrl-priv --version` and requires it to print the root
 # Cargo.toml's [workspace.package] version.
 #
+# This is the binary a release signs and publishes (stash-tested-priv.sh keeps it,
+# release.yml signs that file), so it is built from nothing a CI cache supplied: the
+# cargo caches (~/.cargo/registry, ~/.cargo/git, target/) are written by jobs that run
+# unarmed PR code, and cargo trusts an extracted registry source and a fingerprinted
+# rlib as they are. The build therefore uses a fresh CARGO_HOME and a fresh target
+# directory in a temp dir removed on exit: `cargo fetch --locked` downloads every
+# dependency and checks it against Cargo.lock's checksum, then the build runs
+# `--frozen` (offline, lock unchanged). Nothing the job's restored cache holds is read.
+#
 # The musl target must already be installed (dtolnay/rust-toolchain `targets:`).
 # Run from the repository root.
 #
@@ -20,8 +29,12 @@ target=x86_64-unknown-linux-musl
 name=hlctrl-priv-x86_64-unknown-linux-musl
 out_dir="${OUT_DIR:-dist/hlctrl-priv}"
 
-cargo build --release --locked -p hlctrl-priv --target "${target}"
-bin="target/${target}/release/hlctrl-priv"
+build_root=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/priv-build.XXXXXX")
+trap 'rm -rf "${build_root}"' EXIT
+export CARGO_HOME="${build_root}/cargo-home" CARGO_TARGET_DIR="${build_root}/target"
+cargo fetch --locked --target "${target}"
+cargo build --release --frozen -p hlctrl-priv --target "${target}"
+bin="${CARGO_TARGET_DIR}/${target}/release/hlctrl-priv"
 
 # A static glibc-free binary is what lets one file run on every node. `file` calls a
 # non-PIE one "statically linked" and a PIE one "static-pie linked"; glibc's ldd says
