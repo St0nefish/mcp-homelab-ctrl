@@ -4675,7 +4675,7 @@ addressed by `service` or by `root` + `node`: every mutating op
 `homelab_file_attrs`, `homelab_file_remove` of either kind,
 `homelab_file_rename` on either side) is refused anywhere in the project, and
 `homelab_file_read` (a read or a listing) only inside its `secrets/`.
-`homelab_secret_list` (names only) is not guarded:
+`homelab_secret_list` (names only) is not guarded. The variables:
 
 - **`HLCTRL_MCP_SELF_PROJECT`** — the compose project name (the
   `com.docker.compose.project` label) this server runs in, e.g. `mcp-hl-ctrl`.
