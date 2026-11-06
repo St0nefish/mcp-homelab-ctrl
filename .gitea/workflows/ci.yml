@@ -128,7 +128,7 @@ jobs:
           shellcheck --version
           shellcheck -x .gitea/scripts/*.sh .gitea/scripts/lib/*.sh .gitea/scripts/tests/*.sh
 
-      # The pipeline scripts' own tests (canned inputs, no network): pr-armed.sh's rule.
+      # The pipeline scripts' own tests (canned inputs, no network, no docker daemon).
       - name: Script tests
         shell: bash
         run: |
@@ -446,6 +446,10 @@ jobs:
       - name: Build the node helper (static, checked, smoke-tested)
         run: .gitea/scripts/build-priv-binary.sh
 
+      # The registry login goes to a job-local docker config, emptied by the last step.
+      - name: Use a job-local docker config
+        run: .gitea/scripts/docker-config.sh setup
+
       - name: Set up builder
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
         with:
@@ -460,6 +464,7 @@ jobs:
           HLCTRL_PRIV_BIN: ${{ github.workspace }}/dist/hlctrl-priv/hlctrl-priv-x86_64-unknown-linux-musl
           CI_TEST_BASE: ${{ needs.prepare.outputs.base }}
           VM_HOST_SSH_KEY_CONTENT: ${{ secrets.VM_HOST_SSH_KEY }}
+          VM_HOST_KNOWN_HOSTS: ${{ vars.VM_HOST_KNOWN_HOSTS }}
           VM_HOST_ADDR: ${{ vars.VM_HOST_ADDR }}
           VM_HOST_USER: ${{ vars.VM_HOST_USER }}
           VM_IMAGE_DIR: ${{ vars.VM_IMAGE_DIR }}
@@ -481,6 +486,10 @@ jobs:
           REGISTRY_URL: ${{ github.server_url }}
           REGISTRY_TOKEN: ${{ secrets.PACKAGE_REGISTRY_TOKEN }}
         run: .gitea/scripts/stash-tested-priv.sh "${{ needs.prepare.outputs.tree }}"
+
+      - name: Remove the registry credentials
+        if: always()
+        run: if [ -n "${DOCKER_CONFIG:-}" ]; then .gitea/scripts/docker-config.sh cleanup; fi
 
   # ── module: image ──
   # Builds (or, when hlctrl-mcp's inputs are those of an already tested image, relabels
@@ -510,6 +519,9 @@ jobs:
           "${{ needs.prepare.outputs.base }}" "${{ github.event.pull_request.head.sha }}"
           "${{ needs.prepare.outputs.tree }}"
 
+      - name: Use a job-local docker config
+        run: .gitea/scripts/docker-config.sh setup
+
       - name: Set up builder
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
         with:
@@ -525,6 +537,10 @@ jobs:
         run: |
           .gitea/scripts/build-tested-image.sh --stage "${IMAGE}" \
             "${{ needs.prepare.outputs.tree }}" "${{ needs.prepare.outputs.version }}"
+
+      - name: Remove the registry credentials
+        if: always()
+        run: if [ -n "${DOCKER_CONFIG:-}" ]; then .gitea/scripts/docker-config.sh cleanup; fi
   # ── end module ──
 
   # The required check. Never skipped, and it fails unless every stage it ran succeeded:
@@ -580,6 +596,10 @@ jobs:
           "${{ needs.prepare.outputs.base }}" "${{ github.event.pull_request.head.sha }}"
           "${{ needs.prepare.outputs.tree }}"
 
+      - name: Use a job-local docker config
+        if: needs.prepare.outputs.code == 'true'
+        run: .gitea/scripts/docker-config.sh setup
+
       - name: Set up builder
         if: needs.prepare.outputs.code == 'true'
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
@@ -604,6 +624,10 @@ jobs:
           fi
           .gitea/scripts/build-tested-image.sh --promote "${IMAGE}" \
             "${{ needs.prepare.outputs.tree }}" "${{ needs.prepare.outputs.version }}" "${DIGEST}"
+
+      - name: Remove the registry credentials
+        if: always()
+        run: if [ -n "${DOCKER_CONFIG:-}" ]; then .gitea/scripts/docker-config.sh cleanup; fi
       # ── end module ──
 
       - name: Summary
@@ -632,10 +656,11 @@ jobs:
           URL="${{ github.server_url }}/api/v1/repos/${{ github.repository }}/pulls/${PR_NUM}/merge"
           RESP="${RUNNER_TEMP}/merge_response"
           # 405 while Gitea has not recorded the check or computed mergeability yet: retry.
+          # The token reaches curl as a config on stdin (-K -), never in argv.
           for attempt in 1 2 3 4 5 6; do
-            CODE=$(curl -s -o "${RESP}" -w '%{http_code}' -X POST \
-              -H "Authorization: token ${TOKEN}" -H "Content-Type: application/json" \
-              -d "$BODY" "$URL")
+            CODE=$(printf 'header = "Authorization: token %s"\n' "${TOKEN}" |
+              curl -K - -s -o "${RESP}" -w '%{http_code}' -X POST \
+                -H "Content-Type: application/json" -d "$BODY" "$URL")
             if [ "$CODE" -ge 200 ] && [ "$CODE" -lt 300 ]; then echo "Merged (attempt ${attempt})"; exit 0; fi
             if [ "$CODE" = "405" ] && grep -q "already merged" "${RESP}"; then echo "Already merged"; exit 0; fi
             echo "Attempt ${attempt}: HTTP ${CODE}"; cat "${RESP}"; echo

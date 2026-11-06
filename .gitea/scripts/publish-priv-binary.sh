@@ -23,6 +23,9 @@
 set -euo pipefail
 shopt -s inherit_errexit
 
+# shellcheck source=.gitea/scripts/lib/curl-auth.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib/curl-auth.sh"
+
 : "${VERSION:?VERSION is required}"
 : "${OWNER:?OWNER is required}"
 : "${REGISTRY_URL:?REGISTRY_URL is required}"
@@ -45,8 +48,7 @@ done
 
 # upload <file>: prints the HTTP status of the PUT.
 upload() {
-  curl -sS -o /dev/null -w '%{http_code}' \
-    -H "Authorization: token ${REGISTRY_TOKEN}" \
+  curl_auth "token ${REGISTRY_TOKEN}" -sS -o /dev/null -w '%{http_code}' \
     --upload-file "${out_dir}/$1" "${base}/$1"
 }
 
@@ -55,7 +57,7 @@ case "${status}" in
   201 | 200) echo "published ${base}/${name}" ;;
   409)
     echo "${base}/${name} is already published; using the published binary"
-    curl -fsS -H "Authorization: token ${REGISTRY_TOKEN}" \
+    curl_auth "token ${REGISTRY_TOKEN}" -fsS \
       -o "${out_dir}/${name}.published" "${base}/${name}"
     if ! cmp -s "${out_dir}/${name}" "${out_dir}/${name}.published"; then
       echo "::warning::the local rebuild differs from the published binary; the published one wins"
@@ -82,7 +84,7 @@ case "${status}" in
   201 | 200) echo "published ${base}/${name}.sha256" ;;
   409)
     echo "${base}/${name}.sha256 is already published; checking it"
-    published=$(curl -fsS -H "Authorization: token ${REGISTRY_TOKEN}" "${base}/${name}.sha256")
+    published=$(curl_auth "token ${REGISTRY_TOKEN}" -fsS "${base}/${name}.sha256")
     expected=$(cat "${out_dir}/${name}.sha256")
     if [ "${published}" != "${expected}" ]; then
       echo "::error::the published ${name}.sha256 does not match the published binary"
@@ -99,7 +101,7 @@ esac
 # local one after a 409, so only an already-published signature can be right.
 if ! verify_sig "${out_dir}/${name}.sig"; then
   echo "::warning::the local ${name}.sig does not cover the published binary; only an already-published signature can be used"
-  curl -fsS -H "Authorization: token ${REGISTRY_TOKEN}" \
+  curl_auth "token ${REGISTRY_TOKEN}" -fsS \
     -o "${out_dir}/${name}.sig.published" "${base}/${name}.sig" || {
     echo "::error::${name}.sig does not verify against the published binary and no signature is published; re-run the release (the signing step must cover the published binary)"
     exit 1
@@ -115,7 +117,7 @@ else
     201 | 200) echo "published ${base}/${name}.sig" ;;
     409)
       echo "${base}/${name}.sig is already published; checking it"
-      curl -fsS -H "Authorization: token ${REGISTRY_TOKEN}" \
+      curl_auth "token ${REGISTRY_TOKEN}" -fsS \
         -o "${out_dir}/${name}.sig.published" "${base}/${name}.sig"
       if ! verify_sig "${out_dir}/${name}.sig.published" || ! cmp -s "${out_dir}/${name}.sig" "${out_dir}/${name}.sig.published"; then
         echo "::error::the published ${name}.sig is not the signature of the published binary under the signing key"

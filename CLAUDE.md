@@ -602,7 +602,8 @@ protection `master` with `enable_push=false`, the two required checks,
 | `HLCTRL_SIGNING_KEY` | secret | PKCS#8 PEM Ed25519 private key: the release signs `hlctrl-priv` with it; the public half is the `update.public_key` in node policies. An empty key fails the release |
 | `NIX_CONFIG_REPO` | variable (optional) | `owner/name` of a GitHub repo whose `flake.nix` pins `homelab-ctrl.url = "git+<this repo's URL>?ref=refs/tags/vX.Y.Z"`; unset, the `nixbump` job is skipped |
 | `NIX_CONFIG_PAT` | secret (optional) | GitHub PAT that can push branches and open PRs on `NIX_CONFIG_REPO`; unset, the job warns and skips |
-| `VM_HOST_SSH_KEY` | secret | Private key of `VM_HOST_USER@VM_HOST_ADDR`, for the VM suite and the base-image build |
+| `VM_HOST_SSH_KEY` | secret | Private key of `VM_HOST_USER@VM_HOST_ADDR`, for the VM suite and the base-image build; written to a job temp dir and removed when the job's use ends (`vm-host-ssh.sh`), never to `~/.ssh` |
+| `VM_HOST_KNOWN_HOSTS` | variable (recommended) | known_hosts lines for `VM_HOST_ADDR`: every connection to the VM host checks its key against them (`StrictHostKeyChecking=yes`). Unset, a job warns and trusts the keys the host presents at its start |
 | `VM_HOST_ADDR` | variable (required for the VM suite) | KVM host the suite boots its VM on |
 | `VM_HOST_USER` | variable (optional) | SSH login on the VM host; unset, `integration/vm.conf`'s `deployer` |
 | `VM_BRIDGE` | variable | Host bridge the guest's second NIC joins; unset, user-mode networking only |
@@ -620,6 +621,11 @@ the job, any other answer only warns, and the `/healthz` poll (5s interval, one 
 is unverified and passes. The target container needs the
 `com.centurylinklabs.watchtower.enable=true` label when Watchtower runs with
 label filtering.
+
+Credentials on the runner: a job that logs in to the registry does so into a job-local
+docker config (`docker-config.sh setup`, `DOCKER_CONFIG` under the job's temp dir) whose
+credentials its last step removes (`docker-config.sh cleanup`, `if: always()`); a token
+reaches curl as a config on stdin (`lib/curl-auth.sh` `curl_auth`), never in argv.
 
 Known gaps: Gitea has no environments or OIDC, so the registry token is readable
 by any of the owner's workflows (the boundary is who can push a branch); a PR's

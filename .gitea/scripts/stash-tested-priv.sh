@@ -16,6 +16,9 @@
 set -euo pipefail
 shopt -s inherit_errexit
 
+# shellcheck source=.gitea/scripts/lib/curl-auth.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib/curl-auth.sh"
+
 tree=${1:?usage: stash-tested-priv.sh <tree>}
 : "${OWNER:?}" "${REGISTRY_URL:?}" "${REGISTRY_TOKEN:?}"
 [[ "$tree" =~ ^[0-9a-f]{40}$ ]] || {
@@ -31,7 +34,7 @@ for file in "${name}" "${name}.sha256"; do
     echo "::error::${out_dir}/${file} is missing; run build-priv-binary.sh first"
     exit 1
   }
-  status=$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: token ${REGISTRY_TOKEN}" \
+  status=$(curl_auth "token ${REGISTRY_TOKEN}" -sS -o /dev/null -w '%{http_code}' \
     --upload-file "${out_dir}/${file}" "${base}/${file}")
   case "$status" in
     200 | 201) echo "stashed ${base}/${file}" ;;

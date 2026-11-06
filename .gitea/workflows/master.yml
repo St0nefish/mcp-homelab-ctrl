@@ -99,6 +99,10 @@ jobs:
         run: .gitea/scripts/dev-version.sh
 
       # ── module: image ──
+      # The registry login goes to a job-local docker config, emptied by the last step.
+      - name: Use a job-local docker config
+        run: .gitea/scripts/docker-config.sh setup
+
       - name: Login to registry
         run: echo "${TOKEN}" | docker login "${REGISTRY}" -u "${OWNER}" --password-stdin
       # ── end module ──
@@ -107,6 +111,10 @@ jobs:
       - name: Decide what this commit needs
         id: plan
         run: .gitea/scripts/master-plan.sh
+
+      - name: Remove the registry credentials
+        if: always()
+        run: if [ -n "${DOCKER_CONFIG:-}" ]; then .gitea/scripts/docker-config.sh cleanup; fi
 
   # Fallback only. The full suite first, so a fallback build is never tagged before the
   # commit's tests passed.
@@ -155,6 +163,9 @@ jobs:
       - name: Build the node helper (static, checked, smoke-tested)
         run: .gitea/scripts/build-priv-binary.sh
 
+      - name: Use a job-local docker config
+        run: .gitea/scripts/docker-config.sh setup
+
       - name: Set up builder
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
         with:
@@ -172,6 +183,7 @@ jobs:
           # A ci-test change in this commit is tested with an image built from it.
           CI_TEST_BASE: ${{ github.sha }}^1
           VM_HOST_SSH_KEY_CONTENT: ${{ secrets.VM_HOST_SSH_KEY }}
+          VM_HOST_KNOWN_HOSTS: ${{ vars.VM_HOST_KNOWN_HOSTS }}
           VM_HOST_ADDR: ${{ vars.VM_HOST_ADDR }}
           VM_HOST_USER: ${{ vars.VM_HOST_USER }}
           VM_IMAGE_DIR: ${{ vars.VM_IMAGE_DIR }}
@@ -190,6 +202,10 @@ jobs:
           REGISTRY_URL: ${{ github.server_url }}
           REGISTRY_TOKEN: ${{ secrets.PACKAGE_REGISTRY_TOKEN }}
         run: .gitea/scripts/stash-tested-priv.sh "${{ needs.prepare.outputs.tree }}"
+
+      - name: Remove the registry credentials
+        if: always()
+        run: if [ -n "${DOCKER_CONFIG:-}" ]; then .gitea/scripts/docker-config.sh cleanup; fi
 
   # ── module: image ──
   image:
@@ -210,6 +226,9 @@ jobs:
       DEV_VERSION: ${{ needs.prepare.outputs.version }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Use a job-local docker config
+        run: .gitea/scripts/docker-config.sh setup
 
       - name: Set up builder
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
@@ -263,6 +282,10 @@ jobs:
         run: |
           .gitea/scripts/prune-packages.sh container "${NAME}" "${KEEP_VERSIONS}" '^tree-' '^src-'
           .gitea/scripts/prune-packages.sh generic hlctrl-priv-tree "${KEEP_HELPERS}" '.'
+
+      - name: Remove the registry credentials
+        if: always()
+        run: if [ -n "${DOCKER_CONFIG:-}" ]; then .gitea/scripts/docker-config.sh cleanup; fi
   # ── end module ──
 
   verified:
@@ -341,6 +364,11 @@ jobs:
             echo "ci-test image sources unchanged: nothing to do"
           fi
 
+      # The registry login goes to a job-local docker config, emptied by the last step.
+      - name: Use a job-local docker config
+        if: steps.check.outputs.changed == 'true'
+        run: .gitea/scripts/docker-config.sh setup
+
       - name: Set up builder
         if: steps.check.outputs.changed == 'true'
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
@@ -363,6 +391,10 @@ jobs:
             --tag "${CI_TEST_IMAGE_REPO}:latest" \
             --file integration/ci-test-image/Dockerfile \
             .
+
+      - name: Remove the registry credentials
+        if: always()
+        run: if [ -n "${DOCKER_CONFIG:-}" ]; then .gitea/scripts/docker-config.sh cleanup; fi
 
   build-vm-base-image:
     runs-on: ubuntu-latest
@@ -390,23 +422,26 @@ jobs:
             echo "packer sources unchanged: nothing to do"
           fi
 
+      # The key and the VM host's pinned host keys go to a job temp dir (never ~/.ssh),
+      # used through `ssh -F` / `scp -F` and removed by the last step.
       - name: Setup SSH
         if: steps.check.outputs.changed == 'true'
         env:
-          VM_HOST_SSH_KEY: ${{ secrets.VM_HOST_SSH_KEY }}
+          VM_HOST_SSH_KEY_CONTENT: ${{ secrets.VM_HOST_SSH_KEY }}
+          VM_HOST_KNOWN_HOSTS: ${{ vars.VM_HOST_KNOWN_HOSTS }}
         run: |
-          mkdir -p ~/.ssh
-          chmod 700 ~/.ssh
-          echo "$VM_HOST_SSH_KEY" > ~/.ssh/id_rsa
-          chmod 600 ~/.ssh/id_rsa
-          ssh-keyscan -H "$VM_HOST_ADDR" >> ~/.ssh/known_hosts
+          set -euo pipefail
+          dir=$(mktemp -d "${RUNNER_TEMP}/vm-host-ssh.XXXXXX")
+          echo "VM_SSH_DIR=${dir}" >> "$GITHUB_ENV"
+          echo "VM_SSH_CONFIG=${dir}/config" >> "$GITHUB_ENV"
+          .gitea/scripts/vm-host-ssh.sh "${dir}"
 
       - name: Calculate image version
         if: steps.check.outputs.changed == 'true'
         id: version
         run: |
           # shellcheck disable=SC2029 # the remote command is built here on purpose
-          CURRENT=$(ssh "${VM_HOST_USER}@${VM_HOST_ADDR}" \
+          CURRENT=$(ssh -F "${VM_SSH_CONFIG}" "${VM_HOST_USER}@${VM_HOST_ADDR}" \
             "ls -1 ${VM_IMAGE_DIR}/${VM_BASE_IMAGE_NAME}-*.qcow2 2>/dev/null | sed 's/.*${VM_BASE_IMAGE_NAME}-//' | sed 's/.qcow2//' | sort -V | tail -1" || true)
           # First image under this name: the pipeline exits 0 with empty output.
           CURRENT="${CURRENT:-0.1.0}"
@@ -425,12 +460,12 @@ jobs:
           set -euo pipefail
           IMAGE_NAME="${VM_BASE_IMAGE_NAME}-${{ steps.version.outputs.version }}"
 
-          BUILD_DIR=$(ssh "${VM_HOST_USER}@${VM_HOST_ADDR}" "mktemp -d")
+          BUILD_DIR=$(ssh -F "${VM_SSH_CONFIG}" "${VM_HOST_USER}@${VM_HOST_ADDR}" "mktemp -d")
           echo "BUILD_DIR=${BUILD_DIR}" >> "$GITHUB_ENV"
 
-          scp -r integration/packer/* "${VM_HOST_USER}@${VM_HOST_ADDR}:${BUILD_DIR}/"
+          scp -F "${VM_SSH_CONFIG}" -r integration/packer/* "${VM_HOST_USER}@${VM_HOST_ADDR}:${BUILD_DIR}/"
 
-          ssh "${VM_HOST_USER}@${VM_HOST_ADDR}" bash -c "'
+          ssh -F "${VM_SSH_CONFIG}" "${VM_HOST_USER}@${VM_HOST_ADDR}" bash -c "'
             set -euo pipefail
             cd ${BUILD_DIR}
             packer init .
@@ -446,5 +481,11 @@ jobs:
       - name: Cleanup build directory
         if: always() && steps.check.outputs.changed == 'true'
         run: |
-          # shellcheck disable=SC2029 # BUILD_DIR is the remote path, expanded here on purpose
-          ssh "${VM_HOST_USER}@${VM_HOST_ADDR}" "rm -rf ${BUILD_DIR}" || true
+          if [ -n "${BUILD_DIR:-}" ] && [ -n "${VM_SSH_CONFIG:-}" ]; then
+            # shellcheck disable=SC2029 # BUILD_DIR is the remote path, expanded here on purpose
+            ssh -F "${VM_SSH_CONFIG}" "${VM_HOST_USER}@${VM_HOST_ADDR}" "rm -rf ${BUILD_DIR}" || true
+          fi
+
+      - name: Remove the SSH key
+        if: always()
+        run: if [ -n "${VM_SSH_DIR:-}" ]; then rm -rf "${VM_SSH_DIR}"; fi
