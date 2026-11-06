@@ -14,6 +14,7 @@ used from this repository's layout (a checkout or a submodule, e.g. `roles_path`
 |---|---|---|
 | `hlctrl_priv_version` | required | `X.Y.Z` of the release to install |
 | `hlctrl_priv_sha256` | required | sha256 of the binary (the release's `.sha256` file) |
+| `hlctrl_priv_public_key` | required unless the templated policy has `update.public_key` | the Ed25519 key releases are signed with: standard base64 of the raw 32-byte public key, the format of the policy's `update.public_key` (equal to it when both are set). The binary is downloaded beside the installed one, and its `.sig` (the URL plus `.sig`) must verify under this key on the node (`files/verify-signature.sh`, OpenSSL 3) before it is moved into place; an installed binary with the pinned checksum is not downloaded again, but its signature is still checked. A failure leaves the installed binary as it was |
 | `hlctrl_priv_registry_base` | required unless `hlctrl_priv_url` is set | the generic package base the release publishes to (Gitea: `https://<host>/api/packages/<owner>/generic`) |
 | `hlctrl_priv_url` | `<hlctrl_priv_registry_base>/hlctrl-priv/{{ hlctrl_priv_version }}/hlctrl-priv-x86_64-unknown-linux-musl` | download location |
 | `hlctrl_priv_registry_token` | unset | token for the download, sent as `Authorization: token <value>` |
@@ -103,6 +104,7 @@ when the installed drop-in does not name one.
       vars:
         hlctrl_priv_version: "0.3.0"
         hlctrl_priv_sha256: "{{ vault_hlctrl_priv_sha256 }}"
+        hlctrl_priv_public_key: "REPLACE-WITH-44-CHARACTERS-OF-BASE64="
         hlctrl_priv_uid: 990
         hlctrl_priv_authorized_keys: ["ssh-ed25519 AAAA... controller"]
         hlctrl_priv_allowed_sources: ["192.168.1.0/24", "100.64.0.0/10"]

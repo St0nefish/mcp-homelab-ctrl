@@ -7,12 +7,15 @@ name: CI
 #            lint (general runner): workflow/script lint, the workspace version rules and
 #            the flake's eval-only module check, always; rust (heavy runner): fmt, clippy,
 #            unit tests, a compile of every test target and
-#            `cargo publish --workspace --dry-run` when a code path changed
-#            (.gitea/scripts/code-paths.sh)
-#   prepare  arms the PR (pr-armed.sh: author in ARM_AUTHORS, or label ARM_LABEL added by
-#            someone in LABEL_ARMERS) and merges the head onto current master
-#            (merge-tree.sh). Test, vm and image need it, so nothing that touches a secret,
-#            the VM host or the registry runs for an unarmed PR
+#            `cargo publish --workspace --dry-run` (no token: the cargo index is public)
+#            when a code path changed (.gitea/scripts/code-paths.sh). Neither job is given
+#            a repository secret: both run code from an unarmed head
+#   prepare  arms the PR's head (pr-armed.sh: author in ARM_AUTHORS and every push to the
+#            PR by ARM_AUTHORS, or label ARM_LABEL added by someone in LABEL_ARMERS after
+#            the last push) and merges the head onto current master
+#            (merge-tree.sh). Test, vm and image need it, so no job that holds a
+#            repository secret, reaches the VM host or writes to the registry runs for an
+#            unarmed PR (lint and rust read only the public cargo index)
 #   test     the workspace tests on the merged tree          (when a code path changed)
 #   vm       the static node helper (build-priv-binary.sh), the VM suite with that helper
 #            installed in a fresh VM (vm-suite.sh), the helper kept for the release
@@ -34,9 +37,11 @@ name: CI
 # and builds the merge commit itself.
 #
 # Gitea reads this file from the PR head, so the PR defines its own gate: a contributor's
-# PR runs only ci-fast until the owner applies the label, which approves the diff
-# including any workflow edit. Nothing a contributor wrote reaches the VM host or the
-# registry before that.
+# PR runs only ci-fast until the owner applies the label, which approves the head the PR
+# has at that moment, diff and any workflow edit included. A push after the label (by
+# anyone) disarms the PR again until the label is removed and re-added. Before that,
+# nothing a contributor wrote runs with a repository secret, reaches the VM host or
+# writes to the registry.
 
 on:
   pull_request:
@@ -63,7 +68,7 @@ env:
   #   REGISTRY_OWNER  registry namespace and login; default: the repository owner
   #   ARM_AUTHORS     space-separated logins whose PRs are armed when opened (the owner
   #                   and the CI bot, which authors the roll PR)
-  #   LABEL_ARMERS    space-separated logins whose ARM_LABEL arms someone else's PR
+  #   LABEL_ARMERS    space-separated logins whose ARM_LABEL arms a PR at its head then
   #   VM_HOST_ADDR, VM_HOST_USER, VM_BRIDGE, VM_GUEST_SUFFIX, VM_IMAGE_DIR, VM_RUN_DIR
   #                   the VM suite's host (see the vm job)
   REGISTRY: ${{ vars.REGISTRY }}
@@ -81,7 +86,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
 
@@ -121,7 +126,19 @@ jobs:
             $SUDO apt-get install -y -qq shellcheck
           fi
           shellcheck --version
-          shellcheck -x .gitea/scripts/*.sh .gitea/scripts/lib/*.sh
+          shellcheck -x .gitea/scripts/*.sh .gitea/scripts/lib/*.sh .gitea/scripts/tests/*.sh \
+            packaging/ansible/hlctrl-priv/files/*.sh
+
+      # The pipeline scripts' own tests (canned inputs, no network, no docker daemon).
+      - name: Script tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          for t in .gitea/scripts/tests/*-test.sh; do
+            echo "::group::${t}"
+            "${t}"
+            echo "::endgroup::"
+          done
 
       # Pinned and checksum-verified; after the shellcheck install, since actionlint runs
       # shellcheck over every `run:` script.
@@ -152,7 +169,7 @@ jobs:
     runs-on: heavy
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
 
@@ -188,7 +205,7 @@ jobs:
 
       - name: Cache cargo
         if: steps.changes.outputs.code == 'true'
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             ~/.cargo/registry
@@ -219,11 +236,15 @@ jobs:
       # ── module: crate ──
       # Packages and verifies every publishable crate against the others' local packages
       # (unpublished versions included), catching a file left out of a package, so the
-      # release can publish --no-verify.
+      # release can publish --no-verify. This job runs unarmed PR code (the verify builds
+      # every build script and proc macro), so it gets no credential: the registry's cargo
+      # index is public (its config.json says auth-required false) and a dry run uploads
+      # nothing. A non-empty CARGO_REGISTRIES_GITEA_TOKEN here would be a leak, so it is
+      # cleared explicitly.
       - name: Publish dry run
         if: steps.changes.outputs.code == 'true'
         env:
-          CARGO_REGISTRIES_GITEA_TOKEN: Bearer ${{ secrets.PACKAGE_REGISTRY_TOKEN }}
+          CARGO_REGISTRIES_GITEA_TOKEN: ""
         # The dry run unpacks the freshly packaged workspace crates into a temporary
         # registry under their (unreleased) version and builds them in target/debug. Cargo
         # treats a registry crate as immutable, so a cache restored from an earlier run of
@@ -272,12 +293,13 @@ jobs:
       HEAD_SHA: ${{ github.event.pull_request.head.sha }}
       HEAD_REF: ${{ github.event.pull_request.head.ref }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
 
-      # The only gate on the jobs below: they need this one, so nothing that touches a
-      # secret, the VM host or the registry runs for an unarmed PR.
+      # The only gate on the jobs below: they need this one, so no job that holds a
+      # repository secret, reaches the VM host or writes to the registry runs for an
+      # unarmed PR (ci-fast's lint and rust hold none).
       - name: Require the PR to be armed
         env:
           GITEA_TOKEN: ${{ github.token }}
@@ -342,7 +364,7 @@ jobs:
     runs-on: heavy
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
 
@@ -361,7 +383,7 @@ jobs:
           toolchain: ${{ steps.rust.outputs.version }}
 
       - name: Cache cargo
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             ~/.cargo/registry
@@ -386,7 +408,7 @@ jobs:
     env:
       TOKEN: ${{ secrets.PACKAGE_REGISTRY_TOKEN }} # owner-scoped; the bot token gets 401 on packages
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
 
@@ -406,8 +428,11 @@ jobs:
           # The helper installed in the VM is the static musl build.
           targets: x86_64-unknown-linux-musl
 
+      # For the suite's test and app binaries only. Unarmed jobs can write these caches, so
+      # the helper the release ships is built from none of it: build-priv-binary.sh uses
+      # a fresh CARGO_HOME and target dir and fetches every dependency against Cargo.lock.
       - name: Cache cargo
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             ~/.cargo/registry
@@ -422,8 +447,12 @@ jobs:
       - name: Build the node helper (static, checked, smoke-tested)
         run: .gitea/scripts/build-priv-binary.sh
 
+      # The registry login goes to a job-local docker config, emptied by the last step.
+      - name: Use a job-local docker config
+        run: .gitea/scripts/docker-config.sh setup
+
       - name: Set up builder
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
         with:
           name: ci-hlctrl-${{ github.job }}-buildx-${{ github.run_id }}
 
@@ -436,6 +465,7 @@ jobs:
           HLCTRL_PRIV_BIN: ${{ github.workspace }}/dist/hlctrl-priv/hlctrl-priv-x86_64-unknown-linux-musl
           CI_TEST_BASE: ${{ needs.prepare.outputs.base }}
           VM_HOST_SSH_KEY_CONTENT: ${{ secrets.VM_HOST_SSH_KEY }}
+          VM_HOST_KNOWN_HOSTS: ${{ vars.VM_HOST_KNOWN_HOSTS }}
           VM_HOST_ADDR: ${{ vars.VM_HOST_ADDR }}
           VM_HOST_USER: ${{ vars.VM_HOST_USER }}
           VM_IMAGE_DIR: ${{ vars.VM_IMAGE_DIR }}
@@ -458,6 +488,10 @@ jobs:
           REGISTRY_TOKEN: ${{ secrets.PACKAGE_REGISTRY_TOKEN }}
         run: .gitea/scripts/stash-tested-priv.sh "${{ needs.prepare.outputs.tree }}"
 
+      - name: Remove the registry credentials
+        if: always()
+        run: if [ -n "${DOCKER_CONFIG:-}" ]; then .gitea/scripts/docker-config.sh cleanup; fi
+
   # ── module: image ──
   # Builds (or, when hlctrl-mcp's inputs are those of an already tested image, relabels
   # that image: image-src-key.sh) and smoke-tests the image and leaves it as :build-<tree>. It is not tagged
@@ -476,7 +510,7 @@ jobs:
       IMAGE: ${{ vars.REGISTRY }}/${{ vars.REGISTRY_OWNER || github.repository_owner }}/hlctrl-mcp
       TOKEN: ${{ secrets.PACKAGE_REGISTRY_TOKEN }} # owner-scoped; the bot token gets 401 on packages
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
 
@@ -486,8 +520,11 @@ jobs:
           "${{ needs.prepare.outputs.base }}" "${{ github.event.pull_request.head.sha }}"
           "${{ needs.prepare.outputs.tree }}"
 
+      - name: Use a job-local docker config
+        run: .gitea/scripts/docker-config.sh setup
+
       - name: Set up builder
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
         with:
           name: ci-hlctrl-${{ github.job }}-buildx-${{ github.run_id }}
 
@@ -501,6 +538,10 @@ jobs:
         run: |
           .gitea/scripts/build-tested-image.sh --stage "${IMAGE}" \
             "${{ needs.prepare.outputs.tree }}" "${{ needs.prepare.outputs.version }}"
+
+      - name: Remove the registry credentials
+        if: always()
+        run: if [ -n "${DOCKER_CONFIG:-}" ]; then .gitea/scripts/docker-config.sh cleanup; fi
   # ── end module ──
 
   # The required check. Never skipped, and it fails unless every stage it ran succeeded:
@@ -544,7 +585,7 @@ jobs:
           fi
 
       # ── module: image ──
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         if: needs.prepare.outputs.code == 'true'
         with:
           fetch-depth: 0
@@ -556,9 +597,13 @@ jobs:
           "${{ needs.prepare.outputs.base }}" "${{ github.event.pull_request.head.sha }}"
           "${{ needs.prepare.outputs.tree }}"
 
+      - name: Use a job-local docker config
+        if: needs.prepare.outputs.code == 'true'
+        run: .gitea/scripts/docker-config.sh setup
+
       - name: Set up builder
         if: needs.prepare.outputs.code == 'true'
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
         with:
           name: ci-hlctrl-${{ github.job }}-buildx-${{ github.run_id }}
 
@@ -580,6 +625,10 @@ jobs:
           fi
           .gitea/scripts/build-tested-image.sh --promote "${IMAGE}" \
             "${{ needs.prepare.outputs.tree }}" "${{ needs.prepare.outputs.version }}" "${DIGEST}"
+
+      - name: Remove the registry credentials
+        if: always()
+        run: if [ -n "${DOCKER_CONFIG:-}" ]; then .gitea/scripts/docker-config.sh cleanup; fi
       # ── end module ──
 
       - name: Summary
@@ -608,10 +657,11 @@ jobs:
           URL="${{ github.server_url }}/api/v1/repos/${{ github.repository }}/pulls/${PR_NUM}/merge"
           RESP="${RUNNER_TEMP}/merge_response"
           # 405 while Gitea has not recorded the check or computed mergeability yet: retry.
+          # The token reaches curl as a config on stdin (-K -), never in argv.
           for attempt in 1 2 3 4 5 6; do
-            CODE=$(curl -s -o "${RESP}" -w '%{http_code}' -X POST \
-              -H "Authorization: token ${TOKEN}" -H "Content-Type: application/json" \
-              -d "$BODY" "$URL")
+            CODE=$(printf 'header = "Authorization: token %s"\n' "${TOKEN}" |
+              curl -K - -s -o "${RESP}" -w '%{http_code}' -X POST \
+                -H "Content-Type: application/json" -d "$BODY" "$URL")
             if [ "$CODE" -ge 200 ] && [ "$CODE" -lt 300 ]; then echo "Merged (attempt ${attempt})"; exit 0; fi
             if [ "$CODE" = "405" ] && grep -q "already merged" "${RESP}"; then echo "Already merged"; exit 0; fi
             echo "Attempt ${attempt}: HTTP ${CODE}"; cat "${RESP}"; echo

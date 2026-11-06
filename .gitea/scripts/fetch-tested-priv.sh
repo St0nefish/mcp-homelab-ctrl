@@ -13,6 +13,9 @@
 set -euo pipefail
 shopt -s inherit_errexit
 
+# shellcheck source=.gitea/scripts/lib/curl-auth.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib/curl-auth.sh"
+
 usage="usage: fetch-tested-priv.sh <tree> <version>"
 tree=${1:?$usage}
 version=${2:?$usage}
@@ -23,7 +26,7 @@ base="${REGISTRY_URL%/}/api/packages/${OWNER}/generic/hlctrl-priv-tree/${tree}"
 
 mkdir -p "$out_dir"
 for file in "${name}" "${name}.sha256"; do
-  if ! curl -fsS -H "Authorization: token ${REGISTRY_TOKEN}" -o "${out_dir}/${file}" "${base}/${file}"; then
+  if ! curl_auth "token ${REGISTRY_TOKEN}" -fsS -o "${out_dir}/${file}" "${base}/${file}"; then
     echo "::error::no tested hlctrl-priv for tree ${tree} (${base}/${file}). ci-slow or master.yml's fallback stashes it after the VM suite passes; it may have been pruned."
     exit 1
   fi

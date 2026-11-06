@@ -19,6 +19,9 @@
 #      multiplied by the attempt number), INDEX_WAIT (120, seconds), INDEX_INTERVAL (4).
 set -euo pipefail
 
+# shellcheck source=.gitea/scripts/lib/curl-auth.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib/curl-auth.sh"
+
 : "${CRATES:?}" "${VERSION:?}" "${REGISTRY:?}" "${OWNER:?}" "${TOKEN:?}"
 attempts=${PUBLISH_ATTEMPTS:-5}
 backoff=${PUBLISH_BACKOFF:-10}
@@ -78,7 +81,7 @@ wait_for_index() {
   local crate=$1 url waited=0 body=""
   url="${index_base}/$(index_path "${crate}")"
   while :; do
-    body=$(curl -s -H "Authorization: Bearer ${TOKEN}" "${url}" || true)
+    body=$(curl_auth "Bearer ${TOKEN}" -s "${url}" || true)
     if grep -qE "\"vers\" *: *\"${VERSION//./\\.}\"" <<<"${body}"; then
       echo "${crate} ${VERSION} is in the index"
       return 0
@@ -94,7 +97,7 @@ wait_for_index() {
 }
 
 for crate in ${CRATES}; do
-  code=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: token ${TOKEN}" \
+  code=$(curl_auth "token ${TOKEN}" -s -o /dev/null -w '%{http_code}' \
     "https://${REGISTRY}/api/v1/packages/${OWNER}/cargo/${crate}/${VERSION}" || true)
   if [[ "${code}" = "200" ]]; then
     echo "${crate} ${VERSION} already published, skipping"

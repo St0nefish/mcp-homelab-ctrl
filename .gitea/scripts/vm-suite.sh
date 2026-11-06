@@ -22,7 +22,8 @@
 #
 # Inputs (env): HLCTRL_PRIV_BIN, VM_HOST_SSH_KEY_CONTENT (the secret VM_HOST_SSH_KEY: the
 #   private key itself; vm.conf's VM_HOST_SSH_KEY is an identity FILE path, so the content
-#   must not travel under that name), VM_HOST_ADDR, VM_HOST_USER,
+#   must not travel under that name), VM_HOST_KNOWN_HOSTS (the VM host's known_hosts lines,
+#   see vm-host-ssh.sh), VM_HOST_ADDR, VM_HOST_USER,
 #   VM_IMAGE_DIR, VM_RUN_DIR, VM_BRIDGE, VM_NAMESPACE, VM_GUEST_ADDR, VM_GUEST_PORT, and
 #   CI_TEST_IMAGE_REPO, and optionally VM_EXTRA_SSH_KEY, VM_DEBUG, CI_TEST_BASE. Run from the
 #   repository root after a registry login and with the toolchain (musl target) installed.
@@ -41,13 +42,15 @@ ci_test_repo=$CI_TEST_IMAGE_REPO
   exit 1
 }
 
+# The VM host's key and its pinned host keys live in a temp dir that the EXIT trap
+# removes; vm-test.sh reaches the host with exactly that key and that known_hosts
+# (VM_HOST_SSH_KEY, VM_HOST_KNOWN_HOSTS_FILE). Nothing is written to ~/.ssh.
 echo "::group::SSH to the VM host"
-mkdir -p ~/.ssh
-chmod 700 ~/.ssh
-printf '%s\n' "$VM_HOST_SSH_KEY_CONTENT" >~/.ssh/id_rsa
-chmod 600 ~/.ssh/id_rsa
-unset VM_HOST_SSH_KEY_CONTENT VM_HOST_SSH_KEY
-ssh-keyscan -H "$VM_HOST_ADDR" >>~/.ssh/known_hosts
+host_ssh=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/vm-host-ssh.XXXXXX")
+trap 'rm -rf "$host_ssh"' EXIT
+"$(dirname "${BASH_SOURCE[0]}")/vm-host-ssh.sh" "$host_ssh"
+unset VM_HOST_SSH_KEY_CONTENT
+export VM_HOST_SSH_KEY="${host_ssh}/id" VM_HOST_KNOWN_HOSTS_FILE="${host_ssh}/known_hosts"
 echo "::endgroup::"
 
 # A leftover of this namespace (a re-run of the same run id) goes first.
@@ -60,6 +63,7 @@ cleanup() {
   echo "::group::Tear down"
   ./integration/vm-test.sh --compose-down || true
   ./integration/vm-test.sh --stop || true
+  rm -rf "$host_ssh"
   echo "::endgroup::"
 }
 trap cleanup EXIT

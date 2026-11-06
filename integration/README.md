@@ -291,7 +291,8 @@ or environment variables.
 | `VM_NAMESPACE` | `ci` | Namespaces tap device, VM name, run-ID file |
 | `VM_HOST_ADDR` | `localhost` | Hostname of the KVM hypervisor |
 | `VM_HOST_USER` | `deployer` | SSH user on the hypervisor |
-| `VM_HOST_SSH_KEY` | _(empty)_ | Path to SSH key for hypervisor access (empty = agent). A path, never key material: CI receives the `VM_HOST_SSH_KEY` _secret_ as `VM_HOST_SSH_KEY_CONTENT`, writes it to `~/.ssh/id_rsa` and unsets both (`.gitea/scripts/vm-suite.sh`) |
+| `VM_HOST_SSH_KEY` | _(empty)_ | Path to SSH key for hypervisor access (empty = agent). A path, never key material: CI receives the `VM_HOST_SSH_KEY` _secret_ as `VM_HOST_SSH_KEY_CONTENT`, writes it to a file in a temp dir that the script removes on exit, points this variable at that file and unsets the content (`.gitea/scripts/vm-suite.sh`, `.gitea/scripts/vm-host-ssh.sh`) |
+| `VM_HOST_KNOWN_HOSTS_FILE` | _(empty)_ | known_hosts file with the hypervisor's host keys. The hypervisor's key is always checked (`StrictHostKeyChecking=yes`): against this file alone when set, else against your own `~/.ssh/known_hosts` (connect once by hand first). CI sets it to the pinned keys. The guest's key is never checked: it is a fresh VM with a new host key on every boot |
 | `VM_GUEST_ADDR` | `localhost` | How to reach the VM guest (usually = VM_HOST_ADDR) |
 | `VM_GUEST_PORT` | `2222` | SSH port on the VM guest (port-forward target) |
 | `VM_GUEST_USER` | `deployer` | SSH login user inside the VM |
@@ -352,6 +353,7 @@ Secrets and variables the job reads:
 | Name | Kind | Purpose |
 |------|------|---------|
 | `VM_HOST_SSH_KEY` | secret | Private key for `VM_HOST_USER@VM_HOST_ADDR`; the step fails if unset |
+| `VM_HOST_KNOWN_HOSTS` | variable | known_hosts lines for `VM_HOST_ADDR` (e.g. `ssh-keyscan <host>`, checked against the host's own keys); the host key every connection to the host is checked against. Unset, the step warns and trusts the keys the host presents at the start of the job |
 | `PACKAGE_REGISTRY_TOKEN` | secret | Registry login to pull the `ci-test` image |
 | `REGISTRY`, `REGISTRY_OWNER`, `VM_HOST_ADDR`, `VM_HOST_USER`, `VM_BRIDGE`, `VM_GUEST_SUFFIX`, `VM_IMAGE_DIR`, `VM_RUN_DIR`, `VM_EXTRA_SSH_KEY`, `VM_DEBUG` | variables | See above |
 

@@ -3,6 +3,9 @@
 # Inputs (env): GITEA_TOKEN (a user's token; ci-bot in CI), GITHUB_SERVER_URL,
 # GITHUB_REPOSITORY (both set by Gitea Actions).
 
+# shellcheck source=.gitea/scripts/lib/curl-auth.sh
+source "$(dirname "${BASH_SOURCE[0]}")/curl-auth.sh"
+
 # gitea_api <method> <path> [json body]
 #   <path> is relative to /api/v1/repos/<owner>/<repo>/, or absolute when it starts with
 #   /api/. Prints the response body; returns 1 on a transport error or any non-2xx
@@ -16,12 +19,11 @@ gitea_api() {
     url="${GITHUB_SERVER_URL%/}/api/v1/repos/${GITHUB_REPOSITORY}/${path#/}"
   fi
   out=$(mktemp)
-  local -a args=(-sS -o "$out" -w '%{http_code}' --max-time 60 -X "$method"
-    -H "Authorization: token ${GITEA_TOKEN}")
+  local -a args=(-sS -o "$out" -w '%{http_code}' --max-time 60 -X "$method")
   if [[ -n "$body" ]]; then
     args+=(-H 'Content-Type: application/json' --data "$body")
   fi
-  if ! code=$(curl "${args[@]}" "$url"); then
+  if ! code=$(curl_auth "token ${GITEA_TOKEN}" "${args[@]}" "$url"); then
     rm -f "$out"
     echo "::error::${method} ${url}: transport error" >&2
     return 1

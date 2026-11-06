@@ -18,6 +18,9 @@
 #                                     seconds; defaults 300 / 5 / 120
 set -euo pipefail
 
+# shellcheck source=.gitea/scripts/lib/curl-auth.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib/curl-auth.sh"
+
 WATCHTOWER_URL="${WATCHTOWER_URL:-}"
 WATCHTOWER_TOKEN="${WATCHTOWER_TOKEN:-}"
 DEPLOY_CONTAINER="${DEPLOY_CONTAINER:-}"
@@ -44,8 +47,8 @@ url="${WATCHTOWER_URL}?${target}&async=true"
 # Sends the async poke. Returns 1 only on 401/403; everything else warns and returns 0.
 poke() {
   local status rc=0
-  status=$(curl -sS -o /dev/null -w '%{http_code}' --connect-timeout 10 --max-time 20 \
-    -X POST -H "Authorization: Bearer ${WATCHTOWER_TOKEN}" "${url}") || rc=$?
+  status=$(curl_auth "Bearer ${WATCHTOWER_TOKEN}" -sS -o /dev/null -w '%{http_code}' \
+    --connect-timeout 10 --max-time 20 -X POST "${url}") || rc=$?
   if [ "${rc}" -ne 0 ]; then
     echo "::warning::Watchtower request failed (curl exit ${rc}); it may be waiting on an update lock, /healthz decides."
     return 0

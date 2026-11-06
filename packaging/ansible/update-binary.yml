@@ -11,7 +11,11 @@
 # The helper is one process per connection (socket Accept=yes), so the renamed binary
 # serves the next connection; nothing is restarted. The relay is the same binary, so a
 # broken one would lock the controller out: the new file is run (--version, check-policy
-# against the node's installed policy) before it replaces the old one.
+# against the node's installed policy) before it replaces the old one. Before it is run at
+# all, its checksum must match the release's .sha256 and its Ed25519 signature (the
+# release's .sig) must verify under the release key: the installed policy's
+# update.public_key, else hlctrl_priv_public_key (hlctrl-priv/files/verify-signature.sh).
+# A missing key or a bad signature fails the node closed, leaving its binary as it was.
 - name: Update the hlctrl-priv node helper binary
   hosts: hlctrl_nodes
   become: true
@@ -97,20 +101,78 @@
           update the binary. The binary was not replaced.
       when: hlctrl_update_installed != hlctrl_priv_version
 
+    # The release key the download's signature must verify under: the installed policy's
+    # update.public_key (the node's own trust root), else hlctrl_priv_public_key. Both set
+    # and different is refused.
+    - name: Read the installed policy
+      ansible.builtin.slurp:
+        src: "{{ hlctrl_update_policy_path }}"
+      register: hlctrl_update_policy_text
+      failed_when: false
+      when: hlctrl_update_installed != hlctrl_priv_version
+
+    - name: Work out the release public key
+      ansible.builtin.set_fact:
+        hlctrl_update_policy_key: >-
+          {{ ((((hlctrl_update_policy_text.content | b64decode | from_yaml) or {}).update
+               | default({}, true)).public_key | default('', true))
+             if hlctrl_update_policy_text.content is defined else '' }}
+      when: hlctrl_update_installed != hlctrl_priv_version
+
+    - name: Require the release public key
+      ansible.builtin.assert:
+        that:
+          - (hlctrl_update_policy_key | default('', true) or hlctrl_priv_public_key | default(''))
+            is match('^[A-Za-z0-9+/]{43}=$')
+          - hlctrl_priv_public_key is not defined or hlctrl_update_policy_key | length == 0
+            or hlctrl_update_policy_key == hlctrl_priv_public_key
+        fail_msg: >-
+          {{ inventory_hostname }}: the downloaded binary's Ed25519 signature is verified before
+          it replaces the installed one, so the release key is required: the installed policy
+          ({{ hlctrl_update_policy_path }}) has no update.public_key, so set
+          hlctrl_priv_public_key (standard base64 of the raw 32-byte key), or the two differ.
+          The binary was not replaced.
+      when: hlctrl_update_installed != hlctrl_priv_version
+
     - name: Replace the binary
       when: hlctrl_update_installed != hlctrl_priv_version
+      vars:
+        hlctrl_update_sig_path: "{{ hlctrl_update_new_path }}.sig"
+        hlctrl_update_headers: "{{ {'Authorization': 'token ' ~ hlctrl_priv_registry_token} if hlctrl_priv_registry_token is defined else {} }}"
       block:
         - name: Download the release next to the installed binary
           ansible.builtin.get_url:
             url: "{{ hlctrl_priv_url }}"
             dest: "{{ hlctrl_update_new_path }}"
             checksum: "sha256:{{ hlctrl_update_sha256 }}"
-            headers: "{{ {'Authorization': 'token ' ~ hlctrl_priv_registry_token} if hlctrl_priv_registry_token is defined else {} }}"
+            headers: "{{ hlctrl_update_headers }}"
             owner: root
             group: root
             mode: "0755"
           # The Authorization header carries the registry token.
           no_log: true
+
+        - name: Download the release's signature
+          ansible.builtin.get_url:
+            url: "{{ hlctrl_priv_url }}.sig"
+            dest: "{{ hlctrl_update_sig_path }}"
+            headers: "{{ hlctrl_update_headers }}"
+            owner: root
+            group: root
+            mode: "0644"
+            force: true
+          no_log: true
+
+        # Before the new file is run at all: only a binary signed by the release key is.
+        - name: Verify the signature against the release key
+          ansible.builtin.script:
+            cmd: >-
+              {{ playbook_dir }}/hlctrl-priv/files/verify-signature.sh
+              {{ hlctrl_update_new_path | quote }} {{ hlctrl_update_sig_path | quote }}
+              {{ (hlctrl_update_policy_key | default('', true) or hlctrl_priv_public_key) | quote }}
+            executable: /bin/bash
+          changed_when: false
+          when: not ansible_check_mode
 
         # These run the new file, so they cannot run in check mode (it was not placed).
         - name: Run the downloaded binary
@@ -160,10 +222,13 @@
               {{ hlctrl_priv_binary_path }} is missing or broken, restore
               {{ hlctrl_update_prev_path }} over it as the admin user.
       always:
-        - name: Remove the downloaded file
+        - name: Remove the downloaded files
           ansible.builtin.file:
-            path: "{{ hlctrl_update_new_path }}"
+            path: "{{ item }}"
             state: absent
+          loop:
+            - "{{ hlctrl_update_new_path }}"
+            - "{{ hlctrl_update_new_path }}.sig"
 
     - name: Read the version now installed
       ansible.builtin.command: "{{ hlctrl_priv_binary_path }} --version"

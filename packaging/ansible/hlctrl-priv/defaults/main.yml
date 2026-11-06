@@ -17,6 +17,12 @@ hlctrl_priv_url: >-
 # Optional bearer token for the download (private registry).
 # hlctrl_priv_registry_token:
 
+# The Ed25519 key releases are signed with: standard base64 of the raw 32-byte public key,
+# the format of the policy's update.public_key. The downloaded binary's .sig must verify
+# under it before the binary is installed. Required unless the templated policy
+# (hlctrl_priv_policy) has an update.public_key; when both are set they must be equal.
+# hlctrl_priv_public_key:
+
 hlctrl_priv_authorized_keys: []
 
 # Vaulted docker config.json text for root's registry auth; unset leaves root's
