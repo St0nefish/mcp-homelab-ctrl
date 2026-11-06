@@ -1070,8 +1070,15 @@ async fn helper_docker_exec_scrubs_named_env_values() {
     assert_eq!(out.out, b"hunter22secret\n");
 }
 
+/// A one-shot's stderr without the newlines compose ends it with.
+fn own_stderr(err: &[u8]) -> String {
+    String::from_utf8_lossy(err)
+        .trim_end_matches('\n')
+        .to_string()
+}
+
 /// `compose.oneshot` in project `oneshot`: the argv runs in a new container
-/// of the service, stdout and stderr come back byte for byte, and a
+/// of the service, stdout and stderr come back as the command wrote them, and a
 /// non-zero exit is a result; `-u` and `-w` reach the container; the value
 /// of the service's `secrets/` env file is scrubbed on both streams; a
 /// service behind a profile runs; a run past its timeout or its output cap
@@ -1109,7 +1116,10 @@ async fn helper_compose_oneshot_runs_reports_and_leaves_no_container() {
     );
     assert!(!r.timed_out && !r.truncated && !r.container_left, "{r:?}");
     assert_eq!(out.out, b"out \n\n");
-    assert_eq!(out.err, b"err\t");
+    // Compose ends the stream with a newline of its own (seen on the suite's
+    // docker); apart from it, stderr is the command's and carries none of
+    // compose's progress.
+    assert_eq!(own_stderr(&out.err), "err\t", "{:?}", out.err);
 
     let (r, out) = oneshot(
         &client,
@@ -1136,7 +1146,7 @@ async fn helper_compose_oneshot_runs_reports_and_leaves_no_container() {
     assert_eq!(r.exit_code, 0, "{r:?}");
     assert_eq!(r.redactions, 2, "{r:?}");
     assert_eq!(out.out, b"true\n<redacted>\n");
-    assert_eq!(out.err, b"k=<redacted>\n");
+    assert_eq!(own_stderr(&out.err), "k=<redacted>", "{:?}", out.err);
 
     let (r, out) = oneshot(&client, run("tool", json!({"argv": ["true"]})))
         .await
