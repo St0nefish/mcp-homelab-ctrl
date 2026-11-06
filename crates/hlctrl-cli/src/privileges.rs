@@ -206,36 +206,6 @@ impl UpdateReport {
     }
 }
 
-/// The retype target for `privileges --update` over every enabled node.
-pub const ALL_NODES_TARGET: &str = "all-nodes";
-
-/// Confirm `privileges --update` before any node is asked: with `yes` nothing
-/// is asked; otherwise `confirm` is asked to have the node name retyped (or
-/// `all-nodes` for a scan of every node) and refuses when stdin is not a
-/// terminal or the answer does not match.
-///
-/// # Errors
-///
-/// What `confirm` returns.
-pub fn confirm_update(
-    node: Option<&str>,
-    target: &hlctrl_core::priv_client::proto::ops::HelperVersion,
-    yes: bool,
-    confirm: &dyn Fn(&str) -> anyhow::Result<()>,
-) -> anyhow::Result<()> {
-    let retype = node.unwrap_or(ALL_NODES_TARGET);
-    if !yes {
-        eprintln!(
-            "privileges --update replaces the helper binary with release {target} on {}",
-            hlctrl_core::display_escape::escape_line(match node {
-                Some(n) => n,
-                None => "every enabled helper node",
-            })
-        );
-    }
-    crate::node_cmds::confirmed(yes, retype, confirm)
-}
-
 /// `node_ops::helper_update` (the call behind `homelab_helper_update`) to
 /// `target` on `node`, or on every enabled node when `node` is `None`, the
 /// nodes concurrently. A helper at or past the target is not sent the update.
@@ -714,23 +684,6 @@ mod tests {
     use hlctrl_core::helper_update::parse_target;
     use hlctrl_core::priv_client::testing::FakeHelper;
     use hlctrl_core::priv_client::{HelloCell, PolicyCell, PrivClient, PrivTransport};
-
-    #[test]
-    fn update_is_confirmed_by_node_or_all_nodes_unless_yes() {
-        use std::cell::RefCell;
-        let target = parse_target(Some("1.2.3")).unwrap();
-        let asked = RefCell::new(Vec::new());
-        let ok = |t: &str| {
-            asked.borrow_mut().push(t.to_string());
-            Ok(())
-        };
-        confirm_update(Some("charlie"), &target, false, &ok).unwrap();
-        confirm_update(None, &target, false, &ok).unwrap();
-        confirm_update(None, &target, true, &ok).unwrap();
-        assert_eq!(*asked.borrow(), ["charlie", "all-nodes"]);
-        let no = |_: &str| Err(anyhow::anyhow!("declined"));
-        assert!(confirm_update(None, &target, false, &no).is_err());
-    }
 
     fn inventory() -> Inventory {
         Inventory::from_str(
