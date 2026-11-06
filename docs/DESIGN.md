@@ -593,8 +593,9 @@ Gated only by base server auth (§6.1). No approval prompt.
   needs `sanoid.config` in the node policy).
 - `homelab_dataset_diff` — what changed in a dataset between two of its
   snapshots (`zfs diff`); never against the live filesystem.
-- `homelab_file_read` — read one file under a service's directory, or list a
-  directory; content is masked by the node's redaction rules.
+- `homelab_file_read` — read one file under a service's directory or (by
+  `root` + `node`) anywhere in a policy root, or list a directory; content is
+  masked by the node's redaction rules.
 - `homelab_secret_list` — names, sizes and timestamps of a service's docker
   secrets; never content. For an env file it also lists the key names, never
   values.
@@ -634,6 +635,12 @@ prompt (§6.2):
   by the server's own 1Password service account. With `key`, sets a single
   variable of an env file; a `.env` name requires `key`, so an env file is
   never replaced whole.
+- `homelab_secret_generate` / `homelab_secret_copy` — a random secret the
+  node's helper draws, or one service's secret copied to another's on the
+  same node by the helper; the value never leaves the node. Both are
+  grantable; a copy needs both projects in scope and is never on a `node`
+  rule. The server's own project, on either side, is refused
+  (`self_target`).
 - `homelab_dataset_create` / `_set` / `_share` — dataset changes from a
   closed property set (`_set` also returns a property to its inherited value);
   `sharenfs` is in the set, with a closed option grammar, for the operator
@@ -667,6 +674,14 @@ prompt (§6.2):
   is refused (`self_target`) when the self identity is configured. Its
   changelog entry names the container and the program only. Grantable on a
   container, project or root rule, never a node rule.
+- `homelab_compose_run` — an argv array run in a new container of one compose
+  service (`compose.oneshot`: `docker compose run --rm --no-deps -T --pull
+  never`, every flag static), the project resolved through discovery by exact
+  name and the service by the helper against the project's own config. The
+  service definition passes the bind and capability checks of `up` first;
+  bounded, scrubbed and recorded as `homelab_docker_exec` is, the helper
+  removing a killed run's container. The server's own project is refused
+  (`self_target`). Grantable on a project or root rule only.
 - `homelab_changelog_add` — a git write (direct push to the changelog branch)
   rather than an infra mutation. No approval flag: entries are append-only,
   git-tracked and revertible, so a bad one is corrected rather than gated.
@@ -703,6 +718,10 @@ checklist, not a server guarantee.
   whatever the project's files now say. Grantable.
 - [ ] `homelab_secret_set`: writes a docker secret from 1Password. *Enforced*:
   ungrantable.
+- [ ] `homelab_secret_generate`, `homelab_secret_copy`: write a secret the
+  helper draws, or copy one between two projects on a node (a grant needs
+  both projects; never a `node` rule). The value never reaches the agent, but
+  a copy hands one service's credential to another. Grantable.
 - [ ] `homelab_dataset_create`, `_set` (also `inherit: true`), `_share`, `_rollback`,
   `_destroy`: dataset mutations, two of them irreversible. Grantable.
 - [ ] `homelab_grant_create`, `_list`, `_show`, `_revoke`, `_extend`,
@@ -919,7 +938,10 @@ server's hand-written `tools/list` and `tools/call` (`ServerHandler` for
   rule covers the same for every project whose policy root, as the node's
   helper reports it (`compose.discover`, `compose.locate`, or the root a
   path resolved in), is the named one, projects created after the grant
-  included, and no dataset; a
+  included, every path resolved in that root whether or not a project holds
+  it, and no dataset; a path in no project (a file tool addressed by `root`
+  - `node`) is covered by a `root`, `path` (without `project`) or `node` rule
+  only, never a `project` rule; a
   `container` rule covers that container only. `homelab_compose`'s
   lifecycle ops may be granted on either: a `project` rule allows the whole
   project, `container` rules only a call naming `services` whose containers
@@ -1084,8 +1106,10 @@ operator stays in the loop through §6.2. See
   the inventory (§11). The key's reach is bounded by the helper: it can call
   only the typed ops, as each node's policy allows, and only from the
   controller's source ranges. The node account opens no shell, command, TTY or
-  forward; the one command-running op is `docker.exec`, an argv inside a
-  container the controller resolved (`homelab_docker_exec`), never on the host. The
+  forward; the command-running ops are `docker.exec`, an argv inside a
+  container the controller resolved (`homelab_docker_exec`), and
+  `compose.oneshot`, an argv inside a new container of a compose service of a
+  project it resolved (`homelab_compose_run`), never on the host. The
   auth layer gates *callers*, not the container's own capability, so a compromise
   of the container **from inside the tailnet** yields every op on every node, as
   policy allows. **Accepted** as a homelab risk given the internal-only posture.
@@ -1104,7 +1128,9 @@ operator stays in the loop through §6.2. See
     a client version, that does not honour the approval flag.
 - There is no read-only docker-socket-proxy: write verbs (restart/deploy) are
   required, and the helper exposes no docker passthrough. `docker.exec` is not
-  one: it runs an argv in a resolved container only, with no flag that widens it.
+  one: it runs an argv in a resolved container only, with no flag that widens it;
+  nor is `compose.oneshot`, whose container is the service as its definition
+  renders it, with no flag that adds a mount, port, env, entrypoint or privilege.
 - A **grant principal** (§6.1) is bounded by its spec, checked on the server
   against resolved targets; the node helper knows nothing of grants and
   enforces only the node policy. A grant's reach is therefore at most what the

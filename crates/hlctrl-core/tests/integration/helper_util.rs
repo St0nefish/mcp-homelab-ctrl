@@ -157,6 +157,29 @@ impl Drop for GuestContainer {
     }
 }
 
+/// `compose.oneshot` with params `v`; its result and the output streams it
+/// wrote, exactly.
+pub async fn oneshot(
+    client: &PrivClient,
+    v: Value,
+) -> Result<
+    (
+        hlctrl_core::priv_client::proto::docker_ops::OneshotResult,
+        StreamBuffers,
+    ),
+    HlError,
+> {
+    let mut sink = StreamBuffers::default();
+    let r = client
+        .call_streaming::<hlctrl_core::priv_client::proto::docker_ops::ComposeOneshot>(
+            &params(v),
+            None,
+            &mut sink,
+        )
+        .await?;
+    Ok((r, sink))
+}
+
 /// `docker.exec` with params `v` and no stdin; its result and the output
 /// streams it wrote, exactly.
 pub async fn exec(client: &PrivClient, v: Value) -> Result<(ExecResult, StreamBuffers), HlError> {

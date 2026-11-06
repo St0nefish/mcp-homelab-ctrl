@@ -179,6 +179,11 @@ fn bind_hint(rule: &str) -> Option<Hint> {
             "Remove the GPU or device request; only a node-policy grant for this service \
              admits one, so ask the human admin.",
         ),
+        B::Fixed(F::CapDevices) => h(
+            "capabilities",
+            "Remove this device, or name only devices the node-policy grant for this service \
+             lists in its `devices`; ask the human admin to add one.",
+        ),
         B::Fixed(F::CapGroupAdd) => h(
             "capabilities",
             "Remove this `group_add` entry; only a node-policy grant naming it for this service \
@@ -222,6 +227,15 @@ fn denied_hint(rule: &str) -> Option<Hint> {
             "editing-files",
             "Write the content to that name with `homelab_file_write` instead of renaming onto \
              it.",
+        ),
+        "unvalidated_compose" => h(
+            "editing-files",
+            "Write a compose file inside a compose project's directory; a path in no project \
+             has nothing to validate it against.",
+        ),
+        "root_itself" => h(
+            "editing-files",
+            "Name a path inside the root; a policy root itself is only read or listed.",
         ),
         "redacted" => h(
             "secrets",
@@ -281,6 +295,19 @@ pub fn hints_for(e: &HlError) -> Vec<RuleHint> {
             usage_section: "compose-operations",
             text: OLD_HELPER_BUILD_TEXT,
         }],
+        // A helper that predates self-update cannot be told to update itself.
+        HlError::UnsupportedOperation { op, .. } if op == HELPER_UPDATE_OP => vec![RuleHint {
+            rule: HELPER_UPDATE_OP.to_string(),
+            usage_section: "refusals",
+            text: PRE_UPDATE_HELPER_TEXT,
+        }],
+        // Any other op the node's helper does not serve: the helper is
+        // older than this server, and updating it is the fix.
+        HlError::UnsupportedOperation { op, .. } => vec![RuleHint {
+            rule: op.clone(),
+            usage_section: "refusals",
+            text: OLD_HELPER_TEXT,
+        }],
         _ => Vec::new(),
     }
 }
@@ -290,6 +317,15 @@ const COMPOSE_BUILD_OP: &str = "compose.build";
 
 const OLD_HELPER_BUILD_TEXT: &str = "Update the node's helper with `homelab_helper_update` \
      (`hlctrl privileges --update`), then run the rebuild again.";
+
+const OLD_HELPER_TEXT: &str = "Update the node's helper with `homelab_helper_update` \
+     (`hlctrl privileges --update`), then retry.";
+
+/// The op a helper that predates self-update does not serve.
+const HELPER_UPDATE_OP: &str = "helper.update";
+
+const PRE_UPDATE_HELPER_TEXT: &str = "This helper predates self-update: install the new helper by \
+     hand (`packaging/ansible/update-binary.sh`), then retry.";
 
 /// Said once beside the hints of an `unsupported_operation`: the node's
 /// helper is older than this server, which is not a policy refusal.
@@ -325,6 +361,8 @@ mod tests {
         "snapshot_dir",
         "symlink",
         "validated_name",
+        "unvalidated_compose",
+        "root_itself",
         "redacted",
         "docker_system",
         "run_secrets",
@@ -424,12 +462,44 @@ mod tests {
         assert_eq!(body["error"], "unsupported_operation");
         assert_eq!(body["hints"][0]["rule"], "compose.build");
         assert_eq!(body["hints_note"], OLD_HELPER_NOTE);
-        // Another op the helper does not serve has no hint.
-        let other = HlError::UnsupportedOperation {
+        // Every other op the helper does not serve is told to update too.
+        for op in [
+            "compose.oneshot",
+            "secret.generate",
+            "secret.copy",
+            "zfs.pools",
+        ] {
+            let other = HlError::UnsupportedOperation {
+                node: "charlie".into(),
+                op: op.into(),
+            };
+            let hints = hints_for(&other);
+            assert_eq!(hints.len(), 1, "{op}");
+            assert_eq!(hints[0].rule, op);
+            assert!(hints[0].text.contains("homelab_helper_update"), "{op}");
+            assert!(hints[0].text.contains("hlctrl privileges --update"), "{op}");
+            assert!(hints[0].text.len() <= 160 && hints[0].text.ends_with('.'));
+            assert!(crate::usage::usage(Some(hints[0].usage_section)).is_ok());
+            let body = crate::error::envelope(&other);
+            assert_eq!(body["hints"][0]["rule"], op);
+            assert_eq!(body["hints_note"], OLD_HELPER_NOTE);
+        }
+    }
+
+    #[test]
+    fn a_helper_without_self_update_is_not_told_to_update_itself() {
+        let e = HlError::UnsupportedOperation {
             node: "charlie".into(),
-            op: "zfs.pools".into(),
+            op: "helper.update".into(),
         };
-        assert!(hints_for(&other).is_empty());
+        let hints = hints_for(&e);
+        assert_eq!(hints.len(), 1);
+        assert_eq!(hints[0].rule, "helper.update");
+        assert!(!hints[0].text.contains("homelab_helper_update"));
+        assert!(!hints[0].text.contains("privileges --update"));
+        assert!(hints[0].text.contains("update-binary.sh"));
+        assert!(hints[0].text.len() <= 160 && hints[0].text.ends_with('.'));
+        assert!(crate::usage::usage(Some(hints[0].usage_section)).is_ok());
     }
 
     #[test]

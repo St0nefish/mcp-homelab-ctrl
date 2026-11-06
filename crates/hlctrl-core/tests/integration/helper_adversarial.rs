@@ -14,7 +14,7 @@ use hlctrl_core::priv_client::proto::HELPER_SOCKET_PATH;
 use hlctrl_core::priv_client::proto::docker_ops::{ComposeConfig, ComposeRun, HostPathKind};
 use hlctrl_core::priv_client::proto::frame::limits;
 use hlctrl_core::priv_client::proto::fs_ops::{
-    FileAttrs, FileRemove, FileRename, PathStat, SecretSet,
+    FileAttrs, FileRemove, FileRename, PathStat, SecretCopy, SecretSet,
 };
 use hlctrl_core::priv_client::proto::method::Method;
 use hlctrl_core::priv_client::proto::version::skew;
@@ -27,9 +27,72 @@ use crate::common::helper::{
 };
 use crate::common::vm::vm_node;
 use crate::helper_util::{
-    GuestContainer, call, call_with_input, content_decl, exec, params, read_file, request_line,
-    sha256_hex, stream_data_line, stream_end_line, unique, write_file,
+    GuestContainer, call, call_with_input, content_decl, exec, oneshot, params, read_file,
+    request_line, sha256_hex, stream_data_line, stream_end_line, unique, write_file,
 };
+
+/// `secret.copy` and `secret.generate` cannot be turned into a read or a
+/// write outside `secrets/`: a traversing name is `schema`, mixed shapes are
+/// `schema`, an existing destination is kept without `replace`, and no
+/// error carries the source's value.
+#[tokio::test]
+#[ignore]
+#[serial]
+async fn helper_secret_copy_and_generate_stay_in_secrets() {
+    let client = helper::client();
+    let compose = guest_sha256("/testpool/hl/apps/web/compose.yaml");
+    // A name the client's own types refuse goes over a raw connection.
+    for (method, p, what) in [
+        (
+            "secret.copy",
+            json!({"from": {"project": "db", "name": "../compose.yaml"},
+                   "to": {"project": "web", "name": "leak"}}),
+            "a traversing source",
+        ),
+        (
+            "secret.copy",
+            json!({"from": {"project": "db", "name": "x"},
+                   "to": {"project": "web", "name": "../compose.yaml"}}),
+            "a traversing destination",
+        ),
+        (
+            "secret.generate",
+            json!({"project": "web", "name": "../compose.yaml"}),
+            "a traversing generate",
+        ),
+    ] {
+        let lines = raw_exchange(&request_line(1, method, p.clone())).await;
+        let e = only_error(&lines);
+        assert_eq!(raw_error_kind(e), Some("schema"), "{what} {p}: {e}");
+        assert!(!e.to_string().contains("existing-secret-value"), "{e}");
+    }
+    // Mixed shapes are the helper's own refusal.
+    let e = call::<SecretCopy>(
+        &client,
+        json!({"from": {"project": "db", "name": "x"},
+               "to": {"project": "web", "name": "a.env", "key": "K"}}),
+    )
+    .await
+    .expect_err("a whole file into a key");
+    expect_kind(&e, "schema");
+    assert!(!format!("{e:?}").contains("existing-secret-value"), "{e:?}");
+    assert_eq!(guest_sha256("/testpool/hl/apps/web/compose.yaml"), compose);
+    assert!(!guest_exists("/testpool/hl/apps/web/secrets/leak"));
+
+    // An existing destination is kept unless `replace` is passed.
+    let before = guest_sha256("/testpool/hl/apps/db/secrets/x.key");
+    let e = call::<SecretCopy>(
+        &client,
+        json!({"from": {"project": "db", "name": "x"},
+               "to": {"project": "db", "name": "x.key"}}),
+    )
+    .await
+    .expect_err("an existing destination");
+    let d = expect_kind(&e, "conflict");
+    assert_eq!(d.get("reason").and_then(Value::as_str), Some("exists"));
+    assert!(!format!("{e:?}").contains("existing-secret-value"), "{e:?}");
+    assert_eq!(guest_sha256("/testpool/hl/apps/db/secrets/x.key"), before);
+}
 
 /// The guest state the escapes aim at, captured before and compared after.
 fn outside_state() -> String {
@@ -446,6 +509,59 @@ async fn helper_refuses_compose_binds() {
         ));
         assert_eq!(ps.trim(), "", "{project}: no container created");
     }
+}
+
+/// `compose.oneshot` judges the service definition as `up` does: a bind the
+/// policy refuses (`/etc`, the project's own `secrets/`) and a capability
+/// with no grant are `bind_denied`, and no container is created; a service
+/// the project does not have is `not_found`; an argv that looks like a flag
+/// is the command, never an option of `docker compose run` (§10.5).
+#[tokio::test]
+#[ignore]
+#[serial]
+async fn helper_compose_oneshot_runs_nothing_the_checks_refuse() {
+    let client = helper::client();
+    for (project, service) in [
+        ("etcbind", "app"),
+        ("secbind", "app"),
+        ("capdeny", "ungranted"),
+    ] {
+        let e = oneshot(
+            &client,
+            json!({"project": project, "service": service, "argv": ["true"]}),
+        )
+        .await
+        .expect_err("a refused service definition");
+        expect_kind(&e, "bind_denied");
+        let ps = guest_root_ok(&format!(
+            "docker ps -a -q --filter label=com.docker.compose.project={project}"
+        ));
+        assert_eq!(ps.trim(), "", "{project}: no container created");
+    }
+    let e = oneshot(
+        &client,
+        json!({"project": "oneshot", "service": "nope", "argv": ["true"]}),
+    )
+    .await
+    .expect_err("an unknown service");
+    expect_kind(&e, "not_found");
+
+    guest_root_ok("docker image inspect alpine:3.21 >/dev/null || docker pull -q alpine:3.21");
+    let (r, out) = oneshot(
+        &client,
+        json!({"project": "oneshot", "service": "app",
+               "argv": ["--privileged", "-v", "/:/host"]}),
+    )
+    .await
+    .expect("a flag-like argv is the command");
+    assert_ne!(
+        r.exit_code,
+        0,
+        "{r:?} {}",
+        String::from_utf8_lossy(&out.err)
+    );
+    let ps = guest_root_ok("docker ps -a -q --filter label=com.docker.compose.project=oneshot");
+    assert_eq!(ps.trim(), "", "no container left");
 }
 
 /// Node-level bind rules (§10.3) on the real compose renderer: the

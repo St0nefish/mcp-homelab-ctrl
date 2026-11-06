@@ -107,7 +107,8 @@ for what it sets that widens the container itself. By default each of these is r
 | `pid`, `ipc`, `uts`, `cgroup` or `userns_mode`: `host`, `container:<name>` or `service:<name>` | `capability:host_namespace` |
 | a `security_opt` with `unconfined`, or `label=disable` | `capability:unconfined` |
 | any `device_cgroup_rules` entry | `capability:device_cgroup_rules` |
-| `gpus:`, or `deploy.resources.reservations.devices` (GPU or CDI) | `capability:gpu` |
+| a `gpus:` or `deploy.resources.reservations.devices` entry for any device: `gpus: all`, a `count`, no `device_ids`, a driver other than `nvidia`/`cdi`, or `options` | `capability:gpu` |
+| a device named by `device_ids` (no `count`), or a CDI name in `devices:` (`nvidia.com/gpu=0`) | `capability:devices` |
 | a `runtime` other than `runc` (`nvidia`, ...) | `capability:gpu` |
 | any `group_add` entry | `capability:group_add` |
 
@@ -131,8 +132,17 @@ grant as sharing the host's.
   `capability:image_mismatch`. Do not change the image of a granted service; ask the human.
 - No tool argument or MCP grant can add or widen these grants. If a service needs one, say
   so to the human admin: remove the setting, or ask for the grant.
-- Plain `devices:` entries are host paths, judged under **bind-mounts** (the `gpu` class and
-  profiles), not here.
+- A grant either admits any device request (`gpu`) or lists exact devices by CDI name
+  (`devices`). A listed device is requested as `device_ids` with no `count`: with the
+  `nvidia` driver (or none) id `0` is the name `nvidia.com/gpu=0`; with `driver: cdi` the id
+  is the CDI name itself; or as the CDI name in `devices:`. Such a device's `path` is
+  `<field>:<name>` (`deploy.resources.reservations.devices:nvidia.com/gpu=0`,
+  `devices:nvidia.com/gpu=0`). Ask for exactly the devices the grant lists: `count: all`
+  needs the broad grant.
+- A numeric `group_add` entry is matched as its decimal text (`44` and `"44"` are the same).
+- `devices:` entries with an absolute source (`/dev/dri/renderD128`) are host paths, judged
+  under **bind-mounts** (the `gpu` class and profiles), not here; any other source is a CDI
+  name, judged here.
 
 ## secrets
 
@@ -143,6 +153,24 @@ grant as sharing the host's.
   `homelab_secret_set` (an `op://vault/item/field` reference; the value never passes
   through you) and list names with `homelab_secret_list`. There is no way to read a
   value back, so verify a secret by checking that the service authenticates.
+- Two tools write a secret without any value passing through you or the server:
+  - `homelab_secret_generate` makes a random one on the node (`bytes` 16 to 64,
+    default 32; `alphabet` `hex` or `base64url`) for a password, key or token a
+    service invents for itself: a database password both the database and the app
+    read, a session or signing key.
+  - `homelab_secret_copy` copies a value from one service's `secrets/` to another's
+    on the same node: to give a client the API key a server already holds (copy
+    sonarr's key to a seerr instance), or to share one generated password between
+    two services. The source must already be a secret in the source service's
+    `secrets/`; a value that lives only in a service's own config cannot be copied.
+  - Both write a whole secret file (`name`) or one key of an env file (`name`
+    ending `.env` plus `key`; for a copy `from_key` and `to_key`, both or neither).
+    Env-file keys are the usual place for an API key an image reads from its
+    environment. A copied env value must be single-quoted, double-quoted without
+    `\`, `$` or `"`, or bare without whitespace, `#`, quotes, `\` or `$`; values
+    the tools write are always single-quoted.
+  - An existing secret or key is refused (`conflict`, reason `exists`) unless
+    `replace` is true. Then deliver the secret as below and recreate the service.
 - Deliver a secret to a container with, in order of preference:
   1. A top-level `secrets:` entry with `file: ./secrets/<name>`, mounted at
      `/run/secrets/<name>`, and the image's `*_FILE` variable pointing at it
@@ -165,8 +193,8 @@ grant as sharing the host's.
   `KEY='value'` and the value may not contain `'`, `\`, CR, LF or NUL.
 - Put only regular files in `secrets/` itself, each at most 1 MiB, with no symlinks, fifos
   or other special files: the node reads every entry there to scrub secret values from
-  `homelab_docker_exec` output, and one it cannot read makes `homelab_docker_exec` fail for
-  every container of the project. Subdirectories are read too (to depth 16, 4096 files and directories in
+  `homelab_docker_exec` and `homelab_compose_run` output, and one it cannot read makes
+  both fail for every container and service of the project. Subdirectories are read too (to depth 16, 4096 files and directories in
   all), but an unreadable entry in one (a symlink, a special file, a file over 1 MiB) is
   skipped for scrubbing instead. An unreadable, non-UTF-8 or unparseable `*.env` file
   anywhere under `secrets/` (or a tree past those limits) makes `homelab_inspect` withhold
@@ -176,7 +204,8 @@ grant as sharing the host's.
   `acme.json` and `.htpasswd` are read-denied everywhere under a projects root, not only
   in `secrets/`.
 - A compose `secrets:` file kept outside `secrets/` works but is neither protected nor
-  scrubbed from `homelab_docker_exec` output. Keep every secret in `secrets/`.
+  scrubbed from `homelab_docker_exec` or `homelab_compose_run` output. Keep every secret
+  in `secrets/`.
 - A config file that mixes settings and credentials may be marked redacted by node
   policy: it reads with values replaced by `<redacted>`, cannot be written whole, and
   takes secrets as `{{ secret "..." }}` references.
@@ -197,11 +226,24 @@ grant as sharing the host's.
 
 - The loop is `homelab_file_read`, then `homelab_file_edit` with that read's `sha256`
   as `read_sha256`, then `homelab_compose` `up`.
+- A file tool names its path relative to a `service`'s directory, or relative to a
+  policy root of a node: `root` and `node` in place of `service` (`hlctrl ... --root
+  <ROOT> --node <NODE>`). The root form reaches any path the root holds, nested
+  directories with no compose project included (a test corpus, a run's output, a
+  shared config directory); the `compose` and `env` targets need a service. Paths are
+  relative either way: an absolute path or `..` is `invalid_input`. The root itself can
+  be read and listed but not changed (`denied`, rule `root_itself`).
+- A root-addressed path inside a compose project is that project's: its lock, its
+  compose files' validation, its grant rules. A compose file written in no project is
+  refused (`denied`, rule `unvalidated_compose`): nothing could validate it. Under a
+  projects root a path in no project still takes its top-level directory's lock; in a
+  root that holds no projects a write takes no lock.
 - `homelab_file_write` needs `read_sha256` when the file exists and rejects it when
   the file is new. A mismatch is `stale_read`: read again and redo the edit.
 - In `homelab_file_edit` each `old` string must match exactly once, or set
   `replace_all`.
-- Every write takes the project lock (waits up to 5 s, else `locked`) and, when one
+- Every write takes the project lock (waits up to 5 s, else `locked`; none in a root
+  that holds no projects) and, when one
   can be taken, a `pre-` snapshot of the dataset that owns the path (the response's
   `snapshot` is null when none was). A snapshot that is attempted and fails stops the
   write. The lock is per top-level project directory.
@@ -248,6 +290,18 @@ grant as sharing the host's.
   `homelab_status` and `homelab_inspect` for the cause. Render and bind errors come
   back with their reason. Host (journald) logs and older history are read with
   `node` and `unit`, or `grep` or a day-unit `since` (`7d`), which use Loki.
+- One-shot jobs (a migration, an admin CLI, a backup run) go through
+  `homelab_compose_run`: a new container of one service, removed when the command
+  ends, never left running. Define the job as a service (behind a `profiles:` entry,
+  so `up` leaves it alone); everything the container gets comes from that definition,
+  which must pass the same bind and capability checks as `up`. `docker compose run`
+  takes no `--tmpfs`, so a fixed-size tmpfs belongs in the service definition
+  (`tmpfs:` with a `size=`). The image is never pulled by the run: `pull` it first, naming the
+  service in `services` when it is behind a profile.
+  Dependencies are not started. The run holds the project lock until the command ends,
+  so other compose operations and file writes on the project wait for it or are
+  refused as `locked`. A node needs a helper that serves
+  `compose.oneshot` (`homelab_helper_update`).
 - The MCP server's own project cannot be operated on (`self_target`).
 - For why something is down, look before changing anything.
 
@@ -265,8 +319,9 @@ grant as sharing the host's.
 ## refusals
 
 Errors are `{"error": "<code>", "message": "..."}` plus per-code fields.
-A `denied` or `bind_denied` refusal whose rule has a known fix also carries `hints`:
-the fix and the section of this document that explains it.
+A `denied` or `bind_denied` refusal whose rule has a known fix, and every
+`unsupported_operation`, also carries `hints`: the fix and the section of this
+document that explains it.
 
 | Code | Meaning | What to do |
 |---|---|---|
@@ -281,6 +336,7 @@ the fix and the section of this document that explains it.
 | `limit_exceeded` | Content over 1 MiB. | Split the file. |
 | `reason_required` | Server policy requires a `reason`. | Pass one. |
 | `unreachable` | The node is down or unreachable. | Skip it; do not retry in a loop. |
+| `unsupported_operation` | The node's helper is older than this server and does not serve `op`. | Update the helper (`homelab_helper_update`, `hlctrl privileges --update`), then retry. When `op` is `helper.update`, the helper predates self-update: install it by hand with `packaging/ansible/update-binary.sh`. |
 
 ## limits
 

@@ -45,7 +45,7 @@ use crate::fs::preop::PreOpSlug;
 use crate::fs::resolve::backend_for_node;
 use crate::inventory::NodeEntry;
 use crate::node_policy::NodePolicy;
-use crate::priv_client::PrivSession;
+use crate::priv_client::HelperCall;
 
 /// Take a pre-operation snapshot of whatever volume owns `resolved`'s path,
 /// inside `session`, before it is written.
@@ -76,7 +76,7 @@ use crate::priv_client::PrivSession;
 /// rollback point named after a string nobody asked for cannot be connected
 /// back to the write it protected.
 pub async fn capture_pre_write(
-    session: &mut PrivSession,
+    session: &mut impl HelperCall,
     entry: &NodeEntry,
     resolved: &ResolvedFile,
 ) -> Result<Option<Vec<String>>> {
@@ -98,7 +98,7 @@ pub async fn capture_pre_write(
 ///
 /// As [`capture_pre_write`].
 pub(crate) async fn capture(
-    session: &mut PrivSession,
+    session: &mut impl HelperCall,
     entry: &NodeEntry,
     policy: &NodePolicy,
     service: &str,

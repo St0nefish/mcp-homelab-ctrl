@@ -31,6 +31,7 @@ use crate::files::snapshot::{capture_pre_write, no_snapshot_warning};
 use crate::files::target::ResolvedFile;
 use crate::files::validate::{ContentKind, kind_for};
 use crate::inventory::NodeEntry;
+use crate::priv_client::HelperCall;
 use crate::ssh::SshRunner;
 
 /// What a remove or rename found, or left, at a path.
@@ -146,9 +147,8 @@ pub async fn remove_file(
     holder: Holder,
 ) -> Result<Change> {
     require_exists(resolved)?;
-    let mut session = runner
-        .priv_client(&resolved.host, &resolved.user)
-        .session(vec![resolved.project_lock()?], WRITE_LOCK_WAIT_MS, holder)
+    let mut session = resolved
+        .write_conn(runner, WRITE_LOCK_WAIT_MS, holder)
         .await?;
     let snapshot = capture_pre_write(&mut session, entry, resolved).await?;
     let removed = session
@@ -173,9 +173,8 @@ pub async fn remove_dir(
     holder: Holder,
 ) -> Result<Change> {
     require_exists(resolved)?;
-    let mut session = runner
-        .priv_client(&resolved.host, &resolved.user)
-        .session(vec![resolved.project_lock()?], WRITE_LOCK_WAIT_MS, holder)
+    let mut session = resolved
+        .write_conn(runner, WRITE_LOCK_WAIT_MS, holder)
         .await?;
     let snapshot = capture_pre_write(&mut session, entry, resolved).await?;
     let removed = session
@@ -209,9 +208,8 @@ pub async fn create_dir(
     holder: Holder,
 ) -> Result<(Change, bool)> {
     let attrs = attrs.to_proto()?;
-    let mut session = runner
-        .priv_client(&resolved.host, &resolved.user)
-        .session(vec![resolved.project_lock()?], WRITE_LOCK_WAIT_MS, holder)
+    let mut session = resolved
+        .write_conn(runner, WRITE_LOCK_WAIT_MS, holder)
         .await?;
     // An existing path changes nothing (the helper refuses a non-directory),
     // so there is nothing for a snapshot to roll back.
@@ -294,7 +292,9 @@ pub async fn rename_file(
     holder: Holder,
 ) -> Result<Change> {
     require_exists(from)?;
-    if from.project != to.project || from.node != to.node {
+    // One directory, so one lock covers both sides: the same project, or
+    // outside any project the same top-level directory or root.
+    if from.project != to.project || from.dir_ref != to.dir_ref || from.node != to.node {
         return Err(HlError::InvalidInput {
             message: format!(
                 "{} and {} are not in the same project directory",
@@ -304,10 +304,7 @@ pub async fn rename_file(
     }
     refuse_validated_destination(to)?;
     let removed_compose = from.compose_file();
-    let mut session = runner
-        .priv_client(&from.host, &from.user)
-        .session(vec![from.project_lock()?], WRITE_LOCK_WAIT_MS, holder)
-        .await?;
+    let mut session = from.write_conn(runner, WRITE_LOCK_WAIT_MS, holder).await?;
     let snapshot = capture_pre_write(&mut session, entry, from).await?;
     let moved = session
         .call::<FileRename>(&FileRenameParams {

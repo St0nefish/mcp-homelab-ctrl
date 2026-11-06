@@ -22,7 +22,7 @@ use hlctrl_core::priv_client::StreamBuffers;
 use hlctrl_core::priv_client::proto::btrfs_ops::BtrfsSnapshot;
 use hlctrl_core::priv_client::proto::docker_ops::{ComposePs, ComposeRun, DockerContainerDetail};
 use hlctrl_core::priv_client::proto::fs_ops::{
-    DirCreate, DirList, FileRemove, SecretEnvKeys, SecretSet,
+    DirCreate, DirList, FileRemove, SecretCopy, SecretEnvKeys, SecretGenerate, SecretSet,
 };
 use hlctrl_core::priv_client::proto::ops::{Holder, HolderTool, LockKey, LockKind, LockMode};
 use hlctrl_core::priv_client::proto::zfs_ops::{
@@ -38,8 +38,8 @@ use crate::common::helper::{
 };
 use crate::common::vm::vm_node;
 use crate::helper_util::{
-    GuestContainer, call, call_with_input, content_decl, exec, read_file, sha256_hex, unique,
-    write_file,
+    GuestContainer, call, call_with_input, content_decl, exec, oneshot, read_file, sha256_hex,
+    unique, write_file,
 };
 
 fn holder(op: &str) -> Holder {
@@ -283,6 +283,67 @@ async fn helper_secret_set_and_env_keys() {
     .await
     .expect("file.remove of the secret");
     assert!(!guest_exists(&path));
+}
+
+/// `secret.generate` writes a random value the result never carries, and
+/// `secret.copy` copies it, and one env key, from project `db` to project
+/// `web` inside the helper: the guest holds the same bytes on both sides,
+/// and nothing the client received holds them.
+#[tokio::test]
+#[ignore]
+#[serial]
+async fn helper_secret_generate_and_copy() {
+    let client = helper::client();
+    let name = unique("gen");
+    let r = call::<SecretGenerate>(
+        &client,
+        json!({"project": "db", "name": name, "bytes": 24, "alphabet": "base64url"}),
+    )
+    .await
+    .expect("secret.generate");
+    assert!(r.created && !r.replaced, "{r:?}");
+    let src = format!("/testpool/hl/apps/db/secrets/{name}");
+    let (_, _, mode, _) = guest_stat(&src);
+    assert_eq!(mode, "400");
+    let value = guest_root_ok(&format!("cat '{src}'"));
+    assert_eq!(value.len(), 32, "{value:?}");
+    assert!(!format!("{r:?}").contains(&value));
+
+    let copied = call::<SecretCopy>(
+        &client,
+        json!({"from": {"project": "db", "name": name}, "to": {"project": "web", "name": name}}),
+    )
+    .await
+    .expect("secret.copy");
+    assert!(copied.created, "{copied:?}");
+    let dst = format!("/testpool/hl/apps/web/secrets/{name}");
+    assert_eq!(guest_sha256(&dst), guest_sha256(&src));
+    let (_, _, mode, _) = guest_stat(&dst);
+    assert_eq!(mode, "400");
+    assert!(!format!("{copied:?}").contains(&value));
+
+    // One env key, generated then copied under another key.
+    let env = format!("{}.env", unique("gen"));
+    call::<SecretGenerate>(
+        &client,
+        json!({"project": "db", "name": env, "key": "API_KEY"}),
+    )
+    .await
+    .expect("secret.generate of a key");
+    call::<SecretCopy>(
+        &client,
+        json!({"from": {"project": "db", "name": env, "key": "API_KEY"},
+               "to": {"project": "web", "name": env, "key": "DB_API_KEY"}}),
+    )
+    .await
+    .expect("secret.copy of a key");
+    let src_text = guest_root_ok(&format!("cat /testpool/hl/apps/db/secrets/{env}"));
+    let dst_text = guest_root_ok(&format!("cat /testpool/hl/apps/web/secrets/{env}"));
+    assert_eq!(dst_text.replace("DB_API_KEY=", "API_KEY="), src_text);
+
+    guest_root_ok(&format!(
+        "rm -f '{src}' '{dst}' /testpool/hl/apps/db/secrets/{env} /testpool/hl/apps/web/secrets/{env}"
+    ));
 }
 
 fn compose_containers(project: &str) -> String {
@@ -1007,6 +1068,124 @@ async fn helper_docker_exec_scrubs_named_env_values() {
     .expect("docker.exec without scrub_env");
     assert_eq!(r.redactions, 0, "{r:?}");
     assert_eq!(out.out, b"hunter22secret\n");
+}
+
+/// A one-shot's stderr without the newlines compose ends it with.
+fn own_stderr(err: &[u8]) -> String {
+    String::from_utf8_lossy(err)
+        .trim_end_matches('\n')
+        .to_string()
+}
+
+/// `compose.oneshot` in project `oneshot`: the argv runs in a new container
+/// of the service, stdout and stderr come back as the command wrote them, and a
+/// non-zero exit is a result; `-u` and `-w` reach the container; the value
+/// of the service's `secrets/` env file is scrubbed on both streams; a
+/// service behind a profile runs; a run past its timeout or its output cap
+/// is killed and reported. No container of the project is left: `--rm`
+/// removes one that exited, the helper one it killed (§10.5).
+#[tokio::test]
+#[ignore]
+#[serial]
+async fn helper_compose_oneshot_runs_reports_and_leaves_no_container() {
+    let client = helper::client();
+    // `--pull never`: the image must already be on the node.
+    guest_root_ok("docker image inspect alpine:3.21 >/dev/null || docker pull -q alpine:3.21");
+    let run = |service: &str, extra: serde_json::Value| {
+        let mut v = json!({"project": "oneshot", "service": service});
+        v.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        v
+    };
+
+    let (r, out) = oneshot(
+        &client,
+        run(
+            "app",
+            json!({"argv": ["sh", "-c", r"printf 'out \n\n'; printf 'err\t' >&2; exit 3"]}),
+        ),
+    )
+    .await
+    .expect("compose.oneshot");
+    assert_eq!(
+        r.exit_code,
+        3,
+        "{r:?} {}",
+        String::from_utf8_lossy(&out.err)
+    );
+    assert!(!r.timed_out && !r.truncated && !r.container_left, "{r:?}");
+    assert_eq!(out.out, b"out \n\n");
+    // Compose ends the stream with a newline of its own (seen on the suite's
+    // docker); apart from it, stderr is the command's and carries none of
+    // compose's progress.
+    assert_eq!(own_stderr(&out.err), "err\t", "{:?}", out.err);
+
+    let (r, out) = oneshot(
+        &client,
+        run(
+            "app",
+            json!({"argv": ["sh", "-c", "id -u; pwd"], "user": "nobody", "workdir": "/tmp"}),
+        ),
+    )
+    .await
+    .expect("compose.oneshot -u -w");
+    assert_eq!(r.exit_code, 0, "{}", String::from_utf8_lossy(&out.err));
+    assert_eq!(out.out, b"65534\n/tmp\n");
+
+    let (r, out) = oneshot(
+        &client,
+        run(
+            "app",
+            json!({"argv": ["sh", "-c",
+                r#"echo true && printenv ONESHOT_TOKEN; echo "k=$ONESHOT_TOKEN" >&2"#]}),
+        ),
+    )
+    .await
+    .expect("compose.oneshot scrub");
+    assert_eq!(r.exit_code, 0, "{r:?}");
+    assert_eq!(r.redactions, 2, "{r:?}");
+    assert_eq!(out.out, b"true\n<redacted>\n");
+    assert_eq!(own_stderr(&out.err), "k=<redacted>", "{:?}", out.err);
+
+    let (r, out) = oneshot(&client, run("tool", json!({"argv": ["true"]})))
+        .await
+        .expect("a profiled service");
+    assert_eq!(r.exit_code, 0, "{}", String::from_utf8_lossy(&out.err));
+
+    let started = std::time::Instant::now();
+    let (r, _) = oneshot(
+        &client,
+        run("app", json!({"argv": ["sleep", "60"], "timeout_secs": 1})),
+    )
+    .await
+    .expect("a timed-out run is a result");
+    assert!(r.timed_out && !r.truncated && !r.container_left, "{r:?}");
+    assert!(
+        started.elapsed() < Duration::from_secs(45),
+        "killed at its timeout: {:?}",
+        started.elapsed()
+    );
+
+    let (r, out) = oneshot(
+        &client,
+        run(
+            "app",
+            json!({"argv": ["sh", "-c",
+                "head -c 600 /dev/zero; head -c 600 /dev/zero >&2; sleep 60"],
+                   "max_output_bytes": 1000}),
+        ),
+    )
+    .await
+    .expect("a truncated run is a result");
+    assert!(r.truncated && !r.timed_out && !r.container_left, "{r:?}");
+    assert_eq!(out.out.len() + out.err.len(), 1000, "{r:?}");
+
+    assert_eq!(
+        compose_containers("oneshot").trim(),
+        "",
+        "no container left"
+    );
 }
 
 /// Brings `project` down on drop, so a failed assertion leaves no container.

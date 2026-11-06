@@ -120,6 +120,8 @@
 //!   default.)
 //! - `docker.exec` — `homelab_docker_exec`. Its project is the resolved
 //!   container's compose project.
+//! - `compose.oneshot` — `homelab_compose_run`. Its project is the resolved
+//!   compose project.
 //! - `changelog.add` — `homelab_changelog_add`. (`changelog.list`/`.show` are
 //!   read-only and untracked here; they fall back to the global default,
 //!   which matches their current unauthenticated behaviour.)
@@ -170,12 +172,14 @@
 //! | `file.write`     | `false`           |
 //! | `file.attrs`     | `false`           |
 //! | `secret.set`     | `false`           |
+//! | `secret.generate`, `secret.copy` | `true` |
 //! | `dataset.destroy` | `false`          |
 //! | `file.remove`, `dir.create`, `dir.remove`, `file.rename` | `false` |
 //! | `dataset.create`, `.set`, `.inherit`, `.share`, `.rollback` | `false` |
 //! | `snapshot.create`, `.hold`, `.destroy`, `.release`, `docker.image_prune`, `helper.update` | `false` |
 //! | `sanoid.set`, `sanoid.remove` | `true` |
 //! | `docker.exec`    | `true`            |
+//! | `compose.oneshot` | `true`           |
 //! | *(everything else)* | `false`        |
 //!
 //! `changelog.add`'s `require_reason` is `false` here because its `reason`
@@ -703,6 +707,8 @@ const BUILTIN_OPS: &[(&str, bool)] = &[
     ("file.write", false),
     ("file.attrs", false),
     ("secret.set", false),
+    ("secret.generate", true),
+    ("secret.copy", true),
     ("dataset.destroy", false),
     ("file.remove", false),
     ("dir.create", false),
@@ -722,6 +728,7 @@ const BUILTIN_OPS: &[(&str, bool)] = &[
     ("docker.image_prune", false),
     ("helper.update", false),
     ("docker.exec", true),
+    ("compose.oneshot", true),
 ];
 
 /// The op keys [`BUILTIN_OPS`] sets a default for.
@@ -932,6 +939,8 @@ mod tests {
         assert!(!cfg.for_op("file.write", None).require_reason);
         assert!(!cfg.for_op("secret.set", None).require_reason);
         assert!(!cfg.for_op("dataset.destroy", None).require_reason);
+        assert!(cfg.for_op("secret.generate", None).require_reason);
+        assert!(cfg.for_op("secret.copy", None).require_reason);
     }
 
     /// A global per-op override in the config file applies — including to a

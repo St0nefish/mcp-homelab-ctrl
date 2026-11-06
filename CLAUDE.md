@@ -343,8 +343,16 @@ a lookup key, resolved by the controller (`discovery::exec_container`, exact nam
 running containers only) to the name of a container it enumerated, and the helper is sent that name (which it resolves to
 the id), never the caller's string; the command is an
 argv array only (no shell string); and no TTY, `--privileged`, detach or
-environment flag is representable. An op's destructive variants are separate
-ops, not a flag on a read op.
+environment flag is representable. The carve-out also covers the compose
+one-shot (`compose.oneshot`), which runs a caller-supplied argv inside a new
+container of a compose service: the project is the one the controller
+enumerated, and the service a lookup key the helper resolves against the
+project's own rendered services; the command is an argv array only; the
+`docker compose run` flags are static, and no TTY, privileged, detach, env,
+volume, port, entrypoint, build or name flag is representable; the service
+definition is judged by the same bind and capability checks as `up` before
+anything runs. An op's destructive variants are separate ops, not a flag on a
+read op.
 
 **2. Children are built with `exec::Cmd`, never from a string.**
 Inside the helper, the one module that runs a program is

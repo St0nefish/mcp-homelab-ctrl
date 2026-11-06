@@ -6,15 +6,16 @@ The agent-facing tools exposed by the `hlctrl-mcp` server. Each is a thin
 entrypoint over an `hlctrl-core` / `hlctrl-compose` function; the same functions
 back the `hlctrl` CLI (see DESIGN.md for the `hlctrl compose` CLI surface).
 Every node operation goes through the node's privileged helper (`hlctrl-priv`);
-no tool runs a command on the node's host. The one command-running tool,
-`homelab_docker_exec`, runs an argv inside a container, never a shell string
-and never on the host.
+no tool runs a command on the node's host. The two command-running tools,
+`homelab_docker_exec` (in a running container) and `homelab_compose_run` (in a
+new container of a compose service), run an argv, never a shell string and
+never on the host.
 
 ---
 
 ## Tool index
 
-51 tools: 19 base, 23 write, 9 admin. `*` marks
+54 tools: 19 base, 26 write, 9 admin. `*` marks
 `_meta["anthropic/requiresUserInteraction"]: true` by default (the fifteen
 tools in Conventions; a grant's `approval` map can override it, §Routes and
 principals). Tier is `base` for reads, `write` for the rest, and `admin` for
@@ -44,7 +45,7 @@ which capability is `docs/decisions/filesystem-capabilities.md`.
 | Tier | Tools |
 | --- | --- |
 | base | `homelab_which`, `homelab_status`, `homelab_nodes`, `homelab_logs`, `homelab_inspect`, `homelab_check`, `homelab_dataset_list`, `homelab_dataset_destroy_preflight`, `homelab_snapshot_list`, `homelab_dataset_diff`, `homelab_sanoid_get`, `homelab_file_read`, `homelab_secret_list`, `homelab_docker_usage`, `homelab_helper_status`, `homelab_lock_status`, `homelab_changelog_list`, `homelab_infra_issue_search`, `homelab_usage` |
-| write | `homelab_compose`, `homelab_compose_remove`\*, `homelab_file_edit`, `homelab_file_write`, `homelab_file_attrs`, `homelab_file_remove`\*, `homelab_file_rename`, `homelab_secret_set`\*, `homelab_dataset_create`, `homelab_dataset_set`\*, `homelab_dataset_share`, `homelab_sanoid_set`\*, `homelab_sanoid_remove`\*, `homelab_dataset_rollback`\*, `homelab_snapshot_create`, `homelab_snapshot_destroy`\*, `homelab_dataset_destroy`\*, `homelab_docker_image_prune`\*, `homelab_helper_update`\*, `homelab_docker_exec`, `homelab_changelog_add`, `homelab_infra_issue_file`, `homelab_report_status` |
+| write | `homelab_compose`, `homelab_compose_remove`\*, `homelab_file_edit`, `homelab_file_write`, `homelab_file_attrs`, `homelab_file_remove`\*, `homelab_file_rename`, `homelab_secret_set`\*, `homelab_secret_generate`, `homelab_secret_copy`, `homelab_dataset_create`, `homelab_dataset_set`\*, `homelab_dataset_share`, `homelab_sanoid_set`\*, `homelab_sanoid_remove`\*, `homelab_dataset_rollback`\*, `homelab_snapshot_create`, `homelab_snapshot_destroy`\*, `homelab_dataset_destroy`\*, `homelab_docker_image_prune`\*, `homelab_helper_update`\*, `homelab_docker_exec`, `homelab_compose_run`, `homelab_changelog_add`, `homelab_infra_issue_file`, `homelab_report_status` |
 | admin | `homelab_grant_create`\*, `homelab_grant_list`, `homelab_grant_show`, `homelab_grant_revoke`\*, `homelab_grant_extend`\*, `homelab_grant_update`\*, `homelab_grant_schema`, `homelab_grant_validate`, `homelab_audit_list` |
 
 Several tools perform more than one operation, each under its own op key
@@ -145,8 +146,8 @@ and disagree resolve to `required`.
   service that exists on more than one node; it is needed only then.
 - **`changelog` (opt-out of the automatic entry).** The file tools that change
   something (`homelab_file_edit`, `homelab_file_write`, `homelab_file_attrs`,
-  `homelab_file_remove`, `homelab_file_rename`, `homelab_secret_set`) and the
-  compose tools (`homelab_compose`, `homelab_compose_remove`) take an optional
+  `homelab_file_remove`, `homelab_file_rename`, `homelab_secret_set`,
+  `homelab_secret_generate`, `homelab_secret_copy`) and the compose tools (`homelab_compose`, `homelab_compose_remove`) take an optional
   boolean `changelog`, default `true`. `false` writes no changelog entry for the
   call, whatever its `reason`, and the response's `changelog` is
   `{"logged": false, "reason": "suppressed"}`: for a change too small to record
@@ -260,8 +261,10 @@ and disagree resolve to `required`.
   - `self_target` — the service resolves to the MCP server's own compose project
     (`homelab_compose` / `homelab_compose_remove`),
     or to a container of it
-    (`homelab_docker_exec`). Refused before any `compose.run` or `docker.exec`
-    is sent; for compose, `message` names the supported path (a published
+    (`homelab_docker_exec`), or matches it (`homelab_compose_run`,
+    `homelab_secret_generate`, either service of `homelab_secret_copy`). Refused
+    before any `compose.run`, `docker.exec`, `compose.oneshot`,
+    `secret.generate` or `secret.copy` is sent; for compose, `message` names the supported path (a published
     release, or the `hlctrl` CLI from a workstation).
   - `forbidden_by_grant` (+`op`) — the caller is a grant (on `/mcp/grant`)
     and may not perform `op` on what the call named. The envelope is exactly
@@ -392,7 +395,9 @@ and disagree resolve to `required`.
     `loki.url` in `server.yaml`, §Loki); nothing was asked of any node or of
     Loki.
   - `unsupported_operation` (+`node`, `op`) — the node's privileged helper
-    (`hlctrl-priv`) does not serve the operation `op`.
+    (`hlctrl-priv`) does not serve the operation `op`. It carries a `hints`
+    entry (rule `op`) saying to update the helper (`homelab_helper_update`,
+    `hlctrl privileges --update`).
   - `helper_schema_mismatch` (+`node`, `op`, `helper_version`,
     `client_version`, `params`, `result`) — the server refused to call helper
     op `op` on `node` because the helper's schema digests for it (reported in
@@ -460,11 +465,16 @@ and disagree resolve to `required`.
     `outside_project`, `container_ref`, `not_allowed`,
     `socket_proxy_write_not_allowed`, `read_only_required:<class>`,
     `invalid_path`, and the compose capability refusals
-    `capability:<privileged|cap_add|host_network|host_namespace|unconfined|device_cgroup_rules|gpu|group_add|image_mismatch>`,
+    `capability:<privileged|cap_add|host_network|host_namespace|unconfined|device_cgroup_rules|gpu|devices|group_add|image_mismatch>`,
     whose violations have `kind` `capability`) and the `denied` rules `secret_dir`, `secret_name`,
     `snapshot_dir`, `symlink`, `validated_name`, `redacted`,
     `docker_system`, `run_secrets`, `block_paths` and `allow_paths`; and, for
-    `unsupported_operation`, the rule `compose.build`. *CLI:*
+    `unsupported_operation`, the op itself as the rule (every op: the
+    node's helper is older than this server, and the hint says to update it
+    with `homelab_helper_update` / `hlctrl privileges --update`, except for
+    `helper.update` itself, whose hint says to install the helper by hand
+    with `packaging/ansible/update-binary.sh`; usage
+    section `refusals`, or `compose-operations` for `compose.build`). *CLI:*
     `-o json` prints the same body; the human rendering prints `hints_note`
     and one `hint (<rule>): <text> (hlctrl usage --section <slug>)` line per
     hint on stderr after the error, and `hlctrl compose --no-tui` prints them
@@ -486,7 +496,8 @@ and disagree resolve to `required`.
   `homelab_check` `/errors/*`, `/checks/*/registry/message`;
   `homelab_logs` `/lines`; `homelab_file_read` `/content`,
   `/entries/*/path`, `/entries/*/link_target`; `homelab_file_edit` and
-  `homelab_file_write` `/diff`; `homelab_docker_exec` `/stdout`, `/stderr`;
+  `homelab_file_write` `/diff`; `homelab_docker_exec` and `homelab_compose_run`
+  `/stdout`, `/stderr`;
   `homelab_changelog_list` `/content`, `/entries/*/summary`,
   `/entries/*/tags/*`, `/entries/*/nodes/*`;
   `homelab_inspect` `/name`, `/image_ref`, `/env/*/name`, `/env/*/value`,
@@ -509,9 +520,10 @@ and disagree resolve to `required`.
   an empty list. *CLI:* unchanged; it prints the raw text for a human.
 - **No generic passthrough:** there is no "run arbitrary docker/compose" verb.
   Only the specific verbs/operations below; args are bounded values, never
-  shell-spliced. `homelab_docker_exec` runs a caller-supplied argv, but only
-  inside a container the server resolved, never on the host, and never through
-  a shell.
+  shell-spliced. `homelab_docker_exec` and `homelab_compose_run` run a
+  caller-supplied argv, but only inside a container the server resolved (or a
+  new container of a compose service it resolved, with static `docker compose
+  run` flags), never on the host, and never through a shell.
 
 ---
 
@@ -572,8 +584,8 @@ Locate a service across nodes.
   label, so every container of a project reports the same path. Containers
   carrying no such label fall back to the node's `docker_root` + project. It's
   informational — the same path `homelab_file_read` and `homelab_compose`
-  resolve internally from `service` (+`node`); there is no argument on either
-  tool to pass a path back in directly (see Deferred / candidate tools).
+  resolve internally from `service` (+`node`); neither tool takes an absolute
+  path (see Deferred / candidate tools).
 - A project defined on a node's disk (a directory directly under a
   `projects = true` policy root, with or without a compose file) that has no
   container is reported as one match with
@@ -865,11 +877,44 @@ Never `docker exec`.
 
 ## File tools — tier: base (reads) / write (edits)
 
-Guarded read and edit of files in a project's directory, within one of the node's policy roots: compose files,
+Guarded read and edit of files in a project's directory, or anywhere else in one of the node's policy roots: compose files,
 `.env`, and the config files services expect to be managed by file edits.
 Confinement, the secret floor and the approval gate are described in
 `file-management-design.md`; the guard itself in
 `operation-safety-architecture.md` (path guard).
+
+**Addressing.** Every file tool takes exactly one of two addresses, and a
+path is relative under either (an absolute path or a `..` component is
+`invalid_input`):
+
+- `service` (+`node?`, needed only when the service is on several nodes):
+  the path is relative to the service's project directory, found through
+  discovery.
+- `root` + `node` (both required): the path is relative to that policy root
+  of the node, wherever in it the path lies — a nested directory no compose
+  project holds included. `root` is a lookup key into the node's policy as
+  its helper reports it: a name it does not list is `not_found`, one outside
+  the root-name grammar `invalid_input`. The `compose` and `env` targets name
+  a service's files and are `invalid_input` with `root`. The root itself is
+  read and listed but never changed (`denied`, rule `root_itself`).
+
+Both, neither, or `root` without `node` is `invalid_input`, before anything
+is resolved. A root-addressed path in a projects root belongs to the
+compose project whose directory holds it (`compose.discover`, the deepest
+such directory): that project's lock, compose-file validation, `require_reason`
+policy and grant rules apply as through its service. A path in no project
+has none of them: under a projects root its write takes the lock of its
+top-level directory (the key the helper takes), in a root that holds no
+projects it takes no lock and runs each helper call on its own connection;
+the default `require_reason` policy applies; and a compose file name there is
+refused for every mutation (`denied`, rule `unvalidated_compose`), since no
+project could validate it. A rename's two sides must lie in one directory a
+single lock covers (one project, one top-level directory, or a root that
+holds no projects); otherwise `invalid_input`. For a grant, a root-addressed
+call is refused before anything is resolved unless a node rule, a `root` rule
+for that root, or a `path` rule on the node not tied to a project lists the
+op; a `project` rule never covers a path in no project. The CLI file commands
+take the same address: `<service>` or `--root R --node N`.
 
 Whether an operation needs a `reason` is **configuration** (§Configuration).
 Of the file tools only `homelab_file_remove` (for a file and a directory
@@ -930,16 +975,18 @@ node's declared filesystem takes no pre-write snapshot (`snapshot` is then
 
 ### `homelab_file_read`
 
-Read one file under a service's directory, or list a directory.
+Read one file under a service's directory or a policy root, or list a
+directory.
 
-- **Args:** `service` (required), `node` (optional), at most one of `path`
-  (relative to the service directory) or `target` (`compose` | `env`), plus
+- **Args:** `service` and `node?`, or `root` and `node` (see
+  **Addressing**), at most one of `path` (relative to the service directory
+  or root) or `target` (`compose` | `env`; service only), plus
   `depth` (int, optional) and the optional compose extractors `service_block`
   / `network` / `volume` / `block` / `lines`.
 - **Read or list.** The arguments alone decide which, before anything is
   resolved or authorized (nothing on the node is looked at to decide it):
   the call **lists a directory** (op `file.list`) when it gives no `path` and
-  no `target` (the service directory itself), a `path` of `.` or ending in
+  no `target` (the service directory or root itself), a `path` of `.` or ending in
   `/` (the one trailing `/` marks the listing and is not part of the name),
   or a `depth`; otherwise it **reads a file** (op `file.read`). A listing with
   an extractor, and a `depth` with a `target`, are `invalid_input`. A grant
@@ -1002,16 +1049,19 @@ Read one file under a service's directory, or list a directory.
   be masked verifiably, is refused (`denied`) — never served raw. The
   `hlctrl file-read` / `compose-read` CLI commands serve redacted files the
   same way; there is no raw mode.
-- **CLI.** One command per op: `hlctrl file-list <service> [--node N]
-  [--path P] [--depth D]` lists, and `hlctrl file-read` / `hlctrl
-  compose-read` read, over the same functions.
+- **CLI.** One command per op: `hlctrl file-list (<service> | --root R)
+  [--node N] [--path P] [--depth D]` lists, and `hlctrl file-read (<service>
+  | --root R) [--node N] (--path P | --target compose|env)` / `hlctrl
+  compose-read` read, over the same functions; `--root` needs `--node`.
 
 ### `homelab_file_edit`
 
 Edit an existing file — exact search/replace, or its whole content — keeping
 its owner, group and mode.
 
-- **Args:** `service`, `node?`, one of `path` / `target`, exactly one of
+- **Args:** `service` and `node?`, or `root` and `node` (see
+  **Addressing**), one of `path` / `target` (`target` with a service only),
+  exactly one of
   `edits` (array of `{ old, new, replace_all? }`, applied in order) or
   `content` (the complete new file), `read_sha256` (**required**), `owner?`,
   `group?`, `mode?`, `reason?`, `changelog?` (bool, default `true`; `false`
@@ -1066,8 +1116,8 @@ its owner, group and mode.
   masked, as for a read. `diff` is computed between the masked
   renderings (`null` if either cannot be masked), and a validation failure's
   details are withheld. Error messages carry document paths, never values.
-- **CLI.** `hlctrl file-edit <service> [--node N] (--path P | --target
-  compose|env) (--edits-file FILE | --content S | --content-file FILE)
+- **CLI.** `hlctrl file-edit (<service> | --root R) [--node N] (--path P |
+  --target compose|env) (--edits-file FILE | --content S | --content-file FILE)
   --read-sha256 H [--owner O] [--group G] [--mode M] [--reason R]`. It runs the
   same function as the tool, so the same input is refused for the same reason
   and `-o json` prints the same fields. `--edits-file` names a JSON file (`-`
@@ -1080,7 +1130,8 @@ its owner, group and mode.
 
 Write a file in full, creating it if needed; or create a directory.
 
-- **Args:** `service`, `node?`, `path`, `kind?` (`file` | `dir`, default
+- **Args:** `service` and `node?`, or `root` and `node` (see
+  **Addressing**), `path`, `kind?` (`file` | `dir`, default
   `file`), `content`, `read_sha256`, `owner?`, `group?`, `mode?`, `reason?`,
   `changelog?` (as for `homelab_file_edit`).
 - `kind` decides the op, and each kind's arguments are checked before
@@ -1105,7 +1156,8 @@ Write a file in full, creating it if needed; or create a directory.
   `file.attrs` on the path; otherwise the call is `forbidden_by_grant`. The
   same holds for `homelab_file_edit`.
 - A compose file of the project is validated with `docker compose config`
-  on the node before the lock is taken and again under it.
+  on the node before the lock is taken and again under it. A compose file
+  name in no project (root form) is `denied` (`unvalidated_compose`).
 - A redacted file (existing or not) is refused as `denied`: use
   `homelab_file_edit`.
 - Content over the 1 MiB cap is refused before anything is sent, as a read
@@ -1130,7 +1182,8 @@ Write a file in full, creating it if needed; or create a directory.
   symlink, a secret path (`secrets/…`) and anything outside the node's policy
   are `denied` or `helper` as the helper answers.
 - Runs as a write does: inside a session holding the project's lock (waiting
-  up to 5 s, else `locked`), after the `pre-` snapshot when it creates (a
+  up to 5 s, else `locked`; see **Addressing** for a path in no project),
+  after the `pre-` snapshot when it creates (a
   failed snapshot fails the call and nothing is created). `owner`, `group`
   and `mode` are checked before anything is locked (`invalid_input`).
 - **Returns:** `{ "node", "path" (absolute), "created", "before" (the
@@ -1140,25 +1193,26 @@ Write a file in full, creating it if needed; or create a directory.
   `unknown_node`, `unreachable`), `invalid_input`, `denied`, `locked`,
   `helper`.
 - **CLI.** One command per kind, over the same functions with the same rules
-  and `-o json` fields: `hlctrl file-write <service> [--node N] --path P
-  (--content S | --content-file FILE) [--read-sha256 H] [--owner O] [--group
-  G] [--mode M] [--reason R]` (`--reason` as for `hlctrl file-edit`), and
-  `hlctrl dir-create <service> [--node N] --path P [--owner O] [--group G]
-  [--mode M] [--reason R]`.
+  and `-o json` fields: `hlctrl file-write (<service> | --root R) [--node N]
+  --path P (--content S | --content-file FILE) [--read-sha256 H] [--owner O]
+  [--group G] [--mode M] [--reason R]` (`--reason` as for `hlctrl
+  file-edit`), and `hlctrl dir-create (<service> | --root R) [--node N] --path
+  P [--owner O] [--group G] [--mode M] [--reason R]`.
 
 ### `homelab_file_attrs`
 
 Change owner, group or mode of an existing file. At least one must be given.
 
-- **Args:** `service`, `node?`, `path`, `owner?`, `group?`, `mode?`,
+- **Args:** `service` and `node?`, or `root` and `node` (see
+  **Addressing**), `path`, `owner?`, `group?`, `mode?`,
   `reason?`, `changelog?` (as for `homelab_file_edit`) — in the forms given at
   the top of this section (no setuid or sticky bit).
 - The change is the helper's `file.attrs`, which takes the project lock
   itself and refuses a symlink or a hard-linked file.
 - **Returns:** `{ "node", "path", "owner", "group", "mode", "changelog" }`,
   the attributes as the helper reports them after the change.
-- **CLI.** `hlctrl file-attrs <service> [--node N] --path P [--owner O]
-  [--group G] [--mode M] [--reason R]`: the same function, rules and `-o json`
+- **CLI.** `hlctrl file-attrs (<service> | --root R) [--node N] --path P
+  [--owner O] [--group G] [--mode M] [--reason R]`: the same function, rules and `-o json`
   fields as the tool (none of owner, group and mode is `invalid_input`,
   refused before the node is contacted); `--reason` writes the changelog entry
   the tool writes.
@@ -1166,10 +1220,11 @@ Change owner, group or mode of an existing file. At least one must be given.
 ### `homelab_file_remove`
 
 Remove one regular file or one **empty** directory under a service's
-directory. **IRREVERSIBLE**, except through the pre-removal snapshot the
-response names (restoring from it is manual).
+directory or a policy root. **IRREVERSIBLE**, except through the pre-removal
+snapshot the response names (restoring from it is manual).
 
-- **Args:** `service`, `node?`, `path` (relative to the service directory),
+- **Args:** `service` and `node?`, or `root` and `node` (see
+  **Addressing**), `path` (relative to the service directory or root),
   `kind?` (`file` | `dir`, default `file`), `read_sha256?`, `reason?`,
   `changelog?` (as for `homelab_file_edit`).
 - `kind` decides the op: `file` is `file.remove`, `dir` is `dir.remove`
@@ -1210,16 +1265,19 @@ response names (restoring from it is manual).
 - **Returns:** as for a file, with `before` the directory's stat.
 - **Errors:** as for a file, without `stale_read`.
 - **CLI.** One command per kind, over the same functions: `hlctrl file-remove
-  <service> [--node N] --path P [--read-sha256 H] [--reason R] [--yes]` and
-  `hlctrl dir-remove <service> [--node N] --path P [--reason R] [--yes]`; each
+  (<service> | --root R) [--node N] --path P [--read-sha256 H] [--reason R]
+  [--yes]` and `hlctrl dir-remove (<service> | --root R) [--node N] --path P
+  [--reason R] [--yes]`; each
   asks for the path to be retyped unless `--yes`.
 
 ### `homelab_file_rename`
 
-Rename a regular file within a service's directory. Never replaces.
+Rename a regular file within a service's directory, or within one directory
+of a policy root a single lock covers. Never replaces.
 
-- **Args:** `service`, `node?`, `from`, `to` (both relative to the service
-  directory), `reason?`, `changelog?` (as for `homelab_file_edit`).
+- **Args:** `service` and `node?`, or `root` and `node` (see
+  **Addressing**), `from`, `to` (both relative to the service directory or
+  root), `reason?`, `changelog?` (as for `homelab_file_edit`).
 - `to` must not exist (`helper`, `kind: conflict`, `data.reason: exists`) and
   its parent must; both sides are checked against the node's policy and the
   secret floor (a `secrets/…` path on either side is `denied`). The helper
@@ -1244,8 +1302,8 @@ Rename a regular file within a service's directory. Never replaces.
   "snapshot", "warnings"?, "changelog" }`.
 - **Errors:** `reason_required`, target resolution, `invalid_input`, `denied`,
   `not_found`, `locked`, `helper`.
-- **CLI.** `hlctrl file-rename <service> [--node N] --from P --to Q
-  [--reason R] [--no-changelog]`: the same function, rules and `-o json` fields
+- **CLI.** `hlctrl file-rename (<service> | --root R) [--node N] --from P
+  --to Q [--reason R] [--no-changelog]`: the same function, rules and `-o json` fields
   as the tool.
 
 ### `homelab_secret_list`
@@ -1341,6 +1399,100 @@ Conventions section and DESIGN.md.
   secret NAME is retyped unless `--yes`. The reference is resolved from
   `HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN[_FILE]`; without a token the command
   fails `secret_backend_unavailable` before any node is contacted.
+
+### `homelab_secret_generate`
+
+Generate a random docker secret **on the node**: the node's helper draws the
+bytes from the kernel (`getrandom`) and writes them (`secret.generate`), so
+the value never enters agent context, the server, a response, a log, an audit
+row or the changelog.
+
+- **Args:** `service`, `node?`, `name` (one file name, as for
+  `homelab_secret_set`), `key?` (one key of the env file `name`, as for
+  `homelab_secret_set`: a `name` ending `.env` requires it, any other name
+  refuses it), `bytes?` (16 to 64, default 32), `alphabet?` (`hex`, the
+  default: two lowercase hex characters per byte; `base64url`: unpadded
+  URL-safe base64, `A-Z a-z 0-9 - _`), `replace?` (default `false`),
+  `reason?`, `changelog?` (as for `homelab_file_edit`). An unknown argument is
+  refused.
+- **Grantable** (`secret.generate`), on a `project`, `root` or `node` rule.
+  Policy `require_reason` defaults to true.
+- A new whole secret is created `0400` in the project's `secrets/` (created
+  `0700` when missing), owned as that directory is; a new env file is created
+  `0600`, holding `KEY='value'`. Both alphabets are values an env file holds
+  verbatim. An existing secret, or an existing assignment of `key`, is
+  refused (`helper` error, kind `conflict`, `data.reason` `exists`) unless
+  `replace` is true; a replaced whole secret is set back to `0400` when it is
+  not (a failure is an `attr_warnings` entry), and a replaced key is spliced
+  as `homelab_secret_set` splices one. The write runs under the project lock,
+  after a pre-write snapshot.
+- **Returns:** as `homelab_secret_set`, plus `created` (the file did not
+  exist) and `replaced` (an existing value was overwritten). No value, no
+  hash. The changelog subject is the secret's path, with `(key K)` for a key.
+- **Errors:** `invalid_input` (a bad `name`, `key` or pairing, `bytes`
+  outside 16..64, all before any node is contacted), `reason_required`,
+  `forbidden_by_grant`, `self_target` (the server's own project, whoever
+  calls, before the helper is asked), `ambiguous`, `not_found`, `locked`,
+  `helper` (`conflict` `exists`); an env file `homelab_secret_set` would
+  refuse to splice is `invalid_input`.
+- **CLI.** `hlctrl secret-generate <service> [--node N] --name NAME [--key K]
+  [--bytes N] [--alphabet hex|base64url] [--replace] [--reason R]
+  [--no-changelog] [--yes]`: the same function (`secret_generate_matched`)
+  and rules; the secret NAME is retyped unless `--yes`.
+
+### `homelab_secret_copy`
+
+Copy a docker secret's value from one service's `secrets/` to another's **on
+the same node**, inside the node's helper (`secret.copy`): the helper reads
+the source and writes the destination, so the value never enters agent
+context, the server, a response, a log, an audit row or the changelog. For
+example, giving a test instance of one service the API key another service
+already holds.
+
+- **Args:** `from_service`, `from_name`, `from_key?`, `to_service`,
+  `to_name`, `to_key?`, `node?` (the node both run on, needed only when
+  either exists on more than one), `replace?` (default `false`), `reason?`,
+  `changelog?`. An unknown argument is refused.
+- Two shapes, never mixed: a whole secret file to a whole secret file (the
+  bytes verbatim, trailing newline included), or an env-file key to an
+  env-file key (`from_key` and `to_key`, each name ending `.env`). A mixed
+  pair and a bad name, key or pairing are `invalid_input` before any node is
+  contacted; two services on different nodes, and the same secret (or the
+  same key of the same env file) on both sides, are `invalid_input` before
+  anything is written. The source must be a secret in the source
+  service's `secrets/`: nothing else can be named.
+- An env value is copied only when its meaning is unambiguous: `'v'` (no `'`
+  inside), `"v"` (no `\`, `$` or `"` inside) or a bare `v` (no whitespace,
+  `#`, quote, `\` or `$`), starting right after the `=`; any other form, an
+  empty value, a value spanning lines and a source file that repeats a key
+  are `invalid_input` naming the key and line, never the value. The value must also be one a single-quoted env value holds (no
+  `'`, `\`, NUL, CR or LF). A missing source file or key is `not_found`.
+- **Grantable** (`secret.copy`), on a `project` or `root` rule covering the
+  source's project **and** one covering the destination's: each service is
+  resolved and authorized on its own, and either one out of scope is the
+  uniform `forbidden_by_grant`. A `node` rule may not list it. Policy
+  `require_reason` defaults to true, and a per-project override of either
+  side applies.
+- One lock session holds both projects' locks; the pre-write snapshot is of
+  the destination. The destination is written as `homelab_secret_generate`
+  writes (modes, `replace`, `conflict` `exists`).
+- **Returns:** as `homelab_secret_generate` for the destination (`service`,
+  `name`, `key?`, `path`, ...), plus `from`: `{ "service", "name", "key"?,
+  "path" }`. Stats only: never the value, never a digest (a digest of a
+  secret is a guessing oracle). The changelog subject is `<dest path> (key K)
+  from <source path> (key K)`.
+- **Errors:** `invalid_input` (including a source value that is not copied),
+  `reason_required`, `forbidden_by_grant`, `self_target` (either service is
+  the server's own project, whoever calls, before the helper is asked),
+  `ambiguous`, `not_found` (a missing source file or key), `locked`, `helper`
+  (`conflict` `exists`).
+- **Audit.** The call's audit row names both projects: `target` is
+  `{"type": "pair", "from": <source project>, "to": <destination project>}`
+  (§Routes and principals, *Audit log*); never a value.
+- **CLI.** `hlctrl secret-copy <from-service> <to-service> [--node N]
+  --from-name NAME [--from-key K] --to-name NAME [--to-key K] [--replace]
+  [--reason R] [--no-changelog] [--yes]`: the same function
+  (`secret_copy_matched`) and rules; `--to-name` is retyped unless `--yes`.
 
 ## Read tools (continued) — tier: base
 
@@ -4068,6 +4220,132 @@ that is. `hlctrl docker-exec` is the CLI counterpart (see *CLI* below).
   no audit log, so a CLI run's full argv is recorded nowhere durable: its
   changelog entry names the container and the program (argv[0]) only.
 
+### `homelab_compose_run`
+
+Run a one-shot command in a **new** container of one compose service (`docker
+compose run --rm`), through the helper's `compose.oneshot`: a migration, an
+admin CLI, a job that is not left running. The command is an argv array, never
+a shell string, and nothing runs on the node's host. The container is the
+service exactly as its definition renders it: no volume, port, env, env file,
+entrypoint, label, name, build, detach, TTY, stdin or privilege can be
+expressed. **Not undoable**: whatever the command does, in the container and
+through its mounts, stays done. `hlctrl compose-run` is the CLI counterpart
+(see *CLI* below). The node's helper must serve `compose.oneshot`: a call to a
+node whose helper predates it is `unsupported_operation` until it is updated
+(`homelab_helper_update`, `hlctrl privileges --update`).
+
+- **Args:** `service` (required: the compose project, as a project label,
+  compose service label or container name), `compose_service` (required: the
+  service of that project to run in; the helper's service-name grammar
+  `[A-Za-z0-9][A-Za-z0-9_.-]{0,63}`, no wildcard), `node?`, `argv`, `user?`,
+  `workdir?`, `timeout_secs?`, `max_output_bytes?` as for
+  `homelab_docker_exec` (`-u`, `-w` of `docker compose run`), `reason`
+  (required by default: policy key `compose.oneshot` has `require_reason`
+  true). A value outside these rules is `invalid_input`, refused whole, before
+  any node is asked. An argv element may start with `-`: it follows the
+  service, as the command's own argument. An argument the tool does not take
+  (`env`, `volumes`, `ports`, `entrypoint`, `tty`, `privileged`, any other) is
+  refused when the call is decoded (JSON-RPC `invalid_params`), never ignored.
+- **Target resolution.** `service` is resolved through discovery, matched
+  exactly for every caller (never a substring), to one compose project
+  location: a project with no container (a profile-only tool project) is found
+  through its helper's `compose.locate`. More than one location is `ambiguous`
+  (name `node`); none is `not_found`. The helper is sent the project name
+  discovery resolved, never the caller's string, and resolves it through its
+  own enumeration. `compose_service` is a lookup key the helper resolves
+  against the project's services with every profile enabled: a service behind
+  a profile is addressable, and the run enables its profiles (and those
+  compose's default already enabled, and those the services it enables
+  require), as `homelab_compose`'s `services` does; a name the project does not
+  have is `not_found`.
+- **What runs.** Under the project's EX lock (held for the whole run), the
+  helper runs the pre-check of what compose reads, renders the project as this
+  run renders it, and judges it with the bind check and the compose capability
+  check exactly as for `up`: any violation is `helper` kind `bind_denied` with
+  the `violations`, and nothing runs. With the node policy's
+  `exec_into_privileged: false`, the rendered service is judged as
+  `homelab_docker_exec` judges a container (*Node policy* there: privileged,
+  `pid`/`network_mode: host`, a listed capability, a host device (a `devices`
+  host path or a `device_cgroup_rules` entry; a CDI device is not one), a
+  mount reaching the docker socket (a bind, a device-binding volume, or a
+  `secrets:`/`configs:` file source the service references), a writable bind
+  of a listed host directory) and refused as
+  `denied`, `rule: exec_into_privileged` (`reason: unjudgeable_mount` for a
+  mount it cannot judge). Then it runs `docker compose -p <project>
+  --project-directory . -f <files> [--profile <p>…] run --rm --no-deps -T
+  --pull never --name <project>-<service>-oneshot-<16 hex> [-u <user>] [-w
+  <workdir>] -- <service> <argv…>`. Every flag is static or a typed value; the
+  name is the helper's own. `--no-deps`: the services it depends on are not
+  started (one it needs running must already run). `--pull never`: the image
+  is never pulled; a missing image fails the run (`homelab_compose` `pull`
+  first). `--rm`: the container is removed when the command exits.
+- **Returns:** `{ "node", "project", "service", "exit_code", "stdout",
+  "stderr", "timed_out", "truncated", "redactions", "container_left",
+  "duration_ms", "changelog" }`, plus `"note"` when `timed_out` or
+  `truncated` is true. `service` is the compose service run in. A non-zero
+  exit is a result, not an error; when compose itself cannot start the
+  container (a missing image) its message is on `stderr`. Compose runs with
+  `--progress quiet`, so apart from such a message and a final newline compose
+  writes itself, `stderr` is the command's own.
+  Output is decoded as for `homelab_docker_exec`: invalid UTF-8 replaced,
+  nothing trimmed.
+- **Timeout and output cap.** As `homelab_docker_exec` (default 60 s and
+  1 MiB, at most 3600 s and 16 MiB, stdout and stderr together). At either
+  bound the helper kills the `docker compose run` client and then removes the
+  one-off container by its name (`docker rm -f`), so nothing keeps running;
+  `note` says so. `container_left` is true when that removal failed: the
+  container may still be running, under the name in `note`'s pattern.
+- **Output scrub.** As `homelab_docker_exec`'s, over the project's `secrets/`
+  files (the same walk, the same refusal of a `secrets` directory or entry that
+  cannot be read, before the command starts), plus the service's rendered
+  values of every variable a dotenv file under `secrets/` assigns. There is no
+  container to read before the run, so no secret-looking variable is named by
+  the server: a secret the service gets from anywhere but `secrets/` (an
+  inline `environment:` value, a `.env` interpolation) is not scrubbed.
+  Best-effort, not a boundary; the argv is not filtered.
+- Carries no `_meta["anthropic/requiresUserInteraction"]` flag by default; a
+  grant's `approval` map can set it (`"homelab_compose_run": "required"`).
+  Tier: write. Policy key `compose.oneshot`, `require_reason = true` by
+  default, resolved for the resolved project after resolution.
+- **Grants.** Grantable on a project or root target only: a container rule
+  never covers it (the run creates a container no rule names), and a node rule
+  listing `compose.oneshot` is refused when a spec is created or replaced (a
+  stored one authorizes nothing), as for `docker.exec`. Every match of
+  `service` must be in a project the grant covers; a project rule reaches every
+  service of its project, a root rule every service of the projects in its
+  root, one defined after the grant included.
+- **Self-target refusal.** When any match of `service` is the server's own
+  compose project on its node (*Self identity*), the call is `self_target`,
+  whoever calls, before the helper is asked: its services mount the server's
+  secrets.
+- **Audit and changelog.** The audit row has the project as its target
+  (`{type: project, node, project, root?}`) with `compose_service` and `argv`
+  (cut as for `homelab_docker_exec`), and once the run returns `exit_code`,
+  `duration_ms`, `stdout_bytes`, `stderr_bytes`, `timed_out`, `truncated` and
+  `container_left`. The changelog entry has `reason` as its summary, tags
+  `docker` and `compose_run`, the node, and a body naming only `<project>/<service>:
+  <argv[0]>` (`<withheld>` as for exec); a call that failed after the command
+  may have started is recorded with `(outcome unknown: the call failed)`
+  appended, and a refusal before it (`bind_denied`, `validation_failed`,
+  `denied`, `not_found`, a busy lock) is not recorded.
+- **Errors:** `invalid_input`, `not_found`, `ambiguous` (+`candidates`),
+  `unknown_node`, `reason_required`, `forbidden_by_grant`, `self_target`,
+  `locked`, `validation_failed` (compose refused to render the project),
+  `unreachable`, `unsupported_operation` (a helper that does not serve
+  `compose.oneshot`), `denied` (+`rule: exec_into_privileged`), `helper` (kind
+  `bind_denied` + `violations`, `helper_unavailable`, `limit_exceeded`).
+- **CLI.** `hlctrl compose-run <service> <compose_service> [--node N] [--user
+  U] [--workdir W] [--timeout-secs N] [--max-output-bytes N] --reason R
+  [--yes] -- <argv...>`. It runs the same core function as the tool
+  (`node_ops::run_recorded_exec` over `node_ops::exec_request`,
+  `node_ops::oneshot_service` and `node_ops::compose_oneshot`), resolves the
+  project by exact name as the tool does (`discovery::which_with`, `Exact`, then
+  `resolve_target`), and prints the tool's fields and writes its changelog
+  entry. `--reason` is required. The compose service's name (printed on stderr
+  with the node, the project and argv[0]) must be retyped to confirm, or
+  `--yes`. The self-target refusal and the policy engine are the server's; the
+  CLI has neither, and keeps no audit log.
+
 ### `homelab_lock_status`
 
 Who holds the node helper's locks right now. Read-only, tier: base; takes no
@@ -4087,21 +4365,23 @@ lock.
   `unreachable`, `helper`.
 - **CLI.** `hlctrl lock-status NODE [--project P]... [--dataset D]...`.
 
-**CLI.** `hlctrl file-edit`, `file-write`, `file-attrs`, `file-remove`, `dir-create`, `dir-remove`, `file-rename`, `secret-list`, `secret-set`, `dataset-create`,
+**CLI.** `hlctrl file-edit`, `file-write`, `file-attrs`, `file-remove`, `dir-create`, `dir-remove`, `file-rename`, `secret-list`, `secret-set`, `secret-generate`, `secret-copy`, `dataset-create`,
 `dataset-set`, `dataset-inherit`, `dataset-share`, `sanoid get`, `sanoid set`, `sanoid remove`, `dataset-rollback`,
 `snapshot-list`, `dataset-diff`, `snapshot-create`, `snapshot-destroy`, `docker-image-ls`,
-`docker-df`, `docker-image-prune`, `docker-exec`,
+`docker-df`, `docker-image-prune`, `docker-exec`, `compose-run`,
 `lock-status`, `infra-issue-file` and `infra-issue-search` run the same operations with the same argument rules (`hlctrl
 <command> --help`). The irreversible ones (`file-remove`, `dir-remove`,
 `dataset-rollback`, `snapshot-destroy`, `docker-image-prune`), the property
-changes (`dataset-set`, `dataset-inherit`, `sanoid set`, `sanoid remove`), `docker-exec` (retype the resolved container)
-and `secret-set` (retype the secret's `--name`) need the target retyped, or `--yes`;
+changes (`dataset-set`, `dataset-inherit`, `sanoid set`, `sanoid remove`), `docker-exec` (retype the resolved container),
+`compose-run` (retype the compose service)
+`secret-set` and `secret-generate` (retype the secret's `--name`) and `secret-copy`
+(retype `--to-name`) need the target retyped, or `--yes`;
 with no terminal and no `--yes` they refuse. With `-o json` a failure is printed
 on stdout as the tool error envelope (`error`, and for a helper error `kind`,
 `code` and `data`), and the command exits non-zero. Every command that
 changes something takes `--reason` (`file-edit`, `file-write`, `file-attrs`,
 `file-remove`, `dir-create`, `dir-remove`, `file-rename`, `secret-set`,
-`dataset-create`, `dataset-set`, `dataset-inherit`, `dataset-share`, `sanoid set`, `sanoid remove`,
+`secret-generate`, `secret-copy`, `dataset-create`, `dataset-set`, `dataset-inherit`, `dataset-share`, `sanoid set`, `sanoid remove`,
 `dataset-rollback`, `dataset-destroy`, `snapshot-create`, `snapshot-destroy`,
 `docker-image-prune` and `hlctrl compose`) and, when it is given, writes the
 changelog entry the tool of the same name writes (same area, op, node and
@@ -4111,11 +4391,12 @@ subject), only after the change succeeded; the result carries it as
 already existed writes none (`changelog` is `null`), and a changelog failure
 never fails the change. The file commands that change something (`file-edit`,
 `file-write`, `file-attrs`, `file-remove`, `dir-create`, `dir-remove`,
-`file-rename`, `secret-set`) and `hlctrl compose` also take `--no-changelog`,
+`file-rename`, `secret-set`, `secret-generate`, `secret-copy`) and `hlctrl compose`
+also take `--no-changelog`,
 the tools' `changelog: false`: no entry, `changelog` is `{"logged": false,
 "reason": "suppressed"}`, and `--reason` is still required where the policy
 requires it. The file commands and `dataset-destroy` also hold their
-lock under the reason. `docker-exec` requires `--reason` and always writes one.
+lock under the reason. `docker-exec` and `compose-run` require `--reason` and always write one.
 The read-only commands, `infra-issue-file` and `infra-issue-search` (Gitea
 only), `hlctrl changelog add`, `state`, `config` and `compose check` take
 none. `snapshot-list` takes `--recursive` and prints every descendant (the
@@ -4164,12 +4445,14 @@ operation-key table of §Routes and principals. Defaults:
 | `file.write` | no |
 | `file.attrs` | no |
 | `secret.set` | no |
+| `secret.generate`, `secret.copy` | yes |
 | `dataset.destroy` | no |
 | `file.remove`, `dir.create`, `dir.remove`, `file.rename` | no |
 | `dataset.create`, `dataset.set`, `dataset.inherit`, `dataset.share`, `dataset.rollback` | no |
 | `sanoid.set`, `sanoid.remove` | yes |
 | `snapshot.create`, `snapshot.hold`, `snapshot.destroy`, `snapshot.release`, `docker.image_prune`, `helper.update` | no |
 | `docker.exec` | yes |
+| `compose.oneshot` | yes |
 | everything else (`file.read`, `file.list`, `secret.list`, `docker.image_ls`, `docker.df`, `helper.status`, `lock.status`, `issue.infra_file`, `issue.infra_search`, and the ops that are never gated, below; unknown keys) | no |
 
 - **`require_reason`** — when true the op must carry `reason` (→ auto-changelog),
@@ -4319,8 +4602,10 @@ params:
 Environment variables read once at startup (`crates/hlctrl-mcp/src/main.rs`,
 `main()`) that tell the server which compose project hosts it, so
 `homelab_compose` / `homelab_compose_remove` can
-refuse to act on it, and `homelab_docker_exec` can refuse to run a command in
-any of its containers (`self_target`):
+refuse to act on it, `homelab_docker_exec` can refuse to run a command in
+any of its containers, `homelab_compose_run` in any of its services, and
+`homelab_secret_generate` and `homelab_secret_copy` (either side) to write or
+read its secrets (`self_target`):
 
 - **`HLCTRL_MCP_SELF_PROJECT`** — the compose project name (the
   `com.docker.compose.project` label) this server runs in, e.g. `mcp-hl-ctrl`.
@@ -4328,8 +4613,9 @@ any of its containers (`self_target`):
 
 Set both or neither; setting one alone aborts startup. Surrounding whitespace
 is trimmed and a blank value counts as unset. With neither set the guard is off
-for all three tools (`homelab_compose`, `homelab_compose_remove` and
-`homelab_docker_exec` alike reach the server's own project) and startup logs a warning naming both; startup is
+for every guarded tool (`homelab_compose`, `homelab_compose_remove`,
+`homelab_docker_exec`, `homelab_compose_run`, `homelab_secret_generate` and
+`homelab_secret_copy` alike reach the server's own project) and startup logs a warning naming both; startup is
 not refused. The match is on both project and node: the same
 project name on another node is not refused.
 
@@ -4686,10 +4972,13 @@ authorization (`crates/hlctrl-mcp/src/authz.rs`):
   target, or `ambiguous` with the operator's `candidates`, all of them in
   scope. In scope means, per match: `homelab_logs` with a `service` and
   `homelab_inspect` — its container is covered (a read of that container from
-  Loki needs the same `logs.read`); `homelab_secret_list` — its project is covered; the file tools —
+  Loki needs the same `logs.read`); `homelab_secret_list` and `homelab_secret_generate` — its project is covered; `homelab_secret_copy` — the project of each of its two services is covered, each resolved and authorized on its own, and a `node` rule never covers it; `homelab_compose_run` — its project is covered by a `project` or `root` rule (never a `container` or `node` rule); the file tools —
   a rule listing the operation could cover a path in its project (a `node`
   rule, its `project` rule, a `root` rule on its node, or a `path` rule on its
-  node not tied to another project; the resolved path then decides); `homelab_compose` — below. `homelab_docker_exec` is the one
+  node not tied to another project; the resolved path then decides), and for
+  a root-addressed call (`root` + `node`) a rule listing the operation could
+  cover a path in that root (a `node` rule, a `root` rule for that root, or a
+  `path` rule on the node not tied to a project; never a `project` rule); `homelab_compose` — below. `homelab_docker_exec` is the one
   exception: only the container the name resolves to, and the candidates of
   an ambiguity, must be in scope (§`homelab_docker_exec`).
 - **Host logs: a node.** `homelab_logs` without a `service` reads a node's
@@ -4743,9 +5032,9 @@ authorization (`crates/hlctrl-mcp/src/authz.rs`):
 
   | rule target | covers |
   | --- | --- |
-  | `node` | every target on that node, every dataset on it included; a `node` rule may not list `docker.exec` (refused when a spec is created or replaced; one a stored grant carries authorizes nothing) |
-  | `project` | that project, every one of its containers and compose services, and paths inside its directory |
-  | `root` | what a `project` rule covers, for every project on that node whose policy root is the named one, as the node's helper reports it (`compose.discover`; for a project with no container, `compose.locate`; for a path, the root the helper resolved the project's directory in), projects created after the grant included. A project the helper reports in more than one root is in none. Never a dataset or a mountpoint |
+  | `node` | every target on that node, every dataset on it included; a `node` rule may not list `docker.exec`, `compose.oneshot` or `secret.copy` (refused when a spec is created or replaced; one a stored grant carries authorizes nothing) |
+  | `project` | that project, every one of its containers and compose services, and paths inside its directory (never a path in no project) |
+  | `root` | what a `project` rule covers, for every project on that node whose policy root is the named one, as the node's helper reports it (`compose.discover`; for a project with no container, `compose.locate`; for a path, the root the helper resolved the project's directory in), projects created after the grant included, and every path the helper resolves in that root, inside a project or not (a root-addressed file tool call). A project the helper reports in more than one root is in none. Never a dataset or a mountpoint |
   | `container` | that container only: never its project, another container of the project, or a path |
 
   Which rule types each tool's operations may be listed on, and what they
@@ -4759,8 +5048,11 @@ authorization (`crates/hlctrl-mcp/src/authz.rs`):
   | `homelab_compose` | the whole project, or any of its `services` | only calls naming, in `services`, services whose containers (and for `up`/`start`/`rebuild` their dependencies' containers) such rules cover |
   | `homelab_compose_remove` | the whole project | never (refused when the grant is created) |
   | `homelab_check`, `homelab_secret_list` | the project | never |
+  | `homelab_secret_generate` | the project | never |
+  | `homelab_secret_copy` | the project, on each side: a call needs the source's and the destination's project covered | never |
+  | `homelab_compose_run` | any service of the project | never (refused when the grant is created) |
   | file tools | paths inside the project's directory | never |
-  | `path` | paths at or beneath it on that node (and in its `project`, when set), compared whole component by whole component: `/srv/jellyfin` covers `/srv/jellyfin/config.xml`, never `/srv/jellyfin2` |  |
+  | `path` | paths at or beneath it on that node (and in its `project`, when set: never a path in no project), compared whole component by whole component: `/srv/jellyfin` covers `/srv/jellyfin/config.xml`, never `/srv/jellyfin2` |  |
   | `dataset` | the dataset `prefix` names on that node and its descendants, compared whole component by whole component: `scratch/test/devbox-a` covers `scratch/test/devbox-a` and `scratch/test/devbox-a/data`, never `scratch/test/devbox-a2` or `scratch/test` |  |
   | `global` | the global target (the changelog, infrastructure issues) only |  |
 
@@ -4898,7 +5190,10 @@ A liveness poll leaves none. A row:
   project's or container's when a grant's `root` rule listing the op on
   that node had it asked of the node (`compose.discover`); otherwise the
   row is an `allow` of the operations decided (comma-separated) on the
-  last target decided. When asking a node for its project roots fails on
+  last target decided. A call that acts on two subjects
+  (`homelab_file_rename`, `homelab_secret_copy`) decides both and then
+  records them together, so its target is `{"type": "pair", "from": …,
+  "to": …}`, each side as its own decision recorded it. When asking a node for its project roots fails on
   an action call, a node that cannot be reached keeps its `unreachable`
   or `busy` error, and any other failure refuses the call with the reason
   `forbidden_by_grant:` followed by the error's code and message, and a
@@ -4999,6 +5294,8 @@ registered tool has no entry or an entry names no tool.
 | `homelab_file_edit`, `_attrs`, `_rename` | `file.edit`, `file.attrs`, `file.rename` | path | yes |
 | `homelab_secret_list` | `secret.list` | project | yes |
 | `homelab_secret_set` | `secret.set` | project | **no** |
+| `homelab_secret_generate` | `secret.generate` | project | yes |
+| `homelab_secret_copy` | `secret.copy` | project (both the source's and the destination's) | yes (never on a `node` rule) |
 | `homelab_dataset_list` | `dataset.list` | dataset | yes |
 | `homelab_dataset_destroy_preflight` | `dataset.destroy_preflight` | dataset | yes |
 | `homelab_dataset_set` | `dataset.set`, `dataset.inherit` | dataset | yes |
@@ -5015,6 +5312,7 @@ registered tool has no entry or an entry names no tool.
 | `homelab_helper_status` | `helper.status` | node | yes |
 | `homelab_helper_update` | `helper.update` | node | yes |
 | `homelab_docker_exec` | `docker.exec` | container (also project) | yes |
+| `homelab_compose_run` | `compose.oneshot` | project | yes |
 | `homelab_lock_status` | `lock.status` | node | yes |
 | `homelab_changelog_list` | `changelog.list`, `changelog.show` | global | yes |
 | `homelab_changelog_add` | `changelog.add` | global | yes |
@@ -5258,13 +5556,14 @@ the sections above so the shipped tool contract stays unambiguous.
 
 - `homelab_conventions` — **not built**; durable conventions live in the
   **kb-search** MCP (see DESIGN.md). Agents query that, not homelab-ctrl.
-- Targeting a file by an **absolute** path (bypassing service discovery) — not
-  implemented, and deliberately so. The file tools take `path` only as a
-  location *relative to the service directory*, which is itself resolved
-  through `service` (+`node`); the resolved path is then confined to
-  the project's policy root by the guard. `homelab_which` and `homelab_compose` take no
-  path at all. Handing a tool an absolute path would move the confinement
-  decision from the server to the caller.
+- Targeting a file by an **absolute** path — not implemented, and
+  deliberately so. The file tools take `path` only as a *relative* location:
+  relative to a service's directory (resolved through `service` +`node?`) or
+  to a policy root the node's policy names (`root` + `node`, see File
+  tools); the resolved path is then confined to that root by the guard.
+  `homelab_which` and `homelab_compose` take no path at all. Handing a tool
+  an absolute path would move the confinement decision from the server to
+  the caller.
 - Rolling back a single file, or a btrfs subvolume, from a pre-operation
   snapshot. The write tools return the snapshot's id; a ZFS dataset can be
   rolled back to it with `homelab_dataset_rollback`, but there is no

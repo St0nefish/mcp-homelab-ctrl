@@ -1,8 +1,11 @@
-//! `secret.set`, `secret.env_keys`, `secret.env_set` (§8.1, §11.5).
+//! `secret.set`, `secret.env_keys`, `secret.env_set`, `secret.generate`,
+//! `secret.copy` (§8.1, §11.5).
 //!
 //! The target is always `<project dir>/secrets/<name>`. No value is ever
 //! returned or logged: results carry stats and key names only, and the one
 //! hash that leaves is `stale_read.actual` on `secret.set` (§8.1).
+//! `secret.generate` draws its value here and `secret.copy` reads its value
+//! here, so neither value ever crosses the wire.
 
 use std::collections::BTreeSet;
 use std::os::fd::AsFd;
@@ -11,8 +14,10 @@ use std::sync::Arc;
 use rustix::fs::OFlags;
 
 use super::file::{Disclose, Written, write_cas};
-use super::{Checked, Runtime, check, helper_error, schema};
-use crate::env::{EnvSlot, check_env_value, env_keys, locate_env_key, splice_env_value};
+use super::{Checked, Runtime, check, conflict, helper_error, schema};
+use crate::env::{
+    EnvKey, EnvSlot, check_env_value, env_keys, env_value, locate_env_key, splice_env_value,
+};
 use crate::floor::SECRETS_DIR;
 use crate::fsops::FsOpError;
 use crate::fsops::attrs::{Requested, new_object_attrs, validate_mode};
@@ -23,10 +28,12 @@ use crate::fsops::fixed::reopen;
 use crate::fsops::resolve::{Located, PATH_NOFOLLOW, RootFd, fstat, locate, open_path};
 use crate::fsops::stat::kind_of;
 use crate::guard::Operation;
+use crate::lock::KeySet;
 use crate::proto::error::{ErrorKind, HelperError};
 use crate::proto::fs_ops::{
-    SecretEnvKeys, SecretEnvKeysParams, SecretEnvKeysResult, SecretEnvSet, SecretEnvSetParams,
-    SecretEnvSetResult, SecretSet, SecretSetParams, SecretSetResult,
+    SecretAlphabet, SecretBytes, SecretCopy, SecretCopyParams, SecretEnvKeys, SecretEnvKeysParams,
+    SecretEnvKeysResult, SecretEnvSet, SecretEnvSetParams, SecretEnvSetResult, SecretGenerate,
+    SecretGenerateParams, SecretPutResult, SecretSet, SecretSetParams, SecretSetResult, SecretSlot,
 };
 use crate::proto::types::{Expect, Kind, PathRef, ProjectName, RelPath, SecretName};
 use crate::server::{CallContext, Dispatcher};
@@ -45,6 +52,10 @@ pub fn register(d: &mut Dispatcher, rt: &Arc<Runtime>) {
     d.register::<SecretEnvKeys, _>(move |_ctx, p| env_keys_op(&r, p));
     let r = rt.clone();
     d.register::<SecretEnvSet, _>(move |ctx, p| env_set(&r, ctx, p));
+    let r = rt.clone();
+    d.register::<SecretGenerate, _>(move |ctx, p| generate(&r, ctx, p));
+    let r = rt.clone();
+    d.register::<SecretCopy, _>(move |ctx, p| copy(&r, ctx, p));
 }
 
 /// The secret's path: `<project dir>/secrets/<name>`, checked against the
@@ -665,6 +676,265 @@ fn env_set(
                 before: Some(rt.stat(&verified.st)),
                 after: Some(rt.stat(&after)),
             })
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// secret.generate, secret.copy
+// ---------------------------------------------------------------------------
+
+/// Refuse a slot whose `name` and `key` do not pair: a key needs an env file
+/// name, and an env file name needs a key (an env secret is written one key
+/// at a time, never whole).
+fn check_slot(name: &SecretName, key: Option<&EnvKey>, field: &str) -> Result<(), HelperError> {
+    match (key, name.is_env_file()) {
+        (Some(_), false) => Err(schema(field, "a key needs an env file name, ending `.env`")),
+        (None, true) => Err(schema(
+            field,
+            "an env file (name ending `.env`) is written one key at a time: a key is required",
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// `conflict`, reason `exists`: the destination already has a value and the
+/// call did not ask to replace it.
+fn exists(target: &str, what: String) -> HelperError {
+    conflict(
+        "exists",
+        format!("{what} already has a value; pass replace to overwrite it"),
+    )
+    .with("target", target)
+}
+
+/// Write `value` into the secret `path` names (`key`: one key of that env
+/// file) under the lock the caller holds: a whole secret is created `0400`,
+/// a new env file `0600`, both with the `secrets` directory's ids. An existing
+/// value is overwritten only with `replace`. No hash of either value is
+/// computed for the caller, and none leaves.
+fn put_value(
+    rt: &Runtime,
+    c: &Checked<'_>,
+    path: &PathRef,
+    key: Option<&EnvKey>,
+    value: &[u8],
+    replace: bool,
+) -> Result<SecretPutResult, HelperError> {
+    let target = c.target();
+    ensure_secrets_dir(rt, c, path)?;
+    let located = locate(c.root, &path.rel).map_err(|e| helper_error(e, &target))?;
+    let existing = located.stat().map_err(|e| helper_error(e, &target))?;
+    let Some(key) = key else {
+        if existing.is_none() {
+            let w = write_cas(
+                rt,
+                &located,
+                &target,
+                &Expect::Absent,
+                &Requested::default(),
+                Some(SECRET_FILE_MODE),
+                value,
+                Disclose::Never,
+            )?;
+            return Ok(SecretPutResult {
+                created: true,
+                replaced: false,
+                before: None,
+                after: Some(w.after),
+            });
+        }
+        if !replace {
+            return Err(exists(&target, format!("the secret {target}")));
+        }
+        let fd = located
+            .open(PATH_NOFOLLOW, "the secret file")
+            .map_err(|e| helper_error(e, &target))?;
+        let st = fstat(fd.as_fd()).map_err(|e| helper_error(e, &target))?;
+        let verified =
+            Verified::regular(fd, st, "the secret file").map_err(|e| helper_error(e, &target))?;
+        verified
+            .refuse_setid()
+            .map_err(|e| helper_error(e, &target))?;
+        let after = verified
+            .write(value)
+            .map_err(|e| helper_error(e, &target))?;
+        return Ok(SecretPutResult {
+            created: false,
+            replaced: true,
+            before: Some(rt.stat(&verified.st)),
+            after: Some(rt.stat(&after)),
+        });
+    };
+    let value =
+        std::str::from_utf8(value).map_err(|_| helper_error(FsOpError::NotUtf8, &target))?;
+    check_env_value(key, value).map_err(|e| helper_error(FsOpError::Env(e), &target))?;
+    if existing.is_none() {
+        let content = splice_env_value("", &EnvSlot::Append, key, value);
+        let w = write_cas(
+            rt,
+            &located,
+            &target,
+            &Expect::Absent,
+            &Requested::default(),
+            Some(ENV_FILE_MODE),
+            content.as_bytes(),
+            Disclose::Never,
+        )?;
+        return Ok(SecretPutResult {
+            created: true,
+            replaced: false,
+            before: None,
+            after: Some(w.after),
+        });
+    }
+    let (verified, text) = read_env(&located, &target)?;
+    verified
+        .refuse_setid()
+        .map_err(|e| helper_error(e, &target))?;
+    let slot = locate_env_key(&text, key).map_err(|e| helper_error(FsOpError::Env(e), &target))?;
+    let replaced = matches!(slot, EnvSlot::Replace(_));
+    if replaced && !replace {
+        return Err(exists(&target, format!("{key} in {target}")));
+    }
+    let content = splice_env_value(&text, &slot, key, value);
+    let after = verified
+        .write(content.as_bytes())
+        .map_err(|e| helper_error(e, &target))?;
+    Ok(SecretPutResult {
+        created: false,
+        replaced,
+        before: Some(rt.stat(&verified.st)),
+        after: Some(rt.stat(&after)),
+    })
+}
+
+/// `bytes` random bytes from the kernel, written in `alphabet`.
+fn random_value(bytes: SecretBytes, alphabet: SecretAlphabet) -> Result<String, HelperError> {
+    use base64::Engine as _;
+    let mut raw = vec![0u8; bytes.get() as usize];
+    getrandom::fill(&mut raw).map_err(|e| HelperError::internal(format!("getrandom: {e}")))?;
+    Ok(match alphabet {
+        SecretAlphabet::Hex => raw.iter().map(|b| format!("{b:02x}")).collect(),
+        SecretAlphabet::Base64url => base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&raw),
+    })
+}
+
+fn generate(
+    rt: &Runtime,
+    ctx: &mut CallContext<'_>,
+    p: SecretGenerateParams,
+) -> Result<SecretPutResult, HelperError> {
+    check_slot(&p.name, p.key.as_ref(), "key")?;
+    let (c, path) = secret_path(rt, &p.project, &p.name, Operation::Mutate)?;
+    let value = random_value(p.bytes, p.alphabet)?;
+    let _scope = rt.locker.scope(ctx, &c.mutation_keys())?;
+    put_value(rt, &c, &path, p.key.as_ref(), value.as_bytes(), p.replace)
+}
+
+fn copy(
+    rt: &Runtime,
+    ctx: &mut CallContext<'_>,
+    p: SecretCopyParams,
+) -> Result<SecretPutResult, HelperError> {
+    let SecretCopyParams { from, to, replace } = p;
+    check_slot(&from.name, from.key.as_ref(), "from")?;
+    check_slot(&to.name, to.key.as_ref(), "to")?;
+    if from.key.is_some() != to.key.is_some() {
+        return Err(schema(
+            "to",
+            "from and to must have the same shape: both whole secret files, or both env-file keys",
+        ));
+    }
+    if from == to {
+        return Err(schema("to", "from and to name the same secret"));
+    }
+    // The source is read here and its value never leaves this op, so the
+    // floor's read rule (content never leaves the helper) holds.
+    let (src, src_path) = secret_path(rt, &from.project, &from.name, Operation::Read)?;
+    let (dst, dst_path) = secret_path(rt, &to.project, &to.name, Operation::Mutate)?;
+    // Both projects EX, taken as one set in the locker's order: the source
+    // cannot change between the read and the write.
+    let mut keys = KeySet::new();
+    keys.extend(&src.mutation_keys());
+    keys.extend(&dst.mutation_keys());
+    let _scope = rt.locker.scope(ctx, &keys)?;
+    let value = read_slot(&src, &src_path, &from)?;
+    put_value(rt, &dst, &dst_path, to.key.as_ref(), &value, replace)
+}
+
+/// The value the source slot holds: the whole file's bytes, or one env key's
+/// value ([`env_value`]). `not_found` when the file or the key is absent.
+fn read_slot(c: &Checked<'_>, path: &PathRef, slot: &SecretSlot) -> Result<Vec<u8>, HelperError> {
+    let target = c.target();
+    let located = locate(c.root, &path.rel).map_err(|e| helper_error(e, &target))?;
+    let Some(key) = &slot.key else {
+        return read_secret_file(&located, &target);
+    };
+    let (_, text) = read_env(&located, &target)?;
+    match env_value(&text, key).map_err(|e| helper_error(FsOpError::Env(e), &target))? {
+        Some(v) => Ok(v.as_bytes().to_vec()),
+        None => Err(
+            HelperError::new(ErrorKind::NotFound, format!("{target} does not set {key}"))
+                .with("target", target.as_str()),
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn random_values_have_the_alphabet_and_length_asked_for() {
+        for n in [SecretBytes::MIN, 32, SecretBytes::MAX] {
+            let bytes = SecretBytes::parse(n).unwrap();
+            let hex = random_value(bytes, SecretAlphabet::Hex).unwrap();
+            assert_eq!(hex.len(), 2 * n as usize);
+            assert!(
+                hex.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            );
+            let b64 = random_value(bytes, SecretAlphabet::Base64url).unwrap();
+            assert_eq!(b64.len(), (4 * n as usize).div_ceil(3));
+            assert!(
+                b64.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            );
+        }
+        let a = random_value(SecretBytes::default(), SecretAlphabet::Hex).unwrap();
+        let b = random_value(SecretBytes::default(), SecretAlphabet::Hex).unwrap();
+        assert_ne!(a, b);
+    }
+
+    /// Every generated value is one an env file can hold, and the
+    /// `docker.exec` scrub's candidates for the file it is written to
+    /// include it, as a whole file and as an env key.
+    #[test]
+    fn generated_values_are_env_safe_and_scrubbed() {
+        let key = EnvKey::parse("API_KEY").unwrap();
+        for alphabet in [SecretAlphabet::Hex, SecretAlphabet::Base64url] {
+            let v = random_value(SecretBytes::default(), alphabet).unwrap();
+            check_env_value(&key, &v).unwrap();
+            let env = splice_env_value("A='x'\n", &EnvSlot::Append, &key, &v);
+            let mut out = Vec::new();
+            secret_candidates(env.as_bytes(), true, &mut out);
+            assert!(out.iter().any(|c| c == v.as_bytes()), "env key {v}");
+            let mut out = Vec::new();
+            secret_candidates(v.as_bytes(), false, &mut out);
+            assert!(out.iter().any(|c| c == v.as_bytes()), "whole file {v}");
+        }
+    }
+
+    #[test]
+    fn a_slot_pairs_env_names_with_keys() {
+        let key = EnvKey::parse("K").unwrap();
+        let name = |s: &str| SecretName::parse(s).unwrap();
+        check_slot(&name("a.env"), Some(&key), "to").unwrap();
+        check_slot(&name("pw"), None, "to").unwrap();
+        for (n, k) in [("pw", Some(&key)), ("a.env", None)] {
+            let e = check_slot(&name(n), k, "to").unwrap_err();
+            assert_eq!(e.kind, ErrorKind::Schema, "{n}");
         }
     }
 }

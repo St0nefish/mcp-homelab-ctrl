@@ -83,7 +83,7 @@ fn op_schema(m: Method) -> Value {
         fs_ops::PathResolve, fs_ops::PathStat, fs_ops::DirList, fs_ops::DirCreate,
         fs_ops::DirRemove, fs_ops::FileRead, fs_ops::FileWrite, fs_ops::FileAttrs,
         fs_ops::FileRemove, fs_ops::FileRename, fs_ops::SecretSet, fs_ops::SecretEnvKeys,
-        fs_ops::SecretEnvSet,
+        fs_ops::SecretEnvSet, fs_ops::SecretGenerate, fs_ops::SecretCopy,
         zfs_ops::ZfsPools, zfs_ops::ZfsList, zfs_ops::ZfsSnapshots, zfs_ops::ZfsHolds,
         zfs_ops::ZfsDiff, zfs_ops::ZfsGet, zfs_ops::ZfsResolvePath, zfs_ops::ZfsSnapshot, zfs_ops::ZfsHold,
         zfs_ops::ZfsCreate, zfs_ops::ZfsSet, zfs_ops::ZfsInherit, zfs_ops::ZfsShare,
@@ -101,7 +101,8 @@ fn op_schema(m: Method) -> Value {
         docker_ops::DockerLogs, docker_ops::DockerExec,
         docker_ops::DockerImagePrune, docker_ops::DockerImageLs, docker_ops::DockerDf,
         docker_ops::ComposeDiscover, docker_ops::ComposeLocate, docker_ops::ComposeConfig,
-        docker_ops::ComposeRun, docker_ops::ComposeBuild, docker_ops::ComposePs,
+        docker_ops::ComposeRun, docker_ops::ComposeBuild, docker_ops::ComposeOneshot,
+        docker_ops::ComposePs,
         sanoid_ops::SanoidGet, sanoid_ops::SanoidSet, sanoid_ops::SanoidRemove,
     }
 }

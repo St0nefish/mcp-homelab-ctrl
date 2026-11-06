@@ -39,7 +39,7 @@ use crate::files::snapshot::capture_pre_write;
 use crate::files::target::ResolvedFile;
 use crate::files::validate::{validate_compose, validate_compose_in};
 use crate::inventory::NodeEntry;
-use crate::priv_client::{PrivSession, StreamBuffers};
+use crate::priv_client::{HelperCall, StreamBuffers};
 use crate::ssh::SshRunner;
 
 /// How long a write waits for the project lock before failing `locked`.
@@ -214,7 +214,7 @@ pub(crate) fn attrs_of(st: &Stat) -> Attrs {
 /// appeared; as the helper's `file.write`. Nothing is written after a
 /// precondition fails.
 pub async fn commit(
-    session: &mut PrivSession,
+    session: &mut impl HelperCall,
     resolved: &ResolvedFile,
     expect: Precondition<'_>,
     after: &str,
@@ -493,9 +493,8 @@ pub async fn write_file(
     check_size(&resolved.node, after)?;
     validate_compose(runner, resolved, after).await?;
 
-    let mut session = runner
-        .priv_client(&resolved.host, &resolved.user)
-        .session(vec![resolved.project_lock()?], WRITE_LOCK_WAIT_MS, holder)
+    let mut session = resolved
+        .write_conn(runner, WRITE_LOCK_WAIT_MS, holder)
         .await?;
     let snapshot = capture_pre_write(&mut session, entry, resolved).await?;
     validate_compose_in(&mut session, resolved, after).await?;

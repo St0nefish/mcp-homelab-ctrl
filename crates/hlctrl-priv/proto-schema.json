@@ -1929,6 +1929,85 @@
         "type": "object"
       }
     },
+    "compose.oneshot": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "argv": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "max_output_bytes": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "project": {
+            "type": "string"
+          },
+          "service": {
+            "type": "string"
+          },
+          "timeout_secs": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "user": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "workdir": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "argv",
+          "project",
+          "service"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "container_left": {
+            "type": "boolean"
+          },
+          "exit_code": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "redactions": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "timed_out": {
+            "type": "boolean"
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "exit_code"
+        ],
+        "type": "object"
+      }
+    },
     "compose.ps": {
       "params": {
         "additionalProperties": false,
@@ -5019,6 +5098,12 @@
                     "device_cgroup_rules": {
                       "type": "boolean"
                     },
+                    "devices": {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
                     "gpu": {
                       "type": "boolean"
                     },
@@ -6160,6 +6245,239 @@
         "type": "object"
       }
     },
+    "secret.copy": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "from": {
+            "additionalProperties": false,
+            "properties": {
+              "key": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "name": {
+                "type": "string"
+              },
+              "project": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "project"
+            ],
+            "type": "object"
+          },
+          "replace": {
+            "default": false,
+            "type": "boolean"
+          },
+          "to": {
+            "additionalProperties": false,
+            "properties": {
+              "key": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "name": {
+                "type": "string"
+              },
+              "project": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "project"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "from",
+          "to"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "after": {
+            "properties": {
+              "dev": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "gid": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "group": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "ino": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "kind": {
+                "enum": [
+                  "dir",
+                  "file",
+                  "other",
+                  "symlink"
+                ],
+                "type": "string"
+              },
+              "mode": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "mtime_ns": {
+                "format": "int128",
+                "type": "integer"
+              },
+              "nlink": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "owner": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "size": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "uid": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "dev",
+              "gid",
+              "ino",
+              "kind",
+              "mode",
+              "mtime_ns",
+              "nlink",
+              "size",
+              "uid"
+            ],
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "before": {
+            "properties": {
+              "dev": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "gid": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "group": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "ino": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "kind": {
+                "enum": [
+                  "dir",
+                  "file",
+                  "other",
+                  "symlink"
+                ],
+                "type": "string"
+              },
+              "mode": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "mtime_ns": {
+                "format": "int128",
+                "type": "integer"
+              },
+              "nlink": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "owner": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "size": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "uid": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "dev",
+              "gid",
+              "ino",
+              "kind",
+              "mode",
+              "mtime_ns",
+              "nlink",
+              "size",
+              "uid"
+            ],
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "created": {
+            "type": "boolean"
+          },
+          "replaced": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "created",
+          "replaced"
+        ],
+        "type": "object"
+      }
+    },
     "secret.env_keys": {
       "params": {
         "additionalProperties": false,
@@ -6274,6 +6592,226 @@
           "name",
           "project",
           "value"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "after": {
+            "properties": {
+              "dev": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "gid": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "group": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "ino": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "kind": {
+                "enum": [
+                  "dir",
+                  "file",
+                  "other",
+                  "symlink"
+                ],
+                "type": "string"
+              },
+              "mode": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "mtime_ns": {
+                "format": "int128",
+                "type": "integer"
+              },
+              "nlink": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "owner": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "size": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "uid": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "dev",
+              "gid",
+              "ino",
+              "kind",
+              "mode",
+              "mtime_ns",
+              "nlink",
+              "size",
+              "uid"
+            ],
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "before": {
+            "properties": {
+              "dev": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "gid": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "group": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "ino": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "kind": {
+                "enum": [
+                  "dir",
+                  "file",
+                  "other",
+                  "symlink"
+                ],
+                "type": "string"
+              },
+              "mode": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "mtime_ns": {
+                "format": "int128",
+                "type": "integer"
+              },
+              "nlink": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "owner": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "size": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "uid": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "dev",
+              "gid",
+              "ino",
+              "kind",
+              "mode",
+              "mtime_ns",
+              "nlink",
+              "size",
+              "uid"
+            ],
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "created": {
+            "type": "boolean"
+          },
+          "replaced": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "created",
+          "replaced"
+        ],
+        "type": "object"
+      }
+    },
+    "secret.generate": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "alphabet": {
+            "default": "hex",
+            "oneOf": [
+              {
+                "const": "hex",
+                "type": "string"
+              },
+              {
+                "const": "base64url",
+                "type": "string"
+              }
+            ]
+          },
+          "bytes": {
+            "default": 32,
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "key": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "project": {
+            "type": "string"
+          },
+          "replace": {
+            "default": false,
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "name",
+          "project"
         ],
         "type": "object"
       },

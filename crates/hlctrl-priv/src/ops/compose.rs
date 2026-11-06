@@ -6,20 +6,25 @@
 //! container-creating verbs (`up`, `rebuild`) and `compose.build` also render the config and run
 //! the bind check (§10.2) under the same EX project lock as the verb, which
 //! then runs on the **real** files (never the rendered config on stdin, so
-//! the `config_files` label keeps naming them).
+//! the `config_files` label keeps naming them). So does `compose.oneshot`
+//! (§10.5.1), a `docker compose run --rm` of one service with static flags.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use super::Runtime;
 use crate::compose::{self, CandidateDir, Files, bind, validation_failed};
+use crate::docker::args::OneshotName;
+use crate::docker::parse::{
+    MountFact, MountJudgement, PrivilegeFacts, SocketReach, is_privileged_cap, judge_mounts,
+};
 use crate::docker::{self, args::ProfileName, argv_err, bad_output, parse};
 use crate::lock::KeySet;
 use crate::proto::docker_ops::{
-    BuildParams, ComposeBuild, ComposeConfig, ComposeDiscover, ComposeLocate, ComposePs,
-    ComposePsRow, ComposeRun, ComposeVerb, ConfigParams, ConfigReport, DiscoverParams,
-    DiscoverResult, ExitResult, LocateResult, ProjectParams, RUN_SERVICES_MAX, RunParams,
-    SkippedDir,
+    BuildParams, ComposeBuild, ComposeConfig, ComposeDiscover, ComposeLocate, ComposeOneshot,
+    ComposePs, ComposePsRow, ComposeRun, ComposeVerb, ConfigParams, ConfigReport, DiscoverParams,
+    DiscoverResult, EXEC_ARGV_MAX, ExitResult, LocateResult, OneshotParams, OneshotResult,
+    ProjectParams, RUN_SERVICES_MAX, RunParams, SkippedDir,
 };
 use crate::proto::error::{ErrorKind, HelperError};
 use crate::proto::ops::LockMode;
@@ -36,6 +41,8 @@ pub fn register(d: &mut Dispatcher, rt: &Arc<Runtime>) {
     d.register::<ComposeRun, _>(move |ctx, p| run(&r, ctx, &p));
     let r = rt.clone();
     d.register::<ComposeBuild, _>(move |ctx, p| build(&r, ctx, &p));
+    let r = rt.clone();
+    d.register::<ComposeOneshot, _>(move |ctx, p| oneshot(&r, ctx, &p));
     let r = rt.clone();
     d.register::<ComposePs, _>(move |_ctx, p| ps(&r, &p));
 }
@@ -214,7 +221,7 @@ fn run(rt: &Runtime, ctx: &mut CallContext<'_>, p: &RunParams) -> Result<ExitRes
     let keys = KeySet::project(&o.project.dir_name, LockMode::Ex);
     let _scope = rt.locker.scope(ctx, &keys)?;
 
-    let profiles = prepare(rt, &o, p.services.as_deref(), p.verb.creates_containers())?;
+    let (profiles, _) = prepare(rt, &o, p.services.as_deref(), p.verb.creates_containers())?;
 
     let program = docker::docker(&rt.programs)?;
     let c = compose::compose_cmd(program, &o, &Files::Real, true)?;
@@ -255,7 +262,7 @@ fn build(
     let keys = KeySet::project(&o.project.dir_name, LockMode::Ex);
     let _scope = rt.locker.scope(ctx, &keys)?;
 
-    let profiles = prepare(rt, &o, p.services.as_deref(), true)?;
+    let (profiles, _) = prepare(rt, &o, p.services.as_deref(), true)?;
 
     let program = docker::docker(&rt.programs)?;
     let c = compose::compose_cmd(program, &o, &Files::Real, true)?;
@@ -281,16 +288,277 @@ fn build(
     })
 }
 
+/// `docker compose … [--profile <p>…] run --rm --no-deps -T --pull never
+/// --name <ours> [-u <user>] [-w <workdir>] -- <service> <argv…>` (§10.5).
+/// `-v`, `-p`/`-P`/`--service-ports`, `--cap-add`, `--entrypoint`,
+/// `--build`, `-l`, `-e`, `--env-file`, `-d`, `-t`/`--tty` and
+/// `--privileged` have no code path: the container is the service as its
+/// definition renders it, and nothing else. `--name` is the helper's own
+/// [`OneshotName`], never a request's.
+pub fn oneshot_cmd<'a>(
+    c: crate::exec::Cmd<'a>,
+    p: &'a OneshotParams,
+    name: &'a OneshotName,
+) -> Result<crate::exec::Cmd<'a>, HelperError> {
+    if p.argv.is_empty() || p.argv.len() > EXEC_ARGV_MAX {
+        return Err(HelperError::schema(
+            "argv",
+            format!("argv must have 1 to {EXEC_ARGV_MAX} elements"),
+        ));
+    }
+    let mut c = c
+        .lits(&["run", "--rm", "--no-deps", "-T", "--pull", "never"])
+        .opt("--name", name)
+        .map_err(argv_err)?;
+    if let Some(u) = &p.user {
+        c = c.opt("-u", u).map_err(argv_err)?;
+    }
+    if let Some(w) = &p.workdir {
+        c = c.opt("-w", w).map_err(argv_err)?;
+    }
+    c.end_of_options()
+        .arg(&p.service)
+        .and_then(|c| c.args(p.argv.iter()))
+        .map_err(argv_err)
+}
+
+/// `compose.oneshot`: one argv in a new container of one service, under the
+/// project's EX lock. Before anything runs, the service is resolved against
+/// the project's own services (a profiled one included, its profiles
+/// enabled) and the config this run renders passes the bind and capability
+/// checks `up` makes (`bind_denied` otherwise); under `exec_into_privileged:
+/// false` the rendered service is judged as `docker.exec` judges a container
+/// ([`refuse_privileged_service`]). The output is scrubbed of the project's `secrets/` values and
+/// of the service's rendered values of the env vars those files assign.
+/// A run killed at its timeout or output cap is a result, and its one-off
+/// container is removed by the name the helper gave it.
+fn oneshot(
+    rt: &Runtime,
+    ctx: &mut CallContext<'_>,
+    p: &OneshotParams,
+) -> Result<OneshotResult, HelperError> {
+    if p.argv.is_empty() || p.argv.len() > EXEC_ARGV_MAX {
+        return Err(HelperError::schema(
+            "argv",
+            format!("argv must have 1 to {EXEC_ARGV_MAX} elements"),
+        ));
+    }
+    let o = compose::open(rt, &p.project)?;
+    let keys = KeySet::project(&o.project.dir_name, LockMode::Ex);
+    let _scope = rt.locker.scope(ctx, &keys)?;
+
+    let (profiles, rendered) = prepare(rt, &o, Some(std::slice::from_ref(&p.service)), true)?;
+    let rendered = rendered
+        .ok_or_else(|| HelperError::internal("a creating run judged no rendered config"))?;
+    let r = compose::extract::rendered(&rendered, o.project.name.as_str())
+        .map_err(|e| HelperError::internal(e.to_string()).with("reason", "unparsable_output"))?;
+    let facts = r.facts.get(p.service.as_str()).ok_or_else(|| {
+        HelperError::new(
+            ErrorKind::NotFound,
+            format!(
+                "project {} has no service {:?}",
+                o.project.name,
+                p.service.as_str()
+            ),
+        )
+        .with("target", p.service.as_str())
+    })?;
+    if !rt.policy.exec_into_privileged() {
+        refuse_privileged_service(&p.service, facts, &r.host_paths)?;
+    }
+    // Known secret values never leave the helper in the output. Built before
+    // the child starts: if the set cannot be established nothing runs.
+    let secrets = oneshot_secrets(rt, &p.project, facts)?;
+
+    let name = OneshotName::generate(&p.project, &p.service)?;
+    let program = docker::docker(&rt.programs)?;
+    let c = compose::compose_cmd_quiet(program, &o, &Files::Real)?;
+    let c = oneshot_cmd(compose::with_profiles(c, &profiles)?, p, &name)?;
+    let opts = crate::exec::RunOptions {
+        timeout: Some(p.timeout()),
+        output_max: Some(p.output_max()),
+        scrub: (!secrets.is_empty()).then(|| secrets.clone()),
+        ..crate::exec::RunOptions::default()
+    };
+    let run = c.stream(ctx, &opts);
+    // A run that did not end on its own leaves its container to us: compose
+    // removes it (`--rm`) only when it sees the command exit.
+    let killed = run.is_err();
+    let container_left = killed && !remove_oneshot(rt, &name);
+    let r = super::docker::exec_result(run, secrets.redactions())?;
+    Ok(OneshotResult {
+        exit_code: r.exit_code,
+        timed_out: r.timed_out,
+        truncated: r.truncated,
+        redactions: r.redactions,
+        container_left,
+    })
+}
+
+/// `exec_into_privileged: false` (§10.6) for a container that does not yet
+/// exist: the service's rendered definition is judged by the predicate
+/// `docker::parse::container_inspect_with` judges a container by
+/// ([`PrivilegeFacts`], [`judge_mounts`]), over the facts the container
+/// would have ([`service_privilege`]). Refused when it is privileged, shares
+/// the host's pid or network namespace, adds a privileged capability, maps a
+/// host device, mounts a path that reaches a docker socket, or binds a
+/// privileged host directory writable; and, as `unjudgeable_mount`, when a
+/// mount's reach to the socket cannot be judged.
+fn refuse_privileged_service(
+    service: &crate::proto::types::ServiceName,
+    facts: &compose::extract::ServiceFacts,
+    host_paths: &[compose::extract::HostPath],
+) -> Result<(), HelperError> {
+    let (privilege, mounts) = service_privilege(service, facts, host_paths, &|p| {
+        docker::exposes_docker_socket(p, &compose::hostfs::RealHostFs)
+    });
+    if privilege.is_privileged(&mounts) {
+        return Err(super::denied(
+            "exec_into_privileged",
+            service.as_str(),
+            format!(
+                "service {} is privileged and this node's policy sets exec_into_privileged = false",
+                service.as_str()
+            ),
+        ));
+    }
+    if !mounts.unjudged.is_empty() {
+        let unjudged = mounts.unjudged;
+        return Err(super::denied(
+            "exec_into_privileged",
+            service.as_str(),
+            format!(
+                "service {} has mounts whose reach to the docker socket cannot be judged ({}), \
+                 and this node's policy sets exec_into_privileged = false",
+                service.as_str(),
+                unjudged.join(", ")
+            ),
+        )
+        .with("reason", "unjudgeable_mount")
+        .with("mounts", unjudged));
+    }
+    Ok(())
+}
+
+/// The privileged-judgement facts of `service`'s container-to-be, from its
+/// rendered definition: what `docker inspect` would report of it.
+///
+/// - Its mounts are every host source the service mounts: its volume binds,
+///   the device-binding volumes it uses, and the top-level `secrets:` and
+///   `configs:` file sources it references (compose bind-mounts those,
+///   read-only). A device-binding volume (`VolumeDriverOpts`,
+///   `VolumeExisting`) is judged as a bind here although docker reports it
+///   as a `volume` mount, which the host-directory rule skips: a one-shot
+///   is judged more strictly than `docker.exec` there, deliberately.
+/// - It maps a host device when a `devices:` entry is a host path
+///   (`HostPathKind::Device`) or a `device_cgroup_rules` entry is set. A
+///   `devices:` entry naming a CDI device is a device request
+///   (`compose.grants.devices`), not a mapping, and does not count.
+fn service_privilege(
+    service: &crate::proto::types::ServiceName,
+    facts: &compose::extract::ServiceFacts,
+    host_paths: &[compose::extract::HostPath],
+    exposes: &dyn Fn(&str) -> SocketReach,
+) -> (PrivilegeFacts, MountJudgement) {
+    use crate::proto::docker_ops::HostPathKind;
+    let own = host_paths
+        .iter()
+        .filter(|h| h.service.as_deref() == Some(service.as_str()));
+    let mounts = judge_mounts(
+        own.clone()
+            .filter(|h| {
+                matches!(
+                    h.kind,
+                    HostPathKind::VolumeBind
+                        | HostPathKind::VolumeDriverOpts
+                        | HostPathKind::VolumeExisting
+                        | HostPathKind::SecretFile
+                        | HostPathKind::ConfigFile
+                )
+            })
+            .map(|h| MountFact {
+                source: &h.path,
+                writable_bind: !h.read_only,
+            }),
+        exposes,
+    );
+    let host_mode = |key: &str| {
+        facts
+            .host_modes
+            .iter()
+            .any(|(k, v)| *k == key && v == "host")
+    };
+    let privilege = PrivilegeFacts {
+        privileged: facts.privileged,
+        host_pid: host_mode("pid"),
+        host_network: host_mode("network_mode"),
+        privileged_cap: facts.cap_add.iter().any(|c| is_privileged_cap(c)),
+        devices: own.clone().any(|h| h.kind == HostPathKind::Device)
+            || !facts.device_cgroup_rules.is_empty(),
+    };
+    (privilege, mounts)
+}
+
+/// The values `compose.oneshot` scrubs from its output (§10.5): the content
+/// of the project's `secrets/` files, and the service's rendered values of
+/// the env vars those files assign (the values the container gets).
+///
+/// # Errors
+///
+/// Whatever [`super::secret::scan_project_secrets`] returns, or holds as its
+/// `values_error`.
+fn oneshot_secrets(
+    rt: &Runtime,
+    project: &crate::proto::types::ProjectName,
+    facts: &compose::extract::ServiceFacts,
+) -> Result<std::sync::Arc<crate::exec::scrub::SecretSet>, HelperError> {
+    let scan = super::secret::scan_project_secrets(rt, project)?
+        .unwrap_or_else(super::secret::SecretScan::empty);
+    if let Some(e) = scan.values_error {
+        return Err(e);
+    }
+    let mut values = scan.values;
+    let names = scan.names.unwrap_or_default();
+    values.extend(
+        facts
+            .environment
+            .iter()
+            .filter(|(k, _)| names.contains(k.as_str()))
+            .filter_map(|(_, v)| v.clone().map(String::into_bytes)),
+    );
+    Ok(crate::exec::scrub::SecretSet::new(values))
+}
+
+/// `docker rm -f -- <name>`: whether the one-off container is gone (removed
+/// now, or already). Any other failure leaves it, and the result says so.
+fn remove_oneshot(rt: &Runtime, name: &OneshotName) -> bool {
+    let Ok(program) = docker::docker(&rt.programs) else {
+        return false;
+    };
+    let Ok(c) = docker::cmd(program)
+        .lits(&["rm", "-f"])
+        .end_of_options()
+        .arg(name)
+    else {
+        return false;
+    };
+    match docker::capture(&c) {
+        Ok(out) => out.status().success() || docker::says_not_found(&out),
+        Err(_) => false,
+    }
+}
+
 /// What both `compose.run` and `compose.build` do under the project lock
 /// before their child runs: the pre-check, the services resolved against the
 /// project (the profiles they enable), and, when the run `creates` containers
-/// or builds images, the bind check. Returns the profiles to enable.
+/// or builds images, the bind check. Returns the profiles to enable and,
+/// when it `creates`, the rendered config the bind check judged.
 fn prepare(
     rt: &Runtime,
     o: &compose::Opened<'_>,
     services: Option<&[crate::proto::types::ServiceName]>,
     creates: bool,
-) -> Result<Vec<ProfileName>, HelperError> {
+) -> Result<(Vec<ProfileName>, Option<Vec<u8>>), HelperError> {
     compose::precheck(rt, o, None)?.into_result()?;
 
     // Each named service is a lookup key into the project's services with
@@ -353,8 +621,9 @@ fn prepare(
         if !v.is_empty() {
             return Err(bind::denied(v));
         }
+        return Ok((profiles, Some(rendered)));
     }
-    Ok(profiles)
+    Ok((profiles, None))
 }
 
 /// The profiles a run naming `wanted` enables, each service resolved against
@@ -458,4 +727,99 @@ fn ps(rt: &Runtime, p: &ProjectParams) -> Result<Vec<ComposePsRow>, HelperError>
         .lits(&["ps", "-a", "--format", "json"]);
     let out = compose::capture_ok(&c)?;
     parse::compose_ps(out.stdout_bytes()).map_err(|e| bad_output(&e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compose::extract::{HostPath, ServiceFacts};
+    use crate::proto::docker_ops::HostPathKind as K;
+    use crate::proto::types::ServiceName;
+
+    fn judged(facts: &ServiceFacts, paths: &[HostPath]) -> bool {
+        let app = ServiceName::parse("app").unwrap();
+        let (p, m) = service_privilege(&app, facts, paths, &|_| SocketReach::No);
+        p.is_privileged(&m)
+    }
+
+    /// A daemon socket reached through a top-level `configs:` or `secrets:`
+    /// file source the service references is privileged, as `docker.exec`
+    /// judges the bind compose makes of it.
+    #[test]
+    fn a_socket_through_a_config_or_secret_file_source_is_privileged() {
+        for kind in [K::ConfigFile, K::SecretFile] {
+            let paths = [HostPath::new(
+                Some("app"),
+                kind,
+                "/var/run/docker.sock",
+                true,
+            )];
+            assert!(judged(&ServiceFacts::default(), &paths), "{kind:?}");
+            // A project-level entry is not the service's mount.
+            let paths = [HostPath::new(None, kind, "/var/run/docker.sock", true)];
+            assert!(!judged(&ServiceFacts::default(), &paths), "{kind:?}");
+        }
+    }
+
+    /// A service whose only device is a CDI device (a device request, which
+    /// `compose.grants.devices` grants) maps no host device; a `/dev/` path
+    /// or a device cgroup rule does.
+    #[test]
+    fn only_a_host_device_or_a_cgroup_rule_counts_as_a_device() {
+        let cdi = ServiceFacts {
+            devices: true,
+            ..ServiceFacts::default()
+        };
+        assert!(
+            !judged(&cdi, &[]),
+            "a CDI-only GPU service is not privileged"
+        );
+        let dev = [HostPath::new(Some("app"), K::Device, "/dev/dri", false)];
+        assert!(judged(&cdi, &dev), "a /dev/ device is privileged");
+        let rules = ServiceFacts {
+            devices: true,
+            device_cgroup_rules: vec!["c 226:* rmw".into()],
+            ..ServiceFacts::default()
+        };
+        assert!(judged(&rules, &[]), "a device cgroup rule is privileged");
+    }
+
+    /// The service judgement and `docker inspect`'s agree on a table of
+    /// cases: both are the one predicate (`PrivilegeFacts`,
+    /// `judge_mounts`), fed the same facts.
+    #[test]
+    fn the_service_and_the_inspect_judgements_agree() {
+        // (bind source, writable, a host device mapped, privileged)
+        let cases: &[(&str, bool, bool, bool)] = &[
+            ("/srv/data", true, false, false),
+            ("/var/run/docker.sock", false, false, true),
+            ("/etc", true, false, true),
+            ("/etc", false, false, false),
+            ("/srv/data", true, true, true),
+        ];
+        for &(source, rw, device, want) in cases {
+            let devices = if device {
+                r#"[{"PathOnHost":"/dev/dri"}]"#
+            } else {
+                "[]"
+            };
+            let line = format!(
+                r#"{{"id":"{}","name":"/a","image":"sha256:1","config_image":"x","state":"running","pid":1,"privileged":false,"pid_mode":"","network_mode":"bridge","cap_add":null,"devices":{devices},"mounts":[{{"Type":"bind","Source":"{source}","Destination":"/m","RW":{rw}}}],"labels":null}}"#,
+                "a".repeat(64)
+            );
+            let inspect = parse::container_inspect_with(line.as_bytes(), &|_| SocketReach::No)
+                .expect("inspect parses");
+            let mut paths = vec![HostPath::new(Some("app"), K::VolumeBind, source, !rw)];
+            if device {
+                paths.push(HostPath::new(Some("app"), K::Device, "/dev/dri", false));
+            }
+            let case = format!("{source} rw={rw} device={device}");
+            assert_eq!(inspect.privileged, want, "inspect: {case}");
+            assert_eq!(
+                judged(&ServiceFacts::default(), &paths),
+                want,
+                "service: {case}"
+            );
+        }
+    }
 }

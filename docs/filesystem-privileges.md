@@ -383,10 +383,12 @@ to stderr and exits 69. The helper's peer check (`SO_PEERCRED`) then admits only
   with typed holes, validated before exec; the `hlctrl` account is in no `docker`, `sudo` or
   `wheel` group. The operation set ships in one binary with one policy file per node.
 - The controller never runs a command of its own choosing on the host, so no shell is
-  opened for it: its only session channels are relay channels. The one caller-supplied
-  command, `docker.exec` (`homelab_docker_exec`), is an argv run by the helper inside a
-  container it resolved, and needs no privilege beyond the `docker` calls the helper
-  already makes as root. What the command can reach is the container's: in a privileged
+  opened for it: its only session channels are relay channels. The caller-supplied
+  commands are two argvs the helper runs inside containers, never on the host:
+  `docker.exec` (`homelab_docker_exec`) in a container it resolved, and
+  `compose.oneshot` (`homelab_compose_run`) in a new container of a compose service it
+  resolved (`docker compose run --rm`). Neither needs a privilege beyond the `docker`
+  calls the helper already makes as root. What the command can reach is the container's: in a privileged
   container that is root on the node. The policy key `exec_into_privileged` (default
   `true`) decides whether the helper execs into one; with `false` it refuses. The helper
   judges a container privileged, from `docker inspect`, when it runs in privileged mode,
@@ -408,6 +410,19 @@ to stderr and exits 69. The helper's peer check (`SO_PEERCRED`) then admits only
   depth (16) or file (4096) caps, is skipped with a warning and not scrubbed; a skipped
   `*.env` entry, or a cap hit, only makes `docker.container_detail` withhold every env value.
   It reads no other file for this.
+- `compose.oneshot` runs as `up` does: the helper reads the project's compose files and
+  renders them as root under the project's EX lock, the bind and capability checks judge
+  the service, and with `exec_into_privileged: false` the rendered service is judged as
+  `docker.exec` judges a container (`ops::compose::refuse_privileged_service`). Its output
+  scrub reads the same `secrets/` files as `docker.exec`'s, and takes the values of the
+  variables they assign from the rendered service. After a run it killed, the helper
+  removes the one-off container by the name it gave it (`docker rm -f`).
+- `secret.copy` reads, as root, one secret in a project's `secrets/` directory (a whole
+  file, or one env file whose one key it reads) and writes its value to a secret of
+  another project (or the same one) on the node; `secret.generate` draws its value from
+  `getrandom`. Both run with the root the other secret ops already have (reading and
+  writing beneath a policy root through the resolved fds, the floor's write-only rule
+  applied), and need no other privilege. The value read never leaves the helper.
 
 A host administrator still uses sudo and root for their own work. The `deployer` account
 and its grants, where a node still has them, are not part of the ctrl surface and this

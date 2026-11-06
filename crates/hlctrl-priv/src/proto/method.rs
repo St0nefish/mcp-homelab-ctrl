@@ -62,6 +62,8 @@ methods! {
     SecretSet => "secret.set",
     SecretEnvKeys => "secret.env_keys",
     SecretEnvSet => "secret.env_set",
+    SecretGenerate => "secret.generate",
+    SecretCopy => "secret.copy",
     // §11.6
     ZfsPools => "zfs.pools",
     ZfsList => "zfs.list",
@@ -116,6 +118,7 @@ methods! {
     ComposeConfig => "compose.config",
     ComposeRun => "compose.run",
     ComposeBuild => "compose.build",
+    ComposeOneshot => "compose.oneshot",
     ComposePs => "compose.ps",
     // §11.12
     SanoidGet => "sanoid.get",
@@ -183,6 +186,8 @@ impl Method {
             | Method::FileRename
             | Method::SecretSet
             | Method::SecretEnvSet
+            | Method::SecretGenerate
+            | Method::SecretCopy
             | Method::ZfsSnapshot
             | Method::ZfsHold
             | Method::ZfsCreate
@@ -206,7 +211,8 @@ impl Method {
             | Method::SanoidSet
             | Method::SanoidRemove
             | Method::ComposeRun
-            | Method::ComposeBuild => true,
+            | Method::ComposeBuild
+            | Method::ComposeOneshot => true,
         }
     }
 }
@@ -277,6 +283,8 @@ mod tests {
             Method::FileWrite,
             Method::FileAttrs,
             Method::SecretSet,
+            Method::SecretGenerate,
+            Method::SecretCopy,
             Method::ZfsSnapshot,
             Method::ZfsHold,
             Method::ZfsReleaseHold,
@@ -287,6 +295,7 @@ mod tests {
             Method::DockerImagePrune,
             Method::ComposeRun,
             Method::ComposeBuild,
+            Method::ComposeOneshot,
         ] {
             assert!(m.is_mutating(), "{m} mutates");
         }

@@ -973,17 +973,25 @@ pub const EXEC_SCRUB_ENV_MAX: usize = 256;
 impl ExecParams {
     /// The run time this request gets.
     pub fn timeout(&self) -> std::time::Duration {
-        std::time::Duration::from_secs(u64::from(
-            self.timeout_secs
-                .map_or(limits::EXEC_TIMEOUT_DEFAULT_SECS, ExecTimeoutSecs::get),
-        ))
+        exec_timeout(self.timeout_secs)
     }
 
     /// The output cap this request gets.
     pub fn output_max(&self) -> usize {
-        self.max_output_bytes
-            .map_or(limits::EXEC_OUTPUT_DEFAULT, ExecOutputMax::get) as usize
+        exec_output_max(self.max_output_bytes)
     }
+}
+
+/// A command run's timeout: `t`, or [`limits::EXEC_TIMEOUT_DEFAULT_SECS`].
+fn exec_timeout(t: Option<ExecTimeoutSecs>) -> std::time::Duration {
+    std::time::Duration::from_secs(u64::from(
+        t.map_or(limits::EXEC_TIMEOUT_DEFAULT_SECS, ExecTimeoutSecs::get),
+    ))
+}
+
+/// A command run's output cap: `m`, or [`limits::EXEC_OUTPUT_DEFAULT`].
+fn exec_output_max(m: Option<ExecOutputMax>) -> usize {
+    m.map_or(limits::EXEC_OUTPUT_DEFAULT, ExecOutputMax::get) as usize
 }
 
 /// `docker.exec`'s result: the child's code (or 128 + signal), and whether
@@ -1442,9 +1450,14 @@ crate::floor::id_enum! {
         CapUnconfined => "capability:unconfined",
         /// A `device_cgroup_rules` entry, not granted.
         CapDeviceCgroupRules => "capability:device_cgroup_rules",
-        /// A device request (`gpus`, `deploy.resources.reservations.devices`),
-        /// not granted.
+        /// A device request for any device (`gpus`,
+        /// `deploy.resources.reservations.devices` with no `device_ids`, a
+        /// `count`, an unknown driver or `options`), or a `runtime` other
+        /// than `runc`, not granted.
         CapGpu => "capability:gpu",
+        /// A named device (a CDI name in `devices`, or a `device_ids` entry
+        /// of a device request) that the grant's `devices` does not list.
+        CapDevices => "capability:devices",
         /// A `group_add` entry not granted.
         CapGroupAdd => "capability:group_add",
         /// The grant pins an `image` the service does not run as written,
@@ -1717,6 +1730,72 @@ fn is_false(b: &bool) -> bool {
     !*b
 }
 
+/// `compose.oneshot` (§10.5, §11.10): one argv in a new container of one
+/// compose service (`docker compose run --rm`), streams 1 and 2 out, then
+/// `{exit_code, timed_out?, truncated?, redactions?, container_left?}`. No
+/// stdin.
+pub struct ComposeOneshot;
+
+impl Op for ComposeOneshot {
+    const METHOD: Method = Method::ComposeOneshot;
+    type Params = OneshotParams;
+    type Result = OneshotResult;
+}
+
+/// `compose.oneshot`'s request. The service is a lookup key into the
+/// project's own rendered services; every flag of the run is the op's own.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct OneshotParams {
+    pub project: ProjectName,
+    pub service: ServiceName,
+    /// 1..=[`EXEC_ARGV_MAX`] elements (checked by the handler).
+    pub argv: Vec<ExecArg>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<ExecUser>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workdir: Option<ExecWorkdir>,
+    /// The run is killed after this long; absent is
+    /// [`limits::EXEC_TIMEOUT_DEFAULT_SECS`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<ExecTimeoutSecs>,
+    /// Streams 1 and 2 together carry at most this many bytes; the run is
+    /// killed at the byte past it. Absent is [`limits::EXEC_OUTPUT_DEFAULT`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_bytes: Option<ExecOutputMax>,
+}
+
+impl OneshotParams {
+    /// The run time this request gets.
+    pub fn timeout(&self) -> std::time::Duration {
+        exec_timeout(self.timeout_secs)
+    }
+
+    /// The output cap this request gets.
+    pub fn output_max(&self) -> usize {
+        exec_output_max(self.max_output_bytes)
+    }
+}
+
+/// `compose.oneshot`'s result: as [`ExecResult`], and `container_left`:
+/// after a killed run the helper could not remove the one-off container
+/// (`docker rm -f` of the name it gave it failed), which may still be
+/// running. Omitted when false.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct OneshotResult {
+    pub exit_code: i32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub timed_out: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub redactions: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub container_left: bool,
+}
+
 /// `compose.ps`.
 pub struct ComposePs;
 
@@ -1818,6 +1897,7 @@ mod tests {
                 BindRule::Fixed(F::CapDeviceCgroupRules),
             ),
             ("capability:gpu", BindRule::Fixed(F::CapGpu)),
+            ("capability:devices", BindRule::Fixed(F::CapDevices)),
             ("capability:group_add", BindRule::Fixed(F::CapGroupAdd)),
             (
                 "capability:image_mismatch",
@@ -2120,5 +2200,51 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    /// `compose.oneshot` takes exactly its typed fields: no flag of `docker
+    /// compose run` beyond them is representable, and the defaults are
+    /// `docker.exec`'s.
+    #[test]
+    fn oneshot_params_are_closed_and_default_like_exec() {
+        let base = json!({"project": "web", "service": "web", "argv": ["id"]});
+        let p: OneshotParams = serde_json::from_value(base.clone()).unwrap();
+        assert_eq!(
+            p.timeout(),
+            std::time::Duration::from_secs(u64::from(limits::EXEC_TIMEOUT_DEFAULT_SECS))
+        );
+        assert_eq!(p.output_max(), limits::EXEC_OUTPUT_DEFAULT as usize);
+        assert_eq!(serde_json::to_value(&p).unwrap(), base);
+        for (k, v) in [
+            ("tty", json!(true)),
+            ("stdin", json!(true)),
+            ("env", json!(["A=1"])),
+            ("volumes", json!(["/:/h"])),
+            ("ports", json!(["80:80"])),
+            ("entrypoint", json!("sh")),
+            ("privileged", json!(true)),
+            ("name", json!("x")),
+            ("container", json!("web-1")),
+        ] {
+            let mut bad = base.clone();
+            bad[k] = v;
+            assert!(serde_json::from_value::<OneshotParams>(bad).is_err(), "{k}");
+        }
+        let r = OneshotResult {
+            exit_code: 0,
+            timed_out: false,
+            truncated: false,
+            redactions: 0,
+            container_left: false,
+        };
+        assert_eq!(serde_json::to_value(r).unwrap(), json!({"exit_code": 0}));
+        let left = OneshotResult {
+            container_left: true,
+            ..r
+        };
+        assert_eq!(
+            serde_json::from_value::<OneshotResult>(serde_json::to_value(left).unwrap()).unwrap(),
+            left
+        );
     }
 }

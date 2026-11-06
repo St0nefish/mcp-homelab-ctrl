@@ -12,7 +12,7 @@ pub use hlctrl_validate::{ContentKind, kind_for};
 
 use crate::error::{HlError, Result};
 use crate::files::target::ResolvedFile;
-use crate::priv_client::{PrivSession, StreamBuffers};
+use crate::priv_client::{HelperCall, StreamBuffers};
 use crate::ssh::SshRunner;
 
 /// Parse `content` as `kind` and report a parse failure as
@@ -39,10 +39,11 @@ pub fn validate_local(kind: ContentKind, content: &str) -> Result<()> {
 /// other `-f` files are all resolved as a deploy would resolve them, and the
 /// bind policy's pre-check runs on the result.
 pub fn compose_candidate(resolved: &ResolvedFile, candidate: &str) -> Option<ConfigParams> {
+    let file = resolved.compose_file()?;
     Some(ConfigParams {
-        project: resolved.project.clone(),
+        project: resolved.project.clone()?,
         candidate: Some(Candidate {
-            file: resolved.compose_file()?,
+            file,
             content: StreamIn::for_bytes(candidate.as_bytes()),
         }),
     })
@@ -99,7 +100,7 @@ pub async fn validate_compose(
 ///
 /// As [`validate_compose`].
 pub async fn validate_compose_in(
-    session: &mut PrivSession,
+    session: &mut impl HelperCall,
     resolved: &ResolvedFile,
     candidate: &str,
 ) -> Result<()> {

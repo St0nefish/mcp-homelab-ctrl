@@ -764,8 +764,11 @@ compose:                                   # §10.10; absent, no service may set
   grants:                                  # key: "project/service" only
     media-curator/whisper:
       image: ghcr.io/example/whisper:1.4@sha256:<hex>  # optional pin; exact match, no build
-      gpu: true                            # gpus, deploy.resources.reservations.devices, runtime other than runc
+      gpu: true                            # any device request (gpus, reservations, CDI devices), runtime other than runc
       group_add: [video]                   # [group name or id], matched exactly
+    box/infer:
+      devices: [nvidia.com/gpu=0]          # [exact CDI name]: named device requests only
+      group_add: ["44"]                    # a numeric gid, quoted or a YAML integer
     net/vpn:
       cap_add: [NET_ADMIN]                 # [capability name, upper case, no CAP_, not ALL]
       host_network: true                   # network_mode: host, container:<name>
@@ -810,7 +813,8 @@ pattern in the policy is absolute, so none begins with either. The `fs` mapping 
 | `write_proxies` entry | A grant key. Names the `project/service` (or every service of a `project`) whose vetted socket proxy may forward writes (§10.3) |
 | `compose.grants` key | A `project/service` grant key; a bare `project` fails the load (`PolicyError::ComposeGrant`). The grant key grammar admits no wildcard and there is no global entry. Unknown members of a grant are refused |
 | `compose.grants` `cap_add` entry | One of the Linux capability names (`policy::caps::CAPABILITIES`), upper case, without `CAP_`; `ALL` is refused (grant `privileged` instead). The load fails otherwise (`PolicyError::ComposeGrant`) |
-| `compose.grants` `group_add` entry | 1 to 32 of `[A-Za-z0-9_.-]`, not starting with `-` |
+| `compose.grants` `group_add` entry | 1 to 32 of `[A-Za-z0-9_.-]`, not starting with `-`; a YAML integer reads as its decimal text |
+| `compose.grants` `devices` entry | A fully qualified CDI device name `vendor/class=name`, at most 255 bytes: the vendor of `[A-Za-z0-9_.-]` and the class of `[A-Za-z0-9_-]`, each starting with a letter; the name of `[A-Za-z0-9_.:-]`, starting with a letter or digit; each ending with a letter or digit. No wildcard; no entry twice; a `/dev` path is refused (a host device node is a bind profile's `devices`). The load fails otherwise (`PolicyError::ComposeGrant`) |
 | `compose.grants` `image` | 1 to 512 bytes, no whitespace, control character or `$`, not starting with `-`. Pin a digest (`name:tag@sha256:<hex>`): a tag alone can be repushed |
 | `update` | Optional; absent, `helper.update` is `unavailable` (feature `update`, reason `not_configured`). Unknown members are refused. It is not part of `meta.policy_get`. The section is required on NixOS as well: it is the node's opt-in to remote updates, though NixOS uses neither member |
 | `update.registry_url` | `https://` followed by a host of `[A-Za-z0-9.-]` (no leading or trailing `-` or `.`, no `..`), an optional numeric port of at most five digits and an optional path of non-empty components, none `.`, `..` or containing `:`; only `[A-Za-z0-9._~/:-]` anywhere, so no userinfo, query, fragment or escape; at most 512 bytes; no trailing `/` (`check_registry_url`, `crates/hlctrl-priv/src/policy/mod.rs`). The load fails otherwise (`PolicyError::Update`, field `registry_url`) |
@@ -1275,7 +1279,7 @@ resolution, on the real path from §6.1.
 
 | Rule id | Match | Effect |
 |---|---|---|
-| `secret_dir` | `<root>/<dir>/…/secrets/**` under a root with `projects: true`: a `secrets` directory at any depth below a top-level directory (`floor::SECRETS_DIR`), because a project can lie at any depth (§10.1). A `secrets` name outside a projects root, or as a top-level directory itself, is ordinary | **Write-only.** `file.read` refuses. `dir.list` shows the name, kind, size and mtime only. Writes are allowed through `secret.set`, `secret.env_set`, `file.remove`, `file.attrs` and `dir.create`. `file.write` refuses, because secret content always goes through `secret.*` |
+| `secret_dir` | `<root>/<dir>/…/secrets/**` under a root with `projects: true`: a `secrets` directory at any depth below a top-level directory (`floor::SECRETS_DIR`), because a project can lie at any depth (§10.1). A `secrets` name outside a projects root, or as a top-level directory itself, is ordinary | **Write-only.** `file.read` refuses. `dir.list` shows the name, kind, size and mtime only. Writes are allowed through `secret.set`, `secret.env_set`, `secret.generate`, `secret.copy`, `file.remove`, `file.attrs` and `dir.create`; `secret.copy` also reads a source here, whose value never leaves the helper. `file.write` refuses, because secret content always goes through `secret.*` |
 | `secret_name` | File name `.htpasswd` or `acme.json`; extension `key`, `pem`, `p12` or `pfx`; name prefix `id_rsa`, `id_ecdsa` or `id_ed25519`, all case-insensitive (`floor::SECRET_FILE_NAMES`, `SECRET_EXTENSIONS`, `SECRET_NAME_PREFIXES`) | `file.read` refuses, and `dir.list` shows the name, kind, size and mtime only. `file.write` creates or replaces the file with `expect.absent` only (a sha256 to compare against would be a content oracle, so `expect.sha256` is `denied`), and its `stale_read.actual` is `present`, never a hash |
 | `snapshot_dir` | Any component `.zfs` or `.snapshots`, case-insensitive (`floor::SNAPSHOT_DIRS`) | Every path op refuses |
 | `docker_system` | Path `/**/docker/system/**`; dataset `**/docker/system/**` (`guard::ALWAYS_BLOCKED`, evaluated with the policy rules, so the `denied` names rule `docker_system`) | Every op refuses. The bind check alone has one exception: a read-only mount of docker's image or container state for the one `project/service` granted a `docker_state` profile (§10.3) |
@@ -1372,6 +1376,25 @@ the compose enumeration of §10.1 (`ops::project::ProjectResolver`, implemented 
   - A create that loses the race on the file name is `conflict`, reason `exists`: unlike
     `secret.set`, this op never computes or discloses a hash.
   - Result: `{created, replaced, before, after}`.
+- **`secret.generate`** writes a value the helper draws: `bytes` (`SecretBytes`, 16..=64,
+  default 32) random bytes from `getrandom`, as lowercase hex or unpadded base64url
+  (`SecretAlphabet`), to the whole secret `name` or, with `key`, to that one key of the env
+  file `name` (a key needs a name ending `.env`, and such a name needs a key; otherwise
+  `schema`). Under the project lock. A new whole secret is created 0400, a new env file
+  0600 (ids from `secrets/`, §7.3); an existing whole secret, or an existing assignment of
+  the key, is `conflict`, reason `exists`, unless `replace`, in which case it is written in
+  place (§7.6) or spliced as by `secret.env_set`. No hash is computed for the caller.
+  Result: `{created, replaced, before, after}`.
+- **`secret.copy`** copies a value between two secrets of the node: `from` and `to` are
+  each `{project, name, key?}` (the same pairing rule), of the same shape (both whole
+  files, or both env keys; otherwise `schema`), and not the same secret. Both projects
+  are locked EX as one key set. The source is read as `secret.env_keys` reads (the read
+  floor does not apply, since the value never leaves the helper): a whole file's bytes
+  verbatim, or one key's value through `env::env_value`, which reads only a `'v'`, a `"v"`
+  without `\`, `$` or `"`, or a bare `v` without whitespace, `#`, quotes, `\` or `$`, and
+  refuses any other form (`invalid_input`, naming the key and line). A missing source
+  file or key is `not_found`. The destination is written as by `secret.generate`. Result:
+  `{created, replaced, before, after}`: stats only, never a value or a digest.
 
 **Env parsing.** The helper uses the parser that exists today
 (`parse_env_assignments`, `env_keys`, `locate_env_key`, `check_env_value`,
@@ -1456,7 +1479,7 @@ and `ProjectName` stays the type of compose project resolution (§10.1) only.
 |---|---|
 | Path mutation inside a project directory (`<root with projects=true>/<project>/…`) | EX `project(<project>)` |
 | Path mutation outside any project directory | None (the CAS still applies) |
-| `compose.run` (every verb), `compose.build` | EX `project(p)` |
+| `compose.run` (every verb), `compose.build`, `compose.oneshot` | EX `project(p)` |
 | `compose.config` | SH `project(p)` |
 | Dataset op that is EX on target `D` (set, inherit, share, destroy_snapshot, release_hold) | EX `D`, SH every proper ancestor of `D` |
 | `zfs.create` of `D` | EX `project(p)` when its mountpoint (given or inherited) lies in project directory `p`; EX `D`; SH every proper ancestor of `D` |
@@ -1791,7 +1814,7 @@ discovery relies on the `config_files` label naming the real files
 | `dockerfile` | `services.*.build.dockerfile` (relative to the context, or absolute) |
 | `additional_context` | `services.*.build.additional_contexts.*` values that are local paths |
 | `build_ssh` | `services.*.build.ssh[]` entries of the form `id=<path>` |
-| `device` | `services.*.devices[]` source (long or short form) |
+| `device` | `services.*.devices[]` source (long or short form) that is an absolute path |
 | `compose_file` | Each `-f` file (pre-check) |
 | `dotenv` | The project's `.env`, and `<include project_directory>/.env` (pre-check) |
 
@@ -1801,7 +1824,10 @@ read-only). A relative path is joined to the project directory (to the context f
 `dockerfile`, to the naming file's directory in the pre-check); `~` is `/root`.
 
 `deploy.resources.reservations.devices` and `gpus` (CDI and runtime GPUs) carry no host
-path; they are judged as capabilities (§10.10), not here.
+path, and neither does a `devices[]` entry whose source is not absolute: that is a CDI
+device name (`nvidia.com/gpu=0`), never joined to the project directory. All three are
+judged as capabilities (§10.10), not here; a `device` path that is not absolute is
+refused `invalid_path`.
 
 **Service scope.** A top-level secret, config or include entry is checked with `service =
 null` against the project-level rules. It is also checked once per service that references
@@ -2100,6 +2126,41 @@ $DOCKER exec [-i] [-u <user>] [-w <workdir>] -- <full id> <argv…>
 - The exec is refused (`denied`, rule `exec_into_privileged`) when the target is privileged
   (§10.6) and `exec_into_privileged = false`.
 
+### 10.5.1 `compose.oneshot`
+
+Argv, cwd `<fd:dir>` (§6.5), after the pre-check, the service resolution of §10.1, the
+render and the bind and capability checks of `compose.run up` (§10.2, §10.10), all under
+EX `project(p)` held for the run:
+
+```text
+$DOCKER compose -p <p> --project-directory . -f <file>… [--profile <profile>…] run --rm
+  --no-deps -T --pull never --name <p>-<service>-oneshot-<16 hex> [-u <user>] [-w <workdir>]
+  -- <service> <argv…>
+```
+
+- `service`: a `ServiceName`, a lookup key into the project's services with every profile
+  enabled (`not_found` otherwise); the run enables the profiles §10.1 "Services" names.
+- `argv`, `user`, `workdir`, `timeout_secs?`, `max_output_bytes?`: as `docker.exec` (§10.5),
+  same newtypes and bounds. No stdin: stream 0 is `/dev/null`.
+- Every flag is a static fragment; no request field reaches a volume, port, env, env file,
+  entrypoint, label, build, detach, TTY or privilege flag. The `--name` is the helper's own
+  (`docker::args::OneshotName`, 8 bytes from `getrandom`), never a request's.
+- With `exec_into_privileged = false`, the rendered service is judged by the §10.6 rules
+  (`ops::compose::refuse_privileged_service`): `privileged`, `pid` or `network_mode: host`,
+  a listed `cap_add` entry, `devices` or `device_cgroup_rules`, a mount (bind, or named
+  volume binding a device) that reaches the socket, a writable mount of a listed host
+  directory. A refusal is `denied`, rule `exec_into_privileged` (reason `unjudgeable_mount`
+  for a mount the socket walk cannot judge); nothing runs.
+- **Output scrub.** As §10.5 (a), over the project's `secrets/`, and the rendered service's
+  `environment` values of every name a dotenv file there assigns (the values the container
+  gets); there is no `scrub_env`. A `secrets` directory or entry that cannot be read refuses
+  the run before the child starts.
+- At the timeout or output cap the helper kills the `docker compose run` client, then runs
+  `$DOCKER rm -f -- <name>`; the final response is `{exit_code, timed_out?, truncated?,
+  redactions?, container_left?}`, `container_left` true when that removal failed (a
+  `not_found` from docker counts as removed). A run that ended on its own is removed by
+  compose (`--rm`).
+
 ### 10.6 What "privileged" means
 
 For the exec toggle, a container is privileged when **any** of these holds in
@@ -2255,9 +2316,23 @@ false, allowed, rule}`; a service that sets none gets no report:
 | `pid`, `ipc`, `uts`, `cgroup` or `userns_mode`: `host`, `container:<name>` or `service:<name>` | `<key>:<value>` | `host_pid`, `host_ipc`, `host_uts`, `host_cgroup`, `host_userns` | `capability:host_namespace` |
 | a `security_opt` entry holding `unconfined`, or `label=disable` / `label:disable` | `security_opt:<entry>` | `unconfined` | `capability:unconfined` |
 | a `device_cgroup_rules` entry | `device_cgroup_rules:<entry>` | `device_cgroup_rules` | `capability:device_cgroup_rules` |
-| `gpus`, `deploy.resources.reservations.devices` | the field name | `gpu` | `capability:gpu` |
+| a `gpus` or `deploy.resources.reservations.devices` entry that names its devices (below) | `<field>:<name>`, one per device | `gpu`, or that name in `devices` | `capability:devices` |
+| any other `gpus` or `deploy.resources.reservations.devices` entry (any device) | the field name | `gpu` | `capability:gpu` |
+| a `devices` entry whose source is not absolute (a CDI name) | `devices:<name>` | `gpu`, or that name in `devices` | `capability:devices` |
 | a `runtime` other than `runc` (`nvidia`, ...) | `runtime:<value>` | `gpu` | `capability:gpu` |
 | a `group_add` entry | `group_add:<entry>` | that entry in `group_add` | `capability:group_add` |
+
+**Device requests.** Each entry of `gpus` and of `deploy.resources.reservations.devices`
+(`{driver, count, device_ids, capabilities, options}`) is judged on its own. It names its
+devices when it has `device_ids`, no `count` (or `count: 0`), no `options`, and a driver
+of `cdi`, `nvidia` or none (docker picks the `nvidia` driver for the `gpu` capability);
+its names are then each id as written for `cdi`, and `nvidia.com/gpu=<id>` otherwise, the
+CDI name the NVIDIA toolkit gives that GPU. Any other entry asks for any device: `count:
+all` or `-1`, a positive `count`, no `device_ids`, another driver, `options`, or a shape
+the check does not read (`gpus: all` is one such entry). A named device is admitted by
+the grant's `gpu` or by the exact name in its `devices`; any-device entries and a
+`runtime` only by `gpu`. `capabilities` is not judged: it selects driver features, not
+devices.
 
 Sharing another container's namespace (`container:<name>`, any container on the node) is
 judged exactly as sharing the host's, with the same grant field and rule: the content check
@@ -2274,9 +2349,11 @@ names: sharing another container's process, IPC or user namespace reaches that c
 processes and, through `/proc`, its filesystem, so the sharing service needs its own matching
 grant. An empty or `runc` `runtime` is the default and is not reported.
 A list entry that is not a string is reported as its JSON text, and a field that is not a
-list counts as one entry, so an unexpected shape is still refused. `devices` is not here:
-each device is a host path the bind check judges (§10.3, the `gpu` class and profile
-`devices`).
+list counts as one entry, so an unexpected shape is still refused. A `devices` entry with an
+absolute source is not here: it is a host path the bind check judges (§10.3, the `gpu`
+class and profile `devices`). A per-service allowlist of exact device nodes is a profile
+listing them in `devices`, granted to that `project/service` in `bind.grants`, with `gpu`
+left out of `bind.classes` (the class admits its nodes to every project).
 
 **Grants.** Only `compose.grants` in node policy (§5.2) admits a capability, and only for
 the exact `project/service` its key names. There is no project-wide grant (the load refuses
@@ -2284,7 +2361,9 @@ a bare-project key), no global grant, no wildcard and no flag that admits everyt
 allowed capability's rule is `compose_grant`. A grant admits exactly what it lists: a
 `cap_add` entry matches a granted name as docker reads it (any case, with or without
 `CAP_`), so granting `NET_ADMIN` admits `cap_net_admin` but not `SYS_ADMIN`, and `ALL`
-matches no grant; a `group_add` entry must equal a granted one. The grant lives in the node
+matches no grant; a `group_add` entry must equal a granted one (compose renders a numeric
+`group_add` as its decimal text, and the policy may write it quoted or as a YAML integer);
+a named device must equal a `devices` entry. The grant lives in the node
 policy the controller cannot write: no MCP grant token or tool argument carries or widens it.
 
 **Pinned image.** A grant with `image` admits nothing unless the service's rendered `image`
@@ -2443,14 +2522,14 @@ startup reconcile) or 10 minutes (`homelab_helper_update`) as `timeout`.
 
 | op | params | result | locks | stream | ctrl caller | argv | safety |
 |---|---|---|---|---|---|---|---|
-| `lock.session` | `keys: [LockKey]` (1..=4096, no `{kind, name}` twice; a project `name` is a `LockName`, §9.2); `wait_ms: 0..=30000`; `holder: {tool: mcp\|cli, op: String(≤64, [a-z0-9_.]), reason?: String(≤200)}` | `{held: [LockKey], since}` | As declared | - | `PrivClient::session` (`crates/hlctrl-core/src/priv_client.rs`); call sites `write_file` (`crates/hlctrl-core/src/files/apply.rs`), `remove_file`, `remove_dir` and `rename_file` (`crates/hlctrl-core/src/files/remove.rs`), `secret_set_matched` (`crates/hlctrl-core/src/files/secrets.rs`) and `ZfsManager::destroy_dataset` (`crates/hlctrl-core/src/fs/destroy.rs`) | native `flock` (§9) | Global order and `LOCK_NB` polling (§9.2). Released when the connection ends |
+| `lock.session` | `keys: [LockKey]` (1..=4096, no `{kind, name}` twice; a project `name` is a `LockName`, §9.2); `wait_ms: 0..=30000`; `holder: {tool: mcp\|cli, op: String(≤64, [a-z0-9_.]), reason?: String(≤200)}` | `{held: [LockKey], since}` | As declared | - | `PrivClient::session` (`crates/hlctrl-core/src/priv_client.rs`); call sites `write_file` (`crates/hlctrl-core/src/files/apply.rs`), `remove_file`, `remove_dir` and `rename_file` (`crates/hlctrl-core/src/files/remove.rs`), `secret_set_matched`, `secret_generate_matched` and `secret_copy_matched` (`crates/hlctrl-core/src/files/secrets.rs`) and `ZfsManager::destroy_dataset` (`crates/hlctrl-core/src/fs/destroy.rs`) | native `flock` (§9) | Global order and `LOCK_NB` polling (§9.2). Released when the connection ends |
 | `lock.status` | `keys?: [{kind, name}]` (1..=4096; a project `name` is a `LockName`, §9.2) | `[{key: {kind, name}, mode, pid, peer_uid?, holder?, since?}]`, the project `name` being the `LockName` as held | - | - | `lock_status` (`crates/hlctrl-core/src/node_ops.rs`), via `homelab_lock_status` (`crates/hlctrl-mcp/src/main.rs`) | native `/proc/locks` (§9.5) | Read-only; never takes a lock |
 
 ### 11.4 `path.*`, `dir.*`, `file.*`
 
 | op | params | result | locks | stream | ctrl caller | argv | safety |
 |---|---|---|---|---|---|---|---|
-| `path.resolve` | `path: PathRef` | `{exists, kind?, abs_path}`. The parent must exist (`not_found` otherwise) | - | - | `resolve_matched` (`crates/hlctrl-core/src/files/target.rs`), used by `resolve_file` and `resolve_dir` (same file) and by `secret_set_matched` (`crates/hlctrl-core/src/files/secrets.rs`) | native | A symlink is refused, not followed (§6.2) |
+| `path.resolve` | `path: PathRef` | `{exists, kind?, abs_path}`. The parent must exist (`not_found` otherwise) | - | - | `resolve_matched` (`crates/hlctrl-core/src/files/target.rs`), used by `resolve_file` and `resolve_dir` (same file) and by `secret_set_matched`, `secret_generate_matched` and `secret_copy_matched` (`crates/hlctrl-core/src/files/secrets.rs`) | native | A symlink is refused, not followed (§6.2) |
 | `path.stat` | `path: PathRef` | `Stat` (§7.8) | - | - | none (served by `stat` in `crates/hlctrl-priv/src/ops/path.rs`) | native `fstat` | Allowed on floored paths (metadata only) |
 | `dir.list` | `path: PathRef`; `depth: 1..=8` (default 1); `only: any\|files` (default `any`) | `{entries: [{rel, kind, size, mtime_ns, uid?, gid?, owner?, group?, mode?, nlink?, symlink_target?}], hidden: u32, truncated: bool}`. Entries are in byte order within each directory, a directory's children right after it. `uid`, `gid`, `owner`, `group`, `mode`, `nlink` and `symlink_target` are omitted on a read-floored entry. A name that is not UTF-8, or that the path grammar refuses (a control character; a joined path over 4096 bytes or 64 components), is hidden and counted, and nothing under it is visited | - | - | `list_dir` (`crates/hlctrl-core/src/files/list.rs`), via `homelab_file_read` (`crates/hlctrl-mcp/src/main.rs`) and `Cmd::FileList` (`crates/hlctrl-cli/src/main.rs`); `list_secrets` (`crates/hlctrl-core/src/files/secrets.rs`), via `homelab_secret_list` (`crates/hlctrl-mcp/src/main.rs`) | native `getdents64` on fds | Never descends a symlink or crosses into `.zfs` or `.snapshots`. Blocked entries are counted, not shown. Floored entries show metadata only. At most 10 000 entries, and at most 40 000 entries visited in all (shown, hidden, filtered out or descended into), after which `truncated` is set. Each directory is read up to the remaining budget only, so memory is bounded by the cap, not by the directory. The passwd and group files are read once per call |
 | `dir.create` | `path: PathRef`; `owner?`, `group?`: `Account`; `mode?: u32`; `parents: bool` (default false) | `{created: [rel], before, after}` | EX P if in a project | - | none (served by `create` in `crates/hlctrl-priv/src/ops/path.rs`) | native (§7.5) | Ownership per §7.2/§7.3; an existing directory is untouched (`created: []`, `before == after`). With `parents`, every prefix is checked against policy and floor before it is created; a file or symlink in the way is `conflict`/`denied` |
@@ -2470,6 +2549,8 @@ The target is always `<project dir>/secrets/<name>` (§8.1).
 | `secret.set` | `project: ProjectName`; `name: SecretName`; `expect: {absent} \| {sha256}`; `owner?`, `group?`; `mode?` (create only); `content: {stream, length ≤ 1 MiB, sha256}` | `{created, size, mtime_ns, before, after}` | EX P | in (0) | `secret_set` and `secret_set_matched` (`crates/hlctrl-core/src/files/secrets.rs`), via `homelab_secret_set` (`crates/hlctrl-mcp/src/main.rs`) | native (§7.4/§7.6) | Write-only: the value and its hash are never returned (except `stale_read.actual`) and never logged. Defaults per §8.1 |
 | `secret.env_keys` | `project`; `name: SecretName` (must end `.env`; otherwise `schema`) | `{keys: [String]}` | - | - | `list_secrets` and `refuse_repeated_keys` (`crates/hlctrl-core/src/files/secrets.rs`) | native | Key names only; the read floor does not apply, since no value leaves. An unclosed quote is `invalid_input` |
 | `secret.env_set` | `project`; `name` (`.env`); `key: EnvKey`; `value: {stream, length ≤ 64 KiB, sha256}`; `owner?`, `group?` (create only) | `{created, replaced, before, after}` | EX P | in (0) | The key path of `secret_set_matched` (`crates/hlctrl-core/src/files/secrets.rs`) | native (§8.1) | Splices on the node; the value never leaves the helper |
+| `secret.generate` | `project`; `name: SecretName`; `key?: EnvKey`; `bytes?: 16..=64` (32); `alphabet?: hex \| base64url` (hex); `replace?` (false) | `{created, replaced, before, after}` | EX P | - | `secret_generate_matched` (`crates/hlctrl-core/src/files/secrets.rs`), via `homelab_secret_generate` and `hlctrl secret-generate` | native (§8.1) | The value is drawn from `getrandom` in the helper and never leaves it |
+| `secret.copy` | `from`, `to`: `{project, name, key?}` of the same shape; `replace?` (false) | `{created, replaced, before, after}` | EX P (both) | - | `secret_copy_matched` (`crates/hlctrl-core/src/files/secrets.rs`), via `homelab_secret_copy` and `hlctrl secret-copy` | native (§8.1) | Read and written in the helper; no value or digest leaves |
 
 ### 11.6 `zfs.*`
 
@@ -2735,6 +2816,7 @@ container that exits between the two is left out; docker being absent is
 | `compose.config` | `project`; `candidate?: {file: rel, content: {stream, length ≤ 1 MiB, sha256}}` | `{ok, error?, services: [ServiceName], host_paths: [{service?, kind, path, read_only, allowed, rule}]}`; `rule` is the rule that allowed or refused the path (§10.3). When the pre-check refuses, compose is not run: `ok` is false and `host_paths` holds the pre-check's verdicts | SH P | in (0) | `validate_compose` and `validate_compose_in` (`crates/hlctrl-core/src/files/validate.rs`), via `write_validated` (`crates/hlctrl-mcp/src/main.rs`) | `$DOCKER compose -p <p> --project-directory . -f <file>… config --format json`, cwd `<fd:dir>` (§6.5). With a candidate (`candidate.file` must be one of the project's files, else `schema`), the project files are copied into a fresh directory `/run/hlctrl-priv/compose-<16 hex>` (mode 0700; the parent must be owned by the helper's uid with no group or other bits), named `<index>-<file name>`, with `candidate.file`'s content replaced; each `-f` is then `<fd:copy dir>/<index>-<file name>`, and the cwd (so `--project-directory`) is still the real directory. The copy directory is removed when the op ends. An `include` or `extends.file` path relative to a compose file resolves against the copy directory and fails validation | Reports and never refuses. **The rendered config is never returned**, because interpolation can expand secrets: only services, host paths and the error text (bounded) leave the helper |
 | `compose.run` | `project`; `verb: up\|rebuild\|start\|stop\|restart\|down\|rm\|rmi\|pull\|{kill: Signal}`, `Signal` one of `KILL`, `TERM`, `HUP`, `INT`, `USR1`, `USR2`, `STOP`, `CONT`; `services?: [ServiceName]` (1..=64; refused for `down` and `rmi`, required for `kill`) | streams 1/2; final `{exit_code}` | EX P (session or own) | out (1, 2) | `run_compose_streaming` (`crates/hlctrl-compose/src/dispatch.rs`), via `Scheduler::run` (`crates/hlctrl-compose/src/scheduler.rs`), `homelab_compose`, `homelab_compose_remove` and `run_compose` (`crates/hlctrl-mcp/src/main.rs`) and `run_compose_cmd` (`crates/hlctrl-cli/src/main.rs`) | `$DOCKER compose --progress json -p <p> --project-directory . -f <file>… [--profile <profile>…] <verb words> [--no-deps] [-- <svc>…]`, cwd `<fd:dir>` (§6.5). Verb words as `ComposeVerb::words` (`crates/hlctrl-priv/src/proto/docker_ops.rs`): `up -d`, `up -d --build`, `start`, `stop`, `restart`, `down`, `rm -f`, `down --rmi all`, `pull`, `kill -s SIG<signal>` (one static fragment per signal; no `--remove-orphans`, nothing removed). `--profile` only with `services`, for the profiles they are gated by (§10.1 "Services"); `--no-deps` only for `restart` with `services` | The pre-check (§10.2 step 1) runs for every verb, and the full bind check and the capability check (§10.10) for `up` and `rebuild`; a refusal is `bind_denied`, a config compose refuses is `validation_failed`. Services are resolved per §10.1. The final `{exit_code}` is compose's (or 128 + signal); a non-zero exit is not an error. The self-target refusal stays on the controller (`run_compose`, `crates/hlctrl-mcp/src/main.rs`) |
 | `compose.build` | `project`; `services?: [ServiceName]` (1..=64); `no_cache?: bool`; `pull?: bool` | streams 1/2; final `{exit_code}` | EX P (session or own) | out (1, 2) | `run_compose_streaming` (`crates/hlctrl-compose/src/dispatch.rs`), before `compose.run`, for a `rebuild` with `no_cache` or `pull`; both calls are made in one `lock.session` holding EX on the project (waiting 30 s, `locked` when busy), keyed on the top-level directory `compose.locate` names, so the ops reuse the held key | `$DOCKER compose --progress json -p <p> --project-directory . -f <file>… [--profile <profile>…] build [--no-cache] [--pull] [--with-dependencies -- <svc>…]`, cwd `<fd:dir>` (§6.5); `--with-dependencies` and the services only when services are named (Docker Compose 2.24.0 or newer) | The same pre-check, service resolution, bind check and capability check as `compose.run` `up`/`rebuild`; a refusal is `bind_denied`, a config compose refuses is `validation_failed`. The final `{exit_code}` is compose's; a non-zero exit is not an error. Killed after 2 hours or 64 MiB of output (`limit_exceeded`) |
+| `compose.oneshot` | `project`; `service: ServiceName`; `argv` (1..=64 `ExecArg`); `user?`; `workdir?`; `timeout_secs?`; `max_output_bytes?` | streams 1/2; final `{exit_code, timed_out?, truncated?, redactions?, container_left?}` | EX P (own) | out (1, 2) | `compose_oneshot` (`crates/hlctrl-core/src/node_ops.rs`), via `homelab_compose_run` (`crates/hlctrl-mcp/src/main.rs`) and `hlctrl compose-run` (`crates/hlctrl-cli/src/node_cmds.rs`) | §10.5.1 | The pre-check, service resolution, bind check and capability check of `compose.run` `up`, then the privileged judgement of the rendered service under `exec_into_privileged = false`; a refusal is `bind_denied`, `validation_failed` or `denied`, and nothing runs. Bounded and scrubbed as `docker.exec`; a killed run's container removed by name. The self-target refusal stays on the controller |
 | `compose.ps` | `project` | `[{name, service, state, image}]` | - | - | `check_project_with` (`crates/hlctrl-compose/src/checker.rs`), via `homelab_check` and `hlctrl compose check` (`check_report`, `crates/hlctrl-cli/src/main.rs`) | `$DOCKER compose -p <p> --project-directory . -f <file>… ps -a --format json`, cwd `<fd:dir>` (§6.5) | Read. The pre-check (§10.2 step 1) runs first. Both output shapes are read: one JSON array (older compose) or one object per line |
 
 **Compose's stderr is redacted** (`compose::redact`). compose reads every `env_file` itself,

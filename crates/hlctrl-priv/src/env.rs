@@ -300,6 +300,14 @@ pub enum EnvEditError {
          single-quoted env value cannot hold"
     )]
     UnquotableValue { key: String },
+    /// A value [`env_value`] does not read: its meaning would depend on how
+    /// a consumer treats quotes, escapes, `$` or a trailing comment.
+    #[error(
+        "the value of {key} on line {line} is not in a form that is copied verbatim: \
+         single-quoted, double-quoted without \\ $ or \" inside, or bare without whitespace, \
+         #, quotes, \\ or $"
+    )]
+    UncopyableValue { key: String, line: usize },
 }
 
 /// Find where `key` is set in env file `content`.
@@ -336,6 +344,56 @@ pub fn locate_env_key(content: &str, key: &EnvKey) -> Result<EnvSlot, EnvEditErr
         });
     }
     Ok(EnvSlot::Replace(target.value_start..target.line_end))
+}
+
+/// The value `key` is set to in env file `content`, or `None` when the file
+/// does not assign it (`secret.copy` reads a source key this way).
+///
+/// Only a value whose meaning is unambiguous is read, so the copy is the
+/// value every consumer sees: `'v'` (no `'` inside), `"v"` (no `\`, `$` or
+/// `"` inside) or a bare `v` (no whitespace, `#`, quote, `\` or `$`), filling
+/// the rest of its line exactly from just past the `=`: whitespace after the
+/// `=` is refused, never trimmed. A value's bytes are never trimmed. The
+/// value is borrowed from `content`; nothing here copies it.
+///
+/// # Errors
+///
+/// As [`locate_env_key`] (the file does not parse, a key is repeated, the
+/// value spans lines); [`EnvEditError::EmptyValue`] for an empty value;
+/// [`EnvEditError::UncopyableValue`] for any other form.
+pub fn env_value<'a>(content: &'a str, key: &EnvKey) -> Result<Option<&'a str>, EnvEditError> {
+    let EnvSlot::Replace(range) = locate_env_key(content, key)? else {
+        return Ok(None);
+    };
+    let raw = &content[range.clone()];
+    let uncopyable = || EnvEditError::UncopyableValue {
+        key: key.to_string(),
+        line: content[..range.start].matches('\n').count() + 1,
+    };
+    if raw.is_empty() {
+        return Err(EnvEditError::EmptyValue {
+            key: key.to_string(),
+        });
+    }
+    let quoted = |q: char, forbidden: &[char]| -> Option<&'a str> {
+        let inner = raw.strip_prefix(q)?.strip_suffix(q)?;
+        (!inner.contains(forbidden)).then_some(inner)
+    };
+    let value = match raw.chars().next() {
+        Some('\'') => quoted('\'', &['\'']),
+        Some('"') => quoted('"', &['"', '\\', '$']),
+        _ => (!raw.contains(|c: char| {
+            c.is_ascii_whitespace() || matches!(c, '#' | '\'' | '"' | '\\' | '$')
+        }))
+        .then_some(raw),
+    };
+    match value {
+        Some("") => Err(EnvEditError::EmptyValue {
+            key: key.to_string(),
+        }),
+        Some(v) => Ok(Some(v)),
+        None => Err(uncopyable()),
+    }
 }
 
 /// Refuse a value that cannot be written as a single-quoted env value.
@@ -643,6 +701,68 @@ AFTER=1
             set("", "H", "$argon2id$v=19$m=65536 #x").unwrap(),
             "H='$argon2id$v=19$m=65536 #x'\n"
         );
+    }
+
+    #[test]
+    fn env_value_reads_unambiguous_forms_verbatim() {
+        let env = "A='a b#$\"'\nexport B=\"x y\"\nC=plain\r\nD ='spaced sep'\n";
+        assert_eq!(env_value(env, &key("A")).unwrap(), Some("a b#$\""));
+        assert_eq!(env_value(env, &key("B")).unwrap(), Some("x y"));
+        assert_eq!(
+            env_value(env, &key("C")).unwrap(),
+            Some("plain"),
+            "one CRLF is the line ending, not the value"
+        );
+        assert_eq!(env_value(env, &key("D")).unwrap(), Some("spaced sep"));
+        assert_eq!(env_value(env, &key("E")).unwrap(), None);
+        // What the splicer writes, the reader reads back.
+        let written = splice_env_value("", &EnvSlot::Append, &key("K"), "v$1 #x");
+        assert_eq!(env_value(&written, &key("K")).unwrap(), Some("v$1 #x"));
+    }
+
+    #[test]
+    fn env_value_refuses_ambiguous_forms_without_echoing_them() {
+        for line in [
+            "A=CANARY # comment",
+            "A= CANARY",
+            "A= 'CANARY'",
+            "A=CANARY\t",
+            "A=\"CANARY\\n\"",
+            "A=\"CANARY$HOME\"",
+            "A='CANARY' # c",
+            "A=CAN$ARY",
+            "A='CANARY",
+            "A=\"CANARY",
+            // `\r\r\n`: one CRLF ends the line, the other `\r` is data.
+            "A=CANARY\r\r",
+        ] {
+            let content = format!("Z=1\n{line}\n");
+            match env_value(&content, &key("A")) {
+                Err(e @ EnvEditError::UncopyableValue { .. }) => {
+                    assert!(!e.to_string().contains("CANARY"), "{e}");
+                    assert!(e.to_string().contains("line 2"), "{e}");
+                }
+                Err(EnvEditError::Parse(_)) => {}
+                other => panic!("{line:?}: {other:?}"),
+            }
+        }
+        for empty in ["A=\n", "A=''\n", "A=\"\"\n"] {
+            assert!(
+                matches!(
+                    env_value(empty, &key("A")),
+                    Err(EnvEditError::EmptyValue { .. })
+                ),
+                "{empty:?}"
+            );
+        }
+        assert!(matches!(
+            env_value("A=1\nA=2\n", &key("A")),
+            Err(EnvEditError::Repeated { .. })
+        ));
+        assert!(matches!(
+            env_value("A='l1\nl2'\n", &key("A")),
+            Err(EnvEditError::MultiLine { .. })
+        ));
     }
 
     mod props {

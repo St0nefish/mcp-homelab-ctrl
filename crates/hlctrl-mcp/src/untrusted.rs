@@ -74,6 +74,8 @@ pub const UNTRUSTED: &[(&str, &[&str])] = &[
     ("homelab_file_attrs", &[]),
     ("homelab_secret_list", &[]),
     ("homelab_secret_set", &[]),
+    ("homelab_secret_generate", &[]),
+    ("homelab_secret_copy", &[]),
     ("homelab_file_remove", &[]),
     ("homelab_file_rename", &[]),
     ("homelab_dataset_create", &[]),
@@ -100,6 +102,7 @@ pub const UNTRUSTED: &[(&str, &[&str])] = &[
     ("homelab_helper_update", &[]),
     ("homelab_helper_status", &[]),
     ("homelab_docker_exec", &["/stdout", "/stderr"]),
+    ("homelab_compose_run", &["/stdout", "/stderr"]),
     ("homelab_lock_status", &["/locks/*/holder/reason"]),
     (
         "homelab_changelog_list",

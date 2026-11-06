@@ -320,7 +320,7 @@ fn cases() -> Vec<Case> {
             "own secrets via a device",
             APP,
             K::Device,
-            "./secrets/db",
+            "/fast/docker/web/secrets/db",
             false,
             "floor:secret_dir",
         ),
@@ -1418,6 +1418,49 @@ fn classes_admit_their_paths_and_nothing_else() {
     );
 }
 
+/// A `devices:` entry that is not an absolute path is a CDI device name,
+/// not a host path: extraction makes it a device request, and a device path
+/// that is not absolute never resolves beneath the project directory.
+#[test]
+fn a_cdi_device_name_is_no_project_local_path() {
+    let fs = fs();
+    for b in [Bind::default(), class_bind()] {
+        for name in [
+            "nvidia.com/gpu=0",
+            "nvidia.com/gpu=all",
+            "cdi:vendor.com/class=0",
+            "cdi",
+            "dev/dri",
+            "./dev/dri",
+        ] {
+            assert_eq!(
+                one(&b, K::Device, name, false, &fs),
+                "invalid_path",
+                "{name}"
+            );
+        }
+    }
+    let cfg = serde_json::json!({"services": {"app": {"image": "x", "devices": [
+        "nvidia.com/gpu=0",
+        "cdi:vendor.com/class=0:/dev/x",
+        {"source": "vendor.com/class=1", "target": "vendor.com/class=1", "permissions": "rwm"},
+        "/dev/dri:/dev/dri"
+    ]}}});
+    let r = crate::compose::extract::rendered(cfg.to_string().as_bytes(), "web").unwrap();
+    let devices: Vec<&str> = r
+        .host_paths
+        .iter()
+        .filter(|h| h.kind == K::Device)
+        .map(|h| h.path.as_str())
+        .collect();
+    assert_eq!(devices, ["/dev/dri"]);
+    let verdicts = web_scope_check(&Bind::default(), &r.host_paths, &r.facts, &fs);
+    assert!(
+        !verdicts.iter().any(|v| v == "ok:project_local"),
+        "{verdicts:?}"
+    );
+}
+
 /// A class is an allowance at rule 7: symlink and floor refusals win.
 #[test]
 fn floors_and_symlinks_win_over_classes() {
@@ -1573,7 +1616,9 @@ fn each_disqualifier_leaves_the_socket_to_the_profiles() {
         ("cap_add", |f| f.cap_add = vec!["NET_ADMIN".into()]),
         ("group_add", |f| f.group_add = vec!["video".into()]),
         ("device request", |f| {
-            f.device_requests = vec!["gpus".into()]
+            f.device_requests = vec![crate::compose::extract::DeviceRequest::Runtime(
+                "nvidia".into(),
+            )]
         }),
         ("devices", |f| f.devices = true),
         ("host namespace", |f| f.host_namespace = true),
@@ -2097,7 +2142,7 @@ bind:
         "symlink"
     );
     assert_eq!(
-        run(&rw, "manager", K::Device, "./boxes", false),
+        run(&rw, "manager", K::Device, "/fast/docker/ctl/boxes", false),
         "floor:secret_dir"
     );
     assert_eq!(

@@ -14,8 +14,8 @@ use serde_json::json;
 use super::btrfs_ops::{BtrfsSnapshot, BtrfsSnapshotResult};
 use super::fs_ops::{
     DirCreate, DirCreateResult, DirEntry, DirList, DirListResult, FileAttrs, FileRead,
-    FileReadResult, FileRemove, FileRename, FileWrite, FileWriteResult, PathStat, SecretSet,
-    SecretSetResult,
+    FileReadResult, FileRemove, FileRename, FileWrite, FileWriteResult, PathStat, SecretCopy,
+    SecretGenerate, SecretPutResult, SecretSet, SecretSetResult,
 };
 use super::ops::{Op, result_value};
 use super::stream::Sha256Hex;
@@ -146,6 +146,14 @@ fn fs_results_with_stats_round_trip() {
             before: Some(stat(m)),
             after: Some(stat(m + 1)),
         });
+        let put = SecretPutResult {
+            created: false,
+            replaced: true,
+            before: Some(stat(m)),
+            after: Some(stat(m + 1)),
+        };
+        round_trip::<SecretGenerate>(&put);
+        round_trip::<SecretCopy>(&put);
         round_trip::<DirList>(&DirListResult {
             entries: vec![DirEntry {
                 rel: "x".into(),

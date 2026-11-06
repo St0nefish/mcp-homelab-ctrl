@@ -23,13 +23,32 @@ mix settings with inline secrets are served **masked** instead of denied (§3.5)
 
 ## 1. Scope
 
-In scope: any file under the root a project lives in (a `projects = true` root of the node policy) that the path guard admits.
+In scope: any file under a root of the node policy that the path guard admits,
+named one of two ways:
+
+- **By service.** `service` (+`node?`) and a path relative to the service's
+  project directory, found by discovery and `compose.locate`.
+- **By root.** `root` + `node` and a path relative to that policy root,
+  wherever in it the path lies: nested directories no compose project holds
+  (a test corpus, a run's output, configuration a sibling stack reads) are
+  reachable this way. The root name is a lookup key into the policy the
+  node's helper reports; the `compose` and `env` keywords need a service.
+
+A path is relative either way; an absolute path is never accepted. A
+root-addressed path in a projects root belongs to the compose project whose
+directory holds it (`compose.discover`, the deepest such directory), and is
+locked, validated and granted as that project's; a path in no project has no
+project: under a projects root it is locked by its top-level directory (the
+key the helper takes there), in a root that holds no projects it takes no
+lock, and a compose file name there is refused for writes (`denied`, rule
+`unvalidated_compose`). The root itself is read-only (`root_itself`).
 
 Out of scope:
 
 - **Services whose files an external git-driven deploy overwrites.** An on-node
   edit to one is lost at the next deploy. Nothing detects or guards this.
-- Anything outside the project's root.
+- Anything outside the node policy's roots.
+- An absolute path.
 
 ---
 
@@ -39,7 +58,8 @@ Out of scope:
   §8) before a command is built: component-wise matching, `..` rejected, floor
   deny → config deny → allow-list → default deny, config narrows only.
 - **Allow-list:** the root the project lives in, as the helper reports it (a node can have
-  several), narrowed by the node policy's `fs` mapping (`allow_paths`).
+  several), or the root a root-addressed call names, narrowed by the node
+  policy's `fs` mapping (`allow_paths`).
 - **Config deny list:** the node policy's `block_paths` (`/etc/hlctrl/policy.yaml`, read from the node's helper): operator-configured paths and globs under the project's policy root
   that tools must not touch. Narrows only. Deny entries may glob inside a
   component (`/**/*.env`, `/**/.env.*`, `/**/*.sqlite*`), still matched one
@@ -327,7 +347,9 @@ and referenced from the file with a `{{ … }}` reference through
 
 `homelab_file_remove`, `homelab_file_rename` and `homelab_file_write` with
 `kind: dir` follow the same resolution, guard, lock and pre-write snapshot steps
-(§5); their arguments are in TOOLS.md.
+(§5); their arguments are in TOOLS.md. Every file tool takes `service`
+(+`node?`) or `root` + `node` (§1), exactly one; below, `service` stands for
+either, and a path is relative to the service directory or the root.
 
 ### `homelab_file_read` of a directory
 
@@ -472,7 +494,9 @@ the same code):
    it on a non-directory), no setuid or sticky bit, no symbolic mode. A bad value is `invalid_input` before any node is touched; no other
    string reaches `chown` or `chmod`. `homelab_secret_set` additionally checks
    its 1Password backend is configured before touching a node.
-2. Resolve the target (discovery, `compose.locate`, then `path.resolve`) and evaluate the guard.
+2. Resolve the target (discovery and `compose.locate`, or for a root-addressed
+   path the policy's root and `compose.discover` for the enclosing project, then
+   `path.resolve`) and evaluate the guard.
 3. Read the file (the helper's `file.read`, capped at 1 MiB), check `read_sha256`
    against it, and apply the edit in memory. The read is byte-exact: no line
    ending is stripped from the file's content.
@@ -480,7 +504,10 @@ the same code):
    file, additionally `compose.config` against the candidate on the node; `.env`
    syntax.
 5. Open a session holding the project's lock (exclusive; an advisory `flock` held
-   by the helper). A lock not acquired within 5 seconds is `locked`.
+   by the helper). A lock not acquired within 5 seconds is `locked`. A path in
+   no project holds its top-level directory's lock under a projects root; in a
+   root that holds no projects there is no lock to hold, and each of the steps
+   below is one helper call on its own connection.
 6. Take a pre-write snapshot of the dataset or subvolume that owns the path (`pre-`
    naming, §9.3 of the safety architecture). A failed snapshot fails the call;
    a path no snapshot-capable volume owns proceeds without one.

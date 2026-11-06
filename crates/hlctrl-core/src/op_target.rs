@@ -40,10 +40,12 @@ pub enum OpTarget {
         #[serde(skip_serializing_if = "Option::is_none")]
         root: Option<String>,
     },
-    /// A file or directory on a node, inside a compose project's directory.
+    /// A file or directory on a node: inside a compose project's directory,
+    /// or (`project` `None`, reached through a policy root) in none.
     Path {
         node: String,
-        project: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        project: Option<String>,
         path: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         root: Option<String>,
@@ -104,7 +106,7 @@ impl fmt::Display for OpTarget {
             ),
             OpTarget::Path {
                 node,
-                project,
+                project: Some(project),
                 path,
                 root,
             } => write!(
@@ -112,6 +114,18 @@ impl fmt::Display for OpTarget {
                 "path {path} (project {project}{}) on {node}",
                 in_root(root)
             ),
+            OpTarget::Path {
+                node,
+                project: None,
+                path,
+                root: Some(root),
+            } => write!(f, "path {path} (root {root}) on {node}"),
+            OpTarget::Path {
+                node,
+                project: None,
+                path,
+                root: None,
+            } => write!(f, "path {path} on {node}"),
             OpTarget::Dataset { node, dataset } => write!(f, "dataset {dataset} on {node}"),
             OpTarget::Mountpoint { node, path } => write!(f, "mountpoint {path} on {node}"),
             OpTarget::Node { node } => write!(f, "node {node}"),
@@ -171,7 +185,7 @@ mod tests {
         );
         let p = OpTarget::Path {
             node: "charlie".into(),
-            project: "web".into(),
+            project: Some("web".into()),
             path: "/srv/docker/web/compose.yaml".into(),
             root: None,
         };
@@ -185,6 +199,28 @@ mod tests {
             root: Some("docker".into()),
         };
         assert_eq!(project.to_string(), "project web in root docker on charlie");
+    }
+
+    /// A path in no project, reached through a policy root, names no
+    /// project in its JSON and says its root.
+    #[test]
+    fn a_path_in_no_project_has_no_project_field() {
+        let p = OpTarget::Path {
+            node: "charlie".into(),
+            project: None,
+            path: "/srv/work/runs/out.txt".into(),
+            root: Some("work".into()),
+        };
+        assert_eq!(
+            serde_json::to_value(&p).unwrap(),
+            json!({"type": "path", "node": "charlie", "path": "/srv/work/runs/out.txt",
+                   "root": "work"})
+        );
+        assert_eq!(
+            p.to_string(),
+            "path /srv/work/runs/out.txt (root work) on charlie"
+        );
+        assert_eq!(p.node(), Some("charlie"));
     }
 
     #[test]

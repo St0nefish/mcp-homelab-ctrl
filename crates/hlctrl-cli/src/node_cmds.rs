@@ -54,7 +54,7 @@ use serde_json::{Value, json};
 use hlctrl_core::HlError;
 use hlctrl_core::changelog::{ChangeRecord, EntryMode};
 use hlctrl_core::config::Config;
-use hlctrl_core::discovery::{exec_container, resolve_target, which};
+use hlctrl_core::discovery::{NameMatch, exec_container, resolve_target, which, which_with};
 use hlctrl_core::error::envelope;
 use hlctrl_core::files::apply::{HolderTool, write_holder};
 use hlctrl_core::files::attrs::AttrRequest;
@@ -62,10 +62,11 @@ use hlctrl_core::files::change::{self, FileTarget};
 use hlctrl_core::files::edit::Edit;
 use hlctrl_core::files::remove as file_remove;
 use hlctrl_core::files::secrets::{
-    EnvKey, SecretWrite, check_secret_name, secret_list, secret_set_matched,
-    validate_secret_set_target,
+    CopyRequest, EnvKey, GenerateRequest, SecretAlphabet, SecretTarget, SecretWrite,
+    check_copy_shape, check_secret_name, secret_bytes, secret_copy_matched,
+    secret_generate_matched, secret_list, secret_set_matched, validate_secret_set_target,
 };
-use hlctrl_core::files::target::{FileSelector, ResolvedFile, resolve_file};
+use hlctrl_core::files::target::{FileAddress, FileSelector, ResolvedFile, resolve_addressed};
 use hlctrl_core::fs::btrfs_target::{self, BtrfsSnapshotPath, SubvolumePath};
 use hlctrl_core::fs::capability::Capability;
 use hlctrl_core::fs::dataset_diff::DiffRequest;
@@ -155,6 +156,141 @@ impl From<SecretTransformArg> for SecretTransform {
             SecretTransformArg::Argon2id => SecretTransform::Argon2id,
         }
     }
+}
+
+/// `--alphabet` values for `secret-generate`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum SecretAlphabetArg {
+    /// Lowercase hex, two characters per byte.
+    Hex,
+    /// Unpadded URL-safe base64 (`A-Z a-z 0-9 - _`).
+    Base64url,
+}
+
+impl From<SecretAlphabetArg> for SecretAlphabet {
+    fn from(a: SecretAlphabetArg) -> Self {
+        match a {
+            SecretAlphabetArg::Hex => SecretAlphabet::Hex,
+            SecretAlphabetArg::Base64url => SecretAlphabet::Base64url,
+        }
+    }
+}
+
+/// `secret-generate`'s arguments: a struct of their own, so the command
+/// enum's derived parser stays small.
+#[derive(Debug, clap::Args)]
+pub struct SecretGenerateArgs {
+    /// Service name.
+    service: String,
+    /// Limit to a single node.
+    #[arg(long)]
+    node: Option<String>,
+    /// The secret file's name inside the service's `secrets/`.
+    #[arg(long)]
+    name: String,
+    /// Set only this key of the env file `--name`, as `KEY='value'`.
+    #[arg(long)]
+    key: Option<String>,
+    /// Random bytes to draw, 16 to 64 [default: 32].
+    #[arg(long)]
+    bytes: Option<u32>,
+    /// How the bytes are written [default: hex].
+    #[arg(long, value_enum)]
+    alphabet: Option<SecretAlphabetArg>,
+    /// Overwrite an existing value.
+    #[arg(long)]
+    replace: bool,
+    /// Why; recorded in the changelog (the value never is).
+    #[arg(long)]
+    reason: Option<String>,
+    /// Write no changelog entry for this change; `--reason` still names
+    /// the lock holder, and is still required where the policy requires
+    /// one.
+    #[arg(long)]
+    no_changelog: bool,
+    /// Skip the typed-name confirmation.
+    #[arg(long, short = 'y')]
+    yes: bool,
+}
+
+/// `compose-run`'s arguments, as [`SecretGenerateArgs`].
+#[derive(Debug, clap::Args)]
+pub struct ComposeRunArgs {
+    /// The compose project: a project, service or container name, matched
+    /// exactly.
+    service: String,
+    /// The compose service of that project to run the command in.
+    compose_service: String,
+    /// Limit to a single node.
+    #[arg(long)]
+    node: Option<String>,
+    /// User to run as inside the container.
+    #[arg(long)]
+    user: Option<String>,
+    /// Absolute working directory inside the container.
+    #[arg(long)]
+    workdir: Option<String>,
+    /// Kill the run after this many seconds, 1 to 3600 (default 60).
+    #[arg(long)]
+    timeout_secs: Option<u32>,
+    /// Kill the run once stdout and stderr together pass this many bytes,
+    /// 1 to 16777216 (default 1048576).
+    #[arg(long)]
+    max_output_bytes: Option<u32>,
+    /// Why; required, recorded in the changelog.
+    #[arg(long)]
+    reason: String,
+    /// Skip the typed-service confirmation.
+    #[arg(long, short = 'y')]
+    yes: bool,
+    /// The command and its arguments, after `--`.
+    #[arg(last = true, required = true, value_name = "ARGV")]
+    argv: Vec<String>,
+}
+
+/// `secret-copy`'s arguments, as [`SecretGenerateArgs`].
+#[derive(Debug, clap::Args)]
+pub struct SecretCopyArgs {
+    /// The service whose secret is copied.
+    from_service: String,
+    /// The service the secret is copied to.
+    to_service: String,
+    /// The node both services run on [default: the one each runs on].
+    #[arg(long)]
+    node: Option<String>,
+    /// The source secret's name inside `FROM_SERVICE`'s `secrets/`.
+    #[arg(long)]
+    from_name: String,
+    /// The env-file key to copy (when `--from-name` ends `.env`).
+    #[arg(long)]
+    from_key: Option<String>,
+    /// The destination secret's name inside `TO_SERVICE`'s `secrets/`.
+    #[arg(long)]
+    to_name: String,
+    /// The env-file key to set (when `--to-name` ends `.env`).
+    #[arg(long)]
+    to_key: Option<String>,
+    /// Overwrite an existing value.
+    #[arg(long)]
+    replace: bool,
+    /// Why; recorded in the changelog (the value never is).
+    #[arg(long)]
+    reason: Option<String>,
+    /// Write no changelog entry for this change; `--reason` still names
+    /// the lock holder, and is still required where the policy requires
+    /// one.
+    #[arg(long)]
+    no_changelog: bool,
+    /// Skip the typed-name confirmation.
+    #[arg(long, short = 'y')]
+    yes: bool,
+}
+
+/// An optional `--key` / `--from-key` / `--to-key`, parsed as the MCP tools
+/// parse theirs.
+fn env_key_arg(key: Option<&str>) -> std::result::Result<Option<EnvKey>, HlError> {
+    key.map(|k| EnvKey::parse(k).map_err(HlError::from))
+        .transpose()
 }
 
 /// One search/replace pair of an `--edits-file`: the MCP tool's `edits`
@@ -256,6 +392,19 @@ pub enum SanoidCmd {
     },
 }
 
+/// What a file command's path is relative to: a service's directory, or
+/// (`--root`, which needs `--node`) a policy root of that node.
+#[derive(Debug, Clone, clap::Args)]
+pub struct FileAddrArgs {
+    /// Service name (or `--root`).
+    #[arg(required_unless_present = "root")]
+    pub service: Option<String>,
+    /// A policy root of `--node` instead of a service: paths are relative to
+    /// that root, wherever in it they lie.
+    #[arg(long, conflicts_with = "service", requires = "node")]
+    pub root: Option<String>,
+}
+
 /// The node-helper commands.
 #[derive(Debug, Subcommand)]
 pub enum NodeCmd {
@@ -276,8 +425,8 @@ pub enum NodeCmd {
     /// `--reason` is recorded in the changelog.
     #[command(name = "file-edit")]
     FileEdit {
-        /// Service name.
-        service: String,
+        #[command(flatten)]
+        addr: FileAddrArgs,
         /// Limit to a single node.
         #[arg(long)]
         node: Option<String>,
@@ -328,8 +477,8 @@ pub enum NodeCmd {
     /// `--reason` is recorded in the changelog.
     #[command(name = "file-write")]
     FileWrite {
-        /// Service name.
-        service: String,
+        #[command(flatten)]
+        addr: FileAddrArgs,
         /// Limit to a single node.
         #[arg(long)]
         node: Option<String>,
@@ -370,8 +519,8 @@ pub enum NodeCmd {
     /// directory. At least one of them is required.
     #[command(name = "file-attrs")]
     FileAttrs {
-        /// Service name.
-        service: String,
+        #[command(flatten)]
+        addr: FileAddrArgs,
         /// Limit to a single node.
         #[arg(long)]
         node: Option<String>,
@@ -405,8 +554,8 @@ pub enum NodeCmd {
     /// recorded in the changelog.
     #[command(name = "file-remove")]
     FileRemove {
-        /// Service name.
-        service: String,
+        #[command(flatten)]
+        addr: FileAddrArgs,
         /// Limit to a single node.
         #[arg(long)]
         node: Option<String>,
@@ -437,8 +586,8 @@ pub enum NodeCmd {
     /// not recorded. `--reason` is recorded in the changelog.
     #[command(name = "dir-create")]
     DirCreate {
-        /// Service name.
-        service: String,
+        #[command(flatten)]
+        addr: FileAddrArgs,
         /// Limit to a single node.
         #[arg(long)]
         node: Option<String>,
@@ -472,8 +621,8 @@ pub enum NodeCmd {
     /// recorded in the changelog.
     #[command(name = "dir-remove")]
     DirRemove {
-        /// Service name.
-        service: String,
+        #[command(flatten)]
+        addr: FileAddrArgs,
         /// Limit to a single node.
         #[arg(long)]
         node: Option<String>,
@@ -497,8 +646,8 @@ pub enum NodeCmd {
     /// existing file. `--reason` is recorded in the changelog.
     #[command(name = "file-rename")]
     FileRename {
-        /// Service name.
-        service: String,
+        #[command(flatten)]
+        addr: FileAddrArgs,
         /// Limit to a single node.
         #[arg(long)]
         node: Option<String>,
@@ -576,6 +725,28 @@ pub enum NodeCmd {
         #[arg(long, short = 'y')]
         yes: bool,
     },
+
+    /// Generate a random docker secret on the node (`homelab_secret_generate`).
+    ///
+    /// The node's helper draws `--bytes` random bytes and writes them as
+    /// `--alphabet` to the secret `--name`, or with `--key` to that one key of
+    /// the env file `--name` (ending `.env`). The value is never printed,
+    /// logged or recorded, and never leaves the node. An existing secret or
+    /// key is refused unless `--replace`. The secret NAME must be retyped to
+    /// confirm, unless `--yes`.
+    #[command(name = "secret-generate")]
+    SecretGenerate(SecretGenerateArgs),
+
+    /// Copy a docker secret's value from one service to another on the same
+    /// node (`homelab_secret_copy`), inside the node's helper.
+    ///
+    /// Whole secret file to whole secret file, or with `--from-key` and
+    /// `--to-key` env-file key to env-file key. The value is never printed,
+    /// logged or recorded, and never leaves the node. An existing destination
+    /// secret or key is refused unless `--replace`. The destination NAME must
+    /// be retyped to confirm, unless `--yes`.
+    #[command(name = "secret-copy")]
+    SecretCopy(SecretCopyArgs),
 
     /// List a ZFS dataset's snapshots in creation order, with age, createtxg,
     /// userrefs and user holds (read-only).
@@ -928,6 +1099,29 @@ pub enum NodeCmd {
         argv: Vec<String>,
     },
 
+    /// Run a one-shot command in a new container of one compose service
+    /// (`homelab_compose_run`: `docker compose run --rm --no-deps -T --pull
+    /// never`, no TTY, no stdin). NOT undoable; known secret values in the
+    /// output are replaced (the count is `redactions`).
+    ///
+    /// `service` names the compose project, matched exactly (a project,
+    /// service or container name, never a substring; a project with no
+    /// container is found too); `compose_service` the service of it the
+    /// command runs in, resolved by the node against the project's own
+    /// compose config. The command is the argv after `--`, never a shell
+    /// string. The container is the service as its definition renders it,
+    /// which must pass the bind and capability checks `up` makes; the image
+    /// is never pulled, and dependencies are not started. A non-zero exit is
+    /// a result (`exit_code`), not an error; the run is killed at
+    /// `--timeout-secs` (default 60) or once stdout and stderr together pass
+    /// `--max-output-bytes` (default 1 MiB), and the node then removes the
+    /// container (`container_left`: it could not). `--reason` is required
+    /// and is recorded in the changelog. The compose service's name (shown
+    /// on stderr with its project and node) must be retyped to confirm,
+    /// unless `--yes`.
+    #[command(name = "compose-run")]
+    ComposeRun(ComposeRunArgs),
+
     /// File an infrastructure issue in the configured Gitea repository.
     ///
     /// The tool of the same name over MCP, with the same JSON answer: the
@@ -1211,7 +1405,7 @@ pub async fn execute(
 ) -> Result<Value> {
     match cmd {
         NodeCmd::FileEdit {
-            service,
+            addr,
             node,
             path,
             target,
@@ -1238,7 +1432,7 @@ pub async fn execute(
             let edits = edits_file.as_deref().map(read_edits).transpose()?;
             let edit = change::file_edit(edits, content)?;
             let attrs = AttrRequest::parse(owner.as_deref(), group.as_deref(), mode.as_deref())?;
-            let resolved = file_selected(env, &service, node.as_deref(), &selector).await?;
+            let resolved = file_selected(env, &file_address(&addr, &node)?, &selector).await?;
             let entry = node_entry(env, &resolved)?;
             let holder = write_holder(HolderTool::Cli, "file.edit", reason.as_deref());
             let changed = change::edit_file(
@@ -1263,7 +1457,7 @@ pub async fn execute(
         }
 
         NodeCmd::FileWrite {
-            service,
+            addr,
             node,
             path,
             content,
@@ -1278,7 +1472,7 @@ pub async fn execute(
             let content = text_arg("content", content, content_file)?
                 .ok_or_else(|| anyhow!("supply --content or --content-file"))?;
             let attrs = AttrRequest::parse(owner.as_deref(), group.as_deref(), mode.as_deref())?;
-            let resolved = file_target(env, &service, node.as_deref(), &path).await?;
+            let resolved = file_target(env, &file_address(&addr, &node)?, &path).await?;
             let entry = node_entry(env, &resolved)?;
             let holder = write_holder(HolderTool::Cli, "file.write", reason.as_deref());
             let changed = change::write_whole(
@@ -1303,7 +1497,7 @@ pub async fn execute(
         }
 
         NodeCmd::FileAttrs {
-            service,
+            addr,
             node,
             path,
             owner,
@@ -1314,7 +1508,7 @@ pub async fn execute(
         } => {
             let attrs = AttrRequest::parse(owner.as_deref(), group.as_deref(), mode.as_deref())?;
             change::require_attrs(&attrs)?;
-            let resolved = file_target(env, &service, node.as_deref(), &path).await?;
+            let resolved = file_target(env, &file_address(&addr, &node)?, &path).await?;
             let changed = change::change_attrs(env.runner.as_ref(), &resolved, &attrs).await?;
             let changelog = log_file_change(
                 env,
@@ -1328,7 +1522,7 @@ pub async fn execute(
         }
 
         NodeCmd::FileRemove {
-            service,
+            addr,
             node,
             path,
             read_sha256,
@@ -1337,7 +1531,7 @@ pub async fn execute(
             yes,
         } => {
             let expect = file_remove::remove_expectation(read_sha256.as_deref())?;
-            let resolved = file_target(env, &service, node.as_deref(), &path).await?;
+            let resolved = file_target(env, &file_address(&addr, &node)?, &path).await?;
             confirmed(yes, &path, confirm)?;
             let entry = env
                 .inv
@@ -1361,7 +1555,7 @@ pub async fn execute(
         }
 
         NodeCmd::DirCreate {
-            service,
+            addr,
             node,
             path,
             owner,
@@ -1371,7 +1565,7 @@ pub async fn execute(
             no_changelog,
         } => {
             let attrs = AttrRequest::parse(owner.as_deref(), group.as_deref(), mode.as_deref())?;
-            let resolved = file_target(env, &service, node.as_deref(), &path).await?;
+            let resolved = file_target(env, &file_address(&addr, &node)?, &path).await?;
             let entry = env
                 .inv
                 .get(&resolved.node)
@@ -1403,14 +1597,14 @@ pub async fn execute(
         }
 
         NodeCmd::DirRemove {
-            service,
+            addr,
             node,
             path,
             reason,
             no_changelog,
             yes,
         } => {
-            let resolved = file_target(env, &service, node.as_deref(), &path).await?;
+            let resolved = file_target(env, &file_address(&addr, &node)?, &path).await?;
             confirmed(yes, &path, confirm)?;
             let entry = env
                 .inv
@@ -1433,16 +1627,24 @@ pub async fn execute(
         }
 
         NodeCmd::FileRename {
-            service,
+            addr,
             node,
             from,
             to,
             reason,
             no_changelog,
         } => {
-            let from = file_target(env, &service, node.as_deref(), &from).await?;
+            let address = file_address(&addr, &node)?;
+            let from = file_target(env, &address, &from).await?;
             // The destination resolves on the node the source did.
-            let to = file_target(env, &service, Some(&from.node), &to).await?;
+            let address = match address {
+                FileAddress::Service { service, .. } => FileAddress::Service {
+                    service,
+                    node: Some(from.node.clone()),
+                },
+                root @ FileAddress::Root { .. } => root,
+            };
+            let to = file_target(env, &address, &to).await?;
             let entry = env
                 .inv
                 .get(&from.node)
@@ -1544,6 +1746,137 @@ pub async fn execute(
                     ChangeRecord {
                         area: "files",
                         op: "secret.set",
+                        node: &written.result.node,
+                        subject: &written.changelog_subject(),
+                    },
+                    reason.as_deref(),
+                    EntryMode::from_flag(!no_changelog),
+                )
+                .await;
+            Ok(written.to_value(changelog))
+        }
+
+        NodeCmd::SecretGenerate(SecretGenerateArgs {
+            service,
+            node,
+            name,
+            key,
+            bytes,
+            alphabet,
+            replace,
+            reason,
+            no_changelog,
+            yes,
+        }) => {
+            let key = env_key_arg(key.as_deref())?;
+            let target = SecretTarget {
+                name: &name,
+                key: key.as_ref(),
+            };
+            target.check()?;
+            let bytes = secret_bytes(bytes)?;
+            let matched = resolve_target(
+                which(
+                    env.runner.as_ref(),
+                    env.inv,
+                    env.cfg,
+                    &service,
+                    node.as_deref(),
+                )
+                .await?
+                .matches,
+                node.as_deref(),
+            )?;
+            confirmed(yes, &name, confirm)?;
+            let req = GenerateRequest {
+                target,
+                bytes,
+                alphabet: alphabet.map_or(SecretAlphabet::Hex, SecretAlphabet::from),
+                replace,
+                holder: write_holder(HolderTool::Cli, "secret.generate", reason.as_deref()),
+            };
+            let written =
+                secret_generate_matched(env.runner.as_ref(), env.inv, env.cfg, matched, req)
+                    .await?;
+            let changelog = env
+                .log_as(
+                    ChangeRecord {
+                        area: "files",
+                        op: "secret.generate",
+                        node: &written.result.node,
+                        subject: &written.changelog_subject(),
+                    },
+                    reason.as_deref(),
+                    EntryMode::from_flag(!no_changelog),
+                )
+                .await;
+            Ok(written.to_value(changelog))
+        }
+
+        NodeCmd::SecretCopy(SecretCopyArgs {
+            from_service,
+            to_service,
+            node,
+            from_name,
+            from_key,
+            to_name,
+            to_key,
+            replace,
+            reason,
+            no_changelog,
+            yes,
+        }) => {
+            let from_key = env_key_arg(from_key.as_deref())?;
+            let to_key = env_key_arg(to_key.as_deref())?;
+            let from = SecretTarget {
+                name: &from_name,
+                key: from_key.as_ref(),
+            };
+            let to = SecretTarget {
+                name: &to_name,
+                key: to_key.as_ref(),
+            };
+            from.check()?;
+            to.check()?;
+            check_copy_shape(&from, &to)?;
+            let mut matched = Vec::with_capacity(2);
+            for service in [&from_service, &to_service] {
+                matched.push(resolve_target(
+                    which(
+                        env.runner.as_ref(),
+                        env.inv,
+                        env.cfg,
+                        service,
+                        node.as_deref(),
+                    )
+                    .await?
+                    .matches,
+                    node.as_deref(),
+                )?);
+            }
+            let to_matched = matched.pop().expect("two services");
+            let from_matched = matched.pop().expect("two services");
+            confirmed(yes, &to_name, confirm)?;
+            let req = CopyRequest {
+                from,
+                to,
+                replace,
+                holder: write_holder(HolderTool::Cli, "secret.copy", reason.as_deref()),
+            };
+            let written = secret_copy_matched(
+                env.runner.as_ref(),
+                env.inv,
+                env.cfg,
+                from_matched,
+                to_matched,
+                req,
+            )
+            .await?;
+            let changelog = env
+                .log_as(
+                    ChangeRecord {
+                        area: "files",
+                        op: "secret.copy",
                         node: &written.result.node,
                         subject: &written.changelog_subject(),
                     },
@@ -2204,7 +2537,7 @@ pub async fn execute(
                 env.cfg,
                 &GitRepo::new(&env.cfg.state_root),
                 &tokio::sync::RwLock::new(()),
-                &m,
+                node_ops::ExecSite::Container(&m),
                 &argv,
                 Some(&reason),
                 node_ops::docker_exec(
@@ -2213,6 +2546,80 @@ pub async fn execute(
                     &env.cfg.deploy_user,
                     &m.node,
                     container,
+                    req,
+                ),
+            )
+            .await
+            .map_err(Into::into)
+        }
+
+        NodeCmd::ComposeRun(ComposeRunArgs {
+            service,
+            compose_service,
+            node,
+            user,
+            workdir,
+            timeout_secs,
+            max_output_bytes,
+            reason,
+            yes,
+            argv,
+        }) => {
+            // The caller's values first, as the MCP tool does: a bad argv or
+            // service name costs no session.
+            let req = node_ops::exec_request(
+                &argv,
+                user.as_deref(),
+                workdir.as_deref(),
+                timeout_secs,
+                max_output_bytes,
+            )?;
+            let compose_service = node_ops::oneshot_service(&compose_service)?;
+            if reason.trim().is_empty() {
+                return Err(HlError::ReasonRequired.into());
+            }
+            // Exactly by name, to one project (as the MCP tool).
+            let m = resolve_target(
+                which_with(
+                    env.runner.as_ref(),
+                    env.inv,
+                    env.cfg,
+                    &service,
+                    node.as_deref(),
+                    NameMatch::Exact,
+                )
+                .await?
+                .matches,
+                node.as_deref(),
+            )?;
+            let project = node_ops::oneshot_project(&m)?;
+            if !yes {
+                eprintln!(
+                    "compose-run on node {} in project {}, service {}: {}",
+                    m.node,
+                    m.project,
+                    compose_service.as_str(),
+                    argv.first().map_or("", String::as_str),
+                );
+            }
+            confirmed(yes, compose_service.as_str(), confirm)?;
+            node_ops::run_recorded_exec(
+                env.cfg,
+                &GitRepo::new(&env.cfg.state_root),
+                &tokio::sync::RwLock::new(()),
+                node_ops::ExecSite::Oneshot {
+                    project: &m,
+                    service: compose_service.as_str(),
+                },
+                &argv,
+                Some(&reason),
+                node_ops::compose_oneshot(
+                    env.runner.as_ref(),
+                    env.inv,
+                    &env.cfg.deploy_user,
+                    &m.node,
+                    project,
+                    compose_service.clone(),
                     req,
                 ),
             )
@@ -2305,28 +2712,31 @@ pub async fn execute(
     }
 }
 
-async fn file_target(
-    env: &Env<'_>,
-    service: &str,
-    node: Option<&str>,
-    rel: &str,
-) -> Result<ResolvedFile> {
-    file_selected(env, service, node, &FileSelector::Relative(rel.to_string())).await
+/// The address a file command's `service`, `--root` and `--node` name: the
+/// MCP file tools' rule ([`FileAddress::parse`]).
+pub(crate) fn file_address(addr: &FileAddrArgs, node: &Option<String>) -> Result<FileAddress> {
+    Ok(FileAddress::parse(
+        addr.service.as_deref(),
+        addr.root.as_deref(),
+        node.as_deref(),
+    )?)
+}
+
+async fn file_target(env: &Env<'_>, address: &FileAddress, rel: &str) -> Result<ResolvedFile> {
+    file_selected(env, address, &FileSelector::Relative(rel.to_string())).await
 }
 
 /// [`file_target`] for any [`FileSelector`] (a path, or `compose` / `env`).
 async fn file_selected(
     env: &Env<'_>,
-    service: &str,
-    node: Option<&str>,
+    address: &FileAddress,
     selector: &FileSelector,
 ) -> Result<ResolvedFile> {
-    Ok(resolve_file(
+    Ok(resolve_addressed(
         env.runner.as_ref(),
         env.inv,
         env.cfg,
-        service,
-        node,
+        address,
         selector,
         Operation::Mutate,
     )
@@ -2841,6 +3251,45 @@ mod tests {
             ],
             &["secret-list", "myapp", "--node", "charlie"],
             &[
+                "secret-generate",
+                "myapp",
+                "--node",
+                "charlie",
+                "--name",
+                "app.env",
+                "--key",
+                "K",
+                "--bytes",
+                "32",
+                "--alphabet",
+                "hex",
+                "--replace",
+                "--reason",
+                "why",
+                "--no-changelog",
+                "-y",
+            ],
+            &[
+                "secret-copy",
+                "sonarr",
+                "seerr",
+                "--node",
+                "charlie",
+                "--from-name",
+                "sonarr.env",
+                "--from-key",
+                "API_KEY",
+                "--to-name",
+                "seerr.env",
+                "--to-key",
+                "SONARR_API_KEY",
+                "--replace",
+                "--reason",
+                "why",
+                "--no-changelog",
+                "-y",
+            ],
+            &[
                 "secret-set",
                 "myapp",
                 "--name",
@@ -2883,6 +3332,27 @@ mod tests {
                 "-la",
             ],
             &[
+                "compose-run",
+                "myapp",
+                "migrate",
+                "--node",
+                "charlie",
+                "--user",
+                "app",
+                "--workdir",
+                "/app",
+                "--timeout-secs",
+                "5",
+                "--max-output-bytes",
+                "4096",
+                "--reason",
+                "why",
+                "-y",
+                "--",
+                "manage",
+                "migrate",
+            ],
+            &[
                 "docker-image-prune",
                 "charlie",
                 "--unused-older-than-hours",
@@ -2900,11 +3370,15 @@ mod tests {
             let _ = parse(args);
         }
         assert!(Harness::try_parse_from(["hlctrl", "file-remove", "myapp"]).is_err());
-        // `docker-exec` needs a reason and an argv after `--`.
+        // `docker-exec` and `compose-run` need a reason and an argv after `--`,
+        // and `compose-run` a compose service.
         for bad in [
             &["docker-exec", "myapp", "--", "ls"][..],
             &["docker-exec", "myapp", "--reason", "why"],
             &["docker-exec", "myapp", "--reason", "why", "--"],
+            &["compose-run", "myapp", "migrate", "--", "ls"],
+            &["compose-run", "myapp", "migrate", "--reason", "why"],
+            &["compose-run", "myapp", "--reason", "why", "--", "ls"],
         ] {
             let mut args = vec!["hlctrl"];
             args.extend_from_slice(bad);
@@ -4224,6 +4698,71 @@ mod tests {
         assert!(writes.lock().unwrap().is_empty());
     }
 
+    /// `--root` with `--node` addresses a path by policy root, as the MCP
+    /// tools' `root` does: a nested directory in no project, locked by its
+    /// top-level directory; the same address rules refuse the same input.
+    #[tokio::test]
+    async fn file_write_by_root_writes_a_path_in_no_project() {
+        use hlctrl_core::priv_client::proto::docker_ops::{ComposeDiscover, DiscoverResult};
+        let (h, inv, writes) = content_helper("", false);
+        h.on::<ComposeDiscover, _>(|_| {
+            Ok(DiscoverResult {
+                projects: vec![],
+                skipped: vec![],
+            })
+        });
+        let out = run_file_cmd(
+            &h,
+            &inv,
+            &[
+                "file-write",
+                "--root",
+                "apps",
+                "--node",
+                "charlie",
+                "--path",
+                "corpus/case-1/out.txt",
+                "--content",
+                "out\n",
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["created"], true);
+        assert_eq!(out["path"], "/srv/apps/corpus/case-1/out.txt");
+        assert_eq!(writes.lock().unwrap()[0].1, "out\n");
+        let keys: Vec<String> = h.sessions()[0]
+            .params
+            .keys
+            .iter()
+            .map(|k| k.name.clone())
+            .collect();
+        assert_eq!(keys, ["corpus"]);
+
+        // A compose file in no project could not be validated: refused.
+        let e = run_file_cmd(
+            &h,
+            &inv,
+            &[
+                "file-write",
+                "--root",
+                "apps",
+                "--node",
+                "charlie",
+                "--path",
+                "corpus/compose.yaml",
+                "--content",
+                "services: {}\n",
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(hl(&e), HlError::Denied { .. }), "{e:?}");
+        assert_eq!(writes.lock().unwrap().len(), 1);
+    }
+
     #[tokio::test]
     async fn file_write_creates_and_overwrites_under_the_hash_rule() {
         // Creating: no hash, the write expects the file absent.
@@ -5456,6 +5995,287 @@ mod tests {
         assert!(matches!(hl(&e), HlError::NotFound { .. }), "{e:?}");
     }
 
+    // ---- compose-run, against a canned helper --------------------------------------
+
+    fn oneshot_helper() -> (FakeHelper, Inventory) {
+        use hlctrl_core::priv_client::proto::docker_ops::{ComposeOneshot, OneshotResult};
+        use hlctrl_core::priv_client::proto::stream::{STREAM_ERR, STREAM_OUT};
+        let (h, inv) = file_helper();
+        h.on_ctx::<ComposeOneshot, _>(|ctx, _| {
+            ctx.write_output(STREAM_OUT, b"out \r\n\n")?;
+            ctx.write_output(STREAM_ERR, b"err ")?;
+            Ok(OneshotResult {
+                exit_code: 2,
+                timed_out: false,
+                truncated: false,
+                redactions: 0,
+                container_left: false,
+            })
+        });
+        (h, inv)
+    }
+
+    #[tokio::test]
+    async fn compose_run_sends_our_project_and_the_argv_verbatim() {
+        use hlctrl_core::priv_client::proto::docker_ops::{ComposeOneshot, OneshotResult};
+        let (h, inv) = oneshot_helper();
+        h.on::<ComposeOneshot, _>(|p| {
+            assert_eq!(p.project.as_str(), "myapp");
+            assert_eq!(p.service.as_str(), "migrate");
+            let argv: Vec<&str> = p.argv.iter().map(|a| a.as_str()).collect();
+            assert_eq!(argv, ["sh", "-c", "--now", " -la "]);
+            assert_eq!(p.user.as_ref().map(|u| u.as_str()), Some("app"));
+            assert_eq!(p.workdir.as_ref().map(|w| w.as_str()), Some("/app"));
+            assert_eq!(p.timeout_secs.map(|t| t.get()), Some(5));
+            assert_eq!(p.max_output_bytes.map(|m| m.get()), Some(4096));
+            Ok(OneshotResult {
+                exit_code: 0,
+                timed_out: true,
+                truncated: false,
+                redactions: 0,
+                container_left: true,
+            })
+        });
+        let out = run_file_cmd(
+            &h,
+            &inv,
+            &[
+                "compose-run",
+                "myapp",
+                "migrate",
+                "--user",
+                "app",
+                "--workdir",
+                "/app",
+                "--timeout-secs",
+                "5",
+                "--max-output-bytes",
+                "4096",
+                "--reason",
+                "migrate",
+                "--yes",
+                "--",
+                "sh",
+                "-c",
+                "--now",
+                " -la ",
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["node"], "charlie");
+        assert_eq!(out["project"], "myapp");
+        assert_eq!(out["service"], "migrate");
+        assert_eq!(out["timed_out"], true);
+        assert_eq!(out["container_left"], true);
+        assert_eq!(out["note"], node_ops::ONESHOT_LEFT_NOTE);
+        assert_eq!(out["changelog"]["logged"], false);
+        assert_eq!(h.calls_of(Method::ComposeOneshot).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn compose_run_prints_the_bytes_the_command_wrote_and_its_exit_code() {
+        let (h, inv) = oneshot_helper();
+        let out = run_file_cmd(
+            &h,
+            &inv,
+            &[
+                "compose-run",
+                "myapp",
+                "myapp",
+                "--reason",
+                "r",
+                "-y",
+                "--",
+                "false",
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["exit_code"], 2, "a non-zero exit is a result");
+        assert_eq!(out["stdout"], "out \r\n\n", "nothing trimmed");
+        assert_eq!(out["stderr"], "err ");
+        assert!(out.get("note").is_none(), "{out}");
+    }
+
+    #[tokio::test]
+    async fn compose_run_refuses_a_blank_reason_and_bad_input_before_any_session() {
+        let (h, inv) = oneshot_helper();
+        for args in [
+            &[
+                "compose-run",
+                "myapp",
+                "myapp",
+                "--reason",
+                " ",
+                "-y",
+                "--",
+                "ls",
+            ][..],
+            &[
+                "compose-run",
+                "myapp",
+                "myapp",
+                "--reason",
+                "r",
+                "-y",
+                "--",
+                "",
+            ],
+            &[
+                "compose-run",
+                "myapp",
+                "web*",
+                "--reason",
+                "r",
+                "-y",
+                "--",
+                "ls",
+            ],
+            &[
+                "compose-run",
+                "myapp",
+                "a/b",
+                "--reason",
+                "r",
+                "-y",
+                "--",
+                "ls",
+            ],
+            &[
+                "compose-run",
+                "myapp",
+                "myapp",
+                "--reason",
+                "r",
+                "--timeout-secs",
+                "0",
+                "-y",
+                "--",
+                "ls",
+            ],
+        ] {
+            let e = run_file_cmd(&h, &inv, args, &never_asked)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    hl(&e),
+                    HlError::ReasonRequired | HlError::InvalidInput { .. }
+                ),
+                "{args:?}: {e:?}"
+            );
+        }
+        assert!(h.calls().is_empty(), "{:?}", h.methods());
+        assert!(h.sessions().is_empty());
+    }
+
+    #[tokio::test]
+    async fn compose_run_confirms_the_compose_service_and_never_resolves_a_substring() {
+        use hlctrl_core::priv_client::proto::docker_ops::{ComposeLocate, PsFilter};
+        let (h, inv) = oneshot_helper();
+        let asked = std::sync::Mutex::new(Vec::new());
+        let ask = |t: &str| -> Result<()> {
+            asked.lock().unwrap().push(t.to_string());
+            bail!("declined")
+        };
+        let e = run_file_cmd(
+            &h,
+            &inv,
+            &[
+                "compose-run",
+                "myapp",
+                "migrate",
+                "--reason",
+                "r",
+                "--",
+                "ls",
+            ],
+            &ask,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e.to_string(), "declined");
+        assert_eq!(*asked.lock().unwrap(), ["migrate"]);
+        assert!(h.calls_of(Method::ComposeOneshot).is_empty());
+
+        h.on::<DockerPs, _>(|p| {
+            Ok(match p.filter {
+                PsFilter::All => vec![myapp_row("myapp", "running")],
+                _ => vec![],
+            })
+        });
+        h.on::<ComposeLocate, _>(|_| Err(HelperError::new(ErrorKind::NotFound, "no project")));
+        let e = run_file_cmd(
+            &h,
+            &inv,
+            &[
+                "compose-run",
+                "myap",
+                "myapp",
+                "--reason",
+                "r",
+                "-y",
+                "--",
+                "ls",
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(hl(&e), HlError::NotFound { .. }), "{e:?}");
+        assert!(h.calls_of(Method::ComposeOneshot).is_empty());
+    }
+
+    #[tokio::test]
+    async fn compose_run_keeps_a_helper_refusal_typed() {
+        use hlctrl_core::priv_client::proto::docker_ops::ComposeOneshot;
+        let (h, inv) = oneshot_helper();
+        h.on::<ComposeOneshot, _>(|_| Err(HelperError::new(ErrorKind::BindDenied, "no")));
+        let e = run_file_cmd(
+            &h,
+            &inv,
+            &[
+                "compose-run",
+                "myapp",
+                "myapp",
+                "--reason",
+                "r",
+                "-y",
+                "--",
+                "ls",
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(hl(&e), HlError::Helper { error, .. } if error.kind == ErrorKind::BindDenied),
+            "{e:?}"
+        );
+        h.on::<ComposeOneshot, _>(|_| Err(HelperError::new(ErrorKind::NotFound, "no service")));
+        let e = run_file_cmd(
+            &h,
+            &inv,
+            &[
+                "compose-run",
+                "myapp",
+                "nope",
+                "--reason",
+                "r",
+                "-y",
+                "--",
+                "ls",
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(hl(&e), HlError::NotFound { .. }), "{e:?}");
+    }
+
     // ---- secrets, against a canned helper ------------------------------------------
 
     /// A resolver whose `op` prints `value`, written into `dir`.
@@ -5729,6 +6549,229 @@ mod tests {
         }
         assert!(h.calls().is_empty(), "{:?}", h.methods());
         assert!(h.sessions().is_empty());
+    }
+
+    /// [`file_helper`] with a second project, `seerr`, beside `myapp`.
+    fn two_project_helper() -> (FakeHelper, Inventory) {
+        use hlctrl_core::priv_client::proto::docker_ops::{
+            ComposeLocate, LocateResult, ProjectSource, PsFilter,
+        };
+        use hlctrl_core::priv_client::proto::types::{PathRef, RelPath, RootName};
+        let (h, inv) = file_helper();
+        let row = |p: &str| ContainerRow {
+            id: format!("{:0>64}", p.len()),
+            name: p.into(),
+            state: "running".into(),
+            status: "Up".into(),
+            image: "img".into(),
+            project: Some(p.into()),
+            service: Some(p.into()),
+            working_dir: Some(format!("/srv/apps/{p}")),
+            config_files: Some(vec![format!("/srv/apps/{p}/compose.yaml")]),
+            ports: vec![],
+        };
+        let rows = [row("myapp"), row("seerr")];
+        h.on::<DockerPs, _>(move |p| {
+            Ok(rows
+                .iter()
+                .filter(|r| match &p.filter {
+                    PsFilter::All => true,
+                    PsFilter::Project(x) => r.project.as_deref() == Some(x.as_str()),
+                    PsFilter::Service(x) => r.service.as_deref() == Some(x.as_str()),
+                    PsFilter::Name(x) => r.name == x.as_str(),
+                })
+                .cloned()
+                .collect())
+        });
+        h.on::<ComposeLocate, _>(|p| {
+            Ok(LocateResult {
+                dir: PathRef {
+                    root: RootName::parse("apps").unwrap(),
+                    rel: RelPath::parse(p.project.as_str()).unwrap(),
+                },
+                files: vec![RelPath::parse("compose.yaml").unwrap()],
+                from: ProjectSource::Probe,
+            })
+        });
+        (h, inv)
+    }
+
+    fn put_result() -> hlctrl_core::priv_client::proto::fs_ops::SecretPutResult {
+        hlctrl_core::priv_client::proto::fs_ops::SecretPutResult {
+            created: true,
+            replaced: false,
+            before: None,
+            after: Some(stat()),
+        }
+    }
+
+    #[tokio::test]
+    async fn secret_generate_asks_the_helper_for_a_value_and_confirms_the_name() {
+        use hlctrl_core::priv_client::proto::fs_ops::{SecretAlphabet, SecretGenerate};
+        let (h, inv) = file_helper();
+        h.on::<SecretGenerate, _>(|p| {
+            assert_eq!(p.project.as_str(), "myapp");
+            assert_eq!(p.name.as_str(), "app.env");
+            assert_eq!(p.key.as_ref().map(|k| k.as_str()), Some("SECRET_KEY"));
+            assert_eq!(p.bytes.get(), 48);
+            assert_eq!(p.alphabet, SecretAlphabet::Base64url);
+            assert!(p.replace);
+            Ok(put_result())
+        });
+        let asked = AtomicUsize::new(0);
+        let confirm = |target: &str| {
+            assert_eq!(target, "app.env");
+            asked.fetch_add(1, SeqCst);
+            Ok(())
+        };
+        let out = run_secret_cmd(
+            &h,
+            &inv,
+            None,
+            &[
+                "secret-generate",
+                "myapp",
+                "--name",
+                "app.env",
+                "--key",
+                "SECRET_KEY",
+                "--bytes",
+                "48",
+                "--alphabet",
+                "base64url",
+                "--replace",
+                "--no-changelog",
+            ],
+            &confirm,
+        )
+        .await
+        .unwrap();
+        assert_eq!(asked.load(SeqCst), 1);
+        assert_eq!(out["key"], "SECRET_KEY");
+        assert_eq!(out["created"], true);
+        assert_eq!(out["path"], "/srv/apps/myapp/secrets/app.env");
+        assert_eq!(h.sessions()[0].params.holder.op, "secret.generate");
+
+        // Bounds and pairing are refused before any node is asked.
+        let before = h.calls().len();
+        for args in [
+            &[
+                "secret-generate",
+                "myapp",
+                "--name",
+                "x",
+                "--bytes",
+                "8",
+                "-y",
+            ][..],
+            &["secret-generate", "myapp", "--name", "x.env", "-y"],
+            &[
+                "secret-generate",
+                "myapp",
+                "--name",
+                "x",
+                "--key",
+                "K",
+                "-y",
+            ],
+        ] {
+            let err = run_secret_cmd(&h, &inv, None, args, &never_asked)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err.downcast_ref::<HlError>(),
+                    Some(HlError::InvalidInput { .. })
+                ),
+                "{args:?}: {err:?}"
+            );
+        }
+        assert_eq!(h.calls().len(), before);
+    }
+
+    #[tokio::test]
+    async fn secret_copy_names_both_sides_and_locks_both_projects() {
+        use hlctrl_core::priv_client::proto::fs_ops::SecretCopy;
+        let (h, inv) = two_project_helper();
+        h.on::<SecretCopy, _>(|p| {
+            assert_eq!(p.from.project.as_str(), "myapp");
+            assert_eq!(p.from.name.as_str(), "myapp.env");
+            assert_eq!(p.from.key.as_ref().map(|k| k.as_str()), Some("API_KEY"));
+            assert_eq!(p.to.project.as_str(), "seerr");
+            assert_eq!(
+                p.to.key.as_ref().map(|k| k.as_str()),
+                Some("SONARR_API_KEY")
+            );
+            assert!(!p.replace);
+            Ok(put_result())
+        });
+        let out = run_secret_cmd(
+            &h,
+            &inv,
+            None,
+            &[
+                "secret-copy",
+                "myapp",
+                "seerr",
+                "--from-name",
+                "myapp.env",
+                "--from-key",
+                "API_KEY",
+                "--to-name",
+                "seerr.env",
+                "--to-key",
+                "SONARR_API_KEY",
+                "--no-changelog",
+            ],
+            &|target: &str| {
+                assert_eq!(target, "seerr.env");
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["service"], "seerr");
+        assert_eq!(out["from"]["service"], "myapp");
+        assert_eq!(out["from"]["path"], "/srv/apps/myapp/secrets/myapp.env");
+        let mut locked: Vec<String> = h.sessions()[0]
+            .params
+            .keys
+            .iter()
+            .map(|k| k.name.clone())
+            .collect();
+        locked.sort();
+        assert_eq!(locked, ["myapp", "seerr"]);
+
+        // Mixed shapes are refused before any node is asked.
+        let before = h.calls().len();
+        let err = run_secret_cmd(
+            &h,
+            &inv,
+            None,
+            &[
+                "secret-copy",
+                "myapp",
+                "seerr",
+                "--from-name",
+                "pw",
+                "--to-name",
+                "seerr.env",
+                "--to-key",
+                "K",
+                "-y",
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(
+                err.downcast_ref::<HlError>(),
+                Some(HlError::InvalidInput { .. })
+            ),
+            "{err:?}"
+        );
+        assert_eq!(h.calls().len(), before);
     }
 
     #[tokio::test]

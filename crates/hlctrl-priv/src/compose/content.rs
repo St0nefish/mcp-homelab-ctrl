@@ -16,7 +16,9 @@
 //! | `pid`/`ipc`/`uts`/`cgroup`/`userns_mode: host`, `container:<name>` or `service:<name>` | `<key>:<value>` | `host_pid`/`host_ipc`/`host_uts`/`host_cgroup`/`host_userns` | `capability:host_namespace` |
 //! | an unconfining `security_opt` | `security_opt:<entry>` | `unconfined` | `capability:unconfined` |
 //! | a `device_cgroup_rules` entry | `device_cgroup_rules:<entry>` | `device_cgroup_rules` | `capability:device_cgroup_rules` |
-//! | `gpus`, `deploy.resources.reservations.devices` | the field | `gpu` | `capability:gpu` |
+//! | a `gpus` or `deploy.resources.reservations.devices` entry naming its devices ([`named_devices`]) | `<field>:<name>`, per device | `gpu`, or that name in `devices` | `capability:devices` |
+//! | any other entry of those (any device) | the field | `gpu` | `capability:gpu` |
+//! | a `devices` entry that is a CDI name | `devices:<name>` | `gpu`, or that name in `devices` | `capability:devices` |
 //! | a `runtime` other than `runc` | `runtime:<value>` | `gpu` | `capability:gpu` |
 //! | a `group_add` entry | `group_add:<entry>` | that entry in `group_add` | `capability:group_add` |
 //!
@@ -48,7 +50,7 @@ use crate::policy::schema::CapGrant;
 use crate::proto::docker_ops::{FixedBindRule as Fixed, HostPathKind, HostPathReport};
 use crate::proto::types::{ProjectName, ServiceName};
 
-use super::extract::ServiceFacts;
+use super::extract::{DeviceCount, DeviceRequest, Reservation, ServiceFacts};
 
 /// The allow rule of a granted capability.
 pub const GRANTED: &str = "compose_grant";
@@ -97,6 +99,31 @@ fn network_end(facts: &BTreeMap<String, ServiceFacts>, target: &str) -> NetworkE
                 None => return NetworkEnd::Shared,
             },
         }
+    }
+}
+
+/// The CDI names of the devices a request names, or `None` when it asks
+/// for any device: a `count` other than `0`, no `device_ids`, `options`, a
+/// driver other than `cdi` and `nvidia`, or a shape not read. Driver `cdi`
+/// names each device by its id; driver `nvidia`, or none (docker picks the
+/// `nvidia` driver for the `gpu` capability), names `nvidia.com/gpu=<id>`.
+fn named_devices(r: &Reservation) -> Option<Vec<String>> {
+    if r.unreadable
+        || r.options
+        || r.device_ids.is_empty()
+        || r.count.as_ref().is_some_and(|c| *c != DeviceCount::N(0))
+    {
+        return None;
+    }
+    match r.driver.as_deref() {
+        Some("cdi") => Some(r.device_ids.clone()),
+        None | Some("nvidia") => Some(
+            r.device_ids
+                .iter()
+                .map(|id| format!("nvidia.com/gpu={id}"))
+                .collect(),
+        ),
+        Some(_) => None,
     }
 }
 
@@ -161,7 +188,23 @@ fn items(f: &ServiceFacts, g: &CapGrant, net_end: impl Fn(&str) -> NetworkEnd) -
         );
     }
     for d in &f.device_requests {
-        push(d.clone(), g.gpu, Fixed::CapGpu);
+        match d {
+            DeviceRequest::Reserved { field, entry } => match named_devices(entry) {
+                Some(names) => {
+                    for name in names {
+                        let covered = g.gpu || g.devices.contains(&name);
+                        push(format!("{field}:{name}"), covered, Fixed::CapDevices);
+                    }
+                }
+                None => push((*field).to_string(), g.gpu, Fixed::CapGpu),
+            },
+            DeviceRequest::Cdi(name) => push(
+                format!("devices:{name}"),
+                g.gpu || g.devices.contains(name),
+                Fixed::CapDevices,
+            ),
+            DeviceRequest::Runtime(r) => push(format!("runtime:{r}"), g.gpu, Fixed::CapGpu),
+        }
     }
     for grp in &f.group_add {
         push(

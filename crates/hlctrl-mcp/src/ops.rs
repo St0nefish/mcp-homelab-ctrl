@@ -51,9 +51,16 @@
 //! A tool whose [`ToolOps::node_rule`] is false is further refused on a
 //! `node` rule: `homelab_docker_exec`, whose op runs an arbitrary command,
 //! is granted only on a container, a project or a root rule, never on
-//! every container of a node.
+//! every container of a node; `homelab_compose_run`, whose op runs an
+//! arbitrary command in a new container of a compose service, only on a
+//! project or a root rule.
 //!
-//! An ungrantable op is reserved to operator principals: secret writes, and
+//! A tool whose [`ToolOps::node_rule`] is false is also
+//! `homelab_secret_copy`, which moves a secret from one project into another:
+//! a grant lists it on a project or root rule covering each side.
+//!
+//! An ungrantable op is reserved to operator principals: `secret.set` (a value
+//! from the server's 1Password account), and
 //! (as `grants.rs` also refuses whole categories) the administration of
 //! grants and the audit log. An administration tool is further reserved to an
 //! operator holding the `hlctrl:grants` OAuth scope ([`ToolOps::scope`]).
@@ -357,9 +364,25 @@ pub const TOOL_OPS: &[ToolOps] = &[
         true,
     ),
     entry("homelab_file_rename", &["file.rename"], Path, true),
-    // Secrets: listing names is grantable, writing a value is not.
+    // Secrets: listing names is grantable, and so are generating a value
+    // and copying one between projects, which the node helper does without
+    // the value leaving it; writing a value from 1Password is not. A copy
+    // reads one project's secret into another, so a grant names both
+    // projects (each authorized on its own) and never a whole node.
     entry("homelab_secret_list", &["secret.list"], Project, true),
     entry("homelab_secret_set", &["secret.set"], Project, false),
+    entry(
+        "homelab_secret_generate",
+        &["secret.generate"],
+        Project,
+        true,
+    ),
+    no_node_rule(entry(
+        "homelab_secret_copy",
+        &["secret.copy"],
+        Project,
+        true,
+    )),
     // Datasets and snapshots: each needs its storage capability, so none is
     // served on a fleet without a node that has it.
     needs(
@@ -479,6 +502,15 @@ pub const TOOL_OPS: &[ToolOps] = &[
     no_node_rule(also(
         entry("homelab_docker_exec", &["docker.exec"], Container, true),
         Project,
+    )),
+    // A command in a new container of one compose service: a project or a
+    // root rule covers it, never a container rule (the container is new)
+    // and never a node rule.
+    no_node_rule(entry(
+        "homelab_compose_run",
+        &["compose.oneshot"],
+        Project,
+        true,
     )),
     entry("homelab_lock_status", &["lock.status"], Node, true),
     // Changelog.
@@ -932,15 +964,53 @@ mod tests {
         assert!(e.grantable && !e.is_admin() && !e.node_rule);
     }
 
-    /// `homelab_docker_exec` is the one tool a node rule may not carry.
+    /// `compose.oneshot` may be granted on a project or a root rule only:
+    /// a container rule cannot cover the new container it runs in, and a
+    /// node rule is refused.
     #[test]
-    fn only_docker_exec_refuses_a_node_rule() {
+    fn compose_oneshot_is_grantable_on_projects_and_roots_only() {
+        let spec = |target: serde_json::Value| {
+            serde_json::from_value::<crate::grants::GrantSpec>(serde_json::json!({
+                "allow": [{"ops": ["compose.oneshot"], "target": target}]
+            }))
+        };
+        for target in [
+            serde_json::json!({"type": "project", "node": "alpha", "project": "authelia"}),
+            serde_json::json!({"type": "root", "node": "alpha", "root": "docker"}),
+        ] {
+            let s = spec(target.clone()).unwrap_or_else(|e| panic!("{target}: {e}"));
+            assert!(grant_sees("homelab_compose_run", &s), "{target}");
+        }
+        for target in [
+            serde_json::json!({"type": "node", "node": "alpha"}),
+            serde_json::json!({"type": "container", "node": "alpha", "container": "authelia"}),
+            serde_json::json!({"type": "global"}),
+        ] {
+            assert!(spec(target.clone()).is_err(), "{target}");
+        }
+        let e = for_tool("homelab_compose_run").expect("entry");
+        assert_eq!(e.target, TargetKind::Project);
+        assert_eq!(e.also, None);
+        assert!(e.grantable && !e.is_admin() && !e.node_rule);
+    }
+
+    /// `homelab_docker_exec`, `homelab_compose_run` and `homelab_secret_copy`
+    /// are the tools a node rule may not carry.
+    #[test]
+    fn only_command_tools_and_secret_copy_refuse_a_node_rule() {
         let refused: Vec<&str> = TOOL_OPS
             .iter()
             .filter(|e| !e.node_rule)
             .map(|e| e.tool)
             .collect();
-        assert_eq!(refused, ["homelab_docker_exec"]);
+        assert_eq!(
+            refused,
+            [
+                "homelab_secret_copy",
+                "homelab_docker_exec",
+                "homelab_compose_run"
+            ]
+        );
     }
 
     /// Every dataset, snapshot and sanoid op resolves to a dataset, so a `dataset`

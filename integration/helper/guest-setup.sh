@@ -211,6 +211,22 @@ install -d -o root -g root -m 0700 /testpool/hl/apps/envdetail/secrets /testpool
 printf 'DB_PASS=nested-secret-value\n' >/testpool/hl/apps/envdetail/secrets/sub/app.env
 chmod 0400 /testpool/hl/apps/envdetail/secrets/sub/app.env
 
+# compose.oneshot (§10.5): one-shot runs in a service whose env comes from a
+# file under secrets/, and in a service gated by a profile. Never brought up.
+project oneshot 'services:
+  app:
+    image: alpine:3.21
+    command: ["sleep", "600"]
+    env_file: ./secrets/app.env
+  tool:
+    image: alpine:3.21
+    profiles: [tools]
+    env_file: ./secrets/app.env
+'
+install -d -o root -g root -m 0700 /testpool/hl/apps/oneshot/secrets
+printf 'ONESHOT_TOKEN=oneshot-secret-value\n' >/testpool/hl/apps/oneshot/secrets/app.env
+chmod 0400 /testpool/hl/apps/oneshot/secrets/app.env
+
 # Bind-check refusals (§10.3): a host /etc, and the project's own secrets/.
 project etcbind 'services:
   app:

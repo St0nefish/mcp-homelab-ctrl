@@ -111,8 +111,11 @@ use hlctrl_core::{
         apply::{FileEdit, HolderTool, write_holder},
         attrs::AttrRequest,
         edit::Edit,
-        secrets::{EnvKey, SecretWrite, check_secret_name, validate_secret_set_target},
-        target::{FileSelector, dir_selector},
+        secrets::{
+            CopyRequest, EnvKey, GenerateRequest, SecretAlphabet, SecretTarget, SecretWrite,
+            check_copy_shape, check_secret_name, secret_bytes, validate_secret_set_target,
+        },
+        target::{FileAddress, FileSelector, dir_selector},
     },
     fs::{
         destroy::{DestroyError, DestroyOptions, HoldRef},
@@ -234,8 +237,9 @@ struct HomelabServer {
     /// `HLCTRL_MCP_SELF_PROJECT` / `HLCTRL_MCP_SELF_NODE`. Compose operations
     /// resolving to it are refused (`self_target`): recreating or stopping the
     /// container would kill the process carrying out the operation. So is
-    /// `homelab_docker_exec` into one of its containers: the command would run
-    /// with this server's credentials and secrets.
+    /// `homelab_docker_exec` into one of its containers, and
+    /// `homelab_compose_run` in a service of it: the command would run with
+    /// this server's credentials and secrets.
     ///
     /// `None` when unconfigured, which disables the guard.
     self_identity: Option<SelfIdentity>,
@@ -940,9 +944,14 @@ enum EntryKind {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct FileEditParams {
-    /// Service name.
-    service: String,
-    /// Needed only when the service exists on more than one node (optional).
+    /// Service name. Exactly one of `service` and `root`.
+    #[serde(default)]
+    service: Option<String>,
+    /// A policy root of `node` instead of a service (`node` is then
+    /// required): `path` is relative to that root, wherever in it it lies.
+    #[serde(default)]
+    root: Option<String>,
+    /// Needed only when the service exists on more than one node; required with `root`.
     #[serde(default)]
     node: Option<String>,
     /// File relative to the service directory. Mutually exclusive with `target`.
@@ -999,9 +1008,14 @@ struct EditParam {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct FileWriteParams {
-    /// Service name.
-    service: String,
-    /// Needed only when the service exists on more than one node (optional).
+    /// Service name. Exactly one of `service` and `root`.
+    #[serde(default)]
+    service: Option<String>,
+    /// A policy root of `node` instead of a service (`node` is then
+    /// required): `path` is relative to that root, wherever in it it lies.
+    #[serde(default)]
+    root: Option<String>,
+    /// Needed only when the service exists on more than one node; required with `root`.
     #[serde(default)]
     node: Option<String>,
     /// File (or, with kind `dir`, directory) relative to the service
@@ -1046,9 +1060,14 @@ struct FileWriteParams {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct FileAttrsParams {
-    /// Service name.
-    service: String,
-    /// Needed only when the service exists on more than one node (optional).
+    /// Service name. Exactly one of `service` and `root`.
+    #[serde(default)]
+    service: Option<String>,
+    /// A policy root of `node` instead of a service (`node` is then
+    /// required): `path` is relative to that root, wherever in it it lies.
+    #[serde(default)]
+    root: Option<String>,
+    /// Needed only when the service exists on more than one node; required with `root`.
     #[serde(default)]
     node: Option<String>,
     /// File relative to the service directory.
@@ -1123,6 +1142,107 @@ struct SecretSetParams {
     changelog: bool,
 }
 
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SecretGenerateParams {
+    /// Service name.
+    service: String,
+    /// Needed only when the service exists on more than one node (optional).
+    #[serde(default)]
+    node: Option<String>,
+    /// Secret name — one file name inside the service's secret directory.
+    name: String,
+    /// Set one key of an env file instead of a whole secret file
+    /// (`[A-Za-z_][A-Za-z0-9_]*`). `name` must then end `.env`, and a `name`
+    /// ending `.env` requires it.
+    #[serde(default)]
+    key: Option<String>,
+    /// Random bytes to draw, 16 to 64 (default 32).
+    #[serde(default)]
+    bytes: Option<u32>,
+    /// How the bytes are written: `hex` (default, two characters per byte)
+    /// or `base64url` (unpadded, `A-Z a-z 0-9 - _`).
+    #[serde(default)]
+    alphabet: Option<SecretAlphabetParam>,
+    /// Overwrite an existing value (default `false`: an existing secret or
+    /// key is refused, `conflict` reason `exists`).
+    #[serde(default)]
+    replace: bool,
+    /// Why — recorded in the changelog. The value never is.
+    #[serde(default)]
+    reason: Option<String>,
+    /// `false` writes no changelog entry for this call (the response's
+    /// `changelog` is `{"logged": false, "reason": "suppressed"}`); default
+    /// `true`. `reason` is still required where the policy requires one, and
+    /// still names the lock holder and the audit record. Operators only: a
+    /// grant's call with `false` is refused.
+    #[serde(default = "default_true")]
+    changelog: bool,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SecretCopyParams {
+    /// The service whose secret is copied.
+    from_service: String,
+    /// The source secret's name in `from_service`'s secret directory.
+    from_name: String,
+    /// The env-file key to copy, when `from_name` ends `.env` (required
+    /// then, refused otherwise).
+    #[serde(default)]
+    from_key: Option<String>,
+    /// The service the secret is copied to, on the same node.
+    to_service: String,
+    /// The destination secret's name in `to_service`'s secret directory.
+    to_name: String,
+    /// The env-file key to set, when `to_name` ends `.env` (required then,
+    /// refused otherwise). Present exactly when `from_key` is.
+    #[serde(default)]
+    to_key: Option<String>,
+    /// The node both services run on, needed only when either exists on
+    /// more than one node (optional).
+    #[serde(default)]
+    node: Option<String>,
+    /// Overwrite an existing value (default `false`: an existing secret or
+    /// key is refused, `conflict` reason `exists`).
+    #[serde(default)]
+    replace: bool,
+    /// Why — recorded in the changelog. The value never is.
+    #[serde(default)]
+    reason: Option<String>,
+    /// `false` writes no changelog entry for this call (the response's
+    /// `changelog` is `{"logged": false, "reason": "suppressed"}`); default
+    /// `true`. `reason` is still required where the policy requires one, and
+    /// still names the lock holder and the audit record. Operators only: a
+    /// grant's call with `false` is refused.
+    #[serde(default = "default_true")]
+    changelog: bool,
+}
+
+/// How a generated secret's bytes are written.
+#[derive(Debug, Clone, Copy, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "lowercase")]
+enum SecretAlphabetParam {
+    /// Lowercase hex.
+    Hex,
+    /// Unpadded URL-safe base64.
+    Base64url,
+}
+
+/// The core alphabet a parameter selects; absent means `hex`.
+fn secret_alphabet(p: Option<SecretAlphabetParam>) -> SecretAlphabet {
+    match p {
+        None | Some(SecretAlphabetParam::Hex) => SecretAlphabet::Hex,
+        Some(SecretAlphabetParam::Base64url) => SecretAlphabet::Base64url,
+    }
+}
+
+/// An optional env key from a request, parsed at the boundary.
+fn env_key_param(key: Option<&str>) -> Result<Option<EnvKey>, HlError> {
+    key.map(|k| EnvKey::parse(k).map_err(HlError::from))
+        .transpose()
+}
+
 /// What is stored in place of a fetched secret value.
 #[derive(Debug, Clone, Copy, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
@@ -1143,9 +1263,15 @@ fn secret_transform(p: Option<SecretTransformParam>) -> SecretTransform {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct FileReadParams {
-    /// Service name.
-    service: String,
-    /// Needed only when the service exists on more than one node (optional).
+    /// Service name. Exactly one of `service` and `root`.
+    #[serde(default)]
+    service: Option<String>,
+    /// A policy root of `node` instead of a service (`node` is then
+    /// required): `path` is relative to that root, wherever in it it lies;
+    /// no path lists the root itself.
+    #[serde(default)]
+    root: Option<String>,
+    /// Needed only when the service exists on more than one node; required with `root`.
     #[serde(default)]
     node: Option<String>,
     /// File relative to the service directory, or a directory to list: a
@@ -1236,9 +1362,14 @@ struct ChangelogAddParams_ {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct FileRemoveParams {
-    /// Service name.
-    service: String,
-    /// Needed only when the service exists on more than one node (optional).
+    /// Service name. Exactly one of `service` and `root`.
+    #[serde(default)]
+    service: Option<String>,
+    /// A policy root of `node` instead of a service (`node` is then
+    /// required): `path` is relative to that root, wherever in it it lies.
+    #[serde(default)]
+    root: Option<String>,
+    /// Needed only when the service exists on more than one node; required with `root`.
     #[serde(default)]
     node: Option<String>,
     /// Regular file (or, with kind `dir`, empty directory) relative to the
@@ -1267,9 +1398,16 @@ struct FileRemoveParams {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct FileRenameParams {
-    /// Service name.
-    service: String,
-    /// Needed only when the service exists on more than one node (optional).
+    /// Service name. Exactly one of `service` and `root`.
+    #[serde(default)]
+    service: Option<String>,
+    /// A policy root of `node` instead of a service (`node` is then
+    /// required): `from` and `to` are relative to that root, and must lie in
+    /// one directory a single lock covers (one project, or one top-level
+    /// directory, or a root holding no projects).
+    #[serde(default)]
+    root: Option<String>,
+    /// Needed only when the service exists on more than one node; required with `root`.
     #[serde(default)]
     node: Option<String>,
     /// Existing regular file, relative to the service directory.
@@ -1583,6 +1721,47 @@ struct DockerExecParams {
     #[serde(default)]
     max_output_bytes: Option<u32>,
     /// Why. Required unless server.yaml turns require_reason off for docker.exec; recorded in the changelog.
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+/// Unknown fields are refused, not ignored: a caller passing `env`,
+/// `volumes`, `ports`, `entrypoint`, `tty` or `privileged` must learn that
+/// the call does not do what it asked.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ComposeRunParams {
+    /// The compose project to run in: a project, service or container name,
+    /// matched exactly (never a substring). A project with no container is
+    /// found too.
+    service: String,
+    /// The compose service of that project the command runs in, a new
+    /// container of it (`docker compose run --rm`). Resolved by the node
+    /// against the project's own compose config, profiled services
+    /// included; a name it does not have is not_found.
+    compose_service: String,
+    /// Needed only when the service exists on more than one node (optional).
+    #[serde(default)]
+    node: Option<String>,
+    /// The command as an argv array: 1 to 64 elements, each 1 to 4096 bytes
+    /// with no NUL; the first is the program. Never a shell string: for a
+    /// pipeline or redirection pass ["sh", "-c", "..."].
+    argv: Vec<String>,
+    /// Run as this user (`-u`; a name or uid[:gid]) (optional).
+    #[serde(default)]
+    user: Option<String>,
+    /// Absolute working directory inside the container (optional).
+    #[serde(default)]
+    workdir: Option<String>,
+    /// Kill the run after this many seconds, 1 to 3600 (default 60); the
+    /// node then removes the container.
+    #[serde(default)]
+    timeout_secs: Option<u32>,
+    /// Kill the run once stdout and stderr together pass this many bytes,
+    /// 1 to 16777216 (default 1048576); the node then removes the container.
+    #[serde(default)]
+    max_output_bytes: Option<u32>,
+    /// Why. Required unless server.yaml turns require_reason off for compose.oneshot; recorded in the changelog.
     #[serde(default)]
     reason: Option<String>,
 }
@@ -2503,7 +2682,10 @@ impl HomelabServer {
                        path guard denies hidden and only counted. Files a node's policy redacts \
                        (fs.redact) are served with secret values replaced by <redacted>; for \
                        those, sha256 is an opaque token (valid until the server restarts) and \
-                       size is the masked size."
+                       size is the masked size. Every file tool also takes `root` and `node` \
+                       instead of `service`: `path` is then relative to that policy root of the \
+                       node, nested directories with no compose project included (absolute \
+                       paths are never accepted; 'compose'/'env' need a service)."
     )]
     async fn homelab_file_read(
         &self,
@@ -2511,6 +2693,10 @@ impl HomelabServer {
     ) -> Json<ToolOutput> {
         let principal = match Self::caller() {
             Ok(p) => p,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+        let address = match file_address(&p.service, &p.root, &p.node) {
+            Ok(a) => a,
             Err(e) => return Json(ToolOutput::err(&e)),
         };
         let extracts = [&p.service_block, &p.network, &p.volume, &p.block, &p.lines]
@@ -2526,8 +2712,7 @@ impl HomelabServer {
                 .file_target(
                     &principal,
                     "file.list",
-                    &p.service,
-                    p.node.as_deref(),
+                    &address,
                     &dir_selector(dir),
                     Operation::Enumerate,
                     None,
@@ -2553,8 +2738,7 @@ impl HomelabServer {
             .file_target(
                 &principal,
                 "file.read",
-                &p.service,
-                p.node.as_deref(),
+                &address,
                 &selector,
                 Operation::Read,
                 None,
@@ -2611,7 +2795,7 @@ impl HomelabServer {
 
     #[tool(
         name = "homelab_file_edit",
-        description = "Edit an existing file under a service's directory, keeping its owner, \
+        description = "Edit an existing file under a service's directory (or, by `root` + `node`, a policy root), keeping its owner, \
                        group and mode unless owner/group/mode are given. Either 'edits' — exact \
                        search/replace pairs, each 'old' occurring exactly once (or every \
                        occurrence with replace_all); no fuzzy matching — or 'content', the whole \
@@ -2629,6 +2813,10 @@ impl HomelabServer {
     ) -> Json<ToolOutput> {
         let principal = match Self::caller() {
             Ok(p) => p,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+        let address = match file_address(&p.service, &p.root, &p.node) {
+            Ok(a) => a,
             Err(e) => return Json(ToolOutput::err(&e)),
         };
         let selector = match file_selector(p.path, p.target) {
@@ -2649,8 +2837,7 @@ impl HomelabServer {
             .file_target(
                 &principal,
                 "file.edit",
-                &p.service,
-                p.node.as_deref(),
+                &address,
                 &selector,
                 Operation::Mutate,
                 p.reason.as_deref(),
@@ -2687,7 +2874,7 @@ impl HomelabServer {
 
     #[tool(
         name = "homelab_file_write",
-        description = "Create a file or a directory under a service's directory, or replace a \
+        description = "Create a file or a directory under a service's directory (or, by `root` + `node`, a policy root), or replace a \
                        file in full. Use it for a new file, a whole rewrite, or (kind `dir`) a \
                        new directory; for a change to part of a file use homelab_file_edit. \
                        kind `file` (default, op file.write): `content` is required; requires the \
@@ -2742,12 +2929,15 @@ impl HomelabServer {
                 Err(e) => return Json(ToolOutput::err(&e)),
             };
 
+        let address = match file_address(&p.service, &p.root, &p.node) {
+            Ok(a) => a,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
         let (inv, resolved) = match self
             .file_target(
                 &principal,
                 "file.write",
-                &p.service,
-                p.node.as_deref(),
+                &address,
                 &FileSelector::Relative(p.path.clone()),
                 Operation::Mutate,
                 p.reason.as_deref(),
@@ -2791,7 +2981,7 @@ impl HomelabServer {
 
     #[tool(
         name = "homelab_file_attrs",
-        description = "Change owner, group or mode of a file under a service's directory."
+        description = "Change owner, group or mode of a file under a service's directory (or, by `root` + `node`, a policy root)."
     )]
     async fn homelab_file_attrs(
         &self,
@@ -2810,12 +3000,15 @@ impl HomelabServer {
             return Json(ToolOutput::err(&e));
         }
 
+        let address = match file_address(&p.service, &p.root, &p.node) {
+            Ok(a) => a,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
         let (_, resolved) = match self
             .file_target(
                 &principal,
                 "file.attrs",
-                &p.service,
-                p.node.as_deref(),
+                &address,
                 &FileSelector::Relative(p.path.clone()),
                 Operation::Mutate,
                 p.reason.as_deref(),
@@ -2963,6 +3156,129 @@ impl HomelabServer {
         Json(ToolOutput::ok(written.to_value(changelog)))
     }
 
+    #[tool(
+        name = "homelab_secret_generate",
+        description = "Generate a random docker secret on the node: the node's helper draws \
+                       `bytes` random bytes (16-64, default 32) and writes them as `hex` \
+                       (default) or `base64url` to the secret `name` of the service, or with \
+                       `key` to that one key of the env file `name` (ending .env, which then \
+                       requires `key`). The value is never returned, logged or recorded, and \
+                       never leaves the node. A new whole secret is 0400, a new env file 0600. \
+                       An existing secret or key is refused (`conflict`, reason `exists`) \
+                       unless `replace` is true. Takes the project lock and a `pre-` snapshot \
+                       first."
+    )]
+    async fn homelab_secret_generate(
+        &self,
+        Parameters(p): Parameters<SecretGenerateParams>,
+    ) -> Json<ToolOutput> {
+        const OP: &str = "secret.generate";
+        let result = async {
+            let principal = Self::caller()?;
+            let key = env_key_param(p.key.as_deref())?;
+            let target = SecretTarget {
+                name: &p.name,
+                key: key.as_ref(),
+            };
+            target.check()?;
+            let bytes = secret_bytes(p.bytes)?;
+            let (inv, project) = self
+                .secret_project_target(&principal, OP, &p.service, p.node.as_deref())
+                .await?;
+            self.enforce_policy(OP, Some(&project.0.project), p.reason.as_deref())?;
+            let req = GenerateRequest {
+                target,
+                bytes,
+                alphabet: secret_alphabet(p.alphabet),
+                replace: p.replace,
+                holder: write_holder(HolderTool::Mcp, OP, p.reason.as_deref()),
+            };
+            let written = self.secret_generate_of(&inv, project, req).await?;
+            let changelog = self
+                .log_file_change(
+                    OP,
+                    &written.result.node,
+                    &written.changelog_subject(),
+                    &p.reason,
+                    p.changelog,
+                )
+                .await;
+            Ok(written.to_value(changelog))
+        }
+        .await;
+        reply(result)
+    }
+
+    #[tool(
+        name = "homelab_secret_copy",
+        description = "Copy a docker secret's value from one service to another on the same \
+                       node, inside the node's helper: the value is never returned, logged or \
+                       recorded, and never leaves the node (e.g. give a second service the API \
+                       key of the first). Whole secret file to whole secret file (`from_name` \
+                       to `to_name`, bytes verbatim), or env-file key to env-file key \
+                       (`from_key` and `to_key`, names ending .env); mixing the two is \
+                       refused. The source must be in the source service's secret directory; \
+                       an env value is copied only when it is single-quoted, double-quoted \
+                       without \\ $ or \" inside, or bare without whitespace, #, quotes, \\ or \
+                       $. An existing destination secret or key is refused (`conflict`, reason \
+                       `exists`) unless `replace` is true. Takes both projects' locks and a \
+                       `pre-` snapshot of the destination first. A grant must cover both \
+                       services."
+    )]
+    async fn homelab_secret_copy(
+        &self,
+        Parameters(p): Parameters<SecretCopyParams>,
+    ) -> Json<ToolOutput> {
+        const OP: &str = "secret.copy";
+        let result = async {
+            let principal = Self::caller()?;
+            let from_key = env_key_param(p.from_key.as_deref())?;
+            let to_key = env_key_param(p.to_key.as_deref())?;
+            let from = SecretTarget {
+                name: &p.from_name,
+                key: from_key.as_ref(),
+            };
+            let to = SecretTarget {
+                name: &p.to_name,
+                key: to_key.as_ref(),
+            };
+            from.check()?;
+            to.check()?;
+            check_copy_shape(&from, &to)?;
+            // Each side is resolved and authorized on its own: a grant must
+            // cover both projects, and either one outside it is the uniform
+            // refusal.
+            let (inv, source) = self
+                .secret_project_target(&principal, OP, &p.from_service, p.node.as_deref())
+                .await?;
+            let (_, dest) = self
+                .secret_project_target(&principal, OP, &p.to_service, p.node.as_deref())
+                .await?;
+            for side in [&source, &dest] {
+                self.enforce_policy(OP, Some(&side.0.project), p.reason.as_deref())?;
+            }
+            let req = CopyRequest {
+                from,
+                to,
+                replace: p.replace,
+                holder: write_holder(HolderTool::Mcp, OP, p.reason.as_deref()),
+            };
+            let written = self.secret_copy_of(&inv, source, dest, req).await?;
+            let changelog = self
+                .log_file_change(
+                    OP,
+                    &written.result.node,
+                    &written.changelog_subject(),
+                    &p.reason,
+                    p.changelog,
+                )
+                .await;
+            Ok(written.to_value(changelog))
+        }
+        .await;
+        reply(result)
+    }
+
     /// Load the inventory under the data guard, which is released on return so
     /// no node round trip runs while it is held.
     async fn load_inventory(&self) -> Result<Inventory, HlError> {
@@ -2970,24 +3286,23 @@ impl HomelabServer {
         Inventory::load(&self.cfg.inventory_path())
     }
 
-    /// Resolve `rel` under `service`'s directory for the mutation `op`: the
-    /// inventory and the target, cleared by the path guard as
-    /// [`Operation::Mutate`], authorized for `op`, and past the
+    /// Resolve `rel` at the address `service`, `root` and `node` name for
+    /// the mutation `op`: the inventory and the target, cleared by the path
+    /// guard as [`Operation::Mutate`], authorized for `op`, and past the
     /// `require_reason` policy of the resolved project
     /// ([`Self::file_target`]).
     async fn mutation_target(
         &self,
         op: &'static str,
-        service: &str,
-        node: Option<&str>,
+        (service, root, node): (&Option<String>, &Option<String>, &Option<String>),
         rel: &str,
         reason: Option<&str>,
     ) -> Result<(Inventory, authz::Authorized<ResolvedFile>), HlError> {
+        let address = file_address(service, root, node)?;
         self.file_target(
             &Self::caller()?,
             op,
-            service,
-            node,
+            &address,
             &FileSelector::Relative(rel.to_string()),
             Operation::Mutate,
             reason,
@@ -2997,7 +3312,7 @@ impl HomelabServer {
 
     #[tool(
         name = "homelab_file_remove",
-        description = "Remove a regular file or an EMPTY directory under a service's directory. \
+        description = "Remove a regular file or an EMPTY directory under a service's directory (or, by `root` + `node`, a policy root). \
                        IRREVERSIBLE except through the pre-removal snapshot the response names \
                        (rolling back is manual). Takes the project lock and a `pre-` snapshot \
                        first, as a write does. Refuses a secret path. kind `file` (default, op \
@@ -3036,8 +3351,7 @@ impl HomelabServer {
         let (inv, resolved) = match self
             .mutation_target(
                 "file.remove",
-                &p.service,
-                p.node.as_deref(),
+                (&p.service, &p.root, &p.node),
                 &p.path,
                 p.reason.as_deref(),
             )
@@ -3079,12 +3393,15 @@ impl HomelabServer {
                 Ok(a) => a,
                 Err(e) => return Json(ToolOutput::err(&e)),
             };
+        let address = match file_address(&p.service, &p.root, &p.node) {
+            Ok(a) => a,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
         let (inv, resolved) = match self
             .file_target(
                 &principal,
                 "dir.create",
-                &p.service,
-                p.node.as_deref(),
+                &address,
                 &FileSelector::Relative(p.path.clone()),
                 Operation::Mutate,
                 p.reason.as_deref(),
@@ -3129,8 +3446,7 @@ impl HomelabServer {
         let (inv, resolved) = match self
             .mutation_target(
                 "dir.remove",
-                &p.service,
-                p.node.as_deref(),
+                (&p.service, &p.root, &p.node),
                 &p.path,
                 p.reason.as_deref(),
             )
@@ -3163,7 +3479,7 @@ impl HomelabServer {
 
     #[tool(
         name = "homelab_file_rename",
-        description = "Rename a regular file within a service's directory. Never replaces: a \
+        description = "Rename a regular file within a service's directory (or, by `root` + `node`, one directory of a policy root). Never replaces: a \
                        destination that exists is refused (`conflict`, reason `exists`). Takes \
                        the project lock and a `pre-` snapshot first, as a write does. Refuses \
                        a file with more than one hard link, a move to another filesystem, a \
@@ -3178,15 +3494,15 @@ impl HomelabServer {
         Parameters(p): Parameters<FileRenameParams>,
     ) -> Json<ToolOutput> {
         const OP: &str = "file.rename";
-        // The service is resolved once and both sides resolve under that one
-        // match, so they cannot name different nodes or projects; a grant
+        // The service (or root) is resolved once and both sides resolve
+        // under it, so they cannot name different nodes or projects; a grant
         // must cover both.
         let targets = async {
+            let address = file_address(&p.service, &p.root, &p.node)?;
             self.file_targets(
                 &Self::caller()?,
                 OP,
-                &p.service,
-                p.node.as_deref(),
+                &address,
                 &[
                     FileSelector::Relative(p.from.clone()),
                     FileSelector::Relative(p.to.clone()),
@@ -3994,10 +4310,77 @@ impl HomelabServer {
                 &self.cfg,
                 &self.state_git(),
                 &self.state_guard,
-                &container.0,
+                node_ops::ExecSite::Container(&container.0),
                 &p.argv,
                 p.reason.as_deref(),
                 self.docker_exec_on(&inv, &container, req),
+            )
+            .await
+        }
+        .await;
+        reply(result)
+    }
+
+    #[tool(
+        name = "homelab_compose_run",
+        description = "Run a one-shot command in a NEW container of one compose service \
+                       (`docker compose run --rm --no-deps -T --pull never`, no TTY, no stdin) \
+                       through the node helper: a migration, an admin CLI, a job that is not \
+                       left running. `service` names the compose project (matched exactly, \
+                       never a substring); `compose_service` the service of it to run, \
+                       resolved against the project's own compose config, profiled services \
+                       included. `argv` is an array, never a shell string. The container is \
+                       the service exactly as its definition renders it: no volume, port, \
+                       env, entrypoint, label or privilege can be added, and the definition \
+                       must pass the same bind and capability checks as `up` (bind_denied \
+                       otherwise; nothing runs). The image is never pulled: pull first with \
+                       homelab_compose `pull`. Dependencies are not started. Takes the \
+                       project lock for the run. Unknown arguments are refused. Requires a \
+                       reason, auto-logged as a changelog entry naming the project, service \
+                       and the program (argv[0]) only. Returns exit_code, stdout, stderr, \
+                       timed_out, truncated, redactions, container_left and duration_ms; a \
+                       non-zero exit is a result, not an error. The run is killed at \
+                       timeout_secs (default 60) or once stdout and stderr together pass \
+                       max_output_bytes (default 1 MiB), and the node then removes the \
+                       container (container_left: it could not). The node replaces known \
+                       secret values in the output (the project's secrets/ files and the \
+                       service's values of the env vars they assign) with <redacted> and \
+                       counts them in `redactions`; a value the command transforms first is \
+                       not recognized, and values under 6 bytes are not replaced. Needs a \
+                       node helper that serves compose.oneshot. NOT undoable."
+    )]
+    async fn homelab_compose_run(
+        &self,
+        Parameters(p): Parameters<ComposeRunParams>,
+    ) -> Json<ToolOutput> {
+        const OP: &str = "compose.oneshot";
+        let result = async {
+            let principal = Self::caller()?;
+            // The caller's values first: a bad argv or service name costs no
+            // round trip.
+            let req = node_ops::exec_request(
+                &p.argv,
+                p.user.as_deref(),
+                p.workdir.as_deref(),
+                p.timeout_secs,
+                p.max_output_bytes,
+            )?;
+            let compose_service = node_ops::oneshot_service(&p.compose_service)?;
+            let (inv, project) = self
+                .oneshot_target(&principal, OP, &p.service, p.node.as_deref())
+                .await?;
+            self.enforce_policy(OP, Some(&project.0.project), p.reason.as_deref())?;
+            node_ops::run_recorded_exec(
+                &self.cfg,
+                &self.state_git(),
+                &self.state_guard,
+                node_ops::ExecSite::Oneshot {
+                    project: &project.0,
+                    service: compose_service.as_str(),
+                },
+                &p.argv,
+                p.reason.as_deref(),
+                self.compose_oneshot_on(&inv, &project, compose_service.clone(), req),
             )
             .await
         }
@@ -5304,6 +5687,16 @@ fn parse_line_range(s: &str) -> hlctrl_core::Result<(u32, u32)> {
     Ok((a, b))
 }
 
+/// The address a file tool's `service`, `root` and `node` name: the shared
+/// rule ([`FileAddress::parse`]) the `hlctrl` file commands apply too.
+fn file_address(
+    service: &Option<String>,
+    root: &Option<String>,
+    node: &Option<String>,
+) -> hlctrl_core::Result<FileAddress> {
+    FileAddress::parse(service.as_deref(), root.as_deref(), node.as_deref())
+}
+
 /// Turn a caller's `path` / `target` pair into a selector.
 ///
 /// Exactly one must be given: a path and a keyword together is ambiguous about
@@ -6132,13 +6525,14 @@ async fn main() -> anyhow::Result<()> {
         Some(id) => info!(
             project = %id.project,
             node = %id.node,
-            "compose operations and docker exec on this server's own project will be refused"
+            "compose operations, docker exec and compose one-shots on this server's own \
+             project will be refused"
         ),
         None => warn!(
             "HLCTRL_MCP_SELF_PROJECT and HLCTRL_MCP_SELF_NODE are not set — the server \
              will not refuse compose operations on its own project, nor homelab_docker_exec \
-             into its own containers (a command there runs with this server's credentials \
-             and secrets)"
+             into its own containers or homelab_compose_run in its services (a command \
+             there runs with this server's credentials and secrets)"
         ),
     }
 
@@ -6710,6 +7104,7 @@ mod tests {
             "helper_update",
             "helper_status",
             "docker_exec",
+            "compose_oneshot",
             "lock_status",
             "zfs_manager_for",
             "lookup_dataset",
@@ -10828,7 +11223,8 @@ mod tests {
 
     fn file_read_params(path: &str) -> FileReadParams {
         FileReadParams {
-            service: "myapp".to_string(),
+            service: Some("myapp".to_string()),
+            root: None,
             node: Some("charlie".to_string()),
             path: Some(path.to_string()),
             target: None,
@@ -11019,7 +11415,8 @@ mod tests {
             .server
             .homelab_file_write(Parameters(FileWriteParams {
                 changelog: true,
-                service: "myapp".to_string(),
+                service: Some("myapp".to_string()),
+                root: None,
                 node: Some("charlie".to_string()),
                 path: "config.txt".to_string(),
                 kind: EntryKind::File,
@@ -11052,7 +11449,8 @@ mod tests {
             .server
             .homelab_file_write(Parameters(FileWriteParams {
                 changelog: true,
-                service: "myapp".to_string(),
+                service: Some("myapp".to_string()),
+                root: None,
                 node: Some("charlie".to_string()),
                 path: "new.txt".to_string(),
                 kind: EntryKind::File,
@@ -11081,7 +11479,8 @@ mod tests {
             .server
             .homelab_file_write(Parameters(FileWriteParams {
                 changelog: true,
-                service: "myapp".to_string(),
+                service: Some("myapp".to_string()),
+                root: None,
                 node: Some("charlie".to_string()),
                 path: "new.txt".to_string(),
                 kind: EntryKind::File,
@@ -11104,6 +11503,170 @@ mod tests {
         assert_eq!(n.helper.sessions().len(), 1);
     }
 
+    /// The file tools addressed by a policy root and a relative path
+    /// (`root` + `node` in place of `service`).
+    mod root_addressed {
+        use super::*;
+
+        /// A [`FileNode`] with `<tmp>/apps/corpus/case-1/input.txt`: a
+        /// nested directory no compose project holds.
+        fn node() -> Option<FileNode> {
+            FileNode::writable(
+                |app| {
+                    let apps = app.parent().unwrap();
+                    std::fs::create_dir_all(apps.join("corpus/case-1")).unwrap();
+                    std::fs::write(apps.join("corpus/case-1/input.txt"), "in\n").unwrap();
+                },
+                "",
+            )
+        }
+
+        fn read(path: &str) -> FileReadParams {
+            let mut p = file_read_params(path);
+            p.service = None;
+            p.root = Some("apps".into());
+            p
+        }
+
+        fn write(path: &str) -> FileWriteParams {
+            FileWriteParams {
+                changelog: true,
+                service: None,
+                root: Some("apps".into()),
+                node: Some("charlie".into()),
+                path: path.into(),
+                kind: EntryKind::File,
+                content: Some("out\n".into()),
+                read_sha256: None,
+                owner: None,
+                group: None,
+                mode: None,
+                reason: None,
+            }
+        }
+
+        fn grant(target: Value) -> Principal {
+            let now = chrono::Utc::now();
+            Principal::Grant(Arc::new(grants::Grant {
+                id: grants::GrantId::parse("grt_00000000000000ad").unwrap(),
+                label: grants::GrantLabel::parse("test").unwrap(),
+                spec: serde_json::from_value(
+                    json!({"allow": [{"ops": ["file.read"], "target": target}]}),
+                )
+                .expect("spec"),
+                spec_hash: String::new(),
+                created_at: now,
+                created_by: "operator".into(),
+                expires_at: Some(now + chrono::Duration::hours(1)),
+                revoked: None,
+            }))
+        }
+
+        #[tokio::test]
+        async fn a_nested_path_with_no_project_is_read_and_listed() {
+            let Some(n) = node() else { return };
+            let Json(out) = n
+                .server
+                .homelab_file_read(Parameters(read("corpus/case-1/input.txt")))
+                .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_eq!(out.0["content"], "in\n");
+            let apps = n.fx.path().join("apps");
+            assert_eq!(
+                out.0["path"],
+                apps.join("corpus/case-1/input.txt").display().to_string()
+            );
+            let Json(out) = n
+                .server
+                .homelab_file_read(Parameters(read("corpus/")))
+                .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert!(out.0.to_string().contains("case-1"), "{:?}", out.0);
+        }
+
+        /// A write takes the lock the helper takes for the path: its
+        /// top-level directory under the projects root.
+        #[tokio::test]
+        async fn a_write_takes_the_top_level_directory_lock() {
+            let Some(n) = node() else { return };
+            let Json(out) = n
+                .server
+                .homelab_file_write(Parameters(write("corpus/case-1/out.txt")))
+                .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_eq!(out.0["created"], true);
+            assert_eq!(
+                std::fs::read_to_string(n.fx.path().join("apps/corpus/case-1/out.txt")).unwrap(),
+                "out\n"
+            );
+            let sessions = n.helper.sessions();
+            assert_eq!(sessions.len(), 1);
+            let keys: Vec<&str> = sessions[0]
+                .params
+                .keys
+                .iter()
+                .map(|k| k.name.as_str())
+                .collect();
+            assert_eq!(keys, ["corpus"]);
+        }
+
+        /// Exactly one of `service` and `root`, `root` only with `node`,
+        /// and no `compose`/`env` keyword with a root: refused before the
+        /// node is asked.
+        #[tokio::test]
+        async fn the_address_is_checked_before_anything_is_resolved() {
+            let Some(n) = node() else { return };
+            let mut both = read("x");
+            both.service = Some("myapp".into());
+            let mut neither = read("x");
+            neither.root = None;
+            let mut no_node = read("x");
+            no_node.node = None;
+            let mut keyword = read("x");
+            keyword.path = None;
+            keyword.target = Some(FileTargetParam::Compose);
+            for p in [both, neither, no_node, keyword] {
+                let Json(out) = n.server.homelab_file_read(Parameters(p)).await;
+                assert_eq!(out.0["error"], "invalid_input", "{:?}", out.0);
+            }
+            let mut absolute = write("/etc/passwd");
+            absolute.content = Some("x".into());
+            let Json(out) = n.server.homelab_file_write(Parameters(absolute)).await;
+            assert_eq!(out.0["error"], "invalid_input", "{:?}", out.0);
+            assert!(!n.ran("path.resolve"));
+            assert!(n.helper.sessions().is_empty());
+        }
+
+        /// A grant reaches a root-addressed path through a rule for that
+        /// root, never through a project rule or another root's rule.
+        #[tokio::test]
+        async fn a_grant_needs_a_rule_that_covers_the_root() {
+            let Some(n) = node() else { return };
+            let call = || {
+                n.server
+                    .homelab_file_read(Parameters(read("myapp/compose.yaml")))
+            };
+            for target in [
+                json!({"type": "project", "node": "charlie", "project": "myapp"}),
+                json!({"type": "root", "node": "charlie", "root": "other"}),
+            ] {
+                let Json(out) = principal::scope(grant(target.clone()), call()).await;
+                assert_eq!(
+                    out.0["error"], "forbidden_by_grant",
+                    "{target}: {:?}",
+                    out.0
+                );
+            }
+            assert!(!n.ran("path.resolve"));
+            let Json(out) = principal::scope(
+                grant(json!({"type": "root", "node": "charlie", "root": "apps"})),
+                call(),
+            )
+            .await;
+            assert_eq!(out.0["content"], "services: {}\n", "{:?}", out.0);
+        }
+    }
+
     /// Issue #213, the bootstrap with no special tool or argument: a project
     /// directory with no compose file and no container (made by
     /// `homelab_dataset_create`, here by the layout) resolves like any
@@ -11123,7 +11686,8 @@ mod tests {
         let write = |service: &str| {
             Parameters(FileWriteParams {
                 changelog: true,
-                service: service.to_string(),
+                service: Some(service.to_string()),
+                root: None,
                 node: None,
                 path: "compose.yaml".to_string(),
                 kind: EntryKind::File,
@@ -11161,7 +11725,8 @@ mod tests {
             .server
             .homelab_file_edit(Parameters(FileEditParams {
                 changelog: true,
-                service: "myapp".to_string(),
+                service: Some("myapp".to_string()),
+                root: None,
                 node: Some("charlie".to_string()),
                 path: Some("compose.yaml".to_string()),
                 target: None,
@@ -11204,7 +11769,8 @@ mod tests {
         let Json(out) = server
             .homelab_file_attrs(Parameters(FileAttrsParams {
                 changelog: true,
-                service: "myapp".to_string(),
+                service: Some("myapp".to_string()),
+                root: None,
                 node: None,
                 path: "compose.yaml".to_string(),
                 owner: None,
@@ -11247,7 +11813,8 @@ mod tests {
             let Json(out) = server
                 .homelab_file_attrs(Parameters(FileAttrsParams {
                     changelog: true,
-                    service: "myapp".to_string(),
+                    service: Some("myapp".to_string()),
+                    root: None,
                     node: None,
                     path: "compose.yaml".to_string(),
                     owner: s(owner),
@@ -11264,7 +11831,8 @@ mod tests {
             let Json(out) = server
                 .homelab_file_write(Parameters(FileWriteParams {
                     changelog: true,
-                    service: "myapp".to_string(),
+                    service: Some("myapp".to_string()),
+                    root: None,
                     node: None,
                     path: "x.yaml".to_string(),
                     kind: EntryKind::File,
@@ -11284,7 +11852,8 @@ mod tests {
             let Json(out) = server
                 .homelab_file_edit(Parameters(FileEditParams {
                     changelog: true,
-                    service: "myapp".to_string(),
+                    service: Some("myapp".to_string()),
+                    root: None,
                     node: None,
                     path: Some("x.yaml".to_string()),
                     target: None,
@@ -11342,7 +11911,8 @@ mod tests {
             let Json(out) = server
                 .homelab_file_edit(Parameters(FileEditParams {
                     changelog: true,
-                    service: "myapp".to_string(),
+                    service: Some("myapp".to_string()),
+                    root: None,
                     node: None,
                     path: Some("x.yaml".to_string()),
                     target: None,
@@ -11739,7 +12309,8 @@ nodes:
         fn rm(path: &str, sha: Option<&str>) -> FileRemoveParams {
             FileRemoveParams {
                 changelog: true,
-                service: "myapp".into(),
+                service: Some("myapp".into()),
+                root: None,
                 node: Some("charlie".into()),
                 path: path.into(),
                 kind: EntryKind::File,
@@ -11758,7 +12329,8 @@ nodes:
         fn mv(from: &str, to: &str) -> FileRenameParams {
             FileRenameParams {
                 changelog: true,
-                service: "myapp".into(),
+                service: Some("myapp".into()),
+                root: None,
                 node: Some("charlie".into()),
                 from: from.into(),
                 to: to.into(),
@@ -11866,7 +12438,8 @@ nodes:
         fn mkdir(path: &str, mode: Option<&str>) -> FileWriteParams {
             FileWriteParams {
                 changelog: true,
-                service: "myapp".into(),
+                service: Some("myapp".into()),
+                root: None,
                 node: Some("charlie".into()),
                 path: path.into(),
                 kind: EntryKind::Dir,
@@ -12056,6 +12629,38 @@ nodes:
                 .homelab_file_remove(Parameters(rmdir("gone")))
                 .await;
             assert_eq!(out.0["error"], "not_found", "{:?}", out.0);
+        }
+
+        /// A rename's audit row names both paths, not only the destination.
+        #[tokio::test]
+        async fn a_rename_audit_row_names_both_paths() {
+            let Some(n) = FileNode::writable(layout, "") else {
+                return;
+            };
+            let me = Principal::Operator {
+                credential: principal::OperatorCredential::StaticToken,
+                sub: None,
+                client_id: None,
+                scopes: Vec::new(),
+            };
+            let (Json(out), notes) = audit::collect(principal::scope(
+                me.clone(),
+                n.server
+                    .homelab_file_rename(Parameters(mv("conf/a.yml", "conf/b.yml"))),
+            ))
+            .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            let row = audit::AuditRecord::for_call(&me, "homelab_file_rename", &notes);
+            let target = row.target.expect("a target");
+            assert_eq!(target["type"], "pair", "{target}");
+            let path = |side: &str| {
+                target[side]["path"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string()
+            };
+            assert!(path("from").ends_with("conf/a.yml"), "{target}");
+            assert!(path("to").ends_with("conf/b.yml"), "{target}");
         }
 
         #[tokio::test]
@@ -13936,6 +14541,307 @@ nodes:
         }
     }
 
+    mod secret_generate_copy {
+        use super::*;
+
+        /// `myapp` (with `secrets/myapp.env` and `secrets/api_key`) and
+        /// `seerr`, both running on `charlie`.
+        fn node() -> Option<FileNode> {
+            let n = FileNode::writable(
+                |app| {
+                    let secrets = app.join("secrets");
+                    std::fs::create_dir_all(&secrets).unwrap();
+                    std::fs::write(secrets.join("myapp.env"), "API_KEY='CANARY-key'\n").unwrap();
+                    std::fs::write(secrets.join("api_key"), "CANARY-whole").unwrap();
+                    let seerr = app.parent().unwrap().join("seerr");
+                    std::fs::create_dir_all(&seerr).unwrap();
+                    std::fs::write(seerr.join("compose.yaml"), "services: {}\n").unwrap();
+                },
+                "",
+            )?;
+            use hlctrl_core::priv_client::proto::docker_ops::{ContainerRow, DockerPs, PsFilter};
+            let apps = n.fx.path().join("apps");
+            let row = |p: &str| ContainerRow {
+                id: format!("{:0>64}", p.len()),
+                name: p.to_string(),
+                state: "running".to_string(),
+                status: "Up 2 hours".to_string(),
+                image: "img:latest".to_string(),
+                project: Some(p.to_string()),
+                service: Some(p.to_string()),
+                working_dir: Some(apps.join(p).display().to_string()),
+                config_files: Some(vec![
+                    apps.join(p).join("compose.yaml").display().to_string(),
+                ]),
+                ports: vec![],
+            };
+            let rows = [row("myapp"), row("seerr")];
+            n.helper.on::<DockerPs, _>(move |p| {
+                Ok(rows
+                    .iter()
+                    .filter(|r| match &p.filter {
+                        PsFilter::All => true,
+                        PsFilter::Project(x) => r.project.as_deref() == Some(x.as_str()),
+                        PsFilter::Service(x) => r.service.as_deref() == Some(x.as_str()),
+                        PsFilter::Name(x) => r.name == x.as_str(),
+                    })
+                    .cloned()
+                    .collect())
+            });
+            Some(n)
+        }
+
+        fn seerr(n: &FileNode, rel: &str) -> std::path::PathBuf {
+            n.fx.path().join("apps/seerr").join(rel)
+        }
+
+        fn copy_params(from: (&str, Option<&str>), to: (&str, Option<&str>)) -> SecretCopyParams {
+            SecretCopyParams {
+                from_service: "myapp".into(),
+                from_name: from.0.into(),
+                from_key: from.1.map(str::to_string),
+                to_service: "seerr".into(),
+                to_name: to.0.into(),
+                to_key: to.1.map(str::to_string),
+                node: None,
+                replace: false,
+                reason: Some("share the key".into()),
+                changelog: true,
+            }
+        }
+
+        fn generate_params(name: &str, key: Option<&str>) -> SecretGenerateParams {
+            SecretGenerateParams {
+                service: "myapp".into(),
+                node: None,
+                name: name.into(),
+                key: key.map(str::to_string),
+                bytes: None,
+                alphabet: None,
+                replace: false,
+                reason: Some("new token".into()),
+                changelog: true,
+            }
+        }
+
+        fn assert_no_value(out: &ToolOutput, value: &str) {
+            let s = serde_json::to_string(&out.0).unwrap();
+            assert!(!s.contains(value), "tool output leaks a value: {s}");
+        }
+
+        fn grant(spec: Value) -> Principal {
+            let now = chrono::Utc::now();
+            Principal::Grant(Arc::new(grants::Grant {
+                id: grants::GrantId::parse("grt_00000000000000ac").unwrap(),
+                label: grants::GrantLabel::parse("test").unwrap(),
+                spec: serde_json::from_value(spec).expect("spec"),
+                spec_hash: String::new(),
+                created_at: now,
+                created_by: "operator".into(),
+                expires_at: Some(now + chrono::Duration::hours(1)),
+                revoked: None,
+            }))
+        }
+
+        fn copy_rule(projects: &[&str]) -> Value {
+            let allow: Vec<Value> = projects
+                .iter()
+                .map(|p| {
+                    json!({"ops": ["secret.copy"],
+                           "target": {"type": "project", "node": "charlie", "project": p}})
+                })
+                .collect();
+            json!({ "allow": allow })
+        }
+
+        #[tokio::test]
+        async fn generate_writes_a_value_the_response_never_carries() {
+            let Some(n) = node() else { return };
+            let Json(out) = n
+                .server
+                .homelab_secret_generate(Parameters(generate_params("token", None)))
+                .await;
+            assert_eq!(out.0["created"], true, "{:?}", out.0);
+            assert_eq!(out.0["replaced"], false);
+            let value = std::fs::read_to_string(n.app("secrets/token")).unwrap();
+            assert_eq!(value.len(), 64);
+            assert_no_value(&out, &value);
+            assert!(n.ran("secret.generate"));
+
+            let Json(out) = n
+                .server
+                .homelab_secret_generate(Parameters(generate_params("token", None)))
+                .await;
+            assert_eq!(out.0["kind"], "conflict", "{:?}", out.0);
+            assert_eq!(out.0["data"]["reason"], "exists");
+            assert_no_value(&out, &value);
+
+            let mut bad = generate_params("x", None);
+            bad.bytes = Some(65);
+            let Json(out) = n.server.homelab_secret_generate(Parameters(bad)).await;
+            assert_eq!(out.0["error"], "invalid_input", "{:?}", out.0);
+            let Json(out) = n
+                .server
+                .homelab_secret_generate(Parameters(generate_params("x.env", None)))
+                .await;
+            assert_eq!(out.0["error"], "invalid_input", "{:?}", out.0);
+        }
+
+        #[test]
+        fn unknown_arguments_are_refused() {
+            for (args, generate) in [
+                (json!({"service": "a", "name": "b", "value": "v"}), true),
+                (
+                    json!({"from_service": "a", "from_name": "b", "to_service": "c",
+                           "to_name": "d", "digest": true}),
+                    false,
+                ),
+            ] {
+                let r = if generate {
+                    serde_json::from_value::<SecretGenerateParams>(args).map(|_| ())
+                } else {
+                    serde_json::from_value::<SecretCopyParams>(args).map(|_| ())
+                };
+                assert!(r.is_err());
+            }
+        }
+
+        #[tokio::test]
+        async fn copy_moves_an_env_key_between_services_without_the_value() {
+            let Some(n) = node() else { return };
+            let Json(out) = n
+                .server
+                .homelab_secret_copy(Parameters(copy_params(
+                    ("myapp.env", Some("API_KEY")),
+                    ("seerr.env", Some("SONARR_API_KEY")),
+                )))
+                .await;
+            assert_eq!(out.0["created"], true, "{:?}", out.0);
+            assert_eq!(out.0["service"], "seerr");
+            assert_eq!(out.0["from"]["service"], "myapp");
+            assert_eq!(out.0["from"]["key"], "API_KEY");
+            assert_no_value(&out, "CANARY");
+            assert_eq!(
+                std::fs::read_to_string(seerr(&n, "secrets/seerr.env")).unwrap(),
+                "SONARR_API_KEY='CANARY-key'\n"
+            );
+            let mut locked: Vec<String> = n.helper.sessions()[0]
+                .params
+                .keys
+                .iter()
+                .map(|k| k.name.clone())
+                .collect();
+            locked.sort();
+            assert_eq!(locked, ["myapp", "seerr"]);
+
+            // Shapes must match: refused before the node is asked.
+            let asked = n.helper.logged().len();
+            let Json(out) = n
+                .server
+                .homelab_secret_copy(Parameters(copy_params(
+                    ("api_key", None),
+                    ("seerr.env", Some("K")),
+                )))
+                .await;
+            assert_eq!(out.0["error"], "invalid_input", "{:?}", out.0);
+            assert_eq!(n.helper.logged().len(), asked);
+        }
+
+        /// A grant must cover both projects: either one alone is the
+        /// uniform refusal, and nothing is written.
+        #[tokio::test]
+        async fn a_grant_must_cover_both_the_source_and_the_destination() {
+            let Some(n) = node() else { return };
+            let call = || {
+                n.server.homelab_secret_copy(Parameters(copy_params(
+                    ("api_key", None),
+                    ("api_key", None),
+                )))
+            };
+            for covered in [&["myapp"][..], &["seerr"]] {
+                let Json(out) = principal::scope(grant(copy_rule(covered)), call()).await;
+                assert_eq!(
+                    out.0["error"], "forbidden_by_grant",
+                    "{covered:?}: {:?}",
+                    out.0
+                );
+                assert_eq!(out.0["op"], "secret.copy");
+                assert!(!seerr(&n, "secrets/api_key").exists());
+            }
+            assert!(n.helper.sessions().is_empty());
+            let Json(out) = principal::scope(grant(copy_rule(&["myapp", "seerr"])), call()).await;
+            assert_eq!(out.0["created"], true, "{:?}", out.0);
+            assert_no_value(&out, "CANARY");
+            assert_eq!(
+                std::fs::read(seerr(&n, "secrets/api_key")).unwrap(),
+                b"CANARY-whole"
+            );
+        }
+
+        /// This server's own project is refused (`self_target`) as the
+        /// target of a generate and as either side of a copy, for an
+        /// operator too, before any secret op reaches the helper.
+        #[tokio::test]
+        async fn the_servers_own_project_is_refused_on_every_side() {
+            for own in ["myapp", "seerr"] {
+                let Some(mut n) = node() else { return };
+                n.server.self_identity = Some(SelfIdentity {
+                    project: own.into(),
+                    node: "charlie".into(),
+                });
+                let Json(copy) = n
+                    .server
+                    .homelab_secret_copy(Parameters(copy_params(
+                        ("api_key", None),
+                        ("api_key", None),
+                    )))
+                    .await;
+                assert_eq!(copy.0["error"], "self_target", "{own}: {:?}", copy.0);
+                let mut generate = generate_params("token", None);
+                generate.service = own.into();
+                let Json(out) = n.server.homelab_secret_generate(Parameters(generate)).await;
+                assert_eq!(out.0["error"], "self_target", "{own}: {:?}", out.0);
+                assert!(!n.ran("secret.copy") && !n.ran("secret.generate"), "{own}");
+                assert!(n.helper.sessions().is_empty(), "{own}");
+                assert!(!seerr(&n, "secrets/api_key").exists());
+            }
+        }
+
+        /// A copy's audit row names both projects, never a value.
+        #[tokio::test]
+        async fn a_copy_audit_row_names_both_projects() {
+            let Some(n) = node() else { return };
+            let me = grant(copy_rule(&["myapp", "seerr"]));
+            let (Json(out), notes) = audit::collect(principal::scope(
+                me.clone(),
+                n.server.homelab_secret_copy(Parameters(copy_params(
+                    ("api_key", None),
+                    ("api_key", None),
+                ))),
+            ))
+            .await;
+            assert_eq!(out.0["created"], true, "{:?}", out.0);
+            let row = audit::AuditRecord::for_call(&me, "homelab_secret_copy", &notes);
+            assert_eq!(row.decision, audit::AuditDecision::Allow);
+            let target = row.target.expect("a target");
+            assert_eq!(target["type"], "pair", "{target}");
+            assert_eq!(target["from"]["project"], "myapp", "{target}");
+            assert_eq!(target["to"]["project"], "seerr", "{target}");
+            assert!(!target.to_string().contains("CANARY"), "{target}");
+        }
+
+        /// The grant may carry `secret.copy` on projects, never on a node.
+        #[test]
+        fn a_node_rule_cannot_carry_secret_copy() {
+            let spec = json!({"allow": [{"ops": ["secret.copy"],
+                                         "target": {"type": "node", "node": "charlie"}}]});
+            assert!(serde_json::from_value::<grants::GrantSpec>(spec).is_err());
+            let spec = json!({"allow": [{"ops": ["secret.generate"],
+                                         "target": {"type": "node", "node": "charlie"}}]});
+            assert!(serde_json::from_value::<grants::GrantSpec>(spec).is_ok());
+        }
+    }
+
     mod env_secret_files {
         use super::*;
 
@@ -14218,7 +15124,8 @@ nodes:
         fn edit_params(n: &FileNode, edits: &[(&str, &str)]) -> FileEditParams {
             FileEditParams {
                 changelog: true,
-                service: "myapp".into(),
+                service: Some("myapp".into()),
+                root: None,
                 node: Some("charlie".into()),
                 path: Some("config/configuration.yml".into()),
                 target: None,
@@ -14593,7 +15500,8 @@ nodes:
                 .server
                 .homelab_file_write(Parameters(FileWriteParams {
                     changelog: true,
-                    service: "myapp".into(),
+                    service: Some("myapp".into()),
+                    root: None,
                     node: Some("charlie".into()),
                     path: "config/configuration.yml".into(),
                     kind: EntryKind::File,
@@ -15452,7 +16360,7 @@ nodes:
             // refuses every read; before, the override was looked up under
             // whatever the caller typed.
             let mut p = file_read_params("a.yml");
-            p.service = "myap".into();
+            p.service = Some("myap".into());
             let Json(out) = n.server.homelab_file_read(Parameters(p)).await;
             assert_eq!(out.0["error"], "reason_required", "{}", out.0);
         }
@@ -15518,7 +16426,8 @@ nodes:
             let mv = |from: &str, to: &str| {
                 Parameters(FileRenameParams {
                     changelog: true,
-                    service: "myapp".into(),
+                    service: Some("myapp".into()),
+                    root: None,
                     node: Some("charlie".into()),
                     from: from.into(),
                     to: to.into(),
@@ -15568,7 +16477,8 @@ nodes:
             let mkdir = |path: &str, mode: Option<&str>| {
                 Parameters(FileWriteParams {
                     changelog: true,
-                    service: "myapp".into(),
+                    service: Some("myapp".into()),
+                    root: None,
                     node: Some("charlie".into()),
                     path: path.into(),
                     kind: EntryKind::Dir,
@@ -15983,7 +16893,7 @@ nodes:
             };
             let read = || {
                 let mut p = file_read_params("compose.yaml");
-                p.service = "authelia".into();
+                p.service = Some("authelia".into());
                 p.node = None;
                 Parameters(p)
             };
@@ -17503,6 +18413,313 @@ nodes:
             );
         }
 
+        // ---- homelab_compose_run ---------------------------------------------
+
+        fn oneshot(
+            service: &str,
+            compose_service: &str,
+            argv: &[&str],
+        ) -> Parameters<ComposeRunParams> {
+            Parameters(ComposeRunParams {
+                service: service.into(),
+                compose_service: compose_service.into(),
+                node: None,
+                argv: argv.iter().map(|a| a.to_string()).collect(),
+                user: None,
+                workdir: None,
+                timeout_secs: None,
+                max_output_bytes: None,
+                reason: Some("migrating".into()),
+            })
+        }
+
+        fn oneshot_result(
+            exit_code: i32,
+            timed_out: bool,
+            container_left: bool,
+        ) -> hlctrl_priv::proto::docker_ops::OneshotResult {
+            hlctrl_priv::proto::docker_ops::OneshotResult {
+                exit_code,
+                timed_out,
+                truncated: false,
+                redactions: 0,
+                container_left,
+            }
+        }
+
+        /// `h` answers `compose.oneshot` with `result` after writing `out`
+        /// to stdout and `err` to stderr.
+        fn on_oneshot(
+            h: &FakeHelper,
+            out: &'static [u8],
+            err: &'static [u8],
+            result: hlctrl_priv::proto::docker_ops::OneshotResult,
+        ) {
+            use hlctrl_priv::proto::docker_ops::ComposeOneshot;
+            use hlctrl_priv::proto::stream::{STREAM_ERR, STREAM_OUT};
+            h.on_ctx::<ComposeOneshot, _>(move |ctx, _| {
+                ctx.write_output(STREAM_OUT, out)?;
+                ctx.write_output(STREAM_ERR, err)?;
+                Ok(result)
+            });
+        }
+
+        /// What every `compose.oneshot` was sent: `[project, service, argv]`.
+        fn oneshots(h: &FakeHelper) -> Vec<Value> {
+            h.calls_of(Method::ComposeOneshot)
+                .iter()
+                .map(|c| json!([c.params["project"], c.params["service"], c.params["argv"]]))
+                .collect()
+        }
+
+        /// The resolved project and the named compose service get the argv
+        /// as given; the output comes back byte for byte, a non-zero exit is
+        /// a result, and the audit row records the project, the compose
+        /// service, the argv and the outcome. No container is read first.
+        #[tokio::test]
+        async fn compose_run_sends_the_argv_to_the_resolved_project() {
+            let (_d, server, h) = authelia();
+            on_oneshot(
+                &h,
+                b"migrated \r\n",
+                b"\twarn ",
+                oneshot_result(3, false, false),
+            );
+            let me = principal::Principal::Operator {
+                credential: principal::OperatorCredential::Unauthenticated,
+                sub: None,
+                client_id: None,
+                scopes: Vec::new(),
+            };
+            // `authelia-whoami` is a container of project `authelia`: the
+            // project is what it resolves to.
+            let (Json(out), notes) = audit::collect(principal::scope(
+                me.clone(),
+                server.homelab_compose_run(oneshot(
+                    "authelia-whoami",
+                    "migrate",
+                    &["manage", "--", "-x"],
+                )),
+            ))
+            .await;
+            let out = out.0;
+            assert!(out.get("error").is_none(), "{out}");
+            assert_eq!(out["node"], "alpha");
+            assert_eq!(out["project"], "authelia");
+            assert_eq!(out["service"], "migrate");
+            assert!(out.get("container").is_none(), "{out}");
+            assert_eq!(out["exit_code"], 3);
+            assert_eq!(out["stdout"], "migrated \r\n");
+            assert_eq!(out["stderr"], "\twarn ");
+            assert_eq!(out["container_left"], false);
+            assert!(out.get("note").is_none(), "{out}");
+            assert!(out["changelog"].is_object(), "{out}");
+            assert_eq!(
+                oneshots(&h),
+                [json!(["authelia", "migrate", ["manage", "--", "-x"]])]
+            );
+            assert!(h.calls_of(Method::DockerContainerDetail).is_empty());
+
+            let row = audit::AuditRecord::for_call(&me, "homelab_compose_run", &notes);
+            assert_eq!(row.decision, audit::AuditDecision::Allow);
+            assert_eq!(row.op.as_deref(), Some("compose.oneshot"));
+            let t = row.target.expect("target");
+            assert_eq!(t["type"], "project", "{t}");
+            assert_eq!(t["project"], "authelia", "{t}");
+            assert_eq!(t["compose_service"], "migrate", "{t}");
+            assert_eq!(t["argv"], json!(["manage", "--", "-x"]), "{t}");
+            assert_eq!(t["exit_code"], 3, "{t}");
+            assert_eq!(t["container_left"], false, "{t}");
+        }
+
+        /// A killed run is a result, with a note on what is left behind.
+        #[tokio::test]
+        async fn compose_run_reports_a_kill_and_a_container_left() {
+            for left in [false, true] {
+                let (_d, server, h) = authelia();
+                on_oneshot(&h, b"partial", b"", oneshot_result(143, true, left));
+                let Json(out) = server
+                    .homelab_compose_run(oneshot("authelia", "authelia", &["sleep", "100"]))
+                    .await;
+                let out = out.0;
+                assert_eq!(out["timed_out"], true, "{out}");
+                assert_eq!(out["container_left"], left, "{out}");
+                let note = if left {
+                    hlctrl_core::node_ops::ONESHOT_LEFT_NOTE
+                } else {
+                    hlctrl_core::node_ops::ONESHOT_KILLED_NOTE
+                };
+                assert_eq!(out["note"], note, "{out}");
+            }
+        }
+
+        /// Bad argv, compose service, user, workdir or bounds are
+        /// `invalid_input` before any node is asked; an unknown project is
+        /// `not_found`, matched exactly; a missing reason is
+        /// `reason_required`. None reaches `compose.oneshot`.
+        #[tokio::test]
+        async fn compose_run_refusals_never_reach_the_helper() {
+            let (_d, server, h) = authelia();
+            on_oneshot(&h, b"", b"", oneshot_result(0, false, false));
+            let asked = h.calls().len();
+            let bad: [fn(&mut ComposeRunParams); 9] = [
+                |p| p.argv.clear(),
+                |p| p.argv = vec!["a\0b".into()],
+                |p| p.compose_service = "web*".into(),
+                |p| p.compose_service = "-web".into(),
+                |p| p.compose_service = String::new(),
+                |p| p.user = Some("-u".into()),
+                |p| p.workdir = Some("relative".into()),
+                |p| p.timeout_secs = Some(3601),
+                |p| p.max_output_bytes = Some(16 * 1024 * 1024 + 1),
+            ];
+            for (i, f) in bad.iter().enumerate() {
+                let Parameters(mut p) = oneshot("authelia", "authelia", &["id"]);
+                f(&mut p);
+                let Json(out) = server.homelab_compose_run(Parameters(p)).await;
+                assert_eq!(out.0["error"], "invalid_input", "case {i}: {}", out.0);
+            }
+            assert_eq!(h.calls().len(), asked, "{:?}", h.methods());
+
+            for service in ["nothing-here", "authelia-whoa", "uthelia"] {
+                let Json(out) = server
+                    .homelab_compose_run(oneshot(service, "authelia", &["id"]))
+                    .await;
+                assert_eq!(out.0["error"], "not_found", "{service}: {}", out.0);
+            }
+            for reason in [None, Some("  ".to_string())] {
+                let Parameters(mut p) = oneshot("authelia", "authelia", &["id"]);
+                p.reason = reason;
+                let Json(out) = server.homelab_compose_run(Parameters(p)).await;
+                assert_eq!(out.0["error"], "reason_required", "{}", out.0);
+            }
+            assert!(oneshots(&h).is_empty(), "{:?}", h.methods());
+        }
+
+        /// An argument the tool does not take is refused when the call is
+        /// decoded, never silently ignored.
+        #[test]
+        fn compose_run_params_refuse_unknown_fields() {
+            let base = json!({"service": "authelia", "compose_service": "authelia",
+                              "argv": ["id"], "reason": "r"});
+            assert!(serde_json::from_value::<ComposeRunParams>(base.clone()).is_ok());
+            for (k, v) in [
+                ("env", json!({"A": "b"})),
+                ("volumes", json!(["/:/host"])),
+                ("ports", json!(["80:80"])),
+                ("entrypoint", json!("sh")),
+                ("stdin", json!("data")),
+                ("tty", json!(true)),
+                ("privileged", json!(true)),
+                ("build", json!(true)),
+            ] {
+                let mut p = base.clone();
+                p[k] = v;
+                let e = serde_json::from_value::<ComposeRunParams>(p).unwrap_err();
+                assert!(e.to_string().contains("unknown field"), "{k}: {e}");
+            }
+            let mut p = base;
+            p.as_object_mut().unwrap().remove("compose_service");
+            assert!(serde_json::from_value::<ComposeRunParams>(p).is_err());
+        }
+
+        /// The helper's refusal of the service definition keeps its code and
+        /// is no changelog entry: nothing ran.
+        #[tokio::test]
+        async fn compose_run_keeps_a_bind_denial_typed() {
+            use hlctrl_priv::proto::docker_ops::ComposeOneshot;
+            let (_d, server, h) = authelia();
+            h.on::<ComposeOneshot, _>(|_| {
+                Err(hlctrl_priv::proto::HelperError::new(
+                    hlctrl_priv::proto::ErrorKind::BindDenied,
+                    "the bind policy refuses",
+                ))
+            });
+            let Json(out) = server
+                .homelab_compose_run(oneshot("authelia", "authelia", &["id"]))
+                .await;
+            assert_eq!(out.0["error"], "helper", "{}", out.0);
+            assert_eq!(out.0["kind"], "bind_denied", "{}", out.0);
+            let e = hlctrl_core::priv_client::map_helper_error(
+                "alpha",
+                hlctrl_priv::proto::HelperError::new(
+                    hlctrl_priv::proto::ErrorKind::BindDenied,
+                    "x",
+                ),
+            );
+            assert!(!exec_may_have_run(&e), "{e:?}");
+        }
+
+        /// A service of this server's own project is refused (`self_target`)
+        /// before the helper is asked.
+        #[tokio::test]
+        async fn compose_run_refuses_this_servers_own_project() {
+            let (_d, mut server, h) = authelia();
+            on_oneshot(&h, b"", b"", oneshot_result(0, false, false));
+            server.self_identity = Some(SelfIdentity {
+                project: "authelia".into(),
+                node: "alpha".into(),
+            });
+            let Json(out) = server
+                .homelab_compose_run(oneshot("authelia-whoami", "whoami", &["id"]))
+                .await;
+            assert_eq!(out.0["error"], "self_target", "{}", out.0);
+            assert!(oneshots(&h).is_empty(), "{:?}", h.methods());
+        }
+
+        /// A project rule covers its project; a root rule every project of
+        /// its root, one with no container included. A container rule never
+        /// does, even on the service's own container, and neither does a
+        /// rule for another op.
+        #[tokio::test]
+        async fn compose_run_grants_cover_projects_and_roots_only() {
+            let (_d, server, h) = authelia_in_roots();
+            on_oneshot(&h, b"ok", b"", oneshot_result(0, false, false));
+            let call = |service: &'static str, who: Principal| {
+                let server = server.clone();
+                async move {
+                    let Json(out) = principal::scope(
+                        who,
+                        server.homelab_compose_run(oneshot(service, "migrate", &["id"])),
+                    )
+                    .await;
+                    out.0
+                }
+            };
+            let project = grant(project_rule(&["compose.oneshot"], "authelia"));
+            let out = call("authelia", project.clone()).await;
+            assert_eq!(out["project"], "authelia", "{out}");
+            let out = call("auth", project).await;
+            assert_eq!(out["error"], "forbidden_by_grant", "{out}");
+            assert_eq!(out["op"], "compose.oneshot");
+
+            let root = grant(json!({"allow": [{"ops": ["compose.oneshot"],
+                "target": {"type": "root", "node": "alpha", "root": "docker"}}]}));
+            let out = call("authelia", root.clone()).await;
+            assert_eq!(out["project"], "authelia", "{out}");
+            let out = call("later", root.clone()).await;
+            assert_eq!(out["project"], "later", "{out}");
+            let out = call("auth", root).await;
+            assert_eq!(out["error"], "forbidden_by_grant", "{out}");
+
+            for other in [
+                grant(json!({"allow": [{"ops": ["docker.exec"],
+                    "target": {"type": "container", "node": "alpha", "container": "authelia"}}]})),
+                grant(project_rule(&["docker.exec", "compose.up"], "authelia")),
+            ] {
+                let out = call("authelia", other).await;
+                assert_eq!(out["error"], "forbidden_by_grant", "{out}");
+            }
+            assert_eq!(
+                oneshots(&h),
+                [
+                    json!(["authelia", "migrate", ["id"]]),
+                    json!(["authelia", "migrate", ["id"]]),
+                    json!(["later", "migrate", ["id"]]),
+                ]
+            );
+        }
+
         // ---- through the MCP service ----------------------------------------
 
         /// POST one JSON-RPC request to `path` with a bearer `token`.
@@ -18687,6 +19904,10 @@ nodes:
                 "homelab_file_attrs" => with(json!({"path": "a.yml", "mode": "0644"})),
                 "homelab_file_remove" => with(json!({"path": "a", "read_sha256": "0".repeat(64)})),
                 "homelab_file_rename" => with(json!({"from": "a.yml", "to": "b.yml"})),
+                "homelab_secret_generate" => with(json!({"name": "pw"})),
+                "homelab_secret_copy" => json!({"from_service": "jellyfin", "from_name": "pw",
+                                                "to_service": "jellyfin", "to_name": "pw2",
+                                                "node": "nodeA", "reason": "r"}),
                 "homelab_dataset_list" => json!({"node": "nodeA"}),
                 "homelab_dataset_destroy_preflight" => {
                     json!({"dataset": "scratch/test/x", "node": "nodeA"})
@@ -18711,6 +19932,9 @@ nodes:
                 "homelab_helper_update" => json!({"node": "nodeA", "reason": "r"}),
                 "homelab_helper_status" => json!({"node": "nodeA"}),
                 "homelab_docker_exec" => with(json!({"argv": ["id"]})),
+                "homelab_compose_run" => {
+                    with(json!({"compose_service": "jellyfin", "argv": ["id"]}))
+                }
                 "homelab_changelog_list" => json!({}),
                 "homelab_changelog_add" => json!({"summary": "s"}),
                 "homelab_infra_issue_file" => json!({"title": "t", "body": "b"}),
@@ -18743,6 +19967,8 @@ nodes:
                 "homelab_file_rename" => server.homelab_file_rename(p(args)).await,
                 "homelab_secret_list" => server.homelab_secret_list(p(args)).await,
                 "homelab_secret_set" => server.homelab_secret_set(p(args)).await,
+                "homelab_secret_generate" => server.homelab_secret_generate(p(args)).await,
+                "homelab_secret_copy" => server.homelab_secret_copy(p(args)).await,
                 "homelab_dataset_list" => server.homelab_dataset_list(p(args)).await,
                 "homelab_dataset_destroy_preflight" => {
                     server.homelab_dataset_destroy_preflight(p(args)).await
@@ -18764,6 +19990,7 @@ nodes:
                 "homelab_helper_update" => server.homelab_helper_update(p(args)).await,
                 "homelab_helper_status" => server.homelab_helper_status(p(args)).await,
                 "homelab_docker_exec" => server.homelab_docker_exec(p(args)).await,
+                "homelab_compose_run" => server.homelab_compose_run(p(args)).await,
                 "homelab_lock_status" => server.homelab_lock_status(p(args)).await,
                 "homelab_changelog_list" => server.homelab_changelog_list(p(args)).await,
                 "homelab_changelog_add" => server.homelab_changelog_add(p(args)).await,

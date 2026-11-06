@@ -71,7 +71,8 @@ pub struct GrantCreateParams {
     /// (`{"type": "dataset", "node": "charlie", "prefix":
     /// "scratch/test/devbox-a"}`: that dataset and its descendants), node,
     /// global. `docker.exec` takes a container, project or root target
-    /// only, never a node. Every name is exact and must exist now.
+    /// only, never a node; `compose.oneshot` a project or root target only.
+    /// Every name is exact and must exist now.
     pub spec: serde_json::Map<String, Value>,
     /// Lifetime in minutes, 1 to 10080 (7 days). Give exactly one of
     /// `ttl_minutes` and `no_expiry: true`.

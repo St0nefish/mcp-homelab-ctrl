@@ -41,6 +41,10 @@ compose:
       host_cgroup: true
       host_userns: true
       gpu: true
+    box/infer:
+      image: ghcr.io/example/infer:2
+      devices: [nvidia.com/gpu=0, nvidia.com/gpu=GPU-abc, vendor.com/npu=1]
+      group_add: ["44"]
 "#;
     parse_policy(yaml)
         .expect("fixture policy")
@@ -529,4 +533,207 @@ fn a_runtime_other_than_runc_is_a_gpu_request() {
         let got = verdicts("web", json!({"side": {"image": "x", "runtime": runtime}}));
         assert!(got.is_empty(), "{runtime}: {got:?}");
     }
+    // Listing devices does not admit a runtime.
+    assert_eq!(
+        verdicts("box", json!({"infer": infer(json!({"runtime": "nvidia"}))})),
+        [v("infer", "runtime:nvidia", "capability:gpu")]
+    );
+}
+
+/// `box/infer` lists exact devices; `ns/side` has the broad `gpu`.
+fn infer(extra: serde_json::Value) -> serde_json::Value {
+    let mut s = json!({"image": "ghcr.io/example/infer:2"});
+    s.as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    s
+}
+
+fn reservations(devices: serde_json::Value) -> serde_json::Value {
+    json!({"deploy": {"resources": {"reservations": {"devices": devices}}}})
+}
+
+const RES: &str = "deploy.resources.reservations.devices";
+
+#[test]
+fn a_reservation_naming_devices_needs_each_one_listed() {
+    let svc = |devices| json!({"infer": infer(reservations(devices))});
+    // Listed ids, by the nvidia driver (named or implied) and by cdi.
+    assert_eq!(
+        verdicts(
+            "box",
+            svc(json!([
+                {"driver": "nvidia", "device_ids": ["0", "GPU-abc"], "capabilities": ["gpu"]},
+                {"device_ids": ["0"], "capabilities": ["gpu"]},
+                {"driver": "cdi", "device_ids": ["vendor.com/npu=1"]}
+            ]))
+        ),
+        [
+            v("infer", &format!("{RES}:nvidia.com/gpu=0"), GRANTED),
+            v("infer", &format!("{RES}:nvidia.com/gpu=GPU-abc"), GRANTED),
+            v("infer", &format!("{RES}:nvidia.com/gpu=0"), GRANTED),
+            v("infer", &format!("{RES}:vendor.com/npu=1"), GRANTED),
+        ]
+    );
+    // One unlisted id refuses that id, not its listed sibling.
+    assert_eq!(
+        verdicts(
+            "box",
+            svc(json!([{"device_ids": ["0", "1"], "capabilities": ["gpu"]}]))
+        ),
+        [
+            v("infer", &format!("{RES}:nvidia.com/gpu=0"), GRANTED),
+            v(
+                "infer",
+                &format!("{RES}:nvidia.com/gpu=1"),
+                "capability:devices"
+            ),
+        ]
+    );
+    // A cdi id is matched as written: the nvidia name is not the cdi one.
+    assert_eq!(
+        verdicts(
+            "box",
+            svc(json!([{"driver": "cdi", "device_ids": ["0", "vendor.com/npu=2"]}]))
+        ),
+        [
+            v("infer", &format!("{RES}:0"), "capability:devices"),
+            v(
+                "infer",
+                &format!("{RES}:vendor.com/npu=2"),
+                "capability:devices"
+            ),
+        ]
+    );
+}
+
+#[test]
+fn a_request_for_any_device_needs_gpu() {
+    // Each of these asks for any device: listing devices does not cover it.
+    let any = [
+        json!({"capabilities": ["gpu"]}),
+        json!({"driver": "nvidia", "count": "all", "capabilities": ["gpu"]}),
+        json!({"count": -1}),
+        json!({"count": 1, "capabilities": ["gpu"]}),
+        json!({"count": 1, "device_ids": ["0"]}),
+        json!({"driver": "amd", "device_ids": ["0"]}),
+        json!({"device_ids": ["0"], "options": {"visible": "all"}}),
+        json!({"device_ids": [0]}),
+        json!("gpu"),
+    ];
+    for entry in any {
+        let services = |s: &str| json!({ s: infer(reservations(json!([entry.clone()]))) });
+        assert_eq!(
+            verdicts("box", services("infer")),
+            [v("infer", RES, "capability:gpu")],
+            "{entry}"
+        );
+        assert_eq!(
+            verdicts("ns", services("side")),
+            [v("side", RES, GRANTED)],
+            "{entry}"
+        );
+    }
+    // `gpu` covers named devices as well.
+    assert_eq!(
+        verdicts(
+            "ns",
+            json!({"side": reservations(json!([{"device_ids": ["7"]}]))})
+        ),
+        [v("side", &format!("{RES}:nvidia.com/gpu=7"), GRANTED)]
+    );
+}
+
+#[test]
+fn gpus_is_judged_like_a_reservation() {
+    for (gpus, want) in [
+        (json!("all"), vec![v("infer", "gpus", "capability:gpu")]),
+        (
+            json!([{"count": -1}]),
+            vec![v("infer", "gpus", "capability:gpu")],
+        ),
+        (
+            json!([{"driver": "nvidia", "device_ids": ["GPU-abc"]}]),
+            vec![v("infer", "gpus:nvidia.com/gpu=GPU-abc", GRANTED)],
+        ),
+        (
+            json!([{"device_ids": ["3"]}]),
+            vec![v("infer", "gpus:nvidia.com/gpu=3", "capability:devices")],
+        ),
+        (json!([]), vec![]),
+    ] {
+        assert_eq!(
+            verdicts("box", json!({"infer": infer(json!({"gpus": gpus}))})),
+            want,
+            "{gpus}"
+        );
+    }
+    assert_eq!(
+        verdicts("ns", json!({"side": {"image": "x", "gpus": "all"}})),
+        [v("side", "gpus", GRANTED)]
+    );
+}
+
+#[test]
+fn a_cdi_name_in_devices_needs_listing() {
+    let svc = |name: &str| json!({"infer": infer(json!({"devices": [name, "/dev/dri/renderD128:/dev/dri/renderD128"]}))});
+    assert_eq!(
+        verdicts("box", svc("nvidia.com/gpu=0")),
+        [v("infer", "devices:nvidia.com/gpu=0", GRANTED)]
+    );
+    for name in [
+        "nvidia.com/gpu=all",
+        "nvidia.com/gpu=1",
+        "cdi:nvidia.com/gpu=0",
+    ] {
+        assert_eq!(
+            verdicts("box", svc(name)),
+            [v("infer", &format!("devices:{name}"), "capability:devices")],
+            "{name}"
+        );
+    }
+    // No grant: refused; the broad `gpu` admits any.
+    assert_eq!(
+        verdicts(
+            "web",
+            json!({"app": {"image": "x", "devices": ["nvidia.com/gpu=0"]}})
+        ),
+        [v("app", "devices:nvidia.com/gpu=0", "capability:devices")]
+    );
+    assert_eq!(
+        verdicts(
+            "ns",
+            json!({"side": {"image": "x", "devices": [{"source": "nvidia.com/gpu=all"}]}})
+        ),
+        [v("side", "devices:nvidia.com/gpu=all", GRANTED)]
+    );
+}
+
+#[test]
+fn listed_devices_are_scoped_to_the_service_and_its_image() {
+    let s = infer(json!({
+        "devices": ["nvidia.com/gpu=0"],
+        "gpus": [{"device_ids": ["0"]}],
+        "group_add": [44]
+    }));
+    // The sibling service and the same name in another project get nothing.
+    for (project, svc) in [("box", "other"), ("web", "infer")] {
+        let got = verdicts(project, json!({ svc: s.clone() }));
+        assert_eq!(got.len(), 3, "{got:?}");
+        assert!(got.iter().all(|(_, _, r)| r != GRANTED), "{got:?}");
+    }
+    let want = |rule: &str| {
+        vec![
+            v("infer", "gpus:nvidia.com/gpu=0", rule),
+            v("infer", "devices:nvidia.com/gpu=0", rule),
+            v("infer", "group_add:44", rule),
+        ]
+    };
+    assert_eq!(verdicts("box", json!({"infer": s.clone()})), want(GRANTED));
+    let mut wrong = s;
+    wrong["image"] = json!("ghcr.io/example/infer:3");
+    assert_eq!(
+        verdicts("box", json!({"infer": wrong})),
+        want("capability:image_mismatch")
+    );
 }

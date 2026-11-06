@@ -330,7 +330,7 @@ fn exec_secrets(
 /// A killed run is still a result: the caller sees how the child ended and
 /// why the helper ended it. One whose status could not be reaped stays the
 /// error it was.
-fn exec_result(
+pub(super) fn exec_result(
     run: Result<ChildStatus, ExecError>,
     redactions: u32,
 ) -> Result<ExecResult, HelperError> {

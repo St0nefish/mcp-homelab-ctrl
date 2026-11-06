@@ -83,6 +83,42 @@ impl VolumeName {
 
 str_value!(VolumeName);
 
+/// The name `compose.oneshot` gives its one-off container:
+/// `<project>-<service>-oneshot-<16 hex>`, the suffix drawn from
+/// `getrandom`. Only the helper builds one, so a killed run's container is
+/// removed by exactly that name and no other; a request never names a
+/// container for a run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OneshotName(String);
+
+impl OneshotName {
+    /// A fresh name for a run of `service` in `project`.
+    ///
+    /// # Errors
+    ///
+    /// `internal` when `getrandom` fails.
+    pub fn generate(
+        project: &ProjectName,
+        service: &ServiceName,
+    ) -> Result<Self, crate::proto::error::HelperError> {
+        let mut rnd = [0u8; 8];
+        getrandom::fill(&mut rnd)
+            .map_err(|e| crate::proto::error::HelperError::internal(format!("getrandom: {e}")))?;
+        let hex: String = rnd.iter().map(|b| format!("{b:02x}")).collect();
+        Ok(Self(format!(
+            "{}-{}-oneshot-{hex}",
+            project.as_str(),
+            service.as_str()
+        )))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+str_value!(OneshotName);
+
 /// `docker ps --filter` value for a compose label: one element,
 /// `label=com.docker.compose.project=<p>` or `…service=<s>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
