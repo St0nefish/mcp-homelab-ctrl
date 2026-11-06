@@ -71,7 +71,8 @@ runner_var="CARGO_TARGET_$(tr 'a-z-' 'A-Z_' <<<"$host")_RUNNER"
 env "${runner_var}=${as_user[*]}" cargo test --locked -p hlctrl-priv
 
 # The root-only tests. Each command must run at least one test: a filter that matches
-# nothing passes silently, which is the failure this script exists to prevent.
+# nothing passes silently, which is the failure this script exists to prevent. Each
+# command names one test binary, so the check holds for each binary on its own.
 out=$(mktemp)
 trap 'rm -f "$out"' EXIT
 run_as_root() {
@@ -79,4 +80,5 @@ run_as_root() {
   grep -Eq 'test result: ok\. [1-9][0-9]* passed' "$out" || die "no root-only test ran for: $*"
 }
 run_as_root --lib -- an_ancestor_owned_by_another_uid_is_refused
-run_as_root --test fs_ops --test server -- --ignored
+run_as_root --test fs_ops -- --ignored
+run_as_root --test server -- --ignored
