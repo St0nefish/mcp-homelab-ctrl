@@ -149,7 +149,9 @@ grant as sharing the host's.
   repository, or every granted capability is `capability:image_unverified`. Each operation
   that starts the service pulls the pinned tag itself and runs the digest the registry
   served for it (a pull that fails refuses the operation, reason `image_pull_failed`), so no
-  compose `pull` beforehand is needed. Do not change the image of a granted service; ask the
+  compose `pull` beforehand is needed. The pin is a helper-owned `-f` override; a
+  container's `config_files` label (`compose_path`) still shows the project's real files
+  only. Do not change the image of a granted service; ask the
   human.
 - An `unjudged_key` path names the key (`provider`, `build.entitlements`,
   `networks.lan.driver:macvlan`, `volumes[0].type:image`). Remove it; no grant admits it.

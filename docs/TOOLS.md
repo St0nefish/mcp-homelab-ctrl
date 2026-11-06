@@ -633,7 +633,10 @@ Locate a service across nodes.
   started by compose, which carries no project label, `project` falls back to
   the same value as `service`.
 - `compose_path` is the container's own `com.docker.compose.project.config_files`
-  label, so every container of a project reports the same path. Containers
+  label, so every container of a project reports the same path. It names the
+  project's real files only: compose records the helper's image-pin override
+  (`homelab_compose`) in the label as its last entry, and the helper drops that
+  entry when it reads the label. Containers
   carrying no such label fall back to the node's `docker_root` + project. It's
   informational — the same path `homelab_file_read` and `homelab_compose`
   resolve internally from `service` (+`node`); neither tool takes an absolute
@@ -2695,6 +2698,10 @@ of the tag the compose file names and pin the run to the digest that pull
 printed: the helper renders, judges and runs the project with an extra
 helper-owned `-f` override setting `image: <repository>@sha256:<digest>` for
 those services, so the container runs what the registry served for the tag.
+Compose records that override in the containers'
+`com.docker.compose.project.config_files` label; the helper drops it there as
+it reads the label (`compose_path`, project location), so the label names the
+project's real files only.
 A pull that fails is `helper` kind `command_failed` with `reason:
 image_pull_failed` (+`image`, `stderr`); one that prints no single digest is
 `helper` kind `internal` with `reason: image_pull_digest` (+`image`). Either

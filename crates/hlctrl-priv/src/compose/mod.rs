@@ -385,7 +385,7 @@ impl CandidateDir {
         let mut rnd = [0u8; 8];
         getrandom::fill(&mut rnd).map_err(|e| HelperError::internal(format!("getrandom: {e}")))?;
         let name = format!(
-            "compose-{}",
+            "{CANDIDATE_PREFIX}{}",
             rnd.iter().map(|b| format!("{b:02x}")).collect::<String>()
         );
         rustix::fs::mkdirat(&base, name.as_str(), Mode::from_raw_mode(0o700))
@@ -452,6 +452,46 @@ impl<'a> Files<'a> {
 
 /// The file name of a run's image-pin override in its [`CandidateDir`].
 pub const PIN_FILE: &str = "hlctrl-image-pins.yml";
+
+/// The production runtime directory: [`runtime_dir`] under
+/// [`LockDirs::system`](crate::lock::LockDirs::system).
+pub const SYSTEM_RUNTIME_DIR: &str = "/run/hlctrl-priv";
+
+/// The prefix of a [`CandidateDir`]'s name; 16 lowercase hex digits follow.
+const CANDIDATE_PREFIX: &str = "compose-";
+
+/// Whether the `config_files` label entries `files` end in the helper's own
+/// pin override ([`PIN_FILE`]), which compose records like every `-f` file
+/// of a pinned run ([`Files::Pinned`]). `docker::parse::ps` drops it from
+/// the label as read, so the label names the project's real files only.
+///
+/// Recognized structurally, never by name alone: it is the **last** entry,
+/// at least one other entry precedes it, its final component is
+/// [`PIN_FILE`], and its parent is `/proc/self/fd/<decimal>` (the path the
+/// helper passes) or `<SYSTEM_RUNTIME_DIR>/compose-<16 lowercase hex>` (the
+/// same directory with the fd link resolved). Any other shape is kept, and
+/// the project locator then refuses an entry outside the project directory.
+pub fn ends_in_pin_override(files: &[String]) -> bool {
+    let [_, .., last] = files else {
+        return false;
+    };
+    let Some(parent) = last
+        .strip_suffix(PIN_FILE)
+        .and_then(|p| p.strip_suffix('/'))
+    else {
+        return false;
+    };
+    if let Some(fd) = parent.strip_prefix("/proc/self/fd/") {
+        return !fd.is_empty()
+            && fd.bytes().all(|b| b.is_ascii_digit())
+            && (fd == "0" || !fd.starts_with('0'));
+    }
+    parent
+        .strip_prefix(SYSTEM_RUNTIME_DIR)
+        .and_then(|p| p.strip_prefix('/'))
+        .and_then(|p| p.strip_prefix(CANDIDATE_PREFIX))
+        .is_some_and(|h| h.len() == 16 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+}
 
 /// The helper-private directory candidate copies and pin overrides are
 /// created in: the lock directory's parent (`/run/hlctrl-priv/` in
@@ -1419,6 +1459,23 @@ mod tests {
             .map(|r| r.path)
             .collect();
         assert_eq!(got, ["container:web-vol-1"]);
+    }
+
+    /// The resolved form of the pin override's path is the production
+    /// runtime directory's.
+    #[test]
+    fn the_system_runtime_dir_is_the_lock_dirs_parent() {
+        let locks = crate::lock::LockDirs::system().locks;
+        assert_eq!(locks.parent(), Some(Path::new(SYSTEM_RUNTIME_DIR)));
+        let v = |s: &[&str]| s.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+        assert!(ends_in_pin_override(&v(&[
+            "/a/compose.yml",
+            &format!("/proc/self/fd/0/{PIN_FILE}")
+        ])));
+        assert!(!ends_in_pin_override(&v(&[&format!(
+            "/proc/self/fd/3/{PIN_FILE}"
+        )])));
+        assert!(!ends_in_pin_override(&[]));
     }
 
     /// An unknown YAML tag in an included file stops the check.

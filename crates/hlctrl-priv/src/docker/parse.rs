@@ -232,8 +232,14 @@ pub fn ps(bytes: &[u8]) -> Result<Vec<PsEntry>, ParseError> {
                 project: non_empty(l.project),
                 service: non_empty(l.service),
                 working_dir: non_empty(l.working_dir),
-                config_files: non_empty(l.config_files)
-                    .map(|c| c.split(',').map(str::to_string).collect()),
+                config_files: non_empty(l.config_files).map(|c| {
+                    let mut files: Vec<String> = c.split(',').map(str::to_string).collect();
+                    // A pinned run's own override is no project file.
+                    if crate::compose::ends_in_pin_override(&files) {
+                        files.pop();
+                    }
+                    files
+                }),
                 ports: l
                     .ports
                     .split(", ")
@@ -1165,6 +1171,63 @@ mod tests {
         assert_eq!(s.row.project, None);
         assert!(s.row.ports.is_empty());
         assert!(ps(b"").unwrap().is_empty());
+    }
+
+    /// The helper's pin override is dropped from `config_files` only as the
+    /// trailing entry after a real one; any other shape is kept.
+    #[test]
+    fn ps_drops_the_trailing_pin_override_only() {
+        let pin = crate::compose::PIN_FILE;
+        let row = |files: &str| {
+            let line = format!(
+                r#"{{"id":"{a}","names":"x","state":"running","status":"Up","image":"x","ports":"","project":"p","service":"s","working_dir":"/srv/p","config_files":"{files}"}}"#,
+                a = id('a')
+            ) + "\n";
+            ps(line.as_bytes()).unwrap().remove(0).row.config_files
+        };
+        let files = |v: &[&str]| Some(v.iter().map(|s| (*s).to_string()).collect::<Vec<_>>());
+        assert_eq!(
+            row(&format!(
+                "/srv/p/compose.yml,/srv/p/o.yml,/proc/self/fd/7/{pin}"
+            )),
+            files(&["/srv/p/compose.yml", "/srv/p/o.yml"])
+        );
+        let resolved = format!("/run/hlctrl-priv/compose-0123456789abcdef/{pin}");
+        assert_eq!(
+            row(&format!("/srv/p/compose.yml,{resolved}")),
+            files(&["/srv/p/compose.yml"])
+        );
+        // Not last: kept.
+        let mid = format!("/srv/p/compose.yml,/proc/self/fd/7/{pin},/srv/p/o.yml");
+        assert_eq!(
+            row(&mid),
+            files(&[
+                "/srv/p/compose.yml",
+                &format!("/proc/self/fd/7/{pin}"),
+                "/srv/p/o.yml"
+            ])
+        );
+        // The only entry: kept.
+        let only = format!("/proc/self/fd/7/{pin}");
+        assert_eq!(row(&only), files(&[only.as_str()]));
+        // Not the pin file's shape: kept.
+        for other in [
+            format!("/proc/self/fd/x7/{pin}"),
+            format!("/proc/self/fd/07/{pin}"),
+            format!("/proc/self/fd//{pin}"),
+            format!("/proc/self/fd/7/a/{pin}"),
+            "/proc/self/fd/7/other.yml".to_string(),
+            format!("/srv/p/{pin}"),
+            format!("/run/hlctrl-priv/compose-0123456789ABCDEF/{pin}"),
+            format!("/run/hlctrl-priv/compose-0123/{pin}"),
+            format!("/run/hlctrl-priv/x/compose-0123456789abcdef/{pin}"),
+        ] {
+            assert_eq!(
+                row(&format!("/srv/p/compose.yml,{other}")),
+                files(&["/srv/p/compose.yml", other.as_str()]),
+                "{other}"
+            );
+        }
     }
 
     #[test]

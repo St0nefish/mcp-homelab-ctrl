@@ -1895,6 +1895,63 @@ fn a_label_only_project_under_a_grouping_directory_resolves() {
     );
 }
 
+/// A pinned run's containers carry the helper's own pin override as the last
+/// `config_files` entry; a label-only project (a non-default file name the
+/// probe does not find) still resolves from it, to its real file.
+#[test]
+fn a_label_only_project_resolves_with_the_pin_override_entry() {
+    let Some(fx) = Fx::new(true) else { return };
+    let r = fx.root.display().to_string();
+    put(&fx, "g/odd/stack.yml", "services: {}\n");
+    std::fs::write(
+        fx.path("fx/ps.out"),
+        format!(
+            r#"{{"id":"{a}","names":"x","state":"running","status":"Up","image":"x","ports":"","project":"odd","service":"x","working_dir":"{r}/apps/g/odd","config_files":"{r}/apps/g/odd/stack.yml,/proc/self/fd/7/{pin}"}}"#,
+            a = id('a'),
+            pin = crate::compose::PIN_FILE
+        ) + "\n",
+    )
+    .unwrap();
+    let res = located(&fx, "odd");
+    assert_eq!(ok(&res)["dir"], json!({"root": "apps", "rel": "g/odd"}));
+    assert_eq!(ok(&res)["files"], json!(["stack.yml"]));
+}
+
+/// A multi-file project whose containers were created by pinned runs under
+/// different fds: the labels agree on the real files, which keep their order
+/// (the probe alone would find only the default `compose.yaml`).
+#[test]
+fn a_multi_file_project_with_the_pin_override_entry_keeps_its_files() {
+    let Some(fx) = Fx::new(true) else { return };
+    let r = fx.root.display().to_string();
+    put(&fx, "multi/compose.yaml", "services: {}\n");
+    put(&fx, "multi/compose.prod.yaml", "services: {}\n");
+    let files = format!("{r}/apps/multi/compose.yaml,{r}/apps/multi/compose.prod.yaml");
+    std::fs::write(
+        fx.path("fx/ps.out"),
+        format!(
+            concat!(
+                r#"{{"id":"{a}","names":"a","state":"running","status":"Up","image":"x","ports":"","project":"multi","service":"a","working_dir":"{r}/apps/multi","config_files":"{f},/proc/self/fd/12/{pin}"}}"#,
+                "\n",
+                r#"{{"id":"{b}","names":"b","state":"running","status":"Up","image":"x","ports":"","project":"multi","service":"b","working_dir":"{r}/apps/multi","config_files":"{f},/proc/self/fd/9/{pin}"}}"#,
+                "\n"
+            ),
+            a = id('a'),
+            b = id('b'),
+            r = r,
+            f = files,
+            pin = crate::compose::PIN_FILE
+        ),
+    )
+    .unwrap();
+    let res = located(&fx, "multi");
+    assert_eq!(ok(&res)["dir"], json!({"root": "apps", "rel": "multi"}));
+    assert_eq!(
+        ok(&res)["files"],
+        json!(["compose.yaml", "compose.prod.yaml"])
+    );
+}
+
 #[test]
 fn a_label_naming_a_file_outside_the_directory_is_ignored() {
     let Some(fx) = Fx::new(true) else { return };

@@ -11,7 +11,9 @@
 
 use hlctrl_core::priv_client::StreamBuffers;
 use hlctrl_core::priv_client::proto::HELPER_SOCKET_PATH;
-use hlctrl_core::priv_client::proto::docker_ops::{ComposeConfig, ComposeRun, HostPathKind};
+use hlctrl_core::priv_client::proto::docker_ops::{
+    ComposeConfig, ComposeLocate, ComposeRun, DockerPs, HostPathKind,
+};
 use hlctrl_core::priv_client::proto::frame::limits;
 use hlctrl_core::priv_client::proto::fs_ops::{
     FileAttrs, FileRemove, FileRename, PathStat, SecretCopy, SecretSet,
@@ -858,6 +860,28 @@ async fn helper_judges_compose_capabilities() {
             "{verb} stderr: {}",
             String::from_utf8_lossy(&sink.err)
         );
+        if verb == "up" {
+            // Compose records the pin override in the label; the helper's
+            // reads of it name the real file only, and locate agrees.
+            let label = guest_root_ok(
+                "docker ps -q --filter label=com.docker.compose.project=capok | xargs docker inspect --format '{{index .Config.Labels \"com.docker.compose.project.config_files\"}}'",
+            );
+            assert!(label.contains("hlctrl-image-pins.yml"), "{label}");
+            let rows = call::<DockerPs>(&client, json!({"filter": {"project": "capok"}}))
+                .await
+                .expect("docker.ps");
+            assert!(!rows.is_empty());
+            for row in rows {
+                assert_eq!(row.config_files, Some(vec![file.to_string()]), "{row:?}");
+            }
+            let at = call::<ComposeLocate>(&client, json!({"project": "capok"}))
+                .await
+                .expect("compose.locate");
+            assert_eq!(
+                at.files.iter().map(|f| f.as_str()).collect::<Vec<_>>(),
+                ["compose.yaml"]
+            );
+        }
     }
     let ps = guest_root_ok("docker ps -a -q --filter label=com.docker.compose.project=capok");
     assert_eq!(ps.trim(), "", "capok is down");

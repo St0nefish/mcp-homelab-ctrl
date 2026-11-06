@@ -9,12 +9,16 @@
 //! (`start` and `restart` also refuse a container created from another
 //! config, `stale_container`), which
 //! then runs on the **real** files (never the rendered config on stdin, so
-//! the `config_files` label keeps naming them). So does `compose.oneshot`
+//! the `config_files` label names them). So does `compose.oneshot`
 //! (§10.5.1), a `docker compose run --rm` of one service with static flags.
 //! A run that creates or starts containers first pulls each image that
 //! qualifies a service (a vetted socket proxy's, a grant's pinned image) and
 //! judges and runs the project with a helper-owned override pinning those
-//! services to the digests the pulls returned (`compose::image`).
+//! services to the digests the pulls returned (`compose::image`), passed as
+//! one more `-f` after the real files. Compose records it in the label too, as
+//! the last entry; the `docker ps` parser drops it
+//! (`compose::ends_in_pin_override`), so every reader of the label sees the
+//! real files only.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
