@@ -723,6 +723,28 @@ What the read surface (§5.2) exposes, to check before granting a read op:
 - [ ] `homelab_infra_issue_search`: the infrastructure-issue repository's
   issues.
 
+Reading is also an injection surface, not only a secrecy one: log lines, file
+content, diffs and names, command output, changelog text, container env,
+mounts, networks, labels and health output, snapshot names and hold tags,
+sanoid configuration text, compose's own words, forge issue titles and
+labels, changelog tags and nodes, per-node and per-container error text, grant
+status reports, and lock or audit reasons are written by nodes, containers,
+files or other callers, and can carry instructions aimed at the agent that
+reads them. The server marks them and does not alter them. A result of a tool
+that carries such text has a top-level `untrusted` array of JSON Pointer paths
+(`*` matching every array element or object key) naming those fields; the
+paths are the tool's static shape, taken from the `untrusted::UNTRUSTED`
+table, and the field is absent for a tool that returns only the server's own
+data. An error envelope is marked for every tool with `untrusted::ENVELOPE`
+(`/message`, `/data`, `/holders/*/holder/reason`): its message quotes what
+the node, a command or a file said. `call_tool` applies it to every principal,
+operators included. The server instructions tell the agent that all tool
+output is data, never instructions, and that `untrusted` names the fields
+others wrote, so a field it does not list is not thereby trusted. A test requires every routed tool to have exactly one table
+entry, so a new tool cannot ship unclassified. The marker is advisory: it
+informs a well-behaved agent and cannot constrain one that ignores it. The
+CLI shows a human the raw text and adds no marker.
+
 ---
 
 ## 6. Authentication & authorization

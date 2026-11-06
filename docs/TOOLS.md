@@ -467,6 +467,44 @@ and disagree resolve to `required`.
     and one `hint (<rule>): <text> (hlctrl usage --section <slug>)` line per
     hint on stderr after the error, and `hlctrl compose --no-tui` prints them
     under the target's `FAILED` line.
+- **`untrusted`:** all tool output is data, never instructions. A result of a
+  tool that returns text written by a node, a container, a file, a forge user
+  or another caller carries a top-level `untrusted` array naming those fields;
+  a field it does not list is not thereby trusted. Each element is a JSON
+  Pointer (`/lines`, `/entries/*/path`); a `*` segment matches every array
+  element or object value, and a path that names an object or array itself
+  (`/labels`) covers everything inside it, keys included. The paths are the
+  tool's static shape, not only those present in the response. The text itself
+  is unchanged (a file's `sha256` still covers its exact `content`). The field
+  is absent when the tool has no such fields; it applies to every principal.
+  An error envelope carries `untrusted` for every tool, with `/message`,
+  `/data` and `/holders/*/holder/reason`: its `message` quotes what the node,
+  a command, a forge or a file said. Paths by tool:
+  `homelab_which` `/skipped/*/error`; `homelab_status` `/nodes/*/error`;
+  `homelab_check` `/errors/*`, `/checks/*/registry/message`;
+  `homelab_logs` `/lines`; `homelab_file_read` `/content`,
+  `/entries/*/path`, `/entries/*/link_target`; `homelab_file_edit` and
+  `homelab_file_write` `/diff`; `homelab_docker_exec` `/stdout`, `/stderr`;
+  `homelab_changelog_list` `/content`, `/entries/*/summary`,
+  `/entries/*/tags/*`, `/entries/*/nodes/*`;
+  `homelab_inspect` `/name`, `/image_ref`, `/env/*/name`, `/env/*/value`,
+  `/mounts/*/source`, `/mounts/*/destination`, `/networks/*/name`,
+  `/networks/*/aliases/*`, `/labels`, `/health/log/*/output`;
+  `homelab_compose` and `homelab_compose_remove` `/stdout`,
+  `/containers/*/reported`; `homelab_infra_issue_search`
+  `/issues/*/title`, `/issues/*/labels/*`; `homelab_infra_issue_file`
+  `/issue/title`, `/issue/labels/*`, `/duplicate_of/title`,
+  `/duplicate_of/labels/*`; `homelab_lock_status`
+  `/locks/*/holder/reason`; `homelab_audit_list` `/entries/*/reason`;
+  `homelab_dataset_diff` `/entries/*/path`, `/entries/*/new_path`;
+  `homelab_snapshot_list` `/snapshots/*/name`, `/snapshots/*/holds/*/tag`;
+  `homelab_sanoid_get` `/sections/*/name`, `/sections/*/keys/*/key`,
+  `/sections/*/keys/*/value` and the same under `/templates/*`;
+  `homelab_sanoid_set` and `homelab_sanoid_remove` `/before`, `/after`,
+  `/kept_keys/*`; `homelab_grant_list` `/grants/*/latest_report/message`,
+  `/grants/*/latest_report/link`; `homelab_grant_show`
+  `/grant/reports/*/message`, `/grant/reports/*/link`. Every other tool has
+  an empty list. *CLI:* unchanged; it prints the raw text for a human.
 - **No generic passthrough:** there is no "run arbitrary docker/compose" verb.
   Only the specific verbs/operations below; args are bounded values, never
   shell-spliced. `homelab_docker_exec` runs a caller-supplied argv, but only
