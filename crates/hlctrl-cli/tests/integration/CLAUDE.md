@@ -11,21 +11,20 @@
   as `common`: `pub mod common { pub use hlctrl_test_harness::{compose, helper, ssh, vm}; }`.
 - `common/mod.rs` — thin re-export of the shared harness.
 
-The compose/core **engine** integration tests that used to live here
-(`scheduler`, `dispatch`, `discovery`, `lock`, `smoke`) were re-homed to
-`crates/hlctrl-compose/tests/integration/` and `crates/hlctrl-core/tests/integration/`
-— they test those engines, not the CLI.
+The compose-engine suites are in `crates/hlctrl-compose/tests/integration/`;
+the node-helper suite and the connect-error tests are in
+`crates/hlctrl-core/tests/integration/`. They test those engines, not the CLI.
 
 ## The VM harness is shared and lives elsewhere
 
-This crate no longer has its own VM harness. There is ONE harness:
+This crate has no VM harness of its own. There is ONE harness:
 
 - **Shared Rust harness:** `crates/hlctrl-test-harness` (`vm`, `ssh`, `compose`, `helper`
   modules) — dev-dependency of every integration suite.
 - **VM lifecycle + CI driver:** top-level `integration/` (`vm-test.sh`, packer,
   cloud-init, `docker-compose.vm-test.yml`). That VM image has **ZFS (vdb),
   btrfs (vdc), and Docker**, is provisioned with the node helper, and runs the four suites (core, mcp, compose,
-  cli) in the `ci-test` container — see `.gitea/scripts/vm-suite.sh` (run by `ci-slow`).
+  cli) in the `ci-test` container — see `.gitea/scripts/vm-suite.sh` (run by `ci.yml`'s `vm` job).
 
 ## Running
 

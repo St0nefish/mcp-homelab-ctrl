@@ -299,11 +299,7 @@ and disagree resolve to `required`.
     surfaced by the file tools and the compose tools.
   - `ssh` — a remote command ran and failed (non-zero exit or killed by a
     signal); `message` carries the exit code and stderr. See the
-    `unreachable` vs `ssh` split below. **Quirk:** an invalid `service`
-    identifier (empty, >64 chars, leading `-`, or a character outside
-    `[A-Za-z0-9._-]`) is rejected locally, before any SSH command runs, but
-    also comes back as `ssh` (wrapping `SshError::Quote`) rather than
-    `invalid_input` — despite nothing having executed remotely.
+    `unreachable` vs `ssh` split below.
   - `denied` (+`rule`, `data` when a rule is known) — the path
     guard refused the target: it is outside the policy root the project lives in, a
     secret path, or something the `fs` mapping of the node's policy
@@ -1125,6 +1121,8 @@ Write a file in full, creating it if needed; or create a directory.
   the parent directory (its owner and group; its mode per the helper's
   `dir.create`). There is no `parents` form: one level per call, and a
   missing parent is `not_found`.
+- A grant that gives `owner`, `group` or `mode` must also be allowed
+  `file.attrs` on the path; otherwise the call is `forbidden_by_grant`.
 - A directory that already exists is left untouched (no chown, no chmod) and
   reported with `created: false` (`owner`, `group` and `mode` are not applied
   to it; use `homelab_file_attrs`); no snapshot is taken and no changelog
@@ -1583,12 +1581,16 @@ same `fs::report::build_storage_report` builder `hlctrl storage` uses, and — i
   matches two or more nodes), plus `unreachable`, or `helper`/`fs` for a
   failed node-helper op, on the resolved node.
 - **Op key:** `dataset.list`.
-- **CLI.** `hlctrl storage [--node <name>] [--depth <n>]` builds the same
-  per-node report (`fs::report::build_storage_report`). It answers
+- **CLI.** `hlctrl storage [--node <name>] [--pool <pool>] [--depth <n>]`
+  builds the same per-node report (`fs::report::build_storage_report`).
+  `--pool` follows the tool's `pool` rules: it resolves the pool to its node,
+  a wildcard is refused, it is `invalid_input` on a btrfs node, and `--node`
+  given alongside it filters that node's pools (`not_found` when that node
+  has no such pool). It answers
   `{"volumes": [<report>, …]}`, one entry per node (every enabled node when
-  `--node` is absent), each shaped as the tool's answer; it has no `--pool`,
+  neither `--node` nor `--pool` is given), each shaped as the tool's answer,
   and a node that fails is carried as that entry's `{"status": "error",
-  "message"}`.
+  "message"}`; the tool answers for one node and fails the call instead.
 
 ### `homelab_dataset_destroy_preflight`
 
@@ -1944,7 +1946,7 @@ is supplied (see their sections above).
   On success it builds the commit **out of tree** — from git objects and a
   scratch index, against a freshly fetched `origin/<base>` — and
   **direct-pushes it to the changelog branch** (`cfg.changelog_branch`, default
-  `master`, overridable via `HL_CHANGELOG_BRANCH`). The filename is derived
+  `master`, overridable via a non-empty `HL_CHANGELOG_BRANCH`). The filename is derived
   from the remote tip's `changes/` listing plus a high-entropy suffix, so
   concurrent writers never collide. A non-fast-forward rejection rebuilds the
   commit against the new tip and retries (entries are additive, so concurrent
@@ -1999,7 +2001,9 @@ any argument is validated. An issue, as both tools return it:
 - **Args:** `title` (string, 1-200 characters, no control character, no
   leading or trailing whitespace), `body` (string, Markdown, 1 byte to
   32 KiB, no control character other than newline, carriage return and tab),
-  `node` (string, optional — an inventory node, exact name; for a grant, a
+  `node` (string, optional — an inventory node, exact name, that must also
+  be valid as a label value: 1-45 of `[A-Za-z0-9_.-]`, starting with a letter
+  or digit, else `invalid_input`; for a grant, a
   node one of its rules names, a stored node rule that authorizes nothing not
   counting, any other being `forbidden_by_grant`), `service`
   (string, optional — 1-42 of `[A-Za-z0-9_.-]`, starting with a letter or
@@ -2500,10 +2504,10 @@ helper locates the project's compose files and runs `docker compose`).
   - `services` (array of strings, optional, default empty = every service of
     the project) — limit the operation to these services of the compose
     project `service` resolves to (`compose.run`'s `services`, 1 to 64 names).
-    Each name is checked before any node is asked: a wildcard, or a name that
-    does not match `[A-Za-z0-9][A-Za-z0-9._-]*` or is longer than 64 bytes, is
-    `invalid_input`. The helper refuses more than 64 names (`helper`,
-    `kind: schema`) after the project has been resolved. The helper
+    Each name is checked before any node is asked: a wildcard, a name that
+    does not match `[A-Za-z0-9][A-Za-z0-9._-]*` or is longer than 64 bytes, or
+    more than 64 names, is `invalid_input`. The helper keeps the same limit
+    of 64 names as defence in depth. The helper
     resolves each name against the project's own compose config with every profile
     enabled, so a service gated by `profiles:` is addressable: a name the
     project does not have is `not_found` (`data.target` the name) and nothing
@@ -2669,8 +2673,8 @@ helper locates the project's compose files and runs `docker compose`).
 - **Target-resolution errors** (same envelope, before the op runs):
   `not_found`, `ambiguous` (+`candidates`), `unknown_node`, `unreachable`
   (querying a node to locate the service failed), and — for a malformed
-  `service` string — `ssh` (see the quirk noted in the Conventions error list
-  above).
+  `service` string (empty, longer than 64 characters, a leading `-`, or a
+  character outside `[A-Za-z0-9._-]`) — `invalid_input`.
 - **Grants:** the op is `compose.<operation>` (`compose.up`, `compose.start`,
   `compose.stop`, `compose.restart`, `compose.pull`, `compose.rebuild`,
   `compose.kill`); a rule names a `project`, `root` or `node` target, or a
@@ -2763,8 +2767,8 @@ compose files and runs `docker compose`.
       irreversible in that sense.
   - `services` (array of strings, optional, default empty = every service) —
     valid for `rm` only, with the same checks as on `homelab_compose`
-    (wildcards and malformed names are `invalid_input`; a name the project
-    does not have is `not_found`). `down` and `rmi` always act on the whole project:
+    (wildcards, malformed names and more than 64 names are `invalid_input`;
+    a name the project does not have is `not_found`). `down` and `rmi` always act on the whole project:
     either with a non-empty `services` is `invalid_input`, refused before any
     node is asked, any lock taken or anything run. The response echoes
     `services` when given.
@@ -4272,8 +4276,8 @@ The server sends `instructions` in `initialize` (`SERVER_INSTRUCTIONS` in
 per-parameter descriptions. A deployment can change that text without a
 release with a YAML file named by **`HOMELAB_MCP_DESCRIPTIONS_FILE`**
 (`crates/hlctrl-mcp/src/descriptions.rs`). Unset, the shipped text is served.
-A set variable must name a readable file (an empty value is a startup error).
-Text that is blank after trimming counts as empty.
+An empty or blank value is the same as unset. A non-blank variable must name
+a readable file. Text that is blank after trimming counts as empty.
 
 ```yaml
 instructions: |              # replaces the shipped instructions
@@ -4341,8 +4345,8 @@ Environment variables read once at startup
   call; every other tool works normally.
 - **`HOMELAB_MCP_OP_TIMEOUT_SECS`** (default `15`) — wall-clock bound on one
   `op read` subprocess; a slower response is `secret_backend_timeout`. A
-  value that is not a whole number of seconds is ignored and the default
-  applies; it does not stop startup.
+  value that is not a positive whole number of seconds (including `0`) is
+  ignored and the default applies; it does not stop startup.
 
 ### Infrastructure issues
 
@@ -4491,7 +4495,7 @@ only pulls. Environment variables read once at startup
 | `HL_STATE_REPO` | `$XDG_DATA_HOME/hlctrl/homelab-state`, else `~/.local/share/hlctrl/homelab-state` | Path of the state clone. |
 | `HL_STATE_URL` | none | Remote of the state repo, cloned at startup when the state clone is missing. Unset or blank: no clone, and the changelog is unavailable. A failed clone stops the server. |
 | `HL_STATE_TOKEN` (or `_FILE`) | none | Gitea access token for the state repo: the HTTP credential of every git command the server runs on the state clone (the bootstrap clone, the pulls, the changelog push), passed as `HL_CONFIG_TOKEN` is. It can push, so it must not be authorized on the config repo. |
-| `HL_CHANGELOG_BRANCH` | `master` | Branch the state clone checks out and the changelog lands on. |
+| `HL_CHANGELOG_BRANCH` | `master` | Branch the state clone checks out and the changelog lands on. An empty value means the default `master`. |
 | `HL_CONFIG_WEBHOOK_SECRET` (or `_FILE`) | none | HMAC secret of the config repo's Gitea push webhook (`POST /webhook/gitea`). Unset: config-repo pushes are refused. |
 | `HL_STATE_WEBHOOK_SECRET` (or `_FILE`) | none | HMAC secret of the state repo's Gitea push webhook (same route). Unset: state-repo pushes are refused. With neither secret set the route answers 503. |
 | `HL_CONFIG_WEBHOOK_REPO` | derived from `HL_CONFIG_URL` | `owner/name` of the config repo as Gitea reports it in the payload's `repository.full_name`; when unset, the last two path segments of `HL_CONFIG_URL` without `.git`. A secret set with no name to match is a startup error. |
