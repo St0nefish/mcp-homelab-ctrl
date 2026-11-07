@@ -1568,10 +1568,12 @@ impl From<FixedBindRule> for BindRule {
 pub const fn is_bind_floor(rule: FloorRule) -> bool {
     match rule {
         FloorRule::DockerSystem | FloorRule::RunSecrets => true,
+        // The file ops alone: a bind is judged by the bind rules.
         FloorRule::SnapshotDir
         | FloorRule::SecretDir
         | FloorRule::SecretName
-        | FloorRule::SecretContent => false,
+        | FloorRule::SecretContent
+        | FloorRule::PseudoFs => false,
     }
 }
 

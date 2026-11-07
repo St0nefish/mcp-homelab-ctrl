@@ -4267,7 +4267,7 @@ mod tests {
             Ok(PathResolveResult {
                 exists: true,
                 kind: Some(Kind::File),
-                abs_path: format!("/srv/apps/{}", p.path.rel),
+                abs_path: format!("/srv/apps/{}", p.path.rel()),
             })
         });
         let inv = Inventory::from_str(
@@ -4394,11 +4394,11 @@ mod tests {
         use hlctrl_core::priv_client::proto::fs_ops::{DirCreate, DirCreateResult};
         let (h, inv) = file_helper();
         h.on::<DirCreate, _>(|p| {
-            assert_eq!(p.path.rel.as_str(), "myapp/build");
+            assert_eq!(p.path.rel().as_str(), "myapp/build");
             assert!(!p.parents);
             assert_eq!(p.mode.map(|m| m.bits()), Some(0o750));
             Ok(DirCreateResult {
-                created: vec![p.path.rel.clone()],
+                created: vec![p.path.rel().clone()],
                 before: None,
                 after: Some(stat()),
             })
@@ -4444,7 +4444,7 @@ mod tests {
             Ok(PathResolveResult {
                 exists,
                 kind: exists.then_some(Kind::File),
-                abs_path: format!("/srv/apps/{}", p.path.rel),
+                abs_path: format!("/srv/apps/{}", p.path.rel()),
             })
         });
         h.on_ctx::<FileRead, _>(move |ctx, _| {
@@ -4897,7 +4897,7 @@ mod tests {
         use hlctrl_core::priv_client::proto::fs_ops::FileAttrs;
         let (h, inv) = file_helper();
         h.on::<FileAttrs, _>(|p| {
-            assert_eq!(p.path.rel.as_str(), "myapp/a.conf");
+            assert_eq!(p.path.rel().as_str(), "myapp/a.conf");
             assert_eq!(p.mode.map(|m| m.bits()), Some(0o600));
             Ok(Mutated {
                 before: Some(stat()),
@@ -4961,7 +4961,7 @@ mod tests {
             })
         });
         h.on::<FileRename, _>(|p| {
-            assert_eq!(p.to.rel.as_str(), "myapp/b");
+            assert_eq!(p.to.rel().as_str(), "myapp/b");
             Ok(Mutated {
                 before: Some(stat()),
                 after: Some(stat()),
@@ -5026,7 +5026,7 @@ mod tests {
         });
         h.on::<DirCreate, _>(|p| {
             Ok(DirCreateResult {
-                created: vec![p.path.rel.clone()],
+                created: vec![p.path.rel().clone()],
                 before: None,
                 after: Some(stat()),
             })

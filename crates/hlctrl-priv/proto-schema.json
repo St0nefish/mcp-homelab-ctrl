@@ -7834,6 +7834,9 @@
           "path": {
             "additionalProperties": false,
             "properties": {
+              "abs": {
+                "type": "string"
+              },
               "rel": {
                 "type": "string"
               },
@@ -7841,10 +7844,6 @@
                 "type": "string"
               }
             },
-            "required": [
-              "rel",
-              "root"
-            ],
             "type": "object"
           },
           "role": {
@@ -8434,6 +8433,9 @@
           "path": {
             "additionalProperties": false,
             "properties": {
+              "abs": {
+                "type": "string"
+              },
               "rel": {
                 "type": "string"
               },
@@ -8441,10 +8443,6 @@
                 "type": "string"
               }
             },
-            "required": [
-              "rel",
-              "root"
-            ],
             "type": "object"
           },
           "role": {
@@ -8951,6 +8949,9 @@
           "path": {
             "additionalProperties": false,
             "properties": {
+              "abs": {
+                "type": "string"
+              },
               "rel": {
                 "type": "string"
               },
@@ -8958,10 +8959,6 @@
                 "type": "string"
               }
             },
-            "required": [
-              "rel",
-              "root"
-            ],
             "type": "object"
           },
           "role": {
@@ -11896,6 +11893,9 @@
           "path": {
             "additionalProperties": false,
             "properties": {
+              "abs": {
+                "type": "string"
+              },
               "rel": {
                 "type": "string"
               },
@@ -11903,10 +11903,6 @@
                 "type": "string"
               }
             },
-            "required": [
-              "rel",
-              "root"
-            ],
             "type": "object"
           },
           "role": {
@@ -12478,6 +12474,9 @@
           "path": {
             "additionalProperties": false,
             "properties": {
+              "abs": {
+                "type": "string"
+              },
               "rel": {
                 "type": "string"
               },
@@ -12485,10 +12484,6 @@
                 "type": "string"
               }
             },
-            "required": [
-              "rel",
-              "root"
-            ],
             "type": "object"
           },
           "role": {
@@ -13013,6 +13008,9 @@
           "path": {
             "additionalProperties": false,
             "properties": {
+              "abs": {
+                "type": "string"
+              },
               "rel": {
                 "type": "string"
               },
@@ -13020,10 +13018,6 @@
                 "type": "string"
               }
             },
-            "required": [
-              "rel",
-              "root"
-            ],
             "type": "object"
           },
           "role": {
@@ -13591,6 +13585,9 @@
           "from": {
             "additionalProperties": false,
             "properties": {
+              "abs": {
+                "type": "string"
+              },
               "rel": {
                 "type": "string"
               },
@@ -13598,10 +13595,6 @@
                 "type": "string"
               }
             },
-            "required": [
-              "rel",
-              "root"
-            ],
             "type": "object"
           },
           "role": {
@@ -13993,6 +13986,9 @@
           "to": {
             "additionalProperties": false,
             "properties": {
+              "abs": {
+                "type": "string"
+              },
               "rel": {
                 "type": "string"
               },
@@ -14000,10 +13996,6 @@
                 "type": "string"
               }
             },
-            "required": [
-              "rel",
-              "root"
-            ],
             "type": "object"
           }
         },
@@ -14282,6 +14274,9 @@
           "path": {
             "additionalProperties": false,
             "properties": {
+              "abs": {
+                "type": "string"
+              },
               "rel": {
                 "type": "string"
               },
@@ -14289,10 +14284,6 @@
                 "type": "string"
               }
             },
-            "required": [
-              "rel",
-              "root"
-            ],
             "type": "object"
           },
           "role": {
@@ -15925,6 +15916,9 @@
           "path": {
             "additionalProperties": false,
             "properties": {
+              "abs": {
+                "type": "string"
+              },
               "rel": {
                 "type": "string"
               },
@@ -15932,10 +15926,6 @@
                 "type": "string"
               }
             },
-            "required": [
-              "rel",
-              "root"
-            ],
             "type": "object"
           },
           "role": {
@@ -16367,6 +16357,9 @@
           "path": {
             "additionalProperties": false,
             "properties": {
+              "abs": {
+                "type": "string"
+              },
               "rel": {
                 "type": "string"
               },
@@ -16374,10 +16367,6 @@
                 "type": "string"
               }
             },
-            "required": [
-              "rel",
-              "root"
-            ],
             "type": "object"
           },
           "role": {

@@ -824,6 +824,7 @@ the real path. Names fold case.
 | `snapshot_dir` | any component `.zfs` or `.snapshots` | every mutating path operation refuses, for every caller; a read or listing refuses for a tenant only, so an admin reads inside a snapshot (`btrfs.subvolume_show` is the one exception for a tenant, for inspecting a pre-op snapshot) |
 | `docker_system` | `/**/docker/system/**`; datasets `**/docker/system/**` | every mutating operation refuses, for every caller; a path read or listing refuses for a tenant only (the bind check's docker-state exception, §8.5, is the one exception for a tenant: a read-only mount of image or container state by one granted service) |
 | `run_secrets` | `/run/secrets/**` | every operation refuses |
+| `pseudo_fs` | `/proc`, `/sys`, `/dev` and everything beneath them | every path operation refuses, for every caller, metadata included: a read there can have side effects or block the helper. No root lies there; only the admin's absolute path form can name one |
 
 `file.rename` refuses when either side matches `secret_dir` or `secret_name`,
 or when its source holds a private key (`secret_content`). Which rule binds
@@ -925,7 +926,11 @@ authoritative; the controller's copy is an early error only.
    itself is never created, renamed or removed, and a tenant never changes it
    (`root_itself`; an admin may set its owner, group or mode). The path the policy
    checks is `root.path + "/" + rel`, which, because no symlink was followed, is
-   the real path. A path outside every root cannot be expressed.
+   the real path. A path outside every root is expressed only by the
+   `path.*`/`dir.*`/`file.*` ops' absolute form (`{abs}`), which only an admin
+   may use (a tenant is `denied`, rule `abs_path`). An absolute path inside a
+   root is judged as that root's path; any other is resolved from the host's
+   `/` with the same flags, so the symlink and hardlink rules hold unchanged.
 3. **The compiled-in floor** (§7.1), checked on the resolved path.
 
 A path is permitted only when it lies beneath a root, is allowed by
@@ -934,7 +939,12 @@ A path is permitted only when it lies beneath a root, is allowed by
 a tenant, reads and writes use the same rule: root ownership of a file does
 not stop a read, and a read of an unlisted path is refused. An admin's read
 needs no `fs.allow_paths` entry: anywhere beneath a root, outside
-`fs.block_paths` and the floor, it is permitted. With no `fs` mapping nothing
+`fs.block_paths` and the floor, it is permitted. Outside every root (the
+absolute form, admin only), a read is judged the same way, and a write needs
+no `fs.allow_paths` entry either: it is refused by `fs.block_paths`, the
+compiled-in blocks and the floor (`pseudo_fs`, `snapshot_dir`, `docker_system`,
+`run_secrets`, the secret rules), on the real path
+(`guard::RuleSet::evaluate_outside_roots_admin`). With no `fs` mapping nothing
 is writable, and nothing is readable by a tenant. Dataset operations use the
 dataset lists (§8.2).
 

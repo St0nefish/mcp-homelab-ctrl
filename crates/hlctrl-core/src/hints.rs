@@ -295,7 +295,8 @@ fn bind_hint(rule: &str) -> Option<Hint> {
             FloorRule::SecretDir
             | FloorRule::SecretName
             | FloorRule::SecretContent
-            | FloorRule::SnapshotDir,
+            | FloorRule::SnapshotDir
+            | FloorRule::PseudoFs,
         ) => None,
     }
 }
@@ -349,6 +350,17 @@ fn denied_hint(rule: &str) -> Option<Hint> {
             "secrets",
             "Leave the host's `/run/secrets` alone; a project's secrets are in its `secrets/` \
              and set with `homelab_secret_set`.",
+        ),
+        "pseudo_fs" => h(
+            "limits",
+            "Leave `/proc`, `/sys` and `/dev` alone; the file tools never read or write them, \
+             for any caller.",
+        ),
+        // Only a tenant (a grant token) is refused this.
+        "abs_path" => h(
+            "editing-files",
+            "Address the file by its service or root; an absolute path outside them is the \
+             owner's alone.",
         ),
         // Only a tenant (a grant token) is refused this: an admin is never
         // confined to projects.
@@ -462,6 +474,7 @@ mod tests {
     /// `denied` rules with a hint: the floor ids, the guard's, and the
     /// controller's own (`redacted`).
     const DENIED_RULES: &[&str] = &[
+        "abs_path",
         "secret_dir",
         "secret_name",
         "secret_content",

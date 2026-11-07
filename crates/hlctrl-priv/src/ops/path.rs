@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use rustix::fs::Stat as RawStat;
 
-use super::{Runtime, check, check_abs, helper_error, path_decision, project};
+use super::{Runtime, check_abs, check_fs, helper_error, path_decision, project, project_rel_of};
 use crate::floor::{FloorEffect, floor_binding};
 use crate::fsops::FsOpError;
 use crate::fsops::accounts::NameTable;
@@ -44,17 +44,17 @@ pub fn register(d: &mut Dispatcher, rt: &Arc<Runtime>) {
 
 /// `path.resolve`: the parent must exist; the target may not.
 fn resolve(rt: &Runtime, p: PathResolveParams) -> Result<PathResolveResult, HelperError> {
-    let c = check(rt, &p.path, Operation::Read, &Caller::of(&p.role))?;
+    let c = check_fs(rt, &p.path, Operation::Read, &Caller::of(&p.role))?;
     let target = c.target();
-    let st = if p.path.rel.is_root() {
+    let st = if c.rel.is_root() {
         // The root exists: it was opened at start.
         Some(
-            open_path(c.root, &p.path.rel)
+            open_path(c.root, &c.rel)
                 .map_err(|e| helper_error(e, &target))?
                 .1,
         )
     } else {
-        let located = locate(c.root, &p.path.rel).map_err(|e| helper_error(e, &target))?;
+        let located = locate(c.root, &c.rel).map_err(|e| helper_error(e, &target))?;
         located.stat().map_err(|e| helper_error(e, &target))?
     };
     Ok(PathResolveResult {
@@ -66,9 +66,9 @@ fn resolve(rt: &Runtime, p: PathResolveParams) -> Result<PathResolveResult, Help
 
 /// `path.stat`: metadata only, so allowed on a read-floored path.
 fn stat(rt: &Runtime, p: PathStatParams) -> Result<crate::proto::types::Stat, HelperError> {
-    let c = check(rt, &p.path, Operation::Read, &Caller::of(&p.role))?;
+    let c = check_fs(rt, &p.path, Operation::Read, &Caller::of(&p.role))?;
     let target = c.target();
-    let (_fd, st) = open_path(c.root, &p.path.rel).map_err(|e| helper_error(e, &target))?;
+    let (_fd, st) = open_path(c.root, &c.rel).map_err(|e| helper_error(e, &target))?;
     Ok(rt.stat(&st))
 }
 
@@ -149,16 +149,23 @@ impl Lister<'_> {
             entry_rel.push(name.clone());
             // Policy: a blocked entry is counted, not shown; nothing under it
             // is visited.
-            if let Decision::Deny(_) =
-                path_decision(self.rt, &entry_abs, Operation::Enumerate, self.caller)
-            {
+            if let Decision::Deny(_) = path_decision(
+                self.rt,
+                self.root,
+                &entry_abs,
+                Operation::Enumerate,
+                self.caller,
+            ) {
                 self.hidden += 1;
                 continue;
             }
-            let components: Vec<&str> = entry_rel.iter().map(String::as_str).collect();
+            let project_rel = project_rel_of(self.rt, self.root, &entry_abs, &entry_rel);
+            let components: Option<Vec<&str>> = project_rel
+                .as_ref()
+                .map(|r| r.iter().map(String::as_str).collect());
             let floor = floor_binding(
                 &entry_abs,
-                self.root.projects.then_some(&components[..]),
+                components.as_deref(),
                 Operation::Enumerate,
                 self.caller,
             );
@@ -250,26 +257,23 @@ impl Lister<'_> {
 
 fn list(rt: &Runtime, p: DirListParams) -> Result<DirListResult, HelperError> {
     let caller = Caller::of(&p.role);
-    let c = check(rt, &p.path, Operation::Read, &caller)?;
+    let c = check_fs(rt, &p.path, Operation::Read, &caller)?;
     let target = c.target();
-    let dir = open_beneath(
-        c.root.fd.as_fd(),
-        p.path.rel.as_str(),
-        DIR_RDONLY,
-        "directory",
-    )
-    .map_err(|e| match e.errno() {
-        Some(rustix::io::Errno::NOTDIR) => helper_error(
-            FsOpError::WrongKind {
-                what: "the target",
-                expected: "directory",
-                found: Kind::Other,
-            },
-            &target,
-        ),
-        _ => helper_error(e, &target),
-    })?;
-    let rel_from_root: Vec<String> = p.path.rel.components().map(str::to_string).collect();
+    let dir =
+        open_beneath(c.root.fd.as_fd(), c.rel.as_str(), DIR_RDONLY, "directory").map_err(|e| {
+            match e.errno() {
+                Some(rustix::io::Errno::NOTDIR) => helper_error(
+                    FsOpError::WrongKind {
+                        what: "the target",
+                        expected: "directory",
+                        found: Kind::Other,
+                    },
+                    &target,
+                ),
+                _ => helper_error(e, &target),
+            }
+        })?;
+    let rel_from_root: Vec<String> = c.rel.components().map(str::to_string).collect();
     let mut lister = Lister {
         rt,
         root: c.root,
@@ -302,7 +306,7 @@ fn create(
     p: DirCreateParams,
 ) -> Result<DirCreateResult, HelperError> {
     let caller = Caller::of(&p.role);
-    let c = check(rt, &p.path, Operation::Mutate, &caller)?;
+    let c = check_fs(rt, &p.path, Operation::Mutate, &caller)?;
     let target = c.target();
     let requested = Requested {
         owner: p.owner.as_ref(),
@@ -320,18 +324,17 @@ fn create(
     let mut before = None;
     let mut after = None;
     let steps: Vec<RelPath> = if p.parents {
-        prefixes(&p.path.rel)?
+        prefixes(&c.rel)?
     } else {
-        vec![p.path.rel.clone()]
+        vec![c.rel.clone()]
     };
     let last = steps.len().saturating_sub(1);
     for (i, rel) in steps.iter().enumerate() {
         let is_last = i == last;
         // Every prefix is checked against the policy and the floor too: a
         // parent component is a path this op creates.
-        let components: Vec<&str> = rel.components().collect();
         let abs = c.root.abs(rel).map_err(|e| helper_error(e, &target))?;
-        let step = check_abs(rt, c.root, abs, &components, Operation::Mutate, &caller)?;
+        let step = check_abs(rt, c.root, abs, rel, Operation::Mutate, &caller)?;
         let step_target = step.target();
         let located = locate(c.root, rel).map_err(|e| helper_error(e, &step_target))?;
         if let Some(st) = located.stat().map_err(|e| helper_error(e, &step_target))? {
@@ -414,9 +417,9 @@ fn remove(
     ctx: &mut CallContext<'_>,
     p: DirRemoveParams,
 ) -> Result<Mutated, HelperError> {
-    let c = check(rt, &p.path, Operation::Mutate, &Caller::of(&p.role))?;
+    let c = check_fs(rt, &p.path, Operation::Mutate, &Caller::of(&p.role))?;
     let target = c.target();
-    let located = locate(c.root, &p.path.rel).map_err(|e| helper_error(e, &target))?;
+    let located = locate(c.root, &c.rel).map_err(|e| helper_error(e, &target))?;
     let dir = located
         .open(PATH_NOFOLLOW, "the directory")
         .map_err(|e| helper_error(e, &target))?;

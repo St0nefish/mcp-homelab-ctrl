@@ -39,7 +39,7 @@ pub async fn list_dir(
         .priv_client(&resolved.host, &resolved.user)
         .call::<DirList>(&DirListParams {
             role: resolved.role(),
-            path: resolved.path_ref.clone(),
+            path: resolved.path_ref.clone().into(),
             depth,
             only: ListOnly::Any,
         })

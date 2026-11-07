@@ -499,6 +499,179 @@ impl fmt::Display for PathRef {
     }
 }
 
+/// An absolute path on the node, in the one spelling a [`RelPath`] has: `/`
+/// followed by a relative path (`/etc/nginx/nginx.conf`), or `/` alone. The
+/// part after the leading `/` is a [`RelPath`] beneath the host's `/`, so the
+/// grammar (no empty, `.` or `..` component, no trailing `/`, no control
+/// character, the length and component bounds) is the root form's, rule for
+/// rule, and the helper resolves it with the same resolver.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(try_from = "String", into = "String")]
+pub struct FsAbsPath(RelPath);
+
+impl FsAbsPath {
+    /// Parse a caller-supplied absolute path.
+    ///
+    /// # Errors
+    ///
+    /// [`NameError`] (`abs path`) for a value without a leading `/`, or whose
+    /// remainder is not a [`RelPath`].
+    pub fn parse(s: &str) -> Result<Self, NameError> {
+        let err = |rule| NameError::new("abs path", s, rule);
+        let Some(rest) = s.strip_prefix('/') else {
+            return Err(err("must be absolute (a leading `/`)"));
+        };
+        if rest.is_empty() {
+            return Ok(Self(RelPath::root()));
+        }
+        if rest.starts_with('/') {
+            return Err(err("must not contain an empty component (`//`)"));
+        }
+        if rest == RelPath::ROOT {
+            return Err(err("must not contain a `.` component"));
+        }
+        RelPath::parse(rest).map(Self).map_err(|e| err(e.rule))
+    }
+
+    /// The path beneath `/`; [`RelPath::ROOT`] for `/` itself.
+    pub fn rel(&self) -> &RelPath {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for FsAbsPath {
+    type Error = NameError;
+    fn try_from(s: String) -> Result<Self, NameError> {
+        Self::parse(&s)
+    }
+}
+
+impl From<FsAbsPath> for String {
+    fn from(p: FsAbsPath) -> String {
+        p.to_string()
+    }
+}
+
+impl fmt::Display for FsAbsPath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.0.is_root() {
+            f.write_str("/")
+        } else {
+            write!(f, "/{}", self.0)
+        }
+    }
+}
+
+/// The target of a `path.*`, `dir.*` or `file.*` op: a root and a path
+/// beneath it (`{"root", "rel"}`, every caller), or an absolute path on the
+/// node (`{"abs"}`, an admin only). The absolute form exists on these ops
+/// alone: the btrfs, docker and compose params keep [`PathRef`], so no other
+/// op can be sent a path outside the roots.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(try_from = "FsPathRefRepr", into = "FsPathRefRepr")]
+pub enum FsPathRef {
+    Root(PathRef),
+    Abs(FsAbsPath),
+}
+
+impl FsPathRef {
+    /// The absolute form of `abs`.
+    pub fn abs(abs: FsAbsPath) -> Self {
+        FsPathRef::Abs(abs)
+    }
+
+    /// The path beneath its base: the root of the root form, `/` of the
+    /// absolute form.
+    pub fn rel(&self) -> &RelPath {
+        match self {
+            FsPathRef::Root(p) => &p.rel,
+            FsPathRef::Abs(a) => a.rel(),
+        }
+    }
+
+    /// The root form, when this is one.
+    pub fn as_root(&self) -> Option<&PathRef> {
+        match self {
+            FsPathRef::Root(p) => Some(p),
+            FsPathRef::Abs(_) => None,
+        }
+    }
+}
+
+impl From<PathRef> for FsPathRef {
+    fn from(p: PathRef) -> Self {
+        FsPathRef::Root(p)
+    }
+}
+
+impl fmt::Display for FsPathRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            FsPathRef::Root(p) => p.fmt(f),
+            FsPathRef::Abs(a) => a.fmt(f),
+        }
+    }
+}
+
+/// The wire shape of [`FsPathRef`]: one object whose members say which form
+/// it is. A struct rather than an untagged enum, so a refused `rel` or `abs`
+/// keeps its own newtype's message.
+#[derive(Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+// Each member is schema'd as its newtype, not as a nullable one: an absent
+// member is how a form is told apart, and `null` is never sent.
+struct FsPathRefRepr {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, schemars(with = "RootName"))]
+    root: Option<RootName>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, schemars(with = "RelPath"))]
+    rel: Option<RelPath>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, schemars(with = "FsAbsPath"))]
+    abs: Option<FsAbsPath>,
+}
+
+impl TryFrom<FsPathRefRepr> for FsPathRef {
+    type Error = NameError;
+    fn try_from(r: FsPathRefRepr) -> Result<Self, NameError> {
+        match (r.root, r.rel, r.abs) {
+            (Some(root), Some(rel), None) => Ok(FsPathRef::Root(PathRef { root, rel })),
+            (None, None, Some(abs)) => Ok(FsPathRef::Abs(abs)),
+            (root, rel, abs) => Err(NameError::new(
+                "path",
+                &format!(
+                    "root={} rel={} abs={}",
+                    root.is_some(),
+                    rel.is_some(),
+                    abs.is_some()
+                ),
+                "must be {root, rel} or {abs}",
+            )),
+        }
+    }
+}
+
+impl From<FsPathRef> for FsPathRefRepr {
+    fn from(p: FsPathRef) -> Self {
+        match p {
+            FsPathRef::Root(PathRef { root, rel }) => FsPathRefRepr {
+                root: Some(root),
+                rel: Some(rel),
+                abs: None,
+            },
+            FsPathRef::Abs(abs) => FsPathRefRepr {
+                root: None,
+                rel: None,
+                abs: Some(abs),
+            },
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Accounts and modes (§7.1, §7.2)
 // ---------------------------------------------------------------------------
@@ -872,6 +1045,61 @@ mod tests {
         assert!(serde_json::from_value::<PathRef>(bad).is_err());
         let extra = serde_json::json!({"root": "docker", "rel": "a", "abs": "/x"});
         assert!(serde_json::from_value::<PathRef>(extra).is_err());
+    }
+
+    #[test]
+    fn fs_abs_path_grammar() {
+        for ok in ["/", "/etc", "/etc/nginx/nginx.conf", "/a b/c"] {
+            let p = FsAbsPath::parse(ok).unwrap();
+            assert_eq!(p.to_string(), ok);
+        }
+        assert!(FsAbsPath::parse("/").unwrap().rel().is_root());
+        assert_eq!(FsAbsPath::parse("/etc/x").unwrap().rel().as_str(), "etc/x");
+        for bad in [
+            "", "etc", "//", "//etc", "/etc/", "/etc//x", "/.", "/./x", "/etc/..", "/..",
+            "/a\u{0}b", "/a\nb",
+        ] {
+            let e = FsAbsPath::parse(bad).unwrap_err();
+            assert_eq!(e.what, "abs path", "{bad:?}");
+        }
+        let long = format!("/{}", "a/".repeat(2100));
+        assert!(FsAbsPath::parse(&long).is_err());
+    }
+
+    #[test]
+    fn fs_path_ref_json_has_two_forms() {
+        let root: FsPathRef =
+            serde_json::from_value(serde_json::json!({"root": "docker", "rel": "a"})).unwrap();
+        assert!(matches!(&root, FsPathRef::Root(p) if p.rel.as_str() == "a"));
+        assert_eq!(
+            serde_json::to_value(&root).unwrap(),
+            serde_json::json!({"root": "docker", "rel": "a"})
+        );
+        let abs: FsPathRef =
+            serde_json::from_value(serde_json::json!({"abs": "/etc/hosts"})).unwrap();
+        assert!(matches!(&abs, FsPathRef::Abs(a) if a.to_string() == "/etc/hosts"));
+        assert_eq!(
+            serde_json::to_value(&abs).unwrap(),
+            serde_json::json!({"abs": "/etc/hosts"})
+        );
+        for bad in [
+            serde_json::json!({"root": "docker", "rel": "a", "abs": "/x"}),
+            serde_json::json!({"root": "docker"}),
+            serde_json::json!({"rel": "a"}),
+            serde_json::json!({"root": "docker", "abs": "/x"}),
+            serde_json::json!({}),
+            serde_json::json!({"abs": "etc/x"}),
+            serde_json::json!({"abs": "/x", "other": 1}),
+        ] {
+            assert!(
+                serde_json::from_value::<FsPathRef>(bad.clone()).is_err(),
+                "{bad}"
+            );
+        }
+        // A refused member keeps its own newtype's message.
+        let e =
+            serde_json::from_value::<FsPathRef>(serde_json::json!({"abs": "/a/../b"})).unwrap_err();
+        assert!(e.to_string().contains("invalid abs path"), "{e}");
     }
 
     #[test]

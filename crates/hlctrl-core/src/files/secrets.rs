@@ -432,7 +432,7 @@ pub async fn list_secrets(
     let listed = match client
         .call::<DirList>(&DirListParams {
             role: resolved.role(),
-            path: resolved.policy.path_ref_str(&dir)?,
+            path: resolved.policy.path_ref_str(&dir)?.into(),
             depth: ListDepth::default(),
             only: ListOnly::Files,
         })
@@ -669,7 +669,7 @@ pub async fn secret_set_matched(
     let exists = match client
         .call::<PathResolve>(&PathResolveParams {
             role: resolved.role(),
-            path: path_ref.clone(),
+            path: path_ref.clone().into(),
         })
         .await
     {
@@ -754,7 +754,7 @@ pub async fn secret_set_matched(
             if let Err(error) = session
                 .call::<FileAttrs>(&FileAttrsParams {
                     role: resolved.role(),
-                    path: path_ref,
+                    path: path_ref.into(),
                     owner: fix.owner,
                     group: fix.group,
                     mode: fix.mode,
@@ -1226,7 +1226,7 @@ async fn secret_exists(
     match client
         .call::<PathResolve>(&PathResolveParams {
             role: role.clone(),
-            path: path_ref.clone(),
+            path: path_ref.clone().into(),
         })
         .await
     {
@@ -1287,7 +1287,7 @@ async fn restore_secret_mode(
     match session
         .call::<FileAttrs>(&FileAttrsParams {
             role: role.clone(),
-            path: path_ref.clone(),
+            path: path_ref.clone().into(),
             owner: None,
             group: None,
             mode: fix.mode,

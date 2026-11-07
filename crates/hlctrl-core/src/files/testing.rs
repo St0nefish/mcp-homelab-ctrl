@@ -175,7 +175,7 @@ pub fn canned_helper() -> FakeHelper {
         Ok::<_, HelperError>(PathResolveResult {
             exists: true,
             kind: Some(Kind::File),
-            abs_path: format!("{CANNED_ROOT}/{}", p.path.rel),
+            abs_path: format!("{CANNED_ROOT}/{}", p.path.rel()),
         })
     });
     h

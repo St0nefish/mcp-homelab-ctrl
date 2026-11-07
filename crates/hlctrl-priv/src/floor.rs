@@ -14,10 +14,14 @@
 //! | `snapshot_dir` | any component `.zfs` or `.snapshots` | refuse | writes: every caller; reads: tenants only |
 //! | `docker_system` | `/**/docker/system/**` | refuse | mutations: every caller; reads: tenants only |
 //! | `run_secrets` | `/run/secrets/**` | refuse | every caller, every op |
+//! | `pseudo_fs` | `/proc/**`, `/sys/**`, `/dev/**` | refuse | every caller, every op |
 //!
 //! An admin therefore reads (and lists) inside a snapshot directory and
 //! dockerd's `docker/system` tree; a tenant never does, and no caller writes
-//! to either. A secret floored inside a snapshot stays floored for an admin:
+//! to either. No caller reads or writes the kernel's pseudo-filesystems or
+//! device nodes (`pseudo_fs`): a read there can have side effects or block
+//! the helper. No root can lie there (`FORBIDDEN_ROOTS`), so only the admin's
+//! absolute path form can name such a path. A secret floored inside a snapshot stays floored for an admin:
 //! the lifted rule is set aside and the next matching rule judges the path
 //! ([`floor_binding`]).
 //!
@@ -64,6 +68,10 @@ pub const SNIFF_MAX_BYTES: u64 = 1024 * 1024;
 /// well under it; the bound only stops a scan running to the end of a line.
 const PEM_LABEL_MAX: usize = 64;
 
+/// The top-level directories of the kernel's pseudo-filesystems and device
+/// nodes (`pseudo_fs`).
+pub const PSEUDO_FS_DIRS: &[&str] = &["proc", "sys", "dev"];
+
 /// Path components that open a filesystem's snapshot namespace.
 pub const SNAPSHOT_DIRS: &[&str] = &[".zfs", ".snapshots"];
 
@@ -107,6 +115,7 @@ id_enum! {
         SnapshotDir => "snapshot_dir",
         DockerSystem => "docker_system",
         RunSecrets => "run_secrets",
+        PseudoFs => "pseudo_fs",
     }
 }
 
@@ -127,9 +136,10 @@ impl FloorRule {
             FloorRule::SecretDir | FloorRule::SecretName | FloorRule::SecretContent => {
                 FloorEffect::WriteOnly
             }
-            FloorRule::SnapshotDir | FloorRule::DockerSystem | FloorRule::RunSecrets => {
-                FloorEffect::Refuse
-            }
+            FloorRule::SnapshotDir
+            | FloorRule::DockerSystem
+            | FloorRule::RunSecrets
+            | FloorRule::PseudoFs => FloorEffect::Refuse,
         }
     }
 }
@@ -175,6 +185,9 @@ pub const fn refuses(rule: FloorRule, op: Operation, caller: CallerKind) -> bool
         // A read is the owner's to make, not a grant's.
         (FloorRule::SnapshotDir | FloorRule::DockerSystem, Read, Tenant) => true,
         (FloorRule::SnapshotDir | FloorRule::DockerSystem, Read, Admin) => false,
+        // A read of a pseudo-file or a device node can have side effects or
+        // block; a write there reconfigures the kernel.
+        (FloorRule::PseudoFs, Read | Write, Admin | Tenant) => true,
         // Secret content never leaves the helper, whoever asks.
         (
             FloorRule::RunSecrets
@@ -270,6 +283,14 @@ pub fn has_snapshot_component<'a>(components: impl IntoIterator<Item = &'a str>)
         .any(|c| SNAPSHOT_DIRS.iter().any(|d| d.eq_ignore_ascii_case(c)))
 }
 
+/// Whether `abs` lies in `/proc`, `/sys` or `/dev` (`pseudo_fs`), in any
+/// case: a block over-matching is the safe direction.
+pub fn in_pseudo_fs(abs: &NormPath) -> bool {
+    abs.components()
+        .first()
+        .is_some_and(|c| PSEUDO_FS_DIRS.iter().any(|d| d.eq_ignore_ascii_case(c)))
+}
+
 /// The live paths `abs` may be a past copy of, when it lies inside a
 /// snapshot directory: for each snapshot component, `abs` without it and the
 /// snapshot's name (`<mp>/.zfs/snapshot/<s>/<rest>` is a copy of
@@ -359,11 +380,14 @@ pub fn floor_rules(abs: &NormPath, project_rel: Option<&[&str]>) -> Vec<FloorRul
 }
 
 /// Every refuse-everything rule matching `abs`, in [`floor_for`]'s order
-/// (`snapshot_dir` first, then the compiled-in hard blocks). For a caller
+/// (`pseudo_fs`, then `snapshot_dir`, then the compiled-in hard blocks). For a caller
 /// that may set one rule aside (the bind check's `docker_state` exception)
 /// and must still see every other.
 pub fn refusing_rules(abs: &NormPath) -> Vec<FloorRule> {
     let mut out = Vec::new();
+    if in_pseudo_fs(abs) {
+        out.push(FloorRule::PseudoFs);
+    }
     if has_snapshot_component(abs.components().iter().map(String::as_str)) {
         out.push(FloorRule::SnapshotDir);
     }
@@ -580,6 +604,7 @@ mod tests {
         }
         for rule in [
             FloorRule::RunSecrets,
+            FloorRule::PseudoFs,
             FloorRule::SecretDir,
             FloorRule::SecretName,
             FloorRule::SecretContent,
@@ -660,6 +685,27 @@ mod tests {
             "/pool1/docker/app/config.yml",
         ] {
             assert!(live(s).is_empty(), "{s}");
+        }
+    }
+
+    #[test]
+    fn pseudo_filesystems_are_refused_at_the_top_level_only() {
+        for path in [
+            "/proc",
+            "/proc/self/status",
+            "/sys/kernel",
+            "/dev/sda",
+            "/DEV/null",
+        ] {
+            assert_eq!(
+                refusing_rules(&p(path)).first(),
+                Some(&FloorRule::PseudoFs),
+                "{path}"
+            );
+            assert_eq!(FloorRule::PseudoFs.effect(), FloorEffect::Refuse);
+        }
+        for path in ["/", "/etc/proc", "/srv/dev/x", "/devices", "/system"] {
+            assert!(!in_pseudo_fs(&p(path)), "{path}");
         }
     }
 

@@ -447,7 +447,7 @@ pub(crate) async fn resolve_matched(
     let resolved = client
         .call::<PathResolve>(&PathResolveParams {
             role: caller.role_for([&project]),
-            path: path_ref.clone(),
+            path: path_ref.clone().into(),
         })
         .await?;
     if resolved.kind == Some(Kind::Symlink) {
@@ -659,7 +659,7 @@ pub async fn resolve_root_file(
         // The enclosing project is not known yet: a tenant is confined to none.
         .call::<PathResolve>(&PathResolveParams {
             role: caller.role_outside_projects(),
-            path: path_ref.clone(),
+            path: path_ref.clone().into(),
         })
         .await?;
     if resolved.kind == Some(Kind::Symlink) {

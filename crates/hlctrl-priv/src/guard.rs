@@ -1346,6 +1346,23 @@ impl RuleSet {
         decision
     }
 
+    /// An admin's op on a target outside every policy root (D7): the
+    /// absolute path form.
+    ///
+    /// - A read is [`evaluate_read_admin`](Self::evaluate_read_admin).
+    /// - A mutation is refused by every compiled-in block (`docker/system`
+    ///   and `/run/secrets` both bind it) and by any configured block covering
+    ///   `target`; otherwise it is permitted. An allow entry is not required:
+    ///   `fs.allow_paths` scopes the roots, and outside them the approval the
+    ///   controller asks for stands in for one.
+    pub fn evaluate_outside_roots_admin(&self, target: Target<'_>, op: Operation) -> Decision {
+        if op.is_mutating() {
+            self.evaluate_with(target, op, false, |_| true)
+        } else {
+            self.evaluate_read_admin(target, op)
+        }
+    }
+
     /// Steps 1 to 4, with `applies` deciding which compiled-in blocks take
     /// part in step 1.
     fn evaluate_with(
@@ -1474,6 +1491,26 @@ mod tests {
             Decision::Deny(r) => assert_eq!(r.source, DenySource::Hardcoded),
             Decision::Allow => panic!("hard block lifted"),
         }
+    }
+
+    #[test]
+    fn an_admin_outside_the_roots_needs_no_allow_but_meets_every_block() {
+        let rules = set(&["/pool1/docker"], &["/etc/hlctrl"]);
+        let eval = |s: &str, op| rules.evaluate_outside_roots_admin(Target::Path(&path(s)), op);
+        for op in [Operation::Read, Operation::Mutate, Operation::Destroy] {
+            assert!(eval("/etc/nginx/nginx.conf", op).is_allowed(), "{op}");
+            match eval("/etc/hlctrl/policy.yaml", op) {
+                Decision::Deny(r) => assert_eq!(r.source, DenySource::Block, "{op}"),
+                Decision::Allow => panic!("block_paths lifted outside the roots ({op})"),
+            }
+            match eval("/run/secrets/db", op) {
+                Decision::Deny(r) => assert_eq!(r.source, DenySource::Hardcoded, "{op}"),
+                Decision::Allow => panic!("run_secrets lifted outside the roots ({op})"),
+            }
+        }
+        // dockerd's tree: read lifted, mutation refused.
+        assert!(eval("/var/lib/docker/system/x", Operation::Read).is_allowed());
+        assert!(!eval("/var/lib/docker/system/x", Operation::Mutate).is_allowed());
     }
 
     #[test]

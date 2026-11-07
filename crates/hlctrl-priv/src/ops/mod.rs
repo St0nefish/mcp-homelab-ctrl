@@ -40,7 +40,7 @@ use crate::policy::Policy;
 use crate::policy::load::Loaded;
 use crate::proto::error::{ErrorKind, HelperError};
 use crate::proto::ops::LockMode;
-use crate::proto::types::{LockName, PathRef, Stat};
+use crate::proto::types::{FsAbsPath, FsPathRef, LockName, PathRef, RelPath, Stat};
 use crate::server::{Dispatcher, PeerPolicy, PolicyLoadError, PolicySource, StaticPolicy};
 use caller::{Caller, CallerKind};
 use project::ProjectResolver;
@@ -180,7 +180,13 @@ pub fn helper_error(e: FsOpError, target: &str) -> HelperError {
 /// ([`FloorEffect::WriteOnly`]) is carried for the op to apply its own
 /// semantics to.
 pub struct Checked<'a> {
+    /// The root the path resolves beneath: a policy root, or the host's `/`
+    /// for the admin's absolute form outside every root ([`Roots::host`]).
+    ///
+    /// [`Roots::host`]: crate::fsops::resolve::Roots::host
     pub root: &'a RootFd,
+    /// The path beneath [`root`](Self::root): what every lookup opens.
+    pub rel: RelPath,
     pub abs: NormPath,
     pub floor: Option<FloorRule>,
     /// The project whose directory the path lies in, when the root holds
@@ -246,14 +252,7 @@ pub fn check<'a>(
     let abs = root
         .abs(&path.rel)
         .map_err(|e| helper_error(e, path.root.as_str()))?;
-    check_abs(
-        rt,
-        root,
-        abs,
-        &path.rel.components().collect::<Vec<_>>(),
-        op,
-        caller,
-    )
+    check_abs(rt, root, abs, &path.rel, op, caller)
 }
 
 /// The path policy's decision on `abs`, beneath a policy root, for `op` by
@@ -261,14 +260,106 @@ pub fn check<'a>(
 /// closed fallthrough (§5.3); for an admin's read, without the fallthrough
 /// and without the compiled-in blocks the floor lifts for it
 /// ([`crate::guard::RuleSet::evaluate_read_admin`]).
-pub fn path_decision(rt: &Runtime, abs: &NormPath, op: Operation, caller: CallerKind) -> Decision {
+///
+/// Beneath the host root (the admin's absolute form outside every policy
+/// root), an admin's op is
+/// [`evaluate_outside_roots_admin`](crate::guard::RuleSet::evaluate_outside_roots_admin);
+/// a tenant never reaches it ([`check_fs`]), and is judged closed if it did.
+pub fn path_decision(
+    rt: &Runtime,
+    root: &RootFd,
+    abs: &NormPath,
+    op: Operation,
+    caller: CallerKind,
+) -> Decision {
     let rules = rt.policy.path_rules();
-    match (caller, op.is_mutating()) {
-        (CallerKind::Admin, false) => rules.evaluate_read_admin(Target::Path(abs), op),
-        (CallerKind::Admin, true) | (CallerKind::Tenant, _) => {
+    match (caller, root.host, op.is_mutating()) {
+        (CallerKind::Admin, true, _) => rules.evaluate_outside_roots_admin(Target::Path(abs), op),
+        (CallerKind::Admin, false, false) => rules.evaluate_read_admin(Target::Path(abs), op),
+        (CallerKind::Admin, false, true) | (CallerKind::Tenant, _, _) => {
             rules.evaluate_closed(Target::Path(abs), op)
         }
     }
+}
+
+/// The components of `abs` relative to the projects root it lies in, for
+/// the floor's `secret_dir` test: `rel` itself beneath a projects root,
+/// `None` beneath any other policy root. Beneath the host root (a listing
+/// of an absolute path that descends into a root), the policy root `abs`
+/// lies in decides, so a project's `secrets/` is floored whichever form
+/// reached it.
+pub fn project_rel_of(
+    rt: &Runtime,
+    root: &RootFd,
+    abs: &NormPath,
+    rel: &[String],
+) -> Option<Vec<String>> {
+    if root.host {
+        let (inner, rel) = rt.roots.containing(abs)?;
+        return inner
+            .projects
+            .then(|| rel.components().map(str::to_string).collect());
+    }
+    root.projects.then(|| rel.to_vec())
+}
+
+/// The rule id of a tenant's absolute path (`denied`).
+pub const ABS_PATH: &str = "abs_path";
+
+/// [`check`] for the target of a `path.*`, `dir.*` or `file.*` op, in
+/// either form.
+///
+/// The absolute form is the admin's alone; a tenant is refused (`denied`,
+/// rule `abs_path`) before anything is resolved. A path at or beneath a
+/// policy root is judged exactly as its root form would be (the same policy,
+/// floor, project and lock key), so the form cannot be used to step around a
+/// root's rules. Any other path is resolved beneath the host's `/` with the
+/// same resolver, and judged by
+/// [`RuleSet::evaluate_outside_roots_admin`](crate::guard::RuleSet::evaluate_outside_roots_admin)
+/// and the floor, both on the real path: the `pseudo_fs`, `snapshot_dir`,
+/// `docker_system`, `run_secrets` and secret-name rules, and every
+/// `fs.block_paths` entry, as for any path.
+///
+/// # Errors
+///
+/// As [`check`], plus `denied` (`abs_path`) for a tenant's absolute path.
+pub fn check_fs<'a>(
+    rt: &'a Runtime,
+    path: &FsPathRef,
+    op: Operation,
+    caller: &Caller,
+) -> Result<Checked<'a>, HelperError> {
+    match path {
+        FsPathRef::Root(p) => check(rt, p, op, caller),
+        FsPathRef::Abs(a) => check_host(rt, a, op, caller),
+    }
+}
+
+fn check_host<'a>(
+    rt: &'a Runtime,
+    path: &FsAbsPath,
+    op: Operation,
+    caller: &Caller,
+) -> Result<Checked<'a>, HelperError> {
+    if caller.kind() != CallerKind::Admin {
+        return Err(denied(
+            ABS_PATH,
+            &path.to_string(),
+            "an absolute path is an admin form; address the file by its root",
+        ));
+    }
+    let host = rt.roots.host().map_err(|e| helper_error(e, "/"))?;
+    let abs = host
+        .abs(path.rel())
+        .map_err(|e| helper_error(e, &path.to_string()))?;
+    if let Some((root, rel)) = rt.roots.containing(&abs) {
+        let at = PathRef {
+            root: root.name.clone(),
+            rel,
+        };
+        return check(rt, &at, op, caller);
+    }
+    check_abs(rt, host, abs, path.rel(), op, caller)
 }
 
 /// [`check`] for a path already joined to its root.
@@ -276,11 +367,13 @@ pub fn check_abs<'a>(
     rt: &'a Runtime,
     root: &'a RootFd,
     abs: NormPath,
-    rel_components: &[&str],
+    rel: &RelPath,
     op: Operation,
     caller: &Caller,
 ) -> Result<Checked<'a>, HelperError> {
-    match path_decision(rt, &abs, op, caller.kind()) {
+    let rel_components: Vec<&str> = rel.components().collect();
+    let rel_components = &rel_components[..];
+    match path_decision(rt, root, &abs, op, caller.kind()) {
         Decision::Allow => {}
         Decision::Deny(reason) => {
             let rule = match (reason.source, reason.pattern.as_deref()) {
@@ -319,6 +412,7 @@ pub fn check_abs<'a>(
     };
     Ok(Checked {
         root,
+        rel: rel.clone(),
         abs,
         floor,
         project,

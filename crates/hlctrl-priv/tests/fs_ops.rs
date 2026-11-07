@@ -127,7 +127,7 @@ roots:
     path: "{td}/other"
 fs:
   allow_paths: ["{td}/data/**", "{td}/apps/**"]
-  block_paths: ["{td}/data/blocked/**"]
+  block_paths: ["{td}/data/blocked/**", "{td}/outside/blocked/**"]
 "#
         );
         let policy = parse_policy(&yaml).expect("fixture policy is valid");
@@ -298,6 +298,11 @@ fn result(v: &Value) -> &Value {
     &v["result"]
 }
 
+/// `{"path": {"abs": path}}`: the admin's absolute form.
+fn aref(path: &Path) -> Value {
+    json!({"path": {"abs": path.to_str().unwrap()}})
+}
+
 fn pref(root: &str, rel: &str) -> Value {
     json!({"path": {"root": root, "rel": rel}})
 }
@@ -340,7 +345,7 @@ fn policy_get_returns_the_parsed_policy_and_digest() {
     assert!(r.get("exec_into_privileged").is_none(), "{r}");
     assert_eq!(r["roots"]["apps"]["projects"], true);
     assert_eq!(r["roots"]["data"]["projects"], false);
-    assert_eq!(r["fs"]["block_paths"].as_array().unwrap().len(), 1);
+    assert_eq!(r["fs"]["block_paths"].as_array().unwrap().len(), 2);
 }
 
 // ---------------------------------------------------------------------------
@@ -2542,4 +2547,347 @@ fn a_secrets_dir_of_a_project_below_the_top_level_is_floored() {
     assert_eq!(kind(&r), "denied", "{r}");
     assert_eq!(data(&r, "rule"), "secret_dir");
     assert!(!fx.path("apps/games/valheim/secrets/pw").exists());
+}
+
+// ---------------------------------------------------------------------------
+// The absolute path form (admin, outside the roots)
+// ---------------------------------------------------------------------------
+
+impl Fx {
+    /// `outside/` in the tempdir: beneath no policy root and no allow entry.
+    fn outside(&self) -> PathBuf {
+        let o = self.path("outside");
+        if !o.exists() {
+            mkdir(&o, 0o755);
+        }
+        o
+    }
+
+    fn write_abs(&self, path: &Path, content: &[u8], expect: Value) -> Value {
+        let mut params = aref(path);
+        params["expect"] = expect;
+        response(&self.call_stream("file.write", params, "content", content))
+    }
+}
+
+#[test]
+fn an_admin_reads_host_files_outside_the_roots() {
+    let Some(fx) = Fx::new() else { return };
+    let r = fx.call(
+        "file.read",
+        json!({"path": {"abs": "/etc/passwd"}, "max_bytes": 1_048_576}),
+    );
+    let out = exchange(
+        fx.server(),
+        &req(
+            1,
+            "file.read",
+            json!({"path": {"abs": "/etc/passwd"}, "max_bytes": 1_048_576}),
+        ),
+    );
+    assert_eq!(
+        result(&r)["sha256"],
+        sha(&std::fs::read("/etc/passwd").unwrap())
+    );
+    assert_eq!(stream_bytes(&out), std::fs::read("/etc/passwd").unwrap());
+    let r = fx.call("path.stat", json!({"path": {"abs": "/etc"}}));
+    assert_eq!(result(&r)["kind"], "dir");
+    let r = fx.call("path.resolve", json!({"path": {"abs": "/etc/passwd"}}));
+    assert_eq!(result(&r)["abs_path"], "/etc/passwd");
+    let r = fx.call("dir.list", json!({"path": {"abs": "/etc"}}));
+    assert!(
+        result(&r)["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["rel"] == "passwd"),
+        "{r}"
+    );
+    // `/` itself lists; the pseudo-filesystems under it are hidden.
+    let r = fx.call("dir.list", json!({"path": {"abs": "/"}}));
+    let names: Vec<&str> = result(&r)["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["rel"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"etc"), "{names:?}");
+    for hidden in ["proc", "sys", "dev"] {
+        assert!(!names.contains(&hidden), "{hidden} listed: {names:?}");
+    }
+}
+
+#[test]
+fn the_absolute_form_is_refused_to_a_tenant_and_needs_a_role() {
+    let Some(fx) = Fx::new() else { return };
+    let o = fx.outside();
+    std::fs::write(o.join("f"), b"x").unwrap();
+    let f = o.join("f");
+    let inside = fx.path("apps/web/compose.yml");
+    for path in [Path::new("/etc/passwd"), f.as_path(), inside.as_path()] {
+        for (method, extra) in [
+            ("path.stat", json!({})),
+            ("path.resolve", json!({})),
+            ("dir.list", json!({})),
+            ("file.read", json!({"max_bytes": 100})),
+            ("file.attrs", json!({"mode": 0o644})),
+            ("file.remove", json!({"expect": {"any": true}})),
+            ("dir.create", json!({})),
+            ("dir.remove", json!({})),
+        ] {
+            let mut params = aref(path);
+            for (k, v) in extra.as_object().unwrap() {
+                params[k] = v.clone();
+            }
+            // A tenant, even one holding the project the path lies in.
+            params["role"] = tenant(&["web"]);
+            let r = fx.call(method, params.clone());
+            assert_eq!(kind(&r), "denied", "{method} {path:?}: {r}");
+            assert_eq!(data(&r, "rule"), "abs_path", "{method}");
+            // No role at all is a schema error, never a default.
+            params["role"] = Value::Null;
+            let r = fx.call(method, params);
+            assert_eq!(kind(&r), "schema", "{method} {path:?}: {r}");
+        }
+    }
+    let r = fx.call(
+        "file.rename",
+        json!({"from": {"abs": f.to_str().unwrap()}, "to": {"abs": o.join("g").to_str().unwrap()},
+               "role": tenant(&[])}),
+    );
+    assert_eq!(data(&r, "rule"), "abs_path", "{r}");
+    let mut w = aref(&o.join("new"));
+    w["expect"] = json!({"absent": true});
+    w["role"] = tenant(&[]);
+    let r = response(&fx.call_stream("file.write", w, "content", b"x"));
+    assert_eq!(data(&r, "rule"), "abs_path", "{r}");
+    assert!(!o.join("new").exists());
+    assert_eq!(std::fs::read(&f).unwrap(), b"x");
+}
+
+#[test]
+fn an_admin_writes_outside_the_roots_under_cas() {
+    let Some(fx) = Fx::new() else { return };
+    let o = fx.outside();
+    let f = o.join("app.conf");
+    let r = fx.write_abs(&f, b"one", json!({"absent": true}));
+    assert_eq!(result(&r)["created"], true, "{r}");
+    assert_eq!(std::fs::read(&f).unwrap(), b"one");
+    // The same CAS as a root write.
+    let r = fx.write_abs(&f, b"two", json!({"absent": true}));
+    assert_eq!(kind(&r), "stale_read");
+    let r = fx.write_abs(&f, b"two", json!({"sha256": sha(b"other")}));
+    assert_eq!(kind(&r), "stale_read");
+    assert_eq!(data(&r, "actual"), sha(b"one"));
+    let r = fx.write_abs(&f, b"two", json!({"sha256": sha(b"one")}));
+    assert_eq!(result(&r)["created"], false, "{r}");
+    assert_eq!(std::fs::read(&f).unwrap(), b"two");
+
+    // attrs, mkdir (with parents), list, rename, remove, rmdir.
+    let r = fx.call("file.attrs", {
+        let mut p = aref(&f);
+        p["mode"] = json!(0o600);
+        p
+    });
+    result(&r);
+    assert_eq!(mode_of(&f), 0o600);
+    let r = fx.call("dir.create", {
+        let mut p = aref(&o.join("a/b"));
+        p["parents"] = json!(true);
+        p
+    });
+    assert_eq!(result(&r)["created"].as_array().unwrap().len(), 2, "{r}");
+    assert!(o.join("a/b").is_dir());
+    let r = fx.call(
+        "file.rename",
+        json!({"from": {"abs": f.to_str().unwrap()},
+               "to": {"abs": o.join("a/app.conf").to_str().unwrap()}}),
+    );
+    result(&r);
+    assert_eq!(std::fs::read(o.join("a/app.conf")).unwrap(), b"two");
+    let r = fx.call("dir.list", {
+        let mut p = aref(&o);
+        p["depth"] = json!(2);
+        p
+    });
+    let rels: Vec<&str> = result(&r)["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["rel"].as_str().unwrap())
+        .collect();
+    assert_eq!(rels, ["a", "a/app.conf", "a/b"]);
+    let r = fx.call("file.remove", {
+        let mut p = aref(&o.join("a/app.conf"));
+        p["expect"] = json!({"sha256": sha(b"two")});
+        p
+    });
+    result(&r);
+    let r = fx.call("dir.remove", aref(&o.join("a/b")));
+    result(&r);
+    assert!(!o.join("a/b").exists() && !o.join("a/app.conf").exists());
+}
+
+#[test]
+fn the_absolute_form_meets_every_floor_rule_on_the_real_path() {
+    let Some(fx) = Fx::new() else { return };
+    let o = fx.outside();
+    let read = |p: &Path| {
+        let mut params = aref(p);
+        params["max_bytes"] = json!(100);
+        fx.call("file.read", params)
+    };
+    let rule = |r: &Value| data(r, "rule").as_str().unwrap_or("<none>").to_string();
+
+    // /proc, /sys and /dev: refused for every op, metadata included.
+    for p in [
+        "/proc/self/status",
+        "/proc",
+        "/sys/kernel",
+        "/dev/null",
+        "/dev",
+    ] {
+        let r = read(Path::new(p));
+        assert_eq!(rule(&r), "pseudo_fs", "{p}: {r}");
+        let r = fx.call("path.stat", json!({"path": {"abs": p}}));
+        assert_eq!(rule(&r), "pseudo_fs", "{p}: {r}");
+        let r = fx.call("dir.list", json!({"path": {"abs": p}}));
+        assert_eq!(rule(&r), "pseudo_fs", "{p}: {r}");
+    }
+    let r = fx.call(
+        "file.attrs",
+        json!({"path": {"abs": "/dev/null"}, "mode": 0o666}),
+    );
+    assert_eq!(rule(&r), "pseudo_fs", "{r}");
+
+    // /run/secrets: refused for every op.
+    let r = read(Path::new("/run/secrets/db"));
+    assert_eq!(rule(&r), "run_secrets", "{r}");
+
+    // Snapshot directories: readable, never written.
+    mkdir(&o.join(".zfs"), 0o755);
+    std::fs::write(o.join(".zfs/f"), b"snap").unwrap();
+    assert_eq!(
+        stream_bytes(&exchange(
+            fx.server(),
+            &req(1, "file.read", {
+                let mut p = aref(&o.join(".zfs/f"));
+                p["max_bytes"] = json!(100);
+                p
+            })
+        )),
+        b"snap"
+    );
+    let r = fx.call("dir.create", aref(&o.join(".zfs/x")));
+    assert_eq!(rule(&r), "snapshot_dir", "{r}");
+    let r = fx.write_abs(&o.join(".snapshots/new"), b"x", json!({"absent": true}));
+    assert_eq!(rule(&r), "snapshot_dir", "{r}");
+    let r = fx.call("file.remove", {
+        let mut p = aref(&o.join(".zfs/f"));
+        p["expect"] = json!({"any": true});
+        p
+    });
+    assert_eq!(rule(&r), "snapshot_dir", "{r}");
+
+    // dockerd's tree: readable, never mutated.
+    std::fs::create_dir_all(o.join("docker/system")).unwrap();
+    std::fs::write(o.join("docker/system/layer"), b"l").unwrap();
+    result(&read(&o.join("docker/system/layer")));
+    let r = fx.write_abs(
+        &o.join("docker/system/layer"),
+        b"x",
+        json!({"sha256": sha(b"l")}),
+    );
+    assert_eq!(rule(&r), "docker_system", "{r}");
+    let r = fx.call("file.attrs", {
+        let mut p = aref(&o.join("docker/system/layer"));
+        p["mode"] = json!(0o600);
+        p
+    });
+    assert_eq!(rule(&r), "docker_system", "{r}");
+    assert_eq!(std::fs::read(o.join("docker/system/layer")).unwrap(), b"l");
+
+    // block_paths bind outside the roots, in both directions.
+    mkdir(&o.join("blocked"), 0o755);
+    std::fs::write(o.join("blocked/x"), b"x").unwrap();
+    assert_eq!(rule(&read(&o.join("blocked/x"))), "block_paths");
+    let r = fx.write_abs(&o.join("blocked/y"), b"y", json!({"absent": true}));
+    assert_eq!(rule(&r), "block_paths", "{r}");
+
+    // Secret names and private keys: content never leaves.
+    std::fs::write(o.join("acme.json"), b"{}").unwrap();
+    assert_eq!(rule(&read(&o.join("acme.json"))), "secret_name");
+    std::fs::write(o.join("tls.pem"), key_pem("PRIVATE KEY")).unwrap();
+    assert_eq!(rule(&read(&o.join("tls.pem"))), "secret_content");
+    let r = fx.write_abs(
+        &o.join("tls.pem"),
+        b"x",
+        json!({"sha256": sha(key_pem("PRIVATE KEY").as_bytes())}),
+    );
+    assert_eq!(kind(&r), "denied", "{r}");
+    std::fs::write(o.join("cert.pem"), CERT_PEM).unwrap();
+    result(&read(&o.join("cert.pem")));
+
+    // A path inside a root is that root's path: its secrets stay floored and
+    // its project directory is one, whichever form names it.
+    mkdir(&fx.path("apps/web/secrets"), 0o700);
+    std::fs::write(fx.path("apps/web/secrets/db"), b"pw").unwrap();
+    assert_eq!(rule(&read(&fx.path("apps/web/secrets/db"))), "secret_dir");
+    let r = fx.write_abs(
+        &fx.path("apps/web/secrets/db"),
+        b"x",
+        json!({"absent": true}),
+    );
+    assert_eq!(kind(&r), "denied", "{r}");
+    assert_eq!(
+        std::fs::read(fx.path("apps/web/secrets/db")).unwrap(),
+        b"pw"
+    );
+    let r = fx.call("dir.remove", aref(&fx.path("apps/web")));
+    assert_eq!(kind(&r), "conflict", "{r}");
+    // A listing from above the roots floors the project's secrets too.
+    let r = fx.call("dir.list", {
+        let mut p = aref(fx.root.path());
+        p["depth"] = json!(4);
+        p
+    });
+    let entries = result(&r)["entries"].as_array().unwrap();
+    let db = entries
+        .iter()
+        .find(|e| e["rel"] == "apps/web/secrets/db")
+        .unwrap_or_else(|| panic!("{r}"));
+    assert!(db.get("mode").is_none(), "secret metadata shown: {db}");
+    let blocked = entries.iter().any(|e| e["rel"] == "outside/blocked");
+    assert!(!blocked, "a blocked entry listed: {r}");
+}
+
+#[test]
+fn the_absolute_form_follows_no_symlink_and_no_hardlink() {
+    let Some(fx) = Fx::new() else { return };
+    let o = fx.outside();
+    std::fs::write(fx.path("data/f"), b"in a root").unwrap();
+    std::os::unix::fs::symlink(fx.path("data"), o.join("escape")).unwrap();
+    std::os::unix::fs::symlink("/etc", o.join("etc")).unwrap();
+    for p in [o.join("escape/f"), o.join("etc/passwd")] {
+        let r = fx.call("file.read", {
+            let mut v = aref(&p);
+            v["max_bytes"] = json!(100);
+            v
+        });
+        assert_eq!(kind(&r), "denied", "{p:?}: {r}");
+        assert_eq!(data(&r, "rule"), "symlink", "{p:?}");
+        let r = fx.write_abs(&p, b"x", json!({"absent": true}));
+        assert_eq!(data(&r, "rule"), "symlink", "{p:?}: {r}");
+    }
+    assert_eq!(std::fs::read(fx.path("data/f")).unwrap(), b"in a root");
+    // A final symlink is the link itself, never its target.
+    let r = fx.write_abs(&o.join("escape"), b"x", json!({"absent": true}));
+    assert_eq!(kind(&r), "denied", "{r}");
+    // A file with a second link is not written through.
+    std::fs::write(o.join("one"), b"1").unwrap();
+    std::fs::hard_link(o.join("one"), o.join("two")).unwrap();
+    let r = fx.write_abs(&o.join("one"), b"x", json!({"sha256": sha(b"1")}));
+    assert_eq!(kind(&r), "conflict", "{r}");
+    assert_eq!(data(&r, "reason"), "hardlinked");
+    assert_eq!(std::fs::read(o.join("two")).unwrap(), b"1");
 }
